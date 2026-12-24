@@ -611,8 +611,9 @@ pub(crate) fn person(member: MemberKey) -> Caller {
 pub fn spawn_tx(k: Kind, at: [f64; 3]) -> Transaction {
     let set = match k {
         Kind::Index => json!({
-            "Shape": {"size": crate::index::INDEX_HALF},
-            "Appearance": {"base": {"linear": crate::index::INDEX_COLOUR}}
+            "Collider": {"size": crate::index::INDEX_HALF},
+            "Renderer": {"size": crate::index::INDEX_HALF},
+            "Standard": {"color": {"linear": crate::index::INDEX_COLOUR}}
         }),
         _ => json!({}),
     };

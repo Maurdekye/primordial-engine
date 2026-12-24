@@ -84,15 +84,15 @@ These are pe-world's (world-model.md 3); the API exposes them as they are.
 
 - **Object**: a 128-bit id, a parent, an ordered list of children, a name, the member who created or imported it
   (`creator`, write-once; world-model.md 7.8), and components.
-- **Component**: a fixed-size typed row, named by its type (`Transform`, `Shape`, `Body`, `Appearance`, `Light`,
+- **Component**: a fixed-size typed row, named by its type (`Transform`, `Renderer`, `Collider`, `Body`, `Material`, `Standard`, `Light`,
   `Name`, `Protection`, and a logic module's own types). An object may hold several of one type; the second is
-  `Appearance#1`, by its instance number (world-model.md 3.1).
+  `Light#1`, by its instance number (world-model.md 3.1).
 - **Field**: `Component.field`. The API names fields; pe-api turns names into field indices against the schema at
   the author's frame (world-model.md 7.1). Variable-length data (a name, a source text) is a blob in the store and a
   string or `"b:…"` hash at the API.
-- **Derived, read-only fields** appear in the schema with `x-read-only`: a body's `mass_kg` (mass comes from each
-  shape's density, world-model.md 3.2) and the simulated velocities. Writing one is refused as `invalid`, naming the
-  field to write instead (`Shape.density`).
+- **Derived, read-only fields** appear in the schema with `x-read-only`: a body's `mass_kg` (mass comes from its
+  parts' density, world-model.md 3.2) and the simulated velocities. Writing one is refused as `invalid`, naming the
+  field to write instead (`Body.density`).
 - **Transform**: a child's position, rotation and scale are relative to its parent, as in Resonite (file 17). A root's position is an exact `Pos` (world-model.md 4.4; here 4.4).
 
 ### 4.2 Versions and the three conflict rules
@@ -240,7 +240,7 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
     (x, y, z) becomes (x, y, -z) and Euler angles (ex, ey, ez) become (-ex, -ey, ez), in the same order. That belongs
     to the importer, not to this API [I].
 - **Colours** (rulings): a field pe-sim marks a colour (`FieldDesc::color`:
-  linear light, sRGB primaries, straight alpha; `Appearance.base` and `.emissive`, `Light.color`, and any script's
+  linear light, sRGB primaries, straight alpha; `Standard.color` and `.emissive`, `Light.color`, and any script's
   `LinearRgb`/`LinearRgba`) takes `"#rrggbb"`, `"#rrggbbaa"` (only on a colour with alpha), `{"srgb": [r, g, b(,
   a)]}` in 0-1, or `{"linear": [...]}` with exactly the field's count. A bare list is refused `invalid`, since it
   says no colour space. An `srgb` value outside 0-1 (beyond 1e-6 of rounding) is refused `invalid`: written in 0-255,
@@ -422,8 +422,8 @@ same frame together.
   "ops": [
     {"op": "create", "as": "$cube", "parent": "/Table", "name": "Red cube", "template": "box",
      "components": {"Transform": {"position": {"relative_to": "parent", "offset": [0, 0.8, 0]}},
-                    "Appearance": {"base": "#d22b2b"}}},
-    {"op": "set", "where": {"has": "Ball"}, "max": 1000, "field": "Appearance.base", "value": "#2b5bd2"},
+                    "Standard": {"color": "#d22b2b"}}},
+    {"op": "set", "where": {"has": "Ball"}, "max": 1000, "field": "Standard.color", "value": "#2b5bd2"},
     {"op": "duplicate", "id": "$cube", "as": "$copy", "parent": "/Table"},
     {"op": "set", "id": "$copy", "field": "Transform.position",
      "value": {"relative_to": "$cube", "offset": [0.3, 0, 0]}},
@@ -453,7 +453,7 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
 
 - **`add` never replaces by surprise** (S6 v1.10; F6 of the M1 redo, coordinator after
   @astra-deliberator and @fable-reviewer). `add` writes a whole row: the fields given, every other field zero, or
-  its default for a `Body` or `Shape` (below).
+  its default for a `Renderer`, `Collider`, `Body` or `Standard` (below).
   - On a component the object already has, it is refused as `invalid`, before anything is built. "Already has"
     means the row as the op would find it: a preset's or template's, one a copy brought, or one an earlier op of
     the same change added or removed.
@@ -465,8 +465,8 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
     re-send (9.4), so of two plain adds racing, the second is refused (`stale_version`, "Someone added a … component
     to this object since you read it") rather than overwriting the first. After a `remove` in the same change, the
     guard is the removed row's version, so a stale remove can't turn the `add` into an overwrite.
-  - `replace: true` replaces the component if it is there (adds it if not): the fields not given become zero (a
-    `Body`'s and a `Shape`'s, their defaults). The
+  - `replace: true` replaces the component if it is there (adds it if not): the fields not given become zero (or
+    their defaults, as for an `add`). The
     outcome's `diff.set` lists each field it changes, `before` and `after` (other edits' field diffs: not yet),
     and an undo restores the old row.
   - `attach` is unchanged.
@@ -476,7 +476,7 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
   `default_body::bodies` (the one policy, which pe-logic's command buffer also calls for a script's plain create),
   and writes the Body rows into the entry, so no machine decides it again and pe-world applies only what it is
   given:
-  - A `create` whose object has a `Shape`, or whose objects made in the same change under it have shapes, and that
+  - A `create` whose object has a `Collider` that is on, or whose objects made in the same change under it have shapes, and that
     gets no `Body` and has none above it, gets the default body: `Body::DYNAMIC_DEFAULT` (dynamic, friction 0.6,
     damping 0.1 and 0.3, rolling 0.05, gravity 1, may sleep, grabbable) for a sphere, capsule, box or hull, or
     `Body::STATIC_DEFAULT` (static, friction 0.6, not grabbable) when one of those shapes is a mesh, since a mesh
@@ -485,9 +485,10 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
     join its compound. Objects made by separate changes are separate bodies.
   - A shape made under an object that has a body (made in the same change, or already there) joins that body, so
     it gets none of its own: under a static body, the compound stays static.
-  - A `Shape` or `Body` that an `add` in the same change puts on a made object counts as if the create had given
-    it. An `add` of a `Shape` in a later change adds no body by itself: give one with it. Reparenting never adds or
-    drops a body.
+  - A `Collider` or `Body` that an `add` in the same change puts on a made object counts as if the create had given
+    it. An `add` of a `Collider` in a later change adds no body by itself: give one with it. Reparenting never adds or
+    drops a body. A part that moves under another body keeps what it weighs: the reparent also gives each of its
+    colliders without a density of its own the old body's, unless the two bodies have the same.
   - **Off:** `"Body": null` in a `create`'s `components` makes the object with no body (no other component takes
     `null`). With no body above, its made children decide for themselves. If a body would still take its shape in
     (one above it, or the one its parent gets by default), the change is refused as `invalid`, naming both: turn
@@ -496,14 +497,16 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
     own bodies (`"Body": null` with a `template` is refused). Under an object inside such a copy made in the same
     change, nothing is added by default; give a `Body`.
   - **Defaults for the fields not given:** a `Body` given in part (in a `create` or an `add`) is filled from its
-    kind's default (dynamic when it gives no `kind`), and a `Shape` from the templates' density
-    (`Shape::DEFAULT_DENSITY`, 300 kg/m³), not from zeros: `{"Body": {"kind": 2}}` falls, rolls and can be grabbed.
+    kind's default (dynamic when it gives no `kind`; 300 kg/m³), and a `Renderer`, `Collider` or `Standard` from its own
+    (`pe_world::components::default_row`), not from zeros: `{"Body": {"kind": 2}}` falls, rolls and can be grabbed. A
+    `Collider` given a `density` takes it as its own (`own_density`), and a `Standard` given a map without its number
+    starts that number at 1, so the map shows as it is.
   - Raw pe-world transactions (the presets, imports below pe-api) get no default: they are exactly what their maker
     wrote. The presets already follow it: their movable objects are dynamic, and their floors, walls and course
     static.
-- **Blob fields and names** (S6 v1.11; the M1 recordings' `create`s copied a query's output, `"material": null` and
+- **Blob fields and names** (S6 v1.11; the M1 recordings' `create`s copied a query's output, `"mesh": null` and
   `"Name": {"text": …}` included, and were refused as "not wired"):
-  - a blob field (a mesh, a hull, a material) takes (W7, @xr-eng's option (a) for .obj import;
+  - a blob field (a mesh, a hull, a picture, a file) takes (W7, @xr-eng's option (a) for .obj import;
     blobs.md):
     - `null`, for none, its default;
     - `{"bytes": "<base64>"}`, standard and padded: the bytes go into this machine's store, at most `BLOB_MAX` (16
@@ -514,8 +517,14 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
     A simulation blob (`SimBlobRef`) over 256 B rides in the entry as a carried blob (9.3's 768 KiB limit). A display
     blob over 256 B stays in this machine's store, and the other members fetch it over the Bulk lane (blobs.md). Any
     other value, and any non-null value for a field of more than one blob, is refused `invalid`;
-  - a blob field that says what it takes (`x-link`, 5.6; world-model.md 3.6a) names it in the refusal of any other
-    value;
+  - a drawn mesh (`Renderer.mesh`) also takes a built-in one by name, `"box"`, `"sphere"`, `"capsule"` or `"flat"`,
+    and a query shows it so;
+  - a field that takes a file (`Standard`'s maps, `Sound.asset`, `File.content`) takes the file's own bytes, at most 16
+    MiB: they go into the store as its manifest and chunks (blobs.md 2a), and a query shows the manifest's hash;
+  - **the author's machine checks what a file is** (`x-link`, 5.6; world-model.md 3.6a), by its first bytes: one of the
+    wrong kind is refused `invalid` with what it is and what the field takes ("Standard.color_map takes a Texture2D, and
+    this is a sound."). If this machine has a file's manifest but not its bytes, the change goes through with a note
+    (5.3.2) that its type wasn't checked. No other machine checks it again;
   - `Name.text` takes the name as a string: `set` renames (its bytes carried inline, at most 255 bytes of UTF-8,
     5.3), and gives a Name to an object without one; a `create`'s `components` may carry `Name` only with the same
     text as its `name`. A name, given either way, is never empty and has no `/`, since paths are made of names (5.1).
@@ -523,7 +532,11 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
   the `$ref` of an object this change makes, or `null`. So one change can make a material and the things that use it, or
   two objects that name each other. The API sends such a value as one pe-world `SetLink` for each of the field's links,
   after the op that writes the row; a value with ids only stays a plain field write. Anything else is refused `invalid`,
-  saying what the field takes, and a `$ref` nothing in the change makes `in_change`.
+  saying what the field takes, and a `$ref` nothing in the change makes `in_change`. A link that needs a component on
+  its object (`Renderer.material`: a `Material`) is refused `invalid`, by the object's name, if the object has none once
+  the change is done.
+- **Old names** (world-model.md 3.2b): `Shape`, `Appearance` and `Picture`, in an op, a selector, a query's `fields`, a
+  `watch` or `schema`, are refused with what replaced them, never read as a component nothing has.
 - **Targets**: `id` takes an id, a path or a `$ref`. Instead of `id`, `set`, `add`, `remove`, `duplicate` and
   `delete` take a `where` selector with a required `max`. The selector is resolved against the base snapshot on this
   machine into explicit ids; the entry carries the ids, never the selector, so every machine applies the same change. More
@@ -571,8 +584,11 @@ new objects: how My Domain's "Take out" brings an object into the domain you are
   set, gets its default bodies from its builder.
 - Every name the content brings keeps a create's name rules (5.1: at most 255 bytes, not empty, no `/`), refused
   `invalid` with the op's index.
-- Every blob a row references travels in the edit (3.4); content with a blob too large for that isn't wired yet. The
-  empty blob, like none, travels with nothing.
+- Every name and collision mesh a row references travels in the edit (3.4). A file, and a drawn mesh past 256 bytes, up
+  to `BLOB_MAX`, goes into this machine's store, and the other members fetch it. The empty blob and a built-in mesh, like
+  none, travel with nothing. A collision mesh too large for an entry is refused `too_large`.
+- **Its links to its own objects** (a renderer's material) are set by a `SetLink` each, after the creates, since content
+  keeps them by position.
 - A domain's settings (its `World settings` root's `Limits`, `Access` or `Invited` row) never come in with content:
   content carrying one is refused `invalid`, in words ("These are a domain's World settings: they stay with it and
   can't be added here."), before the component check below (@coordinator-opus's ruling 12-17). The engine also refuses a second
@@ -581,7 +597,7 @@ new objects: how My Domain's "Take out" brings an object into the domain you are
   domain without folders), except a starter object's `Starter` provenance row, which is left out there.
 - **Its size.** An insert can't be split, since it takes exactly one top, so a subtree over a change's caps is refused
   `too_large` with a message that says so: 8 KiB of names and small files' manifests in all (blobs.md 2a; in
-  practice some 400 named objects, or about 30 files of 6 to 7 MiB; it was 1 KiB until v0.3.0), 768 KiB of meshes and hulls, and 4,096 edits (one per object, a few more for the
+  practice some 400 named objects, or about 30 files of 6 to 7 MiB; it was 1 KiB until v0.3.0), 768 KiB of meshes and hulls, and 4,096 edits (one per object and per link, a few more for the
   placement), checked before the dry run. Inserting a subtree in parts (a child subtree under a top made by an
   earlier change) is open (12).
 
@@ -591,7 +607,7 @@ An `Outcome`: `status`, `change` (the transaction id), `frame` (its stamp, once 
 (first, when true), `created` (each `$ref` with its id and version), `changed` (ids with their new versions), `count`
 (objects written or created; a copy or a template counts every object it makes), `orphaned` (creates and
 reparents whose parent was gone, 4.2), `resent_as` (the entry that carried it, when the re-send backstop re-sent it,
-9.4), and, when refused or dropped, the refusal (5.3.3). Versions in it enter the connection's table.
+9.4), `notes`, and, when refused or dropped, the refusal (5.3.3). Versions in it enter the connection's table.
 
 | `status` | Meaning |
 |---|---|
@@ -602,6 +618,13 @@ reparents whose parent was gone, 4.2), `resent_as` (the entry that carried it, w
 | `dropped` | Voided (late, back-stamped, on a fork's losing branch, or unserved; S3 v1.1, M2 F6), or recorded by the replica as left out of the order, so no replica applies it: its local effect is undone everywhere. Whichever says it first is told; the other adds nothing. A change of this machine's API voided as late is not dropped but re-sent (9.4): it is `dropped` only if no re-send of it applied within the one-minute bound, and is then held for its author to apply or discard (`held`) |
 | `unknown` | In the order, but stepped here on a state a repair replaced (5.1): whether it happened is not known here. `repaired_at` names the repair's frame; re-read the state by query. It never changes again |
 
+- **`notes`** (S6 v1.23) says, in sentences, what a change does that its author probably didn't mean. It is never a
+  refusal, and comes only with `apply`'s own answer, a dry run's included:
+  - something solid that nothing draws, unless an object it was made with is drawn;
+  - a resize of only the `Collider` or only the `Renderer`, where the two matched;
+  - a map set beside a number that is 0, which hides it;
+  - a `Collider.density` set while `own_density` is off;
+  - a file whose kind this machine couldn't check.
 - An `accepted` change can still become `refused` when an earlier conflicting change from another machine arrives
   and the replica re-steps (file 14, P4). That is the stale edit seen from the loser.
 - Every change of status after `apply` returns is reported through `watch` (`mine`, 5.4), so no refusal is silent.
@@ -639,7 +662,7 @@ One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry r
 | `too_many` | A selector matched more than `max` | `count`, `max` |
 | `not_permitted` | The world's permissions; an edit of a field a script's link drives (logic.md 3.7; `details` has `script` and `link`, and the object's `driven` lists such fields); a grab past the most objects one member may hold (`max_claims`), or out of reach; a write to a field restricted to other players (4.2, when built) | `permission`, `role`; for a grab, `limit`; for a restricted field, `field` |
 | `protected` | V1: a protected object, for anyone but its owner (10.4); a script change whose re-key would lose data on objects its author may not edit (world-model.md 7.9) | `owner`, `action`; for a re-key, `objects` (the first 16) and `more` |
-| `held` | A held object (or an object under it) may not be deleted, nor its `Transform`, `Body`, `Shape` or parent edited, while a player holds it; other edits, such as a colour, pass (world-model.md 7.2) | `held_by` |
+| `held` | A held object (or an object under it) may not be deleted, nor its `Transform`, `Body`, `Collider` or parent edited, while a player holds it; other edits, such as a colour, pass (world-model.md 7.2) | `held_by` |
 | `too_large` | Past the size limits (9.3), past the world's shape limit, or a new script in a domain that has as many as it may (logic.md 4.4; refused before it is built) | `limit`; for the shape limit also `count`, the shapes the change would leave |
 | `rate_limited` | Past the principal's rate (9.3) | `retry_after_ms` |
 | `not_ready` | This machine is still catching up; or its frame clock is catching up with its own last stamp (agreement's `BelowOwnStamp`: retry in a moment) | — |
@@ -1401,7 +1424,7 @@ advice):
 - **Refused** `not_permitted`, naming the op and the setting, for an `apply` or `revert` from an agent token
   (producer `agent`); a dry run refuses the same way, since the change itself is what isn't allowed:
   - a write, add or removal of a `Transform` on any object of the set;
-  - a write, add or removal of a `Body` or `Shape` on it, which would move it through physics (velocity,
+  - a write, add or removal of a `Body` or `Collider` on it, which would move it through physics (velocity,
     `BodyState`, is not writable by edits at all);
   - re-parenting any object of the set;
   - deleting any object of the set. Deleting an ancestor is refused too: pe-world's `Delete` destroys the whole
@@ -1489,6 +1512,8 @@ advice):
     `Outcome.removal: Option<ScriptRemoval>`, left out of the tool schema (7).
   - **S6 v1.22** (@api-eng): `SessionEvent::ScriptsNotRunning { count }` (5.4). pe-app also sends `Joined`, `Left`,
     `CatchingUp` and `CaughtUp` now, which S6 had from the start and nothing ever sent.
+  - **S6 v1.23** (an object's look, solid shape and movement as components of their own; @world-model's design):
+    `Outcome.notes: Vec<String>`, left out when empty (5.3.2).
 
 ## 12. Open points, and whose they are
 

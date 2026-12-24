@@ -222,6 +222,7 @@ mod tests {
             radius: r,
             outline: None,
             ghost: None,
+            shadows: true,
         }
     }
 

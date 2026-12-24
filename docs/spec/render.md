@@ -34,7 +34,7 @@ Numbers marked [I] are starting values, tuned at the M1 headset test.
 
 **In M1** (plan M1, demo steps 1-5 and 7; acceptance tests "Rendering", "The display layer", "The agent"):
 - the desktop window, and B's desktop-only view;
-- the scene: the world's primitives and meshes with their `Appearance` and `Light`, at 500 balls in VR within budget;
+- the scene: the world's primitives and meshes with their materials and `Light`, at 500 balls in VR within budget;
 - the display layer, D1-D8;
 - the desktop hand (a mouse ray), producing the same `HandInput` as pe-xr's tracked hands;
 - the offscreen capture for `view_capture`;
@@ -282,19 +282,20 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
 
 | From | Drawn as |
 |---|---|
-| `Shape`: box, sphere, capsule (a plane is a thin box) | Built-in unit meshes, scaled and instanced. Capsules are a cylinder and two half-spheres, generated per radius-to-length ratio and cached |
-| `Shape`: mesh `SimBlobRef` (static bodies) | The blob's own triangles (mesh v1, `PEM1`, the same bytes as the collider), flat-shaded: each triangle gets its face normal, so a low-poly model draws faceted as modelled. `PEM1` carries no colour: a multi-material model is one child object per material (world-model's converter), each drawn in its own `Appearance` colour. pe-render reads the bytes through a `MeshSource` the app gives it (pe-app: the published world's blob store), uploads each blob once and frees it ~10 s after it was last drawn. Until the bytes are here, or if they can't be read, a box inscribed in the bounding sphere stands in |
-| A display mesh `BlobRef` | The mesh when its bytes are here; its bounding box until then (world-model 3.4) |
-| `Appearance` | Base colour, emissive, roughness, metalness: a small PBR-ish forward shader (Lambert plus GGX specular), one material uniform per instance |
+| A box, sphere or capsule (a plane is a thin box) | Built-in unit meshes, scaled and instanced. Capsules are a cylinder and two half-spheres, generated per radius-to-length ratio and cached |
+| A collider mesh's blob | The blob's own triangles (mesh v1, `PEM1`, the same bytes as the collider), flat-shaded: each triangle gets its face normal, so a low-poly model draws faceted as modelled. `PEM1` carries no colour: a multi-material model is one child object per material (world-model's converter), each drawn in its own material's colours. pe-render reads the bytes through a `MeshSource` the app gives it (pe-app: the published world's blob store), uploads each blob once and frees it ~10 s after it was last drawn. Until the bytes are here, or if they can't be read, a box inscribed in the bounding sphere stands in |
+| A display mesh `BlobRef` (`PED1`) | Its triangles with the normals it holds, when its bytes are here; the same stand-in until then. Below ("Display meshes") |
+| `drawn`: a `Renderer` with its material (S5 v1.18) | Its mesh with its material's colours, whatever the object's solid shape; nothing else is drawn of an object but its `face`. A built-in mesh is a box, sphere, capsule or flat rectangle of the renderer's `size`; a stored one is drawn as above. `shadows` off: it casts none. The material's maps, blending, both sides and the rest are carried and not drawn yet |
+| A material's colours | Base colour, emissive, roughness, metalness: a small PBR-ish forward shader (Lambert plus GGX specular), one material uniform per instance |
 | `Light` | Forward-lit: up to 256 point and spot lights per view, picked by distance and intensity from those whose reach touches the view (`lights.rs`; a headset's two eyes are one view), so lamps behind the camera never put out one in front. An average pixel is shaded with at most 16 of them (`light_limit.rs`): where more overlap, the weakest fade out. A light grid gives each pixel only the lights that may reach it (`light_grid.rs`: 16 × 16 columns and 32 depth slices round the view, built on the CPU, looked up by position, one grid for both eyes); plus one directional key light from the world's environment. Only the key light casts a shadow in M1 (R3) |
 | `face`: a picture or a file's card (S5 v1.17) | A textured quad on the object, below ("Faces") |
 | Hands (`hand_of`) and the own hands | Section 8 |
 
 - **Invisible by default** (the user: "all things that do not directly render should be invisible by default, as in
-  resonite"): a `Shape` draws only with an `Appearance`. A shape without one is a collider only (a trigger, a shape a
-  script or the API made without a look) and draws nothing, in the window, in VR and in captures; it still collides,
-  and the desktop hand's hover and the Index's ray still hit it. A `Light` lights without drawing anything. A hand's
-  push sphere (pe-replica's 9 cm `Shape` for a hand with none) is such a collider: a hand with no look of its own
+  resonite"): only a `Renderer` draws. An object with a `Collider` and no `Renderer` (a trigger, a shape a script or the API
+  made without a look) draws nothing, in the window, in VR and in captures; it still collides,
+  and the desktop hand's hover still hits it; the Index's ray does while the debug markers are shown. A `Light` lights without drawing anything. A hand's
+  push sphere (pe-replica's 9 cm shape for a hand with none) is such a collider: a hand with no look of its own
   draws instead as its avatar's **hand marker** (`avatars::hand_marker`), an avatar fallback as the head sphere is: a
   sphere of the hand's 9 cm reach in the mantle colour of the player's palette, wherever no fox covers the hand (8.5:
   a player with no body, as in the ball pit, a fox that failed to load, and the desktop's own hand in every world, its
@@ -303,7 +304,7 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   that have no rendered component to them, to see where they are, toggleable on or of"; `markers.rs`): a local view
   switch, off by default, from the console's `markers on|off` and the Debug views page's "Debug markers" button. While on,
   each object of the view that draws nothing gets an 8 cm glowing cube at its drawn pose, coloured by kind: a collider
-  (a shape without an appearance) magenta, a light yellow, anything else placed (a group, a spawn point, a script's
+  (without a renderer) magenta, a light yellow, anything else placed (a group, a spawn point, a script's
   holder, a sound: replica.md's marker-only entries) cyan. Hands and players' bodies get none: their avatar stands for
   them. While on, pe-app's Index picks such an object by its marker too, so the inspector reaches lights, groups and
   spawn points. Display only: no machine sets it for another.
@@ -416,6 +417,24 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     read from its file again at twice the size, one at a time. The app keeps no second copy: it lets an image go 1 s after
     the renderer has it.
 
+- **Display meshes** (crate `pe-mesh`): the drawn mesh of an object, which physics never reads.
+  - **The file**, little-endian: the magic `PED1`, `u32` flags, a `u32` vertex count, a `u32` triangle count, then each
+    list whole: positions (`f32 x3`, metres), normals (`f32 x3`, unit), and if their flag is set, texture coordinates
+    (bit 0, `f32 x2`, `v` down), tangents (bit 2, `f32 x4`: MikkTSpace's, the sign last, `cross(normal, tangent) * sign` pointing up the picture) and vertex
+    colours (bit 3, `u8 x4`, linear, multiplied into the material's colour); then the triangles (`u32 x3`, front
+    counter-clockwise). Exactly as long as the counts say, at most 16 MiB, every number finite, no coordinate past
+    1,000 km. Bit 1 is kept for a second set of texture coordinates. A file with a flag this build doesn't know is
+    refused, and its object draws the stand-in.
+  - **What goes by what:** pointing at something to edit goes by what is seen (`ViewObject::seen_radius`), and touching,
+    grabbing and finding a player's body go by what is solid (`ViewObject::shape`).
+  - **Hidden players:** a material says who made its object (`Material::by`). Where the maps are drawn, a player who hides
+    that maker sees none of them, on any object that uses the material; its colours stay.
+  - **A player's own values** of a material are found under the material's object, so they show on everything that uses it.
+    The kept picture knows which objects use which material, so such a change costs those objects and no others.
+  - **Drawn today:** positions, normals and triangles. Texture coordinates, tangents and colours come with materials.
+  - **Loading never holds a frame up:** a frame reads and uploads at most 128 KiB of mesh files itself, so a small mesh is
+    there at once. The rest load on a thread of the renderer's own, and their objects are stand-ins until then
+    (`Renderer::meshes_loading`).
 - **Batching:** one instanced draw per (mesh, pipeline). Instances are rewritten each frame from the display layer's
   drawn poses: 500 balls is 500 × 80 bytes, trivial to upload.
 - **Shadows:** one shadow map for the key light (2048², 3×3 PCF), as in the video renderer. Contact matters in VR
@@ -1332,7 +1351,7 @@ pace. The last few frames, still being read back at close, are not written. Cost
 
 ## 12. What pe-render needs from S5 (to @engine-architect, @world-model, @vdw-physics)
 
-Beyond world-model.md 9.3's object fields (id, class, simulated `Pos`, rotation and scale, shape, appearance, light,
+Beyond world-model.md 9.3's object fields (id, class, simulated `Pos`, rotation and scale, solid shape, look, light,
 `hand_of`, `held_by`, edit version) and xr.md 8.1's `sim_time` and `local_rig`:
 - **linear and angular velocity** per moving object, for extrapolation (X8 (a)) and for a released object's starting
   velocity;

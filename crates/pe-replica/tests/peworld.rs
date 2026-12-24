@@ -16,7 +16,9 @@ use pe_seams::{
     ImportError, LeafKey, LineId, MemberKey, ObjectId, Offset, Outcome, Pos, Reason, Replica, SignedEntry,
 };
 use pe_sim::Transform;
-use pe_world::components::{Appearance, Body, BodyState, Hand, Name, Shape, body_kind, shape_kind};
+use pe_world::components::{
+    BodyState, BuiltinMesh, Collider, Hand, Material, Name, Renderer, RigidBody, Standard, body_kind, shape_kind,
+};
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::{BlobStore, GENESIS, HandPose, Input, World, perm};
 
@@ -36,16 +38,29 @@ fn tx(ops: Vec<Op>) -> Transaction {
     Transaction { inline: vec![], actor: Actor::Person, label: None, preconditions: vec![], ops, blobs: vec![] }
 }
 
-fn sphere(radius: f32) -> Shape {
-    Shape { kind: shape_kind::SPHERE, density: 800.0, size: [radius, 0.0, 0.0], ..Shape::default() }
+fn sphere(radius: f32) -> Collider {
+    Collider {
+        kind: shape_kind::SPHERE,
+        density: 800.0,
+        own_density: 1,
+        size: [radius, 0.0, 0.0],
+        ..Collider::default()
+    }
 }
 
-fn cuboid(half: [f32; 3]) -> Shape {
-    Shape { kind: shape_kind::BOX, density: 500.0, size: half, ..Shape::default() }
+fn cuboid(half: [f32; 3]) -> Collider {
+    Collider { kind: shape_kind::BOX, density: 500.0, own_density: 1, size: half, ..Collider::default() }
 }
 
-fn dynamic() -> Body {
-    Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, grabbable: 1, ..Body::default() }
+fn dynamic() -> RigidBody {
+    RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        gravity_scale: 1.0,
+        may_sleep: 1,
+        grabbable: 1,
+        ..RigidBody::STATIC_DEFAULT
+    }
 }
 
 fn keys() -> TestKeys {
@@ -59,7 +74,7 @@ fn genesis() -> World {
     w.set_member(keys().key(0), perm::EDITOR | perm::ADMIN);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
-    w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
+    w.insert(oid(1), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("floor body");
     w.insert(oid(1), cuboid([10.0, 0.5, 10.0])).expect("floor shape");
     w
 }
@@ -152,6 +167,62 @@ fn a_compound_child_sits_at_its_frame_and_a_move_does_not_rebuild() {
     let (_, changed) = edit(&mut pw, &mut b, vec![Op::SetRow { id: Target::Existing(oid(2)), row: moved }]);
     assert_eq!(changed, [(oid(2), Change::Teleported)], "moving and turning the body leaves its shapes as they were");
     assert_eq!(pw.body(oid(2)).unwrap().expect("moved").shapes, built.shapes);
+}
+
+/// A cup with a body of its own on a tray's (the user, 2026-12-22: what is switched off behaves as though it weren't
+/// there): switching the cup's body off makes the cup a part of the tray, exactly as removing it does; switching its
+/// collider off too leaves the tray alone; and switching both on brings the cup back as it was.
+#[test]
+fn a_body_that_is_switched_off_counts_as_absent() {
+    let keys = keys();
+    let k = MemberKey([1; 32]);
+    let world = || {
+        let mut w = genesis();
+        w.create(oid(2), None, k, GENESIS).expect("tray");
+        w.insert(oid(2), Transform::at(pos(0.0, 2.0, 0.0))).expect("t");
+        w.insert(oid(2), dynamic()).expect("t");
+        w.insert(oid(2), cuboid([0.5, 0.1, 0.5])).expect("t");
+        w.create(oid(3), Some(oid(2)), k, GENESIS).expect("cup");
+        w.insert(oid(3), Transform::local([0.0, 0.3, 0.0])).expect("c");
+        w.insert(oid(3), dynamic()).expect("c");
+        w.insert(oid(3), sphere(0.2)).expect("c");
+        PeWorld::new(w, DomainId(0))
+    };
+    let set = |body: u8, solid: u8| {
+        vec![
+            Op::SetRow { id: Target::Existing(oid(3)), row: row(RigidBody { active: body, ..dynamic() }) },
+            Op::SetRow { id: Target::Existing(oid(3)), row: row(Collider { active: solid, ..sphere(0.2) }) },
+        ]
+    };
+    let both = (world().body(oid(2)).unwrap(), world().body(oid(3)).unwrap());
+    assert_eq!((both.0.as_ref().unwrap().shapes.len(), both.1.as_ref().unwrap().shapes.len()), (1, 1));
+
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut gone = world();
+    let tag = gone.world().snapshot(Frame(0)).row_tag(oid(3), "Body").expect("the cup's body");
+    let (_, removed) = edit(
+        &mut gone,
+        &mut b,
+        vec![Op::RemoveRow {
+            id: Target::Existing(oid(3)),
+            component: pe_world::components::ids::RIGID_BODY,
+            instance: 0,
+            tag,
+        }],
+    );
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut off = world();
+    let (outcome, changed) = edit(&mut off, &mut b, set(0, 1));
+    assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+    assert_eq!(changed, removed, "as removing it");
+    assert_eq!(changed, [(oid(2), Change::Rebuilt), (oid(3), Change::Removed)]);
+    assert_eq!((off.physical(), off.body(oid(2)), off.body(oid(3))), (gone.physical(), gone.body(oid(2)), Ok(None)));
+    assert_eq!(off.body(oid(2)).unwrap().unwrap().shapes.len(), 2, "the cup is a part of the tray");
+
+    edit(&mut off, &mut b, set(0, 0));
+    assert_eq!(off.body(oid(2)).unwrap(), both.0, "the tray alone, its weight too");
+    edit(&mut off, &mut b, set(1, 1));
+    assert_eq!((off.body(oid(2)).unwrap(), off.body(oid(3)).unwrap()), both, "back as it was");
 }
 
 /// Apply one edit at frame 1 and return its outcome and changes.
@@ -380,7 +451,7 @@ fn deleted_bodies_leave_the_same_roots_whichever_cuts_were_rooted() {
     let rows = vec![row(Transform::at(pos(0.0, 6.0, 0.0))), row(dynamic()), row(sphere(0.25))];
     let drop = Op::Create { new: 0, parent: Target::Root, index: None, rows };
     // The second member paints a ball, on nothing the deletes touch, while the made ball is there.
-    let paint = Op::SetRow { id: Target::Existing(oid(3)), row: row(Appearance::default()) };
+    let paint = Op::SetRow { id: Target::Existing(oid(3)), row: row(Standard::default()) };
     let paint = Bytes::from(tx(vec![paint]).encode());
     let paint = EntryBuilder::new(&keys, 1).next(Class::Edit, Frame(50), paint);
     let mut entries = vec![at(30, delete(oid(2))), paint, at(41, drop)];
@@ -441,13 +512,16 @@ fn the_world_snapshot_is_the_live_world_at_the_replica_s_frame() {
 }
 
 #[test]
-fn the_view_draws_shapes_and_appearances_and_marks_the_local_members_hands() {
+fn the_view_draws_renderers_and_marks_the_local_members_hands() {
     let (me, other) = (keys().key(0), keys().key(1));
     let mut w = genesis();
     w.create(oid(2), None, me, GENESIS).expect("ball");
     w.insert(oid(2), Transform::at(pos(0.0, 1.0, 0.0))).expect("ball transform");
     w.insert(oid(2), sphere(0.1)).expect("ball shape");
-    w.insert(oid(2), Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Appearance::default() }).expect("ball colour");
+    let mesh = BuiltinMesh::Sphere.blob();
+    w.insert(oid(2), Renderer { mesh, size: [0.1, 0.0, 0.0], ..Renderer::default() }).expect("ball renderer");
+    w.insert(oid(2), Material::default()).expect("ball material");
+    w.insert(oid(2), Standard { color: [1.0, 0.0, 0.0, 1.0], ..Standard::default() }).expect("ball colour");
     for (id, owner, side, grip) in [(oid(3), me, 1, 0.0), (oid(4), other, 0, 0.7)] {
         w.create(id, None, owner, GENESIS).expect("hand");
         w.insert(id, Transform::at(pos(0.3, 1.2, 0.0))).expect("hand transform");
@@ -473,7 +547,9 @@ fn the_view_draws_shapes_and_appearances_and_marks_the_local_members_hands() {
     assert_eq!(drawn(oid(1)).shape, Some(pe_seams::Shape::Box { half_extents: [10.0, 0.5, 10.0] }));
     let ball = drawn(oid(2));
     assert_eq!(ball.shape, Some(pe_seams::Shape::Sphere { radius: 0.1 }));
-    assert_eq!(ball.appearance.map(|a| a.base_color), Some([1.0, 0.0, 0.0, 1.0]));
+    let look = ball.drawn.as_ref().expect("drawn as its renderer says");
+    assert_eq!((look.mesh, look.material.color), (pe_seams::Shape::Sphere { radius: 0.1 }, [1.0, 0.0, 0.0, 1.0]));
+    assert!(drawn(oid(1)).drawn.is_none(), "a collider alone is invisible");
     assert_eq!(ball.held_by, Some(pe_seams::Holder { member: me, hand: oid(3) }));
     assert!((ball.radius - 0.1).abs() < 1e-6, "{}", ball.radius);
     assert!(ball.flags.contains(pe_seams::ViewFlags::HELD_LOCAL));
@@ -671,7 +747,7 @@ fn an_edit_past_the_shape_limit_is_refused_by_every_replica() {
     for r in [&one, &each] {
         assert_eq!(r.outcome(&over.id()), Some((Frame(2), refusal.clone())));
         assert!(matches!(r.outcome(&fits.id()), Some((Frame(4), Outcome::Applied { .. }))));
-        assert_eq!(r.world().world().store().count(pe_world::components::ids::SHAPE), max);
+        assert_eq!(r.world().world().store().count(pe_world::components::ids::COLLIDER), max);
     }
     assert_eq!(roots(&mut one, 16), roots(&mut each, 16));
     assert_eq!(roots(&mut one, 16).len(), 3, "roots at 0, 8 and 16");
@@ -1403,7 +1479,7 @@ fn a_joiner_takes_every_world_setting_from_the_real_world_it_imports() {
     let ball = world
         .physical()
         .into_iter()
-        .find(|&id| world.store().get::<Body>(id).is_some_and(|b| b.kind == body_kind::DYNAMIC))
+        .find(|&id| world.store().get::<RigidBody>(id).is_some_and(|b| b.kind == body_kind::DYNAMIC))
         .expect("a ball");
     let at = world.store().world_transform(ball).expect("placed").pos;
     let near = |dy: f64| at.checked_add(Offset([0.0, dy, 0.0])).expect("in range");
@@ -1767,7 +1843,7 @@ const NEXT: u128 = BALL + 1;
 const BESIDE: u128 = BALL + 2;
 
 /// Genesis, with the editor's hands at their points and dynamic balls (id, centre, shape).
-fn with_hands_and_balls(hands: &[(u128, [f64; 3])], balls: &[(u128, [f64; 3], Shape)]) -> World {
+fn with_hands_and_balls(hands: &[(u128, [f64; 3])], balls: &[(u128, [f64; 3], Collider)]) -> World {
     let k = keys().key(0);
     let mut w = genesis();
     for &(h, p) in hands {
@@ -1785,8 +1861,8 @@ fn with_hands_and_balls(hands: &[(u128, [f64; 3])], balls: &[(u128, [f64; 3], Sh
 }
 
 /// The ball pit's ball: 3 cm in radius, 18 g.
-fn pit_ball() -> Shape {
-    Shape { kind: shape_kind::SPHERE, density: 160.0, size: [0.03, 0.0, 0.0], ..Shape::default() }
+fn pit_ball() -> Collider {
+    Collider { kind: shape_kind::SPHERE, density: 160.0, own_density: 1, size: [0.03, 0.0, 0.0], ..Collider::default() }
 }
 
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -2004,8 +2080,8 @@ fn add_box(w: &mut World, id: u128, at: [f64; 3], half: [f32; 3], density: f32, 
     let k = keys().key(0);
     w.create(oid(id), None, k, GENESIS).expect("box");
     w.insert(oid(id), Transform::at(pos(at[0], at[1], at[2]))).expect("box transform");
-    w.insert(oid(id), Body { friction, ..dynamic() }).expect("box body");
-    w.insert(oid(id), Shape { density, ..cuboid(half) }).expect("box shape");
+    w.insert(oid(id), RigidBody { friction, ..dynamic() }).expect("box body");
+    w.insert(oid(id), Collider { density, own_density: 1, ..cuboid(half) }).expect("box shape");
 }
 
 /// The hand closed at each point in turn, one a frame from `from`, in packs of at most `MAX_POSES`.
@@ -2436,7 +2512,7 @@ fn only_physics_writes(
 /// carr): a ball of `shape` and radius `r` on the floor at x = 2, the hand touching it, closed from frame 2. It is
 /// grabbed at frame 6 (unless `grab` is false), lifted 0.48 m from frame 10 and held still, and at frame 40 the hand
 /// opens with `throw` (a `Throw` or a `Release` of `object`). Its world and entries, the throw last.
-fn held_then(shape: Shape, r: f64, grab: bool, throw: Input) -> (World, Vec<SignedEntry>) {
+fn held_then(shape: Collider, r: f64, grab: bool, throw: Input) -> (World, Vec<SignedEntry>) {
     let keys = keys();
     let mut b = EntryBuilder::new(&keys, 0);
     let rest = [2.0 - r - f64::from(pe_replica::world::HAND_RADIUS), r, 0.0];
@@ -2496,7 +2572,13 @@ fn a_throw_is_limited_by_the_grip_and_its_spin_by_box3d_alone() {
     let g = 9.81 / 60.0;
     let strength = f64::from(pe_world::components::DEFAULT_STRENGTH);
     for (density, label) in [(1.0_f32, "195 g"), (41.0, "8 kg")] {
-        let big = Shape { kind: shape_kind::SPHERE, density, size: [0.36, 0.0, 0.0], ..Shape::default() };
+        let big = Collider {
+            kind: shape_kind::SPHERE,
+            density,
+            own_density: 1,
+            size: [0.36, 0.0, 0.0],
+            ..Collider::default()
+        };
         let throw = Input::Throw { object: oid(BALL), linear: [12.0, 0.0, 9.0], angular: [0.0, 30.0, 0.0] };
         let (world, entries) = held_then(big, 0.36, true, throw);
         let (v, w, r) = velocity_after(world, entries, 41);
@@ -2742,7 +2824,7 @@ fn add_wall(w: &mut World) {
     let k = keys().key(0);
     w.create(oid(WALL), None, k, GENESIS).expect("wall");
     w.insert(oid(WALL), Transform::at(pos(2.30, 0.5, 0.0))).expect("wall transform");
-    w.insert(oid(WALL), Body { friction: 0.6, ..Body::default() }).expect("wall body");
+    w.insert(oid(WALL), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("wall body");
     w.insert(oid(WALL), cuboid([0.05, 0.5, 1.0])).expect("wall shape");
 }
 
@@ -2920,11 +3002,12 @@ fn a_rollback_across_frames_where_a_hold_is_bounded_replays_the_same_roots() {
 fn a_placement_carries_a_heavy_hold_at_its_offset_never_up_to_the_hand() {
     let hr = f64::from(pe_replica::world::HAND_RADIUS);
     let radius = 0.06_f32;
-    let heavy = Shape {
+    let heavy = Collider {
         kind: shape_kind::SPHERE,
         density: 12.0 / (4.0 / 3.0 * std::f32::consts::PI * radius.powi(3)),
+        own_density: 1,
         size: [radius, 0.0, 0.0],
-        ..Shape::default()
+        ..Collider::default()
     };
     let start = [-f64::from(radius) - hr, f64::from(radius), 0.0];
     let up = [start[0], start[1] + 0.5, 0.0];
@@ -2952,7 +3035,7 @@ fn add_static(w: &mut World, id: u128, center: [f64; 3], half: [f32; 3]) {
     let k = keys().key(0);
     w.create(oid(id), None, k, GENESIS).expect("static box");
     w.insert(oid(id), Transform::at(pos(center[0], center[1], center[2]))).expect("its transform");
-    w.insert(oid(id), Body { friction: 0.6, ..Body::default() }).expect("its body");
+    w.insert(oid(id), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("its body");
     w.insert(oid(id), cuboid(half)).expect("its shape");
 }
 
@@ -3032,7 +3115,7 @@ fn sweep_box(v: f64, stop: f64) -> (f64, u32, f64) {
     let mut s = Source::default();
     path_inputs(&mut b, HAND, hz, 2, end, &p).into_iter().for_each(|e| s.add(e));
     s.add(input(&mut b, 6, &Input::Grab { object: oid(BALL), hand: Some(oid(HAND)) }));
-    let crate_box = Shape { density: 300.0, ..cuboid([0.1, 0.1, 0.1]) };
+    let crate_box = Collider { density: 300.0, own_density: 1, ..cuboid([0.1, 0.1, 0.1]) };
     let mut r = replica_at(with_hands_and_balls(&[(HAND, start)], &[(BALL, [0.0, 0.1, 0.0], crate_box)]), hz);
     let (mut most, mut away_frames, mut after, mut away) = (0.0_f64, 0_u32, 0.0_f64, false);
     while r.frame().0 < end {
@@ -3078,11 +3161,12 @@ fn a_spawned_box_on_a_quick_sweep_at_the_default_strength() {
 fn lift_with(strength: f32, mass: f32) -> f64 {
     let hr = f64::from(pe_replica::world::HAND_RADIUS);
     let radius = 0.06_f32;
-    let shape = Shape {
+    let shape = Collider {
         kind: shape_kind::SPHERE,
         density: mass / (4.0 / 3.0 * std::f32::consts::PI * radius.powi(3)),
+        own_density: 1,
         size: [radius, 0.0, 0.0],
-        ..Shape::default()
+        ..Collider::default()
     };
     let start = [-f64::from(radius) - hr, f64::from(radius), 0.0];
     let mut b = EntryBuilder::new(&keys(), 0);
@@ -3607,9 +3691,9 @@ fn a_physical_object_that_cannot_be_built_says_why() {
     let at = |x: f64| Some(Transform::at(pos(x, 1.0, 0.0)));
     placed(&mut w, 2, None, at(0.0));
     w.insert(oid(2), dynamic()).expect("2");
-    w.insert(oid(2), Shape { kind: shape_kind::MESH, ..cuboid([0.5; 3]) }).expect("2");
+    w.insert(oid(2), Collider { kind: shape_kind::MESH, ..cuboid([0.5; 3]) }).expect("2");
     placed(&mut w, 3, None, at(2.0));
-    w.insert(oid(3), Body { kind: 7, ..dynamic() }).expect("3");
+    w.insert(oid(3), RigidBody { kind: 7, ..dynamic() }).expect("3");
     w.insert(oid(3), sphere(0.5)).expect("3");
     placed(&mut w, 4, None, None);
     w.insert(oid(4), dynamic()).expect("4");
@@ -3617,12 +3701,12 @@ fn a_physical_object_that_cannot_be_built_says_why() {
     placed(&mut w, 5, None, at(4.0));
     w.insert(oid(5), dynamic()).expect("5");
     placed(&mut w, 6, None, at(6.0));
-    w.insert(oid(6), Body { kind: 7, ..dynamic() }).expect("6");
+    w.insert(oid(6), RigidBody { kind: 7, ..dynamic() }).expect("6");
     placed(&mut w, 7, None, at(8.0));
     w.insert(oid(7), dynamic()).expect("7");
     w.insert(oid(7), cuboid([0.5; 3])).expect("7");
     placed(&mut w, 8, Some(7), Some(Transform::local([1.0, 0.0, 0.0]).with_scale([1.0, 2.0, 1.0])));
-    w.insert(oid(8), Shape { kind: shape_kind::CAPSULE, ..sphere(0.2) }).expect("8");
+    w.insert(oid(8), Collider { kind: shape_kind::CAPSULE, ..sphere(0.2) }).expect("8");
     let pw = PeWorld::new(w, DomainId(0));
 
     assert_eq!(pw.body(oid(2)), Err(Unbuildable::Shape(ShapeReason::SwitchOff)), "a mesh, in a world without them");
@@ -3649,8 +3733,8 @@ fn with_unbuildable_bodies() -> World {
     w.insert(oid(BALL), dynamic()).expect("ball");
     w.insert(oid(BALL), sphere(0.25)).expect("ball");
     w.insert(oid(2), dynamic()).expect("2");
-    w.insert(oid(2), Shape { kind: shape_kind::MESH, ..cuboid([0.5; 3]) }).expect("2");
-    w.insert(oid(3), Body { kind: 7, ..dynamic() }).expect("3");
+    w.insert(oid(2), Collider { kind: shape_kind::MESH, ..cuboid([0.5; 3]) }).expect("2");
+    w.insert(oid(3), RigidBody { kind: 7, ..dynamic() }).expect("3");
     w.insert(oid(3), sphere(0.5)).expect("3");
     w
 }
@@ -3949,8 +4033,8 @@ fn sliver_box(inset: f32) -> Vec<u8> {
 }
 
 /// A mesh or a hull `Shape` naming `blob`.
-fn blob_shape(kind: u32, blob: pe_world::components::BlobRef) -> Shape {
-    Shape { kind, density: 500.0, size: [1.0; 3], mesh: blob, ..Shape::default() }
+fn blob_shape(kind: u32, blob: pe_world::components::BlobRef) -> Collider {
+    Collider { kind, density: 500.0, own_density: 1, size: [1.0; 3], mesh: blob, ..Collider::default() }
 }
 
 /// Genesis in a world that builds meshes and hulls, or doesn't.
@@ -3961,7 +4045,7 @@ fn genesis_with_blob_shapes(on: bool) -> World {
 }
 
 /// `id` at the root, at `t`, with `body` and `shape`.
-fn object(w: &mut World, id: u128, t: Transform, body: Body, shape: Shape) {
+fn object(w: &mut World, id: u128, t: Transform, body: RigidBody, shape: Collider) {
     w.create(oid(id), None, MemberKey([1; 32]), GENESIS).expect("create");
     w.insert(oid(id), t).expect("transform");
     w.insert(oid(id), body).expect("body");
@@ -3969,14 +4053,14 @@ fn object(w: &mut World, id: u128, t: Transform, body: Body, shape: Shape) {
 }
 
 /// `id`, a compound child of `parent` at its local transform `t`, with only a shape.
-fn child(w: &mut World, id: u128, parent: u128, t: Transform, shape: Shape) {
+fn child(w: &mut World, id: u128, parent: u128, t: Transform, shape: Collider) {
     w.create(oid(id), Some(oid(parent)), MemberKey([1; 32]), GENESIS).expect("create");
     w.insert(oid(id), t).expect("transform");
     w.insert(oid(id), shape).expect("shape");
 }
 
-fn static_body() -> Body {
-    Body { friction: 0.6, ..Body::default() }
+fn static_body() -> RigidBody {
+    RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }
 }
 
 /// Off by default and in every preset (world-model.md 6.6, config item 8): a mesh or a hull is
@@ -4017,7 +4101,7 @@ fn meshes_and_hulls_are_built_only_in_a_world_that_builds_them() {
 
 /// Where a 0.1 m ball dropped at (-0.5, 1.5, 0.2) is after 40 frames, over a static wedge at the origin made of
 /// `shape` and scaled by `scale`.
-fn ball_over(shape: impl Fn(&mut World) -> Shape, scale: [f32; 3]) -> ([f64; 3], ReplicaImpl<PeWorld>) {
+fn ball_over(shape: impl Fn(&mut World) -> Collider, scale: [f32; 3]) -> ([f64; 3], ReplicaImpl<PeWorld>) {
     let mut w = genesis_with_blob_shapes(true);
     let shape = shape(&mut w);
     object(&mut w, 2, Transform::at(pos(0.0, 0.0, 0.0)).with_scale(scale), static_body(), shape);
@@ -4210,7 +4294,7 @@ fn bad_and_absent_blobs_say_why() {
 /// start, and starts.
 #[test]
 fn a_dynamic_mesh_body_without_mass_says_why() {
-    let with = |body: Body, blob: Vec<u8>, sphere_child: bool| {
+    let with = |body: RigidBody, blob: Vec<u8>, sphere_child: bool| {
         let mut w = genesis_with_blob_shapes(true);
         let r = w.blobs().put(&blob);
         object(&mut w, 2, Transform::at(pos(0.0, 2.0, 0.0)), body, blob_shape(shape_kind::MESH, r));
@@ -4368,7 +4452,7 @@ fn a_fast_swing_s_throw_leaves_at_the_hand_s_speed() {
                 let linear = dir.map(|c| (c * v) as f32);
                 s.add(input(&mut b, release, &hand_at(&path[open..], false)));
                 s.add(input(&mut b, release, &Input::Throw { object: oid(BALL), linear, angular: [0.0; 3] }));
-                let shape = Shape { size: [rb as f32, 0.0, 0.0], density, ..pit_ball() };
+                let shape = Collider { size: [rb as f32, 0.0, 0.0], density, own_density: 1, ..pit_ball() };
                 let mut r = replica_of(with_hands_and_balls(&[(HAND, start)], &[(BALL, [2.0, rb, 0.0], shape)]));
                 r.advance(Frame(release), &mut s);
                 let gap = pe_replica::hands::hold_gap(r.physics(), oid(BALL), oid(HAND));
@@ -4439,7 +4523,7 @@ fn press(path: &[[f64; 3]], wall: Option<([f64; 3], [f32; 3])>) -> (f64, f64, [f
         let k = keys.key(0);
         world.create(oid(70), None, k, GENESIS).expect("wall");
         world.insert(oid(70), Transform::at(pos(c[0], c[1], c[2]))).expect("wall transform");
-        world.insert(oid(70), Body { friction: 0.6, ..Body::default() }).expect("wall body");
+        world.insert(oid(70), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("wall body");
         world.insert(oid(70), cuboid(half)).expect("wall shape");
     }
     let mut r = replica_of(world);
@@ -4548,7 +4632,7 @@ fn a_fast_twist_keeps_the_ball_in_the_hand() {
             for (i, pack) in poses.chunks(MAX_POSES).enumerate() {
                 s.add(input(&mut b, 10 + (i * MAX_POSES) as u64, &hand_turned(HAND, pack, true)));
             }
-            let shape = Shape { size: [rb as f32, 0.0, 0.0], density, ..pit_ball() };
+            let shape = Collider { size: [rb as f32, 0.0, 0.0], density, own_density: 1, ..pit_ball() };
             let mut r = replica_of(with_hands_and_balls(&[(HAND, start)], &[(BALL, [2.0, rb, 0.0], shape)]));
             r.advance(Frame(10 + 50), &mut s);
             let hand = |r: &ReplicaImpl<PeWorld>| r.physics().pose(oid(HAND)).expect("the hand's body").position;
@@ -4672,7 +4756,10 @@ fn a_small_held_ball_pushes_a_large_crate_with_the_whole_grip() {
         world.insert(oid(CRATE), Transform::at(pos(2.8, 0.5, 0.0))).expect("crate transform");
         world.insert(oid(CRATE), dynamic()).expect("crate body");
         world
-            .insert(oid(CRATE), Shape { kind: shape_kind::BOX, density: kg, size: [0.5; 3], ..Shape::default() })
+            .insert(
+                oid(CRATE),
+                Collider { kind: shape_kind::BOX, density: kg, own_density: 1, size: [0.5; 3], ..Collider::default() },
+            )
             .expect("crate shape");
         let mut r = replica_of(world);
         let before = at(&r, CRATE);
@@ -4775,7 +4862,7 @@ fn a_fast_throw_at_a_thin_wall_leaves_at_the_hand_s_speed_and_rolls_back_alike()
         wall_at.set(x + 0.5);
         w.create(oid(70), None, k, GENESIS).expect("wall");
         w.insert(oid(70), Transform::at(pos(x + 0.5, 1.0, 0.0))).expect("wall transform");
-        w.insert(oid(70), Body { friction: 0.6, ..Body::default() }).expect("wall body");
+        w.insert(oid(70), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("wall body");
         w.insert(oid(70), cuboid([0.01, 1.0, 1.0])).expect("wall shape");
     });
     let speed = left_at(world.clone(), &entries, open);
@@ -5584,8 +5671,10 @@ const GROUP: u128 = 70;
 const PART: u128 = 71;
 const SONG: u128 = 72;
 const FILE: u128 = 73;
+const PAINT: u128 = 74;
 
-/// A group with a part and a playing song under it, and a file whose name's bytes aren't here.
+/// A group with a part and a playing song under it, and a file whose name's bytes aren't here, drawn with the material of
+/// an object that is nowhere.
 fn with_a_group() -> World {
     let k = keys().key(0);
     let mut w = genesis();
@@ -5595,8 +5684,12 @@ fn with_a_group() -> World {
         let at = if parent.is_some() { Transform::local([0.5, 0.0, 0.0]) } else { Transform::at(pos(4.0, 1.0, 0.0)) };
         w.insert(oid(id), at).expect("its place");
         w.insert(oid(id), cuboid([0.1, 0.1, 0.02])).expect("its shape");
-        w.insert(oid(id), Appearance::default()).expect("its look");
+        w.insert(oid(id), Renderer { mesh: BuiltinMesh::Box.blob(), ..Renderer::default() }).expect("its look");
     }
+    w.create(oid(PAINT), None, k, GENESIS).expect("an object");
+    w.insert(oid(PAINT), Material::default()).expect("a material");
+    let look = Renderer { mesh: BuiltinMesh::Box.blob(), material: oid(PAINT), ..Renderer::default() };
+    w.insert(oid(FILE), look).expect("the file's look");
     let song = pe_world::components::Sound {
         kind: pe_world::components::sound_kind::CLIP,
         flags: pe_world::components::sound_flags::ENABLED,
@@ -5612,6 +5705,7 @@ fn with_a_group() -> World {
         content: asset,
         len: 9,
         kind: pe_world::components::file_kind::SOUND,
+        card: 1,
         ..bytemuck::Zeroable::zeroed()
     };
     w.insert(oid(FILE), file).expect("a file");
@@ -5622,9 +5716,10 @@ fn with_a_group() -> World {
 const LATE_NAME: &[u8] = b"song.ogg";
 
 /// What changes an object's entry with no row of its own changed: its group moved, taken into the templates by its name
-/// and removed; a song playing on; a name whose bytes come late. And objects that come and go in the middle.
+/// and removed; a song playing on; a name whose bytes come late; the material it is drawn with, changed and removed. And objects that come and go in the middle.
 #[test]
 fn a_kept_view_shows_what_changes_above_an_object_and_beside_its_rows() {
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
     let keys = keys();
     let mut b = EntryBuilder::new(&keys, 0);
     let on = |id: u128| Target::Existing(oid(id));
@@ -5640,9 +5735,11 @@ fn a_kept_view_shows_what_changes_above_an_object_and_beside_its_rows() {
         (40, vec![another(0), another(1), another(2)]),
         (60, vec![Op::SetRow { id: on(GROUP), row: named(pe_world::templates::FOLDER) }]),
         (80, vec![Op::SetRow { id: on(PART), row: row(cuboid([0.3; 3])) }]),
+        (90, vec![Op::SetRow { id: on(PAINT), row: row(Standard { color: RED, ..Standard::default() }) }]),
         (100, vec![Op::Reparent { id: on(PART), parent: on(FILE), index: None, keep_world: false }]),
         (120, vec![Op::SetRow { id: on(FILE), row: row(Transform::at(pos(1.0, 3.0, 1.0))) }]),
         (140, vec![Op::Delete { id: on(PART) }]),
+        (150, vec![Op::Delete { id: on(PAINT) }]),
         (160, vec![move_to(6.0)]),
     ] {
         // A name travels in the edit that gives it.
@@ -5668,7 +5765,8 @@ fn a_kept_view_shows_what_changes_above_an_object_and_beside_its_rows() {
         };
         let card = v.object(oid(FILE)).and_then(|o| o.face.as_deref()).map(name).expect("the file's card");
         let part = v.object(oid(PART)).map(|o| (o.pos - Pos::ORIGIN).0[0]);
-        seen.push((f, v.objects.len(), part, v.object(oid(SONG)).and_then(place), card));
+        let color = v.object(oid(FILE)).and_then(|o| o.drawn.as_ref()).expect("the file is drawn").material.color;
+        seen.push((f, v.objects.len(), part, v.object(oid(SONG)).and_then(place), card, color));
     });
     assert_eq!(r.whole_views(), 1);
     // Both replicas' rows, the kept one's first.
@@ -5679,8 +5777,10 @@ fn a_kept_view_shows_what_changes_above_an_object_and_beside_its_rows() {
     assert_eq!(at(70).3, None, "in the templates it is stored, not played");
     assert!(at(110).3.is_some(), "and out of them it plays again");
     assert_eq!(at(50).1, at(30).1 + 3);
-    assert_eq!((at(130).2, at(150).2), (Some(1.5), None), "with its new parent, and gone");
-    assert_eq!(at(150).1, at(130).1 - 2, "with the song under it");
+    assert_eq!((at(130).2, at(145).2), (Some(1.5), None), "with its new parent, and gone");
+    assert_eq!(at(145).1, at(130).1 - 2, "with the song under it");
+    let (white, plain) = (Standard::default().color, pe_seams::Material::PLAIN.color);
+    assert_eq!((at(80).5, at(100).5, at(170).5), (white, RED, plain), "as its material is, and plain without one");
 }
 
 /// Three hundred boxes fall and come to rest: while most of them move each view is built whole, and once they rest

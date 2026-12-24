@@ -21,7 +21,7 @@ use pe_seams::{
     LinkStats, MemberKey, ObjectId, Offset, Outgoing, Pos, Replica, SignedEntry,
 };
 use pe_sim::Transform;
-use pe_world::components::{Body, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::{BlobStore, GENESIS, Input, World, perm};
 
@@ -97,8 +97,10 @@ fn world() -> World {
 
 /// A push by a third author stamped at `stamp`, which nobody has until it arrives.
 fn late_push(world: &World, stamp: u64) -> SignedEntry {
-    let ball =
-        (world.store().iter::<Body>()).find(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).expect("a ball");
+    let ball = (world.store().iter::<RigidBody>())
+        .find(|(_, b)| b.kind == body_kind::DYNAMIC)
+        .map(|(id, _)| id)
+        .expect("a ball");
     let input = Input::Push { object: ball, impulse: [0.0, 1.5, 0.0], at: None };
     let keys = TestKeys::new(9, 3);
     EntryBuilder::on_line(&keys, 2, LINE).next(Class::Input, Frame(stamp), Bytes::from(input.encode()))
@@ -107,7 +109,7 @@ fn late_push(world: &World, stamp: u64) -> SignedEntry {
 /// Every 6 frames one of the two members, in turn, pushes a ball.
 fn source(world: &World) -> Source {
     let balls: Vec<ObjectId> =
-        world.store().iter::<Body>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
+        world.store().iter::<RigidBody>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
     let keys = keys();
     let mut builders: Vec<EntryBuilder> = (0..2).map(|i| EntryBuilder::on_line(&keys, i, LINE)).collect();
     let mut s = Source::default();
@@ -315,9 +317,11 @@ fn a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports() {
 fn set_down(w: &mut World, id: ObjectId, x: f64, z: f64) {
     w.create(id, None, keys().key(0), GENESIS).expect("a box");
     w.insert(id, Transform::at(Pos::ORIGIN.checked_add(Offset([x, 0.1, z])).expect("in range"))).expect("its place");
-    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+    let body =
+        RigidBody { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..RigidBody::default() };
     w.insert(id, body).expect("its body");
-    let shape = Shape { kind: shape_kind::BOX, density: 500.0, size: [0.1; 3], ..Shape::default() };
+    let shape =
+        Collider { kind: shape_kind::BOX, density: 500.0, own_density: 1, size: [0.1; 3], ..Collider::default() };
     w.insert(id, shape).expect("its shape");
 }
 
@@ -331,10 +335,16 @@ fn one_box_differs(boxes: usize) -> (World, Source, SignedEntry) {
     w.set_member(keys.key(1), perm::EDITOR | perm::ADMIN);
     let id = |n: usize| ObjectId::from_u128(n as u128 + 1);
     let at = |x: f64, y: f64, z: f64| Transform::at(Pos::ORIGIN.checked_add(Offset([x, y, z])).expect("in range"));
-    let cuboid = |half: [f32; 3]| Shape { kind: shape_kind::BOX, density: 500.0, size: half, ..Shape::default() };
+    let cuboid = |half: [f32; 3]| Collider {
+        kind: shape_kind::BOX,
+        density: 500.0,
+        own_density: 1,
+        size: half,
+        ..Collider::default()
+    };
     w.create(id(0), None, keys.key(0), GENESIS).expect("the floor");
     w.insert(id(0), at(0.0, -0.5, 0.0)).expect("its place");
-    w.insert(id(0), Body { friction: 0.6, ..Body::default() }).expect("its body");
+    w.insert(id(0), RigidBody { friction: 0.6, ..RigidBody::default() }).expect("its body");
     w.insert(id(0), cuboid([50.0, 0.5, 50.0])).expect("its shape");
     for n in 1..=boxes {
         set_down(&mut w, id(n), (n % 32) as f64 - 16.0, (n / 32) as f64 - 16.0);
@@ -524,9 +534,11 @@ fn a_box_only_one_side_has_goes_with_the_group_it_is_in() {
     place.pos[1] += 0.2;
     more.create(extra, None, keys().key(0), GENESIS).expect("a box");
     more.insert(extra, place).expect("its place");
-    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+    let body =
+        RigidBody { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..RigidBody::default() };
     more.insert(extra, body).expect("its body");
-    let shape = Shape { kind: shape_kind::BOX, density: 500.0, size: [0.1; 3], ..Shape::default() };
+    let shape =
+        Collider { kind: shape_kind::BOX, density: 500.0, own_density: 1, size: [0.1; 3], ..Collider::default() };
     more.insert(extra, shape).expect("its shape");
     let (mut donor, mut member) = donor_and_lacking(world, more, s, true);
     let (frame, root) = fetch_history(&mut donor, &mut member);

@@ -6,7 +6,7 @@ use pe_core::{Frame, LineId, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Outcome, Reason, SignedEntry};
 use pe_sim::{Component, Transform};
-use pe_world::components::{Body, Hand, Name, Shape, body_kind, ids, shape_kind};
+use pe_world::components::{Collider, Hand, Name, RigidBody, body_kind, ids, shape_kind};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::preset::{Preset, Session, course, find, m1_session, plane_names as n};
 use pe_world::templates::{FOLDER, is_folder_name};
@@ -126,19 +126,19 @@ fn the_plane_has_its_floor_an_empty_spawned_root_and_inert_templates() {
     // The heavy templates: box bodies far above the mover's 40 kg `heavy_mass`, so a player stands on them.
     for (label, half, density, _) in pe_world::preset::HEAVY {
         let id = get(label);
-        let shape = w.store().get::<Shape>(id).expect("a shape");
-        assert_eq!((shape.kind, shape.size, shape.density), (shape_kind::BOX, half, density));
+        let shape = w.store().get::<Collider>(id).expect("a shape");
+        assert_eq!((shape.kind, shape.size, shape.own_density), (shape_kind::BOX, half, 0));
         let kg = density * 8.0 * half[0] * half[1] * half[2];
         assert!(kg >= 150.0, "{label} weighs {kg} kg");
-        let body = w.store().get::<Body>(id).expect("a body");
-        assert_eq!((body.kind, body.grabbable), (pe_world::components::body_kind::DYNAMIC, 1));
+        let body = w.store().get::<RigidBody>(id).expect("a body");
+        assert_eq!((body.kind, body.grabbable, body.density), (body_kind::DYNAMIC, 1, density));
     }
     // The mid-weight templates: too heavy for a hand's 110 N grip (about 11 kg), under the mover's 40 kg line, and
     // on low friction, so a hand drags one and a body pushes it.
     for (label, kind, size, density, _) in pe_world::preset::MID {
         let id = get(label);
-        let shape = w.store().get::<Shape>(id).expect("a shape");
-        assert_eq!((shape.kind, shape.size, shape.density), (kind, size, density));
+        let shape = w.store().get::<Collider>(id).expect("a shape");
+        assert_eq!((shape.kind, shape.size, shape.own_density), (kind, size, 0));
         let [a, b, c] = size.map(f64::from);
         let volume = match kind {
             shape_kind::CAPSULE => std::f64::consts::PI * a * a * (2.0 * b + 4.0 / 3.0 * a),
@@ -146,14 +146,15 @@ fn the_plane_has_its_floor_an_empty_spawned_root_and_inert_templates() {
         };
         let kg = f64::from(density) * volume;
         assert!((15.0..=31.0).contains(&kg), "{label} weighs {kg} kg");
-        let body = w.store().get::<Body>(id).expect("a body");
-        assert_eq!((body.kind, body.grabbable, body.friction), (body_kind::DYNAMIC, 1, pe_world::preset::MID_FRICTION));
+        let body = w.store().get::<RigidBody>(id).expect("a body");
+        let want = (body_kind::DYNAMIC, 1, pe_world::preset::MID_FRICTION, density);
+        assert_eq!((body.kind, body.grabbable, body.friction, body.density), want);
     }
     let stack = get(n::STACK);
-    assert!(w.store().get::<Body>(stack).is_none(), "the stack's parent is a plain frame");
+    assert!(w.store().get::<RigidBody>(stack).is_none(), "the stack's parent is a plain frame");
     let boxes = snap.children(stack);
     assert_eq!(boxes.len(), n::STACK_BOXES);
-    let kinds = |id| w.store().get::<Shape>(id).map(|s| s.kind);
+    let kinds = |id| w.store().get::<Collider>(id).map(|s| s.kind);
     assert_eq!(
         [n::BOX, n::SPHERE, n::CAPSULE].map(|t| kinds(get(t))),
         [Some(shape_kind::BOX), Some(shape_kind::SPHERE), Some(shape_kind::CAPSULE)]
@@ -161,7 +162,7 @@ fn the_plane_has_its_floor_an_empty_spawned_root_and_inert_templates() {
     // Each template is a ready dynamic, grabbable body; and inert, as is the whole folder.
     let bodies: Vec<ObjectId> = [n::BOX, n::SPHERE, n::CAPSULE].map(get).into_iter().chain(boxes.clone()).collect();
     for &b in &bodies {
-        let body = w.store().get::<Body>(b).expect("a body");
+        let body = w.store().get::<RigidBody>(b).expect("a body");
         assert_eq!((body.kind, body.grabbable, body.may_sleep), (body_kind::DYNAMIC, 1, 1));
         assert!(w.inert(b));
     }
@@ -178,13 +179,16 @@ fn the_plane_has_its_floor_an_empty_spawned_root_and_inert_templates() {
     // The folder is parked below the floor; the floor's shape, the templates' and each member's drawn body (8.2).
     assert!(y(folder) < -40.0);
     let heavy = pe_world::preset::HEAVY.len() + pe_world::preset::MID.len();
-    assert_eq!(w.store().count(ids::SHAPE), 1 + course::piece_count() + 3 + n::STACK_BOXES + heavy + w.players().len());
+    assert_eq!(
+        w.store().count(ids::COLLIDER),
+        1 + course::piece_count() + 3 + n::STACK_BOXES + heavy + w.players().len()
+    );
 }
 
 /// The course's pieces: every object under `Course` with a `Body`.
 fn course_pieces(w: &World) -> Vec<ObjectId> {
     let c = find(w, course::names::COURSE).expect("the course");
-    subtree(w, c).into_iter().filter(|&id| w.store().get::<Body>(id).is_some()).collect()
+    subtree(w, c).into_iter().filter(|&id| w.store().get::<RigidBody>(id).is_some()).collect()
 }
 
 /// The rotation `q` applied to `v`.
@@ -216,9 +220,9 @@ fn the_course_stands_around_the_spawn_on_the_floor_and_keeps_the_open_ground_cle
     let edge = pe_world::preset::PLANE_SIDE / 2.0;
     let outside = |lo: f64, hi: f64, r: [f64; 2]| hi <= r[0] || lo >= r[1];
     for &p in &pieces {
-        let body = w.store().get::<Body>(p).expect("a body");
+        let body = w.store().get::<RigidBody>(p).expect("a body");
         assert_eq!(body.kind, body_kind::STATIC);
-        let shape = w.store().get::<Shape>(p).expect("a shape");
+        let shape = w.store().get::<Collider>(p).expect("a shape");
         let t = w.store().world_transform(p).expect("placed");
         let q = t.rot;
         let norm = q.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
@@ -317,9 +321,10 @@ fn folders() -> World {
         let text = w.blobs().put(name.as_bytes());
         w.insert(oid(id), Name { text }).expect("name");
         if body {
-            let dynamic = Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, grabbable: 1, ..Body::default() };
+            let dynamic =
+                RigidBody { kind: body_kind::DYNAMIC, gravity_scale: 1.0, grabbable: 1, ..RigidBody::STATIC_DEFAULT };
             w.insert(oid(id), dynamic).expect("body");
-            w.insert(oid(id), Shape { kind: shape_kind::SPHERE, size: [0.1, 0.0, 0.0], ..Shape::default() })
+            w.insert(oid(id), Collider { kind: shape_kind::SPHERE, size: [0.1, 0.0, 0.0], ..Collider::default() })
                 .expect("s");
         }
     };

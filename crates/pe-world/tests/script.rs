@@ -572,7 +572,7 @@ fn the_logic_hooks_guard_check_tombstone_size_and_fault() {
         assert!(check(ComponentId::TRANSFORM, oid(LAMP), &t).is_ok());
         assert!(check(ComponentId::TRANSFORM, oid(200), &t).is_err(), "a held pose is the holder's");
         assert!(check(ComponentId::TRANSFORM, oid(HAND), &t).is_err(), "never a hand");
-        assert!(check(ids::SHAPE, oid(LAMP), &[0; 4]).is_err(), "not marked writable");
+        assert!(check(ids::COLLIDER, oid(LAMP), &[0; 4]).is_err(), "not marked writable");
         let bad = Light { kind: pe_world::components::light_kind::POINT, inner_angle: 0.5, ..Light::default() };
         assert!(check(ids::LIGHT, oid(LAMP), bytemuck::bytes_of(&bad)).is_err(), "Light's angle rule");
         let sound = pe_world::components::Sound {

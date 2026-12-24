@@ -65,6 +65,7 @@ fn item(id: u128, pos: [f64; 3], rot: DQuat, scale: [f32; 3], shape: Shape, radi
         radius,
         outline: None,
         ghost: None,
+        shadows: true,
     }
 }
 
@@ -128,6 +129,101 @@ fn a_mesh_draws_its_own_triangles_not_its_stand_in() {
     assert_eq!(r.unreadable_meshes().count(), 0);
 }
 
+/// A unit ball of `seg` by `rings` faces, as a display mesh with a ball's smooth normals.
+fn ball(seg: u32, rings: u32) -> pe_mesh::DisplayMesh {
+    let mut m = pe_mesh::DisplayMesh::default();
+    for r in 0..=rings {
+        let (sy, cy) = (std::f32::consts::PI * r as f32 / rings as f32).sin_cos();
+        for s in 0..=seg {
+            let (sx, cx) = (std::f32::consts::TAU * s as f32 / seg as f32).sin_cos();
+            m.positions.push([sy * cx, cy, -sy * sx]);
+        }
+    }
+    m.normals = m.positions.clone();
+    let row = seg + 1;
+    for (r, s) in (0..rings).flat_map(|r| (0..seg).map(move |s| (r, s))) {
+        let a = r * row + s;
+        // At a pole one of the two triangles has no area.
+        if r + 1 < rings {
+            m.triangles.push([a, a + row, a + row + 1]);
+        }
+        if r > 0 {
+            m.triangles.push([a, a + row + 1, a + 1]);
+        }
+    }
+    m
+}
+
+/// A scene with one mesh of radius 1, close enough that its facets would show.
+fn lit(shape: Shape) -> Scene {
+    let mut s = Scene::default();
+    s.environment.ambient = [0.2; 3];
+    s.items.push(item(1, [0.0, 0.0, -3.0], DQuat::IDENTITY, [1.0; 3], shape, 1.0));
+    s
+}
+
+/// The average difference of a channel between two images.
+fn average_difference(a: &Image, b: &Image) -> f64 {
+    let sum: u64 = a.rgba.iter().zip(&b.rgba).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
+    sum as f64 / a.rgba.len() as f64
+}
+
+/// A display mesh is lit by the normals it holds: a coarse ball looks round, much nearer the built-in ball than the
+/// same triangles as a collision mesh, which are drawn as facets.
+#[test]
+fn a_display_mesh_is_shaded_by_its_own_normals() {
+    let Some(mut r) = renderer() else { return };
+    let m = ball(32, 16);
+    let mut blobs = Blobs::default();
+    blobs.0.insert(blob_ref(1), m.to_bytes().expect("writes").into());
+    blobs.0.insert(blob_ref(2), pem1(&m.positions, &m.triangles).into());
+    r.set_mesh_source(Arc::new(blobs));
+    let round = capture(&mut r, &lit(Shape::Sphere { radius: 1.0 }));
+    let smooth = capture(&mut r, &lit(Shape::Mesh(blob_ref(1))));
+    let faceted = capture(&mut r, &lit(Shape::Mesh(blob_ref(2))));
+    assert_eq!(r.unreadable_meshes().count(), 0);
+    let (s, f) = (average_difference(&smooth, &round), average_difference(&faceted, &round));
+    assert!(s < 0.5, "the smooth ball differs from the built-in one by {s} on average");
+    assert!(f > 4.0 * s.max(0.05), "facets differ by {f}, the smooth ball by {s}: no difference in shading");
+}
+
+/// A large mesh never holds a frame up: it is loaded beside the frames, its object a stand-in until then. One that
+/// can't be read stays a stand-in, and says why.
+#[test]
+fn a_large_mesh_loads_beside_the_frames() {
+    let Some(mut r) = renderer() else { return };
+    let good = ball(256, 128).to_bytes().expect("writes");
+    assert!(good.len() > 512 << 10, "{} bytes isn't large", good.len());
+    let mut bad = good.clone();
+    let at = bad.len() - 1;
+    bad[at] = 0xff;
+    let mut blobs = Blobs::default();
+    blobs.0.insert(blob_ref(1), good.into());
+    blobs.0.insert(blob_ref(2), bad.into());
+    r.set_mesh_source(Arc::new(blobs));
+    let round = capture(&mut r, &lit(Shape::Sphere { radius: 1.0 }));
+    let mut load = |blob| {
+        let first = capture(&mut r, &lit(Shape::Mesh(blob)));
+        assert_eq!(r.meshes_loading(), 1, "the first frame loads it beside itself");
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let img = capture(&mut r, &lit(Shape::Mesh(blob)));
+            if r.meshes_loading() == 0 {
+                return (first, img);
+            }
+            assert!(std::time::Instant::now() < until, "it never loaded");
+        }
+    };
+    let (before, after) = load(blob_ref(1));
+    let (_, broken) = load(blob_ref(2));
+    let (b, a) = (average_difference(&before, &round), average_difference(&after, &round));
+    assert!(b > 4.0 * a.max(0.05), "before it loaded it differs from a ball by {b}, after by {a}");
+    assert_eq!(largest_difference(&broken, &before), 0, "the broken one is still the stand-in");
+    let why: Vec<_> = r.unreadable_meshes().map(|(b, e)| (*b, *e)).collect();
+    let out_of_range = pe_render::mesh::MeshError::Display(pe_mesh::MeshError::IndexOutOfRange);
+    assert_eq!(why, [(blob_ref(2), out_of_range)]);
+}
+
 /// A mirroring scale (one negative axis) draws the mirror image, as a mesh whose vertices are mirrored in the blob
 /// does; and a built-in box drawn at a mirroring scale is the same box, not its inside.
 #[test]
@@ -159,6 +255,21 @@ fn a_mirroring_scale_draws_the_mirror_image_not_the_inside() {
     assert!(d <= 2, "the mirrored wedge differs from the mirrored blob by up to {d}");
 
     let cube = Shape::Box { half_extents: [0.5, 0.4, 0.3] };
+    // The same wedge as a display mesh, with each face's own normal, mirrors the same way.
+    let mut blobs = Blobs::default();
+    let flat = pe_render::mesh::read_mesh(&pem1(&v, &t)).expect("reads");
+    let wedge = pe_mesh::DisplayMesh {
+        triangles: (0..flat.positions.len() as u32 / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
+        positions: flat.positions,
+        normals: flat.normals,
+        ..Default::default()
+    };
+    blobs.0.insert(blob_ref(4), wedge.to_bytes().expect("writes").into());
+    r.set_mesh_source(Arc::new(blobs));
+    let display = capture(&mut r, &scene(Shape::Mesh(blob_ref(4)), true));
+    let d = largest_difference(&display, &built);
+    assert!(d <= 2, "the mirrored display mesh differs from the mirrored blob by up to {d}");
+
     let plain = capture(&mut r, &scene(cube, false));
     let mirrored = capture(&mut r, &scene(cube, true));
     let d = largest_difference(&plain, &mirrored);

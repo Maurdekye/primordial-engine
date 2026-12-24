@@ -12,7 +12,7 @@ use std::rc::Rc;
 use glam::DVec2;
 use pe_seams::MemberKey;
 use pe_sim::{Component, ComponentId};
-use pe_world::components::{Body, body_kind, ids};
+use pe_world::components::{RigidBody, body_kind, ids};
 use pe_world::content::Content;
 use pe_world::preset::home::FLOOR_UNDER;
 use pe_world::preset::{ARRIVAL, courtyard};
@@ -100,7 +100,7 @@ impl List {
             self.ground = None;
         }
         let Some(e) = state.objects.get(&n) else { return };
-        let lacks = state.lacks(n, &[ids::NAME, ids::SHAPE]);
+        let lacks = state.lacks(n, &[ids::NAME, ids::COLLIDER]);
         if !lacks.is_empty() {
             self.waiting.insert(n, lacks);
         }
@@ -113,9 +113,9 @@ impl List {
             }
             self.tops.insert(n, item_of(Key::Kept(n), v));
         }
-        let body = e.rows.iter().find(|r| r.0 == Body::ID);
-        let body = body.and_then(|r| bytemuck::try_pod_read_unaligned::<Body>(&r.1).ok());
-        if body.is_some_and(|b| b.kind == body_kind::STATIC) {
+        let body = e.rows.iter().find(|r| r.0 == RigidBody::ID);
+        let body = body.and_then(|r| bytemuck::try_pod_read_unaligned::<RigidBody>(&r.1).ok());
+        if body.is_some_and(|b| b.active != 0 && b.kind == body_kind::STATIC) {
             self.fixed.insert(n);
         }
         if courtyard::is_piece(&e.rows) {
@@ -180,7 +180,7 @@ impl List {
 
 /// What the search for a place reads of the objects `some`.
 fn shapes(state: &State, some: &BTreeSet<u64>) -> (Content, Vec<u64>) {
-    state.part(some, |c| [ComponentId::TRANSFORM, ids::SHAPE, Body::ID].contains(&c))
+    state.part(some, |c| [ComponentId::TRANSFORM, ids::COLLIDER, ids::RENDERER, RigidBody::ID].contains(&c))
 }
 
 /// The listed home, as the search for a place asks for it: only what is near the place it tries.

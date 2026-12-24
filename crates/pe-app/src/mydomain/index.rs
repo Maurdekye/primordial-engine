@@ -257,8 +257,8 @@ pub(crate) fn snapshot_entries(
 ) -> Listed {
     let mut out = Listed::default();
     let shape = |x: ObjectId, entry: Option<usize>| {
-        let (s, t) = (snap.shape(x)?, snap.world_transform(x)?);
-        Some(Piece::shape(s.kind, s.size, (t.pos - origin).0, &t, entry))
+        let ((kind, size), t) = (snap.outline(x)?, snap.world_transform(x)?);
+        Some(Piece::shape(kind, size, (t.pos - origin).0, &t, entry))
     };
     let under = |id: ObjectId| {
         let (mut all, mut stack) = (Vec::new(), vec![id]);
@@ -288,9 +288,9 @@ pub(crate) fn snapshot_entries(
         let comps = snap.components_on(id);
         let folder = comps.contains(&ids::FOLDER);
         let kids = snap.children(id);
-        let kind = match (folder, snap.shape(id)) {
+        let kind = match (folder, snap.outline(id)) {
             (true, _) => Kind::Folder,
-            (false, Some(s)) => Kind::of_shape(s.kind),
+            (false, Some((k, _))) => Kind::of_shape(k),
             (false, None) if !kids.is_empty() => Kind::Group,
             (false, None) => Kind::Other,
         };

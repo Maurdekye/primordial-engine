@@ -428,10 +428,10 @@ impl World {
             let o = decode_object(&base, &rec.bytes).filter(|o| o.id == id).ok_or(ImportError::BadProof(i))?;
             objects.push((i, o));
         }
-        let has_body = |w: &World, id| w.store.get_raw(ids::BODY, id).is_some();
+        let has_body = |w: &World, id| w.store.get_raw(ids::RIGID_BODY, id).is_some();
         if import.physics.is_none() {
             for (_, o) in &objects {
-                if o.rows.iter().any(|r| r.0 == ids::BODY) || has_body(self, o.id) {
+                if o.rows.iter().any(|r| r.0 == ids::RIGID_BODY) || has_body(self, o.id) {
                     return Err(ImportError::NeedsPhysicsImage(o.id));
                 }
             }

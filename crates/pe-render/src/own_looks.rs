@@ -1,5 +1,5 @@
 //! The local player's own values of what is drawn (docs/spec/logic.md 7.5; render.md 7.1): fields of an object's
-//! `Appearance` and `Light` that are per-player, as this player has them. The view carries the shared values; these
+//! `Standard` and `Light` that are per-player, as this player has them. The view carries the shared values; these
 //! replace them in this machine's picture only. A capture draws what the world holds ([`crate::scene::Scene::simulated`]), so
 //! it never takes them.
 

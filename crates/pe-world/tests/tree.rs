@@ -4,7 +4,7 @@
 use pe_core::{Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::{DomainId, LeafKey, Nibbles, Node, Tree, TreePath};
 use pe_sim::Transform;
-use pe_world::components::{Body, Shape, shape_kind};
+use pe_world::components::{Collider, RigidBody, shape_kind};
 use pe_world::preset::{ball_pit, find, names};
 use pe_world::tree::{table, table_hash};
 use pe_world::{BlobStore, Claim, GENESIS, World, perm};
@@ -165,11 +165,11 @@ fn the_root_covers_rows_tables_config_and_physics() {
     let ball = find(&base, "Ball 0").unwrap();
     let mut changes: Vec<(&str, World)> = Vec::new();
     let mut w = base.clone();
-    w.insert(ball, Shape { kind: shape_kind::SPHERE, density: 21.0, size: [0.06, 0.0, 0.0], ..Shape::default() })
+    w.insert(ball, Collider { kind: shape_kind::SPHERE, density: 21.0, size: [0.06, 0.0, 0.0], ..Collider::default() })
         .unwrap();
     changes.push(("a row", w));
     let mut w = base.clone();
-    w.insert(ball, Body { friction: 0.7, ..*base.store().get::<Body>(ball).unwrap() }).unwrap();
+    w.insert(ball, RigidBody { friction: 0.7, ..*base.store().get::<RigidBody>(ball).unwrap() }).unwrap();
     changes.push(("another row", w));
     let mut w = base.clone();
     w.set_member(MemberKey([3; 32]), perm::EDITOR);
@@ -240,7 +240,8 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 /// deleted objects, field modes and published values got a leaf for each object (6.2), which moves every root, and when
 /// the engine's links to files said what they take (3.6a), which moves every root, and when the root gained the table of
 /// what guests made (table 13), and world logic two of the new rights (7.8a), which moves every root, and when the table of
-/// roles came (5.4, table 12), which moves every root; the root, and the root with nothing given (no leaves, no rows), are
+/// roles came (5.4, table 12), which moves every root, and when renderers, materials and colliders became components of
+/// their own (3.2b), which moves every root; the root, and the root with nothing given (no leaves, no rows), are
 /// still the same bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
@@ -254,9 +255,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     // All of them at once, so a change that moves them shows every new value.
     let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "aeff7657724a48594e3cd769589f437194f39028517969aa4700da466e7163a2"),
-        ("five kinds", &five, "800b52eabd544241cfeacaf14762750c85fe0df7adf492c6ab8360bba0d2c1d5"),
-        ("plane", &plane, "6277a69316aad53cae01e7489cc13fdd80c95b1935cf776c920386c75a29a1a3"),
+        ("ball pit", &pit, "26310979d97f7d5a042e3a1d6100d7344fa54f74a0b37908462d2966065faf2b"),
+        ("five kinds", &five, "ec6bca784b56a224d9d407328e43d4d96b85ddf6327a5830c29fea8732094ce6"),
+        ("plane", &plane, "7cb530cd8700244fcaa9a5e91f60abf4b9d80a7128fe8789998202f97fb6faa4"),
     ] {
         let root = w.root_hash(D).to_string();
         if root != pinned {
@@ -345,7 +346,7 @@ fn the_cached_root_equals_the_root_from_scratch() {
         author.next(Class::Edit, Frame(1), Bytes::from(t.encode()))
     };
     let balls: Vec<ObjectId> =
-        cached.store().iter::<Body>().map(|(id, _)| id).filter(|&id| cached.store().has::<Shape>(id)).collect();
+        cached.store().iter::<RigidBody>().map(|(id, _)| id).filter(|&id| cached.store().has::<Collider>(id)).collect();
     let fresh = ids(40, 77);
     let mut saved: Option<(World, World)> = None;
     let mut x: u64 = 12345;
@@ -384,7 +385,7 @@ fn the_cached_root_equals_the_root_from_scratch() {
             9 | 10 => {
                 // An import: a physics-free object's record from a diverged copy, or its removal as absent.
                 let id = fresh[next(fresh.len() as u64) as usize];
-                if !scratch.store().exists(id) || scratch.store().has::<Body>(id) {
+                if !scratch.store().exists(id) || scratch.store().has::<RigidBody>(id) {
                     continue;
                 }
                 let mut other = scratch.clone();

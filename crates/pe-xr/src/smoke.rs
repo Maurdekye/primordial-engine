@@ -18,6 +18,7 @@ fn item(id: u128, at: [f64; 3], shape: Shape, color: [f32; 3]) -> DrawItem {
         Shape::Box { half_extents: h } => (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt(),
         Shape::Capsule { radius, half_height } => radius + half_height,
         Shape::Mesh(_) => 1.0,
+        Shape::Flat { half_extents: h } => (h[0] * h[0] + h[1] * h[1]).sqrt(),
     };
     DrawItem {
         id: ObjectId::from_u128(id),
@@ -31,6 +32,7 @@ fn item(id: u128, at: [f64; 3], shape: Shape, color: [f32; 3]) -> DrawItem {
         radius,
         outline: None,
         ghost: None,
+        shadows: true,
     }
 }
 

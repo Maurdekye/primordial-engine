@@ -272,6 +272,8 @@ pub struct World {
     /// Where the bodies a hand can close on are ([`crate::near`]), shared by every copy of this world. Not state: it
     /// follows whichever copy asks.
     pub(crate) near: crate::near::Near,
+    /// Which renderers draw with a material ([`crate::drawn_with`]), shared and made the same way.
+    pub(crate) drawn_with: crate::drawn_with::DrawnWith,
     /// The commits still waiting that this frame's removals took with their scripts (7.9a), for the same report. Not
     /// state either.
     pub(crate) removed_commits: Vec<crate::apply::Voided>,
@@ -342,6 +344,7 @@ impl World {
             members_before: None,
             local_commits: Vec::new(),
             near: crate::near::Near::default(),
+            drawn_with: Default::default(),
             removed_commits: Vec::new(),
             script_left: false,
         }

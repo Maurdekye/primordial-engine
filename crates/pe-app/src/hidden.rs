@@ -64,9 +64,9 @@ pub fn media_of(view: &FrameView) -> Vec<MemberKey> {
             Some(SoundGenerator::Clips(c)) => Some(c.by),
             _ => None,
         };
-        o.face.as_ref().map(|f| f.by).or(sound)
+        o.file.as_ref().map(|f| f.by).or(sound)
     };
-    let media = view.objects.having(ViewHas::FACE | ViewHas::SOUND);
+    let media = view.objects.having(ViewHas::FILE | ViewHas::SOUND);
     let people: BTreeSet<MemberKey> = media.into_iter().filter_map(of).filter(|k| Some(*k) != me).collect();
     people.into_iter().collect()
 }
@@ -86,5 +86,42 @@ mod tests {
         assert!(Hidden::new(s).hides(&a), "another reader of the same store");
         h.set(&a, false).unwrap();
         assert!(!h.hides(&a));
+    }
+
+    /// Whoever brought a file is in the list, also when nothing shows it as one: a picture on the wall has no card.
+    #[test]
+    fn a_picture_s_maker_is_listed_without_a_card() {
+        let by = MemberKey([8; 32]);
+        let content = pe_seams::BlobRef(pe_seams::Hash([7; 32]));
+        let file = pe_seams::CarriedFile { content, name: "holiday.png".into(), by };
+        let clock = crate::clock::LocalClock::new(pe_seams::HostTime(0), pe_seams::SimRate::DEFAULT);
+        let mut v = Arc::unwrap_or_clone(crate::standin::view_at(&clock, pe_seams::Frame(1)));
+        let board = ViewObject {
+            id: pe_seams::ObjectId::from_u128(7),
+            class: pe_seams::view::ObjectClass::World,
+            pos: pe_seams::Pos::ORIGIN,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            shape: None,
+            light: None,
+            sound: None,
+            face: None,
+            file: Some(Arc::new(file)),
+            drawn: None,
+            radius: 0.2,
+            hand_of: None,
+            body_of: None,
+            held_by: None,
+            grip: None,
+            fingers: None,
+            flags: ViewFlags::default(),
+            version: None,
+        };
+        v.objects = vec![ViewObject { file: None, ..board.clone() }].into();
+        assert_eq!(media_of(&v), []);
+        v.objects = vec![board].into();
+        assert_eq!(media_of(&v), [by]);
     }
 }

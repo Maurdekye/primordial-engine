@@ -42,7 +42,7 @@ fn face(both_sides: bool, yaw: f64) -> FaceItem {
     let shows = Shows::Picture { file: BlobRef(Hash([1; 32])), both_sides };
     let pos = Pos::ORIGIN.checked_add(Offset([0.0, 0.0, -4.0])).unwrap();
     FaceItem {
-        face: Arc::new(Face { shows, size: [2.0; 2], lift: 0.0, take: None, by: pe_seams::MemberKey([0; 32]) }),
+        face: Arc::new(Face { shows, size: [2.0; 2], lift: 0.0, by: pe_seams::MemberKey([0; 32]) }),
         pose: WorldPose { pos, rot: DQuat::from_rotation_y(yaw) },
         size: [2.0; 2],
         front: false,
@@ -112,6 +112,7 @@ fn a_picture_hides_and_is_hidden() {
         radius: 0.2,
         outline: None,
         ghost: None,
+        shadows: true,
     };
     let mut s = scene(vec![face(false, 0.0)]);
     // On the lines of sight to the red quarter's middle and the green one's.

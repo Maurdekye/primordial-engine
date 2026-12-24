@@ -14,7 +14,7 @@ use pe_logic::runtime::{self, Fault, Script, Settings};
 use pe_sdk::layout::Stage;
 use pe_sim::{ComponentDesc, ComponentId, SimStore};
 use pe_world::acts::{Launch, StageActs};
-use pe_world::components::{Body, body_kind};
+use pe_world::components::{RigidBody, body_kind};
 
 const DOOR: Hash = Hash([1; 32]);
 const BUTTON: Hash = Hash([2; 32]);
@@ -627,7 +627,9 @@ fn a_command_the_world_faults_stops_the_methods_script() {
         m.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
         let (door, bare) = (m.door(1, OPEN), m.door(2, OPEN));
         m.store.insert(door, pe_sim::Transform::at(pe_core::Pos::ORIGIN)).unwrap();
-        m.store.insert(door, Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() }).unwrap();
+        m.store
+            .insert(door, RigidBody { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..RigidBody::STATIC_DEFAULT })
+            .unwrap();
         let b = m.knocker(10, door, KNOCKS, THROWS);
         let r = m.step(0);
         assert_eq!((faults(&r), m.result(BUTTON, b)), (vec![], OPENED));

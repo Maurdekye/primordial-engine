@@ -162,6 +162,7 @@ fn the_fox_casts_a_shadow() {
             radius: 5.7,
             outline: None,
             ghost: None,
+            shadows: true,
         });
     };
     // 4 m above the floor looking straight down: the floor in view spans about 1.8 m either side in x. The fox
@@ -222,6 +223,7 @@ fn the_own_fox_is_drawn_without_its_head_and_its_shadow_with_it() {
             radius: 7.1,
             outline: None,
             ghost: None,
+            shadows: true,
         });
         if let Some(own) = own {
             s.avatars.push(AvatarItem { origin: at([0.0; 3]), pose: posed(), palette: 0, own });

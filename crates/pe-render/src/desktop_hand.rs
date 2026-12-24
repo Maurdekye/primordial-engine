@@ -165,18 +165,27 @@ impl Target {
                 Solid::Capsule { radius: radius as f64 * sx.max(sz), half_height: half_height as f64 * sy }
             }
             Shape::Mesh(_) => Solid::Sphere { radius: bound },
+            Shape::Flat { half_extents: [x, y] } => {
+                Solid::Box { half_extents: DVec3::new(x as f64 * sx, y as f64 * sy, 0.0) }
+            }
         };
         Target { pose, solid }
     }
 
-    /// The target for a view object drawn at `pose`: `None` for one with nothing to draw, the local player's own
-    /// hands and what they hold, and the own body the camera is in (the hand hits what is drawn, never itself).
+    /// The target for what is solid of a view object drawn at `pose`: `None` for one with nothing solid, the local player's own
+    /// hands and what they hold, and the own body the camera is in (the hand never hits itself).
     pub fn of_object(o: &ViewObject, pose: WorldPose) -> Option<Target> {
         let own = o.flags.contains(ViewFlags::OWN_HAND)
             || o.flags.contains(ViewFlags::HELD_LOCAL)
             || o.flags.contains(ViewFlags::OWN_BODY);
         let shape = o.shape.as_ref().filter(|_| !own)?;
         Some(Target::of_shape(pose, shape, o.scale, o.radius as f64))
+    }
+
+    /// The target for what is seen of an object at `pose`, solid or not; `None` for one that draws nothing.
+    pub fn of_look(o: &ViewObject, pose: WorldPose) -> Option<Target> {
+        let d = o.drawn.as_ref()?;
+        Some(Target::of_shape(pose, &d.mesh, o.scale, f64::from(d.radius)))
     }
 
     /// Where the ray (`d` of unit length) enters the solid, as a distance from `origin`; `None` when it misses, or

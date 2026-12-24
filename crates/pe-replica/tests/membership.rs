@@ -23,7 +23,7 @@ use pe_seams::{
     Replica, SignedEntry, gov_place,
 };
 use pe_sim::Transform;
-use pe_world::components::{Body, Hand, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, Hand, RigidBody, body_kind, shape_kind};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::{BlobStore, GENESIS, HandPose, Input, World, input_phase, perm};
 
@@ -54,8 +54,9 @@ fn genesis() -> World {
     w.set_member(keys.key(1), perm::EDITOR);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
-    w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
-    w.insert(oid(1), Shape { kind: shape_kind::BOX, size: [10.0, 0.5, 10.0], ..Shape::default() }).expect("shape");
+    w.insert(oid(1), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("floor body");
+    w.insert(oid(1), Collider { kind: shape_kind::BOX, size: [10.0, 0.5, 10.0], ..Collider::default() })
+        .expect("shape");
     let b = keys.key(1);
     w.create(oid(B_HAND), None, b, GENESIS).expect("B's hand");
     w.insert(oid(B_HAND), Transform::at(pos(2.0, 0.1, 0.0))).expect("its transform");
@@ -67,8 +68,14 @@ fn genesis() -> World {
 fn drop_ball(b: &mut EntryBuilder, at: u64, x: f64) -> SignedEntry {
     let rows = vec![
         row(Transform::at(pos(x, 1.0, 0.0))),
-        row(Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() }),
-        row(Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.2, 0.0, 0.0], ..Shape::default() }),
+        row(RigidBody { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..RigidBody::STATIC_DEFAULT }),
+        row(Collider {
+            kind: shape_kind::SPHERE,
+            density: 800.0,
+            own_density: 1,
+            size: [0.2, 0.0, 0.0],
+            ..Collider::default()
+        }),
     ];
     let ops = vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }];
     let tx =

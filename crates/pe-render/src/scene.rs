@@ -1,7 +1,7 @@
 //! The scene renderer (render.md 6): one renderer for the window, the headset's eyes and the capture.
 //!
-//! - **What it draws:** each object's `Shape` as a built-in unit mesh (sphere, box, capsule), scaled and instanced,
-//!   lit by its `Appearance`; the world's `Light`s that reach the view (lights.rs: up to 256, plus one shadow-casting
+//! - **What it draws:** each object's `Renderer`: a built-in unit mesh (sphere, box, capsule), scaled and
+//!   instanced, or a stored one, lit by its material; the world's `Light`s that reach the view (lights.rs: up to 256, plus one shadow-casting
 //!   directional key light).
 //!   A mesh `BlobRef` is drawn as its bounding stand-in (a box inscribed in its bounding sphere) until the blob store
 //!   is reachable from pe-render; that is not in M1's S5.
@@ -14,8 +14,8 @@
 //! - **Stereo:** one pass per view here. Multiview (Vulkan, both eyes in one pass) comes with pe-xr's
 //!   `render_views` (render.md 16, step 3).
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, mpsc};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DQuat, DVec3, Mat4, Vec3, Vec4};
@@ -31,7 +31,7 @@ use crate::kept::{Kept, KeptObject};
 use crate::light_grid::{MASK_WORDS, MASKS};
 use crate::light_limit::{LightMemory, Limits};
 use crate::lights::{FEW_LIGHTS, FrameLights, GpuLight, MAX_LIGHTS, ViewLights};
-use crate::own_looks::{OwnLook, OwnLooks};
+use crate::own_looks::OwnLooks;
 use crate::placements::{Drawn, Placements};
 use crate::pose::{WorldPose, offset_vec};
 use crate::shaders::{DepthLayout, Layouts, ScenePipelines, Shaders, Target};
@@ -43,7 +43,7 @@ pub(crate) const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth
 /// One view's uniform slot, a multiple of every adapter's uniform offset alignment (256).
 const SLOT: u64 = 1536;
 
-/// A plain grey appearance, for tests and examples (world-model.md 3.2 makes `Appearance` optional).
+/// A plain grey appearance, for tests and examples ([`pe_seams::Material::PLAIN`]'s).
 pub const DEFAULT_APPEARANCE: Appearance =
     Appearance { base_color: [0.7, 0.7, 0.7, 1.0], emissive: [0.0; 3], roughness: 0.6, metalness: 0.0, material: None };
 
@@ -121,6 +121,8 @@ pub struct DrawItem {
     pub outline: Option<[f32; 4]>,
     /// The cue's ghost: the pose the object left, and its opacity.
     pub ghost: Option<(WorldPose, f32)>,
+    /// Whether it casts a shadow.
+    pub shadows: bool,
 }
 
 /// A light, posed.
@@ -200,25 +202,52 @@ fn head_item(pose: WorldPose) -> DrawItem {
         radius: HEAD_RADIUS,
         outline: None,
         ghost: None,
+        shadows: true,
     }
 }
 
 /// What an object is drawn as, or `None` if it isn't drawn: invisible by default (the user's rule "all things that
-/// do not directly render should be invisible by default"; render.md 6). A shape draws only with an `Appearance`: a
-/// shape without one is a collider only (a trigger, a shape made by a script or the API, a hand's push sphere) and
+/// do not directly render should be invisible by default"; render.md 6). Only a `Renderer` (`ViewObject::drawn`) draws,
+/// with its mesh and material, whatever the object's solid shape: a collider alone (a trigger, a hand's push sphere)
 /// draws nothing. A hand without a look of its own is part of its player's avatar instead, and draws as the avatar's
 /// hand marker ([`crate::avatars::hand_marker`]) wherever no fox covers it (the fox removes it).
-/// With the shape and look, the drawn radius (the bounding sphere's, scaled): the view's for a shape drawn as
-/// itself, the marker's own for a hand, whatever the view gives (a bare hand with no shape has radius 0).
-fn drawn_look(o: &pe_seams::ViewObject) -> Option<(Shape, Appearance, f32)> {
-    match (o.shape, o.appearance, o.hand_of) {
-        (Some(shape), Some(appearance), _) => Some((shape, appearance, o.radius)),
-        (_, None, Some((member, _))) => {
-            let (shape, look) = crate::avatars::hand_marker(&member);
-            let largest = o.scale.into_iter().fold(0f32, |a, b| a.max(b.abs()));
-            Some((shape, look, crate::avatars::HAND_MARKER_RADIUS * largest))
-        }
-        _ => None,
+fn drawn_look(o: &pe_seams::ViewObject) -> Option<Look> {
+    if let Some(d) = &o.drawn {
+        return Some(Look {
+            shape: d.mesh,
+            appearance: appearance_of(&d.material),
+            radius: d.radius,
+            shadows: d.shadows,
+            of: d.material.source,
+        });
+    }
+    let (member, _) = o.hand_of?;
+    let (shape, appearance) = crate::avatars::hand_marker(&member);
+    let largest = o.scale.into_iter().fold(0f32, |a, b| a.max(b.abs()));
+    let radius = crate::avatars::HAND_MARKER_RADIUS * largest;
+    Some(Look { shape, appearance, radius, shadows: true, of: None })
+}
+
+struct Look {
+    shape: Shape,
+    appearance: Appearance,
+    /// The bounding sphere's, scaled: the view's, or for a hand the marker's own, whatever the view gives (a bare hand
+    /// with no shape has radius 0).
+    radius: f32,
+    shadows: bool,
+    /// The object whose colours these are, by which a player's own values are found ([`crate::own_looks`]).
+    of: Option<ObjectId>,
+}
+
+/// What is drawn of a material today: its colours and how it shines, solid and one-sided. Its maps, blending and the rest
+/// come with textures (@shader-lang).
+fn appearance_of(m: &pe_seams::Material) -> Appearance {
+    Appearance {
+        base_color: m.color,
+        emissive: m.emissive,
+        roughness: m.roughness,
+        metalness: m.metalness,
+        material: None,
     }
 }
 
@@ -254,7 +283,7 @@ impl Scene {
                 s.lights.push(LightItem { id: o.id, pose, light: l });
             }
             crate::faces::faces_of(o, pose, o.scale, false, &mut s.faces);
-            if let Some((shape, appearance, radius)) = drawn_look(o) {
+            if let Some(Look { shape, appearance, radius, shadows, .. }) = drawn_look(o) {
                 s.items.push(DrawItem {
                     id: o.id,
                     pose,
@@ -264,6 +293,7 @@ impl Scene {
                     radius,
                     outline: None,
                     ghost: None,
+                    shadows,
                 });
             }
         }
@@ -288,27 +318,29 @@ impl Scene {
         let placed = placed.resolve(view, frame);
         for d in &frame.all(view) {
             let Some(o) = view.object(d.id) else { continue };
-            let Drew { object, front } = Scene::draw(o, d, own.get(&d.id), placed.get(&d.id));
+            let Drew { object, front } = Scene::draw(o, d, own, placed.get(&d.id));
             s.push(object, front);
         }
         s.push_heads(frame);
         s
     }
 
-    /// What `o` draws, drawn as `d`: with the local player's `own` values, and where `moved` puts it.
-    pub(crate) fn draw(o: &ViewObject, d: &DrawnObject, own: Option<&OwnLook>, moved: Option<&Drawn>) -> Drew {
+    /// What `o` draws, drawn as `d`: with the local player's own values, and where `moved` puts it.
+    pub(crate) fn draw(o: &ViewObject, d: &DrawnObject, own: &OwnLooks, moved: Option<&Drawn>) -> Drew {
         let mut object = KeptObject::default();
         // The own hands and what they hold: never under a notice (render.md 8.1).
         let front = o.flags.contains(ViewFlags::OWN_HAND) || o.flags.contains(ViewFlags::HELD_LOCAL);
         if own_body(o) {
             return Drew { object, front };
         }
-        let mine = own.copied().unwrap_or_default();
+        let mine = own.get(&o.id).copied().unwrap_or_default();
         let (pose, factor) = moved.map_or((d.pose, [1.0; 3]), |p| (p.pose, p.scale.as_vec3().to_array()));
         let scale = std::array::from_fn(|k| (o.scale[k] * factor[k]).min(f32::MAX));
         object.light = o.light.map(|l| LightItem { id: o.id, pose, light: mine.light(l) });
         crate::faces::faces_of(o, pose, scale, front, &mut object.faces);
-        object.item = drawn_look(o).map(|(shape, appearance, radius)| {
+        object.item = drawn_look(o).map(|Look { shape, appearance, radius, shadows, of }| {
+            // A material's own values show on everything that uses it.
+            let own_look = of.and_then(|id| own.get(&id));
             // The own hands and what they hold have neither an outline nor a ghost.
             let cue = d.cue.filter(|_| !front);
             DrawItem {
@@ -316,11 +348,12 @@ impl Scene {
                 pose,
                 scale,
                 shape,
-                appearance: if o.appearance.is_some() { mine.appearance(appearance) } else { appearance },
+                appearance: own_look.map_or(appearance, |l| l.appearance(appearance)),
                 radius: (radius * factor.into_iter().fold(0.0, f32::max)).min(f32::MAX),
                 outline: cue.map(|c| [CUE_COLOR[0], CUE_COLOR[1], CUE_COLOR[2], c.outline]),
                 // A placed object wasn't drawn where the ghost would be.
                 ghost: cue.filter(|c| c.ghost_alpha > 0.0 && moved.is_none()).map(|c| (c.ghost, c.ghost_alpha)),
+                shadows,
             }
         });
         Drew { object, front }
@@ -601,7 +634,7 @@ const _: () = assert!(std::mem::size_of::<Globals>() as u64 <= SLOT);
 pub(crate) enum MeshKey {
     Sphere,
     Box,
-    /// The unit square in the XY plane that a face is drawn on (faces.rs).
+    /// The unit square in the XY plane: a flat rectangle, and what a face is drawn on (faces.rs).
     Square,
     /// A unit-radius capsule whose half-height is this many 64ths of its radius.
     Capsule(u32),
@@ -644,6 +677,57 @@ impl MeshUse {
         }
         stale
     }
+}
+
+/// How many bytes of mesh blobs one frame reads and uploads itself, so a small mesh is there in the frame that first
+/// needs it. The rest go to [`MeshLoader`]: a 16 MiB mesh would hold a frame up for many milliseconds.
+const MESH_BYTES_AT_ONCE: usize = 128 << 10;
+
+/// Reads and uploads mesh blobs on a thread of its own. Until one is done, its objects draw as stand-ins.
+struct MeshLoader {
+    /// To the thread, started by the first mesh; it ends when this is dropped.
+    ask: Option<mpsc::Sender<(MeshKey, Arc<[u8]>)>>,
+    loaded: (mpsc::Sender<LoadedMesh>, mpsc::Receiver<LoadedMesh>),
+    /// Asked for and not back yet.
+    waiting: BTreeSet<MeshKey>,
+}
+
+type LoadedMesh = (MeshKey, Result<Loaded, crate::mesh::MeshError>);
+
+/// An uploaded mesh, and as it was read, to make its simpler versions from.
+type Loaded = (Mesh, crate::mesh::DrawnMesh);
+
+impl MeshLoader {
+    fn new() -> MeshLoader {
+        MeshLoader { ask: None, loaded: mpsc::channel(), waiting: BTreeSet::new() }
+    }
+
+    /// Hands the thread a mesh to load. Gives the bytes back when there is no thread to do it.
+    fn load(&mut self, device: &wgpu::Device, key: MeshKey, bytes: Arc<[u8]>) -> Result<(), Arc<[u8]>> {
+        let ask = self.ask.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<(MeshKey, Arc<[u8]>)>();
+            let (device, back) = (device.clone(), self.loaded.0.clone());
+            let run = move || {
+                for (key, bytes) in rx {
+                    if back.send((key, load_mesh(&device, key, &bytes))).is_err() {
+                        return;
+                    }
+                }
+            };
+            // Without the thread the receiver is gone, and every send below gives its bytes back.
+            let _ = std::thread::Builder::new().name("pe-render meshes".into()).spawn(run);
+            tx
+        });
+        ask.send((key, bytes)).map_err(|mpsc::SendError((_, bytes))| bytes)?;
+        self.waiting.insert(key);
+        Ok(())
+    }
+}
+
+/// Reads a mesh blob and uploads it.
+fn load_mesh(device: &wgpu::Device, key: MeshKey, bytes: &[u8]) -> Result<Loaded, crate::mesh::MeshError> {
+    let read = crate::mesh::read_drawn(bytes)?;
+    Ok((upload(device, drawn_vertices(&read, matches!(key, MeshKey::Blob(_, true)))), read))
 }
 
 struct Mesh {
@@ -783,6 +867,9 @@ pub struct Renderer {
     started: std::time::Instant,
     /// The frame each mesh blob's upload was last drawn in, by frame count.
     mesh_used: MeshUse,
+    mesh_loader: MeshLoader,
+    /// What is left of [`MESH_BYTES_AT_ONCE`] in this frame.
+    mesh_bytes_left: usize,
     frames: u64,
     globals: wgpu::Buffer,
     globals_slots: u64,
@@ -980,6 +1067,8 @@ impl Renderer {
             models: BTreeMap::new(),
             started: std::time::Instant::now(),
             mesh_used: MeshUse::default(),
+            mesh_loader: MeshLoader::new(),
+            mesh_bytes_left: MESH_BYTES_AT_ONCE,
             frames: 0,
             globals,
             globals_slots,
@@ -1047,6 +1136,11 @@ impl Renderer {
         self.bad_meshes.iter()
     }
 
+    /// How many mesh blobs are being read and uploaded beside the frames. Their objects draw as stand-ins until then.
+    pub fn meshes_loading(&self) -> usize {
+        self.mesh_loader.waiting.len()
+    }
+
     /// Turn [`RenderSettings::simplify`] on or off from the next picture on.
     pub fn set_simplify(&mut self, on: bool) {
         self.settings.simplify = on;
@@ -1059,7 +1153,9 @@ impl Renderer {
 
     /// Whether everything far away is drawn as it will be if nothing changes: for tests and timing.
     pub fn at_rest(&self) -> bool {
-        self.simplifying.open() == 0 && (!self.settings.simplify || self.resting.at_rest())
+        self.mesh_loader.waiting.is_empty()
+            && self.simplifying.open() == 0
+            && (!self.settings.simplify || self.resting.at_rest())
     }
 
     /// Read mesh blobs from `source` (mesh.rs): the app's blob store. Without one, meshes draw as their stand-ins.
@@ -1104,6 +1200,7 @@ impl Renderer {
                 }
                 (key, times(size, [r; 3]))
             }
+            Shape::Flat { half_extents: [x, y] } => (MeshKey::Square, times(size, [2.0 * x, 2.0 * y, 1.0])),
             Shape::Mesh(blob) => {
                 let key = MeshKey::Blob(blob, crate::mesh::mirrors(scale));
                 if self.blob_mesh(key) {
@@ -1118,38 +1215,66 @@ impl Renderer {
         }
     }
 
-    /// Whether this mesh blob is uploaded, uploading it if the source has it and it reads.
+    /// Whether this mesh blob is uploaded. If the source has it, a small one is uploaded now and a large one beside the
+    /// frames.
     fn blob_mesh(&mut self, key: MeshKey) -> bool {
-        let MeshKey::Blob(blob, mirrored) = key else { return false };
+        let MeshKey::Blob(blob, _) = key else { return false };
         if self.meshes.contains_key(&key) {
             return true;
         }
-        if self.bad_meshes.contains_key(&blob) {
+        if self.bad_meshes.contains_key(&blob) || self.mesh_loader.waiting.contains(&key) {
             return false;
         }
-        let Some(bytes) = self.mesh_source.as_ref().and_then(|s| s.mesh(&blob)) else { return false };
-        match crate::mesh::read_mesh(&bytes) {
-            Ok(m) => {
-                self.meshes.insert(key, upload(&self.ctx.device, flat_vertices(&m, mirrored)));
+        let Some(mut bytes) = self.mesh_source.as_ref().and_then(|s| s.mesh(&blob)) else { return false };
+        match self.mesh_bytes_left.checked_sub(bytes.len()) {
+            Some(left) => self.mesh_bytes_left = left,
+            None => match self.mesh_loader.load(&self.ctx.device, key, bytes) {
+                Ok(()) => return false,
+                Err(back) => bytes = back,
+            },
+        }
+        let loaded = load_mesh(&self.ctx.device, key, &bytes);
+        self.keep_mesh(key, loaded)
+    }
+
+    /// Keeps a loaded mesh, or why it can't be read. Whether it can be drawn.
+    fn keep_mesh(&mut self, key: MeshKey, loaded: Result<Loaded, crate::mesh::MeshError>) -> bool {
+        match loaded {
+            Ok((m, read)) => {
+                self.meshes.insert(key, m);
+                // Counted from now, so one whose object has gone meanwhile is let go too.
+                self.mesh_used.at.insert(key, self.frames);
                 self.simplifying.ask(move || {
-                    let versions = crate::simpler::versions(&m);
-                    let model = |m: &crate::mesh::FlatMesh| {
-                        let mut t = crate::simpler::flat_triangles(m);
+                    let all = crate::simpler::drawn_triangles(&read);
+                    let versions = crate::simpler::versions(&all);
+                    let mirrored = matches!(key, MeshKey::Blob(_, true));
+                    let model = |mut t: Vec<Triangle>| {
                         t.iter_mut().filter(|_| mirrored).for_each(|t| t.at.swap(1, 2));
                         t.into()
                     };
                     // No stand-in is finer than the first version, if that has the finest grid: then the full model goes.
                     let full = versions.first().is_none_or(|(off, _)| *off > crate::simpler::FINEST);
-                    let mut models: Models = full.then(|| (0.0, model(&m))).into_iter().collect();
-                    models.extend(versions.iter().map(|(off, m)| (*off, model(m))));
+                    let mut models: Models = full.then(|| (0.0, model(all))).into_iter().collect();
+                    models.extend(versions.iter().map(|(off, m)| (*off, model(crate::simpler::flat_triangles(m)))));
                     Simplified::Mesh(key, versions, models)
                 });
                 true
             }
             Err(e) => {
-                self.bad_meshes.insert(blob, e);
+                if let MeshKey::Blob(blob, _) = key {
+                    self.bad_meshes.insert(blob, e);
+                }
                 false
             }
+        }
+    }
+
+    /// Takes in the meshes loaded beside the frames, and starts this frame's share of [`MESH_BYTES_AT_ONCE`].
+    fn take_loaded_meshes(&mut self) {
+        self.mesh_bytes_left = MESH_BYTES_AT_ONCE;
+        while let Ok((key, loaded)) = self.mesh_loader.loaded.1.try_recv() {
+            self.mesh_loader.waiting.remove(&key);
+            self.keep_mesh(key, loaded);
         }
     }
 
@@ -1162,7 +1287,7 @@ impl Renderer {
                     // Freed and uploaded again, it is made twice, and this is the same again.
                     mesh.simpler = versions
                         .into_iter()
-                        .map(|(off, m)| (off, triangles(&self.ctx.device, flat_vertices(&m, mirrored))))
+                        .map(|(off, m)| (off, triangles(&self.ctx.device, drawn_vertices(&m.indexed(), mirrored))))
                         .collect();
                     self.models.insert(key, models);
                 }
@@ -1207,7 +1332,13 @@ impl Renderer {
         resting.rest(self.started.elapsed(), self);
         resting.follow(kept, &mut |it| self.fitted(it));
         let source = self.mesh_source.clone();
-        let has = |blob: &pe_seams::BlobRef| source.as_ref().is_some_and(|s| s.mesh(blob).is_some());
+        // Not while it is being loaded: its objects would be put in anew in every picture until then.
+        let loading: BTreeSet<_> = (self.mesh_loader.waiting.iter())
+            .filter_map(|k| if let MeshKey::Blob(blob, _) = k { Some(*blob) } else { None })
+            .collect();
+        let has = |blob: &pe_seams::BlobRef| {
+            !loading.contains(blob) && source.as_ref().is_some_and(|s| s.mesh(blob).is_some())
+        };
         resting.arrivals(has, &mut |it| self.fitted(it));
         let wrong = resting.look_round(&mut |it| self.fitted(it));
         let off = resting.off();
@@ -1320,6 +1451,7 @@ impl Renderer {
         let mut stats = FrameStats { views: views.len() as u32, ..Default::default() };
         let Some(first) = views.first() else { return stats };
         let samples = self.settings.msaa.max(1);
+        self.take_loaded_meshes();
         // A capture's scene lists the whole world itself, and says nothing of what the pictures in between keep.
         if timed || !scene.kept.is_empty() {
             (stats.kept_wrong, stats.kept_off) = self.follow(&scene.kept);
@@ -1404,6 +1536,7 @@ impl Renderer {
         let size = [target.color.width(), target.color.height()];
         let extent = [target.extent[0].clamp(1, size[0]), target.extent[1].clamp(1, size[1])];
         let multiview = self.multiview_available(samples);
+        self.take_loaded_meshes();
         (stats.kept_wrong, stats.kept_off) = self.follow(&scene.kept);
         let p = self.prepare(scene, eyes[0].pose.pos, (&eyes, &[extent; 2]), &mut stats);
         stats.harvest_ms = harvested.as_secs_f64() * 1e3;
@@ -1570,15 +1703,18 @@ impl Renderer {
         }
 
         // Instances, grouped by mesh: opaque, then ghosts, then outlines.
-        let mut opaque: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
-        let mut ghosts: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
-        let mut outlines: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
-        let mut front: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
+        // Those that cast a shadow apart from those that don't.
+        type Groups = BTreeMap<(MeshKey, bool), Vec<Instance>>;
+        let mut opaque = Groups::new();
+        let mut ghosts = Groups::new();
+        let mut outlines = Groups::new();
+        let mut front = Groups::new();
         self.frames += 1;
         self.forget_unused_meshes();
         stats.avatars = self.skin.prepare(&self.ctx.device, &self.ctx.queue, &scene.avatars, anchor);
         for (it, is_front) in scene.items.iter().map(|i| (i, false)).chain(scene.front.iter().map(|i| (i, true))) {
-            let (key, s) = self.mesh_for(&it.shape, it.radius, it.scale);
+            let (mesh, s) = self.mesh_for(&it.shape, it.radius, it.scale);
+            let key = (mesh, it.shadows);
             let inst = |pose: &WorldPose, alpha: f32| Instance::at(anchor, pose, s).looking(it, alpha);
             if is_front {
                 front.entry(key).or_default().push(inst(&it.pose, 1.0));
@@ -1595,12 +1731,12 @@ impl Renderer {
             }
         }
         let mut all: Vec<Instance> = Vec::new();
-        let mut ranges: Vec<(u8, MeshKey, std::ops::Range<u32>)> = Vec::new();
+        let mut ranges: Vec<DrawRange> = Vec::new();
         for (pass, group) in [(0u8, &opaque), (1, &ghosts), (2, &outlines), (3, &front)] {
-            for (k, v) in group {
+            for (&(mesh, shadows), v) in group {
                 let start = all.len() as u32;
                 all.extend_from_slice(v);
-                ranges.push((pass, *k, start..all.len() as u32));
+                ranges.push(DrawRange { pass, mesh, shadows, instances: start..all.len() as u32 });
             }
         }
         // How long a face's longer side is on the screen, wherever the views look: in the one where it is longest.
@@ -1770,9 +1906,9 @@ impl Renderer {
         rp.set_pipeline(&self.shaders.shadow);
         rp.set_bind_group(0, self.instances.loose(), &[(slot * SLOT) as u32]);
         rp.set_vertex_buffer(1, self.instances.list());
-        for (pass, k, r) in &p.ranges {
-            if *pass == 0 || *pass == 3 {
-                self.meshes[k].full.draw(&mut rp, r.clone());
+        for DrawRange { pass, mesh, shadows, instances } in &p.ranges {
+            if *shadows && (*pass == 0 || *pass == 3) {
+                self.meshes[mesh].full.draw(&mut rp, instances.clone());
                 draws += 1;
             }
         }
@@ -1936,13 +2072,14 @@ impl Renderer {
     ) -> u32 {
         let mut draws = 0;
         rp.set_vertex_buffer(1, self.instances.list());
-        for (pass, k, r) in p.ranges.iter().filter(|(pass, ..)| passes.contains(pass)) {
+        let these = p.ranges.iter().filter(|r| passes.contains(&r.pass));
+        for DrawRange { pass, mesh, instances, .. } in these {
             rp.set_pipeline(match pass {
                 0 | 3 => &pl.main,
                 1 => &pl.ghost,
                 _ => &pl.outline,
             });
-            self.meshes[k].full.draw(rp, r.clone());
+            self.meshes[mesh].full.draw(rp, instances.clone());
             draws += 1;
         }
         draws
@@ -2177,10 +2314,20 @@ struct DrawFace {
     front: bool,
 }
 
+/// Instances of one mesh drawn together.
+struct DrawRange {
+    /// 0 opaque, 1 ghosts, 2 outlines, 3 in front of the overlay.
+    pass: u8,
+    mesh: MeshKey,
+    /// Whether they cast a shadow.
+    shadows: bool,
+    instances: std::ops::Range<u32>,
+}
+
 /// One frame's shared inputs: instance ranges, lights and the shadow box.
 struct Prepared {
     /// Pass 0 opaque, 1 ghosts, 2 outlines, 3 the front items (drawn after the overlay).
-    ranges: Vec<(u8, MeshKey, std::ops::Range<u32>)>,
+    ranges: Vec<DrawRange>,
     /// What is drawn of the kept world, all of it opaque, and what of it casts the key light's shadow.
     kept: Vec<Draw>,
     /// The cells drawn as their stand-ins, in the order of their places.
@@ -2423,13 +2570,11 @@ pub(crate) fn vertex_layouts() -> [Option<wgpu::VertexBufferLayout<'static>>; 2]
     ]
 }
 
-/// A flat mesh's vertices for upload, with a plain index list; mirrored, each triangle's winding is reversed, so
-/// its front still faces out once a mirroring scale has turned it over.
-fn flat_vertices(m: &crate::mesh::FlatMesh, mirrored: bool) -> (Vec<Vertex>, Vec<u32>) {
+/// A mesh's vertices and indices for upload; mirrored, each triangle's winding is reversed, so its front still faces
+/// out once a mirroring scale has turned it over.
+fn drawn_vertices(m: &crate::mesh::DrawnMesh, mirrored: bool) -> (Vec<Vertex>, Vec<u32>) {
     let v: Vec<Vertex> = m.positions.iter().zip(&m.normals).map(|(p, n)| Vertex { pos: *p, normal: *n }).collect();
-    let i: Vec<u32> = (0..v.len() as u32 / 3)
-        .flat_map(|t| if mirrored { [3 * t, 3 * t + 2, 3 * t + 1] } else { [3 * t, 3 * t + 1, 3 * t + 2] })
-        .collect();
+    let i: Vec<u32> = m.triangles.iter().flat_map(|&[a, b, c]| if mirrored { [a, c, b] } else { [a, b, c] }).collect();
     (v, i)
 }
 
@@ -2648,6 +2793,7 @@ fn shade_by_iterator(world: vec3<f32>, normal: vec3<f32>, eye: vec3<f32>, base: 
             radius,
             outline: None,
             ghost: None,
+            shadows: true,
         };
         let mut s = Scene::default();
         s.items.push(item([0.0, -0.05, -8.0], Shape::Box { half_extents: [12.0, 0.05, 12.0] }, 17.0));

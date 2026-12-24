@@ -247,6 +247,7 @@ mod tests {
             radius: 0.2,
             outline: None,
             ghost: None,
+            shadows: true,
         };
         let mut s = Scene { items: vec![ball(0, -0.5), ball(5, 0.5)], ..Scene::default() };
         s.highlight(&[ObjectId::NONE, ObjectId::from_u128(5)]);

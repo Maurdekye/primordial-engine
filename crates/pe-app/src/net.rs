@@ -5197,8 +5197,8 @@ mod tests {
                 let facts = crate::api::Facts { world_name: "Pit".into(), line, rate: RATE, me: Some(me) };
                 let ports = crate::api::Ports::new(snap.clone(), facts, || {});
                 let mut sim = sim.with_api(ports.clone());
-                let desc = snap.component("Appearance").expect("Appearance").clone();
-                let field = desc.fields().iter().position(|f| f.name == "material").expect("material") as u16;
+                let desc = snap.component("Renderer").expect("Renderer").clone();
+                let field = desc.fields().iter().position(|f| f.name == "mesh").expect("mesh") as u16;
                 let ball = *snap.all().iter().find(|&&o| snap.components_on(o).contains(&desc.id())).expect("a ball");
                 let mut value = r.hash.to_vec();
                 value.extend_from_slice(&r.len.to_le_bytes());
@@ -5215,7 +5215,7 @@ mod tests {
                 let names = |s: &Sim| {
                     crate::api::agreed_of(s.replica_for_tests()).is_some_and(|w| {
                         w.fields_of(ball, desc.id()).is_some_and(|fs| {
-                            fs.iter().any(|(n, v)| n == "material" && *v == pe_world::Value::Blob(Some(r)))
+                            fs.iter().any(|(n, v)| n == "mesh" && *v == pe_world::Value::Blob(Some(r)))
                         })
                     })
                 };

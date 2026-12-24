@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use pe_core::{Frame, LineId, MemberKey, ObjectId, Offset, Pos};
 use pe_sim::{ComponentId, Transform};
-use pe_world::components::{Body, Hand, Name, body_kind, ids};
+use pe_world::components::{Hand, Name, RigidBody, body_kind, ids};
 use pe_world::content::{Content, ContentError, Item, KeptBack, LeftOut, MAGIC};
 use pe_world::edit::MAX_EDIT_BYTES;
 use pe_world::preset::home::{self, Home, home_on, starter};
@@ -56,27 +56,27 @@ fn the_starter_set_is_top_level_physical_objects_in_one_row() {
     assert!(home::ARTIFACTS.iter().all(|a| names.iter().any(|n| n == a.0)), "{names:?}");
     assert_eq!(names[9], pe_world::preset::pool::names::ROOT, "{names:?}");
     // Every body is dynamic and grabbable (physics on by default).
-    use pe_world::components::ids::{BODY, SHAPE};
+    use pe_world::components::ids::{COLLIDER, RIGID_BODY};
     for it in &c.items {
-        if let Some((_, b)) = it.rows.iter().find(|r| r.0 == BODY) {
-            let b: Body = bytemuck::pod_read_unaligned(b);
+        if let Some((_, b)) = it.rows.iter().find(|r| r.0 == RIGID_BODY) {
+            let b: RigidBody = bytemuck::pod_read_unaligned(b);
             assert_eq!((b.kind, b.grabbable), (body_kind::DYNAMIC, 1));
         }
     }
-    // And every shaped object has a body, or one above it (@api-eng's condition 3: an insert applies no physics
+    // And every solid object has a body, or one above it (@api-eng's condition 3: an insert applies no physics
     // default, so the starter set must carry its own). No exceptions yet.
     let has = |i: usize, c_id| c.items[i].rows.iter().any(|r| r.0 == c_id);
     for (i, it) in c.items.iter().enumerate() {
-        if !has(i, SHAPE) {
+        if !has(i, COLLIDER) {
             continue;
         }
         let mut at = Some(i);
         let mut bodied = false;
         while let Some(k) = at {
-            bodied |= has(k, BODY);
+            bodied |= has(k, RIGID_BODY);
             at = c.items[k].parent.map(|p| p as usize);
         }
-        assert!(bodied, "{} has a shape and no body above it", name_of(&c, it));
+        assert!(bodied, "{} has a collider and no body above it", name_of(&c, it));
     }
 }
 
@@ -132,7 +132,11 @@ fn a_home_is_deterministic_and_holds_its_scenery_and_content() {
         assert!(a.scenery.contains(&id), "{n}");
     }
     let floor = find(w, home::names::FLOOR).unwrap();
-    assert_eq!(w.store().get::<Body>(floor).map(|b| b.kind), Some(body_kind::STATIC), "the floor is explicitly static");
+    assert_eq!(
+        w.store().get::<RigidBody>(floor).map(|b| b.kind),
+        Some(body_kind::STATIC),
+        "the floor is explicitly static"
+    );
     let roots = w.content_roots(&a.scenery);
     assert_eq!(roots.len(), starter().tops().count());
     // The box sits where the starter set put it, relative to the origin.
@@ -394,7 +398,7 @@ fn with_file(store: &BlobStore, n: usize) -> (pe_world::World, pe_core::ObjectId
     w.insert(id, Transform::at(Pos::ORIGIN)).expect("placed");
     let text = store.put(b"song.ogg");
     w.insert(id, Name { text }).expect("named");
-    w.insert(id, File { content, len, kind: file_kind::SOUND, _pad: 0 }).expect("a file");
+    w.insert(id, File { content, len, kind: file_kind::SOUND, card: 1, _pad: [0; 3] }).expect("a file");
     (w, id, content)
 }
 
@@ -424,7 +428,7 @@ fn a_saved_file_keeps_its_chunks() {
 /// simulation blob still refuses, since a copy without it would be another shape.
 #[test]
 fn a_home_with_a_file_still_downloading_saves() {
-    use pe_world::components::{File, Shape, shape_kind};
+    use pe_world::components::{Collider, File, shape_kind};
     use pe_world::file::CHUNK;
     let (_, _, content) = with_file(&BlobStore::default(), CHUNK as usize + 9);
     // Another machine: it has the object, whose manifest came in the entry, and one of the two chunks.
@@ -445,7 +449,7 @@ fn a_home_with_a_file_still_downloading_saves() {
     assert_eq!(kept.1, bytemuck::bytes_of(&row), "it still names the file");
 
     let mesh = pe_world::BlobRef::of(&[5; 300]);
-    mine.insert(id, Shape { kind: shape_kind::MESH, mesh, size: [1.0; 3], ..Shape::default() }).expect("a shape");
+    mine.insert(id, Collider { kind: shape_kind::MESH, mesh, size: [1.0; 3], ..Collider::default() }).expect("a shape");
     assert_eq!(Content::from_world(&mine, &[id], Pos::ORIGIN, None), Err(ContentError::MissingBlob(mesh)));
 }
 
@@ -565,6 +569,36 @@ fn an_object_under_another_is_copied_out_of_a_world_at_its_world_pose() {
     );
 }
 
+/// A part taken out by itself, from a running world or a saved one, weighs what it did in its body; the whole object stays
+/// as it is.
+#[test]
+fn a_part_taken_out_of_its_body_weighs_what_it_did() {
+    use pe_world::GENESIS;
+    use pe_world::components::Collider;
+    let id = ObjectId::from_u128;
+    let mut w = World::new(1, BlobStore::default());
+    for (n, parent) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(2))] {
+        w.create(id(n), parent.map(id), MemberKey([1; 32]), GENESIS).unwrap();
+        w.insert(id(n), Transform::IDENTITY).unwrap();
+        w.insert(id(n), Collider::default()).unwrap();
+    }
+    w.insert(id(1), RigidBody { density: 11_000.0, ..RigidBody::default() }).unwrap();
+    w.insert(id(4), RigidBody { density: 50.0, ..RigidBody::default() }).unwrap();
+    let of = |c: &Content| -> Vec<(u8, f32)> {
+        let row = |it: &Item| it.rows.iter().find(|r| r.0 == ids::COLLIDER).expect("a collider").1.clone();
+        (c.items.iter().map(|it| bytemuck::pod_read_unaligned::<Collider>(&row(it))))
+            .map(|c| (c.own_density, c.density))
+            .collect()
+    };
+    let (lead, plain) = ((1, 11_000.0), (0, RigidBody::DEFAULT_DENSITY));
+    let whole = Content::from_world(&w, &[id(1)], Pos::ORIGIN, None).unwrap();
+    assert_eq!(of(&whole), [plain; 4]);
+    let live = Content::object_from_world(&w, id(2), Pos::ORIGIN, None).unwrap();
+    assert_eq!(of(&live), [lead, lead, plain]);
+    assert_eq!(whole.subtree_of(1, None).unwrap(), live, "the same from the saved one");
+    assert_eq!(of(&whole.subtree_of(3, None).unwrap()), [plain], "a body itself");
+}
+
 /// Equal to within f32 rotation's rounding.
 fn near(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
@@ -624,7 +658,6 @@ fn a_song_taken_out_of_a_folder_keeps_its_chunks_and_its_place() {
 fn looks(objects: &[(u128, Option<u128>, u128)], mats: &[u128]) -> World {
     use pe_world::components::{Material, Renderer, Standard};
     let mut w = World::new(1, BlobStore::default());
-    pe_world::test_util::register_looks(&mut w);
     let oid = ObjectId::from_u128;
     for &(id, parent, to) in objects {
         w.create(oid(id), parent.map(oid), MemberKey([1; 32]), pe_world::GENESIS).expect("an object");

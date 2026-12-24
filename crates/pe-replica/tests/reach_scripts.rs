@@ -140,7 +140,7 @@ fn scene(red: Red, nosy: bool) -> (ReachStats, f64, f64) {
 }
 
 fn scene_on_this_thread(red: Red, nosy: bool) -> (ReachStats, f64, f64) {
-    use pe_world::components::{Body, Shape, body_kind, shape_kind};
+    use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
     const GAP: f32 = 3.0;
     let keys = keys();
     let mut world = World::new(1, BlobStore::default());
@@ -152,11 +152,29 @@ fn scene_on_this_thread(red: Red, nosy: bool) -> (ReachStats, f64, f64) {
     let who = pe_seams::MemberKey([1; 32]);
     world.create(id(1), None, who, pe_world::GENESIS).expect("floor");
     world.insert(id(1), at(0.0, -0.5)).expect("floor transform");
-    world.insert(id(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
-    let floor = Shape { kind: shape_kind::BOX, density: 500.0, size: [10.0, 0.5, 10.0], ..Shape::default() };
+    world.insert(id(1), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("floor body");
+    let floor = Collider {
+        kind: shape_kind::BOX,
+        density: 500.0,
+        own_density: 1,
+        size: [10.0, 0.5, 10.0],
+        ..Collider::default()
+    };
     world.insert(id(1), floor).expect("floor shape");
-    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
-    let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+    let body = RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        gravity_scale: 1.0,
+        may_sleep: 1,
+        ..RigidBody::STATIC_DEFAULT
+    };
+    let ball = Collider {
+        kind: shape_kind::SPHERE,
+        density: 800.0,
+        own_density: 1,
+        size: [0.1, 0.0, 0.0],
+        ..Collider::default()
+    };
     let (a, b, c, n) = (id(60), id(61), id(62), id(63));
     for (o, x) in [(a, 0.0), (b, f64::from(GAP)), (c, -3.0)] {
         world.create(o, None, who, pe_world::GENESIS).expect("ball");

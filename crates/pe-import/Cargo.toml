@@ -14,3 +14,7 @@ description = "Primordial Engine's importer: .obj files into physics objects, th
 parry3d = "0.31.1"
 # Every hull is built here first, by the engine's own builder: one no machine could build is never imported.
 pe-physics = { path = "../pe-physics" }
+# The drawn surface: the display mesh format, and tangents by the MikkTSpace method, which normal maps are baked for.
+# bevy_mikktspace is pure Rust with no dependencies and no unsafe code; Zlib AND (MIT OR Apache-2.0).
+pe-mesh = { path = "../pe-mesh" }
+bevy_mikktspace = "1.0.0"

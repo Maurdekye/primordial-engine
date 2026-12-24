@@ -313,6 +313,7 @@ pub fn mine(
 ) -> Outcome {
     let mut o = Outcome {
         diagnostics: Vec::new(),
+        notes: Vec::new(),
         dry_run: false,
         status,
         repaired_at: step.and_then(|s| match &s.outcome {
@@ -350,7 +351,7 @@ pub fn mine(
                 let tx = Transaction::clone(&tx);
                 o.refusal = Some(map_refusal(
                     snap,
-                    &WorldEdit { tx, blobs: vec![], op_of, undo: false, replaced: vec![] },
+                    &WorldEdit { tx, blobs: vec![], op_of, undo: false, replaced: vec![], notes: vec![] },
                     *op,
                     reason,
                 ));

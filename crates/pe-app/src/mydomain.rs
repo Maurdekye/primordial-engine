@@ -223,13 +223,8 @@ pub fn live_items(snap: &WorldSnapshot, exclude: &[ObjectId], origin: Pos) -> Ve
             let comps = snap.components_on(id);
             let glyph = if comps.contains(&ids::FOLDER) {
                 Glyph::Folder
-            } else if comps.contains(&ids::SHAPE) {
-                match snap.fields(id, "Shape").and_then(|f| f.into_iter().find(|(k, _)| k == "kind")) {
-                    Some((_, pe_world::Value::U(k))) => glyph_of_shape(u32::try_from(k).unwrap_or(u32::MAX)),
-                    _ => Glyph::Other,
-                }
             } else {
-                Glyph::Other
+                snap.outline(id).map_or(Glyph::Other, |(kind, _)| glyph_of_shape(kind))
             };
             Some(MapItem { key: Key::Live(id), name: snap.name(id).unwrap_or_default(), at: [d.0[0], d.0[2]], glyph })
         })
@@ -2393,7 +2388,7 @@ mod tests {
             let mut bytes = std::io::Read::chain(&start[..], std::io::Read::take(std::io::repeat(k as u8 + 1), 1000));
             let (content, len) = take_in(&mut bytes, &store).expect("taken in");
             assert_eq!(content.len, 236);
-            w.insert(id, File { content, len, kind: file_kind::SOUND, _pad: 0 }).unwrap();
+            w.insert(id, File { content, len, kind: file_kind::SOUND, ..File::default() }).unwrap();
             (list.clips[k], list.lengths[k]) = (content, 1_000_000);
         }
         w.insert(album, list).unwrap();
@@ -2674,19 +2669,19 @@ mod tests {
         // any world reaches, far away, mirrored, and nothing at all.
         let odd = |k: usize| {
             use pe_sim::{Component, Transform};
-            use pe_world::components::{Body, Shape, shape_kind};
+            use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
             let mut t = Transform::local([[2.0, 1e18, 1e6, 2.0, 2.0][k], 0.5, 2.0]);
             if k == 3 {
                 t.scale = [-2.0, 1.0, 1.0];
             }
             let size = [[1e38; 3], [0.5; 3], [0.5; 3], [0.5; 3], [0.0; 3]][k];
-            let shape = Shape { kind: shape_kind::BOX, size, density: 1.0, ..Shape::default() };
+            let shape = Collider { kind: shape_kind::BOX, size, ..Collider::default() };
             let row = |c, bytes: &[u8]| pe_world::edit::Row { component: c, instance: 0, bytes: bytes.to_vec() };
             let mut b = pe_world::content::Builder::default();
             let rows = [
                 row(Transform::ID, bytemuck::bytes_of(&t)),
-                row(Shape::ID, bytemuck::bytes_of(&shape)),
-                row(Body::ID, bytemuck::bytes_of(&Body::STATIC_DEFAULT)),
+                row(Collider::ID, bytemuck::bytes_of(&shape)),
+                row(RigidBody::ID, bytemuck::bytes_of(&RigidBody::default_of(body_kind::STATIC))),
             ];
             b.top(&rows, "Odd");
             b.finish()
@@ -2766,6 +2761,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// An object taken out of a home that isn't open brings the material it is drawn with, which stands elsewhere in the
+    /// home, as one taken out of the whole content does. Red without `State::materials_of` in the list's `subtree`.
+    #[test]
+    fn an_object_taken_out_of_the_list_brings_its_material() {
+        use pe_sim::{Component, Transform};
+        use pe_world::components::{Material, Renderer, Standard};
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-material-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = crate::home::Settings::default();
+        settings.set(crate::home::COURTYARD_KEY, "1");
+        let store = crate::home::Store::at(dir.clone()).remembering();
+        store.save_settings(&settings).unwrap();
+        let row = |c, bytes: &[u8]| pe_world::edit::Row { component: c, instance: 0, bytes: bytes.to_vec() };
+        let at = |x| Transform::local([x, 0.5, 2.0]);
+        let mut b = pe_world::content::Builder::default();
+        // A link in content is the item's place plus one: the third item, under a shelf of its own.
+        let look = Renderer { material: ObjectId::from_u128(3), ..Renderer::default() };
+        let ball = [row(Transform::ID, bytemuck::bytes_of(&at(1.0))), row(Renderer::ID, bytemuck::bytes_of(&look))];
+        b.top(&ball, "Ball");
+        let shelf = b.top(&[row(Transform::ID, bytemuck::bytes_of(&at(3.0)))], "Shelf");
+        let red = [
+            row(Material::ID, bytemuck::bytes_of(&Material::default())),
+            row(Standard::ID, bytemuck::bytes_of(&Standard { roughness: 0.1, ..Standard::default() })),
+        ];
+        assert_eq!(b.child(shelf, &red, "Red"), 2);
+        store.save(&b.finish()).unwrap();
+        let whole = store.load().unwrap().content;
+        assert!(matches!(store.current().unwrap(), Here::Listed));
+        let icon = store.icons().into_iter().find(|i| i.name == "Ball").unwrap();
+        let n = store.find(&Picked::new(icon)).unwrap().unwrap();
+        let taken = store.part(n, None).unwrap();
+        assert_eq!(taken, whole.subtree(0, None).unwrap());
+        assert_eq!(taken.items.len(), 2, "the ball and its material, without the shelf");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Times one keep and one move, the map brought up to date included, in homes of 4,000 and 100,000 objects, without
     /// and with 200 MB of bytes that something in the home names:
     /// `cargo test --release -p pe-app --lib -- --ignored --nocapture how_long_a_keep_takes`.
@@ -2786,9 +2817,9 @@ mod tests {
                 let mut one = pe_world::test_util::big_home(1, 0, 0);
                 let bytes = vec![k as u8; 1 << 20];
                 let r = pe_world::components::BlobRef::of(&bytes);
-                let row = one.items[0].rows.iter_mut().find(|r| r.0 == ids::SHAPE).unwrap();
-                let shape: pe_world::components::Shape = bytemuck::pod_read_unaligned(&row.1);
-                row.1 = bytemuck::bytes_of(&pe_world::components::Shape { mesh: r, ..shape }).to_vec();
+                let row = one.items[0].rows.iter_mut().find(|r| r.0 == ids::COLLIDER).unwrap();
+                let shape: pe_world::components::Collider = bytemuck::pod_read_unaligned(&row.1);
+                row.1 = bytemuck::bytes_of(&pe_world::components::Collider { mesh: r, ..shape }).to_vec();
                 one.blobs.insert(r.hash, bytes);
                 home.append(&one);
             }

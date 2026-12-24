@@ -1882,6 +1882,8 @@ back in time, and the first view there marks what it corrected (below). The repl
   are the last view's, with these built again:
   - every object with a row that differs from the last publication's, and all below it: `WorldModel::view_changed`
     compares the rows, so nothing has to say that it wrote, and a rollback, a swap and an import are found alike;
+  - whatever is drawn with a material that changed, came or went: an index of the renderers by the object their link names
+    finds it (`World::drawn_with`);
   - hands, players' bodies and their parts, held objects, whatever plays, and a file whose name wasn't here;
   - the bodies awake now, and whatever the last view gave a velocity or a flag.
 
@@ -1892,7 +1894,7 @@ back in time, and the first view there marks what it corrected (below). The repl
   copy is one pointer, a changed object copies its block and the few above it, and one built again just as it was copies
   nothing. A reader finds what changed since any view it holds by comparing the two (`ViewObjects::diff`), which skips
   what they share: nobody records it, and a skipped view, a rollback or a swap loses nothing. Each block also has what
-  is in it (`ViewHas`: hands, held things, lights, sounds, faces, flags), so a reader that wants one kind asks for it
+  is in it (`ViewHas`: hands, held things, lights, sounds, faces, files, flags), so a reader that wants one kind asks for it
   (`ViewObjects::having`) and doesn't go over the rest.
 
   When more than half the objects are awake or changed, all are built. The corrections are found from the same
@@ -1975,6 +1977,10 @@ back in time, and the first view there marks what it corrected (below). The repl
 - **Faces** (S5 v1.17): `face` is what an object shows toward its local +Z: a valid `Picture`'s file, size and sides, or
   for a `File` on a drawn box, its card's file, kind, length and name (world-model.md 3.2). It lies on a box's front, else
   through the object's origin. Files are named, never read: pe-app fetches and decodes them. Read only.
+- **Looks** (S5 v1.18): `drawn` is what an object's `Renderer` draws (world-model.md 3.2b): its mesh by `size`, its bounding
+  radius, whether it casts a shadow, and its material, one copy for all that share it in the view. The material is the
+  linked object's, else the object's own, else plain grey; one without a `Standard` has that component's defaults. `None`
+  for a renderer that is off or has no mesh. `shape` and `radius` are the active `Collider`'s. Read only.
 - **Hand grip** (S5 v1.14): each hand object's `grip` is its row's newest grip (0 open to 1 closed); `None` on
   everything else. It is for drawing other players' paws (render.md 8.5), display only. It moves with the row as
   entries are stepped, so a late hand pose's grip shows when its pose does.

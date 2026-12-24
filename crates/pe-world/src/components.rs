@@ -34,11 +34,9 @@ impl BlobRef {
 /// Reserved component ids of pe-world's engine components (below [`ComponentId::FIRST_USER`]).
 pub mod ids {
     use pe_sim::ComponentId;
+
     pub const NAME: ComponentId = ComponentId(3);
-    pub const SHAPE: ComponentId = ComponentId(4);
-    pub const BODY: ComponentId = ComponentId(5);
     pub const BODY_STATE: ComponentId = ComponentId(6);
-    pub const APPEARANCE: ComponentId = ComponentId(7);
     pub const LIGHT: ComponentId = ComponentId(8);
     pub const HAND: ComponentId = ComponentId(9);
     pub const SIM_SIZE: ComponentId = ComponentId(10);
@@ -61,11 +59,9 @@ pub mod ids {
     /// Registered when a world first has an invited list ([`Invited`](super::Invited)): a Private domain's.
     pub const INVITED: ComponentId = ComponentId(18);
     /// A file in the world, to look at and take a copy of (3.2): registered in every world, like [`SOUND`].
-    pub const FILE: ComponentId = ComponentId(19);
+    pub const FILE: ComponentId = ComponentId(32);
     /// Where a sound or a video is in its playing (3.2): registered in every world, like [`SOUND`].
     pub const PLAYBACK: ComponentId = ComponentId(20);
-    /// A picture on an object's face (3.2): registered in every world, like [`SOUND`].
-    pub const PICTURE: ComponentId = ComponentId(21);
     /// Registered when a world first holds a player's name ([`PlayerName`](super::PlayerName)).
     pub const PLAYER_NAME: ComponentId = ComponentId(23);
     /// The sound files an object plays in turn (3.2): registered in every world, like [`SOUND`].
@@ -83,14 +79,13 @@ pub mod ids {
     pub const SCRIPTS_HELD: ComponentId = ComponentId(34);
     /// Registered when a guest first makes something ([`Made`](super::Made)).
     pub const MADE: ComponentId = ComponentId(35);
-    /// Ids that named a component once and name none now. The list only grows: a retired id is never given to anything
-    /// else, since a save may still hold its rows (3.2; `tests/saved_layouts.rs` checks it).
+    /// Ids that named a component once and name none now, and that no save holds ([`super::old`] has those a save may).
+    /// The list only grows: such an id is never given to anything else (3.2; `tests/saved_layouts.rs` checks it).
     pub const RETIRED: [ComponentId; 0] = [];
     /// The highest engine component id: move it when adding one.
     pub const LAST: ComponentId = MADE;
     /// Ids below [`LAST`] given to components that haven't landed yet; each leaves the list as it lands.
-    pub const RESERVED: &[ComponentId] =
-        &[ComponentId(22), ComponentId(25), ComponentId(31), ComponentId(32), ComponentId(33)];
+    pub const RESERVED: &[ComponentId] = &[ComponentId(22), ComponentId(25), ComponentId(31), ComponentId(33)];
 }
 
 /// `"name": field, Kind, count;` or, with a unit (world-model.md 3.6), `"name": field, Kind, count, "unit";`.
@@ -117,6 +112,7 @@ fn colours(mut fields: Vec<FieldDesc>, names: &[&str]) -> Vec<FieldDesc> {
 }
 
 mod object;
+pub mod old;
 pub use object::*;
 
 /// An object's name: UTF-8 bytes in a display blob.
@@ -149,38 +145,6 @@ pub mod shape_kind {
     pub const HULL: u32 = 5;
 }
 
-/// A collision shape, at the object's own transform (3.2). Mass comes from `density` (kg per cubic metre).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-#[repr(C)]
-pub struct Shape {
-    pub kind: u32,
-    pub density: f32,
-    pub size: [f32; 3],
-    pub _pad: u32,
-    pub mesh: BlobRef,
-}
-
-impl Shape {
-    /// The density of a shape whose author gives none (kg/m^3): the templates' (`preset::TEMPLATE_DENSITY`), so a
-    /// shape made through the API weighs what a spawned one does (api.md 5.3; @world-model).
-    pub const DEFAULT_DENSITY: f32 = 300.0;
-}
-
-impl Component for Shape {
-    const ID: ComponentId = ids::SHAPE;
-    const NAME: &'static str = "Shape";
-    fn fields() -> Vec<FieldDesc> {
-        let f = fields![Shape;
-            "kind": kind, U32, 1;
-            "density": density, F32, 1, "kg/m^3";
-            "size": size, F32, 3, "m";
-            "_pad": _pad, U32, 1;
-            "mesh": mesh, SimBlobRef, 1;
-        ];
-        takes(f, &[("mesh", LinkType::CollisionMesh)])
-    }
-}
-
 /// The kinds of [`Body`].
 pub mod body_kind {
     pub const STATIC: u32 = 0;
@@ -188,87 +152,9 @@ pub mod body_kind {
     pub const DYNAMIC: u32 = 2;
 }
 
-/// A rigid body (3.2): its shapes are its own `Shape` plus those of its descendants without a `Body`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-#[repr(C)]
-pub struct Body {
-    pub kind: u32,
-    pub friction: f32,
-    pub restitution: f32,
-    pub linear_damping: f32,
-    pub angular_damping: f32,
-    pub rolling_resistance: f32,
-    pub gravity_scale: f32,
-    pub bullet: u8,
-    pub may_sleep: u8,
-    pub grabbable: u8,
-    pub _pad: u8,
-}
-
-impl Body {
-    /// The game's default body (user: "everything is physics enabled by default"; api.md 5.3): what a
-    /// shape made through the API or a script gets unless its author turns physics off ([`crate::default_body`]),
-    /// and what the templates carry. A body given in part is filled from it.
-    pub const DYNAMIC_DEFAULT: Body = Body {
-        kind: body_kind::DYNAMIC,
-        friction: 0.6,
-        restitution: 0.0,
-        linear_damping: 0.1,
-        angular_damping: 0.3,
-        rolling_resistance: 0.05,
-        gravity_scale: 1.0,
-        bullet: 0,
-        may_sleep: 1,
-        grabbable: 1,
-        _pad: 0,
-    };
-
-    /// The default static body: a mesh's (a mesh has no mass, and never collides with another mesh), and the
-    /// presets' floors, walls and course. It collides and never moves, so it has no gravity or damping, and it isn't
-    /// grabbable (@coordinator-opus).
-    pub const STATIC_DEFAULT: Body = Body {
-        kind: body_kind::STATIC,
-        friction: 0.6,
-        restitution: 0.0,
-        linear_damping: 0.0,
-        angular_damping: 0.0,
-        rolling_resistance: 0.0,
-        gravity_scale: 0.0,
-        bullet: 0,
-        may_sleep: 0,
-        grabbable: 0,
-        _pad: 0,
-    };
-
-    /// The default for a body of `kind`: [`Body::STATIC_DEFAULT`] for a static one, otherwise
-    /// [`Body::DYNAMIC_DEFAULT`] with that kind.
-    pub const fn default_of(kind: u32) -> Body {
-        if kind == body_kind::STATIC { Body::STATIC_DEFAULT } else { Body { kind, ..Body::DYNAMIC_DEFAULT } }
-    }
-}
-
-impl Component for Body {
-    const ID: ComponentId = ids::BODY;
-    const NAME: &'static str = "Body";
-    fn fields() -> Vec<FieldDesc> {
-        fields![Body;
-            "kind": kind, U32, 1;
-            "friction": friction, F32, 1;
-            "restitution": restitution, F32, 1;
-            "linear_damping": linear_damping, F32, 1, "1/s";
-            "angular_damping": angular_damping, F32, 1, "1/s";
-            "rolling_resistance": rolling_resistance, F32, 1;
-            "gravity_scale": gravity_scale, F32, 1;
-            "bullet": bullet, Bool, 1;
-            "may_sleep": may_sleep, Bool, 1;
-            "grabbable": grabbable, Bool, 1;
-            "_pad": _pad, U8, 1;
-        ]
-    }
-}
-
-/// Derived (3.2): the simulated state of a bound body, written by pe-replica at cut frames, its digest only where a root
-/// is taken. A script reads it as of the last cut, but never its digest; no other reader treats it as physics truth.
+/// Derived and hash-only (3.2): the simulated state of a bound body, written by pe-replica at cut frames, its digest only
+/// where a root is taken. A script reads it as of the last cut, but never its digest; no other reader treats it as physics
+/// truth.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct BodyState {
@@ -300,35 +186,6 @@ impl Component for BodyState {
             "_pad": _pad, U8, 3;
             "digest": digest, Hash, 1;
         ]
-    }
-}
-
-/// How an object is drawn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-#[repr(C)]
-pub struct Appearance {
-    /// Linear RGBA.
-    pub base: [f32; 4],
-    pub emissive: [f32; 3],
-    pub roughness: f32,
-    pub metalness: f32,
-    pub _pad: u32,
-    pub material: BlobRef,
-}
-
-impl Component for Appearance {
-    const ID: ComponentId = ids::APPEARANCE;
-    const NAME: &'static str = "Appearance";
-    fn fields() -> Vec<FieldDesc> {
-        let f = fields![Appearance;
-            "base": base, F32, 4;
-            "emissive": emissive, F32, 3;
-            "roughness": roughness, F32, 1;
-            "metalness": metalness, F32, 1;
-            "_pad": _pad, U32, 1;
-            "material": material, BlobRef, 1;
-        ];
-        colours(f, &["base", "emissive"])
     }
 }
 
@@ -543,20 +400,18 @@ pub struct File {
     pub len: u64,
     /// [`file_kind`].
     pub kind: u32,
-    pub _pad: u32,
+    /// Whether its card is drawn on the box it is on. Off where something else shows it, as a picture does.
+    pub card: u8,
+    pub _pad: [u8; 3],
 }
 
 impl File {
-    /// The field index of the first field an edit may not write, if any: 0 no content, 2 an unknown kind, 3 padding
-    /// not 0.
+    /// The field index of the first field an edit may not write, if any: 0 no content, 2 an unknown kind.
     pub fn invalid_field(&self) -> Option<u32> {
         if self.content.is_none() {
             return Some(0);
         }
-        if self.kind > file_kind::VIDEO {
-            return Some(2);
-        }
-        (self._pad != 0).then_some(3)
+        (self.kind > file_kind::VIDEO).then_some(2)
     }
 }
 
@@ -568,7 +423,8 @@ impl Component for File {
             "content": content, BlobRef, 1;
             "len": len, U64, 1;
             "kind": kind, U32, 1;
-            "_pad": _pad, U32, 1;
+            "card": card, Bool, 1;
+            "_pad": _pad, U8, 3;
         ];
         takes(f, &[("content", LinkType::File)])
     }
@@ -759,59 +615,6 @@ impl Component for Playlist {
             "_pad": _pad, U32, 1;
         ];
         takes(f, &[("clips", LinkType::Sound)])
-    }
-}
-
-/// [`Picture::flags`](super::Picture::flags)' bits; every other bit is 0.
-pub mod picture_flags {
-    /// Seen from behind too, mirrored. Clear, only from the front.
-    pub const BOTH_SIDES: u32 = 1;
-    /// Every defined bit.
-    pub const ALL: u32 = BOTH_SIDES;
-}
-
-/// A picture on an object (3.2): drawn on the object's local XY plane, or a box's +Z face, centred, its face toward +Z.
-/// World state like [`Light`], never read by the step.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-#[repr(C)]
-pub struct Picture {
-    /// The picture file's manifest (blobs.md 2a).
-    pub content: BlobRef,
-    /// Width and height, metres, both above 0.
-    pub size: [f32; 2],
-    /// [`picture_flags`].
-    pub flags: u32,
-    pub _pad: u32,
-}
-
-impl Picture {
-    /// The field index of the first field an edit may not write, if any: 0 no content, 1 a size not finite or not
-    /// above 0, 2 an undefined flag, 3 padding not 0.
-    pub fn invalid_field(&self) -> Option<u32> {
-        if self.content.is_none() {
-            return Some(0);
-        }
-        if !self.size.iter().all(|s| s.is_finite() && *s > 0.0) {
-            return Some(1);
-        }
-        if self.flags & !picture_flags::ALL != 0 {
-            return Some(2);
-        }
-        (self._pad != 0).then_some(3)
-    }
-}
-
-impl Component for Picture {
-    const ID: ComponentId = ids::PICTURE;
-    const NAME: &'static str = "Picture";
-    fn fields() -> Vec<FieldDesc> {
-        let f = fields![Picture;
-            "content": content, BlobRef, 1;
-            "size": size, F32, 2, "m";
-            "flags": flags, U32, 1;
-            "_pad": _pad, U32, 1;
-        ];
-        takes(f, &[("content", LinkType::Texture2D)])
     }
 }
 
@@ -1726,10 +1529,7 @@ pub fn register_player(store: &mut pe_sim::SimStore) {
 pub fn engine_registry() -> Registry {
     let mut r = Registry::new();
     r.register_type::<Name>().expect("engine component");
-    r.register_type::<Shape>().expect("engine component");
-    r.register_type::<Body>().expect("engine component");
     r.register_type::<BodyState>().expect("engine component");
-    r.register_type::<Appearance>().expect("engine component");
     r.register_type::<Light>().expect("engine component");
     r.register_type::<Hand>().expect("engine component");
     r.register_type::<SimSize>().expect("engine component");
@@ -1737,8 +1537,12 @@ pub fn engine_registry() -> Registry {
     r.register_type::<Sound>().expect("engine component");
     r.register_type::<File>().expect("engine component");
     r.register_type::<Playback>().expect("engine component");
-    r.register_type::<Picture>().expect("engine component");
     r.register_type::<Playlist>().expect("engine component");
+    r.register_type::<Renderer>().expect("engine component");
+    r.register_type::<Collider>().expect("engine component");
+    r.register_type::<RigidBody>().expect("engine component");
+    r.register_type::<Material>().expect("engine component");
+    r.register_type::<Standard>().expect("engine component");
     r
 }
 
@@ -1757,24 +1561,25 @@ mod tests {
                 ("Node", 192),
                 ("Transform", 80),
                 ("Name", 40),
-                ("Shape", 64),
-                ("Body", 32),
                 ("BodyState", 64),
-                ("Appearance", 80),
                 ("Light", 32),
                 ("Hand", 72),
                 ("SimSize", 8),
                 ("Protection", 32),
                 ("Sound", 96),
-                ("File", 56),
                 ("Playback", 40),
-                ("Picture", 56),
                 ("Playlist", 400),
+                ("Renderer", 72),
+                ("Collider", 64),
+                ("Body", 36),
+                ("Material", 40),
+                ("Standard", 312),
+                ("File", 56),
             ]
         );
     }
 
-    /// The engine's colour fields (3.6; @coordinator-opus): `Appearance.base` and `emissive` and
+    /// The engine's colour fields (3.6; @coordinator-opus): `Standard`'s `color` and `emissive` and
     /// `Light.color` are linear sRGB, and no other engine field is a colour.
     #[test]
     fn the_engine_colours() {
@@ -1783,7 +1588,7 @@ mod tests {
             .iter()
             .flat_map(|d| d.fields().iter().filter(|f| f.color.is_some()).map(move |f| (d.name(), f.name.as_str())))
             .collect();
-        assert_eq!(colours, [("Appearance", "base"), ("Appearance", "emissive"), ("Light", "color")]);
+        assert_eq!(colours, [("Light", "color"), ("Standard", "color"), ("Standard", "emissive")]);
         assert!(r.iter().flat_map(|d| d.fields()).all(|f| f.color.is_none_or(|c| c == pe_sim::ColorSpace::LinearSrgb)));
     }
 
@@ -1911,20 +1716,11 @@ mod tests {
     }
 
     #[test]
-    fn a_file_and_a_picture_name_the_field_an_edit_may_not_write() {
-        let f = File { content: BlobRef::of(b"m"), len: 3, kind: file_kind::SOUND, _pad: 0 };
+    fn a_file_names_the_field_an_edit_may_not_write() {
+        let f = File { content: BlobRef::of(b"m"), len: 3, kind: file_kind::SOUND, ..File::default() };
         assert_eq!(f.invalid_field(), None);
         assert_eq!(File { content: BlobRef::NONE, ..f }.invalid_field(), Some(0));
         assert_eq!(File { kind: 4, ..f }.invalid_field(), Some(2));
-        assert_eq!(File { _pad: 1, ..f }.invalid_field(), Some(3));
-        let p = Picture { content: BlobRef::of(b"m"), size: [0.4, 0.3], flags: 0, _pad: 0 };
-        assert_eq!(p.invalid_field(), None);
-        assert_eq!(Picture { content: BlobRef::NONE, ..p }.invalid_field(), Some(0));
-        for size in [[0.0, 0.3], [0.4, -0.3], [f32::NAN, 0.3], [0.4, f32::INFINITY]] {
-            assert_eq!(Picture { size, ..p }.invalid_field(), Some(1), "{size:?}");
-        }
-        assert_eq!(Picture { flags: 2, ..p }.invalid_field(), Some(2));
-        assert_eq!(Picture { _pad: 1, ..p }.invalid_field(), Some(3));
     }
 
     #[test]

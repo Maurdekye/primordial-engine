@@ -15,7 +15,7 @@ use pe_seams::{
     Class, DomainId, EntrySource, Frame, Hash, HostTime, LineId, MemberKey, ObjectId, Offset, Pos, Replica, SignedEntry,
 };
 use pe_sim::Transform;
-use pe_world::components::{Body, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::{BlobStore, GENESIS, Input, World, perm};
 
@@ -79,17 +79,18 @@ fn on_a_platform() -> (World, ObjectId, ObjectId) {
     world.create(platform, None, MemberKey::LOGIC, GENESIS).expect("the platform");
     let at = Pos::ORIGIN.checked_add(Offset([f0[0], f0[1] + 0.15, f0[2]])).unwrap();
     world.insert(platform, Transform::at(at)).expect("its place");
-    let b = Body {
+    let b = RigidBody {
         kind: body_kind::DYNAMIC,
         friction: 0.6,
         gravity_scale: 1.0,
         may_sleep: 1,
         grabbable: 1,
-        ..Body::default()
+        density: 40.0,
+        ..RigidBody::STATIC_DEFAULT
     };
     world.insert(platform, b).expect("its body");
     world
-        .insert(platform, Shape { kind: shape_kind::BOX, density: 40.0, size: [1.0, 0.15, 1.0], ..Shape::default() })
+        .insert(platform, Collider { kind: shape_kind::BOX, size: [1.0, 0.15, 1.0], ..Collider::default() })
         .expect("its shape");
     for (i, d) in [(0usize, [0.0, 0.3, 0.0]), (1, [4.0, 0.0, 0.0])] {
         let b = world.body_of(member(i)).expect("a body");

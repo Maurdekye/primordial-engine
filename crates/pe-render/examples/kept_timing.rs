@@ -63,6 +63,7 @@ fn thing(i: usize, lie: Lie) -> KeptObject {
         radius: 0.7,
         outline: None,
         ghost: None,
+        shadows: true,
     };
     KeptObject { item: Some(item), ..Default::default() }
 }

@@ -223,11 +223,14 @@ impl ShadowBox {
     }
 }
 
+/// What is listed and drawn together: a mesh, and whether it casts a shadow.
+type Kind = (MeshKey, bool);
+
 /// Where an object's parts are.
 #[derive(Default)]
 struct Place {
-    /// Region, mesh and record.
-    item: Option<(usize, MeshKey, u32)>,
+    /// Region, kind and record.
+    item: Option<(usize, Kind, u32)>,
     missing: Option<BlobRef>,
     /// The light's region; `None` within for one that reaches everywhere.
     light: Option<Option<usize>>,
@@ -241,16 +244,16 @@ struct Place {
     queued: Option<Duration>,
 }
 
-/// The things in one region that draw one mesh.
+/// The things in one region that are of one kind.
 struct Alike {
-    mesh: MeshKey,
+    kind: Kind,
     /// The largest [`Fitted::width`] any of them ever had.
     width: f64,
     /// By id, with their records.
     ids: Vec<(ObjectId, u32)>,
 }
 
-/// The things drawn in one region. By id within a mesh, so of two surfaces in the same place the same one always shows.
+/// The things drawn in one region. By id within a kind, so of two surfaces in the same place the same one always shows.
 #[derive(Default)]
 struct Things {
     items: Vec<Alike>,
@@ -260,12 +263,12 @@ struct Things {
 }
 
 impl Things {
-    fn find(&self, mesh: MeshKey) -> Result<usize, usize> {
-        self.items.binary_search_by_key(&mesh, |a| a.mesh)
+    fn find(&self, kind: Kind) -> Result<usize, usize> {
+        self.items.binary_search_by_key(&kind, |a| a.kind)
     }
 
-    fn alike(&mut self, mesh: MeshKey) -> Option<&mut Alike> {
-        self.find(mesh).ok().map(|k| &mut self.items[k])
+    fn alike(&mut self, kind: Kind) -> Option<&mut Alike> {
+        self.find(kind).ok().map(|k| &mut self.items[k])
     }
 
     fn is_empty(&self) -> bool {
@@ -421,16 +424,18 @@ impl Resting {
         }
         match (&object.item, place.item) {
             (None, None) => Some(None),
-            (Some(it), Some((region, mesh, record))) => {
+            (Some(it), Some((region, kind, record))) => {
                 let things = self.things.get(region)?;
-                let ids = &things.items[things.find(mesh).ok()?].ids;
+                let ids = &things.items[things.find(kind).ok()?].ids;
                 let listed = ids[ids.binary_search_by_key(&id, |(o, _)| *o).ok()?].1 == record;
                 if place.missing.is_some() {
                     // Its file may have come without being asked for yet: `arrivals` makes it anew then.
                     return listed.then_some(None);
                 }
                 let d = fit(it);
-                let right = listed && d.mesh == mesh && self.things.region(region) == region_of(it.pose.pos, d.reach);
+                let right = listed
+                    && kind == (d.mesh, it.shadows)
+                    && self.things.region(region) == region_of(it.pose.pos, d.reach);
                 let at = Instance::at(self.things.middle(region), &it.pose, d.size);
                 right.then(|| Some((record, at.looking(it, 1.0))))
             }
@@ -534,19 +539,20 @@ impl Resting {
         }
         if let Some(it) = object.and_then(|o| o.item.as_ref()) {
             let d = fit(it);
+            let kind = (d.mesh, it.shadows);
             let (region, _) = self.things.put(region_of(it.pose.pos, d.reach), d.reach);
             let record = match old.item {
-                Some((r, mesh, record)) if (r, mesh) == (region, d.mesh) => {
+                Some((r, was, record)) if (r, was) == (region, kind) => {
                     old.item = None;
                     record
                 }
-                _ => self.put_in(id, region, d.mesh),
+                _ => self.put_in(id, region, kind),
             };
-            let alike = self.things.get_mut(region).expect("just put").alike(d.mesh).expect("just put");
+            let alike = self.things.get_mut(region).expect("just put").alike(kind).expect("just put");
             alike.width = alike.width.max(d.width);
             let at = Instance::at(self.things.middle(region), &it.pose, d.size);
             self.writes.push((record, at.looking(it, 1.0)));
-            new.item = Some((region, d.mesh, record));
+            new.item = Some((region, kind, record));
             new.missing = d.missing;
             if let Some(blob) = d.missing {
                 self.waiting.entry(blob).or_default().insert(id);
@@ -594,7 +600,7 @@ impl Resting {
     }
 
     /// Give `id` a record, listed in `region`.
-    fn put_in(&mut self, id: ObjectId, region: usize, mesh: MeshKey) -> u32 {
+    fn put_in(&mut self, id: ObjectId, region: usize, kind: Kind) -> u32 {
         let record = match self.free.pop() {
             Some(Reverse(k)) => k,
             None => {
@@ -603,33 +609,33 @@ impl Resting {
             }
         };
         let things = self.things.get_mut(region).expect("just put");
-        let k = things.find(mesh).unwrap_or_else(|k| {
-            things.items.insert(k, Alike { mesh, width: 0.0, ids: Vec::new() });
+        let k = things.find(kind).unwrap_or_else(|k| {
+            things.items.insert(k, Alike { kind, width: 0.0, ids: Vec::new() });
             k
         });
         let ids = &mut things.items[k].ids;
         ids.insert(ids.partition_point(|(o, _)| *o < id), (id, record));
-        *self.uses.entry(mesh).or_default() += 1;
+        *self.uses.entry(kind.0).or_default() += 1;
         self.part(id, region, true);
         record
     }
 
     /// Take out the item and the faces `old` says `id` had.
     fn take_out(&mut self, id: ObjectId, old: Place) {
-        if let Some((region, mesh, record)) = old.item {
+        if let Some((region, kind, record)) = old.item {
             self.free.push(Reverse(record));
             let things = self.things.get_mut(region).expect("the item is in it");
-            let k = things.find(mesh).expect("the item's mesh");
+            let k = things.find(kind).expect("the item's kind");
             let ids = &mut things.items[k].ids;
-            // One changed from one mesh to another is in two lists, never twice in one.
+            // One changed from one kind to another is in two lists, never twice in one.
             ids.remove(ids.binary_search_by_key(&id, |(o, _)| *o).expect("the item"));
             if ids.is_empty() {
                 things.items.remove(k);
             }
-            let uses = self.uses.get_mut(&mesh).expect("the item draws it");
+            let uses = self.uses.get_mut(&kind.0).expect("the item draws it");
             *uses -= 1;
             if *uses == 0 {
-                self.uses.remove(&mesh);
+                self.uses.remove(&kind.0);
             }
             self.part(id, region, false);
             self.tidy(region);
@@ -743,19 +749,23 @@ impl Resting {
             let away = views.iter().map(|v| v.distance_to_cube(middle, f.half)).fold(f64::INFINITY, f64::min);
             for alike in &things.items {
                 // Its shadow is the same version's: none falls on itself from a surface that isn't drawn.
-                let version = version(&alike.mesh, alike.width / away);
-                for (list, _) in lists.iter_mut().zip([f.seen && !f.held, f.shades]).filter(|(_, listed)| *listed) {
+                let (mesh, casts) = alike.kind;
+                let version = version(&mesh, alike.width / away);
+                for (list, _) in
+                    lists.iter_mut().zip([f.seen && !f.held, f.shades && casts]).filter(|(_, listed)| *listed)
+                {
                     // Neighbours are mostly in one page.
                     for run in alike.ids.chunk_by(|a, b| a.1 / PAGE == b.1 / PAGE) {
-                        let list = list.entry((alike.mesh, version, run[0].1 / PAGE)).or_default();
+                        let list = list.entry((mesh, version, run[0].1 / PAGE)).or_default();
                         list.extend(run.iter().map(|(_, k)| [k % PAGE, at]));
                     }
                 }
             }
             for id in things.restless.keys().filter(|_| some) {
-                let Some((region, mesh, k)) = self.places.get(id).and_then(|p| p.item) else { continue };
+                let Some((region, kind, k)) = self.places.get(id).and_then(|p| p.item) else { continue };
                 if region == f.i {
-                    let k0 = things.find(mesh).expect("the item's mesh");
+                    let k0 = things.find(kind).expect("the item's kind");
+                    let mesh = kind.0;
                     let version = version(&mesh, things.items[k0].width / away);
                     lists[0].entry((mesh, version, k / PAGE)).or_default().push([k % PAGE, at]);
                 }
@@ -1195,6 +1205,7 @@ mod tests {
             radius,
             outline: None,
             ghost: None,
+            shadows: true,
         };
         KeptObject { item: Some(item), ..Default::default() }.into()
     }
@@ -1242,13 +1253,13 @@ mod tests {
     }
 
     /// After any edits, a picture draws every object in view where it is and as large as it is, once, and its shadow
-    /// everything in the light's box. What was taken out is gone, and leaves nothing behind.
+    /// everything in the light's box that casts one. What was taken out is gone, and leaves nothing behind.
     #[test]
     fn a_picture_draws_what_the_world_holds_after_any_edits() {
         let mut rng = Rng(3);
         let mut world = IdMap::<Kept>::default();
         let (mut r, mut card) = (Resting::default(), Card::default());
-        let mut compared = 0;
+        let (mut compared, mut without) = (0, 0);
         for round in 0..60 {
             for _ in 0..40 {
                 let n = (rng.f() * 300.0) as usize;
@@ -1257,7 +1268,9 @@ mod tests {
                 } else {
                     let spread = if rng.f() < 0.5 { 30.0 } else { 2_000.0 };
                     let radius = 10f64.powf(rng.within(-2.0, 1.5)) as f32;
-                    world.insert(id(n), ball(n, rng.point(spread), radius));
+                    let mut o = ball(n, rng.point(spread), radius).take();
+                    o.item.as_mut().unwrap().shadows = rng.f() < 0.7;
+                    world.insert(id(n), o.into());
                 }
             }
             r.follow(&world, &mut fit);
@@ -1281,8 +1294,10 @@ mod tests {
                 }
                 let r = d.reach;
                 if (0..3).all(|a| light.axes[a].dot(rel).abs() <= light.half[a] + r) {
-                    assert_eq!(times(&shades), 1, "round {round}: {here:?} in the light's box");
+                    let casts = usize::from(it.shadows);
+                    assert_eq!(times(&shades), casts, "round {round}: {here:?} in the light's box");
                     compared += 1;
+                    without += 1 - casts;
                 }
             }
             for a in seen.iter().chain(&shades) {
@@ -1294,7 +1309,7 @@ mod tests {
                 assert!(real, "round {round}: {a:?} isn't in the world");
             }
         }
-        assert!(compared > 1_000, "{compared}");
+        assert!(compared > 1_000 && without > 100, "{compared}, {without} without a shadow");
         for n in 0..300 {
             world.remove(&id(n));
         }
@@ -1743,7 +1758,6 @@ mod tests {
             shows: pe_seams::Shows::Picture { file: BlobRef(pe_seams::Hash([5; 32])), both_sides: false },
             size: [4.0, 3.0],
             lift: 0.0,
-            take: None,
             by: pe_seams::MemberKey([0; 32]),
         };
         let pose = WorldPose { pos, rot: glam::DQuat::IDENTITY };

@@ -1,10 +1,11 @@
 //! Real mesh drawing (render.md 6): a world object's `Shape::Mesh` blob drawn as its own triangles.
 //!
-//! - **The blob:** mesh v1 (world-model.md 3.2): the magic `PEM1`, a `u32` vertex count, the vertices as `f32 x3`, a
+//! - **A display mesh** (`PED1`, pe-mesh): drawn with the normals it holds, smooth or faceted, up to 16 MiB.
+//! - **A collision mesh:** mesh v1 (world-model.md 3.2): the magic `PEM1`, a `u32` vertex count, the vertices as `f32 x3`, a
 //!   `u32` triangle count, the triangles as `u32 x3`, little-endian, exactly as long as its counts say, at most
 //!   960 KiB. A triangle's front is the side its vertices run counter-clockwise. The same bytes are the physics
 //!   collider, so what is drawn is what collides.
-//! - **Flat shading:** each triangle gets its own three vertices and its face normal, so a low-poly model draws
+//! - **Flat shading of a collision mesh:** each triangle gets its own three vertices and its face normal, so a low-poly model draws
 //!   faceted, as it was modelled. A triangle with no area is left out.
 //! - **Where the bytes come from:** a [`MeshSource`] the app gives the renderer, backed by its blob store. A blob it
 //!   doesn't have yet, or one that can't be read, is drawn as the bounding stand-in until it can.
@@ -30,6 +31,30 @@ pub struct FlatMesh {
     pub radius: f32,
 }
 
+/// Any mesh blob read for drawing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+/// Reads a display mesh or a collision mesh, told apart by their first four bytes.
+pub fn read_drawn(bytes: &[u8]) -> Result<DrawnMesh, MeshError> {
+    if pe_mesh::Kind::of(bytes) == Some(pe_mesh::Kind::Display) {
+        let m = pe_mesh::DisplayMesh::read(bytes).map_err(MeshError::Display)?;
+        return Ok(DrawnMesh { positions: m.positions, normals: m.normals, triangles: m.triangles });
+    }
+    Ok(read_mesh(bytes)?.indexed())
+}
+
+impl FlatMesh {
+    pub fn indexed(self) -> DrawnMesh {
+        let triangles = (0..self.positions.len() as u32 / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect();
+        DrawnMesh { positions: self.positions, normals: self.normals, triangles }
+    }
+}
+
 /// Why a blob can't be drawn as a mesh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeshError {
@@ -40,6 +65,8 @@ pub enum MeshError {
     NotFinite,
     IndexOutOfRange,
     Empty,
+    /// A display mesh, and what is wrong with it.
+    Display(pe_mesh::MeshError),
 }
 
 impl std::fmt::Display for MeshError {
@@ -52,6 +79,7 @@ impl std::fmt::Display for MeshError {
             MeshError::NotFinite => "a mesh blob has a coordinate that isn't finite",
             MeshError::IndexOutOfRange => "a mesh blob's triangle names a vertex it doesn't have",
             MeshError::Empty => "a mesh blob has no triangle with any area",
+            MeshError::Display(e) => return e.fmt(f),
         })
     }
 }

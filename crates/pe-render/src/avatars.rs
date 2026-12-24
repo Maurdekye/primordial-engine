@@ -380,11 +380,12 @@ mod tests {
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
             shape,
-            // As every shipped preset's drawn shapes have one (a shape without one draws nothing).
-            appearance: Some(crate::scene::DEFAULT_APPEARANCE),
             light: None,
             sound: None,
+            // As every shipped preset's things have a renderer (a collider alone draws nothing).
+            drawn: shape.map(|s| pe_seams::Drawn::plain(s, 0.3)),
             face: None,
+            file: None,
             radius: 0.3,
             hand_of: None,
             body_of: None,
@@ -397,13 +398,18 @@ mod tests {
     }
 
     /// Pure, glowing colours no fox palette has: the own hand blue, the other's green.
-    fn glowing(c: [f32; 3]) -> Option<pe_seams::Appearance> {
-        Some(pe_seams::Appearance {
-            base_color: [c[0], c[1], c[2], 1.0],
+    fn glowing(c: [f32; 3]) -> Option<pe_seams::Drawn> {
+        let material = pe_seams::Material {
+            color: [c[0], c[1], c[2], 1.0],
             emissive: c,
             roughness: 1.0,
-            metalness: 0.0,
-            material: None,
+            ..pe_seams::Material::PLAIN
+        };
+        Some(pe_seams::Drawn {
+            mesh: Shape::Sphere { radius: 0.05 },
+            radius: 0.05,
+            shadows: true,
+            material: std::sync::Arc::new(material),
         })
     }
 
@@ -426,12 +432,12 @@ mod tests {
             ViewObject {
                 hand_of: Some((own, Hand::Left)),
                 flags: ViewFlags::OWN_HAND,
-                appearance: glowing([0.0, 0.0, 1.0]),
+                drawn: glowing([0.0, 0.0, 1.0]),
                 ..object(2, at([-0.2, 1.45, -0.5]), Some(Shape::Sphere { radius: 0.05 }))
             },
             ViewObject {
                 hand_of: Some((other, Hand::Right)),
-                appearance: glowing([0.0, 1.0, 0.0]),
+                drawn: glowing([0.0, 1.0, 0.0]),
                 ..object(4, at([0.25, 1.1, -3.35]), Some(Shape::Sphere { radius: 0.05 }))
             },
             ViewObject {
@@ -490,17 +496,17 @@ mod tests {
         (view, frame)
     }
 
-    /// Invisible by default (the user's rule; render.md 6): a shape without an `Appearance` (a collider only) draws
+    /// Invisible by default (the user's rule; render.md 6): an object without a `Renderer` (a collider only) draws
     /// nothing, at the simulated poses or the drawn ones, while a light still lights; a hand without one draws as its
     /// avatar's hand marker, not as its push sphere.
     #[test]
-    fn a_shape_without_an_appearance_draws_nothing_and_a_hand_still_does() {
+    fn a_collider_alone_draws_nothing_and_a_hand_still_does() {
         let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
         let (mut view, mut frame) = world(own, other);
         let collider =
-            ViewObject { appearance: None, ..object(9, at([2.0, 0.5, -2.0]), Some(Shape::Sphere { radius: 0.2 })) };
+            ViewObject { drawn: None, ..object(9, at([2.0, 0.5, -2.0]), Some(Shape::Sphere { radius: 0.2 })) };
         let lamp = ViewObject {
-            appearance: None,
+            drawn: None,
             light: Some(pe_seams::Light {
                 kind: pe_seams::LightKind::Point,
                 color: [1.0; 3],
@@ -511,7 +517,7 @@ mod tests {
         };
         let bare_hand = ViewObject {
             hand_of: Some((other, Hand::Left)),
-            appearance: None,
+            drawn: None,
             ..object(11, at([-0.25, 1.1, -3.35]), Some(Shape::Sphere { radius: 0.09 }))
         };
         for o in [collider, lamp, bare_hand] {
@@ -527,7 +533,7 @@ mod tests {
             assert_eq!(scene.lights.len(), 1, "but it lights");
             let hand = scene.items.iter().find(|it| it.id == ObjectId::from_u128(11)).expect("a hand still draws");
             assert_eq!((hand.shape, hand.appearance), hand_marker(&other), "as its avatar's hand marker");
-            assert!(drawn.contains(&ObjectId::from_u128(5)), "a shape with an appearance draws");
+            assert!(drawn.contains(&ObjectId::from_u128(5)), "an object with a renderer draws");
         }
     }
 
@@ -932,7 +938,7 @@ mod tests {
         let (mut view, mut frame) = world(own, other);
         let bare = |id: u128, who: MemberKey, hand: Hand, x: f64| ViewObject {
             hand_of: Some((who, hand)),
-            appearance: None,
+            drawn: None,
             // The view's push sphere: never what is drawn.
             ..object(id, at([x, 1.2, -1.0]), Some(Shape::Sphere { radius: 0.3 }))
         };
@@ -963,9 +969,9 @@ mod tests {
         let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
         let (mut view, mut frame) = world(own, other);
         let collider =
-            ViewObject { appearance: None, ..object(9, at([2.0, 0.5, -2.0]), Some(Shape::Sphere { radius: 0.2 })) };
+            ViewObject { drawn: None, ..object(9, at([2.0, 0.5, -2.0]), Some(Shape::Sphere { radius: 0.2 })) };
         let lamp = ViewObject {
-            appearance: None,
+            drawn: None,
             light: Some(pe_seams::Light {
                 kind: pe_seams::LightKind::Point,
                 color: [1.0; 3],
@@ -974,7 +980,7 @@ mod tests {
             }),
             ..object(10, at([0.0, 2.5, -2.0]), None)
         };
-        let group = ViewObject { appearance: None, radius: 0.0, ..object(11, at([3.0, 0.0, 0.0]), None) };
+        let group = ViewObject { drawn: None, radius: 0.0, ..object(11, at([3.0, 0.0, 0.0]), None) };
         for o in [collider, lamp, group] {
             let pose = WorldPose::of(&o);
             frame.objects.push(DrawnObject { id: o.id, pose, target: pose, cue: None });

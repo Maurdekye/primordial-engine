@@ -149,6 +149,7 @@ fn refusal_of(code: RefusalCode, message: &str, next: Option<&str>) -> Refusal {
 fn refused_outcome(snap: &WorldSnapshot, f: Refusal) -> Outcome {
     Outcome {
         diagnostics: Vec::new(),
+        notes: Vec::new(),
         dry_run: false,
         status: Status::Refused,
         repaired_at: None,
@@ -201,16 +202,13 @@ fn is_user(
 }
 
 /// The first of `ops` that would move the user (`is_user`, api.md 10.6): on an object of that set, a write, add or
-/// removal of its `Transform`, or of a `Body` or `Shape` (which move it through physics), a re-parent, or a delete
+/// removal of its `Transform`, or of a `Body` or `Collider` (which move it through physics), a re-parent, or a delete
 /// (pe-world destroys the whole subtree, so deleting an ancestor deletes the user too; world-model.md 7.5).
-fn moves_user(
-    snap: &WorldSnapshot,
-    ops: &[pe_world::edit::Op],
-    is_user: impl Fn(pe_core::ObjectId) -> bool,
-) -> Option<usize> {
+fn moves_user(ops: &[pe_world::edit::Op], is_user: impl Fn(pe_core::ObjectId) -> bool) -> Option<usize> {
+    use pe_world::components::ids;
     use pe_world::edit::{Op, Target};
-    let movers: Vec<_> =
-        ["Transform", "Body", "Shape"].iter().filter_map(|n| snap.component(n).map(|d| d.id())).collect();
+    // By id, so a component that goes, or is renamed, can't leave this rule without a word.
+    let movers = [pe_sim::ComponentId::TRANSFORM, ids::RIGID_BODY, ids::COLLIDER];
     let target = |op: &Op| match op {
         Op::SetField { id: Target::Existing(o), component, .. }
         | Op::RemoveRow { id: Target::Existing(o), component, .. }
@@ -613,9 +611,25 @@ impl<S: WorldSource + 'static> Api<S> {
         }
     }
 
+    /// What to use instead of an engine component's old name in a selector or a list of fields, and which of the two has
+    /// it. Read as a name nothing has, it would answer "no object has one".
+    fn old_name<'a>(
+        &self,
+        select: Option<&'a pe_seams::world_api::Selector>,
+        fields: impl Iterator<Item = &'a String>,
+    ) -> Option<(&'static str, &'static str)> {
+        let has = select.and_then(crate::names::old_in).map(|t| ("where", t));
+        let field = fields.map(|f| f.split('.').next().unwrap_or(f)).find(|t| crate::names::moved(t).is_some());
+        let (arg, t) = has.or(field.map(|t| ("fields", t)))?;
+        Some((arg, crate::names::Names::new(&self.src.latest()).moved(t)?))
+    }
+
     pub fn query(&self, c: &Caller, q: &Query) -> Result<QueryResult, ApiError> {
         if !c.scopes.contains(&Scope::Read) {
             return Err(forbidden("read the world"));
+        }
+        if let Some((arg, now)) = self.old_name(q.select.as_ref(), q.fields.iter().flatten()) {
+            return Err(ApiError::arg(arg, now));
         }
         let views = Views { src: &*self.src, me: self.src.head_of(c.member) };
         let (snap, offset) = pick(&views, q.at, q.cursor.as_ref())?;
@@ -651,6 +665,7 @@ impl<S: WorldSource + 'static> Api<S> {
         let lookup = |id: ObjectId| table.get(&id).cloned();
         let outcome_refused = |f: Box<pe_seams::world_api::Refusal>| Outcome {
             diagnostics: Vec::new(),
+            notes: Vec::new(),
             dry_run: opts.mode == Mode::DryRun,
             status: pe_seams::world_api::Status::Refused,
             repaired_at: None,
@@ -670,6 +685,23 @@ impl<S: WorldSource + 'static> Api<S> {
             scripts: Default::default(),
             corrected: false,
         };
+        for (i, op) in tx.ops.iter().enumerate() {
+            use pe_seams::world_api::Op;
+            let select = match op {
+                Op::Set { target, .. }
+                | Op::Add { target, .. }
+                | Op::Remove { target, .. }
+                | Op::Reparent { target, .. }
+                | Op::Duplicate { target, .. }
+                | Op::Delete { target } => target.select.as_ref(),
+                _ => None,
+            };
+            if let Some((_, now)) = self.old_name(select, [].iter()) {
+                let mut f = refusal_of(RefusalCode::Invalid, now, None);
+                f.op = Some(i as u32);
+                return Ok(outcome_refused(Box::new(f)));
+            }
+        }
         let r = resolve_tx(&view, &tx, &lookup);
         drop(table);
         let r = match r {
@@ -739,10 +771,12 @@ impl<S: WorldSource + 'static> Api<S> {
             Err(Unmapped::Refused(f)) => return Ok(outcome_refused(f)),
             Err(Unmapped::Failed(err)) => return Err(err),
         };
+        let mut e = e;
+        let said = std::mem::take(&mut e.notes);
         let mut o = self.submit(c, &snap, &r, e, opts)?;
         // A change that won't happen has no effect on the order to report, and makes no script local.
         if o.status != Status::Refused {
-            o.diagnostics = notes;
+            (o.diagnostics, o.notes) = (notes, said);
         }
         if let Some(told) = removal {
             if o.status != Status::Refused {
@@ -793,7 +827,7 @@ impl<S: WorldSource + 'static> Api<S> {
         if c.producer.kind == ProducerKind::Agent
             && let Some(i) = {
                 let head = self.src.head_of(c.member).map(pe_core::ObjectId::from);
-                moves_user(snap, &e.tx.ops, |o| is_user(snap, o, head, c.member.into()))
+                moves_user(&e.tx.ops, |o| is_user(snap, o, head, c.member.into()))
             }
             && !self.src.session().agents_move_user
         {
@@ -1000,6 +1034,7 @@ impl<S: WorldSource + 'static> Api<S> {
                                     op_of: owner.op_of.to_vec(),
                                     undo: false,
                                     replaced: vec![],
+                                    notes: vec![],
                                 };
                                 map_refusal(snap, &e, *op, reason)
                             }
@@ -1232,7 +1267,7 @@ impl<S: WorldSource + 'static> Api<S> {
             count: u64::from(n),
             op_of: vec![],
         };
-        let e = WorldEdit { tx, blobs: vec![], op_of: (0..n).collect(), undo: true, replaced: vec![] };
+        let e = WorldEdit { tx, blobs: vec![], op_of: (0..n).collect(), undo: true, replaced: vec![], notes: vec![] };
         self.submit(c, &self.src.latest(), &r, e, opts)
     }
 
@@ -1254,6 +1289,9 @@ impl<S: WorldSource + 'static> Api<S> {
     pub fn watch(&self, c: &Caller, f: &Filter, cursor: Option<&Cursor>, wait: Duration) -> Result<Changes, ApiError> {
         if !c.scopes.contains(&Scope::Read) {
             return Err(forbidden("read the world"));
+        }
+        if let Some((arg, now)) = self.old_name(f.select.as_ref(), f.fields.iter()) {
+            return Err(ApiError::arg(arg, now));
         }
         if f.motion.is_some() {
             return Err(ApiError::arg("motion", "Sampled motion isn't available yet; query the poses instead."));
@@ -2026,6 +2064,10 @@ mod tests {
         assert_eq!(code(&c, move_hand, &dry), refused(0));
         let body = json!([{"op": "add", "id": "/Table", "component": "Body", "fields": {"friction": 0.5}}]);
         assert_eq!(code(&c, body, &dry), refused(0));
+        let solid = json!([{"op": "add", "id": "/Table", "component": "Collider"}]);
+        assert_eq!(code(&c, solid, &dry), refused(0));
+        let drawn = json!([{"op": "add", "id": "/Table", "component": "Renderer"}]);
+        assert_eq!(code(&c, drawn, &dry).0, Status::Accepted, "how they look isn't where they are");
         assert_eq!(code(&c, json!([{"op": "delete", "id": "/Table"}]), &dry), refused(0));
         assert_eq!(code(&c, json!([{"op": "delete", "id": "/Table/Lamp"}]), &dry), refused(0));
         // A revert that would delete the head goes through the same check.
@@ -2640,7 +2682,8 @@ mod tests {
             ops: vec![set],
             blobs: vec![],
         };
-        let e = crate::edit::WorldEdit { tx, blobs: vec![], op_of: vec![0], undo: false, replaced: vec![] };
+        let e =
+            crate::edit::WorldEdit { tx, blobs: vec![], op_of: vec![0], undo: false, replaced: vec![], notes: vec![] };
         let none = pe_seams::Version { entry: pe_core::EntryRef(Hash::ZERO), op: 0 };
         let stale = pe_seams::Reason::Stale { precondition: OWN_CHECK, current: none, winner: none.entry };
         let f = crate::outcome::map_refusal(&snap, &e, Some(0), &stale);
@@ -3707,6 +3750,49 @@ mod tests {
 
     fn tx(ops: serde_json::Value) -> Transaction {
         serde_json::from_value(json!({ "label": "t", "ops": ops })).unwrap()
+    }
+
+    /// An engine component's old name is never read as one nothing has: a query, a selector and a write each say what to
+    /// use instead. `schema` does too.
+    #[test]
+    fn an_old_component_name_is_answered_with_the_new_one() {
+        let a = api();
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let has = |t: &str| {
+            Selector::All(vec![Selector::Under(pe_seams::world_api::ObjRef("/Table".into())), Selector::Has(t.into())])
+        };
+        for (q, arg, says) in [
+            (Query { select: Some(has("Shape")), ..Default::default() }, "where", "Collider for what's solid"),
+            (Query { fields: Some(vec!["Appearance.base".into()]), ..Default::default() }, "fields", "now Standard"),
+        ] {
+            let e = a.query(&c, &q).unwrap_err();
+            assert_eq!(e.field.as_deref(), Some(arg));
+            assert!(e.message.contains(says), "{}", e.message);
+        }
+        assert!(a.query(&c, &Query { select: Some(has("Collider")), ..Default::default() }).is_ok());
+        for op in [
+            json!({"op": "set", "id": "/Table", "field": "Shape.size", "value": [1, 1, 1]}),
+            json!({"op": "delete", "where": {"has": "Shape"}, "max": 5}),
+            json!({"op": "add", "id": "/Table", "component": "Shape@engine"}),
+        ] {
+            let f = a.apply(&c, tx(json!([op])), &dry).unwrap().refusal.expect("refused");
+            assert_eq!(f.code, RefusalCode::Invalid);
+            assert!(f.message.contains("Collider for what's solid"), "{}", f.message);
+        }
+        let q = pe_seams::world_api::SchemaQuery { type_name: Some("Picture".into()), ..Default::default() };
+        assert!(a.schema(&c, &q).unwrap_err().message.contains("Renderer with a flat mesh"));
+    }
+
+    /// An applied change's notes reach its outcome.
+    #[test]
+    fn an_outcome_carries_the_change_s_notes() {
+        let a = api();
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let wall = json!([{"op": "create", "parent": "/Table", "name": "Wall", "components": {"Collider": {}}}]);
+        let o = a.apply(&c, tx(wall), &dry).unwrap();
+        assert_eq!((o.status, o.notes.len()), (Status::Accepted, 1), "{o:?}");
     }
 
     #[test]

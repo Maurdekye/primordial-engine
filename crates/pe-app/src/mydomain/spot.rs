@@ -9,7 +9,8 @@
 //!   the player rebuilds the home. At a point, every surface over it is listed from the bottom up. The object can stand
 //!   on the lowest one that faces up, is static, and has nothing over it, or a ceiling (a surface facing down) at least
 //!   [`HEADROOM`] up, so a player can get to it. A next surface that also faces up means the point is inside something:
-//!   a terrace's hollow shell, a box, or under the pond's water, which is no ground itself (it has no body).
+//!   a terrace's hollow shell, a box, or under the pond's water, which is no ground itself (it has no body). It is
+//!   colliders that are read; an object only drawn is kept clear of, unless it's a mesh.
 //! - **A place is refused** when the ground under the footprint isn't one level within [`LEVEL`] (a ledge, a stair, a
 //!   plot's edge), when the object would come within [`WALL_GAP`] of static geometry or [`GAP`] of another object, or
 //!   when it would stand within [`ARRIVAL_CLEAR`] of where players arrive.
@@ -24,7 +25,9 @@ use glam::{DVec2, DVec3};
 use pe_seams::{ObjectId, Pos};
 use pe_sim::transform::rotate;
 use pe_sim::{Component, ComponentId, SimStore, WorldTransform};
-use pe_world::components::{BlobRef, Body, Shape, body_kind, engine_registry, ids, shape_kind};
+use pe_world::components::{
+    BlobRef, Collider, Renderer, RigidBody, body_kind, engine_registry, ids, outline, shape_kind,
+};
 use pe_world::content::Content;
 use pe_world::preset::home::{HOME_SIDE, floor_top};
 
@@ -229,23 +232,30 @@ impl Scene {
             if !made {
                 continue;
             }
-            for (c, b) in it.rows.iter().filter(|(c, _)| [ComponentId::TRANSFORM, ids::SHAPE, Body::ID].contains(c)) {
+            let read = [ComponentId::TRANSFORM, ids::COLLIDER, ids::RENDERER, RigidBody::ID];
+            for (c, b) in it.rows.iter().filter(|(c, _)| read.contains(c)) {
                 let _ = store.insert_raw(*c, id(i), b);
             }
         }
         // Whether each item stands still: its own body's word, else its parent's; `None` with no body over it.
         let mut fixed: Vec<Option<bool>> = Vec::with_capacity(content.items.len());
         for (i, it) in content.items.iter().enumerate() {
-            let body = store.get::<Body>(id(i)).map(|b| b.kind == body_kind::STATIC);
+            let body = store.get::<RigidBody>(id(i)).filter(|b| b.active != 0).map(|b| b.kind == body_kind::STATIC);
             fixed.push(body.or_else(|| it.parent.and_then(|p| fixed.get(p as usize).copied().flatten())));
         }
         for (i, fixed) in fixed.iter().enumerate() {
-            let (Some(shape), Some(t)) = (store.get::<Shape>(id(i)).copied(), store.world_transform(id(i))) else {
+            let Some(t) = store.world_transform(id(i)) else {
                 s.bounds.push(None);
                 continue;
             };
             let (from, runs, others) = (s.tris.len(), s.runs.len(), s.others.len());
-            s.add(content, &shape, &t, *fixed);
+            if let Some(c) = store.get::<Collider>(id(i)).filter(|c| c.active != 0) {
+                s.add(content, c, &t, *fixed);
+            } else if let Some(o) = outline(store.get::<Renderer>(id(i)), None).filter(|o| o.0 != shape_kind::MESH) {
+                // Drawn alone, so nothing stands on it, but nothing goes into it either. A mesh is left out: its bounds
+                // may hold a whole room, and what's solid of it is a collider's.
+                s.keep_clear(o, &t);
+            }
             s.end_run(from);
             let run = s.runs.get(runs).map(|r| (r.0, r.1));
             let bounds = run.or_else(|| s.others.get(others).copied());
@@ -262,7 +272,15 @@ impl Scene {
         }
     }
 
-    fn add(&mut self, content: &Content, shape: &Shape, t: &WorldTransform, fixed: Option<bool>) {
+    /// The bounds of a shape no kept object may come near, of which nothing more is known.
+    fn keep_clear(&mut self, shape: (u32, [f32; 3]), t: &WorldTransform) {
+        let (c, e) = (DVec3::from_array((t.pos - Pos::ORIGIN).0), shape_extent(shape, t));
+        if (c - e).is_finite() && (c + e).is_finite() {
+            self.others.push((c - e, c + e));
+        }
+    }
+
+    fn add(&mut self, content: &Content, shape: &Collider, t: &WorldTransform, fixed: Option<bool>) {
         let at = (t.pos - Pos::ORIGIN).0;
         if !(at.iter().all(|v| v.is_finite()) && t.scale.iter().chain(&t.rot).all(|v| v.is_finite())) {
             return;
@@ -286,12 +304,7 @@ impl Scene {
                 }
                 push_box(&mut self.tris, |p| place(p * half));
             }
-            _ => {
-                let (c, e) = (DVec3::from_array(at), shape_extent(shape, t));
-                if (c - e).is_finite() && (c + e).is_finite() {
-                    self.others.push((c - e, c + e));
-                }
-            }
+            _ => self.keep_clear((shape.kind, shape.size), t),
         }
         if turned {
             self.tris[from..].iter_mut().for_each(|t| t.p.swap(1, 2));

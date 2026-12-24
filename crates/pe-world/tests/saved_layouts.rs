@@ -8,9 +8,10 @@
 //! table names it.
 
 use pe_sim::ComponentId;
+use pe_world::components::old::picture_flags;
 use pe_world::components::{
-    BlobRef, BuiltinMesh, Sound, blend, body_kind, file_kind, ids, light_kind, picture_flags, playlist_flags,
-    shape_kind, sound_flags, sound_gen, sound_kind, standard_flags,
+    BuiltinMesh, Sound, blend, body_kind, file_kind, ids, light_kind, playlist_flags, shape_kind, sound_flags,
+    sound_gen, sound_kind, standard_flags,
 };
 use pe_world::content::{Content, ContentError, MAGIC};
 use pe_world::preset::home::{home_on, starter};
@@ -46,8 +47,8 @@ fn a_saved_component_never_changes_its_layout() {
     assert!(changed.is_empty(), "saved components changed under their ids: {changed:#?}");
 }
 
-/// Every engine id has a place: saved (and then frozen), session-only, reserved or retired, and
-/// only one of them. A component missing from `saved` would be left out of every home without a word.
+/// Every engine id has a place: saved (and then frozen, also when only older saves hold it), session-only, reserved or
+/// retired, and only one of them. A component missing from `saved` would be left out of every home without a word.
 #[test]
 fn every_engine_id_is_accounted_for_once() {
     let mut all: Vec<ComponentId> = saved().iter().map(|d| d.id()).collect();
@@ -80,10 +81,10 @@ fn a_numbered_value_keeps_its_meaning() {
     assert_eq!([picture_flags::BOTH_SIDES, playlist_flags::RANDOM_START], [1, 1]);
     assert_eq!([blend::SOLID, blend::CUTOUT, blend::BLENDED], [0, 1, 2]);
     assert_eq!([standard_flags::GREEN_DOWN, standard_flags::SHARP, standard_flags::CLAMP], [1, 2, 4]);
-    // A built-in mesh is saved as the reference of its name's bytes.
-    let meshes = [BuiltinMesh::Box, BuiltinMesh::Sphere, BuiltinMesh::Capsule, BuiltinMesh::Flat];
-    let names: [&[u8]; 4] = [b"pe.mesh.box", b"pe.mesh.sphere", b"pe.mesh.capsule", b"pe.mesh.flat"];
-    assert_eq!(meshes.map(BuiltinMesh::blob), names.map(BlobRef::of));
+    let meshes =
+        [BuiltinMesh::Box, BuiltinMesh::Sphere, BuiltinMesh::Capsule, BuiltinMesh::Flat].map(BuiltinMesh::blob);
+    let names = [&b"pe.mesh.box"[..], b"pe.mesh.sphere", b"pe.mesh.capsule", b"pe.mesh.flat"];
+    assert_eq!(meshes, names.map(pe_world::BlobRef::of), "a built-in mesh is named by these bytes for good");
 }
 
 /// The highest values v0.2.0's edits let a saved sound hold. A lower cap would refuse a home that holds one, whole.
@@ -101,7 +102,8 @@ fn a_home_v0_2_0_saved_still_opens() {
     let c = Content::decode(bytes).expect("content format 1 is read for good");
     assert_eq!((c.items.len(), c.tops().count(), c.blobs.len()), (336, 11, 197), "every object and blob is there");
     let line = pe_world::preset::genesis_line(b"a home's record");
-    home_on(line, 5, pe_world::BlobStore::default(), pe_core::Pos::ORIGIN, &c).expect("and the home opens");
+    let h = home_on(line, 5, pe_world::BlobStore::default(), pe_core::Pos::ORIGIN, &c).expect("and the home opens");
+    assert!(h.left.whole() && c.corrected == 0, "whole, as it was");
     assert_eq!(Content::decode(&c.encode()).as_ref(), Ok(&c), "and it is the same home in the current format");
 }
 
@@ -136,14 +138,14 @@ fn content_in_another_layout_is_refused_by_name() {
     let bytes = c.encode();
     let (_, t) = table(&bytes);
     assert_eq!(with_table(&bytes, &t), bytes);
-    assert!(t.is_sorted_by(|a, b| a.0 < b.0) && t.iter().any(|e| e.0 == ids::SHAPE.0));
+    assert!(t.is_sorted_by(|a, b| a.0 < b.0) && t.iter().any(|e| e.0 == ids::COLLIDER.0));
     let refused = |t: &[(u128, u64)]| Content::decode(&with_table(&bytes, t)).unwrap_err();
     let mut other = t.clone();
-    let i = t.iter().position(|e| e.0 == ids::SHAPE.0).unwrap();
+    let i = t.iter().position(|e| e.0 == ids::COLLIDER.0).unwrap();
     other[i].1 ^= 1;
     let e = refused(&other);
-    assert_eq!(e, ContentError::Layout("Shape"));
-    assert!(e.other_build() && e.to_string().contains("Shape"), "{e}");
+    assert_eq!(e, ContentError::Layout("Collider"));
+    assert!(e.other_build() && e.to_string().contains("Collider"), "{e}");
     let mut unknown = t.clone();
     unknown.push((ids::LAST.0 + 1000, 7));
     let e = refused(&unknown);
@@ -217,5 +219,6 @@ fn an_object_file_v0_3_0_saved_still_opens() {
         "every part is there, with its hull and its name"
     );
     let line = pe_world::preset::genesis_line(b"a home's record");
-    home_on(line, 5, pe_world::BlobStore::default(), pe_core::Pos::ORIGIN, &c).expect("and the home opens");
+    let h = home_on(line, 5, pe_world::BlobStore::default(), pe_core::Pos::ORIGIN, &c).expect("and the home opens");
+    assert!(h.left.whole() && c.corrected == 0, "whole, as it was");
 }

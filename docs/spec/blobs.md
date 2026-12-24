@@ -45,7 +45,7 @@ push. Push from the author may come later, once measured.
 
 ## 2a. Files: a manifest and its chunks
 
-A file in the world (world-model.md 3.2, `File`, `Picture` and a clip's `Sound`) is a **manifest**, a blob naming its
+A file in the world (world-model.md 3.2, `File`, a clip's `Sound`, a `Playlist` and a material's maps) is a **manifest**, a blob naming its
 **chunks**, each an ordinary blob (`pe_blobs::file`; @ticket:primordial-engine/in-world-file-sharing-with-files-shown-as-icons-i):
 
 `"PEF1" ‖ length u64 little-endian ‖ each chunk's hash, 32 bytes`

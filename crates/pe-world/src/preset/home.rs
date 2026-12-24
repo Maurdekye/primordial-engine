@@ -26,8 +26,8 @@ use pe_core::{Frame, LineId, MemberKey, ObjectId, Pos};
 use pe_sim::{Component, Transform};
 
 use super::{BOX_HALF, CAPSULE_HALF, CAPSULE_R, HEAVY, HEAVY_FRICTION, SPHERE_R, STACK_GAP, STACK_HALF, plane_names};
-use super::{colour, draft_in, dynamic_body, dynamic_body_with, name, row, static_box, template_shape};
-use crate::components::{Light, Shape, Starter, light_kind, shape_kind, starter_key};
+use super::{draft_in, moving, name, row, static_box, template_body, thing, with};
+use crate::components::{Light, RigidBody, Starter, light_kind, shape_kind, starter_key};
 use crate::content::{Builder, Content, ContentError, Placed};
 use crate::edit::{Actor, Op, Target, Transaction};
 use crate::world::{BlobStore, World, perm};
@@ -134,8 +134,8 @@ pub const FLOOR_UNDER: f64 = 0.3;
 pub fn has_ground(content: &Content) -> bool {
     content.items.iter().any(|it| {
         it.rows.iter().any(|(c, bytes)| {
-            *c == crate::components::Body::ID
-                && bytemuck::try_from_bytes::<crate::components::Body>(bytes)
+            *c == RigidBody::ID
+                && bytemuck::try_from_bytes::<RigidBody>(bytes)
                     .is_ok_and(|b| b.kind == crate::components::body_kind::STATIC)
         })
     })
@@ -162,8 +162,7 @@ fn scenery(blobs: &BlobStore, origin: Pos, top: f64, ground: f64) -> Transaction
     let half = (HOME_SIDE / 2.0) as f32;
     let floor_at = origin.checked_add(pe_core::Offset([0.0, top - 0.5, 0.0])).expect("the home's floor fits");
     let mut floor = vec![row(Transform::at(floor_at)), name(blobs, &mut used, names::FLOOR)];
-    floor.push(colour([0.42, 0.46, 0.44]));
-    floor.extend(static_box([half, 0.5, half]));
+    floor.extend(static_box([half, 0.5, half], [0.42, 0.46, 0.44]));
     let lamp_at = origin.checked_add(pe_core::Offset([0.0, ground + 3.0, 0.0])).expect("the home's lamp fits");
     let lamp =
         Light { kind: light_kind::POINT, intensity: 80.0, range: 16.0, color: [1.0, 0.95, 0.85], ..Light::default() };
@@ -200,52 +199,30 @@ pub fn starter() -> Content {
     ];
     let mut x = -2.0 * STARTER_STEP;
     for (label, up, rgb, kind, size) in singles {
-        let rows = [
-            row(Transform::local([x, up, STARTER_ROW_Z])),
-            colour(rgb),
-            dynamic_body(),
-            template_shape(kind, size),
-            starter_row(label),
-        ];
-        b.top(&rows, label);
+        let rows = vec![row(Transform::local([x, up, STARTER_ROW_Z])), starter_row(label)];
+        b.top(&with(rows, thing(kind, size, rgb, template_body())), label);
         x += STARTER_STEP;
     }
     let stack = b.top(&[row(Transform::local([x, 0.0, STARTER_ROW_Z])), starter_row(n::STACK)], n::STACK);
     let side = 2.0 * f64::from(STACK_HALF) + STACK_GAP;
     for k in 0..n::STACK_BOXES {
-        let rows = [
-            row(Transform::local([0.0, f64::from(STACK_HALF) + STACK_GAP + k as f64 * side, 0.0])),
-            colour([0.95, 0.6, 0.15]),
-            dynamic_body(),
-            template_shape(shape_kind::BOX, [STACK_HALF; 3]),
-        ];
+        let rows = vec![row(Transform::local([0.0, f64::from(STACK_HALF) + STACK_GAP + k as f64 * side, 0.0]))];
+        let rows = with(rows, thing(shape_kind::BOX, [STACK_HALF; 3], [0.95, 0.6, 0.15], template_body()));
         b.child(stack, &rows, &format!("{}{}", n::STACK_BOX_PREFIX, k + 1));
     }
     x += STARTER_STEP;
     for (label, half, density, rgb) in HEAVY {
         x += f64::from(half[0]);
-        let rows = [
-            row(Transform::local([x, f64::from(half[1]), STARTER_ROW_Z])),
-            colour(rgb),
-            dynamic_body_with(HEAVY_FRICTION),
-            row(Shape { kind: shape_kind::BOX, density, size: half, ..Shape::default() }),
-            starter_row(label),
-        ];
-        b.top(&rows, label);
+        let rows = vec![row(Transform::local([x, f64::from(half[1]), STARTER_ROW_Z])), starter_row(label)];
+        b.top(&with(rows, thing(shape_kind::BOX, half, rgb, moving(HEAVY_FRICTION, density))), label);
         x += f64::from(half[0]) + STARTER_STEP;
     }
     // The artifacts, from the row's near end outwards: a box each, which pe-app knows by its name.
     let mut x = -2.0 * STARTER_STEP;
     for (label, half, rgb) in ARTIFACTS {
         x -= STARTER_STEP;
-        let rows = [
-            row(Transform::local([x, f64::from(half[1]), STARTER_ROW_Z])),
-            colour(rgb),
-            dynamic_body(),
-            template_shape(shape_kind::BOX, half),
-            starter_row(label),
-        ];
-        b.top(&rows, label);
+        let rows = vec![row(Transform::local([x, f64::from(half[1]), STARTER_ROW_Z])), starter_row(label)];
+        b.top(&with(rows, thing(shape_kind::BOX, half, rgb, template_body())), label);
     }
     // The pool table, on a spot of its own ahead of the row (@domain-eng).
     super::pool::pool_table(&mut b, POOL_TABLE_AT, &[starter_row(super::pool::names::ROOT)]);

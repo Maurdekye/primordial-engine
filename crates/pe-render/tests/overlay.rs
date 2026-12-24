@@ -55,6 +55,7 @@ fn item(id: u128, pos: Pos, shape: Shape, color: [f32; 3]) -> DrawItem {
         radius,
         outline: None,
         ghost: None,
+        shadows: true,
     }
 }
 
@@ -529,7 +530,7 @@ fn everything_of_the_world_is_blurred_behind_a_page() {
     let ghost = DrawItem { ghost: Some((ball(0.5).pose, 0.9)), ..ball(-0.5) };
     let shows = Shows::Picture { file: BlobRef(Hash([1; 32])), both_sides: false };
     let picture = FaceItem {
-        face: Arc::new(Face { shows, size: [1.0; 2], lift: 0.0, take: None, by: MemberKey([0; 32]) }),
+        face: Arc::new(Face { shows, size: [1.0; 2], lift: 0.0, by: MemberKey([0; 32]) }),
         pose: WorldPose { pos: at([0.0, 0.0, -3.0]), rot: DQuat::IDENTITY },
         size: [1.0; 2],
         front: false,

@@ -1502,7 +1502,8 @@ the user's rulings, 11-27; @coordinator-opus).
     what was added to the file, by another instance too; a file that was replaced is read whole again.
   - **Homes in one piece** (content format 2, as test builds before v0.3.0 wrote them, with older saves up to `.5` and
     `.opened`) are read, and written as a growing file at the next save. Those builds refuse a growing one as a later
-    version's.
+    version's. **A growing file of another version's**, v0.3.0's or a build's between two releases, is read and written anew
+    too, never added to.
 - **Damage and recovery.** A file that doesn't open at all gives way to the newest older one that does, and is kept beside
   it as
   `home.bin.damaged-<unix seconds>`. A missing `home.bin` with an older save that decodes is a recovery too, not
@@ -1918,9 +1919,16 @@ name), one of the built-ins, as the Index is, so it is taken out or added to My 
   is left out here, and the result line says how many were.
 - **Import** works the collider out once, on this machine, and inserts one object in front of the player, as Take out
   does, in the home or any domain they may edit. If they travel or leave before it is ready, nothing is inserted
-  anywhere, and the panel says so. It is an ordinary physics object. Its hulls ride inside the change
-  (world-model.md 3.4), so every member has them without a fetch, and it is drawn as those hulls until the visual mesh
-  lands (`look::MeshStore` gives the renderer a hull's surface). A domain whose blob-shapes setting is off
+  anywhere, and the panel says so. It is an ordinary physics object: the top one has the `Body`, a child per hull has a
+  `Collider`, and a child per material of the file has a `Renderer`, `Material` and `Standard`, with the file's own
+  surface as a display mesh (render.md 6) placed at its middle. The hulls ride inside the change (world-model.md 3.4), so
+  every member has them without a fetch; the drawn meshes, at most 64 MiB together, are fetched, and nobody waits for
+  them. More than 64 materials are asked about first, and triangles past the first 1,024 materials get the last of
+  those: one change has to hold them all. A surface of more than 2 million triangles or 64 MiB isn't made: the object then
+  looks like its collider, and the card or the result line says so. Colours, opacity, glow, roughness and metalness come
+  from the `.mtl` files the `.obj` names, if they are in an allowed folder; its pictures aren't brought in yet. A name in a
+  file is a stranger's, so it is judged before anything looks it up (`folders::beside`): only a file beside the `.obj` or
+  below its folder, never a drive or a server. A domain whose blob-shapes setting is off
   (world-model.md 6.6) keeps the object but builds no body for it.
 - **Save an object** (the user's answer, 2026-12-21): on the first screen or in an allowed folder; the player then points
   at an object and clicks it. The whole top-level object is written as a new `.peobject` file there, or in the Gnosarium
@@ -2560,7 +2568,7 @@ as a new device / object automstically"). `crate::media` makes the object:
 | The file | Its object |
 |---|---|
 | A sound this build decodes (WAV, FLAC, MP3, Ogg Vorbis; AAC in M4A with the `aac` feature, which the kits have) | A card with play, pause and restart on it, a `Sound` and a `Playback` that already runs |
-| A picture (PNG, JPEG, WebP, a GIF's first frame) | A board of its shape, its longer side 0.6 m, with a `Picture` on it, turned as its camera said |
+| A picture (PNG, JPEG, WebP, a GIF's first frame) | A board of its shape, its longer side 0.6 m, and on its front a flat child whose material shows the file (`Standard.color_map`), turned as its camera said. The board carries the `File`, its card off |
 | Anything else | A card: a drawing of its kind, its name, its size |
 
 - **Bringing one in:** the Archive (`crate::archive`) lists every file in the folders the player allowed; one that is neither an

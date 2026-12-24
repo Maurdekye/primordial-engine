@@ -665,7 +665,7 @@ pub(crate) mod tests {
     const BY: pe_seams::MemberKey = pe_seams::MemberKey([4; 32]);
 
     fn face(shows: Shows) -> Face {
-        Face { shows, size: [0.6, 0.2], lift: 0.0, take: None, by: BY }
+        Face { shows, size: [0.6, 0.2], lift: 0.0, by: BY }
     }
 
     /// Asks as the renderer does, every few milliseconds, until `done` likes what is drawn, at most `side` a side.

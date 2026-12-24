@@ -16,7 +16,7 @@ use pe_seams::{
     Replica, RunnerIdentity, SignedEntry, Stage, Version, VoidedWhy,
 };
 use pe_sim::{Component, ComponentId, SimStore, Transform};
-use pe_world::components::{Body, BodyState, Shape, body_kind, shape_kind};
+use pe_world::components::{BodyState, Collider, RigidBody, body_kind, shape_kind};
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::script::tag_desc;
 use pe_world::{BlobRef, BlobStore, Claim, GENESIS, World, perm};
@@ -102,14 +102,32 @@ fn floor_and_ball() -> World {
     w.set_member(keys().key(0), perm::EDITOR);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
-    w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
-    let floor = Shape { kind: shape_kind::BOX, density: 500.0, size: [10.0, 0.5, 10.0], ..Shape::default() };
+    w.insert(oid(1), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("floor body");
+    let floor = Collider {
+        kind: shape_kind::BOX,
+        density: 500.0,
+        own_density: 1,
+        size: [10.0, 0.5, 10.0],
+        ..Collider::default()
+    };
     w.insert(oid(1), floor).expect("floor shape");
     w.create(oid(BALL), None, MemberKey([1; 32]), GENESIS).expect("ball");
     w.insert(oid(BALL), Transform::at(pos(0.0, 1.0, 0.0))).expect("ball transform");
-    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+    let body = RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        gravity_scale: 1.0,
+        may_sleep: 1,
+        ..RigidBody::STATIC_DEFAULT
+    };
     w.insert(oid(BALL), body).expect("ball body");
-    let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+    let ball = Collider {
+        kind: shape_kind::SPHERE,
+        density: 800.0,
+        own_density: 1,
+        size: [0.1, 0.0, 0.0],
+        ..Collider::default()
+    };
     w.insert(oid(BALL), ball).expect("ball shape");
     w
 }
@@ -296,16 +314,23 @@ fn a_rollback_replays_the_scripts_to_the_same_roots_and_carries_each_effect_once
     let keys = keys();
     let mut b = EntryBuilder::new(&keys, 0);
     let drop_at = |x: f64| {
-        let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, ..Body::default() };
-        let shape = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+        let body =
+            RigidBody { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, ..RigidBody::STATIC_DEFAULT };
+        let shape = Collider {
+            kind: shape_kind::SPHERE,
+            density: 800.0,
+            own_density: 1,
+            size: [0.1, 0.0, 0.0],
+            ..Collider::default()
+        };
         let rows = vec![
             Row {
                 component: Transform::ID,
                 instance: 0,
                 bytes: bytemuck::bytes_of(&Transform::at(pos(x, 1.0, 0.0))).to_vec(),
             },
-            Row { component: Body::ID, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() },
-            Row { component: Shape::ID, instance: 0, bytes: bytemuck::bytes_of(&shape).to_vec() },
+            Row { component: RigidBody::ID, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() },
+            Row { component: Collider::ID, instance: 0, bytes: bytemuck::bytes_of(&shape).to_vec() },
         ];
         vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]
     };
@@ -477,8 +502,14 @@ fn a_script_moving_a_parent_without_a_body_carries_the_bodies_beneath_it() {
     w.insert(oid(PARENT), Transform::at(pos(0.0, 0.0, 0.0))).expect("its transform");
     w.create(oid(PLATFORM), Some(oid(PARENT)), MemberKey([1; 32]), GENESIS).expect("a platform");
     w.insert(oid(PLATFORM), Transform::at(pos(3.0, 2.0, 0.0))).expect("its transform");
-    w.insert(oid(PLATFORM), Body { friction: 0.6, ..Body::default() }).expect("a static body");
-    let slab = Shape { kind: shape_kind::BOX, density: 500.0, size: [1.0, 0.1, 1.0], ..Shape::default() };
+    w.insert(oid(PLATFORM), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("a static body");
+    let slab = Collider {
+        kind: shape_kind::BOX,
+        density: 500.0,
+        own_density: 1,
+        size: [1.0, 0.1, 1.0],
+        ..Collider::default()
+    };
     w.insert(oid(PLATFORM), slab).expect("its shape");
     let keys = keys();
     let mut b = EntryBuilder::new(&keys, 0);
@@ -1924,11 +1955,22 @@ mod lamp {
             world.set_member(keys.key(0), perm::EDITOR);
             world.create(oid(BALL), None, MemberKey([1; 32]), GENESIS).unwrap();
             world.insert(oid(BALL), Transform::at(pos(0.0, 1.0, 0.0))).unwrap();
-            world.insert(oid(BALL), Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() }).unwrap();
             world
                 .insert(
                     oid(BALL),
-                    Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() },
+                    RigidBody { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..RigidBody::STATIC_DEFAULT },
+                )
+                .unwrap();
+            world
+                .insert(
+                    oid(BALL),
+                    Collider {
+                        kind: shape_kind::SPHERE,
+                        density: 800.0,
+                        own_density: 1,
+                        size: [0.1, 0.0, 0.0],
+                        ..Collider::default()
+                    },
                 )
                 .unwrap();
             let mut author = EntryBuilder::on_line(&keys, 0, line);
@@ -2954,14 +2996,21 @@ fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_no
     applied(&world.apply_edit(Frame(0), &commit(&mut EntryBuilder::new(&keys, 0), 0)).0);
     assert_eq!(world.end_frame(Frame(0)).activated.len(), 1, "the one member is its quorum");
     // Light enough for a push within its budget to throw it up, and a box, so that it lies still after.
-    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
-    let shape = Shape { kind: shape_kind::BOX, density: 100.0, size: [0.1; 3], ..Shape::default() };
+    let body = RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        gravity_scale: 1.0,
+        may_sleep: 1,
+        ..RigidBody::STATIC_DEFAULT
+    };
+    let shape =
+        Collider { kind: shape_kind::BOX, density: 100.0, own_density: 1, size: [0.1; 3], ..Collider::default() };
     world.insert(oid(BALL), shape).expect("a box");
     let at = Transform::at(pos(1.0, 0.6, 0.0));
     let rows = vec![
         Row { component: Transform::ID, instance: 0, bytes: bytemuck::bytes_of(&at).to_vec() },
-        Row { component: Body::ID, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() },
-        Row { component: Shape::ID, instance: 0, bytes: bytemuck::bytes_of(&shape).to_vec() },
+        Row { component: RigidBody::ID, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() },
+        Row { component: Collider::ID, instance: 0, bytes: bytemuck::bytes_of(&shape).to_vec() },
     ];
     let made = edit(&mut b, 20, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]);
     let push = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 1.5, 0.0], at: None };
@@ -3099,9 +3148,16 @@ enum Script {
 }
 
 /// `n` boxes at rest on [`floor_and_ball`]'s floor, ids from 1000, clear of the ball; what each of them is.
-fn resting_boxes(world: &mut World, n: usize) -> (Body, Shape) {
-    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
-    let cube = Shape { kind: shape_kind::BOX, density: 500.0, size: [0.1; 3], ..Shape::default() };
+fn resting_boxes(world: &mut World, n: usize) -> (RigidBody, Collider) {
+    let body = RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        gravity_scale: 1.0,
+        may_sleep: 1,
+        ..RigidBody::STATIC_DEFAULT
+    };
+    let cube =
+        Collider { kind: shape_kind::BOX, density: 500.0, own_density: 1, size: [0.1; 3], ..Collider::default() };
     let places = (0..19 * 19).map(|i| (f64::from(i % 19) - 9.0, f64::from(i / 19) - 9.0));
     for (i, (x, z)) in places.filter(|(x, z)| x.abs() + z.abs() > 3.0).take(n).enumerate() {
         let id = oid(1000 + i as u128);
@@ -3151,8 +3207,8 @@ fn the_rows_scripts_read_cost_what_moves_however_many_bodies_rest() {
                         instance: 0,
                         bytes: bytemuck::bytes_of(&Transform::at(pos(1.0, 0.3, 0.0))).to_vec(),
                     },
-                    Row { component: Body::ID, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() },
-                    Row { component: Shape::ID, instance: 0, bytes: bytemuck::bytes_of(&cube).to_vec() },
+                    Row { component: RigidBody::ID, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() },
+                    Row { component: Collider::ID, instance: 0, bytes: bytemuck::bytes_of(&cube).to_vec() },
                 ];
                 s.add(edit(&mut b, at, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]));
                 s.add(edit(&mut b, at + 2, vec![Op::Delete { id: Target::Existing(oid(1000)) }]));
@@ -3335,20 +3391,35 @@ fn a_body_that_came_and_went_in_a_re_run_leaves_no_row() {
     applied(&world.apply_edit(Frame(0), &commit(&mut a, 0)).0);
     assert_eq!(world.end_frame(Frame(0)).activated.len(), 1, "its one member is the quorum");
     world.set_member(keys.key(1), perm::EDITOR);
-    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
-    let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+    let body = RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        gravity_scale: 1.0,
+        may_sleep: 1,
+        ..RigidBody::STATIC_DEFAULT
+    };
+    let ball = Collider {
+        kind: shape_kind::SPHERE,
+        density: 800.0,
+        own_density: 1,
+        size: [0.1, 0.0, 0.0],
+        ..Collider::default()
+    };
     let on = Target::Existing(thing);
     let set = |component: ComponentId, bytes: &[u8]| Op::SetRow {
         id: on,
         row: Row { component, instance: 0, bytes: bytes.to_vec() },
     };
     let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
-    let made =
-        edit(&mut a, 45, vec![set(Shape::ID, bytemuck::bytes_of(&ball)), set(Body::ID, bytemuck::bytes_of(&body))]);
+    let made = edit(
+        &mut a,
+        45,
+        vec![set(Collider::ID, bytemuck::bytes_of(&ball)), set(RigidBody::ID, bytemuck::bytes_of(&body))],
+    );
     let e = &made.entry;
     let tag = |op: u32| pe_world::edit::row_tag(e.line, e.author, e.chain, e.seq, op);
     let gone = |component: ComponentId, op: u32| Op::RemoveRow { id: on, component, instance: 0, tag: tag(op) };
-    let removed = vec![gone(Body::ID, 1), gone(Shape::ID, 0)];
+    let removed = vec![gone(RigidBody::ID, 1), gone(Collider::ID, 0)];
     s.add(made);
     s.add(edit(&mut a, 58, removed));
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
@@ -3402,10 +3473,21 @@ fn a_swap_goes_over_no_untouched_object() {
             w.create(id, None, MemberKey([1; 32]), GENESIS).expect("a ball");
             let at = pos(-9.0 + 1.0 * f64::from(n % 16), 0.1, -9.0 + 2.0 * f64::from(n / 16));
             w.insert(id, Transform::at(at)).expect("its place");
-            let body =
-                Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+            let body = RigidBody {
+                kind: body_kind::DYNAMIC,
+                friction: 0.6,
+                gravity_scale: 1.0,
+                may_sleep: 1,
+                ..RigidBody::STATIC_DEFAULT
+            };
             w.insert(id, body).expect("its body");
-            let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+            let ball = Collider {
+                kind: shape_kind::SPHERE,
+                density: 800.0,
+                own_density: 1,
+                size: [0.1, 0.0, 0.0],
+                ..Collider::default()
+            };
             w.insert(id, ball).expect("its shape");
         }
         w
@@ -3477,9 +3559,20 @@ fn a_swap_goes_over_no_untouched_object() {
 fn measure_the_ticks_around_a_swap() {
     let world = |resting: usize| {
         let mut w = floor_and_ball();
-        let body =
-            Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
-        let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+        let body = RigidBody {
+            kind: body_kind::DYNAMIC,
+            friction: 0.6,
+            gravity_scale: 1.0,
+            may_sleep: 1,
+            ..RigidBody::STATIC_DEFAULT
+        };
+        let ball = Collider {
+            kind: shape_kind::SPHERE,
+            density: 800.0,
+            own_density: 1,
+            size: [0.1, 0.0, 0.0],
+            ..Collider::default()
+        };
         // Not near the pushed ball, in the middle.
         let places = (0..64 * 64).map(|i| (f64::from(i % 64) * 0.3 - 9.45, f64::from(i / 64) * 0.3 - 9.45));
         for (n, (x, z)) in places.filter(|(x, z)| x.abs().max(z.abs()) > 0.8).take(resting).enumerate() {

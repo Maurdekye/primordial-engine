@@ -36,13 +36,13 @@
 //!   `previous` is the input before, when there was one (@world-model). A hand whose
 //!   object has no world transform is left out.
 //! - **Claims:** every claim, with its hand. An agent's grab has no hand (`ObjectId::NONE`), so it gets no joint.
-//! - **The view** (S5): every object with a `Shape`, a `Light` or a `Hand`, at its world transform, with its
+//! - **The view** (S5): every object with a `Collider`, a `Light` or a `Hand`, at its world transform, with its
 //!   shape in its own units (the view's scale scales it), appearance, light, hand owner and holder. An object with no
 //!   world transform (no `Transform`, or out of range) is not drawn; a hand without a `Shape` is drawn as a
 //!   [`HAND_RADIUS`] sphere. A compound child without a body of its own is published with no velocity (nothing in
 //!   M1's ball pit is compound). A spot light carries its cone angles from pe-world's `Light` into S5's `Spot`.
 //!
-//! **Shapes** (replica.md 2.1): a body's shapes are its own `Shape`, then those of its compound children (the
+//! **Shapes** (replica.md 2.1): a body's shapes are its own `Collider`, then those of its compound children (the
 //! descendants reached without passing another `Body`) in id order, each placed in the body's frame and scaled by
 //! its object's world scale. A child's place composes the local transforms from the body down to it, starting from
 //! the body's world scale, so it does not depend on the body's pose; an object without a `Transform` sits at its
@@ -58,15 +58,16 @@ use std::sync::Arc;
 
 use pe_seams::{Act, GovOp, GovTable, RemoveReason, Verdict, Why};
 use pe_seams::{
-    Activation, ActivationKey, ActivationOutcome, Class, DomainId, EntryRef, Frame, Hash, Holder, ImportError,
+    Activation, ActivationKey, ActivationOutcome, Class, DomainId, Drawn, EntryRef, Frame, Hash, Holder, ImportError,
     LightKind, MemberKey, ObjectClass, ObjectId, Outcome, Pos, Reason, SignedEntry, Stage, Tree, Version, ViewFlags,
     ViewObject, VoidedWhy,
 };
 use pe_sim::transform::rotate;
 use pe_sim::{Component, ComponentId, SimStore, Transform, WorldTransform};
 use pe_world::components::{
-    Appearance, Body, BodyState, File, Hand, Light, Name, Picture, Playback, Player, Playlist, Shape, Sound, body_kind,
-    file_kind, light_kind, picture_flags, shape_kind, sound_flags, sound_gen, sound_kind,
+    BodyState, BuiltinMesh, Collider, File, Hand, Light, Material, Name, Playback, Player, Playlist, Renderer,
+    RigidBody, Sound, Standard, blend, body_kind, file_kind, light_kind, shape_kind, sound_flags, sound_gen,
+    sound_kind, standard_flags,
 };
 use pe_world::edit::{AssetTarget, Op};
 use pe_world::script::AssetId;
@@ -182,26 +183,23 @@ impl PeWorld {
         sound_clips(s, &Playback { position, ..*p }, list, store.node(id).creator)
     }
 
-    /// What `id` shows on its front: its picture, or a file's card on the box it is drawn as. `None` for an invalid row.
-    fn view_face(&self, id: ObjectId) -> Option<Arc<pe_seams::Face>> {
+    /// The file `id` is, if it is one.
+    fn view_file(&self, id: ObjectId) -> Option<Arc<pe_seams::CarriedFile>> {
         let s = self.world.store();
-        let shape = s.get::<Shape>(id).filter(|sh| sh.kind == shape_kind::BOX);
-        let lift = shape.map_or(0.0, |sh| sh.size[2]);
-        let blob = |r: &pe_world::BlobRef| pe_seams::BlobRef(Hash(r.hash));
-        let f = s.get::<File>(id).filter(|f| f.invalid_field().is_none());
-        let name = || {
-            let text = s.get::<Name>(id).and_then(|n| self.world.blobs().get(&n.text));
-            Arc::<str>::from(text.map_or_else(String::new, |b| String::from_utf8_lossy(&b).into_owned()))
-        };
-        if let Some(p) = s.get::<Picture>(id).filter(|p| p.invalid_field().is_none()) {
-            let both_sides = p.flags & picture_flags::BOTH_SIDES != 0;
-            let shows = pe_seams::Shows::Picture { file: blob(&p.content), both_sides };
-            let take = f.filter(|f| f.content == p.content).map(|_| name());
-            return Some(Arc::new(pe_seams::Face { shows, size: p.size, lift, take, by: s.node(id).creator }));
-        }
+        let f = s.get::<File>(id).filter(|f| f.invalid_field().is_none())?;
+        let text = s.get::<Name>(id).and_then(|n| self.world.blobs().get(&n.text));
+        let name = Arc::<str>::from(text.map_or_else(String::new, |b| String::from_utf8_lossy(&b).into_owned()));
+        let content = pe_seams::BlobRef(Hash(f.content.hash));
+        Some(Arc::new(pe_seams::CarriedFile { content, name, by: s.node(id).creator }))
+    }
+
+    /// The card of `file`, which `id` is, on the box it is drawn as, if it is switched on.
+    fn view_card(&self, id: ObjectId, file: &pe_seams::CarriedFile) -> Option<Arc<pe_seams::Face>> {
+        let s = self.world.store();
+        let f = s.get::<File>(id).filter(|f| f.card != 0)?;
         // Invisible by default: a file with nothing drawn has no card either.
-        let f = f.filter(|_| s.has::<Appearance>(id))?;
-        let shape = shape?;
+        let looks_box = |r: &&Renderer| r.active != 0 && BuiltinMesh::named(&r.mesh) == Some(BuiltinMesh::Box);
+        let size = s.get::<Renderer>(id).filter(looks_box)?.size.map(view_length);
         let kind = match f.kind {
             file_kind::PICTURE => pe_seams::FileKind::Picture,
             file_kind::SOUND => pe_seams::FileKind::Sound,
@@ -214,21 +212,14 @@ impl PeWorld {
             let at = p.at(self.world.frame().0, self.world.rate().hz());
             p.playing != 0 && !self.world.inert(id) && (p.period > 0 || at < p.duration)
         });
-        let name = name();
-        let take = Some(name.clone());
-        let shows = pe_seams::Shows::Card { file: blob(&f.content), kind, len: f.len, name, playing };
-        Some(Arc::new(pe_seams::Face {
-            shows,
-            size: [2.0 * shape.size[0], 2.0 * shape.size[1]],
-            lift,
-            take,
-            by: s.node(id).creator,
-        }))
+        let shows = pe_seams::Shows::Card { file: file.content, kind, len: f.len, name: file.name.clone(), playing };
+        Some(Arc::new(pe_seams::Face { shows, size: [2.0 * size[0], 2.0 * size[1]], lift: size[2], by: file.by }))
     }
 
     /// What the view shows of each of `ids` that has a world pose, in their order.
     fn view_each(&self, ids: impl IntoIterator<Item = ObjectId>) -> Vec<ViewObject> {
         let s = self.world.store();
+        let mut materials = Materials::default();
         let held: BTreeMap<ObjectId, Holder> =
             self.world.claims().map(|(object, c)| (object, Holder { member: c.member, hand: c.hand })).collect();
         ids.into_iter()
@@ -240,7 +231,7 @@ impl PeWorld {
                 let body_of = s.get::<Player>(id).map(|p| p.owner).or_else(|| {
                     s.parent(id).filter(|_| !s.has::<Hand>(id)).and_then(|b| s.get::<Player>(b)).map(|p| p.owner)
                 });
-                let own = s.get::<Shape>(id).filter(|sh| view_shape(sh).is_some());
+                let own = self.world.solid(id).filter(|c| view_shape(c).is_some());
                 // A hand without a shape of its own carries the sphere it will push with: a collider, which pe-render
                 // doesn't draw (it draws the avatar's hand marker instead: render.md 6).
                 let shape =
@@ -251,6 +242,7 @@ impl PeWorld {
                     (None, None) => 0.0,
                 };
                 let node = s.node(id);
+                let file = self.view_file(id);
                 Some(ViewObject {
                     id,
                     class: ObjectClass::World,
@@ -261,10 +253,11 @@ impl PeWorld {
                     angular_velocity: [0.0; 3],
                     radius,
                     shape,
-                    appearance: s.get::<Appearance>(id).map(view_appearance),
                     light: s.get::<Light>(id).and_then(view_light),
                     sound: s.get::<Sound>(id).and_then(|v| view_sound(v, || self.view_clips(id, v))),
-                    face: self.view_face(id),
+                    drawn: s.get::<Renderer>(id).and_then(|r| view_drawn(r, t.scale, || materials.of(s, r, id))),
+                    face: file.as_ref().and_then(|f| self.view_card(id, f)),
+                    file,
                     hand_of: hand
                         .map(|h| (h.owner, if h.side == 0 { pe_seams::Hand::Left } else { pe_seams::Hand::Right })),
                     body_of,
@@ -706,19 +699,21 @@ impl WorldModel for PeWorld {
     fn end_reads(&mut self) -> Option<crate::world::EntryReads> {
         use pe_world::Read;
         use pe_world::components::ids;
-        // Records only entries write (@world-model's review of L4 (b)): Body, Shape, Name, Folder and Protection
+        // Records only entries write (@world-model's review of L4 (b)): Body, Collider, Renderer, Name, Folder and Protection
         // (entry ops only; scripts may not write them), Node (entry ops through `touch` and the script re-key),
-        // Appearance and Light (script-writable: on this list only because a scripted copy goes whole, so they leave
+        // Material, Standard and Light (script-writable: on this list only because a scripted copy goes whole, so they leave
         // it with any change that lets one run masked). Not Hand: its grip and engaged are rewritten at every frame's
         // end from its pack, and a pack is dropped when its pose can't be placed against the (possibly stale) parent.
         // Packs: a hand's (0), a body hand's (1) and a move (2); not a ground (3, `write_grounds`). Everything else,
         // `Transform`, `BodyState`, `Player` and any component added later, is stale-capable (fail-closed).
-        const ENTRY_ONLY: [pe_sim::ComponentId; 8] = [
+        const ENTRY_ONLY: [pe_sim::ComponentId; 10] = [
             pe_sim::ComponentId::NODE,
             ids::NAME,
-            ids::SHAPE,
-            ids::BODY,
-            ids::APPEARANCE,
+            ids::COLLIDER,
+            ids::RIGID_BODY,
+            ids::RENDERER,
+            ids::MATERIAL,
+            ids::STANDARD,
             ids::LIGHT,
             ids::PROTECTION,
             ids::FOLDER,
@@ -1081,7 +1076,7 @@ impl WorldModel for PeWorld {
 
     fn view_objects(&self) -> Vec<ViewObject> {
         let s = self.world.store();
-        let mut ids: BTreeSet<ObjectId> = s.iter::<Shape>().map(|(id, _)| id).collect();
+        let mut ids: BTreeSet<ObjectId> = s.iter::<Collider>().map(|(id, _)| id).collect();
         ids.extend(s.iter::<Light>().map(|(id, _)| id));
         ids.extend(s.iter::<Hand>().map(|(id, _)| id));
         // Every other placed object (a group, a spawn point, a script's holder): a marker-only entry, with no shape,
@@ -1131,6 +1126,12 @@ impl WorldModel for PeWorld {
             out.push(body);
             out.extend(s.children(body));
         }
+        // Where a material changed, came or went, whatever draws with it.
+        let looks: Vec<ObjectId> = [Material::ID, Standard::ID, ComponentId::NODE]
+            .into_iter()
+            .flat_map(|c| s.changed_rows(&mark.rows, c))
+            .collect();
+        out.extend(self.world.drawn_with(&looks));
         // Where a sound has got to goes by the frame.
         out.extend(s.iter::<Playback>().map(|(id, _)| id));
         out.extend_from_slice(&mark.unread);
@@ -1151,8 +1152,9 @@ impl WorldModel for PeWorld {
     fn view_some(&self, ids: &[ObjectId]) -> Vec<ViewObject> {
         let s = self.world.store();
         // As `view_objects` chooses them; one without a `Transform` has no world pose.
-        let drawn =
-            |id: &ObjectId| !s.has::<Player>(*id) || s.has::<Shape>(*id) || s.has::<Light>(*id) || s.has::<Hand>(*id);
+        let drawn = |id: &ObjectId| {
+            !s.has::<Player>(*id) || s.has::<Collider>(*id) || s.has::<Light>(*id) || s.has::<Hand>(*id)
+        };
         self.view_each(ids.iter().copied().filter(drawn))
     }
 
@@ -1434,8 +1436,93 @@ impl WorldModel for PeWorld {
     }
 }
 
-/// pe-world's shape as the view's (S5), in the object's own units; `None` for an unknown kind or a missing mesh.
-fn view_shape(sh: &Shape) -> Option<pe_seams::Shape> {
+/// A length to draw with: a renderer's size is anyone's to write, and nothing refuses a bad one.
+fn view_length(v: f32) -> f32 {
+    if v.is_finite() { v.abs() } else { 0.0 }
+}
+
+/// How a renderer draws its object (world-model.md 3.2b); `None` when it is switched off or its mesh is empty.
+fn view_drawn(r: &Renderer, scale: [f32; 3], material: impl FnOnce() -> Arc<pe_seams::Material>) -> Option<Drawn> {
+    if r.active == 0 || r.mesh.is_none() {
+        return None;
+    }
+    let [x, y, z] = r.size.map(view_length);
+    let box_radius = |h: [f32; 3]| h.iter().zip(scale).map(|(h, s)| (h * s) * (h * s)).sum::<f32>().sqrt();
+    let (mesh, radius) = match BuiltinMesh::named(&r.mesh) {
+        Some(BuiltinMesh::Box) => (pe_seams::Shape::Box { half_extents: [x, y, z] }, box_radius([x, y, z])),
+        Some(BuiltinMesh::Sphere) => (pe_seams::Shape::Sphere { radius: x }, x * largest(scale)),
+        Some(BuiltinMesh::Capsule) => {
+            (pe_seams::Shape::Capsule { radius: x, half_height: y }, (x + y) * largest(scale))
+        }
+        Some(BuiltinMesh::Flat) => (pe_seams::Shape::Flat { half_extents: [x, y] }, box_radius([x, y, 0.0])),
+        None => (pe_seams::Shape::Mesh(pe_seams::BlobRef(Hash(r.mesh.hash))), box_radius([x, y, z])),
+    };
+    Some(Drawn { mesh, radius, shadows: r.shadows != 0, material: material() })
+}
+
+/// The materials of one view, each made once however many renderers use it.
+#[derive(Default)]
+struct Materials {
+    made: BTreeMap<ObjectId, Arc<pe_seams::Material>>,
+    plain: Option<Arc<pe_seams::Material>>,
+}
+
+impl Materials {
+    /// The material `id`'s renderer draws with: the one its link names, else its own object's, else plain grey. A link to
+    /// an object that is gone or has no `Material` counts as empty. A stored object's material is one like any other.
+    fn of(&mut self, s: &SimStore, r: &Renderer, id: ObjectId) -> Arc<pe_seams::Material> {
+        let found =
+            [r.material, id].into_iter().filter(|m| !m.is_none()).find_map(|m| Some((m, s.get::<Material>(m)?)));
+        let Some((source, m)) = found else {
+            return self.plain.get_or_insert_with(|| Arc::new(pe_seams::Material::PLAIN)).clone();
+        };
+        let made = self.made.entry(source);
+        made.or_insert_with(|| {
+            let standard = s.get::<Standard>(source).copied().unwrap_or_default();
+            Arc::new(view_material(source, s.node(source).creator, m, &standard))
+        })
+        .clone()
+    }
+}
+
+fn view_material(source: ObjectId, by: MemberKey, m: &Material, s: &Standard) -> pe_seams::Material {
+    let map = |r: &pe_world::BlobRef| (!r.is_none()).then_some(pe_seams::BlobRef(Hash(r.hash)));
+    let flag = |f: u32| s.flags & f != 0;
+    pe_seams::Material {
+        source: Some(source),
+        by: Some(by),
+        blend: match m.blend {
+            blend::CUTOUT => pe_seams::Blend::Cutout,
+            blend::BLENDED => pe_seams::Blend::Blended,
+            _ => pe_seams::Blend::Solid,
+        },
+        both_sides: m.both_sides != 0,
+        color: s.color,
+        emissive: s.emissive,
+        roughness: s.roughness,
+        metalness: s.metalness,
+        maps: pe_seams::Maps {
+            color: map(&s.color_map),
+            normal: map(&s.normal_map),
+            roughness: map(&s.roughness_map),
+            metalness: map(&s.metalness_map),
+            occlusion: map(&s.occlusion_map),
+            emissive: map(&s.emissive_map),
+        },
+        normal_strength: s.normal_strength,
+        occlusion_strength: s.occlusion_strength,
+        cutoff: s.cutoff,
+        tile: s.tile,
+        offset: s.offset,
+        green_down: flag(standard_flags::GREEN_DOWN),
+        sharp: flag(standard_flags::SHARP),
+        clamp: flag(standard_flags::CLAMP),
+        unlit: s.unlit != 0,
+    }
+}
+
+/// A collider as the view's shape (S5), in the object's own units; `None` for an unknown kind or a missing mesh.
+fn view_shape(sh: &Collider) -> Option<pe_seams::Shape> {
     match sh.kind {
         shape_kind::BOX => Some(pe_seams::Shape::Box { half_extents: sh.size }),
         shape_kind::SPHERE => Some(pe_seams::Shape::Sphere { radius: sh.size[0] }),
@@ -1449,7 +1536,7 @@ fn view_shape(sh: &Shape) -> Option<pe_seams::Shape> {
 
 /// The bounding radius the view culls by (render.md 12): the shape's, world scale applied. A mesh's or a hull's
 /// `size` is the half extents of its bounding box (world-model.md 8.1), so it is bounded like a box.
-fn shape_radius(sh: &Shape, scale: [f32; 3]) -> f32 {
+fn shape_radius(sh: &Collider, scale: [f32; 3]) -> f32 {
     match sh.kind {
         shape_kind::SPHERE => sh.size[0] * largest(scale),
         shape_kind::CAPSULE => (sh.size[0] + sh.size[1]) * largest(scale),
@@ -1462,16 +1549,6 @@ fn shape_radius(sh: &Shape, scale: [f32; 3]) -> f32 {
 
 fn largest(scale: [f32; 3]) -> f32 {
     scale.iter().fold(0.0_f32, |m, s| m.max(s.abs()))
-}
-
-fn view_appearance(a: &Appearance) -> pe_seams::Appearance {
-    pe_seams::Appearance {
-        base_color: a.base,
-        emissive: a.emissive,
-        roughness: a.roughness,
-        metalness: a.metalness,
-        material: (!a.material.is_none()).then_some(pe_seams::BlobRef(Hash(a.material.hash))),
-    }
 }
 
 /// What a clip plays: the object's list, or without one the sound's own file, with `p` its playback, settled at the
@@ -1543,16 +1620,16 @@ fn view_sound(s: &Sound, clips: impl FnOnce() -> Option<pe_seams::SoundClips>) -
 /// every machine finds comes before a blob only this one lacks ([`Unbuildable::BlobAbsent`]).
 fn body_row(world: &World, shapes: &BlobShapes, id: ObjectId) -> Result<Option<BodyRow>, Unbuildable> {
     let store = world.store();
-    let Some(body) = store.get::<Body>(id) else {
+    let Some(body) = RigidBody::on(store, id) else {
         return Ok(None);
     };
     // A template is never physical (pe-world `templates`).
     if world.inert(id) {
         return Ok(None);
     }
-    let own = store.get::<Shape>(id);
-    let children: Vec<(ObjectId, &Shape)> =
-        compound_children(world, id).into_iter().filter_map(|c| Some((c, store.get::<Shape>(c)?))).collect();
+    let own = world.solid(id);
+    let children: Vec<(ObjectId, &Collider)> =
+        compound_children(world, id).into_iter().filter_map(|c| Some((c, world.solid(c)?))).collect();
     if own.is_none() && children.is_empty() {
         return Ok(None);
     }
@@ -1566,8 +1643,8 @@ fn body_row(world: &World, shapes: &BlobShapes, id: ObjectId) -> Result<Option<B
     let origin = WorldTransform { pos: Pos::ORIGIN, rot: IDENTITY_ROTATION, scale: at.scale };
     let mut parts = Vec::new();
     let mut absent = None;
-    let mut add = |object: ObjectId, shape: &Shape, placed: &WorldTransform| {
-        match part(world, shapes, object, shape, placed) {
+    let mut add = |object: ObjectId, shape: &Collider, placed: &WorldTransform| {
+        match part(world, shapes, object, shape, body.density, placed) {
             Ok(p) => parts.push(p),
             Err(a @ Unbuildable::BlobAbsent { .. }) => {
                 absent.get_or_insert(a);
@@ -1613,13 +1690,13 @@ fn body_row(world: &World, shapes: &BlobShapes, id: ObjectId) -> Result<Option<B
     Ok(Some(row))
 }
 
-/// The descendants of `body` reached without passing another `Body`, in id order.
+/// The descendants of `body` reached without passing another `Body` that is switched on, in id order.
 fn compound_children(world: &World, body: ObjectId) -> Vec<ObjectId> {
     let store = world.store();
     let mut found = Vec::new();
     let mut stack: Vec<ObjectId> = store.children(body).collect();
     while let Some(x) = stack.pop() {
-        if store.has::<Body>(x) {
+        if RigidBody::on(store, x).is_some() {
             continue;
         }
         found.push(x);
@@ -1648,14 +1725,15 @@ fn in_body(store: &SimStore, origin: &WorldTransform, body: ObjectId, child: Obj
     Some(placed)
 }
 
-/// One shape, `object`'s, at `placed`, its place in its body's frame and its world scale. The body's own shape sits at
+/// One shape, `object`'s, of a body of `density`, at `placed`, its place in its body's frame and its world scale. The body's own shape sits at
 /// the body's origin, unturned. A primitive is scaled by the scale's magnitude; a mesh or a hull keeps its signs, so a
 /// negative axis mirrors it (@coordinator-opus, point 1).
 fn part(
     world: &World,
     shapes: &BlobShapes,
     object: ObjectId,
-    shape: &Shape,
+    shape: &Collider,
+    density: f32,
     placed: &WorldTransform,
 ) -> Result<ShapePart, Unbuildable> {
     let center = (placed.pos - Pos::ORIGIN).0.map(|c| c as f32);
@@ -1682,7 +1760,7 @@ fn part(
         shape_kind::MESH | shape_kind::HULL => blob_part(world, shapes, shape, placed, center)?,
         _ => return Err(Unbuildable::Shape(ShapeReason::UnknownKind)),
     };
-    Ok(ShapePart { shape: row, density: shape.density, object })
+    Ok(ShapePart { shape: row, density: shape.density_on(density), object })
 }
 
 /// A mesh or a hull, from its blob (world-model.md 3.2), at `placed`; `center` is its position as the build uses it.
@@ -1693,7 +1771,7 @@ fn part(
 fn blob_part(
     world: &World,
     shapes: &BlobShapes,
-    shape: &Shape,
+    shape: &Collider,
     placed: &WorldTransform,
     center: [f32; 3],
 ) -> Result<ShapeRow, Unbuildable> {
@@ -1878,7 +1956,7 @@ fn effects(before: &World, after: &World, footprint: &Footprint, tables: &[Objec
     Effects { changed, pushes, throws, grabs: footprint.grabs.clone(), written }
 }
 
-/// `id`'s body: itself if it has a `Body`, else its nearest ancestor with one.
+/// `id`'s body: itself if it has a `Body` that is switched on, else its nearest ancestor with one.
 fn owner(world: &World, id: ObjectId) -> Option<ObjectId> {
     let store = world.store();
     let mut at = id;
@@ -1886,7 +1964,7 @@ fn owner(world: &World, id: ObjectId) -> Option<ObjectId> {
         if !store.exists(at) {
             return None;
         }
-        if store.has::<Body>(at) {
+        if RigidBody::on(store, at).is_some() {
             return Some(at);
         }
         at = store.parent(at)?;
@@ -1924,6 +2002,65 @@ fn subtree(world: &World, top: ObjectId) -> Vec<ObjectId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How a renderer draws (world-model.md 3.2b): a built-in mesh by its size, a stored one by its blob, and nothing when
+    /// it is off or empty. Anyone may write a size, so a bad one never reaches the renderer.
+    #[test]
+    fn the_view_takes_a_renderer_s_mesh_and_size() {
+        let plain = || Arc::new(pe_seams::Material::PLAIN);
+        let see = |r: &Renderer| view_drawn(r, [2.0, 1.0, -1.0], plain).map(|d| (d.mesh, d.radius, d.shadows));
+        let named = |m: BuiltinMesh, size| Renderer { mesh: m.blob(), size, ..Renderer::default() };
+        let boxed = named(BuiltinMesh::Box, [1.0, 2.0, 1.0]);
+        let half_extents = [1.0, 2.0, 1.0];
+        assert_eq!(see(&boxed), Some((pe_seams::Shape::Box { half_extents }, 3.0, true)));
+        assert_eq!(see(&Renderer { active: 0, ..boxed }), None);
+        assert_eq!(see(&Renderer { mesh: pe_world::BlobRef::NONE, ..boxed }), None);
+        assert_eq!(see(&Renderer { shadows: 0, ..boxed }).map(|d| d.2), Some(false));
+        let ball = see(&named(BuiltinMesh::Sphere, [0.5, 9.0, 9.0]));
+        assert_eq!(ball, Some((pe_seams::Shape::Sphere { radius: 0.5 }, 1.0, true)));
+        let pill = see(&named(BuiltinMesh::Capsule, [0.5, 1.0, 9.0]));
+        assert_eq!(pill, Some((pe_seams::Shape::Capsule { radius: 0.5, half_height: 1.0 }, 3.0, true)));
+        let flat = see(&named(BuiltinMesh::Flat, [2.0, 3.0, 9.0]));
+        assert_eq!(flat, Some((pe_seams::Shape::Flat { half_extents: [2.0, 3.0] }, 5.0, true)));
+        let blob = pe_world::BlobRef::of(b"a mesh");
+        let stored = see(&Renderer { mesh: blob, size: [1.0, 2.0, 1.0], ..Renderer::default() });
+        assert_eq!(stored, Some((pe_seams::Shape::Mesh(pe_seams::BlobRef(Hash(blob.hash))), 3.0, true)));
+        let bad = see(&named(BuiltinMesh::Box, [f32::NAN, -2.0, f32::INFINITY]));
+        assert_eq!(bad, Some((pe_seams::Shape::Box { half_extents: [0.0, 2.0, 0.0] }, 2.0, true)));
+    }
+
+    /// Which material a renderer draws with: the linked object's, else its own object's, else plain grey; and one copy for
+    /// all that share it.
+    #[test]
+    fn the_view_takes_the_linked_material_then_the_own_one_then_grey() {
+        let oid = ObjectId::from_u128;
+        let mut s = SimStore::new(Arc::new(pe_world::components::engine_registry()), 1);
+        (1..=4).for_each(|id| s.create(oid(id)).expect("new"));
+        s.insert(oid(1), Material { blend: blend::CUTOUT, both_sides: 1, ..Material::default() }).expect("a row");
+        let map = pe_world::BlobRef::of(b"a picture");
+        let red = Standard {
+            color: [1.0, 0.0, 0.0, 1.0],
+            normal_map: map,
+            flags: standard_flags::SHARP,
+            ..Standard::default()
+        };
+        s.insert(oid(1), red).expect("a row");
+        s.insert(oid(2), Material::default()).expect("a row");
+        let mut all = Materials::default();
+        let mut of = |link: ObjectId, id| all.of(&s, &Renderer { material: link, ..Renderer::default() }, oid(id));
+        let linked = of(oid(1), 2);
+        assert_eq!((linked.source, linked.color, linked.blend), (Some(oid(1)), red.color, pe_seams::Blend::Cutout));
+        assert_eq!(linked.by, Some(s.node(oid(1)).creator), "who made the material's object");
+        assert!(linked.both_sides && linked.sharp && !linked.clamp && !linked.green_down);
+        assert_eq!((linked.maps.normal, linked.maps.color), (Some(pe_seams::BlobRef(Hash(map.hash))), None));
+        assert!(Arc::ptr_eq(&linked, &of(oid(1), 3)) && Arc::ptr_eq(&linked, &of(ObjectId::NONE, 1)), "one copy");
+        // A link to nothing, to an object that is gone, and to one without a material all count as empty.
+        for link in [ObjectId::NONE, oid(99), oid(4)] {
+            let own = of(link, 2);
+            assert_eq!((own.source, own.color), (Some(oid(2)), Standard::default().color), "its own, with no inputs");
+            assert_eq!(*of(link, 3), pe_seams::Material::PLAIN);
+        }
+    }
 
     /// Every kind of pe-world's `Light` the view names, a spot light with its cone; an unknown kind is not drawn.
     #[test]

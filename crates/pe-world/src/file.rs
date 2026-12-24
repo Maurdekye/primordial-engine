@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 
 use pe_sim::ComponentId;
 
-use crate::components::{BlobRef, ids};
+use crate::components::{BlobRef, file_kind, ids};
 use crate::world::BlobStore;
 
 /// The length of every chunk but the last.
@@ -27,9 +27,9 @@ pub fn takes_files(f: &pe_sim::FieldDesc) -> bool {
 }
 
 /// The components whose blobs are files' manifests: every blob field of theirs holds manifests only (`File.content`,
-/// `Sound.asset`, `Picture.content`, each of `Playlist.clips`), and no other component's ever does.
+/// `Sound.asset`, `Standard`'s maps, each of `Playlist.clips`), and no other component's ever does.
 pub fn holds_file(c: ComponentId) -> bool {
-    [ids::FILE, ids::SOUND, ids::PICTURE, ids::PLAYLIST].contains(&c)
+    [ids::FILE, ids::SOUND, ids::STANDARD, ids::PLAYLIST].contains(&c)
 }
 
 /// A file's manifest: its length and its chunks, in order.
@@ -99,7 +99,26 @@ impl Manifest {
     }
 }
 
-/// Why a file wasn't taken in.
+/// What a file is ([`file_kind`]), by its first bytes (at least 12, if it has them).
+pub fn kind_of(head: &[u8]) -> u32 {
+    let is = |at: usize, magic: &[u8]| head.get(at..at + magic.len()) == Some(magic);
+    if is(0, b"\x89PNG\r\n\x1a\n") || is(0, b"\xff\xd8\xff") || is(0, b"GIF8") || is(0, b"RIFF") && is(8, b"WEBP") {
+        return file_kind::PICTURE;
+    }
+    // MP4 and its kin: a song when its brand says so.
+    if is(4, b"ftyp") {
+        return if is(8, b"M4A") || is(8, b"M4B") { file_kind::SOUND } else { file_kind::VIDEO };
+    }
+    if is(0, b"\x1a\x45\xdf\xa3") || is(0, b"RIFF") && is(8, b"AVI ") || is(0, b"FLV") {
+        return file_kind::VIDEO;
+    }
+    let mp3 = is(0, b"ID3") || matches!(head, [0xff, b, ..] if b & 0xe6 == 0xe2);
+    if mp3 || is(0, b"OggS") || is(0, b"fLaC") || is(0, b"RIFF") && is(8, b"WAVE") {
+        return file_kind::SOUND;
+    }
+    file_kind::OTHER
+}
+
 #[derive(Debug)]
 pub enum FileError {
     /// Longer than the limit, given.

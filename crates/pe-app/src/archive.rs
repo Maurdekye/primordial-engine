@@ -13,8 +13,9 @@
 //! - **An `.obj` opens a card**: its size, triangles and parts, the units (m, cm, mm, in; a guess is shown, never
 //!   applied, ruling D3) and the collider (parts, one hull, or the exact mesh for a static object, ruling D2).
 //!   **Import** works the collider out once and puts the object in front of the player ([`import_content`],
-//!   [`Here::insert`]), in the domain they picked it in. It is drawn as its collider for now (ruling
-//!   D4). Any other file goes to the first [`crate::files::ImportSink`] that takes it.
+//!   [`Here::insert`]), in the domain they picked it in. It looks like the file, one part for each of its materials
+//!   (whose colours come from the `.mtl` beside it), and collides as the simpler shape chosen. More than
+//!   [`MANY_PARTS`] materials are asked about first. Any other file goes to the first [`crate::files::ImportSink`] that takes it.
 //! - **One object as a file** (the user's answer, 2026-12-21): "Save an object" asks the player to point at one, and
 //!   writes it whole into the folder shown, or the Gnosarium folder, as a `.peobject` file: pe-world's content bytes,
 //!   the home's own format. Picking such a file puts a copy in front of the player, in any domain. Someone else's
@@ -33,7 +34,7 @@
 //! - **Only this machine's player browses** (ruling D5). The other players see the Archive held and what is imported,
 //!   never the panel, a folder or a path.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -43,14 +44,16 @@ use std::time::{Duration, Instant};
 
 use pe_import::browse::{self, EntryKind, Listing, Root};
 use pe_import::collider::{self, Collider, ColliderKind};
+use pe_import::mtl;
 use pe_import::obj::{self, ObjLimits, ObjMesh};
+use pe_import::surface::{self, Surface};
 use pe_import::units::{self, Bounds, Unit};
 use pe_render::menu::{Button, MenuPanel, PanelSpec, Ui, UiInput, UiOutput, cursor_overlay, ray_overlay};
 use pe_seams::view::FrameView;
 use pe_seams::world_api::WorldApi;
 use pe_seams::{MemberKey, ObjectId, Pos};
 use pe_sim::{Component, Transform};
-use pe_world::components::{Appearance, Body, Shape, shape_kind};
+use pe_world::components::{Material, Renderer, RigidBody, Standard, blend, body_kind, shape_kind};
 use pe_world::content::{Builder, Content, ContentError};
 use pe_world::edit::Row;
 
@@ -63,18 +66,28 @@ use crate::mydomain::{Key, Service, TakeOutPose};
 
 /// The name that makes an object an Archive.
 pub const ARCHIVE_NAME: &str = pe_world::preset::home::ARCHIVE;
-/// An imported object's colour, linear RGBA: marble.
+/// The colour of an imported surface whose material isn't known, linear RGBA: marble.
 pub const IMPORT_COLOUR: [f32; 4] = [0.82, 0.80, 0.74, 1.0];
 /// The extension of a file holding one saved object.
 pub const OBJECT_EXT: &str = "peobject";
-/// The largest such file, read or written: what one change can put into a domain (its rows and the blobs it carries,
-/// pe-world's `MAX_ROW_BYTES` and `MAX_CARRIED_BYTES`) and room for the names.
-const MAX_OBJECT_BYTES: u64 = 2 << 20;
+/// The most bytes of drawn meshes an import makes [I]: other players fetch them. With more it is drawn as its collider.
+const MAX_SURFACE_BYTES: u64 = 64 << 20;
+/// The largest object file, read or written: an import's drawn meshes, what one change carries (its rows and its collision
+/// meshes, pe-world's `MAX_ROW_BYTES` and `MAX_CARRIED_BYTES`), and room for the names.
+const MAX_OBJECT_BYTES: u64 = MAX_SURFACE_BYTES + (2 << 20);
 /// The largest saved domain read from a folder: far more than a home holds, and little enough to hold in memory. Its file
 /// can be larger ([`crate::home::file_limit`]).
 const MAX_DOMAIN_BYTES: u64 = 256 << 20;
 /// What the panel says over a saved domain whose file is damaged, so that nobody takes a part of a backup for all of it.
 const PART_READ: &str = "Part of this file is damaged. This is what could still be read.";
+/// The most materials brought in without asking: each becomes an object of its own.
+pub const MANY_PARTS: usize = 64;
+/// The most bytes of names an import's parts have together: one change takes 8 KiB of names (pe-api `INLINE_MAX`), the
+/// object's own among them.
+const PART_NAME_BYTES: usize = 6 << 10;
+/// The most bytes of tiny meshes that ride in the change beside those names, out of the same 8 KiB. Further ones are made
+/// long enough to be fetched as larger ones are ([`too_long_to_ride`]).
+const TINY_MESH_BYTES: usize = 1 << 10;
 /// Entries a page shows.
 pub const PAGE: usize = 8;
 /// Places the first screen shows.
@@ -123,6 +136,9 @@ pub struct FileInfo {
     pub vertices: usize,
     pub triangles: usize,
     pub parts: usize,
+    /// How many it draws with, and whether the file has more than are kept.
+    pub materials: usize,
+    pub more_materials: bool,
     /// The bounding box's size in the file's own units.
     pub size: [f32; 3],
 }
@@ -164,6 +180,8 @@ pub enum Screen {
         read: Option<Result<FileInfo, String>>,
         unit: Unit,
         kind: ColliderKind,
+        /// The player has been told that it has more than [`MANY_PARTS`] materials.
+        asked: bool,
         back: Box<Screen>,
     },
 }
@@ -323,7 +341,7 @@ impl Browser {
                     lines.push(format!("Only the first {} entries are shown", browse::MAX_ENTRIES));
                 }
             }
-            Screen::File { path, read, unit, kind, .. } => {
+            Screen::File { path, read, unit, kind, asked, .. } => {
                 title = name_of(path);
                 b.push(Button::new(BACK, "Back"));
                 for (i, u) in Unit::ALL.iter().enumerate() {
@@ -345,7 +363,16 @@ impl Browser {
                         if let Some(g) = units::guess(&bounds, *unit) {
                             lines.push(format!("That looks wrong: maybe {}?", g.label()));
                         }
-                        b.push(Button::new(IMPORT, "Import"));
+                        if f.triangles > surface::MAX_TRIANGLES {
+                            lines.push(format!(
+                                "It has more than {} triangles, so it will look like its collider",
+                                surface::MAX_TRIANGLES
+                            ));
+                        } else if f.more_materials {
+                            lines.push(format!("Only its first {} materials are kept", f.materials));
+                        }
+                        let label = if *asked { format!("Import all {} parts", f.materials) } else { "Import".into() };
+                        b.push(Button::new(IMPORT, label));
                     }
                 }
             }
@@ -415,6 +442,7 @@ impl Browser {
                     read: None,
                     unit: Unit::Metre,
                     kind: ColliderKind::Decomposed,
+                    asked: false,
                     back,
                 };
                 return Some(Effect::Read(e.path));
@@ -438,6 +466,14 @@ impl Browser {
                 *unit = Unit::ALL[(i - UNIT0) as usize];
             }
             (Screen::File { kind, .. }, i) if (KIND0..KIND0 + 3).contains(&i) => *kind = KINDS[(i - KIND0) as usize],
+            (Screen::File { read: Some(Ok(f)), asked: asked @ false, .. }, IMPORT) if f.materials > MANY_PARTS => {
+                *asked = true;
+                self.status = format!(
+                    "It has {} materials, and each becomes an object of its own. That many can be slow to draw. Import it \
+                     anyway?",
+                    f.materials
+                );
+            }
             (Screen::File { path, read: Some(Ok(_)), unit, kind, .. }, IMPORT) => {
                 return Some(Effect::Import { path: path.clone(), unit: *unit, kind: *kind });
             }
@@ -490,31 +526,117 @@ fn row<T: Component>(v: T) -> Row {
     Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(&v).to_vec() }
 }
 
-/// An imported object as content (pe-world `content`): a body with the collider's first shape, and a child with only
-/// a shape for each further part (a compound body, world-model.md 3.2), every part drawn. The exact mesh's body is
-/// static; the others are ordinary physics objects (the user: imports are physical by default).
-pub fn import_content(name: &str, c: &Collider) -> Content {
+/// The name of a part drawn with the material `name`, at most `most` bytes: what pe-api takes as a name.
+fn part_name(name: &str, most: usize) -> String {
+    let mut out = String::new();
+    for c in name.chars().map(|c| if c == '/' || c.is_control() { '_' } else { c }) {
+        if out.len() + c.len_utf8() > most {
+            break;
+        }
+        out.push(c);
+    }
+    if out.trim().is_empty() { "Surface".into() } else { out }
+}
+
+/// The two rows of a file's material; marble without one. Its pictures aren't brought in yet: @shader-lang's textures.
+fn material_rows(m: Option<&mtl::Material>) -> [Row; 2] {
+    let Some(m) = m else {
+        return [
+            row(Material::default()),
+            row(Standard { color: IMPORT_COLOUR, roughness: 0.6, ..Standard::default() }),
+        ];
+    };
+    let [red, green, blue] = m.color;
+    let blend = if m.opacity < 1.0 { blend::BLENDED } else { blend::SOLID };
+    let standard = Standard {
+        color: [red, green, blue, m.opacity],
+        emissive: m.emissive,
+        roughness: m.roughness,
+        metalness: m.metalness,
+        ..Standard::default()
+    };
+    [row(Material { blend, ..Material::default() }), row(standard)]
+}
+
+/// The mesh as bytes that don't ride in a change: a tiny one gets corners that nothing uses.
+fn too_long_to_ride(mut m: pe_mesh::DisplayMesh) -> Result<Vec<u8>, pe_mesh::MeshError> {
+    fn again<T: Copy>(list: &mut Vec<T>) {
+        list.extend(list.first().copied());
+    }
+    while m.byte_len() <= pe_world::inline::MAX_INLINE_BLOB as u64 && !m.positions.is_empty() {
+        again(&mut m.positions);
+        again(&mut m.normals);
+        again(&mut m.uv);
+        again(&mut m.tangents);
+        again(&mut m.colours);
+    }
+    m.to_bytes()
+}
+
+/// An imported object as content (pe-world `content`): a body, with a child that collides for each of the collider's
+/// shapes and one that is drawn for each of the file's materials. Without any `surfaces` it looks like its collider. The
+/// exact mesh's body is static; the others are ordinary physics objects (the user: imports are physical by default).
+pub fn import_content(
+    name: &str,
+    c: &Collider,
+    surfaces: &[Surface],
+    materials: &HashMap<String, mtl::Material>,
+) -> Result<Content, String> {
+    use pe_world::components::Collider as Solid;
     let exact = c.kind == ColliderKind::ExactMesh;
     let mut b = Builder::default();
-    let mut top = 0;
-    for (i, s) in c.shapes.iter().enumerate() {
-        let shape = Shape {
-            kind: if exact { shape_kind::MESH } else { shape_kind::HULL },
-            density: Shape::DEFAULT_DENSITY,
-            size: s.half_extents,
-            mesh: b.blob(&s.bytes),
-            ..Shape::default()
-        };
-        let look = Appearance { base: IMPORT_COLOUR, roughness: 0.6, ..Appearance::default() };
-        let mut rows = vec![row(Transform::IDENTITY), row(look), row(shape)];
-        if i == 0 {
-            rows.push(row(if exact { Body::STATIC_DEFAULT } else { Body::DYNAMIC_DEFAULT }));
-            top = b.top(&rows, name);
-        } else {
-            b.child(top, &rows, &format!("Part {}", i + 1));
+    let body = RigidBody::default_of(if exact { body_kind::STATIC } else { body_kind::DYNAMIC });
+    let top = b.top(&[row(Transform::IDENTITY), row(body)], name);
+    for s in &c.shapes {
+        let kind = if exact { shape_kind::MESH } else { shape_kind::HULL };
+        let solid = Solid { kind, size: s.half_extents, mesh: b.blob(&s.bytes), ..Solid::default() };
+        let mut rows = vec![row(Transform::IDENTITY), row(solid)];
+        if surfaces.is_empty() {
+            rows.push(row(Renderer { mesh: solid.mesh, size: solid.size, ..Renderer::default() }));
+            rows.extend(material_rows(None));
+        }
+        // One name for all of them, which a change carries once.
+        b.child(top, &rows, "Collision shape");
+    }
+    let most = (PART_NAME_BYTES / surfaces.len().max(1)).min(64);
+    let mut tiny = 0;
+    for s in surfaces {
+        let mut mesh = s.mesh.to_bytes();
+        if let Ok(m) = &mesh
+            && m.len() <= pe_world::inline::MAX_INLINE_BLOB
+        {
+            tiny += m.len();
+            if tiny > TINY_MESH_BYTES {
+                mesh = too_long_to_ride(s.mesh.clone());
+            }
+        }
+        let mesh = mesh.map_err(|e| format!("its surface can't be drawn: {e}"))?;
+        let look = Renderer { mesh: b.blob(&mesh), size: s.mesh.half_extents(), ..Renderer::default() };
+        let at = Transform::local(s.offset.map(f64::from));
+        let [material, standard] = material_rows(materials.get(&s.material));
+        b.child(top, &[row(at), row(look), material, standard], &part_name(&s.material, most));
+    }
+    Ok(b.finish())
+}
+
+/// The materials an `.obj` at `path` names, from the `.mtl` files beside it: those in folders the player allowed. The first
+/// to describe a material counts. One that isn't there, or can't be read, leaves its materials unknown.
+fn read_materials(folders: &Folders, path: &Path, libraries: &[String]) -> HashMap<String, mtl::Material> {
+    use std::io::Read;
+    let mut all = HashMap::new();
+    for name in libraries {
+        // The name first: a stranger's file could name a server.
+        let Some(at) = crate::folders::beside(path, name) else { continue };
+        let Ok(picked) = folders.open(&at) else { continue };
+        let mut bytes = Vec::new();
+        if picked.file.take(mtl::MAX_BYTES as u64).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        for (name, m) in mtl::parse(&bytes) {
+            all.entry(name).or_insert(m);
         }
     }
-    b.finish()
+    all
 }
 
 /// Reads an `.obj`, up to the importer's limit whatever the file's length says (it can grow while it is read).
@@ -609,6 +731,8 @@ fn info(m: &ObjMesh) -> FileInfo {
         vertices: m.vertices.len(),
         triangles: m.triangles.len(),
         parts: m.parts.len(),
+        materials: m.materials.len(),
+        more_materials: m.more_materials,
         size: Bounds::of(&m.vertices).map_or([0.0; 3], |b| b.size()),
     }
 }
@@ -789,8 +913,8 @@ struct Worker {
     sinks: Sinks,
     st: Arc<Mutex<State>>,
     browser: Browser,
-    /// The `.obj` last read, kept for its import.
-    parsed: Option<(PathBuf, ObjMesh)>,
+    /// The `.obj` last read and its materials, kept for its import.
+    parsed: Option<(PathBuf, ObjMesh, HashMap<String, mtl::Material>)>,
     /// The change an import is waiting on: the start of the spawner's line about it, since when, and what to add to
     /// that line.
     follow: Option<(String, Instant, String)>,
@@ -915,10 +1039,13 @@ impl Worker {
                 {
                     *read = Some(got.as_ref().map(info).map_err(Clone::clone));
                 }
-                self.parsed = got.ok().map(|m| (path, m));
+                self.parsed = got.ok().map(|m| {
+                    let materials = read_materials(&self.folders(), &path, &m.libraries);
+                    (path, m, materials)
+                });
             }
             Effect::Import { path, unit, kind } => {
-                self.say(format!("Working out {}'s collider…", object_name(&path)));
+                self.say(format!("Working out {}'s shape…", object_name(&path)));
                 let line = self.import(&path, unit, kind, from);
                 self.say(line);
             }
@@ -1006,7 +1133,7 @@ impl Worker {
 
     fn import(&mut self, path: &Path, unit: Unit, kind: ColliderKind, from: TakeOutPose) -> String {
         let name = object_name(path);
-        let Some((_, mesh)) = self.parsed.as_ref().filter(|(p, _)| p == path) else {
+        let Some((_, mesh, materials)) = self.parsed.as_ref().filter(|(p, ..)| p == path) else {
             return format!("{name}: it has to be read again");
         };
         let Some(baked) = units::bake(mesh, unit) else { return format!("{name}: it has no vertices") };
@@ -1014,12 +1141,22 @@ impl Worker {
             Ok(c) => c,
             Err(e) => return format!("{name}: {e}"),
         };
-        let line = self.here.insert("Importing", &name, &import_content(&name, &c), from);
+        let bytes = |s: &[Surface]| s.iter().map(|s| s.mesh.byte_len()).sum::<u64>();
+        let (surfaces, plain) = match surface::compute(mesh, &baked) {
+            Ok(s) if bytes(&s) <= MAX_SURFACE_BYTES => (s, String::new()),
+            Ok(_) => (Vec::new(), " (it looks like its collider: its surface is too large)".into()),
+            Err(e) => (Vec::new(), format!(" (it looks like its collider: {e})")),
+        };
+        let content = match import_content(&name, &c, &surfaces, materials) {
+            Ok(content) => content,
+            Err(e) => return format!("{name}: {e}"),
+        };
+        let line = self.here.insert("Importing", &name, &content, from);
         let note = match c.dropped {
             0 => String::new(),
-            1 => " (1 part was too thin to be solid and is missing)".into(),
-            n => format!(" ({n} parts were too thin to be solid and are missing)"),
-        };
+            1 => " (1 part is too thin to be solid)".into(),
+            n => format!(" ({n} parts are too thin to be solid)"),
+        } + &plain;
         line.map(|l| self.queued(l, note)).unwrap_or_else(|e| e)
     }
 
@@ -1033,7 +1170,7 @@ impl Worker {
         let stem = if stem.trim_matches(['.', ' ']).is_empty() { "Object" } else { stem.as_str() };
         let at = self.folders().write(into, &format!("{stem}.{OBJECT_EXT}"), &bytes)?;
         let scripts = if piece.skipped_rows > 0 { " (its scripts aren't saved yet)" } else { "" };
-        Ok(format!("Saved {}{scripts}", name_of(&at)))
+        Ok(format!("Saved {}{scripts}{}", name_of(&at), crate::mydomain::kept_back_note(&piece)))
     }
 
     /// Puts a copy of the object saved at `path` in front of the player.
@@ -1168,6 +1305,22 @@ f 5 6 12 11\nf 6 1 7 12\n";
         collider::compute(&units::bake(&m, Unit::Metre).unwrap(), kind).unwrap()
     }
 
+    /// An `.obj` as an import makes it.
+    fn imported(obj: &str, kind: ColliderKind, materials: &str) -> Content {
+        named("L", obj, kind, materials)
+    }
+
+    fn named(name: &str, obj: &str, kind: ColliderKind, materials: &str) -> Content {
+        let m = obj::parse(obj.as_bytes(), &ObjLimits::default()).unwrap();
+        let surfaces = surface::compute(&m, &units::bake(&m, Unit::Metre).unwrap()).unwrap();
+        import_content(name, &collider_of(obj, kind), &surfaces, &mtl::parse(materials.as_bytes())).unwrap()
+    }
+
+    fn row_of<T: Component>(c: &Content, item: usize) -> Option<T> {
+        let (_, bytes) = c.items[item].rows.iter().find(|(id, _)| *id == T::ID)?;
+        bytemuck::try_pod_read_unaligned(bytes).ok()
+    }
+
     #[test]
     fn the_browser_walks_into_a_folder_picks_a_file_and_imports_with_the_choices() {
         let d = scratch("walk");
@@ -1199,7 +1352,9 @@ f 5 6 12 11\nf 6 1 7 12\n";
         };
         let bad = told(Err("bad".into()));
         assert!(bad.lines.iter().any(|l| l.contains("bad")) && !labels(&bad).contains(&"Import".to_string()));
-        let s = told(Ok(FileInfo { vertices: 8, triangles: 12, parts: 1, size: [100.0; 3] }));
+        let small =
+            FileInfo { vertices: 8, triangles: 12, parts: 1, materials: 1, more_materials: false, size: [100.0; 3] };
+        let s = told(Ok(small));
         assert!(s.lines.iter().any(|l| l.contains("maybe cm")), "{:?}", s.lines);
         b.press(UNIT0 + 1);
         b.press(KIND0 + 1);
@@ -1251,17 +1406,174 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A body whose children collide or are drawn, never both: what it looks like is the file's own surface, in the file's
+    /// materials.
     #[test]
-    fn an_import_is_one_object_with_a_drawn_child_for_each_further_part() {
+    fn an_import_collides_by_its_parts_and_is_drawn_by_its_materials() {
+        use pe_world::components::Collider as Solid;
         let c = collider_of(L, ColliderKind::Decomposed);
         assert!(c.shapes.len() > 1);
-        let content = import_content("L", &c);
+        let obj = L.replacen("f 1 6 5 4", "f 1 6 5 4\nusemtl a/glass", 1);
+        let content = imported(&obj, ColliderKind::Decomposed, "newmtl a/glass\nKd 0 0.5 1\nd 0.25\nPr 0.1\n");
         assert_eq!(content.tops().count(), 1);
-        assert_eq!(content.items.len(), c.shapes.len());
-        let has = |i: usize, id| content.items[i].rows.iter().any(|(r, _)| *r == id);
-        assert!(has(0, Body::ID) && !has(1, Body::ID), "one body, its parts only shapes");
-        assert!((0..content.items.len()).all(|i| has(i, Shape::ID) && has(i, Appearance::ID) && has(i, Transform::ID)));
+        assert_eq!(content.items.len(), 1 + c.shapes.len() + 2);
+        let body = row_of::<RigidBody>(&content, 0).expect("the top is the body");
+        assert_eq!(body.kind, body_kind::DYNAMIC);
+        assert!(row_of::<Solid>(&content, 0).is_none() && row_of::<Renderer>(&content, 0).is_none());
+        let (solid, drawn): (Vec<_>, Vec<_>) =
+            (1..content.items.len()).partition(|&i| row_of::<Solid>(&content, i).is_some());
+        assert_eq!((solid.len(), drawn.len()), (c.shapes.len(), 2));
+        assert!(solid.iter().all(|&i| row_of::<Renderer>(&content, i).is_none()));
+        assert!((1..content.items.len()).all(|i| row_of::<RigidBody>(&content, i).is_none()), "one body");
         assert!(c.shapes.iter().all(|s| content.blobs.values().any(|b| *b == s.bytes)));
+        // The face before any `usemtl` is marble, the rest what the `.mtl` says.
+        let look = |i: usize| (row_of::<Material>(&content, i).unwrap(), row_of::<Standard>(&content, i).unwrap());
+        assert_eq!((look(drawn[0]).0.blend, look(drawn[0]).1.color), (blend::SOLID, IMPORT_COLOUR));
+        let (material, glass) = look(drawn[1]);
+        assert_eq!((material.blend, glass.color, glass.roughness), (blend::BLENDED, [0.0, 0.5, 1.0, 0.25], 0.1));
+        let names: Vec<_> = drawn.iter().map(|&i| content.item_view(i as u32).unwrap().name).collect();
+        assert_eq!(names, ["Surface", "a_glass"]);
+        // Each mesh is where the file has it: its place and its size reach the model's own bounds, 2 m by 2 m by 1 m.
+        for &i in &drawn {
+            let (r, t) = (row_of::<Renderer>(&content, i).unwrap(), row_of::<Transform>(&content, i).unwrap());
+            let mesh = pe_mesh::DisplayMesh::read(&content.blobs[&r.mesh.hash]).expect("a display mesh");
+            assert_eq!(mesh.half_extents(), r.size);
+            assert!((0..3).all(|k| t.pos[k].abs() + f64::from(r.size[k]) <= 2.0 + 1e-6), "{t:?} {:?}", r.size);
+        }
+        assert_eq!(row_of::<RigidBody>(&imported(L, ColliderKind::ExactMesh, ""), 0).unwrap().kind, body_kind::STATIC);
+    }
+
+    /// Past 64 materials Import asks, and a second press does it; the names of that many parts still fit one change.
+    #[test]
+    fn many_materials_are_asked_about_first() {
+        let info = |materials| FileInfo {
+            vertices: 8,
+            triangles: 12,
+            parts: 1,
+            materials,
+            more_materials: false,
+            size: [1.0; 3],
+        };
+        let path = PathBuf::from("many.obj");
+        let card = |materials| Browser {
+            screen: Screen::File {
+                path: path.clone(),
+                read: Some(Ok(info(materials))),
+                unit: Unit::Metre,
+                kind: ColliderKind::SingleHull,
+                asked: false,
+                back: Box::new(Screen::Places(Vec::new())),
+            },
+            status: String::new(),
+        };
+        let import = Some(Effect::Import { path: path.clone(), unit: Unit::Metre, kind: ColliderKind::SingleHull });
+        assert_eq!(card(MANY_PARTS).press(IMPORT), import);
+        let mut many = card(MANY_PARTS + 1);
+        assert_eq!(many.press(IMPORT), None);
+        assert!(many.spec().lines.iter().any(|l| l.contains("65 materials")), "{:?}", many.spec().lines);
+        assert!(labels(&many.spec()).contains(&"Import all 65 parts".to_string()));
+        assert_eq!(many.press(IMPORT), import);
+
+        let faces: String = (0..200).map(|k| format!("usemtl {k:03}{}\nf 1 2 3\n", "é".repeat(60))).collect();
+        let content = imported(&format!("{CUBE}{faces}"), ColliderKind::SingleHull, "");
+        let small: usize = content.blobs.values().map(Vec::len).filter(|&n| n <= 256).sum();
+        assert!(small <= pe_api::edit::INLINE_MAX, "{small} bytes of names");
+    }
+
+    /// A file of far more materials than are kept, each on a tiny mesh of its own, is still one change the home accepts,
+    /// with a collider of many hulls in it too.
+    #[test]
+    fn a_model_of_very_many_tiny_parts_is_accepted_in_the_home() {
+        use pe_seams::world_api::{ApplyOpts, Mode, Status};
+        let faces: String = (0..1_100)
+            .map(|k| {
+                let (x, z) = (k as f32 * 0.01, 0.3 + k as f32 * 0.001);
+                format!("v {x} 0 0\nv {x} 1 0\nv {x} 0 {z}\nusemtl {k}\nf -3 -2 -1\n")
+            })
+            .collect();
+        let m = obj::parse(format!("{CUBE}{faces}").as_bytes(), &ObjLimits::default()).unwrap();
+        let surfaces = surface::compute(&m, &units::bake(&m, Unit::Metre).unwrap()).unwrap();
+        // As many hulls as a collider has at most, of as many corners each, and no two alike.
+        let ball = |k: usize| -> String {
+            let at = |i: usize| {
+                let y: f64 = 1.0 - (2 * i + 1) as f64 / 64.0;
+                let (r, a) = ((1.0 - y * y).sqrt(), i as f64 * 2.399_963);
+                let size = 1.0 + k as f64 * 0.05;
+                format!("v {} {} {}\n", r * a.cos() * size, y * size, r * a.sin() * size)
+            };
+            (0..64).map(at).chain((0..62).map(|i| format!("f 1 {} {}\n", i + 2, i + 3))).collect()
+        };
+        let hulls = (0..16).map(|k| collider_of(&ball(k), ColliderKind::SingleHull));
+        let mut c = hulls.reduce(|mut a, b| {
+            a.shapes.extend(b.shapes);
+            a
+        });
+        let c = c.as_mut().unwrap();
+        c.kind = ColliderKind::Decomposed;
+        assert_eq!(c.shapes.len(), 16);
+        let content = import_content(&"é".repeat(60), c, &surfaces, &HashMap::new()).unwrap();
+        assert_eq!(content.items.len(), 1 + 16 + obj::MAX_MATERIALS);
+        let me = MemberKey([1; 32]);
+        let snap = home(&[me], pe_world::BlobStore::default()).snapshot(pe_seams::Frame(0));
+        let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
+        let from = TakeOutPose { head: head.moved(glam::DVec3::Y * 1.6), floor_y: Some(1.0) };
+        let tx = crate::mydomain::take_out_tx(&content, 0, &snap, None, Some(from), None).expect("a place");
+        let line = pe_world::preset::m1_line();
+        let facts =
+            crate::api::Facts { world_name: "Home".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
+        let api = crate::api::Ports::new(snap.clone(), facts, || {}).api();
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let o = api.apply(&crate::spawn::person(me), tx, &dry).expect("an answer");
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+    }
+
+    /// A model too detailed to draw, or with nothing to draw, still comes in, and looks like its collider.
+    #[test]
+    fn a_model_without_a_surface_looks_like_its_collider() {
+        use pe_world::components::Collider as Solid;
+        let c = collider_of(L, ColliderKind::Decomposed);
+        let content = import_content("L", &c, &[], &HashMap::new()).unwrap();
+        assert_eq!(content.items.len(), 1 + c.shapes.len());
+        for i in 1..content.items.len() {
+            let (solid, look) = (row_of::<Solid>(&content, i).unwrap(), row_of::<Renderer>(&content, i).unwrap());
+            assert_eq!((look.mesh, look.size), (solid.mesh, solid.size));
+            assert_eq!(row_of::<Standard>(&content, i).unwrap().color, IMPORT_COLOUR);
+        }
+        let mut b = Browser::new(Vec::new());
+        let huge = FileInfo {
+            vertices: 8,
+            triangles: surface::MAX_TRIANGLES + 1,
+            parts: 1,
+            materials: 1,
+            more_materials: false,
+            size: [1.0; 3],
+        };
+        b.screen = Screen::File {
+            path: "huge.obj".into(),
+            read: Some(Ok(huge)),
+            unit: Unit::Metre,
+            kind: ColliderKind::Decomposed,
+            asked: false,
+            back: Box::new(Screen::Places(Vec::new())),
+        };
+        assert!(b.spec().lines.iter().any(|l| l.contains("look like its collider")), "it is said before Import");
+        assert!(labels(&b.spec()).contains(&"Import".to_string()));
+    }
+
+    /// The `.mtl` beside the file is read, and one outside the folders the player allowed isn't.
+    #[test]
+    fn materials_come_from_beside_the_file_and_only_from_allowed_folders() {
+        let d = scratch("mtl");
+        let (data, models) = (d.join("data"), d.join("models"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(models.join("a b.mtl"), "newmtl red\nKd 1 0 0\n").unwrap();
+        std::fs::write(d.join("out.mtl"), "newmtl blue\nKd 0 0 1\n").unwrap();
+        let mut folders = Folders::load(&data);
+        folders.allow(&models).unwrap();
+        let named = ["gone.mtl", "a b.mtl", "../out.mtl"].map(String::from);
+        let got = read_materials(&folders, &models.join("cube.obj"), &named);
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["red"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// "Save an object" waits for one: a click on it asks for the save into the folder shown, Cancel goes back, and a
@@ -1293,7 +1605,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let d = scratch("object");
         let mut folders = Folders::load(&d.join("data"));
         folders.allow(&d.join("models")).unwrap();
-        let chair = import_content("Chair", &collider_of(L, ColliderKind::Decomposed));
+        let chair = named("Chair", L, ColliderKind::Decomposed, "");
         let at = folders.write(Some(&d.join("models")), "Chair.peobject", &chair.encode()).unwrap();
         assert_eq!(read_object(&folders, &at), Ok(chair.clone()));
         let mut two = chair.clone();
@@ -1316,7 +1628,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let d = scratch("newer");
         let mut folders = Folders::load(&d.join("data"));
         folders.allow(&d.join("models")).unwrap();
-        let mut bytes = import_content("Chair", &collider_of(CUBE, ColliderKind::SingleHull)).encode();
+        let mut bytes = named("Chair", CUBE, ColliderKind::SingleHull, "").encode();
         // The format's number: two bytes after the 16 of the magic.
         bytes[16..18].copy_from_slice(&u16::MAX.to_le_bytes());
         let at = d.join("models").join("Chair.peobject");
@@ -1326,7 +1638,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
         assert_eq!(std::fs::read(&at).unwrap(), bytes);
         // Another build's, in this format: its first component (after the magic, the number, the hash and the table's
         // count) is in another layout.
-        let mut bytes = import_content("Chair", &collider_of(CUBE, ColliderKind::SingleHull)).encode();
+        let mut bytes = named("Chair", CUBE, ColliderKind::SingleHull, "").encode();
         bytes[16 + 2 + 32 + 8 + 16] ^= 1;
         pe_world::test_util::rehash(&mut bytes);
         std::fs::write(&at, &bytes).unwrap();
@@ -1571,7 +1883,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let (a, b) = (session(&d, me, 1), session(&d, me, 2));
         let mut folders = Folders::load(&d.join("data"));
         folders.allow(&d.join("models")).unwrap();
-        let piece = import_content("Cube", &collider_of(CUBE, ColliderKind::SingleHull));
+        let piece = named("Cube", CUBE, ColliderKind::SingleHull, "");
         let halt = Arc::new(AtomicBool::new(false));
         let mut w = Worker {
             api: a.0.api(),
@@ -1600,6 +1912,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
             read: None,
             unit: Unit::Metre,
             kind: ColliderKind::SingleHull,
+            asked: false,
             back: Box::new(Screen::Places(Vec::new())),
         };
         w.carry_out(Effect::Read(cube.clone()), from);
@@ -1646,19 +1959,19 @@ f 5 6 12 11\nf 6 1 7 12\n";
     }
 
     /// The change an import makes in the home (no parent), its place taken from a head 1.6 m up.
-    fn home_tx(c: &Collider, snap: &pe_world::WorldSnapshot) -> pe_seams::world_api::Transaction {
-        import_tx(c, snap, None)
+    fn home_tx(kind: ColliderKind, snap: &pe_world::WorldSnapshot) -> pe_seams::world_api::Transaction {
+        import_tx(kind, snap, None)
     }
 
     fn import_tx(
-        c: &Collider,
+        kind: ColliderKind,
         snap: &pe_world::WorldSnapshot,
         parent: Option<&str>,
     ) -> pe_seams::world_api::Transaction {
         let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
         let head = head.moved(glam::DVec3::Y * 1.6);
         let from = TakeOutPose { head, floor_y: Some(1.0) };
-        crate::mydomain::take_out_tx(&import_content("L", c), 0, snap, parent, Some(from), None).expect("a place")
+        crate::mydomain::take_out_tx(&imported(L, kind, ""), 0, snap, parent, Some(from), None).expect("a place")
     }
 
     /// Every collider kind's import is a change pe-api accepts in the home (a dry run: blobs, children and all).
@@ -1673,9 +1986,8 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let api = crate::api::Ports::new(snap.clone(), facts, || {}).api();
         let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
         for kind in KINDS {
-            let c = collider_of(L, kind);
-            let o = api.apply(&crate::spawn::person(me), home_tx(&c, &snap), &dry).expect("an answer");
-            assert_eq!(o.status, Status::Accepted, "{kind:?} ({} parts): {:?}", c.shapes.len(), o.refusal);
+            let o = api.apply(&crate::spawn::person(me), home_tx(kind, &snap), &dry).expect("an answer");
+            assert_eq!(o.status, Status::Accepted, "{kind:?}: {:?}", o.refusal);
         }
     }
 
@@ -1752,28 +2064,35 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let opts = ApplyOpts { wait: Wait::None, ..Default::default() };
         let o = ports
             .api()
-            .apply(&crate::spawn::person(keys.key(0)), import_tx(&c, &snap, parent), &opts)
+            .apply(&crate::spawn::person(keys.key(0)), import_tx(c.kind, &snap, parent), &opts)
             .expect("an answer");
         assert_ne!(o.status, Status::Refused, "{:?}", o.refusal);
         let held = |s: &pe_world::BlobStore| {
             c.shapes.iter().filter(|p| s.get(&pe_world::BlobRef::of(&p.bytes)).is_some()).count()
         };
+        // The surface is only drawn: B plays on without it and fetches it.
+        let drawn = |s: &pe_world::BlobStore| {
+            let made = imported(L, c.kind, "");
+            (1..made.items.len()).filter_map(|i| row_of::<Renderer>(&made, i)).all(|r| s.get(&r.mesh).is_some())
+        };
         let mut waited = 0;
-        while held(&sims[1].1) < c.shapes.len() && waited < 600 {
+        while (held(&sims[1].1) < c.shapes.len() || !drawn(&sims[1].1)) && waited < 600 {
             run(&mut sims, 1);
             waited += 1;
         }
         assert_eq!(held(&sims[1].1), c.shapes.len(), "B holds every hull after {waited} frames");
-        assert_eq!(sims[1].0.stats().blobs.fetched, 0, "they rode in the entry");
+        assert!(drawn(&sims[1].1), "and its surface after {waited} frames");
+        assert_eq!(sims[1].0.stats().blobs.fetched, 1, "the hulls rode in the entry, the surface didn't");
         run(&mut sims, 2);
         // The heights of its parts, which move together.
         let parts = |s: &Sim| -> Vec<f64> {
             let v = s.replica_for_tests().view();
-            let drawn = v.objects.iter().filter(|o| matches!(o.shape, Some(pe_seams::Shape::Mesh(_))));
-            drawn.inspect(|o| assert!(o.appearance.is_some(), "drawn")).map(|o| (o.pos - Pos::ORIGIN).0[1]).collect()
+            let is_mesh = |s: pe_seams::Shape| matches!(s, pe_seams::Shape::Mesh(_));
+            let part = |o: &&pe_seams::ViewObject| o.shape.or(o.drawn.as_ref().map(|d| d.mesh)).is_some_and(is_mesh);
+            v.objects.iter().filter(part).map(|o| (o.pos - Pos::ORIGIN).0[1]).collect()
         };
         let before: Vec<_> = sims.iter().map(|(s, _)| parts(s)).collect();
-        assert!(before.iter().all(|p| p.len() == c.shapes.len()), "every part is in both views: {before:?}");
+        assert!(before.iter().all(|p| p.len() == c.shapes.len() + 1), "every part is in both views: {before:?}");
         run(&mut sims, 240);
         let after: Vec<_> = sims.iter().map(|(s, _)| parts(s)).collect();
         for m in 0..2 {

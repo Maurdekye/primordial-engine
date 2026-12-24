@@ -208,6 +208,33 @@ impl DerefMut for TestRenderer {
     }
 }
 
+/// A shared object at the origin that draws nothing and isn't solid, for a test to fill in.
+pub fn view_object(id: u128) -> pe_seams::ViewObject {
+    pe_seams::ViewObject {
+        id: pe_seams::ObjectId::from_u128(id),
+        class: pe_seams::ObjectClass::World,
+        pos: pe_seams::Pos::ORIGIN,
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        linear_velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+        shape: None,
+        light: None,
+        sound: None,
+        drawn: None,
+        face: None,
+        file: None,
+        radius: 0.0,
+        hand_of: None,
+        body_of: None,
+        held_by: None,
+        grip: None,
+        fingers: None,
+        flags: pe_seams::ViewFlags::default(),
+        version: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

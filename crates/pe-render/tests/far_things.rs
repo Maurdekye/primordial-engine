@@ -96,6 +96,7 @@ fn world(places: &[[f64; 2]], tall: f32, scale: f64) -> Scene {
             radius,
             outline: None,
             ghost: None,
+            shadows: true,
         };
         (it.id, Kept::from(KeptObject { item: Some(it), ..Default::default() }))
     };
@@ -255,6 +256,7 @@ fn towers(far: f64, leaning: usize) -> Scene {
             radius: half.iter().map(|h| h * h).sum::<f32>().sqrt(),
             outline: None,
             ghost: None,
+            shadows: true,
         };
         (it.id, Kept::from(KeptObject { item: Some(it), ..Default::default() }))
     };

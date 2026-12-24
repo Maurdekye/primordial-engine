@@ -170,7 +170,7 @@ fn a_folder_renamed_away_and_back_agrees_on_two_replicas_and_its_bodies_come_bac
         let mut all = vec![];
         let mut stack = snap.children(folder);
         while let Some(x) = stack.pop() {
-            if world.store().get::<pe_world::components::Body>(x).is_some() {
+            if world.store().get::<pe_world::components::RigidBody>(x).is_some() {
                 all.push(x);
             }
             stack.extend(snap.children(x));

@@ -234,6 +234,7 @@ mod tests {
                 radius: 0.1,
                 outline: Some([1.0; 4]),
                 ghost: None,
+                shadows: true,
             });
         }
         let mut hand = s.items[0].clone();

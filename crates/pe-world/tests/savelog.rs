@@ -138,14 +138,14 @@ fn a_save_that_was_cut_off_leaves_the_one_before_it() {
 #[test]
 fn a_save_with_a_hole_in_it_counts_for_nothing() {
     use pe_sim::ComponentId;
-    use pe_world::components::{BlobRef, Shape, ids};
+    use pe_world::components::{BlobRef, Collider, ids};
     let mut c = big_home(6000, 0, 0);
     let picture = |c: &mut Content, item: usize, fill: u8| {
         let bytes = vec![fill; 300 << 10];
-        let row = c.items[item].rows.iter_mut().find(|r: &&mut (ComponentId, _)| r.0 == ids::SHAPE).unwrap();
-        let shape: Shape = bytemuck::pod_read_unaligned(&row.1);
+        let row = c.items[item].rows.iter_mut().find(|r: &&mut (ComponentId, _)| r.0 == ids::COLLIDER).unwrap();
+        let shape: Collider = bytemuck::pod_read_unaligned(&row.1);
         let old = shape.mesh.hash;
-        row.1 = bytemuck::bytes_of(&Shape { mesh: BlobRef::of(&bytes), ..shape }).to_vec();
+        row.1 = bytemuck::bytes_of(&Collider { mesh: BlobRef::of(&bytes), ..shape }).to_vec();
         c.blobs.remove(&old);
         c.blobs.insert(BlobRef::of(&bytes).hash, bytes);
     };

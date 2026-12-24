@@ -371,6 +371,31 @@ pub fn format_1(c: &crate::content::Content) -> Vec<u8> {
     w
 }
 
+/// `file`, content format 1, with `rows` added to its first object, in the order of their ids.
+pub fn format_1_with(file: &[u8], rows: &[(pe_sim::ComponentId, Vec<u8>)]) -> Vec<u8> {
+    let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("four bytes"));
+    // The magic, the format, how many objects there are, and the first one's parent.
+    let count = crate::content::MAGIC.len() + 2 + 8 + 4;
+    let (n, mut end) = (u32_at(count), count + 4);
+    let mut all = rows.to_vec();
+    for _ in 0..n {
+        let id = u128::from_le_bytes(file[end..end + 16].try_into().expect("an id"));
+        let len = u32_at(end + 16) as usize;
+        all.push((pe_sim::ComponentId(id), file[end + 24..end + 24 + len].to_vec()));
+        end += 24 + len;
+    }
+    all.sort_by_key(|r| r.0);
+    let mut out = file[..count].to_vec();
+    out.extend((all.len() as u32).to_le_bytes());
+    for (id, bytes) in &all {
+        out.extend(id.0.to_le_bytes());
+        out.extend((bytes.len() as u64).to_le_bytes());
+        out.extend(bytes);
+    }
+    out.extend(&file[end..]);
+    out
+}
+
 /// Lowers the record ceiling (6.6, `tree::MAX_RECORD_BYTES`) for edits applied on this thread, so a test reaches it
 /// without 256 MiB of state. Each test runs on its own thread, so it leaks into no other.
 pub fn set_record_limit(bytes: usize) {
@@ -387,15 +412,6 @@ pub fn link_desc() -> pe_sim::ComponentDesc {
 /// `w` with [`link_desc`] registered.
 pub fn register_links(w: &mut World) {
     w.store.register(link_desc()).expect("registered");
-}
-
-/// `w` with the components of a look registered: `Renderer`, `Material` and `Standard`.
-pub fn register_looks(w: &mut World) {
-    use crate::components::{Material, Renderer, Standard};
-    use pe_sim::Component;
-    for d in [Renderer::desc(), Material::desc(), Standard::desc()] {
-        w.store.register_engine(d).expect("registered");
-    }
 }
 
 /// Marks `asset`'s current version local (logic.md 7.5), as if it had been committed so.
@@ -445,7 +461,7 @@ fn place(x: f64, y: f64, z: f64) -> crate::edit::Row {
 }
 
 fn shape(kind: u32, size: [f32; 3]) -> crate::edit::Row {
-    row(crate::components::Shape { kind, size, density: 300.0, ..Default::default() })
+    row(crate::components::Collider { kind, size, ..Default::default() })
 }
 
 fn folder() -> crate::edit::Row {

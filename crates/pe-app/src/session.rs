@@ -972,9 +972,11 @@ pub fn start_with(
             told = true;
         }
         // The file is kept whole before anything is saved over it; without that, nothing is saved.
-        let changed = !home_left.whole() || !content.unread.is_empty();
+        let part = !home_left.whole() || !content.unread.is_empty();
+        let changed = part || content.corrected > 0;
         let (lock, kept) = match lock {
-            Ok(lock) if changed => match store.keep_whole() {
+            // One that was only put right was kept as it was read.
+            Ok(lock) if part => match store.keep_whole() {
                 Ok(at) => (Ok(lock), Some(at)),
                 Err(e) => (Err(format!("the home's file couldn't be kept as it was ({e})")), None),
             },
@@ -3725,6 +3727,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
+    /// A home always opens (world-model.md 3.6a): an object the world refuses is left out, everything else is there, the
+    /// page says which it was, and the file is kept whole under a name no later save takes.
+    #[test]
+    fn a_home_with_an_object_nobody_may_have_opens_without_it_and_keeps_the_file() {
+        use pe_sim::Component;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(239, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let mut home = store.load().expect("a new home").content;
+        let mut lamp = pe_world::content::Builder::default();
+        let light = pe_world::components::Light { intensity: f32::NAN, ..Default::default() };
+        let rows =
+            [pe_world::edit::Row::of(&pe_sim::Transform::local([1.0, 0.0, 1.0])), pe_world::edit::Row::of(&light)];
+        assert_eq!(rows[1].component, pe_world::components::Light::ID);
+        lamp.top(&rows, "Broken lamp");
+        home.append(&lamp.finish());
+        store.save(&home).unwrap();
+        let file = std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap();
+        let kept = kept();
+        let s = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("the home opens");
+        assert!(s.home.is_some(), "and saves");
+        let page = s.my_domain.as_ref().expect("My Domain's service").page();
+        assert!(page.items.len() + 1 == home.tops().count(), "everything else is there");
+        let line = page.status.expect("a line");
+        assert!(
+            line.starts_with("One object of My Domain couldn't be opened") && line.contains("Broken lamp"),
+            "{line}"
+        );
+        s.stop(&AtomicBool::new(false));
+        let whole = std::fs::read_dir(store.dir()).unwrap().map(|e| e.unwrap().path());
+        let whole = whole.filter(|p| p.to_string_lossy().contains("home.bin.whole-")).collect::<Vec<_>>();
+        assert!(
+            whole.len() == 1 && line.contains(&*whole[0].file_name().unwrap().to_string_lossy()),
+            "{whole:?}: {line}"
+        );
+        assert_eq!(std::fs::read(&whole[0]).unwrap(), file, "the file as it was");
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
     /// (Release compatibility, A9 piece 0b) With a home a later version saved, this machine starts in the built-ins and
     /// the menu says why, from the first frame and again after New session; a friend can be joined from there; and
     /// nothing done in either place writes in the home's folder.
@@ -3851,7 +3894,8 @@ mod tests {
         m.quit();
         let after = files_under(store.dir());
         // The home ran, so it saved itself: the starters fell onto the court, and every object has its size now.
-        // Each is still there, the same in all else.
+        // Each is still there, the same in all else. The file has the names of the built-in meshes now, which every world
+        // has by itself.
         let content = std::path::Path::new(crate::home::CONTENT);
         let objects = |files: &std::collections::BTreeMap<PathBuf, Vec<u8>>| {
             let mut c = crate::home::content_of(&files[content]);
@@ -3861,9 +3905,14 @@ mod tests {
             }
             let mut rows: Vec<_> = c.items.into_iter().map(|it| it.rows).collect();
             rows.sort();
+            let named = |b: &[u8]| pe_world::components::BuiltinMesh::named(&pe_world::BlobRef::of(b)).is_some();
+            c.blobs.retain(|_, b| !named(b));
             (rows, c.blobs)
         };
-        assert!(objects(&after) == objects(&before), "every object is as it was");
+        let ((rows, blobs), (were, had)) = (objects(&after), objects(&before));
+        let differ = rows.iter().zip(&were).filter(|(a, b)| a != b).count();
+        assert_eq!((rows.len(), differ), (were.len(), 0), "every object is as it was");
+        assert!(blobs.keys().eq(had.keys()), "with its bytes: {} of them, not {}", blobs.len(), had.len());
         let _ = std::fs::remove_dir_all(store.dir());
     }
 

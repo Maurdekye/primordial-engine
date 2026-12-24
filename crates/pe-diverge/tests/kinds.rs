@@ -42,7 +42,7 @@ use pe_seams::{
     Tree, ViewObject,
 };
 use pe_sim::{SimStore, Transform};
-use pe_world::components::{Body, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
 use pe_world::test_util::{Kind, divergence, five_kinds};
 use pe_world::{GENESIS, RowsOf, World};
 
@@ -561,9 +561,19 @@ fn fixture() -> World {
     let id = ObjectId::from_u128(BALL);
     w.create(id, None, MemberKey([1; 32]), GENESIS).expect("fresh id");
     w.insert(id, Transform::at(Pos::ORIGIN)).expect("live object");
-    w.insert(id, Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() }).expect("live object");
-    w.insert(id, Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.25, 0.0, 0.0], ..Shape::default() })
+    w.insert(id, RigidBody { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..RigidBody::STATIC_DEFAULT })
         .expect("live object");
+    w.insert(
+        id,
+        Collider {
+            kind: shape_kind::SPHERE,
+            density: 800.0,
+            own_density: 1,
+            size: [0.25, 0.0, 0.0],
+            ..Collider::default()
+        },
+    )
+    .expect("live object");
     w
 }
 
@@ -723,7 +733,7 @@ fn a_physics_world_divergence_from_the_start_is_cured_by_rung_2_with_the_honest_
     }
 }
 
-/// Objects whose `Shape.mesh` names a carried simulation blob (world-model.md 3.4), as a mesh collider's would.
+/// Objects whose `Collider.mesh` names a carried simulation blob (world-model.md 3.4), as a mesh collider's would.
 const MESHED: [u128; 2] = [0x3e5, 0x3e6];
 
 /// Mesh `i`'s bytes: `len` of them, distinct for each mesh.
@@ -744,7 +754,7 @@ fn meshed(n: usize, lens: Option<&[usize]>) -> World {
         let id = ObjectId::from_u128(*id);
         w.create(id, None, MemberKey([1; 32]), GENESIS).expect("fresh id");
         w.insert(id, Transform::at(Pos::ORIGIN)).expect("live object");
-        w.insert(id, Shape { mesh, ..Shape::default() }).expect("live object");
+        w.insert(id, Collider { mesh, ..Collider::default() }).expect("live object");
     }
     w
 }

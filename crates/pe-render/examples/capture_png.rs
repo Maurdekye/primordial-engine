@@ -41,6 +41,7 @@ fn main() {
             radius,
             outline: None,
             ghost: None,
+            shadows: true,
         });
     };
     add(1, [0.0, -0.05, -3.0], Shape::Box { half_extents: [3.0, 0.05, 3.0] }, [0.45, 0.45, 0.5, 1.0], 0.0, 0.8);

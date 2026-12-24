@@ -37,6 +37,7 @@ fn dark_floor() -> (Scene, Camera) {
         radius: 11.4,
         outline: None,
         ghost: None,
+        shadows: true,
     });
     let cam = Camera::placed(
         pose([0.0, 1.6, 0.0], DQuat::from_rotation_x(-0.45)),

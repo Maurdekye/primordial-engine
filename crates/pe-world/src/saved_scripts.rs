@@ -263,6 +263,23 @@ impl Scripts {
         refused
     }
 
+    /// The items stand elsewhere now, the one at place `i` at `now[i]`, in the same order: what the scripts hold on them
+    /// goes along.
+    pub(crate) fn move_items(&mut self, now: &[u32]) {
+        let to =
+            |id| crate::content::item_at(id).and_then(|i| now.get(i as usize)).map(|&i| crate::content::at_item(i));
+        let mut rows = std::mem::take(&mut self.rows);
+        for (item, c, row) in &mut rows {
+            *item = now[*item as usize];
+            if let Some(desc) = self.desc(*c) {
+                relink(desc, row, |id| to(id).unwrap_or(ObjectId::NONE));
+            }
+        }
+        self.rows = rows;
+        let modes = std::mem::take(&mut self.modes);
+        self.modes = modes.into_iter().map(|((item, c, f), row)| ((now[item as usize], c, f), row)).collect();
+    }
+
     /// The bytes of content's `scripts` section: each script by itself, its length first, with its rows, settings and pins,
     /// and then the settings of the engine's components. Counts and lengths are `u32`, everything little-endian and in
     /// order.

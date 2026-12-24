@@ -489,10 +489,15 @@ impl WorldSnapshot {
         Some(decode_row(desc, bytes))
     }
 
-    /// (The domain browsing services) `id`'s `Shape` row, if it has one: what pe-app's domain index sizes an object
+    /// (The domain browsing services) `id`'s `Collider` row, if it has one: what pe-app's domain index sizes an object
     /// by and the menu's globe draws.
-    pub fn shape(&self, id: ObjectId) -> Option<crate::components::Shape> {
-        self.store.get::<crate::components::Shape>(id).copied()
+    pub fn collider(&self, id: ObjectId) -> Option<crate::components::Collider> {
+        self.store.get::<crate::components::Collider>(id).copied()
+    }
+
+    /// `id`'s [`crate::components::outline`]: what pe-app's domain index sizes an object by.
+    pub fn outline(&self, id: ObjectId) -> Option<(u32, [f32; 3])> {
+        crate::components::outline(self.store.get(id), self.store.get(id))
     }
 
     /// The object's world transform, or `None` if it has no `Transform` or its composed position leaves the range.

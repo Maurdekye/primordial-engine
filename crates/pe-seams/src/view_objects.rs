@@ -26,6 +26,8 @@ impl ViewHas {
     pub const LIGHT: ViewHas = ViewHas::kind(8);
     pub const SOUND: ViewHas = ViewHas::kind(16);
     pub const FACE: ViewHas = ViewHas::kind(32);
+    /// Carries a file ([`ViewObject::file`]), with a card or without.
+    pub const FILE: ViewHas = ViewHas::kind(64);
 
     const fn kind(kinds: u8) -> ViewHas {
         ViewHas { kinds, flags: ViewFlags(0) }
@@ -45,6 +47,7 @@ impl ViewHas {
             (o.light.is_some(), ViewHas::LIGHT),
             (o.sound.is_some(), ViewHas::SOUND),
             (o.face.is_some(), ViewHas::FACE),
+            (o.file.is_some(), ViewHas::FILE),
         ];
         kinds.into_iter().filter(|(has, _)| *has).fold(ViewHas::flag(o.flags), |all, (_, k)| all | k)
     }
@@ -323,10 +326,11 @@ mod tests {
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
             shape: None,
-            appearance: None,
             light: None,
             sound: None,
+            drawn: None,
             face: None,
+            file: None,
             radius: 0.0,
             hand_of: None,
             body_of: None,

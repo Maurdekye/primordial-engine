@@ -47,6 +47,7 @@ fn ball(id: u128, pos: Pos, radius: f32, color: [f32; 4]) -> DrawItem {
         radius,
         outline: None,
         ghost: None,
+        shadows: true,
     }
 }
 

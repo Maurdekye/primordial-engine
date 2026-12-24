@@ -443,8 +443,8 @@ pub fn physics_fields() -> &'static pe_logic::order::Physics<pe_logic::run::Fiel
         };
         pe_logic::order::Physics {
             reads: [
-                ids::BODY,
-                ids::SHAPE,
+                ids::RIGID_BODY,
+                ids::COLLIDER,
                 ComponentId::TRANSFORM,
                 ComponentId::NODE,
                 ids::NAME,

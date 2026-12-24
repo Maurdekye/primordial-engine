@@ -536,6 +536,7 @@ mod tests {
             radius: 0.8,
             outline: None,
             ghost: None,
+            shadows: true,
         });
         s
     }

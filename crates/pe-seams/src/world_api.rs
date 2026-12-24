@@ -988,6 +988,9 @@ pub struct Outcome {
     // the change's effect on the world's order. Never a refusal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<Diagnostic>,
+    // S6 v1.23 (api.md 5.3.2): in sentences, what the change does that its author probably didn't mean. Never a refusal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     // S6 v1.6 (pe-seams v1.9), api.md 9.4. Kept short: these docs land in the MCP tool list.
     /// Re-sent as this entry, after arriving too late.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1607,6 +1610,7 @@ mod tests {
     fn a_refused_outcome_serializes_flat_enough_to_read() {
         let o = Outcome {
             diagnostics: Vec::new(),
+            notes: Vec::new(),
             dry_run: false,
             status: Status::Refused,
             repaired_at: None,

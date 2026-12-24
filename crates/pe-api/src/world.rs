@@ -63,7 +63,10 @@ fn offset_json(frame: &str, o: &Offset) -> Json {
 fn blob_json(r: &Option<BlobRef>) -> Json {
     match r {
         None => Json::Null,
-        Some(r) => json!({ "hash": hex(&r.hash), "len": r.len }),
+        Some(r) => match crate::links::builtin_name(r) {
+            Some(name) => json!(name),
+            None => json!({ "hash": hex(&r.hash), "len": r.len }),
+        },
     }
 }
 
