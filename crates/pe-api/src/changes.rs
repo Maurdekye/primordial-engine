@@ -16,7 +16,7 @@
 //!
 //! Finality never comes from the frame alone: a dropped change is never stepped again on its author's machine, so a
 //! frame test would call it final (@chunks-reviewer's Medium). `apply` waits here, on its own thread. Kept
-//! bounded: settled entries are evicted first, oldest first, without scanning.
+//! bounded, each kind of entry by itself ([`Pool`]): settled entries are evicted first, oldest first, without scanning.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use pe_core::{ChainId, EntryRef, LineId, MemberKey};
 use pe_seams::world_api::{Frame, HeldBatch, SessionEvent, SessionHealth, Status, TxId, Wait};
-use pe_seams::{Activation, ActivationKey, Cut, Health, Outcome as WorldOutcome, StepRecord, VoidReason};
+use pe_seams::{Activation, ActivationKey, Class, Cut, Health, Outcome as WorldOutcome, StepRecord, VoidReason};
 use pe_world::WorldSnapshot;
 use pe_world::edit::Transaction;
 
@@ -32,8 +32,46 @@ use crate::queue::Submission;
 use crate::resend::{self, BOUND, Carrier, Later, Map, Slots, backoff};
 use crate::stream::{Retention, Stream};
 
-/// The most entries remembered [I].
+/// The most entries remembered of each [`Pool`] [I].
 pub const CAPACITY: usize = 10_000;
+
+/// What an entry is remembered as. Each pool has room for [`CAPACITY`] entries of its own, so what one kind brings
+/// never costs another its fates: two players' hands alone make about 120 entries a second, which would push out an
+/// edit made 80 s ago, final or not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pool {
+    /// This machine's own changes, from their receipt on: an outage can keep one unsettled for minutes.
+    Own,
+    /// Everybody else's changes, once stepped here.
+    Others,
+    /// Players' inputs, this machine's included. Nobody asks for their fates: they only keep a re-step that changed
+    /// nothing from being told again.
+    Inputs,
+}
+
+impl Pool {
+    const ALL: [Pool; 3] = [Pool::Own, Pool::Others, Pool::Inputs];
+
+    /// The pool of an entry stepped here that this machine didn't submit as a change.
+    fn of(class: Class) -> Pool {
+        match class {
+            Class::Input => Pool::Inputs,
+            Class::Edit | Class::Governance | Class::Protocol => Pool::Others,
+        }
+    }
+}
+
+/// One [`Pool`]'s entries, for eviction without a scan. Both queues are cleaned lazily: an id in them counts only
+/// while [`Inner::pool`] has it in this pool.
+#[derive(Default)]
+struct Members {
+    /// How many entries [`Inner::pool`] has in this pool.
+    count: usize,
+    /// In the order they came.
+    order: VecDeque<TxId>,
+    /// The settled ones, in the order they settled.
+    settled: VecDeque<TxId>,
+}
 /// The most bytes of this machine's own transactions kept for the re-send backstop, and separately of held
 /// batches (api.md 9.4) [I].
 pub const KEPT_BYTES: usize = 64 << 20;
@@ -219,13 +257,14 @@ struct Coords {
 
 struct Inner {
     fates: HashMap<TxId, Fate>,
-    order: VecDeque<TxId>,
+    /// The pool of each entry remembered: those with a fate, and this machine's own changes from their receipt on.
+    pool: HashMap<TxId, Pool>,
+    /// The pools, in [`Pool::ALL`]'s order.
+    members: [Members; Pool::ALL.len()],
     final_frame: Option<Frame>,
     /// Entries a final cut has settled: included (true) or voided (false). A later re-step can't unsettle them.
     settled: HashMap<TxId, bool>,
-    /// Settled entries in the order they settled, for eviction without a scan.
-    settled_order: VecDeque<TxId>,
-    /// This machine's submissions, for `Cut::includes`.
+    /// This machine's submissions no cut has decided yet, for `Cut::includes`: all in [`Pool::Own`].
     coords: HashMap<TxId, Coords>,
     /// Entries a cut included whose step `final_frame` hasn't passed yet, by step frame. Stale pairs are skipped.
     awaiting: BTreeSet<(Frame, TxId)>,
@@ -321,10 +360,10 @@ impl ChangeLog {
             feed: Stream::new(epoch(), r),
             inner: Mutex::new(Inner {
                 fates: HashMap::new(),
-                order: VecDeque::new(),
+                pool: HashMap::new(),
+                members: Default::default(),
                 final_frame: None,
                 settled: HashMap::new(),
-                settled_order: VecDeque::new(),
                 coords: HashMap::new(),
                 awaiting: BTreeSet::new(),
                 health: Health::Agreed,
@@ -356,7 +395,9 @@ impl ChangeLog {
     /// pe-api, on a receipt: where this machine's change sits in agreement, for deciding it against final cuts.
     pub fn track(&self, change: TxId, chain: ChainId, seq: u64, stamp: Frame, owner: Option<Owner>) {
         let mut g = self.lock();
+        g.remember(change, Pool::Own);
         g.coords.insert(change, Coords { chain, seq, stamp, owner: owner.clone() });
+        g.evict();
         self.feed.push(Arc::new(FeedItem::Submitted { change, frame: stamp, owner }), Instant::now());
         drop(g);
     }
@@ -531,8 +572,9 @@ impl ChangeLog {
                 resent_as: None,
                 note: None,
             };
-            if g.fates.insert(change, f).is_none() {
-                g.order.push_back(change);
+            g.fates.insert(change, f);
+            if !g.pool.contains_key(&change) {
+                g.remember(change, Pool::of(s.class));
             }
             if !same {
                 let owner = g.loud(change, owner);
@@ -578,7 +620,7 @@ impl ChangeLog {
             g.tell_activations(&mut items);
         }
         g.sweep(now, &mut items);
-        Self::evict(&mut g);
+        g.evict();
         self.push_all(items);
         drop(g);
         self.changed.notify_all();
@@ -588,7 +630,9 @@ impl ChangeLog {
     /// its fate changed.
     fn settle(g: &mut Inner, t: TxId, included: bool) -> Option<FeedItem> {
         if g.settled.insert(t, included).is_none() {
-            g.settled_order.push_back(t);
+            // One not remembered (voided, and never stepped here) is let go with the others' changes.
+            let p = g.pool.get(&t).copied().unwrap_or(Pool::Others);
+            g.members[p as usize].settled.push_back(t);
         }
         let known = g.coords.contains_key(&t);
         let quiet = g.quiet(t);
@@ -666,70 +710,20 @@ impl ChangeLog {
             g.coords.remove(t);
         }
         g.sweep(now, &mut items);
-        Self::evict(&mut g);
+        g.evict();
         self.push_all(items);
         drop(g);
         self.changed.notify_all();
     }
 
-    /// Over capacity: settled entries go first, in the order they settled; only then the oldest unsettled. No
-    /// scan: `order` and `settled_order` are cleaned lazily.
-    fn evict(g: &mut Inner) {
-        while g.fates.len() > CAPACITY {
-            let victim = loop {
-                if let Some(t) = g.settled_order.pop_front() {
-                    if g.fates.contains_key(&t) {
-                        break Some(t);
-                    }
-                    g.settled.remove(&t);
-                    continue;
-                }
-                match g.order.pop_front() {
-                    Some(t) if g.fates.contains_key(&t) => break Some(t),
-                    Some(_) => continue,
-                    None => break None,
-                }
-            };
-            let Some(t) = victim else { break };
-            g.fates.remove(&t);
-            g.settled.remove(&t);
-            g.coords.remove(&t);
-        }
-        while g.told_order.len() > CAPACITY {
-            if let Some(t) = g.told_order.pop_front() {
-                g.told.remove(&t);
-            }
-        }
-        if g.order.len() > 2 * CAPACITY {
-            let fates = &g.fates;
-            g.order.retain(|t| fates.contains_key(t));
-        }
-        // Settlements and coordinates of entries never stepped here stay bounded too.
-        if g.settled_order.len() > 2 * CAPACITY {
-            let old = g.settled_order.len() - CAPACITY;
-            for t in g.settled_order.drain(..old).collect::<Vec<_>>() {
-                if !g.fates.contains_key(&t) {
-                    g.settled.remove(&t);
-                }
-            }
-        }
-        if g.coords.len() > 2 * CAPACITY {
-            let fates = &g.fates;
-            g.coords.retain(|t, _| fates.contains_key(t));
-        }
-        if g.awaiting.len() > 2 * CAPACITY {
-            let fates = &g.fates;
-            g.awaiting.retain(|(fr, t)| fates.get(t).is_some_and(|f| f.frame == Some(*fr)));
-        }
-    }
-
-    /// Every change stepped here that the log still holds, with its newest step (for `history`). A change the
-    /// backstop re-sent is listed once, under its original id, with its newest carrier's status (api.md 9.4).
+    /// Every change stepped here that the log still holds, with its newest step (for `history`). A player's input is
+    /// no change: what hands do isn't an edit (api.md 5.5). A change the backstop re-sent is listed once, under its
+    /// original id, with its newest carrier's status (api.md 9.4).
     pub fn stepped(&self) -> Vec<Fate> {
         let g = self.lock();
         g.fates
             .values()
-            .filter(|f| f.step.is_some())
+            .filter(|f| f.step.as_ref().is_some_and(|s| s.class != Class::Input))
             .filter_map(|f| match g.carrier_of.get(&f.change) {
                 Some(o) if *o != f.change => None,
                 Some(o) if g.own.get(o).is_some_and(Own::aliased) => {
@@ -828,6 +822,81 @@ impl ChangeLog {
 // ---- the re-send backstop (api.md 9.4) ------------------------------------------------------------------------------
 
 impl Inner {
+    /// Puts entry `t` in pool `p`, out of the one it was in.
+    fn remember(&mut self, t: TxId, p: Pool) {
+        let was = self.pool.insert(t, p);
+        if was == Some(p) {
+            return;
+        }
+        if let Some(was) = was {
+            self.members[was as usize].count -= 1;
+        }
+        let settled = self.settled.contains_key(&t);
+        let m = &mut self.members[p as usize];
+        m.count += 1;
+        m.order.push_back(t);
+        if settled {
+            m.settled.push_back(t);
+        }
+    }
+
+    /// The entry pool `p` lets go next: the first of its settled ones, else its oldest.
+    fn victim(&mut self, p: Pool) -> Option<TxId> {
+        while let Some(t) = self.members[p as usize].settled.pop_front() {
+            match self.pool.get(&t) {
+                Some(q) if *q == p => return Some(t),
+                Some(_) => {}
+                None => {
+                    self.settled.remove(&t);
+                }
+            }
+        }
+        while let Some(t) = self.members[p as usize].order.pop_front() {
+            if self.pool.get(&t) == Some(&p) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    /// Each pool over capacity: settled entries go first, in the order they settled; only then the oldest
+    /// unsettled. No scan: the queues are cleaned lazily.
+    fn evict(&mut self) {
+        for p in Pool::ALL {
+            while self.members[p as usize].count > CAPACITY {
+                let Some(t) = self.victim(p) else { break };
+                self.members[p as usize].count -= 1;
+                self.pool.remove(&t);
+                self.fates.remove(&t);
+                self.settled.remove(&t);
+                self.coords.remove(&t);
+            }
+            let (pool, m) = (&self.pool, &mut self.members[p as usize]);
+            if m.order.len() > 2 * CAPACITY {
+                m.order.retain(|t| pool.get(t) == Some(&p));
+            }
+            // Settlements of entries never stepped here stay bounded too.
+            if m.settled.len() > 2 * CAPACITY {
+                let old = m.settled.len() - CAPACITY;
+                for t in m.settled.drain(..old) {
+                    if !pool.contains_key(&t) {
+                        self.settled.remove(&t);
+                    }
+                }
+            }
+        }
+        while self.told_order.len() > CAPACITY {
+            if let Some(t) = self.told_order.pop_front() {
+                self.told.remove(&t);
+            }
+        }
+        // At most one pair of each fate counts.
+        if self.awaiting.len() > 2 * Pool::ALL.len() * CAPACITY {
+            let fates = &self.fates;
+            self.awaiting.retain(|(fr, t)| fates.get(t).is_some_and(|f| f.frame == Some(*fr)));
+        }
+    }
+
     /// The original id of a kept change's carrier.
     fn origin(&self, t: TxId) -> Option<TxId> {
         self.carrier_of.get(&t).copied()
@@ -1370,7 +1439,9 @@ impl ChangeLog {
     pub fn carried(&self, origin: TxId, carrier: Carrier, stamp: Frame, op_back: Arc<[u32]>) {
         let mut g = self.lock();
         let t = TxId::from(carrier.entry);
+        g.remember(t, Pool::Own);
         g.coords.insert(t, Coords { chain: carrier.chain, seq: carrier.seq, stamp, owner: None });
+        g.evict();
         let Some(w) = g.own.get_mut(&origin) else { return };
         w.carriers.push(carrier);
         w.backs.push(Some(op_back));
@@ -1475,7 +1546,7 @@ impl ChangeLog {
 mod tests {
     use super::*;
     use pe_core::{Frame as CoreFrame, Hash, LineId, MemberKey};
-    use pe_seams::{ChainHead, Class, CutRef, Reason};
+    use pe_seams::{ChainHead, CutRef, Reason};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1646,14 +1717,96 @@ mod tests {
     fn eviction_is_bounded_with_nothing_settled() {
         let log = ChangeLog::new();
         for i in 0..(CAPACITY + 50) as u32 {
-            let mut h = [0u8; 32];
-            h[..4].copy_from_slice(&i.to_le_bytes());
-            let s = StepRecord { entry: EntryRef(Hash(h)), ..step(0, 1, true) };
-            log.record(&[s], None);
+            log.record(&[many(i, Class::Edit)], None);
         }
         let g = log.lock();
-        assert_eq!(g.fates.len(), CAPACITY);
-        assert!(g.order.len() <= 2 * CAPACITY);
+        assert_eq!((g.fates.len(), g.pool.len()), (CAPACITY, CAPACITY));
+        assert!(g.members.iter().all(|m| m.order.len() <= 2 * CAPACITY));
+    }
+
+    /// One of many entries of others, by number, stepped at frame 1 (`tx(e)` is none of them).
+    fn many(i: u32, class: Class) -> StepRecord {
+        let mut h = [0xee; 32];
+        h[..4].copy_from_slice(&i.to_le_bytes());
+        StepRecord { entry: EntryRef(Hash(h)), class, ..step(0, 1, true) }
+    }
+
+    /// An outage keeps this machine's change unsettled while everybody's inputs and edits go on. Its author still
+    /// learns that it was applied, or that it wasn't, however many entries came in between.
+    #[test]
+    fn an_unsettled_change_of_ones_own_outlasts_any_number_of_others_entries() {
+        let log = ChangeLog::new();
+        // 1 is applied, 2 is refused, 3 is voided without a step here, and 4's step comes late.
+        for e in 1..=4 {
+            log.track(tx(e), CHAIN, e.into(), 10, (e == 1).then(owner));
+        }
+        log.record(&[step(1, 10, true), step(2, 10, false)], Some(5));
+        for i in 0..(2 * CAPACITY + 50) as u32 {
+            log.record(&[many(2 * i, Class::Input), many(2 * i + 1, Class::Edit)], None);
+        }
+        assert_eq!((st(&log, 1), st(&log, 2)), ((Status::Accepted, false), (Status::Refused, false)));
+        log.record(&[step(4, 10, true)], None);
+        log.confirm_cut(&cut(11, Some(4)), &[(entry(3), VoidReason::BackStamped)]);
+        log.record(&[], Some(11));
+        let f = log.wait(tx(1), Wait::Settled, Instant::now()).expect("its author's fate");
+        assert_eq!((f.status, f.owner), (Status::Settled, Some(owner())));
+        assert_eq!(st(&log, 2), (Status::Refused, true));
+        assert_eq!(st(&log, 3), (Status::Dropped, true));
+        assert_eq!(st(&log, 4), (Status::Settled, false));
+        // Settled, they still stay.
+        for i in 0..(CAPACITY + 50) as u32 {
+            log.record(&[many(i, Class::Edit)], None);
+        }
+        assert_eq!(st(&log, 1), (Status::Settled, false));
+        assert_eq!(st(&log, 3), (Status::Dropped, true));
+    }
+
+    /// Other players' changes stay for `history`, however long hands move.
+    #[test]
+    fn inputs_push_out_nobodys_changes() {
+        let log = ChangeLog::new();
+        log.record(&[step(1, 1, true)], None);
+        for i in 0..(2 * CAPACITY + 50) as u32 {
+            log.record(&[many(i, Class::Input)], None);
+        }
+        assert_eq!(st(&log, 1), (Status::Accepted, false));
+        assert_eq!(log.lock().members[Pool::Inputs as usize].count, CAPACITY);
+    }
+
+    /// One's own changes have a limit too: the settled ones go first, then the oldest, with all that is kept of them.
+    #[test]
+    fn ones_own_changes_are_bounded_by_themselves() {
+        let log = ChangeLog::new();
+        let id = |i: u32| TxId::from(many(i, Class::Edit).entry);
+        let n = CAPACITY as u32;
+        for i in 0..n {
+            log.track(id(i), CHAIN, u64::from(i) + 1, 1, None);
+        }
+        // Half of them stepped, and one in the middle settled.
+        for i in 0..n / 2 {
+            log.record(&[many(i, Class::Edit)], None);
+        }
+        log.confirm_cut(&cut(2, None), &[(EntryRef::from(id(700)), VoidReason::BackStamped)]);
+        for i in n..n + 3 {
+            log.track(id(i), CHAIN, u64::from(i) + 1, 1, None);
+        }
+        let g = log.lock();
+        let kept = |i: u32| (g.pool.contains_key(&id(i)), g.fates.contains_key(&id(i)), g.coords.contains_key(&id(i)));
+        assert_eq!((kept(700), g.settled.len()), ((false, false, false), 0), "the settled one went first");
+        assert_eq!((kept(0), kept(1)), ((false, false, false), (false, false, false)), "then the oldest");
+        assert_eq!((kept(2), kept(n + 2)), ((true, true, true), (true, false, true)));
+        assert_eq!((g.members[Pool::Own as usize].count, g.pool.len(), g.coords.len()), (CAPACITY, CAPACITY, CAPACITY));
+    }
+
+    /// A change stepped before its receipt came moves to one's own: counted once, and settled as it was.
+    #[test]
+    fn a_change_stepped_before_its_receipt_is_ones_own_from_then_on() {
+        let log = ChangeLog::new();
+        log.record(&[step(1, 1, true)], None);
+        log.track(tx(1), CHAIN, 1, 1, None);
+        let g = log.lock();
+        assert_eq!(g.pool[&tx(1)], Pool::Own);
+        assert_eq!([0, 1, 2].map(|p| g.members[p].count), [1, 0, 0]);
     }
 
     // ---- the re-send backstop (api.md 9.4) ----

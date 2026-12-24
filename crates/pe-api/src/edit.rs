@@ -687,10 +687,13 @@ fn already_has(view: &WorldView, op: u32, hit: &[Obj], component: &str, c: pe_si
     } else {
         format!("{} objects already have", hit.len())
     };
+    let off = |o: ObjectId| view.names().off_alone(view.snapshot(), o.into(), c);
+    // A list leaves it out then, so the caller may not know of it.
+    let but = if hit.iter().any(|t| matches!(t, Obj::Existing(o) if off(*o))) { ", switched off" } else { "" };
     let mut f = refusal(
         RefusalCode::Invalid,
         format!(
-            "{which} a {component:?} component; `add` would replace it, resetting every field not given. Nothing was changed."
+            "{which} a {component:?} component{but}; `add` would replace it, resetting every field not given. Nothing was changed."
         ),
     );
     f.op = Some(op);
@@ -705,6 +708,9 @@ fn already_has(view: &WorldView, op: u32, hit: &[Obj], component: &str, c: pe_si
                 let mut j = serde_json::json!({ "id": o.to_string() });
                 if let Some(x) = view.info(*o) {
                     j["name"] = Json::String(x.name);
+                }
+                if off(*o) {
+                    j["off"] = Json::Bool(true);
                 }
                 if let Some(current) = view.fields_by_id(*o, c, &ObjRef("parent".into())) {
                     j["current"] = serde_json::json!(current);

@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pe_api::queue::{EditQueue, Receipt};
-use pe_seams::{Frame, Hash, MemberKey, Version};
+use pe_seams::{Hash, MemberKey, Version};
 use pe_world::edit::{Actor, AssetTarget, Op, Transaction};
 use pe_world::script::{AssetId, IdleScript, VoidKind};
 use pe_world::{GENESIS, WorldSnapshot, perm};
@@ -49,6 +49,15 @@ const COMMITS: u32 = 3;
 const BUSY: u32 = 120;
 /// How often the thread looks at the world.
 const LOOK: Duration = Duration::from_millis(250);
+
+/// A saved script that doesn't run yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    pub script: AssetId,
+    pub why: String,
+    /// This machine doesn't try again unless it is asked to. Without that, `why` only says how far it has got.
+    pub gave_up: bool,
+}
 
 /// What a build gave, as a commit needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,23 +205,24 @@ impl Starting {
 
     /// The scripts that wait to be started, each with why it isn't running, in asset order: `may_start` says whether
     /// this machine's member may.
-    pub fn not_running(&self, snap: &WorldSnapshot, may_start: bool) -> Vec<(AssetId, Frame, String)> {
+    pub fn not_running(&self, snap: &WorldSnapshot, may_start: bool) -> Vec<Waiting> {
         if snap.scripts_held().is_some() {
             let why = "this domain was opened without its scripts";
-            return snap.idle_scripts().keys().map(|a| (*a, Frame(0), why.to_string())).collect();
+            let held = |a: &AssetId| Waiting { script: *a, why: why.to_string(), gave_up: false };
+            return snap.idle_scripts().keys().map(held).collect();
         }
-        let why = |a: &AssetId, e: &Entry| {
-            if snap.pending().get(a).is_some_and(|p| p.void.is_none()) {
-                return "it is starting: the players' PCs are building it".to_string();
-            }
-            match &e.gave_up {
-                Some(why) => why.clone(),
-                None if !may_start => "it waits for a player who may change scripts here to start it".into(),
-                None if e.built.is_none() => "it is being built".into(),
-                None => "it is about to start".into(),
-            }
+        let waiting = |(a, e): (&AssetId, &Entry)| {
+            let starting = snap.pending().get(a).is_some_and(|p| p.void.is_none());
+            let (why, gave_up) = match &e.gave_up {
+                _ if starting => ("it is starting: the players' PCs are building it", false),
+                Some(why) => (why.as_str(), true),
+                None if !may_start => ("it waits for a player who may change scripts here to start it", false),
+                None if e.built.is_none() => ("it is being built", false),
+                None => ("it is about to start", false),
+            };
+            Waiting { script: *a, why: why.to_string(), gave_up }
         };
-        self.entries.iter().map(|(a, e)| (*a, Frame(0), why(a, e))).collect()
+        self.entries.iter().map(waiting).collect()
     }
 }
 
@@ -309,7 +319,7 @@ fn run(
     send: impl Fn(Transaction) -> Result<(), String>,
 ) {
     let mut starting = Starting::default();
-    let mut said: Vec<(AssetId, Frame, String)> = Vec::new();
+    let mut said: Vec<Waiting> = Vec::new();
     let mut wait = Duration::ZERO;
     let mut since = None;
     while !stop.load(Ordering::Acquire) {
@@ -326,11 +336,8 @@ fn run(
         starting.look(&snap, place.unwrap_or(0), now);
         let list = starting.not_running(&snap, place.is_some());
         if list != said {
-            let gave_up = |a: &AssetId| starting.entries.get(a).is_some_and(|e| e.gave_up.is_some());
-            for (a, _, why) in list.iter().filter(|(a, _, _)| gave_up(a)) {
-                if !said.iter().any(|(b, _, w)| a == b && w == why) {
-                    crate::err!("pe-app: saved script {} doesn't start: {why}", crate::builds::short(a));
-                }
+            for w in list.iter().filter(|w| w.gave_up && !said.contains(w)) {
+                crate::err!("pe-app: saved script {} doesn't start: {}", crate::builds::short(&w.script), w.why);
             }
             shared.not_started(list.clone());
             said = list;
@@ -355,7 +362,7 @@ fn run(
 mod tests {
     use bytes::Bytes;
     use pe_seams::test_util::{EntryBuilder, TestKeys};
-    use pe_seams::{BuildFailure, Class, Outcome, Reason};
+    use pe_seams::{BuildFailure, Class, Frame, Outcome, Reason};
     use pe_world::script::{Ran, pack_source, tag_desc};
     use pe_world::{BlobRef, BlobStore, World};
 
@@ -442,7 +449,7 @@ mod tests {
     }
 
     fn why(s: &Starting, f: &Fx) -> String {
-        s.not_running(&f.snap(), true).into_iter().map(|(_, _, why)| why).collect()
+        s.not_running(&f.snap(), true).into_iter().map(|w| w.why).collect()
     }
 
     /// A saved script is built, committed under its old id and runs, with the step it first ran at; then nothing is left

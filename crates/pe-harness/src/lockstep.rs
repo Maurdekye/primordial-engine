@@ -30,9 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use pe_seams::test_util::{TestKeys, TestSigner};
 use pe_seams::{
-    AgreeEvent, AgreeStats, Agreement, CATCHING_UP_PERIODS, ChainHead, ChainId, Cut, CutRef, Entry, EntryRef,
-    EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, Outgoing, PairState,
-    PairView, PeerId, SigEvent, SigPoint, Signature, SignedEntry, Signer, SubmitError, Verifier, VoidReason,
+    AgreeCounts, AgreeEvent, AgreeStats, Agreement, CATCHING_UP_PERIODS, ChainHead, ChainId, Cut, CutRef, Entry,
+    EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, Outgoing,
+    PairState, PairView, PeerId, SigEvent, SigPoint, Signature, SignedEntry, Signer, SubmitError, Verifier, VoidReason,
     is_sig_frame,
 };
 
@@ -61,6 +61,9 @@ pub struct LockstepAgreement {
     /// The mock's planted defect for P15s's control: settle a frame without holding what its marks name (the d1
     /// defect's shape). Off by default.
     pub settle_without_holding: bool,
+    /// The planted defect for randsched and its shrinker: accept an entry its named author never signed. Off by
+    /// default.
+    pub accept_forged_name: bool,
     /// Retention. Off by default: every frame is kept. On, every frame below the newest signature frame the replica
     /// signed is trimmed ([`Agreement::sign_frame`]): below it nothing is read again.
     pub trim_below_signed: bool,
@@ -126,6 +129,7 @@ impl LockstepAgreement {
             relay: true,
             fetch: true,
             settle_without_holding: false,
+            accept_forged_name: false,
             trim_below_signed: false,
             trim_cap: None,
             kept_from_lies: false,
@@ -512,7 +516,7 @@ impl LockstepAgreement {
                 if self.members.binary_search(&e.entry.author).is_err() {
                     return Err((None, FaultKind::NotMember, "entry author"));
                 }
-                if !e.verify(&self.keys) {
+                if !self.accept_forged_name && !e.verify(&self.keys) {
                     return Err((None, FaultKind::BadSignature, "entry signature"));
                 }
                 e.entry.check_shape().map_err(|_| (None, FaultKind::Malformed, "chain shape"))?;
@@ -740,6 +744,11 @@ impl Agreement for LockstepAgreement {
     /// The lockstep harness's members never change.
     fn present_rev(&self) -> u64 {
         0
+    }
+
+    /// It counts none of these.
+    fn counts(&self) -> AgreeCounts {
+        AgreeCounts::default()
     }
 
     fn stats(&self) -> AgreeStats {

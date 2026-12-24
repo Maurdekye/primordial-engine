@@ -1,0 +1,389 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "38f8820e5b72f223852b26a086d3af3b170bf211",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "last_admin::tests::it_closes_after_the_last_admin_dropped_out",
+    "--exact"
+   ],
+   "fails": [
+    "last_admin::tests::it_closes_after_the_last_admin_dropped_out"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1b14e662d28ed776cf2e889f3f238ff4803e68e4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "last_admin::tests::an_admin_who_comes_back_in_time_keeps_it_open",
+    "--exact"
+   ],
+   "fails": [
+    "last_admin::tests::an_admin_who_comes_back_in_time_keeps_it_open"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fee3a9fd5104287c57f16fb770bbacebdd4b2db3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "last_admin::tests::it_closes_at_once_when_the_last_admin_leaves",
+    "--exact"
+   ],
+   "fails": [
+    "last_admin::tests::it_closes_at_once_when_the_last_admin_leaves"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a4764b5b5ec6526cf50eba2816abbac5c459dadb",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "last_admin::tests::a_goodbye_that_wasn_t_the_last_ones_closes_nothing",
+    "--exact"
+   ],
+   "fails": [
+    "last_admin::tests::a_goodbye_that_wasn_t_the_last_ones_closes_nothing"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "aa6189b61d554cdc9817e2cde55e9addbc0bf938",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "last_admin::tests::a_goodbye_that_wasn_t_the_last_ones_closes_nothing",
+    "--exact"
+   ],
+   "fails": [
+    "last_admin::tests::a_goodbye_that_wasn_t_the_last_ones_closes_nothing"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5280983399c137ca9668d221b36380dce9aa6f80",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "last_admin::tests::whoever_reaches_nobody_plays_on",
+    "--exact"
+   ],
+   "fails": [
+    "last_admin::tests::whoever_reaches_nobody_plays_on"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a3cd3a39ef1e9c2427bfff6c7d9abf568e20ebf1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "last_admin::tests::whoever_reaches_nobody_plays_on",
+    "--exact"
+   ],
+   "fails": [
+    "last_admin::tests::whoever_reaches_nobody_plays_on"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3afb3e65e54ec7d61b017b37859897ea3ff2bcca",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--locked",
+    "--",
+    "table::tests::how_long_it_stays_open_is_an_admin_s_choice",
+    "--exact"
+   ],
+   "fails": [
+    "table::tests::how_long_it_stays_open_is_an_admin_s_choice"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "405a918acbea7e0df748abd034dbb96792217c3f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::the_session_ends_for_guests_when_the_last_admin_leaves",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::the_session_ends_for_guests_when_the_last_admin_leaves"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "405a918acbea7e0df748abd034dbb96792217c3f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "090563157e902b5d1242dd2ecc3038540407e073",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7ac3d14a06fc0e236fd474cfab68eac337eccb42",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::one_admin_is_enough_to_keep_a_session_open",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::one_admin_is_enough_to_keep_a_session_open"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "216de9ebaaf3d709f764f9277da93bd350648f83",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "last_admin::tests::the_last_guest_goes_home_too",
+    "--exact"
+   ],
+   "fails": [
+    "last_admin::tests::the_last_guest_goes_home_too"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "216de9ebaaf3d709f764f9277da93bd350648f83",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2895f3edf86edc473a72c4e2bcdca6edb98ac001",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "last_admin::tests::a_goodbye_that_can_t_settle_counts_in_the_end",
+    "--exact"
+   ],
+   "fails": [
+    "last_admin::tests::a_goodbye_that_can_t_settle_counts_in_the_end"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d7aa7a0aff13a7989145290f9a2c9b0d09c33fd8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "last_admin::tests::the_one_named_was_the_last",
+    "--exact"
+   ],
+   "fails": [
+    "last_admin::tests::the_one_named_was_the_last"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a77a5e4c2abe7cd38068e29933577b8b6f518c0e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "last_admin::tests::whoever_s_pc_slept_gets_the_whole_count",
+    "--exact"
+   ],
+   "fails": [
+    "last_admin::tests::whoever_s_pc_slept_gets_the_whole_count"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "08458fb07bc1fd0f59dce6ecdf9ba9b5cf044ffa",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "sessions_page::tests::how_long_it_stays_open_without_an_admin_is_a_row_of_access",
+    "--exact"
+   ],
+   "fails": [
+    "sessions_page::tests::how_long_it_stays_open_without_an_admin_is_a_row_of_access"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 19",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0cf8f8d238a7a29250b07ebd88d0920c824db771",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "sessions_page::tests::how_long_it_stays_open_without_an_admin_is_a_row_of_access",
+    "--exact"
+   ],
+   "fails": [
+    "sessions_page::tests::how_long_it_stays_open_without_an_admin_is_a_row_of_access"
+   ],
+   "patch": "t17.patch"
+  }
+ ]
+}
