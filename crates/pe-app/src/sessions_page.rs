@@ -2,7 +2,7 @@
 //! (wherever each is now, [`crate::recent`]), Favourites and the LAN's domains with their live status, and Join by
 //! address from what is typed on the window's keyboard or pasted (the user removed the keypad, 2026-11-29: "we will
 //! build an in game keyboard eventually": in VR that types it, pe-render's `keyboard`). Drawn by pe-render's `page_list` (a
-//! `PageView`), fed from [`crate::browse`]; joins go to the session manager as `Want::JoinAddress`.
+//! `PageView`), fed from [`crate::browse`]; joins go to the session manager as `Want::TravelAddress`.
 //!
 //! - **Ids** are [`BASE`] and up; the menu hands every press of
 //!   one to [`SessionsPage::press`]. A row's buttons carry a **slot** that names its domain (its list and address) for
@@ -326,6 +326,8 @@ pub struct SessionsPage {
     /// That page is on what this player may do, not on who joins as what.
     own: bool,
     can_enter_home: bool,
+    /// [`Ctx::connect_room`], as last shown.
+    connect_room: bool,
     local_starter: Option<Shipped>,
     pub(crate) directory: Vec<Button>,
     pub(crate) pager: crate::menu::Pager,
@@ -374,6 +376,7 @@ impl Default for SessionsPage {
             roles: None,
             own: false,
             can_enter_home: false,
+            connect_room: true,
             local_starter: None,
             directory: Vec::new(),
             pager: Default::default(),
@@ -683,6 +686,7 @@ impl SessionsPage {
     }
 
     fn catalogue(&mut self, ctx: &Ctx) -> Catalogue {
+        self.connect_room = ctx.connect_room;
         self.can_enter_home = !ctx.home && !ctx.in_safe && !ctx.busy && !ctx.connected.iter().any(|c| c.home);
         if self.local_starter != ctx.shipped {
             // Never carry an Open confirmation across a change to Start over, or vice versa.
@@ -1154,8 +1158,13 @@ impl SessionsPage {
         let asked = self.confirm.take().is_some_and(|(c, until)| c == id && now_unix <= until);
         let ask_first = |s: &mut Self| {
             s.confirm = Some((id, now_unix + 10));
-            let what = "Press again to join: VR goes off for a few seconds and comes back in that domain";
-            s.message = Some(and_who(what.into(), &s.unlinked));
+            let what = if s.connect_room {
+                "Press again to join: you leave this domain once you're in that one".into()
+            } else {
+                let n = crate::session::MAX_DOMAINS;
+                format!("Press again to join: you're in {n} domains, so you leave this one first")
+            };
+            s.message = Some(and_who(what, &s.unlinked));
             None
         };
         match id {
@@ -1779,6 +1788,13 @@ mod tests {
         assert_eq!(p.press(JOIN_TYPED, 1_005), Some(Action::Join(at("192.168.1.20:24642"), None)));
         assert_eq!(p.press(JOIN_TYPED, 1_006), None, "asks again after a join");
         assert_eq!(p.press(JOIN_TYPED, 1_020), None, "10 s passed");
+        // What the first press promises: with as many domains as there may be, this one is left first.
+        let said = |p: &SessionsPage| p.message.clone().unwrap_or_default();
+        assert!(said(&p).ends_with("you leave this domain once you're in that one"), "{}", said(&p));
+        let l = Listing::default();
+        p.spec(&Ctx { connect_room: false, ..ctx(&l) });
+        assert_eq!(p.press(JOIN_TYPED, 1_040), None);
+        assert!(said(&p).ends_with("you're in 3 domains, so you leave this one first"), "{}", said(&p));
         p.paste("join me at 10.0.0.7:5000 tonight");
         assert_eq!(p.typed(), "10.0.0.7:5000", "in a sentence, the IP address, not the first word");
         p.paste("I'm at sam-pc.home:24642, see you.");

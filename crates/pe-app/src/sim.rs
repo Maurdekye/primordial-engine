@@ -5655,6 +5655,14 @@ impl Sim {
         self.agree.horizon()
     }
 
+    /// (T1) Whether this member's admission lies below the settled frame: no late entry can undo it any more. One below the
+    /// world this machine started from isn't settled by that alone: a kick may still come from before it (@design-reviewer).
+    /// While its world still comes in it can't tell.
+    pub fn settled_in(&self) -> bool {
+        let (Some(me), Some(h)) = (self.local_member(), self.settled_frame()) else { return false };
+        !self.importing() && self.agree.present_table().members().get(&me).is_some_and(|m| h > m.since)
+    }
+
     /// (M2 F6) Agreement's frame-signature pair states: each pair of members compared, in step or not.
     pub fn pair_states(&self) -> Vec<pe_seams::PairView> {
         self.agree.pair_states()
@@ -7121,6 +7129,8 @@ struct Shared {
     importing: AtomicBool,
     /// Whether it has yet to reach the present since its join (a joiner's), as of the latest tick.
     catching_up: AtomicBool,
+    /// Whether its player's admission has settled, as of the latest tick.
+    settled_in: AtomicBool,
     /// (Q10) How far behind, as of the latest tick.
     behind: std::sync::Mutex<Behind>,
     /// Who may lose touch with the others if this member leaves now, as of the latest tick.
@@ -7159,6 +7169,12 @@ impl SimThread {
     /// (E2: an Enter waits for it, or the player would arrive in the past and watch it catch up).
     pub fn catching_up(&self) -> bool {
         self.shared.catching_up.load(Ordering::Acquire)
+    }
+
+    /// (T1) Whether nothing can undo any more that its player is a member there, as of its latest tick
+    /// ([`Sim::settled_in`]).
+    pub fn settled_in(&self) -> bool {
+        self.shared.settled_in.load(Ordering::Acquire)
     }
 
     /// (Q10) How far behind it runs its domain, as of its latest tick.
@@ -7332,6 +7348,10 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         let ticked = sim.tick(now).map(|(p, _)| p);
         shared.importing.store(sim.importing(), Ordering::Release);
         shared.catching_up.store(sim.catching_up, Ordering::Release);
+        // Once it has, it has for good.
+        if !shared.settled_in.load(Ordering::Acquire) {
+            shared.settled_in.store(sim.settled_in(), Ordering::Release);
+        }
         *shared.behind.lock().unwrap_or_else(|e| e.into_inner()) = sim.behind();
         *shared.unlinked.lock().unwrap_or_else(|e| e.into_inner()) = sim.unlinked(now);
         if let Some(gap) = crate::responding::stuck_for(wait_ended, Instant::now()) {
