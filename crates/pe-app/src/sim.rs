@@ -14038,15 +14038,38 @@ pub(crate) mod tests {
             hands: Arc<dyn pe_seams::HandFeed>,
             reruns: fn(ReplicaImpl<crate::fault::FaultWorld>) -> ReplicaImpl<crate::fault::FaultWorld>,
         ) -> Sim {
+            self.founder_told(i, hook, hands, reruns, None)
+        }
+
+        /// [`JoinSet::founder_with`], but its world and its agreement start with `told` as the table of roles, in which
+        /// everybody here is a member.
+        fn founder_told(
+            &self,
+            i: usize,
+            hook: Option<Box<dyn NetHook>>,
+            hands: Arc<dyn pe_seams::HandFeed>,
+            reruns: fn(ReplicaImpl<crate::fault::FaultWorld>) -> ReplicaImpl<crate::fault::FaultWorld>,
+            told: Option<pe_seams::GovTable>,
+        ) -> Sim {
             let me = self.keys.key(i);
-            let node = pe_agree::Node::new(
+            let mut node = pe_agree::Node::new(
                 crate::genesis::world_node(self.line, self.members.clone(), self.genesis.clone()),
                 Box::new(self.keys.signer(i)),
                 Box::new(self.keys.clone()),
                 HostTime(0),
             )
             .with_spill(Box::new(spill_log()));
-            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let mut world =
+                pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            if let Some(told) = told {
+                Agreement::rebase(&mut node, Frame(0), &told, &[]).expect("it starts from the table it was given");
+                // The members come in below, as in every founder's world.
+                let mut rest = told;
+                for k in &self.members {
+                    rest.set_rights(*k, 0, Frame(0));
+                }
+                world.set_gov(rest);
+            }
             let inner =
                 crate::world::ball_pit_reruns(world, &self.members, me, RATE, self.clock.clone(), runner(), reruns)
                     .expect("a replica");
@@ -16172,6 +16195,84 @@ pub(crate) mod tests {
                     .collect();
                 assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
             }
+        }
+    }
+
+    /// (Guest rights; @coordinator-opus) C starts with a table of roles that whoever let it in got wrong: a player is kept out
+    /// there whom nobody here keeps out, and strangers come in as guests. A and B have the right one. C's table is hashed
+    /// with its world, so it is out of step with both at the first comparison and takes their world; then its world and its
+    /// agreement have their table, and nobody took anything over from C. Two against one: with only the one who let it in
+    /// there, C has nobody else to ask.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+    fn a_player_told_a_wrong_table_of_roles_ends_with_the_others_table() {
+        use pe_seams::test_util::TestKeys;
+        use pe_seams::{Act, GUEST_ROLE, GovOp, GovTable, KeptOut, Row, SetMatrix, SetStanding};
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(46, 4);
+        let [a, b, c, out] = [0, 1, 2, 3].map(|i| keys.key(i));
+        let mut members = vec![a, b, c];
+        members.sort();
+        let admin = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
+        let mut wrong = GovTable::of_rights(Frame(0), members.iter().map(|k| (*k, admin)));
+        let right = wrong.clone();
+        let kept_out = SetStanding { kept_out: Some(KeptOut::ForGood), ..SetStanding::about(out) };
+        for op in [GovOp::Standing(kept_out), GovOp::Matrix(SetMatrix::Cell { row: Row::Stranger, role: GUEST_ROLE })] {
+            let act = Act { by: a, at: Frame(0), op, proof: Vec::new() };
+            assert!(wrong.step(&act).changes_table(), "{act:?}");
+        }
+        assert_eq!((wrong.standing(&out).kept_out, wrong.cell(Row::Stranger)), (KeptOut::ForGood, GUEST_ROLE));
+        let hub = quick_links(&members);
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+        let mut sims: Vec<Sim> = [None, None, Some(wrong.clone())]
+            .into_iter()
+            .enumerate()
+            .map(|(i, told)| {
+                let hands: Arc<dyn pe_seams::HandFeed> = Arc::new(SweepHands::until(HostTime(i64::MAX)));
+                set.founder_told(i, None, hands, crate::world::on_sim_thread, told)
+            })
+            .collect();
+        // What each game's agreement and world say of the two.
+        let says = |sim: &Sim| {
+            let world = crate::api::snapshot_of(&*sim.replica).expect("a world").gov().clone();
+            [sim.agree.present_table(), world].map(|t| (t.standing(&out).kept_out, t.cell(Row::Stranger)))
+        };
+        let of = |t: &GovTable| [(t.standing(&out).kept_out, t.cell(Row::Stranger)); 2];
+        let (mut cured, end) = (None, 60 * hz);
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for sim in &mut sims {
+                sim.tick(now).expect("ticked");
+            }
+            if works(&sims) {
+                pace_while_open();
+            }
+            if f == 1 {
+                assert_eq!(says(&sims[2]), of(&wrong), "C starts with what it was told, or the row tests nothing");
+            }
+            if cured.is_none() && says(&sims[2]) == of(&right) {
+                cured = Some(f);
+            }
+            for (i, sim) in sims.iter().enumerate().take(2) {
+                assert_eq!(says(sim), of(&right), "member {i} took over C's table at {f}");
+            }
+        }
+        let took: Vec<_> = sims.iter().map(|s| (s.stats.takes, s.stats.take_rebases)).collect();
+        println!(
+            "C has the others' table at {cured:?} of {end}; worlds taken, and agreement started again from: {took:?}"
+        );
+        assert!(cured.is_some(), "C kept the wrong table");
+        assert_eq!((took[0], took[1]), ((0, 0), (0, 0)), "A or B took a world");
+        for (i, sim) in sims.iter().enumerate() {
+            assert_eq!(says(sim), of(&right), "member {i} at the end");
+            let out: Vec<_> = (sim.agree.pair_states().into_iter())
+                .filter(|p| !matches!(p.state, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > end))
+                .collect();
+            assert!(out.is_empty(), "member {i}'s pairs not in step at the end: {out:?}");
         }
     }
 
