@@ -1,0 +1,23 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fb2221735862ac7998842b9bae38a447dd4e92b3",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--test",
+    "core",
+    "--",
+    "a_link_lost_with_the_connection_that_took_its_place_is_told_down"
+   ],
+   "fails": [
+    "a_link_lost_with_the_connection_that_took_its_place_is_told_down"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

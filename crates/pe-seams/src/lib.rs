@@ -73,10 +73,10 @@ pub use pe_core::idmap;
 pub use replica::{
     Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, GroupsTaken, GuestLimit, HistoryJob,
     HoldAt, ImportError, Lacking, LateChange, LeafKey, LiveLine, LookCheck, MadeState, MaskCheck, MaskCheckFailed,
-    Mismatch, Nibbles, Node, Note, Outcome, PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage, PullBase, Reason,
-    Recheck, Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops,
-    RootError, RunnerIdentity, ScriptTook, Stage, StartOverRefused, StartedOver, StateMakings, Tree, TreePath, Version,
-    module_wait,
+    Mismatch, Nibbles, Node, Note, OBJECT_CONTEXT, Outcome, PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage,
+    PullBase, Reason, Recheck, Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning,
+    RootDrops, RootError, RunnerIdentity, ScriptTook, Stage, StartOverRefused, StartedOver, StateMakings, Tree,
+    TreeJob, TreePath, Version, module_wait, object_hash,
 };
 pub use table::{
     ADMIN_RIGHTS, ADMIN_ROLE, GUEST_RIGHTS, GUEST_ROLE, GovTable, Held, KeptOut, MAX_ROLES, MAX_STANDINGS, Member,

@@ -213,6 +213,10 @@ impl Replica for Timed<'_> {
         self.inner.rerun_from_signed(frame, root, import, source)
     }
 
+    fn with_tree(&self, root: &Hash, job: pe_seams::TreeJob) -> bool {
+        self.inner.with_tree(root, job)
+    }
+
     fn pull_base(&mut self, at: Option<Frame>) -> pe_seams::PullBase {
         self.inner.pull_base(at)
     }
