@@ -8,18 +8,21 @@
 //! - **The decoders are safe Rust** (the coordinator's rule, 2026-12-22: a decoder with C or `unsafe` code belongs in the
 //!   video decoder's sandbox): no `unsafe` in what reads a file's format. What is left is in arithmetic and checksums
 //!   (docs/untrusted-media.md lists them).
-//! - **Memory:** pictures are kept while something draws them, at up to [`MAX_SIDE`] a side while together they take less
-//!   than [`ROOM`], and at [`SMALL_SIDE`] past that. Of one far away only the average colour is kept.
+//! - **Memory:** a picture is read at the size the renderer asks for (pe-render's images.rs, which holds all of them to one
+//!   limit), and let go here [`SPARE`] after the renderer has it. For a larger size its file is read again. Of one far away
+//!   only the average colour is kept.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use image::metadata::Orientation;
 use image::{DynamicImage, GrayImage, ImageDecoder, ImageReader, Limits, RgbImage};
-use pe_render::faces::{AVERAGED, CardIcon, FaceImage, FaceSource, card, notice};
+use pe_render::faces::{
+    AVERAGED, CardIcon, FaceImage, FaceSource, Has, ImageKey, ImageSource, LARGEST, card, fitted, notice,
+};
 use pe_seams::{BlobRef, Face, FileKind, Shows};
 use pe_world::BlobStore;
 use pe_world::file::{MAX_FILE, Manifest};
@@ -37,16 +40,13 @@ pub const MAX_PIXELS: u64 = 64_000_000;
 const MOST_A_SIDE: usize = 65_535;
 /// The longest one picture may take to decode [I]: many times what the largest honest one needs.
 const LONGEST: Duration = Duration::from_secs(20);
-/// The longest side a picture is drawn with, pixels.
-pub const MAX_SIDE: u32 = 2048;
-/// The longest side while [`ROOM`] is taken.
-pub const SMALL_SIDE: u32 = 512;
-/// The memory pictures take before new ones are kept small, bytes; as much again on the graphics card.
-const ROOM: usize = 256 << 20;
 /// How often a file still arriving is looked at again.
 const AGAIN: Duration = Duration::from_millis(500);
-/// How long an image is kept that nothing asks for.
-const KEEP: Duration = Duration::from_secs(10);
+/// How long what is known of an image is kept that nothing asks for: longer than the renderer keeps it (900 frames), which
+/// would else be given the same image under another version when the player looks back.
+const KEEP: Duration = Duration::from_secs(60);
+/// How long an image is kept itself once the renderer has it: another renderer, the headset's, may want it too.
+const SPARE: Duration = Duration::from_secs(1);
 /// How long an average colour is kept that nothing asks for: far longer than one round over all far pictures takes. Only
 /// past so many of them is one forgotten at all.
 const KEEP_AVERAGE: Duration = Duration::from_secs(600);
@@ -182,7 +182,7 @@ fn contained<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 /// The faces of the world being drawn, for the renderer: a [`FaceSource`] over the followed world's blobs.
 pub struct Faces {
     kept: Arc<Mutex<Kept>>,
-    ask: Sender<(Face, For)>,
+    ask: Sender<(ImageKey, For)>,
     /// Whose are left blank.
     hidden: Hidden,
 }
@@ -190,19 +190,22 @@ pub struct Faces {
 /// What an image is made for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum For {
-    Drawing,
+    /// For the renderer, with the level of at most so many pixels a side.
+    Drawing(u32),
     Average,
 }
 
 #[derive(Default)]
 struct Kept {
-    made: BTreeMap<Shows, Made>,
-    averages: BTreeMap<Shows, Average>,
+    made: BTreeMap<ImageKey, Made>,
+    averages: BTreeMap<ImageKey, Average>,
     /// Over how many averages the old ones are looked for again.
     most: usize,
+    /// The last version given to an image.
+    versions: u64,
 }
 
-/// A face's average colour, known without its image.
+/// An image's average colour, known without it.
 struct Average {
     color: Option<[f32; 3]>,
     /// As [`Made::had`] and [`Made::again`].
@@ -213,24 +216,51 @@ struct Average {
     asked: Instant,
 }
 
+/// What is known of an image that is drawn.
+struct Made {
+    /// 0 until it is made.
+    version: u64,
+    /// Itself, until the renderer has it.
+    image: Option<Arc<FaceImage>>,
+    /// The longest side it can be had with, pixels.
+    full: u32,
+    needed: Instant,
+    /// The thread has been asked for it.
+    asking: bool,
+    /// How much of its file it was made with, bytes.
+    had: Option<u64>,
+    /// A renderer needs it and it was let go here: it is made again, though no more of its file has come.
+    gone: bool,
+    /// When to look at its file again; `None` while it is asked for, and once it is as it stays.
+    again: Option<Instant>,
+    /// Its file is whole and isn't a picture this build shows.
+    bad: bool,
+    asked: Instant,
+}
+
 impl Kept {
-    fn average(&mut self, shows: &Shows, a: Average) {
+    fn average(&mut self, key: &ImageKey, a: Average) {
         let now = a.asked;
-        self.averages.insert(shows.clone(), a);
+        self.averages.insert(key.clone(), a);
         if self.averages.len() > self.most.max(AVERAGES) {
             self.averages.retain(|_, a| now.saturating_duration_since(a.asked) < KEEP_AVERAGE);
             self.most = self.averages.len() * 2;
         }
     }
-}
 
-struct Made {
-    image: Option<Arc<FaceImage>>,
-    /// How much of its file it was made with, bytes.
-    had: Option<u64>,
-    /// When to look at its file again; `None` while it is asked for, and once it is as it stays.
-    again: Option<Instant>,
-    asked: Instant,
+    /// Lets go what nothing asks for, and the images the renderer has.
+    fn tidy(&mut self, now: Instant) {
+        self.made.retain(|_, m| now.saturating_duration_since(m.asked) < KEEP);
+        for m in self.made.values_mut() {
+            if now.saturating_duration_since(m.needed) >= SPARE {
+                m.image = None;
+            }
+        }
+    }
+
+    fn bad(&self, file: &BlobRef) -> bool {
+        self.made.get(&ImageKey::File(*file)).is_some_and(|m| m.bad)
+    }
 }
 
 impl Faces {
@@ -251,30 +281,77 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl FaceSource for Faces {
-    fn face(&self, face: &Face) -> Option<Arc<FaceImage>> {
-        if self.hidden.hides(&face.by) {
-            return None;
-        }
+/// A face's image: a picture's file itself, or its card.
+fn key_of(shows: &Shows) -> ImageKey {
+    match shows {
+        Shows::Picture { file, .. } => ImageKey::File(*file),
+        Shows::Card { .. } => ImageKey::Drawn(shows.clone(), [0; 2]),
+    }
+}
+
+impl ImageSource for Faces {
+    fn image(&self, key: &ImageKey, side: u32, has: Option<Has>) -> Option<(u64, Arc<FaceImage>)> {
         let now = Instant::now();
-        let made = &mut locked(&self.kept).made;
-        let Some(m) = made.get_mut(&face.shows) else {
-            // A card pressed to play or pause is another image: the one it had stands until the new one is made.
-            let same = std::mem::discriminant(&face.shows);
-            let old = made.iter().find(|(s, m)| {
-                m.image.is_some() && s.file() == face.shows.file() && std::mem::discriminant(*s) == same
-            });
-            let image = old.and_then(|(_, m)| m.image.clone());
-            if self.ask.send((face.clone(), For::Drawing)).is_ok() {
-                made.insert(face.shows.clone(), Made { image: image.clone(), had: None, again: None, asked: now });
-            }
-            return image;
+        let mut kept = locked(&self.kept);
+        let Some(m) = kept.made.get_mut(key) else {
+            let asking = self.ask.send((key.clone(), For::Drawing(side))).is_ok();
+            let (version, full, had) = (0, 0, None);
+            let (image, gone, again, bad) = (None, false, None, false);
+            let new = Made { version, image, full, needed: now, asking, had, gone, again, bad, asked: now };
+            kept.made.insert(key.clone(), new);
+            return None;
         };
         m.asked = now;
-        if m.again.is_some_and(|t| now >= t) && self.ask.send((face.clone(), For::Drawing)).is_ok() {
-            m.again = None;
+        if m.again.is_some_and(|t| now >= t) && self.ask.send((key.clone(), For::Drawing(side))).is_ok() {
+            (m.again, m.asking) = (None, true);
         }
-        m.image.clone()
+        let gives = fitted(m.full, side);
+        if m.version == 0 || has.is_some_and(|h| h.version == m.version && h.side >= gives) {
+            return None;
+        }
+        m.needed = now;
+        if let Some(i) = m.image.as_ref().filter(|i| i.side() >= gives) {
+            return Some((m.version, i.clone()));
+        }
+        m.gone = true;
+        // One that can't be read again stays as the renderer has it, and one whose file is looked at soon anyway waits for that.
+        if !m.asking && !m.bad && m.again.is_none() {
+            m.asking = self.ask.send((key.clone(), For::Drawing(side))).is_ok();
+        }
+        None
+    }
+}
+
+impl FaceSource for Faces {
+    fn face(&self, face: &Face) -> Option<ImageKey> {
+        (!self.hidden.hides(&face.by)).then(|| key_of(&face.shows))
+    }
+
+    /// Named also once the image is made: the renderer still has to take it up.
+    fn until(&self, face: &Face) -> Option<ImageKey> {
+        let image = key_of(&face.shows);
+        let kept = locked(&self.kept);
+        match &face.shows {
+            // A notice, once its file is known not to be all here, or to be no picture.
+            Shows::Picture { .. } => {
+                let mm = face.size.map(|s| (s * 1000.0).round().max(1.0) as u32);
+                let notice = ImageKey::Drawn(face.shows.clone(), mm);
+                let needed = kept.made.get(&image).is_some_and(|m| m.bad || m.had.is_some());
+                (needed || kept.made.contains_key(&notice)).then_some(notice)
+            }
+            // A card pressed to play or pause is another image: until it is here, the one drawn last stands. A file's cards
+            // lie together.
+            Shows::Card { file, .. } => {
+                static NO_NAME: LazyLock<Arc<str>> = LazyLock::new(|| "".into());
+                let first =
+                    Shows::Card { file: *file, kind: FileKind::Other, len: 0, name: NO_NAME.clone(), playing: None };
+                let of_file =
+                    |k: &ImageKey| matches!(k, ImageKey::Drawn(s @ Shows::Card { .. }, _) if s.file() == file);
+                let cards = kept.made.range(ImageKey::Drawn(first, [0; 2])..).take_while(|(k, _)| of_file(k));
+                let others = cards.filter(|(k, m)| m.version != 0 && **k != image);
+                others.max_by_key(|(_, m)| m.asked).map(|(k, _)| k.clone())
+            }
+        }
     }
 
     fn average(&self, face: &Face) -> Option<[f32; 3]> {
@@ -282,16 +359,17 @@ impl FaceSource for Faces {
             return None;
         }
         let now = Instant::now();
+        let key = key_of(&face.shows);
         let mut kept = locked(&self.kept);
-        let Some(a) = kept.averages.get_mut(&face.shows) else {
-            if self.ask.send((face.clone(), For::Average)).is_ok() {
+        let Some(a) = kept.averages.get_mut(&key) else {
+            if self.ask.send((key.clone(), For::Average)).is_ok() {
                 let a = Average { color: None, had: None, again: None, whole: false, asked: now };
-                kept.average(&face.shows, a);
+                kept.average(&key, a);
             }
             return None;
         };
         a.asked = now;
-        if a.again.is_some_and(|t| now >= t) && self.ask.send((face.clone(), For::Average)).is_ok() {
+        if a.again.is_some_and(|t| now >= t) && self.ask.send((key, For::Average)).is_ok() {
             a.again = None;
         }
         a.color
@@ -299,115 +377,165 @@ impl FaceSource for Faces {
 }
 
 /// Makes what is asked for until [`Faces`] is gone: first what is to be drawn, then the averages, each in turn.
-fn work(store: &MeshStore, kept: &Mutex<Kept>, asks: &Receiver<(Face, For)>) {
+fn work(store: &MeshStore, kept: &Mutex<Kept>, asks: &Receiver<(ImageKey, For)>) {
     let (mut near, mut far) = (VecDeque::new(), VecDeque::new());
     loop {
-        let next = if near.is_empty() && far.is_empty() {
+        let next = if !near.is_empty() || !far.is_empty() {
+            asks.try_recv()
+        } else if locked(kept).made.is_empty() {
             asks.recv().map_err(|_| TryRecvError::Disconnected)
         } else {
-            asks.try_recv()
+            asks.recv_timeout(SPARE).map_err(|e| match e {
+                RecvTimeoutError::Timeout => TryRecvError::Empty,
+                RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
+            })
         };
         match next {
-            Ok((face, For::Drawing)) => near.push_back(face),
-            Ok((face, For::Average)) => far.push_back(face),
+            Ok((key, For::Drawing(side))) => near.push_back((key, side)),
+            Ok((key, For::Average)) => far.push_back(key),
             Err(TryRecvError::Disconnected) => return,
-            Err(TryRecvError::Empty) => match near.pop_front() {
-                Some(face) => draw(store, kept, &face),
-                None => far.pop_front().into_iter().for_each(|face| average(store, kept, &face)),
-            },
+            Err(TryRecvError::Empty) => {
+                locked(kept).tidy(Instant::now());
+                match near.pop_front() {
+                    Some((key, side)) => draw(store, kept, &key, side),
+                    None => far.pop_front().into_iter().for_each(|key| average(store, kept, &key)),
+                }
+            }
         }
     }
 }
 
-fn average(store: &MeshStore, kept: &Mutex<Kept>, face: &Face) {
+fn average(store: &MeshStore, kept: &Mutex<Kept>, key: &ImageKey) {
     let now = Instant::now();
     // It may have been drawn since, or be forgotten.
-    let Some(had) = locked(kept).averages.get(&face.shows).filter(|a| !a.whole).map(|a| a.had) else { return };
-    let new = store.store().map_or(Look::Same, |s| look(face, &s, had, AVERAGED));
+    let Some(had) = locked(kept).averages.get(key).filter(|a| !a.whole).map(|a| a.had) else { return };
+    let new = store.store().map_or(Look::Same, |s| look(key, &s, had, AVERAGED, false));
     let mut kept = locked(kept);
-    let Some(a) = kept.averages.get_mut(&face.shows) else { return };
+    let Some(a) = kept.averages.get_mut(key) else { return };
     let again = Some(now + AGAIN);
+    // One that is still arriving, or can't be shown, has its notice's colour.
+    let blank = || notice([1.0; 2], "", None).average();
     match new {
         Look::Same => a.again = again,
+        Look::Missing(had) => (a.color, a.had, a.again) = (blank(), Some(had), again),
         Look::Part(image, had) => (a.color, a.had, a.again) = (image.average(), Some(had), again),
         Look::Whole(image) => (a.color, a.again, a.whole) = (image.average(), None, true),
+        Look::Bad => (a.color, a.again, a.whole) = (blank(), None, true),
     }
 }
 
-fn draw(store: &MeshStore, kept: &Mutex<Kept>, face: &Face) {
+fn draw(store: &MeshStore, kept: &Mutex<Kept>, key: &ImageKey, side: u32) {
     let now = Instant::now();
-    let (had, taken) = {
-        let made = &mut locked(kept).made;
-        made.retain(|s, m| *s == face.shows || now.saturating_duration_since(m.asked) < KEEP);
-        let taken: usize = made.values().filter_map(|m| m.image.as_ref()).map(|i| i.bytes()).sum();
-        (made.get(&face.shows).and_then(|m| m.had), taken)
+    let (had, bad) = {
+        let k = locked(kept);
+        // It may be forgotten by now.
+        let Some(m) = k.made.get(key) else { return };
+        (m.had.filter(|_| !m.gone), matches!(key, ImageKey::Drawn(s, _) if k.bad(s.file())))
     };
-    let max_side = if taken < ROOM { MAX_SIDE } else { SMALL_SIDE };
-    let new = store.store().map_or(Look::Same, |s| look(face, &s, had, max_side));
+    let new = store.store().map_or(Look::Same, |s| look(key, &s, had, side, bad));
     let mut kept = locked(kept);
     if let Look::Whole(image) = &new {
         let a = Average { color: image.average(), had: None, again: None, whole: true, asked: now };
-        kept.average(&face.shows, a);
+        kept.average(key, a);
     }
-    let Some(m) = kept.made.get_mut(&face.shows) else { return };
+    let versions = kept.versions + 1;
+    let Some(m) = kept.made.get_mut(key) else { return };
     let again = Some(now + AGAIN);
+    m.asking = false;
+    let made = |m: &mut Made, image: FaceImage, version| {
+        (m.version, m.full, m.image, m.needed) = (version, image.full, Some(Arc::new(image)), Instant::now());
+        m.gone = false;
+    };
     match new {
         Look::Same => m.again = again,
-        Look::Part(image, had) => (m.image, m.had, m.again) = (Some(Arc::new(image)), Some(had), again),
-        Look::Whole(image) => (m.image, m.had, m.again) = (Some(Arc::new(image)), None, None),
+        Look::Missing(had) => (m.had, m.again) = (Some(had), again),
+        Look::Part(image, had) => {
+            made(m, image, versions);
+            (m.had, m.again) = (Some(had), again);
+        }
+        Look::Whole(image) => {
+            // Read again for another size, it shows the same.
+            let version = if m.had.is_none() && m.version != 0 { m.version } else { versions };
+            made(m, image, version);
+            (m.had, m.again) = (None, None);
+        }
+        Look::Bad => {
+            (m.bad, m.again) = (true, None);
+            // Its notices say so.
+            let ImageKey::File(file) = key else { return };
+            for (_, n) in kept.made.iter_mut().filter(|(k, _)| matches!(k, ImageKey::Drawn(s, _) if s.file() == file)) {
+                (n.had, n.again) = (Some(u64::MAX), Some(now));
+            }
+        }
     }
+    kept.versions = versions;
 }
 
-/// What a face is now.
+/// What an image is now.
 enum Look {
     /// As it was: no more of its file has come.
     Same,
-    /// Waiting for the rest of its file, of which this machine has so many bytes.
+    /// A picture whose file isn't all here: this machine has so many bytes of it.
+    Missing(u64),
+    /// Drawn while its file isn't all here, of which this machine has so many bytes.
     Part(FaceImage, u64),
     Whole(FaceImage),
+    /// Its file isn't a picture this build shows.
+    Bad,
 }
 
-/// Makes `face`'s image from what `store` holds, unless it was made with the same `had` bytes of its file.
-fn look(face: &Face, store: &BlobStore, had: Option<u64>, max_side: u32) -> Look {
-    let of = |file: &BlobRef| store.get_by_hash(&file.0.0).and_then(|m| Manifest::decode(&m, MAX_FILE));
-    // How much of it is here, and how much there is, once its manifest is.
-    let (file, len) = match &face.shows {
-        Shows::Picture { file, .. } => (file, None),
-        Shows::Card { file, len, .. } => (file, Some(*len)),
+/// Makes `key`'s image from what `store` holds, unless it was made with the same `had` bytes of its file. A picture has the
+/// level of at most `side` pixels a side. `bad`: a notice's picture can't be shown.
+fn look(key: &ImageKey, store: &BlobStore, had: Option<u64>, side: u32, bad: bool) -> Look {
+    let (file, len) = match key {
+        ImageKey::File(file) => (file, None),
+        ImageKey::Drawn(s @ Shows::Card { len, .. }, _) => (s.file(), Some(*len)),
+        ImageKey::Drawn(s, _) => (s.file(), None),
     };
-    let manifest = of(file);
+    // How much of it is here, and how much there is, once its manifest is.
+    let manifest = store.get_by_hash(&file.0.0).and_then(|m| Manifest::decode(&m, MAX_FILE));
     let held = manifest.as_ref().map_or(0, |m| m.held(store));
     let len = manifest.as_ref().map(Manifest::len).or(len);
     let whole = len == Some(held);
-    if !whole && had == Some(held) {
+    if had == Some(held) && !(whole && matches!(key, ImageKey::File(_))) {
         return Look::Same;
     }
     let part = len.filter(|&l| l > 0).map_or(0.0, |l| (held as f64 / l as f64) as f32);
-    let image = match &face.shows {
-        Shows::Card { kind, name, len, playing, .. } => {
+    match key {
+        ImageKey::Drawn(Shows::Card { kind, name, len, playing, .. }, _) => {
             let icon = match kind {
                 FileKind::Other => CardIcon::File,
                 FileKind::Picture => CardIcon::Picture,
                 FileKind::Sound => CardIcon::Sound,
                 FileKind::Video => CardIcon::Video,
             };
-            card(icon, name, &bytes_text(*len), (!whole).then_some(part), *playing)
+            let image = card(icon, name, &bytes_text(*len), (!whole).then_some(part), *playing);
+            if whole { Look::Whole(image) } else { Look::Part(image, held) }
         }
-        Shows::Picture { .. } if !whole => notice(face.size, "Downloading...", Some(part)),
-        Shows::Picture { .. } => {
+        ImageKey::Drawn(Shows::Picture { .. }, mm) => {
+            let size = mm.map(|s| s as f32);
+            if bad {
+                return Look::Whole(notice(size, "This picture can't be shown", None));
+            }
+            Look::Part(notice(size, "Downloading...", Some(part)), held)
+        }
+        ImageKey::File(_) if !whole => Look::Missing(held),
+        ImageKey::File(_) => {
             let mut bytes = Vec::with_capacity(held as usize);
             let read = manifest.map(|m| m.write_to(store, &mut bytes));
             let image = match read {
-                Some(Ok(())) => decode(&bytes, max_side),
+                Some(Ok(())) => decode(&bytes, side.min(LARGEST)),
                 _ => Err("its parts can't be read back".into()),
             };
-            image.unwrap_or_else(|e| {
-                crate::out!("a picture can't be shown: {e}");
-                notice(face.size, "This picture can't be shown", None)
-            })
+            image.map_or_else(
+                |e| {
+                    crate::out!("a picture can't be shown: {e}");
+                    Look::Bad
+                },
+                Look::Whole,
+            )
         }
-    };
-    if whole { Look::Whole(image) } else { Look::Part(image, held) }
+    }
 }
 
 /// A file's size as people say it.
@@ -540,16 +668,22 @@ pub(crate) mod tests {
         Face { shows, size: [0.6, 0.2], lift: 0.0, take: None, by: BY }
     }
 
-    /// Asks as the renderer does, every few milliseconds, until `done` likes the image.
-    fn until(f: &Faces, face: &Face, done: impl Fn(&FaceImage) -> bool) -> Arc<FaceImage> {
+    /// Asks as the renderer does, every few milliseconds, until `done` likes what is drawn, at most `side` a side.
+    fn until_at(f: &Faces, face: &Face, side: u32, done: impl Fn(&FaceImage) -> bool) -> (u64, Arc<FaceImage>) {
         let end = Instant::now() + Duration::from_secs(30);
         loop {
-            if let Some(i) = f.face(face).filter(|i| done(i)) {
+            let image = f.face(face).expect("not hidden");
+            let of = |k: &ImageKey| f.image(k, side, None);
+            if let Some(i) = of(&image).or_else(|| f.until(face).as_ref().and_then(of)).filter(|i| done(&i.1)) {
                 return i;
             }
             assert!(Instant::now() < end, "no such image");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn until(f: &Faces, face: &Face, done: impl Fn(&FaceImage) -> bool) -> Arc<FaceImage> {
+        until_at(f, face, LARGEST, done).1
     }
 
     #[test]
@@ -570,9 +704,153 @@ pub(crate) mod tests {
         here.put(&there.get(&r).unwrap());
         let i = until(&faces, &shown, |i| i.width == 300);
         assert_eq!(pixel(&i, 0, 50), [255, 0, 0, 255]);
-        assert!(Arc::ptr_eq(&i, &faces.face(&shown).unwrap()), "decoded once");
+        assert!(Arc::ptr_eq(&i, &until(&faces, &shown, |_| true)), "decoded once");
         hidden.set(&BY, true).unwrap();
         assert!(faces.face(&shown).is_none(), "its bringer hidden");
+    }
+
+    /// Once the renderer has a picture its pixels are let go here, and they are read again when it wants more of them, or
+    /// another renderer does. It is the same version then.
+    #[test]
+    fn a_picture_is_let_go_once_it_is_drawn_and_read_again_for_a_larger_size() {
+        let here = BlobStore::default();
+        let (r, _) = take_in(&mut &png(300, 100)[..], &here).unwrap();
+        let store = MeshStore::default();
+        store.follow(&here);
+        let faces = Faces::new(store, Hidden::new(crate::settings::Settings::in_memory()));
+        let shown = face(Shows::Picture { file: BlobRef(pe_seams::Hash(r.hash)), both_sides: false });
+        let key = key_of(&shown.shows);
+        let (version, small) = until_at(&faces, &shown, 100, |i| i.full == 300);
+        assert_eq!((small.width, small.height), (75, 25), "read at the size asked for");
+        let has = |side| Some(Has { version, side });
+        let end = Instant::now() + Duration::from_secs(30);
+        while locked(&faces.kept).made[&key].image.is_some() {
+            assert!(faces.image(&key, 100, has(75)).is_none(), "it has that already");
+            assert!(Instant::now() < end, "it is kept here too");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let end = Instant::now() + Duration::from_secs(30);
+        let (again, large) = loop {
+            if let Some(i) = faces.image(&key, 151, has(75)) {
+                break i;
+            }
+            assert!(Instant::now() < end, "it isn't read again");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!((again, large.width), (version, 150));
+        assert_eq!(until_at(&faces, &shown, LARGEST, |i| i.width == 300).0, version);
+    }
+
+    /// The renderer wants a picture larger whose file is no longer all here, or can't be decoded any more: the thread isn't
+    /// asked for it in every frame.
+    #[test]
+    fn a_picture_that_can_t_be_read_again_isn_t_asked_for_without_end() {
+        let here = BlobStore::default();
+        let (r, _) = take_in(&mut &png(300, 100)[..], &here).unwrap();
+        let store = MeshStore::default();
+        store.follow(&here);
+        let faces = Faces::new(store.clone(), Hidden::new(crate::settings::Settings::in_memory()));
+        let shown = face(Shows::Picture { file: BlobRef(pe_seams::Hash(r.hash)), both_sides: false });
+        let key = key_of(&shown.shows);
+        let (version, _) = until_at(&faces, &shown, 100, |i| i.full == 300);
+        store.follow(&BlobStore::default());
+        let larger = || faces.image(&key, 151, Some(Has { version, side: 75 }));
+        let end = Instant::now() + Duration::from_secs(30);
+        let looks_again = loop {
+            assert!(larger().is_none());
+            if let Some(t) = locked(&faces.kept).made[&key].again {
+                break t;
+            }
+            assert!(Instant::now() < end, "it isn't looked at again");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        larger();
+        let asking = locked(&faces.kept).made[&key].asking;
+        assert!(!asking || Instant::now() >= looks_again, "asked for again before its time");
+        let mut kept = locked(&faces.kept);
+        let m = kept.made.get_mut(&key).unwrap();
+        (m.bad, m.asking, m.again) = (true, false, None);
+        drop(kept);
+        larger();
+        let m = &locked(&faces.kept).made[&key];
+        assert!(!m.asking && m.again.is_none(), "asked for, though it can't be shown");
+    }
+
+    /// The card of a file that has stopped arriving is there for a second renderer too, after it was let go here.
+    #[test]
+    fn a_stalled_file_s_card_is_made_again_for_another_renderer() {
+        let store = MeshStore::default();
+        store.follow(&BlobStore::default());
+        let faces = Faces::new(store, Hidden::new(crate::settings::Settings::in_memory()));
+        let file = BlobRef(pe_seams::Hash([1; 32]));
+        let shown = face(Shows::Card { file, kind: FileKind::Other, len: 9, name: "a.txt".into(), playing: None });
+        let key = key_of(&shown.shows);
+        let (version, card) = until_at(&faces, &shown, LARGEST, |_| true);
+        let end = Instant::now() + Duration::from_secs(30);
+        while locked(&faces.kept).made[&key].image.is_some() {
+            assert!(faces.image(&key, LARGEST, Some(Has { version, side: card.side() })).is_none());
+            assert!(Instant::now() < end, "it is kept here too");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(until_at(&faces, &shown, LARGEST, |_| true).1, card);
+    }
+
+    /// A picture whose file is all here gets no notice; one whose file isn't does, and keeps it while the renderer takes the
+    /// picture up.
+    #[test]
+    fn a_notice_is_made_only_when_it_is_needed() {
+        let (there, here) = (BlobStore::default(), BlobStore::default());
+        let (r, _) = take_in(&mut &png(300, 100)[..], &there).unwrap();
+        let shown = face(Shows::Picture { file: BlobRef(pe_seams::Hash(r.hash)), both_sides: false });
+        let of = |store: &BlobStore| {
+            let s = MeshStore::default();
+            s.follow(store);
+            Faces::new(s, Hidden::new(crate::settings::Settings::in_memory()))
+        };
+        let faces = of(&there);
+        until(&faces, &shown, |i| i.width == 300);
+        assert_eq!(faces.until(&shown), None);
+        assert_eq!(locked(&faces.kept).made.len(), 1, "a notice was made");
+        let faces = of(&here);
+        until(&faces, &shown, |_| true);
+        for c in Manifest::of(&there, &r).unwrap().chunks() {
+            here.put(&there.get(&c).unwrap());
+        }
+        here.put(&there.get(&r).unwrap());
+        until(&faces, &shown, |i| i.width == 300);
+        assert!(faces.until(&shown).is_some(), "its notice goes before it is there");
+    }
+
+    /// A card pressed to pause keeps the look it had, also while the renderer takes the new one up; neither another file's
+    /// card stands in for it nor an older one of its own.
+    #[test]
+    fn a_pressed_card_never_goes_blank() {
+        let here = BlobStore::default();
+        let store = MeshStore::default();
+        store.follow(&here);
+        let faces = Faces::new(store, Hidden::new(crate::settings::Settings::in_memory()));
+        let card = |b: u8, playing| {
+            let file = BlobRef(pe_seams::Hash([b; 32]));
+            face(Shows::Card { file, kind: FileKind::Sound, len: 9, name: "song.ogg".into(), playing })
+        };
+        let song = |b, playing| card(b, Some(playing));
+        // Its own, not one that stands in for it.
+        let made = |f: &Face| {
+            let end = Instant::now() + Duration::from_secs(30);
+            while faces.image(&key_of(&f.shows), LARGEST, None).is_none() {
+                assert!(Instant::now() < end, "its own isn't made");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        made(&card(1, None));
+        made(&song(1, true));
+        made(&song(3, true));
+        assert_eq!(faces.until(&song(1, false)), Some(key_of(&song(1, true).shows)));
+        assert_eq!(faces.until(&song(2, false)), None, "another file's");
+        // The old one is still named once its own is made.
+        made(&song(1, false));
+        assert_eq!(faces.face(&song(1, false)), Some(key_of(&song(1, false).shows)));
+        assert_eq!(faces.until(&song(1, false)), Some(key_of(&song(1, true).shows)));
     }
 
     /// Of a far picture only the colour is kept: its image isn't, and asking for the colour doesn't keep one in use.
@@ -603,7 +881,7 @@ pub(crate) mod tests {
         assert!(locked(&faces.kept).made.is_empty(), "its image is kept");
 
         until(&faces, &far, |i| i.width == 300);
-        let asked = |f: &Faces| locked(&f.kept).made[&far.shows].asked;
+        let asked = |f: &Faces| locked(&f.kept).made[&key_of(&far.shows)].asked;
         let before = asked(&faces);
         std::thread::sleep(Duration::from_millis(5));
         assert!(right(faces.average(&far)) && asked(&faces) == before, "asking for the colour keeps the image");
@@ -615,11 +893,14 @@ pub(crate) mod tests {
 
     #[test]
     fn a_file_that_isn_t_a_picture_says_so() {
-        let store = BlobStore::default();
-        let (r, _) = take_in(&mut &b"\x89PNG\r\n\x1a\n and nonsense"[..], &store).unwrap();
-        let shows = Shows::Picture { file: BlobRef(pe_seams::Hash(r.hash)), both_sides: false };
-        let Look::Whole(i) = look(&face(shows), &store, None, 2048) else { panic!("it is all here") };
-        assert_eq!(i, notice([0.6, 0.2], "This picture can't be shown", None));
+        let here = BlobStore::default();
+        let (r, _) = take_in(&mut &b"\x89PNG\r\n\x1a\n and nonsense"[..], &here).unwrap();
+        let store = MeshStore::default();
+        store.follow(&here);
+        let faces = Faces::new(store, Hidden::new(crate::settings::Settings::in_memory()));
+        let shown = face(Shows::Picture { file: BlobRef(pe_seams::Hash(r.hash)), both_sides: false });
+        let says = notice([600.0, 200.0], "This picture can't be shown", None);
+        until(&faces, &shown, |i| *i == says);
     }
 
     /// A card is drawn again only when more of its file has come, and is as it stays once all of it has.
@@ -629,15 +910,16 @@ pub(crate) mod tests {
         let bytes = vec![7; CHUNK as usize + 100];
         let (r, len) = take_in(&mut &bytes[..], &there).unwrap();
         let file = BlobRef(pe_seams::Hash(r.hash));
-        let f = face(Shows::Card { file, kind: FileKind::Other, len, name: "notes.bin".into(), playing: None });
-        let Look::Part(none, 0) = look(&f, &here, None, 2048) else { panic!("nothing is here") };
+        let f = key_of(&Shows::Card { file, kind: FileKind::Other, len, name: "notes.bin".into(), playing: None });
+        let look = |store: &BlobStore, had| look(&f, store, had, LARGEST, false);
+        let Look::Part(none, 0) = look(&here, None) else { panic!("nothing is here") };
         here.put(&there.get(&r).unwrap());
-        assert!(matches!(look(&f, &here, Some(0), 2048), Look::Same));
+        assert!(matches!(look(&here, Some(0)), Look::Same));
         let first = Manifest::of(&there, &r).unwrap().chunks().next().unwrap();
         here.put(&there.get(&first).unwrap());
-        let Look::Part(most, CHUNK) = look(&f, &here, Some(0), 2048) else { panic!("a part is here") };
+        let Look::Part(most, CHUNK) = look(&here, Some(0)) else { panic!("a part is here") };
         assert_ne!(none, most, "its bar moved");
-        assert!(matches!(look(&f, &there, Some(CHUNK), 2048), Look::Whole(_)));
+        assert!(matches!(look(&there, Some(CHUNK)), Look::Whole(_)));
     }
 
     #[test]

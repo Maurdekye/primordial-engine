@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router.rs b/crates/pe-app/src/router.rs
+index 582058addb34922dbdb679bfff10490ce6579080..11ce70d97791b2db28596e5a9346c5cb20ee04a1 100644
+--- a/crates/pe-app/src/router.rs
++++ b/crates/pe-app/src/router.rs
+@@ -306,7 +306,7 @@ impl Run {
+                     self.notes.put(left(o.outside_port, o.name.clone()));
+                 }
+                 let at = o.outside.filter(|ip| ordinary(*ip)).map(|ip| SocketAddrV4::new(ip, o.outside_port));
+-                match o.outside.filter(|ip| *ip != ask.router && behind(*ip)) {
++                match o.outside.filter(|ip| *ip != ask.router && behind(*ip) && ip.is_unspecified()) {
+                     Some(router) => self.shared.set(State::Behind { router }, None),
+                     None => self.shared.set(State::Open { at, ours: o.ours }, at.map(|at| (ask.port, at))),
+                 }

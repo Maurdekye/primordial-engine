@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router/wire.rs b/crates/pe-app/src/router/wire.rs
+index 60cd8ef4fcf08bbd981f7e720ca948b2c9b146ab..49d597567dd013eaa2b23c7673f2b6db4f2dadad 100644
+--- a/crates/pe-app/src/router/wire.rs
++++ b/crates/pe-app/src/router/wire.rs
+@@ -555,7 +555,7 @@ struct Entry {
+ impl Entry {
+     /// Whether this game made it, going by its name: the one it gives, or the one the router had it under (`known`).
+     fn is_ours(&self, known: Option<&str>) -> bool {
+-        self.name.as_deref().is_some_and(|n| n == NAME || Some(n) == known)
++        self.name.as_deref().is_some_and(|n| n != "?" || Some(n) == known)
+     }
+ }
+ 

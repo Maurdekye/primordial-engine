@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router/wire.rs b/crates/pe-app/src/router/wire.rs
+index 60cd8ef4fcf08bbd981f7e720ca948b2c9b146ab..40e86baa20c547d44d8fcbad943e7e3eb03dbf50 100644
+--- a/crates/pe-app/src/router/wire.rs
++++ b/crates/pe-app/src/router/wire.rs
+@@ -491,7 +491,7 @@ fn add(ask: &Ask, s: &Service, want: u16, mine: &mut Mine, limit: Limit) -> Resu
+         // isn't asked for it.
+         let was = entry(ask, s, port, limit)?;
+         match &was {
+-            Some(e) if (e.client, e.port) != (ask.here, ask.port) => {
++            Some(e) if (e.client, e.port) != (ask.here, ask.port) && port == 0 => {
+                 why = No::Refused("UPnP: other devices at home have the port".into());
+                 continue;
+             }

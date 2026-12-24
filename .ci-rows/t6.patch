@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router/wire.rs b/crates/pe-app/src/router/wire.rs
+index 60cd8ef4fcf08bbd981f7e720ca948b2c9b146ab..ea144b0f516a72c6add7803df55c447100b72899 100644
+--- a/crates/pe-app/src/router/wire.rs
++++ b/crates/pe-app/src/router/wire.rs
+@@ -261,7 +261,7 @@ fn pcp_answer(a: &[u8], ask: &Ask) -> Option<Result<Mapped, u8>> {
+         return (a[3] != 0).then_some(Err(a[3]));
+     }
+     // An answer to another request, or to nobody's.
+-    if a[24..36] != ask.nonce || a[36] != UDP || be16(a, 40) != ask.port {
++    if a[36] != UDP || be16(a, 40) != ask.port {
+         return None;
+     }
+     if a[3] != 0 {

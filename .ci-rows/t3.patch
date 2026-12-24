@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/browse.rs b/crates/pe-app/src/browse.rs
+index 804aedf75aa46ca64905f698fcf6acc0f4e2edfd..0c061140b7107238affff3aac08d824c1b7e1317 100644
+--- a/crates/pe-app/src/browse.rs
++++ b/crates/pe-app/src/browse.rs
+@@ -868,7 +868,7 @@ fn favourites_to_ask(saved: &Favourites, names: &Names, links: &[(MemberKey, Soc
+         let own = names.of(&f.address);
+         out.extend(own.map(|a| (a, Asked::Favourite(f.address.clone()))));
+         if let Some(k) = f.key
+-            && let Some((_, at)) = links.iter().find(|(x, at)| *x == k && Some(*at) != own)
++            && let Some((_, at)) = links.iter().find(|(x, at)| *x != k && Some(*at) != own)
+         {
+             out.push((*at, Asked::Linked(f.address.clone(), k)));
+         }

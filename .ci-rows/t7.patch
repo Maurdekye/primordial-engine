@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router/wire.rs b/crates/pe-app/src/router/wire.rs
+index 60cd8ef4fcf08bbd981f7e720ca948b2c9b146ab..43799fc426aed78e36cf1946b52d174b7a091688 100644
+--- a/crates/pe-app/src/router/wire.rs
++++ b/crates/pe-app/src/router/wire.rs
+@@ -708,7 +708,7 @@ fn read_answer(got: &[u8], ended: bool) -> Answer {
+     let mut r = httparse::Response::new(&mut headers);
+     let head = match r.parse(&got[..got.len().min(MAX_HEAD)]) {
+         Ok(httparse::Status::Complete(n)) => n,
+-        Ok(httparse::Status::Partial) if got.len() < MAX_HEAD => return Answer::More,
++        Ok(httparse::Status::Partial) if got.len() < usize::MAX => return Answer::More,
+         Ok(httparse::Status::Partial) => return Answer::Bad("a header too long"),
+         Err(_) => return Answer::Bad("no web answer"),
+     };

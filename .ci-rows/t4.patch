@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/browse.rs b/crates/pe-app/src/browse.rs
+index 804aedf75aa46ca64905f698fcf6acc0f4e2edfd..1e479d342dd28556f8d6f5b51396c59059b798a4 100644
+--- a/crates/pe-app/src/browse.rs
++++ b/crates/pe-app/src/browse.rs
+@@ -857,7 +857,7 @@ fn origin_of(asked_for: &BTreeMap<SocketAddr, Vec<Asked>>, asked: SocketAddr, fr
+ 
+ /// Whether a favourite's `row` is from an address other than `linked`, where its player is connected, and still counts.
+ fn answers_itself((row, r): &(Row, u64), linked: SocketAddr, round: u64) -> bool {
+-    row.at != Some(linked) && round.saturating_sub(*r) < 2
++    row.at == Some(linked) && round.saturating_sub(*r) < 2
+ }
+ 
+ /// Where the favourites are asked for: at their own addresses, as far as their names are known, and where their players

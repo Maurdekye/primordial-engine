@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/browse.rs b/crates/pe-app/src/browse.rs
+index 804aedf75aa46ca64905f698fcf6acc0f4e2edfd..626de7ed34606c8df5db7a9f514b80195579d390 100644
+--- a/crates/pe-app/src/browse.rs
++++ b/crates/pe-app/src/browse.rs
+@@ -930,7 +930,8 @@ impl Names {
+                 }
+             }
+         };
+-        if std::thread::Builder::new().name("pe-browse-names".into()).spawn(look).is_ok() {
++        look();
++        if self.coming.is_none() {
+             self.coming = Some(rx);
+         }
+     }
