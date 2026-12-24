@@ -1,0 +1,154 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0ff71869a33c0815c344c9931fa431a95710092a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_has_a_body_at_the_start",
+    "a_player_is_in_once",
+    "when_the_giver_goes_silent",
+    "whoever_joined_later",
+    "whoever_names_a_wrong",
+    "with_nobody_left",
+    "three_players_who_join_at_once"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0ff71869a33c0815c344c9931fa431a95710092a",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "arrive::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5b842bf9d72c83f01b60152c19e954a93132cb76",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::a_player_is_in_once_their_surroundings_are_there_and_the_rest_follows"
+   ],
+   "fails": [
+    "sim::tests::a_player_is_in_once_their_surroundings_are_there_and_the_rest_follows"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4d89cb1bb3ed57398180d2a2f3cc651226309cdd",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::a_player_is_in_once_their_surroundings_are_there_and_the_rest_follows"
+   ],
+   "fails": [
+    "sim::tests::a_player_is_in_once_their_surroundings_are_there_and_the_rest_follows"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bc1628d4bbeb1df03e33cdafc57715e9ad1ab0d6",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::whoever_names_a_wrong_place_for_the_player_is_left_for_the_next"
+   ],
+   "fails": [
+    "sim::tests::whoever_names_a_wrong_place_for_the_player_is_left_for_the_next"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bcbd6ad58bd17720361a1248ea5cfad6f4691c2c",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "arrive::tests::whoever_was_just_let_in_is_to_be_where_members_arrive"
+   ],
+   "fails": [
+    "arrive::tests::whoever_was_just_let_in_is_to_be_where_members_arrive"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "48a72fb09f7d6d5ff93507c1a2e064e7fbc92e11",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "arrive::tests::whoever_was_just_let_in_is_to_be_where_members_arrive"
+   ],
+   "fails": [
+    "arrive::tests::whoever_was_just_let_in_is_to_be_where_members_arrive"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}
