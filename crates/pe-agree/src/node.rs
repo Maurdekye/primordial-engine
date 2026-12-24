@@ -6595,7 +6595,11 @@ impl EntrySource for Node {
         h
     }
 
-    fn horizon_but_joining(&self) -> Option<Frame> {
+    fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
+        let joins = |m: &MemberKey| self.opened_at(m) == let_in || self.fold.let_in_at(m, let_in) == Some(true);
+        if !self.cfg.members.iter().any(|m| *m != self.me && joins(m)) {
+            return None;
+        }
         let of = |m: &MemberKey| Some(self.member_horizon(m)).filter(|h| *m == self.me || *h > self.opened_at(m));
         let low = self.cfg.members.iter().filter_map(of).min()?;
         Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))).max(self.horizon()?))

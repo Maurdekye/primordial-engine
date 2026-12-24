@@ -2943,14 +2943,16 @@ elsewhere.
     `a_world_started_over_names_what_it_lacks_from_before_its_own_start`,
     `a_world_is_not_started_over_while_a_re_run_may_still_bring_some_in`,
     `a_world_with_its_whole_history_is_not_started_over`.
-- **With `at_least`, no state from past the horizon** (@harness-eng's region cases, 2026-12-24). Somebody else's action stamped below
+- **For a joiner, no state from past the horizon** (@harness-eng's region cases, 2026-12-24). Somebody else's action stamped below
   it may be on its way here, and whoever began with a state without it could only fetch the history, which a joiner has nothing to
   put on top of. A joiner asks a second after its `Admit` for a state of about that moment, so with three players and more this
   hit 8 of 52 cases on slow machines, and the joiner was "out of sync" for some seconds. So the state given lies at or below the
   horizon; while all from `at_least` on lies above it, the answer is `NotYet`, for two seconds from there at most (`WHOLE_WITHIN`).
   After that somebody is silent, and the newest is given as before.
-  **Whoever has shown nothing since they were let in doesn't count** (`EntrySource::horizon_but_joining`): a joiner holds the horizon at
-  its own `Admit` until it has a world, and would wait for itself [@design-reviewer].
+  **Whoever has shown nothing since they were let in doesn't count** (`EntrySource::horizon_for_joiner`): a joiner holds the horizon at
+  its own `Admit` until it has a world, and would wait for itself [@design-reviewer]. **An ask is a joiner's if somebody was let in at the
+  frame it names.** A member who takes another world for its own names one as well, but has a log and gets what comes late like anybody
+  else: it is given the newest, or it would go back to a world from before somebody fell silent.
   Tests: `whoever_joins_gets_no_state_that_an_action_may_still_come_for`, `whoever_only_joins_does_not_hold_up_the_world_they_wait_for`
   (pe-agree), `a_third_player_joins_with_every_action_on_its_way` and `a_second_player_joins_without_waiting_for_anybody` (pe-app).
 - **With `at_least`** (fix (a): a joiner's `Admit` stamp), no state below it is served. While the newest grid frame

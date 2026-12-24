@@ -1217,16 +1217,18 @@ fn whoever_only_joins_does_not_hold_up_the_world_they_wait_for() {
     use pe_seams::EntrySource;
     let (mut s, at) = left_and_admitted_again(685);
     let present = |s: &Sim| s.clock.frame_at(HostTime(s.now)).expect("a frame");
-    let (h, but) = (s.nodes[0].horizon(), s.nodes[0].horizon_but_joining());
+    let (h, but) = (s.nodes[0].horizon(), s.nodes[0].horizon_for_joiner(at));
     assert!(h.is_some_and(|h| h.0 <= at.0 + 10), "h stands at the Admit, {at:?}: {h:?}");
     assert!(but.is_some_and(|f| f.0 + 30 > present(&s).0), "{but:?} at {:?}", present(&s));
+    // A frame at which nobody was let in is no joiner's: a member who wants another world than its own waits for nothing.
+    assert_eq!(s.nodes[0].horizon_for_joiner(at.next()), None);
     restart_member_1(&mut s, &[0, 1], &[0]);
     let t = s.now / MS;
     s.run(t + 3_000);
     s.cut_off = Some(1);
     let t = s.now / MS;
     s.run(t + 1_500);
-    let (h, but) = (s.nodes[0].horizon(), s.nodes[0].horizon_but_joining());
+    let (h, but) = (s.nodes[0].horizon(), s.nodes[0].horizon_for_joiner(at));
     assert!(but == h && h.is_some_and(|h| h.0 + 60 < present(&s).0), "{but:?} and {h:?} at {:?}", present(&s));
 }
 

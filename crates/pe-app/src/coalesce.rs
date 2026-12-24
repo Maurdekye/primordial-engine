@@ -443,8 +443,8 @@ impl EntrySource for Coalesced<'_> {
         let h = self.inner.horizon()?;
         Some(self.coalesce.held.map_or(h, |(f, _)| h.min(f)))
     }
-    fn horizon_but_joining(&self) -> Option<Frame> {
-        let h = self.inner.horizon_but_joining()?;
+    fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
+        let h = self.inner.horizon_for_joiner(let_in)?;
         Some(self.coalesce.held.map_or(h, |(f, _)| h.min(f)))
     }
     fn keep_from(&mut self, tail: Frame) {

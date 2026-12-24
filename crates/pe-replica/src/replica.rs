@@ -914,8 +914,8 @@ impl EntrySource for SetSource<'_> {
     fn horizon(&self) -> Option<Frame> {
         self.0.horizon()
     }
-    fn horizon_but_joining(&self) -> Option<Frame> {
-        self.0.horizon_but_joining()
+    fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
+        self.0.horizon_for_joiner(let_in)
     }
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.0.entries_spilled(frame)
@@ -7576,7 +7576,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // From the horizon on an action of somebody else's may still be on its way here. Whoever began with a state without
         // it would lack it for good: a joiner has nothing from before its world to step it with. Its own actions can't be missing,
         // and until it has a world it holds the horizon itself.
-        let bound = match source.horizon_but_joining().filter(|h| at_least.is_some() && *h < bound) {
+        // A member who takes another world for its own has a log, and gets what comes late like anybody else: it wants the newest.
+        let bound = match at_least.and_then(|f| source.horizon_for_joiner(f)).filter(|h| *h < bound) {
             None => bound,
             Some(h) if h.0 / every * every >= least.0 => h,
             Some(h) => {
@@ -13173,6 +13174,8 @@ mod f6e_tests {
         /// Below this its log on disk was let go of, and how often a frame there was asked for.
         log: Frame,
         misses: Cell<u64>,
+        /// The frames at which somebody was let in.
+        let_in: Vec<Frame>,
         /// What it was last told is still read: the tail, and a frame below it.
         told: (Option<Frame>, Option<Frame>),
     }
@@ -13201,6 +13204,9 @@ mod f6e_tests {
         }
         fn take_changed_from(&mut self) -> Option<Frame> {
             self.changed.take()
+        }
+        fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
+            self.horizon.filter(|_| self.let_in.contains(&let_in))
         }
         fn horizon(&self) -> Option<Frame> {
             self.horizon
@@ -13539,6 +13545,7 @@ mod f6e_tests {
     fn whoever_joins_gets_no_state_that_an_action_may_still_come_for() {
         let mut s = source();
         s.horizon = Some(Frame(690));
+        s.let_in = vec![Frame(640), Frame(576)];
         let mut live = replica();
         live.config.on_loop_cap = 60;
         live.advance(Frame(700), &mut s);
@@ -13558,6 +13565,8 @@ mod f6e_tests {
         assert_eq!(held(&mut live, 630, Some(640)), Err(10));
         assert_eq!(held(&mut live, 400, Some(640)), Err(60), "two seconds from its first frame, 640, at most");
         assert_eq!(held(&mut live, 400, Some(576)), Ok(newest), "those are over");
+        // A member who takes another world for its own names a frame too, at which nobody was let in.
+        assert_eq!(held(&mut live, 400, Some(632)), Ok(newest), "no joiner's ask");
     }
 
     /// (@neon-reviewer's High 1 on m2/f5-hold) `at_least` comes from a peer's message: one with no grid frame at or
