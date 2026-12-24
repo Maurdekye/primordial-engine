@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 4db26b41e7b1ef75d4df39aa9fbdf79025bcc5b9..e96e371af93813ad257a7380cac2f03efbf04c82 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -44,7 +44,7 @@ pub(crate) const PAGE: u32 = 1 << 16;
+ const WRITTEN_SINGLY: usize = 8;
+ /// The box for a mesh file that isn't here yet is drawn only if every eye is so many times its sphere's radius from its
+ /// middle: from there a side of it is at most 64° wide. Nearer, or inside, it would be a wall that isn't there.
+-const LOOMS: f64 = 1.5;
++const LOOMS: f64 = 0.6;
+ /// The missing mesh files asked for in one picture.
+ const ASKED: usize = 16;
+ /// The kept objects each picture looks at though nothing says they changed ([`Resting::look_round`]).

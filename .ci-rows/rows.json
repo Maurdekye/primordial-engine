@@ -1,0 +1,241 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0dbeacaf7e27ae7a1ad075b345c4083ac2bf9fb6",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--locked",
+    "--test",
+    "kept_world",
+    "--",
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes",
+    "--exact"
+   ],
+   "fails": [
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f607e85a0c5e0b3856fc3c26a8323729684b214a",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--locked",
+    "--test",
+    "kept_world",
+    "--",
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes",
+    "--exact"
+   ],
+   "fails": [
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4fef5567c5c9d4c7c06de10615d8f64546985e45",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--locked",
+    "--test",
+    "kept_world",
+    "--",
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes",
+    "--exact"
+   ],
+   "fails": [
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "95502b6a1f39b26b9b3cb333357ce3ad6830cf2f",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--locked",
+    "--test",
+    "kept_world",
+    "--",
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes",
+    "--exact"
+   ],
+   "fails": [
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "07507b3c074a0edfc9964550f29f9dcadeb0cd35",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--locked",
+    "--test",
+    "kept_world",
+    "--",
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes",
+    "--exact"
+   ],
+   "fails": [
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c15b925ce37fee1d08b1044ad5cfaf68d123cdfb",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--locked",
+    "--test",
+    "kept_world",
+    "--",
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes",
+    "--exact"
+   ],
+   "fails": [
+    "a_box_for_a_missing_mesh_never_stands_before_the_eyes"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0789b46bf01f3a2d3d623e5c4328e88fa43833b8",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--locked",
+    "--",
+    "page_list::tests::a_word_longer_than_a_line_is_broken_and_shows_whole",
+    "--exact"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0789b46bf01f3a2d3d623e5c4328e88fa43833b8",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--locked",
+    "--",
+    "page_list::tests::a_roomy_page_s_own_line_wraps_and_stays_large",
+    "--exact"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0789b46bf01f3a2d3d623e5c4328e88fa43833b8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "menu::tests::every_vr_dash_page_renders_its_labels_inside_their_boxes",
+    "--exact"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "03517453587b454a489e6c8974f78fffe75f00ac",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--locked",
+    "--",
+    "page_list::tests::a_word_longer_than_a_line_is_broken_and_shows_whole",
+    "--exact"
+   ],
+   "fails": [
+    "page_list::tests::a_word_longer_than_a_line_is_broken_and_shows_whole"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "99c128afda871c2194f61bd3ce8296113e862f21",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--locked",
+    "--",
+    "page_list::tests::a_word_longer_than_a_line_is_broken_and_shows_whole",
+    "--exact"
+   ],
+   "fails": [
+    "page_list::tests::a_word_longer_than_a_line_is_broken_and_shows_whole"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "400e9d3d14a7d8bca3f7a30272dfcaaf353d5e8e",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--locked",
+    "--",
+    "page_list::tests::a_roomy_page_s_own_line_wraps_and_stays_large",
+    "--exact"
+   ],
+   "fails": [
+    "page_list::tests::a_roomy_page_s_own_line_wraps_and_stays_large"
+   ],
+   "patch": "t10.patch"
+  }
+ ]
+}

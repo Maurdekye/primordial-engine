@@ -240,6 +240,45 @@ fn a_frame_writes_only_what_changed() {
     assert_eq!((s.kept, s.kept_written, s.instances), (0, 0, 0));
 }
 
+/// Many things that move at once, scattered over the records alone and in pairs, go to the card in one write, and each to
+/// its place: beside a renderer that is given the world as it is now, the picture is the same. A few are written one by
+/// one.
+#[test]
+fn scattered_changes_go_to_the_card_in_one_write() {
+    let Some(mut r) = renderer() else { return };
+    let mut objects = world(Pos::ORIGIN);
+    let cam = camera(Pos::ORIGIN, [-20.0, 9.0, 14.0], -0.8, -0.5);
+    let [kept, _] = both(&objects);
+    let before = capture(&mut r, &kept, cam);
+    frame(&mut r, &kept, cam);
+    let mut drawn = Vec::new();
+    for few in [true, false] {
+        let mut moved = 0;
+        for (k, (_, o)) in objects.iter_mut().enumerate().skip(2) {
+            if !(if few { k % 100 == 2 } else { matches!(k % 7, 0 | 1 | 3) }) {
+                continue;
+            }
+            let Some(it) = &mut o.item else { continue };
+            it.pose.pos = at(it.pose.pos, [if k % 2 == 0 { 0.4 } else { -0.7 }, 0.3, 0.0]);
+            moved += 1;
+        }
+        let [kept, _] = both(&objects);
+        let s = frame(&mut r, &kept, cam);
+        // The rolling check's four go along.
+        assert_eq!((s.kept_written, s.kept_writes), (moved, if few { moved + 4 } else { 1 }));
+        let picture = capture(&mut r, &kept, cam);
+        assert!(few || differing(&picture.rgba, &before.rgba) > 500, "nothing that moved is in view");
+        drawn.push((moved, kept, picture));
+    }
+    // One device after the other.
+    drop(r);
+    let Some(mut fresh) = renderer() else { return };
+    for (moved, kept, picture) in drawn {
+        let anew = capture(&mut fresh, &kept, cam);
+        assert_eq!(differing(&picture.rgba, &anew.rgba), 0, "{moved} moved");
+    }
+}
+
 #[derive(Default)]
 struct Files(Mutex<BTreeMap<BlobRef, Arc<[u8]>>>);
 
@@ -328,6 +367,43 @@ fn a_kept_mesh_loaded_beside_the_frames_is_drawn() {
     assert_eq!(r.unreadable_meshes().count(), 0);
     assert!(differing(&stand_in.rgba, &itself.rgba) > 200, "still the stand-ins");
     assert_same(&itself.rgba, &capture(&mut r, &listed, cam).rgba, "the meshes");
+}
+
+/// While a building's mesh file isn't here, neither eye sees the box for it from nearby, nor its shadow, though only one of
+/// them is too near. From further away both do, and a small thing has its box all along.
+#[test]
+fn a_box_for_a_missing_mesh_never_stands_before_the_eyes() {
+    let Some(mut r) = renderer() else { return };
+    let mesh = |id: u128, p: [f64; 3], radius: f32| {
+        let it = item(id, at(Pos::ORIGIN, p), 0.0, Shape::Mesh(BlobRef(Hash([id as u8; 32]))), [0.7, 0.4, 0.2]);
+        (it.id, KeptObject { item: Some(DrawItem { radius, ..it }), ..Default::default() })
+    };
+    let floor =
+        item(1, at(Pos::ORIGIN, [0.0, -1.5, 0.0]), 0.0, Shape::Box { half_extents: [60.0, 0.5, 60.0] }, [0.5; 3]);
+    let floor = (floor.id, KeptObject { item: Some(floor), ..Default::default() });
+    let (cup, building) = (mesh(2, [-1.0, 0.0, -4.0], 0.4), mesh(3, [0.0, 0.0, -15.0], 10.0));
+    // The box's middle is 15 m away, and an eye needs 15 m: the left one has 15.3 m, the right one 14.7 m.
+    let mut draw = |objects: &[(ObjectId, KeptObject)], back: f64| {
+        both(objects).map(|mut s| {
+            // Its shadow falls toward the eyes.
+            s.environment.key_dir = [0.0, -0.5, 0.86];
+            let eyes = [back + 0.3, back - 0.3].map(|z| camera(Pos::ORIGIN, [0.0, 1.6, z], 0.0, -0.2));
+            let color = color_target(&r, 2);
+            r.render_stereo(&s, eyes, &StereoTarget { color: &color, depth: None, extent: SIZE });
+            [0, 1].map(|layer| read(&r, &color, layer))
+        })
+    };
+    let (bare, street) = (draw(&[floor.clone()], 0.0), draw(&[floor.clone(), cup.clone()], 0.0));
+    let all = [floor.clone(), cup.clone(), building];
+    let (near, far) = (draw(&all, 0.0), draw(&all, 3.0));
+    let far_street = draw(&[floor, cup], 3.0);
+    for (k, way) in ["kept", "listed"].into_iter().enumerate() {
+        for (e, eye) in ["left", "right"].into_iter().enumerate() {
+            assert_eq!(differing(&near[k][e], &street[k][e]), 0, "{way}: the {eye} eye sees the building's box");
+            assert!(differing(&street[k][e], &bare[k][e]) > 300, "{way}: the {eye} eye doesn't see the cup's box");
+            assert!(differing(&far[k][e], &far_street[k][e]) > 3_000, "{way}: the {eye} eye misses the box from afar");
+        }
+    }
 }
 
 /// Both of a headset's eyes see the kept world as they see a listed one. They are turned far apart, so each sees

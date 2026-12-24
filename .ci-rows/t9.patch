@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/page_list.rs b/crates/pe-render/src/page_list.rs
+index eed8ba6f9dbd85cdd6f424d6292b08f98e222fb7..50ad1bd00f34e867721735736f64ca6643ca09ed 100644
+--- a/crates/pe-render/src/page_list.rs
++++ b/crates/pe-render/src/page_list.rs
+@@ -138,7 +138,7 @@ const LEAST_DETAIL: f32 = 36.;
+ 
+ /// The most lines of a detail, and on a roomy page: there the longest message has room in the widest letters, too.
+ const MOST_LINES: usize = 3;
+-const ROOMY_LINES: usize = 7;
++const ROOMY_LINES: usize = 3;
+ 
+ /// A detail in the lines it takes in `width` pixels on a large page: one, or up to `most`, broken between words. A word
+ /// that is longer than a line, such as an address, is broken where the line is full.

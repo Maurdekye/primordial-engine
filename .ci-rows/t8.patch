@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/page_list.rs b/crates/pe-render/src/page_list.rs
+index eed8ba6f9dbd85cdd6f424d6292b08f98e222fb7..7c4cf2855987136b1f239e770ecd4c5d329f43bd 100644
+--- a/crates/pe-render/src/page_list.rs
++++ b/crates/pe-render/src/page_list.rs
+@@ -154,7 +154,7 @@ fn detail_lines(detail: &str, width: u32, most: usize) -> Vec<&str> {
+             // Accents take no width of their own, so they stay with their letter.
+             _ => {
+                 let ends = rest.char_indices().map(|(i, _)| i).skip(1);
+-                let Some(i) = ends.take_while(|i| fits(&rest[..*i], LARGE_DETAIL)).last() else { break };
++                let Some(i) = ends.take_while(|_| false).last() else { break };
+                 (i, i)
+             }
+         };

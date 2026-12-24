@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 396b691e6c4ddf56f8e4ca373051d01fdfbe9bf4..fe928529447c6bfbe6c9c362e8a6fa4bfe492cb4 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -1829,7 +1829,7 @@ impl Renderer {
+         stats.avatars = self.skin.prepare(&self.ctx.device, &self.ctx.queue, &scene.avatars, anchor);
+         for (it, is_front) in scene.items.iter().map(|i| (i, false)).chain(scene.front.iter().map(|i| (i, true))) {
+             let d = self.fitted(it);
+-            if d.missing.is_some() && crate::instances::looms(it, &volumes) {
++            if false && crate::instances::looms(it, &volumes) {
+                 continue;
+             }
+             let (mesh, look) = (d.mesh, d.dress.look);

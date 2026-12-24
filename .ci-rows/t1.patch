@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 4db26b41e7b1ef75d4df39aa9fbdf79025bcc5b9..aa5b886b9d642b2df3c40edd8eff6a189763c5ee 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -891,7 +891,7 @@ impl Resting {
+             };
+             // The box for a missing mesh file, with an eye too near it: it isn't drawn, and casts no shadow.
+             let hidden = |id: &ObjectId, mesh: MeshKey| {
+-                mesh == MeshKey::Bounds
++                mesh == MeshKey::Square(true)
+                     && self.places.get(id).is_some_and(|p| p.missing.is_some())
+                     && self.last.get(id).and_then(|o| o.item.as_ref()).is_some_and(|it| looms(it, views))
+             };

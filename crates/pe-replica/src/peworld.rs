@@ -63,7 +63,7 @@ use pe_seams::{
     ViewObject, VoidedWhy,
 };
 use pe_sim::transform::rotate;
-use pe_sim::{Component, ComponentId, SimStore, Transform, WorldTransform};
+use pe_sim::{Component, ComponentId, Node, SimStore, Transform, WorldTransform};
 use pe_world::components::{
     BodyState, BuiltinMesh, Collider, File, Hand, Light, Material, Name, Playback, Player, Playlist, Renderer,
     RigidBody, Sound, Standard, blend, body_kind, file_kind, light_kind, shape_kind, sound_flags, sound_gen,
@@ -1120,11 +1120,20 @@ impl WorldModel for PeWorld {
         // Whose body an object is part of and whether it is stored in a folder come from what is above it, and so does
         // its place: that alone, if only `Transform`s differ there.
         let mut skip = self.not_drawn();
+        // A `Node` reaches below only by what the object is under. Its parent's changes with every child that comes or
+        // goes, and so does a neighbour's: with what is below them, that would be everything beside the child.
+        skip.push(Node::ID);
+        let under = |n: Option<&Node>| n.map(|n| n.parent);
+        let (beside, relinked): (Vec<_>, Vec<_>) = s
+            .changed_rows(&mark.rows, Node::ID)
+            .into_iter()
+            .partition(|id| under(mark.rows.get(*id)) == under(s.get(*id)));
         let mut moved = with_below(s.changed_since(&mark.rows, &skip));
         skip.push(Transform::ID);
-        let mut out = with_below(s.changed_since(&mark.rows, &skip));
+        let mut out = with_below([s.changed_since(&mark.rows, &skip), relinked].concat());
         // Where a material changed, came, went or was switched, by itself or with what is above it: whatever draws with it.
         out.extend(self.world.drawn_with(&out));
+        out.extend(beside);
         // What the view shows of an object that is in no row of it, nor of anything above it.
         out.extend(s.iter::<Hand>().map(|(id, _)| id));
         for (body, _) in s.iter::<Player>() {

@@ -1,0 +1,21 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 4db26b41e7b1ef75d4df39aa9fbdf79025bcc5b9..8c00be98d7c17df59423d7a0409a111beaef6ddc 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -905,13 +905,13 @@ impl Resting {
+                     }
+                     continue;
+                 }
+-                for (list, _) in
+-                    lists.iter_mut().zip([f.seen && !f.held, f.shades && casts]).filter(|(_, listed)| *listed)
++                for (shade, (list, _)) in
++                    lists.iter_mut().zip([f.seen && !f.held, f.shades && casts]).filter(|(_, listed)| *listed).enumerate()
+                 {
+                     // Neighbours are mostly in one page.
+                     for run in alike.ids.chunk_by(|a, b| a.1 / PAGE == b.1 / PAGE) {
+                         let list = list.entry((look, mesh, version, run[0].1 / PAGE)).or_default();
+-                        list.extend(run.iter().filter(|(id, _)| !hidden(id, mesh)).map(|(_, k)| [k % PAGE, at]));
++                        list.extend(run.iter().filter(|(id, _)| shade == 1 || !hidden(id, mesh)).map(|(_, k)| [k % PAGE, at]));
+                     }
+                 }
+             }

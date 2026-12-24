@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/page_list.rs b/crates/pe-render/src/page_list.rs
+index eed8ba6f9dbd85cdd6f424d6292b08f98e222fb7..2ebbb5b7ad64ab20d6c647816c859260b70bc87b 100644
+--- a/crates/pe-render/src/page_list.rs
++++ b/crates/pe-render/src/page_list.rs
+@@ -293,7 +293,7 @@ fn layout(spec: &ListSpec) -> Layout {
+     let mut lines = Vec::new();
+     for line in &spec.lines {
+         let mut rest = line.as_str();
+-        if selected || spec.roomy {
++        if selected {
+             let width = (PAGE_PX - 2 * (MARGIN_PX + GAP_PX) - 2) as f32;
+             if crate::labels::text_width(rest, 44.) > width {
+                 let mut split = None;

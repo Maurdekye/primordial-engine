@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 4db26b41e7b1ef75d4df39aa9fbdf79025bcc5b9..4893100b69fba577d900c1cec7ae1c26429e6bae 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -124,7 +124,7 @@ impl Instance {
+ /// Whether the box for `it`'s missing mesh file is too near one of `views` to be drawn ([`LOOMS`]). Then none of them shows
+ /// it: a wall for one eye alone is worse than one for both.
+ pub(crate) fn looms(it: &DrawItem, views: &[ViewVolume]) -> bool {
+-    views.iter().any(|v| v.distance_to_cube(it.pose.pos, 0.0) < LOOMS * f64::from(it.radius))
++    views.iter().take(1).any(|v| v.distance_to_cube(it.pose.pos, 0.0) < LOOMS * f64::from(it.radius))
+ }
+ 
+ /// How an item is drawn: its mesh, the size the mesh is drawn at, and how far it then reaches from the item's place.

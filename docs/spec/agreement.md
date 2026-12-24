@@ -1671,6 +1671,9 @@ The per-author rate budget is in section 2, and what counts as a fault in sectio
       is held, or comes later, the author's leave is still missing here, and the announcement doesn't count (any more).
     Any other is ignored: no promise, no relay, no life sign, and the one held before stays, which names the ends of the
     chains it knew. A relayed proof of a broken promise is judged by the same test, and its entry is taken in either way.
+    **Those before the newest hold as well** (`node/promises.rs`): they are kept while anything that the newest names is
+    missing here, at most 32 of an author, spread over the whole time, and every entry that comes in is held against them too.
+    An honest player's entries keep to all of them, late or out of order [node_tests/promises.rs].
     Only entries stamped from the later of the membership's start and `back` on can break the promise. The author names
     what it was told as it joined, whatever base it takes, or 0 if it was told nothing. It never takes over a newer opening
     from its own fold: that one is another game's of the same player's, and an old game that still runs, cut off, would

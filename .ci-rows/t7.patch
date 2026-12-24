@@ -1,0 +1,2779 @@
+diff --git a/crates/box3d-fork/FORK.md b/crates/box3d-fork/FORK.md
+index 0e6aaa00bd0018d4b5e34aa4651c959327afd656..8ddad05e92177e5caa13413fb20bad0f0bc85f96 100644
+--- a/crates/box3d-fork/FORK.md
++++ b/crates/box3d-fork/FORK.md
+@@ -71,7 +71,7 @@ Every change is marked in the source with a `Primordial Engine fork` comment.
+ | `src/solver/solve.rs`, `src/world_tests/step_sleep.rs` | v0.2.1 (the 12-21 two-player test): under `World::canonical_contact_order`, every awake island owing a split splits once **any** of its bodies has rested for `TIME_TO_SLEEP`, which is upstream's candidate test, but for each such island and not only the world's sleepiest one. The rule had been all of its bodies, so a pile that touched once stayed one awake group while any member moved. It reads only the island's own removal count and its bodies' sleep times, both in the image, so a group stepped alone splits at the same step. Off the canonical rules, upstream's is unchanged |
+ | `src/body/lifecycle.rs`, `src/world_tests/step_sleep.rs` | v0.3.0: under `World::canonical_contact_order`, destroying a body (or, in `body_disable`, its contacts) first destroys all its joints and contacts, and only then wakes what upstream wakes at each one. Upstream wakes a sleeping island at the first, so the body's other contacts took solver colours before they went too, and other contacts of the island got other colours, by the order of the body's contact list. That order is history: `insert_group` lists contacts in another. Two calls still wake at the first contact and so keep the old order: destroying one shape of a body (`destroy_shape`) and `reset_proxy` (a shape's filter or geometry changed). pe-physics calls neither; change them the same way before it does. Off the canonical rules, upstream's order is unchanged |
+ | `src/coupling.rs`, `src/body/lifecycle.rs`, `src/body/set_type.rs`, `src/coupling_tests.rs` (new) | The coupling log keeps an island's members coupled when the body that joined them is destroyed, disabled or turned static: its former neighbours that still share an island get pending links of their own. Its pending links used to go with it, and a reach over one neighbour missed the other until a split. Read-only: it changes no step |
+-| `src/group.rs`, `src/world_tests/group_fresh.rs` (new) | Re-solve step 4, L3 (new module, no upstream counterpart): `save_group` copies one group's records whole (bodies, sims, shapes with fat and tree boxes, contacts with their manifolds and mesh caches, joints, islands); `insert_group` makes them again in a world lacking them, with fresh ids and every link rewired. Bodies' and shapes' names travel by value (a shape's `name_id` hashes into the target's name table, which may lack it), and so does `step_index`, which `insert_group_into_fresh` gives a fresh world with the end-event index by its parity (plain `insert_group` never moves either). Sensors and chains are refused. v0.3.0: a walk over a group adds an island's body list once, not again for each of its bodies. Later: a save makes room for just the records it copies |
++| `src/group.rs`, `src/world_tests/group_fresh.rs` (new) | Re-solve step 4, L3 (new module, no upstream counterpart): `save_group` copies one group's records whole (bodies, sims, shapes with fat and tree boxes, contacts with their manifolds and mesh caches, joints, islands); `insert_group` makes them again in a world lacking them, with fresh ids and every link rewired. Bodies' and shapes' names travel by value (a shape's `name_id` hashes into the target's name table, which may lack it), and so does `step_index`, which `insert_group_into_fresh` gives a fresh world with the end-event index by its parity (plain `insert_group` never moves either). Sensors and chains are refused. v0.3.0: a walk over a group adds an island's body list once, not again for each of its bodies |
+ | `src/joint/leg.rs`, `src/leg_joint_tests.rs` (new), `src/joint/{types,solve,api,draw,lifecycle,mod}.rs`, `src/types/joint.rs`, `src/id_free.rs`, `src/recording/{ops,writers}.rs`, `src/recording/{dispatch/joint_ops,write_ops/joint,snapshot/joints}.rs`, `src/lib.rs` | A4 (physics-based player): the leg joint, `JointType::Leg` = 9, a new constraint with no upstream counterpart. It stands a body on the ground's plane with a push and a pull along the normal and a drive across it, each with its own force cap, the drive optionally capped by the push as well (footing); every impulse acts on both bodies at the feet. Recording ops `CreateLegJoint` 0x81 and `LegJointSetTarget` 0x82. An image with a joint type past 9 is refused, where upstream read any type past 7 as a wheel |
+ | `src/joint/{motor,types,solve}.rs`, `src/recording/snapshot/joints.rs` | A4 (physics-based player): `motor_joint_set_carry`. For the steps it is set, a motor joint's frame A moves on body A as a frame on a kinematic body with the given arm, velocity and spin would, but the reaction goes to body A: a hold follows the hand while its pull goes into the player. A setting like a body's contact cap, in no image, recording or hash; `None`, the default, is the stock joint |
+ | `src/dynamic_tree/{rebuild,moved,mod}.rs`, `src/broad_phase/pairs.rs`, `src/coupling.rs`, `src/dynamic_tree/in_place_tests.rs` (new) | A step's tree work follows what moved, not what the tree holds. Upstream copies the whole tree of moving bodies at every step in which any box moved, resting parts included, and its refit and pair search sweep every node. Now the refit and the pair search follow the moved marks down from the root, and under `World::canonical_contact_order` a rebuild leaves unmarked subtrees where they are and builds the nodes above them anew, in the pairs of those it takes apart. The tree's shape is upstream's; only where its nodes lie differs, so an image's bytes do too (the engine's image records are re-pinned; its traces, goldens and hashes are unchanged). With more than a quarter of the shapes to place, and in worlds without the rules, the whole tree is put in order as before. One cube flying over sleeping ones, a step on a busy PC, before and after: 0.032 and 0.007 ms over 4,000, 0.58 and 0.007 ms over 64,000. Once more than four nodes lie in the array for each shape, which only deletions do, the whole tree is put in order too, so what is gone isn't kept in the images for good. The rebuild's scratch lists grow with the leaves it places, not with the proxies (`rebuild_capacity` is gone): a tree just read from an image has none, and its first step would pay for all of it. `DynamicTree::gone_over` counts the nodes, for the tests |
+diff --git a/crates/box3d-fork/src/group.rs b/crates/box3d-fork/src/group.rs
+index 2f5b21dcda62eca492b398ac37728520ed53832e..e16266692f215ba08d14c60c4bb3d87c38103f95 100644
+--- a/crates/box3d-fork/src/group.rs
++++ b/crates/box3d-fork/src/group.rs
+@@ -305,8 +305,7 @@ pub fn save_body(world: &World, b: i32) -> Result<GroupBody, GroupError> {
+     let set = &world.solver_sets[body.set_index as usize];
+     let sim = set.body_sims[body.local_index as usize];
+     let state = (body.set_index == AWAKE_SET).then(|| set.body_states[body.local_index as usize]);
+-    // Room for just what it holds, here and in [`save_group`]: a saved group is kept for a while, and there are many.
+-    let mut shapes = Vec::with_capacity(body.shape_count.max(0) as usize);
++    let mut shapes = Vec::new();
+     let mut s = body.head_shape_id;
+     while s != NULL_INDEX {
+         let shape = &world.shapes[s as usize];
+@@ -451,16 +450,11 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
+         }
+     };
+     let mut image = GroupImage { step_index: world.step_index, ..GroupImage::default() };
+-    image.bodies.reserve_exact(members.len());
+     for &b in members {
+         image.bodies.push(save_body(world, b)?);
+     }
+     // The contacts and joints on the members' own lists, in id order, as the world's tables hold them.
+-    let total = |count: fn(&Body) -> i32| -> usize {
+-        members.iter().map(|&b| count(&world.bodies[b as usize]).max(0) as usize).sum()
+-    };
+-    let mut contacts = Vec::with_capacity(total(|b| b.contact_count));
+-    let mut joints = Vec::with_capacity(total(|b| b.joint_count));
++    let (mut contacts, mut joints) = (Vec::new(), Vec::new());
+     for &b in members {
+         let mut key = world.bodies[b as usize].head_contact_key;
+         while key != NULL_INDEX {
+@@ -477,8 +471,6 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
+         ids.sort_unstable();
+         ids.dedup();
+     }
+-    image.contacts.reserve_exact(contacts.len());
+-    image.joints.reserve_exact(joints.len());
+     for c in contacts.iter().map(|&c| &world.contacts[c as usize]) {
+         let (ba, bb) = (c.edges[0].body_id, c.edges[1].body_id);
+         image.contacts.push(GroupContact {
+@@ -499,7 +491,6 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
+     let mut islands: Vec<i32> = members.iter().map(|&b| world.bodies[b as usize].island_id).collect();
+     islands.sort_unstable();
+     islands.dedup();
+-    image.islands.reserve_exact(islands.len());
+     for island_id in islands.into_iter().filter(|&i| i != NULL_INDEX) {
+         let island = &world.islands[island_id as usize];
+         let mut bodies = Vec::with_capacity(island.bodies.len());
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 0a5dededcd20bf4205f309d2f12647e8a29537a0..0f11e6b430208563b9fcbd47cb292dfeb2c8c7ff 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -35,8 +35,6 @@ use crate::mutants::Mutation;
+ /// What the log on disk is kept for, and what goes when its drive is nearly full (M3 A8 1f).
+ mod keeps;
+ pub(crate) mod log_keep;
+-/// An author's announcements before the newest one, while an entry that only the newest names is missing.
+-mod promises;
+ use log_keep::{Moved, PastHead};
+ 
+ /// The NoSignatureCheck mutation's verifier.
+@@ -954,8 +952,6 @@ pub struct Node {
+     /// (M2 F5 B) The return each of `announced` was made under ([`codec::Heads::back`]) and the author's signature, so this member can pass the announcement on to a joiner
+     /// as it was signed ([`Node::announcements`]).
+     announced_sigs: BTreeMap<MemberKey, (Frame, pe_seams::Signature)>,
+-    /// Those before it, while something it names is missing here ([`promises`]).
+-    older: promises::Older,
+     /// (M2 F6, @engine-architect's (a)) Authors whose announcement this member holds an entry against (beyond the
+     /// announced head, or on an unnamed chain, stamped below the announced next), with the admission it broke and the
+     /// lowest stamp reported for it: their announcements no longer raise h under that admission
+@@ -1675,7 +1671,6 @@ impl Node {
+         if self.awaiting {
+             self.announced.clear();
+             self.announced_sigs.clear();
+-            self.older.clear();
+             self.announced_opened.clear();
+         }
+         self.awaiting = false;
+@@ -2044,7 +2039,6 @@ impl Node {
+             sigs: crate::sigs::Sigs::new(pe_seams::sig_interval(cfg.sig_every, cfg.cut_every(60))),
+             announced: BTreeMap::new(),
+             announced_sigs: BTreeMap::new(),
+-            older: promises::Older::default(),
+             broken_promises: BTreeMap::new(),
+             announced_opened: BTreeMap::new(),
+             // Genesis (or a joiner's E) is a checkpoint (@fable-reviewer's fix 1).
+@@ -5411,7 +5405,14 @@ impl Node {
+     /// donor by ([`crate::donor`]): each other member's latest, as its author signed it, and this member's own, signed
+     /// now. A joiner isn't a member, so no announcement reaches it otherwise.
+     pub fn announcements(&self) -> Vec<codec::Heads> {
+-        let mut all: Vec<codec::Heads> = self.announced.keys().filter_map(|author| self.newest_heads(author)).collect();
++        let mut all: Vec<codec::Heads> = self
++            .announced
++            .iter()
++            .filter_map(|(author, (next, chains, _))| {
++                let (back, sig) = *self.announced_sigs.get(author)?;
++                Some(codec::Heads { author: *author, next: *next, back, chains: chains.clone(), sig })
++            })
++            .collect();
+         all.push(self.own_heads());
+         all
+     }
+@@ -5619,11 +5620,6 @@ impl Node {
+                 self.out.push(Outgoing { to: *c, lane: Lane::Protocol, bytes: b.clone() });
+             }
+         }
+-        if let Some(was) = self.newest_heads(&author) {
+-            // One of another game of theirs says nothing of this one.
+-            let lacks = was.back == h.back && self.lacks_one_of(&h.chains);
+-            self.older.replaced(was, &h.chains, lacks);
+-        }
+         self.announced_sigs.insert(h.author, (h.back, h.sig));
+         self.announced.insert(h.author, (h.next, h.chains, at));
+         self.announced_opened.insert(author, opened);
+@@ -5639,8 +5635,7 @@ impl Node {
+     /// unnamed-chain rule safe with no count: a Node starts only at genesis or behind a new `Admit`, and an honest author
+     /// names every chain it signed on since: its current one and each it closed (M3 A8, 1c-2: it starts no other once an
+     /// announcement would be full, [`Agreement::start_chain`]); its older chains' entries are all below the admission. Fake
+-    /// named chains hide nothing. An entry that comes in is held against the announcements before the newest too, as long as they are
+-    /// kept ([`promises`]). (M3 A8, 1i) A `Return` is a fresh promise in the same way. A new game's announcements name no
++    /// named chains hide nothing. (M3 A8, 1i) A `Return` is a fresh promise in the same way. A new game's announcements name no
+     /// chain of the old one's, so they count only where that game is the author's membership ([`Node::same_membership`]),
+     /// and they say nothing about what is stamped below the admission they name ([`codec::Heads::back`]): this member may
+     /// not know yet that the author left in between. (So a player whom an admin admits once more in play could name that
+@@ -5681,18 +5676,15 @@ impl Node {
+         }
+         let Some((next, cs, _)) = self.announced.get(&author) else { return };
+         let next = *next;
+-        // An entry that came in while the membership wasn't known yet is held against the newest alone, once it is.
+-        let mut by_older = None;
+         let named = |chain: &ChainId| cs.iter().find(|c| c.chain == *chain).map(|c| c.seq);
+         let found = match only {
+             // Every entry taken in passes here, so the admission is read only for a candidate.
+             Some(e) => {
++                let beyond = named(&e.entry.chain).is_none_or(|seq| e.entry.seq > seq);
+                 let lower = below.is_none_or(|low| e.entry.stamp < low);
+-                let breaks = promises::denies(next, cs, e) && e.entry.stamp >= self.opened_at(&author).max(back);
+-                if lower && !breaks && self.older.has(&author) {
+-                    by_older = self.older.denies(e, self.opened_at(&author)).cloned();
+-                }
+-                (lower && (breaks || by_older.is_some())).then(|| e.clone())
++                (beyond && lower && e.entry.stamp < next)
++                    .then(|| e.clone())
++                    .filter(|_| e.entry.stamp >= self.opened_at(&author).max(back))
+             }
+             // Once per announcement (at most every `HEADS_MIN_NS`). A chain whose newest entry is below the
+             // admission is skipped unread (@engine-architect's perf Low on cf8c224fb): the log keeps a departed
+@@ -5726,10 +5718,11 @@ impl Node {
+         }
+         self.broken_promises.insert(author, (opened, e.entry.stamp));
+         let (chain, seq, stamp) = (e.entry.chain, e.entry.seq, e.entry.stamp);
+-        let next = by_older.as_ref().map_or(next, |h| h.next);
+         self.events.push(AgreeEvent::BrokenPromise { author, chain, seq, stamp, next });
+         // (The coordinator's ruling) The proof goes to every other member, so each raises the same misbehaviour.
+-        if let Some(heads) = by_older.or_else(|| self.newest_heads(&author)) {
++        let chains = self.announced.get(&author).map(|(_, cs, _)| cs.clone()).unwrap_or_default();
++        if let Some((back, sig)) = self.announced_sigs.get(&author).copied() {
++            let heads = codec::Heads { author, next, back, chains, sig };
+             self.send_all(Lane::Protocol, &Wire::PromiseProof { heads, entry: e }, &[]);
+         }
+     }
+@@ -5798,7 +5791,6 @@ impl Node {
+     fn forget_announcement(&mut self, author: &MemberKey) {
+         self.announced.remove(author);
+         self.announced_sigs.remove(author);
+-        self.older.forget(author);
+         self.announced_opened.remove(author);
+     }
+ 
+@@ -6604,9 +6596,7 @@ impl EntrySource for Node {
+     }
+ 
+     fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
+-        // Somebody whose game had closed is let in by a `Return`, with a world to come like any newcomer.
+-        let back = |m: &MemberKey| self.fold.opening(m).is_some_and(|o| o.by_return && o.at.0 == let_in);
+-        let joins = |m: &MemberKey| self.fold.let_in_at(m, let_in) == Some(true) || back(m);
++        let joins = |m: &MemberKey| self.fold.let_in_at(m, let_in) == Some(true);
+         if !self.cfg.members.iter().any(|m| *m != self.me && joins(m)) {
+             return None;
+         }
+@@ -7256,7 +7246,6 @@ impl Agreement for Node {
+         let members = &self.cfg.members;
+         self.announced.retain(|k, _| members.contains(k));
+         self.announced_sigs.retain(|k, _| members.contains(k));
+-        self.older.only_of(members);
+         // (@engine-architect's Low on 0f3ee60a4) A promise-breaker that leaves (an admin's kick) is forgotten here: if
+         // its key is admitted again, that admission is a fresh promise, and an idle re-admitted key mustn't hold h at
+         // its admission frame. The `BrokenPromise` already raised stays in the record.
+diff --git a/crates/pe-agree/src/node/promises.rs b/crates/pe-agree/src/node/promises.rs
+deleted file mode 100644
+index 62e123ae91afcf3d94cfbfa1573aabfdef7db3a8..0000000000000000000000000000000000000000
+--- a/crates/pe-agree/src/node/promises.rs
++++ /dev/null
+@@ -1,144 +0,0 @@
+-//! An author's announcements before the newest one. An announcement says: "I stamp nothing below `next` any more, beyond these chains'
+-//! ends" ([`codec::Heads`]). All of them hold, so an entry that comes in is held against those before the newest too, as long as something
+-//! that the newest names is missing here ([`Node::check_promise`]).
+-//!
+-//! No honest player can be caught by it: they stamp nothing below what any announcement of theirs said, however late or in whatever order
+-//! their entries come.
+-
+-use std::collections::{BTreeMap, VecDeque};
+-
+-use pe_seams::{ChainHead, Frame, MemberKey, SignedEntry};
+-
+-use super::Node;
+-use crate::codec::Heads;
+-
+-/// How many are kept of each author, about 32 KB at most. Each names no more than the ones after it, so the oldest is held against the most
+-/// entries, and the newest promises the highest frame: of the others the one goes whose promise lies closest above the one before it
+-/// (@engine-architect). So they stay spread over the whole time.
+-const KEPT: usize = 32;
+-
+-/// Whether an announcement up to `next`, with these ends of its author's chains, says that there is no such entry as `e`.
+-pub(super) fn denies(next: Frame, chains: &[ChainHead], e: &SignedEntry) -> bool {
+-    let named = chains.iter().find(|c| c.chain == e.entry.chain).map(|c| c.seq);
+-    e.entry.stamp < next && named.is_none_or(|seq| e.entry.seq > seq)
+-}
+-
+-#[derive(Default)]
+-pub(super) struct Older(BTreeMap<MemberKey, VecDeque<Heads>>);
+-
+-impl Older {
+-    /// `was` was an author's newest announcement until now, before one with the ends `now`. `lacks`: something that the new one of the same
+-    /// game names isn't here. One with the same ends as the next promises less than that and says nothing more, so it goes.
+-    pub(super) fn replaced(&mut self, was: Heads, now: &[ChainHead], lacks: bool) {
+-        if !lacks {
+-            self.0.remove(&was.author);
+-            return;
+-        }
+-        if was.chains == now {
+-            return;
+-        }
+-        let of = self.0.entry(was.author).or_default();
+-        of.push_back(was);
+-        if of.len() > KEPT {
+-            let above = |i: &usize| of[*i].next.0.saturating_sub(of[*i - 1].next.0);
+-            let closest = (1..of.len() - 1).min_by_key(above);
+-            closest.map(|i| of.remove(i));
+-        }
+-    }
+-
+-    pub(super) fn has(&self, author: &MemberKey) -> bool {
+-        self.0.contains_key(author)
+-    }
+-
+-    /// The newest one that says that there is no such entry as `e`. Only entries from `opened` on count, and from where the
+-    /// announcement's game came in.
+-    pub(super) fn denies(&self, e: &SignedEntry, opened: Frame) -> Option<&Heads> {
+-        let of = self.0.get(&e.entry.author)?;
+-        of.iter().rev().find(|h| e.entry.stamp >= opened.max(h.back) && denies(h.next, &h.chains, e))
+-    }
+-
+-    pub(super) fn forget(&mut self, author: &MemberKey) {
+-        self.0.remove(author);
+-    }
+-
+-    pub(super) fn clear(&mut self) {
+-        self.0.clear();
+-    }
+-
+-    pub(super) fn only_of(&mut self, members: &[MemberKey]) {
+-        self.0.retain(|k, _| members.contains(k));
+-    }
+-}
+-
+-impl Node {
+-    /// `author`'s newest announcement, as they signed it.
+-    pub(super) fn newest_heads(&self, author: &MemberKey) -> Option<Heads> {
+-        let (next, chains, _) = self.announced.get(author)?;
+-        let (back, sig) = *self.announced_sigs.get(author)?;
+-        Some(Heads { author: *author, next: *next, back, chains: chains.clone(), sig })
+-    }
+-
+-    /// Whether an entry that one of these names isn't here, or something before it.
+-    pub(super) fn lacks_one_of(&self, chains: &[ChainHead]) -> bool {
+-        chains.iter().any(|c| self.linked_seq(&pe_log::ChainKey { author: c.author, chain: c.chain }) < c.seq)
+-    }
+-
+-    /// For how many authors older announcements are kept.
+-    #[cfg(test)]
+-    pub(crate) fn authors_with_older_announcements(&self) -> usize {
+-        self.older.0.len()
+-    }
+-
+-    /// How many of `author`'s older announcements are kept.
+-    #[cfg(test)]
+-    pub(crate) fn older_announcements_of(&self, author: &MemberKey) -> usize {
+-        self.older.0.get(author).map_or(0, VecDeque::len)
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use pe_seams::{ChainId, EntryRef, Hash, Signature};
+-
+-    use super::*;
+-
+-    const WHO: MemberKey = MemberKey([3; 32]);
+-
+-    fn ends(seq: u64) -> Vec<ChainHead> {
+-        vec![ChainHead { chain: ChainId(Hash([1; 32])), author: WHO, seq, entry: EntryRef(Hash([7; 32])) }]
+-    }
+-
+-    fn says(next: u64, seq: u64) -> Heads {
+-        Heads { author: WHO, next: Frame(next), back: Frame(0), chains: ends(seq), sig: Signature([0; 64]) }
+-    }
+-
+-    fn kept(o: &Older) -> Vec<u64> {
+-        o.0.get(&WHO).into_iter().flatten().map(|h| h.next.0).collect()
+-    }
+-
+-    /// However many there were, the first and the newest are kept, and the others lie spread over the time between. Red if always the one
+-    /// after the first goes: all from between the two are missing then.
+-    #[test]
+-    fn those_that_are_kept_lie_spread_over_the_whole_time() {
+-        for n in [20, 40, 64, 1_000] {
+-            let mut o = Older::default();
+-            (0..n).for_each(|i| o.replaced(says(10 * i, i), &ends(i + 1), true));
+-            let k = kept(&o);
+-            assert_eq!((k.len(), k.first(), k.last()), (KEPT.min(n as usize), Some(&0), Some(&(10 * (n - 1)))));
+-            let gap = k.windows(2).map(|w| w[1] - w[0]).max().expect("some");
+-            assert!(gap * KEPT as u64 <= 25 * n.max(KEPT as u64), "{n}: {gap} frames between two of {k:?}");
+-        }
+-    }
+-
+-    /// One with the same ends as the next takes up no place. Once nothing is missing, none is kept.
+-    #[test]
+-    fn one_that_says_nothing_more_takes_up_no_place() {
+-        let mut o = Older::default();
+-        for (next, seq, now) in [(10, 1, 1), (20, 1, 1), (30, 1, 2), (40, 2, 2), (50, 2, 3)] {
+-            o.replaced(says(next, seq), &ends(now), true);
+-        }
+-        assert_eq!(kept(&o), [30, 50]);
+-        o.replaced(says(60, 3), &ends(3), false);
+-        assert!(!o.has(&WHO));
+-    }
+-}
+diff --git a/crates/pe-agree/src/node_tests.rs b/crates/pe-agree/src/node_tests.rs
+index 27e27ab1078d955df77409d3936be43a1f1bb039..3b4fb3ca0d33d0f40eb11f6fc8c3d1a98125545f 100644
+--- a/crates/pe-agree/src/node_tests.rs
++++ b/crates/pe-agree/src/node_tests.rs
+@@ -3970,7 +3970,6 @@ mod hostile;
+ /// Claims count only as far as they are plausible (agreement.md 3).
+ mod plausible;
+ mod promise_wait;
+-mod promises;
+ /// `Remove` (S3 v1.13).
+ mod remove;
+ /// A member back from a new game (M3 A8, 1i).
+diff --git a/crates/pe-agree/src/node_tests/promises.rs b/crates/pe-agree/src/node_tests/promises.rs
+deleted file mode 100644
+index a0e4928473ddd1a19d342d8ddf4313dfa8e55ac5..0000000000000000000000000000000000000000
+--- a/crates/pe-agree/src/node_tests/promises.rs
++++ /dev/null
+@@ -1,143 +0,0 @@
+-//! Every announcement of an author's holds for each entry that comes in, not only the newest (`node/promises.rs`). And no honest player is
+-//! ever taken for one who breaks any, however their entries come.
+-
+-use super::*;
+-use crate::codec::{Heads, Wire, encode, heads_signing_bytes};
+-use pe_seams::{ChainHead, Signature, Signer};
+-
+-/// Four play, and member 3 does nothing and is cut off then: all it says from there on comes from the test.
+-struct Quiet {
+-    s: Sim,
+-    twin: EntryBuilder,
+-    /// What its last own announcement promised, as member 0 has it.
+-    next: Frame,
+-}
+-
+-impl Quiet {
+-    fn new(seed: u64) -> Quiet {
+-        let mut s = Sim::new(4, seed);
+-        s.every_ms[3] = 0;
+-        s.run(1_000);
+-        s.cut_off = Some(3);
+-        s.run(1_300);
+-        let k3 = s.keys.key(3);
+-        let last = s.nodes[0].announcements().into_iter().find(|h| h.author == k3).expect("one of member 3's");
+-        assert!(last.chains.is_empty(), "it has signed nothing");
+-        let twin = s.builders[3].clone();
+-        Quiet { s, twin, next: last.next }
+-    }
+-
+-    /// Member 3 announces that it stamps nothing below `next`, beyond `named`; members 0 to 2 hear it.
+-    fn announce(&mut self, next: Frame, named: &[&SignedEntry]) {
+-        let k3 = self.s.keys.key(3);
+-        let of = |e: &&SignedEntry| ChainHead { chain: e.entry.chain, author: k3, seq: e.entry.seq, entry: e.id() };
+-        let chains = named.iter().map(of).collect();
+-        let mut h = Heads { author: k3, next, back: Frame(0), chains, sig: Signature([0; 64]) };
+-        let line = Agreement::line(&self.s.nodes[0]);
+-        h.sig = Signer::sign(&self.s.keys.signer(3), &heads_signing_bytes(line, &h));
+-        self.send(Lane::Protocol, Wire::Heads(h));
+-    }
+-
+-    fn send(&mut self, lane: Lane, wire: Wire) {
+-        let (k3, bytes, now) = (self.s.keys.key(3), Bytes::from(encode(&wire)), HostTime(self.s.now));
+-        for i in 0..3 {
+-            self.s.nodes[i].receive(k3, lane, &bytes, now).expect("taken");
+-        }
+-    }
+-
+-    fn pass(&mut self, ms: i64) {
+-        let t = self.s.now / MS;
+-        self.s.run(t + ms);
+-    }
+-
+-    /// The stamps for which each of members 0 to 2 says that member 3 broke its promise.
+-    fn broken(&self) -> Vec<Vec<Frame>> {
+-        let k3 = self.s.keys.key(3);
+-        let of = |i: usize| {
+-            let all = self.s.events[i].iter();
+-            all.filter_map(|e| match e {
+-                AgreeEvent::BrokenPromise { author, stamp, .. } => {
+-                    assert_eq!(*author, k3, "nobody else broke any");
+-                    Some(*stamp)
+-                }
+-                _ => None,
+-            })
+-            .collect()
+-        };
+-        (0..3).map(of).collect()
+-    }
+-}
+-
+-#[test]
+-fn the_announcement_before_the_newest_holds_too() {
+-    let mut q = Quiet::new(901);
+-    let stamp = Frame(q.next.0 - 1);
+-    let e = q.twin.next(Class::Input, stamp, Bytes::from(vec![9u8; 8]));
+-    q.announce(Frame(q.next.0 + 20), &[&e]);
+-    q.pass(150);
+-    assert_eq!(q.broken(), vec![vec![]; 3], "it isn't here yet");
+-    q.send(Lane::Action, Wire::Entries(vec![e]));
+-    q.pass(100);
+-    assert_eq!(q.broken(), vec![vec![stamp]; 3]);
+-}
+-
+-/// Of many announcements only the oldest that is kept says so.
+-#[test]
+-fn so_does_the_oldest_of_many() {
+-    let mut q = Quiet::new(902);
+-    let stamp = Frame(q.next.0 - 1);
+-    let e = q.twin.next(Class::Input, stamp, Bytes::from(vec![9u8; 8]));
+-    for i in 0..40 {
+-        // Each names one more that isn't here, or it would take the place of the one before.
+-        let n = q.twin.next(Class::Input, Frame(q.next.0 + 9 * i), Bytes::from(vec![9u8; 8]));
+-        q.announce(Frame(q.next.0 + 9 * i + 1), &[&n]);
+-        q.pass(150);
+-    }
+-    q.send(Lane::Action, Wire::Entries(vec![e]));
+-    q.pass(100);
+-    assert_eq!(q.broken(), vec![vec![stamp]; 3]);
+-}
+-
+-/// What it promised before an entry that did come says nothing against that one, nor against those after it.
+-#[test]
+-fn an_entry_that_keeps_to_all_of_them_breaks_none() {
+-    let mut q = Quiet::new(903);
+-    let promised = q.next;
+-    let first = q.twin.next(Class::Input, promised, Bytes::from(vec![9u8; 8]));
+-    q.announce(Frame(promised.0 + 10), &[&first]);
+-    q.pass(150);
+-    let second = q.twin.next(Class::Input, Frame(promised.0 + 10), Bytes::from(vec![9u8; 8]));
+-    q.announce(Frame(promised.0 + 20), &[&second]);
+-    q.pass(150);
+-    let k3 = q.s.keys.key(3);
+-    let kept = |q: &Quiet| [0, 1, 2].map(|i: usize| q.s.nodes[i].older_announcements_of(&k3));
+-    assert!(kept(&q).iter().all(|n| *n > 0), "neither is here yet");
+-    q.send(Lane::Action, Wire::Entries(vec![second.clone()]));
+-    q.pass(50);
+-    q.send(Lane::Action, Wire::Entries(vec![first]));
+-    q.pass(300);
+-    assert_eq!(q.broken(), vec![vec![]; 3]);
+-    q.announce(Frame(promised.0 + 30), &[&second]);
+-    assert_eq!(kept(&q), [0; 3], "all it names is here, so nothing older is kept");
+-}
+-
+-/// Honest players whose messages come late, twice, in any order, or not at all: nobody is taken for a cheater. That it is
+-/// looked at all the time shows by the older announcements that are kept meanwhile.
+-#[test]
+-fn nobody_honest_breaks_any_however_their_entries_come() {
+-    for seed in 910..914 {
+-        let mut s = Sim::new(4, seed);
+-        s.per_frame = vec![Some((1, 1)); 4];
+-        s.impair = Impair { loss_pm: 100, dup_pm: 50, reorder_ms: 700, spike: Some((3_000, 600, 900)) };
+-        let mut kept = 0;
+-        for t in 1..=200 {
+-            s.run(t * 100);
+-            kept += s.nodes.iter().map(Node::authors_with_older_announcements).sum::<usize>();
+-        }
+-        let of = |e: &&AgreeEvent| matches!(e, AgreeEvent::BrokenPromise { .. });
+-        let broken: Vec<&AgreeEvent> = s.events.iter().flatten().filter(of).collect();
+-        eprintln!("seed {seed}: older announcements of an author held {kept} times in 200 looks at 4 players");
+-        assert!(broken.is_empty(), "seed {seed}: {broken:?}");
+-        assert!(kept > 200, "seed {seed}: only {kept}, so it tests nothing");
+-    }
+-}
+diff --git a/crates/pe-agree/src/node_tests/returns.rs b/crates/pe-agree/src/node_tests/returns.rs
+index 6860a8878ccfc47dfc4715d08efd090504c75c26..0c62841dc293404d795bb6558d612bc8e650e1c0 100644
+--- a/crates/pe-agree/src/node_tests/returns.rs
++++ b/crates/pe-agree/src/node_tests/returns.rs
+@@ -98,22 +98,6 @@ fn a_member_back_from_a_new_game_is_one_piece_of_news_and_h_goes_on() {
+     }
+ }
+ 
+-/// Somebody who comes back needs a world with everything in it that was done, like whoever joins for the first time: whoever gives it knows
+-/// up to where that is here, though they have shown nothing of theirs since. Red with the `Admit`s alone looked at.
+-#[test]
+-fn whoever_comes_back_gets_a_world_with_all_in_it() {
+-    use pe_seams::EntrySource;
+-    let mut s = Sim::new(3, 935);
+-    let at = closed_and_returned(&mut s);
+-    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+-    for i in [0, 2] {
+-        let (h, but) = (s.nodes[i].horizon(), s.nodes[i].horizon_for_joiner(at));
+-        assert!(h.is_some_and(|h| h <= at.next()), "member {i}: h waits for the new game, back at {at:?}: {h:?}");
+-        assert!(but.is_some_and(|f| f.0 + 30 > present.0), "member {i}: {but:?} at {present:?}");
+-        assert_eq!(s.nodes[i].horizon_for_joiner(at.next()), None, "nobody was let in there");
+-    }
+-}
+-
+ /// (@engine-architect's second and third points) A late kick of the admin that wrote the return, stamped before it. The
+ /// return has no effect: member 1 is still the member it was, by its old opening, and its new game hears that it has no
+ /// membership of its own, from its own fold, though it started above the return. It keeps announcing for a while that it
+diff --git a/crates/pe-api/src/api.rs b/crates/pe-api/src/api.rs
+index dcc0ae477cbf075d80552fcb719591e0edb73a78..6da6f5a65bd0a2ca886a584652a552b071fab615 100644
+--- a/crates/pe-api/src/api.rs
++++ b/crates/pe-api/src/api.rs
+@@ -93,8 +93,7 @@ pub struct SessionFacts {
+     pub link: pe_seams::world_api::Link,
+     /// False while a joiner's import or a catch-up runs: `apply` waits for it (`Api::caught_up_by`).
+     pub caught_up: bool,
+-    /// This machine has been caught up at least once since it started, or it opened the domain itself and so has had all of
+-    /// it from the first frame: a lag after that never refuses a change,
++    /// This machine has been caught up at least once since it started: a lag after that never refuses a change,
+     /// only a joiner still importing is refused `not_ready` (the friend test 11-27; @design-reviewer's Low, since
+     /// each `Api` instance alone would learn it only from its own applies).
+     pub caught_up_once: bool,
+@@ -582,7 +581,7 @@ impl<S: WorldSource + 'static> Api<S> {
+     /// behind on one tick catches up within a tick or two: under load pe-app's flag drops many times a second (the
+     /// friend test 11-26's VR run: ~20 holds a second), so a change checked once was refused at random (spec 5.1).
+     ///
+-    /// Only a joiner that has never caught up (it is still importing the world) is refused once `until` passes.
++    /// Only a machine that has never caught up (a joiner still importing the world) is refused once `until` passes.
+     /// One that has caught up before and is now behind under load goes ahead after the wait: its change resolves on
+     /// the latest snapshot, and its preconditions catch any race. Under a stress load (the 11-27 kit's 5,000-box
+     /// join measurement) a replica stays behind longer than any short wait.
+diff --git a/crates/pe-app/src/api.rs b/crates/pe-app/src/api.rs
+index 4fcb69b84419b5dfcb78f725cf7adb4f28c6597b..205de17e661aeb8d6cdff69023c315bf9e529a9b 100644
+--- a/crates/pe-app/src/api.rs
++++ b/crates/pe-app/src/api.rs
+@@ -146,8 +146,7 @@ struct Inner {
+     edits: EditIndex,
+     here: BTreeSet<MemberKey>,
+     caught_up: bool,
+-    /// `caught_up` has been true at least once, or this machine opened the domain ([`ApiShared::opened_here`];
+-    /// `SessionFacts::caught_up_once`).
++    /// `caught_up` has been true at least once (`SessionFacts::caught_up_once`).
+     caught_up_once: bool,
+     /// A join this machine admits holds script commits back (app.md 4).
+     joining: bool,
+@@ -309,13 +308,6 @@ impl ApiShared {
+         g.caught_up_once |= caught_up;
+     }
+ 
+-    /// This machine opened the domain, so its world is complete from the first frame, and only a joiner's has to come first.
+-    /// Without this, a PC that can't quite run its home at full speed never caught up even once: its saved scripts never
+-    /// started, and every change by an agent, a menu or a spawn button was refused as `not_ready`.
+-    pub fn opened_here(&self) {
+-        self.lock().caught_up_once = true;
+-    }
+-
+     /// Whether a join this machine admits holds script commits back: pe-api answers them `unavailable` (app.md 4).
+     pub fn joining(&self, joining: bool) {
+         self.lock().joining = joining;
+@@ -423,7 +415,7 @@ impl ApiShared {
+         self.lock().caught_up
+     }
+ 
+-    /// Whether it has been at least once, or opened the domain, so its world is complete (`SessionFacts::caught_up_once`).
++    /// Whether it has been at least once, so its world is complete (`SessionFacts::caught_up_once`).
+     pub fn was_caught_up(&self) -> bool {
+         self.lock().caught_up_once
+     }
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 2c2c089c27810e8ff3d4dd12bdd0fbe624cbd683..35468a11f32a1bd4f6e807b993bb95e62dafd771 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -841,9 +841,6 @@ pub fn start_with(
+         let arrival = wake.arrival();
+         sim.ports(&label, move || arrival())
+     };
+-    if let Some(p) = ports.as_ref().filter(|_| !matches!(role, Role::Joiner { .. })) {
+-        p.shared.opened_here();
+-    }
+     let sim = match &ports {
+         Some(p) => sim.with_api(p.clone()),
+         None => sim,
+@@ -2294,10 +2291,6 @@ fn manage(
+                 wait.as_secs_f64(),
+                 redials.changed + redials.busy + 2
+             );
+-            #[cfg(test)]
+-            if let Some(gate) = redial_gate::take(spec.listen.port()) {
+-                gate();
+-            }
+             // A connect's or a session's end meanwhile is no player's want: it is kept for after the redial.
+             let until = Instant::now() + wait;
+             let got = loop {
+@@ -3231,33 +3224,6 @@ pub(crate) mod ready_gate {
+     }
+ }
+ 
+-/// Tests' holds of a player just before the wait for its next dial of a join by address, back in its own session with the
+-/// join still shown: by the player's listen port, each used once.
+-#[cfg(test)]
+-mod redial_gate {
+-    use std::sync::Mutex;
+-    use std::sync::mpsc::{Receiver, Sender, channel};
+-
+-    type Gate = Box<dyn FnOnce() + Send>;
+-    static GATES: Mutex<Vec<(u16, Gate)>> = Mutex::new(Vec::new());
+-
+-    /// Holds the player at `port` there: a message says that it waits, and it goes on once the sender is used or dropped.
+-    pub fn hold(port: u16) -> (Receiver<()>, Sender<()>) {
+-        let ((at, waits), (go, goes)) = (channel(), channel());
+-        let gate = Box::new(move || {
+-            let _ = at.send(());
+-            let _ = goes.recv();
+-        });
+-        GATES.lock().unwrap_or_else(|e| e.into_inner()).push((port, gate));
+-        (waits, go)
+-    }
+-
+-    pub fn take(port: u16) -> Option<Gate> {
+-        let mut g = GATES.lock().unwrap_or_else(|e| e.into_inner());
+-        g.iter().position(|(p, _)| *p == port).map(|i| g.remove(i).1)
+-    }
+-}
+-
+ /// Tests' holds of a leave before it starts, by the machine's key and whether it is its home: one at a time, each used
+ /// once. The hold gets the leave's `cut_short`.
+ #[cfg(test)]
+@@ -3582,7 +3548,7 @@ mod tests {
+             .expect("the home's arrival marker");
+         let tx = crate::mydomain::move_tx(marker, to, crate::mydomain::ground_of(&snap));
+         let mut last = None;
+-        let moved = until(LIVENESS, || {
++        let moved = until(Duration::from_secs(30), || {
+             let o = world.apply(&crate::spawn::person(me), tx.clone(), &ApplyOpts::default());
+             let done = o.as_ref().is_ok_and(|o| o.refusal.is_none());
+             last = Some(o);
+@@ -4108,10 +4074,14 @@ mod tests {
+         let ask = m.asker();
+         let mut invites = vec![first_invite];
+         for n in 2..=3u64 {
+-            assert!(until(LIVENESS, || kept.slot.newest_current().is_some()), "world {} publishes", n - 1);
++            assert!(
++                until(Duration::from_secs(5), || kept.slot.newest_current().is_some()),
++                "world {} publishes",
++                n - 1
++            );
+             assert!(ask.ask(Want::New));
+             assert!(
+-                until(LIVENESS, || {
++                until(Duration::from_secs(30), || {
+                     let v = ask.view();
+                     v.step.is_none() && invite_of(&v).is_some_and(|i| !invites.contains(&i))
+                 }),
+@@ -4126,7 +4096,7 @@ mod tests {
+             assert!(decoded.addrs.iter().all(|a| a.port() == port), "{:?}", decoded.addrs);
+             invites.push(invite);
+             assert_eq!(kept.slot.world(), n, "world {n} in the same slot");
+-            assert!(until(LIVENESS, || kept.slot.newest_current().is_some()), "world {n} publishes");
++            assert!(until(Duration::from_secs(5), || kept.slot.newest_current().is_some()), "world {n} publishes");
+         }
+         m.quit();
+         assert!(crate::spawn::installed().is_none(), "no spawner once the run ended");
+@@ -4207,7 +4177,7 @@ mod tests {
+         let ask = m.asker();
+         assert!(crate::address::query(at_a, Duration::from_millis(500)).is_err(), "Closed answers nothing");
+         assert!(ask.ask(Want::JoinAddress(at_a.into(), None)));
+-        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
++        assert!(until(Duration::from_secs(10), || ask.view().failure.is_some()), "{:?}", ask.view());
+         let v = ask.view();
+         assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("No domain you can join")), "{:?}", v.failure);
+         assert!(matches!(v.role, Some(Role::Opener { .. })), "B is still in its own session");
+@@ -4243,7 +4213,7 @@ mod tests {
+         assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: a_key }), None), "B joined A by its address");
+         assert_eq!(kept_b.slot.world(), 2, "A's world is B's world 2");
+         // Two players now, and the card still takes joins (n >= 3; full only at MAX_PLAYERS, B5).
+-        assert!(until(LIVENESS, || {
++        assert!(until(Duration::from_secs(5), || {
+             crate::address::query(at_a, Duration::from_millis(300))
+                 .is_ok_and(|f| f.card.players == 2 && f.card.not_joinable.is_none())
+         }));
+@@ -4297,7 +4267,7 @@ mod tests {
+         let (a, a_key, at_a) = visible_opener(230, free_port());
+         let listed = |on: bool| {
+             assert!(
+-                paced(LIVENESS, || crate::address::query(at_a, WAIT_CARD).is_ok() == on),
++                paced(Duration::from_secs(30), || crate::address::query(at_a, WAIT_CARD).is_ok() == on),
+                 "A's card answers a status query: {}",
+                 !on
+             )
+@@ -4367,7 +4337,7 @@ mod tests {
+         }
+         assert!(of_a.lock().unwrap().friends().is_added_by(&b_key), "and A's game knows it");
+         set_who(&a, Who::Friends);
+-        let quiet = paced(LIVENESS, || crate::address::query(at_a, WAIT_CARD).is_err());
++        let quiet = paced(Duration::from_secs(30), || crate::address::query(at_a, WAIT_CARD).is_err());
+         assert!(quiet, "a status query gets no card");
+         let (spec_b, kept_b) = (spec(95, free_port()), kept());
+         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+@@ -4732,7 +4702,7 @@ mod tests {
+         // Browsable: once A's hook offers it (once a second), a browse opens.
+         access.set_browsable(true);
+         let mut conn = 2;
+-        let opened = until(LIVENESS, || {
++        let opened = until(Duration::from_secs(30), || {
+             conn += 1;
+             matches!(dial(&mut ctl, conn), Some(BrowseEvent::Open { .. }))
+         });
+@@ -4779,12 +4749,12 @@ mod tests {
+         let state = |id| b.tabs().into_iter().find(|t| t.id == id).map(|t| t.state);
+         // Not browsable (the default): its card says so, and the browse ends.
+         let id = b.open(crate::address::Target::At(at_a), Some(a_key), "A".into());
+-        assert!(until(LIVENESS, || matches!(state(id), Some(State::Ended(_)))), "{:?}", state(id));
++        assert!(until(Duration::from_secs(20), || matches!(state(id), Some(State::Ended(_)))), "{:?}", state(id));
+         b.close(id);
+         access.set_browsable(true);
+         // Browsable: once A's card says so, the list comes.
+         let mut id = 0;
+-        let listed = until(LIVENESS, || {
++        let listed = until(Duration::from_secs(40), || {
+             if id == 0 || matches!(state(id), Some(State::Ended(_))) {
+                 b.close(id);
+                 id = b.open(crate::address::Target::At(at_a), Some(a_key), "A".into());
+@@ -4800,7 +4770,7 @@ mod tests {
+         assert!(!free.protected && free.placeable, "anyone may copy the plane's root: {free:?}");
+         let (tx, rx) = std::sync::mpsc::channel();
+         assert!(b.take_out(id, free.id, free.name.clone(), Box::new(move |r| drop(tx.send(r)))));
+-        let (name, piece) = rx.recv_timeout(LIVENESS).expect("an answer").expect("a copy");
++        let (name, piece) = rx.recv_timeout(Duration::from_secs(20)).expect("an answer").expect("a copy");
+         assert_eq!(name, free.name);
+         assert_eq!(piece.tops().count(), 1);
+         // It inserts elsewhere, through the take-out's own change.
+@@ -4853,7 +4823,7 @@ mod tests {
+         assert_eq!(kept_b.slot.world(), 1, "no other world went into B's frame slot");
+         let shown = kept_b.slot.newest_current().map(|f| f.frame);
+         assert!(
+-            until(LIVENESS, || kept_b.slot.newest_current().map(|f| f.frame) > shown),
++            until(Duration::from_secs(10), || kept_b.slot.newest_current().map(|f| f.frame) > shown),
+             "B's own domain still draws"
+         );
+         assert!(until(LIVENESS, || players_at(at_a) == Some(2)), "A's card counts B: {:?}", players_at(at_a));
+@@ -4913,7 +4883,7 @@ mod tests {
+         };
+         let mut tag = None;
+         assert!(
+-            paced(LIVENESS, || {
++            paced(Duration::from_secs(20), || {
+                 tag = connected();
+                 tag.is_some()
+             }),
+@@ -5004,7 +4974,7 @@ mod tests {
+         );
+         let mut got = None;
+         assert!(
+-            paced(LIVENESS, || {
++            paced(Duration::from_secs(30), || {
+                 got = crate::address::resolve_in(at_a, Some(a_key), None).ok();
+                 got.is_some()
+             }),
+@@ -5034,14 +5004,14 @@ mod tests {
+         // The view says disconnected before the home's session has left the socket: until it has, a tagless query may
+         // still be answered by it. So wait for the present one alone (no other on its also-here list).
+         assert!(
+-            paced(LIVENESS, || crate::address::query(at_b, WAIT_CARD)
++            paced(Duration::from_secs(20), || crate::address::query(at_b, WAIT_CARD)
+                 .is_ok_and(|f| f.card.tag == present && f.also.is_empty())),
+             "B's present session answers at the set port, alone: {:?}",
+             crate::address::query(at_b, WAIT_CARD).map(|f| (f.card.label, f.card.tag, f.also))
+         );
+         let mut got = None;
+         assert!(
+-            paced(LIVENESS, || {
++            paced(Duration::from_secs(10), || {
+                 got = crate::address::resolve(at_b, None).ok();
+                 got.as_ref().is_some_and(|(i, _)| i.tag == present)
+             }),
+@@ -5086,7 +5056,7 @@ mod tests {
+         let present = ask.view().role.clone();
+         let nobody = SocketAddr::from(([127, 0, 0, 1], free_port()));
+         assert!(ask.ask(Want::Connect(nobody.into(), None)));
+-        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
++        assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{:?}", ask.view());
+         let v = ask.view();
+         assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("No domain you can join")), "{:?}", v.failure);
+         assert_eq!((v.role, v.connected.len()), (present, 0), "B is where it was, connected to nothing");
+@@ -5171,7 +5141,7 @@ mod tests {
+         assert_eq!(*voice.lock().unwrap(), [true], "B's own domain holds voice");
+         let drawing = |kept: &Kept| {
+             let shown = kept.slot.newest_current().map(|f| f.frame);
+-            until(LIVENESS, || kept.slot.newest_current().map(|f| f.frame) > shown)
++            until(Duration::from_secs(10), || kept.slot.newest_current().map(|f| f.frame) > shown)
+         };
+ 
+         assert!(ask.ask(Want::Enter(there.id)));
+@@ -5263,7 +5233,7 @@ mod tests {
+         );
+         assert!(fog_closes(&ask, &kept_b));
+         assert!(ask.ask(Want::Cancel));
+-        assert!(until(LIVENESS, || ask.view().step.is_none()), "called off: {:?}", ask.view());
++        assert!(until(Duration::from_secs(5), || ask.view().step.is_none()), "called off: {:?}", ask.view());
+         assert!(!kept_b.fog.closing(1), "the fog recedes");
+         let v = ask.view();
+         assert_eq!((v.role, v.failure, v.connected.len()), (home, None, 1), "B stays, connected to A's domain");
+@@ -5303,7 +5273,7 @@ mod tests {
+         assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
+         let t = Instant::now();
+         assert!(ask.ask(Want::Enter(ask.view().connected[0].id)));
+-        assert!(until(LIVENESS, || ask.view().connected[0].entering), "{:?}", ask.view());
++        assert!(until(Duration::from_secs(5), || ask.view().connected[0].entering), "{:?}", ask.view());
+         let in_a = Some(Role::Joiner { opener: a_key });
+         assert!(until(CATCH_UP_WAIT + LIVENESS, || ask.view().role == in_a), "never let in: {:?}", ask.view());
+         assert!(t.elapsed() >= CATCH_UP_WAIT, "let in after {:?}, behind its present", t.elapsed());
+@@ -5421,7 +5391,7 @@ mod tests {
+         ] {
+             ask.dismiss();
+             assert!(ask.ask(want));
+-            assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
++            assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{:?}", ask.view());
+             let v = ask.view();
+             let line = v.failure.clone().unwrap_or_default();
+             assert!(line.starts_with(verb) && line.contains("connected to") && line.contains("already"), "{line}");
+@@ -5482,7 +5452,7 @@ mod tests {
+         ] {
+             ask.dismiss();
+             assert!(ask.ask(want));
+-            assert!(until(LIVENESS, || ask.view().failure.is_some()), "{verb}{:?}", ask.view());
++            assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{verb}{:?}", ask.view());
+             let v = ask.view();
+             let line = v.failure.clone().unwrap_or_default();
+             assert!(line.starts_with(verb) && line.contains("you're connecting to"), "{line}");
+@@ -5620,7 +5590,7 @@ mod tests {
+         let (go, goes) = std::sync::mpsc::channel::<()>();
+         let hold = move |cut: &AtomicBool| {
+             let _ = began.send(());
+-            let until = Instant::now() + 3 * LIVENESS;
++            let until = Instant::now() + Duration::from_secs(90);
+             while !cut.load(Ordering::Acquire) && Instant::now() < until {
+                 if goes.recv_timeout(Duration::from_millis(5)).is_ok() {
+                     return;
+@@ -5652,7 +5622,7 @@ mod tests {
+             assert!(ask.ask(Want::Disconnect(ask.view().connected[0].id)));
+             begins.recv_timeout(LIVENESS).expect("the leave began");
+             assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+-            let told = until(LIVENESS, || ask.view().failure.is_some());
++            let told = until(Duration::from_secs(20), || ask.view().failure.is_some());
+             let why = ask.view().failure.unwrap_or_default();
+             assert!(told && why.contains("still leaving"), "the manager answers while the leave waits: {why:?}");
+             let quit = std::thread::spawn(move || m.quit());
+@@ -5719,7 +5689,7 @@ mod tests {
+         let ask = m.asker();
+         let present = ask.view().role.clone();
+         assert!(ask.ask(Want::Enter(999)));
+-        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
++        assert!(until(Duration::from_secs(10), || ask.view().failure.is_some()), "{:?}", ask.view());
+         let v = ask.view();
+         assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("Couldn't enter")), "{:?}", v.failure);
+         assert_eq!((v.role, kept_b.slot.world()), (present, 1), "nothing changed");
+@@ -5772,7 +5742,7 @@ mod tests {
+         ready_gate::set(
+             at_a.port(),
+             Box::new(move || {
+-                let _ = release.recv_timeout(3 * LIVENESS);
++                let _ = release.recv_timeout(Duration::from_secs(60));
+             }),
+         );
+         assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+@@ -5783,7 +5753,7 @@ mod tests {
+         );
+         let id = ask.view().connected[0].id;
+         assert!(ask.ask(Want::Disconnect(id)));
+-        assert!(until(LIVENESS, || ask.view().connected.is_empty()), "cancelled: {:?}", ask.view());
++        assert!(until(Duration::from_secs(5), || ask.view().connected.is_empty()), "cancelled: {:?}", ask.view());
+         let _ = go.send(());
+         assert_eq!(ask.view().role, present, "B is where it was");
+         assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "A doesn't count B: {:?}", players_at(at_a));
+@@ -5831,16 +5801,20 @@ mod tests {
+         let label = ask.view().connected[0].label.clone();
+         let in_a = Role::Joiner { opener: a_key };
+         let _forced = force_behind::set(in_a, sim::Behind { shown_s: Some(4.7), slow: true, cant_catch_up: false });
+-        assert!(until(LIVENESS, || ask.view().connected[0].behind_s == Some(4)), "the row: {:?}", ask.view().connected);
++        assert!(
++            until(Duration::from_secs(10), || ask.view().connected[0].behind_s == Some(4)),
++            "the row: {:?}",
++            ask.view().connected
++        );
+         let line = format!("Behind by 4 s in {label}");
+         assert!(
+-            until(LIVENESS, || kept_b.status.get().is_some_and(|l| l.ends_with(&line))),
++            until(Duration::from_secs(10), || kept_b.status.get().is_some_and(|l| l.ends_with(&line))),
+             "the present line: {:?}",
+             kept_b.status.get()
+         );
+         drop(_forced);
+         assert!(
+-            until(LIVENESS, || ask.view().connected[0].behind_s.is_none()
++            until(Duration::from_secs(10), || ask.view().connected[0].behind_s.is_none()
+                 && !kept_b.status.get().is_some_and(|l| l.contains(&line))),
+             "both go as it catches up: {:?} {:?}",
+             ask.view().connected,
+@@ -5963,7 +5937,7 @@ mod tests {
+                 let snap = shared.wait_newer(0, Duration::ZERO).1;
+                 snap.modules().get(&asset).map(|m| (m.born, m.changed, m.source))
+             };
+-            let started = until(2 * LIVENESS, || runs().is_some());
++            let started = until(Duration::from_secs(120), || runs().is_some());
+             let why = || {
+                 let (snap, facts) = (shared.newest(), crate::api::ApiWorld(shared.clone()).session());
+                 let (now, once, not) = (facts.caught_up, facts.caught_up_once, facts.scripts_not_running);
+@@ -6113,7 +6087,7 @@ pe_sdk::script!(components: [], systems: []);
+             .expect("the home's arrival marker");
+         let tx = crate::mydomain::move_tx(marker, [2.0, 3.0], crate::mydomain::ground_of(&snap));
+         let mut last = None;
+-        let applied = until(LIVENESS, || {
++        let applied = until(Duration::from_secs(30), || {
+             let o = world.apply(&crate::spawn::person(me), tx.clone(), &ApplyOpts::default());
+             let ok = o.as_ref().is_ok_and(|o| o.refusal.is_none());
+             last = Some(o);
+@@ -6220,7 +6194,7 @@ pe_sdk::script!(components: [], systems: []);
+             let to = [2.0 + i as f64, 3.0];
+             let tx = crate::mydomain::move_tx(marker, to, ground);
+             let mut last = None;
+-            let applied = until(LIVENESS, || {
++            let applied = until(Duration::from_secs(30), || {
+                 let o = world.apply(&crate::spawn::person(me), tx.clone(), &ApplyOpts::default());
+                 let ok = o.as_ref().is_ok_and(|o| o.refusal.is_none());
+                 last = Some(o);
+@@ -6318,14 +6292,11 @@ pe_sdk::script!(components: [], systems: []);
+         let room = Undo(a_key);
+         // No room for anyone: every dial is answered busy.
+         crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).push((a_key, 0));
+-        let (waits, go) = redial_gate::hold(port_b);
+         assert!(ask.ask(Want::JoinAddress(at_a.into(), Some(a_key))));
+         // B is home, its join still shown: it waits for its next dial.
+-        waits.recv_timeout(LIVENESS).expect("B waits for its next dial");
+-        let v = ask.view();
+-        assert!(matches!(v.step, Some(Step::Joining { .. })) && v.line == Some(home), "home while it waits: {v:?}");
++        let waits = |v: View| matches!(v.step, Some(Step::Joining { .. })) && v.line == Some(home);
++        assert!(until(Duration::from_secs(60), || waits(ask.view())), "home while it waits: {:?}", ask.view());
+         drop(room);
+-        drop(go);
+         joined_through(&ask, a_key, "B");
+         assert!(kept_b.slot.world() >= visit + 2, "the home between, then A's domain");
+         assert!(
+@@ -6868,9 +6839,6 @@ pe_sdk::script!(components: [], systems: []);
+         joined_through(&md.asker(), a_key, "D");
+         std::thread::sleep(Duration::from_secs(9));
+         assert_ne!(hands_in(&kept_c.slot), 3, "C's import wasn't held: the row tests nothing");
+-        // Nor may C change a world that isn't there yet, as whoever opened one may from the start (pe-api's `not_ready`).
+-        let api = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a session");
+-        assert!(!api(&kept_c).was_caught_up(), "C's world counts as complete before its import");
+         crate::sim::HOLD_IMPORT.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != c_key);
+         let released = Instant::now();
+         let here = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a session").here();
+@@ -6884,8 +6852,7 @@ pe_sdk::script!(components: [], systems: []);
+     }
+ 
+     /// The session closes while a player waits to dial it again: the join ends, with its reason, and the menu is free. The
+-    /// next dial's lookup failed with the join still shown, so the menu stayed at "joining", its buttons off. B is held there
+-    /// until A has closed: on a slow PC closing took longer than B's wait, and B dialled a session that was just ending.
++    /// next dial's lookup failed with the join still shown, so the menu stayed at "joining", its buttons off.
+     #[test]
+     fn a_join_by_address_whose_session_closes_between_dials_ends_on_the_menu() {
+         let _slot = crate::spawn::test_slot::opens_sessions();
+@@ -6900,16 +6867,14 @@ pe_sdk::script!(components: [], systems: []);
+         let _undo = Undo(a_key);
+         // No room for anyone: every dial is answered busy.
+         crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).push((a_key, 0));
+-        let (mb, _kept_b, port_b) = member(164);
+-        let (waits, go) = redial_gate::hold(port_b);
++        let (mb, _kept_b, _) = member(164);
+         assert!(mb.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+-        waits.recv_timeout(LIVENESS).expect("B waits for its next dial");
+-        let v = mb.asker().view();
+-        assert!(matches!(v.step, Some(Step::Joining { .. })) && v.role.is_some(), "in its own session: {v:?}");
++        // B's own session is open again and the join still shown: B waits for its next dial.
++        let waits = |v: View| matches!(v.step, Some(Step::Joining { .. })) && v.role.is_some();
++        assert!(until(Duration::from_secs(60), || waits(mb.asker().view())), "{:?}", mb.asker().view());
+         let _ = a.stop(&AtomicBool::new(false));
+-        drop(go);
+         assert!(
+-            until(LIVENESS, || {
++            until(Duration::from_secs(60), || {
+                 let v = mb.asker().view();
+                 v.step.is_none() && v.failure.is_some_and(|f| f.starts_with("You can't join player "))
+             }),
+@@ -6936,7 +6901,7 @@ pe_sdk::script!(components: [], systems: []);
+         }
+         let _undo = Undo(a_key);
+         crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).push((a_key, 1));
+-        let ((mc, _kept_c, port_c), (md, _kept_d, port_d)) = (member(148), member(149));
++        let ((mc, _kept_c, port_c), (md, _kept_d, _)) = (member(148), member(149));
+         let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
+         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+         ready_gate::set(
+@@ -6953,7 +6918,7 @@ pe_sdk::script!(components: [], systems: []);
+         // Past the card's once-a-second tick and D's first dials, all with no room.
+         // D's menu says all along that it is joining, and never why a dial failed. (Another line may stand there: under
+         // load, that its last session left work running.)
+-        assert!(until(LIVENESS, || md.asker().view().step.is_some()), "D started its join");
++        assert!(until(Duration::from_secs(20), || md.asker().view().step.is_some()), "D started its join");
+         let watched = Instant::now();
+         while watched.elapsed() < Duration::from_millis(2_500) {
+             let v = md.asker().view();
+@@ -6961,12 +6926,8 @@ pe_sdk::script!(components: [], systems: []);
+             assert!(v.step.is_some() && quiet, "D still joins by itself: {:?} {:?}", v.step, v.failure);
+             std::thread::sleep(Duration::from_millis(2));
+         }
+-        // D's tries end after 15 s, which C's own way in can outlast on a slow PC: D's next wait holds until C is in.
+-        let (waits, go) = redial_gate::hold(port_d);
+-        waits.recv_timeout(LIVENESS).expect("D waits for its next dial");
+         let _ = go_tx.send(());
+         joined_through(&mc.asker(), a_key, "C");
+-        drop(go);
+         joined_through(&md.asker(), a_key, "D");
+         assert!(world_holds(&kept_a.slot, 3, "A", asked), "A's world: {}", hands_in(&kept_a.slot));
+         md.quit();
+@@ -7219,7 +7180,7 @@ pe_sdk::script!(components: [], systems: []);
+         let ask = m.asker();
+         assert!(ask.ask(Want::Join(invite)));
+         assert!(
+-            until(LIVENESS, || matches!(ask.view().step, Some(Step::Joining { ready: false, .. }))),
++            until(Duration::from_secs(20), || matches!(ask.view().step, Some(Step::Joining { ready: false, .. }))),
+             "B is joining: {:?}",
+             ask.view()
+         );
+@@ -7284,7 +7245,7 @@ pe_sdk::script!(components: [], systems: []);
+             ask.view()
+         );
+         assert!(ask.ask(Want::Join(invite.clone())));
+-        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
++        assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{:?}", ask.view());
+         let v = ask.view();
+         assert!(v.failure.is_some_and(|f| f.starts_with("Couldn't join: you're in ")), "in it already");
+         assert!(matches!(v.role, Some(Role::Joiner { .. })) && kept_b.slot.world() == 2, "nothing stopped");
+@@ -7298,7 +7259,7 @@ pe_sdk::script!(components: [], systems: []);
+             let asked = Instant::now();
+             assert!(ask.ask(Want::Join(invite.clone())));
+             assert!(
+-                until(LIVENESS, || {
++                until(Duration::from_secs(40), || {
+                     let v = ask.view();
+                     let refused = v.failure.is_some() && matches!(v.role, Some(Role::Opener { .. }));
+                     v.step.is_none() && (refused || matches!(v.role, Some(Role::Joiner { .. })))
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 540d5cbedc415b0c0cd12cabca71e8fc6570baaa..0869fdff49bc7a4b0ded10ab1820bf3323bd4c18 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -14345,9 +14345,8 @@ pub(crate) mod tests {
+     /// (@harness-eng's region cases) Somebody joins `players - 1` others who play a fifth of a second apart, each acting in every frame.
+     /// The one who lets them in is asked for its world a second later, for a state of about then, for which a second one's last
+     /// actions are still on their way. The new one gets one that has them all: it fetches no history, is never out of step, and is
+-    /// in within two seconds. Whether its donor said "not yet". `back`: it played before, its game is gone after four seconds with no word,
+-    /// and four seconds later it is let in again.
+-    fn joins_with_every_action_on_its_way(players: usize, back: bool) -> u64 {
++    /// in within two seconds. Whether its donor said "not yet".
++    fn joins_with_every_action_on_its_way(players: usize) -> u64 {
+         use pe_seams::test_util::TestKeys;
+         let hz = u64::from(RATE.hz());
+         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+@@ -14364,18 +14363,14 @@ pub(crate) mod tests {
+                 hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
+             }
+         }
+-        let (at, entry) = match back {
+-            true => (8, pe_seams::Return { key: ids[new], request: None }.encode().to_vec()),
+-            false => (5, pe_seams::Admit::new(ids[new], crate::genesis::Role::Joiner.perms()).encode().to_vec()),
+-        };
++        let admit = pe_seams::Admit::new(ids[new], crate::genesis::Role::Joiner.perms()).encode().to_vec();
+         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+-        let plan = [(HostTime(at * 1_000_000_000), entry)].into_iter().collect();
++        let plan = [(HostTime(5_000_000_000), admit)].into_iter().collect();
+         let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
+-        let there = if back { players } else { new };
+-        let mut members = ids[..there].to_vec();
++        let mut members = ids[..new].to_vec();
+         members.sort();
+         let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+-        let mut sims: Vec<Sim> = (0..there).map(|i| set.founder(i, if i == 0 { hook.take() } else { None })).collect();
++        let mut sims: Vec<Sim> = (0..new).map(|i| set.founder(i, if i == 0 { hook.take() } else { None })).collect();
+         let (mut admitted, mut joined, end) = (0, None, 25 * hz);
+         for f in 1..=end {
+             let now = clock.host_time_of(Frame(f));
+@@ -14383,21 +14378,13 @@ pub(crate) mod tests {
+             for sim in &mut sims {
+                 sim.tick(now).expect("ticked");
+             }
+-            if back && f == 4 * hz {
+-                sims.pop();
+-            }
+             if sims.len() == players {
+-                if back && f < 4 * hz {
+-                    continue;
+-                }
+                 if joined.is_none() && !sims[new].joining() {
+                     joined = Some(f);
+                 }
+             } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
+                 admitted = stamp.0;
+-                // What went to its old game is gone with it.
+-                hub.boxes.lock().expect("the hub").remove(&ids[new]);
+-                sims.push(set.joiner_by(new, ids[0], u32::from(back), stamp, back, now));
++                sims.push(set.joiner(new, ids[0], 0, stamp, now));
+             }
+         }
+         let (st, not_yets) = (sims[new].stats(), sims.iter().map(|s| s.stats().image_not_yets).sum());
+@@ -14421,15 +14408,7 @@ pub(crate) mod tests {
+     #[test]
+     #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+     fn a_third_player_joins_with_every_action_on_its_way() {
+-        joins_with_every_action_on_its_way(3, false);
+-    }
+-
+-    /// (@design-reviewer) The same for somebody whose game closed with no word and who comes back: they are let in by a `Return`. Red with
+-    /// only those waited for who are let in by an `Admit`: they began without the second's last actions.
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+-    fn a_third_player_comes_back_with_every_action_on_its_way() {
+-        joins_with_every_action_on_its_way(3, true);
++        joins_with_every_action_on_its_way(3);
+     }
+ 
+     /// (@design-reviewer) With only the one who let them in there is nothing to wait for. Red if whoever joins counts: they hold the
+@@ -14437,7 +14416,7 @@ pub(crate) mod tests {
+     #[test]
+     #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+     fn a_second_player_joins_without_waiting_for_anybody() {
+-        assert_eq!(joins_with_every_action_on_its_way(2, false), 0, "it was told to ask again");
++        assert_eq!(joins_with_every_action_on_its_way(2), 0, "it was told to ask again");
+     }
+ 
+     /// Hands that sweep until a time and then aren't tracked: their player does nothing more.
+diff --git a/crates/pe-app/src/starting.rs b/crates/pe-app/src/starting.rs
+index 02ccc3541ae57b61cd1561b47b446d55de459a8a..b2c8f5ec5dc1cd9f783eeba9cd0750e7cbb6462e 100644
+--- a/crates/pe-app/src/starting.rs
++++ b/crates/pe-app/src/starting.rs
+@@ -300,9 +300,8 @@ fn send(queue: &EditQueue, tx: Transaction) -> Result<(), String> {
+ }
+ 
+ /// Whether this machine lags behind the domain, or `None` while it should wait: until its world is complete (`was`: it has
+-/// caught up before, or opened the domain, [`ApiShared::opened_here`]), and for [`SETTLE`] of a lag (`since`), which most
+-/// don't outlast. After that it goes on with the world it has, as pe-api does for a change: a commit for a script that
+-/// somebody started meanwhile is refused as `Stale`.
++/// caught up before), and for [`SETTLE`] of a lag (`since`), which most don't outlast. After that it goes on with the world
++/// it has, as pe-api does for a change: a commit for a script that somebody started meanwhile is refused as `Stale`.
+ fn lag(since: &mut Option<Instant>, is: bool, was: bool, now: Instant) -> Option<bool> {
+     if is {
+         *since = None;
+@@ -549,31 +548,6 @@ mod tests {
+         assert_eq!(why(&s, &f), "the other players' PCs didn't build it, 3 times");
+     }
+ 
+-    /// A PC that opened its home and hasn't caught up with the present even once builds its scripts all the same: its world has
+-    /// been complete from the start. Red with an opener waiting as a joiner does.
+-    #[test]
+-    fn a_home_that_never_ran_at_full_speed_starts_its_scripts_too() {
+-        let f = Fx::new(1);
+-        let (line, rate) = (pe_seams::LineId::origin(), pe_seams::SimRate::DEFAULT);
+-        let facts = crate::api::Facts { world_name: "My Domain".into(), line, rate, me: Some(f.keys[0]) };
+-        let shared = crate::api::Ports::new(f.snap(), facts, || {}).shared;
+-        shared.opened_here();
+-        assert!(!shared.is_caught_up());
+-        let (built, builds) = std::sync::mpsc::channel();
+-        let stop = AtomicBool::new(false);
+-        let build = move |_: &[u8]| {
+-            let _ = built.send(());
+-            Err::<Module, String>("not in this test".into())
+-        };
+-        let begun = std::thread::scope(|s| {
+-            s.spawn(|| run(&shared, f.keys[0], &stop, build, |_| Ok(())));
+-            let begun = builds.recv_timeout(SETTLE * 12);
+-            stop.store(true, Ordering::Release);
+-            begun
+-        });
+-        begun.expect("it is being built");
+-    }
+-
+     /// A commit this machine couldn't send isn't one of the three; one sent that never shows is.
+     #[test]
+     fn a_player_joining_only_delays_it() {
+diff --git a/crates/pe-render/examples/kept_timing.rs b/crates/pe-render/examples/kept_timing.rs
+index 303226178e40bfc7ce0899be36217da87830687b..9c08ebe0eaa46b583e3f12231226164d055caa7e 100644
+--- a/crates/pe-render/examples/kept_timing.rs
++++ b/crates/pe-render/examples/kept_timing.rs
+@@ -11,8 +11,6 @@
+ //!
+ //! "Far" is as the game draws them, with simpler models and stand-ins for far cells, once those are made; "kept" draws
+ //! each in full, and "listed" writes each anew too.
+-//!
+-//! `-- moving` instead: some of 4,000 things in view move in every picture, scattered over the records.
+ 
+ use glam::DQuat;
+ use pe_render::camera::{Camera, DepthRange, Fov};
+@@ -97,9 +95,6 @@ fn main() {
+     let color = color.create_view(&Default::default());
+     let mut r = Renderer::new(ctx, RenderSettings::default());
+     let (frames, warm) = if software { (12, 4) } else { (400, 100) };
+-    if args.iter().any(|a| a == "moving") {
+-        return moving(&mut r, &color, size, frames);
+-    }
+     println!("ms, median / 95th percentile");
+     for lie in [Lie::Elsewhere, Lie::InView, Lie::Hall] {
+         for n in [100, 1_000, 4_000, 20_000, 100_000, 1_000_000].into_iter().filter(|n| *n <= most) {
+@@ -168,43 +163,3 @@ fn main() {
+         }
+     }
+ }
+-
+-/// What a picture costs in which some of 4,000 things move, none beside another in the records.
+-fn moving(r: &mut Renderer, color: &wgpu::TextureView, size: [u32; 2], frames: usize) {
+-    println!("4,000 things in view, some move in every picture; ms, median / 95th percentile / longest");
+-    let mut objects: Vec<KeptObject> = (0..4_000).map(|i| thing(i, Lie::InView)).collect();
+-    objects.sort_by_key(|o| o.item.as_ref().map(|it| it.id));
+-    let mut s = Scene::default();
+-    s.kept = objects.iter().map(|o| (o.item.as_ref().unwrap().id, o.clone().into())).collect();
+-    let rot = DQuat::from_rotation_x(-0.15);
+-    let aspect = size[0] as f32 / size[1] as f32;
+-    let camera =
+-        Camera::placed(WorldPose { pos: at([0.0, 6.0, 113.0]), rot }, Fov::symmetric(1.2, aspect), DepthRange::DESKTOP);
+-    for some in [0, 5, 10, 30, 100, 500, 2_000] {
+-        let (mut cpu, mut listing, mut submit) = (Vec::new(), Vec::new(), Vec::new());
+-        for k in 0..frames {
+-            for o in objects.iter_mut().step_by(4_000 / some.max(1)).take(some) {
+-                let it = o.item.as_mut().expect("a thing");
+-                it.pose.rot *= DQuat::from_rotation_y(0.01);
+-                s.kept.insert(it.id, o.clone().into());
+-            }
+-            let st = r.render_views(&s, &[EyeView { camera, color, format: FORMAT, size }]);
+-            let _ = r.context().device.poll(wgpu::PollType::wait_indefinitely());
+-            if k >= frames / 4 {
+-                assert_eq!(st.kept_written as usize, some);
+-                cpu.push(st.cpu_record_ms);
+-                listing.push(st.prepare_ms);
+-                submit.push(st.submit_ms);
+-            }
+-        }
+-        let show = |v: &mut Vec<f64>| {
+-            format!("{:>7.3} / {:>7.3} / {:>7.3}", quantile(v, 0.5), quantile(v, 0.95), quantile(v, 1.0))
+-        };
+-        println!(
+-            "{some:>5} move  processor {}  of it listing {}  handing over {}",
+-            show(&mut cpu),
+-            show(&mut listing),
+-            show(&mut submit)
+-        );
+-    }
+-}
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 4db26b41e7b1ef75d4df39aa9fbdf79025bcc5b9..dd3051658b65387f9b50305266d7eb40e72e17b0 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -38,13 +38,6 @@ use crate::simpler::Triangle;
+ /// The kept records in one buffer: 6 MB, far below what one binding may hold (128 MB). A larger world has more
+ /// buffers, so growing never copies.
+ pub(crate) const PAGE: u32 = 1 << 16;
+-/// Up to so many runs of changed records are handed to the card one by one; more go in one buffer, from which the card
+-/// puts each in its place. The graphics layer makes a buffer for every write: when 500 of 4,000 things move, scattered
+-/// over the records, a picture on a small laptop takes 2.2 ms in one write and 6 one by one (`kept_timing -- moving`).
+-const WRITTEN_SINGLY: usize = 8;
+-/// The box for a mesh file that isn't here yet is drawn only if every eye is so many times its sphere's radius from its
+-/// middle: from there a side of it is at most 64° wide. Nearer, or inside, it would be a wall that isn't there.
+-const LOOMS: f64 = 1.5;
+ /// The missing mesh files asked for in one picture.
+ const ASKED: usize = 16;
+ /// The kept objects each picture looks at though nothing says they changed ([`Resting::look_round`]).
+@@ -121,12 +114,6 @@ impl Instance {
+     }
+ }
+ 
+-/// Whether the box for `it`'s missing mesh file is too near one of `views` to be drawn ([`LOOMS`]). Then none of them shows
+-/// it: a wall for one eye alone is worse than one for both.
+-pub(crate) fn looms(it: &DrawItem, views: &[ViewVolume]) -> bool {
+-    views.iter().any(|v| v.distance_to_cube(it.pose.pos, 0.0) < LOOMS * f64::from(it.radius))
+-}
+-
+ /// How an item is drawn: its mesh, the size the mesh is drawn at, and how far it then reaches from the item's place.
+ pub(crate) struct Fitted {
+     pub mesh: MeshKey,
+@@ -889,18 +876,12 @@ impl Resting {
+                 let (page, entry) = (Some((k / PAGE) as usize), [k % PAGE, at]);
+                 picked.panes.push(Pane { at: from + place.middle, id, look, mesh, version, page, entry, front: false });
+             };
+-            // The box for a missing mesh file, with an eye too near it: it isn't drawn, and casts no shadow.
+-            let hidden = |id: &ObjectId, mesh: MeshKey| {
+-                mesh == MeshKey::Bounds
+-                    && self.places.get(id).is_some_and(|p| p.missing.is_some())
+-                    && self.last.get(id).and_then(|o| o.item.as_ref()).is_some_and(|it| looms(it, views))
+-            };
+             for alike in &things.items {
+                 // Its shadow is the same version's: none falls on itself from a surface that isn't drawn.
+                 let (look, mesh, casts) = alike.kind;
+                 let version = version(&mesh, look, alike.width / away);
+                 if blends(look) {
+-                    for (id, k) in alike.ids.iter().filter(|(id, _)| f.seen && !f.held && !hidden(id, mesh)) {
++                    for (id, k) in alike.ids.iter().filter(|_| f.seen && !f.held) {
+                         pane(*id, alike.kind, version, *k);
+                     }
+                     continue;
+@@ -911,13 +892,13 @@ impl Resting {
+                     // Neighbours are mostly in one page.
+                     for run in alike.ids.chunk_by(|a, b| a.1 / PAGE == b.1 / PAGE) {
+                         let list = list.entry((look, mesh, version, run[0].1 / PAGE)).or_default();
+-                        list.extend(run.iter().filter(|(id, _)| !hidden(id, mesh)).map(|(_, k)| [k % PAGE, at]));
++                        list.extend(run.iter().map(|(_, k)| [k % PAGE, at]));
+                     }
+                 }
+             }
+             for id in things.restless.keys().filter(|_| some) {
+                 let Some((region, kind, k)) = self.places.get(id).and_then(|p| p.item) else { continue };
+-                if region == f.i && !hidden(id, kind.1) {
++                if region == f.i {
+                     let k0 = things.find(kind).expect("the item's kind");
+                     let (look, mesh, _) = kind;
+                     let version = version(&mesh, look, things.items[k0].width / away);
+@@ -931,7 +912,7 @@ impl Resting {
+         }
+         let [view, shadow] = lists;
+         for (lists, draws) in [(view, &mut picked.view), (shadow, &mut picked.shadow)] {
+-            for ((look, mesh, version, page), list) in lists.into_iter().filter(|(_, l)| !l.is_empty()) {
++            for ((look, mesh, version, page), list) in lists {
+                 let from = picked.list.len() as u32;
+                 picked.list.extend(list);
+                 let list = from..picked.list.len() as u32;
+@@ -1305,16 +1286,15 @@ impl InstanceGpu {
+     }
+ 
+     /// Write a picture's loose records and its list: those records in order, then `picked`'s entries. Then the kept
+-    /// records that changed, and return how many, without those the rolling check writes again, and in how many writes
+-    /// all went to the card. `picked`'s draws count from the end of the loose ones: they are moved to where they are in
+-    /// the whole list.
++    /// records that changed, and return how many, without those the rolling check writes again. `picked`'s draws count
++    /// from the end of the loose ones: they are moved to where they are in the whole list.
+     pub fn write(
+         &mut self,
+         ctx: &crate::gpu::GpuContext,
+         loose: &[Instance],
+         picked: &mut Picked,
+         resting: &mut Resting,
+-    ) -> (u32, u32) {
++    ) -> u32 {
+         let n = loose.len() as u32;
+         let list: Vec<Listed> = (0..n).map(|k| [k, 0]).chain(picked.list.iter().copied()).collect();
+         for d in picked.view.iter_mut().chain(&mut picked.shadow).chain(picked.blended.iter_mut().flatten()) {
+@@ -1340,32 +1320,13 @@ impl InstanceGpu {
+         let written = resting.written();
+         // What the rolling check writes again is as it is now, so it may come after the changes.
+         let again = std::mem::take(&mut resting.again);
+-        let runs: Vec<&[(u32, Instance)]> =
+-            written.chunk_by(|a, b| a.0 + 1 == b.0 && b.0 % PAGE != 0).chain(again.chunks(1)).collect();
+-        let place = |run: &[(u32, Instance)]| {
+-            (&self.pages[(run[0].0 / PAGE) as usize], u64::from(run[0].0 % PAGE) * RECORD, run.len() as u64 * RECORD)
+-        };
+-        let records: Vec<Instance> = runs.iter().copied().flatten().map(|(_, i)| *i).collect();
+-        let bytes: &[u8] = bytemuck::cast_slice(&records);
+-        let mut from = 0;
+-        if runs.len() <= WRITTEN_SINGLY {
+-            for run in &runs {
+-                let (page, at, size) = place(run);
+-                ctx.queue.write_buffer(page, at, &bytes[from as usize..(from + size) as usize]);
+-                from += size;
+-            }
+-            return (written.len() as u32, runs.len() as u32);
+-        }
+-        let all = crate::gpu::init_buffer(&ctx.device, "changed instances", bytes, wgpu::BufferUsages::COPY_SRC);
+-        let mut enc = ctx.device.create_command_encoder(&Default::default());
+-        for run in &runs {
+-            let (page, at, size) = place(run);
+-            enc.copy_buffer_to_buffer(&all, from, page, at, size);
+-            from += size;
+-        }
+-        // Before the picture's own commands, whatever becomes of those.
+-        ctx.queue.submit([enc.finish()]);
+-        (written.len() as u32, 1)
++        let runs = written.chunk_by(|a, b| a.0 + 1 == b.0 && b.0 % PAGE != 0);
++        for run in runs.chain(again.chunks(1)) {
++            let records: Vec<Instance> = run.iter().map(|(_, i)| *i).collect();
++            let page = &self.pages[(run[0].0 / PAGE) as usize];
++            ctx.queue.write_buffer(page, u64::from(run[0].0 % PAGE) * RECORD, bytemuck::cast_slice(&records));
++        }
++        written.len() as u32
+     }
+ 
+     /// Make the bind groups that are missing, with this buffer of the views' uniforms. Before anything is drawn.
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 396b691e6c4ddf56f8e4ca373051d01fdfbe9bf4..17f9ce539d45e4ba0f152b893edd09c50542171e 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -448,8 +448,6 @@ pub struct FrameStats {
+     pub kept: u32,
+     pub regions: u32,
+     pub kept_written: u32,
+-    /// In how many writes those and the rolling check's went to the card.
+-    pub kept_writes: u32,
+     /// Kept objects the renderer held otherwise than they are, found by its rolling check: each is a bug.
+     pub kept_wrong: u32,
+     /// It found some a second time, so every picture lists all of them anew.
+@@ -682,8 +680,6 @@ const _: () = assert!(std::mem::size_of::<Globals>() as u64 <= SLOT);
+ pub(crate) enum MeshKey {
+     Sphere(bool),
+     Box(bool),
+-    /// The box drawn for a mesh file that isn't here, or can't be read.
+-    Bounds,
+     /// The unit square in the XY plane: a flat rectangle, and what a face is drawn on (faces.rs).
+     Square(bool),
+     /// A unit-radius capsule whose half-height is this many 64ths of its radius.
+@@ -1118,7 +1114,7 @@ impl Renderer {
+         let globals_slots = 4;
+         let globals = Self::globals_buffer(device, globals_slots);
+         let mut meshes = BTreeMap::new();
+-        for key in [MeshKey::Sphere(false), MeshKey::Box(false), MeshKey::Bounds, MeshKey::Square(false)] {
++        for key in [MeshKey::Sphere(false), MeshKey::Box(false), MeshKey::Square(false)] {
+             meshes.insert(key, built_in(device, key));
+         }
+         // A tracked hand's bones (hands.rs): every whole-number aspect up to MAX_BONE_ASPECT, made now so the first
+@@ -1284,7 +1280,7 @@ impl Renderer {
+                 // in it already (its largest axis), so it is taken back out before the scale is applied once.
+                 let size = scale.map(f32::abs);
+                 let largest = size.into_iter().fold(0f32, f32::max).max(1e-12);
+-                return (MeshKey::Bounds, times(size, [radius / largest / 3f32.sqrt(); 3]));
++                return (MeshKey::Box(false), times(size, [radius / largest / 3f32.sqrt(); 3]));
+             }
+         };
+         self.meshes.entry(key).or_insert_with(|| built_in(&self.ctx.device, key));
+@@ -1394,11 +1390,12 @@ impl Renderer {
+         let width = f64::from(m.reach) * s.max_element();
+         let reach = (m.extent.as_dvec3() * s).length().min(width);
+         let missing = match (it.shape, mesh) {
+-            (Shape::Mesh(blob), MeshKey::Bounds) if !self.bad_meshes.contains_key(&blob) => Some(blob),
++            (Shape::Mesh(blob), MeshKey::Box(_)) if !self.bad_meshes.contains_key(&blob) => Some(blob),
+             _ => None,
+         };
+         // The box that stands for a mesh has the material's values, and nothing of its maps.
+-        let has = if mesh == MeshKey::Bounds { Has::default() } else { m.has };
++        let stands_in = matches!((it.shape, mesh), (Shape::Mesh(_), MeshKey::Box(_)));
++        let has = if stands_in { Has::default() } else { m.has };
+         let (middle, tint) = (m.middle, m.tint);
+         let dress = self.materials.dress(it.material.as_deref(), has, &self.images, self.frames);
+         let blend = self.materials.blend(dress.look);
+@@ -1829,9 +1826,6 @@ impl Renderer {
+         stats.avatars = self.skin.prepare(&self.ctx.device, &self.ctx.queue, &scene.avatars, anchor);
+         for (it, is_front) in scene.items.iter().map(|i| (i, false)).chain(scene.front.iter().map(|i| (i, true))) {
+             let d = self.fitted(it);
+-            if d.missing.is_some() && crate::instances::looms(it, &volumes) {
+-                continue;
+-            }
+             let (mesh, look) = (d.mesh, d.dress.look);
+             let inst = |pose: &WorldPose| Instance::at(anchor, pose, d.size).looking(it, d.dress.row);
+             let at = inst(&it.pose);
+@@ -1919,7 +1913,7 @@ impl Renderer {
+         stats.stand_ins = picked.far.len() as u32;
+         stats.regions = picked.offsets.len() as u32 - 1;
+         stats.instances = all.len() as u32 + stats.kept;
+-        (stats.kept_written, stats.kept_writes) = self.instances.write(&self.ctx, &all, &mut picked, &mut self.resting);
++        stats.kept_written = self.instances.write(&self.ctx, &all, &mut picked, &mut self.resting);
+         let overlays = self.prepare_overlays(&scene.overlays, anchor, stats);
+         let blurs = self.overlay.order[..overlays].iter().any(|&k| self.overlay.slots[k].blur);
+         Prepared {
+@@ -2787,7 +2781,6 @@ impl crate::instances::Models for Renderer {
+                 self.models.entry(*mesh).or_insert_with(|| made(capsule_mesh(q as f32 / 64.0, 8, 2), m))
+             }
+             MeshKey::Box(m) => self.models.entry(*mesh).or_insert_with(|| made(box_mesh(), m)),
+-            MeshKey::Bounds => self.models.entry(*mesh).or_insert_with(|| made(box_mesh(), false)),
+             MeshKey::Square(m) => self.models.entry(*mesh).or_insert_with(|| made(square_mesh(), m)),
+         };
+         versions.iter().rev().find(|(o, _)| f64::from(*o) <= off).or(versions.first()).map(|(_, m)| m.clone())
+@@ -2885,7 +2878,6 @@ fn built_in(device: &wgpu::Device, key: MeshKey) -> Mesh {
+         MeshKey::Sphere(mirrored) => round_mesh(device, 0.0, mirrored),
+         MeshKey::Capsule(q, mirrored) => round_mesh(device, q as f32 / 64.0, mirrored),
+         MeshKey::Box(mirrored) => upload(device, &box_mesh().wound(mirrored), SHAPE_HAS),
+-        MeshKey::Bounds => upload(device, &box_mesh(), SHAPE_HAS),
+         MeshKey::Square(mirrored) => upload(device, &square_mesh().wound(mirrored), SHAPE_HAS),
+         MeshKey::Blob(..) => unreachable!("a mesh file is loaded"),
+     }
+diff --git a/crates/pe-render/tests/kept_world.rs b/crates/pe-render/tests/kept_world.rs
+index f9a805594f50ced1ebc09fd43e7db027e5bf6862..e55f03af198f9291da6ba29f91b2f861ab9ddbb6 100644
+--- a/crates/pe-render/tests/kept_world.rs
++++ b/crates/pe-render/tests/kept_world.rs
+@@ -240,45 +240,6 @@ fn a_frame_writes_only_what_changed() {
+     assert_eq!((s.kept, s.kept_written, s.instances), (0, 0, 0));
+ }
+ 
+-/// Many things that move at once, scattered over the records alone and in pairs, go to the card in one write, and each to
+-/// its place: beside a renderer that is given the world as it is now, the picture is the same. A few are written one by
+-/// one.
+-#[test]
+-fn scattered_changes_go_to_the_card_in_one_write() {
+-    let Some(mut r) = renderer() else { return };
+-    let mut objects = world(Pos::ORIGIN);
+-    let cam = camera(Pos::ORIGIN, [-20.0, 9.0, 14.0], -0.8, -0.5);
+-    let [kept, _] = both(&objects);
+-    let before = capture(&mut r, &kept, cam);
+-    frame(&mut r, &kept, cam);
+-    let mut drawn = Vec::new();
+-    for few in [true, false] {
+-        let mut moved = 0;
+-        for (k, (_, o)) in objects.iter_mut().enumerate().skip(2) {
+-            if !(if few { k % 100 == 2 } else { matches!(k % 7, 0 | 1 | 3) }) {
+-                continue;
+-            }
+-            let Some(it) = &mut o.item else { continue };
+-            it.pose.pos = at(it.pose.pos, [if k % 2 == 0 { 0.4 } else { -0.7 }, 0.3, 0.0]);
+-            moved += 1;
+-        }
+-        let [kept, _] = both(&objects);
+-        let s = frame(&mut r, &kept, cam);
+-        // The rolling check's four go along.
+-        assert_eq!((s.kept_written, s.kept_writes), (moved, if few { moved + 4 } else { 1 }));
+-        let picture = capture(&mut r, &kept, cam);
+-        assert!(few || differing(&picture.rgba, &before.rgba) > 500, "nothing that moved is in view");
+-        drawn.push((moved, kept, picture));
+-    }
+-    // One device after the other.
+-    drop(r);
+-    let Some(mut fresh) = renderer() else { return };
+-    for (moved, kept, picture) in drawn {
+-        let anew = capture(&mut fresh, &kept, cam);
+-        assert_eq!(differing(&picture.rgba, &anew.rgba), 0, "{moved} moved");
+-    }
+-}
+-
+ #[derive(Default)]
+ struct Files(Mutex<BTreeMap<BlobRef, Arc<[u8]>>>);
+ 
+@@ -369,43 +330,6 @@ fn a_kept_mesh_loaded_beside_the_frames_is_drawn() {
+     assert_same(&itself.rgba, &capture(&mut r, &listed, cam).rgba, "the meshes");
+ }
+ 
+-/// While a building's mesh file isn't here, neither eye sees the box for it from nearby, nor its shadow, though only one of
+-/// them is too near. From further away both do, and a small thing has its box all along.
+-#[test]
+-fn a_box_for_a_missing_mesh_never_stands_before_the_eyes() {
+-    let Some(mut r) = renderer() else { return };
+-    let mesh = |id: u128, p: [f64; 3], radius: f32| {
+-        let it = item(id, at(Pos::ORIGIN, p), 0.0, Shape::Mesh(BlobRef(Hash([id as u8; 32]))), [0.7, 0.4, 0.2]);
+-        (it.id, KeptObject { item: Some(DrawItem { radius, ..it }), ..Default::default() })
+-    };
+-    let floor =
+-        item(1, at(Pos::ORIGIN, [0.0, -1.5, 0.0]), 0.0, Shape::Box { half_extents: [60.0, 0.5, 60.0] }, [0.5; 3]);
+-    let floor = (floor.id, KeptObject { item: Some(floor), ..Default::default() });
+-    let (cup, building) = (mesh(2, [-1.0, 0.0, -4.0], 0.4), mesh(3, [0.0, 0.0, -15.0], 10.0));
+-    // The box's middle is 15 m away, and an eye needs 15 m: the left one has 15.3 m, the right one 14.7 m.
+-    let mut draw = |objects: &[(ObjectId, KeptObject)], back: f64| {
+-        both(objects).map(|mut s| {
+-            // Its shadow falls toward the eyes.
+-            s.environment.key_dir = [0.0, -0.5, 0.86];
+-            let eyes = [back + 0.3, back - 0.3].map(|z| camera(Pos::ORIGIN, [0.0, 1.6, z], 0.0, -0.2));
+-            let color = color_target(&r, 2);
+-            r.render_stereo(&s, eyes, &StereoTarget { color: &color, depth: None, extent: SIZE });
+-            [0, 1].map(|layer| read(&r, &color, layer))
+-        })
+-    };
+-    let (bare, street) = (draw(&[floor.clone()], 0.0), draw(&[floor.clone(), cup.clone()], 0.0));
+-    let all = [floor.clone(), cup.clone(), building];
+-    let (near, far) = (draw(&all, 0.0), draw(&all, 3.0));
+-    let far_street = draw(&[floor, cup], 3.0);
+-    for (k, way) in ["kept", "listed"].into_iter().enumerate() {
+-        for (e, eye) in ["left", "right"].into_iter().enumerate() {
+-            assert_eq!(differing(&near[k][e], &street[k][e]), 0, "{way}: the {eye} eye sees the building's box");
+-            assert!(differing(&street[k][e], &bare[k][e]) > 300, "{way}: the {eye} eye doesn't see the cup's box");
+-            assert!(differing(&far[k][e], &far_street[k][e]) > 3_000, "{way}: the {eye} eye misses the box from afar");
+-        }
+-    }
+-}
+-
+ /// Both of a headset's eyes see the kept world as they see a listed one. They are turned far apart, so each sees
+ /// regions that the other doesn't.
+ #[test]
+diff --git a/crates/pe-replica/src/outcomes.rs b/crates/pe-replica/src/outcomes.rs
+index 1de8bb7721c122796e5328c0cc3e319b9505e8c8..58a4949196ff4ced7237aa7e1703cd984276c4f7 100644
+--- a/crates/pe-replica/src/outcomes.rs
++++ b/crates/pe-replica/src/outcomes.rs
+@@ -17,8 +17,8 @@
+ //! multisets give equal digests whatever the order they were told in. The hash keys are drawn once per process, so a
+ //! digest means nothing outside it: it is never saved, sent or compared across processes.
+ 
++use std::collections::BTreeMap;
+ use std::collections::hash_map::RandomState;
+-use std::collections::{BTreeMap, BTreeSet};
+ use std::hash::BuildHasher;
+ use std::sync::OnceLock;
+ 
+@@ -74,9 +74,6 @@ struct Told {
+ pub(crate) struct Outcomes {
+     by_entry: BTreeMap<EntryRef, Told>,
+     by_frame: BTreeMap<Frame, FrameDigest>,
+-    /// Each entry of `by_entry` at the frame it is told at: a roll-back finds those it drops here, without reading the
+-    /// rest.
+-    at: BTreeSet<(Frame, EntryRef)>,
+     /// The last write sequence handed out ([`Self::stamp`]).
+     seq: u64,
+     /// The re-derivations since the oldest queued batch: `(sequence, from, to)`, frames `[from, to)`, in sequence
+@@ -118,11 +115,7 @@ impl Outcomes {
+             }
+             let (f, old) = (*f, old.clone());
+             self.take_digest(f, &entry, &old);
+-            if f != frame {
+-                self.at.remove(&(f, entry));
+-            }
+         }
+-        self.at.insert((frame, entry));
+         self.by_frame.entry(frame).or_default().add(&entry, &outcome);
+         self.by_entry.insert(entry, Told { told: (frame, outcome), seq });
+     }
+@@ -167,40 +160,32 @@ impl Outcomes {
+         }
+     }
+ 
+-    /// Forgets the outcomes told below `from`. Reads only those.
+-    fn cut_below(&mut self, from: Frame) {
+-        while let Some((_, entry)) = self.at.first().copied().filter(|(f, _)| *f < from) {
+-            self.at.pop_first();
+-            self.by_entry.remove(&entry);
+-        }
+-        while self.by_frame.first_key_value().is_some_and(|(f, _)| *f < from) {
+-            self.by_frame.pop_first();
+-        }
++    /// Keeps only the outcomes told at frames `keep` holds.
++    fn retain_frames(&mut self, keep: impl Fn(Frame) -> bool) {
++        self.by_entry.retain(|_, t| keep(t.told.0));
++        self.by_frame.retain(|f, _| keep(*f));
+     }
+ 
+-    /// Forgets the outcomes told at or above `k`, the history there being re-derived (a roll-back, a re-base). Reads
+-    /// only those: a roll-back of a few frames costs the same however many are held.
++    /// Forgets the outcomes told at or above `k`, the history there being re-derived (a roll-back, a re-base).
+     pub(crate) fn forget_from(&mut self, k: Frame) {
+         self.rederive(k, Frame(u64::MAX));
+-        while let Some((_, entry)) = self.at.last().copied().filter(|(f, _)| *f >= k) {
+-            self.at.pop_last();
+-            self.by_entry.remove(&entry);
+-        }
+-        while self.by_frame.last_key_value().is_some_and(|(f, _)| *f >= k) {
+-            self.by_frame.pop_last();
+-        }
++        self.retain_frames(|f| f < k);
+     }
+ 
+-    /// Keeps only the outcomes told at or above `from`.
++    /// Keeps only the outcomes told at or above `from`; reads nothing when none is below it.
+     pub(crate) fn drop_below(&mut self, from: Frame) {
+         self.rederive(Frame(0), from);
+-        self.cut_below(from);
++        if self.by_frame.first_key_value().is_some_and(|(f, _)| *f < from) {
++            self.retain_frames(|f| f >= from);
++        }
+     }
+ 
+     /// (Outcomes floor) Forgets the outcomes told below `from`, re-deriving nothing: the caller has no queued record
+-    /// below it (the replica's `raise_outcomes_floor`).
++    /// below it (the replica's `raise_outcomes_floor`). Reads nothing when none is below it.
+     pub(crate) fn forget_below(&mut self, from: Frame) {
+-        self.cut_below(from);
++        if self.by_frame.first_key_value().is_some_and(|(f, _)| *f < from) {
++            self.retain_frames(|f| f >= from);
++        }
+     }
+ 
+     /// The frames from `from` below `to` with outcomes told, and their digests, in frame order.
+@@ -244,47 +229,4 @@ mod tests {
+         assert_eq!(o.digests(Frame(0), Frame(10)).count(), 0);
+         assert!(o.get(&e1).is_none());
+     }
+-
+-    /// Told, moved, changed and dropped at random, the store holds what one holds that reads every entry at each drop,
+-    /// with the digests of those counted afresh.
+-    #[test]
+-    fn what_is_dropped_by_frame_is_what_going_over_every_entry_drops() {
+-        let mut n = 1u64;
+-        let mut upto = |m: u64| {
+-            n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+-            (n >> 33) % m
+-        };
+-        let (mut o, mut plain) = (Outcomes::default(), BTreeMap::<EntryRef, (Frame, Outcome)>::new());
+-        let (mut moved, mut dropped_some) = (0, 0);
+-        for step in 0..20_000 {
+-            let (f, before) = (Frame(upto(40)), plain.len());
+-            match upto(20) {
+-                0 => {
+-                    o.forget_from(f);
+-                    plain.retain(|_, t| t.0 < f);
+-                }
+-                1 => {
+-                    o.forget_below(f);
+-                    plain.retain(|_, t| t.0 >= f);
+-                }
+-                2 => {
+-                    o.drop_below(f);
+-                    plain.retain(|_, t| t.0 >= f);
+-                }
+-                _ => {
+-                    let told = (f, dropped(if upto(2) == 0 { VoidReason::Late } else { VoidReason::Unserved }));
+-                    let e = entry(upto(60) as u8);
+-                    o.insert(e, told.clone());
+-                    moved += usize::from(plain.insert(e, told).is_some_and(|was| was.0 != f));
+-                }
+-            }
+-            dropped_some += usize::from(plain.len() < before);
+-            let held: BTreeMap<EntryRef, (Frame, Outcome)> =
+-                o.by_entry.iter().map(|(e, t)| (*e, t.told.clone())).collect();
+-            assert_eq!(held, plain, "after step {step}");
+-            assert_eq!(o.by_frame, digests(plain.iter().map(|(e, (f, out))| (*f, e, out))), "after step {step}");
+-            assert_eq!(o.at, plain.iter().map(|(e, (f, _))| (*f, *e)).collect(), "after step {step}");
+-        }
+-        assert!(moved > 1_000 && dropped_some > 500, "{moved} moved, {dropped_some} drops");
+-    }
+ }
+diff --git a/crates/pe-replica/src/peworld.rs b/crates/pe-replica/src/peworld.rs
+index f4e3c036f979b5d4fff4d14af10eead208c71f92..4163ea5d38970503307994a41ac3a06e676504c8 100644
+--- a/crates/pe-replica/src/peworld.rs
++++ b/crates/pe-replica/src/peworld.rs
+@@ -63,7 +63,7 @@ use pe_seams::{
+     ViewObject, VoidedWhy,
+ };
+ use pe_sim::transform::rotate;
+-use pe_sim::{Component, ComponentId, Node, SimStore, Transform, WorldTransform};
++use pe_sim::{Component, ComponentId, SimStore, Transform, WorldTransform};
+ use pe_world::components::{
+     BodyState, BuiltinMesh, Collider, File, Hand, Light, Material, Name, Playback, Player, Playlist, Renderer,
+     RigidBody, Sound, Standard, blend, body_kind, file_kind, light_kind, shape_kind, sound_flags, sound_gen,
+@@ -1120,20 +1120,11 @@ impl WorldModel for PeWorld {
+         // Whose body an object is part of and whether it is stored in a folder come from what is above it, and so does
+         // its place: that alone, if only `Transform`s differ there.
+         let mut skip = self.not_drawn();
+-        // A `Node` reaches below only by what the object is under. Its parent's changes with every child that comes or
+-        // goes, and so does a neighbour's: with what is below them, that would be everything beside the child.
+-        skip.push(Node::ID);
+-        let under = |n: Option<&Node>| n.map(|n| n.parent);
+-        let (beside, relinked): (Vec<_>, Vec<_>) = s
+-            .changed_rows(&mark.rows, Node::ID)
+-            .into_iter()
+-            .partition(|id| under(mark.rows.get(*id)) == under(s.get(*id)));
+         let mut moved = with_below(s.changed_since(&mark.rows, &skip));
+         skip.push(Transform::ID);
+-        let mut out = with_below([s.changed_since(&mark.rows, &skip), relinked].concat());
++        let mut out = with_below(s.changed_since(&mark.rows, &skip));
+         // Where a material changed, came, went or was switched, by itself or with what is above it: whatever draws with it.
+         out.extend(self.world.drawn_with(&out));
+-        out.extend(beside);
+         // What the view shows of an object that is in no row of it, nor of anything above it.
+         out.extend(s.iter::<Hand>().map(|(id, _)| id));
+         for (body, _) in s.iter::<Player>() {
+diff --git a/crates/pe-replica/tests/peworld.rs b/crates/pe-replica/tests/peworld.rs
+index 7b93061d4e31d2cd1fff1731dd4134c3f4a5387d..9e4d5b4c572e63921e8d983f2271fff1931cb921 100644
+--- a/crates/pe-replica/tests/peworld.rs
++++ b/crates/pe-replica/tests/peworld.rs
+@@ -5872,43 +5872,6 @@ fn a_kept_view_shows_what_changes_above_an_object_and_beside_its_rows() {
+     assert_eq!((at(80).5, at(100).5, at(170).5), (white, RED, plain), "as its material is, and plain without one");
+ }
+ 
+-/// Three hundred boxes under one object: one that is put in beside them, moved and removed doesn't have them built again,
+-/// though each time the object above them all changes too.
+-#[test]
+-fn a_view_is_not_built_whole_for_one_that_comes_or_goes_beside_many() {
+-    let world = || {
+-        let mut w = genesis();
+-        w.create(oid(GROUP), None, keys().key(0), GENESIS).expect("what they are under");
+-        w.insert(oid(GROUP), Transform::at(pos(0.0, 0.0, 0.0))).expect("its place");
+-        for i in 0..300u32 {
+-            let id = oid(1000 + u128::from(i));
+-            w.create(id, Some(oid(GROUP)), keys().key(0), GENESIS).expect("a box");
+-            w.insert(id, Transform::local([f64::from(i), 0.0, 0.0])).expect("its place");
+-            w.insert(id, cuboid([0.1; 3])).expect("its shape");
+-        }
+-        w
+-    };
+-    let keys = keys();
+-    let mut b = EntryBuilder::new(&keys, 0);
+-    let on = |id: u128| Target::Existing(oid(id));
+-    let rows = vec![row(Transform::local([0.0, 1.0, 0.0])), row(cuboid([0.1; 3]))];
+-    let mut entries = Vec::new();
+-    for (f, op) in [
+-        (20, Op::Create { new: 0, parent: on(GROUP), index: None, rows: rows.clone() }),
+-        (40, Op::Create { new: 0, parent: on(GROUP), index: Some(100), rows }),
+-        (60, Op::Reparent { id: on(1200), parent: on(1100), index: None, keep_world: false }),
+-        (80, Op::Delete { id: on(1299) }),
+-        (100, Op::Delete { id: on(1000) }),
+-    ] {
+-        entries.push(b.next(Class::Edit, Frame(f), Bytes::from(tx(vec![op]).encode())));
+-    }
+-    let mut many = Vec::new();
+-    let r = kept_as_whole(world, in_time(entries), 120, |_, r| many.push(r.view().objects.len()));
+-    assert!(many[0] > 300, "the boxes are in the view: {}", many[0]);
+-    assert_eq!((many[2 * 50], many[2 * 119]), (many[0] + 2, many[0]), "two came and two went");
+-    assert_eq!(r.whole_views(), 1, "only the first view was built whole");
+-}
+-
+ /// Three hundred boxes fall and come to rest: while most of them move each view is built whole, and once they rest
+ /// none is.
+ #[test]
+diff --git a/crates/pe-seams/src/replica.rs b/crates/pe-seams/src/replica.rs
+index f1fd07612d243155ad4daee6f398aa2bc94250d4..532969e8c39ddc7f64661908b6a48d0dac5f6c81 100644
+--- a/crates/pe-seams/src/replica.rs
++++ b/crates/pe-seams/src/replica.rs
+@@ -335,7 +335,7 @@ pub trait EntrySource {
+         None
+     }
+ 
+-    /// For whoever gives a world to somebody who was let in at `let_in`, for the first time or back after their game had closed: what is stamped below it is all here, whoever did it. It is
++    /// For whoever gives a world to somebody who was let in at `let_in`: what is stamped below it is all here, whoever did it. It is
+     /// [`EntrySource::horizon`] without the members who have shown nothing of theirs since they were let in: who only joins has
+     /// done nothing yet, and holds the horizon at their admission until they have a world (@design-reviewer). Not kept from
+     /// going back. `None` if nobody was let in at that frame, as when a member asks for another world than its own.
+diff --git a/docs/landing-gates.md b/docs/landing-gates.md
+index a0dd3a18c0de808d3cd9555db0b9c6f25f2dab12..d45d2b28396954e528552a599b0cb64b021ebec1 100644
+--- a/docs/landing-gates.md
++++ b/docs/landing-gates.md
+@@ -115,19 +115,6 @@ and are never built. The secret scan of the whole history finds nothing.
+ * **Before a landing:** `bash scripts/gate.sh --base main <branch>`, with `PE_GATE_WRAP='bash "<team folder>/heavy.sh"'`
+   so that the audit's cargo calls take a build slot. It takes about half a minute, most of it `cargo metadata`
+   and `cargo tree`; nothing is built. Run it in any checkout: it hands over to main's copy of the gate.
+-* **The receipt.** When that check passes in full, it leaves a receipt in the common git folder (`pe-gate-receipts/`,
+-  `scripts/gate_receipt.py`), and the hook takes it instead of running the same steps again under main's lock.
+-  * It covers the secret scan, the native audit, the publication and process checks and the workflow check. Tier 2's state
+-    is read again at the landing, since it changes with time, and the NOTE lines for the reviewer come there too.
+-  * It counts only for exactly this commit, this base (which the gate's code comes from), these two local files of the
+-    publication check and this cargo. If main has moved, or anything differs, the hook checks everything and says why, so
+-    check again right before landing.
+-  * Only a gate that passed as a whole leaves one: not a failed or aborted run, not a gate somebody is editing, and
+-    not one whose wrapper ran no audit (`PE_GATE_WRAP=true`). They are deleted after 7 days.
+-  * An audit that didn't run fails the gate, even if its wrapper ended with 0. Only `PE_GATE_WRAP=true` by hand skips
+-    it (the push to a CI branch does), and the gate's last line then says so. The hook never accepts that.
+-  * It guards against accidents, not against somebody who can write into the git folder. `PE_GATE_RECEIPT=off` before
+-    a landing makes the hook check everything.
+ * **Install gitleaks once per clone:** `bash scripts/install_gitleaks.sh`. It puts the pinned binary, checked
+   against the SHA-256 of its archive and of the binary itself, in `.tools/` at the root of the main checkout,
+   which is git-ignored. To move to a newer gitleaks, change the version and all the pins together, and run
+@@ -150,8 +137,7 @@ and are never built. The secret scan of the whole history finds nothing.
+     * `git config --unset core.hooksPath` turns the hook off for the clone and all its worktrees; the installer
+       turns it back on;
+     * `PE_GATE=off` before one git command lets that command through unchecked, a deletion of main included.
+-  * The hook holds main's lock while the gate runs, so the audit belongs before the landing (the receipt, above), and
+-    the hook must never wait for a build slot: the main clone has
++  * The hook holds main's lock while the gate runs, so it must never wait for a build slot: the main clone has
+     `git config pe.gate.wrap "nice -n 19"` (idle priority, no slot; the audit builds nothing). Run the check
+     before merging under the build-slot wrapper instead (`PE_GATE_WRAP='bash "<team folder>/heavy.sh"'`).
+   * The hook, its trampoline and the gate put their temporary files (the gate exports the whole tree) in the
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index 4946d23c348bf555fb9ae169c25f0cf71579e81d..196b2aca8b85edb68e40582bdd31560ac273d562 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -1671,9 +1671,6 @@ The per-author rate budget is in section 2, and what counts as a fault in sectio
+       is held, or comes later, the author's leave is still missing here, and the announcement doesn't count (any more).
+     Any other is ignored: no promise, no relay, no life sign, and the one held before stays, which names the ends of the
+     chains it knew. A relayed proof of a broken promise is judged by the same test, and its entry is taken in either way.
+-    **Those before the newest hold as well** (`node/promises.rs`): they are kept while anything that the newest names is
+-    missing here, at most 32 of an author, spread over the whole time, and every entry that comes in is held against them too.
+-    An honest player's entries keep to all of them, late or out of order [node_tests/promises.rs].
+     Only entries stamped from the later of the membership's start and `back` on can break the promise. The author names
+     what it was told as it joined, whatever base it takes, or 0 if it was told nothing. It never takes over a newer opening
+     from its own fold: that one is another game's of the same player's, and an old game that still runs, cut off, would
+diff --git a/docs/spec/api.md b/docs/spec/api.md
+index 38d746d1ca9727f2348a93c7fb47f81ae0ca2413..9803c7571f6888f142e320a65044149a0161f04d 100644
+--- a/docs/spec/api.md
++++ b/docs/spec/api.md
+@@ -313,9 +313,8 @@ draft 6). The user ruled (file 18, 6-7): a session with no admin keeps nothing u
+ shown with a permanent mark. So with no admin present, `kept: false`, and the players see "Nothing here is being
+ kept".
+ 
+-While a machine that joined hasn't caught up yet (a joiner watches first and acts once caught up, file 14 S4), `apply`
+-refuses with `not_ready`. One that opened the domain has all of it from the first frame, so it is never refused for that,
+-however slowly it runs.
++While this machine is catching up (a joiner watches first and acts once caught up, file 14 S4), `apply` refuses
++with `not_ready`.
+ 
+ **Verdicts on a diverged replica** (coordinator; S5 v1.5):
+ - `settled_frame` (S6 v1.19; U4 a, the user's: the surface says "settled", never "final"). **Settled:** on this
+diff --git a/docs/spec/logic.md b/docs/spec/logic.md
+index 4ca1bf7ecab91e13ab458e1e4079ff2431b81c6b..fb70039af196a3a5d467f1a7e202319a9eb3438b 100644
+--- a/docs/spec/logic.md
++++ b/docs/spec/logic.md
+@@ -1809,7 +1809,7 @@ with the source, and any member may build it. Nothing runs it. [V pe-world `test
+ - **The commit has no `Register`,** since the domain knows the components. So a commit on its way when someone removes the
+   script is refused, and never brings it back.
+ - **No time limit** beyond the one every machine's builds have (6.2a): the author's 15 s are for people who wait.
+-- **A machine too slow to keep up starts them too.** Once its world is complete (from the start on the machine that opened the domain), a lag delays it by 5 s at most. While it
++- **A machine too slow to keep up starts them too.** Once its world is complete, a lag delays it by 5 s at most. While it
+   lags it sends a script again only once it has seen a commit for it voided, or after a minute, since one shows only when
+   its world reaches that step.
+ - **Tries end:** after three commits that were voided or never showed, or about ten minutes in which this machine couldn't
+diff --git a/docs/spec/render.md b/docs/spec/render.md
+index e8b2803972ef9904d6082d20a750f6961d290874..c4e14689b9e902eeb9ad161d4ba4e7a5d54b467f 100644
+--- a/docs/spec/render.md
++++ b/docs/spec/render.md
+@@ -370,8 +370,6 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
+     After a second time every frame makes everything anew until the world changes, as for the picture (below).
+   - `FrameStats` has the kept objects drawn (`kept`), the regions looked into (`regions`) and the records written
+     (`kept_written`: 0 at rest, without the rolling check's 4). `examples/kept_timing.rs` times it.
+-  - Changed records that don't lie side by side go to the card in one buffer and are put in their places there, if there
+-    are more than 8 runs of them (`kept_writes`): every write makes a buffer of its own in the graphics layer.
+ - **Far things** (`simpler.rs`, `far.rs`): beyond a distance, a picture costs its pixels and not the objects in view. All
+   distances go by pixels, never by metres, so a player of any size gets the same. `RenderSettings::simplify` turns it off.
+   - **Simpler models:** balls and capsules have versions with 16 and 8 sides, and a mesh blob up to four with its corners
+@@ -438,9 +436,6 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
+   - **Loading never holds a frame up:** a frame reads and uploads at most 128 KiB of mesh files itself, so a small mesh is
+     there at once. The rest load on a thread of the renderer's own, and their objects are stand-ins until then
+     (`Renderer::meshes_loading`).
+-  - **A stand-in is never a wall before the eyes:** one for a mesh that isn't here yet is drawn only if every eye is at
+-    least 1.5 times its bounding sphere's radius from its middle; else neither eye sees it, and it casts no shadow. A
+-    building's box would else fill the street beside it. A small thing's shows from a step away.
+ - **Batching:** one instanced draw per (mesh, pipeline). Instances are rewritten each frame from the display layer's
+   drawn poses: 500 balls is 500 × 80 bytes, trivial to upload.
+ - **Shadows:** one shadow map for the key light (2048², 3×3 PCF), as in the video renderer. Contact matters in VR
+diff --git a/docs/spec/replica.md b/docs/spec/replica.md
+index 4767fdd36f23d4d742c6fe8abf122b4e4f07f392..2980dc8eb0cad5e614e6c83319b950f3cb3da625 100644
+--- a/docs/spec/replica.md
++++ b/docs/spec/replica.md
+@@ -2951,10 +2951,10 @@ elsewhere.
+   After that somebody is silent, and the newest is given as before.
+   **Whoever has shown nothing since they were let in doesn't count** (`EntrySource::horizon_for_joiner`): a joiner holds the horizon at
+   its own `Admit` until it has a world, and would wait for itself [@design-reviewer]. **An ask is a joiner's if somebody was let in at the
+-  frame it names,** by an `Admit` or, back after their game had closed, by a `Return`. A member who takes another world for its own names one as well, but has a log and gets what comes late like anybody
++  frame it names.** A member who takes another world for its own names one as well, but has a log and gets what comes late like anybody
+   else: it is given the newest, or it would go back to a world from before somebody fell silent.
+-  Tests: `whoever_joins_gets_no_state_that_an_action_may_still_come_for`, `whoever_only_joins_does_not_hold_up_the_world_they_wait_for`,
+-  `whoever_comes_back_gets_a_world_with_all_in_it` (pe-agree), `a_third_player_joins_with_every_action_on_its_way`, `a_third_player_comes_back_with_every_action_on_its_way` and `a_second_player_joins_without_waiting_for_anybody` (pe-app).
++  Tests: `whoever_joins_gets_no_state_that_an_action_may_still_come_for`, `whoever_only_joins_does_not_hold_up_the_world_they_wait_for`
++  (pe-agree), `a_third_player_joins_with_every_action_on_its_way` and `a_second_player_joins_without_waiting_for_anybody` (pe-app).
+ - **With `at_least`** (fix (a): a joiner's `Admit` stamp), no state below it is served. While the newest grid frame
+   at or below the bound is under it, the answer is `HoldAt::NotYet { retry_after_frames }`.
+   The same answer applies if both endpoints of the interval from `at_least` through the effective bound
+diff --git a/scripts/audit_native.py b/scripts/audit_native.py
+index 943b19548d16f1a1890577f163154a4c5e702b84..5f93cf44684322ac32ed816d856d0783becc1a9b 100644
+--- a/scripts/audit_native.py
++++ b/scripts/audit_native.py
+@@ -53,11 +53,6 @@ Two modes.
+     built on its own, must turn on no forbidden feature, on any of the policy's targets. --policy-only
+     checks the policy alone, with no native audit and no report (the gate's check that a landing which
+     changes the policy meets its own).
+-
+-Nearly all of its time is waiting for cargo to start, which takes seconds while an anti-cheat driver looks at each new
+-program (2026-12-24: 58 minutes under main's lock). So up to AT_ONCE `cargo tree` calls run side by side, each the same
+-call as ever, and their answers are read in the same order as if they had run one by one. They share a build folder of
+-this run's own, so cargo asks rustc about each target once or a few times and not on every call; nothing is built in it.
+ """
+ 
+ import fnmatch
+@@ -66,10 +61,6 @@ import os
+ import re
+ import subprocess
+ import sys
+-import tempfile
+-from concurrent.futures import ThreadPoolExecutor
+-
+-AT_ONCE = 8  # cargo calls side by side
+ 
+ NATIVE_BUILD = {"cc", "gcc", "cmake", "nasm-rs", "cxx-build", "bindgen", "autotools", "embed-resource", "winres",
+                 "winresource"}
+@@ -105,11 +96,8 @@ class GateError(Exception):
+     pass
+ 
+ 
+-ENV = None  # what the programs run with; main() names the build folder in it
+-
+-
+ def run(cmd, cwd=None):
+-    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=ENV)
++    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+     if out.returncode != 0:
+         raise GateError(f"{' '.join(cmd)} failed (exit {out.returncode}) in {cwd or os.getcwd()}:\n"
+                         + out.stderr.strip()[-3000:])
+@@ -260,30 +248,6 @@ def cargo_tree(root, triple, offline, pkgid=None, edges="normal,build"):
+     return parse_tree(run(cmd, cwd=root))
+ 
+ 
+-def cargo_trees(calls):
+-    """cargo_tree() for each (arguments, keywords) in calls, side by side: the answers in the order of the calls. If some
+-    fail, the error is the first one's in that order."""
+-    return [answer(x) for x in side_by_side(lambda c: cargo_tree(*c[0], **c[1]), calls)]
+-
+-
+-def side_by_side(f, items):
+-    """f(item) for each item, AT_ONCE at a time, in the items' order: what it returned, or the GateError it raised, which
+-    answer() raises once its turn comes."""
+-    def one(item):
+-        try:
+-            return f(item)
+-        except GateError as e:
+-            return e
+-    with ThreadPoolExecutor(AT_ONCE) as pool:
+-        return list(pool.map(one, items))
+-
+-
+-def answer(x):
+-    if isinstance(x, GateError):
+-        raise x
+-    return x
+-
+-
+ # ---------------------------------------------------------------------------------------------
+ # Package facts
+ 
+@@ -438,8 +402,8 @@ def metadata(root, offline):
+     return json.loads(run(cmd, cwd=root))
+ 
+ 
+-def audit_workspace(root, triples, allow, offline, meta=None, ws=".", whole=None):
+-    """-> {triple: {"rows": [...], "problems": [...]}}. whole: the workspace's own cargo_tree() per triple, if already asked."""
++def audit_workspace(root, triples, allow, offline, meta=None, ws="."):
++    """-> {triple: {"rows": [...], "problems": [...]}}"""
+     root = os.path.abspath(root)
+     meta = meta or metadata(root, offline)
+     by_key = {}
+@@ -448,8 +412,8 @@ def audit_workspace(root, triples, allow, offline, meta=None, ws=".", whole=None
+     members = [p for p in meta["packages"] if p["id"] in set(meta["workspace_members"])]
+     member_keys = {(p["name"], p["version"]) for p in members}
+     out = {}
+-    whole = [answer(x) for x in whole] if whole else cargo_trees([((root, t, offline), {}) for t in triples])
+-    for t, (feats, edges, _) in zip(triples, whole):
++    for t in triples:
++        feats, edges, _ = cargo_tree(root, t, offline)
+         rows, problems = [], []
+         for key in sorted(feats):
+             cands = by_key.get(key)
+@@ -466,11 +430,13 @@ def audit_workspace(root, triples, allow, offline, meta=None, ws=".", whole=None
+             # unified over that crate's graph only, not over the whole workspace.
+             conditional = {(r["name"], r["version"]): r for r in rows if r.get("entry") and
+                            (r["entry"]["with"] or r["entry"]["without"])}
+-            # A crate built on its own resolves a subset of the workspace's graph, so only the
+-            # crates that reach a conditional package in the whole graph can build it.
+-            alone = [m for m in members if conditional and
+-                     closure([(m["name"], m["version"])], edges) & set(conditional)]
+-            for m, (mf, _, _) in zip(alone, cargo_trees([((root, t, offline), {"pkgid": m["id"]}) for m in alone])):
++            for m in members:
++                mkey = (m["name"], m["version"])
++                # A crate built on its own resolves a subset of the workspace's graph, so only the
++                # crates that reach a conditional package in the whole graph can build it.
++                if not conditional or not closure([mkey], edges) & set(conditional):
++                    continue
++                mf, _, _ = cargo_tree(root, t, offline, pkgid=m["id"])
+                 for key, r in conditional.items():
+                     if key in mf:
+                         check_condition(r, mf[key], f"{m['name']} built on its own", problems)
+@@ -565,14 +531,13 @@ def rel_of(tree, path):
+ def check_shipped(root, d, meta, policy, offline, problems, shipped_seen):
+     """The feature policy over one workspace: each shipped member, built on its own, on each policy target."""
+     members = [p for p in meta["packages"] if p["id"] in set(meta["workspace_members"])]
+-    shipped = [m for m in members if m["name"] in policy.shipped]
+-    trees = iter(cargo_trees([((root, t, offline), {"pkgid": m["id"], "edges": "normal"})
+-                              for m in shipped for t in policy.shipped[m["name"]][0]]))
+-    for m in shipped:
++    for m in members:
++        if m["name"] not in policy.shipped:
++            continue
+         shipped_seen[m["name"]] = d
+         found = {}  # (package, version, feature, policy line) -> targets
+         for t in policy.shipped[m["name"]][0]:
+-            feats, _, _ = next(trees)
++            feats, _, _ = cargo_tree(root, t, offline, pkgid=m["id"], edges="normal")
+             for (name, ver), fs in sorted(feats.items()):
+                 for pattern, feature, reason, where in policy.forbid:
+                     if fnmatch.fnmatchcase(name, pattern) and feature in fs:
+@@ -599,14 +564,6 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
+     roots = [r for r in manifests if info[r]["ws"]] + \
+         [r for r in manifests if not info[r]["ws"] and info[r]["pkg"] and info[r]["lock"]]
+     problems, covered, results, skipped, shipped_seen, stale = [], set(), [], [], {}, []
+-    # Every workspace is asked about below in any case, so cargo's first answers for all of them come side by side. An
+-    # error waits here until its workspace's turn.
+-    first = [r for r in roots if info[r]["ws"] and info[r]["lock"] and not allow.excluded(info[r]["dir"])]
+-    folder = {r: os.path.abspath(os.path.join(tree, info[r]["dir"])) for r in first}
+-    metas = dict(zip(first, side_by_side(lambda r: metadata(folder[r], offline), first)))
+-    asks = [(r, t) for r in first if not policy_only and not isinstance(metas[r], GateError)
+-            for t in allow.targets_for(info[r]["dir"])]
+-    wholes = dict(zip(asks, side_by_side(lambda a: cargo_tree(folder[a[0]], a[1], offline), asks)))
+     for rel in roots:
+         # With a stale lock file, what its workspace covers isn't known: a crate with only its own lock may be part of it.
+         if not info[rel]["ws"] and (stale or os.path.normcase(rel).replace(os.sep, "/") in covered):
+@@ -621,7 +578,7 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
+             problems.append(f"{d}: a workspace without a committed Cargo.lock (the gate audits locked graphs)")
+             continue
+         try:
+-            meta = answer(metas[rel]) if rel in metas else metadata(root, offline)
++            meta = metadata(root, offline)
+         except GateError as e:
+             if STALE_LOCK not in str(e):
+                 raise
+@@ -634,8 +591,7 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
+             if p["source"] is None:
+                 covered.add(rel_of(tree, p["manifest_path"]))
+         triples = allow.targets_for(d)
+-        res = {} if policy_only else audit_workspace(root, triples, allow, offline, meta=meta, ws=d,
+-                                                     whole=[wholes[rel, t] for t in triples] if rel in metas else None)
++        res = {} if policy_only else audit_workspace(root, triples, allow, offline, meta=meta, ws=d)
+         if not policy_only:
+             results.append((d, triples, res))
+         if policy:
+@@ -758,13 +714,7 @@ def report(dirs, triples, allow, offline, md):
+ 
+ 
+ def main():
+-    global ENV
+-    with tempfile.TemporaryDirectory(prefix="pe-audit-", ignore_cleanup_errors=True) as build:
+-        ENV = {**os.environ, "CARGO_TARGET_DIR": build}
+-        return audit(sys.argv[1:])
+-
+-
+-def audit(args):
++    args = sys.argv[1:]
+     triples, dirs, md, allow_path, tree, mode, offline, policy_path = [], [], None, None, None, "report", False, None
+     policy_only = False
+     i = 0
+diff --git a/scripts/gate.sh b/scripts/gate.sh
+index 8bb13f10623af6f71d7f7bccb59b28e26b42238d..ed2e56447d2f2f28ad39942c681732595d341a0c 100755
+--- a/scripts/gate.sh
++++ b/scripts/gate.sh
+@@ -34,8 +34,7 @@
+ #      their reasons): each shipped crate, built on its own, must turn on no forbidden feature. A landing that
+ #      changes the policy must also meet the new one, which judges the landings after it. For this step the
+ #      export's cargo and rustup configuration files are the base's (a committed .cargo/config.toml can name a
+-#      program for cargo to run). An audit that didn't run fails the gate, unless PE_GATE_WRAP=true asks for that
+-#      by hand;
++#      program for cargo to run);
+ #   4. publication check (scripts/publish_check.sh), when this clone names its term file: the tree of <rev>,
+ #      and, blocking, the added lines and messages of <base>..<rev> (identities are left to the publishing step,
+ #      which maps them). The terms are local files that must never be published, so hosted CI skips this step;
+@@ -53,9 +52,6 @@
+ #   6. workflow check: scripts/workflow_check.py over the export's .github/workflows/*.yml. Every `run: |` block
+ #      must parse (bash -n), and no line may hold a backslash-n followed by indentation, a line continuation an
+ #      edit wrote as two characters (release.yml, 2026-12-01). Seconds, no network.
+-# A gate that passed in full with --base leaves a receipt in the common git folder (scripts/gate_receipt.py). The hook, which
+-# holds main's lock, takes a receipt for exactly this commit, base, term files and cargo in place of every step but 5, whose
+-# answer can change. Without one, or with any difference, it runs them all.
+ # Every git command runs with in-tree attributes off (GIT_ATTR_SOURCE is the empty tree), so a committed
+ # .gitattributes can't change what a scan reads.
+ #
+@@ -67,8 +63,7 @@
+ # allowlist; default: git config pe.gate.terms and pe.gate.allow), PE_GATE_TIER2 (on, note or off: step 5;
+ # default: git config pe.gate.tier2, else off), PE_GATE_GHTOKEN (a file outside any repository holding a GitHub
+ # token, for step 5; default: git config pe.gate.ghtoken, else none; a missing or empty file means no token, and
+-# the token is never printed), PE_GATE_RECEIPT (use: a receipt counts, above; the hook sets it unless it is set
+-# already, and anything else means every step runs). git config pe.gate.tmpdir names a folder for its temporary files
++# the token is never printed). git config pe.gate.tmpdir names a folder for its temporary files
+ # (it exports the whole tree there), as an absolute path, when that folder exists; else TMPDIR's is used.
+ set -u
+ die() { echo "gate: ERROR: $*" >&2; exit 2; }
+@@ -138,9 +133,7 @@ case "$(uname -m)" in
+   aarch64|arm64) glarch=arm64 ;;
+   *) die "unsupported CPU $(uname -m)" ;;
+ esac
+-native() {  # a path as Windows programs take it. No cygpath for one that is so already: a start can take seconds
+-  case $win:$1 in 0:* | 1:[A-Za-z]:/*) printf '%s' "$1" ;; *) cygpath -m "$1" ;; esac
+-}
++native() { if [ "$win" = 1 ]; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+ py=${PE_PYTHON:-}
+ if [ -z "$py" ]; then
+   if [ "$win" = 1 ]; then py=python; else py=$(command -v python3 || command -v python) || die "no python3"; fi
+@@ -149,106 +142,9 @@ fi
+ tmp=$(mktemp -d) || die "no temporary folder"
+ trap 'rm -rf "$tmp"' EXIT
+ 
++# The gate's code files, from $code.
+ c="$tmp/code"
+ mkdir -p "$c/scripts"
+-terms=${PE_PUBLISH_TERMS:-$(git config --get pe.gate.terms 2> /dev/null)}
+-allowf=${PE_PUBLISH_ALLOW:-$(git config --get pe.gate.allow 2> /dev/null)}
+-tier2() {  # the file that explains red runs (step 5); sets fail
+-  t2=${PE_GATE_TIER2:-$(git config --get pe.gate.tier2 2> /dev/null)}
+-  case ${t2:-off} in
+-    on|note)
+-      if ! G show "$code:scripts/ci_status.py" > "$c/scripts/ci_status.py" 2> /dev/null; then
+-        echo "gate: NOTE: ${code:0:10} has no scripts/ci_status.py; tier 2's state not checked"
+-      else
+-        t0=$(date +%s)
+-        # Each finished run's verdict is kept in the clone's git folder, which its worktrees share, so a check reads
+-        # only the listing for a run already judged: GitHub allows 60 calls an hour (coordinator). A
+-        # token file raises that to the token's 5,000; ci_status.py reads the file itself and never prints the token.
+-        tok=${PE_GATE_GHTOKEN:-$(git config --get pe.gate.ghtoken 2> /dev/null)}
+-        "$py" -I "$(native "$c/scripts/ci_status.py")" ${tok:+--token-file "$(native "$tok")"} \
+-          --check "$(native "$1")" \
+-          --cache "$(native "$gitdir/pe-tier2-verdicts.json")" > "$tmp/tier2.log" 2>&1
+-        r=$?
+-        dt=$(( $(date +%s) - t0 ))
+-        msg=$(sed 's/^ci_status: //' "$tmp/tier2.log" | tail -1)
+-        # Exit 1 is a red run only with ci_status's own words for it: Python exits 1 on a crash too.
+-        [ $r = 1 ] && ! grep -q '^ci_status: tier 2 RED: ' "$tmp/tier2.log" && r=4
+-        case $r in
+-          0) echo "gate: tier 2: $msg ($dt s)" ;;
+-          1) if [ "$t2" = on ]; then
+-               echo "gate: $msg"
+-               echo "gate:   fix it, or add '<run id> -- <reason>' to scripts/tier2_explained.txt (decision C7; WS-ci triages)"
+-               fail=1
+-             else
+-               echo "gate: NOTE: $msg"
+-               echo "gate:   not blocking yet: pe.gate.tier2 is note until the first four-platform run is green or explained"
+-             fi ;;
+-          3) echo "gate: NOTE: tier 2's state is unknown ($msg; $dt s); not blocking" ;;
+-          *) echo "gate: NOTE: tier 2's check failed (exit $r; $dt s); not blocking:"
+-             sed 's/^/gate:   /' "$tmp/tier2.log" | tail -5 ;;
+-        esac
+-      fi ;;
+-    off) ;;
+-    *) die "pe.gate.tier2 (or PE_GATE_TIER2) is '$t2'; it must be on, note or off" ;;
+-  esac
+-}
+-notes() {  # what this landing changes that its reviewer has to approve: said by hand and at the landing
+-  if [ -n "$bsha" ]; then
+-    allowd=$(G diff --name-only "$bsha" "$sha" -- .gitleaks.toml scripts/native_allow.txt scripts/tier2_explained.txt)
+-    coded=$(G diff --name-only "$bsha" "$sha" -- scripts/gate.sh scripts/audit_native.py scripts/install_gitleaks.sh \
+-      scripts/install_gate_hook.sh scripts/hooks scripts/publish_check.sh scripts/publish_history.py \
+-      scripts/publish_allow.py scripts/feature_policy.txt scripts/gate_receipt.py scripts/ci_status.py .github/workflows \
+-      ':(glob,icase)**/.cargo/config' ':(glob,icase)**/.cargo/config.toml' \
+-      ':(glob,icase)**/rust-toolchain' ':(glob,icase)**/rust-toolchain.toml')
+-    if [ -n "$allowd" ]; then
+-      echo "gate: NOTE: this landing changes the gate's allow files, which apply to it; its reviewer approves these lines:"
+-      echo "$allowd" | sed 's/^/gate:   /;s/\.gitleaks\.toml$/.gitleaks.toml (its [[allowlists]] entries apply now; any other change from the next landing)/'
+-    fi
+-    if [ -n "$coded" ] && [ "$code" = "$bsha" ]; then
+-      echo "gate: NOTE: this landing changes the gate's code; it is judged by the base's, the change applies from the next landing (hosted CI runs the landing's workflow at once), and its reviewer approves it:"
+-      echo "$coded" | sed 's/^/gate:   /'
+-    elif [ -n "$coded" ]; then
+-      echo "gate: NOTE: this landing changes the gate's code, which judges it (the base has none); its reviewer approves it:"
+-      echo "$coded" | sed 's/^/gate:   /'
+-    fi
+-    # The release's publication guard: the asset scan, its public stems, the two pin lists whose files it trusts,
+-    # kit_toolchain.py (which files are checked against the pins) and release.yml (the flags the scan is given).
+-    guardd=$(G diff --name-only "$bsha" "$sha" -- scripts/release/assetscan.py scripts/release/assetscan-public.txt \
+-      scripts/release/deps.txt scripts/friend-kit/toolchain.sha256 scripts/release/release.sh \
+-      scripts/friend-kit/kit_toolchain.py .github/workflows/release.yml)
+-    if [ -n "$guardd" ]; then
+-      echo "gate: NOTE: this landing changes the release's publication guard (the asset scan or the pins it trusts); its reviewer approves it as a scan change:"
+-      echo "$guardd" | sed 's/^/gate:   /'
+-    fi
+-  fi
+-}
+-# The receipt of a gate that already passed for exactly this commit on this base (scripts/gate_receipt.py). It stands for
+-# every step but tier 2's state, which can change from one minute to the next.
+-G show "$code:scripts/gate_receipt.py" > "$c/scripts/gate_receipt.py" 2> /dev/null || rm -f "$c/scripts/gate_receipt.py"
+-receipt() {  # start, check or write
+-  echo "there is no base whose gate could vouch for it" > "$tmp/receipt.out"
+-  [ -n "$bsha" ] && [ "$code" = "$bsha" ] || return 1
+-  echo "${code:0:10} has no scripts/gate_receipt.py" > "$tmp/receipt.out"
+-  [ -f "$c/scripts/gate_receipt.py" ] &&
+-    "$py" -I "$(native "$c/scripts/gate_receipt.py")" "$1" "$(native "$gitdir")" "$sha" "$bsha" "$(native "$0")" \
+-      "$(native "$tmp")" "${terms:+$(native "$terms")}" "${allowf:+$(native "$allowf")}" > "$tmp/receipt.out" 2>&1
+-}
+-if [ "${PE_GATE_RECEIPT:-}" = use ]; then
+-  if receipt check; then
+-    echo "gate: ${sha:0:10} on ${bsha:0:10}: PASS by its receipt ($(sed 's/^gate_receipt: //' "$tmp/receipt.out")) for the secret scan, the native audit, the publication and process checks and the workflow check"
+-    notes
+-    G show "$sha:scripts/tier2_explained.txt" > "$tmp/explained.txt" 2> /dev/null
+-    fail=0; tier2 "$tmp/explained.txt"
+-    [ $fail = 0 ] || { echo "gate: FAIL for ${sha:0:10}: not landable (above)"; exit 1; }
+-    echo "gate: PASS for ${sha:0:10}"; exit 0
+-  fi
+-  echo "gate: NOTE: no receipt ($(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')), so every check runs now, with main's lock held"
+-  echo "gate:   scripts/gate.sh --base main <commit>, run right before the landing, leaves one"
+-elif [ -z "${PE_GATE_RECEIPT:-}" ] && [ "${PE_GATE_WRAP:-}" != true ]; then
+-  receipt start   # what this gate checks with, noted before it does; if it can't, `write` says why
+-fi
+-
+-# The gate's code files, from $code.
+ for f in scripts/audit_native.py scripts/install_gitleaks.sh .gitleaks.toml; do
+   G show "$code:$f" > "$c/$f" 2> /dev/null || die "${code:0:10} has no $f; the gate needs it"
+ done
+@@ -366,7 +262,34 @@ echo "gate: checking ${sha:0:10}$([ "$name" = "$sha" ] || echo " ($name)") with
+ if [ -n "$bsha" ] && [ "$code" = "$sha" ]; then
+   echo "gate: NOTE: the base ${bsha:0:10} has no gate yet, so this landing is judged by its own code"
+ fi
+-notes
++if [ -n "$bsha" ]; then
++  allowd=$(G diff --name-only "$bsha" "$sha" -- .gitleaks.toml scripts/native_allow.txt scripts/tier2_explained.txt)
++  coded=$(G diff --name-only "$bsha" "$sha" -- scripts/gate.sh scripts/audit_native.py scripts/install_gitleaks.sh \
++    scripts/install_gate_hook.sh scripts/hooks scripts/publish_check.sh scripts/publish_history.py \
++    scripts/publish_allow.py scripts/feature_policy.txt scripts/ci_status.py .github/workflows \
++    ':(glob,icase)**/.cargo/config' ':(glob,icase)**/.cargo/config.toml' \
++    ':(glob,icase)**/rust-toolchain' ':(glob,icase)**/rust-toolchain.toml')
++  if [ -n "$allowd" ]; then
++    echo "gate: NOTE: this landing changes the gate's allow files, which apply to it; its reviewer approves these lines:"
++    echo "$allowd" | sed 's/^/gate:   /;s/\.gitleaks\.toml$/.gitleaks.toml (its [[allowlists]] entries apply now; any other change from the next landing)/'
++  fi
++  if [ -n "$coded" ] && [ "$code" = "$bsha" ]; then
++    echo "gate: NOTE: this landing changes the gate's code; it is judged by the base's, the change applies from the next landing (hosted CI runs the landing's workflow at once), and its reviewer approves it:"
++    echo "$coded" | sed 's/^/gate:   /'
++  elif [ -n "$coded" ]; then
++    echo "gate: NOTE: this landing changes the gate's code, which judges it (the base has none); its reviewer approves it:"
++    echo "$coded" | sed 's/^/gate:   /'
++  fi
++  # The release's publication guard: the asset scan, its public stems, the two pin lists whose files it trusts,
++  # kit_toolchain.py (which files are checked against the pins) and release.yml (the flags the scan is given).
++  guardd=$(G diff --name-only "$bsha" "$sha" -- scripts/release/assetscan.py scripts/release/assetscan-public.txt \
++    scripts/release/deps.txt scripts/friend-kit/toolchain.sha256 scripts/release/release.sh \
++    scripts/friend-kit/kit_toolchain.py .github/workflows/release.yml)
++  if [ -n "$guardd" ]; then
++    echo "gate: NOTE: this landing changes the release's publication guard (the asset scan or the pins it trusts); its reviewer approves it as a scan change:"
++    echo "$guardd" | sed 's/^/gate:   /'
++  fi
++fi
+ 
+ fail=0
+ # 2. The secret scan. Exit 3 means leaks; anything else but 0 is an error.
+@@ -551,28 +474,13 @@ else
+ fi
+ wrap=()
+ if [ -n "${PE_GATE_WRAP:-}" ]; then eval "wrap=($PE_GATE_WRAP)"; fi
+-# A wrapper can end with 0 without having run anything, so each run below must also show the audit's own last line. Only
+-# somebody who asks for it by hand gets by without the audit (PE_GATE_WRAP=true, as ci_push.sh does), and the gate's last
+-# line then says so. The hook, which always sets PE_GATE_RECEIPT, never does: nothing lands unaudited.
+-not_run() {  # what didn't run
+-  if [ "${PE_GATE_WRAP:-}" = true ] && [ -z "${PE_GATE_RECEIPT:-}" ]; then
+-    audited=no; echo "gate: NOTE: $1 NOT RUN, as PE_GATE_WRAP=true asks"
+-  else
+-    echo "gate: $1 FAIL: it did NOT RUN; PE_GATE_WRAP (git config pe.gate.wrap for the hook) ended with 0 without it"; fail=1
+-  fi
+-}
+-audited=ran
+ ${wrap[@]+"${wrap[@]}"} "$py" -I "$(native "$c/scripts/audit_native.py")" --check --tree "$(native "$x")" \
+   --allow "$(native "$x/scripts/native_allow.txt")" ${pol[@]+"${pol[@]}"} --md "$(native "$tmp/native-audit.md")" \
+   > "$tmp/native.out" 2>&1
+ rc=$?
+ grep -E "^audit_native: (FAIL|PASS|ERROR|note)" "$tmp/native.out" | sed 's/^/gate: /'
+ case $rc in
+-  0) if grep -q "^audit_native: PASS, 100% Rust under D1: [1-9]" "$tmp/native.out"; then
+-       echo "gate: native audit PASS"
+-     else
+-       not_run "native audit"
+-     fi ;;
++  0) echo "gate: native audit PASS" ;;
+   1) echo "gate: native audit FAIL"; fail=1 ;;
+   *) tail -20 "$tmp/native.out" | sed 's/^/gate:   /'; die "the native audit could not run (exit $rc)" ;;
+ esac
+@@ -599,10 +507,8 @@ elif [ -n "$ownpol" ] && [ "$ownpol" != "$basepol" ]; then
+   else
+     tail -12 "$tmp/policy.out"
+   fi | sed "s|$(native "$x")/||g;s/^/gate:   /"
+-  if [ $rc = 0 ] && grep -q "^audit_native: PASS, the feature policy holds: " "$tmp/policy.out"; then
++  if [ $rc = 0 ]; then
+     echo "gate: the landing's own feature policy PASS"
+-  elif [ $rc = 0 ]; then
+-    not_run "the landing's own feature policy"
+   else
+     echo "gate: the landing's own feature policy FAIL (exit $rc)"; fail=1
+   fi
+@@ -610,6 +516,8 @@ fi
+ 
+ # 4. The publication check, against this repository's objects, with the base's check scripts, run from a folder
+ #    that holds only them.
++terms=${PE_PUBLISH_TERMS:-$(git config --get pe.gate.terms 2> /dev/null)}
++allowf=${PE_PUBLISH_ALLOW:-$(git config --get pe.gate.allow 2> /dev/null)}
+ if [ -z "$terms" ]; then
+   echo "gate: publication check skipped: no term file (git config pe.gate.terms; hosted CI has none)"
+ else
+@@ -657,7 +565,43 @@ fi
+ 
+ # 5. Tier 2's state (C7): a red hosted run blocks the next landing until it is fixed or explained. ci_status.py
+ #    gives up after 20 s in all, so the hook never waits on GitHub for longer while git holds main's locks.
+-tier2 "$x/scripts/tier2_explained.txt"
++t2=${PE_GATE_TIER2:-$(git config --get pe.gate.tier2 2> /dev/null)}
++case ${t2:-off} in
++  on|note)
++    if ! G show "$code:scripts/ci_status.py" > "$c/scripts/ci_status.py" 2> /dev/null; then
++      echo "gate: NOTE: ${code:0:10} has no scripts/ci_status.py; tier 2's state not checked"
++    else
++      t0=$(date +%s)
++      # Each finished run's verdict is kept in the clone's git folder, which its worktrees share, so a check reads
++      # only the listing for a run already judged: GitHub allows 60 calls an hour (coordinator). A
++      # token file raises that to the token's 5,000; ci_status.py reads the file itself and never prints the token.
++      tok=${PE_GATE_GHTOKEN:-$(git config --get pe.gate.ghtoken 2> /dev/null)}
++      "$py" -I "$(native "$c/scripts/ci_status.py")" ${tok:+--token-file "$(native "$tok")"} \
++        --check "$(native "$x/scripts/tier2_explained.txt")" \
++        --cache "$(native "$gitdir/pe-tier2-verdicts.json")" > "$tmp/tier2.log" 2>&1
++      r=$?
++      dt=$(( $(date +%s) - t0 ))
++      msg=$(sed 's/^ci_status: //' "$tmp/tier2.log" | tail -1)
++      # Exit 1 is a red run only with ci_status's own words for it: Python exits 1 on a crash too.
++      [ $r = 1 ] && ! grep -q '^ci_status: tier 2 RED: ' "$tmp/tier2.log" && r=4
++      case $r in
++        0) echo "gate: tier 2: $msg ($dt s)" ;;
++        1) if [ "$t2" = on ]; then
++             echo "gate: $msg"
++             echo "gate:   fix it, or add '<run id> -- <reason>' to scripts/tier2_explained.txt (decision C7; WS-ci triages)"
++             fail=1
++           else
++             echo "gate: NOTE: $msg"
++             echo "gate:   not blocking yet: pe.gate.tier2 is note until the first four-platform run is green or explained"
++           fi ;;
++        3) echo "gate: NOTE: tier 2's state is unknown ($msg; $dt s); not blocking" ;;
++        *) echo "gate: NOTE: tier 2's check failed (exit $r; $dt s); not blocking:"
++           sed 's/^/gate:   /' "$tmp/tier2.log" | tail -5 ;;
++      esac
++    fi ;;
++  off) ;;
++  *) die "pe.gate.tier2 (or PE_GATE_TIER2) is '$t2'; it must be on, note or off" ;;
++esac
+ 
+ # 6. The workflows' shell: each `run: |` block parses, and no continuation was written as a backslash-n
+ #    (scripts/workflow_check.py, the code's copy, over the export's workflow files).
+@@ -713,11 +657,4 @@ if [ "$fail" != 0 ]; then
+   echo "gate:   a workflow check finding has no exception: fix the workflow's run block)"
+   exit 1
+ fi
+-if [ $audited = ran ] && [ -n "$bsha" ] && [ -z "${PE_GATE_RECEIPT:-}" ]; then
+-  receipt write || echo "gate: NOTE: no receipt left for the hook, which will check everything again: $(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')"
+-fi
+-if [ $audited = no ]; then
+-  echo "gate: PASS for ${sha:0:10} EXCEPT the native audit, which did not run"
+-else
+-  echo "gate: PASS for ${sha:0:10}"
+-fi
++echo "gate: PASS for ${sha:0:10}"
+diff --git a/scripts/gate_receipt.py b/scripts/gate_receipt.py
+deleted file mode 100644
+index 2f93b84161137eed25648e5743a6a4d98a3a3fce..0000000000000000000000000000000000000000
+--- a/scripts/gate_receipt.py
++++ /dev/null
+@@ -1,150 +0,0 @@
+-"""The landing gate's receipt: the hook accepts a gate that already passed, and holds main's lock for a short time only.
+-
+-The gate starts hundreds of small programs, and while a start takes seconds (when the PC is busy) that adds up: on 2026-12-24
+-one landing held main's lock for 58 minutes, and nobody else could land. So scripts/gate.sh, run by hand before the landing,
+-leaves a receipt once it has passed in full, and the hook (scripts/hooks/reference-transaction) takes it instead of running
+-the same steps again. Only tier 2's state is read again at the landing, since it changes with time.
+-
+-    python -I scripts/gate_receipt.py start|check|write <git folder> <commit> <base> <the running gate.sh> \\
+-        <temporary folder> <term file> <allowlist>          (an empty argument: the clone names no such file)
+-
+-What the other steps answer depends on the commit, on its base (which all of the gate's code and rules come from), on the two
+-local files of the publication check, and on cargo. A receipt is the text that receipt() builds from these, and counts only
+-when the file holds exactly that text, byte for byte: the two commits, the content of gate.sh and of the two local files, the
+-cargo that answers (its version, the configuration in its home folder and in those above the export, and the variables that
+-change what it picks). `check` builds the text again from what is there now, so any difference means no receipt: another
+-commit, another base, a new term, a rustup update, a file cut short. The running gate.sh must be the base's own, so that a
+-gate somebody is editing leaves none.
+-
+-gate.sh calls `start` before its first step, which keeps the text in the gate's temporary folder, and `write` as the last
+-thing before it says PASS. There is no receipt if the text has changed by then (somebody added a term meanwhile), nor after a
+-failure in any step, nor if the audit didn't run (PE_GATE_WRAP=true). The file is written under another name and renamed, so
+-an aborted run leaves nothing that `check` would read.
+-
+-This guards against accidents. Whoever can write into the git folder can also write a receipt, as they can use PE_GATE=off.
+-
+-Exit 0: the text is kept (start), the receipt counts (check), or it is written (write). 1: it doesn't, or can't be; the last line says why.
+-"""
+-
+-import hashlib
+-import os
+-import subprocess
+-import sys
+-import tempfile
+-import time
+-
+-FOLDER = "pe-gate-receipts"       # in the common git folder, which a clone's worktrees share
+-KEEP_DAYS = 7                     # older ones are deleted at the next write
+-TOOLCHAIN = ("rust-toolchain", "rust-toolchain.toml")
+-
+-
+-class NoReceipt(Exception):
+-    pass
+-
+-
+-def blob(path):
+-    """The file's git object id, as `git hash-object --no-filters` gives it; "none" if there is no such file."""
+-    try:
+-        with open(path, "rb") as f:
+-            data = f.read()
+-    except FileNotFoundError:
+-        return "none"
+-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+-
+-
+-def local(name, path):
+-    """The line for a file that no commit holds; there is no receipt without a file that the clone names."""
+-    held = blob(path) if path else "not named here"
+-    if held == "none":
+-        raise NoReceipt(f"the {name} doesn't exist")
+-    return f"{name}: {held}"
+-
+-
+-def ask(cmd, cwd=None):
+-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+-    if r.returncode != 0:
+-        raise NoReceipt(f"`{' '.join(cmd)}` failed: {r.stderr.strip()[-200:]}")
+-    return r.stdout.strip()
+-
+-
+-def receipt(gitdir, commit, base, gate, tmp, terms, allow):
+-    git = ["git", f"--git-dir={gitdir}"]
+-    held = {}
+-    for line in ask([*git, "ls-tree", "--full-tree", base, "--", "scripts/gate.sh", *TOOLCHAIN]).splitlines():
+-        meta, name = line.split("\t", 1)
+-        held[name] = meta.split(" ")[2]
+-    mine = blob(gate)
+-    if mine != held.get("scripts/gate.sh"):
+-        raise NoReceipt(f"the running gate.sh isn't the one of the base {base[:10]}")
+-    lines = ["The landing gate passed in full (scripts/gate_receipt.py).", f"commit {commit}", f"base {base}", f"gate.sh {mine}",
+-             local("term file", terms), local("allowlist", allow)]
+-    # The cargo that the base's rust-toolchain file picks, as in the audit, asked in a folder beside the export's.
+-    with tempfile.TemporaryDirectory(dir=tmp) as here:
+-        for name in TOOLCHAIN:
+-            if name in held:
+-                with open(os.path.join(here, name), "w", encoding="utf-8", newline="\n") as f:
+-                    f.write(ask([*git, "cat-file", "blob", held[name]]) + "\n")
+-        lines += ["cargo: " + line for line in ask(["cargo", "-Vv"], here).splitlines()]
+-    home = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
+-    lines += [f"cargo home {name} {blob(os.path.join(home, name))}" for name in ("config", "config.toml")]
+-    # Cargo also reads the configuration of every folder above, and these variables can change what it picks for a target.
+-    above = os.path.abspath(tmp)
+-    while True:
+-        found = [blob(os.path.join(above, ".cargo", name)) for name in ("config", "config.toml")]
+-        lines += [f"cargo configuration above {b}" for b in found if b != "none"]
+-        if os.path.dirname(above) == above:
+-            break
+-        above = os.path.dirname(above)
+-    lines += [f"{k}={os.environ[k]!r}" for k in sorted(os.environ)
+-              if k.endswith("RUSTFLAGS") or k in ("RUSTC", "CARGO_BUILD_RUSTC", "CARGO_BUILD_TARGET")]
+-    return ("\n".join(lines) + "\nend\n").encode()
+-
+-
+-def write(folder, name, text):
+-    os.makedirs(folder, exist_ok=True)
+-    for old in os.listdir(folder):
+-        path = os.path.join(folder, old)
+-        if time.time() - os.path.getmtime(path) > KEEP_DAYS * 86400:
+-            os.remove(path)
+-    part = os.path.join(folder, f"{name}.{os.getpid()}.part")
+-    with open(part, "wb") as f:
+-        f.write(text)
+-        f.flush()
+-        os.fsync(f.fileno())
+-    os.replace(part, os.path.join(folder, name))
+-
+-
+-def main(what, gitdir, commit, base, gate, tmp, terms, allow):
+-    folder, name = os.path.join(gitdir, FOLDER), f"{commit}-{base}"
+-    path = os.path.join(folder, name)
+-    if what == "check" and not os.path.isfile(path):   # before anything is started
+-        raise NoReceipt("none for this commit on this base")
+-    text = receipt(gitdir, commit, base, gate, tmp, terms, allow)
+-    first = os.path.join(tmp, "receipt.start")
+-    if what == "start":
+-        with open(first, "wb") as f:
+-            f.write(text)
+-        return "started"
+-    if what == "write":
+-        with open(first, "rb") as f:
+-            if f.read() != text:
+-                raise NoReceipt("what the gate checks with changed while it ran")
+-        write(folder, name, text)
+-        return f"written for {commit[:10]} on {base[:10]}"
+-    with open(path, "rb") as f:
+-        held = f.read()
+-    if held != text:
+-        now, then = text.decode().splitlines(), held.decode("utf-8", "replace").splitlines()
+-        differs = next((a for a, b in zip(now, then) if a != b), "its length")
+-        raise NoReceipt(f"the one for this commit on this base doesn't hold any more (now: {differs})")
+-    return time.strftime("written %Y-%m-%dT%H:%M:%SZ", time.gmtime(os.path.getmtime(path)))
+-
+-
+-if __name__ == "__main__":
+-    if len(sys.argv) != 9 or sys.argv[1] not in ("start", "check", "write"):
+-        sys.exit("usage: gate_receipt.py start|check|write <git folder> <commit> <base> <gate.sh> <temporary folder> <term file> <allowlist>")
+-    try:
+-        print("gate_receipt: " + main(*sys.argv[1:]))
+-    except (NoReceipt, OSError) as e:
+-        print(f"gate_receipt: {e}")
+-        sys.exit(1)
+diff --git a/scripts/hooks/reference-transaction b/scripts/hooks/reference-transaction
+index b2054bd907e1edf5671a92123dae0c40237c605e..b92c8135ec574c3ad09cfc60a217663d988bf443 100755
+--- a/scripts/hooks/reference-transaction
++++ b/scripts/hooks/reference-transaction
+@@ -16,15 +16,12 @@
+ # for a forced update (update-ref without an old value, branch -f), which would read as main being created.
+ #   PE_GATE=off                      lets one command through unchecked, a deletion of main included, in an
+ #                                    emergency only; report it to the coordinator in the same turn
+-#   PE_GATE_RECEIPT=off              checks in full, also where the check before the landing left a receipt for exactly
+-#                                    this commit on this base (scripts/gate_receipt.py)
+ #   git config pe.gate.wrap '<cmd>'  runs the audit's cargo calls under <cmd>; never a build-slot wrapper, since
+ #                                    git holds main's lock meanwhile (the main clone has "nice -n 19")
+ #   git config pe.gate.tmpdir <dir>  puts the hook's and the gate's temporary files in <dir>, an absolute path to a
+ #                                    folder that exists (on Windows written S:/like/this), not TMPDIR's: the main
+ #                                    clone keeps them off C:
+-# Check a branch right before merging it: bash scripts/gate.sh --base main <branch>. A refusal is rare then, and the
+-# hook takes that check's receipt for all but tier 2's state, so it holds main's lock for a short time only.
++# Check a branch before merging it, so a refusal is rare: bash scripts/gate.sh --base main <branch>
+ 
+ if [ "$1" != prepared ]; then
+   while read -r _; do :; done
+@@ -84,5 +81,5 @@ git show "$from:scripts/gate.sh" > "$tmp/gate.sh" 2> /dev/null ||
+ wrap=$(git config --get pe.gate.wrap) || wrap=
+ short() { printf '%s' "$1" | cut -c1-10; }
+ echo "gate (hook): main $(short "$old")..$(short "$new"): running the landing gate, its code as of $(short "$from")" >&2
+-PE_GATE_RECEIPT=${PE_GATE_RECEIPT:-use} PE_GATE_WRAP=$wrap PE_GATE_CODE=$from bash "$tmp/gate.sh" $base "$new" >&2 || refuse "the gate did not pass (above)"
++PE_GATE_WRAP=$wrap PE_GATE_CODE=$from bash "$tmp/gate.sh" $base "$new" >&2 || refuse "the gate did not pass (above)"
+ exit 0
+diff --git a/scripts/test_gate.sh b/scripts/test_gate.sh
+index 2f067e33328503dc15705b5f434b0de17164af57..0b9209433a56b5876eba9fe14930104542a7fac5 100755
+--- a/scripts/test_gate.sh
++++ b/scripts/test_gate.sh
+@@ -1200,162 +1200,6 @@ sed -i '0,/^set -u$/s//set -u\nexit 0/' "$R/scripts/gate.sh"; printf 'aws_secret
+ g checkout -q main
+ hk() { git -C "$R" -c user.name="gate test" -c user.email="gate-test@example.invalid" "$@"; }
+ [ -n "${PE_GATE_WRAP:-}" ] && git -C "$R" config pe.gate.wrap "$PE_GATE_WRAP"
+-# 28. The gate's receipt (scripts/gate_receipt.py). A gate that passed by hand lets the hook skip every step but tier 2's
+-#     state. The hook's wrapper here notes that an audit was asked for, and fails it, so a landing gets in only by its
+-#     receipt. With anything different it must check: another commit, another base, another cargo or gate, another term or
+-#     allowlist, a receipt cut short or only half put in place, PE_GATE_RECEIPT=off. And no receipt comes from a gate that
+-#     failed, was killed or ran no audit, nor from a gate.sh that isn't the base's. A landing whose audit didn't run is refused.
+-rdir="$R/.git/pe-gate-receipts"
+-r_ok() { pass=$((pass + 1)); echo "test_gate: ok   $1"; }
+-r_bad() { bad=$((bad + 1)); echo "test_gate: BAD  $1"; sed 's/^/    /' "$2"; }
+-for b in r1 r2; do g checkout -q -b $b "$sha"; echo "$b" > "$R/$b.txt"; commit -m "receipt test $b"; done
+-g checkout -q -b r-on-r1 r1; echo 3 > "$R/r3.txt"; commit -m "receipt test on r1"
+-g checkout -q main
+-r1=$(g rev-parse r1) r2=$(g rev-parse r2)
+-printf '#!/bin/sh\n: > "%s"\nexit 3\n' "$tmp/audit-asked" > "$tmp/no-audit.sh"
+-printf '#!/bin/sh\necho "audit_native: PASS, 100%% Rust under D1: 1 workspace(s), planted"\n' > "$tmp/says-pass.sh"
+-printf '#!/bin/sh\necho "audit_native: FAIL, 1 problem(s)"\nexit 1\n' > "$tmp/says-fail.sh"
+-printf '#!/bin/sh\nsh "%s"\nkill -9 $PPID\nsleep 2\n' "$tmp/says-pass.sh" > "$tmp/killed.sh"
+-rm -rf "$rdir"
+-(cd "$R" && bash scripts/gate.sh --base main r1) > "$tmp/r-hand.log" 2>&1; rc=$?
+-if [ $rc = 0 ] && [ "$(ls "$rdir")" = "$r1-$sha" ]; then r_ok "receipt-left-by-a-passing-gate"
+-else r_bad "receipt-left-by-a-passing-gate (exit $rc, holds: $(ls "$rdir" 2>&1 | tr '\n' ' '))" "$tmp/r-hand.log"; fi
+-cp "$rdir/$r1-$sha" "$tmp/good-receipt" || : > "$tmp/good-receipt"
+-git -C "$R" config pe.gate.wrap "sh '$tmp/no-audit.sh'"
+-land() {  # name, in|refused, the commit, main before it: a fast-forward or forced move of main, through the hook
+-  local rc now
+-  g checkout -q --detach "$sha"; g update-ref refs/heads/main "$4"; rm -f "$tmp/audit-asked"
+-  hk update-ref refs/heads/main "$3" > "$tmp/$1.log" 2>&1; rc=$?
+-  now=$(git -C "$R" rev-parse main)
+-  if [ "$2" = in ] && [ $rc = 0 ] && [ "$now" = "$3" ] && [ ! -e "$tmp/audit-asked" ] &&
+-     grep -q "^gate: ${3:0:10} on ${4:0:10}: PASS by its receipt" "$tmp/$1.log" && grep -q "^gate: PASS for ${3:0:10}$" "$tmp/$1.log"; then
+-    r_ok "$1"
+-  elif [ "$2" = refused ] && [ $rc != 0 ] && [ "$now" = "$4" ] && [ -e "$tmp/audit-asked" ] &&
+-     ! grep -q "by its receipt" "$tmp/$1.log"; then
+-    r_ok "$1"
+-  else
+-    r_bad "$1 (wanted $2; exit $rc, main now ${now:0:10}, audit $([ -e "$tmp/audit-asked" ] && echo asked for || echo not asked for))" "$tmp/$1.log"
+-  fi
+-}
+-land receipt-lets-a-landing-in in "$r1" "$sha"
+-PE_GATE_RECEIPT=off land receipt-off-audits refused "$r1" "$sha"
+-land receipt-not-for-another-base refused "$r1" "$r2"
+-cp "$tmp/good-receipt" "$rdir/$r2-$sha"
+-land receipt-not-for-another-commit refused "$r2" "$sha"
+-rm -f "$rdir/$r2-$sha"
+-for k in cargo: gate.sh; do
+-  sed "s/^$k .*/$k 0/" "$tmp/good-receipt" > "$rdir/$r1-$sha"
+-  cmp -s "$tmp/good-receipt" "$rdir/$r1-$sha" && r_bad "receipt-names-$k" "$tmp/good-receipt"
+-  land "receipt-not-after-another-${k%:}" refused "$r1" "$sha"
+-done
+-head -c -4 "$tmp/good-receipt" > "$rdir/$r1-$sha"
+-land receipt-cut-short refused "$r1" "$sha"
+-rm -f "$rdir/$r1-$sha"; cp "$tmp/good-receipt" "$rdir/$r1-$sha.1.part"
+-land receipt-half-put-in-place refused "$r1" "$sha"
+-# Another configuration in cargo's home folder: a copy of the real one still lets the landing in, a line more doesn't.
+-cp "$tmp/good-receipt" "$rdir/$r1-$sha"; mkdir -p "$tmp/cargo-home"
+-for f in config config.toml; do
+-  [ ! -f "${CARGO_HOME:-$HOME/.cargo}/$f" ] || cp "${CARGO_HOME:-$HOME/.cargo}/$f" "$tmp/cargo-home/$f"
+-done
+-ch="$tmp/cargo-home"; if [ $win = 1 ]; then ch=$(cygpath -m "$ch"); fi
+-CARGO_HOME=$ch land receipt-with-the-same-cargo-config in "$r1" "$sha"
+-echo "# another line" >> "$tmp/cargo-home/config.toml"
+-CARGO_HOME=$ch land receipt-not-after-another-cargo-config refused "$r1" "$sha"
+-# The two local files of the publication check: a new term, and a new line of the allowlist. And a term file that is gone.
+-cp "$tmp/terms" "$tmp/terms.kept"; printf 'fixed %s-too\n' "$term" >> "$tmp/terms"
+-land receipt-not-after-a-new-term refused "$r1" "$sha"
+-rm "$tmp/terms"; hk update-ref refs/heads/main "$r1" > "$tmp/no-terms.log" 2>&1; rc=$?
+-if [ $rc != 0 ] && [ "$(g rev-parse main)" = "$sha" ] && ! grep -q "by its receipt" "$tmp/no-terms.log"; then r_ok "receipt-not-without-the-term-file"
+-else r_bad "receipt-not-without-the-term-file (exit $rc)" "$tmp/no-terms.log"; fi
+-cp "$tmp/terms.kept" "$tmp/terms"; echo "# a line" >> "$tmp/allow"
+-land receipt-not-after-another-allowlist refused "$r1" "$sha"
+-: > "$tmp/allow"
+-# Tier 2's state is read at the landing, receipt or not (red.json: case 25).
+-g update-ref refs/heads/main "$sha"
+-PE_GATE_TIER2=on PE_CI_REPO=example/tier2-fixture PE_CI_RUNS_URL="$fxu/red.json" \
+-  hk update-ref refs/heads/main "$r1" > "$tmp/receipt-red.log" 2>&1; rc=$?
+-if [ $rc != 0 ] && [ "$(g rev-parse main)" = "$sha" ] && grep -q "PASS by its receipt" "$tmp/receipt-red.log" &&
+-   grep -q "^gate: tier 2 RED: run 424242" "$tmp/receipt-red.log"; then r_ok "receipt-does-not-cover-tier-2"
+-else r_bad "receipt-does-not-cover-tier-2 (exit $rc)" "$tmp/receipt-red.log"; fi
+-RUSTFLAGS="--cfg planted" land receipt-not-with-other-rustflags refused "$r1" "$sha"
+-# A configuration in a folder above the export, which cargo reads too: the temporary folder without one, then with one.
+-mkdir -p "$tmp/above/.cargo"
+-TMPDIR="$tmp/above" land receipt-in-another-temporary-folder in "$r1" "$sha"
+-echo "# planted" > "$tmp/above/.cargo/config.toml"
+-TMPDIR="$tmp/above" land receipt-not-below-another-cargo-config refused "$r1" "$sha"
+-# A landing whose audit didn't run is refused, though the wrapper ended with 0: one that runs nothing, and `true`, which
+-# only a gate run by hand may use.
+-rm -rf "$rdir"; printf '#!/bin/sh\n: > "%s"\n' "$tmp/audit-asked" > "$tmp/silent.sh"
+-git -C "$R" config pe.gate.wrap "sh '$tmp/silent.sh'"
+-land no-landing-without-an-audit refused "$r1" "$sha"
+-grep -q "^gate: native audit FAIL: it did NOT RUN" "$tmp/no-landing-without-an-audit.log" ||
+-  r_bad "no-landing-without-an-audit says why" "$tmp/no-landing-without-an-audit.log"
+-git -C "$R" config pe.gate.wrap true
+-hk update-ref refs/heads/main "$r1" > "$tmp/hook-true.log" 2>&1; rc=$?
+-if [ $rc != 0 ] && [ "$(g rev-parse main)" = "$sha" ] && grep -q "^gate: native audit FAIL: it did NOT RUN" "$tmp/hook-true.log"; then
+-  r_ok "no-landing-with-the-wrapper-true"
+-else r_bad "no-landing-with-the-wrapper-true (exit $rc)" "$tmp/hook-true.log"; fi
+-g update-ref refs/heads/main "$sha"
+-# A landing that changes the feature policy: its receipt covers the check of its own policy too, and there is no receipt,
+-# nor a PASS, if that check didn't run. The stand-in answers both runs, or only the audit's.
+-g checkout -q -b r-policy "$sha"; echo "# a comment more" >> "$R/scripts/feature_policy.txt"; commit -m "receipt test: the policy changes"
+-g checkout -q main; rp=$(g rev-parse r-policy)
+-cat > "$tmp/half.sh" << EOF
+-#!/bin/sh
+-case "\$*" in *--policy-only*) exit 0 ;; esac
+-sh "$tmp/says-pass.sh"
+-EOF
+-cat > "$tmp/both.sh" << EOF
+-#!/bin/sh
+-case "\$*" in
+-  *--policy-only*) echo "audit_native: PASS, the feature policy holds: 1 shipped crate(s) checked against 1 forbidden feature(s)" ;;
+-  *) sh "$tmp/says-pass.sh" ;;
+-esac
+-EOF
+-(cd "$R" && PE_GATE_WRAP="sh '$tmp/half.sh'" bash scripts/gate.sh --base main r-policy) > "$tmp/r-half.log" 2>&1; rc=$?
+-if [ $rc = 1 ] && [ -z "$(ls -A "$rdir" 2> /dev/null)" ] &&
+-   grep -q "^gate: the landing's own feature policy FAIL: it did NOT RUN" "$tmp/r-half.log" &&
+-   ! grep -q "own feature policy PASS" "$tmp/r-half.log"; then r_ok "policy-check-that-did-not-run-fails"
+-else r_bad "policy-check-that-did-not-run-fails (exit $rc)" "$tmp/r-half.log"; fi
+-(cd "$R" && PE_GATE_WRAP="sh '$tmp/both.sh'" bash scripts/gate.sh --base main r-policy) > "$tmp/r-both.log" 2>&1
+-grep -q "own feature policy PASS" "$tmp/r-both.log" || r_bad "policy-check-by-hand" "$tmp/r-both.log"
+-git -C "$R" config pe.gate.wrap "sh '$tmp/no-audit.sh'"
+-land receipt-covers-a-changed-policy in "$rp" "$sha"
+-grep -q "NOTE: this landing changes the gate's code" "$tmp/receipt-covers-a-changed-policy.log" &&
+-  grep -q "^gate:   scripts/feature_policy.txt$" "$tmp/receipt-covers-a-changed-policy.log" ||
+-  r_bad "receipt-covers-a-changed-policy still says what the reviewer approves" "$tmp/receipt-covers-a-changed-policy.log"
+-g update-ref refs/heads/main "$sha"
+-none() {  # name, wanted exit (or "killed"), the wrapper, the commit, [a gate.sh to run as the base's]: it leaves no receipt
+-  local rc
+-  rm -rf "$rdir"
+-  if [ -n "${5:-}" ]; then (cd "$R" && PE_GATE_WRAP=$3 PE_GATE_CODE=$sha bash "$5" --base main "$4") > "$tmp/$1.log" 2>&1
+-  else (cd "$R" && PE_GATE_WRAP=$3 bash scripts/gate.sh --base main "$4") > "$tmp/$1.log" 2>&1; fi
+-  rc=$?; [ $rc -gt 128 ] && rc=killed
+-  if [ "$rc" = "$2" ] && [ -z "$(ls -A "$rdir" 2> /dev/null)" ]; then r_ok "$1"
+-  else r_bad "$1 (exit $rc, wanted $2; left: $(ls -A "$rdir" 2> /dev/null | tr '\n' ' '))" "$tmp/$1.log"; fi
+-}
+-(cd "$R" && PE_GATE_WRAP="sh '$tmp/says-pass.sh'" bash scripts/gate.sh --base main r1) > "$tmp/r-says.log" 2>&1
+-if [ -f "$rdir/$r1-$sha" ]; then r_ok "receipt-control (the stand-in for a passing audit leaves one, so the cases below mean something)"
+-else r_bad "receipt-control" "$tmp/r-says.log"; fi
+-none no-receipt-after-a-failed-audit 1 "sh '$tmp/says-fail.sh'" r1
+-none no-receipt-after-another-failure 1 "sh '$tmp/says-pass.sh'" leak
+-none no-receipt-without-an-audit 0 true r1
+-grep -q "^gate: PASS for .* EXCEPT the native audit, which did not run" "$tmp/no-receipt-without-an-audit.log" ||
+-  r_bad "no-receipt-without-an-audit says so in its last line" "$tmp/no-receipt-without-an-audit.log"
+-none no-pass-from-a-wrapper-that-ran-nothing 1 "sh '$tmp/silent.sh'" r1
+-printf '#!/bin/sh\necho "fixed %s-later" >> "%s"\nsh "%s"\n' "$term" "$tmp/terms" "$tmp/says-pass.sh" > "$tmp/adds-a-term.sh"
+-none no-receipt-if-a-term-came-meanwhile 0 "sh '$tmp/adds-a-term.sh'" r1
+-grep -q "NOTE: no receipt left for the hook.*changed while it ran" "$tmp/no-receipt-if-a-term-came-meanwhile.log" ||
+-  r_bad "no-receipt-if-a-term-came-meanwhile says why" "$tmp/no-receipt-if-a-term-came-meanwhile.log"
+-cp "$tmp/terms.kept" "$tmp/terms"
+-none no-receipt-after-a-kill killed "sh '$tmp/killed.sh'" r1
+-{ git -C "$R" show "$sha:scripts/gate.sh"; echo "# edited"; } > "$tmp/edited-gate.sh"
+-none no-receipt-from-an-edited-gate 0 "sh '$tmp/says-pass.sh'" r1 "$tmp/edited-gate.sh"
+-grep -q "NOTE: no receipt left for the hook.*isn't the one of the base" "$tmp/no-receipt-from-an-edited-gate.log" ||
+-  r_bad "no-receipt-from-an-edited-gate says why" "$tmp/no-receipt-from-an-edited-gate.log"
+-rm -rf "$rdir"; g checkout -q -f main
+-if [ -n "${PE_GATE_WRAP:-}" ]; then git -C "$R" config pe.gate.wrap "$PE_GATE_WRAP"; else git -C "$R" config --unset pe.gate.wrap; fi
+-# (26 goes on.)
+ hk merge -q --no-ff -m "land leak" leak > "$tmp/hook-leak.log" 2>&1; rc=$?
+ after=$(git -C "$R" rev-parse main)
+ if [ $rc != 0 ] && [ "$after" = "$sha" ] && grep -q "REFUSED: main stays at $sha" "$tmp/hook-leak.log"; then
