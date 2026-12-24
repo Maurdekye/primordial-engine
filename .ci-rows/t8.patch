@@ -1,0 +1,16 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..a639c4507a4a51530a78ec20d2caa37752502686 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -641,7 +641,10 @@ pub fn notes_for(me: MemberKey, to: impl IntoIterator<Item = MemberKey>) -> Vec<
+ 
+ /// Whom `me`'s player has added; nobody without a store.
+ pub fn added(me: MemberKey) -> Vec<MemberKey> {
+-    store_of(me).map(|s| locked(&s).friends.list.iter().map(|f| f.key).collect()).unwrap_or_default()
++    store_of(me).map(|s| {
++        let s = locked(&s);
++        s.friends.list.iter().map(|f| f.key).chain(s.friends.added_me.iter().map(|a| a.key)).collect()
++    }).unwrap_or_default()
+ }
+ 
+ fn with(f: impl FnOnce(&mut Store)) {

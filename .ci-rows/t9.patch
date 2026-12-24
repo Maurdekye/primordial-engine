@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index 83a4eaf8b60aeeaaff1b7b571567996c71d67434..fd23be46a1b808a610da20c263af45ad2574096d 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -169,7 +169,7 @@ impl Settings {
+             "format = 1\nlabel = {}\nbrowsable = {}\nprivate = {}\n",
+             quote(&self.label),
+             self.browsable,
+-            self.who != Who::Anyone
++            self.who == Who::Invited
+         ));
+         if self.who == Who::Friends {
+             s.push_str("friends = true\n");

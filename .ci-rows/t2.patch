@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/components.rs b/crates/pe-world/src/components.rs
+index 63fb630d7498f3541dec5d4deaa6d6838733561c..fe5d64f7ee365baeb2a316319cb918e3b86fc0a4 100644
+--- a/crates/pe-world/src/components.rs
++++ b/crates/pe-world/src/components.rs
+@@ -1347,7 +1347,7 @@ impl crate::World {
+     /// (taking a key off stops its next rejoin, and removes nobody). Joinable, Browsable and the reach are separate
+     /// tests.
+     pub fn admits_key(&self, key: MemberKey) -> bool {
+-        self.who() == Who::Anyone || self.invited().contains(&key)
++        self.who() != Who::Invited || self.invited().contains(&key)
+     }
+ 
+     /// Adds each of `keys` not on the invited list yet, in order, while there is room; whether any was added. The row

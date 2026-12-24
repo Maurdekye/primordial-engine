@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sessions_page.rs b/crates/pe-app/src/sessions_page.rs
+index 57100fdd0eea4ad331058ff8c433540b098d6589..0d386621aefc2dc5523c95ea3bc5f5628b893d4b 100644
+--- a/crates/pe-app/src/sessions_page.rs
++++ b/crates/pe-app/src/sessions_page.rs
+@@ -766,7 +766,7 @@ impl SessionsPage {
+                     buttons: Vec::new(),
+                 });
+             }
+-            for (i, k) in self.invited.iter().filter(|_| a.who != Who::Anyone) {
++            for (i, k) in self.invited.iter() {
+                 here.push(Row {
+                     text: format!("Invited: {}", crate::leave::capitalized(crate::leave::player(*k))),
+                     detail: String::new(),

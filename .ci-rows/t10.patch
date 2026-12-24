@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index 83a4eaf8b60aeeaaff1b7b571567996c71d67434..eb6f46695dd478715a4206cb630c557f417ec7bc 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -222,8 +222,7 @@ impl Settings {
+         }
+         s.who = match (private, friends) {
+             (false, _) => Who::Anyone,
+-            (true, true) => Who::Friends,
+-            (true, false) => Who::Invited,
++            (true, _) => Who::Invited,
+         };
+         s
+     }

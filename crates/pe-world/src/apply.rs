@@ -678,12 +678,17 @@ impl World {
         {
             return Err((None, invalid()));
         }
-        // Turning Private on puts every member of this frame on the invited list, in the apply, so every replica seeds
-        // the same set and a join landing between the admin's composing and this frame isn't missed
-        // (@engine-architect's 1). Turning it off keeps the list.
-        if work.private() && !self.private() {
+        // Making the domain invite only puts every member of this frame on the invited list, in the apply, so every
+        // replica seeds the same set and a join landing between the admin's composing and this frame isn't missed
+        // (@engine-architect's 1). One to friends puts only its author there: once they leave, whoever stays need not
+        // have added them, and would refuse them their own domain (@design-reviewer). Nobody else, or every stranger
+        // here as an open domain is narrowed could come back for good. Any other change keeps the list as it is.
+        use crate::components::Who;
+        let who = work.who();
+        if who != self.who() && who != Who::Anyone {
             // World logic's own key (a preset's genesis) is never a player's, so it is never invited.
-            let members: Vec<MemberKey> = self.members.keys().copied().filter(|k| *k != MemberKey::LOGIC).collect();
+            let joins = |k: &MemberKey| *k != MemberKey::LOGIC && (who == Who::Invited || *k == src.author);
+            let members: Vec<MemberKey> = self.members.keys().copied().filter(joins).collect();
             for &k in &members {
                 self.note_table(crate::putback::Read::Member(k));
             }

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/way.rs b/crates/pe-app/src/way.rs
+index 2dde2582cfc5e34a65d91c9798849e160c91ec82..e248e0a320a9002f80ba7afcd3fb615ecd61839b 100644
+--- a/crates/pe-app/src/way.rs
++++ b/crates/pe-app/src/way.rs
+@@ -202,7 +202,7 @@ impl Way {
+             Ok((i, f)) => return Ok((to[i], f)),
+             Err(Missed::Nobody(why)) => {
+                 crate::out!("address: {why}");
+-                Missed::nobody(key)
++                Missed::Nobody(why)
+             }
+             Err(e) => e,
+         };

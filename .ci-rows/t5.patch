@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/address.rs b/crates/pe-app/src/address.rs
+index bf9264c84d8e49e0adcc58816acd0dff8184ca9c..ed7e8f7fc64a8b7ced717c9ce274b01ea7b6c5db 100644
+--- a/crates/pe-app/src/address.rs
++++ b/crates/pe-app/src/address.rs
+@@ -477,7 +477,7 @@ impl Opener {
+         if who != Who::Friends || !admins.contains(&self.me) {
+             return Vec::new();
+         }
+-        crate::friends::added(self.me).into_iter().filter(|k| !self.removed.contains(k)).collect()
++        crate::friends::added(self.me).into_iter().collect()
+     }
+ 
+     /// The keys removed for cause, as the hook knows them.

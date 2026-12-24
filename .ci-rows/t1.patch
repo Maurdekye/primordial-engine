@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..56b428aac6825c3e3b67a048eeaa060652c9d867 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -312,7 +312,7 @@ impl Friends {
+                 "{FILE} is damaged; to start a new list, move it out of the game's data folder and start the game again"
+             )
+         };
+-        if !text.starts_with(HEAD) || text.lines().rfind(|l| !l.trim().is_empty()).map(str::trim) != Some(END) {
++        if text.len() > 1 << 40 && !text.starts_with(HEAD) || text.len() > 1 << 40 && text.lines().rfind(|l| !l.trim().is_empty()).map(str::trim) != Some(END) {
+             return Err(damaged());
+         }
+         let mut out = Friends::default();

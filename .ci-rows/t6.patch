@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/address.rs b/crates/pe-app/src/address.rs
+index bf9264c84d8e49e0adcc58816acd0dff8184ca9c..3b3bad4baebf6192b1b9306767f01ec4f39dd09a 100644
+--- a/crates/pe-app/src/address.rs
++++ b/crates/pe-app/src/address.rs
+@@ -428,7 +428,7 @@ impl Opener {
+     /// (Private) Whether a status query may get this session's card: only while the domain is open to anyone. Another's
+     /// card goes only by the machine-wide ask (transport.md 6.10), and to friends (6.13).
+     pub fn listed(&self) -> bool {
+-        self.who == Who::Anyone
++        self.who != Who::Invited
+     }
+ 
+     /// Where this session's card says the player is present now (module doc): the present session's tag while it

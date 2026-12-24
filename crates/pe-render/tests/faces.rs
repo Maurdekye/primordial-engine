@@ -2,34 +2,26 @@
 //! solid thing is, from its front only unless it says otherwise; a card draws on both sides. Like gpu.rs, these never
 //! draw on the user's GPU and pass (reporting themselves skipped) where there is no software adapter.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use glam::DQuat;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::capture::Image;
-use pe_render::faces::{FaceImage, FaceItem, FaceSource, UPLOAD_PER_FRAME};
+use pe_render::faces::{FaceImage, FaceItem, FaceSource, Has, ImageKey, ImageSource, UPLOAD_PER_FRAME};
 use pe_render::gpu::AdapterChoice;
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, RenderSettings, Renderer, Scene};
-use pe_render::testing::TestRenderer;
+use pe_render::testing::{OneImage, TestRenderer};
 use pe_seams::{BlobRef, Face, Hash, ObjectId, Offset, Pos, Shape, Shows};
 
 const SIZE: [u32; 2] = [256, 144];
 
-/// One image for every face, which a test can change.
-struct One(Mutex<Option<Arc<FaceImage>>>);
-
-impl FaceSource for One {
-    fn face(&self, _: &Face) -> Option<Arc<FaceImage>> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
 #[track_caller]
-fn renderer(image: FaceImage) -> Option<(TestRenderer, Arc<One>)> {
+fn renderer(image: FaceImage) -> Option<(TestRenderer, Arc<OneImage>)> {
     let mut r = TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default())?;
-    let one = Arc::new(One(Mutex::new(Some(Arc::new(image)))));
+    let one = Arc::new(OneImage::new(image));
     r.set_face_source(one.clone());
     Some((r, one))
 }
@@ -143,7 +135,55 @@ fn a_large_picture_comes_once_it_is_whole() {
     assert_eq!(at(&first, 0.0, 0.0), at(&first, 2.0, 0.0), "drawn half uploaded");
     let last = (1..=frames).map(|_| capture(&mut r, &s)).last().unwrap();
     assert_eq!(hue(at(&last, 0.0, 0.0)), Some(0));
-    *one.0.lock().unwrap() = None;
+    one.set(None);
     let gone = capture(&mut r, &s);
     assert_eq!(at(&gone, 0.0, 0.0), at(&gone, 2.0, 0.0));
+}
+
+/// A face that shows the first image, and the second once it is pressed: until that is there, the first stands in.
+struct Pressed(AtomicBool, [Arc<FaceImage>; 2]);
+
+impl Pressed {
+    fn key(second: bool) -> ImageKey {
+        ImageKey::File(BlobRef(Hash([second.into(); 32])))
+    }
+}
+
+impl ImageSource for Pressed {
+    fn image(&self, key: &ImageKey, _: u32, has: Option<Has>) -> Option<(u64, Arc<FaceImage>)> {
+        has.is_none().then(|| (1, self.1[usize::from(*key == Pressed::key(true))].clone()))
+    }
+}
+
+impl FaceSource for Pressed {
+    fn face(&self, _: &Face) -> Option<ImageKey> {
+        Some(Pressed::key(self.0.load(Ordering::Relaxed)))
+    }
+
+    fn until(&self, _: &Face) -> Option<ImageKey> {
+        self.0.load(Ordering::Relaxed).then(|| Pressed::key(false))
+    }
+
+    fn average(&self, _: &Face) -> Option<[f32; 3]> {
+        None
+    }
+}
+
+/// While a large new image is on its way to the card, the old one is drawn, in every frame.
+#[test]
+fn a_pressed_face_keeps_its_old_image_until_the_new_one_is_whole() {
+    let Some(mut r) = TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default()) else { return };
+    let image =
+        |side: u32, px: [u8; 4]| Arc::new(FaceImage::new(side, side, px.repeat((side * side) as usize), side).unwrap());
+    let source =
+        Arc::new(Pressed(AtomicBool::new(false), [image(64, [20, 230, 20, 255]), image(2048, [230, 20, 20, 255])]));
+    let frames = source.1[1].bytes().div_ceil(UPLOAD_PER_FRAME);
+    r.set_face_source(source.clone());
+    let s = scene(vec![face(false, 0.0)]);
+    let mut drawn = || hue(at(&capture(&mut r, &s), 0.0, 0.0));
+    assert_eq!(drawn(), Some(1), "green");
+    source.0.store(true, Ordering::Relaxed);
+    let seen: Vec<_> = (0..=frames).map(|_| drawn()).collect();
+    let green = seen.iter().take_while(|h| **h == Some(1)).count();
+    assert!(green > 1 && green < seen.len() && seen[green..].iter().all(|h| *h == Some(0)), "{seen:?}");
 }

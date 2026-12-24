@@ -5,7 +5,8 @@
 //!
 //! - **What goes out:** only where the dash stands in the world ([`DashPose`]: the gnomon's foot, its heading, and the
 //!   VR or window arrangement), or that it closed. No section, page, hover or press, so nothing of what its owner
-//!   does shows. The world place, not one relative to the head: an open dash stays put while its owner looks around,
+//!   does shows. While its owner types in VR also where the in-game keyboard stands ([`BoardPose`]): others see that
+//!   they type, never a key or a letter. The world place, not one relative to the head: an open dash stays put while its owner looks around,
 //!   so a place that turned with the head would swing between messages (@fable-reviewer). It tells others nothing
 //!   they can't already work out from the player's head.
 //! - **How:** on the transport's Pose lane (transport.md 3.4: one superseding slot per peer), display-only, never the
@@ -26,6 +27,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use pe_render::pose::WorldPose;
 use pe_seams::{HostTime, MemberKey, Pos};
 
 /// Where an open dash stands, as its owner places it.
@@ -37,6 +39,30 @@ pub struct DashPose {
     pub yaw: f32,
     /// The window's flat arrangement rather than the headset's.
     pub window: bool,
+    /// The in-game keyboard, while a text field is typed with it.
+    pub board: Option<BoardPose>,
+}
+
+/// Where the in-game keyboard stands: its sides are always level, so two angles say how it is turned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoardPose {
+    /// Its middle.
+    pub at: Pos,
+    /// Radians about +Y from facing +Z, then about its own +X.
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+impl BoardPose {
+    pub fn of(pose: &WorldPose) -> BoardPose {
+        let face = pose.rot * glam::DVec3::Z;
+        BoardPose { at: pose.pos, yaw: face.x.atan2(face.z) as f32, pitch: (-face.y).clamp(-1.0, 1.0).asin() as f32 }
+    }
+
+    pub fn pose(&self) -> WorldPose {
+        let (yaw, pitch) = (f64::from(self.yaw), f64::from(self.pitch));
+        WorldPose { pos: self.at, rot: glam::DQuat::from_rotation_y(yaw) * glam::DQuat::from_rotation_x(pitch) }
+    }
 }
 
 /// The message's first byte: no other Pose-lane message uses it.
@@ -45,6 +71,7 @@ const TAG: u8 = 0xD5;
 const VERSION: u8 = 1;
 const OPEN: u8 = 1;
 const WINDOW: u8 = 2;
+const BOARD: u8 = 4;
 
 /// The farthest from its owner's head or a hand, as a receiver shows them, that it draws a dash, in metres at scale 1
 /// (crate::menu's `OTHERS_SCALE`; it follows the player's shown scale once rigs get one): an honest dash stands under
@@ -61,12 +88,20 @@ pub const FORGET_AFTER: i64 = 1_000_000_000;
 
 impl DashPose {
     /// The Pose-lane message for `pose`, `None` saying the dash closed: the tag, the version, the flags, then for an
-    /// open dash the place's canonical encoding (pe-core's `Pos::encode`) and the heading as a little-endian f32.
+    /// open dash the place's canonical encoding (pe-core's `Pos::encode`) and the heading as a little-endian f32, and
+    /// for a keyboard its place and its two angles in the same way. Players of one session run the same build (the
+    /// hello's build id), so every one of them reads it.
     pub fn encode(pose: Option<&DashPose>) -> Vec<u8> {
         let Some(p) = pose else { return vec![TAG, VERSION, 0] };
-        let mut b = vec![TAG, VERSION, OPEN | if p.window { WINDOW } else { 0 }];
+        let flags = OPEN | if p.window { WINDOW } else { 0 } | if p.board.is_some() { BOARD } else { 0 };
+        let mut b = vec![TAG, VERSION, flags];
         p.at.encode(&mut b);
         b.extend_from_slice(&p.yaw.to_le_bytes());
+        if let Some(k) = &p.board {
+            k.at.encode(&mut b);
+            b.extend_from_slice(&k.yaw.to_le_bytes());
+            b.extend_from_slice(&k.pitch.to_le_bytes());
+        }
         b
     }
 
@@ -76,12 +111,30 @@ impl DashPose {
         if flags & OPEN == 0 {
             return rest.is_empty().then_some(None);
         }
-        let (at, n) = Pos::decode(rest).ok()?;
-        let yaw: [u8; 4] = rest.get(n..)?.try_into().ok()?;
-        let yaw = f32::from_le_bytes(yaw);
-        let ok = yaw.is_finite() && yaw.abs() <= 2.0 * std::f32::consts::PI;
-        ok.then_some(Some(DashPose { at, yaw, window: flags & WINDOW != 0 }))
+        let mut rest = rest;
+        let (at, yaw) = (place(&mut rest)?, angle(&mut rest)?);
+        let board = if flags & BOARD != 0 {
+            Some(BoardPose { at: place(&mut rest)?, yaw: angle(&mut rest)?, pitch: angle(&mut rest)? })
+        } else {
+            None
+        };
+        rest.is_empty().then_some(Some(DashPose { at, yaw, window: flags & WINDOW != 0, board }))
     }
+}
+
+/// Takes a place off the front of `rest`.
+fn place(rest: &mut &[u8]) -> Option<Pos> {
+    let (at, n) = Pos::decode(rest).ok()?;
+    *rest = rest.get(n..)?;
+    Some(at)
+}
+
+/// Takes an angle off the front of `rest`: finite and within a turn.
+fn angle(rest: &mut &[u8]) -> Option<f32> {
+    let (a, left) = rest.split_first_chunk::<4>()?;
+    *rest = left;
+    let a = f32::from_le_bytes(*a);
+    (a.is_finite() && a.abs() <= 2.0 * std::f32::consts::PI).then_some(a)
 }
 
 #[derive(Default)]
@@ -165,13 +218,23 @@ mod tests {
     const MS: i64 = 1_000_000;
 
     fn pose() -> DashPose {
-        DashPose { at: Pos::ORIGIN.checked_add(pe_seams::Offset([1.0, 1.1, -0.6])).unwrap(), yaw: 0.3, window: false }
+        DashPose {
+            at: Pos::ORIGIN.checked_add(pe_seams::Offset([1.0, 1.1, -0.6])).unwrap(),
+            yaw: 0.3,
+            window: false,
+            board: None,
+        }
+    }
+
+    fn typing() -> DashPose {
+        let at = Pos::ORIGIN.checked_add(pe_seams::Offset([1.0, 0.95, -0.4])).unwrap();
+        DashPose { board: Some(BoardPose { at, yaw: 0.2, pitch: -0.7 }), ..pose() }
     }
 
     #[test]
     fn a_dash_pose_reads_back_and_nonsense_is_dropped() {
         let far = Pos::ORIGIN.checked_add(pe_seams::Offset([-5.0e6, 2.0, 7.5e5])).unwrap();
-        for p in [pose(), DashPose { at: far, yaw: -3.0, window: true }] {
+        for p in [pose(), DashPose { at: far, yaw: -3.0, window: true, board: None }, typing()] {
             assert_eq!(DashPose::decode(&DashPose::encode(Some(&p))), Some(Some(p)));
         }
         assert_eq!(DashPose::decode(&DashPose::encode(None)), Some(None));
@@ -188,8 +251,29 @@ mod tests {
         let mut bad_place = open.clone();
         bad_place[3] = 0x80; // a non-minimal varint
         let short = &open[..n - 1];
+        let board = DashPose::encode(Some(&typing()));
+        let mut spun_board = board.clone();
+        let at = board.len() - 4;
+        spun_board[at..].copy_from_slice(&100.0f32.to_le_bytes());
+        let mut none = open.clone();
+        none[2] |= BOARD;
+        for bad in [&board[..at], &spun_board, &none] {
+            assert_eq!(DashPose::decode(bad), None, "{bad:?}");
+        }
         for bad in [&nan[..], &spun, &newer, &longer, &bad_place, short, &[TAG, VERSION, 0, 0], &[0x00, 1, 2], &[]] {
             assert_eq!(DashPose::decode(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Two angles carry the keyboard's turn, wherever a handle left it.
+    #[test]
+    fn a_keyboard_s_turn_survives_its_two_angles() {
+        let anchor = WorldPose { pos: pose().at, rot: glam::DQuat::from_rotation_y(2.5) };
+        for lean in [0.0, 0.9, -0.8] {
+            let mut p = pe_render::keyboard::below(&anchor, 1.0);
+            p = p.with_rot(p.rot * glam::DQuat::from_rotation_x(lean));
+            let back = BoardPose::of(&p).pose();
+            assert!(back.pos == p.pos && back.rot.dot(p.rot).abs() > 1.0 - 1e-9, "{lean}: {back:?} {p:?}");
         }
     }
 

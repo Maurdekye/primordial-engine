@@ -1,0 +1,294 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "371b535518642a1615e84ba9f1322407ee522c73",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_damaged_file_is_left_alone_and_no_friend_is_told_anything"
+   ],
+   "fails": [
+    "a_damaged_file_is_left_alone_and_no_friend_is_told_anything"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "76972daea24f2964f03845effe4908d9bc6b322b",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "apply",
+    "--",
+    "turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the_list"
+   ],
+   "fails": [
+    "turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the_list"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "29dd5e04f0b02b596b69c5cc27db516a9d21bb53",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_domain_for_friends_admits_whom_its_admin_here_has_added"
+   ],
+   "fails": [
+    "a_domain_for_friends_admits_whom_its_admin_here_has_added"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ea8c0f82e3140f89d0b81b81370391cb08dcb740",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_domain_for_friends_admits_whom_its_admin_here_has_added"
+   ],
+   "fails": [
+    "a_domain_for_friends_admits_whom_its_admin_here_has_added"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "30714f7fbbaa882a92f593784f5725017923b797",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_domain_for_friends_admits_whom_its_admin_here_has_added"
+   ],
+   "fails": [
+    "a_domain_for_friends_admits_whom_its_admin_here_has_added"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5eeb228010dfb617528caec5283a4d6af94f8ddb",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_domain_for_friends_admits_whom_its_admin_here_has_added"
+   ],
+   "fails": [
+    "a_domain_for_friends_admits_whom_its_admin_here_has_added"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "76c8eddcfdfeb719693fc3c152e62ea945ee3f45",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_domain_for_friends_takes_whom_its_player_added_and_nobody_for_adding_them"
+   ],
+   "fails": [
+    "a_domain_for_friends_takes_whom_its_player_added_and_nobody_for_adding_them"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "72059ee7dbf94a00f59d3e6cbd20b20202a237f8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_domain_for_friends_takes_whom_its_player_added_and_nobody_for_adding_them"
+   ],
+   "fails": [
+    "a_domain_for_friends_takes_whom_its_player_added_and_nobody_for_adding_them"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d72c5a1c5ffdffcfa96c77ba4a923140ece53f27",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "settings_round_trip_and_keep_unknown_keys"
+   ],
+   "fails": [
+    "settings_round_trip_and_keep_unknown_keys"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4c50d4936c52c4b02ec7515b2edc589f4058525f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "settings_round_trip_and_keep_unknown_keys"
+   ],
+   "fails": [
+    "settings_round_trip_and_keep_unknown_keys"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cb0029ac5d241dbb46b00d508009d987a0bf453e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_carried_choice_reads_back_and_is_applied_only_where_it_differs"
+   ],
+   "fails": [
+    "a_carried_choice_reads_back_and_is_applied_only_where_it_differs"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bf1b9d62d3388b87c99cf0c3e792ff2d78525d07",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_carried_choice_reads_back_and_is_applied_only_where_it_differs"
+   ],
+   "fails": [
+    "a_carried_choice_reads_back_and_is_applied_only_where_it_differs"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f5fb2d531990cd2b4f6100cc900346cd3435d133",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_new_domain_starts_at_anyone_and_a_home_keeps_its_own_network_level"
+   ],
+   "fails": [
+    "a_new_domain_starts_at_anyone_and_a_home_keeps_its_own_network_level"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fa9d55665da9170df1d5d282fbcc89f04f8ac797",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_query_to_a_closed_port_says_nothing_answered"
+   ],
+   "fails": [
+    "a_query_to_a_closed_port_says_nothing_answered"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "856edce6ff23687ee13bf79500bdacdebf3856c0",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_private_row_its_invited_list_and_a_recent_player_s_invite"
+   ],
+   "fails": [
+    "the_private_row_its_invited_list_and_a_recent_player_s_invite"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f24ea70956636284b0f9abad2815ea4932ac6a89",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "apply",
+    "--",
+    "making_a_domain_one_for_friends_invites_only_who_chose_it"
+   ],
+   "fails": [
+    "making_a_domain_one_for_friends_invites_only_who_chose_it"
+   ],
+   "patch": "t16.patch"
+  }
+ ]
+}
