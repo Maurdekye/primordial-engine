@@ -7250,8 +7250,8 @@ impl SimThread {
     }
 
     /// [`SimThread::leave_and_stop`] for a session change (app.md 4.1): `cut_short` (a Cancel or a Quit during it)
-    /// ends the leave's wait [`crate::leave::CUT_WAIT`] after its start, or at once if that is over, as its bound passing
-    /// would, and the thread is waited for at most `within` after.
+    /// ends the leave's wait early ([`crate::leave::CUT_WAIT`]), as its bound passing would, and the thread is waited for
+    /// at most `within` after.
     pub fn leave_and_stop_within(
         self,
         say: &mut dyn FnMut(&str),
@@ -7262,8 +7262,9 @@ impl SimThread {
         (outcome, self.stop_within(within))
     }
 
-    /// The graceful quit's wait ([`SimThread::leave_and_stop`]), ended early by `cut_short` once it is set, but never
-    /// before the `Leave` had [`crate::leave::CUT_WAIT`] to go out.
+    /// The graceful quit's wait ([`SimThread::leave_and_stop`]), ended early by `cut_short` once it is set, but not
+    /// before the simulation ticked with the request and [`crate::leave::CUT_WAIT`] passed: a pass under way, such as an
+    /// import's, may take longer than that by itself. One that never ticks again is waited for until the shortest bound.
     fn leave_wait(&self, say: &mut dyn FnMut(&str), cut_short: Option<&AtomicBool>) -> LeaveOutcome {
         self.shared.leave.store(true, Ordering::Release);
         self.join.thread().unpark();
@@ -7272,6 +7273,7 @@ impl SimThread {
         // The bound is taken from the first tick after the request, so slower views during the wait don't stretch
         // it; until that tick, the shortest.
         let mut bound = None;
+        let mut asked_at = None;
         let outcome = loop {
             let status = LeaveStatus::from_code(self.shared.status.load(Ordering::Acquire));
             match status {
@@ -7282,9 +7284,10 @@ impl SimThread {
             }
             if bound.is_none() && self.shared.asked.load(Ordering::Acquire) {
                 bound = Some(Duration::from_millis(self.shared.bound_ms.load(Ordering::Acquire)));
+                asked_at = Some(Instant::now());
             }
             let cut = cut_short.is_some_and(|c| c.load(Ordering::Acquire))
-                && (started.elapsed() >= crate::leave::CUT_WAIT || self.join.is_finished());
+                && (asked_at.is_some_and(|t| t.elapsed() >= crate::leave::CUT_WAIT) || self.join.is_finished());
             if cut || started.elapsed() >= bound.unwrap_or(crate::leave::MIN_WAIT) {
                 let others = self.shared.others.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 // Still pending: agreement refused every try, so no `Leave` ever went out (@design-reviewer's Low 1).
@@ -23756,8 +23759,8 @@ pub(crate) mod tests {
         assert_eq!(lines, ["leaving the session…".to_string(), unconfirmed]);
         stats.expect("joined");
 
-        // Cut short before it began, it doesn't wait for the bound, but the `Leave` still goes out. Red with no `CUT_WAIT`:
-        // `NotSent`, as the simulation hasn't ticked yet.
+        // Cut short before it began, it doesn't wait for the bound, but the `Leave` still goes out. Red with the cut counted
+        // at once: `NotSent`, as the simulation hasn't ticked yet.
         let hub = Hub::default();
         let mut pair = agreeing_pair(&frames, &hub);
         let (b, a) = (pair.pop().expect("B"), pair[0].2);
