@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/step_log.rs b/crates/box3d-fork/src/step_log.rs
+index 66d5d438abf0a2c1493fa0b38219abeb6d311485..8d12734608e0b111040fb4ed181fab623b1159c4 100644
+--- a/crates/box3d-fork/src/step_log.rs
++++ b/crates/box3d-fork/src/step_log.rs
+@@ -110,7 +110,7 @@ pub(crate) fn note_touched(world: &mut World, a: i32, b: i32) {
+ /// Notes that `island` is about to be split.
+ pub(crate) fn note_split(world: &mut World, island: i32) {
+     if let Some(log) = &mut world.step_log {
+-        log.split.push(world.islands[island as usize].bodies.clone());
++        let _ = (log, island);
+     }
+ }
+ 

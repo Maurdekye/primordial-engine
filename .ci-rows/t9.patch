@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/solver_set/wake.rs b/crates/box3d-fork/src/solver_set/wake.rs
+index f11640ce64ad73488fd6b90720dcfa332b402880..2c5999c785714256b9393f602e1fc92dd54d6668 100644
+--- a/crates/box3d-fork/src/solver_set/wake.rs
++++ b/crates/box3d-fork/src/solver_set/wake.rs
+@@ -85,7 +85,7 @@ fn wake_set(world: &mut World, set_index: i32, colors: Option<&SavedColors>) {
+         let mut state = IDENTITY_BODY_STATE;
+         state.flags = flags;
+         if let Some(states) = states {
+-            state = states[i];
++            state.flags = states[i].flags;
+         }
+         world.solver_sets[AWAKE_SET as usize]
+             .body_states

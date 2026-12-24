@@ -266,7 +266,7 @@ struct Options {
     /// `--input-delay N`: the world's input delay an opened session records, in frames (app.md 3.2), 0 to
     /// `genesis::MAX_INPUT_DELAY_FRAMES`, 0 by default. A joiner takes the record's.
     input_delay: u8,
-    /// `--preset home|ball-pit|plane|tower|gym`, for headless runs and the gym only ([`preset_refusal`]): the world an
+    /// `--preset home|ball-pit|plane|tower|gym|mercaz`, for headless runs and the gym only ([`preset_refusal`]): the world an
     /// `--open` session starts (genesis.rs `HOME`, `PRESET`, `PLANE`, `TOWER`, `GYM`). When not given: My Domain in VR or in
     /// a window (C1, @coordinator-opus), the ball pit with 500
     /// balls headless, as the scripts expect. Only the opener's choice counts: a joiner builds the world its imported record
@@ -377,6 +377,7 @@ fn options() -> Options {
                     Some("home") => pe_world::preset::Preset::Home,
                     Some("tower") => pe_world::preset::Preset::Tower,
                     Some("gym") => pe_world::preset::Preset::Gym,
+                    Some("mercaz") => pe_world::preset::Preset::Mercaz,
                     _ => usage(),
                 })
             }
@@ -1685,7 +1686,7 @@ mod tests {
     #[test]
     fn only_a_headless_run_takes_another_preset() {
         use pe_world::preset::Preset;
-        for p in [Preset::BallPit { balls: 500 }, Preset::Plane, Preset::Tower] {
+        for p in [Preset::BallPit { balls: 500 }, Preset::Plane, Preset::Tower, Preset::Mercaz] {
             assert!(preset_refusal(Some(p), false).is_some_and(|w| w.contains("from the menu")), "{p:?}");
             assert_eq!(preset_refusal(Some(p), true), None, "{p:?}");
         }

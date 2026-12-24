@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/waits.rs b/crates/pe-physics/src/waits.rs
+index f0f75710fd3cae93d9fcfc02d96bfc5accc667bd..736420bfe6be5d8a8e9fec333de22ce8de88fe18 100644
+--- a/crates/pe-physics/src/waits.rs
++++ b/crates/pe-physics/src/waits.rs
+@@ -287,7 +287,7 @@ impl PhysicsWorld {
+             self.set_waits(true);
+         }
+         if let Some(w) = &mut self.waits {
+-            w.now = new.cloned().unwrap_or_default();
++            let _ = new;
+             (w.links, w.spread) = (Links::default(), false);
+             w.prune();
+         }

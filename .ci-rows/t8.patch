@@ -1,0 +1,14 @@
+diff --git a/crates/pe-physics/src/waits.rs b/crates/pe-physics/src/waits.rs
+index f0f75710fd3cae93d9fcfc02d96bfc5accc667bd..2f010a7bdb8752297458e6fb8a33b8d9f64088bd 100644
+--- a/crates/pe-physics/src/waits.rs
++++ b/crates/pe-physics/src/waits.rs
+@@ -391,9 +391,6 @@ impl PhysicsWorld {
+         for id in ids {
+             let Some(b) = self.index_of(id) else { continue };
+             out.push(b);
+-            if self.static_body(id).is_some() {
+-                self.each_beside(b, |o| out.push(o));
+-            }
+         }
+         out
+     }

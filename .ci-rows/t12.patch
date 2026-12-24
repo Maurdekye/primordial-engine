@@ -1,0 +1,15 @@
+diff --git a/crates/box3d-fork/src/solver_set/wake.rs b/crates/box3d-fork/src/solver_set/wake.rs
+index f11640ce64ad73488fd6b90720dcfa332b402880..a5d1fa9f897098c4b49e7d59c520ad267f4efceb 100644
+--- a/crates/box3d-fork/src/solver_set/wake.rs
++++ b/crates/box3d-fork/src/solver_set/wake.rs
+@@ -72,9 +72,7 @@ fn wake_set(world: &mut World, set_index: i32, colors: Option<&SavedColors>) {
+             body.set_index = AWAKE_SET;
+             body.local_index = awake_body_count;
+             // Reset sleep timer
+-            if states.is_none() {
+-                body.sleep_time = 0.0;
+-            }
++            body.sleep_time = 0.0;
+             body.flags
+         };
+ 

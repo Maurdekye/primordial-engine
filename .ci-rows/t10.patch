@@ -1,0 +1,12 @@
+diff --git a/crates/box3d-fork/src/solver_set/wake.rs b/crates/box3d-fork/src/solver_set/wake.rs
+index f11640ce64ad73488fd6b90720dcfa332b402880..a7876e22a7521f3fcce42c885cdfd95e4f744d8b 100644
+--- a/crates/box3d-fork/src/solver_set/wake.rs
++++ b/crates/box3d-fork/src/solver_set/wake.rs
+@@ -39,7 +39,6 @@ fn wake_set(world: &mut World, set_index: i32, colors: Option<&SavedColors>) {
+     use crate::body::IDENTITY_BODY_STATE;
+     // Primordial Engine fork (regions): one that stood still goes on as it was (`stand.rs`).
+     let stood = super::stand::take_stood(world, set_index);
+-    let colors = colors.or(stood.as_ref().map(|s| &s.0));
+     let states = stood.as_ref().map(|s| &s.1[..]);
+     if stood.is_some() || (world.notes_wakes && world.park.is_none()) {
+         let woke = world.solver_sets[set_index as usize].body_sims.iter().map(|s| s.body_id).collect();

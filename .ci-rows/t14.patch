@@ -1,0 +1,99 @@
+diff --git a/crates/box3d-fork/src/solver_set/stand.rs b/crates/box3d-fork/src/solver_set/stand.rs
+index 58f5c7a7ff68aee06d67de0263600b3a18496324..508b0a0b124759f88e682a0bfcfbf1f32a57edd1 100644
+--- a/crates/box3d-fork/src/solver_set/stand.rs
++++ b/crates/box3d-fork/src/solver_set/stand.rs
+@@ -6,12 +6,6 @@
+ //! look for). Like any other sleeping island it costs a step nothing, is met by whatever moves, and wakes when something awake
+ //! touches it, is joined to it, or a caller wakes it. Waking gives all of it back.
+ //!
+-//! **What is touched goes on in that very step** with the contact points of when it stopped, since the step has looked for
+-//! contacts by then; the next one finds the new ones. It is so with sleep too, and the same everywhere.
+-//!
+-//! **Whoever changes a body's kind, its locks or whether it is switched on wakes it first** (pe-physics changes none of a body
+-//! that is there): it goes on with the flags it stopped with.
+-//!
+ //! What is read of it from outside a step says what it was when it stopped: awake, with its speeds. So an image or a hash of it
+ //! stays what it was then (`crate::group`, `crate::id_free`). A snapshot of a whole world can't hold one.
+ 
+diff --git a/crates/pe-physics/src/group.rs b/crates/pe-physics/src/group.rs
+index 62a7629bec92232843fddb453c1c6bf624f42c1c..a87902de7be677f82176753d822fb92530bc1a7c 100644
+--- a/crates/pe-physics/src/group.rs
++++ b/crates/pe-physics/src/group.rs
+@@ -63,9 +63,7 @@ impl BodyGroup {
+         let image = &self.image;
+         let marked = |b: &usize| image.bodies[*b].shapes.iter().any(|s| s.moved);
+         // What stands still keeps its mark until it goes on, so the next step doesn't clear it.
+-        let stands: std::collections::BTreeSet<usize> =
+-            image.islands.iter().filter(|i| i.stands).flat_map(|i| i.bodies.iter().copied()).collect();
+-        (0..image.bodies.len()).any(|b| marked(&b) && !stands.contains(&b))
++        (0..image.bodies.len()).filter(marked).any(|b| !image.islands.iter().any(|i| false && i.bodies.contains(&b)))
+     }
+ 
+     /// The id-free records of the groups its members are in ([`box3d_rust::id_free::encode_group`]), from the image alone:
+diff --git a/crates/pe-physics/src/waits.rs b/crates/pe-physics/src/waits.rs
+index f0f75710fd3cae93d9fcfc02d96bfc5accc667bd..67caefdbd8951f33960927ed8524af424ce0a532 100644
+--- a/crates/pe-physics/src/waits.rs
++++ b/crates/pe-physics/src/waits.rs
+@@ -322,12 +322,6 @@ impl PhysicsWorld {
+ 
+     /// Before `id`'s body goes: those it touches or is joined to take over its list, as they would have at the next spread.
+     pub(crate) fn hand_on_waits(&mut self, id: ObjectId) {
+-        // One that was given a list just now may have it from beyond `id`, and the other way round.
+-        if let Some(spread) = self.waits.as_ref().filter(|w| !w.now.fresh.is_empty()).map(|w| w.spread) {
+-            self.spread_waits();
+-            // What the next step has noted so far (a player's move) stays for its end.
+-            self.waits.as_mut().expect("on").spread = spread;
+-        }
+         let list = self.waits_of(id).to_vec();
+         let Some(b) = self.index_of(id).filter(|_| !list.is_empty()) else { return };
+         let mut beside = Vec::new();
+diff --git a/crates/pe-physics/tests/waiting_lists.rs b/crates/pe-physics/tests/waiting_lists.rs
+index e6576b1059c5a9ac40d29f0f8d7545a5e2c2312c..c6c887c68ff238c5e63a3030c52ace59a7913b5b 100644
+--- a/crates/pe-physics/tests/waiting_lists.rs
++++ b/crates/pe-physics/tests/waiting_lists.rs
+@@ -271,18 +271,6 @@ fn lists_are_handed_on() {
+     assert_eq!(lists(&pw), BTreeMap::from([(one, vec![late])]), "handed on, and gone with it");
+ }
+ 
+-/// What lay between two goes before the step that would have passed on the one's list: the other has it all the same.
+-#[test]
+-fn whoever_goes_hands_on_what_was_given_just_now() {
+-    let mut pw = floor();
+-    let stack = [(id(10), 0.405), (id(11), 1.21), (id(12), 2.015)];
+-    stack.iter().for_each(|&(m, y)| pw.add_body(m, &cube([0.0, y, 0.0])).unwrap());
+-    (0..10).for_each(|_| pw.step(DT).unwrap());
+-    pw.add_waits(stack[0].0, &[A]).unwrap();
+-    pw.remove_body(stack[1].0).unwrap();
+-    assert_eq!(pw.waits_of(stack[2].0), [A]);
+-}
+-
+ /// The hand of a player with legs goes where the player goes, and what it pushes with them.
+ #[test]
+ fn a_carried_hand_waits_with_its_player() {
+@@ -329,15 +317,12 @@ fn what_a_player_reads_at_rest_is_named() {
+ #[test]
+ #[ignore = "a table, release only"]
+ fn what_the_lists_cost() {
+-    println!(
+-        "heap, resting | step without lists, on but none, on the heap, on what rests, looking only: us, medians of 60"
+-    );
++    println!("heap, resting | step without lists, on but none, on the heap, on what rests: us, medians of 60");
+     for (heap, resting) in [(250, 0), (250, 1_000), (250, 4_000), (1_000, 0), (4_000, 0)] {
+         let mut row = Vec::new();
+-        for how in 0..5 {
++        for how in 0..4 {
+             let mut pw = floor();
+-            pw.set_waits((1..4).contains(&how));
+-            pw.set_looking(how == 4);
++            pw.set_waits(how > 0);
+             let side = 10;
+             for n in 0..heap {
+                 let at = [f64::from(n % side), f64::from(n / side % side), f64::from(n / side / side)];
+@@ -362,7 +347,6 @@ fn what_the_lists_cost() {
+                 }
+                 let t = std::time::Instant::now();
+                 pw.step(DT).unwrap();
+-                pw.take_looked();
+                 took.push(t.elapsed().as_secs_f64() * 1e6);
+             }
+             took.sort_by(f64::total_cmp);

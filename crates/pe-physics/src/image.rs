@@ -189,6 +189,8 @@ pub struct WorldImage {
     /// of it puts the log back instead of seeding it. `None` for any other save. Not part of the bytes, nor of
     /// equality.
     pub(crate) couplings: Option<std::sync::Arc<crate::coupling::CouplingState>>,
+    /// The lists of whom each object waits for ([`crate::Wait`]), when on. Not part of the bytes, nor of equality.
+    pub(crate) waits: Option<crate::waits::WaitState>,
     /// The saving world's keyframe-sharing bookkeeping then (E10's write marks, [`crate::grouped::Marks`]), put back
     /// by a restore in that world; `None` for a transfer's image. Not part of the bytes, not compared.
     marks: Option<std::sync::Arc<crate::grouped::Marks>>,
@@ -425,6 +427,7 @@ impl WorldImage {
             registry: None,
             statics_gen: 0,
             couplings: None,
+            waits: None,
             marks: None,
         };
         image.check_tables()?;
@@ -546,6 +549,7 @@ impl PhysicsWorld {
     pub fn save_image(&mut self) -> Result<WorldImage, PhysicsError> {
         self.usable()?;
         self.not_parked()?;
+        self.none_stands()?;
         loop {
             self.images.catch_up();
             let known = self.images.registry.entries.len();
@@ -572,6 +576,7 @@ impl PhysicsWorld {
             // as its bytes decoded would be (@engine-architect's rule (b) on L3).
             statics_gen: if registry.is_some() { self.statics_gen } else { 0 },
             couplings: None,
+            waits: self.waits.as_ref().map(|w| w.now.clone()),
             marks: registry.is_some().then(|| {
                 std::sync::Arc::new(crate::grouped::Marks {
                     world: self.world_gen,
@@ -634,6 +639,7 @@ impl PhysicsWorld {
         self.after_restore(log, restored.is_ok(), image.couplings.as_ref().filter(|_| own));
         if restored.is_ok() {
             self.restart_moves();
+            self.put_waits(image.waits.as_ref());
         }
         restored
     }
@@ -721,6 +727,7 @@ impl PhysicsWorld {
     pub fn save_transfer(&self) -> Result<Transfer, PhysicsError> {
         self.usable()?;
         self.not_parked()?;
+        self.none_stands()?;
         Ok(self.transfer())
     }
 
@@ -849,6 +856,7 @@ impl PhysicsWorld {
         if pw.world.canonical_contact_order {
             pw.set_canonical_keys();
         }
+        pw.put_waits(image.waits.as_ref());
         Ok(pw)
     }
 

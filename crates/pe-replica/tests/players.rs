@@ -830,6 +830,92 @@ fn the_course_s_0_2_m_stairs_climb_to_the_landing_and_the_0_4_m_ones_don_t() {
     assert!(end[0] > -17.0 && top < 0.1, "not up the 0.4 m stairs: {end:?}, top {top}");
 }
 
+/// The Mercaz with member 0's body at `at`, walked with full `stick` for `frames` frames: its feet every 5 frames.
+fn walk_the_city(world: &World, at: [f64; 3], stick: [i8; 2], frames: u64) -> Vec<[f64; 3]> {
+    let world = standing_at(world.clone(), 0, at);
+    let body = body_of(&world, 0);
+    let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
+    let mut s = Source::default();
+    for f in (1..frames).step_by(200) {
+        s.add(input(&mut b, f, &walk(body, stick, 0, 199)));
+    }
+    let mut r = replica_of(world, None);
+    let path = (5..=frames)
+        .step_by(5)
+        .map(|n| {
+            r.advance(Frame(n), &mut s);
+            feet(r.world().world(), body)
+        })
+        .collect();
+    assert_eq!(r.faults(), 0);
+    path
+}
+
+fn the_city() -> World {
+    m1_session(&Session { preset: Preset::Mercaz, ..session() }, BlobStore::default()).expect("the city")
+}
+
+/// Every one of The Mercaz's 24 stairs and ramps is climbed on foot, from its foot to its top, with no slope laid over it
+/// (pe-world `preset::mercaz`): 10 m up at 45 degrees.
+#[test]
+fn every_stair_and_ramp_of_the_mercaz_is_climbed() {
+    let world = the_city();
+    let flights = pe_world::preset::mercaz::flights();
+    assert_eq!(flights.len(), 24);
+    let mut failed = Vec::new();
+    for f in &flights {
+        let (dx, dz) = (f.top[0] - f.foot[0], f.top[2] - f.foot[2]);
+        // They run along the street grid.
+        let stick =
+            if dx.abs() > dz.abs() { [127.0f64.copysign(dx) as i8, 0] } else { [0, -127.0f64.copysign(dz) as i8] };
+        // 14 m of ground at 5 m/s is under 3 s; up a slope it is slower.
+        let path = walk_the_city(&world, [f.foot[0], f.foot[1] + 0.05, f.foot[2]], stick, 400);
+        let top = path.iter().map(|p| p[1]).fold(f64::MIN, f64::max);
+        eprintln!("{}: from {:?} to {top:.2} m of {:.2}", f.name, f.foot, f.top[1]);
+        if top < f.top[1] - 0.05 {
+            failed.push((f.name, path.last().copied()));
+        }
+    }
+    assert!(failed.is_empty(), "not climbed: {failed:?}");
+}
+
+/// Every one of The Mercaz's 7 rooms has a floor to stand on and a way out on foot, and so a way in: straight from under its
+/// lamp in one of 16 directions, or round one corner: its door needn't be in line with the lamp.
+#[test]
+fn every_room_of_the_mercaz_has_a_floor_and_a_door() {
+    let world = the_city();
+    let rooms = pe_world::preset::mercaz::room_lamps();
+    assert_eq!(rooms.len(), 7);
+    let mut shut = Vec::new();
+    for lamp in &rooms {
+        let start = walk_the_city(&world, [lamp[0], lamp[1] - 2.0, lamp[2]], [0, 0], 60).pop().expect("walked");
+        assert!(lamp[1] - start[1] < 5.0, "a floor under {lamp:?}: {start:?}");
+        let leg = |from: [f64; 3], k: i32| {
+            let a = f64::from(k) * std::f64::consts::TAU / 16.0;
+            let stick = [(127.0 * a.cos()) as i8, (127.0 * a.sin()) as i8];
+            walk_the_city(&world, from, stick, 200)
+        };
+        let is_out = |end: &[f64; 3]| (end[0] - start[0]).hypot(end[2] - start[2]) > 9.0 && end[1] > -0.1;
+        let first: Vec<_> = (0..16).map(|k| leg(start, k)).collect();
+        let out = first.iter().position(|p| is_out(p.last().expect("walked"))).map(|k| vec![k as i32]).or_else(|| {
+            // From where each of those legs stood after 1 and 2 m and at its end, against a wall as a rule.
+            first.iter().zip(0..).find_map(|(p, k)| {
+                [2, 4, p.len() - 1].into_iter().find_map(|at| {
+                    (0..16).find(|&j| is_out(leg(p[at], j).last().expect("walked"))).map(|j| vec![k, at as i32, j])
+                })
+            })
+        });
+        if out.is_none() {
+            eprintln!("legs end at {:?}", first.iter().map(|p| p[p.len() - 1]).collect::<Vec<_>>());
+        }
+        eprintln!("room at {lamp:?}: floor {start:?}, out by direction {out:?}");
+        if out.is_none() {
+            shut.push(*lamp);
+        }
+    }
+    assert!(shut.is_empty(), "no way out of {shut:?}");
+}
+
 /// Member `i`'s hands (the plane makes two, children of its body), in id order.
 fn hands_of(w: &World, i: usize) -> Vec<ObjectId> {
     w.store().iter::<pe_world::components::Hand>().filter(|(_, h)| h.owner == member(i)).map(|(id, _)| id).collect()
@@ -986,7 +1072,9 @@ fn every_shipped_preset_s_solid_objects_are_drawn() {
     let homes =
         [("starter", pe_world::preset::home::starter()), ("courtyard", pe_world::preset::courtyard::courtyard())];
     let mut worlds: Vec<(String, World)> = Vec::new();
-    for preset in [Preset::BallPit { balls: pe_world::preset::BALLS }, Preset::Plane, Preset::Tower, Preset::Gym] {
+    for preset in
+        [Preset::BallPit { balls: pe_world::preset::BALLS }, Preset::Plane, Preset::Tower, Preset::Gym, Preset::Mercaz]
+    {
         let s = Session { preset, ..session() };
         worlds.push((format!("{preset:?}"), m1_session(&s, BlobStore::default()).expect("the preset")));
     }
@@ -1002,12 +1090,81 @@ fn every_shipped_preset_s_solid_objects_are_drawn() {
         let marker_only = view.objects.iter().filter(|o| o.shape.is_none() && o.light.is_none() && o.hand_of.is_none());
         // The marker-only entries this world adds to every view (S5 v1.16), for the record (@fable-reviewer).
         eprintln!("{name}: {} view entries, {} marker-only", view.objects.len(), marker_only.count());
+        let snapshot = r.world().world().snapshot(Frame(1));
         let shaped: Vec<_> = view.objects.iter().filter(|o| o.shape.is_some()).collect();
         assert!(shaped.len() > 1, "{name}: a world with shapes");
         for o in shaped {
             let own = o.drawn.as_ref().is_some_and(|d| d.material.source == Some(o.id));
-            assert!(own || o.hand_of.is_some(), "{name}: {:?} is solid and not drawn", o.id);
+            // The Mercaz's colliders are apart from the pieces they are of, which draw the same triangles.
+            let solid = name == "Mercaz" && snapshot.name(o.id).as_deref() == Some(pe_world::preset::mercaz::SOLID);
+            assert!(own || o.hand_of.is_some() || solid, "{name}: {:?} is solid and not drawn", o.id);
         }
+    }
+}
+
+/// What a frame costs in a world where nothing happens, run as pe-app runs a session (`world::threaded`), in The Mercaz,
+/// the home and the plane, with one player and with two: an idle city should cost close to an empty world. In the city also
+/// with the players at the top of a flight, and on a box 200 m above it, where nothing of the city is near them. The worlds
+/// take turns of 60 frames without a pause, so whatever slows the machine down slows them all. A measurement: it prints,
+/// and fails for nothing.
+#[test]
+#[ignore = "a measurement"]
+fn measure_a_quiet_city() {
+    let starter = pe_world::preset::home::starter();
+    let top = pe_world::preset::mercaz::flights()[0].top;
+    let high = [0.0, 200.5, 0.0];
+    let cases = [
+        (Preset::Plane, "where they arrive", None),
+        (Preset::Home, "where they arrive", None),
+        (Preset::Mercaz, "where they arrive", None),
+        (Preset::Mercaz, "at the top of a flight", Some(top)),
+        (Preset::Mercaz, "on a box above the city", Some(high)),
+        (Preset::Plane, "on a box above the plane", Some(high)),
+    ];
+    let mut worlds = Vec::new();
+    for players in [1, 2] {
+        for (preset, place, spot) in cases {
+            let mut s = Session { preset, ..session() };
+            s.members.truncate(players);
+            let content = (preset == Preset::Home).then_some(&starter);
+            let mut w = pe_world::preset::m1_session_with(&s, BlobStore::default(), content).expect("the world");
+            if spot == Some(high) {
+                add_box(&mut w, 77, [0.0, 200.0, 0.0], [5.0, 0.5, 5.0], body_kind::STATIC, 0.0);
+            }
+            for (i, at) in (0..players).filter_map(|i| spot.map(|at| (i, at))) {
+                w = standing_at(w, i, [at[0] + 1.5 * i as f64, at[1] + 0.02, at[2]]);
+            }
+            let objects = w.store().iter::<Transform>().count();
+            let mut config =
+                ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+            (config.on_loop_cap, config.cut_every, config.local) = (60, K, Some(member(0)));
+            (config.skip_unsigned_roots, config.skip_replay_roots) = (true, true);
+            let r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica");
+            let r = r.with_threaded_reruns(None).with_swaps(15).with_sig_thread(None);
+            let what = format!("{preset:?}, {players} player(s) {place}, {objects} objects");
+            worlds.push((what, r, Source::default(), Vec::<f64>::new()));
+        }
+    }
+    // 5 s first, for whatever falls to come to rest.
+    for (_, r, source, _) in &mut worlds {
+        for f in 1..=300 {
+            r.advance(Frame(f), source);
+        }
+    }
+    for turn in 0..40 {
+        for (_, r, source, took) in &mut worlds {
+            for f in 1..=60 {
+                let t = std::time::Instant::now();
+                r.advance(Frame(300 + 60 * turn + f), source);
+                took.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+    for (what, r, _, mut took) in worlds {
+        took.sort_by(f64::total_cmp);
+        let at = |q: usize| took[(took.len() - 1) * q / 100];
+        assert_eq!(r.faults(), 0);
+        eprintln!("==== {what}: {:.4} ms (p10 {:.4}, p95 {:.4}, most {:.3})", at(50), at(10), at(95), at(100));
     }
 }
 
