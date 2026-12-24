@@ -335,7 +335,7 @@ pub trait EntrySource {
         None
     }
 
-    /// For whoever gives a world to somebody who was let in at `let_in`: what is stamped below it is all here, whoever did it. It is
+    /// For whoever gives a world to somebody who was let in at `let_in`, for the first time or back after their game had closed: what is stamped below it is all here, whoever did it. It is
     /// [`EntrySource::horizon`] without the members who have shown nothing of theirs since they were let in: who only joins has
     /// done nothing yet, and holds the horizon at their admission until they have a world (@design-reviewer). Not kept from
     /// going back. `None` if nobody was let in at that frame, as when a member asks for another world than its own.

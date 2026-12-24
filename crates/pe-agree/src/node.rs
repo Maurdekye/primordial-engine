@@ -6604,7 +6604,9 @@ impl EntrySource for Node {
     }
 
     fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
-        let joins = |m: &MemberKey| self.fold.let_in_at(m, let_in) == Some(true);
+        // Somebody whose game had closed is let in by a `Return`, with a world to come like any newcomer.
+        let back = |m: &MemberKey| self.fold.opening(m).is_some_and(|o| o.by_return && o.at.0 == let_in);
+        let joins = |m: &MemberKey| self.fold.let_in_at(m, let_in) == Some(true) || back(m);
         if !self.cfg.members.iter().any(|m| *m != self.me && joins(m)) {
             return None;
         }
