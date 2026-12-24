@@ -1883,6 +1883,26 @@ new menu (@astra-63's) draws them.
 - **Everything is read here:** this machine's own replica, its saved home, or a list already fetched. Nothing asks
   another machine, and nothing assumes a host or a shared now.
 
+### 4.1h A session without an admin ends (guest rights, piece 6)
+
+"The session cannot exist without admins" [the user, 2026-11-30]. There is no host and no shared clock, so no entry says that it
+ends: each player's own game decides it for them (`last_admin.rs`, `Sim::watch_admins`), and an admin's own game never does.
+
+| | What happens | What the player reads |
+|---|---|---|
+| The last admin leaves | over at once, when the leaving is settled and no admin is in the settled world | at home: "Water Court closed: Ana, its last admin, left." |
+| The last admin drops out | after 3 s without a word a countdown, reckoned from the last word of any admin; then over | "No admin is here. This domain closes in 27 seconds unless one comes back." At home: "Water Court closed because no admin was left." |
+| Nobody at all is reached | nothing: the player goes on, as it may be their own connection | after as long as the countdown would take: "You've lost touch with everyone. You can go on here, but what you do is lost if no admin comes back." |
+
+- **How long** the countdown is belongs to the domain: `GovTable::stays_open` in the agreed table of roles, 30 s at first, from 5 s to an
+  hour, changed by any admin (`SetMatrix::StaysOpen`; the user's setting).
+- **An admin who comes back** ends it as soon as their admission or return has taken effect, before their world is complete.
+- **Whoever was alone** gets the whole countdown from when somebody else is reached who isn't an admin either.
+- **"Reached"** goes by anything signed by that player that arrived within the last 3 s, also through others.
+- **When it's over** the game says goodbye as for any leaving, and the player is taken to a session of their own, their home.
+- Tests: `last_admin.rs`; `the_session_ends_for_guests_when_the_last_admin_leaves`,
+  `the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out`, `one_admin_is_enough_to_keep_a_session_open` (sim.rs, release).
+
 ### 4.2 The spawn panel (friend test, S4)
 
 On the plane (the menu's Test course;

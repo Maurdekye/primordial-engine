@@ -1091,6 +1091,9 @@ pub struct Sim {
     /// own state.
     responding: crate::responding::Responding,
     status_others: Option<String>,
+    /// Whether an admin is reached ([`crate::last_admin`]), and the status line's part about it.
+    last_admin: crate::last_admin::LastAdmin,
+    status_admin: Option<String>,
     /// The not-responding list pe-api last got (S6 v1.16).
     quiet_published: Vec<(MemberKey, u32)>,
     /// Pairs out of sync by frame signatures ([`crate::desync`], M2 F2), the status line's part about them, after
@@ -2040,6 +2043,8 @@ impl Sim {
             cant_catch_up: false,
             responding: Default::default(),
             status_others: None,
+            last_admin: Default::default(),
+            status_admin: None,
             quiet_published: Vec::new(),
             desync: Default::default(),
             status_desync: None,
@@ -4864,6 +4869,8 @@ impl Sim {
             .or_else(|| self.hand_feel.as_ref().and_then(|f| f.status()));
         // Others not responding (crate::responding), after this machine's own state.
         let line = crate::responding::compose(line, self.status_others.as_deref());
+        // That no admin is there (crate::last_admin), after them.
+        let line = crate::responding::compose(line, self.status_admin.as_deref());
         // Pairs out of sync (crate::desync), after them.
         let line = crate::responding::compose(line, self.status_desync.as_deref());
         // Who holds the settled frame (crate::settling), after them.
@@ -5104,6 +5111,45 @@ impl Sim {
         if said.status != self.status_others {
             self.status_others = said.status;
             self.show_status();
+        }
+    }
+
+    /// (Guest rights, piece 6; app.md 4.1h) The session ends for this player once no admin is left in it ([`crate::last_admin`]).
+    /// Costs a look at each present member's role.
+    fn watch_admins(&mut self, events: &[AgreeEvent], now: HostTime) {
+        use crate::last_admin::{Say, Seen};
+        if self.importing() || self.leaving != Leaving::Staying {
+            return;
+        }
+        let Some(me) = self.local_member() else { return };
+        let table = self.agree.present_table();
+        let heard = |k: MemberKey| (k, self.agree.last_heard(k));
+        let but_me = table.members().keys().copied().filter(|k| *k != me);
+        let (admins, others): (Vec<_>, Vec<_>) = but_me.map(heard).partition(|(k, _)| table.is_admin(k));
+        self.last_admin.events(events, &admins, now);
+        let me_admin = table.is_admin(&me);
+        // Read only where it can matter.
+        let settled_without = !me_admin
+            && admins.is_empty()
+            && crate::api::agreed_of(&*self.replica)
+                .is_some_and(|w| w.members().all(|(_, perms)| perms & pe_world::perm::ADMIN == 0));
+        let stays_open = Duration::from_secs(table.stays_open().into());
+        let seen = Seen { me_admin, admins: &admins, others: &others, settled_without, stays_open };
+        let say = self.last_admin.tick(&seen, now);
+        let line = say.line();
+        if line != self.status_admin {
+            self.status_admin = line;
+            self.show_status();
+        }
+        if let Say::Over(why) = say {
+            let line = crate::join::removed_here(why);
+            crate::out!("session: {line}");
+            self.notices.push(line.clone());
+            // The manager takes this player home; the others are told goodbye either way.
+            self.leave();
+            if let Some(f) = self.on_removed.take() {
+                f(why, line);
+            }
         }
     }
 
@@ -6461,6 +6507,7 @@ impl Sim {
             self.watch_settling(p, now);
         }
         self.watch_arriving(now);
+        self.watch_admins(&events, now);
         self.stats.phases.events_counts_ns += phases::since(part);
         let part = Instant::now();
         self.note_rollback(&report.advance, stepped_before, p, now, &events);
@@ -11684,6 +11731,117 @@ pub(crate) mod tests {
         assert_eq!(press(&Change::Standing(guest), false), Answer::Nothing(Why::LastAdmin));
         assert_eq!(press(&row, true), Answer::NotWritten);
         assert_eq!(press(&row, false), Answer::Took(Verdict::Rules));
+    }
+
+    /// (Guest rights, piece 6) Three games: an admin and two others, `guests` of whom are guests, in a domain that stays open for ten
+    /// seconds without an admin. At 10 s the first one goes as `how` says. How each of the others ended by 30 s, and when, and what
+    /// they read at 18 s.
+    fn once_the_first_admin_is_gone(
+        guests: usize,
+        how: Gone,
+    ) -> Vec<(Option<(crate::join::OwnEnd, u64)>, Option<String>)> {
+        use crate::gov_desk::Change;
+        use pe_seams::test_util::TestKeys;
+        use pe_seams::{Held, SetMatrix, SetStanding, Verdict};
+        let (hz, clock): (_, Arc<dyn FrameClock>) =
+            (u64::from(RATE.hz()), Arc::new(LocalClock::new(HostTime(0), RATE)));
+        let (keys, hub, line) = (TestKeys::new(83, 3), Hub::default(), pe_world::preset::m1_line());
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let (members, others) = (keys.sorted_keys(), [keys.key(1), keys.key(2)]);
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+        let ends: [Arc<std::sync::Mutex<Option<crate::join::OwnEnd>>>; 3] = Default::default();
+        // Nobody's hands move: an admin who does nothing is one all the same.
+        let game = |i: usize| {
+            let (hands, end) = (Arc::new(StillHands([0.0, 1.0, -0.4])), ends[i].clone());
+            let told = Box::new(move |why, _| *end.lock().expect("the end") = Some(why));
+            set.founder_with(i, None, hands, crate::world::threaded_in_sim_time).with_on_removed(told)
+        };
+        let mut sims: Vec<Sim> = (0..3).map(game).collect();
+        let mut out = vec![(None, None); 2];
+        for f in 1..=30 * hz {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            if f == 2 * hz {
+                let guest = |k| SetStanding { chosen: Some(Held::GUEST), ..SetStanding::about(k) };
+                let mut changes: Vec<Change> = others[..guests].iter().map(|k| Change::Standing(guest(*k))).collect();
+                changes.push(Change::Rules(SetMatrix::StaysOpen { secs: 10 }));
+                for c in &changes {
+                    let took = sims[0].gov_change(c, Frame(f + 60), false);
+                    assert!(
+                        matches!(took, crate::gov_desk::Answer::Took(v) if v != Verdict::Forged),
+                        "{c:?}: {took:?}"
+                    );
+                }
+            }
+            if f == 10 * hz && how == Gone::Leaves {
+                sims[0].leave();
+            }
+            for (i, s) in sims.iter_mut().enumerate() {
+                let silent = match how {
+                    Gone::Leaves => false,
+                    Gone::DropsOut => f > 10 * hz,
+                    Gone::ComesBack => (10 * hz..17 * hz).contains(&f),
+                };
+                if i > 0 || !silent {
+                    s.tick(now).expect("ticked");
+                }
+            }
+            for (i, one) in out.iter_mut().enumerate() {
+                let end = *ends[i + 1].lock().expect("the end");
+                if let (None, Some(why)) = (one.0, end) {
+                    one.0 = Some((why, f / hz));
+                }
+                if f == 18 * hz {
+                    one.1 = sims[i + 1].status_admin.clone();
+                }
+            }
+        }
+        for (i, s) in sims.iter().enumerate().skip(1) {
+            assert_eq!(out[i - 1].0.is_some(), s.leaving != Leaving::Staying, "whoever is taken home says goodbye");
+        }
+        println!("{guests} guests, {how:?}: {out:?}");
+        out
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Gone {
+        Leaves,
+        DropsOut,
+        /// Seven seconds later.
+        ComesBack,
+    }
+
+    /// (The user's rules) The last admin leaves: it's over for both guests within three seconds, and each is
+    /// told whose leaving it was. Red without the rule.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+    fn the_session_ends_for_guests_when_the_last_admin_leaves() {
+        for (end, _) in once_the_first_admin_is_gone(2, Gone::Leaves) {
+            let (why, at) = end.expect("it's over");
+            assert!(matches!(why, crate::join::OwnEnd::AdminLeft(_)) && at < 13, "{why:?} at {at} s");
+        }
+    }
+
+    /// The last admin drops out: a countdown, and it's over after as long as the domain says, ten seconds here and not thirty. Back in
+    /// time, and nothing happens. Red without the rule, with 30 s for every domain, and with a count that goes on.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+    fn the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out() {
+        for (end, line) in once_the_first_admin_is_gone(2, Gone::DropsOut) {
+            assert!(matches!(end, Some((crate::join::OwnEnd::NoAdmin, 19..=21))), "{end:?}");
+            assert!(line.as_ref().is_some_and(|l| l.contains("closes in 2 seconds")), "{line:?}");
+        }
+        assert_eq!(once_the_first_admin_is_gone(2, Gone::ComesBack), vec![(None, None); 2]);
+    }
+
+    /// One of two admins goes, either way: the other one keeps it open, also if they do nothing, as a headless game that joined as an admin
+    /// does. Red with whoever goes first taken for the last.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+    fn one_admin_is_enough_to_keep_a_session_open() {
+        for how in [Gone::Leaves, Gone::DropsOut] {
+            assert_eq!(once_the_first_admin_is_gone(1, how), vec![(None, None); 2], "{how:?}");
+        }
     }
 
     /// [`FinalLag`]'s summary: exact below 1024 frames, one bucket above, and the `Debug` the end line prints.

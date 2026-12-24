@@ -2231,6 +2231,8 @@ fn manage(
                 End::Removed(end) => {
                     let asked = current.as_ref().and_then(|r| r.asked.clone());
                     let offer = rejoin_offer(end, &asked);
+                    let label = current.as_ref().map_or("", |r| &r.label);
+                    let why = crate::last_admin::at_home(end, label).unwrap_or(why);
                     set_view(view, |v| (v.failure, v.rejoin) = (Some(why), offer));
                     Start::Open
                 }
@@ -2374,12 +2376,17 @@ fn manage(
                 continue;
             }
             // A connected domain's end disconnects it; one of a session that is gone already is nothing.
-            Want::Ended(id, _, why) => {
+            Want::Ended(id, end, why) => {
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
                     let label = r.label.clone();
                     show_away(view, kept, &away, &joins, &entering);
-                    set_view(view, |v| v.failure = Some(format!("Disconnected from {label}: {why}")));
+                    let closed = match end {
+                        End::Removed(end) => crate::last_admin::at_home(end, &label),
+                        End::JoinFailed => None,
+                    };
+                    let said = closed.unwrap_or_else(|| format!("Disconnected from {label}: {why}"));
+                    set_view(view, |v| v.failure = Some(said));
                     leaves.start(r, true);
                 }
                 continue;
@@ -4788,6 +4795,8 @@ mod tests {
         for row in Row::ALL {
             change_rules(&a, SetMatrix::Cell { row, role: GUEST_ROLE });
         }
+        // However loaded this PC is: that it closes without them is another test's.
+        change_rules(&a, SetMatrix::StaysOpen { secs: 600 });
         let port = free_port();
         let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
         let b = start(&spec(225, port), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B joins");
