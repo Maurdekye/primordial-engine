@@ -274,7 +274,8 @@ pub enum Command {
     /// bytes.
     SetVelocity = 5,
     /// Put a player body's feet at a position, at rest (a `physics` command; world-model.md 8.2). Payload: the
-    /// body's id (16), then the feet's position (a `Pos`'s row). [`PLACE_LEN`] bytes.
+    /// body's id (16), the feet's position (a `Pos`'s row), then the calling row's index in the batch (u32) and 4 zero
+    /// bytes. [`PLACE_LEN`] bytes.
     PlacePlayer = 6,
     /// Place the bound row's object in this display frame's picture (a per-frame system that declares `draws`; logic.md
     /// 7.5). Payload: the row's index in the batch (u32), a [`draw_space`] (u32), the followed object's id (16, zero
@@ -308,7 +309,7 @@ pub const COPY_LEN: usize = 8 + 16 + 48 + 16 + 12 + 12;
 /// The payload length of a [`Command::SetVelocity`] record.
 pub const VELOCITY_LEN: usize = 16 + 12 + 12;
 /// The payload length of a [`Command::PlacePlayer`] record.
-pub const PLACE_LEN: usize = 16 + 48;
+pub const PLACE_LEN: usize = 16 + 48 + 8;
 
 /// A system's flags byte in the manifest (logic.md 3.2): bit 0 `creates` (create, destroy and copy), bit 1 `physics`
 /// (set a velocity, place a player). A manifest from before `physics` has 0 or 1 there, so it decodes unchanged.

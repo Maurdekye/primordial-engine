@@ -248,12 +248,14 @@ impl StageActs {
 
     /// Put player body `body`'s feet at `feet` (world-model.md 8.2): its root `Transform`'s position, rotation and
     /// scale kept, written as world logic, and `Player.prev_feet` with it, so the jump adds nothing to a grab's reach
-    /// slack (`Player.moved`). pe-replica then puts the player there at rest. Refused if the body is gone, and if a guest
-    /// committed `script` and the body isn't theirs (7.8a); faults if it is not a player body.
+    /// slack (`Player.moved`). pe-replica then puts the player there at rest. Refused if the body is gone, and if it isn't
+    /// theirs (7.8a) if a guest committed `script`, or made the thing its call ran on (`by`); faults if it is not a player
+    /// body.
     pub fn place(
         &self,
         store: &mut SimStore,
         script: &crate::script::AssetId,
+        by: Giver,
         body: ObjectId,
         feet: Pos,
     ) -> Result<(), ActError> {
@@ -265,6 +267,9 @@ impl StageActs {
         let Some(player) = player else { return fault("place_player: not a player body") };
         if self.guest_scripts.get(script).is_some_and(|guest| *guest != player.owner) {
             return refused("place_player: a guest's script moves only the guest who added it");
+        }
+        if !by.may_move(player.owner) {
+            return refused("place_player: on a guest's thing a script moves only that guest");
         }
         // A player body is a root (8.2), so its local `Transform` is its world pose.
         debug_assert!(store.parent(body).is_none(), "a player body is a root");
@@ -549,11 +554,12 @@ mod tests {
     fn a_place_moves_only_a_player_body_and_its_prev_feet_with_it() {
         let mut w = world();
         let feet = pos(4.0, 1.0, -2.0);
-        assert_eq!(acts().place(&mut w.store, &[1; 32], oid(BODY), feet), Ok(()));
+        let by = Giver::of(&w.store, oid(BODY));
+        assert_eq!(acts().place(&mut w.store, &[1; 32], by, oid(BODY), feet), Ok(()));
         assert_eq!((w.store.world_transform(oid(BODY)).unwrap().pos - feet).0, [0.0; 3]);
         assert_eq!(w.store.get::<Player>(oid(BODY)).unwrap().prev_feet, (feet - Pos::ORIGIN).0, "no reach slack");
-        assert!(is_refused(acts().place(&mut w.store, &[1; 32], oid(999), feet)), "gone");
-        assert!(is_fault(acts().place(&mut w.store, &[1; 32], oid(LIVE), feet)), "not a player body");
+        assert!(is_refused(acts().place(&mut w.store, &[1; 32], by, oid(999), feet)), "gone");
+        assert!(is_fault(acts().place(&mut w.store, &[1; 32], by, oid(LIVE), feet)), "not a player body");
     }
 
     #[test]

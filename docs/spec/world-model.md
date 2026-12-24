@@ -2758,7 +2758,8 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
   puts nobody but its player with `place_player`.
 - **On a guest's object a script reaches what that guest could change by hand.** A `destroy` there is refused, and the script
   goes on, if somebody else made any part of what it takes or of what it leaves behind as a root. Otherwise a guest could
-  copy an admin's script and point it at an admin's things. Whether the maker was a guest is what the object's `Made` row
+  copy an admin's script and point it at an admin's things. For the same reason `place_player` moves only that guest there:
+  a copied teleporter would take anyone wherever the guest likes. Whether the maker was a guest is what the object's `Made` row
   says, so it holds after they left, and after they became something else.
 - **A method runs with its own script's rights** (logic.md 3.8), also when a guest's script calls an admin's. So a teleporter
   whose method takes a player moves whomever a guest's script names. A method that shouldn't do that for everyone has to
@@ -2905,7 +2906,7 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     8.1) and at most an eighth of a turn per frame; past them the call faults, nothing is clamped.
   - **`place_player(body, feet)`** (a `physics` command) puts a player body's feet at `feet`: any player, by any
     running script (D2; release note: "scripts can move players; whoever can edit a world can commit one"), but a
-    guest's script only the guest who added it (7.8a). The target must have a `Player` row (else a fault); gone is
+    guest's script only the guest who added it, and any script on a guest's thing only that guest (7.8a). The target must have a `Player` row (else a fault); gone is
     refused. pe-world writes the body's `Transform` (position only) and `Player.prev_feet` as world logic, so the
     jump adds nothing to a grab's reach slack (`moved`); pe-replica then puts the player there at rest (8.2).
 - **A superseded version's ids** (@chunks-reviewer's M1). An edit that adds or writes a row, or adds a tag, of a

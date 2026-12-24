@@ -426,12 +426,14 @@ impl Ctx<'_, '_> {
     }
 
     /// Put player body `body`'s feet at `feet`, at rest, its hands with it and its heading unchanged (the `physics`
-    /// command; world-model.md 8.2). A body that is gone is refused without a fault.
+    /// command; world-model.md 8.2). A body that is gone is refused without a fault. So is any body but the guest's own on an
+    /// object a guest made, and in a script a guest added.
     pub fn place_player(&mut self, body: ObjectId, feet: Pos) -> Result<(), Full> {
         let (chunk, local) = feet.to_root_row();
         let mut p = [0u8; crate::layout::PLACE_LEN];
         p[..16].copy_from_slice(&body.0);
         put_pos(&mut p[16..64], chunk, local);
+        p[64..68].copy_from_slice(&self.row.to_le_bytes());
         if self.batch.push_command(Command::PlacePlayer, &[&p]) { Ok(()) } else { Err(Full) }
     }
 }

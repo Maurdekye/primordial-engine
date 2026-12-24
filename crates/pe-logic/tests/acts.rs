@@ -390,9 +390,9 @@ fn a_copy_of_a_guests_thing_is_the_guests() {
     });
 }
 
-/// A guest's script moves the guest who added it, and nobody else.
+/// A guest's script moves the guest who added it, and nobody else, and so does any script on a guest's thing.
 #[test]
-fn a_guests_script_places_only_the_guest() {
+fn a_guests_script_or_thing_places_only_the_guest() {
     big_stack(|| {
         let mut w = World::new();
         w.order("Order", order(3, oid(BODY), pos(4.0, 1.0, -2.0), STILL, STILL));
@@ -401,6 +401,13 @@ fn a_guests_script_places_only_the_guest() {
         assert!(r.placed.is_empty() && r.faults.is_empty() && r.refused.len() == 1, "{r:?}");
         w.side.guest_scripts.insert(KEY.0, MemberKey([5; 32]));
         assert_eq!(w.frame(2, &[], true).placed, vec![oid(BODY)], "its own player");
+        // An admin's script on a guest's thing, such as their copy of a teleporter, moves only that guest. Red: anyone.
+        w.side.guest_scripts.clear();
+        w.made(SHOOTER, GUEST, true, None);
+        let r = w.frame(3, &[], true);
+        assert!(r.placed.is_empty() && r.failures().is_empty() && r.refused.len() == 1, "{r:?}");
+        w.made(SHOOTER, MemberKey([5; 32]), true, None);
+        assert_eq!(w.frame(4, &[], true).placed, vec![oid(BODY)], "the player is that guest");
     });
 }
 

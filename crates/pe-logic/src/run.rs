@@ -1835,6 +1835,8 @@ enum Cmd {
     Place {
         body: ObjectId,
         feet: pe_core::Pos,
+        /// The object its call ran on.
+        by: ObjectId,
     },
     /// A per-frame system's: a pass keeps it, and no stage ever sees one.
     Draw {
@@ -3252,7 +3254,8 @@ fn parse_commands(
                 if !plan.physics {
                     return bad(format!("system {} does not declare physics", plan.name));
                 }
-                if p.len() != PLACE_LEN {
+                // The last four are reserved, so zero, as in a copy.
+                if p.len() != PLACE_LEN || p[68..] != [0; 4] {
                     return bad("place_player: payload".into());
                 }
                 let body = id_at(p, 0);
@@ -3262,7 +3265,9 @@ fn parse_commands(
                 let Some(feet) = pos_from_row(&p[16..64]) else {
                     return bad("place_player: the position is out of range".into());
                 };
-                out.push(Cmd::Place { body, feet });
+                let row = u32_at(p, 64).expect("its length was checked");
+                let Some(&by) = chunk.get(row as usize) else { return bad("place_player: no such row".into()) };
+                out.push(Cmd::Place { body, feet, by });
             }
             k if k == Command::Draw as u32 => {
                 if !plan.draws {
@@ -3474,10 +3479,10 @@ impl Apply<'_> {
                     }
                 }
                 Cmd::Draw { .. } => return Err(Fault::BadCommand("draw: not a local pass".into())),
-                Cmd::Place { body, feet } => {
+                Cmd::Place { body, feet, by } => {
                     self.purse.command(1, 0)?;
                     let acts = ctx.acts.ok_or_else(no_world)?;
-                    match acts.place(store, &key.0, body, feet) {
+                    match acts.place(store, &key.0, acts.giver(self.before_call, by), body, feet) {
                         Ok(()) => self.report.placed.push(body),
                         Err(e) => self.act_failed(body, e)?,
                     }

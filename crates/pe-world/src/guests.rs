@@ -156,6 +156,11 @@ impl Giver {
         self.guest
     }
 
+    /// Whether a script on the object may put player `who` somewhere: a guest's thing moves nobody but that guest.
+    pub(crate) fn may_move(&self, who: MemberKey) -> bool {
+        !self.guest || who == self.key
+    }
+
     /// Whether what a script does for the object may reach `target`, one of `s`: what the object's maker could change by
     /// hand, so for a guest only what they made themselves.
     pub fn may_change(&self, s: &SimStore, target: ObjectId) -> bool {
