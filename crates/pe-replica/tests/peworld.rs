@@ -5557,7 +5557,7 @@ fn a_box_falls_when_what_it_lay_on_is_cleared() {
         let mut s = Source::default();
         for f in 1..=700 {
             if f == 399 {
-                assert_eq!(r.physics().is_awake(oid(3)).expect("a body"), false, "it lay asleep");
+                assert!(!r.physics().is_awake(oid(3)).expect("a body"), "it lay asleep");
             }
             if f == arrives {
                 s.add(clear.clone());
