@@ -1,0 +1,3694 @@
+diff --git a/.github/workflows/rows.yml b/.github/workflows/rows.yml
+index eca577b97ecd4cbba860366e6ec8af7b67496129..14bb6e690e0755e7a0a1eb2d19e6c529c6868bd3 100644
+--- a/.github/workflows/rows.yml
++++ b/.github/workflows/rows.yml
+@@ -1,7 +1,6 @@
+ # Test rows on hosted runners, beside a batch's own checks (user go 2026-12-22: tests run for batches, unreviewed work
+ # may be tested here, and one named test at a time may run to look into a failure). scripts/ci_rows.py says what a row
+-# is and judges it; docs/landing-gates.md describes the pushes. One job per row, but reds that build alike share one,
+-# and so do checks (ci_rows.py, lanes):
++# is and judges it; docs/landing-gates.md describes the pushes. One job per row:
+ #   ci/rows-*   a batch's red commits, which must fail by the tests they name, and its extra rows
+ #   ci/one-*    one named test on one commit
+ #   ci/check-*  cargo check of single pieces, no tests
+@@ -49,12 +48,12 @@ jobs:
+       max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+     runs-on: ${{ matrix.os }}
+-    timeout-minutes: 340  # 8 rows at ci_rows.py's LONGEST, and the setup
++    timeout-minutes: 180
+     defaults:
+       run:
+         shell: bash
+     env:
+-      ROW: ${{ matrix.i }}  # the job's rows, by number: "3", or "0,1,4" for rows that share it
++      ROW: ${{ matrix.i }}
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+         with:
+@@ -65,7 +64,7 @@ jobs:
+           py=$(command -v python3 || command -v python)
+           rows=$(printf '%s' "$RUNNER_TEMP" | tr '\\' '/')/ci-rows
+           mkdir "$rows" && cp scripts/ci_rows.py scripts/ci_render_driver.sh .ci-rows/* "$rows/"
+-          "$py" -I "$rows/ci_rows.py" prepare "${ROW%%,*}" "$rows"
++          "$py" -I "$rows/ci_rows.py" prepare "$ROW" "$rows"
+           { echo "PY=$py"; echo "ROWS=$rows"; } >> "$GITHUB_ENV"
+       - name: Toolchain (the tree's rust-toolchain.toml pins it)
+         run: |
+@@ -89,7 +88,7 @@ jobs:
+         run: bash "$ROWS/ci_render_driver.sh"
+       - name: The row
+         run: |
+-          "$PY" -I "$ROWS/ci_rows.py" lane "$ROW" "$ROWS" "$ROWS/out"
++          "$PY" -I "$ROWS/ci_rows.py" run "$ROW" "$ROWS" "$ROWS/out"
+       - name: Keep the log
+         if: ${{ !cancelled() }}
+         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+diff --git a/crates/pe-app/src/phases.rs b/crates/pe-app/src/phases.rs
+index 86f52d93d669b737f233fe73fed1177188471587..4666f479e8449d36df8a54f65124103175a5bcc5 100644
+--- a/crates/pe-app/src/phases.rs
++++ b/crates/pe-app/src/phases.rs
+@@ -213,6 +213,10 @@ impl Replica for Timed<'_> {
+         self.inner.rerun_from_signed(frame, root, import, source)
+     }
+ 
++    fn with_tree(&self, root: &Hash, job: pe_seams::TreeJob) -> bool {
++        self.inner.with_tree(root, job)
++    }
++
+     fn pull_base(&mut self, at: Option<Frame>) -> pe_seams::PullBase {
+         self.inner.pull_base(at)
+     }
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index a8804a00f5fa1fcbeafdef1bc017cff1b9d49ceb..2d0879a798309e4ab6a501b55fc37de5325fc7ef 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -11764,6 +11764,9 @@ pub(crate) mod tests {
+             }
+             self.inner.rerun_from_signed(frame, root, import, source)
+         }
++        fn with_tree(&self, root: &pe_seams::Hash, job: pe_seams::TreeJob) -> bool {
++            self.inner.with_tree(root, job)
++        }
+         /// Not while a wrong image is planted: the row is about a donor's, fetched whole.
+         fn pull_base(&mut self, at: Option<Frame>) -> pe_seams::PullBase {
+             self.inner.pull_base(at.filter(|_| self.bad_history_roots == 0))
+diff --git a/crates/pe-diverge/src/bundle.rs b/crates/pe-diverge/src/bundle.rs
+index 6dc4ce80a39ac0b3ac71988ee59b590e086282e7..360468441b496de35f0c169e37ee1b3597de9afc 100644
+--- a/crates/pe-diverge/src/bundle.rs
++++ b/crates/pe-diverge/src/bundle.rs
+@@ -313,7 +313,7 @@ mod tests {
+         let rec = |b: &'static [u8]| Record {
+             key: LeafKey::Object(ObjectId::from_u128(5)),
+             bytes: Bytes::from_static(b),
+-            proof: vec![Node::Inner { prefix: Nibbles::default(), children: vec![(5, Hash([2; 32]))] }],
++            proof: vec![Node::Inner { prefix: Nibbles::default(), children: vec![(5, Hash([2; 32]))] }.into()],
+         };
+         let b = FaultBundle {
+             build: "pe 0.0.0 x86_64".into(),
+diff --git a/crates/pe-diverge/src/counters.rs b/crates/pe-diverge/src/counters.rs
+index d1eb8168d7bc3f8f66808104de4d8c9c91ba2b4f..e75884edea5a563ecb550c007757f0f2f8f153c0 100644
+--- a/crates/pe-diverge/src/counters.rs
++++ b/crates/pe-diverge/src/counters.rs
+@@ -68,9 +68,10 @@ pub struct Counters {
+     pub images_imported: u64,
+     pub image_failures: u64,
+     /// (Isolation Invariance, step 18) Pulls compared with a state of mine, so that only what differs is fetched, and the
+-    /// records any pull asked for.
++    /// records any pull took in for an import. As a donor: the records sent.
+     pub pulls_onto_own: u64,
+     pub records_asked: u64,
++    pub records_served: u64,
+     /// Bodies whose groups were asked for, requests for them, and pulls that took the whole physics image after all,
+     /// though the rest was compared with a state of mine.
+     pub groups_asked: u64,
+diff --git a/crates/pe-diverge/src/evidence.rs b/crates/pe-diverge/src/evidence.rs
+index 3c14aa42a800aeda72163e7b45e014b3a6e97375..3cab2c2f8446e1549bbb419ef9bbee83adeebe44 100644
+--- a/crates/pe-diverge/src/evidence.rs
++++ b/crates/pe-diverge/src/evidence.rs
+@@ -190,7 +190,7 @@ mod tests {
+             domain: DomainId(3),
+             rate_hz: 60,
+             records: vec![
+-                Record { key: LeafKey::Config, bytes: Bytes::from_static(b"cfg"), proof: vec![Node::Empty] },
++                Record { key: LeafKey::Config, bytes: Bytes::from_static(b"cfg"), proof: vec![Node::Empty.into()] },
+                 Record {
+                     key: LeafKey::Object(ObjectId::from_u128(9)),
+                     bytes: Bytes::from_static(&[1, 2]),
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index ec643aa07935f1d7a0bf678eaa8b028aa47e9e97..7bccfa72a81055f3951a288200646b2d869a571b 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -15,7 +15,8 @@
+ //!   (`Node::hash`), so a lying source is caught at its first lie; and it decides whom to ask, and when a source has
+ //!   failed.
+ 
+-use std::collections::{BTreeMap, BTreeSet};
++use std::collections::{BTreeMap, BTreeSet, VecDeque};
++use std::sync::Arc;
+ use std::sync::mpsc::{Receiver, TryRecvError};
+ use std::time::Duration;
+ 
+@@ -30,8 +31,8 @@ use crate::bundle::FaultBundle;
+ use crate::counters::Counters;
+ use crate::image::{ImageEvent, LostWhy};
+ use crate::msg::{
+-    Key, Large, MAX_ITEMS, MAX_NAMED, Msg, NAMED_SIZE, Named, PIECE, R_MAX, blob_size, large_size, node_size,
+-    path_size, piece_len, pieces_of, record_size,
++    Carried, Key, LARGE_SIZE, Large, MAX_ITEMS, MAX_NAMED, Msg, NAMED_SIZE, Named, PIECE, Part, R_MAX, Reach,
++    blob_size, carried_size, node_size, path_size, piece_len, pieces_of, record_size,
+ };
+ 
+ /// The ladder's parameters (divergence.md 14). Every limit is a duration or a count, never a frame count.
+@@ -65,6 +66,13 @@ pub struct Config {
+     /// Paths per node request, and keys per record request.
+     pub node_request_paths: usize,
+     pub record_request_keys: usize,
++    /// How many bytes of answers a pull has under way at most, each thing asked for counted as `item_guess`, and a request for
++    /// all below its paths as `answer_max`: with several requests at once a pull waits for its bytes, not for a round trip
++    /// each.
++    pub window_bytes: usize,
++    pub item_guess: usize,
++    /// The bytes after which one answer stops. What it leaves open is asked for again.
++    pub answer_max: usize,
+     /// Bytes per reply message: a larger answer is split into several replies.
+     pub reply_budget: usize,
+     /// Serving, per peer: a bucket of `serve_burst_bytes`, refilled at `serve_rate` bytes per second. A request is
+@@ -91,8 +99,11 @@ impl Default for Config {
+             t_settle: Duration::from_secs(10),
+             t_pairs: Duration::from_secs(4),
+             t_take: Duration::from_secs(300),
+-            node_request_paths: 64,
+-            record_request_keys: 64,
++            node_request_paths: 512,
++            record_request_keys: 512,
++            window_bytes: 4 << 20,
++            item_guess: 2 << 10,
++            answer_max: 2 << 20,
+             reply_budget: 1 << 20,
+             serve_burst_bytes: 8 << 20,
+             serve_rate: 4 << 20,
+@@ -128,17 +139,155 @@ pub enum Mutant {
+     UncheckedNodes,
+ }
+ 
++/// The nodes from the root down to something's parent, all checked: shared by all that parent names.
++type Above = Arc<Vec<Arc<Node>>>;
++
++/// Something of the source's tree that is wanted: under `hash`, which the last node of `above` names for it.
++#[derive(Clone, Debug)]
++struct Want {
++    what: Wanted,
++    hash: Hash,
++    above: Above,
++}
++
++#[derive(Clone, Debug)]
++enum Wanted {
++    /// The node at this path, or the record where an object is all there is under it. `bare`: only ever the node, since I
++    /// have objects there and may have that one too.
++    Path { path: TreePath, bare: bool },
++    /// The record of a leaf that I know I lack.
++    Key(LeafKey),
++}
++
++/// What a request asked for and has no answer to yet, in the order asked. Each is found by its path or its record: one answer
++/// has thousands of things, and most of what is still open is searched past otherwise (@engine-architect).
++#[derive(Default)]
++struct Wants {
++    list: BTreeMap<u64, Want>,
++    next: u64,
++    paths: BTreeMap<TreePath, u64>,
++    keys: BTreeMap<LeafKey, u64>,
++    /// The places in the objects trie whose record may come instead of their node.
++    objects: BTreeSet<(Nibbles, DomainId)>,
++}
++
++impl Wants {
++    fn add(&mut self, w: Want) {
++        match &w.what {
++            Wanted::Path { path, bare } => {
++                self.paths.entry(path.clone()).or_insert(self.next);
++                if let (TreePath::Objects { domain, prefix }, false) = (path, bare) {
++                    self.objects.insert((prefix.clone(), *domain));
++                }
++            }
++            Wanted::Key(k) => drop(self.keys.entry(*k).or_insert(self.next)),
++        }
++        self.list.insert(self.next, w);
++        self.next += 1;
++    }
++
++    /// What the node at `path` answers, taken out.
++    fn node(&mut self, path: &TreePath) -> Option<Want> {
++        let n = self.paths.remove(path)?;
++        if let TreePath::Objects { domain, prefix } = path {
++            self.objects.remove(&(prefix.clone(), *domain));
++        }
++        self.list.remove(&n)
++    }
++
++    /// What this record answers, taken out: itself, or the path under which its object is all there is. No path wanted lies
++    /// under another one wanted, since an answer replaces it by those below it: so the last one at or before the id in the
++    /// tree's order is the only one that can be above it.
++    fn record(&mut self, key: &LeafKey) -> Option<Want> {
++        if let Some(n) = self.keys.remove(key) {
++            return self.list.remove(&n);
++        }
++        let LeafKey::Object(id) = key else { return None };
++        let id = Nibbles::of_id(*id);
++        let (prefix, domain) = self.objects.range(..=(id.clone(), DomainId(u64::MAX))).next_back()?.clone();
++        if !id.starts_with(&prefix) {
++            return None;
++        }
++        self.node(&TreePath::Objects { domain, prefix })
++    }
++
++    fn is_empty(&self) -> bool {
++        self.list.is_empty()
++    }
++
++    fn into_list(self) -> impl DoubleEndedIterator<Item = Want> {
++        self.list.into_values()
++    }
++}
++
++impl Extend<Want> for Wants {
++    fn extend<T: IntoIterator<Item = Want>>(&mut self, wants: T) {
++        wants.into_iter().for_each(|w| self.add(w));
++    }
++}
++
++/// The descent of the source's tree, and the records that come with it (4.2, steps 2 and 3).
++#[derive(Default)]
++struct Descent {
++    paths: VecDeque<Want>,
++    keys: VecDeque<Want>,
++    /// The requests under way by their number. An answer to any other number changes nothing: its request was given up, with
++    /// its source or its descent.
++    flying: BTreeMap<u32, Flying>,
++}
++
++/// A request under way.
++#[derive(Default)]
++struct Flying {
++    /// What is still unanswered of it.
++    wants: Wants,
++    /// It asked for all below its paths ([`Reach::Below`]): what a node of its answer shows to be wanted comes in the same one.
++    below: bool,
++    /// What it counts for under way, in bytes.
++    counts: usize,
++    /// The answer's replies are taken in their order: the next one's place, and those that came before their turn, each with
++    /// its bytes.
++    next: u32,
++    early: BTreeMap<u32, (Part, Msg, usize)>,
++    /// What these count for, each at least [`KEPT_LEAST`].
++    early_bytes: usize,
++}
++
++impl Descent {
++    /// Bytes.
++    fn under_way(&self) -> usize {
++        self.flying.values().map(|f| f.counts).sum()
++    }
++    /// The bytes of the replies that wait for one before them, over all requests.
++    fn early(&self) -> usize {
++        self.flying.values().map(|f| f.early_bytes).sum()
++    }
++    fn queued(&self) -> bool {
++        !self.paths.is_empty() || !self.keys.is_empty()
++    }
++    fn done(&self) -> bool {
++        self.flying.is_empty() && !self.queued()
++    }
++    fn queue(&mut self, w: Want) {
++        match w.what {
++            Wanted::Path { .. } => self.paths.push_back(w),
++            Wanted::Key(_) => self.keys.push_back(w),
++        }
++    }
++    /// What a request left open is asked for again, before anything else.
++    fn put_back(&mut self, wants: Wants) {
++        for w in wants.into_list().rev() {
++            match w.what {
++                Wanted::Path { .. } => self.paths.push_front(w),
++                Wanted::Key(_) => self.keys.push_front(w),
++            }
++        }
++    }
++}
++
+ enum Phase {
+-    /// The paths asked, each with the hash its parent named, and those not asked yet.
+-    Nodes {
+-        asked: Vec<(TreePath, Hash)>,
+-        queued: Vec<(TreePath, Hash)>,
+-    },
+-    /// The keys of the request in flight still unanswered, and the keys not asked yet.
+-    Records {
+-        asked: BTreeSet<LeafKey>,
+-        queued: Vec<LeafKey>,
+-    },
++    /// The tree and its records.
++    Tree(Descent),
+     /// Pulling what the record replies named but did not carry (4.2, step 3): pieces of the records too long to carry,
+     /// then the blobs, each request sized to about `reply_budget` by the requester. What is in flight.
+     Parts {
+@@ -158,8 +307,7 @@ impl Phase {
+     /// What is awaited, for the log.
+     fn name(&self) -> &'static str {
+         match self {
+-            Phase::Nodes { .. } => "the tree",
+-            Phase::Records { .. } => "the records",
++            Phase::Tree(_) => "the tree",
+             Phase::Parts { .. } => "blobs or pieces",
+             Phase::Physics => "the physics image",
+             Phase::Groups { .. } => "the physics groups",
+@@ -176,11 +324,13 @@ enum Pull {
+ }
+ 
+ /// A record too long to carry, being pulled in pieces. It can't be checked until whole (the leaf hash covers all of
+-/// it): the import checks it, with its proof, against the target root.
++/// it): an object's hash is compared once it is, and the import checks each against the target root.
+ struct Pulled {
+     /// The claimed length, at most `R_MAX` (the decoder refuses more).
+     len: usize,
+-    proof: Vec<Node>,
++    above: Above,
++    /// An object's hash, which its verified parent names.
++    object_hash: Option<Hash>,
+     pieces: Vec<Option<Bytes>>,
+ }
+ 
+@@ -193,18 +343,42 @@ impl Pulled {
+         for p in &self.pieces {
+             bytes.extend_from_slice(p.as_ref()?);
+         }
+-        Some(Record { key, bytes: Bytes::from(bytes), proof: self.proof.clone() })
++        Some(Record { key, bytes: Bytes::from(bytes), proof: self.above.to_vec() })
+     }
+ }
+ 
+ /// What a record reply brings: the records carried whole, those named as too long, the blobs carried and those named.
++#[derive(Default)]
+ struct RecordParts {
+-    records: Vec<Record>,
++    records: Vec<Carried>,
+     large: Vec<Large>,
+     blobs: Vec<Bytes>,
+     named: Vec<Named>,
+ }
+ 
++/// What a source made for one request, beside the simulation's thread where the replica can ([`Replica::with_tree`]).
++struct Answer {
++    msgs: Vec<Msg>,
++    /// The first record too long to carry, by key: what the asker's piece requests are served from [C, 4].
++    first_large: Option<(LeafKey, Bytes)>,
++}
++
++/// An answer still being made: for whom, to which request.
++struct Making {
++    to: MemberKey,
++    at: Key,
++    root: Hash,
++    re: u32,
++    answer: Receiver<Answer>,
++}
++
++/// The requests for nodes or records a pull has under way at most, and the answers one member may have in the making: past
++/// that it is told `Busy`.
++const ASKED_AT_ONCE: usize = 8;
++
++/// What a reply that waits for one before it counts for at least: kept, it takes far more than a tiny one's bytes.
++const KEPT_LEAST: usize = 1 << 10;
++
+ /// What a source last exported for one peer's pulls, so a record pulled in pieces, or a record's blobs pulled in
+ /// batches, is exported once and not once per request. Dropped with the peer's serve (`name_served`).
+ struct Export {
+@@ -230,6 +404,8 @@ struct Repair {
+     retry_at: HostTime,
+     /// `Busy` answers in a row from this source.
+     busy: u32,
++    /// Whole answers in a row from it with nothing in them that was asked for.
++    barren: u32,
+     /// When the pull first asked this source.
+     asked_at: HostTime,
+     /// When the source last answered or was asked, or more of its reply arrived.
+@@ -297,7 +473,9 @@ impl Repair {
+         self.base == PullBase::Ready
+     }
+     fn first_phase(&self) -> Phase {
+-        Phase::Nodes { asked: Vec::new(), queued: vec![(TreePath::World, self.target)] }
++        let what = Wanted::Path { path: TreePath::World, bare: false };
++        let world = Want { what, hash: self.target, above: Above::default() };
++        Phase::Tree(Descent { paths: VecDeque::from([world]), ..Descent::default() })
+     }
+     fn parts_left(&self) -> bool {
+         !self.named.is_empty() || self.large.values().any(|p| p.missing().is_some())
+@@ -389,6 +567,11 @@ pub struct Diverge {
+     ask_buckets: BTreeMap<MemberKey, Bucket>,
+     /// When each peer was last served each root's physics image.
+     physics_served: BTreeMap<(MemberKey, Hash), HostTime>,
++    /// Donor side: the answers from my trees that are still being made ([`Diverge::serve_answers`]).
++    making: Vec<Making>,
++    /// The number of the last request this machine sent for a part of a tree: counted on over all pulls, so a late answer to
++    /// an earlier one never passes for this one's.
++    last_re: u32,
+     /// Donor side: the part of my physics that each member asked for and my replica still makes.
+     parts: BTreeMap<MemberKey, (Key, Hash, Receiver<Bytes>)>,
+     /// Roots this machine is serving a peer (divergence.md 4.5a): named to the replica ([`Replica::set_served`]) so
+@@ -451,6 +634,8 @@ impl Diverge {
+             buckets: BTreeMap::new(),
+             ask_buckets: BTreeMap::new(),
+             physics_served: BTreeMap::new(),
++            making: Vec::new(),
++            last_re: 0,
+             parts: BTreeMap::new(),
+             serving: BTreeMap::new(),
+             served_named: Vec::new(),
+@@ -565,6 +750,7 @@ impl Diverge {
+         self.pull_base_tick(replica, now);
+         self.groups_tick(replica, source, now, clock);
+         self.serve_parts();
++        self.serve_answers();
+         if self.repair.as_ref().is_some_and(|r| r.due) {
+             self.ask(now);
+         }
+@@ -579,8 +765,12 @@ impl Diverge {
+         let (wait, whole) = (self.cfg.t_join_peer, self.cfg.t_join);
+         let most = self.cfg.t_serve + whole;
+         let silent = |r: &Repair| {
+-            let mine = matches!(r.phase, Phase::Importing | Phase::Groups { asked: false });
+-            let waiting = !r.due && !mine && r.base != PullBase::Making;
++            let asked = match &r.phase {
++                Phase::Tree(d) => !d.flying.is_empty(),
++                Phase::Importing | Phase::Groups { asked: false } => false,
++                _ => !r.due,
++            };
++            let waiting = asked && r.base != PullBase::Making;
+             let quiet = now > r.sent_at.max(r.heard_at).plus(wait) || now > r.sent_at.plus(whole);
+             waiting && (quiet || now > r.asked_at.plus(most))
+         };
+@@ -699,56 +889,14 @@ impl Diverge {
+             }
+         };
+         match msg {
+-            Msg::NodeRequest { at: cut, root, paths } => {
+-                if !self.may_serve(from, cut, root, now) {
+-                    return Ok(());
+-                }
+-                let nodes: Option<Vec<(TreePath, Node)>> = replica
+-                    .tree(&root)
+-                    .map(|t| paths.into_iter().filter_map(|p| node_of(&*t, &p).map(|n| (p, n))).collect());
+-                match nodes {
+-                    Some(nodes) => {
+-                        let budget = self.cfg.reply_budget;
+-                        for nodes in split_by_bytes(nodes, budget, |(p, n)| path_size(p) + node_size(n)) {
+-                            self.serve(from, Msg::NodeReply { at: cut, root, nodes });
+-                        }
+-                    }
+-                    None => self.not_held(from, cut, root),
+-                }
++            Msg::NodeRequest { at, root, re, paths } => {
++                self.make_answer(from, (at, root, re), Asked::Paths(paths), replica, now);
+             }
+-            Msg::RecordRequest { at: cut, root, keys } => {
+-                if !self.may_serve(from, cut, root, now) {
+-                    return Ok(());
+-                }
+-                let budget = self.cfg.reply_budget;
+-                match replica.tree(&root).map(|t| record_replies(&*t, &keys, budget)) {
+-                    Some((replies, first_large)) => {
+-                        // The requester pulls oversize records in order of key: the first one's bytes, as exported
+-                        // here, are what its piece requests are served from [C, 4].
+-                        if let Some((key, bytes)) = first_large {
+-                            let e = Export { root, key, record: Some(bytes), blobs: BTreeMap::new() };
+-                            self.exports.insert((from, true), e);
+-                        }
+-                        for RecordParts { records, large, blobs, named } in replies {
+-                            let keys: Vec<LeafKey> =
+-                                records.iter().map(|r| r.key).chain(large.iter().map(|l| l.key)).collect();
+-                            let refused = self.counters.encode_refused;
+-                            self.serve(from, Msg::RecordReply { at: cut, root, records, large, blobs, named });
+-                            if self.counters.encode_refused > refused {
+-                                // One record whose blobs pass `MAX_ITEMS` names or `MAX_NAMED` bytes can't be served
+-                                // (4.2, step 3, limits; @design-reviewer's L1 on 8e3d7086): say why, for a field run.
+-                                self.notes.push(format!(
+-                                    "a record reply at {cut:?} for {keys:?} broke a codec limit and was not sent: one \
+-                                     record's blobs pass {MAX_ITEMS} names or {MAX_NAMED} bytes"
+-                                ));
+-                            }
+-                        }
+-                    }
+-                    None => self.not_held(from, cut, root),
+-                }
++            Msg::RecordRequest { at, root, re, keys } => {
++                self.make_answer(from, (at, root, re), Asked::Keys(keys), replica, now);
+             }
+             Msg::BlobRequest { at: cut, root, wants } => {
+-                if !self.may_serve(from, cut, root, now) {
++                if !self.may_serve(from, cut, root, 0, now) {
+                     return Ok(());
+                 }
+                 // Only a blob that the record named with it references at this root: the source is no fetch-by-hash
+@@ -768,7 +916,7 @@ impl Diverge {
+                 };
+                 match blobs {
+                     Some(blobs) => {
+-                        for blobs in split_by_bytes(blobs, self.cfg.reply_budget, |b| blob_size(b)) {
++                        for blobs in split_to_fit(blobs, self.cfg.reply_budget, |b| blob_size(b)) {
+                             self.serve(from, Msg::BlobReply { at: cut, root, blobs });
+                         }
+                     }
+@@ -776,7 +924,7 @@ impl Diverge {
+                 }
+             }
+             Msg::PieceRequest { at: cut, root, key, first, count } => {
+-                if !self.may_serve(from, cut, root, now) {
++                if !self.may_serve(from, cut, root, 0, now) {
+                     return Ok(());
+                 }
+                 let record = match replica.tree(&root) {
+@@ -792,8 +940,7 @@ impl Diverge {
+                 });
+                 match pieces {
+                     Some(pieces) => {
+-                        for part in split_by_bytes(pieces, self.cfg.reply_budget, |p: &(usize, Bytes)| blob_size(&p.1))
+-                        {
++                        for part in split_to_fit(pieces, self.cfg.reply_budget, |p: &(usize, Bytes)| blob_size(&p.1)) {
+                             let first = part[0].0 as u32;
+                             let pieces = part.into_iter().map(|p| p.1).collect();
+                             self.serve(from, Msg::PieceReply { at: cut, root, key, first, pieces });
+@@ -803,7 +950,7 @@ impl Diverge {
+                 }
+             }
+             Msg::PhysicsRequest { at: cut, root } => {
+-                if !self.may_serve(from, cut, root, now) {
++                if !self.may_serve(from, cut, root, 0, now) {
+                     return Ok(());
+                 }
+                 // One image per peer and root, and again only after `t_join_peer`. A requester that asks sooner
+@@ -817,7 +964,7 @@ impl Diverge {
+                     self.counters.serve_refused += 1;
+                     let left = u64::try_from(t.plus(again).0.saturating_sub(now.0)).unwrap_or(0);
+                     let retry_after_us = left.div_ceil(1000).max(1);
+-                    self.send(from, Msg::Busy { at: cut, root, retry_after_us });
++                    self.send(from, Msg::Busy { at: cut, root, re: 0, retry_after_us });
+                     return Ok(());
+                 }
+                 match replica.physics_image(&root) {
+@@ -832,12 +979,12 @@ impl Diverge {
+             }
+             // (Isolation Invariance, step 18) Only some of its physics: within the asker's bytes, as its records are.
+             Msg::GroupsRequest { at: cut, root, ids } => {
+-                if !self.may_serve(from, cut, root, now) {
++                if !self.may_serve(from, cut, root, 0, now) {
+                     return Ok(());
+                 }
+                 // One at a time for each member: each takes the replica a thread.
+                 if self.parts.contains_key(&from) {
+-                    self.send(from, Msg::Busy { at: cut, root, retry_after_us: PART_RETRY_US });
++                    self.send(from, Msg::Busy { at: cut, root, re: 0, retry_after_us: PART_RETRY_US });
+                     return Ok(());
+                 }
+                 match replica.physics_part(&root, &ids) {
+@@ -870,11 +1017,11 @@ impl Diverge {
+                     self.ask_buckets.entry(from).or_insert_with(|| Bucket::full(burst, now)).take(bytes.len());
+                 }
+                 match reply {
+-                    Msg::Busy { retry_after_us, .. } => self.on_busy(retry_after_us, replica, source, now, clock),
+-                    Msg::NodeReply { nodes, .. } => self.on_nodes(nodes, replica, source, now, clock),
+-                    Msg::RecordReply { records, large, blobs, named, .. } => {
+-                        let got = RecordParts { records, large, blobs, named };
+-                        self.on_records(got, replica, source, now, clock)
++                    Msg::Busy { re, retry_after_us, .. } => {
++                        self.on_busy((re, retry_after_us), replica, source, now, clock)
++                    }
++                    Msg::NodeReply { re, part, .. } | Msg::RecordReply { re, part, .. } => {
++                        self.on_part((re, part, bytes.len()), reply, replica, source, now, clock)
+                     }
+                     Msg::BlobReply { blobs, .. } => self.on_blobs(blobs, replica, source, now, clock),
+                     Msg::PieceReply { key, first, pieces, .. } => {
+@@ -891,6 +1038,77 @@ impl Diverge {
+ 
+     // ---- serving -------------------------------------------------------------------------------------------------
+ 
++    /// Has the answer to a request for nodes or records made from the root's tree, beside this thread where the replica can
++    /// ([`Replica::with_tree`]): its size follows what was asked for.
++    fn make_answer(
++        &mut self,
++        to: MemberKey,
++        head: (Key, Hash, u32),
++        asked: Asked,
++        replica: &mut dyn Replica,
++        now: HostTime,
++    ) {
++        let (at, root, re) = head;
++        if !self.may_serve(to, at, root, re, now) {
++            return;
++        }
++        if self.making.iter().filter(|m| m.to == to).count() >= ASKED_AT_ONCE {
++            self.counters.serve_refused += 1;
++            self.send(to, Msg::Busy { at, root, re, retry_after_us: PART_RETRY_US });
++            return;
++        }
++        let (send, answer) = std::sync::mpsc::channel();
++        let (budget, most) = (self.cfg.reply_budget, self.cfg.answer_max);
++        let job = Box::new(move |t: &dyn Tree| drop(send.send(answer_of(t, head, asked, budget, most))));
++        if !replica.with_tree(&root, job) {
++            return self.not_held(to, at, root);
++        }
++        self.making.push(Making { to, at, root, re, answer });
++        self.serve_answers();
++    }
++
++    /// Sends the answers that are made by now.
++    fn serve_answers(&mut self) {
++        for m in std::mem::take(&mut self.making) {
++            let answer = match m.answer.try_recv() {
++                Ok(a) => a,
++                Err(TryRecvError::Empty) => {
++                    self.making.push(m);
++                    continue;
++                }
++                Err(TryRecvError::Disconnected) => {
++                    self.not_held(m.to, m.at, m.root);
++                    continue;
++                }
++            };
++            // The requester pulls oversize records in order of key: the first one's bytes, as exported there, are what its
++            // piece requests are served from [C, 4].
++            if let Some((key, bytes)) = answer.first_large {
++                let e = Export { root: m.root, key, record: Some(bytes), blobs: BTreeMap::new() };
++                self.exports.insert((m.to, true), e);
++            }
++            for msg in answer.msgs {
++                if let Msg::RecordReply { records, large, .. } = &msg {
++                    self.counters.records_served += (records.len() + large.len()) as u64;
++                }
++                let what = match &msg {
++                    Msg::NodeReply { nodes, .. } => format!("{} nodes, where {MAX_ITEMS} fit", nodes.len()),
++                    _ => format!("one record's blobs pass {MAX_ITEMS} names or {MAX_NAMED} bytes"),
++                };
++                let refused = self.counters.encode_refused;
++                self.serve(m.to, msg);
++                if self.counters.encode_refused > refused {
++                    // One record whose blobs pass `MAX_ITEMS` names or `MAX_NAMED` bytes can't be served (4.2, step 3,
++                    // limits; @design-reviewer's L1 on 8e3d7086): say why, for a field run.
++                    self.notes.push(format!(
++                        "a reply at {:?} to request {} broke a codec limit and was not sent: {what}",
++                        m.at, m.re
++                    ));
++                }
++            }
++        }
++    }
++
+     /// Sends each part asked for that the replica has made by now ([`Replica::physics_part`]).
+     fn serve_parts(&mut self) {
+         for (to, (at, root, part)) in std::mem::take(&mut self.parts) {
+@@ -931,8 +1149,8 @@ impl Diverge {
+     /// Whether to answer `peer` a request for `root`: only a present member (F6 piece C), only servable roots, and only
+     /// while the peer's byte bucket is above zero (the plan's "a flooding member's excess is refused"). Otherwise the
+     /// answer is sent here: `NotHeld` for a root not served (or an asker outside the present set), `Busy` with the
+-    /// wait for a peer over its budget. A refusal is counted.
+-    fn may_serve(&mut self, peer: MemberKey, cut: Key, root: Hash, now: HostTime) -> bool {
++    /// wait for a peer over its budget, naming the request by `re`. A refusal is counted.
++    fn may_serve(&mut self, peer: MemberKey, cut: Key, root: Hash, re: u32, now: HostTime) -> bool {
+         // Keyed by line: a root is served only under the line it was served on.
+         let held = self.servable.get(&root).is_some_and(|c| c.line == cut.line) && self.members.contains(&peer);
+         let answer = if !held {
+@@ -949,7 +1167,7 @@ impl Diverge {
+                 return true;
+             }
+             Serve::NotHeld => self.send(peer, Msg::NotHeld { at: cut, root }),
+-            Serve::Busy(retry_after_us) => self.send(peer, Msg::Busy { at: cut, root, retry_after_us }),
++            Serve::Busy(retry_after_us) => self.send(peer, Msg::Busy { at: cut, root, re, retry_after_us }),
+         }
+         self.counters.serve_refused += 1;
+         false
+@@ -1048,6 +1266,7 @@ impl Diverge {
+             due: false,
+             retry_at: now,
+             busy: 0,
++            barren: 0,
+             asked_at: now,
+             sent_at: now,
+             heard_at: now,
+@@ -1097,9 +1316,9 @@ impl Diverge {
+         }
+     }
+ 
+-    /// Send the next request of the current phase to the current source.
++    /// Send the next requests of the current phase to the current source: of the tree several at once, up to
++    /// `window_bytes` under way, of anything else one.
+     fn ask(&mut self, now: HostTime) {
+-        let (np, nk) = (self.cfg.node_request_paths, self.cfg.record_request_keys);
+         let budget = self.cfg.reply_budget;
+         let (burst, rate) = self.ask_budget();
+         let Some(rep) = &mut self.repair else { return };
+@@ -1112,24 +1331,16 @@ impl Diverge {
+         let to = rep.sources[rep.src];
+         let b = self.ask_buckets.entry(to).or_insert_with(|| Bucket::full(burst, now));
+         b.refill(burst, rate, now);
++        if matches!(rep.phase, Phase::Tree(_)) {
++            return self.ask_tree(to, now);
++        }
+         rep.due = b.units <= 0 || now < rep.retry_at;
+         if rep.due {
+             return;
+         }
+         let (cut, root) = (rep.at, rep.target);
+         let msg = match &mut rep.phase {
+-            Phase::Nodes { asked, queued } => {
+-                let n = queued.len().min(np);
+-                *asked = queued.drain(..n).collect();
+-                Msg::NodeRequest { at: cut, root, paths: asked.iter().map(|a| a.0.clone()).collect() }
+-            }
+-            Phase::Records { asked, queued } => {
+-                let n = queued.len().min(nk);
+-                let keys: Vec<LeafKey> = queued.drain(..n).collect();
+-                self.counters.records_asked += n as u64;
+-                *asked = keys.iter().copied().collect();
+-                Msg::RecordRequest { at: cut, root, keys }
+-            }
++            Phase::Tree(_) => unreachable!("asked for above"),
+             Phase::Parts { asked } => {
+                 // Pieces first, a record at a time; then blobs, by the record that names each, in batches of about
+                 // `reply_budget` by their claimed lengths (@fable-reviewer, 3).
+@@ -1168,6 +1379,64 @@ impl Diverge {
+         self.send(to, msg);
+     }
+ 
++    /// [`Self::ask`] for the tree and its records. What is under way counts against the source's budget as if it had come:
++    /// asking faster than it serves would only bring more `Busy`.
++    fn ask_tree(&mut self, to: MemberKey, now: HostTime) {
++        let (guess, most) = (self.cfg.item_guess.max(1), self.cfg.answer_max);
++        let units = self.ask_buckets.get(&to).map_or(0, |b| b.units);
++        let mut msgs = Vec::new();
++        let Some(rep) = &mut self.repair else { return };
++        let (at, root) = (rep.at, rep.target);
++        // With no state of mine to compare with, everything is wanted: all below a path at once, level by level only where one
++        // answer doesn't hold it.
++        let all = !rep.onto_own();
++        let Phase::Tree(d) = &mut rep.phase else { return };
++        rep.due = false;
++        while d.queued() {
++            let under = d.under_way();
++            if units <= under as i128 * NS || now < rep.retry_at {
++                rep.due = true;
++                break;
++            }
++            let below = all && !d.paths.is_empty();
++            let (queue, items) = match d.paths.is_empty() {
++                true => (&mut d.keys, self.cfg.record_request_keys),
++                false => (&mut d.paths, self.cfg.node_request_paths),
++            };
++            let n = queue.len().min(items.clamp(1, MAX_ITEMS));
++            let counts = if below { most } else { (n * guess).min(most) };
++            // A request goes once there is room for all of it, never in crumbs.
++            if d.flying.len() >= ASKED_AT_ONCE || (under > 0 && under + counts > self.cfg.window_bytes) {
++                break;
++            }
++            let asked: Vec<Want> = queue.drain(..n).collect();
++            self.last_re = self.last_re.checked_add(1).unwrap_or(1);
++            let re = self.last_re;
++            let (mut paths, mut keys) = (Vec::new(), Vec::new());
++            for w in &asked {
++                match &w.what {
++                    Wanted::Path { path, .. } if below => paths.push((path.clone(), Reach::Below)),
++                    Wanted::Path { path, bare: true } => paths.push((path.clone(), Reach::Bare)),
++                    Wanted::Path { path, .. } => paths.push((path.clone(), Reach::Node)),
++                    Wanted::Key(k) => keys.push(*k),
++                }
++            }
++            msgs.push(match keys.is_empty() {
++                true => Msg::NodeRequest { at, root, re, paths },
++                false => Msg::RecordRequest { at, root, re, keys },
++            });
++            let mut f = Flying { below, counts, ..Flying::default() };
++            f.wants.extend(asked);
++            d.flying.insert(re, f);
++        }
++        if !msgs.is_empty() {
++            rep.sent_at = now;
++        }
++        for m in msgs {
++            self.send(to, m);
++        }
++    }
++
+     /// Start the descent again from the root, at the current source. A physics image that passed the replica's check
+     /// is kept for a re-descent at the same source: it is the target's, and a source serves one image per peer and
+     /// root (@shader-reviewer, re-review L3).
+@@ -1189,6 +1458,7 @@ impl Diverge {
+             rep.named.clear();
+             rep.named_hashes.clear();
+             rep.busy = 0;
++            rep.barren = 0;
+             rep.retry_at = at;
+             if !keep_image {
+                 rep.image = None;
+@@ -1245,7 +1515,7 @@ impl Diverge {
+     /// `busy_wait_max`. A source that answers `Busy` `n_busy_max` times in a row is rotated, so it cannot hold a repair.
+     fn on_busy(
+         &mut self,
+-        retry_after_us: u64,
++        (re, retry_after_us): (u32, u64),
+         replica: &mut dyn Replica,
+         source: &mut dyn EntrySource,
+         now: HostTime,
+@@ -1259,20 +1529,20 @@ impl Diverge {
+                 self.counters.stale_replies += 1;
+                 return;
+             }
+-            Phase::Nodes { asked, queued } => {
+-                let back: Vec<_> = std::mem::take(asked);
+-                queued.splice(0..0, back);
+-            }
+-            Phase::Records { asked, queued } => {
+-                let mut back: Vec<LeafKey> = std::mem::take(asked).into_iter().collect();
+-                back.append(queued);
+-                *queued = back;
+-            }
++            Phase::Tree(d) => match d.flying.remove(&re) {
++                // The others under way may still be answered.
++                Some(f) => d.put_back(f.wants),
++                None => {
++                    self.counters.stale_replies += 1;
++                    return;
++                }
++            },
+             Phase::Parts { asked } => *asked = Pull::None,
+             Phase::Physics => {}
+             Phase::Groups { asked } => *asked = false,
+         }
+-        rep.busy += 1;
++        // Several requests refused at once are one refusal: the wait the first one named isn't over yet.
++        rep.busy += u32::from(now >= rep.retry_at);
+         if rep.busy >= max {
+             self.counters.busy_rotations += 1;
+             self.next_source(LostWhy::Busy, replica, source, now, clock);
+@@ -1281,75 +1551,161 @@ impl Diverge {
+         // A physics `Busy` names the rest of the source's re-serve window (`t_join_peer`): it is waited out.
+         let cap = if matches!(rep.phase, Phase::Physics) { wait_max.max(self.cfg.t_join_peer) } else { wait_max };
+         let wait = Duration::from_micros(retry_after_us).min(cap);
+-        rep.retry_at = now.plus(wait);
++        rep.retry_at = rep.retry_at.max(now.plus(wait));
+         rep.due = true;
+     }
+ 
+-    fn on_nodes(
++    /// A reply of an answer from the tree. The replies of one come in any order on the lane, and a later one may hold what
++    /// only an earlier one shows to be wanted, so each is taken in its turn.
++    fn on_part(
+         &mut self,
+-        nodes: Vec<(TreePath, Node)>,
++        (re, part, len): (u32, Part, usize),
++        reply: Msg,
+         replica: &mut dyn Replica,
+         source: &mut dyn EntrySource,
+         now: HostTime,
+         clock: &dyn FrameClock,
+     ) {
+-        if !matches!(self.repair.as_ref().map(|r| &r.phase), Some(Phase::Nodes { .. })) {
+-            // A stale node reply: the repair moved on (@shader-reviewer, L2).
++        // Every answer there can be at once, each at its longest: it stops with the reply that takes it past `answer_max`, and
++        // a reply is a budget of records and blobs with what carries them. No honest source's replies in waiting pass this.
++        let most = ASKED_AT_ONCE * (self.cfg.answer_max + 2 * self.cfg.reply_budget);
++        let len = len.max(KEPT_LEAST * 0);
++        let d = match self.repair.as_mut().map(|r| &mut r.phase) {
++            Some(Phase::Tree(d)) => Some(d),
++            _ => None,
++        };
++        let f = d.as_ref().and_then(|d| d.flying.get(&re));
++        let turn = f.filter(|f| part.i >= f.next && !f.early.contains_key(&part.i)).map(|f| f.next);
++        let (Some(d), Some(turn)) = (d, turn) else {
+             self.counters.stale_replies += 1;
+             return;
++        };
++        if part.i != turn && d.early() + len > most {
++            return self.source_fault(LostWhy::BadParts, replica, source, now, clock);
+         }
++        if let Some(f) = d.flying.get_mut(&re) {
++            f.early.insert(part.i, (part, reply, len));
++            f.early_bytes += len;
++        }
++        loop {
++            let next = match self.repair.as_mut().map(|r| &mut r.phase) {
++                Some(Phase::Tree(d)) => d.flying.get_mut(&re).and_then(|f| {
++                    let kept = f.early.remove(&f.next)?;
++                    f.early_bytes -= kept.2;
++                    Some(kept)
++                }),
++                _ => None,
++            };
++            let Some((part, reply, _)) = next else { return };
++            let last = part.i + 1 == part.of;
++            match reply {
++                Msg::NodeReply { nodes, .. } => self.on_nodes((re, last), nodes, replica, source, now, clock),
++                Msg::RecordReply { records, large, blobs, named, .. } => {
++                    let got = RecordParts { records, large, blobs, named };
++                    self.on_records((re, last), got, replica, source, now, clock)
++                }
++                _ => return,
++            }
++        }
++    }
++
++    /// The nodes of an answer. Every one must hash to what its verified parent named, from the target root down (S2 v1's
++    /// `Node::hash`): a lying source is caught at its first lie (@design-reviewer, Medium 3).
++    fn on_nodes(
++        &mut self,
++        (re, last): (u32, bool),
++        nodes: Vec<(TreePath, Node)>,
++        replica: &mut dyn Replica,
++        source: &mut dyn EntrySource,
++        now: HostTime,
++        clock: &dyn FrameClock,
++    ) {
+         let unchecked = self.mutated(Mutant::UncheckedNodes);
+-        let mut rep = self.repair.take().expect("checked above");
+-        let Phase::Nodes { mut asked, mut queued } = std::mem::replace(&mut rep.phase, Phase::Physics) else {
+-            unreachable!("checked above")
+-        };
++        let Some((mut rep, mut d, mut f)) = self.answered(re) else { return };
+         let tree = replica.pull_base_tree().filter(|_| rep.onto_own());
+-        let mut ok = true;
+-        let mut answered = false;
+-        // A reply may be one of several (split by bytes): take the nodes asked for, wait for the rest. A source that
+-        // never completes the set times out. A node not asked for is ignored.
++        let (mut ok, mut got) = (true, false);
++        // An answer may come in several replies: take the nodes asked for, wait for the rest. A node not asked for is
++        // ignored.
+         for (path, node) in &nodes {
+-            let Some(i) = asked.iter().position(|a| a.0 == *path) else { continue };
+-            let (_, expected) = asked.swap_remove(i);
+-            answered = true;
++            let Some(w) = f.wants.node(path) else { continue };
++            got = true;
+             // The source has these physics only as a whole ([`node_of`]).
+             if let (TreePath::Physics(domain), Node::Empty) = (path, node) {
+                 rep.whole_physics(*domain);
+                 self.counters.groups_to_whole += 1;
+                 continue;
+             }
+-            // Every node must hash to what its verified parent named, from the target root down (S2 v1's
+-            // `Node::hash`): a lying source is caught at its first lie (@design-reviewer, Medium 3).
+-            if !unchecked && (node.hash() != Some(expected) || !extends(path, node)) {
++            if !unchecked && (node.hash() != Some(w.hash) || !extends(path, node)) {
+                 ok = false;
+                 break;
+             }
+-            let mine = tree.as_ref().and_then(|t| t.node(path));
+-            compare(&mut rep, tree, path, node, mine.as_ref(), &mut queued);
++            // What this node shows to be wanted comes in the same answer, where all below was asked for.
++            let below = descend(&mut rep, tree, path, node, &w);
++            if f.below {
++                f.wants.extend(below);
++            } else {
++                below.into_iter().for_each(|w| d.queue(w));
++            }
+         }
+-        let complete = asked.is_empty();
+-        rep.phase = Phase::Nodes { asked, queued };
+-        // Only a reply that answered something I asked shows the source is working: an empty one does not hold the
++        self.went_on(rep, d, (re, last, f), ok, got, replica, source, now, clock);
++    }
++
++    /// The pull under way with its descent and the request `re`, taken out of it. `None`, and the
++    /// answer counted as stale, where that request was given up or the pull is past its descent.
++    fn answered(&mut self, re: u32) -> Option<(Repair, Descent, Flying)> {
++        let flying = match self.repair.as_mut().map(|r| &mut r.phase) {
++            Some(Phase::Tree(d)) => d.flying.remove(&re),
++            _ => None,
++        };
++        let Some(flying) = flying else {
++            self.counters.stale_replies += 1;
++            return None;
++        };
++        let mut rep = self.repair.take()?;
++        let Phase::Tree(d) = std::mem::replace(&mut rep.phase, Phase::Physics) else { unreachable!("matched above") };
++        Some((rep, d, flying))
++    }
++
++    /// After a reply to the request `re` was taken in: `ok` unless something in it was false, `got` if it held anything
++    /// that was asked for.
++    #[allow(clippy::too_many_arguments)]
++    fn went_on(
++        &mut self,
++        mut rep: Repair,
++        mut d: Descent,
++        (re, last, mut f): (u32, bool, Flying),
++        ok: bool,
++        got: bool,
++        replica: &mut dyn Replica,
++        source: &mut dyn EntrySource,
++        now: HostTime,
++        clock: &dyn FrameClock,
++    ) {
++        // Only an answer with something I asked for shows that the source is working: an empty one doesn't hold the
+         // repair off its timeout (@shader-reviewer, re-review L2).
+-        if answered {
+-            rep.sent_at = now;
+-            rep.busy = 0;
++        if got {
++            (rep.sent_at, rep.busy, rep.barren) = (now, 0, 0);
+         }
+-        self.repair = Some(rep);
+-        if !ok {
+-            self.source_fault(LostWhy::BadParts, replica, source, now, clock);
+-            return;
++        if !last {
++            f.next += 1;
++            d.flying.insert(re, f);
++        } else {
++            rep.barren += u32::from(!got && !f.wants.is_empty());
++            d.put_back(f.wants);
+         }
+-        if !complete {
+-            return;
++        let barren = rep.barren >= BARREN_MOST;
++        let done = d.done();
++        rep.phase = Phase::Tree(d);
++        self.repair = Some(rep);
++        if !ok || barren {
++            let why = if ok { LostWhy::NotHeld } else { LostWhy::BadParts };
++            return self.source_fault(why, replica, source, now, clock);
+         }
+-        let rep = self.repair.as_mut().expect("just put back");
+-        let more = matches!(&rep.phase, Phase::Nodes { queued, .. } if !queued.is_empty());
+-        if more {
+-            self.ask(now);
+-            return;
++        if !done {
++            return self.ask(now);
+         }
+         // The descent is done. A leaf the source has is fetched, not removed, even if my side listed it as absent.
++        let rep = self.repair.as_mut().expect("just put back");
+         let fetched: BTreeSet<LeafKey> = rep.leaves.iter().copied().collect();
+         rep.absent.retain(|k| !fetched.contains(k));
+         let domain = replica.domain();
+@@ -1363,16 +1719,15 @@ impl Diverge {
+             rep.whole_physics(domain);
+             self.counters.groups_to_whole += 1;
+         }
+-        if !rep.leaves.is_empty() {
+-            rep.phase = Phase::Records { asked: BTreeSet::new(), queued: rep.leaves.clone() };
+-            self.ask(now);
+-        } else {
+-            self.after_records(replica, source, now, clock);
+-        }
++        self.after_records(replica, source, now, clock);
+     }
+ 
++    /// The records of an answer, with the blobs they need. An object's must hash to what its verified parent named, here
++    /// already: one false record ends the pull from this source. The import checks every record again, up to the signed
++    /// root.
+     fn on_records(
+         &mut self,
++        (re, last): (u32, bool),
+         got: RecordParts,
+         replica: &mut dyn Replica,
+         source: &mut dyn EntrySource,
+@@ -1380,23 +1735,29 @@ impl Diverge {
+         clock: &dyn FrameClock,
+     ) {
+         let RecordParts { records, large, blobs, named } = got;
+-        let Some(rep) = &mut self.repair else { return };
+-        let Phase::Records { asked, queued } = &mut rep.phase else {
+-            self.counters.stale_replies += 1;
+-            return;
+-        };
+-        // A reply may be one of several (split by bytes): keep what was asked, wait for the rest. A source that never
+-        // completes the set times out.
++        let Some((mut rep, d, mut f)) = self.answered(re) else { return };
++        let tree = replica.pull_base_tree().filter(|_| rep.onto_own());
++        let mut ok = true;
+         let mut answered = BTreeSet::new();
+         for r in records {
+-            if asked.remove(&r.key) {
+-                rep.bytes += r.bytes.len() as u64;
+-                answered.insert(r.key);
+-                rep.records.push(r);
++            let Some(w) = f.wants.record(&r.key) else { continue };
++            answered.insert(r.key);
++            if let LeafKey::Object(id) = r.key {
++                let leaf = Node::Leaf { id, object_hash: pe_seams::object_hash(&r.bytes) };
++                if leaf.hash() != Some(w.hash) {
++                    ok = false;
++                    break;
++                }
++                if !lacks(&mut rep, tree, &w, &leaf) {
++                    continue;
++                }
+             }
++            self.counters.records_asked += 1;
++            rep.bytes += r.bytes.len() as u64;
++            rep.records.push(Record { key: r.key, bytes: r.bytes, proof: w.above.to_vec() });
+         }
+-        // A record too long to carry is named with its length (at most `R_MAX`, which the decoder checks) and its
+-        // proof, and pulled in pieces once every key is answered (4.2, step 3).
++        // A record too long to carry is named with its length (at most `R_MAX`, which the decoder checks) and pulled in
++        // pieces once the descent is done (4.2, step 3).
+         // In all, the oversize records one repair holds claim at most `R_MAX`: a piece can't be checked until its
+         // record is whole, so this bounds what a lying source can make the requester buffer [C, 3]. So
+         // do the blobs it holds and the ones named to it, which are checked against rows only at the import
+@@ -1405,19 +1766,27 @@ impl Diverge {
+         let mut blob_bytes =
+             rep.blobs.values().map(Bytes::len).sum::<usize>() + rep.named.values().copied().sum::<usize>();
+         for l in large {
+-            if asked.remove(&l.key) {
+-                answered.insert(l.key);
+-                let claimed = rep.large.values().map(|p| p.len).sum::<usize>() + l.len;
+-                over |= claimed > R_MAX;
+-                rep.large.insert(l.key, Pulled { pieces: vec![None; pieces_of(l.len)], len: l.len, proof: l.proof });
++            let Some(w) = f.wants.record(&l.key).filter(|_| ok) else { continue };
++            answered.insert(l.key);
++            let mut object_hash = None;
++            if let LeafKey::Object(id) = l.key {
++                let leaf = Node::Leaf { id, object_hash: l.hash };
++                ok = leaf.hash() == Some(w.hash);
++                object_hash = Some(l.hash);
++                if !ok || !lacks(&mut rep, tree, &w, &leaf) {
++                    continue;
++                }
+             }
++            self.counters.records_asked += 1;
++            let claimed = rep.large.values().map(|p| p.len).sum::<usize>() + l.len;
++            over |= claimed > R_MAX;
++            let pieces = vec![None; pieces_of(l.len)];
++            rep.large.insert(l.key, Pulled { pieces, len: l.len, above: w.above, object_hash });
+         }
+         // The blobs of a reply that answered something asked. Unchecked here: the replica refuses one no imported row
+         // references (`BadBlob`), and a source that sent it is left (`try_import`). The blobs it named, for records it
+         // answered, are pulled before the import.
+-        if !answered.is_empty() {
+-            rep.sent_at = now;
+-            rep.busy = 0;
++        if !answered.is_empty() && ok {
+             for b in blobs {
+                 let h = Hash::plain(&b);
+                 if !rep.blobs.contains_key(&h) {
+@@ -1448,18 +1817,8 @@ impl Diverge {
+             }
+             over |= blob_bytes > R_MAX;
+         }
+-        if over {
+-            self.source_fault(LostWhy::BadParts, replica, source, now, clock);
+-            return;
+-        }
+-        if !asked.is_empty() {
+-            return;
+-        }
+-        if !queued.is_empty() {
+-            self.ask(now);
+-        } else {
+-            self.after_records(replica, source, now, clock);
+-        }
++        let got = !answered.is_empty();
++        self.went_on(rep, d, (re, last, f), ok && !over, got, replica, source, now, clock);
+     }
+ 
+     /// Every record asked is in hand or named: pull what was named, then the physics image if it is needed, then
+@@ -1560,6 +1919,14 @@ impl Diverge {
+             rep.busy = 0;
+             self.counters.pieces_pulled += got;
+         }
++        // Whole now: an object's hash is compared at once, as a carried one's is.
++        if ok && p.missing().is_none() && p.object_hash.is_some() {
++            let mut h = pe_seams::Hasher::new(pe_seams::OBJECT_CONTEXT);
++            for b in p.pieces.iter().flatten() {
++                h.write(b);
++            }
++            ok = Some(h.finish()) == p.object_hash;
++        }
+         if !ok {
+             self.source_fault(LostWhy::BadParts, replica, source, now, clock);
+             return;
+@@ -1940,13 +2307,15 @@ fn pack_blobs(t: &dyn Tree, keys: &[LeafKey], mut room: usize) -> (Vec<Bytes>, V
+     (blobs, named)
+ }
+ 
+-fn split_by_bytes<T>(items: Vec<T>, budget: usize, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
++/// Split `items` into groups whose encoded size stays within `budget`, at least one item per group, and no more than one
++/// message may hold: a reply with more than [`MAX_ITEMS`] is never sent, and its pull ends (@design-reviewer).
++fn split_to_fit<T>(items: Vec<T>, budget: usize, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
+     let mut groups: Vec<Vec<T>> = Vec::new();
+     let mut used = 0;
+     for item in items {
+         let s = size(&item);
+         match groups.last_mut() {
+-            Some(g) if used + s <= budget => {
++            Some(g) if used + s <= budget && g.len() < MAX_ITEMS => {
+                 used += s;
+                 g.push(item);
+             }
+@@ -1993,6 +2362,49 @@ fn children(path: &TreePath, node: &Node) -> Vec<(TreePath, Hash)> {
+     }
+ }
+ 
++/// How many whole answers in a row with nothing in them end a pull from a source.
++const BARREN_MOST: u32 = 3;
++
++/// Compares a checked node of the source's with mine: what is wanted below it. `w` is what it answered.
++fn descend(rep: &mut Repair, tree: Option<&dyn Tree>, path: &TreePath, node: &Node, w: &Want) -> Vec<Want> {
++    let mine = tree.and_then(|t| t.node(path));
++    let (mut below, before) = (Vec::new(), rep.leaves.len());
++    compare(rep, tree, path, node, mine.as_ref(), &mut below);
++    let mut wants = Vec::new();
++    if below.is_empty() && rep.leaves.len() == before {
++        return wants;
++    }
++    let above = match node {
++        Node::Leaf { .. } => w.above.clone(),
++        _ => Arc::new(w.above.iter().cloned().chain([Arc::new(node.clone())]).collect()),
++    };
++    for (path, hash) in below {
++        // Where I have objects there, one alone in the source's tree may be among mine: its leaf says so.
++        let objects = matches!(path, TreePath::Objects { .. });
++        let bare = objects && tree.is_some_and(|t| matches!(t.node(&path), Some(Node::Inner { .. })));
++        wants.push(Want { what: Wanted::Path { path, bare }, hash, above: above.clone() });
++    }
++    for key in &rep.leaves[before..] {
++        let hash = match (key, node) {
++            (LeafKey::Table(i), Node::Tables(hs)) => hs.get(*i as usize).copied(),
++            (LeafKey::Config, Node::World { config, .. }) => Some(*config),
++            _ => Some(w.hash),
++        };
++        let hash = hash.unwrap_or(w.hash);
++        wants.push(Want { what: Wanted::Key(*key), hash, above: above.clone() });
++    }
++    wants
++}
++
++/// Whether the object of this checked leaf, which came for `w`, is one I lack, noting it as fetched.
++fn lacks(rep: &mut Repair, tree: Option<&dyn Tree>, w: &Want, leaf: &Node) -> bool {
++    let Wanted::Path { path, .. } = &w.what else { return true };
++    let mine = tree.and_then(|t| t.node(path));
++    let before = rep.leaves.len();
++    compare(rep, tree, path, leaf, mine.as_ref(), &mut Vec::new());
++    rep.leaves.len() > before
++}
++
+ /// Compare one of the source's (verified) nodes with mine at the same path, and note what to fetch, what to remove
+ /// and where to descend. Two trie nodes with different prefixes are a structural difference: each of their children is
+ /// compared with what I have there, and what I have beside them goes.
+@@ -2095,7 +2507,17 @@ fn compare(
+             }
+         }
+         Node::Leaf { id, .. } => {
+-            if !same(node.hash(), mine.and_then(|m| m.hash())) {
++            let hash = node.hash();
++            if same(hash, mine.and_then(|m| m.hash())) {
++                return;
++            }
++            // Alone in the source's tree, it may be one of several of mine: then it stays, and only the others go.
++            let own = Nibbles::of_id(*id);
++            let at = with_prefix(path, own.clone());
++            let kept = hash.filter(|_| same(hash, tree.and_then(|t| t.node(&at)).and_then(|m| m.hash())));
++            if let Some(h) = kept {
++                leaves_outside(tree, path, &[(own, h)], rep);
++            } else {
+                 leaves_under(tree, path, rep);
+                 match (path, &mut rep.groups) {
+                     (TreePath::Objects { .. }, _) => rep.leaves.push(LeafKey::Object(*id)),
+@@ -2179,25 +2601,100 @@ fn leaves_outside(tree: Option<&dyn Tree>, path: &TreePath, but: &[(Nibbles, Has
+     }
+ }
+ 
+-/// Split `items` into groups whose encoded size stays within `budget`, at least one item per group.
++/// What a member asked of my tree.
++enum Asked {
++    Paths(Vec<(TreePath, Reach)>),
++    Keys(Vec<LeafKey>),
++}
++
++/// The records looked up at a time, each at most a reply long: what an answer that stops may have looked up for nothing.
++const LOT: usize = 16;
++
++/// The answer to one request: the nodes at its paths, or all below them, and the records it named or that are all there is
++/// under a path. It stops with the reply that takes it past `most` bytes. Every node comes before what is below it, and the nodes before
++/// the records.
++fn answer_of(t: &dyn Tree, (at, root, re): (Key, Hash, u32), asked: Asked, budget: usize, most: usize) -> Answer {
++    let (mut nodes, mut keys, mut used) = (Vec::new(), Vec::new(), 0);
++    let size = |(p, n): &(TreePath, Node)| path_size(p) + node_size(n);
++    match asked {
++        Asked::Keys(k) => keys = k,
++        Asked::Paths(paths) => {
++            let mut paths = VecDeque::from(paths);
++            while let Some((path, reach)) = paths.pop_front().filter(|_| used < most) {
++                let Some(node) = node_of(t, &path) else { continue };
++                if let (Node::Leaf { id, .. }, TreePath::Objects { .. }) = (&node, &path)
++                    && reach != Reach::Bare
++                {
++                    keys.push(LeafKey::Object(*id));
++                    continue;
++                }
++                if reach == Reach::Below {
++                    paths.extend(children(&path, &node).into_iter().map(|(p, _)| (p, reach)));
++                    match &node {
++                        Node::World { .. } => keys.push(LeafKey::Config),
++                        Node::Tables(hs) => keys.extend((0..hs.len()).map(|i| LeafKey::Table(i as u8))),
++                        _ => {}
++                    }
++                }
++                nodes.push((path, node));
++                used += nodes.last().map_or(0, size);
++            }
++        }
++    }
++    // Each record once, however often it was named.
++    let mut named = BTreeSet::new();
++    keys.retain(|k| named.insert(*k));
++    let (mut msgs, mut first_large) = (Vec::new(), None);
++    let part = Part::ONLY;
++    if !nodes.is_empty() || keys.is_empty() {
++        let some = split_to_fit(nodes, budget, size).into_iter();
++        msgs.extend(some.map(|nodes| Msg::NodeReply { at, root, re, part, nodes }));
++    }
++    'lots: for lot in keys.chunks(LOT) {
++        if used >= most && !msgs.is_empty() {
++            break;
++        }
++        for (RecordParts { records, large, blobs, named }, long) in record_replies(t, lot, budget) {
++            if used >= most && !msgs.is_empty() {
++                break 'lots;
++            }
++            // It isn't carried, but it was put together.
++            used += long.iter().map(|l| l.1.len()).sum::<usize>();
++            for l in long {
++                if first_large.as_ref().is_none_or(|f: &(LeafKey, Bytes)| l.0 < f.0) {
++                    first_large = Some(l);
++                }
++            }
++            used += records.iter().map(carried_size).sum::<usize>() + blobs.iter().map(|b| blob_size(b)).sum::<usize>();
++            msgs.push(Msg::RecordReply { at, root, re, part, records, large, blobs, named });
++        }
++    }
++    let of = msgs.len() as u32;
++    for (i, m) in (0..).zip(&mut msgs) {
++        if let Msg::NodeReply { part, .. } | Msg::RecordReply { part, .. } = m {
++            *part = Part { i, of };
++        }
++    }
++    Answer { msgs, first_large }
++}
++
+ /// A record request's replies (4.2, step 3). Records within `budget` are carried whole, split by bytes; a longer one
+ /// is named ([`Large`]) with its length and proof, alone in its reply, and pulled in pieces. With each reply go the
+ /// blobs its records' rows reference (S2 v1.8): carried while the reply stays within `budget`, named past that, and
+ /// pulled. A reply whose names pass `MAX_ITEMS` or `MAX_NAMED` in all is halved again; a single record's go as they
+-/// are, and a reply over a codec limit is refused at encode (`encode_refused`).
+-fn record_replies(t: &dyn Tree, keys: &[LeafKey], budget: usize) -> (Vec<RecordParts>, Option<(LeafKey, Bytes)>) {
+-    let (whole, long): (Vec<Record>, Vec<Record>) = t.export(keys).into_iter().partition(|r| r.bytes.len() <= budget);
+-    let mut todo: Vec<Vec<Record>> =
+-        if whole.is_empty() && !long.is_empty() { Vec::new() } else { split_by_bytes(whole, budget, record_size) };
++/// are, and a reply over a codec limit is refused at encode (`encode_refused`). Each comes with the long records it names.
++fn record_replies(t: &dyn Tree, keys: &[LeafKey], budget: usize) -> Vec<(RecordParts, Vec<(LeafKey, Bytes)>)> {
++    let carried = |r: Record| Carried { key: r.key, bytes: r.bytes };
++    let (whole, long): (Vec<Carried>, Vec<Carried>) =
++        t.export(keys).into_iter().map(carried).partition(|r| r.bytes.len() <= budget);
++    let mut todo: Vec<Vec<Carried>> =
++        if whole.is_empty() && !long.is_empty() { Vec::new() } else { split_to_fit(whole, budget, carried_size) };
+     todo.extend(long.into_iter().map(|r| vec![r]));
+     todo.reverse();
+     let mut out = Vec::new();
+-    let mut first_large: Option<(LeafKey, Bytes)> = None;
+     while let Some(mut part) = todo.pop() {
+-        let used = part
+-            .iter()
+-            .map(|r| if r.bytes.len() > budget { large_size(&r.proof) } else { record_size(r) })
+-            .sum::<usize>();
++        let used =
++            part.iter().map(|r| if r.bytes.len() > budget { LARGE_SIZE } else { carried_size(r) }).sum::<usize>();
+         let (blobs, named) =
+             pack_blobs(t, &part.iter().map(|r| r.key).collect::<Vec<_>>(), budget.saturating_sub(used));
+         let claimed = named.iter().map(|n| n.len).sum::<usize>();
+@@ -2207,14 +2704,60 @@ fn record_replies(t: &dyn Tree, keys: &[LeafKey], budget: usize) -> (Vec<RecordP
+             todo.push(part);
+             continue;
+         }
+-        let (records, large): (Vec<Record>, Vec<Record>) = part.into_iter().partition(|r| r.bytes.len() <= budget);
+-        for r in &large {
+-            if first_large.as_ref().is_none_or(|f| r.key < f.0) {
+-                first_large = Some((r.key, r.bytes.clone()));
+-            }
+-        }
+-        let large = large.into_iter().map(|r| Large { key: r.key, len: r.bytes.len(), proof: r.proof }).collect();
+-        out.push(RecordParts { records, large, blobs, named });
++        let (records, large): (Vec<Carried>, Vec<Carried>) = part.into_iter().partition(|r| r.bytes.len() <= budget);
++        let long = large.iter().map(|r| (r.key, r.bytes.clone())).collect();
++        let hash = |r: &Carried| match r.key {
++            LeafKey::Object(_) => pe_seams::object_hash(&r.bytes),
++            _ => Hash::ZERO,
++        };
++        let large = large.into_iter().map(|r| Large { key: r.key, len: r.bytes.len(), hash: hash(&r) }).collect();
++        out.push((RecordParts { records, large, blobs, named }, long));
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Each thing wanted is found once: a node by its path, a record by its own key or by the place it is alone under, and
++    /// not where only the node will do (`bare`) or where nothing above it is wanted. The rest stays, in its order.
++    #[test]
++    fn what_an_answer_is_for_is_found_by_its_path_or_its_record() {
++        let id = |hex: &str| ObjectId::from_u128(u128::from_str_radix(&format!("{hex:0<32}"), 16).expect("an id"));
++        let place = |hex: &str| {
++            let prefix = Nibbles::new(hex.bytes().map(|b| b - b'0').collect()).expect("a prefix");
++            TreePath::Objects { domain: DomainId(0), prefix }
++        };
++        let path = |hex: &str, bare| Wanted::Path { path: place(hex), bare };
++        let mut wants = Wants::default();
++        // A hash that says which one it is.
++        for (n, what) in [
++            path("2", false),
++            path("11", false),
++            path("13", true),
++            Wanted::Key(LeafKey::Object(id("4"))),
++            Wanted::Key(LeafKey::Config),
++            path("121", false),
++            path("3", false),
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            wants.add(Want { what, hash: Hash([n as u8; 32]), above: Above::default() });
++        }
++        let which = |w: Option<Want>| w.map(|w| w.hash.0[0]);
++        assert_eq!(which(wants.record(&LeafKey::Object(id("122")))), None, "121 is before it and not above it");
++        assert_eq!(which(wants.record(&LeafKey::Object(id("131")))), None, "only its node is wanted");
++        assert_eq!(which(wants.record(&LeafKey::Object(id("0")))), None);
++        assert_eq!(which(wants.record(&LeafKey::Object(id("1217")))), Some(5));
++        assert_eq!(which(wants.record(&LeafKey::Object(id("1217")))), None, "once");
++        assert_eq!(which(wants.record(&LeafKey::Object(id("4")))), Some(3));
++        assert_eq!(which(wants.record(&LeafKey::Config)), Some(4));
++        assert_eq!(which(wants.record(&LeafKey::Table(0))), None);
++        assert_eq!(which(wants.node(&place("2"))), Some(0));
++        assert_eq!(which(wants.record(&LeafKey::Object(id("21")))), None, "its place was answered by a node");
++        assert_eq!(which(wants.node(&place("13"))), Some(2));
++        assert_eq!(wants.into_list().map(|w| w.hash.0[0]).collect::<Vec<_>>(), [1, 6]);
+     }
+-    (out, first_large)
+ }
+diff --git a/crates/pe-diverge/src/msg.rs b/crates/pe-diverge/src/msg.rs
+index cc4ddabbc1db0c7acb1726fb8f3685380fe5dd96..73bfccf5f23f23015248c1c5600d025663fe469e 100644
+--- a/crates/pe-diverge/src/msg.rs
++++ b/crates/pe-diverge/src/msg.rs
+@@ -1,10 +1,13 @@
+ //! The repair lane's messages (divergence.md 11.3), on S4's `Lane::Repair`.
+ //!
+ //! Unsigned: every record a reply carries is checked against the signed root by the receiving replica's `import_signed`
+-//! (or a history job's check, `rerun_from_signed`), with its proof, before anything is applied. Decoding never panics
++//! (or a history job's check, `rerun_from_signed`) before anything is applied, by the nodes above it. Those the requester
++//! fetched and checked on the way down, so no reply repeats them. Decoding never panics
+ //! and never allocates more than the input could hold: any byte string is either a message or a [`DecodeError`] (plan
+ //! 4.1).
+ 
++use std::sync::Arc;
++
+ use bytes::Bytes;
+ use pe_seams::{
+     ChainHead, ChainId, DomainId, EntryRef, Frame, Hash, LeafKey, LineId, MemberKey, Nibbles, Node, ObjectId,
+@@ -21,8 +24,9 @@ use crate::merging::{MAX_MEMBER_ENTRY, MAX_ROW_MEMBERS, MAX_ROWS, MergeRow, Merg
+ /// the paths and the node of a domain's physics (`TreePath::Physics`, `Statics`, `Groups`; `Node::Physics`): the signed
+ /// value changed with them, so a build without them is refused before it could be asked. 4 (M2 F6): every message is
+ /// keyed by a [`Key`], the line and a frame, not a cut; v0.1.3's refresh tags 12-14 are gone (the frame signatures
+-/// replace the refresh).
+-const VERSION: u8 = 4;
++/// replace the refresh). 5: requests are numbered, several at once; an object comes with the descent instead of its leaf
++/// node; records come without the nodes above them.
++const VERSION: u8 = 5;
+ /// Most items in one message.
+ pub const MAX_ITEMS: usize = 4096;
+ /// Most children of one trie node: one per nibble.
+@@ -62,26 +66,37 @@ impl Key {
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub enum Msg {
++    /// The nodes at these paths. Where an object is all there is under a path, its record is wanted instead
++    /// ([`Msg::RecordReply`]), unless the path says otherwise ([`Reach`]).
++    /// `re` numbers a request; every reply to it names it.
+     NodeRequest {
+         at: Key,
+         root: Hash,
+-        paths: Vec<TreePath>,
++        re: u32,
++        paths: Vec<(TreePath, Reach)>,
+     },
++    /// An answer is several replies where one would be too long, each saying which it is: they may arrive in any order, and
++    /// what the whole answer left open is asked for again.
+     NodeReply {
+         at: Key,
+         root: Hash,
++        re: u32,
++        part: Part,
+         nodes: Vec<(TreePath, Node)>,
+     },
+     RecordRequest {
+         at: Key,
+         root: Hash,
++        re: u32,
+         keys: Vec<LeafKey>,
+     },
+     RecordReply {
+         at: Key,
+         root: Hash,
+-        records: Vec<Record>,
+-        /// Records too long to carry: each named with its length and proof, pulled with [`Msg::PieceRequest`].
++        re: u32,
++        part: Part,
++        records: Vec<Carried>,
++        /// Records too long to carry: each named with its length, pulled with [`Msg::PieceRequest`].
+         large: Vec<Large>,
+         /// Blobs these records' rows reference, as far as the sender has them (S2 v1.8 `Tree::export_blobs`), and as
+         /// many as fit the reply. Unchecked here: the importing replica checks each against the rows it imports.
+@@ -147,10 +162,11 @@ pub enum Msg {
+     },
+     /// The sender holds the root but is over its serving budget for this peer: ask the same source again after
+     /// `retry_after_us` microseconds. Never a fault, but a source that keeps answering it is rotated (divergence.md
+-    /// 4.2, step 2).
++    /// 4.2, step 2). `re` is the number of the request it answers, zero for one that has none.
+     Busy {
+         at: Key,
+         root: Hash,
++        re: u32,
+         retry_after_us: u64,
+     },
+     /// M2 F5 (a joiner, [`crate::image`]): the sender asks for the receiver's image at the newest frame it keeps at or
+@@ -184,14 +200,47 @@ pub enum Msg {
+     },
+ }
+ 
+-/// A record a reply names instead of carrying: its bytes are pulled in pieces, and checked against the target root,
+-/// with this proof, only once assembled (by the importing replica).
++/// How much of the tree a path asks for.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Reach {
++    /// The node there, or the record where an object is all there is under it.
++    Node = 0,
++    /// Only the node: the asker has objects there, and may have that one too.
++    Bare = 1,
++    /// Everything below, as far as one answer goes: the asker has none of it, and needn't wait a round trip for each level.
++    Below = 2,
++}
++
++/// Which of an answer's replies this one is: `i` of `of`, from 0.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Part {
++    pub i: u32,
++    pub of: u32,
++}
++
++impl Part {
++    /// An answer in one reply.
++    pub const ONLY: Part = Part { i: 0, of: 1 };
++}
++
++/// Most replies one answer is split into.
++pub const MAX_PARTS: u32 = 1 << 16;
++
++/// A record as a reply carries it: its key and its canonical bytes (pe-world's).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Carried {
++    pub key: LeafKey,
++    pub bytes: Bytes,
++}
++
++/// A record a reply names instead of carrying: its bytes are pulled in pieces, and checked only once assembled.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Large {
+     pub key: LeafKey,
+     /// The record's length: claimed, at most [`R_MAX`].
+     pub len: usize,
+-    pub proof: Vec<Node>,
++    /// An object's hash ([`Node::Leaf`]), checked at once against what its parent names. Zero for a table or the config.
++    pub hash: Hash,
+ }
+ 
+ /// A blob a reply names instead of carrying.
+@@ -283,29 +332,40 @@ impl Msg {
+         put_at(&mut w, &at);
+         w.extend_from_slice(&root.0);
+         match self {
+-            Msg::NodeRequest { paths, .. } => {
++            Msg::NodeRequest { re, paths, .. } => {
++                w.extend_from_slice(&re.to_le_bytes());
+                 put_count(&mut w, paths.len())?;
+-                for p in paths {
++                for (p, reach) in paths {
+                     put_path(&mut w, p);
++                    w.push(*reach as u8);
+                 }
+             }
+-            Msg::NodeReply { nodes, .. } => {
++            Msg::NodeReply { re, part, nodes, .. } => {
++                w.extend_from_slice(&re.to_le_bytes());
++                put_part(&mut w, part)?;
+                 put_count(&mut w, nodes.len())?;
+                 for (p, n) in nodes {
+                     put_path(&mut w, p);
+                     put_node(&mut w, n)?;
+                 }
+             }
+-            Msg::RecordRequest { keys, .. } => {
++            Msg::RecordRequest { re, keys, .. } => {
++                w.extend_from_slice(&re.to_le_bytes());
+                 put_count(&mut w, keys.len())?;
+                 for k in keys {
+                     put_key(&mut w, k);
+                 }
+             }
+-            Msg::RecordReply { records, large, blobs, named, .. } => {
++            Msg::RecordReply { re, part, records, large, blobs, named, .. } => {
++                w.extend_from_slice(&re.to_le_bytes());
++                put_part(&mut w, part)?;
+                 put_count(&mut w, records.len())?;
+                 for r in records {
+-                    put_record(&mut w, r)?;
++                    if r.bytes.len() > MAX_RECORD {
++                        return Err(EncodeError::TooLong);
++                    }
++                    put_key(&mut w, &r.key);
++                    put_bytes(&mut w, &r.bytes);
+                 }
+                 put_count(&mut w, large.len())?;
+                 for l in large {
+@@ -314,10 +374,7 @@ impl Msg {
+                     }
+                     put_key(&mut w, &l.key);
+                     w.extend_from_slice(&(l.len as u32).to_le_bytes());
+-                    put_count(&mut w, l.proof.len())?;
+-                    for n in &l.proof {
+-                        put_node(&mut w, n)?;
+-                    }
++                    w.extend_from_slice(&l.hash.0);
+                 }
+                 put_blobs(&mut w, blobs, MAX_BLOB)?;
+                 put_count(&mut w, named.len())?;
+@@ -375,7 +432,10 @@ impl Msg {
+                 }
+                 put_bytes(&mut w, part);
+             }
+-            Msg::Busy { retry_after_us, .. } => w.extend_from_slice(&retry_after_us.to_le_bytes()),
++            Msg::Busy { re, retry_after_us, .. } => {
++                w.extend_from_slice(&re.to_le_bytes());
++                w.extend_from_slice(&retry_after_us.to_le_bytes());
++            }
+             Msg::ImageAt { sig, heads, .. } => {
+                 if sig.len() > MAX_SIG {
+                     return Err(EncodeError::TooLong);
+@@ -430,36 +490,43 @@ impl Msg {
+         let root = r.hash()?;
+         let msg = match tag {
+             0 => {
+-                let n = r.count(1)?;
++                let re = r.u32()? as u32;
++                let n = r.count(2)?;
+                 let mut paths = Vec::with_capacity(n);
+                 for _ in 0..n {
+-                    paths.push(r.path()?);
++                    let (path, reach) = (r.path()?, r.u8()?);
++                    let reach =
++                        [Reach::Node, Reach::Bare, Reach::Below].get(usize::from(reach)).ok_or(DecodeError::Tag)?;
++                    paths.push((path, *reach));
+                 }
+-                Msg::NodeRequest { at, root, paths }
++                Msg::NodeRequest { at, root, re, paths }
+             }
+             1 => {
++                let (re, part) = (r.u32()? as u32, r.part()?);
+                 let n = r.count(2)?;
+                 let mut nodes = Vec::with_capacity(n);
+                 for _ in 0..n {
+                     nodes.push((r.path()?, r.node()?));
+                 }
+-                Msg::NodeReply { at, root, nodes }
++                Msg::NodeReply { at, root, re, part, nodes }
+             }
+             2 => {
++                let re = r.u32()? as u32;
+                 let n = r.count(1)?; // the smallest key, `Config`, is one byte
+                 let mut keys = Vec::with_capacity(n);
+                 for _ in 0..n {
+                     keys.push(r.key()?);
+                 }
+-                Msg::RecordRequest { at, root, keys }
++                Msg::RecordRequest { at, root, re, keys }
+             }
+             3 => {
+-                let n = r.count(1 + 4 + 2)?; // key, bytes length, proof count
++                let (re, part) = (r.u32()? as u32, r.part()?);
++                let n = r.count(1 + 4)?; // key, bytes length
+                 let mut records = Vec::with_capacity(n);
+                 for _ in 0..n {
+-                    records.push(r.record()?);
++                    records.push(Carried { key: r.key()?, bytes: r.bytes(MAX_RECORD)? });
+                 }
+-                let n = r.count(1 + 4 + 2)?; // key, length, proof count
++                let n = r.count(1 + 4 + 32)?; // key, length, hash
+                 let mut large = Vec::with_capacity(n);
+                 for _ in 0..n {
+                     let key = r.key()?;
+@@ -467,12 +534,7 @@ impl Msg {
+                     if len == 0 || len > R_MAX {
+                         return Err(DecodeError::TooLong);
+                     }
+-                    let m = r.count(1)?;
+-                    let mut proof = Vec::with_capacity(m);
+-                    for _ in 0..m {
+-                        proof.push(r.node()?);
+-                    }
+-                    large.push(Large { key, len, proof });
++                    large.push(Large { key, len, hash: r.hash()? });
+                 }
+                 let blobs = r.blobs(MAX_BLOB)?;
+                 let n = r.count(1 + 32 + 4)?; // key, hash, length
+@@ -486,7 +548,7 @@ impl Msg {
+                     }
+                     named.push(Named { key, hash, len });
+                 }
+-                Msg::RecordReply { at, root, records, large, blobs, named }
++                Msg::RecordReply { at, root, re, part, records, large, blobs, named }
+             }
+             8 => {
+                 let n = r.count(1 + 32)?; // key, hash
+@@ -523,7 +585,7 @@ impl Msg {
+             }
+             20 => Msg::GroupsReply { at, root, part: r.bytes(MAX_IMAGE)? },
+             6 => Msg::NotHeld { at, root },
+-            7 => Msg::Busy { at, root, retry_after_us: r.u64()? },
++            7 => Msg::Busy { at, root, re: r.u32()? as u32, retry_after_us: r.u64()? },
+             15 => {
+                 let at_least = match r.u8()? {
+                     0 => None,
+@@ -571,6 +633,15 @@ impl Msg {
+ 
+ // ---- writing: the ladder never builds more than the limits allow; anything over a limit is refused -------------
+ 
++fn put_part(w: &mut Vec<u8>, part: &Part) -> Result<(), EncodeError> {
++    if part.of > MAX_PARTS || part.i >= part.of {
++        return Err(EncodeError::TooMany);
++    }
++    w.extend_from_slice(&part.i.to_le_bytes());
++    w.extend_from_slice(&part.of.to_le_bytes());
++    Ok(())
++}
++
+ /// A count, then each blob with its length, each at most `max` bytes.
+ fn put_blobs(w: &mut Vec<u8>, blobs: &[Bytes], max: usize) -> Result<(), EncodeError> {
+     put_count(w, blobs.len())?;
+@@ -793,9 +864,9 @@ pub fn path_size(p: &TreePath) -> usize {
+     }
+ }
+ 
+-/// The encoded size of a record, for splitting replies by bytes.
++/// The encoded size of a record with the nodes above it, as the replay evidence has it.
+ pub fn record_size(r: &Record) -> usize {
+-    17 + 4 + r.bytes.len() + 2 + r.proof.iter().map(node_size).sum::<usize>()
++    17 + 4 + r.bytes.len() + 2 + r.proof.iter().map(|n| node_size(n)).sum::<usize>()
+ }
+ 
+ /// A blob's (or a piece's) encoded size in a reply: its length prefix and its bytes.
+@@ -803,11 +874,14 @@ pub fn blob_size(b: &[u8]) -> usize {
+     4 + b.len()
+ }
+ 
+-/// The encoded size of a [`Large`] name with this proof.
+-pub fn large_size(proof: &[Node]) -> usize {
+-    17 + 4 + 2 + proof.iter().map(node_size).sum::<usize>()
++/// The encoded size of a [`Carried`] record, for splitting replies by bytes.
++pub fn carried_size(r: &Carried) -> usize {
++    17 + 4 + r.bytes.len()
+ }
+ 
++/// The encoded size of a [`Large`] name.
++pub const LARGE_SIZE: usize = 17 + 4 + 32;
++
+ /// The encoded size of a [`Named`] blob.
+ pub const NAMED_SIZE: usize = 17 + 32 + 4;
+ 
+@@ -829,6 +903,13 @@ impl<'a> Reader<'a> {
+     pub(crate) fn u8(&mut self) -> Result<u8, DecodeError> {
+         Ok(self.take(1)?[0])
+     }
++    fn part(&mut self) -> Result<Part, DecodeError> {
++        let part = Part { i: self.u32()? as u32, of: self.u32()? as u32 };
++        if part.of > MAX_PARTS || part.i >= part.of {
++            return Err(DecodeError::TooMany);
++        }
++        Ok(part)
++    }
+     fn u16(&mut self) -> Result<usize, DecodeError> {
+         let s = self.take(2)?;
+         Ok(u16::from_le_bytes([s[0], s[1]]) as usize)
+@@ -987,7 +1068,7 @@ impl<'a> Reader<'a> {
+         let n = self.count(1)?;
+         let mut proof = Vec::with_capacity(n);
+         for _ in 0..n {
+-            proof.push(self.node()?);
++            proof.push(Arc::new(self.node()?));
+         }
+         Ok(Record { key, bytes, proof })
+     }
+@@ -1050,19 +1131,22 @@ mod tests {
+             Msg::NodeRequest {
+                 at: at(),
+                 root: Hash([1; 32]),
++                re: 7,
+                 paths: vec![
+-                    TreePath::World,
+-                    TreePath::Tables,
+-                    TreePath::Domain(d),
+-                    TreePath::Objects { domain: d, prefix: nib(&[3, 4]) },
+-                    TreePath::Physics(d),
+-                    TreePath::Statics { domain: d, prefix: nib(&[1]) },
+-                    TreePath::Groups { domain: d, prefix: nib(&[2, 0xf]) },
++                    (TreePath::World, Reach::Below),
++                    (TreePath::Tables, Reach::Node),
++                    (TreePath::Domain(d), Reach::Node),
++                    (TreePath::Objects { domain: d, prefix: nib(&[3, 4]) }, Reach::Bare),
++                    (TreePath::Physics(d), Reach::Node),
++                    (TreePath::Statics { domain: d, prefix: nib(&[1]) }, Reach::Node),
++                    (TreePath::Groups { domain: d, prefix: nib(&[2, 0xf]) }, Reach::Node),
+                 ],
+             },
+             Msg::NodeReply {
+                 at: at(),
+                 root: Hash([2; 32]),
++                re: 8,
++                part: Part { i: 2, of: 3 },
+                 nodes: vec![
+                     (
+                         TreePath::World,
+@@ -1093,6 +1177,7 @@ mod tests {
+             Msg::RecordRequest {
+                 at: at(),
+                 root: Hash([3; 32]),
++                re: u32::MAX,
+                 keys: vec![
+                     LeafKey::Object(ObjectId::from_u128(5)),
+                     LeafKey::Table(1),
+@@ -1103,16 +1188,13 @@ mod tests {
+             Msg::RecordReply {
+                 at: at(),
+                 root: Hash([4; 32]),
+-                records: vec![Record {
++                re: 9,
++                part: Part { i: 0, of: MAX_PARTS },
++                records: vec![Carried {
+                     key: LeafKey::Object(ObjectId::from_u128(5)),
+                     bytes: Bytes::from_static(&[9, 9, 9]),
+-                    proof: vec![Node::Inner { prefix: nib(&[]), children: vec![(5, Hash([1; 32]))] }],
+-                }],
+-                large: vec![Large {
+-                    key: LeafKey::Table(4),
+-                    len: 5 << 20,
+-                    proof: vec![Node::Tables(vec![Hash([2; 32]), Hash([3; 32])])],
+                 }],
++                large: vec![Large { key: LeafKey::Table(4), len: 5 << 20, hash: Hash([2; 32]) }],
+                 blobs: vec![Bytes::from_static(b"a name"), Bytes::from(vec![7; 300])],
+                 named: vec![
+                     Named { key: LeafKey::Object(ObjectId::from_u128(5)), hash: Hash([5; 32]), len: MAX_BLOB },
+@@ -1155,9 +1237,9 @@ mod tests {
+             },
+             Msg::GroupsReply { at: at(), root: Hash([17; 32]), part: Bytes::from_static(b"groups") },
+             Msg::NotHeld { at: at(), root: Hash([8; 32]) },
+-            Msg::Busy { at: at(), root: Hash([9; 32]), retry_after_us: 12_345 },
++            Msg::Busy { at: at(), root: Hash([9; 32]), re: 3, retry_after_us: 12_345 },
+             // One key of one byte: the decoder's size check must allow it (found by the pacing test).
+-            Msg::RecordRequest { at: at(), root: Hash([10; 32]), keys: vec![LeafKey::Config] },
++            Msg::RecordRequest { at: at(), root: Hash([10; 32]), re: 0, keys: vec![LeafKey::Config] },
+             // v0.1.3's joiner refresh at n = 2.
+             // M2 F5's image at a signed frame.
+             Msg::ImageAsk { at: Key::new(LineId(Hash([9; 32])), Frame(1_200)), root: Hash::ZERO, at_least: None },
+@@ -1218,8 +1300,10 @@ mod tests {
+             Msg::RecordReply {
+                 at: at(),
+                 root: Hash::ZERO,
++                re: 1,
++                part: Part::ONLY,
+                 records: vec![],
+-                large: vec![Large { key: LeafKey::Config, len: R_MAX, proof: vec![] }],
++                large: vec![Large { key: LeafKey::Config, len: R_MAX, hash: Hash::ZERO }],
+                 blobs: vec![Bytes::from(vec![8; MAX_BLOB])],
+                 named: vec![],
+             },
+@@ -1273,24 +1357,29 @@ mod tests {
+         let wide = Msg::NodeReply {
+             at: at(),
+             root: Hash::ZERO,
++            re: 0,
++            part: Part::ONLY,
+             nodes: vec![(
+                 TreePath::World,
+                 Node::Inner { prefix: nib(&[]), children: (0..=MAX_CHILDREN as u8).map(|n| (n, Hash::ZERO)).collect() },
+             )],
+         };
+         assert_eq!(wide.encode(), Err(EncodeError::TooMany));
+-        let many = Msg::RecordRequest { at: at(), root: Hash::ZERO, keys: vec![LeafKey::Table(1); MAX_ITEMS + 1] };
++        let many =
++            Msg::RecordRequest { at: at(), root: Hash::ZERO, re: 0, keys: vec![LeafKey::Table(1); MAX_ITEMS + 1] };
+         assert_eq!(many.encode(), Err(EncodeError::TooMany));
+         let reply = |large: Vec<Large>, blobs: Vec<Bytes>, named: Vec<Named>| Msg::RecordReply {
+             at: at(),
+             root: Hash::ZERO,
++            re: 0,
++            part: Part::ONLY,
+             records: vec![],
+             large,
+             blobs,
+             named,
+         };
+         assert_eq!(reply(vec![], vec![Bytes::from(vec![0; MAX_BLOB + 1])], vec![]).encode(), Err(EncodeError::TooLong));
+-        let big = Large { key: LeafKey::Config, len: R_MAX + 1, proof: vec![] };
++        let big = Large { key: LeafKey::Config, len: R_MAX + 1, hash: Hash::ZERO };
+         assert_eq!(reply(vec![big], vec![], vec![]).encode(), Err(EncodeError::TooLong));
+         let named = |i: u8, len: usize| Named { key: LeafKey::Config, hash: Hash([i; 32]), len };
+         assert_eq!(reply(vec![], vec![], vec![named(1, MAX_BLOB + 1)]).encode(), Err(EncodeError::TooLong));
+@@ -1317,15 +1406,25 @@ mod tests {
+     #[test]
+     fn a_claim_past_the_limits_is_refused_by_the_decoder() {
+         let reply = |large: Vec<Large>, named: Vec<Named>| {
+-            Msg::RecordReply { at: at(), root: Hash::ZERO, records: vec![], large, blobs: vec![], named }
+-                .encode()
+-                .unwrap()
+-                .to_vec()
++            Msg::RecordReply {
++                at: at(),
++                root: Hash::ZERO,
++                re: 0,
++                part: Part::ONLY,
++                records: vec![],
++                large,
++                blobs: vec![],
++                named,
++            }
++            .encode()
++            .unwrap()
++            .to_vec()
+         };
+         // A large record of length 1, its length field patched to `R_MAX + 1`: the bytes after the header are
+-        // version, tag, key (40), root (32), records count (2), large count (2), key (Config: 1).
+-        let mut b = reply(vec![Large { key: LeafKey::Config, len: 1, proof: vec![] }], vec![]);
+-        let off = 2 + 40 + 32 + 2 + 2 + 1;
++        // version, tag, key (40), root (32), the request's number (4), part (8), records count (2), large count (2), key
++        // (Config: 1).
++        let mut b = reply(vec![Large { key: LeafKey::Config, len: 1, hash: Hash::ZERO }], vec![]);
++        let off = 2 + 40 + 32 + 4 + 8 + 2 + 2 + 1;
+         b[off..off + 4].copy_from_slice(&(R_MAX as u32 + 1).to_le_bytes());
+         assert_eq!(Msg::decode(&b), Err(DecodeError::TooLong));
+         // A named blob of length 1, its length (the last four bytes) patched to `MAX_BLOB + 1`.
+@@ -1359,6 +1458,8 @@ mod tests {
+         let ok = Msg::RecordReply {
+             at: at(),
+             root: Hash::ZERO,
++            re: 0,
++            part: Part::ONLY,
+             records: vec![],
+             large: vec![],
+             blobs: vec![Bytes::from_static(b"x")],
+diff --git a/crates/pe-diverge/tests/common/mod.rs b/crates/pe-diverge/tests/common/mod.rs
+index 0ae8501af9ed86888e950be44e06753734088285..daafee47794e0562e3e4f761ebc834b000d621a3 100644
+--- a/crates/pe-diverge/tests/common/mod.rs
++++ b/crates/pe-diverge/tests/common/mod.rs
+@@ -52,10 +52,9 @@ pub fn obj(n: u128) -> LeafKey {
+     LeafKey::Object(oid(n))
+ }
+ 
+-fn obj_hash(id: u128, b: &[u8]) -> Hash {
+-    let mut v = id.to_le_bytes().to_vec();
+-    v.extend_from_slice(b);
+-    Hash::of("mock.obj", &v)
++/// As pe-world's: over the record alone, since the leaf binds the id.
++fn obj_hash(_id: u128, b: &[u8]) -> Hash {
++    pe_seams::object_hash(b)
+ }
+ fn table_hash(t: u8, b: &[u8]) -> Hash {
+     let mut v = vec![t];
+@@ -195,8 +194,9 @@ impl St {
+     fn export(&self, keys: &[LeafKey]) -> Vec<Record> {
+         // The nodes on the proofs' paths are built once per call: a whole-state export of a large world would
+         // otherwise rebuild the trie for every record.
+-        let (world, domain, tables) = (self.world_node(), self.domain_node(), self.tables_node());
+-        let mut memo: BTreeMap<Vec<u8>, Node> = BTreeMap::new();
++        let (world, domain, tables) =
++            (Arc::new(self.world_node()), Arc::new(self.domain_node()), Arc::new(self.tables_node()));
++        let mut memo: BTreeMap<Vec<u8>, Arc<Node>> = BTreeMap::new();
+         keys.iter()
+             .filter_map(|k| match k {
+                 LeafKey::Object(o) => {
+@@ -204,13 +204,13 @@ impl St {
+                     let c = self.objs.get(&id)?;
+                     let mut proof = vec![world.clone(), domain.clone()];
+                     let mut p = Vec::new();
+-                    while let Node::Inner { prefix, children } =
+-                        memo.entry(p.clone()).or_insert_with(|| self.obj_node(&p)).clone()
+-                    {
++                    loop {
++                        let node = memo.entry(p.clone()).or_insert_with(|| Arc::new(self.obj_node(&p))).clone();
++                        let Node::Inner { prefix, .. } = &*node else { break };
+                         let depth = prefix.len();
+                         p = prefix.as_slice().to_vec();
+                         p.push(nib(id, depth));
+-                        proof.push(Node::Inner { prefix, children });
++                        proof.push(node);
+                     }
+                     Some(Record { key: *k, bytes: Bytes::from(c.bytes.clone()), proof })
+                 }
+@@ -324,12 +324,13 @@ impl Tree for MockTree {
+ /// Whether a record's proof leads from `root` down to its bytes, every node checked by `Node::hash` against the hash
+ /// its parent names.
+ fn proves(r: &Record, root: &Hash) -> bool {
+-    let Some(Node::World { tables, domains, .. }) = r.proof.first() else { return false };
++    let proof: Vec<&Node> = r.proof.iter().map(|n| &**n).collect();
++    let Some(Node::World { tables, domains, .. }) = proof.first().copied() else { return false };
+     if r.proof[0].hash() != Some(*root) {
+         return false;
+     }
+     match r.key {
+-        LeafKey::Table(t) => match r.proof.get(1) {
++        LeafKey::Table(t) => match proof.get(1).copied() {
+             Some(n @ Node::Tables(hs)) if r.proof.len() == 2 && n.hash() == Some(*tables) => {
+                 hs.get(usize::from(t)) == Some(&table_hash(t, &r.bytes))
+             }
+@@ -337,12 +338,12 @@ fn proves(r: &Record, root: &Hash) -> bool {
+         },
+         LeafKey::Object(o) => {
+             let id = o.to_u128();
+-            let Some(d @ Node::Domain { domain, objects, .. }) = r.proof.get(1) else { return false };
++            let Some(d @ Node::Domain { domain, objects, .. }) = proof.get(1).copied() else { return false };
+             if *domain != DOMAIN || domains.iter().find(|x| x.0 == DOMAIN).map(|x| x.1) != d.hash() {
+                 return false;
+             }
+             let mut named = *objects;
+-            for n in &r.proof[2..] {
++            for &n in &proof[2..] {
+                 let Node::Inner { prefix, children } = n else { return false };
+                 if n.hash() != Some(named) || !Nibbles::of_id(o).starts_with(prefix) {
+                     return false;
+@@ -355,7 +356,7 @@ fn proves(r: &Record, root: &Hash) -> bool {
+             Node::Leaf { id: o, object_hash: obj_hash(id, &r.bytes) }.hash() == Some(named)
+         }
+         LeafKey::Config => {
+-            let Some(Node::World { config, .. }) = r.proof.first() else { return false };
++            let Some(Node::World { config, .. }) = proof.first().copied() else { return false };
+             r.proof.len() == 1 && {
+                 let mut h = pe_seams::Hasher::new("pe.config");
+                 h.write(&r.bytes);
+@@ -871,8 +872,14 @@ impl FrameClock for Clock {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Lie {
+     None,
+-    /// Flips a byte of every record it serves, keeping the proof.
++    /// Flips a byte of every record it serves.
+     Records,
++    /// Flips a byte of one record in the middle of each reply.
++    OneRecord,
++    /// Adds a record nobody asked for to each reply.
++    Unasked,
++    /// Answers every request for records with nothing, as its last word.
++    Nothing,
+     /// Changes a child hash in every inner node it serves.
+     Nodes,
+     /// Answers every request `Busy`, forever, naming this wait in microseconds.
+@@ -914,6 +921,8 @@ pub struct Peer {
+     /// Every repair-lane message this peer sends reaches its receiver this many frames late (a link's one-way delay;
+     /// K4 R4': 40 ms each way is between 2 and 3 frames at 60 Hz).
+     pub link_delay: u64,
++    /// What it sends at once arrives in the opposite order: the repair lane keeps none.
++    pub reversed: bool,
+ }
+ 
+ pub struct Net {
+@@ -955,6 +964,7 @@ impl Net {
+                     pulling: None,
+                     physics_delay: 0,
+                     link_delay: 0,
++                    reversed: false,
+                 }
+             })
+             .collect();
+@@ -1044,7 +1054,11 @@ impl Net {
+         for _ in 0..64 {
+             let mut batch = std::mem::take(&mut held);
+             for p in self.peers.iter_mut() {
+-                for o in p.d.tick(now, &Clock, &mut p.r, &mut p.src) {
++                let mut out = p.d.tick(now, &Clock, &mut p.r, &mut p.src);
++                if p.reversed {
++                    out.reverse();
++                }
++                for o in out {
+                     let m = Msg::decode(&o.bytes);
+                     if let (Ok(Msg::PhysicsReply { image, .. }), true) = (&m, p.physics_delay > 0) {
+                         let due = frame + p.physics_delay + p.link_delay;
+@@ -1116,14 +1130,17 @@ impl Net {
+ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
+     match (how, Msg::decode(bytes)) {
+         // Neither carried nor named: the requester can't know of them.
+-        (Lie::NoBlobs, Ok(Msg::RecordReply { at: cut, root, records, large, .. })) => {
+-            Msg::RecordReply { at: cut, root, records, large, blobs: vec![], named: vec![] }.encode().unwrap().to_vec()
++        (Lie::NoBlobs, Ok(Msg::RecordReply { at: cut, root, re, part, records, large, .. })) => {
++            Msg::RecordReply { at: cut, root, re, part, records, large, blobs: vec![], named: vec![] }
++                .encode()
++                .unwrap()
++                .to_vec()
+         }
+-        (Lie::JunkBlob, Ok(Msg::RecordReply { at: cut, root, records, large, mut blobs, named })) => {
++        (Lie::JunkBlob, Ok(Msg::RecordReply { at: cut, root, re, part, records, large, mut blobs, named })) => {
+             blobs.insert(0, Bytes::from_static(b"junk"));
+-            Msg::RecordReply { at: cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
++            Msg::RecordReply { at: cut, root, re, part, records, large, blobs, named }.encode().unwrap().to_vec()
+         }
+-        (Lie::Records, Ok(Msg::RecordReply { at: cut, root, mut records, large, blobs, named })) => {
++        (Lie::Records, Ok(Msg::RecordReply { at: cut, root, re, part, mut records, large, blobs, named })) => {
+             for r in &mut records {
+                 let mut b = r.bytes.to_vec();
+                 if let Some(x) = b.first_mut() {
+@@ -1131,9 +1148,29 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
+                 }
+                 r.bytes = Bytes::from(b);
+             }
+-            Msg::RecordReply { at: cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
++            Msg::RecordReply { at: cut, root, re, part, records, large, blobs, named }.encode().unwrap().to_vec()
++        }
++        // One among honest ones: every record before it was right.
++        (Lie::OneRecord, Ok(Msg::RecordReply { at: cut, root, re, part, mut records, large, blobs, named })) => {
++            let middle = records.len() / 2;
++            if let Some(r) = records.get_mut(middle) {
++                let mut b = r.bytes.to_vec();
++                b[0] ^= 1;
++                r.bytes = Bytes::from(b);
++            }
++            Msg::RecordReply { at: cut, root, re, part, records, large, blobs, named }.encode().unwrap().to_vec()
++        }
++        // An object that is in no tree of anybody's.
++        (Lie::Unasked, Ok(Msg::RecordReply { at: cut, root, re, part, mut records, large, blobs, named })) => {
++            let key = LeafKey::Object(ObjectId::from_u128(0xBAD));
++            records.push(pe_diverge::msg::Carried { key, bytes: Bytes::from_static(b"nobody has me") });
++            Msg::RecordReply { at: cut, root, re, part, records, large, blobs, named }.encode().unwrap().to_vec()
++        }
++        // Answers with nothing in them, as if that were all.
++        (Lie::Nothing, Ok(Msg::RecordReply { at: cut, root, re, part, .. })) => {
++            Msg::NodeReply { at: cut, root, re, part, nodes: vec![] }.encode().unwrap().to_vec()
+         }
+-        (Lie::HugeNames, Ok(Msg::RecordReply { at: cut, root, records, large, blobs, mut named }))
++        (Lie::HugeNames, Ok(Msg::RecordReply { at: cut, root, re, part, records, large, blobs, mut named }))
+             if !records.is_empty() =>
+         {
+             let key = records[0].key;
+@@ -1142,7 +1179,7 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
+                 seed.extend_from_slice(&i.to_le_bytes());
+                 named.push(pe_diverge::msg::Named { key, hash: Hash::plain(&seed), len: pe_diverge::msg::MAX_BLOB });
+             }
+-            Msg::RecordReply { at: cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
++            Msg::RecordReply { at: cut, root, re, part, records, large, blobs, named }.encode().unwrap().to_vec()
+         }
+         (Lie::NoPulledBlobs, Ok(Msg::BlobReply { at: cut, root, .. })) => {
+             Msg::NotHeld { at: cut, root }.encode().unwrap().to_vec()
+@@ -1159,7 +1196,7 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
+             }
+             Msg::PieceReply { at: cut, root, key, first, pieces }.encode().unwrap().to_vec()
+         }
+-        (Lie::Nodes, Ok(Msg::NodeReply { at: cut, root, mut nodes })) => {
++        (Lie::Nodes, Ok(Msg::NodeReply { at: cut, root, re, part, mut nodes })) => {
+             for (_, n) in &mut nodes {
+                 match n {
+                     Node::Inner { children, .. } => children[0].1.0[0] ^= 1,
+@@ -1169,11 +1206,15 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
+                     _ => {}
+                 }
+             }
+-            Msg::NodeReply { at: cut, root, nodes }.encode().unwrap().to_vec()
++            Msg::NodeReply { at: cut, root, re, part, nodes }.encode().unwrap().to_vec()
+         }
+         (Lie::Busy(wait_us), Ok(m @ (Msg::NodeReply { .. } | Msg::RecordReply { .. } | Msg::PhysicsReply { .. }))) => {
+             let (cut, root) = m.head();
+-            Msg::Busy { at: cut, root, retry_after_us: wait_us }.encode().unwrap().to_vec()
++            let re = match m {
++                Msg::NodeReply { re, .. } | Msg::RecordReply { re, .. } => re,
++                _ => 0,
++            };
++            Msg::Busy { at: cut, root, re, retry_after_us: wait_us }.encode().unwrap().to_vec()
+         }
+         _ => bytes.to_vec(),
+     }
+diff --git a/crates/pe-diverge/tests/image.rs b/crates/pe-diverge/tests/image.rs
+index d327bf64fa576fb7371939595e9d29be4b218f93..9c2424b981196cbd7dec724113924535fd94ae8c 100644
+--- a/crates/pe-diverge/tests/image.rs
++++ b/crates/pe-diverge/tests/image.rs
+@@ -311,6 +311,16 @@ fn a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports() {
+     assert_eq!((c.desyncs, c.takes, c.rung_failures), (0, 0, 0), "{c:?}");
+ }
+ 
++/// A small box, set down on the floor at `x`, `z`.
++fn set_down(w: &mut World, id: ObjectId, x: f64, z: f64) {
++    w.create(id, None, keys().key(0), GENESIS).expect("a box");
++    w.insert(id, Transform::at(Pos::ORIGIN.checked_add(Offset([x, 0.1, z])).expect("in range"))).expect("its place");
++    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
++    w.insert(id, body).expect("its body");
++    let shape = Shape { kind: shape_kind::BOX, density: 500.0, size: [0.1; 3], ..Shape::default() };
++    w.insert(id, shape).expect("its shape");
++}
++
+ /// A floor, `boxes` small boxes set down on it 1 m apart, asleep long before frame 120, and the last of them pushed
+ /// there. The donor holds the push and the member doesn't, so at the frame of the donor's image one box differs, however
+ /// many lie beside it.
+@@ -327,12 +337,7 @@ fn one_box_differs(boxes: usize) -> (World, Source, SignedEntry) {
+     w.insert(id(0), Body { friction: 0.6, ..Body::default() }).expect("its body");
+     w.insert(id(0), cuboid([50.0, 0.5, 50.0])).expect("its shape");
+     for n in 1..=boxes {
+-        w.create(id(n), None, keys.key(0), GENESIS).expect("a box");
+-        w.insert(id(n), at((n % 32) as f64 - 16.0, 0.1, (n / 32) as f64 - 16.0)).expect("its place");
+-        let body =
+-            Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+-        w.insert(id(n), body).expect("its body");
+-        w.insert(id(n), cuboid([0.1; 3])).expect("its shape");
++        set_down(&mut w, id(n), (n % 32) as f64 - 16.0, (n / 32) as f64 - 16.0);
+     }
+     let input = Input::Push { object: id(boxes), impulse: [0.0, 1.5, 0.0], at: None };
+     let push = EntryBuilder::on_line(&keys, 0, LINE).next(Class::Input, Frame(120), Bytes::from(input.encode()));
+@@ -430,6 +435,7 @@ fn a_repair_asks_for_what_differs_however_many_objects_rest_beside_it() {
+         assert_eq!(c.pulls_onto_own, 1, "{c:?}");
+         let asked = (c.records_asked, c.groups_asked);
+         assert_eq!(c.groups_to_whole, u64::from(!threaded), "{c:?}");
++        assert_eq!(donor.d.counters().records_served, c.records_asked, "a record the member has was sent");
+         step_on(&mut donor, &mut member, push);
+         let s = pe_seams::Replica::rerun_status(&member.r);
+         assert_eq!((s.history_swaps, s.history_mismatches, s.history_failed), (1, 0, 0), "{s:?}");
+@@ -442,6 +448,30 @@ fn a_repair_asks_for_what_differs_however_many_objects_rest_beside_it() {
+     assert_eq!(asked(200, false), (few, 0), "with the physics whole");
+ }
+ 
++/// One of the donor's boxes is alone under its branch of the tree, and the member has another there besides, which the donor
++/// lacks. So the branches differ, though that box doesn't: only its hash is asked for, and its record isn't sent. Red with
++/// the record sent along, as for a branch where the member has nothing.
++#[test]
++fn a_box_alone_in_the_donor_s_branch_is_not_sent_again_where_the_member_has_two() {
++    let asked = |extra: bool| {
++        let (mut world, s, push) = one_box_differs(40);
++        set_down(&mut world, ObjectId::from_u128(0x1000), 20.0, 20.0);
++        let mut mine = world.clone();
++        if extra {
++            set_down(&mut mine, ObjectId::from_u128(0x1001), 24.0, 20.0);
++        }
++        let (mut donor, mut member) = donor_and_lacking(world, mine, s, false);
++        let (frame, root) = fetch_history(&mut donor, &mut member);
++        assert_eq!(member.events, vec![ImageEvent::Imported { donor: donor.key, frame, root }]);
++        let c = member.d.counters();
++        assert_eq!((c.pulls_onto_own, donor.d.counters().records_served), (1, c.records_asked), "{c:?}");
++        let asked = c.records_asked;
++        step_on(&mut donor, &mut member, push);
++        asked
++    };
++    assert_eq!(asked(true), asked(false), "the box the two share was sent again");
++}
++
+ /// (Isolation Invariance, step 18) A row of the state the member compares with changed with nobody noting it, so its kept
+ /// hash still reads as the donor's, and that object isn't fetched. The job finds it before anything goes in, and the next
+ /// fetch takes everything, from the same donor.
+@@ -505,6 +535,8 @@ fn a_box_only_one_side_has_goes_with_the_group_it_is_in() {
+     assert_eq!((c.group_requests, c.groups_to_whole), (2, 0), "{c:?}");
+     // Its id lies far from the others', so the two tries have another shape at the top. What lies below is the same.
+     assert!((1..=8).contains(&c.records_asked), "the pushed box, the one below, and what is written beside: {c:?}");
++    // Where the donor has one object and the member several, that one may be among them: its hash is asked for first.
++    assert_eq!(donor.d.counters().records_served, c.records_asked, "a record the member has was sent");
+     step_on(&mut donor, &mut member, push);
+     assert!(member.r.world().world().store().get::<Transform>(extra).is_none(), "it is gone");
+ }
+@@ -833,7 +865,7 @@ fn a_pull_ends_at_its_outer_limit_however_many_bytes_arrive() {
+     assert!(matches!(joiner.events.as_slice(), [ImageEvent::Lost { .. }]), "{:?}", joiner.events);
+ }
+ 
+-/// (Point 7, the donor's half; @engine-architect and @diverge-eng) A pull over a slow link, each reply 12 s on its way
++/// (Point 7, the donor's half; @engine-architect and @diverge-eng) A pull over a slow link, each reply 22 s on its way
+ /// and moving all along, takes over 40 s and completes: the donor keeps the serve open while what it owes moves. Red
+ /// before twice over: `t_join_peer` (5 s) after the joiner's last ask, and `t_join` (25 s) after its first. A donor that
+ /// owes nothing for longer than `t_join` lets the serve go, and the pull ends on its `NotHeld`.
+@@ -855,7 +887,7 @@ fn a_slow_pull_that_keeps_moving_completes() {
+                 let _ = donor.d.receive(joiner.key, &o.bytes, &mut donor.r, &mut donor.s, t, &CLOCK);
+             }
+             let replies = donor.d.tick(t, &CLOCK, &mut donor.r, &mut donor.s);
+-            for _ in 0..if moving { 12 } else { 26 } {
++            for _ in 0..if moving { 22 } else { 26 } {
+                 t = t.plus(SECOND);
+                 bytes += 1_000;
+                 let owed = if moving { 50_000 } else { 0 };
+diff --git a/crates/pe-diverge/tests/kinds.rs b/crates/pe-diverge/tests/kinds.rs
+index aa1bff6f064038acced1f1136d2ba3867c44d09a..ec77803b67caee385200e414773f3dbba0fd7a6a 100644
+--- a/crates/pe-diverge/tests/kinds.rs
++++ b/crates/pe-diverge/tests/kinds.rs
+@@ -318,18 +318,6 @@ impl Peer {
+         }
+     }
+ 
+-    /// The leaves this peer asked for in record requests.
+-    fn fetched(&self) -> Vec<LeafKey> {
+-        self.sent
+-            .iter()
+-            .filter_map(|m| match m {
+-                Msg::RecordRequest { keys, .. } => Some(keys.clone()),
+-                _ => None,
+-            })
+-            .flatten()
+-            .collect()
+-    }
+-
+     fn bundles(&self) -> Vec<pe_diverge::FaultBundle> {
+         self.actions
+             .iter()
+@@ -368,6 +356,17 @@ struct Net {
+     compared: Option<Frame>,
+ }
+ 
++/// The leaves whose records were sent: here only ever to the victim.
++fn fetched(net: &Net) -> Vec<LeafKey> {
++    let keys = |m: &Msg| match m {
++        Msg::RecordReply { records, large, .. } => {
++            records.iter().map(|r| r.key).chain(large.iter().map(|l| l.key)).collect()
++        }
++        _ => Vec::new(),
++    };
++    net.peers.iter().flat_map(|p| &p.sent).flat_map(keys).collect()
++}
++
+ impl Net {
+     /// Three members on `fixture()`; the victim's world comes from `victim_world`, and its live history is
+     /// damaged by `plan`.
+@@ -595,7 +594,7 @@ fn each_kind_damaged_after_a_frame_in_step_is_cured_by_rung_1() {
+         let c = v.d.counters().clone();
+         assert_eq!((c.episodes, c.episodes_ended, c.rechecks_changed), (1, 1, 1), "{kind:?}: {c:?}");
+         assert_eq!(c.cured_by_rung[..2], [1, 0], "{kind:?}: {c:?}");
+-        assert!(v.fetched().is_empty(), "{kind:?}: rung 1 fetched {:?}", v.fetched());
++        assert!(fetched(&net).is_empty(), "{kind:?}: rung 1 fetched {:?}", fetched(&net));
+         assert!(v.bundles().is_empty(), "{kind:?}: a rung-1 cure writes no bundle");
+         assert!(net.converged() && net.in_step(), "{kind:?}: not converged after rung 1");
+         assert!(!v.d.is_repairing(), "{kind:?}");
+@@ -630,7 +629,7 @@ fn each_kind_damaged_from_the_start_is_cured_by_rung_2_taking_the_others_world()
+         // An image carries only what differs from my own world at its frame. The fixture's cooldown ends at frame 30, and
+         // a push counts for a second: both are over before the image's frame, and the damaged leaf is the same in both.
+         if !matches!(kind, Kind::Cooldown | Kind::PushWindow) {
+-            assert!(v.fetched().contains(&leaf), "{kind:?}: the image carries the damaged leaf: {:?}", v.fetched());
++            assert!(fetched(&net).contains(&leaf), "{kind:?}: the image carries the damaged leaf: {:?}", fetched(&net));
+         }
+         let b = v.bundles().pop().unwrap_or_else(|| panic!("{kind:?}: a rung-2 cure writes a bundle"));
+         assert_eq!(b.rung, 2, "{kind:?}");
+@@ -686,7 +685,7 @@ fn a_physics_world_divergence_after_a_frame_in_step_is_cured_by_rung_1() {
+     let c = v.d.counters().clone();
+     assert_eq!(c.episodes, 1, "the physics damage reached a root: {c:?}");
+     assert_eq!(c.cured_by_rung[..2], [1, 0], "{c:?}");
+-    assert!(v.fetched().is_empty(), "rung 1 fetched {:?}", v.fetched());
++    assert!(fetched(&net).is_empty(), "rung 1 fetched {:?}", fetched(&net));
+     assert!(!v.sent.iter().any(|m| matches!(m, Msg::PhysicsRequest { .. })), "rung 1 asked for a physics image");
+     assert!(v.bundles().is_empty());
+     assert!(net.converged() && net.in_step(), "not converged after rung 1");
+@@ -706,7 +705,7 @@ fn a_physics_world_divergence_from_the_start_is_cured_by_rung_2_with_the_honest_
+     let c = v.d.counters().clone();
+     assert_eq!((c.episodes, c.takes), (1, 1), "{c:?}");
+     assert_eq!(c.cured_by_rung[..2], [0, 1], "{c:?}");
+-    assert!(v.fetched().contains(&LeafKey::Object(ball)), "{:?}", v.fetched());
++    assert!(fetched(&net).contains(&LeafKey::Object(ball)), "{:?}", fetched(&net));
+     assert!(v.sent.iter().any(|m| matches!(m, Msg::PhysicsRequest { .. })), "no physics image asked for");
+     assert!(net.converged() && net.in_step(), "not converged after rung 2");
+     assert!(!v.d.is_repairing());
+@@ -777,7 +776,7 @@ fn repair_meshes(n: usize, lens: &'static [usize]) -> Net {
+     assert_eq!(c.cured_by_rung[..2], [0, 1], "{c:?}");
+     // Rung 1 fails first (no recheck cures a world wrong from the start); the take never asks another source.
+     assert_eq!((c.rung_failures, c.source_faults), (1, 0), "{c:?}");
+-    let fetched = v.fetched();
++    let fetched = fetched(&net);
+     let want = MESHED.iter().take(n).map(|id| LeafKey::Object(ObjectId::from_u128(*id)));
+     assert!(want.into_iter().all(|k| fetched.contains(&k)), "the meshed objects' leaves: {fetched:?}");
+     assert!(net.converged() && net.in_step(), "not converged after rung 2");
+diff --git a/crates/pe-diverge/tests/mutants.rs b/crates/pe-diverge/tests/mutants.rs
+index 6b2947bd72eb38f97f158b072fa73cca6ca68228..e437e5836efd4290829e33964832e6b0ba59a516 100644
+--- a/crates/pe-diverge/tests/mutants.rs
++++ b/crates/pe-diverge/tests/mutants.rs
+@@ -8,8 +8,8 @@
+ mod common;
+ 
+ use common::{Lie, Net};
+-use pe_diverge::Mutant;
+ use pe_diverge::msg::Msg;
++use pe_diverge::{Config, Mutant};
+ 
+ const VICTIM: usize = 2;
+ 
+@@ -49,8 +49,9 @@ fn sticking_with_a_silent_source_never_imports() {
+ #[test]
+ fn unchecked_nodes_let_a_lying_source_steer_the_descent() {
+     // The schedule of `a_source_lying_in_its_nodes_is_caught_at_its_first_node`: there the liar is left after its
+-    // first node reply; unchecked, it is not caught there and goes on answering.
+-    let mut net = Net::new(3, 40, &[]);
++    // first node reply; unchecked, it is not caught there and goes on answering, a few nodes at a time.
++    let cfg = Config { answer_max: 200, ..Config::default() };
++    let mut net = Net::with_config(3, 40, &[], cfg);
+     net.peers[0].lie = Lie::Nodes;
+     net.peers[VICTIM].d.mutant = Some(Mutant::UncheckedNodes);
+     damaged_then_pull(&mut net, &[5]);
+diff --git a/crates/pe-diverge/tests/pull.rs b/crates/pe-diverge/tests/pull.rs
+index 59dfc0fb5bd3042088c99956c558fa4287626bfb..1323a453d2f24d1f7874fead6976ba7a2a5bc725 100644
+--- a/crates/pe-diverge/tests/pull.rs
++++ b/crates/pe-diverge/tests/pull.rs
+@@ -114,6 +114,7 @@ fn a_pull_paces_its_requests_and_no_honest_source_refuses_it() {
+     let cfg = Config {
+         node_request_paths: 1,
+         record_request_keys: 1,
++        answer_max: 200,
+         serve_burst_bytes: 2_000,
+         serve_rate: 20_000,
+         t_join: Duration::from_secs(60),
+@@ -184,19 +185,350 @@ fn a_source_lying_in_its_nodes_is_caught_at_its_first_node() {
+     assert!(net.converged());
+ }
+ 
++/// How many things each of the victim's requests for its donors' trees asked for.
++fn asked(net: &Net) -> Vec<usize> {
++    let n = |m: &Msg| match m {
++        Msg::NodeRequest { paths, .. } => Some(paths.len()),
++        Msg::RecordRequest { keys, .. } => Some(keys.len()),
++        _ => None,
++    };
++    net.peers[VICTIM].sent.iter().filter_map(n).collect()
++}
++
++/// A pull waits for its bytes, not for a round trip per 64 objects: with 3 frames each way (100 ms there and back), 4,000
++/// objects are in within 8 round trips. One request at a time, 64 things each, took about 130. Red so. Asking for
++/// everything below a path at once is enough here by itself, with no second request under way.
++#[test]
++fn a_pull_over_a_slow_link_takes_few_round_trips() {
++    let mut net = Net::new(2, 4000, &[]);
++    net.run(20);
++    for p in &mut net.peers {
++        p.link_delay = 3;
++    }
++    let at = net.peers[1].r.now;
++    net.peers[1].r.corrupt(5, at, true);
++    net.pull(1, &[0], at);
++    let start = net.peers[1].r.now;
++    while !imported(&net, 1) {
++        assert!(net.peers[1].r.now - start < 600, "the pull never ended: {:?}", net.peers[1].images);
++        net.step();
++    }
++    let took = net.peers[1].r.now - start;
++    assert!(took <= 8 * 6, "{took} frames, so {} round trips", took / 6);
++    assert_eq!(net.peers[0].d.counters().serve_refused, 0, "asked for faster than it is served");
++}
++
++/// (Found by @design-reviewer) A tree with more nodes than one message may hold: they come in several, however few bytes they
++/// are. Red with the answer split by its bytes alone: the first reply is never sent, the source counts as silent, and so does
++/// the next one, so nobody joins a world this large.
++#[test]
++fn a_tree_of_more_nodes_than_a_message_holds_is_pulled() {
++    let mut net = Net::new(2, 10_000, &[]);
++    net.run(20);
++    let at = net.peers[1].r.now;
++    net.pull(1, &[0], at);
++    net.run(60);
++    assert_eq!(net.pulled(1), (1, 0), "{:?}", net.peers[1].images);
++    let nodes = |m: &Msg| if let Msg::NodeReply { nodes, .. } = m { nodes.len() } else { 0 };
++    let all: usize = net.peers[0].sent.iter().map(nodes).sum();
++    assert!(all > msg::MAX_ITEMS, "{all} nodes: the row tests nothing");
++    assert_eq!(net.peers[0].d.counters().encode_refused, 0);
++    assert_eq!(net.peers[1].d.counters().source_faults, 0);
++}
++
++/// (Found by @design-reviewer) A source holds back the first reply of each answer and sends what looks like later ones without
++/// end. Nothing in them can be checked. It is left once they pass what the honest answers to all requests can be, 32 KB
++/// here. Red with a limit of its own for each request, 256 MiB.
++#[test]
++fn a_source_that_holds_back_the_first_reply_fills_no_memory() {
++    // Tiny ones count for what keeping each takes, 1 KB.
++    let held_back = |size: usize| {
++        let cfg = Config { node_request_paths: 4, answer_max: 2_000, reply_budget: 1_000, ..Config::default() };
++        let mut net = Net::with_config(2, 600, &[], cfg);
++        net.run(20);
++        for p in &mut net.peers {
++            p.link_delay = 5;
++        }
++        let at = net.peers[1].r.now;
++        net.pull(1, &[0], at);
++        let asked = |net: &Net| {
++            let re = |m: &Msg| if let Msg::NodeRequest { root, re, .. } = m { Some((*root, *re)) } else { None };
++            net.peers[1].sent.iter().filter_map(re).collect::<Vec<_>>()
++        };
++        for _ in 0..60 {
++            if !asked(&net).is_empty() {
++                break;
++            }
++            net.run(1);
++        }
++        let (root, re) = asked(&net)[0];
++        let (now, from) = (net.now(), key(0));
++        let (mut taken, mut replies) = (0, 0);
++        for i in 1..1_000 {
++            let junk = msg::Carried { key: obj(5), bytes: bytes::Bytes::from(vec![7; size]) };
++            let part = msg::Part { i, of: msg::MAX_PARTS };
++            let at = Key::new(LineId::origin(), Frame(at));
++            let m = Msg::RecordReply {
++                at,
++                root,
++                re,
++                part,
++                records: vec![junk],
++                large: vec![],
++                blobs: vec![],
++                named: vec![],
++            };
++            let bytes = m.encode().expect("a reply");
++            let v = &mut net.peers[1];
++            let _ = v.d.receive(from, &bytes, &mut v.r, &mut v.src, now, &common::Clock);
++            if v.d.counters().source_faults > 0 {
++                break;
++            }
++            taken += bytes.len();
++            replies += 1;
++        }
++        net.run(1);
++        assert_eq!(net.peers[1].d.counters().source_faults, 1);
++        (taken, replies)
++    };
++    let (taken, _) = held_back(1_000);
++    assert!((20_000..=32_000).contains(&taken), "it kept {taken} bytes");
++    let (_, replies) = held_back(1);
++    assert!((20..=32).contains(&replies), "it kept {replies} replies");
++}
++
++/// A request that names one record over and over gets it once (@design-reviewer). Red with each name answered: a small request
++/// then has a long table put together thousands of times.
++#[test]
++fn a_record_named_many_times_is_put_together_once() {
++    let mut net = Net::new(2, 40, &[]);
++    net.run(20);
++    let at = net.peers[1].r.now;
++    net.pull(1, &[0], at);
++    net.run(10);
++    let root = |m: &Msg| if let Msg::NodeRequest { root, .. } = m { Some(*root) } else { None };
++    let root = net.peers[1].sent.iter().find_map(root).expect("it asked");
++    let at = Key::new(LineId::origin(), Frame(at));
++    let m = Msg::RecordRequest { at, root, re: 900, keys: vec![obj(5); 1_000] };
++    let (now, before) = (net.now(), net.peers[0].d.counters().records_served);
++    let donor = &mut net.peers[0];
++    donor
++        .d
++        .receive(key(1), &m.encode().expect("a request"), &mut donor.r, &mut donor.src, now, &common::Clock)
++        .expect("taken");
++    net.run(2);
++    assert_eq!(net.peers[0].d.counters().records_served - before, 1);
++}
++
++/// An answer of long records stops with the reply that takes it past `answer_max`, and what is left of it is asked for again
++/// (@design-reviewer). Red with the look between two lots only: all of a lot came whatever its length.
++#[test]
++fn an_answer_of_long_records_stops_in_the_middle_of_a_lot() {
++    let cfg = Config { answer_max: 60, reply_budget: 60, ..Config::default() };
++    let mut net = Net::with_config(2, 200, &[], cfg);
++    net.run(20);
++    let at = net.peers[1].r.now;
++    net.pull(1, &[0], at);
++    net.run(400);
++    assert_eq!(net.pulled(1), (1, 0), "{:?}", net.peers[1].images);
++    let mut by_answer = std::collections::BTreeMap::<u32, usize>::new();
++    for m in &net.peers[0].sent {
++        if let Msg::RecordReply { re, records, .. } = m {
++            *by_answer.entry(*re).or_default() += records.iter().map(msg::carried_size).sum::<usize>();
++        }
++    }
++    let most = by_answer.values().max().copied().unwrap_or(0);
++    assert!(by_answer.len() > 10 && most <= 120, "{} answers, the longest {most} bytes", by_answer.len());
++}
++
++/// What is asked for at once stays within the window: here three answers' worth, each request for all below its paths
++/// counted as a whole answer.
++#[test]
++fn what_is_under_way_stays_within_the_window() {
++    let cfg = Config { node_request_paths: 4, answer_max: 500, window_bytes: 1_500, ..Config::default() };
++    let mut net = Net::with_config(2, 600, &[], cfg);
++    net.run(20);
++    for p in &mut net.peers {
++        p.link_delay = 2;
++    }
++    let at = net.peers[1].r.now;
++    net.pull(1, &[0], at);
++    // The requests of one frame go together, and none of them is answered within it.
++    let (mut most, mut seen) = (0, 0);
++    for _ in 0..1_500 {
++        net.run(1);
++        let sent = &net.peers[1].sent[seen..];
++        let n = sent.iter().filter(|m| matches!(m, Msg::NodeRequest { .. } | Msg::RecordRequest { .. })).count();
++        (most, seen) = (most.max(n), net.peers[1].sent.len());
++    }
++    assert!(imported(&net, 1), "{:?}", net.peers[1].images);
++    assert!((2..=3).contains(&most), "{most} requests in one frame");
++}
++
++/// The repair lane keeps no order: an answer's replies are taken in theirs, whichever comes first, and nothing is asked for
++/// twice.
++#[test]
++fn an_answer_s_replies_may_arrive_in_any_order() {
++    let requests = |reversed: bool| {
++        let mut net = Net::with_config(3, 300, &[], Config { reply_budget: 2_000, ..Config::default() });
++        for p in &mut net.peers {
++            p.reversed = reversed;
++        }
++        damaged_then_pull(&mut net, &[5]);
++        net.run(60);
++        assert_eq!(net.pulled(VICTIM), (1, 0), "{:?}", net.peers[VICTIM].images);
++        assert!(net.converged());
++        assert_eq!(net.peers[VICTIM].d.counters().stale_replies, 0);
++        let replies = net.peers[0].sent.iter().filter(|m| matches!(m, Msg::RecordReply { .. })).count();
++        assert!(replies > 3, "one answer came in {replies} replies");
++        asked(&net).len()
++    };
++    assert_eq!(requests(true), requests(false));
++}
++
++/// One false record in the middle of an honest answer ends the pull from that source, before anything reaches the import.
++#[test]
++fn a_false_record_among_honest_ones_is_caught_as_it_arrives() {
++    let mut net = Net::new(3, 40, &[]);
++    net.peers[0].lie = Lie::OneRecord;
++    damaged_then_pull(&mut net, &[5]);
++    net.run(40);
++    assert_eq!(losses(&net), [LostWhy::BadParts]);
++    assert_eq!(net.pulled(VICTIM).0, 1, "the next donor serves");
++    let r = &net.peers[VICTIM].r;
++    assert_eq!(r.imports.len(), 1, "the false record reached an import");
++    assert!(net.imported_only_truth(VICTIM, 1));
++    assert!(net.converged());
++}
++
++/// An object that no node named is left out, and the rest of the answer counts.
++#[test]
++fn an_object_nobody_asked_for_is_left_out() {
++    let mut net = Net::new(3, 40, &[]);
++    net.peers[0].lie = Lie::Unasked;
++    damaged_then_pull(&mut net, &[5]);
++    net.run(40);
++    assert_eq!((losses(&net).len(), net.pulled(VICTIM).0), (0, 1), "{:?}", net.peers[VICTIM].images);
++    let import = net.peers[VICTIM].r.imports.last().expect("an import");
++    assert!(import.records.iter().all(|r| r.key != obj(0xBAD)), "the uncalled-for object is in the import");
++    assert!(net.converged());
++}
++
++/// A source that says "that was all" and gives nothing is left after a few such answers, not asked for ever.
++#[test]
++fn a_source_that_answers_with_nothing_is_left() {
++    let mut net = Net::new(3, 40, &[]);
++    net.peers[0].lie = Lie::Nothing;
++    damaged_then_pull(&mut net, &[5]);
++    net.run(40);
++    assert_eq!(losses(&net), [LostWhy::NotHeld]);
++    assert_eq!(net.pulled(VICTIM).0, 1, "the next donor serves");
++    assert!(net.converged());
++}
++
++/// An answer to a request that is no longer under way changes nothing, whatever is in it: here a false record under a
++/// number this pull never used, from the very source it asks.
++#[test]
++fn an_answer_to_no_request_changes_nothing() {
++    let mut net = Net::new(2, 200, &[]);
++    net.run(20);
++    for p in &mut net.peers {
++        p.link_delay = 3;
++    }
++    let at = net.peers[1].r.now;
++    net.pull(1, &[0], at);
++    net.run(8);
++    let root = net.peers[0].r.root_of(at);
++    let false_one = msg::Carried { key: obj(5), bytes: bytes::Bytes::from_static(b"not this") };
++    let (now, from) = (net.now(), key(0));
++    let v = &mut net.peers[1];
++    let before = v.d.counters().stale_replies;
++    for m in [
++        Msg::RecordReply {
++            at: Key::new(LineId::origin(), Frame(at)),
++            root,
++            re: 999_999,
++            part: msg::Part::ONLY,
++            records: vec![false_one],
++            large: vec![],
++            blobs: vec![],
++            named: vec![],
++        },
++        Msg::Busy { at: Key::new(LineId::origin(), Frame(at)), root, re: 999_999, retry_after_us: 900_000 },
++    ] {
++        let _ = v.d.receive(from, &m.encode().unwrap(), &mut v.r, &mut v.src, now, &common::Clock);
++    }
++    assert_eq!(v.d.counters().stale_replies, before + 2);
++    net.run(120);
++    assert_eq!(net.pulled(1), (1, 0), "{:?}", net.peers[1].images);
++    assert_eq!(net.peers[1].d.counters().busy_rotations, 0);
++}
++
++/// A source that took too long is left, and its answers come while the next pull is under way, from another source or from
++/// the same one, honest and quick by then. They change nothing, though they are full of false records. Another source's are
++/// told by their sender, the same one's only by their numbers, which go on over all pulls: red there with every pull
++/// numbering its own from the start.
++#[test]
++fn a_late_answer_from_a_source_already_left_changes_nothing() {
++    for next in [1, 0] {
++        let mut net = Net::new(3, 400, &[]);
++        net.peers[0].lie = Lie::Records;
++        net.peers[0].link_delay = 330;
++        net.peers[1].link_delay = 25;
++        net.peers[VICTIM].link_delay = 3;
++        net.run(20);
++        let at = net.peers[VICTIM].r.now;
++        net.peers[VICTIM].r.corrupt(5, at, true);
++        net.pull(VICTIM, &[0, next], at);
++        let stale = |net: &Net| net.peers[VICTIM].d.counters().stale_replies;
++        let mut while_pulling = 0;
++        for _ in 0..1_500 {
++            let before = stale(&net);
++            net.run(1);
++            if !losses(&net).is_empty() {
++                net.peers[0].link_delay = 25;
++            }
++            // The net makes its answers false as they arrive: the late ones are the last.
++            if while_pulling > 0 {
++                net.peers[0].lie = Lie::None;
++            }
++            if !imported(&net, VICTIM) {
++                while_pulling += stale(&net) - before;
++            }
++        }
++        assert_eq!(losses(&net), [LostWhy::Silent], "from {next}: only the first pull, which took too long");
++        assert!(
++            while_pulling > 0,
++            "from {next}: no late answer came while the second pull was under way: the row tests nothing"
++        );
++        let c = net.peers[VICTIM].d.counters();
++        // The one fault is the first pull's silence.
++        assert_eq!((net.pulled(VICTIM), c.source_faults), ((1, 1), 1), "{:?}, {c:?}", net.peers[VICTIM].images);
++        assert!(net.imported_only_truth(VICTIM, 1));
++    }
++}
++
++/// An answer that stops at `answer_max` leaves the rest open, which is asked for again: nothing is lost and no source is
++/// blamed.
++#[test]
++fn an_answer_that_stops_early_is_asked_on() {
++    let mut net = Net::with_config(3, 300, &[], Config { answer_max: 500, ..Config::default() });
++    damaged_then_pull(&mut net, &[5]);
++    net.run(60);
++    assert_eq!(net.pulled(VICTIM), (1, 0), "{:?}", net.peers[VICTIM].images);
++    assert!(asked(&net).len() > 6, "the answers never stopped early: {:?}", asked(&net));
++    assert!(net.converged());
++}
++
+ #[test]
+ fn many_leaves_are_fetched_in_chunks() {
+-    // 140 objects: more than two requests' worth of record keys (64 by default).
+-    let mut net = Net::new(3, 140, &[]);
++    // 140 objects, at most 32 a request, with answers too short for all of it.
++    let cfg = Config { node_request_paths: 32, record_request_keys: 32, answer_max: 1_000, ..Config::default() };
++    let mut net = Net::with_config(3, 140, &[], cfg);
+     damaged_then_pull(&mut net, &[5]);
+     net.run(40);
+-    let requests: Vec<usize> = (net.peers[VICTIM].sent.iter())
+-        .filter_map(|m| match m {
+-            Msg::RecordRequest { keys, .. } => Some(keys.len()),
+-            _ => None,
+-        })
+-        .collect();
+-    assert!(requests.iter().all(|n| *n <= 64) && requests.len() >= 3, "{requests:?}");
++    let requests = asked(&net);
++    assert!(requests.iter().all(|n| *n <= 32) && requests.len() >= 5, "{requests:?}");
+     assert!(net.converged());
+ }
+ 
+@@ -228,7 +560,7 @@ fn a_pull_s_replies_fit_the_budget_with_their_blobs() {
+     assert_eq!(v.r.blobs.len(), 10, "the member holds the names");
+     for m in net.peers.iter().flat_map(|p| p.sent.iter()) {
+         if let Msg::RecordReply { records, blobs, .. } = m {
+-            let bytes = records.iter().map(msg::record_size).sum::<usize>()
++            let bytes = records.iter().map(msg::carried_size).sum::<usize>()
+                 + blobs.iter().map(|b| msg::blob_size(b)).sum::<usize>();
+             assert!(
+                 records.len() <= 1 || bytes <= budget,
+@@ -275,7 +607,7 @@ fn a_flood_of_requests_is_refused_past_the_budget() {
+     assert!(out.iter().filter(|m| matches!(m, Msg::PhysicsReply { .. })).count() <= 1);
+     let refused = p.d.counters().serve_refused;
+     for _ in 0..40 {
+-        let m = Msg::RecordRequest { at: k, root, keys: vec![obj(1)] };
++        let m = Msg::RecordRequest { at: k, root, re: 1, keys: vec![obj(1)] };
+         let _ = p.d.receive(asker, &ask(m), &mut p.r, &mut p.src, now, &common::Clock);
+     }
+     let out: Vec<Msg> =
+@@ -287,10 +619,11 @@ fn a_flood_of_requests_is_refused_past_the_budget() {
+     assert_eq!(p.d.counters().serve_refused - refused, busy as u64);
+     // Never served: an unknown root, another line's key, an asker outside the present set.
+     let other = Key::new(LineId(Hash([7; 32])), Frame(at));
++    let world = (pe_seams::TreePath::World, msg::Reach::Node);
+     for (from, m) in [
+-        (asker, Msg::NodeRequest { at: k, root: Hash([9; 32]), paths: vec![pe_seams::TreePath::World] }),
+-        (asker, Msg::NodeRequest { at: other, root, paths: vec![pe_seams::TreePath::World] }),
+-        (key(9), Msg::NodeRequest { at: k, root, paths: vec![pe_seams::TreePath::World] }),
++        (asker, Msg::NodeRequest { at: k, root: Hash([9; 32]), re: 1, paths: vec![world.clone()] }),
++        (asker, Msg::NodeRequest { at: other, root, re: 2, paths: vec![world.clone()] }),
++        (key(9), Msg::NodeRequest { at: k, root, re: 3, paths: vec![world] }),
+     ] {
+         let _ = p.d.receive(from, &ask(m), &mut p.r, &mut p.src, now, &common::Clock);
+         let out = p.d.tick(now, &common::Clock, &mut p.r, &mut p.src);
+@@ -333,7 +666,7 @@ fn a_late_not_held_during_the_import_is_stale_not_a_fault() {
+     let late = |m: Msg| m.encode().unwrap().to_vec();
+     let p = &mut net.peers[VICTIM];
+     let stale = p.d.counters().stale_replies;
+-    for m in [Msg::NotHeld { at: k, root }, Msg::Busy { at: k, root, retry_after_us: 1_000 }] {
++    for m in [Msg::NotHeld { at: k, root }, Msg::Busy { at: k, root, re: 1, retry_after_us: 1_000 }] {
+         let _ = p.d.receive(source, &late(m), &mut p.r, &mut p.src, now, &common::Clock);
+     }
+     assert_eq!(p.d.counters().stale_replies, stale + 2);
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 71dc7e78ee3474dd3973a7e18b77d4b2d7fb13ae..bb814cc9656727c95e4c265372fa9be43fb7200d 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -12408,6 +12408,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+         self.held.get(root).map(|h| -> Box<dyn Tree + '_> { Box::new(self.held_tree(h)) })
+     }
+ 
++    fn with_tree(&self, root: &Hash, job: pe_seams::TreeJob) -> bool {
++        let Some(tree) = self.held.get(root).map(|h| self.held_tree(h)) else { return false };
++        aside(self, "answer", move || job(&*tree));
++        true
++    }
++
+     fn physics_image(&self, root: &Hash) -> Option<PhysicsImage> {
+         self.held.get(root).map(|h| PhysicsImage {
+             domain: self.domain,
+diff --git a/crates/pe-seams/src/lib.rs b/crates/pe-seams/src/lib.rs
+index 47f3f7d88e369e5a88e0eb02b0410d408a7d4891..a9adaf7d9208038c8ed11e5243c0df6acc60edd5 100644
+--- a/crates/pe-seams/src/lib.rs
++++ b/crates/pe-seams/src/lib.rs
+@@ -72,10 +72,10 @@ pub use pe_core::idmap;
+ pub use replica::{
+     Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, GroupsTaken, GuestLimit, HistoryJob,
+     HoldAt, ImportError, Lacking, LateChange, LeafKey, LiveLine, LookCheck, MadeState, MaskCheck, MaskCheckFailed,
+-    Mismatch, Nibbles, Node, Note, Outcome, PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage, PullBase, Reason,
+-    Recheck, Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops,
+-    RootError, RunnerIdentity, ScriptTook, Stage, StartOverRefused, StartedOver, StateMakings, Tree, TreePath, Version,
+-    module_wait,
++    Mismatch, Nibbles, Node, Note, OBJECT_CONTEXT, Outcome, PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage,
++    PullBase, Reason, Recheck, Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning,
++    RootDrops, RootError, RunnerIdentity, ScriptTook, Stage, StartOverRefused, StartedOver, StateMakings, Tree,
++    TreeJob, TreePath, Version, module_wait, object_hash,
+ };
+ pub use time::{HostTime, SimRate, frames_ceil};
+ pub use trace::{DivergeEvent, Rung, TraceEvent};
+diff --git a/crates/pe-seams/src/replica.rs b/crates/pe-seams/src/replica.rs
+index ffcccf8382bebd3d1c552a5ae9adc4192d523d0b..0b3a82561f6c7aee3261e650af9cc4699825e763 100644
+--- a/crates/pe-seams/src/replica.rs
++++ b/crates/pe-seams/src/replica.rs
+@@ -659,6 +659,14 @@ pub enum Node {
+     Physics { world: Hash, statics: Hash, groups: Hash },
+ }
+ 
++/// An object's leaf hash: over its record's canonical bytes (pe-world's, world-model.md 6.3), which begin with its id.
++pub fn object_hash(record: &[u8]) -> Hash {
++    Hash::of(OBJECT_CONTEXT, record)
++}
++
++/// What [`object_hash`] is taken under, for a record that comes in pieces.
++pub const OBJECT_CONTEXT: &str = "pe.obj";
++
+ impl Node {
+     /// The node's hash (world-model.md 6.2; the trie formulas are @world-model's):
+     /// - `World`: `BLAKE3-derive("pe.root") ‖ frame u64 ‖ config ‖ tables ‖ the count of domains u64 ‖ each
+@@ -733,7 +741,7 @@ impl Node {
+     }
+ }
+ 
+-/// A leaf's record with its proof, as [`Tree::export`] returns it: the receiver checks every record against the
++/// A leaf's record with its proof, as [`Tree::export`] returns it (the nodes shared by all records under them): the receiver checks every record against the
+ /// target root before applying anything, never against the sender's claim.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Record {
+@@ -741,7 +749,7 @@ pub struct Record {
+     /// The record's canonical bytes (pe-world's).
+     pub bytes: Bytes,
+     /// The nodes from the root down to the leaf's parent; the leaf itself is rebuilt from `key` and `bytes`.
+-    pub proof: Vec<Node>,
++    pub proof: Vec<std::sync::Arc<Node>>,
+ }
+ 
+ /// A full rehash disagreed with a cached hash.
+@@ -778,6 +786,9 @@ pub trait Tree {
+     }
+ }
+ 
++/// What [`Replica::with_tree`] runs.
++pub type TreeJob = Box<dyn FnOnce(&dyn Tree) + Send>;
++
+ /// A shared tree answers as the tree itself: what a replica keeps beside a state it serves.
+ impl<T: Tree + ?Sized> Tree for std::sync::Arc<T> {
+     fn root(&self) -> Hash {
+@@ -1009,6 +1020,18 @@ pub trait Replica: Send {
+     /// and each root [`Replica::set_served`] names (S2 v1.9).
+     fn tree(&self, root: &Hash) -> Option<Box<dyn Tree + '_>>;
+ 
++    /// (S2 v1.42; a donor) Runs `job` with the tree of a root this replica holds, off the driver's thread where jobs have
++    /// threads: an answer's size follows what was asked for. `false`, and `job` dropped, for a root it doesn't hold.
++    fn with_tree(&self, root: &Hash, job: TreeJob) -> bool {
++        match self.tree(root) {
++            Some(tree) => {
++                job(&*tree);
++                true
++            }
++            None => false,
++        }
++    }
++
+     /// The canonical physics transfer of a held root: rung 2's and a joiner's donor side.
+     fn physics_image(&self, root: &Hash) -> Option<PhysicsImage>;
+ 
+diff --git a/crates/pe-world/src/import.rs b/crates/pe-world/src/import.rs
+index e7346882976bffef5635a521613cd5476f6673c1..90d5078a92e4f8cf6ea1b85c8e5aedd22ceb2e87 100644
+--- a/crates/pe-world/src/import.rs
++++ b/crates/pe-world/src/import.rs
+@@ -146,20 +146,20 @@ fn decode_object(world: &World, bytes: &[u8]) -> Option<ObjectRecord> {
+ 
+ /// The leaf a record proves, checked up its proof to `target` (6.5): the root node, the domain, then the trie's inner
+ /// nodes, each naming the next. Returns the domain node.
+-fn check_object(target: Hash, domain: DomainId, id: ObjectId, bytes: &[u8], proof: &[Node]) -> Option<Node> {
++fn check_object(target: Hash, domain: DomainId, id: ObjectId, bytes: &[u8], proof: &[Arc<Node>]) -> Option<Node> {
+     let [world, dom, inner @ ..] = proof else { return None };
+-    let Node::World { domains, .. } = world else { return None };
++    let Node::World { domains, .. } = &**world else { return None };
+     if world.hash()? != target {
+         return None;
+     }
+-    let Node::Domain { domain: d, objects, .. } = dom else { return None };
++    let Node::Domain { domain: d, objects, .. } = &**dom else { return None };
+     if *d != domain || domains.iter().find(|x| x.0 == domain)?.1 != dom.hash()? {
+         return None;
+     }
+     let nibbles = Nibbles::of_id(id);
+-    let mut child = Node::Leaf { id, object_hash: Hash::of("pe.obj", bytes) }.hash()?;
++    let mut child = Node::Leaf { id, object_hash: pe_seams::object_hash(bytes) }.hash()?;
+     for node in inner.iter().rev() {
+-        let Node::Inner { prefix, children } = node else { return None };
++        let Node::Inner { prefix, children } = &**node else { return None };
+         if !nibbles.starts_with(prefix) {
+             return None;
+         }
+@@ -169,14 +169,14 @@ fn check_object(target: Hash, domain: DomainId, id: ObjectId, bytes: &[u8], proo
+         }
+         child = node.hash()?;
+     }
+-    (child == *objects).then(|| dom.clone())
++    (child == *objects).then(|| (**dom).clone())
+ }
+ 
+ /// The config record (S2 v1.3's `LeafKey::Config`): its proof is `[Node::World]`, and it checks as
+ /// `H("pe.config", bytes) == World.config`.
+-fn check_config(target: Hash, bytes: &[u8], proof: &[Node]) -> Option<()> {
++fn check_config(target: Hash, bytes: &[u8], proof: &[Arc<Node>]) -> Option<()> {
+     let [world] = proof else { return None };
+-    let Node::World { config, .. } = world else { return None };
++    let Node::World { config, .. } = &**world else { return None };
+     (world.hash()? == target && *config == Hash::of("pe.config", bytes)).then_some(())
+ }
+ 
+@@ -255,13 +255,13 @@ fn decode_config(bytes: &[u8]) -> Option<Config> {
+     })
+ }
+ 
+-fn check_table(target: Hash, index: u8, bytes: &[u8], proof: &[Node]) -> Option<()> {
++fn check_table(target: Hash, index: u8, bytes: &[u8], proof: &[Arc<Node>]) -> Option<()> {
+     let [world, tables] = proof else { return None };
+-    let Node::World { tables: t, .. } = world else { return None };
++    let Node::World { tables: t, .. } = &**world else { return None };
+     if world.hash()? != target || tables.hash()? != *t {
+         return None;
+     }
+-    let Node::Tables(hashes) = tables else { return None };
++    let Node::Tables(hashes) = &**tables else { return None };
+     (*hashes.get(index as usize)? == table_hash(index, bytes)?).then_some(())
+ }
+ 
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index d5c5e149d8008d1c4dc03404ab95e5159e97f08a..84b750f3f6d23596e30a6bdfc33b5fe3696579cd 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -749,7 +749,7 @@ fn record_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Vec<u8>> {
+ 
+ /// An object's leaf hash in `store`, from its rows alone.
+ pub(crate) fn leaf_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Hash> {
+-    record_in(store, id).map(|r| Hash::of("pe.obj", &r))
++    record_in(store, id).map(|r| pe_seams::object_hash(&r))
+ }
+ 
+ impl World {
+@@ -1393,6 +1393,8 @@ impl Tree for WorldTree<'_> {
+ 
+     fn export(&self, keys: &[LeafKey]) -> Vec<Record> {
+         let mut out = Vec::new();
++        let (world, tables, domain) =
++            (Arc::new(self.world_node()), Arc::new(self.tables_node()), Arc::new(self.domain_node()));
+         for &key in keys {
+             match key {
+                 LeafKey::Object(id) => {
+@@ -1402,16 +1404,16 @@ impl Tree for WorldTree<'_> {
+                     if trie.covering(&Nibbles::of_id(id), &mut path).is_none() {
+                         continue;
+                     }
+-                    let mut proof = vec![self.world_node(), self.domain_node()];
+-                    proof.extend(path.iter().map(|t| t.node()));
++                    let mut proof = vec![world.clone(), domain.clone()];
++                    proof.extend(path.iter().map(|t| Arc::new(t.node())));
+                     out.push(Record { key, bytes: bytes.into(), proof });
+                 }
+                 LeafKey::Table(i) if (i as usize) < table::COUNT => {
+                     let bytes = table_record(&self.world.table_entries(i));
+-                    out.push(Record { key, bytes: bytes.into(), proof: vec![self.world_node(), self.tables_node()] });
++                    out.push(Record { key, bytes: bytes.into(), proof: vec![world.clone(), tables.clone()] });
+                 }
+                 LeafKey::Config => {
+-                    out.push(Record { key, bytes: self.world.config_bytes().into(), proof: vec![self.world_node()] });
++                    out.push(Record { key, bytes: self.world.config_bytes().into(), proof: vec![world.clone()] });
+                 }
+                 LeafKey::Table(_) | LeafKey::Physics(_) => {}
+             }
+diff --git a/crates/pe-world/tests/tree.rs b/crates/pe-world/tests/tree.rs
+index 52c9e3f713723ef2c31193408234b12b41d7a8d2..4726422e0ef7f9436d81ea87ccbc57151b661a93 100644
+--- a/crates/pe-world/tests/tree.rs
++++ b/crates/pe-world/tests/tree.rs
+@@ -140,16 +140,16 @@ fn an_exported_record_proves_itself_against_the_root() {
+     let mut child = Node::Leaf { id: ball, object_hash }.hash().unwrap();
+     assert_eq!(r.proof[0].hash(), Some(t.root()));
+     for node in r.proof[2..].iter().rev() {
+-        let Node::Inner { prefix, children } = node else { panic!() };
++        let Node::Inner { prefix, children } = &**node else { panic!() };
+         let n = Nibbles::of_id(ball).as_slice()[prefix.len()];
+         assert_eq!(children.iter().find(|c| c.0 == n).map(|c| c.1), Some(child));
+         child = node.hash().unwrap();
+     }
+-    let Node::Domain { objects, .. } = &r.proof[1] else { panic!() };
++    let Node::Domain { objects, .. } = &*r.proof[1] else { panic!() };
+     assert_eq!(*objects, child);
+     // The table: its hash from the bytes, named by the tables node.
+     let r = &recs[1];
+-    let Node::Tables(hashes) = &r.proof[1] else { panic!() };
++    let Node::Tables(hashes) = &*r.proof[1] else { panic!() };
+     assert_eq!(hashes.len(), table::COUNT);
+     assert_eq!(Some(hashes[table::REGISTRY as usize]), table_hash(table::REGISTRY, &r.bytes));
+     // An absent object gives no record.
+diff --git a/docs/landing-gates.md b/docs/landing-gates.md
+index d45d2b28396954e528552a599b0cb64b021ebec1..90ca463fd677a69f34f97b397a212e9dbfaf2d3a 100644
+--- a/docs/landing-gates.md
++++ b/docs/landing-gates.md
+@@ -415,22 +415,16 @@ publishing rules.
+   `cdb-<dump>-first-fault.txt` also records the dump exception and both ends of the visible dispatcher chain,
+   including exception addresses, registers, function entries, stack memory, thread stacks and modules.
+   The console omits unsymbolized stack words. A truncated walk may show only nested unwinder faults.
+-* **Rows beside a batch:** `.github/workflows/rows.yml` runs single cargo commands, each on a tree of its own, at
+-  most 6 jobs at once. `scripts/ci_rows.py` packs them, runs them and judges them, and its header
++* **Rows beside a batch:** `.github/workflows/rows.yml` runs single cargo commands, each on a tree of its own and as
++  a job of its own, at most 6 at once. `scripts/ci_rows.py` packs them, runs them and judges them, and its header
+   gives the format. The branch says what a push may hold:
+   * `ci/rows-*`: a batch's red commits and its extra test rows. A red passes only when the tests it names fail; one
+     that passes, doesn't compile or fails by other tests only is an error. An extra row passes only when it runs at
+     least one test. One command can also run on every commit of a batch, which finds the piece that broke it.
+-    A test that must pass has a machine to itself. Reds with the same platform, packages, features and profile share a
+-    job, up to 8 one after another: nearly all of a red's time went into compiling what they have in common
+-    (measured 2026-12-24: about 6 minutes for a pe-app row whose test takes seconds). Before the next red, cargo forgets
+-    every build of a package with a changed file, so no red can fail by the fault of the one before. Each red is still
+-    judged by itself and has its own annotation and log. One that runs for 40 minutes is ended and fails, and the next
+-    goes on.
+   * `ci/one-*`: one named test on one commit, to look into a failure. A push may carry up to 8 such rows from several
+     builders, one each; 4 run at once.
+-  * `ci/check-*`: `cargo check` of up to 12 pieces, up to 4 one after another in a job, as the reds share one. It can't
+-    run a test: the hosted side rebuilds the command from crate names.
++  * `ci/check-*`: `cargo check` of up to 12 pieces, 6 at once. It can't run a test: the hosted side rebuilds the
++    command from crate names.
+ 
+   A test row on Linux can ask for valgrind (`needs valgrind`); only such a row installs it.
+ 
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 4da64de9e90673d286f9ee18495e260e84ee2aa0..84f81bb439463248e321cc4921719ce642dceb63 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -248,14 +248,37 @@ its own (6) [C].
+    source's pe-diverge over the repair lane), and compare them with my tree at my root at `C`. Every node the source
+    sends must hash (`Node::hash`, S2 v1) to what its already-checked parent named, starting from `C`'s root, and an
+    objects-trie node must lie under the prefix asked for: a lying source is caught at its first false node, and the
+-   next source is asked. Descend only into children that differ, a whole level per round trip. At the leaves are the
+-   differing objects and tables.
++   next source is asked. Descend only into children that differ. At the leaves are the differing objects and tables.
++   - **An object comes with the descent.** Where one object is all there is under a path asked for, the source sends its
++     record instead of its leaf node, so it takes no second question. The record must hash to what its checked parent
++     named, as a node does: a false one ends the pull from that source before anything reaches the import. **Only what is
++     lacked is sent:** where the member has objects of its own under that path, that one may be among them, so it asks for
++     the bare node there, and for the record only if it differs.
++   - **Several requests are under way at once,** up to `window_bytes` in all, each thing asked for counted as
++     `item_guess`. One at a time, a pull waited a round trip for every 64 objects: about 130 for 4,000, longer than the
++     bytes take on most lines. Requests are numbered (`re`), and every reply names its request.
++     - *A whole state's pull asks for all below a path at once* (`Reach::Below`), so it doesn't wait for each level of the
++       tree either. The source sends every node before what is below it, and what a node shows to be wanted is taken from the
++       same answer. Such a request counts as `answer_max` under way. A repair goes level by level: only its own tree tells
++       what it lacks.
++     - *An answer to a number that isn't under way changes nothing.* A new descent or another source gives up all of them,
++       and the numbers go on over all pulls.
++     - *`Busy`* puts back only the request it names. Several refused at once count as one refusal.
++     - *An answer is several replies,* each saying which of how many it is. The lane keeps no order, so they are taken in
++       theirs, and one that comes early waits. Those waiting hold at most what all honest answers together can be,
++       8 x (`answer_max` + 2 x `reply_budget`), 32 MiB: past that the source is left (@design-reviewer).
++     - *At most 8 requests* are under way, and a source makes no more answers than that for one member at a time.
++     - *An answer stops* with the reply that takes it past `answer_max` bytes, so no request makes a source send more than its budget allows. What
++       it left open is asked for again. A source whose answers bring nothing
++       `BARREN_MOST` times in a row is left.
++   - **The source makes its answers beside the simulation's thread** (`Replica::with_tree`): their size follows what was
++     asked for.
+    - **Shapes:** the objects trie is addressed by nibble prefix (S2 v1), so two tries of different shapes are
+      compared prefix by prefix. Where one side has a leaf or a path-compressed segment and the other a node with a
+      different prefix, the difference is structural: everything under theirs is fetched, everything under mine is
+      removed, and what both have is fetched, not removed.
+    - **Bounds:** at most `node_request_paths` paths and `record_request_keys` keys per request; a larger answer is
+-     split into replies of at most `reply_budget` bytes, and partial replies are collected until the request is
++     split into replies of at most `reply_budget` bytes and `MAX_ITEMS` things, and partial replies are collected until the request is
+      answered. The descent needs no node cap: a node is taken only if it was asked for, only once, and only if it
+      hashes to what its checked parent named, so no source can make a member take more nodes than the target tree
+      has. The hash check is the bound, also for a member with no tree of its own or one far smaller than the target.
+@@ -265,7 +288,7 @@ its own (6) [C].
+      @design-reviewer, re-review Medium A). A source still serves one physics image per peer and root.
+    - **Pacing:** the requester keeps its own copy of each source's bucket, taking each reply's bytes from it, with
+      half the burst and a rate a quarter lower to allow for the two clocks and the network's jitter. It holds back a
+-     request the source would answer `Busy`. A held-back request is not a silent source. So an honest repair is
++     request the source would answer `Busy`, counting what is under way as if it had come. A held-back request is not a silent source. So an honest repair is
+      never refused, and only a flooding member's excess is.
+    - **`Busy`:** the requester asks the same source again after the wait it named, at most `T_busy`. A source that
+      answers `Busy` `N_busy` times in a row is rotated, so a source can't hold a repair with it. A source naming waits so long
+@@ -280,7 +303,7 @@ its own (6) [C].
+      `W_fg` (step 5; @design-reviewer's N1 on 8e3d7086). A source keeps a root it is serving past `T_keep` (F3, S2 v1.9 `Replica::set_served`): a root a
+      peer has asked for stays servable, and is named to the replica so its snapshot isn't released, while that peer
+      asks again or a reply to it moves, within the donor's limits below ("A source that is alive is waited for"). A
+-     join's or a resync's fetch can so outlast `T_keep`. Proofs built by the requester from the nodes it already checked are M2 (@coordinator-opus).
++     join's or a resync's fetch can so outlast `T_keep`.
+    - **With no root of mine at `C`** (S2 v1.2 `Finalized::Damaged`, gone in F6's cut retirement, 2026-12-17, or
+      `RootError::Damaged`: a frame from my floor up to `C` is no longer kept, which only S3's time cap does, for a
+      member more than `T_diverge` plus `T_keep` behind):
+@@ -288,9 +311,10 @@ its own (6) [C].
+      imports the whole state from empty, as a joiner does [pe-seams RULINGS, S2 v1.2 round 3]. Diffing against the
+      floor's root instead is a later optimization.
+    - [I] At M1's size the tree is about three levels deep, so the descent is about three round trips.
+-3. **Fetch** the records of the differing objects at `C`, with the hashes on their path to the root (S2
+-   `export`). Check each record's path against `C`'s root. Reject any record that does not check, and ask the next
+-   source for it.
++3. **Fetch** the records of the differing tables, the config and the objects that didn't come with the descent. No reply
++   repeats the nodes above a record: the member has checked them on the way down, and puts them with it for the import
++   (`Record::proof`), which checks every record up to the signed root again. Reject any record that does not check, and ask
++   the next source for it.
+    - **Inline blobs** (world-model.md 3.4; S2 v1.8; inline blobs phase 3b,
+      @item:primordial-engine/inline-small-blobs-names-and-other-256-b-blobs-r): each record reply also carries the
+      1-256 B blobs its records' rows reference, as far as the source has them (`Tree::export_blobs`). pe-diverge keeps
+@@ -2410,10 +2434,11 @@ What pe-diverge needs from pe-agree, beyond the sketch:
+ 
+ - **S1:** a merge entry, as a protocol payload (M2). No "rebased from" link is needed: voided entries go into the
+   merge as they are (9.3) [I].
+-- **S4:** repair messages travel on the `Repair` lane. pe-diverge's messages: `NodeRequest { root, paths }`,
+-  `NodeReply { root, nodes }`, `RecordRequest { root, ids }`, `RecordReply { root, records, large, blobs, named }`,
++- **S4:** repair messages travel on the `Repair` lane. pe-diverge's messages: `NodeRequest { root, re, paths }`,
++  `NodeReply { root, re, part, nodes }`, `RecordRequest { root, re, keys }`, `RecordReply { root, re, part, records, large,
++  blobs, named }`,
+   `BlobRequest { root, wants }`, `BlobReply { root, blobs }`, `PieceRequest { root, key, first, count }`,
+-  `PieceReply { root, key, first, pieces }` (wire version 3; each blob at most 960 KiB, each piece 64 KiB, each
++  `PieceReply { root, key, first, pieces }` (wire version 5; each blob at most 960 KiB, each piece 64 KiB, each
+   named record at most `R_max`, 4.2 step 3). Unsigned: every reply is checked by hash.
+ - **S5:** per object, a `corrected` flag or offset (D2), whether the local player holds it (D4), and effect events
+   with stable keys and a retracted list (D6).
+@@ -2571,6 +2596,9 @@ mid-session never moves a bound that is already running [design-reviewer].
+ | `R_max` | Longest record a reply may name for pulling in pieces; a longer claim is refused (4.2, step 3) | 256 MiB, pe-world's `tree::MAX_RECORD_BYTES` (main 9f08c826; a test keeps them equal) [C] |
+ | `PIECE` | One piece of a record pulled in pieces | 64 KiB (`R_max` is 4,096 pieces, one request's `MAX_ITEMS`) |
+ | `B_serve`, `R_serve` | Serving budget per peer: burst and refill | 8 MiB; 4 MiB/s |
++| `node_request_paths`, `record_request_keys` | Things asked for in one request | 512 each |
++| `window_bytes`, `item_guess` | What a pull has under way at most, and what one thing asked for counts as | 4 MiB; 2 KiB |
++| `answer_max`, `BARREN_MOST` | When one answer stops, and how many empty ones in a row end the pull from a source | 2 MiB; 3 |
+ | `N_busy`, `T_busy` | `Busy` answers in a row before a source is rotated; longest wait one can ask for | 4; 1 s |
+ | `T_recur`, `N_recur_max` | Time within which a repeat counts; repeats before the event | 1.5 s; 3 |
+ | `B_evidence` | The largest replay evidence (`Cv`'s whole state, encoded) a bundle carries (6) | 64 MiB [I: the M1 fetch limit is about 6 MB, so a world that rung 2 can repair always fits] |
+diff --git a/scripts/ci_rows.py b/scripts/ci_rows.py
+index 6b486564f10df54143dd7b6efc7a15a99d9384fd..56bdb2c1417be4332a7958792ec802dbe819a9a9 100644
+--- a/scripts/ci_rows.py
++++ b/scripts/ci_rows.py
+@@ -1,15 +1,10 @@
+-"""Rows on hosted runners (.github/workflows/rows.yml): the test runs beside a batch's own checks.
++"""Rows on hosted runners (.github/workflows/rows.yml): the test runs beside a batch's own checks, each a job of its own.
+ 
+ A row is one cargo command on one tree. Three kinds of push, told apart by the branch, never land:
+   ci/rows-<batch>  a batch's red commits, which must fail by the tests they name, and its extra rows, which must pass;
+                    also one command on each commit of a batch, to find the piece that broke it
+   ci/one-<time>    one named test on one commit, to look into a failure; a push may carry several builders', a job each
+   ci/check-<time>  `cargo check` of single pieces: this kind can't run a test
+-Every row has a job of its own on a fresh machine, but two kinds share one, a few after another (LANE), because nearly
+-all of their time goes into compiling what they have in common (lanes and between below): a batch's reds that build the
+-same packages alike, and the checks for one platform. A test that must pass never shares one. A row that shares its job
+-is ended after LONGEST minutes and fails, and the next goes on. On Linux whatever its tests left running is ended too; on
+-Windows such a process can keep the next row from building, which turns that one wrongly red, never wrongly right.
+ The pushed commit is the batch's tree (for one- and check-, the published main's) plus .ci-rows/: rows.json, and a patch
+ from that tree to each row's. So the publication and secret checks, which read the pushed commit, read every row too.
+ 
+@@ -17,8 +12,6 @@ from that tree to each row's. So the publication and secret checks, which read t
+   python -I scripts/ci_rows.py plan <branch>                   (hosted: checks rows.json, prints the job matrix)
+   python -I scripts/ci_rows.py prepare <index> <rows folder>   (hosted: puts the row's tree in place)
+   python -I scripts/ci_rows.py run <index> <rows folder> <out folder>       (hosted: runs it and judges it)
+-  python -I scripts/ci_rows.py lane <index,index,...> <rows folder> <out folder>   (hosted: a job's rows, one after
+-                                                                another; the first one's tree is already in place)
+   python -I scripts/ci_rows.py status <branch> [--token-file <file>]        (the run's state and each row's result)
+ 
+ The spec file: blocks of lines, a row each. `#` starts a comment.
+@@ -43,17 +36,12 @@ import json
+ import os
+ import re
+ import shlex
+-import shutil
+-import signal
+ import subprocess
+ import sys
+-import threading
+ 
+ KINDS = {"rows": {"red", "pass"}, "one": {"one"}, "check": {"check"}}
+-LIMIT = {"rows": 32, "one": 8, "check": 12}     # rows a push (ci_try.sh sends up all that wait for one in one push)
+-PARALLEL = {"rows": 6, "one": 4, "check": 6}    # jobs at once, so the batches' own checks don't wait
+-LANE = {"red": 8, "check": 4}                   # rows a job, at most (GitHub keeps 10 annotations of a kind a step)
+-LONGEST = 40                                    # minutes for a row that shares its job (rows.yml's limit holds 8 of them)
++LIMIT = {"rows": 16, "one": 8, "check": 12}     # rows a push (ci_try.sh sends up all that wait for one in one push)
++PARALLEL = {"rows": 6, "one": 4, "check": 6}    # rows at once, so the batches' own checks don't wait
+ OSES = {"linux-x64": "ubuntu-latest", "windows-x64": "windows-latest"}
+ ZERO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+ TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*")
+@@ -301,64 +289,11 @@ def pack(kind, candidate, base, spec, folder):
+ 
+ # --- hosted
+ 
+-def touched(row, folder):
+-    """The files the row's patch changes."""
+-    if not row["patch"]:
+-        return []
+-    listed = git("apply", "--numstat", "-z", os.path.abspath(os.path.join(folder, row["patch"]))).stdout
+-    return [f.split("\t", 2)[2] for f in listed.decode("utf-8", "replace").split("\0") if f]
+-
+-
+-def lane_key(row, files):
+-    """What rows must have in common to share a job. For reds that's the platform and all that decides how their packages are
+-    built, for checks the platform. None for a row that gets a job of its own."""
+-    if row["kind"] not in LANE or row.get("needs") or any(f.startswith((".cargo/", "rust-toolchain")) for f in files):
+-        return None
+-    if row["kind"] == "check":
+-        return row["platform"], "check"
+-    # Only what is known to build in target/ may share: `between` forgets builds there and nowhere else. So a row with
+-    # --manifest-path, --target-dir, --config or anything else has a job of its own.
+-    cut = row["argv"].index("--") if "--" in row["argv"] else len(row["argv"])
+-    build, args = [], iter(row["argv"][1:cut])
+-    for a in args:
+-        if a in ("-p", "--features"):
+-            build += [a, next(args, "")]
+-        elif a in ("--release", "--no-default-features"):
+-            build.append(a)
+-        elif a in ("--test", "--bin"):
+-            next(args, None)
+-        elif a not in ("--lib", "--tests", "--locked", "--no-fail-fast"):
+-            return None
+-    return (row["platform"], *build)
+-
+-
+-def lanes(rows, folder):
+-    """The rows' indices, a list for each job. Rows that change the same crates stand next to each other: the less that
+-    differs between two trees, the less is compiled again."""
+-    alone, groups = [], {}
+-    for i, r in enumerate(rows):
+-        files = touched(r, folder)
+-        key = lane_key(r, files)
+-        if key is None:
+-            alone.append([i])
+-        else:
+-            groups.setdefault(key, []).append((sorted({"/".join(f.split("/")[:2]) for f in files}), i))
+-    for group in groups.values():
+-        order = [i for _, i in sorted(group)]
+-        n = -(-len(order) // LANE[rows[order[0]]["kind"]])
+-        alone += [sorted(order[len(order) * k // n:len(order) * (k + 1) // n]) for k in range(n)]
+-    return sorted(alone)
+-
+-
+ def plan(branch):
+     kind = kind_of(branch)
+     rows = load(".ci-rows", kind)
+-    include = []
+-    for lane in lanes(rows, ".ci-rows"):
+-        first = rows[lane[0]]
+-        name = first["name"] if len(lane) == 1 else first["kind"] + " " + " ".join(rows[i]["name"].split()[1] for i in lane)
+-        include.append({"i": ",".join(map(str, lane)), "name": name, "platform": first["platform"],
+-                        "os": OSES[first["platform"]], "valgrind": "valgrind" in first.get("needs", [])})
++    include = [{"i": i, "name": r["name"], "platform": r["platform"], "os": OSES[r["platform"]],
++                "valgrind": "valgrind" in r.get("needs", [])} for i, r in enumerate(rows)]
+     print("matrix=" + json.dumps({"include": include}, separators=(",", ":")))
+     print(f"parallel={PARALLEL[kind]}")
+     return 0
+@@ -371,24 +306,17 @@ def row_at(index, folder):
+ 
+ def prepare(index, folder):
+     row = row_at(index, folder)
+-    # The pushed commit, which every patch starts from: HEAD only until the job's first row is in place.
+-    kept = os.path.join(folder, "start")
+-    if not os.path.exists(kept):
+-        with open(kept, "w", encoding="ascii") as f:
+-            f.write(out("rev-parse", "HEAD"))
+-    with open(kept, encoding="ascii") as f:
+-        start = f.read()
+     env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(os.path.join(folder, "index")))
+     for role in ("AUTHOR", "COMMITTER"):
+         env.update({f"GIT_{role}_NAME": "rows", f"GIT_{role}_EMAIL": "rows@invalid"})
+-    git("read-tree", start, env=env)
++    git("read-tree", "HEAD", env=env)
+     git("rm", "-r", "-q", "--cached", ".ci-rows", env=env)
+     if row["patch"]:
+         git("apply", "--cached", "--whitespace=nowarn", os.path.abspath(os.path.join(folder, row["patch"])), env=env)
+     tree = out("write-tree", env=env)
+     if tree != row["tree"]:
+         raise Bad(f"the patched tree is {tree}, not the row's {row['tree']}")
+-    commit = out("commit-tree", tree, "-p", start, "-m", "the row's tree", env=env)
++    commit = out("commit-tree", tree, "-p", "HEAD", "-m", "the row's tree", env=env)
+     git("checkout", "-q", "-f", "--detach", commit)
+     print(f"ci_rows: {row['name']}: tree {tree} in place")
+     return 0
+@@ -448,134 +376,33 @@ def judge(row, rc, lines):
+     return True, f"failed as it must, by {', '.join(row['fails'])}{tail}"
+ 
+ 
+-def package_of(path):
+-    """The name of the package a file belongs to, by the nearest manifest above it in the tree in place, or None."""
+-    while "/" in path:
+-        path = path.rsplit("/", 1)[0]
+-        try:
+-            with open(os.path.join(path, "Cargo.toml"), encoding="utf-8") as f:
+-                m = re.search(r"^\[package\][^\[]*?^name\s*=\s*\"([^\"]+)\"", f.read(), re.M | re.S)
+-        except OSError:
+-            continue
+-        if m:
+-            return m.group(1)
+-    return None
+-
+-
+-def between(index, folder, built):
+-    """Puts the job's next row in place of the one before it. <built> is the tree of the last row that cargo ran on. Cargo compiles a file again when it's newer than what was
+-    built from it, and a checkout writes every file that differs anew. No row may be judged by a build of the one before,
+-    so this doesn't rest on times alone: cargo also forgets every build of a package with a changed file, and so builds it
+-    and all that depend on it again."""
+-    prepare(index, folder)
+-    git("clean", "-f", "-d", "-q", "-e", "/target")
+-    changed = git("diff", "--name-only", "--no-renames", "-z", built, "HEAD").stdout.decode("utf-8", "replace").split("\0")
+-    packages = sorted({p for p in map(package_of, changed) if p})
+-    gone = 0
+-    for profile in os.listdir("target") if os.path.isdir("target") else []:
+-        known = os.path.join("target", profile, ".fingerprint")
+-        for unit in os.listdir(known) if os.path.isdir(known) else []:
+-            if unit.rsplit("-", 1)[0] in packages:
+-                shutil.rmtree(os.path.join(known, unit))
+-                gone += 1
+-    print(f"ci_rows: {len(changed) - 1} files differ; forgot {gone} builds of {', '.join(packages) or 'no package'}", flush=True)
+-
+-
+-def lane(indices, folder, outdir):
+-    """A job's rows. Each is judged and told by itself; one that can't be put in place fails, and the next goes on."""
+-    indices, bad, built = indices.split(","), 0, out("rev-parse", "HEAD^{tree}")
+-    if len(indices) == 1:
+-        return run(indices[0], folder, outdir)
+-    for n, i in enumerate(indices):
+-        row = row_at(i, folder)
+-        print(f"\nci_rows: ===== {row['name']}, {n + 1} of {len(indices)} in this job", flush=True)
+-        try:
+-            if n:
+-                between(i, folder, built)
+-            # Its own folder for temporary files, so nothing a test left there meets the next row's tests.
+-            temp = os.path.abspath(os.path.join(folder, f"tmp-{i}"))
+-            os.makedirs(temp)
+-            built = row["tree"]
+-            bad += run(i, folder, os.path.join(outdir, row["name"].replace(" ", "-")), temp) != 0
+-        except (Bad, OSError) as e:
+-            bad += 1
+-            tell(row, False, f"ERROR: {e}")
+-    print(f"ci_rows: {len(indices) - bad} of {len(indices)} rows did what they must")
+-    return 1 if bad else 0
+-
+-
+-def tell(row, ok, message):
+-    """A row's result as an annotation, which status reads, and in the job's summary."""
+-    if os.environ.get("GITHUB_ACTIONS") == "true":
+-        text = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+-        print(f"::{'notice' if ok else 'error'} title={row['name']} on {row['platform']}::{text}")
+-    if os.environ.get("GITHUB_STEP_SUMMARY"):
+-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+-            f.write(f"### {row['name']} on {row['platform']}: {'ok' if ok else 'FAIL'}\n\n```\n{message}\n```\n")
+-    sys.stdout.flush()
+-
+-
+-def end(p, group):
+-    """Ends a row's cargo with all it started; on Linux also what outlived it."""
+-    if group:
+-        try:
+-            os.killpg(p.pid, signal.SIGKILL)
+-        except ProcessLookupError:
+-            pass
+-    elif p.poll() is None:
+-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+-        p.kill()
+-
+-
+-def run(index, folder, outdir, temp=None):
+-    """One row, whose tree is in place. With <temp>, others may follow it in the job: its tests get that folder for
+-    temporary files, it is ended after LONGEST minutes, and nothing its tests leave behind holds up the next."""
++def run(index, folder, outdir):
+     row = row_at(index, folder)
+     os.makedirs(outdir, exist_ok=True)
+     env = dict(os.environ)
+-    if temp:
+-        env.update(TMPDIR=temp, TMP=temp, TEMP=temp)
+-    group = bool(temp) and os.name == "posix"
+     for k, v in (("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_INCREMENTAL", "0"), ("CARGO_TERM_COLOR", "never")):
+         env.setdefault(k, v)
+     print("ci_rows: cargo " + " ".join(row["argv"]), flush=True)
+-    lines, over = [], threading.Event()
+-    p = subprocess.Popen(["cargo", *row["argv"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+-                         start_new_session=group)
+-
+-    log = open(os.path.join(outdir, "row.log"), "wb")
+-
+-    def read():
++    lines = []
++    with open(os.path.join(outdir, "row.log"), "wb") as log:
++        p = subprocess.Popen(["cargo", *row["argv"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+         for raw in p.stdout:
+-            if over.is_set():
+-                return
+             log.write(raw)
+             sys.stdout.buffer.write(raw)
+             sys.stdout.buffer.flush()
+             lines.append(ANSI.sub(b"", raw).decode("utf-8", "replace").rstrip("\r\n"))
+-    reader, late = threading.Thread(target=read, daemon=True), False
+-    reader.start()
+-    if temp:
+-        try:
+-            p.wait(LONGEST * 60)
+-        except subprocess.TimeoutExpired:
+-            late = True
+-        end(p, group)
+-        rc = p.wait()
+-        reader.join(30)  # a process its tests left behind may hold the output open for good
+-    else:
+-        reader.join()
+         rc = p.wait()
+-    over.set()
+-    log.close()  # here, not in the reader, which may still wait for that process
+-    lines = lines[:]
+     ok, say = judge(row, rc, lines)
+-    if late:
+-        ok, say = False, f"ran too long: ended after {LONGEST} minutes, so that the job's other rows get their turn"
+     errors = [] if ok else [x for x in dict.fromkeys(lines) if re.match(r"error(\[\w+\])?:|.*panicked at", x)][:20]
+     message = "\n".join([say, "cargo " + " ".join(row["argv"]), *(e[:300] for e in errors)])
+     print(f"ci_rows: {'OK  ' if ok else 'FAIL'} {row['name']} on {row['platform']}: {say}")
+-    tell(row, ok, message)
++    if env.get("GITHUB_ACTIONS") == "true":
++        text = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
++        print(f"::{'notice' if ok else 'error'} title={row['name']} on {row['platform']}::{text}")
++    if env.get("GITHUB_STEP_SUMMARY"):
++        with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
++            f.write(f"### {row['name']} on {row['platform']}: {'ok' if ok else 'FAIL'}\n\n```\n{message}\n```\n")
++    sys.stdout.flush()
+     return 0 if ok else 1
+ 
+ 
+@@ -614,7 +441,7 @@ def main(argv):
+     cmd, args = (argv[1] if len(argv) > 1 else ""), argv[2:]
+     if cmd == "status" and len(args) == 3 and args[1] == "--token-file":
+         return status(args[0], args[2])
+-    want = {"pack": (pack, 5), "plan": (plan, 1), "prepare": (prepare, 2), "run": (run, 3), "lane": (lane, 3), "status": (status, 1)}
++    want = {"pack": (pack, 5), "plan": (plan, 1), "prepare": (prepare, 2), "run": (run, 3), "status": (status, 1)}
+     if cmd not in want or len(args) != want[cmd][1]:
+         print(__doc__)
+         return 2
+diff --git a/scripts/test_ci_rows.py b/scripts/test_ci_rows.py
+index 81482dd2578b241d8f7a0894b163e4bdbb74a088..81bfcf99a395f437fb94a2f4342e974f4555f6ef 100644
+--- a/scripts/test_ci_rows.py
++++ b/scripts/test_ci_rows.py
+@@ -10,7 +10,6 @@ import stat
+ import subprocess
+ import sys
+ import tempfile
+-import time
+ import unittest
+ 
+ HERE = os.path.dirname(os.path.abspath(__file__))
+@@ -173,7 +172,6 @@ class RoundTrip(unittest.TestCase):
+             if data is None:
+                 os.remove(name)
+             else:
+-                os.makedirs(os.path.dirname(name) or ".", exist_ok=True)
+                 with open(name, "wb") as f:
+                     f.write(data)
+         R.git("add", "-A")
+@@ -248,161 +246,6 @@ class RoundTrip(unittest.TestCase):
+         self.push("rows", "pass tip\n run cargo test -p a\n")
+         self.assertRaises(R.Bad, R.plan, "ci/check-1")
+ 
+-    def matrix(self, kind="rows"):
+-        said = io.StringIO()
+-        with contextlib.redirect_stdout(said):
+-            R.plan(f"ci/{kind}-1")
+-        return json.loads(said.getvalue().splitlines()[0].split("=", 1)[1])["include"]
+-
+-    def test_reds_that_build_alike_share_a_job_and_nothing_else_does(self):
+-        red = f"red {self.red}\n run cargo test -p "
+-        self.push("rows", red + "a --lib -- x\n fails x\n" + "pass tip\n run cargo test -p a --lib\n" + red + "a --test two -- y\n fails y\n"
+-                  + red + "a --release --lib\n fails x\n" + red + "a --lib\n fails x\n on windows-x64\n" + red + "a --lib\n fails x\n needs valgrind\n"
+-                  + red + "b --lib\n fails x\n" + red + "a --lib --features f\n fails x\n" + "pass tip\n run cargo test -p a --lib\n")
+-        self.assertEqual([(j["i"], j["name"], j["platform"], j["valgrind"]) for j in self.matrix()], [
+-            ("0,2", "red 1 2", "linux-x64", False), ("1", "pass 1 tip", "linux-x64", False), ("3", "red 3", "linux-x64", False),
+-            ("4", "red 4", "windows-x64", False), ("5", "red 5", "linux-x64", True), ("6", "red 6", "linux-x64", False),
+-            ("7", "red 7", "linux-x64", False), ("8", "pass 2 tip", "linux-x64", False)])
+-
+-    def test_a_job_takes_no_more_reds_than_its_limit(self):
+-        red, check = f"red {self.red}\n run cargo test -p a\n fails t\n", f"check {self.red}\n crates a\n"
+-        for kind, row, n, want in (("rows", red, 8, [8]), ("rows", red, 9, [4, 5]), ("rows", red, 17, [5, 6, 6]),
+-                                   ("check", check, 4, [4]), ("check", check, 12, [4, 4, 4])):
+-            shutil.rmtree(".ci-rows", ignore_errors=True)
+-            self.push(kind, row * n)
+-            jobs = [j["i"].split(",") for j in self.matrix(kind)]
+-            self.assertEqual([len(j) for j in jobs], want)
+-            self.assertEqual(sorted(int(i) for j in jobs for i in j), list(range(n)), "every row runs once")
+-
+-    def test_a_red_that_may_build_elsewhere_has_its_own_job(self):
+-        red = f"red {self.red}\n run cargo test %s\n fails t\n"
+-        for own in ("--manifest-path a/Cargo.toml", "-p a --target x86_64-unknown-linux-gnu", "-p a --target-dir b", "-p a --config c=1",
+-                    "--workspace", "-p a --profile q"):
+-            shutil.rmtree(".ci-rows", ignore_errors=True)
+-            self.push("rows", red % own * 2 + red % "-p a --tests" + red % "-p a --test b")
+-            self.assertEqual([j["i"] for j in self.matrix()], ["0", "1", "2,3"], own)
+-
+-    def test_checks_of_one_platform_share_a_job(self):
+-        self.push("check", f"check {self.red}\n crates a\n on linux-x64\n on windows-x64\ncheck {self.piece1}\n crates b c\n features f\n")
+-        self.assertEqual([(j["i"], j["name"], j["platform"]) for j in self.matrix("check")],
+-                         [("0,2", "check 1 3", "linux-x64"), ("1", "check 2", "windows-x64")])
+-
+-    def test_single_tests_never_share_a_job(self):
+-        self.push("one", f"one {self.red}\n run cargo test -p a --lib -- t\n" * 3)
+-        self.assertEqual([j["i"] for j in self.matrix("one")], ["0", "1", "2"])
+-
+-    def test_a_red_with_another_toolchain_has_its_own_job(self):
+-        R.git("checkout", "-q", "-f", self.base)
+-        other = self.commit({"rust-toolchain.toml": b"x\n"})
+-        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\nred {other}\n run cargo test -p a\n fails t\n"
+-                          f"red {self.red}\n run cargo test -p a\n fails t\n")
+-        self.assertEqual([j["i"] for j in self.matrix()], ["0,2", "1"])
+-
+-    def test_reds_of_one_crate_stand_together(self):
+-        reds = []
+-        for k in range(10):
+-            R.git("checkout", "-q", "-f", self.tip)
+-            reds.append(self.commit({f"crates/{'xy'[k % 2]}/{k}.rs": b"x\n"}))
+-        self.push("rows", "".join(f"red {c}\n run cargo test -p a\n fails t\n" for c in reds))
+-        self.assertEqual([j["i"] for j in self.matrix()], ["0,2,4,6,8", "1,3,5,7,9"])
+-
+-    def lane_of(self, says):
+-        """Runs the push's rows as one job, with a `cargo` that prints what `says` gives for the tree in place; returns the
+-        exit code, what the job printed and what each cargo saw."""
+-        folder = os.path.join(self.dir, "rows")
+-        shutil.rmtree(folder, ignore_errors=True)
+-        shutil.copytree(".ci-rows", folder)
+-        n = len(R.load(".ci-rows", "rows"))
+-        os.makedirs("target", exist_ok=True)
+-        R.prepare("0", folder)
+-        real, saw = subprocess.Popen, []
+-
+-        def popen(a, **kw):
+-            if a[0] != "cargo":
+-                return real(a, **kw)
+-            known = "target/debug/.fingerprint"
+-            saw.append({"tree": R.out("rev-parse", "HEAD^{tree}"), "tmp": kw["env"]["TMPDIR"], "left": os.path.exists("left.txt"),
+-                        "known": sorted(os.listdir(known)) if os.path.isdir(known) else None})
+-            text, code, more = (*says(len(saw)), "")[:3]
+-            return real([sys.executable, "-I", "-c", f"import sys; sys.stdout.write({text!r}); sys.stdout.flush(); {more}sys.exit({code})"], **kw)
+-
+-        R.subprocess.Popen = popen
+-        said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+-        try:
+-            with contextlib.redirect_stdout(said):
+-                code = R.lane(",".join(map(str, range(n))), folder, os.path.join(folder, "out"))
+-        finally:
+-            R.subprocess.Popen = real
+-        said.flush()
+-        return code, said.buffer.getvalue().decode(), saw
+-
+-    def test_a_job_s_rows_each_get_their_tree_and_nothing_built_from_the_one_before(self):
+-        R.git("checkout", "-q", "-f", self.tip)
+-        manifest = lambda n: b'[package]\nname = "%s"\nversion = "0.1.0"\n' % n
+-        self.tip = self.commit({"Cargo.toml": b"[workspace]\n", "crates/one/Cargo.toml": manifest(b"pe-one"), "crates/one/src/lib.rs": b"1\n",
+-                                "crates/two/Cargo.toml": manifest(b"pe-two"), "crates/two/src/lib.rs": b"2\n"})
+-        reds = []
+-        for name in ("crates/one/src/lib.rs", "crates/two/src/lib.rs", "crates/two/src/lib.rs"):
+-            R.git("checkout", "-q", "-f", self.tip)
+-            reds.append(self.commit({name: b"broken %d\n" % len(reds)}))
+-        rows = self.push("rows", "".join(f"red {c}\n run cargo test -p a\n fails t\n" for c in reds))
+-        units = ["other-0123", "pe-one-0123", "pe-one-more-0123", "pe-two-0123", "pe-two-4567"]
+-
+-        def says(k):
+-            for u in units:
+-                os.makedirs(f"target/debug/.fingerprint/{u}", exist_ok=True)
+-            with open("left.txt", "w") as f:
+-                f.write("a test wrote this")
+-            return "test t ... FAILED\n", 101
+-        code, said, saw = self.lane_of(says)
+-        self.assertEqual(code, 0, said)
+-        self.assertEqual([s["tree"] for s in saw], [r["tree"] for r in rows])
+-        # From the first to the second both packages differ, from the second to the third only pe-two.
+-        self.assertEqual([s["known"] for s in saw], [None, ["other-0123", "pe-one-more-0123"], ["other-0123", "pe-one-0123", "pe-one-more-0123"]])
+-        self.assertEqual([s["left"] for s in saw], [False] * 3)
+-        self.assertEqual(len({s["tmp"] for s in saw}), 3)
+-        self.assertIn("3 of 3 rows did what they must", said)
+-
+-    def test_one_wrong_row_fails_its_job_and_the_others_still_run(self):
+-        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\n" * 3)
+-        code, said, saw = self.lane_of(lambda k: [("test t ... FAILED\n", 101), ("test result: ok. 1 passed; 0 failed;\n", 0), ("test t ... FAILED\n", 101)][k - 1])
+-        self.assertEqual((code, len(saw)), (1, 3))
+-        for line in ("OK   red 1", "FAIL red 2", "OK   red 3", "2 of 3 rows did what they must"):
+-            self.assertIn(line, said)
+-
+-    def test_a_row_that_never_ends_fails_and_the_next_goes_on(self):
+-        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\n" * 3)
+-        keep, R.LONGEST = R.LONGEST, 5 / 60
+-        try:
+-            code, said, saw = self.lane_of(lambda k: ("test t ... FAILED\n", 101, "import time; time.sleep(600); " if k == 2 else ""))
+-        finally:
+-            R.LONGEST = keep
+-        self.assertEqual((code, len(saw)), (1, 3))
+-        self.assertIn("FAIL red 2 on linux-x64: ran too long", said)
+-        self.assertIn("2 of 3 rows did what they must", said)
+-
+-    def test_a_process_left_behind_with_the_output_open_holds_nobody_up(self):
+-        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\n" * 2)
+-        leave = "import subprocess; subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(100)'], cwd=sys.prefix); "
+-        start = time.monotonic()
+-        code, said, saw = self.lane_of(lambda k: ("test t ... FAILED\n", 101, leave if k == 1 else ""))
+-        self.assertEqual((code, len(saw)), (0, 2), said)
+-        self.assertLess(time.monotonic() - start, 90)
+-
+-    def test_a_row_that_can_t_be_put_in_place_fails_and_the_next_goes_on(self):
+-        R.git("checkout", "-q", "-f", self.tip)
+-        other = self.commit({"b.rs": b"broken\n"})
+-        self.push("rows", "".join(f"red {c}\n run cargo test -p a\n fails t\n" for c in (self.red, other, self.red)))
+-        with open(".ci-rows/t2.patch", "rb") as f:
+-            data = f.read()
+-        with open(".ci-rows/t2.patch", "wb") as f:
+-            f.write(data.replace(b"+broken", b"+other!"))
+-        os.environ["GITHUB_ACTIONS"] = "true"
+-        code, said, saw = self.lane_of(lambda k: ("test t ... FAILED\n", 101))
+-        self.assertEqual((code, len(saw)), (1, 2))
+-        self.assertIn("::error title=red 2 on linux-x64::ERROR: the patched tree is", said)
+-        self.assertEqual(said.count("::notice title=red"), 2)
+-
+     def test_run_judges_what_cargo_printed(self):
+         self.push("rows", f"red {self.red}\n run cargo test -p a\n fails guard\n")
+         folder = self.place(0)
