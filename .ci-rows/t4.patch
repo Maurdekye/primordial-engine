@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/membership.rs b/crates/pe-seams/src/membership.rs
+index ad9e78083c7dc0b9b27ce09d87e4b55550132913..2031ca8d4a412cd922640a7b66126b69a579b3e2 100644
+--- a/crates/pe-seams/src/membership.rs
++++ b/crates/pe-seams/src/membership.rs
+@@ -301,7 +301,7 @@ impl Membership {
+         let act = Act::of(e)?;
+         let new = self.ops.insert((gov_place(e), e.id()), act).is_none();
+         if new {
+-            self.refold_from(e.entry.stamp);
++            self.refold_from(Frame(e.entry.stamp.0 + 1));
+         }
+         new.then_some(e.entry.stamp)
+     }

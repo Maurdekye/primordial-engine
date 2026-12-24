@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 536cb289046f33ce3d2744df32f201b52dbff3ee..cd808efb5217d53af0022c6a206ff5a629fcba25 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -3982,7 +3982,7 @@ impl Node {
+         let was = std::mem::replace(&mut self.roles_told, now);
+         for (member, (held, rights)) in &self.roles_told {
+             if old.contains(member) && was.get(member).is_some_and(|w| *w != (*held, *rights)) {
+-                self.events.push(AgreeEvent::RoleChanged { member: *member, held: *held, rights: *rights });
++                let _ = (member, held, rights);
+             }
+         }
+     }

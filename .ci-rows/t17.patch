@@ -1,0 +1,14 @@
+diff --git a/crates/pe-seams/src/gov.rs b/crates/pe-seams/src/gov.rs
+index f8a46446fd789be0ba7cac174de3628dca24f075..6ffb7b5cbd3e028d245d85297f38b5b7b148d443 100644
+--- a/crates/pe-seams/src/gov.rs
++++ b/crates/pe-seams/src/gov.rs
+@@ -164,7 +164,8 @@ pub fn carried_are_signed(e: &SignedEntry, verifier: &dyn Verifier) -> bool {
+         let r = Return::of(e).flatten();
+         r.is_none_or(|r| r.request.is_none_or(|q| q.verify(&r.key, verifier)))
+     };
+-    request(e) && proof_of(e).iter().all(|p| p.verify_itself(verifier) && request(p))
++    let _ = request(e);
++    proof_of(e).iter().all(|p| p.verify_itself(verifier) && request(p))
+ }
+ 
+ /// A `Voter` entry's payload (module doc): `key` votes from the next epoch on, or (`votes: false`) doesn't.

@@ -1,0 +1,583 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "541f6d216d001fb53310cfb596d6f322fefd8cd3",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "table::tests::the_roles_can_be_changed_but_for_admin"
+   ],
+   "fails": [
+    "table::tests::the_roles_can_be_changed_but_for_admin"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "002205fce69ce0d7f3cb873e4f0b9fe2bed2bc4f",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_request_counts_only_for_the_member_and_the_line_it_names"
+   ],
+   "fails": [
+    "membership::tests::a_request_counts_only_for_the_member_and_the_line_it_names"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "759daf93ccaf52e2cab5abf527c13b8613e13a32",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_request_counts_only_for_the_member_and_the_line_it_names"
+   ],
+   "fails": [
+    "membership::tests::a_request_counts_only_for_the_member_and_the_line_it_names"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "15eea6d03c77092d951e1fbac0312d86b863e4bd",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::the_whole_table_is_the_same_in_any_arrival_order"
+   ],
+   "fails": [
+    "membership::tests::the_whole_table_is_the_same_in_any_arrival_order"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b0b8784f56673ef96b66abb093ce118e0e6f3b9b",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_claim_carries_the_entry_that_gave_the_right_for_it"
+   ],
+   "fails": [
+    "membership::tests::a_claim_carries_the_entry_that_gave_the_right_for_it"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b0b8784f56673ef96b66abb093ce118e0e6f3b9b",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "fails": [
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b0b8784f56673ef96b66abb093ce118e0e6f3b9b",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::claims::an_honest_player_who_could_not_know_is_no_forger"
+   ],
+   "fails": [
+    "node_tests::claims::an_honest_player_who_could_not_know_is_no_forger"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b0b8784f56673ef96b66abb093ce118e0e6f3b9b",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "membership",
+    "--",
+    "the_world_s_table_of_roles_is_the_fold_s_and_a_joiner_s"
+   ],
+   "fails": [
+    "the_world_s_table_of_roles_is_the_fold_s_and_a_joiner_s"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "be7de892cee5171764b9fe7abd775015b8f9af20",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_claim_carries_the_entry_that_gave_the_right_for_it"
+   ],
+   "fails": [
+    "membership::tests::a_claim_carries_the_entry_that_gave_the_right_for_it"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "78cc85783603fc416deecfdf8b1a0cf46d55990a",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "fails": [
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f7be5b649811be7ef40a018235f1a482de02a3c7",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "fails": [
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "46b98331c5c49cb2d02b1ac6c27a21c865b4b94a",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "fails": [
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "feacf9973710e0752512243b30420f3a91be2498",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "fails": [
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "05d2a214295db5ab2986fd92dc517e8174cfbc94",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "fails": [
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "004aa68e51b2e43073a12dc8b005616b4695110e",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "fails": [
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5541d2f75e6da82ec5ba5f95f8359ba31ab0b1d4",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "fails": [
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7ee93750df29096bc0ae660a8520db2cefd34e84",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "fails": [
+    "membership::tests::a_proof_counts_only_from_somebody_who_held_the_right_here"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1be84f982e0853e0971adbf9c3a61cad6112a9e8",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::what_an_entry_carries_has_to_be_signed"
+   ],
+   "fails": [
+    "membership::tests::what_an_entry_carries_has_to_be_signed"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 19",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a55515f57b5e7e0611a579fb6c17a06c6cf15f30",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::what_an_entry_carries_has_to_be_signed"
+   ],
+   "fails": [
+    "membership::tests::what_an_entry_carries_has_to_be_signed"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 20",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3cc33dcd9d862c500fd2cdaa88334c783a670ef5",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::what_an_entry_carries_has_to_be_signed"
+   ],
+   "fails": [
+    "membership::tests::what_an_entry_carries_has_to_be_signed"
+   ],
+   "patch": "t17.patch"
+  },
+  {
+   "name": "red 21",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cb06b8ccfead1a7f2fd335ea5fa4397534a55707",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::an_entry_says_that_it_gives_a_right_where_nothing_else_tells"
+   ],
+   "fails": [
+    "membership::tests::an_entry_says_that_it_gives_a_right_where_nothing_else_tells"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 22",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "667cf732ba9021daa5728f250dee602f77eb9f5b",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "membership::tests::an_entry_says_that_it_gives_a_right_where_nothing_else_tells"
+   ],
+   "fails": [
+    "membership::tests::an_entry_says_that_it_gives_a_right_where_nothing_else_tells"
+   ],
+   "patch": "t19.patch"
+  },
+  {
+   "name": "red 23",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "515666c27604fa6b62e7f7279f4c7b1509a65819",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "gov::tests::the_table_s_entries_round_trip_and_a_malformed_one_decodes_as_malformed"
+   ],
+   "fails": [
+    "gov::tests::the_table_s_entries_round_trip_and_a_malformed_one_decodes_as_malformed"
+   ],
+   "patch": "t20.patch"
+  },
+  {
+   "name": "red 24",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "68408703f1d9d650548336821c385925de41de31",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "gov::tests::the_table_s_entries_round_trip_and_a_malformed_one_decodes_as_malformed"
+   ],
+   "fails": [
+    "gov::tests::the_table_s_entries_round_trip_and_a_malformed_one_decodes_as_malformed"
+   ],
+   "patch": "t21.patch"
+  },
+  {
+   "name": "red 25",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "94d9b55ec6e0499bc110573a962dd7dcf5155b02",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "gov::tests::a_request_to_come_back_is_signed_as_a_whole"
+   ],
+   "fails": [
+    "gov::tests::a_request_to_come_back_is_signed_as_a_whole"
+   ],
+   "patch": "t22.patch"
+  },
+  {
+   "name": "red 26",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5ab82ad817ca19dbcd82488762d79645bdce7c98",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::claims::an_honest_player_who_could_not_know_is_no_forger"
+   ],
+   "fails": [
+    "node_tests::claims::an_honest_player_who_could_not_know_is_no_forger"
+   ],
+   "patch": "t23.patch"
+  },
+  {
+   "name": "red 27",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1f47101464fde13c33ec621ef0e645c57dc894d2",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::claims::an_honest_player_who_could_not_know_is_no_forger"
+   ],
+   "fails": [
+    "node_tests::claims::an_honest_player_who_could_not_know_is_no_forger"
+   ],
+   "patch": "t24.patch"
+  },
+  {
+   "name": "red 28",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d0548f1cc522b83db628c433efcc45ecd0e94b88",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::claims::an_honest_player_who_could_not_know_is_no_forger"
+   ],
+   "fails": [
+    "node_tests::claims::an_honest_player_who_could_not_know_is_no_forger"
+   ],
+   "patch": "t25.patch"
+  },
+  {
+   "name": "red 29",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a10bd50e518efe85accb3e893f5a5cb0e9a1060c",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::claims::a_right_is_proven_still_after_a_newer_world"
+   ],
+   "fails": [
+    "node_tests::claims::a_right_is_proven_still_after_a_newer_world"
+   ],
+   "patch": "t26.patch"
+  },
+  {
+   "name": "red 30",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d4e33ab08485e8aa8aa9abe200121905a5261406",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::claims::a_right_that_was_settled_is_proven_still_when_somebody_comes_back"
+   ],
+   "fails": [
+    "node_tests::claims::a_right_that_was_settled_is_proven_still_when_somebody_comes_back"
+   ],
+   "patch": "t27.patch"
+  },
+  {
+   "name": "red 31",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e9d57cf669dfa54b26b58159603bb2cdcb586187",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "membership",
+    "--",
+    "the_world_s_table_of_roles_is_the_fold_s_and_a_joiner_s"
+   ],
+   "fails": [
+    "the_world_s_table_of_roles_is_the_fold_s_and_a_joiner_s"
+   ],
+   "patch": "t28.patch"
+  },
+  {
+   "name": "red 32",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c2be66f1c90767b3aef6a9c2bfa3ad29396eb304",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "membership",
+    "--",
+    "the_world_s_table_of_roles_is_the_fold_s_and_a_joiner_s"
+   ],
+   "fails": [
+    "the_world_s_table_of_roles_is_the_fold_s_and_a_joiner_s"
+   ],
+   "patch": "t29.patch"
+  }
+ ]
+}

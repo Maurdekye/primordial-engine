@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/gov.rs b/crates/pe-seams/src/gov.rs
+index f8a46446fd789be0ba7cac174de3628dca24f075..01429951b61eda4c7d6453ddee70c2cd681f68c7 100644
+--- a/crates/pe-seams/src/gov.rs
++++ b/crates/pe-seams/src/gov.rs
+@@ -147,7 +147,7 @@ pub fn is_malformed_proof(payload: &[u8]) -> bool {
+ /// innermost, at most [`MAX_PROOF_STEPS`].
+ pub fn proof_of(e: &SignedEntry) -> Vec<SignedEntry> {
+     let mut out: Vec<SignedEntry> = Vec::new();
+-    while out.len() < MAX_PROOF_STEPS {
++    while out.len() < 2 * MAX_PROOF_STEPS {
+         let of = &out.last().unwrap_or(e).entry;
+         match proven(&of.payload) {
+             Some(Some((p, _))) if of.class == Class::Protocol => out.push(p),

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/entry.rs b/crates/pe-seams/src/entry.rs
+index 86926b196cd9aef8e2495d932555f2e73c5567e8..c7fd3dbf4dedf9c1d3065b991ab4a667df2b65b1 100644
+--- a/crates/pe-seams/src/entry.rs
++++ b/crates/pe-seams/src/entry.rs
+@@ -212,7 +212,7 @@ impl SignedEntry {
+ 
+     /// Whether the author signed it, and whatever it carries is signed by those it is from ([`crate::gov::carried_are_signed`]).
+     pub fn verify(&self, verifier: &dyn Verifier) -> bool {
+-        self.verify_itself(verifier) && crate::gov::carried_are_signed(self, verifier)
++        self.verify_itself(verifier)
+     }
+ 
+     /// Whether the signature is the author's over the signing bytes. Strict verification: a small-order key, such

@@ -36,7 +36,6 @@ fn cannon() -> &'static [u8] {
             &dir,
             &pe_logic::build::engine_sdk(),
             &target,
-            true,
         )
         .unwrap_or_else(|e| panic!("{e}"))
     })

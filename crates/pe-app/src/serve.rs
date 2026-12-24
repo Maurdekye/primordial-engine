@@ -87,10 +87,9 @@ pub struct State {
     pub ready: bool,
     /// Keys removed for cause (a kick or a split) that this replica holds.
     pub removed: BTreeSet<MemberKey>,
-    /// (The Private item) The agreed world is Private: only a key it admits, or a member, is answered.
+    /// (The Private item) The agreed world isn't open to anyone: only a key it admits, or a member, is answered.
     pub private: bool,
-    /// The keys a Private world admits besides its members: its invited keys and its admins
-    /// (`address::WorldAccess::admitted`; @coordinator-opus, 2026-12-17: admins are always admitted).
+    /// The keys such a world admits here besides its members (`address::WorldAccess::admitted`).
     pub admitted: BTreeSet<MemberKey>,
     /// The session's members now: a member isn't judged by the list, as at a join (@engine-architect's L1).
     pub members: BTreeSet<MemberKey>,
@@ -178,8 +177,8 @@ pub fn answer(
     if !st.browsable || !on || !st.ready || req.line != ctx.line || req.build != ctx.build {
         return no(Refused::Unavailable);
     }
-    // (The Private item) A Private domain answers a key it admits (invited, or an admin) or a member; anyone else gets
-    // the one answer, as for every other reason (Q6 condition 2: nothing is probed).
+    // (The Private item) Such a domain answers a key it admits (invited, an admin, a friend) or a member; anyone else
+    // gets the one answer, as for every other reason (Q6 condition 2: nothing is probed).
     if st.private && !st.admitted.contains(&key) && !st.members.contains(&key) {
         return no(Refused::Unavailable);
     }

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 536cb289046f33ce3d2744df32f201b52dbff3ee..fd29d6f429aa215ae238ab7bb856fcaeb596c0e5 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4288,7 +4288,7 @@ impl Node {
+     /// settled, somebody who was cut off then can still come back with an earlier entry that makes it void.
+     fn own_right(&self) -> Option<SignedEntry> {
+         let named = |t: &GovTable| t.standing(&self.me).named;
+-        if named(self.fold.gov_at(self.fold.base())) {
++        if named(self.fold.gov_at(self.settled_frame())) {
+             return self.given.clone();
+         }
+         let gave = |p: &pe_seams::GovPlace| {

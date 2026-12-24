@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..48d4a69b17cee790acb2da738ba37b25087c87a6 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -608,7 +608,7 @@ impl GovTable {
+         let at = |role: RoleId| self.place(role).ok_or(Why::NoRole);
+         // Nobody changes Admin, and no other role gets its right, nor one this build doesn't know.
+         let not_admin = |role: RoleId, rights: u32| {
+-            if role == ADMIN_ROLE || rights & !(ADMIN_RIGHTS & !ROLE_ADMIN) != 0 {
++            if role == ADMIN_ROLE || rights & ROLE_ADMIN != 0 {
+                 Err(Why::NotAllowed)
+             } else {
+                 Ok(())

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/membership.rs b/crates/pe-seams/src/membership.rs
+index ad9e78083c7dc0b9b27ce09d87e4b55550132913..d17b0f2ef4fa6eed72ccab77706c4ea5a5687e0e 100644
+--- a/crates/pe-seams/src/membership.rs
++++ b/crates/pe-seams/src/membership.rs
+@@ -119,7 +119,7 @@ impl Given {
+         let to = match (GovOp::of(e)?, claim_of(&e.entry)?) {
+             (GovOp::Admit { key, held, .. }, p) => {
+                 let told = Admit::decode(p)??.gives;
+-                held.map_or(told, |h| gives(h, told)).then_some(GivenTo::Player(key))
++                held.map_or(told, |h| gives(h, false)).then_some(GivenTo::Player(key))
+             }
+             (GovOp::Relation { key, .. }, p) => GovReport::decode(p)??.gives.then_some(GivenTo::Player(key)),
+             (GovOp::Standing(s), _) => s.chosen.filter(|h| gives(*h, s.gives)).map(|_| GivenTo::Player(s.key)),

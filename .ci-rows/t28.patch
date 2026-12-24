@@ -1,0 +1,14 @@
+diff --git a/crates/pe-replica/src/peworld.rs b/crates/pe-replica/src/peworld.rs
+index 51fce147d44a38631d5962340ee71e2d6476204d..1e6c6b63b2aa1ade08aa31753e9b8149dadd5a03 100644
+--- a/crates/pe-replica/src/peworld.rs
++++ b/crates/pe-replica/src/peworld.rs
+@@ -450,7 +450,8 @@ impl PeWorld {
+                 if !matches!(left.0, Outcome::Applied { .. }) {
+                     return left;
+                 }
+-                let (outcome, _) = self.admit_with(frame, entry, key, Some(gov));
++                drop(gov);
++                let (outcome, _) = self.admit_with(frame, entry, key, None);
+                 (outcome, left.1)
+             }
+             Verdict::Forged => {

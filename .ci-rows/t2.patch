@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/membership.rs b/crates/pe-seams/src/membership.rs
+index ad9e78083c7dc0b9b27ce09d87e4b55550132913..07baff82ef32511267837590476f7b951af292f7 100644
+--- a/crates/pe-seams/src/membership.rs
++++ b/crates/pe-seams/src/membership.rs
+@@ -202,7 +202,7 @@ impl GovOp {
+         if let Some(r) = Return::decode(p) {
+             let r = r?;
+             // A request to somebody else, or from another line, is none.
+-            let mine = |q: &crate::gov::BackRequest| q.asked == e.author && q.line == e.line;
++            let mine = |q: &crate::gov::BackRequest| q.line == e.line;
+             let asked = r.request.filter(mine).map(|q| Asked { since: q.since, until: q.until });
+             return Some(GovOp::Return { key: r.key, asked });
+         }

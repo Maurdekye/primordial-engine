@@ -37,6 +37,7 @@ pub mod gov;
 pub mod ids;
 pub mod membership;
 pub mod replica;
+pub mod table;
 pub mod time;
 pub mod trace;
 pub mod transport;
@@ -61,13 +62,13 @@ pub use frames::{
     sig_interval,
 };
 pub use gov::{
-    ADMIT, Admit, GovState, GovVerdict, MAX_MEMBERS, REMOVE, RETURN, RETURN_VERSION, ROLE_ADMIN, Remove, RemoveReason,
-    Return, VOTER, Voter, lets_in,
+    ADMIT, Admit, BackRequest, GovReport, GovState, MATRIX, MAX_MEMBERS, RELATION, REMOVE, RETURN, RETURN_VERSION,
+    ROLE_ADMIN, Remove, RemoveReason, Return, STANDING, VOTER, Voter, lets_in,
 };
 pub use ids::{
     ChainId, EntryRef, Frame, Hash, Hasher, LineId, MemberKey, ORIGIN_ENTRY, ObjectId, Offset, OutOfRange, Pos,
 };
-pub use membership::{GovOp, GovPlace, Membership, Opening, gov_place};
+pub use membership::{Act, Asked, Given, GivenTo, GovOp, GovPlace, Membership, Opening, gov_place};
 pub use pe_core::idmap;
 pub use replica::{
     Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, GroupsTaken, GuestLimit, HistoryJob,
@@ -76,6 +77,10 @@ pub use replica::{
     Recheck, Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops,
     RootError, RunnerIdentity, ScriptTook, Stage, StartOverRefused, StartedOver, StateMakings, Tree, TreePath, Version,
     module_wait,
+};
+pub use table::{
+    ADMIN_RIGHTS, ADMIN_ROLE, GUEST_RIGHTS, GUEST_ROLE, GovTable, Held, KeptOut, MAX_ROLES, MAX_STANDINGS, Member,
+    ROLE_ADMIT, RULES_KEY, Relation, Role, RoleId, Row, SetMatrix, SetStanding, Standing, Verdict, Why,
 };
 pub use time::{HostTime, SimRate, frames_ceil};
 pub use trace::{DivergeEvent, Rung, TraceEvent};

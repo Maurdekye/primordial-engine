@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/gov.rs b/crates/pe-seams/src/gov.rs
+index f8a46446fd789be0ba7cac174de3628dca24f075..de9280d50b28748f90bb18a8e89043e256a44b97 100644
+--- a/crates/pe-seams/src/gov.rs
++++ b/crates/pe-seams/src/gov.rs
+@@ -105,7 +105,7 @@ pub fn with_proof(payload: &[u8], proof: &SignedEntry) -> Option<Bytes> {
+ pub fn giving(payload: &[u8]) -> Option<Bytes> {
+     let untold = |h: Held| h.own.is_none() && h.role != crate::table::ADMIN_ROLE;
+     if let Some(a) = Admit::decode(payload) {
+-        return a.filter(|a| a.held.is_none_or(untold)).map(|a| Admit { gives: true, ..a }.encode());
++        return a.filter(|a| a.held.is_none()).map(|a| Admit { gives: true, ..a }.encode());
+     }
+     if let Some(r) = GovReport::decode(payload) {
+         return r.map(|r| GovReport { gives: true, ..r }.encode());

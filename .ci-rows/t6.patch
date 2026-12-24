@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..139d69d259753da4ecfaac8537723cbcad03f1ff 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -684,7 +684,7 @@ impl GovTable {
+             (Verdict::Forged, _) => {
+                 self.members.remove(&author);
+             }
+-            (Verdict::Proven, _) => self.put(author, Standing { named: true, ..self.standing(&author) }, true),
++            (Verdict::Proven, _) => {}
+             (_, GovOp::Standing(s)) => {
+                 let now = self.standing_after(s);
+                 if matches!(verdict, Verdict::Closes { .. } | Verdict::ClosesNotKept { .. }) {

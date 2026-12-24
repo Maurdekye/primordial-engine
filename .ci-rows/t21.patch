@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/gov.rs b/crates/pe-seams/src/gov.rs
+index f8a46446fd789be0ba7cac174de3628dca24f075..f4f87f1bc64ad50ba25d20cadf4ed9bbfe662f14 100644
+--- a/crates/pe-seams/src/gov.rs
++++ b/crates/pe-seams/src/gov.rs
+@@ -444,7 +444,7 @@ impl SetStanding {
+             return None;
+         }
+         let (key, f) = (b.key()?, b.u8()?);
+-        let known = f & !GIVES != 0 && f & !(SETS_ROLE | SETS_OWN | SETS_KEPT_OUT | SETS_SAVED | GIVES) == 0;
++        let known = f & !(SETS_ROLE | SETS_OWN | SETS_KEPT_OUT | SETS_SAVED | GIVES) == 0;
+         // Its own rights and that it gives one go with a role.
+         if !known || (f & SETS_ROLE == 0 && f & (SETS_OWN | GIVES) != 0) {
+             return None;

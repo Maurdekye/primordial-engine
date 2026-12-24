@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/gov.rs b/crates/pe-seams/src/gov.rs
+index f8a46446fd789be0ba7cac174de3628dca24f075..04b126bafa6baf4a145e640b4f01768d11b41d16 100644
+--- a/crates/pe-seams/src/gov.rs
++++ b/crates/pe-seams/src/gov.rs
+@@ -111,7 +111,7 @@ pub fn giving(payload: &[u8]) -> Option<Bytes> {
+         return r.map(|r| GovReport { gives: true, ..r }.encode());
+     }
+     let s = SetStanding::decode(payload)??;
+-    s.chosen.is_some_and(untold).then(|| SetStanding { gives: true, ..s }.encode())
++    (s.chosen.is_some_and(untold) && false).then(|| SetStanding { gives: true, ..s }.encode())
+ }
+ 
+ /// The claim and its proof in a payload of [`with_proof`]'s; `Some(None)` for a malformed one.

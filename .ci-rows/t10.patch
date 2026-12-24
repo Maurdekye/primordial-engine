@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/membership.rs b/crates/pe-seams/src/membership.rs
+index ad9e78083c7dc0b9b27ce09d87e4b55550132913..981c3f3c968d7345a4b84b4267ac3bc28547486a 100644
+--- a/crates/pe-seams/src/membership.rs
++++ b/crates/pe-seams/src/membership.rs
+@@ -143,7 +143,7 @@ impl Act {
+     pub fn of(e: &SignedEntry) -> Option<Act> {
+         let op = GovOp::of(e)?;
+         // On this line, and each saying that it gave something; what comes after one that doesn't counts for nothing.
+-        let proof = (proof_of(e).iter()).map_while(|p| Given::of(p).filter(|_| p.entry.line == e.entry.line)).collect();
++        let proof = (proof_of(e).iter()).map_while(Given::of).collect();
+         Some(Act { by: e.entry.author, at: e.entry.stamp, op, proof })
+     }
+ }

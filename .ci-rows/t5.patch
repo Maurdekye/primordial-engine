@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..a4220ed385a09550d8af8f5275df25afeb211aea 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -468,7 +468,7 @@ impl GovTable {
+         // A claim over somebody else by a member without the right for it (option A, the user's rulings of 2026-12-08).
+         let claim = || match () {
+             () if self.standing(&author).named => Nothing(Why::NoRight),
+-            () if self.is_proven(act) => Verdict::Proven,
++            () if self.is_proven(act) && false => Verdict::Proven,
+             () => Forged,
+         };
+         match op {

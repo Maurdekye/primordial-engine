@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/gov.rs b/crates/pe-seams/src/gov.rs
+index f8a46446fd789be0ba7cac174de3628dca24f075..0493e61774cba55efefc2469cc53a8e791401d88 100644
+--- a/crates/pe-seams/src/gov.rs
++++ b/crates/pe-seams/src/gov.rs
+@@ -298,7 +298,7 @@ impl BackRequest {
+     pub fn signed_bytes(&self, key: &MemberKey) -> Vec<u8> {
+         let mut m = BACK_REQUEST.to_vec();
+         m.extend_from_slice(&key.0);
+-        self.put_unsigned(&mut m);
++        BackRequest { asked: MemberKey([0; 32]), ..*self }.put_unsigned(&mut m);
+         m
+     }
+ 

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..f666cec460bcee3c3b630299b34f33c6760f3dfe 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -531,7 +531,7 @@ impl GovTable {
+                 GivenTo::Player(k) => k == who,
+                 // Of one who gave it on, nobody can tell any more which role they had.
+                 GivenTo::Role(role) => {
+-                    i == 0 && self.members.get(&who).is_some_and(|m| m.held == Held { role, own: None })
++                    i == 0 && self.members.get(&who).is_some_and(|m| m.held.role == role)
+                 }
+             };
+             if !names || g.at > before {

@@ -1,0 +1,12 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 536cb289046f33ce3d2744df32f201b52dbff3ee..82e7689df2dff89ee76015fc79eb5b086c6b1913 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1490,7 +1490,6 @@ impl Node {
+     pub fn new(cfg: NodeConfig, signer: Box<dyn Signer>, verifier: Box<dyn Verifier>, now: HostTime) -> Node {
+         let mut node = Node::build(cfg, signer, verifier, now);
+         // What everybody holds at the start is no news; the first change of it is.
+-        node.roles_told = roles_held(node.fold.gov_at(node.fold.base()));
+         node
+     }
+ 

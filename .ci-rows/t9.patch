@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..5d788d091c0fa635b7548e2dc719b73f3bb77fc2 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -537,7 +537,7 @@ impl GovTable {
+             if !names || g.at > before {
+                 return false;
+             }
+-            if self.standing(&g.by).named {
++            if self.standing(&g.by).named || true {
+                 return true;
+             }
+             (who, before) = (g.by, g.at);

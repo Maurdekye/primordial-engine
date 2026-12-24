@@ -606,8 +606,8 @@ fn a_base_taken_while_a_member_is_out_declares_what_it_wrote_below_the_base() {
     assert!(j.0 > s1.0 + 12, "the base at {j:?} lies above some of what member 2 wrote since the kick at {s1:?}");
     let mut heads = super::admission::heads_below(&s, &[0, 1, 3], j);
     heads.extend(super::admission::heads_below(&s, &[2], s1));
-    let table = Agreement::present_roles(&s.nodes[0]);
-    assert!(!table.iter().any(|(k, _)| *k == s.keys.key(2)), "member 2 is out at the base");
+    let table = Agreement::present_table(&s.nodes[0]);
+    assert!(!table.contains(&s.keys.key(2)), "member 2 is out at the base");
     s.nodes[3].rebase(crate::JoinBase { frame: j, table, heads });
     s.run(1_900);
     let _ = admit(&mut s, 0, 2, 1);

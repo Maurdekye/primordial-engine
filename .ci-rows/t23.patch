@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 536cb289046f33ce3d2744df32f201b52dbff3ee..a59050f69e0c64fc649bc4ff145099941f38fe76 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -6855,7 +6855,7 @@ impl Agreement for Node {
+             }
+             Some((t.saturating_sub(1000), entry.stamp.max(last)))
+         };
+-        let e = self.as_a_claim(entry);
++        let e = entry;
+         let e = e.sign(self.signer.as_ref());
+         let id = e.id();
+         let now = self.now;

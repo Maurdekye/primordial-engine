@@ -1374,13 +1374,18 @@ impl WorldFacts for ReplicaFacts<'_> {
     fn access(&self) -> Option<crate::address::WorldAccess> {
         let s = crate::api::agreed_of(self.0)?;
         let admins = s.members().filter(|(_, p)| p & pe_world::perm::ADMIN != 0).map(|(k, _)| k).collect();
+        // At most 256 rows (agreement.md 8).
+        let kept_out = s.gov().standings().iter().filter(|(_, r)| r.kept_out != pe_seams::KeptOut::No);
         Some(crate::address::WorldAccess {
             visibility: s.visibility(),
             reach: s.reach(),
             browsable: s.browsable(),
-            private: s.private(),
+            who: s.who(),
             invited: s.invited(),
+            by_name: s.invited_by_name(),
             admins,
+            kept_out: kept_out.map(|(k, _)| *k).collect(),
+            friends: Vec::new(),
         })
     }
 
@@ -1621,10 +1626,10 @@ enum TakeFor {
     Merged,
 }
 
-/// (M3 A8, 1c-4) A world taken: its frame, its heads and their nonces, and its member table, read while its job holds it.
+/// (M3 A8, 1c-4) A world taken: its frame, its heads and their nonces, and its table of roles, read while its job holds it.
 struct TakenBase {
     frame: Frame,
-    table: Vec<(MemberKey, u32)>,
+    table: pe_seams::GovTable,
     heads: Vec<pe_seams::ChainHead>,
     nonces: Vec<(pe_seams::ChainId, pe_diverge::Nonce)>,
 }
@@ -2812,10 +2817,17 @@ impl Sim {
         // already in `events`, and the replica's frame is then the image's.
         let live = self.replica.frame();
         let rate = u64::from(self.clock.rate_hz());
-        if let Some(from) = &mut run.jump
-            && !events.iter().any(|e| matches!(e, pe_diverge::ImageEvent::Imported { .. }))
-        {
+        let imported = events.iter().any(|e| matches!(e, pe_diverge::ImageEvent::Imported { .. }));
+        if let Some(from) = run.jump.as_mut().filter(|_| !imported) {
             *from = live;
+        }
+        // A join's or a jump's image is the live line now: pe-api's kept snapshots are of the one before (api.md 9.1). A
+        // history fetch's is only a job's base, and the job's swap reports what it replaced.
+        if imported
+            && (run.inviter.is_some() || run.jump.is_some())
+            && let Some(api) = &self.api
+        {
+            api.ports.shared.restarted();
         }
         // (The slow member's jump; @neon-reviewer's High) A jump ended with nothing gained here is over: the joiner is
         // driven no further this tick (no link-down, tick or `T_join` act after it), so nothing it would still do,
@@ -2966,8 +2978,7 @@ impl Sim {
             JoinerAct::Rebase { frame, heads, nonces } => {
                 // The member table at the image's frame, read from the imported world, whose root matched the
                 // signed one (never from the offer: @fable-reviewer).
-                let Some(table) = crate::api::snapshot_of(&*self.replica).map(|w| w.members().collect::<Vec<_>>())
-                else {
+                let Some(table) = crate::api::snapshot_of(&*self.replica).map(|w| w.gov().clone()) else {
                     return self.fail_join("the imported world has no member table".into(), now);
                 };
                 if let Err(e) = self.agree.rebase(frame, &table, &heads) {
@@ -3222,7 +3233,7 @@ impl Sim {
                 return e.later.then_some(false);
             }
         };
-        let Some(table) = crate::api::snapshot_of(&*self.replica).map(|w| w.members().collect::<Vec<_>>()) else {
+        let Some(table) = crate::api::snapshot_of(&*self.replica).map(|w| w.gov().clone()) else {
             crate::out!("world: it has no member table to go on from");
             return None;
         };
@@ -3247,6 +3258,11 @@ impl Sim {
         (self.image_join, self.history_check, self.take_waiting, self.history_rerun) = (None, None, None, None);
         if let Some(d) = self.diverge.as_mut() {
             d.d.cancel_image_fetch();
+        }
+        // The world went back to that frame outside an advance, so none reports it (api.md 9.1). The states after it are
+        // stepped again, and with what comes in from now on.
+        if let Some(api) = &self.api {
+            api.ports.shared.rolled_back(over.frame);
         }
         self.rebase_taken(TakenBase { frame: over.frame, table, heads: over.heads, nonces: Vec::new() }, now);
         crate::out!("world: starting over took {:.1} ms", began.elapsed().as_secs_f64() * 1_000.0);
@@ -3414,7 +3430,7 @@ impl Sim {
         let Some((frame, heads, nonces)) = c.pending.take() else { return };
         let table = (self.replica.history_base_snapshot())
             .and_then(|(_, s)| s.downcast::<pe_world::WorldSnapshot>().ok())
-            .map(|w| w.members().collect::<Vec<_>>());
+            .map(|w| w.gov().clone());
         if c.take.is_some() {
             // (M3 A8, 1c-4) Agreement starts again from a world taken only once it is live ([`Self::rebase_taken`]): until
             // then the live line still steps, and rolls back to, frames below it. The job is fed from agreement as it
@@ -3735,7 +3751,7 @@ impl Sim {
     /// The members no world is taken from and whose reports don't count: those a reported kick takes out, by this
     /// member's own table ([`pe_diverge::Holds::taken_out`]).
     fn taken_out(&self) -> std::collections::BTreeSet<MemberKey> {
-        self.holds.taken_out(&self.agree.present_roles().into_iter().collect())
+        self.holds.taken_out(&self.agree.present_table())
     }
 
     /// (M3 A8, 1c-4) What to do for the chains held back, while no fetch or take runs: go on waiting, take a merged world, or
@@ -5099,33 +5115,78 @@ impl Sim {
         }
     }
 
-    /// (crate::kick) A test harness's admin kick: the one present member whose key starts with `short` (hex), kicked by
-    /// this member with the same `Remove{key, Admin}` an admin's kick writes, at `stamp` on this member's chain.
-    /// Refused unless this member is an admin; a prefix naming no other present member, or more than one, is refused.
-    fn harness_kick(&mut self, short: &str, stamp: Frame) -> Result<String, String> {
-        let me = self.local_member().ok_or("`kick` needs a session with a member")?;
+    /// (crate::gov_desk) Signs a change the menu asked for, as an entry of this member's stamped `stamp`: what it does.
+    fn gov_change(&mut self, change: &crate::gov_desk::Change, stamp: Frame, leaving: bool) -> crate::gov_desk::Answer {
+        use crate::gov_desk::Answer;
+        let Some(l) = self.local.as_mut().filter(|_| !leaving) else { return Answer::NotWritten };
+        let entry = l.chain.entry(self.replica.domain(), stamp, Class::Protocol, change.encode());
+        let Ok(signed) = self.agree.submit(entry) else { return Answer::NotWritten };
+        l.chain.took(&signed);
+        match self.agree.does(&signed) {
+            Some(pe_seams::Verdict::Nothing(why)) => Answer::Nothing(why),
+            Some(verdict) => Answer::Took(verdict),
+            None => Answer::NotWritten,
+        }
+    }
+
+    /// (crate::kick) What a test harness asked for, as an admin's own entry on this member's chain, stamped `stamp`: a kick is
+    /// the same `Remove{key, Admin}` an admin's writes. Refused unless this member is an admin; so is the start of a key (hex)
+    /// that names no other player, or more than one.
+    fn harness_ask(&mut self, ask: &crate::kick::Ask, stamp: Frame) -> Result<String, String> {
+        use crate::kick::Ask;
+        use pe_seams::{KeptOut, SetMatrix, SetStanding};
+        let verb = match ask {
+            Ask::Kick(_) => "kick",
+            Ask::Role(..) | Ask::KeepOut(..) => "role",
+            Ask::Row(..) => "row",
+        };
+        let me = self.local_member().ok_or(format!("`{verb}` needs a session with a member"))?;
         if !self.is_admin(Some(me)) {
-            return Err("`kick` is refused: this member isn't an admin".into());
+            return Err(format!("`{verb}` is refused: this member isn't an admin"));
         }
         let hex = |k: &MemberKey| k.0.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let named: Vec<MemberKey> =
-            self.agree.present().into_iter().filter(|k| *k != me && hex(k).starts_with(short)).collect();
-        let key = match named[..] {
-            [k] => k,
-            [] => return Err(format!("`kick`: no other present member's key starts with {short}")),
-            _ => {
-                return Err(format!(
-                    "`kick`: {} present members' keys start with {short}; give more of it",
-                    named.len()
-                ));
+        // Who is kept out isn't here, and is in the table all the same.
+        let table = self.agree.present_table();
+        let known: Vec<MemberKey> = match ask {
+            Ask::KeepOut(_, false) => table.standings().keys().copied().collect(),
+            _ => self.agree.present(),
+        };
+        let one = |short: &str| {
+            let named: Vec<MemberKey> =
+                known.iter().filter(|k| **k != me && hex(k).starts_with(short)).copied().collect();
+            match named[..] {
+                [k] => Ok(k),
+                [] => Err(format!("`{verb}`: no other present member's key starts with {short}")),
+                _ => Err(format!("`{verb}`: {} members' keys start with {short}; give more of it", named.len())),
             }
         };
-        let l = self.local.as_mut().ok_or("`kick` needs a session with a member")?;
-        let payload = pe_seams::Remove { key, reason: pe_seams::RemoveReason::Admin }.encode();
+        let (payload, what) = match ask {
+            Ask::Kick(short) => {
+                let key = one(short)?;
+                let kick = pe_seams::Remove { key, reason: pe_seams::RemoveReason::Admin };
+                (kick.encode(), format!("the Remove of {}", crate::leave::player(key)))
+            }
+            Ask::Role(short, held) => {
+                let key = one(short)?;
+                let set = SetStanding { chosen: Some(*held), ..SetStanding::about(key) };
+                (set.encode(), format!("the role of {}", crate::leave::player(key)))
+            }
+            Ask::KeepOut(short, out) => {
+                let key = one(short)?;
+                let kept_out = Some(if *out { KeptOut::UntilClosed } else { KeptOut::No });
+                let set = SetStanding { kept_out, ..SetStanding::about(key) };
+                (set.encode(), format!("whether {} is kept out", crate::leave::player(key)))
+            }
+            Ask::Row(row, role) => (
+                SetMatrix::Cell { row: *row, role: *role }.encode(),
+                format!("the role of whoever comes in by {row:?}"),
+            ),
+        };
+        let l = self.local.as_mut().ok_or(format!("`{verb}` needs a session with a member"))?;
         let entry = l.chain.entry(self.replica.domain(), stamp, Class::Protocol, payload.to_vec());
-        let signed = self.agree.submit(entry).map_err(|e| format!("`kick`: the Remove wasn't signed: {e:?}"))?;
+        let signed = self.agree.submit(entry).map_err(|e| format!("`{verb}`: it wasn't signed: {e:?}"))?;
         l.chain.took(&signed);
-        Ok(format!("kick: wrote the Remove of {} at frame {}", crate::leave::player(key), stamp.0))
+        Ok(format!("{verb}: wrote {what} at frame {}", stamp.0))
     }
 
     /// Whether `me` holds the admin grant in the agreed world (C2), as `access` reads it.
@@ -5705,6 +5766,14 @@ impl Sim {
                 // pe-app's own messages (the join's) ride the Protocol lane under their own tag: the hook takes them
                 // before agreement could count them as a peer's bad bytes.
                 let part = Instant::now();
+                if r.lane == Lane::Protocol && crate::asking::Asking::is_one(&r.bytes) {
+                    self.stats.app_in += 1;
+                    if let Some(api) = &self.api {
+                        let me = self.local.as_ref().map(|l| l.chain.me());
+                        api.ports.gov.asking().heard(&self.agree.present_table(), me, r.from, &r.bytes);
+                    }
+                    continue;
+                }
                 if r.lane == Lane::Protocol
                     && let Some(hook) = &mut self.net_hook
                     && hook.claim(r.from, &r.bytes, now, &*self.agree)
@@ -5954,13 +6023,32 @@ impl Sim {
                 }
             }
         }
-        // A test harness's admin kick (crate::kick): the console's ask, taken at this frame.
+        // The menu's changes of roles (crate::gov_desk), and the table it reads.
+        if let Some(desk) = self.api.as_ref().map(|a| a.ports.gov.clone()) {
+            for (n, change) in desk.take_asked() {
+                desk.tell(n, self.gov_change(&change, stamp, leaving));
+            }
+            if desk.wanted() {
+                desk.show(self.agree.present_table());
+            }
+            // What guests ask and admins answer (crate::asking).
+            let me = self.local.as_ref().map(|l| l.chain.me());
+            for bytes in desk.asking().take_out() {
+                let bytes = bytes::Bytes::from(bytes);
+                for k in self.agree.present().into_iter().filter(|k| Some(*k) != me) {
+                    if let Some(net) = &mut self.net {
+                        net.send(k, Lane::Protocol, bytes.clone());
+                    }
+                }
+            }
+        }
+        // A test harness's admin verbs (crate::kick): the console's ask, taken at this frame.
         if !leaving
             && self.present
             && crate::kick::armed()
-            && let Some(short) = crate::kick::take_asked()
+            && let Some(ask) = crate::kick::take_asked()
         {
-            match self.harness_kick(&short, stamp) {
+            match self.harness_ask(&ask, stamp) {
                 Ok(said) => crate::out!("{said}"),
                 Err(e) => crate::err!("pe-app: {e}"),
             }
@@ -10294,6 +10382,7 @@ pub(crate) mod tests {
             at: Pos::ORIGIN.checked_add(pe_seams::Offset([0.0, 1.1, -0.6])).unwrap(),
             yaw: 0.0,
             window: false,
+            board: None,
         };
         sims[0].1.set_mine(Some(open), now);
         let now = run(&mut sims, 5);
@@ -11353,9 +11442,12 @@ pub(crate) mod tests {
     /// writes, and every member then has member 2 out of its present set.
     #[test]
     fn the_harness_kick_writes_an_admin_s_remove_and_refuses_a_non_admin() {
+        use crate::gov_desk::{Answer, Change};
+        use crate::kick::Ask;
         use pe_agree::Node;
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
+        use pe_seams::{GUEST_ROLE, Held, KeptOut, Row, SetMatrix, SetStanding, Verdict, Why};
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let keys = TestKeys::new(31, 3);
         let members = keys.sorted_keys();
@@ -11407,16 +11499,69 @@ pub(crate) mod tests {
         let short: String = target.0[..4].iter().map(|b| format!("{b:02x}")).collect();
         // A second ahead of the present: past any stamp lead the hands used, within `stamp_ahead_s`.
         let stamp = Frame(120 + 60);
-        let refused = sims[1].harness_kick(&short, stamp).expect_err("member 1 isn't an admin");
+        let refused = sims[1].harness_ask(&Ask::Kick(short.clone()), stamp).expect_err("member 1 isn't an admin");
         assert_eq!(refused, "`kick` is refused: this member isn't an admin");
-        let nobody = sims[0].harness_kick("ffffffffffff", stamp).expect_err("no such member");
+        let nobody = sims[0].harness_ask(&Ask::Kick("ffffffffffff".into()), stamp).expect_err("no such member");
         assert!(nobody.contains("no other present member"), "{nobody}");
-        let said = sims[0].harness_kick(&short, stamp).expect("member 0 is an admin");
+        let said = sims[0].harness_ask(&Ask::Kick(short), stamp).expect("member 0 is an admin");
         assert!(said.starts_with("kick: wrote the Remove of "), "{said}");
         run(&mut sims, 121, 360);
         for (i, s) in sims.iter().enumerate().take(2) {
             assert!(!s.agree.present().contains(&target), "member {i}: member 2 still present after the kick");
         }
+        // `role` and `row`: agreement's table and the world's say the same, for both who are left.
+        let short = |i: usize| keys.key(i).0[..4].iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let asks = [
+            Ask::Role(short(1), Held::GUEST),
+            Ask::Row(Row::Stranger, GUEST_ROLE),
+            Ask::KeepOut(short(1), true),
+            Ask::KeepOut(short(1), false),
+        ];
+        let mut from = 360;
+        for ask in asks {
+            if let Some(one) = sims.get_mut(1) {
+                assert!(one.harness_ask(&ask, Frame(from + 60)).is_err(), "member 1 is no admin in its world");
+            }
+            sims[0].harness_ask(&ask, Frame(from + 60)).expect("member 0 is an admin");
+            run(&mut sims, from + 1, from + 180);
+            from += 180;
+            for (i, s) in sims.iter().enumerate().take(2) {
+                let world = crate::api::snapshot_of(&*s.replica).expect("a world").gov().clone();
+                let agreed = s.agree.present_table();
+                for (t, whose) in [(&world, "the world"), (&agreed, "agreement")] {
+                    // Whoever is out plays no further: their world stays before it.
+                    if i == 1 && whose == "the world" && matches!(ask, Ask::KeepOut(_, true)) {
+                        continue;
+                    }
+                    let one = t.members().get(&keys.key(1)).map(|m| m.held);
+                    match &ask {
+                        Ask::Role(_, held) => assert_eq!(one, Some(*held), "member {i}, {whose}"),
+                        Ask::Row(row, role) => assert_eq!(t.cell(*row), *role, "member {i}, {whose}"),
+                        Ask::KeepOut(_, out) => {
+                            assert_eq!(t.standing(&keys.key(1)).kept_out != KeptOut::No, *out, "member {i}, {whose}");
+                            assert_eq!(one, None, "member {i}, {whose}: out, and nobody let member 1 in again");
+                            // A joiner is refused by this list before any welcome.
+                            if i == 0 {
+                                let door = ReplicaFacts(&*s.replica).access().expect("an agreed world");
+                                assert_eq!(door.kept_out.contains(&keys.key(1)), *out, "at the door");
+                            }
+                        }
+                        Ask::Kick(_) => unreachable!(),
+                    }
+                }
+            }
+            if matches!(ask, Ask::KeepOut(_, true)) {
+                // It knows, and plays no further.
+                sims.truncate(1);
+            }
+        }
+        // The menu's changes (crate::gov_desk), each told what became of it.
+        let guest = SetStanding { chosen: Some(Held::GUEST), ..SetStanding::about(keys.key(0)) };
+        let row = Change::Rules(SetMatrix::Cell { row: Row::FriendOfPlayer, role: GUEST_ROLE });
+        let mut press = |change: &Change, leaving| sims[0].gov_change(change, Frame(from + 60), leaving);
+        assert_eq!(press(&Change::Standing(guest), false), Answer::Nothing(Why::LastAdmin));
+        assert_eq!(press(&row, true), Answer::NotWritten);
+        assert_eq!(press(&row, false), Answer::Took(Verdict::Rules));
     }
 
     /// [`FinalLag`]'s summary: exact below 1024 frames, one bucket above, and the `Debug` the end line prints.
@@ -12078,7 +12223,8 @@ pub(crate) mod tests {
                 pin: None,
             };
             let (_, replies) = std::sync::mpsc::channel();
-            let inv = crate::join::Inviter::new(me, line, invite, replies, crate::join::T_JOIN).with_start_grant(true);
+            let inv = crate::join::Inviter::new(me, line, invite, replies, crate::join::T_JOIN)
+                .with_start_grant(crate::join::LetsIn::Anyone);
             let seen = Arc::new(std::sync::Mutex::new(BackupSeen::default()));
             (BackupOnly { inv, admitter, joiner, unsigned, seen: seen.clone() }, seen)
         }
@@ -14376,6 +14522,9 @@ pub(crate) mod tests {
     ///
     /// They get X's world, and the two are in step, also after X has re-run what came late from them. X's own world loses
     /// nothing by it.
+    ///
+    /// (api.md 9.1) An agent on X asks for the world as it was at a frame. X goes on from a frame a little back, and no state
+    /// kept from after it is served any more.
     fn left_with_a_hole(who: Comes) {
         use pe_seams::test_util::TestKeys;
         let hz = u64::from(RATE.hz());
@@ -14446,6 +14595,11 @@ pub(crate) mod tests {
         // world has goes by the names, so what was let go of is kept apart here.)
         let (mut had, mut let_go) = (Vec::new(), None::<Vec<ChainRun>>);
         let mut met = None::<[(Vec<ChainRun>, u64); 2]>;
+        // What an agent on X reads, from A's crash on, and the frames of the states kept for it.
+        let mut agent = None::<crate::api::ApiWorld>;
+        let kept = |w: &crate::api::ApiWorld, up_to: u64| -> Vec<u64> {
+            (up_to.saturating_sub(4 * hz)..=up_to).filter(|&f| pe_api::api::WorldSource::at(w, f).is_some()).collect()
+        };
         // X's world, how often it took one and the frame it was at, as of the tick before, since they met; and that of the tick
         // before each world it took, until the new one has all of it.
         let mut was = None::<(Vec<ChainRun>, u64, Frame)>;
@@ -14471,11 +14625,28 @@ pub(crate) mod tests {
             if f == 10 * hz {
                 *entry.lock().expect("the entry") = Some(admit(x));
             }
+            if agent.is_none() && crashed.is_some() {
+                let sim = x_sim.take().expect("X plays");
+                let ports = sim.ports("Pit", || {}).expect("a local player in a pe-world domain");
+                agent = Some(crate::api::ApiWorld(ports.shared.clone()));
+                x_sim = Some(sim.with_api(ports));
+            }
+            // X's kept states before the tick, and how often it had started over.
+            let kept_then = agent.as_ref().map(|w| (kept(w, f), x_sim.as_ref().expect("X plays").stats().started_over));
             for sim in [&mut a_sim, &mut c_sim, &mut d_sim, &mut x_sim, &mut new].into_iter().flatten() {
                 let _ = sim.tick(now);
             }
             if works([&a_sim, &c_sim, &d_sim, &x_sim, &new].into_iter().flatten()) {
                 pace_while_open();
+            }
+            if let (Some((had, n)), Some(w), Some(xs)) = (kept_then, &agent, &x_sim)
+                && xs.stats().started_over > n
+            {
+                let (from, has) = (xs.agree_base.0, kept(w, f));
+                let newer: Vec<u64> = had.into_iter().filter(|k| *k > from).collect();
+                println!("X goes on from frame {from}; states kept from after it before: {newer:?}, now {has:?}");
+                assert!(who != Comes::New || !newer.is_empty(), "none kept after {from}: the row tests nothing");
+                assert!(newer.iter().all(|k| !has.contains(k)), "a state from before X started over is still served");
             }
             let stamp = written.lock().expect("the stamp").take();
             if let Some(stamp) = stamp {
@@ -14611,7 +14782,10 @@ pub(crate) mod tests {
                 _ => 15,
             };
             let ready = if who == Comes::CAfterLeaving { left } else { failed.map(|at| at + (after - 1) * hz) };
-            if let_in.is_none() && ready.is_some_and(|at| f == at + hz) {
+            // X goes on from the newest state it can go back to. It saves one at every fourth and every sixth frame, so X's agent
+            // often has none newer. Seven frames later it is asked at frame 4307, and goes on from 4304.
+            let past_key = if who == Comes::New { 7 } else { 0 };
+            if let_in.is_none() && ready.is_some_and(|at| f == at + hz + past_key) {
                 assert!(lacks(xs).is_some(), "X lacks nothing any more: the row tests nothing");
                 let_in = Some(f);
                 if matches!(who, Comes::CAgain | Comes::NobodyButCAsks) {
@@ -14633,7 +14807,7 @@ pub(crate) mod tests {
                 }
                 *entry.lock().expect("the entry") = Some(match who {
                     Comes::CAfterLeaving => admit(c),
-                    Comes::CAgain => pe_seams::Return { key: c }.encode().to_vec(),
+                    Comes::CAgain => pe_seams::Return { key: c, request: None }.encode().to_vec(),
                     _ => admit(y),
                 });
             }
@@ -15473,7 +15647,7 @@ pub(crate) mod tests {
         let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
         let kick = pe_seams::Remove { key: b, reason: pe_seams::RemoveReason::Admin }.encode().to_vec();
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let back = pe_seams::Return { key: b }.encode().to_vec();
+        let back = pe_seams::Return::of_member(b).encode().to_vec();
         let plan = [(s(3), admit.clone()), (s(12), kick), (s(30), admit), (s(60), back)].into_iter().collect();
         let hook = Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>;
         let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members: vec![a], genesis };
@@ -15548,7 +15722,7 @@ pub(crate) mod tests {
         let s = |secs: i64| HostTime(secs * 1_000_000_000);
         hub.dark.lock().expect("the dark windows").insert((b, a), (s(14).0, s(19).0));
         let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
-        let back = pe_seams::Return { key: b }.encode().to_vec();
+        let back = pe_seams::Return::of_member(b).encode().to_vec();
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
         let plan = [(s(5), admit), (s(17), back)].into_iter().collect();
         let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
@@ -19442,6 +19616,45 @@ pub(crate) mod tests {
         assert!((press..press + 2 * hz).contains(&at), "it went in soon after the press: frame {at}");
         assert!(lag < JUMP_LAG.as_secs() * hz && lag > 4 * hz, "B was behind, below the threshold: {lag} frames");
         pair.assert_clean("button row", true);
+    }
+
+    /// (api.md 9.1) An agent on B asks for the world as it was at a frame. B, at two thirds of real time, presses "catch up"
+    /// when it is about 2 s behind, so the states kept before the jump are young enough to stay. They are of the
+    /// line that A's world replaced, on which B corrects nothing any more: none of them is served after it. Red without
+    /// `ApiShared::restarted` at the import: they are, for up to 2 s.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 10 s of scripted time (run with --release)")]
+    fn a_jump_leaves_no_kept_state_of_the_line_it_replaced() {
+        use pe_api::api::WorldSource;
+        let hz = u64::from(RATE.hz());
+        let mut pair = SlowPair::new(41, [sweeping(), sweeping()]);
+        let b = pair.sims.pop().expect("B");
+        let ports = b.ports("Pit", || {}).expect("a local player in a pe-world domain");
+        pair.sims.push(b.with_api(ports.clone()));
+        let world = crate::api::ApiWorld(ports.shared.clone());
+        let kept = |up_to: u64| (0..=up_to).filter(|&f| world.at(f).is_some()).collect::<Vec<_>>();
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        pair.drive(
+            1..=10 * hz,
+            |f| f.is_multiple_of(3),
+            |f, p| {
+                if f == 6 * hz {
+                    p.sims[1].catch_up_now();
+                }
+                if p.sims[1].stats().jumps == 0 {
+                    before = kept(f);
+                } else if after.is_empty() {
+                    // From its first view after the jump on: until then none may be kept at all.
+                    after = kept(f);
+                }
+            },
+        );
+        pair.say("kept row");
+        println!("kept before the jump {before:?}, after it {after:?}");
+        let (last, first) = (*before.last().expect("some before"), *after.first().expect("some after"));
+        let newest = *after.last().expect("some after");
+        assert!(last + 2 * hz >= newest, "2 s hadn't passed: {last} would have stayed beside {newest}");
+        assert!(first > last, "none of the states before the jump, up to {last}, is served after it: {after:?}");
     }
 
     /// (Never backwards at the import; @engine-architect's Low, @design-reviewer's Medium) B, at two thirds of real

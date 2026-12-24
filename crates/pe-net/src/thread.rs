@@ -18,7 +18,7 @@
 //!   simulation's `Transport` while the app's network code keeps admission and dialling (app.md 3). Lifecycle
 //!   outcomes are not ordered relative to the handle's messages and events. If the control end is dropped,
 //!   later outcomes are discarded (`Fault`s too); the thread runs on.
-//! - **A bounded lifecycle backlog:** `Refused`, `Fault` and `Introduced` are triggered by peers, so outcomes nobody
+//! - **A bounded lifecycle backlog:** `Refused`, `Fault`, `Introduced` and `Note` are triggered by peers, so outcomes nobody
 //!   polls are held up to `queue` beyond the channel, then the oldest of those goes first (a dropped `Introduced`
 //!   costs only a held dial, refused at its hold's end; @design-reviewer). Every drop is counted (`lifecycle_dropped`).
 //! - **The voice end** (AV1): [`NetHandle::voice`] splits off a [`VoiceEnd`] with channels of its own, so voice never
@@ -103,6 +103,11 @@ pub enum Command {
     SetTag {
         peer: PeerId,
         tag: pe_net_crypto::quinn::Tag,
+    },
+    /// Tell `peer`'s app something: `Core::send_note`. Nothing without a link that is up.
+    Note {
+        peer: PeerId,
+        bytes: Vec<u8>,
     },
     /// (M3 A8, 1i) `peer`'s game is another now, by agreement: `Core::adopt_game`.
     AdoptGame {
@@ -324,7 +329,13 @@ impl NetControl {
 fn hold(backlog: &mut VecDeque<Lifecycle>, l: Lifecycle, cap: usize, dropped: &AtomicU64) {
     if backlog.len() >= cap.max(1) {
         let i = backlog.iter().position(|o| {
-            matches!(o, Lifecycle::Refused { .. } | Lifecycle::Fault { .. } | Lifecycle::Introduced { .. })
+            matches!(
+                o,
+                Lifecycle::Refused { .. }
+                    | Lifecycle::Fault { .. }
+                    | Lifecycle::Introduced { .. }
+                    | Lifecycle::Note { .. }
+            )
         });
         backlog.remove(i.unwrap_or(0));
         dropped.fetch_add(1, Ordering::Relaxed);
@@ -508,6 +519,11 @@ impl NetHandle {
         None
     }
 
+    /// Whether the thread runs: a guest's on the machine's socket ends by itself when that is given up.
+    pub fn running(&self) -> bool {
+        self.join.as_ref().is_some_and(|j| !j.is_finished())
+    }
+
     /// Stop the thread and wait for it: it closes every connection first (6.5).
     pub fn stop(mut self) -> io::Result<()> {
         self.stop_thread()
@@ -587,14 +603,14 @@ enum Socket {
 /// Where the thread's datagrams come from: its own reader, or its session's channel on a mux.
 enum Inbox<'a> {
     Reader(&'a UdpReader),
-    Chan(&'a Receiver<Datagram>),
+    Chan(&'a crate::mux::MuxSession, &'a Receiver<Datagram>),
 }
 
 impl Inbox<'_> {
     fn take_waiting(&self, max: usize, mut f: impl FnMut(Datagram)) -> io::Result<usize> {
         match self {
             Inbox::Reader(r) => r.take_waiting(max, f),
-            Inbox::Chan(rx) => {
+            Inbox::Chan(_, rx) => {
                 for n in 0..max {
                     match rx.try_recv() {
                         Ok(d) => f(d),
@@ -610,7 +626,8 @@ impl Inbox<'_> {
     fn recv_timeout(&self, wait: Duration) -> io::Result<Datagram> {
         match self {
             Inbox::Reader(r) => r.recv_timeout(wait),
-            Inbox::Chan(rx) => match rx.recv_timeout(wait) {
+            Inbox::Chan(place, _) if place.must_leave() => Err(io::Error::other("the socket is given up")),
+            Inbox::Chan(_, rx) => match rx.recv_timeout(wait) {
                 Ok(d) => Ok(d),
                 Err(RecvTimeoutError::Timeout) => Err(io::ErrorKind::TimedOut.into()),
                 Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the mux is gone")),
@@ -654,7 +671,7 @@ fn run(
         // The session leaves the mux as this returns (its drop).
         Socket::Mux(session, inbox) => {
             let socket = session.socket();
-            run_on(core, &socket, &Inbox::Chan(&inbox), clock, cmds, out, life, voice)
+            run_on(core, &socket, &Inbox::Chan(&session, &inbox), clock, cmds, out, life, voice)
         }
     }
 }
@@ -704,6 +721,9 @@ fn run_on(
                 Command::Split { peer } => core.split(now, peer),
                 Command::Connect { peer, addrs } => core.dial_member(now, peer, &addrs),
                 Command::SetTag { peer, tag } => core.note_tag(peer, tag),
+                Command::Note { peer, bytes } => {
+                    core.send_note(&peer, &bytes);
+                }
                 Command::AdoptGame { peer, tag } => core.adopt_game(now, peer, tag),
                 Command::SetStatus(card) => {
                     let _ = core.set_status(card);

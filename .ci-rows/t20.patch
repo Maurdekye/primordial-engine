@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/gov.rs b/crates/pe-seams/src/gov.rs
+index f8a46446fd789be0ba7cac174de3628dca24f075..4a61c048d73dc000434500242fb832c7e72bf6ab 100644
+--- a/crates/pe-seams/src/gov.rs
++++ b/crates/pe-seams/src/gov.rs
+@@ -529,7 +529,7 @@ impl SetMatrix {
+             5 => SetMatrix::Drop { role: b.u32()? },
+             _ => return None,
+         };
+-        b.0.is_empty().then_some(m)
++        Some(m)
+     }
+ }
+ 
