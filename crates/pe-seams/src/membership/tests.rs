@@ -495,6 +495,25 @@ fn a_forged_admin_claim_removes_its_author_at_its_place_and_nothing_else() {
     assert_eq!(departed(2, 1), (Some(true), sorted(vec![k(0), k(1)])), "B's Departed of key 1: key 1 stays, B is out");
     assert_eq!(departed(2, 2), (Some(true), sorted(vec![k(0), k(1)])), "B's own departure takes B out");
     assert_eq!(departed(0, 2), (Some(true), sorted(vec![k(0), k(1)])), "an admin's departure of B takes B out");
+    // Whose membership each ends.
+    let departs = |i: usize| Remove { key: k(i), reason: RemoveReason::Departed }.encode();
+    for (by, payload, whose) in [
+        (2, kick(k(0)), Some(2)),
+        (2, kick(k(2)), Some(2)),
+        (2, admit(k(3), ADMIN), Some(2)),
+        (2, departs(1), Some(2)),
+        (2, departs(2), Some(2)),
+        (2, leave(), Some(2)),
+        (0, departs(2), Some(2)),
+        (0, kick(k(1)), Some(1)),
+        (0, kick(k(0)), None),
+        (0, admit(k(3), ADMIN), None),
+        (0, kick(k(3)), None),
+        (4, kick(k(0)), None),
+    ] {
+        let e = EntryBuilder::new(&keys, by).next(Class::Protocol, Frame(10), payload);
+        assert_eq!(fold_of(&e).closes(&gov_place(&e)), whose.map(k), "{by}'s {:?}", GovOp::of(&e));
+    }
 }
 
 /// (M2, join alignment C1, the user's choice (a)) The cap: an `Admit` of a new key into a table of [`MAX_MEMBERS`]

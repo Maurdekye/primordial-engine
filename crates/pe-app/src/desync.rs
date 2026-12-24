@@ -41,6 +41,12 @@ pub const NAMED_MAX: usize = 2;
 /// member alternating a wrong and a corrected root would otherwise flip its pairs at each reading.
 pub const HOLD_FRAMES: u64 = 240;
 
+/// The readout lists a pair as catching up once it has read so for this long, and as in step again once that has lasted
+/// [`STEP_ROW_S`]: after a fault the two alternate for a few seconds, and the row would come and go.
+const CATCHING_ROW_S: f64 = 2.0;
+/// See [`CATCHING_ROW_S`].
+const STEP_ROW_S: f64 = 1.0;
+
 /// What [`Desync::observe`] reads.
 pub struct Reading<'a> {
     /// pe-agree's pair states (`Agreement::pair_states`), the lower key first.
@@ -78,6 +84,13 @@ struct Shown {
     back: Option<Frame>,
 }
 
+/// How the readout lists a pair that is in step or catching up: as catching up or not, and since when it has read otherwise.
+#[derive(Clone, Copy, Debug)]
+struct Listed {
+    catching: bool,
+    otherwise: Option<Frame>,
+}
+
 /// The pairs this machine shows as out of sync, and the misbehaviour it holds for the next reading.
 #[derive(Clone, Debug, Default)]
 pub struct Desync {
@@ -97,6 +110,7 @@ pub struct Desync {
     late_mismatches: u64,
     /// Late mismatches not said yet: (a, b, frame).
     late_unsaid: Vec<(MemberKey, MemberKey, Frame)>,
+    listed: BTreeMap<Key, Listed>,
 }
 
 /// Two members, the lower key first.
@@ -261,8 +275,37 @@ impl Desync {
         let live: Vec<(Key, f64)> =
             (self.shown.iter()).filter(|(_, s)| s.back.is_none()).map(|(k, s)| (*k, secs(s.from, r.present))).collect();
         said.status = status(r.me, &live);
-        said.rows = rows(&visible);
+        said.rows = rows(&self.list(&visible, r.present, rate));
         said
+    }
+
+    /// The pairs as the readout lists them: one that goes back and forth between in step and catching up stays as it was
+    /// listed until the other has lasted ([`CATCHING_ROW_S`]).
+    fn list(&mut self, visible: &[&PairView], present: Frame, rate: f64) -> Vec<(PairView, bool)> {
+        let mut listed = BTreeMap::new();
+        let pairs = visible.iter().map(|p| {
+            let reads = match p.state {
+                PairState::InStep { .. } => false,
+                PairState::CatchingUp { .. } => true,
+                // Listed as they are, and what follows is, too.
+                _ => return (**p, false),
+            };
+            let mut l = self.listed.get(&(p.a, p.b)).copied().unwrap_or(Listed { catching: reads, otherwise: None });
+            if reads == l.catching {
+                l.otherwise = None;
+            } else {
+                let since = *l.otherwise.get_or_insert(present);
+                let lasts = if reads { CATCHING_ROW_S } else { STEP_ROW_S };
+                if present.0.saturating_sub(since.0) as f64 >= lasts * rate {
+                    l = Listed { catching: reads, otherwise: None };
+                }
+            }
+            listed.insert((p.a, p.b), l);
+            (**p, l.catching)
+        });
+        let pairs = pairs.collect();
+        self.listed = listed;
+        pairs
     }
 }
 
@@ -379,24 +422,26 @@ pub fn misbehaved(signer: MemberKey) -> String {
 }
 
 /// The lag readout's rows for the pairs this machine sees, in pair order: one per pair that isn't in step (catching
-/// up in the colour of a delay, desynced in red), then how many are in step. At most [`ROWS_MAX`] pairs one by one.
-pub fn rows(visible: &[&PairView]) -> Vec<(String, Tone)> {
+/// up in the colour of a delay, desynced in red), then how many are in step. At most [`ROWS_MAX`] pairs one by one. With each
+/// pair that is in step or catching up, whether it is listed as catching up.
+pub fn rows(visible: &[(PairView, bool)]) -> Vec<(String, Tone)> {
     let pair = |p: &PairView| format!("{}/{}", hex4(p.a), hex4(p.b));
     let mut rows = Vec::new();
     let mut in_step = 0;
     let mut listed = 0;
     let mut more = 0;
-    for p in visible {
+    let catching = |p: &PairView, last: Option<Frame>| {
+        (format!("{} catching up, last in step {}", pair(p), last.map_or("never".into(), at)), Tone::Fair)
+    };
+    for (p, listed_catching) in visible {
         let row = match p.state {
             PairState::Unknown => continue,
-            PairState::InStep { .. } => {
+            PairState::InStep { .. } | PairState::CatchingUp { .. } if !listed_catching => {
                 in_step += 1;
                 continue;
             }
-            PairState::CatchingUp { last_in_step } => (
-                format!("{} catching up, last in step {}", pair(p), last_in_step.map_or("never".into(), at)),
-                Tone::Fair,
-            ),
+            PairState::InStep { at } => catching(p, Some(at)),
+            PairState::CatchingUp { last_in_step } => catching(p, last_in_step),
             PairState::Desynced { since, roots, .. } => {
                 (format!("{} desynced at {} ({}/{}) !", pair(p), since.0, short(roots[0]), short(roots[1])), Tone::Bad)
             }
@@ -698,6 +743,45 @@ mod tests {
         assert_eq!(s.rows, vec![("1a1a/3c3c catching up, last in step 2400".to_string(), Tone::Fair)]);
     }
 
+    /// After a one-way fault a pair went back and forth between the two six times in a second. The readout lists it as
+    /// catching up once that has lasted 2 s, and as in step again once that has lasted 1 s. Red with the row of each
+    /// reading's own state.
+    #[test]
+    fn a_pair_that_goes_back_and_forth_keeps_its_row() {
+        let mut d = Desync::default();
+        let catching = PairView { a: A, b: B, state: PairState::CatchingUp { last_in_step: Some(Frame(2400)) } };
+        // In seconds: how the pair reads, and whether the readout lists it as catching up.
+        let readings: [(u64, bool, bool); 14] = [
+            (0, false, false),
+            (1, true, false),
+            (2, false, false),
+            (3, true, false),
+            (4, true, false),
+            (5, true, true),
+            (6, false, true),
+            (7, true, true),
+            (8, false, true),
+            (9, false, false),
+            (10, true, false),
+            (11, false, false),
+            (12, true, false),
+            (13, false, false),
+        ];
+        for (s, reads, lists) in readings {
+            let p = if reads { catching } else { in_step(A, B, 2400) };
+            let rows = read(&mut d, &[p], A, true, 2400 + 60 * s).rows;
+            let row = if lists {
+                ("1a1a/3c3c catching up, last in step 2400".to_string(), Tone::Fair)
+            } else {
+                ("1 pair in step".to_string(), Tone::Good)
+            };
+            assert_eq!(rows, vec![row], "after {s} s");
+        }
+        // Out of sync shows at once, and so does what follows.
+        assert_eq!(read(&mut d, &[desynced(A, B, 3300)], A, true, 3300).rows[0].1, Tone::Bad);
+        assert_eq!(read(&mut d, &[catching], A, true, 3360).rows[0].1, Tone::Fair);
+    }
+
     #[test]
     fn a_pair_that_goes_away_comes_down_without_a_back_in_sync() {
         // A member left: its pairs are dropped (Sigs::retain_by, once its last signature leaves the window), and nothing
@@ -766,7 +850,7 @@ mod tests {
                 pairs.push(desynced(*a, *b, 2520));
             }
         }
-        let visible: Vec<&PairView> = pairs.iter().collect();
+        let visible: Vec<(PairView, bool)> = pairs.iter().map(|p| (*p, false)).collect();
         let r = rows(&visible);
         assert_eq!(r.len(), ROWS_MAX + 1, "{r:?}");
         assert_eq!(r[ROWS_MAX], ("4 more not in step".to_string(), Tone::Fair));
