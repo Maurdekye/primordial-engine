@@ -2007,8 +2007,8 @@ f 5 6 12 11\nf 6 1 7 12\n";
     /// comes to rest at the same place on both: it is a physics object (the user's ruling).
     fn an_import_falls_on_both(domain: fn(&[MemberKey], pe_world::BlobStore) -> pe_world::World, parent: Option<&str>) {
         use crate::clock::LocalClock;
-        use crate::sim::tests::{Hub, Port, RATE, StillHands, runner};
-        use crate::sim::{Budget, Sim};
+        use crate::sim::Sim;
+        use crate::sim::tests::{Hub, Port, RATE, StillHands, runner, steady};
         use pe_agree::Node;
         use pe_render::present::FrameSlot;
         use pe_seams::agree::{Cut, CutRef};
@@ -2032,7 +2032,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
             let replica =
                 crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
             let slot = Arc::new(FrameSlot::new());
-            let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot, Budget::new(RATE))
+            let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot, steady())
                 .with_local(me, keys.nonce(i, 0), Arc::new(StillHands([3.0 - i as f32, 1.0, 3.0])))
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
                 .with_linked(vec![keys.key(1 - i)]);

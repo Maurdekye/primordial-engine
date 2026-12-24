@@ -282,8 +282,8 @@ the display layer's counters. A row whose system lands in a later milestone is a
 
 Each property is a function of the trace. "Honest" means every node that the scenario did not make faulty.
 
-Since M2 F6, P1-P5 run only over the M0 mock (`mock::LockstepNode`: randsched's M0 form and tests/runner.rs). They
-guard the harness's own machinery, not the live path, which 5.4's properties judge.
+P1 to P5 stand here as they were first written, for final cuts. Their checkers went with the old voting mock
+(2026-12-24): since M2 F6 nothing is final, and 5.4 has the forms that judge every run.
 
 | # | Property | Checked as | Source |
 |---|---|---|---|
@@ -306,8 +306,7 @@ guard the harness's own machinery, not the live path, which 5.4's properties jud
 
 ### 5.2 Defaults
 
-- **Every scenario checks P1-P4 and P6.** P5 is checked when the scenario names an end to its faults. P7 is
-  checked in the long profile. P8-P14 are checked where the scenario asks for them; P14 in every network cell once the display layer exists; P12 wherever a replica is
+- **Every scenario checks P1s-P4s, P6, P15s and P16s** (5.4, `sim::judge_settled`). P7 is checked in the long profile. P8-P14 are checked where the scenario asks for them; P14 in every network cell once the display layer exists; P12 wherever a replica is
   corrupted, and P13 wherever an adversary equivocates.
 - **"Paused frame":** a frame at which a node's local input was not applied at once, or its replica did not step
   while its local clock advanced. In the new design it never happens. The h1 control makes it happen.
@@ -318,7 +317,7 @@ guard the harness's own machinery, not the live path, which 5.4's properties jud
 ### 5.3 Checkers outside the harness
 
 The checkers read a trace format. It is serialized, so WS-app's two-process QUIC run can write one per process.
-The same P1-P4 and P6 then judge the demo's CI run (plan M1), with no second copy of the logic.
+The same properties then judge the demo's CI run (plan M1), with no second copy of the logic.
 
 ### 5.4 Without the vote (M2 F6 H)
 
@@ -414,7 +413,12 @@ either by hand or by corrupting one KvReplica mid-run, and requires the checker 
   - its behaviour, drawn from the adversary kinds;
   - network faults: delay, jitter, loss, duplication, partitions and silences;
   - all of it on random timings.
-- **What it checks:** P1-P6 and P11 on every run, and model conformance on every trace.
+- **What it checks:** P1s-P4s, P6, P15s and P16s on every run, over the lockstep mock and over pe-agree
+  (`tests/randsched.rs`, 120 seeds each). A silence drops what a member sent for good, which a real link doesn't, so a
+  run may stop settling and isn't judged on progress. So that a budget can't pass by comparing nothing, 9 runs in 10
+  must hold a signed root of a changed world to the replay. Measured: 117 of 120 over the mock and 118 over pe-agree,
+  113 of each also after the last input [V]. The Byzantine shapes, GST and model conformance below aren't
+  built.
 - **Seed budgets:** the old suite ran 12 seeds (`scripts/run_session_sim.sh:94`). The 120-seed runs for each
   switched-off fix exist only as evidence written into `INVARIANTS.md`; no script ran them [V]. Here the deep
   profile is a script that the gate's tier 2 runs.
@@ -594,6 +598,9 @@ The old schedule (`probe-twosilent5-kick.toml`):
 frames and the undecided kick can pass as soon as pe-agree never pauses. I register the first two bullets for M1,
 if WS-agree's M1 scope says play never pauses, and the variants for M3 [I].
 
+**Built (M2 F6):** `tests/probe_twosilent5.rs` has the first bullet over pe-agree: members 1-3 step every frame beside two
+silent ones. Without a vote a kick needs no quorum, so instead of staying undecided the kicks let the settled frame go on.
+
 ### 9.4 Pending tests
 
 A test written before the code it tests exists is registered in `pending.rs`. Its entry names the milestone it
@@ -604,6 +611,9 @@ waits for, and **the property id it is expected to fail with** (P3, P8 and so on
 - If one passes, the gate says so, and the test moves out of the register in the same landing.
 - So a pending test can neither rot unnoticed nor pass unnoticed.
 - `#[ignore]` is not used for this.
+
+The register is empty since 2026-12-24: the last two, capture-close and twosilent5, failed only against the lockstep mock,
+and pass over pe-agree as tests of their own.
 
 ## 10. What I need from the seams, and what was agreed
 

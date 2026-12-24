@@ -340,10 +340,9 @@ the MCP thread's handlers read them (@coordinator-opus).
   reason. Edits are never paced. The queue's wake wakes the simulation thread (step 7).
 - **What else `ApiWorld` answers:**
   - `draft_for`: the member's chain id and next seq, as step 2 last left them.
-  - `edit(entry)`: an index of the edit entries the views' change records name, each decoded once and kept as long
-    as pe-api's `ChangeLog` holds the entry, oldest dropped first, up to 10,000 entries (`changes::CAPACITY`) and 64
-    MiB of payloads [I]. `history`, `revert` and `watch` read it; past either cap, history describes an older change
-    without its contents (@api-eng's M1, @design-reviewer's Low 2).
+  - `edit(entry)`: an index of the edit entries the views' change records name, each decoded once and kept, oldest
+    dropped first, up to 10,000 entries (`changes::CAPACITY`) and 64 MiB of payloads [I]. `history`,
+    `revert` and `watch` read it; past either cap, history describes an older change without its contents (@api-eng's M1, @design-reviewer's Low 2).
   - `put_blobs`: into the machine's blob store, which every world and snapshot on the machine shares.
   - `member_name`: the name a player goes by, as the pages show it (crate::player_name), else a short form of the key.
   - `head_of`: none in M1, which has no head object, so `"me"` is refused by name. That also leaves the rule that
@@ -1331,6 +1330,26 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
     reads "Press again to quit" or "Press again to join"; only a second press of the same button within 10 s does it.
     Any other button, closing the menu or the 10 s take the question back. Join's first press says that VR goes off
     for a few seconds and comes back in the other session.
+  - **Who may lose touch** (`crate::unlinked`): while somebody here could lose the others if this player leaves, the first
+    press of everything that leaves a domain also names them: Quit, Restart, New session, Leave this domain, Disconnect,
+    opening another world, and a Join, from Kin too. It only informs: the second press always leaves.
+    - **Five signs, and each counts:** a player reports that their world lacks a part; this game passes one player's messages
+      on to another, because the two don't hear each other; this player has just come back from a dropout in which every
+      link was gone, and nobody here has yet what they did meanwhile; somebody is cut off, and only this player knows
+      both them and somebody who came in since; or somebody is still loading the domain, and nobody else here has all of it.
+    - **Somebody still loading** would have to leave the domain with this player, so the question says that: "Sam is still
+      loading the domain, and only you have all of it. If you leave now, Sam can't stay in it."
+    - **Messages passed on count by pairs.** After 5 s for two who haven't been connected yet since one of them came in or lost
+      their link to this game, after 60 s for two who have. They count as connected once nothing was passed on between
+      them for 20 s. Between two who are well connected, messages are passed on for up to about 11 s now and then. They don't
+      count while somebody else here is connected with both, who would pass the messages on instead.
+    - **Somebody cut off** is named from 10 s after they are said to have dropped, for 10 minutes, if this player was linked with
+      them. The end is a choice: they can still come back later, but a question that stands all evening is no longer read. No
+      other sign counts for them meanwhile.
+    - The pairs are looked at four times a second.
+    - It is what one game sees, and nothing is agreed on.
+  - **Somebody who dropped** isn't also said to be out of sync, and their world can't be taken (`crate::desync`): nobody could
+    act on it, and after a crash it would stand for the rest of the session. If they come back and still differ, it is told.
   - **Every action is logged:** each button pressed, with what it said, and the menu opened or closed, as `menu: …`
     lines in the run's log.
 - **The code exchange** (invite-only, the user's ruling): the opener does everything in VR: Invite a
@@ -1653,7 +1672,7 @@ so.
   has Quieter, Louder (10 % steps, 0 to 200 %) and Mute, written to `voice.player.<member key>.volume` and `.muted`;
   the row shows the value, and a muted row is greyed. A player keeps their button ids for the page's life, so a press
   names the player who was shown. The list is read only while Kin shows.
-- **Configuration** lists Display, Sound, System, Debug views and Leave and Quit on the left.
+- **Configuration** lists Display, Sound, System, Network, Debug views and Leave and Quit on the left.
   The fallback without launch settings lists Voice, Debug views and Leave and Quit.
   Sound has Voices quieter and Voices louder
   (`voice.volume`, 10 % steps) with the current value. Debug views holds the lag readout, group tint, debug markers,
@@ -1728,7 +1747,7 @@ no rule picks a winner between two machines.
     Agree on one; only that player takes." A refused asker is not a taker: its row keeps Take their world.
   - The end of a take, once those taken from are back in step (others may still be split): "You took player 1a2b's
     world." (a press names only the member pressed), "This machine took player 1a2b's world." (nobody pressed; it
-    names those pe-diverge asked, its `took_from`), and on the other side
+    names the one whose world it was, of those pe-diverge asked: its `took_from`), and on the other side
     "Player 1a2b took your world.", before 4's "Back in sync…".
   - A held press pe-diverge turns down (the episode moved on within the last reading): "Nothing to take now: the
     worlds' state changed."
@@ -1857,6 +1876,29 @@ new menu (@astra-63's) draws them.
   (@ticket:primordial-engine/shapes-in-the-browse-list-browsed-domains-carry-a).
 - **Everything is read here:** this machine's own replica, its saved home, or a list already fetched. Nothing asks
   another machine, and nothing assumes a host or a shared now.
+
+### 4.1h A session without an admin ends (guest rights, piece 6)
+
+"The session cannot exist without admins" [the user, 2026-11-30]. There is no host and no shared clock, so no entry says that it
+ends: each player's own game decides it for them (`last_admin.rs`, `Sim::watch_admins`), and an admin's own game never does.
+
+| | What happens | What the player reads |
+|---|---|---|
+| The last admin leaves | over at once, when the leaving is settled and no admin is in the settled world; at the latest after as long as the countdown takes, since a player who crashed can hold settling up | at home: "Water Court closed: Ana, its last admin, left." |
+| The last admin drops out | after 3 s without a word a countdown, reckoned from the last word of any admin; then over | "No admin is here. This domain closes in 27 seconds unless one comes back." At home: "Water Court closed because no admin was left." |
+| Nobody at all is reached | nothing: the player goes on, as it may be their own connection | after as long as the countdown would take: "You've lost touch with everyone. You can go on here, but what you do is lost if no admin comes back." |
+
+- **How long** the countdown is belongs to the domain: `GovTable::stays_open` in the agreed table of roles, 30 s at first, from 5 s to an
+  hour, changed by any admin (`SetMatrix::StaysOpen`; the user's setting).
+- **An admin who comes back** ends it as soon as their admission or return has taken effect, before their world is complete.
+- **Whoever was alone** gets the whole countdown from when somebody else is reached who isn't an admin either. So does whoever's game stood
+  still for 3 s or more.
+- **The last guest goes home too.** Each one's countdown ends a moment apart, so somebody hears the others say goodbye and is by
+  themselves then. A goodbye as the last word that came shows that their own connection works, and the countdown goes on [@design-reviewer].
+- **"Reached"** goes by anything signed by that player that arrived within the last 3 s, also through others.
+- **When it's over** the game says goodbye as for any leaving, and the player is taken to a session of their own, their home.
+- Tests: `last_admin.rs`; `the_session_ends_for_guests_when_the_last_admin_leaves`,
+  `the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out`, `one_admin_is_enough_to_keep_a_session_open` (sim.rs, release).
 
 ### 4.2 The spawn panel (friend test, S4)
 
@@ -2217,7 +2259,21 @@ list. References to the Sessions page below refer to this atlas.
   A faint dot means a confirmed no. The plain diamond confirms membership alone. The bar requires an
   explicit read-only status. Here marks the player's location.
   The list includes the local home (also the inventory), the current domain and background connections. It shows
-  Connecting until a background world arrives. Friendship and read-only membership still need explicit data.
+  Connecting until a background world arrives. Remembered domains stay listed even while offline.
+  Each session on the right has its own line. A friend's report of a local session adds the star to that
+  session instead of duplicating it. Other live sessions offer Join (ask twice), Connect and Browse as their
+  cards allow. Confirmations bind the domain, verification state, line, answering player, address and tag.
+  The star reports discovery through the domain's people or previous players, as defined below.
+  A friend's new domain appears by name. An unfamiliar card claiming a remembered id or the home's
+  name stays separate and says Unverified. Only the local home has Inventory and the saved mark.
+  A different session of the home reported by one of its people names the player who reported it.
+  A connecting line says Connecting until a matching local id and line can identify it. A match on a new
+  domain folds the card into the connected entry even before the next browser poll.
+  Duplicate names show the age of the last visit where available, with numbers to break ties. Sessions
+  name the player who reported them, with a short line code for multiple sessions from the same player.
+  Forget on an offline unsaved visit takes two presses within ten seconds. The poller writes the change.
+  This removes the visit from the directory and leaves files, favourites and recent players intact.
+  Opening or merging timelines and read-only membership need separate support.
   A favourite address alone establishes no domain identity, and browsing without joining is not a read-only join.
 - New session keeps its existing restart meaning. A player visiting a domain can Leave this domain. Cancel and
   recovery controls stay available when browsing another pane.
@@ -2302,6 +2358,8 @@ list. References to the Sessions page below refer to this atlas.
   - **Kin, a player, Rights:** the role, a switch for each right for this player alone, and **Always here** in a saved domain.
   - **Domains, Access, Who joins as what:** a role for each of the four rows; **Roles:** the domain's roles in their order, each
     with its rights. Who isn't an admin sees all of it greyed.
+  - **Domains, Access, Stays open without an admin:** 30 s, 2 min, 10 min or 1 hour (4.1h); a time set some other way is shown,
+    and none of the four is marked [V: `how_long_it_stays_open_without_an_admin_is_a_row_of_access`].
   - **What a player reads by themselves** (`crate::role_news`): their role on coming in, and when it or its rights change.
 - **Asking** (`crate::asking`): under Access a guest reads what they may do, with **Ask** beside what they may not. It goes as a
   message to every game here; the admins read it in Kin with **Allow** and **No**. One request at a time for each player, and
@@ -2347,12 +2405,43 @@ list. References to the Sessions page below refer to this atlas.
     lost and asked for again, and a copy would win meanwhile. A favourite whose own address answers nobody shows the domain
     its player has open where they are connected, and says that domain's name.
   - **Console:** `online`, and `online on|off` for that setting.
+- **Messages between friends** (the user, 2026-12-22: "Yes, messages after the keyboard"; `crate::messages`,
+  `crate::talk_page`): short texts of at most 160 characters, from a person's page in Kin, typed with the window's or the
+  in-game keyboard.
+  - **Who may write:** adding someone lets them write to this player, not the other way round. So a game takes and
+    confirms only what players on its own list wrote, and writes only to those who added its player.
+  - **On the line** they are part of what a game says over the standing connection anyway, of which only the newest
+    matters: the messages the other hasn't confirmed, the oldest first, and which it received last. So none is lost or
+    doubled when a statement is replaced or the link drops. They stand among the cards as a record no card looks like, so
+    a build without messages passes over it. At most 4 KB for each person; if it gets tight, cards are left out.
+  - **Numbers** run in a series with a random name, kept with them. A game that forgot its numbers starts another, which
+    the other side takes from its beginning. A confirmation names the series it is about.
+  - **A data folder from a backup,** or one that two PCs write from, gives a number out twice. So each message has a random
+    mark, and a confirmation names the last number with its mark. If it isn't the one this game gave that number, the game
+    starts another series. Whoever is told a number they have under another mark takes nothing until then. A message that
+    comes again is known by its mark. The last four series of each person are remembered.
+  - **Written before it counts:** what is said comes from the disk, so nothing is confirmed that a crash could take.
+  - **While the other is away,** messages wait on the sender's PC, at most 20 for each person. They can be taken back
+    until they went out once. If the other takes the sender off their list, what waits doesn't go out: a game sends
+    nothing on a new link before it has heard the other's word on it.
+  - **Kept:** `messages/<key>.json` beside the friends list, the last 200 with each person, not encrypted, on Unix for its
+    owner alone. A file that can't be read is left as it is, and nothing is taken from that person meanwhile. Deleting
+    them deletes them on this machine only, and what still waits isn't sent any more.
+  - **Told quietly:** Kin counts the new ones, the dial marks it, and a line says who wrote, at most once a minute for each
+    person. What they wrote is only on their page, since others may see this player's screen. Nobody is told whether
+    something was read.
+  - **Neither the texts nor names are in any log,** and pe-api doesn't give them to agents.
 - **Asking the router** (the user, 2026-12-22: "Ask the router to open a port", "Yes, on by default";
   @ticket:primordial-engine/symmetric-player-to-player-connections-one-stand; `crate::router`): the game asks this home's
   router to open its one port, so that friends reach this player without anyone setting up the router (transport.md 6.13).
   - **When:** while the run holds the set port, "Ask my router to open the port" (`net.ask_router`, on by default) is on, and
     so is "Let other players find me"; never in a `--headless` run, which has no player. Either one off, or quitting, closes
     it. A refusal, or no answer, is asked again after 15 minutes. Only one line on the settings page says how it went; it never interrupts.
+  - **Network under Configuration** shows both switches, even without voice. Turning off "Let other players find me"
+    greys out the router switch and shows it as off. Turning discovery back on restores the router preference.
+    With discovery off, friends cannot see each other online. An open domain can still be found at its address.
+    The router status appears below the switches, wrapping to fit. It reads "Off" when either switch is off or
+    the router service is absent. The outside address stays on this page, out of messages and logs.
   - **What the line says** (`router::State::line`): "Your router says it opened the port", with the address to give to
     others; that another router stands behind it, so it may not help; that it refused; or that it doesn't take such
     requests. It doesn't say that it works, since only someone who gets in proves that.
@@ -2675,9 +2764,10 @@ signature frames …", or the first signature frame whose root differs, or why i
 - B: `pe-app --join <invite> --advertise <B's address>:4433`. It prints its reply code for A, then joins.
 
 **How a player's run starts** (crate::launch; the user, 2026-12-22: "All five in v0.3.0"). A player's run is one without
-`--headless` or `--alone`. Configuration lists Display, Sound and System on the left. The right panel
-shows the selected controls. Display carries the restart and the runtime choice, Sound both the game and voice
-levels, and System the log folder and agent access. The access explanation wraps beside the switch.
+`--headless` or `--alone`. Configuration lists Display, Sound, System and Network on the left.
+The right panel shows the selected controls. Display carries the restart and the runtime choice, Sound both the
+game and voice levels, System the log folder and agent access, and Network the discovery and router switches.
+The access explanation wraps beside the switch.
 - **Display:** it opens VR if a headset is ready, else the window; `--window` goes to the window at once. The menu's
   Restart ends the run and starts it on the other display (`Relaunch::Display`), asking first.
 - **The VR program** (`vr.runtime`, an OpenXR manifest; empty is the PC's own default). The menu lists the runtimes that

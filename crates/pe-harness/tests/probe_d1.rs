@@ -141,11 +141,11 @@ fn check(variant: Variant, dissem: Dissem) -> Vec<Violation> {
     let seq = trace_seq(&k2.id());
     let mut verdicts = BTreeMap::new();
     for x in &r.trace.records {
-        if let Ev::Voided { entry, by, reason } = x.ev
+        if let Ev::Voided { entry, reason } = x.ev
             && entry.seq == seq
             && HONEST.contains(&x.node)
         {
-            verdicts.insert(x.node, (by, reason));
+            verdicts.insert(x.node, reason);
         }
     }
     for n in HONEST {
@@ -160,7 +160,7 @@ fn check(variant: Variant, dissem: Dissem) -> Vec<Violation> {
         let v = verdicts.get(&n);
         match variant {
             Variant::Main | Variant::Early => {
-                if v.is_none_or(|&(_, reason)| reason != VoidReason::BackStamped as u16) {
+                if v.is_none_or(|&reason| reason != VoidReason::BackStamped as u16) {
                     expect(&mut vs, n, format!("k+2 not voided as back-stamped: {v:?}"));
                 }
             }

@@ -29,6 +29,8 @@ const RESET: u32 = BASE + 3;
 const DROP: u32 = BASE + 4;
 /// Kept only until the domain closes (+ 0), or for good (+ 1).
 const SAVED: u32 = BASE + 6;
+/// How long the domain stays open without an admin, one id for each of [`STAYS`]. The row is on Access itself.
+const STAYS_OPEN: u32 = BASE + 8;
 /// A right off (+ 0) or on (+ 1), two ids for each of [`RIGHTS`].
 const RIGHT: u32 = BASE + 0x10;
 /// Asks the admins for a right, one id for each of [`RIGHTS`].
@@ -55,6 +57,9 @@ pub const RIGHTS: [(u32, &str); 5] = [
     (perm::ADMIT, "Let their friends in"),
     (perm::AGENT, "Build with assistants"),
 ];
+
+/// The choices for how long a domain stays open without an admin, in seconds. The console and assistants can set others.
+const STAYS: [u16; 4] = [30, 120, 600, 3_600];
 
 /// Why a change is greyed for somebody who isn't an admin.
 pub const ADMINS_ONLY: &str = "Only admins can change this.";
@@ -497,6 +502,28 @@ fn why_not(w: Why) -> Option<&'static str> {
 pub fn joins_as(t: &GovTable) -> String {
     let of = |row| t.roles().iter().find(|r| r.id == t.cell(row)).map(name).unwrap_or_default();
     format!("Friends of an admin: {}. Anyone else: {}", of(Row::FriendOfAdmin), of(Row::Stranger))
+}
+
+/// How long the domain stays open without an admin: the row on Access. `may`: whether this player can change it now.
+pub fn stays_open(t: &GovTable, may: bool) -> Line {
+    let now = t.stays_open();
+    let buttons = (STAYS_OPEN..).zip(STAYS).map(|(id, s)| picked(id, &span(s), s == now, may));
+    let text = format!("Stays open without an admin: {}", span(now));
+    line(&text, "If the last admin leaves, it closes at once", buttons)
+}
+
+/// What a press of `id` on that row changes; `None` for any other.
+pub fn stays_open_pressed(id: u32) -> Option<Change> {
+    let secs = *STAYS.get(id.checked_sub(STAYS_OPEN)? as usize)?;
+    Some(Change::Rules(SetMatrix::StaysOpen { secs }))
+}
+
+fn span(secs: u16) -> String {
+    match secs {
+        3_600 => "1 hour".into(),
+        s if s >= 60 && s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{s} s"),
+    }
 }
 
 /// A line of the matrix.

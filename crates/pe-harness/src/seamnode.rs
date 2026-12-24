@@ -175,7 +175,7 @@ impl NodeReplica for KvSeamReplica {
         KvSeamReplica::set_sig_interval(self, interval);
     }
     fn log_ops(&self, entry: &SignedEntry) -> Vec<Op> {
-        crate::mock::decode(&entry.entry.payload).map(|(_, _, ops)| ops).unwrap_or_default()
+        crate::codec::decode(&entry.entry.payload).map(|(_, _, ops)| ops).unwrap_or_default()
     }
 }
 
@@ -382,7 +382,7 @@ impl<R: NodeReplica> SeamNode<pe_agree::Node, R> {
 }
 
 /// The index in `keys` of node `id`, the `id`-th member in key order (from 1).
-fn key_index(keys: &TestKeys, id: NodeId) -> usize {
+pub fn key_index(keys: &TestKeys, id: NodeId) -> usize {
     let sorted = keys.sorted_keys();
     let key = sorted[(id as usize).saturating_sub(1)];
     (0..keys.len()).find(|&j| keys.key(j) == key).unwrap_or(0)
@@ -895,7 +895,6 @@ impl<A: Agreement, R: NodeReplica> SeamNode<A, R> {
                     }
                     self.events.push(Ev::Voided {
                         entry: TraceEntry { author: node_of(&self.keys, &author), seq: trace_seq(&entry) },
-                        by: None,
                         reason: reason as u16,
                     });
                 }

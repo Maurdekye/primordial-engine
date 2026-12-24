@@ -173,6 +173,13 @@ impl Names {
         self.script_of.get(&c).copied()
     }
 
+    /// Whether `c` of `obj` is off by itself: switched off, or its script's tag is, since then the object doesn't have that
+    /// script (world-model.md 3.2c).
+    pub fn off_alone(&self, snap: &WorldSnapshot, obj: pe_core::ObjectId, c: ComponentId) -> bool {
+        let tag = self.script_of(c).and_then(|a| self.tags.get(&a));
+        [Some(&c), tag].into_iter().flatten().any(|c| pe_world::switch::alone_off(snap.store(), obj, *c))
+    }
+
     /// `c`'s bare name, if visible.
     pub fn bare(&self, c: ComponentId) -> Option<&str> {
         self.name_of.get(&c).map(String::as_str)

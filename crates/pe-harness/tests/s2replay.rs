@@ -61,10 +61,10 @@ fn both_replays(sc: &Scenario, n: u32, t: &Template, objects: &[u128]) -> (usize
     let s2 = s2replay::replay_frames(fresh, &reference, &frames, |r, f, s| r.root_at(f, s));
     let ids: Vec<NodeId> = (1..=n).collect();
     let kv = replay(KvReplica::new(&ids, t, objects), &reference_log(&r));
-    let s2_frames: BTreeSet<u64> = s2.keys().map(|k| k.1).collect();
+    let s2_frames: BTreeSet<u64> = s2.keys().copied().collect();
     assert_eq!(s2_frames, frames, "the S2 replay has a root at every signed frame");
-    for (k, root) in &s2 {
-        assert_eq!(kv.get(k), Some(root), "frame {}: S2 replay and the key-value oracle differ", k.1);
+    for (f, root) in &s2 {
+        assert_eq!(kv.get(f), Some(root), "frame {f}: S2 replay and the key-value oracle differ");
     }
     (s2.len(), reference.entries.len())
 }

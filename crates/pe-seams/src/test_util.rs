@@ -252,7 +252,8 @@ fn gov_action(
             let relation = if rnd(2) == 0 { Relation::Friend } else { Relation::Confidant };
             GovReport { key, relation, gives: rnd(2) == 0 }.encode()
         }
-        _ => match rnd(8) {
+        _ => match rnd(9) {
+            8 => SetMatrix::StaysOpen { secs: 4 + rnd(60) as u16 },
             0 => SetMatrix::Rights { role: role(rnd), rights: rnd(32) as u32 },
             1 => SetMatrix::Place { role: role(rnd), place: rnd(4) as u8 },
             2 => SetMatrix::Drop { role: role(rnd) },
