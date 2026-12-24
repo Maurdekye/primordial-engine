@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/domains.rs b/crates/pe-app/src/domains.rs
+index 7ccf165ea446579df298344c6744e4fd0b14c462..5842ee74904607cbaf4339ea1137febb769be123 100644
+--- a/crates/pe-app/src/domains.rs
++++ b/crates/pe-app/src/domains.rs
+@@ -313,7 +313,7 @@ impl Domains {
+     /// saved and has no people goes (nothing could ask for it), else the oldest. Whether anything changed.
+     pub fn admitted(&mut self, id: DomainId, label: &str, line: Option<[u8; 32]>, saved: bool, now_unix: u64) -> bool {
+         // Not from the save here: it may be anybody's copy.
+-        if !saved && self.get(&id).is_some_and(|d| d.saved) {
++        if !saved && self.get(&id).is_some_and(|d| d.saved && d.id != id) {
+             return false;
+         }
+         let label = bounded(label, MAX_LABEL);

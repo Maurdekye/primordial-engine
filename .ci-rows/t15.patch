@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/domains.rs b/crates/pe-app/src/domains.rs
+index 7ccf165ea446579df298344c6744e4fd0b14c462..e4ab922d0d9c75f0cdf57c7baff168f6aa8fbcb9 100644
+--- a/crates/pe-app/src/domains.rs
++++ b/crates/pe-app/src/domains.rs
+@@ -519,7 +519,7 @@ impl Kept {
+         }
+         match &self.store {
+             Some(s) => s.lock().unwrap_or_else(|e| e.into_inner()).note(id, key, addrs, how, now_unix),
+-            None if self.early.counts(id, how) => {
++            None => {
+                 self.early.note(id, key, addrs, now_unix);
+             }
+             None => {}

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/domains.rs b/crates/pe-app/src/domains.rs
+index 7ccf165ea446579df298344c6744e4fd0b14c462..97aefb3ee6ab806209985a75ffbf28f5eb68ddd3 100644
+--- a/crates/pe-app/src/domains.rs
++++ b/crates/pe-app/src/domains.rs
+@@ -388,7 +388,7 @@ impl Domains {
+     /// Whether what a session of `id` says of who is in it counts here, `how` being how this machine came into it: for a
+     /// domain saved here only if it was opened from that save. An id is a claim that anyone who has seen a card can copy.
+     fn counts(&self, id: &DomainId, how: How) -> bool {
+-        how == How::Saved || self.get(id).is_none_or(|d| !d.saved)
++        how == How::Saved || self.get(id).is_none_or(|d| !d.saved || d.saved)
+     }
+ 
+     /// Whether `key` is one of `id`'s people: the only signer whose card may stand for a session of that remembered

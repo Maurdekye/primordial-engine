@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index bd3b1204f03c0c7c688892b5c42e76e524590c66..7e1c43a65bd47bdb18c07f7f1db904bdcab500f3 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -2930,7 +2930,6 @@ impl NetHook for MemberHook {
+                 self.up.insert(*peer);
+                 (self.apart, self.apart_told) = Default::default();
+                 self.unanswered.remove(peer);
+-                self.tell_friends([*peer]);
+                 if let Some(i) = &mut self.inviter {
+                     i.on_link_up(*peer);
+                 }

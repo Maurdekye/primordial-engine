@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router.rs b/crates/pe-app/src/router.rs
+index 582058addb34922dbdb679bfff10490ce6579080..11151b64b3982deceb18d6dbd39784fef18e347d 100644
+--- a/crates/pe-app/src/router.rs
++++ b/crates/pe-app/src/router.rs
+@@ -335,7 +335,7 @@ impl Run {
+         let Some(o) = self.open.take() else { return };
+         if way.is_some_and(|(router, _)| router == o.ask.router) {
+             let gone = wire::close(&o.ask, &o.opening, Limit { until: Instant::now() + T_CLOSE, stop: None });
+-            if gone && o.opening.ours {
++            if (gone || o.opening.ours) && o.opening.ours {
+                 self.notes.gone((o.ask.router, o.ask.here, o.opening.outside_port));
+             }
+         }

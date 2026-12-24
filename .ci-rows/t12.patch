@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 603c34e809a141a5ba2ceb97c0ca91019d46bf76..840d0c4daa06cf9047bbec39a6af228ed2f27669 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -3027,7 +3027,7 @@ fn back_home(kept: &Kept, view: &Mutex<View>, away: &mut Vec<(u32, Running)>) ->
+             );
+             // The menu lists it no longer: the fresh one opens before the manager lists the connected domains again.
+             kept.away_worlds.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.id != id);
+-            set_view(view, |v| v.connected.retain(|c| c.id != id));
++            set_view(view, |v| v.connected.retain(|_| true));
+             disconnect(home, &AtomicBool::new(true));
+             None
+         }

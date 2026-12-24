@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sessions_page.rs b/crates/pe-app/src/sessions_page.rs
+index 57100fdd0eea4ad331058ff8c433540b098d6589..f978c8c241fa740f8d159bc0389edad86d2d8c51 100644
+--- a/crates/pe-app/src/sessions_page.rs
++++ b/crates/pe-app/src/sessions_page.rs
+@@ -491,7 +491,7 @@ impl SessionsPage {
+             Some(l) if ctx.here_line == Some(l) => [off(join.id, "You're here"), off(connect.id, "Connect")],
+             Some(l) => match self.connected.iter().find(|(_, c)| c.line.is_some_and(|x| x.0.0 == l)) {
+                 Some((i, c)) => {
+-                    let label = if c.ready { "Connected" } else { "Connecting" };
++                    let label = if c.ready { "Connected" } else { "Connected" };
+                     [Self::enter_button(*i, c, ctx), off(connect.id, label)]
+                 }
+                 None => [join, connect],

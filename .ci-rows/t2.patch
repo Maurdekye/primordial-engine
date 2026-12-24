@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router/wire.rs b/crates/pe-app/src/router/wire.rs
+index 60cd8ef4fcf08bbd981f7e720ca948b2c9b146ab..2a75e835490b8575f3674a54bba2890d7f920605 100644
+--- a/crates/pe-app/src/router/wire.rs
++++ b/crates/pe-app/src/router/wire.rs
+@@ -521,7 +521,7 @@ fn add(ask: &Ask, s: &Service, want: u16, mine: &mut Mine, limit: Limit) -> Resu
+         };
+         let (mut r, mut lasts) = (map(LEASE), Some(LEASE));
+         if matches!(r, Err(Fault::Code(ONLY_LASTING | INVALID))) {
+-            (mine.lasting)(port, true);
++            (mine.lasting)(port, false);
+             (r, lasts) = (map(Duration::ZERO), None);
+             if was.is_none() && matches!(r, Err(Fault::Code(_))) {
+                 (mine.lasting)(port, false);

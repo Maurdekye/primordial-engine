@@ -17,12 +17,50 @@ use std::fmt::Display;
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::faces::{FaceImage, FaceSource, Has, ImageKey, ImageSource, fitted};
 use crate::gpu::{AdapterChoice, GpuContext};
 use crate::scene::{RenderSettings, Renderer};
 
 static ONE_DEVICE: Mutex<()> = Mutex::new(());
+
+/// One image for every face, which a test can change, or take away.
+pub struct OneImage(Mutex<(u64, Option<Arc<FaceImage>>)>);
+
+impl OneImage {
+    pub fn new(image: FaceImage) -> OneImage {
+        OneImage(Mutex::new((1, Some(Arc::new(image)))))
+    }
+
+    pub fn set(&self, image: Option<FaceImage>) {
+        let mut now = self.0.lock().expect("no test failed holding it");
+        *now = (now.0 + 1, image.map(Arc::new));
+    }
+
+    fn now(&self) -> (u64, Option<Arc<FaceImage>>) {
+        self.0.lock().expect("no test failed holding it").clone()
+    }
+}
+
+impl ImageSource for OneImage {
+    fn image(&self, _: &ImageKey, side: u32, has: Option<Has>) -> Option<(u64, Arc<FaceImage>)> {
+        let (version, image) = self.now();
+        let image = image?;
+        let had = has.is_some_and(|h| h.version == version && h.side >= fitted(image.side(), side));
+        (!had).then_some((version, image))
+    }
+}
+
+impl FaceSource for OneImage {
+    fn face(&self, face: &pe_seams::Face) -> Option<ImageKey> {
+        self.now().1.map(|_| ImageKey::File(*face.shows.file()))
+    }
+
+    fn average(&self, _: &pe_seams::Face) -> Option<[f32; 3]> {
+        self.now().1?.average()
+    }
+}
 
 thread_local! {
     /// This thread holds [`ONE_DEVICE`]: taking it again would wait on itself forever.

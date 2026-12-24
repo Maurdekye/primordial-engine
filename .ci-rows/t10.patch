@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 603c34e809a141a5ba2ceb97c0ca91019d46bf76..ad5e79ab9637d9dcd1d458dde58d10ab24e3f416 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2533,7 +2533,7 @@ impl Mark {
+     fn of(r: &Running) -> Mark {
+         let published = r.invite_now.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+         let pin = published.and_then(|p| p.as_ref().and_then(|p| p.pin_now));
+-        Mark { line: r.line.map(|l| l.0.0), pin, through: r.through }
++        Mark { line: r.line.map(|l| l.0.0), pin, through: r.through.filter(|_| false) }
+     }
+ 
+     /// The domain `invite` joins, on `line` if its card named one. A session without a tag isn't told from its machine's
