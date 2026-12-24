@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use glam::Vec3;
 
-use crate::mesh::FlatMesh;
+use crate::mesh::{DrawnMesh, FlatMesh};
 
 /// A flat model isn't made simpler than this many triangles.
 const FEW: usize = 24;
@@ -71,10 +71,21 @@ pub(crate) fn flat_triangles(m: &FlatMesh) -> Vec<Triangle> {
         .collect()
 }
 
+/// A drawn model's triangles, each facing the way its corners do on average.
+pub(crate) fn drawn_triangles(m: &DrawnMesh) -> Vec<Triangle> {
+    let triangle = |t: &[u32; 3]| {
+        let at = t.map(|k| Vec3::from(m.positions[k as usize]));
+        let normal = t.iter().map(|k| Vec3::from(m.normals[*k as usize])).sum::<Vec3>();
+        let normal = normal.normalize_or((at[1] - at[0]).cross(at[2] - at[0]).normalize_or(Vec3::Y));
+        Triangle { at, normal, look: [0.0; 8] }
+    };
+    m.triangles.iter().map(triangle).collect()
+}
+
 /// Simpler versions of a model, each with how far its corners were moved at most along an axis, as a part of the
 /// model's radius: the finest first. None for a model that has few triangles already.
-pub(crate) fn versions(m: &FlatMesh) -> Vec<(f32, FlatMesh)> {
-    let all = flat_triangles(m);
+pub(crate) fn versions(all: &[Triangle]) -> Vec<(f32, FlatMesh)> {
+    let radius = all.iter().flat_map(|t| t.at).fold(0f32, |r, p| r.max(p.length()));
     let mut out = Vec::new();
     let mut last = all.len();
     for steps in STEPS {
@@ -82,7 +93,7 @@ pub(crate) fn versions(m: &FlatMesh) -> Vec<(f32, FlatMesh)> {
             break;
         }
         // From the whole model each time, or the moves would add up.
-        let made = snapped(all.iter().copied(), 2.0 * m.radius / steps);
+        let made = snapped(all.iter().copied(), 2.0 * radius / steps);
         if made.is_empty() {
             break;
         }
@@ -237,7 +248,8 @@ mod tests {
     #[test]
     fn a_model_has_simpler_versions() {
         let m = ball(100);
-        let v = versions(&m);
+        let all = flat_triangles(&m);
+        let v = versions(&all);
         assert!(v.len() >= 3, "{}", v.len());
         let mut last = m.positions.len();
         for (moved, s) in &v {
@@ -250,8 +262,8 @@ mod tests {
             }
         }
         assert!(last * 30 < m.positions.len(), "{} of {} triangles are left", last / 3, m.positions.len() / 3);
-        assert_eq!(versions(&m), v, "not the same each time");
-        assert!(versions(&ball(3)).is_empty(), "a model of a few triangles stays as it is");
+        assert_eq!(versions(&all), v, "not the same each time");
+        assert!(versions(&flat_triangles(&ball(3))).is_empty(), "a model of a few triangles stays as it is");
     }
 
     #[test]

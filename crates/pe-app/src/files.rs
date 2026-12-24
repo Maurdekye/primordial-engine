@@ -113,15 +113,22 @@ pub fn safe_name(suggested: &str) -> String {
         end -= 1;
     }
     let stem = stem[..end].trim_end_matches(['.', ' ']);
-    // `CON.txt` is the console on Windows, whatever its extension.
-    let base = stem.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let numbered = |p: &str| base.strip_prefix(p).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit());
-    let device = ["CON", "PRN", "AUX", "NUL"].contains(&base.as_str()) || numbered("COM") || numbered("LPT");
-    match (stem.is_empty(), device) {
+    match (stem.is_empty(), is_device(stem)) {
         (true, _) => format!("file{ext}"),
         (_, true) => format!("_{stem}{ext}"),
         _ => format!("{stem}{ext}"),
     }
+}
+
+/// Whether Windows may take a file's name for a device's: `CON.txt` is the console, whatever its extension. It reads a
+/// raised 1, 2 or 3 as the digit.
+pub fn is_device(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = |p: &str| {
+        base.strip_prefix(p)
+            .is_some_and(|n| matches!(n, "¹" | "²" | "³") || n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+    };
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&base.as_str()) || numbered("COM") || numbered("LPT")
 }
 
 /// Makes a new file in `folder` for a copy out, under `suggested`'s [`safe_name`] or the next free one, and says
@@ -184,6 +191,8 @@ mod tests {
             ("CON", "_CON"),
             ("nul.txt", "_nul.txt"),
             ("com1.tar.gz", "_com1.tar.gz"),
+            ("lpt².txt", "_lpt².txt"),
+            ("conout$", "_conout$"),
             ("comet.png", "comet.png"),
             ("name...png", "name.png"),
             ("line\nbreak.txt", "line_break.txt"),

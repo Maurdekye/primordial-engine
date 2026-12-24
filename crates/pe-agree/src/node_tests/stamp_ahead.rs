@@ -255,7 +255,7 @@ fn a_rebase_never_leaves_an_entry_held_back_and_in_effect() {
     let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e])));
     let _ = node.receive(keys.key(1), Lane::Action, &bytes, HostTime(0));
     assert_eq!(node.held_ahead().0, 1, "held back before the re-base");
-    let table: Vec<(MemberKey, u32)> = keys.sorted_keys().into_iter().map(|k| (k, 1)).collect();
+    let table = GovTable::of_rights(Frame(9 * rate), keys.sorted_keys().into_iter().map(|k| (k, 1)));
     node.rebase(crate::JoinBase { frame: Frame(9 * rate), table, heads: Vec::new() });
     let _ = node.tick(HostTime(9 * SEC), &Clock(60));
     let n = node.entries_at(far).map_or(0, |v| v.iter().filter(|x| x.id() == id).count());

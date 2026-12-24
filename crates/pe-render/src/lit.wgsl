@@ -66,8 +66,16 @@ fn shadow_at(world: vec3<f32>, n: vec3<f32>) -> f32 {
     return lit / 9.0;
 }
 
+// What a surface sends to the eye of the light from one direction: of its own colour, and mirrored; each to be
+// multiplied by how much it faces the light.
+struct Response {
+    matt: vec3<f32>,
+    shine: vec3<f32>,
+    facing: f32,
+};
+
 // Lambert plus GGX specular, Schlick Fresnel, Smith-Schlick visibility.
-fn brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, base: vec3<f32>, rough: f32, metal: f32) -> vec3<f32> {
+fn response(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, base: vec3<f32>, rough: f32, metal: f32) -> Response {
     let h = normalize(v + l);
     let nl = max(dot(n, l), 0.0);
     let nv = max(dot(n, v), 1e-4);
@@ -82,7 +90,12 @@ fn brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, base: vec3<f32>, rough: f32, m
     let f0 = mix(vec3<f32>(0.04), base, metal);
     let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vh, 5.0);
     let diffuse = (vec3<f32>(1.0) - f) * (1.0 - metal) * base / PI;
-    return (diffuse + f * d * vis) * nl;
+    return Response(diffuse, f * d * vis, nl);
+}
+
+fn brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, base: vec3<f32>, rough: f32, metal: f32) -> vec3<f32> {
+    let r = response(n, v, l, base, rough, metal);
+    return (r.matt + r.shine) * r.facing;
 }
 
 fn window(d: f32, range: f32) -> f32 {
@@ -196,10 +209,16 @@ fn key_sample(world: vec3<f32>, n: vec3<f32>) -> LightSample {
 // The lit colour, linear and before the tone map, of a surface at `world` (anchor-relative) seen from `eye`.
 fn shade_at(world: vec3<f32>, normal: vec3<f32>, eye: vec3<f32>, base: vec3<f32>, emissive: vec3<f32>, roughness: f32,
             metal: f32) -> vec3<f32> {
+    return shade_with(world, normal, eye, base, emissive, roughness, metal, 1.0);
+}
+
+// `shade_at`, `open` of the ambient light reaching the surface: an occlusion map's.
+fn shade_with(world: vec3<f32>, normal: vec3<f32>, eye: vec3<f32>, base: vec3<f32>, emissive: vec3<f32>,
+              roughness: f32, metal: f32, open: f32) -> vec3<f32> {
     let n = normalize(normal);
     let v = normalize(eye - world);
     let rough = clamp(roughness, 0.04, 1.0);
-    var c = g.ambient.rgb * base * (1.0 - 0.5 * metal);
+    var c = g.ambient.rgb * base * (1.0 - 0.5 * metal) * open;
     c += brdf(n, v, -normalize(g.key_dir.xyz), base, rough, metal) * g.key_color.rgb * shadow_at(world, n);
     if g.grid_at.z == 0u {
         for (var k = 0u; k < g.counts.x; k++) {

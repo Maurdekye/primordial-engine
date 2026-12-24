@@ -7,8 +7,8 @@ use pe_core::{Frame, LineId, MemberKey, Pos};
 use pe_seams::Outcome;
 use pe_sim::Transform;
 
-use super::{colour, draft_in, dynamic_body_with, name, plane_on, row};
-use crate::components::{BlobRef, Shape, shape_kind};
+use super::{draft_in, moving, name, plane_on, row};
+use crate::components::{BlobRef, shape_kind};
 use crate::edit::{Actor, Op, Row, Target, Transaction};
 use crate::player::PlayerKind;
 use crate::world::{BlobStore, World, perm};
@@ -47,8 +47,7 @@ pub fn gym_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos) -> World {
 
 /// A dynamic body of `mass` kg: its density comes from its volume `m3`.
 fn thing(kind: u32, size: [f32; 3], m3: f32, mass: f32, at: [f64; 3], label: Row, rgb: [f32; 3]) -> Vec<Row> {
-    let shape = Shape { kind, density: mass / m3, size, ..Shape::default() };
-    vec![row(Transform::local(at)), label, colour(rgb), dynamic_body_with(FRICTION), row(shape)]
+    super::with(vec![row(Transform::local(at)), label], super::thing(kind, size, rgb, moving(FRICTION, mass / m3)))
 }
 
 /// One transaction: a root `Gym` at `origin`, and everything under it on the floor, within the course's

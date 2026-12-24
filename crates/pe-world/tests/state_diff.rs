@@ -193,6 +193,61 @@ fn a_put_back_of_table_rows_keeps_the_others_rows() {
     assert!(got.released.is_empty());
 }
 
+/// The agreed table's rows are put back together: a change of a role's rights, and a new role that somebody holds, come over
+/// as they are, and no player is left with rights of their own for it. A role only the target has goes, and whoever has it
+/// there keeps what they could do. Red with each row put back by itself, the players before the roles.
+#[test]
+fn putting_back_a_change_of_the_roles_gives_the_table_it_came_from() {
+    use pe_seams::{Act, GUEST_ROLE, GovOp, Held, Relation, Row, SetMatrix, SetStanding};
+    let [ana, gus, kim] = [0x51, 0x52, 0x53].map(|k| MemberKey([k; 32]));
+    let step = |w: &mut World, op: GovOp| {
+        let mut gov = w.gov_for(ana, None).clone();
+        let does = gov.step(&Act { by: ana, at: Frame(2), op: op.clone(), proof: Vec::new() });
+        assert!(does.has_effect(), "{op:?}: {does:?}");
+        w.set_gov(gov);
+    };
+    let matrix = GovOp::Matrix;
+    let choose = |key, role| {
+        let chosen = Some(Held { role, own: None });
+        GovOp::Standing(SetStanding { chosen, ..SetStanding::about(key) })
+    };
+    let new = |role| matrix(SetMatrix::New { role, name: "Builder".into(), rights: perm::EDIT });
+    let mut pre = world(8);
+    pre.set_member(ana, perm::ADMIN);
+    step(&mut pre, matrix(SetMatrix::Cell { row: Row::Stranger, role: GUEST_ROLE }));
+    for key in [gus, kim] {
+        step(&mut pre, GovOp::Admit { key, held: None, relation: Relation::Stranger });
+    }
+    let rights = matrix(SetMatrix::Rights { role: GUEST_ROLE, rights: perm::EDIT });
+    let cell = matrix(SetMatrix::Cell { row: Row::FriendOfPlayer, role: GUEST_ROLE });
+    let changes = [
+        vec![rights.clone()],
+        vec![new(9), choose(gus, 9)],
+        vec![rights, new(9), choose(kim, 9)],
+        // Nobody's own row: whoever has the target's role isn't named.
+        vec![cell],
+    ];
+    for change in changes {
+        let mut s = pre.clone();
+        change.iter().for_each(|op| step(&mut s, op.clone()));
+        let mut w = pre.clone();
+        w.put_back(&s, &s.changed_since(&pre).reads, &[]).expect("put back");
+        assert!(w.changed_since(&s).is_empty(), "{change:?}");
+        // The target has a role of its own.
+        let mut w = pre.clone();
+        step(&mut w, new(12));
+        step(&mut w, choose(gus, 12));
+        let d = s.changed_since(&pre);
+        let named = d.reads.contains(&Read::Member(gus));
+        let could = w.snapshot(Frame(2)).gov().rights(&gus);
+        w.put_back(&s, &d.reads, &[]).expect("put back");
+        let now = w.snapshot(Frame(2)).gov().clone();
+        assert!(now.place(12).is_none() && now.rights(&kim) == s.snapshot(Frame(2)).gov().rights(&kim), "{change:?}");
+        let want = if named { s.snapshot(Frame(2)).gov().rights(&gus) } else { could };
+        assert_eq!(now.rights(&gus), want, "{change:?}");
+    }
+}
+
 #[test]
 fn the_tree_walk_finds_what_a_full_compare_finds() {
     for seed in 1..=12 {

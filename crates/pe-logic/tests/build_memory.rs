@@ -35,16 +35,14 @@ fn lamp_with(root: &Path, after: &str) -> Vec<u8> {
 
 fn build(archive: &[u8], root: &Path) -> Result<Built, BuildError> {
     let tc = Toolchain::current().unwrap();
-    hold_limits(LOWERED, || {
-        build_archive_reporting(&tc, archive, &engine_sdk(), &root.join("w"), &root.join("t"), true)
-    })
+    hold_limits(LOWERED, || build_archive_reporting(&tc, archive, &engine_sdk(), &root.join("w"), &root.join("t")))
 }
 
 fn failed(archive: &[u8], root: &Path) -> Failed {
     let (tc, s) = (Toolchain::current().unwrap(), Settings::default());
     let (work, target, any) = (root.join("w"), root.join("t"), pe_core::Hash::of("x", b""));
     let e = engine(&s).unwrap();
-    hold_limits(LOWERED, || build_for_row(&tc, archive, &engine_sdk(), &work, &target, true, &e, s, any))
+    hold_limits(LOWERED, || build_for_row(&tc, archive, &engine_sdk(), &work, &target, &e, s, any))
         .err()
         .expect("fails")
 }
@@ -105,7 +103,7 @@ fn a_build_that_prints_past_its_limit_is_ended_and_not_tried_again() {
     assert_eq!((f.reason, f.module, f.attempts), (FailReason::Cap, None, 1), "{}", f.detail);
     // Within every build's own limit it is an ordinary script, with its warnings.
     let tc = Toolchain::current().unwrap();
-    let built = build_archive_reporting(&tc, &archive, &engine_sdk(), &root.join("w"), &root.join("t"), true)
+    let built = build_archive_reporting(&tc, &archive, &engine_sdk(), &root.join("w"), &root.join("t"))
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(built.warnings.len() >= 400, "{}", built.warnings.len());
 }

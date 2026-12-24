@@ -12408,6 +12408,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.held.get(root).map(|h| -> Box<dyn Tree + '_> { Box::new(self.held_tree(h)) })
     }
 
+    fn with_tree(&self, root: &Hash, job: pe_seams::TreeJob) -> bool {
+        let Some(tree) = self.held.get(root).map(|h| self.held_tree(h)) else { return false };
+        aside(self, "answer", move || job(&*tree));
+        true
+    }
+
     fn physics_image(&self, root: &Hash) -> Option<PhysicsImage> {
         self.held.get(root).map(|h| PhysicsImage {
             domain: self.domain,
@@ -12988,7 +12994,7 @@ fn leaves_under(t: &dyn Tree, d: DomainId, prefix: pe_seams::Nibbles) -> BTreeMa
 #[cfg(test)]
 mod differing_trees_tests {
     use super::*;
-    use pe_world::components::Body;
+    use pe_world::components::RigidBody;
 
     /// (The bundle-only diff) The tree compare names exactly the leaves two states differ in: nothing for the same
     /// state; one ball whose body changed (not the physics, nor its neighbours); and an object only one side has.
@@ -12998,9 +13004,9 @@ mod differing_trees_tests {
         let base = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
         let leaves = |a: &pe_world::World, b: &pe_world::World| differing_trees(&a.tree(d), &b.tree(d)).expect("read");
         assert_eq!(leaves(&base, &base.clone()), Vec::new(), "a state against itself");
-        let (ball, body) = (base.store().iter::<Body>().last()).map(|(id, b)| (id, *b)).expect("a ball's body");
+        let (ball, body) = (base.store().iter::<RigidBody>().last()).map(|(id, b)| (id, *b)).expect("a ball's body");
         let mut moved = base.clone();
-        moved.insert(ball, Body { linear_damping: body.linear_damping + 0.5, ..body }).expect("the body changes");
+        moved.insert(ball, RigidBody { linear_damping: body.linear_damping + 0.5, ..body }).expect("the body changes");
         assert_eq!(leaves(&base, &moved), vec![pe_seams::LeafKey::Object(ball)], "the changed ball alone");
         assert_eq!(leaves(&moved, &base), vec![pe_seams::LeafKey::Object(ball)], "either way round");
         let extra = ObjectId::from_u128(0xd1ff);
@@ -14300,16 +14306,17 @@ mod f6e_tests {
     /// [`boxes_at_rest`], or the same without a script, where the rows are written at the first cut alone. With `rooted`, in a
     /// line that takes a root at every cut.
     fn boxes_at_rest_in(scripted: bool, rooted: bool) -> (ReplicaImpl<crate::PeWorld>, Source) {
-        use pe_world::components::{Body, Shape, body_kind, shape_kind};
+        use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
         let ids = at_rest;
         let mut world = pe_world::World::new(1, pe_world::BlobStore::default());
         let solid = |world: &mut pe_world::World, n: u32, at: [f64; 3], kind: u32, half: [f32; 3]| {
             world.create(ids(n), None, MemberKey([1; 32]), pe_world::GENESIS).expect("an object");
             let at = Pos::ORIGIN.checked_add(pe_seams::Offset(at)).expect("in range");
             world.insert(ids(n), pe_sim::Transform::at(at)).expect("its place");
-            let body = Body { kind, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+            let body = RigidBody { kind, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..RigidBody::STATIC_DEFAULT };
             world.insert(ids(n), body).expect("its body");
-            let shape = Shape { kind: shape_kind::BOX, density: 500.0, size: half, ..Shape::default() };
+            let shape =
+                Collider { kind: shape_kind::BOX, density: 500.0, own_density: 1, size: half, ..Collider::default() };
             world.insert(ids(n), shape).expect("its shape");
         };
         solid(&mut world, 0, [0.0, -1.0, 0.0], body_kind::STATIC, [30.0, 1.0, 30.0]);

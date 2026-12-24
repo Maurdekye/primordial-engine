@@ -6,7 +6,7 @@
 use pe_core::{LineId, Pos};
 use pe_sim::Component;
 use pe_world::BlobStore;
-use pe_world::components::{Appearance, Body, Name, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, Name, RigidBody, Standard, body_kind, shape_kind};
 use pe_world::content::{Content, Item};
 use pe_world::preset::courtyard::{
     AMBIENCE, AMBIENCE_RADIUS, ARRIVAL_AT, BASIN_FLOOR_Y, COURT_FLOOR_Y, MESHES, PIECES, RING_RISE, ROOT, court_y,
@@ -194,8 +194,8 @@ fn the_court_s_height_is_read_from_the_content_and_the_world() {
     assert_eq!(lifted.count(), 23);
     assert!(close(court_y(&court_moved), COURT_FLOOR_Y), "{:?}", court_y(&court_moved));
     let mut own = starter();
-    let body = own.items[0].rows.iter_mut().find(|(c, _)| *c == Body::ID).unwrap();
-    let mut b: Body = bytemuck::pod_read_unaligned(&body.1);
+    let body = own.items[0].rows.iter_mut().find(|(c, _)| *c == RigidBody::ID).unwrap();
+    let mut b: RigidBody = bytemuck::pod_read_unaligned(&body.1);
     b.kind = body_kind::STATIC;
     body.1 = bytemuck::bytes_of(&b).to_vec();
     assert!(has_ground(&own) && court_y(&own).is_none());
@@ -222,7 +222,7 @@ fn the_content_is_a_piece_an_object_with_a_child_per_part() {
     let tops: Vec<u32> = c.tops().collect();
     assert_eq!(tops.len(), 3, "the courtyard's root, the arrival marker and the ambience");
     assert_eq!(name_of(&c, &c.items[tops[0] as usize]), ROOT);
-    assert!(row_of::<Body>(&c.items[tops[0] as usize]).is_none(), "the root is no body: its pieces are");
+    assert!(row_of::<RigidBody>(&c.items[tops[0] as usize]).is_none(), "the root is no body: its pieces are");
     assert_eq!(name_of(&c, &c.items[tops[1] as usize]), ARRIVAL);
     let pieces: Vec<u32> = (0..c.items.len() as u32).filter(|&i| c.items[i as usize].parent == Some(tops[0])).collect();
     assert_eq!(pieces.len(), 100);
@@ -231,19 +231,19 @@ fn the_content_is_a_piece_an_object_with_a_child_per_part() {
         let piece = &PIECES[k];
         let item = &c.items[top as usize];
         assert_eq!(name_of(&c, item), piece.name);
-        let body = row_of::<Body>(item);
+        let body = row_of::<RigidBody>(item);
         let children: Vec<&Item> = c.items.iter().filter(|i| i.parent == Some(top)).collect();
         assert_eq!(children.len(), piece.parts().len(), "{}", piece.name);
         for (child, part) in children.iter().zip(piece.parts()) {
             assert_eq!(name_of(&c, child), part.material);
-            let shape = row_of::<Shape>(child).unwrap();
+            let shape = row_of::<Collider>(child).unwrap();
             assert_eq!(shape.kind, shape_kind::MESH);
             assert_eq!(shape.size, half_extents(part.blob));
             assert_eq!(c.blobs[&shape.mesh.hash], part.blob);
             blobs.insert(shape.mesh.hash);
-            assert_eq!(row_of::<Appearance>(child).unwrap().base, part.colour);
+            assert_eq!(row_of::<Standard>(child).unwrap().color, part.colour);
             // A solid piece is one static body; the pond's colliding parts each carry their own.
-            let own = row_of::<Body>(child);
+            let own = row_of::<RigidBody>(child);
             match body {
                 Some(b) => assert!(b.kind == body_kind::STATIC && own.is_none(), "{}", piece.name),
                 None => assert_eq!(own.map(|b| b.kind), part.collides.then_some(body_kind::STATIC), "{}", piece.name),
@@ -302,7 +302,7 @@ fn a_home_on_the_courtyard_has_its_floor_under_it_builds_meshes_and_admits_on_th
     let floor_top = |w: &pe_world::World| {
         let f = find(w, home::names::FLOOR).expect("a floor");
         let t = w.store().get::<pe_sim::Transform>(f).expect("placed");
-        let half = w.store().get::<Shape>(f).expect("a box").size[1];
+        let half = w.store().get::<Collider>(f).expect("a box").size[1];
         (t.root_pos().expect("a root") - Pos::ORIGIN).0[1] + f64::from(half)
     };
     // The basin floor is in the pond's frame, so both are measured from the court floor.
@@ -343,7 +343,7 @@ fn an_older_home_with_the_courtyard_appended_keeps_its_objects() {
 
 /// The home's ambience (the home ambience item; world-model.md 3.2): a new courtyard brings one object, named
 /// [`AMBIENCE`], at the court's centre on its floor, holding the dawn generator's `Sound` row at its reference mix over
-/// [`AMBIENCE_RADIUS`], valid as an edit would need it. It draws nothing (no `Shape`, no `Appearance`) and is no body,
+/// [`AMBIENCE_RADIUS`], valid as an edit would need it. It draws nothing (no `Collider`, no `Renderer`) and is no body,
 /// so the court is read without it; built into a home, its row is in the world as written.
 #[test]
 fn a_new_courtyard_brings_the_dawn_ambience_at_its_court_s_centre() {
@@ -357,8 +357,11 @@ fn a_new_courtyard_brings_the_dawn_ambience_at_its_court_s_centre() {
     let item = &c.items[amb as usize];
     assert_eq!(name_of(&c, item), AMBIENCE);
     assert_eq!(row_of::<Sound>(item), Some(s));
-    assert!(row_of::<Shape>(item).is_none() && row_of::<Appearance>(item).is_none(), "invisible by default");
-    assert!(row_of::<Body>(item).is_none() && !c.items.iter().any(|i| i.parent == Some(amb)), "no body, no children");
+    assert!(row_of::<Collider>(item).is_none() && row_of::<Standard>(item).is_none(), "invisible by default");
+    assert!(
+        row_of::<RigidBody>(item).is_none() && !c.items.iter().any(|i| i.parent == Some(amb)),
+        "no body, no children"
+    );
     assert_eq!(c.top_view(amb).unwrap().pos, [0.0, COURT_FLOOR_Y, 0.0], "the court's centre, on its floor");
     let alone = dawn_ambience(-2.6);
     assert_eq!(alone.items.len(), 1);

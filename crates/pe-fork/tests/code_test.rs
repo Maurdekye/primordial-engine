@@ -15,7 +15,7 @@ use pe_seams::{
     DomainId, EntrySource, Frame, Hash, HostTime, LineId, MemberKey, ObjectId, Offset, Pos, Replica, SignedEntry, Stage,
 };
 use pe_sim::{ComponentId, SimStore, Transform};
-use pe_world::components::{Body, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::script::tag_desc;
 use pe_world::{BlobRef, BlobStore, GENESIS, World, perm};
@@ -61,15 +61,28 @@ fn genesis_of(members: usize) -> World {
     }
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
-    w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
-    let floor = Shape { kind: shape_kind::BOX, density: 500.0, size: [10.0, 0.5, 10.0], ..Shape::default() };
+    w.insert(oid(1), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("floor body");
+    let floor = Collider {
+        kind: shape_kind::BOX,
+        density: 500.0,
+        own_density: 1,
+        size: [10.0, 0.5, 10.0],
+        ..Collider::default()
+    };
     w.insert(oid(1), floor).expect("floor shape");
     for (k, &b) in BALLS.iter().enumerate() {
         w.create(oid(b), None, MemberKey([1; 32]), GENESIS).expect("ball");
         w.insert(oid(b), Transform::at(pos(k as f64, 0.1, 0.0))).expect("ball transform");
-        let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, ..Body::default() };
+        let body =
+            RigidBody { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, ..RigidBody::STATIC_DEFAULT };
         w.insert(oid(b), body).expect("ball body");
-        let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+        let ball = Collider {
+            kind: shape_kind::SPHERE,
+            density: 800.0,
+            own_density: 1,
+            size: [0.1, 0.0, 0.0],
+            ..Collider::default()
+        };
         w.insert(oid(b), ball).expect("ball shape");
     }
     w

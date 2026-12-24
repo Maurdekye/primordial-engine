@@ -26,12 +26,13 @@ use pe_core::ObjectId;
 use pe_core::coords::{CellKey, Offset, Pos, cell_size, level_for_extent};
 use pe_sim::{Component, ComponentId, KeptRows, SimStore};
 
-use crate::components::{Body, Hand, Shape};
+use crate::components::{Active, Collider, Hand, RigidBody};
 use crate::follow::Touched;
 use crate::world::World;
 
 /// The rows a sphere is made from.
-const READ: [ComponentId; 5] = [ComponentId::NODE, ComponentId::TRANSFORM, Body::ID, Shape::ID, Hand::ID];
+const READ: [ComponentId; 6] =
+    [ComponentId::NODE, ComponentId::TRANSFORM, RigidBody::ID, Collider::ID, Hand::ID, Active::ID];
 
 /// The smallest cells, half a metre: smaller ones would only make a search look in more of them.
 const SMALLEST: i32 = -11;
@@ -138,7 +139,7 @@ impl Grid {
     /// Brings the grid to `w`'s state.
     fn follow(&mut self, w: &World) {
         let again: Vec<ObjectId> = match &self.kept {
-            None => w.store.iter::<Body>().map(|(id, _)| id).collect(),
+            None => w.store.iter::<RigidBody>().map(|(id, _)| id).collect(),
             Some(kept) => changed_bodies(&w.store, kept).into_iter().collect(),
         };
         for id in again {
@@ -152,7 +153,7 @@ impl Grid {
     fn check(&mut self, w: &World, most: usize) -> (u64, u64) {
         let here = (Bound::Excluded(self.checked), Bound::Unbounded);
         let mut next: BTreeSet<ObjectId> = self.at.range(here).take(most).map(|(id, _)| *id).collect();
-        next.extend(w.store.ids_after(Body::ID, self.checked).take(most));
+        next.extend(w.store.ids_after(RigidBody::ID, self.checked).take(most));
         let next: Vec<ObjectId> = next.into_iter().take(most).collect();
         self.checked = next.last().copied().filter(|_| next.len() == most).unwrap_or(ObjectId::NONE);
         let mut wrong = 0;
@@ -257,8 +258,8 @@ fn sphere(w: &World, id: ObjectId) -> Option<Sphere> {
 fn shapes(w: &World, body: ObjectId) -> usize {
     let (mut n, mut stack) = (0, vec![body]);
     while let Some(x) = stack.pop() {
-        n += usize::from(w.store.has::<Shape>(x) && w.placed(x).is_some());
-        stack.extend(w.store.children(x).filter(|&c| !w.store.has::<Body>(c)));
+        n += usize::from(w.solid(x).is_some() && w.placed(x).is_some());
+        stack.extend(w.store.children(x).filter(|&c| RigidBody::on(&w.store, c).is_none()));
     }
     n
 }
@@ -268,9 +269,10 @@ fn changed_bodies(s: &SimStore, kept: &KeptRows) -> BTreeSet<ObjectId> {
     let mut t = Touched::new(s, kept);
     // All that hangs below what moved moved with it, and the body it is a part of has another shape.
     let mut moved = t.rehung();
+    moved.extend(t.switched());
     moved.extend(t.rows(ComponentId::TRANSFORM));
     t.below(moved);
-    for x in t.rows(Shape::ID) {
+    for x in t.rows(Collider::ID) {
         t.owner(Some(x));
     }
     t.bodies();
@@ -298,14 +300,14 @@ mod tests {
         Pos::ORIGIN.checked_add(Offset([x, y, z])).expect("in range")
     }
 
-    fn ball(r: f32) -> Shape {
-        Shape { kind: shape_kind::SPHERE, size: [r, 0.0, 0.0], ..Shape::default() }
+    fn ball(r: f32) -> Collider {
+        Collider { kind: shape_kind::SPHERE, size: [r, 0.0, 0.0], ..Collider::default() }
     }
 
-    fn body(w: &mut World, id: u128, at: Pos, shape: Shape) {
+    fn body(w: &mut World, id: u128, at: Pos, shape: Collider) {
         w.create(oid(id), None, ME, GENESIS).expect("made");
         w.insert(oid(id), Transform::at(at)).expect("placed");
-        w.insert(oid(id), Body { grabbable: 1, ..Body::default() }).expect("a body");
+        w.insert(oid(id), RigidBody { grabbable: 1, ..RigidBody::default() }).expect("a body");
         w.insert(oid(id), shape).expect("a shape");
     }
 
@@ -345,15 +347,19 @@ mod tests {
                 let mut place = || pos(next(40) as f64 * 0.1 - 2.0, next(10) as f64 * 0.1, next(40) as f64 * 0.1 - 2.0);
                 let (there, target) = (place(), place());
                 let which = if ids.is_empty() { 0 } else { next(ids.len() as u64) as usize };
-                let kind = if ids.len() < 20 { 0 } else { next(12) };
+                let kind = if ids.len() < 20 { 0 } else { next(14) };
                 let id = ids.get(which).copied().map_or(ObjectId::NONE, oid);
                 match kind {
+                    12 | 13 => {
+                        let a = Active { on: u8::from(next(2) > 0), ..Active::default() };
+                        w.insert(id, a).expect("a switch");
+                    }
                     0 | 1 => {
                         let size = [0.03, 0.1, 0.4, 3.0, 2.0e6][next(5) as usize];
                         let shape = match next(3) {
                             0 => ball(size),
-                            1 => Shape { kind: shape_kind::CAPSULE, size: [size, 0.2, 0.0], ..Shape::default() },
-                            _ => Shape { kind: shape_kind::BOX, size: [size, 0.05, 0.1], ..Shape::default() },
+                            1 => Collider { kind: shape_kind::CAPSULE, size: [size, 0.2, 0.0], ..Collider::default() },
+                            _ => Collider { kind: shape_kind::BOX, size: [size, 0.05, 0.1], ..Collider::default() },
                         };
                         body(&mut w, 100 + step, there, shape);
                         ids.push(100 + step);
@@ -372,13 +378,21 @@ mod tests {
                         let _ = w.store.set_parent_keep_world(id, to, None);
                     }
                     6 => {
-                        let _ = w.store.remove::<Body>(id);
+                        let _ = w.store.remove::<RigidBody>(id);
                     }
                     7 => {
-                        w.insert(id, Body { grabbable: u8::from(next(4) > 0), ..Body::default() }).expect("a body");
+                        w.insert(
+                            id,
+                            RigidBody {
+                                grabbable: u8::from(next(4) > 0),
+                                active: u8::from(next(4) > 0),
+                                ..RigidBody::default()
+                            },
+                        )
+                        .expect("a body");
                     }
                     8 => {
-                        let _ = w.store.remove::<Shape>(id);
+                        let _ = w.store.remove::<Collider>(id);
                     }
                     9 => {
                         w.insert(id, ball(0.05 * (1 + next(6)) as f32)).expect("reshaped");

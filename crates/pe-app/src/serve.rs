@@ -129,10 +129,13 @@ pub fn glyph_of(code: u8) -> Glyph {
 }
 
 /// Whether a copy of this shape can be placed by a take-out: the insert's own rule (`pe_api::edit::insert_fits`) on
-/// its blob references, which bounds it well under pe-net's `MAX_COPY`. Never one that names a file: a visitor who
-/// hasn't joined can't fetch its chunks, so it would be an object with a broken file (blobs.md 2a).
+/// its blob references, which bounds it well under pe-net's `MAX_COPY`. Never one that names a file or a drawn mesh past
+/// what an edit carries: a visitor who hasn't joined can't fetch its bytes, so it would be a broken object (blobs.md 2a).
 fn placeable(shape: &pe_world::content::Shape) -> bool {
-    !shape.files && pe_api::edit::insert_fits(&shape.blobs).is_ok()
+    use pe_world::{components::BuiltinMesh, inline::is_carried};
+    let here =
+        |(b, sim): &(pe_world::BlobRef, bool)| b.len == 0 || is_carried(b, *sim) || BuiltinMesh::named(b).is_some();
+    !shape.files && shape.blobs.iter().all(here) && pe_api::edit::insert_fits(&shape.blobs).is_ok()
 }
 
 /// The list: each content root (not `exclude`, not a member's hand or body), as the My Domain page's tab shows it,

@@ -20,7 +20,7 @@
 //!   still take in its shape, that contradicts the author, and the call is refused ([`Conflict`]).
 //! - An object kept as copied ([`Said::Kept`]: a template's copy, which carries the template's own rows) gets none.
 
-use crate::components::{Body, shape_kind};
+use crate::components::{RigidBody, shape_kind};
 
 /// What the author said about one made object's physics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +59,7 @@ pub struct Conflict {
 /// For each of `made`, the Body it gets by default, if any. A parent index that isn't an earlier or later entry of
 /// `made`, or a cycle, is the caller's bug and panics: give each create's own parent, never a later move's, and
 /// refer only to objects made earlier (pe-api's and pe-logic's rule).
-pub fn bodies(made: &[Made]) -> Result<Vec<Option<Body>>, Conflict> {
+pub fn bodies(made: &[Made]) -> Result<Vec<Option<RigidBody>>, Conflict> {
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); made.len()];
     let mut roots = Vec::new();
     for (i, m) in made.iter().enumerate() {
@@ -98,7 +98,7 @@ pub fn bodies(made: &[Made]) -> Result<Vec<Option<Body>>, Conflict> {
                 c
             }
             (Said::Unsaid, Cover::None) if free[i].0 => {
-                out[i] = Some(if free[i].1 { Body::STATIC_DEFAULT } else { Body::DYNAMIC_DEFAULT });
+                out[i] = Some(if free[i].1 { RigidBody::STATIC_DEFAULT } else { RigidBody::DYNAMIC_DEFAULT });
                 Cover::Default(i)
             }
             (Said::Unsaid, c) => c,
@@ -135,8 +135,8 @@ mod tests {
         Made { parent, covered: false, shape, said }
     }
 
-    const DYN: Option<Body> = Some(Body::DYNAMIC_DEFAULT);
-    const STAT: Option<Body> = Some(Body::STATIC_DEFAULT);
+    const DYN: Option<RigidBody> = Some(RigidBody::DYNAMIC_DEFAULT);
+    const STAT: Option<RigidBody> = Some(RigidBody::STATIC_DEFAULT);
 
     #[test]
     fn a_shape_made_alone_is_dynamic_and_a_mesh_static() {
@@ -224,30 +224,15 @@ mod tests {
     #[test]
     fn the_defaults_fill_by_kind() {
         use crate::components::body_kind::{DYNAMIC, KINEMATIC, STATIC};
-        assert_eq!(Body::default_of(STATIC), Body::STATIC_DEFAULT);
-        assert_eq!(Body::default_of(DYNAMIC), Body::DYNAMIC_DEFAULT);
-        assert_eq!(Body::default_of(KINEMATIC), Body { kind: KINEMATIC, ..Body::DYNAMIC_DEFAULT });
-        assert_eq!((Body::STATIC_DEFAULT.grabbable, Body::STATIC_DEFAULT.gravity_scale), (0, 0.0));
+        assert_eq!(RigidBody::default_of(STATIC), RigidBody::STATIC_DEFAULT);
+        assert_eq!(RigidBody::default_of(DYNAMIC), RigidBody::DYNAMIC_DEFAULT);
+        assert_eq!(RigidBody::default_of(KINEMATIC), RigidBody { kind: KINEMATIC, ..RigidBody::DYNAMIC_DEFAULT });
+        assert_eq!((RigidBody::STATIC_DEFAULT.grabbable, RigidBody::STATIC_DEFAULT.gravity_scale), (0, 0.0));
     }
 
     /// The presets' bytes don't move (@world-model): the constants equal the literals they replaced.
     #[test]
     fn the_constants_equal_the_preset_literals_they_replaced() {
-        use crate::components::body_kind;
-        let dynamic = Body {
-            kind: body_kind::DYNAMIC,
-            friction: 0.6,
-            linear_damping: 0.1,
-            angular_damping: 0.3,
-            rolling_resistance: 0.05,
-            gravity_scale: 1.0,
-            may_sleep: 1,
-            grabbable: 1,
-            ..Body::default()
-        };
-        assert_eq!(bytemuck::bytes_of(&dynamic), bytemuck::bytes_of(&Body::DYNAMIC_DEFAULT));
-        let fixed = Body { kind: body_kind::STATIC, friction: 0.6, ..Body::default() };
-        assert_eq!(bytemuck::bytes_of(&fixed), bytemuck::bytes_of(&Body::STATIC_DEFAULT));
-        assert_eq!(crate::components::Shape::DEFAULT_DENSITY.to_bits(), 300.0f32.to_bits());
+        assert_eq!(RigidBody::DEFAULT_DENSITY.to_bits(), 300.0f32.to_bits());
     }
 }

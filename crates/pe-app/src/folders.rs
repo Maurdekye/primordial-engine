@@ -74,6 +74,25 @@ pub fn shared(data: &Path) -> Shared {
     l
 }
 
+/// The file `name`, as another file names it, from that file's own folder: one in it or in a folder below. `None` for
+/// anything else. A file is a stranger's: `//server/share` would have Windows call that server, and sign in to it, as soon
+/// as the path is looked up, so this asks nothing but the name itself, on every system alike.
+pub fn beside(file: &Path, name: &str) -> Option<PathBuf> {
+    let mut at = file.parent()?.to_path_buf();
+    for part in name.split(['/', '\\']) {
+        // Empty: an absolute path, a server's, or two slashes. A colon: a drive, or a stream of another file.
+        let dots = part.trim_end_matches([' ', '.']).is_empty();
+        let odd = part.contains(|c: char| c == ':' || c.is_control()) || files::is_device(part);
+        if dots && part != "." || odd {
+            return None;
+        }
+        if part != "." {
+            at.push(part);
+        }
+    }
+    (at != file.parent()?).then_some(at)
+}
+
 /// `path` with its links followed, or as it is when it can't be (it doesn't exist).
 fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -512,6 +531,42 @@ mod tests {
         std::os::unix::fs::symlink(d.join("data"), &game).unwrap();
         assert!(f.write(None, "x", b"x").is_err() && !d.join("data/x").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The name alone decides, before the disk or the network is asked: these paths are never looked up.
+    #[test]
+    fn a_file_names_only_what_is_beside_or_below_it() {
+        let obj = Path::new("models").join("chair.obj");
+        for name in ["chair.mtl", "./chair.mtl", "a b/c.mtl", "a\\c.mtl", "..chair.mtl"] {
+            let at = beside(&obj, name).unwrap_or_else(|| panic!("{name} is refused"));
+            assert!(at.starts_with("models") && at.file_name().is_some(), "{name}: {at:?}");
+        }
+        assert_eq!(beside(&obj, "a\\c.mtl"), Some(Path::new("models").join("a").join("c.mtl")));
+        for name in [
+            "//203.0.113.9/s/x.mtl",
+            "\\\\203.0.113.9\\s\\x.mtl",
+            "\\\\?\\UNC\\203.0.113.9\\s\\x.mtl",
+            "a//b.mtl",
+            "/etc/x.mtl",
+            "\\x.mtl",
+            "C:/x.mtl",
+            "C:x.mtl",
+            "a.mtl:b",
+            "../x.mtl",
+            "a/../../x.mtl",
+            "a\\..\\x.mtl",
+            ".. /x.mtl",
+            "a\0.mtl",
+            "COM1.mtl",
+            "COM¹.mtl",
+            "CONIN$",
+            "nul/x.mtl",
+            "a/",
+            ".",
+            "",
+        ] {
+            assert_eq!(beside(&obj, name), None, "{name:?}");
+        }
     }
 
     #[test]

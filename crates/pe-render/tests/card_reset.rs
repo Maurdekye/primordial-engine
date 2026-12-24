@@ -45,8 +45,10 @@ fn scene(aspect: f32) -> (Scene, Camera) {
         shape,
         appearance: Appearance { base_color, ..DEFAULT_APPEARANCE },
         radius: 3.0,
+        material: None,
         outline: None,
         ghost: None,
+        shadows: true,
     };
     let kept = [
         item(1, [0.0, -0.05, -3.0], Shape::Box { half_extents: [3.0, 0.05, 3.0] }, [0.5, 0.5, 0.55, 1.0]),

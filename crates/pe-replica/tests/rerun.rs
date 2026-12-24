@@ -16,7 +16,7 @@ use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
     Class, CutRef, DomainId, EntrySource, Frame, Hash, HostTime, LineId, ObjectId, Pos, Replica, SignedEntry,
 };
-use pe_world::components::{Body, body_kind};
+use pe_world::components::{RigidBody, body_kind};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::{BlobStore, Input, World, perm};
 
@@ -85,7 +85,7 @@ fn pit() -> World {
 /// at `late` (the live line's until it arrives), with that push.
 fn pushes(world: &World, to: u64, late: u64) -> (Source, Source, SignedEntry) {
     let balls: Vec<ObjectId> =
-        world.store().iter::<Body>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
+        world.store().iter::<RigidBody>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
     let keys = TestKeys::new(9, 4);
     let mut builders: Vec<EntryBuilder> = (0..4).map(|i| EntryBuilder::on_line(&keys, i, LINE)).collect();
     let (mut all, mut without, mut held) = (Source::default(), Source::default(), None);

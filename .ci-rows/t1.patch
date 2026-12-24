@@ -1,0 +1,14 @@
+diff --git a/crates/pe-render/src/materials.rs b/crates/pe-render/src/materials.rs
+index d62ce6dc93b7b89608368ea76955d256cc1ec9f0..12e7fb9acd1c95fea827e77ad3ee9130b333511e 100644
+--- a/crates/pe-render/src/materials.rs
++++ b/crates/pe-render/src/materials.rs
+@@ -206,8 +206,7 @@ impl<K: Copy + Eq + Hash> Numbered<K> {
+             } else if now - at > keep {
+                 self.all.remove(&n);
+                 self.of.remove(&k);
+-                self.free.push(n);
+-                gone.push(n);
++                                gone.push(n);
+             }
+         }
+         gone

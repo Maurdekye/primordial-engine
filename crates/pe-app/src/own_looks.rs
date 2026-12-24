@@ -1,6 +1,7 @@
-//! The player's own values where they are drawn and heard (docs/spec/logic.md 7.5): of the engine's `Appearance`,
-//! `Light` and `Sound` fields that are per-player, what this player has in the domain shown. The simulation hands over
-//! the tables at each step it publishes; the values are the ones a local script or the player's hand edit set, looked
+//! The player's own values where they are drawn and heard (docs/spec/logic.md 7.5): of the engine's
+//! `Standard` (a material's, which every object that uses it then shows), `Light` and `Sound` fields that are
+//! per-player, what this player has in the domain shown. The simulation hands over the tables at each step it publishes;
+//! the values are the ones a local script or the player's hand edit set, looked
 //! at again for each display frame and walked only when one changed.
 
 use std::collections::BTreeMap;
@@ -10,7 +11,7 @@ use pe_render::own_looks::{OwnLook, OwnLooks};
 use pe_replica::local_values::{Field, SharedValues, lock};
 use pe_seams::{MemberKey, ObjectId};
 use pe_sim::{Component, ComponentId};
-use pe_world::components::{Appearance, Light, Sound};
+use pe_world::components::{Light, Sound, Standard};
 use pe_world::per_player::Tables;
 
 struct Shown {
@@ -55,7 +56,7 @@ impl OwnSound {
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
 fn seen(c: ComponentId) -> bool {
-    [Appearance::ID, Light::ID, Sound::ID].contains(&c)
+    [Standard::ID, Light::ID, Sound::ID].contains(&c)
 }
 
 fn published(me: MemberKey, tables: &Tables) -> Vec<(Field, Vec<u8>)> {
@@ -125,17 +126,17 @@ fn name_of(at: &Field) -> Option<&'static str> {
     fn of<T: Component>() -> impl Iterator<Item = ((ComponentId, u16), String)> {
         T::fields().into_iter().enumerate().map(|(i, f)| ((T::ID, i as u16), f.name))
     }
-    let names = NAMES.get_or_init(|| of::<Appearance>().chain(of::<Light>()).chain(of::<Sound>()).collect());
+    let names = NAMES.get_or_init(|| of::<Standard>().chain(of::<Light>()).chain(of::<Sound>()).collect());
     names.get(&(at.component, at.field)).map(String::as_str)
 }
 
 fn put(look: &mut OwnLook, at: &Field, v: &[u8]) {
     let one = || floats::<1>(v).map(|[x]| x);
     match (at.component, name_of(at)) {
-        (Appearance::ID, Some("base")) => look.base_color = floats(v),
-        (Appearance::ID, Some("emissive")) => look.emissive = floats(v),
-        (Appearance::ID, Some("roughness")) => look.roughness = one(),
-        (Appearance::ID, Some("metalness")) => look.metalness = one(),
+        (Standard::ID, Some("color")) => look.base_color = floats(v),
+        (Standard::ID, Some("emissive")) => look.emissive = floats(v),
+        (Standard::ID, Some("roughness")) => look.roughness = one(),
+        (Standard::ID, Some("metalness")) => look.metalness = one(),
         (Light::ID, Some("color")) => look.light_color = floats(v),
         (Light::ID, Some("intensity")) => look.light_intensity = one(),
         (Light::ID, Some("range")) => look.light_range = one(),
@@ -184,14 +185,37 @@ mod tests {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
 
+    /// A material's own values are found under the material's object, for everything that uses it.
+    #[test]
+    fn a_material_s_values_are_a_look_of_its_object() {
+        let mut look = OwnLook::default();
+        for (name, v) in [
+            ("color", vec![1.0, 0.0, 0.0, 1.0]),
+            ("emissive", vec![0.5; 3]),
+            ("roughness", vec![0.1]),
+            ("metalness", vec![1.0]),
+        ] {
+            put(&mut look, &at::<Standard>(1, name), &bytes(&v));
+        }
+        put(&mut look, &at::<Standard>(1, "cutoff"), &bytes(&[0.9]));
+        let want = OwnLook {
+            base_color: Some([1.0, 0.0, 0.0, 1.0]),
+            emissive: Some([0.5; 3]),
+            roughness: Some(0.1),
+            metalness: Some(1.0),
+            ..OwnLook::default()
+        };
+        assert_eq!(look, want);
+        assert!(seen(Standard::ID));
+    }
+
     /// What this player set is drawn and heard, over what they last published, over the shared value; another player's
     /// published value never is; and a value left from when its field was per-player is ignored.
     #[test]
     fn the_player_s_own_values_are_drawn_over_their_published_ones() {
         let (me, them) = (MemberKey([1; 32]), MemberKey([2; 32]));
         let (color, range, bright) = (at::<Light>(1, "color"), at::<Light>(1, "range"), at::<Light>(1, "intensity"));
-        let (base, rough, gain) =
-            (at::<Appearance>(2, "base"), at::<Appearance>(2, "roughness"), at::<Sound>(3, "gain"));
+        let (base, rough, gain) = (at::<Standard>(2, "color"), at::<Standard>(2, "roughness"), at::<Sound>(3, "gain"));
         let mut t = Tables::default();
         for (f, mode) in [
             (color, Mode::Decoupled),

@@ -638,7 +638,7 @@ impl DisplayLayer {
             if is_own(o) {
                 // Measured whatever the control: the offset applied to an own hand or held object (D4).
                 let (p, q) = st.offset(now);
-                let e = p.length().max(angle_of(q) * o.radius as f64);
+                let e = p.length().max(angle_of(q) * f64::from(o.seen_radius()));
                 self.counters.own_error = self.counters.own_error.max(e);
             }
             out.push((o, pose, target));
@@ -699,10 +699,10 @@ impl DisplayLayer {
                 let f = (1.0 - now.secs_since(c.start) / self.settings.t_cue.as_secs_f64()).clamp(0.0, 1.0) as f32;
                 Cue { outline: f, ghost: c.ghost, ghost_alpha: self.settings.ghost_alpha * f }
             });
-            // Only what has a shape is sampled: a light or a marker-only entry (S5 v1.16) is a point, not seen.
+            // Only what has a shape or a look is sampled: a light or a marker-only entry (S5 v1.16) is a point, not seen.
             if !is_own(o)
-                && o.shape.is_some()
-                && input.volumes.iter().any(|v| v.touches_sphere(pose.pos, o.radius as f64))
+                && (o.shape.is_some() || o.drawn.is_some())
+                && input.volumes.iter().any(|v| v.touches_sphere(pose.pos, o.seen_radius() as f64))
             {
                 let e = offset_vec(pose.pos - target.pos).length();
                 self.counters.visible_error_max = self.counters.visible_error_max.max(e);
@@ -1035,7 +1035,7 @@ impl DisplayLayer {
             return;
         }
         let s = self.settings;
-        let r = o.radius as f64;
+        let r = f64::from(o.seen_radius());
         let e = e_pos.max(e_ang * r);
         if corrected {
             self.counters.corrections += 1;

@@ -10,9 +10,9 @@ fn row<T: Component>(v: T) -> Row {
     Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(&v).to_vec() }
 }
 
-fn cube(half: [f32; 3], at: [f64; 3], body: Body) -> Content {
+fn cube(half: [f32; 3], at: [f64; 3], body: RigidBody) -> Content {
     let mut b = Builder::default();
-    let shape = Shape { kind: shape_kind::BOX, density: 300.0, size: half, ..Shape::default() };
+    let shape = Collider { kind: shape_kind::BOX, size: half, ..Collider::default() };
     b.top(&[row(Transform::local(at)), row(shape), row(body)], "Crate");
     b.finish()
 }
@@ -36,7 +36,7 @@ fn two_hundred_kept_crates_stand_level_and_clear() {
     let mut sizes = Draw(7);
     for k in 0..200 {
         let half = [0.05 + 0.6 * sizes.unit(), 0.05 + 0.6 * sizes.unit(), 0.05 + 0.6 * sizes.unit()];
-        let piece = cube(half.map(|h| h as f32), [0.0, 9.0, 0.0], Body::DYNAMIC_DEFAULT);
+        let piece = cube(half.map(|h| h as f32), [0.0, 9.0, 0.0], RigidBody::DYNAMIC_DEFAULT);
         let h = DVec3::from_array(half.map(|h| f64::from(h as f32)));
         let at = find(&home, &piece, None);
         let ground = at[1] - h.y;
@@ -69,7 +69,7 @@ fn two_hundred_kept_crates_stand_level_and_clear() {
 
 #[test]
 fn the_same_object_in_the_same_home_gets_the_same_place() {
-    let (home, piece) = (courtyard(), cube([0.2; 3], [0.0; 3], Body::DYNAMIC_DEFAULT));
+    let (home, piece) = (courtyard(), cube([0.2; 3], [0.0; 3], RigidBody::DYNAMIC_DEFAULT));
     let at = find(&home, &piece, None);
     assert_eq!(find(&home, &piece, None), at);
     let mut more = home.clone();
@@ -80,7 +80,7 @@ fn the_same_object_in_the_same_home_gets_the_same_place() {
 /// "If you are precise, you can choose where": the place itself when the object fits there, else the closest that does.
 #[test]
 fn a_chosen_place_is_kept_or_the_closest_that_fits() {
-    let (mut home, piece) = (courtyard(), cube([0.2; 3], [0.0; 3], Body::DYNAMIC_DEFAULT));
+    let (mut home, piece) = (courtyard(), cube([0.2; 3], [0.0; 3], RigidBody::DYNAMIC_DEFAULT));
     let open = [40.0, -31.0];
     let at = find(&home, &piece, Some(open));
     assert_eq!([at[0], at[2]], open);
@@ -100,19 +100,19 @@ fn a_ceiling_a_box_and_a_crate_s_top_are_each_read_right() {
     let floor = Content::default();
     assert_eq!(ground_at(&floor, 3.0, 3.0), Some(0.0), "the plain floor");
     // A roof with headroom under it: the ground stays the floor, not the roof.
-    let roof = cube([2.0, 0.1, 2.0], [0.0, 2.6, 0.0], Body::STATIC_DEFAULT);
+    let roof = cube([2.0, 0.1, 2.0], [0.0, 2.6, 0.0], RigidBody::STATIC_DEFAULT);
     assert!((ground_at(&roof, 0.5, 0.3).unwrap() - floor_top(&roof)).abs() < 1e-6);
     // One too low to stand under: its top.
-    let low = cube([2.0, 0.1, 2.0], [0.0, 1.0, 0.0], Body::STATIC_DEFAULT);
+    let low = cube([2.0, 0.1, 2.0], [0.0, 1.0, 0.0], RigidBody::STATIC_DEFAULT);
     assert!((ground_at(&low, 0.5, 0.3).unwrap() - 1.1).abs() < 1e-6);
     // A block standing on the floor, its foot level with it: its top, never its inside.
     let foot = floor_top(&low);
-    let block = cube([1.0, 1.5, 1.0], [0.0, foot + 1.5, 0.0], Body::STATIC_DEFAULT);
+    let block = cube([1.0, 1.5, 1.0], [0.0, foot + 1.5, 0.0], RigidBody::STATIC_DEFAULT);
     assert!((ground_at(&block, 0.2, 0.1).unwrap() - (foot + 3.0)).abs() < 1e-6);
     // A loose crate's flat top isn't ground, and nothing is put on it.
     let mut home = Content::default();
-    put(&mut home, &cube([1.0, 0.5, 1.0], [0.0; 3], Body::DYNAMIC_DEFAULT), [5.0, 0.5, 5.0]);
-    let at = find(&home, &cube([0.1; 3], [0.0; 3], Body::DYNAMIC_DEFAULT), Some([5.0, 5.0]));
+    put(&mut home, &cube([1.0, 0.5, 1.0], [0.0; 3], RigidBody::DYNAMIC_DEFAULT), [5.0, 0.5, 5.0]);
+    let at = find(&home, &cube([0.1; 3], [0.0; 3], RigidBody::DYNAMIC_DEFAULT), Some([5.0, 5.0]));
     assert!((at[1] - 0.1).abs() < 1e-6 && (at[0] - 5.0).abs().max((at[2] - 5.0).abs()) > 1.1, "{at:?}");
 }
 
@@ -120,8 +120,8 @@ fn a_ceiling_a_box_and_a_crate_s_top_are_each_read_right() {
 #[test]
 fn a_full_home_puts_it_on_top() {
     let mut home = Content::default();
-    put(&mut home, &cube([200.0, 1.0, 200.0], [0.0; 3], Body::DYNAMIC_DEFAULT), [0.0, 1.0, 0.0]);
-    let at = find(&home, &cube([0.25; 3], [0.0; 3], Body::DYNAMIC_DEFAULT), None);
+    put(&mut home, &cube([200.0, 1.0, 200.0], [0.0; 3], RigidBody::DYNAMIC_DEFAULT), [0.0, 1.0, 0.0]);
+    let at = find(&home, &cube([0.25; 3], [0.0; 3], RigidBody::DYNAMIC_DEFAULT), None);
     assert!((at[1] - 2.25).abs() < 1e-6, "{at:?}");
 }
 
@@ -129,8 +129,8 @@ fn a_full_home_puts_it_on_top() {
 /// height the world can't hold.
 #[test]
 fn a_box_of_no_real_size_never_sends_it_out_of_the_world() {
-    let piece = cube([0.25; 3], [0.0; 3], Body::DYNAMIC_DEFAULT);
-    for body in [Body::STATIC_DEFAULT, Body::DYNAMIC_DEFAULT] {
+    let piece = cube([0.25; 3], [0.0; 3], RigidBody::DYNAMIC_DEFAULT);
+    for body in [RigidBody::STATIC_DEFAULT, RigidBody::DYNAMIC_DEFAULT] {
         let home = cube([1e30; 3], [0.0; 3], body);
         for wanted in [None, Some([3.0, 3.0])] {
             let at = find(&home, &piece, wanted);
@@ -155,7 +155,7 @@ fn a_broken_mesh_blob_is_no_ground_and_no_panic() {
     bad[end - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(triangles(&bad).is_none(), "a corner past the vertices");
     // A corner that is no number: the whole mesh is left out, and the place stays a finite one, on top of a full home too.
-    let piece = cube([0.25; 3], [0.0; 3], Body::DYNAMIC_DEFAULT);
+    let piece = cube([0.25; 3], [0.0; 3], RigidBody::DYNAMIC_DEFAULT);
     for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut bad = whole.to_vec();
         for at in (8..44).step_by(4) {
@@ -163,11 +163,11 @@ fn a_broken_mesh_blob_is_no_ground_and_no_panic() {
         }
         let mut b = Builder::default();
         let mesh = b.blob(&bad);
-        let shape = Shape { kind: shape_kind::MESH, density: 1.0, size: [1.0; 3], mesh, ..Shape::default() };
-        b.top(&[row(Transform::local([0.0; 3])), row(shape), row(Body::STATIC_DEFAULT)], "Broken");
+        let shape = Collider { kind: shape_kind::MESH, size: [1.0; 3], mesh, ..Collider::default() };
+        b.top(&[row(Transform::local([0.0; 3])), row(shape), row(RigidBody::STATIC_DEFAULT)], "Broken");
         let mut home = b.finish();
         assert!(Scene::of(&home).tris.len() == 12, "the plain floor's only: {v}");
-        put(&mut home, &cube([200.0, 1.0, 200.0], [0.0; 3], Body::DYNAMIC_DEFAULT), [0.0, 1.0, 0.0]);
+        put(&mut home, &cube([200.0, 1.0, 200.0], [0.0; 3], RigidBody::DYNAMIC_DEFAULT), [0.0, 1.0, 0.0]);
         let at = find(&home, &piece, None);
         assert!((at[1] - 2.25).abs() < 1e-6, "{v}: {at:?}");
     }
@@ -177,9 +177,9 @@ fn a_broken_mesh_blob_is_no_ground_and_no_panic() {
 #[test]
 fn a_mirrored_box_is_read_as_a_box() {
     let mut b = Builder::default();
-    let shape = Shape { kind: shape_kind::BOX, density: 300.0, size: [1.0, 0.5, 1.0], ..Shape::default() };
+    let shape = Collider { kind: shape_kind::BOX, size: [1.0, 0.5, 1.0], ..Collider::default() };
     let t = Transform { scale: [-1.0, 1.0, 1.0], ..Transform::local([0.0, 0.5, 0.0]) };
-    b.top(&[row(t), row(shape), row(Body::STATIC_DEFAULT)], "Mirrored");
+    b.top(&[row(t), row(shape), row(RigidBody::STATIC_DEFAULT)], "Mirrored");
     let y = ground_at(&b.finish(), 0.2, 0.3).unwrap();
     assert!((y - 1.0).abs() < 1e-6, "{y}");
 }
@@ -193,6 +193,6 @@ fn a_heavy_home_is_searched_in_time() {
         home.append(&courtyard());
     }
     let from = std::time::Instant::now();
-    let at = find(&home, &cube([0.2; 3], [0.0; 3], Body::DYNAMIC_DEFAULT), None);
+    let at = find(&home, &cube([0.2; 3], [0.0; 3], RigidBody::DYNAMIC_DEFAULT), None);
     println!("{} triangles: {:?}, {at:?}", Scene::of(&home).tris.len(), from.elapsed());
 }

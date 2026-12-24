@@ -1,9 +1,12 @@
 //! The repair lane's messages (divergence.md 11.3), on S4's `Lane::Repair`.
 //!
 //! Unsigned: every record a reply carries is checked against the signed root by the receiving replica's `import_signed`
-//! (or a history job's check, `rerun_from_signed`), with its proof, before anything is applied. Decoding never panics
+//! (or a history job's check, `rerun_from_signed`) before anything is applied, by the nodes above it. Those the requester
+//! fetched and checked on the way down, so no reply repeats them. Decoding never panics
 //! and never allocates more than the input could hold: any byte string is either a message or a [`DecodeError`] (plan
 //! 4.1).
+
+use std::sync::Arc;
 
 use bytes::Bytes;
 use pe_seams::{
@@ -21,8 +24,9 @@ use crate::merging::{MAX_MEMBER_ENTRY, MAX_ROW_MEMBERS, MAX_ROWS, MergeRow, Merg
 /// the paths and the node of a domain's physics (`TreePath::Physics`, `Statics`, `Groups`; `Node::Physics`): the signed
 /// value changed with them, so a build without them is refused before it could be asked. 4 (M2 F6): every message is
 /// keyed by a [`Key`], the line and a frame, not a cut; v0.1.3's refresh tags 12-14 are gone (the frame signatures
-/// replace the refresh).
-const VERSION: u8 = 4;
+/// replace the refresh). 5: requests are numbered, several at once; an object comes with the descent instead of its leaf
+/// node; records come without the nodes above them.
+const VERSION: u8 = 5;
 /// Most items in one message.
 pub const MAX_ITEMS: usize = 4096;
 /// Most children of one trie node: one per nibble.
@@ -62,26 +66,37 @@ impl Key {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
+    /// The nodes at these paths. Where an object is all there is under a path, its record is wanted instead
+    /// ([`Msg::RecordReply`]), unless the path says otherwise ([`Reach`]).
+    /// `re` numbers a request; every reply to it names it.
     NodeRequest {
         at: Key,
         root: Hash,
-        paths: Vec<TreePath>,
+        re: u32,
+        paths: Vec<(TreePath, Reach)>,
     },
+    /// An answer is several replies where one would be too long, each saying which it is: they may arrive in any order, and
+    /// what the whole answer left open is asked for again.
     NodeReply {
         at: Key,
         root: Hash,
+        re: u32,
+        part: Part,
         nodes: Vec<(TreePath, Node)>,
     },
     RecordRequest {
         at: Key,
         root: Hash,
+        re: u32,
         keys: Vec<LeafKey>,
     },
     RecordReply {
         at: Key,
         root: Hash,
-        records: Vec<Record>,
-        /// Records too long to carry: each named with its length and proof, pulled with [`Msg::PieceRequest`].
+        re: u32,
+        part: Part,
+        records: Vec<Carried>,
+        /// Records too long to carry: each named with its length, pulled with [`Msg::PieceRequest`].
         large: Vec<Large>,
         /// Blobs these records' rows reference, as far as the sender has them (S2 v1.8 `Tree::export_blobs`), and as
         /// many as fit the reply. Unchecked here: the importing replica checks each against the rows it imports.
@@ -147,10 +162,11 @@ pub enum Msg {
     },
     /// The sender holds the root but is over its serving budget for this peer: ask the same source again after
     /// `retry_after_us` microseconds. Never a fault, but a source that keeps answering it is rotated (divergence.md
-    /// 4.2, step 2).
+    /// 4.2, step 2). `re` is the number of the request it answers, zero for one that has none.
     Busy {
         at: Key,
         root: Hash,
+        re: u32,
         retry_after_us: u64,
     },
     /// M2 F5 (a joiner, [`crate::image`]): the sender asks for the receiver's image at the newest frame it keeps at or
@@ -184,14 +200,47 @@ pub enum Msg {
     },
 }
 
-/// A record a reply names instead of carrying: its bytes are pulled in pieces, and checked against the target root,
-/// with this proof, only once assembled (by the importing replica).
+/// How much of the tree a path asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The node there, or the record where an object is all there is under it.
+    Node = 0,
+    /// Only the node: the asker has objects there, and may have that one too.
+    Bare = 1,
+    /// Everything below, as far as one answer goes: the asker has none of it, and needn't wait a round trip for each level.
+    Below = 2,
+}
+
+/// Which of an answer's replies this one is: `i` of `of`, from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub i: u32,
+    pub of: u32,
+}
+
+impl Part {
+    /// An answer in one reply.
+    pub const ONLY: Part = Part { i: 0, of: 1 };
+}
+
+/// Most replies one answer is split into.
+pub const MAX_PARTS: u32 = 1 << 16;
+
+/// A record as a reply carries it: its key and its canonical bytes (pe-world's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Carried {
+    pub key: LeafKey,
+    pub bytes: Bytes,
+}
+
+/// A record a reply names instead of carrying: its bytes are pulled in pieces, and checked only once assembled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Large {
     pub key: LeafKey,
     /// The record's length: claimed, at most [`R_MAX`].
     pub len: usize,
-    pub proof: Vec<Node>,
+    /// An object's hash ([`Node::Leaf`]), checked at once against what its parent names. Zero for a table or the config.
+    pub hash: Hash,
 }
 
 /// A blob a reply names instead of carrying.
@@ -283,29 +332,40 @@ impl Msg {
         put_at(&mut w, &at);
         w.extend_from_slice(&root.0);
         match self {
-            Msg::NodeRequest { paths, .. } => {
+            Msg::NodeRequest { re, paths, .. } => {
+                w.extend_from_slice(&re.to_le_bytes());
                 put_count(&mut w, paths.len())?;
-                for p in paths {
+                for (p, reach) in paths {
                     put_path(&mut w, p);
+                    w.push(*reach as u8);
                 }
             }
-            Msg::NodeReply { nodes, .. } => {
+            Msg::NodeReply { re, part, nodes, .. } => {
+                w.extend_from_slice(&re.to_le_bytes());
+                put_part(&mut w, part)?;
                 put_count(&mut w, nodes.len())?;
                 for (p, n) in nodes {
                     put_path(&mut w, p);
                     put_node(&mut w, n)?;
                 }
             }
-            Msg::RecordRequest { keys, .. } => {
+            Msg::RecordRequest { re, keys, .. } => {
+                w.extend_from_slice(&re.to_le_bytes());
                 put_count(&mut w, keys.len())?;
                 for k in keys {
                     put_key(&mut w, k);
                 }
             }
-            Msg::RecordReply { records, large, blobs, named, .. } => {
+            Msg::RecordReply { re, part, records, large, blobs, named, .. } => {
+                w.extend_from_slice(&re.to_le_bytes());
+                put_part(&mut w, part)?;
                 put_count(&mut w, records.len())?;
                 for r in records {
-                    put_record(&mut w, r)?;
+                    if r.bytes.len() > MAX_RECORD {
+                        return Err(EncodeError::TooLong);
+                    }
+                    put_key(&mut w, &r.key);
+                    put_bytes(&mut w, &r.bytes);
                 }
                 put_count(&mut w, large.len())?;
                 for l in large {
@@ -314,10 +374,7 @@ impl Msg {
                     }
                     put_key(&mut w, &l.key);
                     w.extend_from_slice(&(l.len as u32).to_le_bytes());
-                    put_count(&mut w, l.proof.len())?;
-                    for n in &l.proof {
-                        put_node(&mut w, n)?;
-                    }
+                    w.extend_from_slice(&l.hash.0);
                 }
                 put_blobs(&mut w, blobs, MAX_BLOB)?;
                 put_count(&mut w, named.len())?;
@@ -375,7 +432,10 @@ impl Msg {
                 }
                 put_bytes(&mut w, part);
             }
-            Msg::Busy { retry_after_us, .. } => w.extend_from_slice(&retry_after_us.to_le_bytes()),
+            Msg::Busy { re, retry_after_us, .. } => {
+                w.extend_from_slice(&re.to_le_bytes());
+                w.extend_from_slice(&retry_after_us.to_le_bytes());
+            }
             Msg::ImageAt { sig, heads, .. } => {
                 if sig.len() > MAX_SIG {
                     return Err(EncodeError::TooLong);
@@ -430,36 +490,43 @@ impl Msg {
         let root = r.hash()?;
         let msg = match tag {
             0 => {
-                let n = r.count(1)?;
+                let re = r.u32()? as u32;
+                let n = r.count(2)?;
                 let mut paths = Vec::with_capacity(n);
                 for _ in 0..n {
-                    paths.push(r.path()?);
+                    let (path, reach) = (r.path()?, r.u8()?);
+                    let reach =
+                        [Reach::Node, Reach::Bare, Reach::Below].get(usize::from(reach)).ok_or(DecodeError::Tag)?;
+                    paths.push((path, *reach));
                 }
-                Msg::NodeRequest { at, root, paths }
+                Msg::NodeRequest { at, root, re, paths }
             }
             1 => {
+                let (re, part) = (r.u32()? as u32, r.part()?);
                 let n = r.count(2)?;
                 let mut nodes = Vec::with_capacity(n);
                 for _ in 0..n {
                     nodes.push((r.path()?, r.node()?));
                 }
-                Msg::NodeReply { at, root, nodes }
+                Msg::NodeReply { at, root, re, part, nodes }
             }
             2 => {
+                let re = r.u32()? as u32;
                 let n = r.count(1)?; // the smallest key, `Config`, is one byte
                 let mut keys = Vec::with_capacity(n);
                 for _ in 0..n {
                     keys.push(r.key()?);
                 }
-                Msg::RecordRequest { at, root, keys }
+                Msg::RecordRequest { at, root, re, keys }
             }
             3 => {
-                let n = r.count(1 + 4 + 2)?; // key, bytes length, proof count
+                let (re, part) = (r.u32()? as u32, r.part()?);
+                let n = r.count(1 + 4)?; // key, bytes length
                 let mut records = Vec::with_capacity(n);
                 for _ in 0..n {
-                    records.push(r.record()?);
+                    records.push(Carried { key: r.key()?, bytes: r.bytes(MAX_RECORD)? });
                 }
-                let n = r.count(1 + 4 + 2)?; // key, length, proof count
+                let n = r.count(1 + 4 + 32)?; // key, length, hash
                 let mut large = Vec::with_capacity(n);
                 for _ in 0..n {
                     let key = r.key()?;
@@ -467,12 +534,7 @@ impl Msg {
                     if len == 0 || len > R_MAX {
                         return Err(DecodeError::TooLong);
                     }
-                    let m = r.count(1)?;
-                    let mut proof = Vec::with_capacity(m);
-                    for _ in 0..m {
-                        proof.push(r.node()?);
-                    }
-                    large.push(Large { key, len, proof });
+                    large.push(Large { key, len, hash: r.hash()? });
                 }
                 let blobs = r.blobs(MAX_BLOB)?;
                 let n = r.count(1 + 32 + 4)?; // key, hash, length
@@ -486,7 +548,7 @@ impl Msg {
                     }
                     named.push(Named { key, hash, len });
                 }
-                Msg::RecordReply { at, root, records, large, blobs, named }
+                Msg::RecordReply { at, root, re, part, records, large, blobs, named }
             }
             8 => {
                 let n = r.count(1 + 32)?; // key, hash
@@ -523,7 +585,7 @@ impl Msg {
             }
             20 => Msg::GroupsReply { at, root, part: r.bytes(MAX_IMAGE)? },
             6 => Msg::NotHeld { at, root },
-            7 => Msg::Busy { at, root, retry_after_us: r.u64()? },
+            7 => Msg::Busy { at, root, re: r.u32()? as u32, retry_after_us: r.u64()? },
             15 => {
                 let at_least = match r.u8()? {
                     0 => None,
@@ -570,6 +632,15 @@ impl Msg {
 }
 
 // ---- writing: the ladder never builds more than the limits allow; anything over a limit is refused -------------
+
+fn put_part(w: &mut Vec<u8>, part: &Part) -> Result<(), EncodeError> {
+    if part.of > MAX_PARTS || part.i >= part.of {
+        return Err(EncodeError::TooMany);
+    }
+    w.extend_from_slice(&part.i.to_le_bytes());
+    w.extend_from_slice(&part.of.to_le_bytes());
+    Ok(())
+}
 
 /// A count, then each blob with its length, each at most `max` bytes.
 fn put_blobs(w: &mut Vec<u8>, blobs: &[Bytes], max: usize) -> Result<(), EncodeError> {
@@ -793,9 +864,9 @@ pub fn path_size(p: &TreePath) -> usize {
     }
 }
 
-/// The encoded size of a record, for splitting replies by bytes.
+/// The encoded size of a record with the nodes above it, as the replay evidence has it.
 pub fn record_size(r: &Record) -> usize {
-    17 + 4 + r.bytes.len() + 2 + r.proof.iter().map(node_size).sum::<usize>()
+    17 + 4 + r.bytes.len() + 2 + r.proof.iter().map(|n| node_size(n)).sum::<usize>()
 }
 
 /// A blob's (or a piece's) encoded size in a reply: its length prefix and its bytes.
@@ -803,10 +874,13 @@ pub fn blob_size(b: &[u8]) -> usize {
     4 + b.len()
 }
 
-/// The encoded size of a [`Large`] name with this proof.
-pub fn large_size(proof: &[Node]) -> usize {
-    17 + 4 + 2 + proof.iter().map(node_size).sum::<usize>()
+/// The encoded size of a [`Carried`] record, for splitting replies by bytes.
+pub fn carried_size(r: &Carried) -> usize {
+    17 + 4 + r.bytes.len()
 }
+
+/// The encoded size of a [`Large`] name.
+pub const LARGE_SIZE: usize = 17 + 4 + 32;
 
 /// The encoded size of a [`Named`] blob.
 pub const NAMED_SIZE: usize = 17 + 32 + 4;
@@ -828,6 +902,13 @@ impl<'a> Reader<'a> {
     }
     pub(crate) fn u8(&mut self) -> Result<u8, DecodeError> {
         Ok(self.take(1)?[0])
+    }
+    fn part(&mut self) -> Result<Part, DecodeError> {
+        let part = Part { i: self.u32()? as u32, of: self.u32()? as u32 };
+        if part.of > MAX_PARTS || part.i >= part.of {
+            return Err(DecodeError::TooMany);
+        }
+        Ok(part)
     }
     fn u16(&mut self) -> Result<usize, DecodeError> {
         let s = self.take(2)?;
@@ -987,7 +1068,7 @@ impl<'a> Reader<'a> {
         let n = self.count(1)?;
         let mut proof = Vec::with_capacity(n);
         for _ in 0..n {
-            proof.push(self.node()?);
+            proof.push(Arc::new(self.node()?));
         }
         Ok(Record { key, bytes, proof })
     }
@@ -1050,19 +1131,22 @@ mod tests {
             Msg::NodeRequest {
                 at: at(),
                 root: Hash([1; 32]),
+                re: 7,
                 paths: vec![
-                    TreePath::World,
-                    TreePath::Tables,
-                    TreePath::Domain(d),
-                    TreePath::Objects { domain: d, prefix: nib(&[3, 4]) },
-                    TreePath::Physics(d),
-                    TreePath::Statics { domain: d, prefix: nib(&[1]) },
-                    TreePath::Groups { domain: d, prefix: nib(&[2, 0xf]) },
+                    (TreePath::World, Reach::Below),
+                    (TreePath::Tables, Reach::Node),
+                    (TreePath::Domain(d), Reach::Node),
+                    (TreePath::Objects { domain: d, prefix: nib(&[3, 4]) }, Reach::Bare),
+                    (TreePath::Physics(d), Reach::Node),
+                    (TreePath::Statics { domain: d, prefix: nib(&[1]) }, Reach::Node),
+                    (TreePath::Groups { domain: d, prefix: nib(&[2, 0xf]) }, Reach::Node),
                 ],
             },
             Msg::NodeReply {
                 at: at(),
                 root: Hash([2; 32]),
+                re: 8,
+                part: Part { i: 2, of: 3 },
                 nodes: vec![
                     (
                         TreePath::World,
@@ -1093,6 +1177,7 @@ mod tests {
             Msg::RecordRequest {
                 at: at(),
                 root: Hash([3; 32]),
+                re: u32::MAX,
                 keys: vec![
                     LeafKey::Object(ObjectId::from_u128(5)),
                     LeafKey::Table(1),
@@ -1103,16 +1188,13 @@ mod tests {
             Msg::RecordReply {
                 at: at(),
                 root: Hash([4; 32]),
-                records: vec![Record {
+                re: 9,
+                part: Part { i: 0, of: MAX_PARTS },
+                records: vec![Carried {
                     key: LeafKey::Object(ObjectId::from_u128(5)),
                     bytes: Bytes::from_static(&[9, 9, 9]),
-                    proof: vec![Node::Inner { prefix: nib(&[]), children: vec![(5, Hash([1; 32]))] }],
                 }],
-                large: vec![Large {
-                    key: LeafKey::Table(4),
-                    len: 5 << 20,
-                    proof: vec![Node::Tables(vec![Hash([2; 32]), Hash([3; 32])])],
-                }],
+                large: vec![Large { key: LeafKey::Table(4), len: 5 << 20, hash: Hash([2; 32]) }],
                 blobs: vec![Bytes::from_static(b"a name"), Bytes::from(vec![7; 300])],
                 named: vec![
                     Named { key: LeafKey::Object(ObjectId::from_u128(5)), hash: Hash([5; 32]), len: MAX_BLOB },
@@ -1155,9 +1237,9 @@ mod tests {
             },
             Msg::GroupsReply { at: at(), root: Hash([17; 32]), part: Bytes::from_static(b"groups") },
             Msg::NotHeld { at: at(), root: Hash([8; 32]) },
-            Msg::Busy { at: at(), root: Hash([9; 32]), retry_after_us: 12_345 },
+            Msg::Busy { at: at(), root: Hash([9; 32]), re: 3, retry_after_us: 12_345 },
             // One key of one byte: the decoder's size check must allow it (found by the pacing test).
-            Msg::RecordRequest { at: at(), root: Hash([10; 32]), keys: vec![LeafKey::Config] },
+            Msg::RecordRequest { at: at(), root: Hash([10; 32]), re: 0, keys: vec![LeafKey::Config] },
             // v0.1.3's joiner refresh at n = 2.
             // M2 F5's image at a signed frame.
             Msg::ImageAsk { at: Key::new(LineId(Hash([9; 32])), Frame(1_200)), root: Hash::ZERO, at_least: None },
@@ -1218,8 +1300,10 @@ mod tests {
             Msg::RecordReply {
                 at: at(),
                 root: Hash::ZERO,
+                re: 1,
+                part: Part::ONLY,
                 records: vec![],
-                large: vec![Large { key: LeafKey::Config, len: R_MAX, proof: vec![] }],
+                large: vec![Large { key: LeafKey::Config, len: R_MAX, hash: Hash::ZERO }],
                 blobs: vec![Bytes::from(vec![8; MAX_BLOB])],
                 named: vec![],
             },
@@ -1273,24 +1357,29 @@ mod tests {
         let wide = Msg::NodeReply {
             at: at(),
             root: Hash::ZERO,
+            re: 0,
+            part: Part::ONLY,
             nodes: vec![(
                 TreePath::World,
                 Node::Inner { prefix: nib(&[]), children: (0..=MAX_CHILDREN as u8).map(|n| (n, Hash::ZERO)).collect() },
             )],
         };
         assert_eq!(wide.encode(), Err(EncodeError::TooMany));
-        let many = Msg::RecordRequest { at: at(), root: Hash::ZERO, keys: vec![LeafKey::Table(1); MAX_ITEMS + 1] };
+        let many =
+            Msg::RecordRequest { at: at(), root: Hash::ZERO, re: 0, keys: vec![LeafKey::Table(1); MAX_ITEMS + 1] };
         assert_eq!(many.encode(), Err(EncodeError::TooMany));
         let reply = |large: Vec<Large>, blobs: Vec<Bytes>, named: Vec<Named>| Msg::RecordReply {
             at: at(),
             root: Hash::ZERO,
+            re: 0,
+            part: Part::ONLY,
             records: vec![],
             large,
             blobs,
             named,
         };
         assert_eq!(reply(vec![], vec![Bytes::from(vec![0; MAX_BLOB + 1])], vec![]).encode(), Err(EncodeError::TooLong));
-        let big = Large { key: LeafKey::Config, len: R_MAX + 1, proof: vec![] };
+        let big = Large { key: LeafKey::Config, len: R_MAX + 1, hash: Hash::ZERO };
         assert_eq!(reply(vec![big], vec![], vec![]).encode(), Err(EncodeError::TooLong));
         let named = |i: u8, len: usize| Named { key: LeafKey::Config, hash: Hash([i; 32]), len };
         assert_eq!(reply(vec![], vec![], vec![named(1, MAX_BLOB + 1)]).encode(), Err(EncodeError::TooLong));
@@ -1317,15 +1406,25 @@ mod tests {
     #[test]
     fn a_claim_past_the_limits_is_refused_by_the_decoder() {
         let reply = |large: Vec<Large>, named: Vec<Named>| {
-            Msg::RecordReply { at: at(), root: Hash::ZERO, records: vec![], large, blobs: vec![], named }
-                .encode()
-                .unwrap()
-                .to_vec()
+            Msg::RecordReply {
+                at: at(),
+                root: Hash::ZERO,
+                re: 0,
+                part: Part::ONLY,
+                records: vec![],
+                large,
+                blobs: vec![],
+                named,
+            }
+            .encode()
+            .unwrap()
+            .to_vec()
         };
         // A large record of length 1, its length field patched to `R_MAX + 1`: the bytes after the header are
-        // version, tag, key (40), root (32), records count (2), large count (2), key (Config: 1).
-        let mut b = reply(vec![Large { key: LeafKey::Config, len: 1, proof: vec![] }], vec![]);
-        let off = 2 + 40 + 32 + 2 + 2 + 1;
+        // version, tag, key (40), root (32), the request's number (4), part (8), records count (2), large count (2), key
+        // (Config: 1).
+        let mut b = reply(vec![Large { key: LeafKey::Config, len: 1, hash: Hash::ZERO }], vec![]);
+        let off = 2 + 40 + 32 + 4 + 8 + 2 + 2 + 1;
         b[off..off + 4].copy_from_slice(&(R_MAX as u32 + 1).to_le_bytes());
         assert_eq!(Msg::decode(&b), Err(DecodeError::TooLong));
         // A named blob of length 1, its length (the last four bytes) patched to `MAX_BLOB + 1`.
@@ -1359,6 +1458,8 @@ mod tests {
         let ok = Msg::RecordReply {
             at: at(),
             root: Hash::ZERO,
+            re: 0,
+            part: Part::ONLY,
             records: vec![],
             large: vec![],
             blobs: vec![Bytes::from_static(b"x")],

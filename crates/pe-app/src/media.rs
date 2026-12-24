@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use pe_render::pose::WorldPose;
 use pe_sim::Transform;
 use pe_world::components::{
-    Appearance, Body, File, Picture, Playback, Shape, Sound, file_kind, shape_kind, sound_flags, sound_gen, sound_kind,
+    BuiltinMesh, Collider, File, Material, Playback, Renderer, RigidBody, Sound, Standard, blend, file_kind,
+    shape_kind, sound_flags, sound_gen, sound_kind,
 };
 use pe_world::content::{Builder, Content};
 use pe_world::edit::Row;
@@ -31,6 +32,10 @@ const PICTURE_EDGE: f32 = 0.012;
 const PICTURE_HALF_DEPTH: f32 = 0.008;
 /// A picture is at least this fraction as wide as it is long, however thin its file is.
 const PICTURE_THINNEST: f32 = 0.02;
+/// How far a picture stands off its board, metres, so the two never flicker through each other, and its roughness: as a
+/// picture saved before pictures were materials becomes one (pe-world's convert.rs).
+const PICTURE_OFF: f32 = 0.0005;
+const PICTURE_ROUGHNESS: f32 = 0.9;
 /// The foot a card or a board stands on, half its size but for its width: deep enough that a nudge doesn't tip it.
 const FOOT_HALF: [f32; 2] = [0.008, 0.07];
 /// How near a sound is at full level, metres.
@@ -38,28 +43,10 @@ pub const SOUND_RADIUS: f32 = 2.0;
 /// The longest name a file brought in gets, bytes: "Take out " and a name fit a change's label (pe-api's 200).
 pub const MAX_NAME: usize = 180;
 
-/// What a file is, by its first bytes (at least 12, if it has them).
+/// What a file is to this build, by its first bytes ([`pe_world::file::kind_of`]): an AAC song only if it decodes AAC.
 pub fn kind_of(head: &[u8]) -> u32 {
-    let is = |at: usize, magic: &[u8]| head.get(at..at + magic.len()) == Some(magic);
-    if is(0, b"\x89PNG\r\n\x1a\n") || is(0, b"\xff\xd8\xff") || is(0, b"GIF8") || is(0, b"RIFF") && is(8, b"WEBP") {
-        return file_kind::PICTURE;
-    }
-    // MP4 and its kin: a song when its brand says so, if this build decodes AAC.
-    if is(4, b"ftyp") {
-        return match is(8, b"M4A") || is(8, b"M4B") {
-            true if cfg!(feature = "aac") => file_kind::SOUND,
-            true => file_kind::OTHER,
-            false => file_kind::VIDEO,
-        };
-    }
-    if is(0, b"\x1a\x45\xdf\xa3") || is(0, b"RIFF") && is(8, b"AVI ") || is(0, b"FLV") {
-        return file_kind::VIDEO;
-    }
-    let mp3 = is(0, b"ID3") || matches!(head, [0xff, b, ..] if b & 0xe6 == 0xe2);
-    if mp3 || is(0, b"OggS") || is(0, b"fLaC") || is(0, b"RIFF") && is(8, b"WAVE") {
-        return file_kind::SOUND;
-    }
-    file_kind::OTHER
+    let aac = matches!(head.get(4..11), Some(b"ftypM4A" | b"ftypM4B"));
+    if aac && !cfg!(feature = "aac") { file_kind::OTHER } else { pe_world::file::kind_of(head) }
 }
 
 /// `name` as an object's: no path separator, no control or text-direction character that could disguise it, and at most
@@ -99,17 +86,23 @@ pub fn bring_in(name: &str, len: u64, file: &mut dyn Read, store: &BlobStore, tu
     if len > MAX_FILE {
         return Err(too_large());
     }
-    let (content, len) = take_in(file, store).map_err(|e| match e {
+    let (mut content, len) = take_in(file, store).map_err(|e| match e {
         FileError::TooLarge(_) => too_large(),
         FileError::Io(e) => format!("it can't be read ({e})"),
     })?;
-    let manifest = store.get(&content).ok_or("it can't be read back")?;
+    let mut manifest = store.get(&content).ok_or("it can't be read back")?;
     let first = Manifest::decode(&manifest, MAX_FILE).and_then(|m| m.chunks().next()).and_then(|c| store.get(&c));
     let kind = kind_of(first.as_deref().unwrap_or_default());
     // A sound that doesn't decode, or has no length, is kept as a file like any other.
     let length = (kind == file_kind::SOUND).then(|| sound_length(&content, store)).flatten();
     // The same for a picture.
     let picture = (kind == file_kind::PICTURE).then(|| picture_size(&content, store)).flatten();
+    if picture.is_some()
+        && let Some(with) = with_preview(&content, store)
+    {
+        content = store.put(&with);
+        manifest = store.get(&content).ok_or("it can't be read back")?;
+    }
     let opens = match kind {
         file_kind::SOUND => length.is_some(),
         file_kind::PICTURE => picture.is_some(),
@@ -122,14 +115,23 @@ pub fn bring_in(name: &str, len: u64, file: &mut dyn Read, store: &BlobStore, tu
     // The chunks stay in the store: only the manifest is the content's to carry.
     b.blob(&manifest);
     let at = Transform::local([0.0; 3]);
-    let look = Appearance { base: card_colour(kind), roughness: 0.6, ..Appearance::default() };
+    let look = Standard { color: card_colour(kind), roughness: 0.6, ..Standard::default() };
+    // A box, solid and drawn.
+    let solid = |size: [f32; 3]| {
+        [
+            Row::of(&Collider { kind: shape_kind::BOX, size, ..Collider::default() }),
+            Row::of(&Renderer { mesh: BuiltinMesh::Box.blob(), size, ..Renderer::default() }),
+            Row::of(&Material::default()),
+            Row::of(&look),
+        ]
+    };
     let mut rows = vec![
         Row::of(&Transform { rot: [0.0, (turn / 2.0).sin() as f32, 0.0, (turn / 2.0).cos() as f32], ..at }),
-        Row::of(&Shape { kind: shape_kind::BOX, density: Shape::DEFAULT_DENSITY, size: half, ..Shape::default() }),
-        Row::of(&Body::DYNAMIC_DEFAULT),
-        Row::of(&look),
-        Row::of(&File { content, len, kind, _pad: 0 }),
+        Row::of(&RigidBody::DYNAMIC_DEFAULT),
+        // The picture itself shows what the file is, so its board has no card.
+        Row::of(&File { content, len, kind, card: u8::from(picture.is_none()), _pad: [0; 3] }),
     ];
+    rows.extend(solid(half));
     if let Some(duration) = length {
         rows.push(Row::of(&Sound {
             kind: sound_kind::CLIP,
@@ -142,14 +144,21 @@ pub fn bring_in(name: &str, len: u64, file: &mut dyn Read, store: &BlobStore, tu
         }));
         rows.push(Row::of(&Playback { duration, playing: 1, ..Playback::default() }));
     }
-    if let Some(size) = picture {
-        rows.push(Row::of(&Picture { content, size, ..Picture::default() }));
-    }
     let top = b.top(&rows, &object_name(name));
-    let foot = [half[0], FOOT_HALF[0], FOOT_HALF[1]];
-    let foot = Shape { kind: shape_kind::BOX, density: Shape::DEFAULT_DENSITY, size: foot, ..Shape::default() };
     let under = Transform::local([0.0, f64::from(-half[1] - FOOT_HALF[0]), 0.0]);
-    b.child(top, &[Row::of(&under), Row::of(&foot), Row::of(&look)], "Stand");
+    let mut foot = vec![Row::of(&under)];
+    foot.extend(solid([half[0], FOOT_HALF[0], FOOT_HALF[1]]));
+    b.child(top, &foot, "Stand");
+    if let Some([w, h]) = picture {
+        let mesh = BuiltinMesh::Flat.blob();
+        let shown = [
+            Row::of(&Transform::local([0.0, 0.0, f64::from(half[2] + PICTURE_OFF)])),
+            Row::of(&Renderer { mesh, size: [w / 2.0, h / 2.0, 0.0], shadows: 0, ..Renderer::default() }),
+            Row::of(&Material { blend: blend::CUTOUT, ..Material::default() }),
+            Row::of(&Standard { color_map: content, roughness: PICTURE_ROUGHNESS, ..Standard::default() }),
+        ];
+        b.child(top, &shown, "Picture");
+    }
     Ok(b.finish())
 }
 
@@ -197,11 +206,22 @@ fn facing(from: &TakeOutPose) -> f64 {
     if ahead.x.hypot(ahead.z) < 1e-6 { 0.0 } else { (-ahead.x).atan2(-ahead.z) }
 }
 
-/// A picture's width and height in the world, if its file is one this build shows.
-fn picture_size(file: &BlobRef, store: &BlobStore) -> Option<[f32; 2]> {
+/// The manifest of a picture's file with its preview, encoded, unless it needs none ([`crate::picture::preview`]).
+fn with_preview(file: &BlobRef, store: &BlobStore) -> Option<Vec<u8>> {
+    let preview = crate::picture::preview(&whole(file, store)?)?;
+    Some(Manifest::of(store, file)?.with_preview(preview)?.encode())
+}
+
+fn whole(file: &BlobRef, store: &BlobStore) -> Option<Vec<u8>> {
     let m = Manifest::of(store, file)?;
     let mut bytes = Vec::with_capacity(m.len() as usize);
     m.write_to(store, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// A picture's width and height in the world, if its file is one this build shows.
+fn picture_size(file: &BlobRef, store: &BlobStore) -> Option<[f32; 2]> {
+    let bytes = whole(file, store)?;
     let [w, h] = crate::picture::size(&bytes).ok()?.map(|n| n as f32);
     let side = |n: f32| PICTURE_SIDE * (n / w.max(h)).max(PICTURE_THINNEST);
     Some([side(w), side(h)])
@@ -317,10 +337,14 @@ pub fn can_run(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pe_world::components::{Name, ids};
+    use pe_world::components::Name;
 
     fn row<T: pe_sim::Component>(c: &Content) -> Option<T> {
-        let bytes = c.items[0].rows.iter().find(|r| r.0 == T::ID)?.1.clone();
+        row_on(c, 0)
+    }
+
+    fn row_on<T: pe_sim::Component>(c: &Content, item: usize) -> Option<T> {
+        let bytes = c.items[item].rows.iter().find(|r| r.0 == T::ID)?.1.clone();
         // Laid out as pe-world's rows are: through a world's store, which checks it.
         let mut s = pe_sim::SimStore::new(std::sync::Arc::new(pe_world::components::engine_registry()), 1);
         let id = pe_seams::ObjectId::from_u128(1);
@@ -381,7 +405,7 @@ mod tests {
         let song = wav(48_000 * 20);
         let c = bring_in("song.wav", song.len() as u64, &mut &song[..], &store, 0.0).expect("brought in");
         let f: File = row(&c).expect("a file");
-        assert_eq!((f.kind, f.len), (file_kind::SOUND, song.len() as u64));
+        assert_eq!((f.kind, f.len, f.card), (file_kind::SOUND, song.len() as u64, 1));
         let s: Sound = row(&c).expect("a sound");
         assert_eq!((s.asset, s.invalid_field()), (f.content, None));
         let p: Playback = row(&c).expect("its playback");
@@ -390,24 +414,38 @@ mod tests {
         assert_eq!(c.blobs[&n.text.hash], b"song.wav");
         assert_eq!(c.blobs.len(), 3, "its name, its stand's and its manifest");
         assert_eq!(Manifest::of(&store, &f.content).unwrap().held(&store), f.len);
-        assert!(c.items[0].rows.iter().all(|r| r.0 != ids::PICTURE));
+        assert_eq!(c.items.len(), 2, "it and its stand");
     }
 
-    /// A picture hangs on a board of its own shape, and names the same file.
+    /// A picture hangs on the front of a board of its own shape, and its material names the same file.
     #[test]
     fn a_picture_opens_on_its_board() {
         let store = BlobStore::default();
         let png = crate::picture::tests::png(300, 100);
         let c = bring_in("sea.png", png.len() as u64, &mut &png[..], &store, 0.0).expect("brought in");
-        let (f, p): (File, Picture) = (row(&c).expect("a file"), row(&c).expect("a picture"));
-        assert_eq!((f.kind, p.content, p.invalid_field()), (file_kind::PICTURE, f.content, None));
-        assert!((p.size[0] - 0.6).abs() < 1e-6 && (p.size[1] - 0.2).abs() < 1e-6, "{:?}", p.size);
-        let s: Shape = row(&c).expect("its board");
-        assert!(s.size[0] * 2.0 > p.size[0] && s.size[1] * 2.0 > p.size[1]);
+        let f: File = row(&c).expect("a file");
+        assert_eq!((f.kind, f.card), (file_kind::PICTURE, 0), "the picture shows it, not a card");
+        assert_eq!(c.items.iter().map(|i| i.parent).collect::<Vec<_>>(), [None, Some(0), Some(0)]);
+        let (r, m): (Renderer, Standard) = (row_on(&c, 2).expect("drawn"), row_on(&c, 2).expect("its material"));
+        assert_eq!((m.color_map, m.invalid_field()), (f.content, None));
+        assert_eq!(BuiltinMesh::named(&r.mesh), Some(BuiltinMesh::Flat));
+        assert!((r.size[0] - 0.3).abs() < 1e-6 && (r.size[1] - 0.1).abs() < 1e-6, "{:?}", r.size);
+        let s: Collider = row(&c).expect("its board");
+        assert!(s.size[0] > r.size[0] && s.size[1] > r.size[1]);
+        let t: Transform = row_on(&c, 2).expect("its place");
+        assert!(t.pos[2] > f64::from(s.size[2]), "in front of the board");
+        assert!(row_on::<Collider>(&c, 2).is_none(), "the board is what is held");
+        assert_eq!(Manifest::of(&store, &f.content).unwrap().preview(), None, "a small file is here as soon");
+        let large = crate::picture::tests::noise(300, 200);
+        let c = bring_in("noise.png", large.len() as u64, &mut &large[..], &store, 0.0).expect("brought in");
+        let (f, m): (File, Standard) = (row(&c).unwrap(), row_on(&c, 2).unwrap());
+        let manifest = Manifest::of(&store, &f.content).unwrap();
+        assert_eq!((manifest.preview().map(|p| p.size), m.color_map), (Some([300, 200]), f.content));
+        assert_eq!(c.blobs[&f.content.hash], manifest.encode(), "carried with the object");
         let broken = &png[..40];
         let c = bring_in("sea.png", 40, &mut &broken[..], &store, 0.0).expect("brought in");
         assert_eq!(row::<File>(&c).map(|f| f.kind), Some(file_kind::OTHER));
-        assert!(row::<Picture>(&c).is_none());
+        assert_eq!((c.items.len(), row::<File>(&c).map(|f| f.card)), (2, Some(1)), "a card, and nothing to show");
     }
 
     /// Anything else, and a sound that isn't one, is a card with its file on it; past the limit nothing is taken in.
@@ -418,7 +456,7 @@ mod tests {
             let c = bring_in(name, bytes.len() as u64, &mut &bytes[..], &store, 0.0).expect("brought in");
             let f: File = row(&c).expect("a file");
             assert_eq!((f.kind, f.len), (file_kind::OTHER, bytes.len() as u64), "{name}");
-            assert!(row::<Sound>(&c).is_none() && row::<Body>(&c).is_some_and(|b| b.grabbable == 1));
+            assert!(row::<Sound>(&c).is_none() && row::<RigidBody>(&c).is_some_and(|b| b.grabbable == 1));
         }
         let e = bring_in("film.mkv", MAX_FILE + 1, &mut std::io::empty(), &store, 0.0).unwrap_err();
         assert!(e.contains("16 MB"), "{e}");
