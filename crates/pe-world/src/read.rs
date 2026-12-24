@@ -280,9 +280,9 @@ impl WorldSnapshot {
         self.world.browsable()
     }
 
-    /// Whether the domain is Private at this frame (the Private item, [`crate::components::Access`]).
-    pub fn private(&self) -> bool {
-        self.world.private()
+    /// Who may join or browse the domain at this frame ([`crate::components::Access`]).
+    pub fn who(&self) -> crate::components::Who {
+        self.world.who()
     }
 
     /// The object that holds the domain's scripts back at this frame, if it was opened without them

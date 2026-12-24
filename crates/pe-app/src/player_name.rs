@@ -11,8 +11,8 @@
 //! - **Other players see it** (the user, 2026-12-21): each session puts it on this player's body
 //!   (`Input::SetName`, world-model.md 8.2). A page shows it with a short code after it only when another player in the
 //!   present domain has the same one ("Ann (3fa2)"; eight digits if those four are the same too), and shows [`crate::leave::player`]'s key form without a name. The code
-//!   is worked out here, for display, so there is nothing to agree on. Someone who has left keeps the name last seen for
-//!   this run. A name is a label: every act on a player goes by its key.
+//!   is worked out here, for display, so there is nothing to agree on. Someone who has left keeps the name last seen, and so do
+//!   the recent players and the friends of earlier runs ([`remember`]). A name is a label: every act on a player goes by its key.
 //! - **Logs hold no names, only keys:** an account name is often a person's real one, and logs are shared. Every line the
 //!   game makes names a player by key ("Player 3fa2c1d0"), and [`dress`] puts the names in where a line is drawn,
 //!   after it was logged. The log says where this player's own name came from ([`Source`]), and [`Found`] prints none.
@@ -74,7 +74,7 @@ fn choose(steam: Option<String>, account: Option<String>, computer: Option<Strin
 }
 
 /// `raw` as a name others may read (module doc), if anything is left of it.
-fn clean(raw: &str) -> Option<String> {
+pub(crate) fn clean(raw: &str) -> Option<String> {
     // Unicode's Default_Ignorable_Code_Point characters, and two kinds more that draw nothing.
     let hidden = |c: char| {
         matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
@@ -222,6 +222,19 @@ pub fn note<'a>(names: impl IntoIterator<Item = (MemberKey, &'a str)>, present: 
 /// be drawn goes through [`dress`].
 pub fn known(who: MemberKey) -> Option<String> {
     NAMES.lock().unwrap_or_else(|e| e.into_inner()).shown(who)
+}
+
+/// The name `who` goes by, as this run last saw it, without a code; `None` for one it hasn't seen.
+pub fn seen(who: MemberKey) -> Option<String> {
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).seen.get(&who).cloned()
+}
+
+/// The names kept from earlier runs, for players this one hasn't seen yet (crate::recent, crate::friends).
+pub fn remember(kept: impl IntoIterator<Item = (MemberKey, String)>) {
+    let mut n = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, name) in kept {
+        n.seen.entry(key).or_insert(name);
+    }
 }
 
 /// `line` as a player reads it: each player named by key in it ("Player 3fa2c1d0", or "player …" mid-sentence) by the name

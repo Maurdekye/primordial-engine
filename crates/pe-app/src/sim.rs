@@ -1378,9 +1378,10 @@ impl WorldFacts for ReplicaFacts<'_> {
             visibility: s.visibility(),
             reach: s.reach(),
             browsable: s.browsable(),
-            private: s.private(),
+            who: s.who(),
             invited: s.invited(),
             admins,
+            friends: Vec::new(),
         })
     }
 

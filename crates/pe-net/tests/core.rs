@@ -1552,6 +1552,88 @@ fn a_link_degraded_long_after_joining_stays_open() {
     assert!(net.nodes[a].got.iter().any(|r| r.from == kb && r.bytes == Bytes::from_static(b"still here")));
 }
 
+/// The notes node `i`'s app was told, in order.
+fn notes(net: &Net, i: usize) -> Vec<(PeerId, Vec<u8>)> {
+    let note = |l: &Lifecycle| match l {
+        Lifecycle::Note { peer, bytes } => Some((*peer, bytes.clone())),
+        _ => None,
+    };
+    net.nodes[i].life.iter().filter_map(note).collect()
+}
+
+/// (6.11) Either side's app can tell the other something on a link that is up, whichever let the other in, and a note
+/// that overtakes the record that brings the link up for the other waits for it. Without a link there is nothing to tell
+/// it on.
+#[test]
+fn an_app_tells_the_other_side_s_app_a_note_once_the_link_is_up() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    assert!(!net.nodes[b].core.send_note(&ka, b"nobody there"));
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.run(100);
+    assert!(!net.nodes[b].core.send_note(&ka, b"not let in"), "nothing before the welcome");
+    net.admit_all(a);
+    // B is up a trip before A, which waits for B's up record: that comes 30 ms late, and B's note on time.
+    let (from_b, to_a) = (net.nodes[b].addr, net.nodes[a].addr);
+    let late = std::rc::Rc::new(std::cell::Cell::new(true));
+    let l = late.clone();
+    net.extra = Some(Box::new(move |_, f, t, _| if (f, t) == (from_b, to_a) && l.get() { 30 } else { 0 }));
+    for _ in 0..200 {
+        if !net.up(b, ka) {
+            net.run(1);
+        }
+    }
+    assert!(net.up(b, ka), "{:?}", net.nodes[b].life);
+    net.run(2); // Its up record is on the way.
+    late.set(false);
+    assert!(net.nodes[b].core.send_note(&ka, b"hello from b"));
+    net.run(15);
+    assert!(!net.up(a, kb) && notes(&net, a).is_empty(), "the note is there, and the up record isn't");
+    net.run(100);
+    assert!(net.nodes[a].core.send_note(&kb, &[7; 64]), "the longest");
+    assert!(!net.nodes[a].core.send_note(&kb, &[7; 65]), "one byte over");
+    net.run(100);
+    assert_eq!(notes(&net, a), [(kb, b"hello from b".to_vec())]);
+    assert_eq!(notes(&net, b), [(ka, vec![7; 64])]);
+    assert!(net.up(a, kb) && net.up(b, ka), "{:?} / {:?}", net.nodes[a].life, net.nodes[b].life);
+}
+
+/// (6.11) Streams come in any order: a note that a newer one overtook is dropped, so the last word stands. More than
+/// 64 in 10 s, or one over its bound, is a fault.
+#[test]
+fn an_overtaken_note_is_dropped_and_too_many_are_a_fault() {
+    let note = |n: u32, what: &[u8]| [&[0x84u8][..], &n.to_be_bytes(), what].concat();
+    let (mut net, a, b) = joined();
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    for (n, what) in [(1, b"one"), (3, b"new"), (2, b"old"), (3, b"dup")] {
+        net.nodes[b].core.testing_send_record(&ka, note(n, what));
+        net.run(30);
+    }
+    assert_eq!(notes(&net, a), [(kb, b"one".to_vec()), (kb, b"new".to_vec())]);
+    for n in 5..65u32 {
+        net.nodes[b].core.testing_send_record(&ka, note(n, b""));
+        if n % 16 == 0 {
+            net.run(30);
+        }
+    }
+    net.run(300);
+    assert!(net.up(a, kb) && !faulted(&net.nodes[a], ""), "64 are taken: {:?}", net.nodes[a].life);
+    net.nodes[b].core.testing_send_record(&ka, note(65, b""));
+    net.run(100);
+    assert!(faulted(&net.nodes[a], "too many notes"), "{:?}", net.nodes[a].life);
+    for bad in [note(1, &[0; 65]), vec![0x84, 0, 0]] {
+        let (mut net, a, b) = joined();
+        let ka = net.nodes[a].key;
+        net.nodes[b].core.testing_send_record(&ka, bad);
+        net.run(100);
+        assert!(faulted(&net.nodes[a], "") && notes(&net, a).is_empty(), "{:?}", net.nodes[a].life);
+    }
+}
+
 /// `n` addresses nobody answers, in a block of their own.
 fn nowhere(block: u8, n: u8) -> Vec<SocketAddr> {
     (1..=n).map(|i| format!("198.51.{block}.{i}:4433").parse().unwrap()).collect()

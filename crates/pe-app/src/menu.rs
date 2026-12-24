@@ -232,8 +232,8 @@ pub trait MenuHost: Send {
     fn set_reach(&mut self, _r: pe_world::components::Reach) {}
     /// (Q6) Whether the world may be browsed without joining (an admin's edit).
     fn set_browsable(&mut self, _on: bool) {}
-    /// (The Private item) Whether the world is Private (an admin's edit).
-    fn set_private(&mut self, _on: bool) {}
+    /// (The Private item) Who may join or browse the world (an admin's edit).
+    fn set_who(&mut self, _who: pe_world::components::Who) {}
     /// (The Private item) The present domain's invited keys, as last read.
     fn invited(&self) -> Vec<pe_seams::MemberKey> {
         Vec::new()
@@ -911,15 +911,16 @@ impl Menu {
             }
             Action::SetReach(r) => {
                 self.host.set_reach(r);
-                format!("Network: setting {}…", r.label())
+                let what = if r == pe_world::components::Reach::Lan { "on" } else { "off" };
+                format!("{}: turning it {what}…", crate::address::LAN_ONLY_ROW)
             }
             Action::SetBrowsable(on) => {
                 self.host.set_browsable(on);
                 format!("Browsable: turning it {}…", if on { "on" } else { "off" })
             }
-            Action::SetPrivate(on) => {
-                self.host.set_private(on);
-                format!("Private: turning it {}…", if on { "on" } else { "off" })
+            Action::SetWho(who) => {
+                self.host.set_who(who);
+                format!("Visibility: setting {}…", who.label())
             }
             Action::Invite(k) => {
                 crate::invite::ask(k, true);
@@ -2238,9 +2239,9 @@ impl MenuHost for AppHost {
         }
     }
 
-    fn set_private(&mut self, on: bool) {
+    fn set_who(&mut self, who: pe_world::components::Who) {
         if let Some(a) = crate::address::access() {
-            a.set_private(on);
+            a.set_who(who);
         }
     }
 
@@ -2629,7 +2630,7 @@ mod tests {
                     reach: pe_world::components::Reach::Anyone,
                     joinable: true,
                     browsable: false,
-                    private: false,
+                    who: Default::default(),
                 }),
                 access_status: Default::default(),
                 // The home's longer Browsable words, so the render check sees them.
