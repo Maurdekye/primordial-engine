@@ -330,6 +330,8 @@ pub struct Running {
     pub me: Option<MemberKey>,
     /// The session's display delay (its record's, or the option's): the first presenter's drawn time takes it.
     pub display_delay: Duration,
+    /// The world's own sky, light and fog, if it has them ([`crate::look::of`]).
+    look: Option<pe_render::present::WorldLook>,
     sim: Option<SimThread>,
     networked: bool,
     /// Set while the voice thread holds this session's end (while it is present).
@@ -850,8 +852,8 @@ pub fn start_with(
     };
     // The next world goes into the same frame slot: its first view starts the presenter over (render.md 3). The last
     // session's simulation thread has ended, so no view of the old world comes after this.
-    let display_delay = sim.display_delay();
-    kept.slot.begin_world(WorldStart { display_delay });
+    let (display_delay, look) = (sim.display_delay(), sim.look());
+    kept.slot.begin_world(WorldStart { display_delay, look });
     let sim = sim::spawn(sim, kept.host.clone(), sim_stack)
         .map_err(|e| Failed(format!("the simulation thread did not start: {e}")))?;
     wake.set(sim.waker());
@@ -881,6 +883,7 @@ pub fn start_with(
         role,
         me,
         display_delay,
+        look,
         sim: Some(sim),
         networked,
         voice,
@@ -1398,7 +1401,7 @@ impl Running {
     /// simulation didn't take the presentation.
     fn arrive(&mut self, kept: &Kept) -> Result<(), String> {
         let sim = self.sim.as_ref().ok_or("it has no simulation")?;
-        kept.slot.begin_world(WorldStart { display_delay: self.display_delay });
+        kept.slot.begin_world(WorldStart { display_delay: self.display_delay, look: self.look });
         sim.present(kept.presentation(), ENTER_WAIT)?;
         self.present = true;
         self.install_services();
@@ -3927,6 +3930,7 @@ mod tests {
             let root = match w {
                 Shipped::TestCourse => pe_world::preset::plane_names::ROOT,
                 Shipped::TowerGame => pe_world::preset::tower::names::ROOT,
+                Shipped::Mercaz => pe_world::preset::mercaz::names::GROUND,
             };
             assert!(snap.roots().into_iter().any(|r| snap.name(r).as_deref() == Some(root)), "{w:?}: its own world");
             s.stop(&AtomicBool::new(false));

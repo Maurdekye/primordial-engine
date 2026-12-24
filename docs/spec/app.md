@@ -1454,7 +1454,7 @@ the user's rulings, 11-27; @coordinator-opus).
   log has the line. So a log, which people share, holds no one's name.
 - **The default launch** (C1): a run in VR or in a window opens My Domain as its own session
   (`Start::Open` with the `home` preset), and New session, Leave and a failed join's fallback open it again. A
-  headless run keeps the ball pit, as the scripts expect; there `--preset home|ball-pit|plane|tower|gym` chooses. A run
+  headless run keeps the ball pit, as the scripts expect; there `--preset home|ball-pit|plane|tower|gym|mercaz` chooses. A run
   in VR or in a window takes only the home and the gym (the physics-based player's test world, which a person has to
   try and no menu lists), and names the menu for the others (`preset_refusal`).
   The menu starts closed when the game starts in the home (the user, 12-01: "no prompts, no ui, nothing"). If the home
@@ -1479,8 +1479,8 @@ the user's rulings, 11-27; @coordinator-opus).
   same courtyard in its place, "Empty courtyard", instead of ending the game. The menu says what is wrong, that the
   saved home is still there, and what to try. Nothing is saved there, and that session never writes to the home. Going
   to My Domain tries the home again. A home saved by a later version opens the built-ins instead, as before.
-- **The worlds that come with the game** (crate::shipped; the user, 2026-12-22): the test course (`plane`) and the tower
-  game (`tower`) are rows in the Domains list, always, offline too. Open asks first, then leaves this domain and starts
+- **The worlds that come with the game** (crate::shipped; the user, 2026-12-22): the test course (`plane`), the tower
+  game (`tower`) and The Mercaz (`mercaz`) are rows in the Domains list, always, offline too. Open asks first, then leaves this domain and starts
   the world as a session of this machine's own (`Start::Shipped`), which others join as any other. It starts fresh
   each time, and nothing there is saved. The home is saved before it closes; if that fails, the player stays there and
   the menu says why. New session and Leave go back to the home. When the home is saved but disconnected,

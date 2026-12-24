@@ -900,6 +900,8 @@ pub struct Sim {
     shown_floor: Frame,
     /// The session's delay (the genesis record's `display_delay_ms`; the user's "one per session"), 0 by default.
     display_delay: Duration,
+    /// The world's own look, by its genesis record's preset ([`crate::look::of`]).
+    look: Option<pe_render::present::WorldLook>,
     /// The network (S4): pe-net's handle, or a test's in-process network. `None` is a world alone.
     net: Option<Box<dyn Transport + Send>>,
     net_hook: Option<Box<dyn NetHook>>,
@@ -1956,6 +1958,7 @@ impl Sim {
             shown: None,
             shown_floor: Frame(0),
             display_delay: Duration::ZERO,
+            look: None,
             net: None,
             net_hook: None,
             linked: Vec::new(),
@@ -2158,6 +2161,11 @@ impl Sim {
     /// The session's delay ([`Sim::with_display_delay`]).
     pub fn display_delay(&self) -> Duration {
         self.display_delay
+    }
+
+    /// The world's own look ([`crate::look::of`]), or `None` for the home's, which every other world has.
+    pub fn look(&self) -> Option<pe_render::present::WorldLook> {
+        self.look
     }
 
     /// The members whose links were already up when the simulation started: the M1 interim's setup takes their
@@ -2613,8 +2621,10 @@ impl Sim {
     }
 
     /// The world's two delays as its genesis record carries them: B's display delay and the input delay. The opener
-    /// and a joiner both take them from the record, so every member runs the same ones.
-    pub fn with_record_delays(self, record: &crate::genesis::Genesis) -> Sim {
+    /// and a joiner both take them from the record, so every member runs the same ones. And the look of the record's
+    /// preset, which every member shows.
+    pub fn with_record_delays(mut self, record: &crate::genesis::Genesis) -> Sim {
+        self.look = record.preset().ok().and_then(crate::look::of);
         self.with_display_delay(Duration::from_millis(u64::from(record.display_delay_ms)))
             .with_input_delay(record.input_delay_frames)
             // The session's cut grid (this build's settings, as its agreement's): a join's image bound rounds to it.

@@ -2229,7 +2229,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let shown = rows(&p.spec(&c));
-        assert_eq!(shown.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Test course", "Tower game"]);
+        assert_eq!(
+            shown.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["Test course", "Tower game", "The Mercaz"]
+        );
         for (w, r) in Shipped::ALL.into_iter().zip(&shown) {
             let open = &r.buttons[0];
             assert_eq!((open.label.as_str(), open.enabled), ("Open", true));
@@ -2777,7 +2780,7 @@ mod tests {
         assert_eq!(p.directory.iter().filter(|b| !b.enabled).map(|b| b.id).collect::<Vec<_>>(), [LIST]);
         assert_eq!(
             p.directory.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
-            ["West Quay", "My Domain", "Test course", "Tower game", "Find", "Access"]
+            ["West Quay", "My Domain", "Test course", "Tower game", "The Mercaz", "Find", "Access"]
         );
         p.press(p.directory[1].id, 0);
         let detail = p.visible(&c);

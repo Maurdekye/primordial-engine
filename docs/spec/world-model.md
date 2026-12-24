@@ -420,6 +420,12 @@ which fixes the origin's role deliberately.
   (2.4, @design-reviewer's nit). The second machine rebuilds the world from the record and compares roots, then the
   replica's frame-0 root, before it starts. A test pins the frame-0 root and runs on Windows and Linux [V
   engine-architect, `crates/pe-world/tests/preset.rs`].
+- **The Mercaz** (`preset::mercaz`; the user, 2026-12-22: "also add the mercaz to the built in domain list"): a low-poly
+  city, 212 m across, of 472 pieces and 141,596 drawn triangles, with 109 lamps. `scripts/mercaz_export.py` made its
+  data (`city.bin`) from the model once; the world only copies its bytes, so every machine has the same blobs. One
+  top-level object a block (30 buildings, 5 open courts, the ground), a child a piece. A piece's drawn parts, one a
+  material, never collide; its `Solid` child is a fixed mesh without a look, so the drawing can change apart from the
+  collision. Members arrive at its `Arrival` marker. Nothing in it is protected, and each opening starts fresh.
 - **The plane** (the friend-test prototype,
   @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ; @coordinator-opus,
   interface with @xr-eng). `preset::plane_on(line, seed, blobs,
