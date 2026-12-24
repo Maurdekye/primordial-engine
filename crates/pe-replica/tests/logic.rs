@@ -1480,7 +1480,7 @@ mod lamp {
         W.get_or_init(|| {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/lamp");
             let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                 .unwrap_or_else(|e| panic!("{e}"))
         })
     }
@@ -1496,7 +1496,7 @@ mod lamp {
         W.get_or_init(|| {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/tally");
             let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                 .unwrap_or_else(|e| panic!("{e}"))
         })
     }
@@ -1622,7 +1622,7 @@ mod lamp {
             let wasm = W.get_or_init(|| {
                 let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/link");
                 let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                     .unwrap_or_else(|e| panic!("{e}"))
             });
             let runner = || {
@@ -1903,7 +1903,7 @@ mod lamp {
             const FIXED: u128 = 81;
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/positions");
             let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-            let wasm = pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target_dir, true)
+            let wasm = pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target_dir)
                 .unwrap_or_else(|e| panic!("{e}"));
             let settings = Settings::default();
             let script = Script::load(&runtime::engine(&settings).unwrap(), settings, &wasm).unwrap();
@@ -2106,7 +2106,7 @@ mod lamp {
             let wasm = W.get_or_init(|| {
                 let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/roster");
                 let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                     .unwrap_or_else(|e| panic!("{e}"))
             });
             let runner = || {
@@ -2228,7 +2228,7 @@ mod lamp {
             let wasm = W.get_or_init(|| {
                 let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/busy");
                 let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                     .unwrap_or_else(|e| panic!("{e}"))
             });
             let runner = || {
@@ -2624,7 +2624,7 @@ mod lamp {
         W.get_or_init(|| {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/lamp-m1");
             let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                 .unwrap_or_else(|e| panic!("{e}"))
         })
     }

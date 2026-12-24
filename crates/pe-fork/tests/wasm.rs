@@ -46,7 +46,7 @@ fn wasm() -> &'static [u8] {
     W.get_or_init(|| {
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
         let toolchain = pe_logic::build::Toolchain::current().unwrap_or_else(|e| panic!("{e}"));
-        pe_logic::build::build(&toolchain, &tally_dir(), &pe_logic::build::engine_sdk(), &target, true)
+        pe_logic::build::build(&toolchain, &tally_dir(), &pe_logic::build::engine_sdk(), &target)
             .unwrap_or_else(|e| panic!("{e}"))
     })
 }

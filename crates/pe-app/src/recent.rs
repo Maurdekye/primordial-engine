@@ -30,6 +30,8 @@ pub const MAX_ADDRS: usize = 4;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Player {
     pub key: MemberKey,
+    /// The name it last went by, if this machine saw one.
+    pub name: Option<String>,
     /// The addresses its machine last advertised, newest first.
     pub addrs: Vec<SocketAddr>,
     /// The address this machine last joined it at, if its machine doesn't advertise that one ([`keep_reached`]).
@@ -84,7 +86,7 @@ pub(crate) fn reached_line(reached: Option<SocketAddr>) -> String {
 impl Player {
     /// `key`, with nothing known of it yet.
     fn unknown(key: MemberKey) -> Player {
-        Player { key, addrs: Vec::new(), reached: None, seen_unix: 0 }
+        Player { key, name: None, addrs: Vec::new(), reached: None, seen_unix: 0 }
     }
 
     /// Every address to look for it at, the likeliest first.
@@ -101,6 +103,9 @@ impl Recent {
         for p in &self.list {
             t.push_str("\n[[player]]\n");
             t.push_str(&format!("key = \"{}\"\n", hex32(&p.key.0)));
+            if let Some(n) = &p.name {
+                t.push_str(&format!("name = \"{n}\"\n"));
+            }
             let addrs: Vec<String> = p.addrs.iter().map(SocketAddr::to_string).collect();
             t.push_str(&format!("addresses = \"{}\"\n", addrs.join(" ")));
             t.push_str(&reached_line(p.reached));
@@ -142,6 +147,7 @@ impl Recent {
                     c.1.addrs = t.split_whitespace().filter_map(|a| a.parse().ok()).take(MAX_ADDRS).collect();
                 }
                 ("reached", Some(t)) => c.1.reached = t.parse().ok(),
+                ("name", Some(t)) => c.1.name = crate::player_name::clean(t),
                 ("seen", None) => c.1.seen_unix = v.parse().unwrap_or(0),
                 _ => {}
             }
@@ -226,6 +232,18 @@ impl Store {
         }
     }
 
+    /// The names these players go by now, as this run has seen them, kept for the next ones.
+    fn names(&mut self, seen: impl Fn(MemberKey) -> Option<String>) {
+        for p in &mut self.recent.list {
+            if let Some(now) = seen(p.key)
+                && p.name.as_ref() != Some(&now)
+            {
+                p.name = Some(now);
+                self.changed = true;
+            }
+        }
+    }
+
     /// [`Recent::reached`], never for this machine.
     pub fn reached(&mut self, key: MemberKey, addr: SocketAddr, now_unix: u64) {
         if Some(key) != self.me {
@@ -239,6 +257,7 @@ impl Store {
 pub fn save_if_changed(store: &Mutex<Store>, dir: &Path) {
     let recent = {
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        s.names(crate::player_name::seen);
         if !std::mem::take(&mut s.changed) {
             return;
         }
@@ -271,10 +290,18 @@ pub fn uninstall_if(store: &Arc<Mutex<Store>>) {
 pub fn note(key: MemberKey, addrs: &[SocketAddr]) {
     #[cfg(test)]
     tap(key, |r| r.note(key, addrs, 1));
+    crate::friends::note(key, addrs);
     let store = STORE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(s, _)| s.clone());
     if let Some(s) = store {
         s.lock().unwrap_or_else(|e| e.into_inner()).note(key, addrs, crate::net::unix_now());
     }
+}
+
+/// What the installed store knows of `key`.
+pub(crate) fn find(key: MemberKey) -> Option<Player> {
+    let store = STORE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(s, _)| s.clone())?;
+    let s = store.lock().unwrap_or_else(|e| e.into_inner());
+    s.recent.list.iter().find(|p| p.key == key).cloned()
 }
 
 /// This machine joined `key` at `addr`, and is in a session with it ([`Recent::reached`]); as [`note`], into the
@@ -282,6 +309,7 @@ pub fn note(key: MemberKey, addrs: &[SocketAddr]) {
 pub fn reached(key: MemberKey, addr: SocketAddr) {
     #[cfg(test)]
     tap(key, |r| r.reached(key, addr, 1));
+    crate::friends::reached(key, addr);
     let store = STORE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(s, _)| s.clone());
     if let Some(s) = store {
         s.lock().unwrap_or_else(|e| e.into_inner()).reached(key, addr, crate::net::unix_now());
@@ -339,11 +367,18 @@ mod tests {
             list: vec![
                 Player {
                     key: MemberKey([7; 32]),
+                    name: Some("Ann".into()),
                     addrs: vec![at("192.168.1.20:24642"), at("[fd7a::1]:24642")],
                     reached: Some(at("203.0.113.9:24642")),
                     seen_unix: 9,
                 },
-                Player { key: MemberKey([8; 32]), addrs: vec![at("198.51.100.3:24642")], reached: None, seen_unix: 3 },
+                Player {
+                    key: MemberKey([8; 32]),
+                    name: None,
+                    addrs: vec![at("198.51.100.3:24642")],
+                    reached: None,
+                    seen_unix: 3,
+                },
             ],
         };
         let text = r.to_text();
@@ -361,7 +396,13 @@ mod tests {
         let r = Recent::from_text(&text);
         assert_eq!(
             r.list,
-            vec![Player { key: MemberKey([7; 32]), addrs: vec![at("10.0.0.2:2")], reached: None, seen_unix: 0 }]
+            vec![Player {
+                key: MemberKey([7; 32]),
+                name: None,
+                addrs: vec![at("10.0.0.2:2")],
+                reached: None,
+                seen_unix: 0
+            }]
         );
     }
 
