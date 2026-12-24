@@ -1,0 +1,23 @@
+diff --git a/crates/pe-logic/src/build/confine.rs b/crates/pe-logic/src/build/confine.rs
+index ad3799f0b6a75fa03a6b5552f140aca4fc54b4c6..a82ac3e93fc39e9cf3f8098e315d79df94a56062 100644
+--- a/crates/pe-logic/src/build/confine.rs
++++ b/crates/pe-logic/src/build/confine.rs
+@@ -112,7 +112,7 @@ pub fn run(mut cmd: Command, limits: Limits, stop: impl Fn() -> bool) -> io::Res
+     loop {
+         let ended = child.try_wait()?;
+         let peak = group.peak();
+-        let over = peak.is_some_and(|p| p > cap);
++        let over = peak.is_some_and(|_| false);
+         let flood = flooded.load(Ordering::Acquire);
+         if ended.is_none() && !over && !flood && !stop() {
+             std::thread::sleep(POLL);
+@@ -132,7 +132,8 @@ pub fn run(mut cmd: Command, limits: Limits, stop: impl Fn() -> bool) -> io::Res
+         if flooded.load(Ordering::Acquire) {
+             return Ok(End::TooMuchOutput);
+         }
+-        let refused = !status.success() && out_of_memory(&output.stderr) && refused_here(peak, cap);
++        let refused =
++            cfg!(target_os = "none") && !status.success() && out_of_memory(&output.stderr) && refused_here(peak, cap);
+         return Ok(if refused { End::OverCap { peak: peak.unwrap_or(0) } } else { End::Done { output, peak } });
+     }
+ }

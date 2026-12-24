@@ -1,0 +1,81 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2d5c81efbf372a17938ec90948f9ad77c42e95bc",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_memory"
+   ],
+   "fails": [
+    "a_build_past_the_limit_is_ended_and_not_tried_again"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8f58bd0dc93ab5b9d973ba220c407c6877aefaa8",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_memory"
+   ],
+   "fails": [
+    "a_build_past_the_limit_is_ended_and_not_tried_again"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2f4c7989f02411098dbe67c3da6d09cb0d7e26dc",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--",
+    "build::tests::a_build_ends_with_the_engine"
+   ],
+   "fails": [
+    "a_build_ends_with_the_engine"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c276f370999f3071155924f2e7bac26d5d7e44bd",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_memory"
+   ],
+   "fails": [
+    "a_build_that_prints_past_its_limit_is_ended_and_not_tried_again"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
