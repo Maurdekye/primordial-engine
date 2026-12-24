@@ -162,7 +162,7 @@ struct Inner {
     /// (`crate::scripts::ScriptWatch::not_running`).
     runner_not_running: Vec<(AssetId, Frame, String)>,
     /// The saved scripts that wait to be started, as [`crate::starting`] last found them.
-    not_started: Vec<(AssetId, Frame, String)>,
+    not_started: Vec<crate::starting::Waiting>,
     /// The scripts a player asked to start again ([`ApiShared::start_again`]).
     start_asked: Vec<AssetId>,
     /// What the runner computed the world's order from, as the simulation thread last found it (logic.md 3.5).
@@ -183,18 +183,20 @@ struct Told {
     behind: Option<(Instant, bool)>,
     /// Whether it was ever told as caught up.
     caught_up: bool,
-    /// The scripts it can't run and why, as [`Inner::not_running`] lists them. Not since when: that moves while the
-    /// author's own commit is predicted.
-    not_running: Vec<(AssetId, String)>,
+    /// The scripts it can't run, as [`Inner::not_running`] lists them, each with why where another reason is news. Not
+    /// since when: that moves while the author's own commit is predicted.
+    not_running: Vec<(AssetId, Option<String>)>,
 }
 
 impl Inner {
     /// Each script that doesn't run on this machine, once: the attester's (not built here) first, then the runner's for any
     /// other, then the saved ones not started. Those have no running version, so neither list before names them.
-    fn not_running(&self) -> impl Iterator<Item = &(AssetId, Frame, String)> {
+    /// Last, whether another reason for the same script is news: not while a saved one only gets nearer to its start.
+    fn not_running(&self) -> impl Iterator<Item = (AssetId, Frame, &String, bool)> {
         let attester = &self.scripts_not_running;
         let runner = self.runner_not_running.iter().filter(move |(a, _, _)| !attester.iter().any(|(b, _, _)| b == a));
-        attester.iter().chain(runner).chain(&self.not_started)
+        let here = attester.iter().chain(runner).map(|(a, since, why)| (*a, *since, why, true));
+        here.chain(self.not_started.iter().map(|w| (w.script, Frame(0), &w.why, w.gave_up)))
     }
 }
 
@@ -361,11 +363,17 @@ impl ApiShared {
                 news.push(SessionEvent::CatchingUp);
             }
         }
-        if !g.not_running().map(|(a, _, why)| (a, why)).eq(g.told.not_running.iter().map(|(a, why)| (a, why))) {
-            let now: Vec<_> = g.not_running().map(|(a, _, why)| (*a, why.clone())).collect();
+        let not_running = || g.not_running().map(|(a, _, why, news)| (a, news.then_some(why)));
+        if !not_running().eq(g.told.not_running.iter().map(|(a, why)| (*a, why.as_ref()))) {
+            let now: Vec<_> = not_running().map(|(a, why)| (a, why.cloned())).collect();
             let count = u32::try_from(now.len()).unwrap_or(u32::MAX);
-            g.told.not_running = now;
-            news.push(SessionEvent::ScriptsNotRunning { count });
+            let was = std::mem::replace(&mut g.told.not_running, now.clone());
+            // One that is tried again after all is no news: it was on the list, and still is.
+            let told =
+                |(a, why): &(AssetId, Option<String>)| was.iter().any(|(b, w)| a == b && (why.is_none() || why == w));
+            if now.len() != was.len() || !now.iter().all(told) {
+                news.push(SessionEvent::ScriptsNotRunning { count });
+            }
         }
         news
     }
@@ -388,7 +396,7 @@ impl ApiShared {
 
     /// The saved scripts that don't run yet and why, for session_info with the others: [`crate::starting`]'s thread sets
     /// them when they change.
-    pub fn not_started(&self, list: Vec<(AssetId, Frame, String)>) {
+    pub fn not_started(&self, list: Vec<crate::starting::Waiting>) {
         self.lock().not_started = list;
     }
 
@@ -556,12 +564,7 @@ impl WorldSource for ApiWorld {
             pairs: g.pairs.clone(),
             scripts_not_running: g
                 .not_running()
-                .map(|(script, since, why)| NotRunning {
-                    script: *script,
-                    object: None,
-                    since: *since,
-                    why: why.clone(),
-                })
+                .map(|(script, since, why, _)| NotRunning { script, object: None, since, why: why.clone() })
                 .collect(),
         }
     }
@@ -760,8 +763,21 @@ mod tests {
         assert_eq!(s.session_news(at(7120)), []);
         s.runner_not_running(vec![row(1, "not held"), row(2, "it won't bind")]);
         assert_eq!(s.session_news(at(7200)), count(2), "another reason is news too");
-        s.not_started(vec![row(3, "it is being built")]);
+        let saved = |why: &str, gave_up| {
+            s.not_started(vec![crate::starting::Waiting { script: [3; 32], why: why.to_string(), gave_up }]);
+            let last = s.lock().not_running().last().map(|(a, _, why, _)| (a, why.clone()));
+            assert_eq!(last, Some(([3; 32], why.to_string())), "`session` says how far it is");
+        };
+        saved("it is being built", false);
         assert_eq!(s.session_news(at(7210)), count(3), "a saved script that waits to be started");
+        saved("it is about to start", false);
+        assert_eq!(s.session_news(at(7220)), [], "it only gets nearer");
+        saved("it doesn't build", true);
+        assert_eq!(s.session_news(at(7230)), count(3), "given up");
+        saved("it is being built", false);
+        assert_eq!(s.session_news(at(7240)), [], "somebody asked to try again");
+        saved("it doesn't build", true);
+        assert_eq!(s.session_news(at(7245)), count(3), "and that gave up too");
         s.scripts_not_running(vec![]);
         s.runner_not_running(vec![]);
         assert_eq!(s.session_news(at(7250)), count(1));

@@ -712,7 +712,9 @@ A change feed with a cursor. `Filter`:
   (`catching_up`, whatever `sync` says of a pair) and being back (`caught_up`, which also comes the first time it catches
   up, however soon), the newest settled frame when it moves (the `settled` event), the
   replica's health when it changes (`health_changed`, 5.1), `scripts_not_running` `{count}` when `session`'s list of that
-  name changes in a script or a reason (5.1; the list says which and why; `count` 0: every script runs here again), and
+  name changes in a script or a reason (5.1; the list says which and why; `count` 0: every script runs here again; for a
+  saved script that waits to be started, only when it comes onto the list, is given up or leaves it, not when only what
+  it waits for changes), and
   `corrections_unlisted` `{from, to, repaired_at}`
   when a repair re-stepped frames below the window whose verdicts are compared (5.1): verdicts in `[from, to)` may
   have changed and aren't itemised. Each change still tracked with a step there comes once in `mine` as `unknown`
