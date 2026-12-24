@@ -25,11 +25,10 @@ use glam::{DVec2, DVec3};
 use pe_seams::{ObjectId, Pos};
 use pe_sim::transform::rotate;
 use pe_sim::{Component, ComponentId, SimStore, WorldTransform};
-use pe_world::components::{
-    BlobRef, Collider, Renderer, RigidBody, body_kind, engine_registry, ids, outline, shape_kind,
-};
+use pe_world::components::{BlobRef, Collider, RigidBody, body_kind, engine_registry, ids, outline, shape_kind};
 use pe_world::content::Content;
 use pe_world::preset::home::{HOME_SIDE, floor_top};
+use pe_world::switch::get_on;
 
 use super::placement::{shape_bounds, shape_extent};
 
@@ -232,7 +231,7 @@ impl Scene {
             if !made {
                 continue;
             }
-            let read = [ComponentId::TRANSFORM, ids::COLLIDER, ids::RENDERER, RigidBody::ID];
+            let read = [ComponentId::TRANSFORM, ids::COLLIDER, ids::RENDERER, RigidBody::ID, ids::ACTIVE];
             for (c, b) in it.rows.iter().filter(|(c, _)| read.contains(c)) {
                 let _ = store.insert_raw(*c, id(i), b);
             }
@@ -240,7 +239,7 @@ impl Scene {
         // Whether each item stands still: its own body's word, else its parent's; `None` with no body over it.
         let mut fixed: Vec<Option<bool>> = Vec::with_capacity(content.items.len());
         for (i, it) in content.items.iter().enumerate() {
-            let body = store.get::<RigidBody>(id(i)).filter(|b| b.active != 0).map(|b| b.kind == body_kind::STATIC);
+            let body = RigidBody::on(&store, id(i)).map(|b| b.kind == body_kind::STATIC);
             fixed.push(body.or_else(|| it.parent.and_then(|p| fixed.get(p as usize).copied().flatten())));
         }
         for (i, fixed) in fixed.iter().enumerate() {
@@ -249,9 +248,9 @@ impl Scene {
                 continue;
             };
             let (from, runs, others) = (s.tris.len(), s.runs.len(), s.others.len());
-            if let Some(c) = store.get::<Collider>(id(i)).filter(|c| c.active != 0) {
+            if let Some(c) = get_on::<Collider>(&store, id(i)) {
                 s.add(content, c, &t, *fixed);
-            } else if let Some(o) = outline(store.get::<Renderer>(id(i)), None).filter(|o| o.0 != shape_kind::MESH) {
+            } else if let Some(o) = outline(get_on(&store, id(i)), None).filter(|o| o.0 != shape_kind::MESH) {
                 // Drawn alone, so nothing stands on it, but nothing goes into it either. A mesh is left out: its bounds
                 // may hold a whole room, and what's solid of it is a collider's.
                 s.keep_clear(o, &t);

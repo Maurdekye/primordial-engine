@@ -841,7 +841,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   to copy, hash and roll back.
 - **Engine components for M1** [I; each is one row, the exact fields are in the code and the schema:
   `crates/pe-world/src/components.rs`, reserved ids 3 to 11 after pe-sim's `Node` (1) and `Transform` (2), and
-  `Sound` at 17, `Playback` at 20, `Playlist` at 24, `Renderer` to `Standard` at 26 to 30 and `File` at 32 (ids 12 to 16 and
+  `Sound` at 17, `Playback` at 20, `Playlist` at 24, `Renderer` to `Standard` at 26 to 30, `File` at 32 and `Active` at 33 (ids 12 to 16 and
   18 are the per-preset components; 22, 25 and 31 are reserved for ones that haven't landed; 4, 5, 7, 19 and 21 are the
   retired ones of 3.2b)]:
 
@@ -861,6 +861,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `Playlist` | sound files played in turn: up to eight (manifests) with their lengths, the gap after each, flags (see **Playlist** below) | edits |
   | `Hand` | the owning `MemberKey`, side, grip, engaged, mode, strength (8.1) | created by world logic at admission, with its strength; then inputs of its owner only (section 8), which never write the strength |
   | `SimSize` | the simulation size of 3.5 | set at creation; edits |
+  | `Active` | whether the object is on, and which of its components are off (3.2c) | edits |
   | `Protection` | the owning `MemberKey` (7.8) | edits by its owner |
   | a script's **tag** (slice D) | nothing: zero size, one per script version, its id derived like the script's other components (7.9) | edits with the object's edit right (attach = add, detach = remove); a script's create gives the new object its tag; a commit re-keys it |
 
@@ -1075,7 +1076,8 @@ and stops nothing without one.
 - **`active`** turns a component off without losing its values. **One that is off behaves in every way as if it weren't there**
   (user, 2026-12-22); only the inspector, the API and scripts made to manage objects still see it. A `Renderer` that is off
   isn't drawn and a `Collider` that is off isn't solid. The parts of a `Body` that is off belong to the nearest `Body` above
-  that is on, as if the row were removed; with none above they stop nothing (`RigidBody::on`).
+  that is on, as if the row were removed; with none above they stop nothing (`RigidBody::on`). 3.2c has the rule for whole
+  objects and for every other component.
 - **The shape a list or a map gives an object** (`outline`) is its renderer's, or else its collider's.
 - **Pictures** are textures: a flat `Renderer` with a cutout `Material` whose `color_map` is the file.
 
@@ -1095,6 +1097,42 @@ read (2.5), each object on its own:
 
 Looks, water and weight stay: everything drew solid and one-sided before, a shape without a body stopped nothing, and
 densities are compared by their bits.
+
+### 3.2c Switched off means it isn't there
+
+(User, 2026-12-22: "for all intents and purposes, a switched off slot or component should behave exactly as though it doesnt
+exist, outside of meta-manipulative scripts or inspection tools that list slots and components". And on 2026-12-24: "when
+referencing objects directly, being switched off shouldnt prevent them from being read or manipulated. when listing the
+children of an object, whether or not switched off objects appear depends on an optional "include disabled" parameter thats
+off by default. for most operations like this, include such a parameter".)
+
+- **`Active` (33)** is an object's switch: `on`, and `off`, a list of up to 16 of its components that are off while it is on.
+  An object without one is on. **An object is off if it or anything above it is.** The list has one form: ids in ascending
+  order, each as two `u64`, the low half first, then zeros. An edit writing another is refused.
+- **`Renderer`, `Collider` and `Body` have a switch of their own** (`active`), so it can be changed and linked like any
+  field, and can't be listed. Every other component an edit may take off an object can be: a script's too. `Transform`,
+  a `Protection`, and what only the world's logic writes can't.
+- **One question answers it** (`pe_world::switch`: `there`, `get_on`): is this component on this object, and are both on? What
+  acts on a component asks it: physics, grabbing, drawing, sound. It costs one lookup in a world with
+  no `Active`. What lists, counts, saves or copies reads the rows themselves.
+- **So, off,** an object and all under it have no body, can't be grabbed or pushed, draw nothing and sound nothing; the contents of a folder whose `Folder` is off are in play.
+- **A direct link still leads to it,** and whoever names an object reads and changes it as if it were on. So a renderer draws
+  with the material it names though that is off, or its object, or a group above. What is only found beside
+  something and not named itself, a renderer's own `Material` or a material's `Standard`, is left out while it is off by
+  itself. A script copies a template that is off; the copy is off only if the template itself was.
+- **Scripts don't follow it yet** [@logic-eng's part, designed]: a script on an object that is off runs on, and scripts still
+  find what is off. No release has this section without that part.
+- **It differs from being removed** in this: what is under it goes and comes back with it; it stays protected (7.8); it counts
+  for the world's limits; its files stay shared; and it is saved and copied, still off.
+- **What can't be removed can't be switched off** (`Invalid`): hands, player bodies and the domain's settings, nor anything a
+  hand or a body is under, nor by a move below something that is off. **What someone
+  else holds** refuses it `Held`, as a delete (7.5), also when it is under what would go off. What the author holds
+  leaves their hand. **What others made** refuses it `NotYours` to a guest, as a delete (7.8a).
+- **It comes back** at rest where it is, with its values. A song keeps the place it had when it went off and goes on from
+  there: the edit that switches it, or moves it into or out of something that is off, writes its `Playback` (3.2).
+- **Physics:** the edit's footprint names each switched object (`Footprint::regrouped`), so every body under it is taken out
+  or built again.
+- It can't be per-player: the step reads it.
 
 ### 3.3 Hierarchy and transforms
 
@@ -2647,6 +2685,7 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
 - **An object is its creator's** (7.8). What world logic made is nobody's. Without `OTHERS`, an edit is refused with
   `NotYours { object, maker }`, naming the first object in the way, unless
   - every object it writes, hangs elsewhere, deletes or brings back is its author's; a delete looks at the whole subtree;
+  - every object that goes off by it is its author's (3.2c), whether by a switch or by a move below something that is off;
   - whatever it makes, copies or hangs elsewhere goes to the top, under an object of its author's, or under one of world
     logic's, such as `/Spawned`.
   **Starting, pausing and winding** what plays on an object is using it, not changing it: a write of a `Playback` that

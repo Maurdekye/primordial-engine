@@ -75,6 +75,8 @@ pub mod ids {
     pub const MATERIAL: ComponentId = ComponentId(29);
     /// The built-in shader's inputs.
     pub const STANDARD: ComponentId = ComponentId(30);
+    /// Whether an object and its components are switched on ([`Active`](super::Active)).
+    pub const ACTIVE: ComponentId = ComponentId(33);
     /// Registered only in a home opened without its scripts ([`ScriptsHeld`](super::ScriptsHeld)).
     pub const SCRIPTS_HELD: ComponentId = ComponentId(34);
     /// Registered when a guest first makes something ([`Made`](super::Made)).
@@ -85,7 +87,7 @@ pub mod ids {
     /// The highest engine component id: move it when adding one.
     pub const LAST: ComponentId = MADE;
     /// Ids below [`LAST`] given to components that haven't landed yet; each leaves the list as it lands.
-    pub const RESERVED: &[ComponentId] = &[ComponentId(22), ComponentId(25), ComponentId(31), ComponentId(33)];
+    pub const RESERVED: &[ComponentId] = &[ComponentId(22), ComponentId(25), ComponentId(31)];
 }
 
 /// `"name": field, Kind, count;` or, with a unit (world-model.md 3.6), `"name": field, Kind, count, "unit";`.
@@ -1543,6 +1545,7 @@ pub fn engine_registry() -> Registry {
     r.register_type::<RigidBody>().expect("engine component");
     r.register_type::<Material>().expect("engine component");
     r.register_type::<Standard>().expect("engine component");
+    r.register_type::<Active>().expect("engine component");
     r
 }
 
@@ -1575,6 +1578,7 @@ mod tests {
                 ("Material", 40),
                 ("Standard", 312),
                 ("File", 56),
+                ("Active", 264),
             ]
         );
     }

@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use pe_core::ObjectId;
 use pe_sim::{Component, ComponentId, KeptRows, Node, SimStore};
 
-use crate::components::{Collider, Folder, Name, RigidBody};
-use crate::world::World;
+use crate::components::{Active, Collider, Folder, Name, RigidBody};
+use crate::world::{DEPTH_LIMIT_MAX, World};
 
 /// The bodies found so far, between the state `kept` and `s`: bodies of either.
 pub(crate) struct Touched<'a> {
@@ -27,7 +27,25 @@ impl<'a> Touched<'a> {
 
     /// Whether `x` was a body as things stood then: one that was off was none.
     fn was_body(&self, x: ObjectId) -> bool {
-        self.kept.get::<RigidBody>(x).is_some_and(|b| b.active != 0)
+        self.kept.get::<RigidBody>(x).is_some_and(|b| b.active != 0) && !self.was_off(x)
+    }
+
+    /// Whether `x` was switched off then, by itself or by something above it.
+    fn was_off(&self, x: ObjectId) -> bool {
+        let up = |x: &ObjectId| self.kept.get::<Node>(*x).and_then(|n| n.parent.some());
+        std::iter::successors(Some(x), up)
+            .take(DEPTH_LIMIT_MAX as usize + 1)
+            .any(|x| self.kept.get::<Active>(x).is_some_and(|a| a.on == 0))
+    }
+
+    /// The objects whose switches changed: all below each can have come or gone. The body above each is found, which has
+    /// other shapes then.
+    pub fn switched(&mut self) -> Vec<ObjectId> {
+        let out = self.rows(Active::ID);
+        for &x in &out {
+            self.owner(self.s.parent(x));
+        }
+        out
     }
 
     /// The body a shape on `x` belongs to: `x`, or the first one above it.
@@ -89,7 +107,7 @@ impl<'a> Touched<'a> {
 }
 
 /// The rows [`World::is_physical`] reads.
-const PHYSICAL: [ComponentId; 5] = [ComponentId::NODE, RigidBody::ID, Collider::ID, Name::ID, Folder::ID];
+const PHYSICAL: [ComponentId; 6] = [ComponentId::NODE, RigidBody::ID, Collider::ID, Name::ID, Folder::ID, Active::ID];
 
 impl World {
     /// This state, to find later which objects' answer to [`World::is_physical`] can have changed.
@@ -102,6 +120,7 @@ impl World {
     pub fn physical_changed(&self, kept: &KeptRows) -> Vec<ObjectId> {
         let mut t = Touched::new(&self.store, kept);
         let mut tops = t.rehung();
+        tops.extend(t.switched());
         // A name counts on a template folder's root alone, and a folder counts for all below it.
         let folder = |n: Option<&Name>| n.is_some_and(|n| crate::templates::is_folder_name_ref(&n.text));
         for x in t.rows(Name::ID) {
@@ -124,6 +143,7 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::ids;
     use crate::{BlobRef, BlobStore, GENESIS};
     use pe_core::MemberKey;
     use pe_sim::Transform;
@@ -157,7 +177,12 @@ mod tests {
                 if !w.store.exists(id) {
                     w.create(id, None, MemberKey([1; 32]), GENESIS).expect("made");
                 }
-                match next(10) {
+                match next(12) {
+                    10 | 11 => {
+                        let off = (next(2) == 0).then_some(ids::FOLDER);
+                        let a = Active { on: u8::from(next(3) > 0), ..Active::default() }.listing(off).expect("room");
+                        w.insert(id, a).expect("a switch");
+                    }
                     0 | 1 => w
                         .insert(id, RigidBody { active: u8::from(next(4) > 0), ..RigidBody::default() })
                         .expect("a body"),

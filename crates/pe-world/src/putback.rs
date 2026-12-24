@@ -56,7 +56,7 @@ use pe_core::{MemberKey, ObjectId};
 use pe_sim::{Component, ComponentId, StoreRead};
 
 use crate::apply::Footprint;
-use crate::components::{Folder, Name};
+use crate::components::{Active, Folder, Name};
 use crate::per_player::{FeedKey, ModeKey};
 use crate::script::AssetId;
 use crate::tree::table;
@@ -502,7 +502,7 @@ impl World {
         }
         if bytes_changed {
             fp.rows.push((x, c));
-            if c == Folder::ID || c == Name::ID {
+            if c == Folder::ID || c == Name::ID || c == Active::ID {
                 fp.regrouped.push(x);
             }
         }
@@ -546,7 +546,7 @@ impl World {
         self.store.set_node_record(x, &from.store.node(x));
         for &(c, _, _) in &rows {
             fp.rows.push((x, c));
-            if c == Folder::ID || c == Name::ID {
+            if c == Folder::ID || c == Name::ID || c == Active::ID {
                 fp.regrouped.push(x);
             }
         }

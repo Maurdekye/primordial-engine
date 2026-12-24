@@ -594,7 +594,7 @@ pub(crate) enum NotPerPlayer {
 
 /// What no field mode may name, each with why: a whole component (`None`) or one field of it. The one list to change
 /// when a ruling moves one.
-pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 30] = {
+pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 31] = {
     use crate::components::ids;
     use NotPerPlayer::{CrossField, Enum, Reserved, RuleRead, StepRead};
     [
@@ -633,6 +633,7 @@ pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 30]
         // What is solid and how it moves, until a player's own collider is built (component-fields design, section 5).
         (ids::COLLIDER, None, StepRead),
         (ids::RIGID_BODY, None, StepRead),
+        (ids::ACTIVE, None, StepRead),
         // The shader says which inputs count.
         (ids::MATERIAL, Some("shader"), CrossField),
         (ids::MATERIAL, Some("blend"), Enum),

@@ -202,13 +202,14 @@ fn is_user(
 }
 
 /// The first of `ops` that would move the user (`is_user`, api.md 10.6): on an object of that set, a write, add or
-/// removal of its `Transform`, or of a `Body` or `Collider` (which move it through physics), a re-parent, or a delete
+/// removal of its `Transform`, of a `Body` or `Collider` (which move it through physics) or of its `Active` (switched off,
+/// it is as if deleted, with all under it), a re-parent, or a delete
 /// (pe-world destroys the whole subtree, so deleting an ancestor deletes the user too; world-model.md 7.5).
 fn moves_user(ops: &[pe_world::edit::Op], is_user: impl Fn(pe_core::ObjectId) -> bool) -> Option<usize> {
     use pe_world::components::ids;
     use pe_world::edit::{Op, Target};
     // By id, so a component that goes, or is renamed, can't leave this rule without a word.
-    let movers = [pe_sim::ComponentId::TRANSFORM, ids::RIGID_BODY, ids::COLLIDER];
+    let movers = [pe_sim::ComponentId::TRANSFORM, ids::RIGID_BODY, ids::COLLIDER, ids::ACTIVE];
     let target = |op: &Op| match op {
         Op::SetField { id: Target::Existing(o), component, .. }
         | Op::RemoveRow { id: Target::Existing(o), component, .. }
@@ -2066,6 +2067,8 @@ mod tests {
         assert_eq!(code(&c, body, &dry), refused(0));
         let solid = json!([{"op": "add", "id": "/Table", "component": "Collider"}]);
         assert_eq!(code(&c, solid, &dry), refused(0));
+        let off = json!([{"op": "add", "id": "/Table", "component": "Active", "fields": {"on": false}}]);
+        assert_eq!(code(&c, off, &dry), refused(0));
         let drawn = json!([{"op": "add", "id": "/Table", "component": "Renderer"}]);
         assert_eq!(code(&c, drawn, &dry).0, Status::Accepted, "how they look isn't where they are");
         assert_eq!(code(&c, json!([{"op": "delete", "id": "/Table"}]), &dry), refused(0));

@@ -7,7 +7,7 @@ use pe_core::{Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, GuestLimit, Outcome, Reason};
 use pe_sim::{Component, ComponentId, Transform};
-use pe_world::components::{Light, Made, Playback, ids};
+use pe_world::components::{Active, Light, Made, Playback, ids};
 use pe_world::content::Content;
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::guests::{Count, Limits};
@@ -362,6 +362,32 @@ fn a_guest_deletes_nothing_that_holds_someone_else_s() {
     assert_eq!(f.run(1, vec![Op::Delete { id: on(mine) }]), Err(Reason::NotYours { object: lamp, maker: f.keys[0] }));
     f.run(0, vec![Op::Reparent { id: on(lamp), parent: Target::Root, index: None, keep_world: true }]).unwrap();
     f.run(1, vec![Op::Delete { id: on(mine) }]).unwrap();
+}
+
+/// Nor is it the guest's to switch off, by itself or by a move below something that is off. What is off already stays off,
+/// an admin may do both, and what is all the guest's own is theirs to switch.
+#[test]
+fn a_guest_switches_off_nothing_that_holds_someone_else_s() {
+    let mut f = fx();
+    let (mine, part, lamp, off_box) = (f.one(1), f.one(1), f.one(0), f.one(1));
+    let switch = |id, on_: u8| Op::SetRow { id: on(id), row: row(Active { on: on_, ..Active::default() }) };
+    let hang = |id, parent| Op::Reparent { id: on(id), parent, index: None, keep_world: true };
+    f.run(1, vec![switch(off_box, 0), hang(part, on(mine))]).unwrap();
+    f.run(0, vec![hang(lamp, on(part))]).unwrap();
+    let theirs = Err(Reason::NotYours { object: lamp, maker: f.keys[0] });
+    for ops in [vec![switch(mine, 0)], vec![switch(part, 0)], vec![hang(mine, on(off_box))]] {
+        assert_eq!(f.run(1, ops), theirs);
+    }
+    assert!(!f.w.off(lamp));
+    // An admin may, and what they switched off is no longer made to go off by the guest.
+    f.run(0, vec![switch(mine, 0)]).unwrap();
+    f.run(1, vec![hang(mine, on(off_box))]).unwrap();
+    assert!(f.w.off(lamp));
+    f.run(0, vec![hang(mine, Target::Root), switch(mine, 1)]).unwrap();
+    f.run(0, vec![hang(mine, on(off_box))]).unwrap();
+    f.run(0, vec![hang(mine, Target::Root), hang(lamp, Target::Root)]).unwrap();
+    f.run(1, vec![switch(mine, 0)]).unwrap();
+    assert!(f.w.off(part) && !f.w.off(lamp));
 }
 
 /// Without the right to scripts none is committed; and an edit needs the right to edit.

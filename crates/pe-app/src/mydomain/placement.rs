@@ -12,8 +12,8 @@ use super::TakeOutPose;
 /// Extra room beyond the player's capsule, so the near edge is within reach without intersecting the player.
 const BODY_GAP: f64 = 0.40;
 
-/// The bounds of what's solid and what's drawn, in the content's authored orientation, with the root's position at the
-/// origin.
+/// The bounds of what's solid and what's drawn, without what is switched off, in the content's authored orientation, with
+/// the root's position at the origin.
 /// Composition uses the same hierarchy rules as the live world, including rotated and scaled children.
 pub(super) fn shape_bounds(content: &Content) -> Option<(DVec3, DVec3)> {
     let mut store = SimStore::new(Arc::new(engine_registry()), 0);
@@ -25,7 +25,7 @@ pub(super) fn shape_bounds(content: &Content) -> Option<(DVec3, DVec3)> {
             store.set_parent(object, Some(id(parent)), None).ok()?;
         }
         for (component, bytes) in &item.rows {
-            if [ComponentId::TRANSFORM, ids::COLLIDER, ids::RENDERER].contains(component) {
+            if [ComponentId::TRANSFORM, ids::COLLIDER, ids::RENDERER, ids::ACTIVE].contains(component) {
                 store.insert_raw(*component, object, bytes).ok()?;
             }
         }
@@ -38,8 +38,11 @@ pub(super) fn shape_bounds(content: &Content) -> Option<(DVec3, DVec3)> {
 
     let mut min = DVec3::splat(f64::INFINITY);
     let mut max = DVec3::splat(f64::NEG_INFINITY);
-    let solid = store.iter::<Collider>().filter_map(|(id, c)| Some((id, outline(None, Some(c))?)));
-    let drawn = store.iter::<Renderer>().filter_map(|(id, r)| Some((id, outline(Some(r), None)?)));
+    let on = |id: ObjectId, c| pe_world::switch::there(&store, id, c);
+    let solid = store.iter::<Collider>().filter(|(id, _)| on(*id, ids::COLLIDER));
+    let solid = solid.filter_map(|(id, c)| Some((id, outline(None, Some(c))?)));
+    let drawn = store.iter::<Renderer>().filter(|(id, _)| on(*id, ids::RENDERER));
+    let drawn = drawn.filter_map(|(id, r)| Some((id, outline(Some(r), None)?)));
     for (object, shape) in solid.chain(drawn) {
         let Some(transform) = store.world_transform(object) else { continue };
         let centre = DVec3::from_array((transform.pos - Pos::ORIGIN).0);
@@ -94,6 +97,31 @@ pub(super) fn take_out_at(content: &Content, head: Option<TakeOutPose>, ground: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is switched off takes no room: a part by its object's switch, or a collider by its own.
+    #[test]
+    fn what_is_off_takes_no_room() {
+        use pe_sim::Component;
+        use pe_world::components::Active;
+        use pe_world::content::Item;
+        fn row<T: Component>(v: T) -> (ComponentId, Vec<u8>) {
+            (T::ID, bytemuck::bytes_of(&v).to_vec())
+        }
+        let part = |parent, x, collider, active| {
+            let rows = vec![
+                row(Transform::local([x, 0.0, 0.0])),
+                row(collider),
+                row(Active { on: active, ..Active::default() }),
+            ];
+            Item { parent, rows }
+        };
+        let small = Collider { size: [0.5; 3], ..Collider::default() };
+        let far = |on, active| {
+            let items = vec![part(None, 0.0, small, 1), part(Some(0), 5.0, Collider { active, ..small }, on)];
+            shape_bounds(&Content { items, ..Content::default() }).unwrap().1.x
+        };
+        assert_eq!([far(1, 1), far(0, 1), far(1, 0)], [5.5, 0.5, 0.5]);
+    }
     use glam::{DQuat, Quat, Vec3};
     use pe_render::pose::WorldPose;
     use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, mock::MockClock};

@@ -180,7 +180,8 @@ impl List {
 
 /// What the search for a place reads of the objects `some`.
 fn shapes(state: &State, some: &BTreeSet<u64>) -> (Content, Vec<u64>) {
-    state.part(some, |c| [ComponentId::TRANSFORM, ids::COLLIDER, ids::RENDERER, RigidBody::ID].contains(&c))
+    state
+        .part(some, |c| [ComponentId::TRANSFORM, ids::COLLIDER, ids::RENDERER, RigidBody::ID, ids::ACTIVE].contains(&c))
 }
 
 /// The listed home, as the search for a place asks for it: only what is near the place it tries.

@@ -71,6 +71,7 @@ use pe_world::components::{
 };
 use pe_world::edit::{AssetTarget, Op};
 use pe_world::script::AssetId;
+use pe_world::switch::{get_on, get_own};
 use pe_world::{Footprint, FrameEnd, RekeyReport, RowsOf, VoidKind, World, input_phase};
 
 use crate::blobs::{BlobShapes, Built, Read};
@@ -177,8 +178,8 @@ impl PeWorld {
     /// [`sound_clips`] for `id`'s sound `s` at this state's frame. A stored one (in a folder or a template) doesn't play.
     fn view_clips(&self, id: ObjectId, s: &Sound) -> Option<pe_seams::SoundClips> {
         let store = self.world.store();
-        let list = store.get::<Playlist>(id);
-        let p = store.get::<Playback>(id).filter(|_| !self.world.inert(id))?;
+        let list = get_on::<Playlist>(store, id);
+        let p = get_on::<Playback>(store, id).filter(|_| !self.world.inert(id))?;
         let position = p.over(list).at(self.world.frame().0, self.world.rate().hz());
         sound_clips(s, &Playback { position, ..*p }, list, store.node(id).creator)
     }
@@ -186,8 +187,8 @@ impl PeWorld {
     /// The file `id` is, if it is one.
     fn view_file(&self, id: ObjectId) -> Option<Arc<pe_seams::CarriedFile>> {
         let s = self.world.store();
-        let f = s.get::<File>(id).filter(|f| f.invalid_field().is_none())?;
-        let text = s.get::<Name>(id).and_then(|n| self.world.blobs().get(&n.text));
+        let f = get_on::<File>(s, id).filter(|f| f.invalid_field().is_none())?;
+        let text = get_on::<Name>(s, id).and_then(|n| self.world.blobs().get(&n.text));
         let name = Arc::<str>::from(text.map_or_else(String::new, |b| String::from_utf8_lossy(&b).into_owned()));
         let content = pe_seams::BlobRef(Hash(f.content.hash));
         Some(Arc::new(pe_seams::CarriedFile { content, name, by: s.node(id).creator }))
@@ -196,10 +197,10 @@ impl PeWorld {
     /// The card of `file`, which `id` is, on the box it is drawn as, if it is switched on.
     fn view_card(&self, id: ObjectId, file: &pe_seams::CarriedFile) -> Option<Arc<pe_seams::Face>> {
         let s = self.world.store();
-        let f = s.get::<File>(id).filter(|f| f.card != 0)?;
+        let f = get_on::<File>(s, id).filter(|f| f.card != 0)?;
         // Invisible by default: a file with nothing drawn has no card either.
-        let looks_box = |r: &&Renderer| r.active != 0 && BuiltinMesh::named(&r.mesh) == Some(BuiltinMesh::Box);
-        let size = s.get::<Renderer>(id).filter(looks_box)?.size.map(view_length);
+        let looks_box = |r: &&Renderer| BuiltinMesh::named(&r.mesh) == Some(BuiltinMesh::Box);
+        let size = get_on::<Renderer>(s, id).filter(looks_box)?.size.map(view_length);
         let kind = match f.kind {
             file_kind::PICTURE => pe_seams::FileKind::Picture,
             file_kind::SOUND => pe_seams::FileKind::Sound,
@@ -207,8 +208,9 @@ impl PeWorld {
             _ => pe_seams::FileKind::Other,
         };
         // Its controls, on a sound of its own that has not run out.
-        let own = s.get::<Sound>(id).is_some_and(|v| v.kind == sound_kind::CLIP && v.asset == f.content);
-        let playing = s.get::<Playback>(id).filter(|_| own && !s.has::<Playlist>(id)).map(|p| {
+        let own = get_on::<Sound>(s, id).is_some_and(|v| v.kind == sound_kind::CLIP && v.asset == f.content);
+        let alone = own && !self.world.there(id, Playlist::ID);
+        let playing = get_on::<Playback>(s, id).filter(|_| alone).map(|p| {
             let at = p.at(self.world.frame().0, self.world.rate().hz());
             p.playing != 0 && !self.world.inert(id) && (p.period > 0 || at < p.duration)
         });
@@ -253,9 +255,9 @@ impl PeWorld {
                     angular_velocity: [0.0; 3],
                     radius,
                     shape,
-                    light: s.get::<Light>(id).and_then(view_light),
-                    sound: s.get::<Sound>(id).and_then(|v| view_sound(v, || self.view_clips(id, v))),
-                    drawn: s.get::<Renderer>(id).and_then(|r| view_drawn(r, t.scale, || materials.of(s, r, id))),
+                    light: get_on::<Light>(s, id).and_then(view_light),
+                    sound: get_on::<Sound>(s, id).and_then(|v| view_sound(v, || self.view_clips(id, v))),
+                    drawn: get_on::<Renderer>(s, id).and_then(|r| view_drawn(r, t.scale, || materials.of(s, r, id))),
                     face: file.as_ref().and_then(|f| self.view_card(id, f)),
                     file,
                     hand_of: hand
@@ -699,14 +701,14 @@ impl WorldModel for PeWorld {
     fn end_reads(&mut self) -> Option<crate::world::EntryReads> {
         use pe_world::Read;
         use pe_world::components::ids;
-        // Records only entries write (@world-model's review of L4 (b)): Body, Collider, Renderer, Name, Folder and Protection
+        // Records only entries write (@world-model's review of L4 (b)): Body, Collider, Renderer, Name, Folder, Active and Protection
         // (entry ops only; scripts may not write them), Node (entry ops through `touch` and the script re-key),
         // Material, Standard and Light (script-writable: on this list only because a scripted copy goes whole, so they leave
         // it with any change that lets one run masked). Not Hand: its grip and engaged are rewritten at every frame's
         // end from its pack, and a pack is dropped when its pose can't be placed against the (possibly stale) parent.
         // Packs: a hand's (0), a body hand's (1) and a move (2); not a ground (3, `write_grounds`). Everything else,
         // `Transform`, `BodyState`, `Player` and any component added later, is stale-capable (fail-closed).
-        const ENTRY_ONLY: [pe_sim::ComponentId; 10] = [
+        const ENTRY_ONLY: [pe_sim::ComponentId; 11] = [
             pe_sim::ComponentId::NODE,
             ids::NAME,
             ids::COLLIDER,
@@ -717,6 +719,7 @@ impl WorldModel for PeWorld {
             ids::LIGHT,
             ids::PROTECTION,
             ids::FOLDER,
+            ids::ACTIVE,
         ];
         self.recorded.as_ref()?;
         let reads = self.end_recorded();
@@ -972,7 +975,7 @@ impl WorldModel for PeWorld {
         self.world.physical()
     }
 
-    fn physical_key(&self) -> Option<[u64; 5]> {
+    fn physical_key(&self) -> Option<[u64; 6]> {
         Some(self.world.physical_key())
     }
 
@@ -1120,18 +1123,14 @@ impl WorldModel for PeWorld {
         let mut moved = with_below(s.changed_since(&mark.rows, &skip));
         skip.push(Transform::ID);
         let mut out = with_below(s.changed_since(&mark.rows, &skip));
+        // Where a material changed, came, went or was switched, by itself or with what is above it: whatever draws with it.
+        out.extend(self.world.drawn_with(&out));
         // What the view shows of an object that is in no row of it, nor of anything above it.
         out.extend(s.iter::<Hand>().map(|(id, _)| id));
         for (body, _) in s.iter::<Player>() {
             out.push(body);
             out.extend(s.children(body));
         }
-        // Where a material changed, came or went, whatever draws with it.
-        let looks: Vec<ObjectId> = [Material::ID, Standard::ID, ComponentId::NODE]
-            .into_iter()
-            .flat_map(|c| s.changed_rows(&mark.rows, c))
-            .collect();
-        out.extend(self.world.drawn_with(&looks));
         // Where a sound has got to goes by the frame.
         out.extend(s.iter::<Playback>().map(|(id, _)| id));
         out.extend_from_slice(&mark.unread);
@@ -1469,16 +1468,17 @@ struct Materials {
 
 impl Materials {
     /// The material `id`'s renderer draws with: the one its link names, else its own object's, else plain grey. A link to
-    /// an object that is gone or has no `Material` counts as empty. A stored object's material is one like any other.
+    /// an object that is gone or has no `Material` counts as empty. It leads to one that is switched off as to any other, and
+    /// to a stored one; only what isn't named, the own material and the inputs beside a material, is left out if it is off.
     fn of(&mut self, s: &SimStore, r: &Renderer, id: ObjectId) -> Arc<pe_seams::Material> {
-        let found =
-            [r.material, id].into_iter().filter(|m| !m.is_none()).find_map(|m| Some((m, s.get::<Material>(m)?)));
+        let named = Some(r.material).filter(|m| !m.is_none()).and_then(|m| Some((m, s.get::<Material>(m)?)));
+        let found = named.or_else(|| Some((id, get_on::<Material>(s, id)?)));
         let Some((source, m)) = found else {
             return self.plain.get_or_insert_with(|| Arc::new(pe_seams::Material::PLAIN)).clone();
         };
         let made = self.made.entry(source);
         made.or_insert_with(|| {
-            let standard = s.get::<Standard>(source).copied().unwrap_or_default();
+            let standard = get_own::<Standard>(s, source).copied().unwrap_or_default();
             Arc::new(view_material(source, s.node(source).creator, m, &standard))
         })
         .clone()
@@ -2060,6 +2060,37 @@ mod tests {
             assert_eq!((own.source, own.color), (Some(oid(2)), Standard::default().color), "its own, with no inputs");
             assert_eq!(*of(link, 3), pe_seams::Material::PLAIN);
         }
+    }
+
+    /// (The user, 2026-12-24) A link leads to a material though its object, a group above that, or the material itself is
+    /// switched off. What is only found on an object isn't there while it is off: a renderer's own material, and the inputs.
+    #[test]
+    fn a_link_leads_to_a_material_that_is_switched_off() {
+        use pe_world::components::Active;
+        let oid = ObjectId::from_u128;
+        let red = Standard { color: [1.0, 0.0, 0.0, 1.0], ..Standard::default() };
+        let mut s = SimStore::new(Arc::new(pe_world::components::engine_registry()), 1);
+        (1..=3).for_each(|id| s.create(oid(id)).expect("new"));
+        s.set_parent(oid(1), Some(oid(3)), None).expect("in the group");
+        for id in [1, 2] {
+            s.insert(oid(id), Material::default()).expect("a row");
+            s.insert(oid(id), red).expect("a row");
+        }
+        let of = |s: &SimStore, link, id| {
+            let m = Materials::default().of(s, &Renderer { material: link, ..Renderer::default() }, oid(id));
+            (m.source, m.color)
+        };
+        let without = |c| Active::default().listing([c]).expect("a list");
+        let off = Active { on: 0, ..Active::default() };
+        for (id, a) in [(1, off), (3, off), (1, without(Material::ID))] {
+            let mut s = s.clone();
+            s.insert(oid(id), a).expect("switched");
+            assert_eq!(of(&s, oid(1), 2), (Some(oid(1)), red.color), "{id}");
+        }
+        s.insert(oid(1), without(Standard::ID)).expect("switched");
+        assert_eq!(of(&s, oid(1), 2), (Some(oid(1)), Standard::default().color), "with no inputs");
+        s.insert(oid(2), without(Material::ID)).expect("switched");
+        assert_eq!(of(&s, ObjectId::NONE, 2), (None, pe_seams::Material::PLAIN.color));
     }
 
     /// Every kind of pe-world's `Light` the view names, a spot light with its cone; an unknown kind is not drawn.

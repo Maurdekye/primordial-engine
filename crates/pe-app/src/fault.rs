@@ -385,7 +385,7 @@ impl WorldModel for FaultWorld {
     fn physical(&self) -> Vec<ObjectId> {
         self.inner.physical()
     }
-    fn physical_key(&self) -> Option<[u64; 5]> {
+    fn physical_key(&self) -> Option<[u64; 6]> {
         self.inner.physical_key()
     }
     fn is_physical(&self, id: ObjectId) -> bool {

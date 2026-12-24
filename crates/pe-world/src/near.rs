@@ -26,12 +26,13 @@ use pe_core::ObjectId;
 use pe_core::coords::{CellKey, Offset, Pos, cell_size, level_for_extent};
 use pe_sim::{Component, ComponentId, KeptRows, SimStore};
 
-use crate::components::{Collider, Hand, RigidBody};
+use crate::components::{Active, Collider, Hand, RigidBody};
 use crate::follow::Touched;
 use crate::world::World;
 
 /// The rows a sphere is made from.
-const READ: [ComponentId; 5] = [ComponentId::NODE, ComponentId::TRANSFORM, RigidBody::ID, Collider::ID, Hand::ID];
+const READ: [ComponentId; 6] =
+    [ComponentId::NODE, ComponentId::TRANSFORM, RigidBody::ID, Collider::ID, Hand::ID, Active::ID];
 
 /// The smallest cells, half a metre: smaller ones would only make a search look in more of them.
 const SMALLEST: i32 = -11;
@@ -268,6 +269,7 @@ fn changed_bodies(s: &SimStore, kept: &KeptRows) -> BTreeSet<ObjectId> {
     let mut t = Touched::new(s, kept);
     // All that hangs below what moved moved with it, and the body it is a part of has another shape.
     let mut moved = t.rehung();
+    moved.extend(t.switched());
     moved.extend(t.rows(ComponentId::TRANSFORM));
     t.below(moved);
     for x in t.rows(Collider::ID) {
@@ -345,9 +347,13 @@ mod tests {
                 let mut place = || pos(next(40) as f64 * 0.1 - 2.0, next(10) as f64 * 0.1, next(40) as f64 * 0.1 - 2.0);
                 let (there, target) = (place(), place());
                 let which = if ids.is_empty() { 0 } else { next(ids.len() as u64) as usize };
-                let kind = if ids.len() < 20 { 0 } else { next(12) };
+                let kind = if ids.len() < 20 { 0 } else { next(14) };
                 let id = ids.get(which).copied().map_or(ObjectId::NONE, oid);
                 match kind {
+                    12 | 13 => {
+                        let a = Active { on: u8::from(next(2) > 0), ..Active::default() };
+                        w.insert(id, a).expect("a switch");
+                    }
                     0 | 1 => {
                         let size = [0.03, 0.1, 0.4, 3.0, 2.0e6][next(5) as usize];
                         let shape = match next(3) {

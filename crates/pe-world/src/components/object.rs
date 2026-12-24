@@ -71,6 +71,97 @@ pub fn outline(drawn: Option<&Renderer>, solid: Option<&Collider>) -> Option<(u3
     drawn.or_else(|| solid.map(|c| (c.kind, c.size)))
 }
 
+/// Whether an object is there at all (3.2c). Off, it and everything under it behave as though they didn't exist
+/// ([`crate::switch`]). An object without one is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Active {
+    pub on: u8,
+    pub _pad: [u8; 7],
+    /// The object's components that are off though it is on, each as the two halves of its id, the low one first; in
+    /// ascending order, and zeros after the last. Not the ones with a switch of their own ([`Active::own_switch`]).
+    pub off: [u64; 2 * Active::MOST],
+}
+
+impl Active {
+    /// The most components one object can have listed as off.
+    pub const MOST: usize = 16;
+
+    /// The components listed as off.
+    pub fn listed(&self) -> impl Iterator<Item = ComponentId> + '_ {
+        let ids = self.off.as_chunks::<2>().0.iter().map(|h| ComponentId(u128::from(h[0]) | u128::from(h[1]) << 64));
+        ids.take_while(|c| c.0 != 0)
+    }
+
+    pub fn lists(&self, c: ComponentId) -> bool {
+        self.listed().any(|x| x == c)
+    }
+
+    /// This with exactly `off` listed; `None` for more than [`Active::MOST`] or one that can't be ([`Active::listable`]).
+    pub fn listing(self, off: impl IntoIterator<Item = ComponentId>) -> Option<Active> {
+        let off: std::collections::BTreeSet<ComponentId> = off.into_iter().collect();
+        if off.len() > Active::MOST || !off.iter().all(|&c| Active::listable(c)) {
+            return None;
+        }
+        let mut a = Active { off: [0; 2 * Active::MOST], ..self };
+        for (h, c) in a.off.as_chunks_mut::<2>().0.iter_mut().zip(off) {
+            (h[0], h[1]) = (c.0 as u64, (c.0 >> 64) as u64);
+        }
+        Some(a)
+    }
+
+    /// Whether `c` has an `active` field of its own.
+    pub fn own_switch(c: ComponentId) -> bool {
+        [ids::RENDERER, ids::COLLIDER, ids::RIGID_BODY].contains(&c)
+    }
+
+    /// Whether `c` can be listed: a script's component, or one of the engine's that an edit may take off an object and that
+    /// has no switch of its own. A protection can't: what is off stays protected (7.8).
+    pub fn listable(c: ComponentId) -> bool {
+        const NEVER: [ComponentId; 14] = [
+            ComponentId(0),
+            ComponentId::NODE,
+            ComponentId::TRANSFORM,
+            ids::BODY_STATE,
+            ids::HAND,
+            ids::PLAYER,
+            ids::PLAYER_NAME,
+            ids::PROTECTION,
+            ids::LIMITS,
+            ids::ACCESS,
+            ids::INVITED,
+            ids::ACTIVE,
+            ids::SCRIPTS_HELD,
+            ids::MADE,
+        ];
+        !NEVER.contains(&c) && !Active::own_switch(c)
+    }
+
+    /// The field index of the first field an edit may not write, if any: 2 a list that isn't as [`Active::listing`] writes
+    /// it.
+    pub fn invalid_field(&self) -> Option<u32> {
+        (self.listing(self.listed()) != Some(*self)).then_some(2)
+    }
+}
+
+impl Default for Active {
+    fn default() -> Self {
+        Active { on: 1, _pad: [0; 7], off: [0; 2 * Active::MOST] }
+    }
+}
+
+impl Component for Active {
+    const ID: ComponentId = ids::ACTIVE;
+    const NAME: &'static str = "Active";
+    fn fields() -> Vec<FieldDesc> {
+        fields![Active;
+            "on": on, Bool, 1;
+            "_pad": _pad, U8, 7;
+            "off": off, U64, 2 * Active::MOST as u32;
+        ]
+    }
+}
+
 /// How an object is drawn (3.2b): one mesh with one material.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
@@ -245,10 +336,10 @@ impl RigidBody {
         }
     }
 
-    /// `id`'s body, if it has one that is switched on. Whatever asks whether an object has a body asks this: one that is
+    /// `id`'s body, if it has one and both are switched on. Whatever asks whether an object has a body asks this: one that is
     /// off behaves in every way as if it weren't there.
     pub fn on(store: &pe_sim::SimStore, id: ObjectId) -> Option<&RigidBody> {
-        store.get::<RigidBody>(id).filter(|b| b.active != 0)
+        crate::switch::get_on::<RigidBody>(store, id)
     }
 
     /// `id`'s body, if it has one whose own switch is on: whether its object is there doesn't matter to what a part weighs.
@@ -495,6 +586,7 @@ pub fn default_row(c: ComponentId, given: impl Fn(&str) -> bool) -> Option<Vec<u
         ids::RENDERER => row(Renderer::default()),
         ids::COLLIDER => row(Collider::default()),
         ids::RIGID_BODY => row(RigidBody::default()),
+        ids::ACTIVE => row(Active::default()),
         ids::STANDARD => {
             let mut s = Standard::default();
             if given("roughness_map") {

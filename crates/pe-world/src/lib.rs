@@ -46,6 +46,7 @@ pub mod savelog;
 pub mod script;
 mod source;
 mod stones;
+pub mod switch;
 pub mod templates;
 #[cfg(feature = "test-util")]
 pub mod test_util;

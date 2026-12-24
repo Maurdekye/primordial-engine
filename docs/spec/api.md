@@ -1426,6 +1426,7 @@ advice):
   - a write, add or removal of a `Transform` on any object of the set;
   - a write, add or removal of a `Body` or `Collider` on it, which would move it through physics (velocity,
     `BodyState`, is not writable by edits at all);
+  - a write, add or removal of `Active` on it: an object switched off is as if deleted, with all under it;
   - re-parenting any object of the set;
   - deleting any object of the set. Deleting an ancestor is refused too: pe-world's `Delete` destroys the whole
     subtree (world-model.md 7.5), so it would delete the user's avatar with it, and the orphan rule covers only

@@ -17,7 +17,8 @@ use pe_seams::{
 };
 use pe_sim::Transform;
 use pe_world::components::{
-    BodyState, BuiltinMesh, Collider, Hand, Material, Name, Renderer, RigidBody, Standard, body_kind, shape_kind,
+    Active, BodyState, BuiltinMesh, Collider, Hand, Material, Name, Renderer, RigidBody, Standard, body_kind,
+    shape_kind,
 };
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::{BlobStore, GENESIS, HandPose, Input, World, perm};
@@ -1834,6 +1835,94 @@ fn a_grab_that_arrives_late_rolls_back_to_the_same_roots() {
     assert_eq!(roots(&mut c, 48), roots(&mut a, 48));
     assert!(at(&a, BALL)[1] > 0.5, "the grab lifted the ball: {:?}", at(&a, BALL));
     assert_eq!((a.faults(), c.faults()), (0, 0));
+}
+
+/// A ball lies asleep on a table that is part of a group. The group is switched off, not the table itself: the ball falls
+/// to the floor. Switched on again, the table is solid where it was, and what is dropped on it stays there. A replica that
+/// hears of the first switch late rolls back to the same roots.
+#[test]
+fn a_table_that_is_off_holds_nothing_and_does_again_when_it_is_on() {
+    const TABLE: u128 = 70;
+    const GROUP: u128 = 71;
+    let world = || {
+        let mut w =
+            with_hands_and_balls(&[], &[(BALL, [2.0, 1.2, 0.0], sphere(0.1)), (NEXT, [2.0, 3.0, 0.0], sphere(0.1))]);
+        w.create(oid(GROUP), None, keys().key(0), GENESIS).expect("group");
+        w.insert(oid(GROUP), Transform::at(pos(2.0, 0.6, 0.0))).expect("group");
+        w.create(oid(TABLE), Some(oid(GROUP)), keys().key(0), GENESIS).expect("table");
+        w.insert(oid(TABLE), Transform::local([0.0, 0.4, 0.0])).expect("table");
+        w.insert(oid(TABLE), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("table");
+        w.insert(oid(TABLE), cuboid([0.5, 0.1, 0.5])).expect("table");
+        // The second ball waits, switched off itself, for the table to be back.
+        w.insert(oid(NEXT), Active { on: 0, ..Active::default() }).expect("off");
+        w
+    };
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut switch = |at: u64, id: u128, on: u8| {
+        let set = Op::SetRow { id: Target::Existing(oid(id)), row: row(Active { on, ..Active::default() }) };
+        b.next(Class::Edit, Frame(at), Bytes::from(tx(vec![set]).encode()))
+    };
+    let (off, on, drop) = (switch(120, GROUP, 0), switch(200, GROUP, 1), switch(201, NEXT, 1));
+
+    let mut all = Source::default();
+    [off.clone(), on.clone(), drop.clone()].into_iter().for_each(|e| all.add(e));
+    let mut a = replica_of(world());
+    a.advance(Frame(119), &mut all);
+    assert!((at(&a, BALL)[1] - 1.2).abs() < 0.02, "on the table: {:?}", at(&a, BALL));
+    assert_eq!(at(&a, NEXT), [2.0, 3.0, 0.0], "a ball that is off doesn't fall");
+    a.advance(Frame(199), &mut all);
+    assert!(at(&a, BALL)[1] < 0.15, "nothing holds it: {:?}", at(&a, BALL));
+    a.advance(Frame(320), &mut all);
+    assert!(at(&a, BALL)[1] < 0.15, "it stays below: {:?}", at(&a, BALL));
+    assert!((at(&a, NEXT)[1] - 1.2).abs() < 0.02, "the table holds again: {:?}", at(&a, NEXT));
+
+    let mut late = Source::default();
+    [on, drop].into_iter().for_each(|e| late.add(e));
+    let mut c = replica_of(world());
+    c.advance(Frame(130), &mut late);
+    assert!((at(&c, BALL)[1] - 1.2).abs() < 0.02, "it hasn't heard yet");
+    late.add(off);
+    let adv = c.advance(Frame(320), &mut late);
+    assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 120), "the late switch rolls back: {adv:?}");
+    assert_eq!(roots(&mut c, 320), roots(&mut a, 320));
+    assert_eq!((a.faults(), c.faults()), (0, 0));
+}
+
+/// What one object with an `Active` costs a world of boxes at rest: with none, every question about a switch is one
+/// lookup; with one, it goes up the parents. Printed, not checked:
+/// `cargo test --release -p pe-replica --test peworld -- --ignored --nocapture what_one_switch_costs_a_world_at_rest`.
+#[test]
+#[ignore]
+fn what_one_switch_costs_a_world_at_rest() {
+    for n in [0u32, 1_000, 4_000] {
+        for switches in [0, 1, n.max(1)] {
+            let side = f64::from(n).sqrt().ceil().max(1.0) as u32;
+            let place = |i: u32| [0.3 * f64::from(i % side) - 9.6, 0.1, 0.3 * f64::from(i / side) - 9.6];
+            let boxes: Vec<_> = (0..n).map(|i| (1_000 + u128::from(i), place(i), cuboid([0.1; 3]))).collect();
+            let mut w = with_hands_and_balls(&[], &boxes);
+            for i in 0..switches.min(n) {
+                w.insert(oid(1_000 + u128::from(i)), Active::default()).expect("a switch, on");
+            }
+            let (mut s, mut r) = (Source::default(), replica_of(w));
+            // Asleep by then.
+            r.advance(Frame(300), &mut s);
+            let mut took: Vec<f64> = (301..=900)
+                .map(|f| {
+                    let t = std::time::Instant::now();
+                    r.advance(Frame(f), &mut s);
+                    let _ = r.view();
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            took.sort_by(f64::total_cmp);
+            let mean = took.iter().sum::<f64>() / took.len() as f64;
+            println!(
+                "{n} boxes, {switches} with an Active: median {:.4} ms, mean {mean:.4} ms, worst {:.3} ms",
+                took[300], took[599]
+            );
+        }
+    }
 }
 
 // ---- what a hand holds: handoffs, jumps and the grab's spring (@design-reviewer's Medium and Low on cc037c10) -------

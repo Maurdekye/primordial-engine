@@ -224,8 +224,8 @@ impl StageActs {
         if self.held.contains(&object) {
             return refused("set_velocity: held");
         }
-        match store.get::<RigidBody>(object) {
-            Some(b) if b.kind == body_kind::DYNAMIC && b.active != 0 && !inert_in(store, object) => Ok(()),
+        match RigidBody::on(store, object) {
+            Some(b) if b.kind == body_kind::DYNAMIC && !inert_in(store, object) => Ok(()),
             Some(_) => fault("set_velocity: not a live dynamic body"),
             None => fault("set_velocity: the object has no Body"),
         }
@@ -417,6 +417,19 @@ mod tests {
         let mut w = world();
         assert!(is_refused(copy(&mut w, &acts(), 999)), "gone");
         assert!(is_refused(copy(&mut w, &acts(), LIVE)), "live: v0.1.2 copies inert objects only");
+    }
+
+    /// (The user, 2026-12-24) A script that names a template copies it though it is switched off. The copy is off if the
+    /// template itself was, and on if only its folder was.
+    #[test]
+    fn a_copy_of_what_is_switched_off_is_made() {
+        use crate::components::Active;
+        for (at, copied_off) in [(BALL, true), (FOLDER_ROOT, false)] {
+            let mut w = world();
+            w.insert(oid(at), Active { on: 0, ..Active::default() }).unwrap();
+            let made = copy(&mut w, &acts(), BALL).expect("copied");
+            assert_eq!(w.off(made[0]), copied_off, "{at}");
+        }
     }
 
     #[test]
