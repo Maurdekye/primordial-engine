@@ -1967,12 +1967,53 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
   - Tests (crates/pe-agree/src/node_tests.rs): 2 -> 1 (the leaver stays for E, then quits; the other finalizes
     alone), 3 -> 2, an entry signed after the `Leave` void as `AfterLeave` at the same cut everywhere, the leaver
     waiting for `leave_settled` (and the naive quit as its control), the last member's `Leave` void.
+- **The table of roles** (guest rights; pe-seams table.rs `GovTable`): the membership fold, the world and a joiner's base
+  hold one table, and one function, `GovTable::step`, says what an entry does to it at its place. pe-replica's world acts
+  on the same verdict, so the two can't differ. It holds:
+  - **the members**, each with their role by its id, rights an admin switched for them alone, if any, and the frame their
+    membership opened at;
+  - **the roles** (at most 16), in an order: Admin first, with every right and out of reach, Guest always there, and any an
+    admin makes. The order alone says which is the higher; rights are never compared. Changed rights count at once for
+    whoever has the role;
+  - **the matrix**: the role for a confidant of an admin, a friend of one or somebody they invited, a friend of another
+    player, and a stranger. A changed cell counts for whoever comes in or is reported afterwards. Every cell starts as
+    Admin;
+  - **a row for each player of whom something is kept**, here or not: the role an admin chose for them, whether they are
+    kept out, whether that is kept with the domain, and `named`, that they held `ADMIN` or `ADMIT` here before. At most 256:
+    a row with nothing but `named`, of a player who isn't here, makes way for a new one; if there is none, a new choice
+    does nothing, and a removal takes its player out without keeping them out (`Note::NotKeptOut`).
+- **What changes it**, beside `Admit`, `Leave`, `Remove` and `Return`, each a Protocol entry of its own kind:
+  - **`SetStanding`**, by an admin: a player's chosen role, whether they are kept out, whether that is saved. What it
+    doesn't name stays. It does nothing if no admin would be left, or if it would keep its author out.
+  - **A report** (`GovReport`) by any member's game, of what another member is to its own player: confidant or friend. By an
+    admin it counts for the first or second row, by anybody else for the third. It raises the role to that row's if that is
+    the higher, and never lowers one or touches a chosen one.
+  - **`SetMatrix`**, by an admin: a cell, or a role's rights, place or name, a new role, or one taken away that nothing uses.
+- **An `Admit`** says what the newcomer is to its author and can name a role. A role counts only from an admin and is then
+  the chosen one. Otherwise the role chosen before counts, else the matrix'. Nobody can let in a player who is kept out. A
+  member with `ADMIT` and without `ADMIN` lets in by the third row.
+- **A newcomer whose table is wrong** ends with the others'. The table is hashed with the world, so it shows at the first
+  comparison of signed frames, and a player who is alone with it takes the others' world; agreement starts again from the table
+  in there. With only one other player there is nobody else to ask, and that one's table counts (divergence.md 4.5c)
+  [V: `a_player_told_a_wrong_table_of_roles_ends_with_the_others_table`].
+- **Who is a forger:** a claim over another member (`Admit`, `Return`, a kick, another's departure, `SetStanding`) by a member
+  without the right for it does nothing. Its author goes as well, unless they are `named`, or the claim carries the entry
+  that gave them the right (`gov::with_proof`). That entry is of this line, stamped no later than the claim, by somebody else
+  who is `named` in the table there or whose entry carries a proof in turn, four at most. A proof makes its bearer `named`.
+  pe-agree attaches it to every own claim whose author wasn't `named` where its fold starts, however long ago the right was
+  settled, and keeps it when its fold starts anew from a later world: somebody who was cut off then can still come back with an entry that makes it void
+  [V: `a_right_that_was_settled_is_proven_still_when_somebody_comes_back`, `a_right_is_proven_still_after_a_newer_world`]. It checks its signatures with the entry's own, so fold and world need no keys. So an honest player who couldn't know that their admin had been removed
+  stays, and everybody finds the same from the table and the entry alone.
 - **A `Return`** (M3 A8, 1i; pe-seams membership.rs, gov.rs `Return`): a member's game closed without a `Leave`, and its new
-  game asked to join. An admin's game writes one Protocol entry naming the key; the key's own signed request is what ends
-  its old membership, never silence. At its place the membership closes and opens again, with the role the table holds
+  game asked to join. A Protocol entry naming the key is written by an admin's game; for a player with neither `ADMIN` nor
+  `ADMIT` also by a member with `ADMIT`; and by any member with the player's own signed request (`BackRequest`), so that the
+  only admin can come back through a guest. The request names the line, the new game's tag, the member it asks, the frame
+  at which the membership it ends opened, and the last frame at which it counts. It counts only for that member, and only if the membership there opened at or
+  before that frame and the frame is earlier than the `Return`'s own, which is none past the last: each opens the membership later, so none counts
+  twice. Who passes one on is never a forger for it. A membership ends by the key's own wish to come back, never by silence. At its place the membership closes and opens again, with the role the table holds
   there, so no machine ever has one half without the other. It does nothing for a key that is no member there (kicked or
-  gone before it) and when it names its author; a plain member's is a forged admin claim, as its `Admit` is. The table is
-  the same before and after: `Membership::takes_effect` and `Membership::opening` show it. The world does what a leave
+  gone before it) and when it names its author; without the right or a request it is a claim as any other. In the table
+  only the frame changes at which the membership opened. `Membership::takes_effect` and `Membership::opening` show it. The world does what a leave
   does, then what an `Admit` does, at the same place (pe-replica `come_back`): the old hands and claims go, two new hands
   come, and a Private domain's list is untouched.
   - The member's chains from before stay in the log and count as a departed author's: h isn't held by them, no promise
@@ -1988,10 +2029,9 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
 - **In pe-agree, `Admit`** (coordinator; shape, after
   @fable-reviewer):
   - **The entry.** A class Protocol entry whose payload is pe-seams' `gov::Admit`: a tag (`pe.agree.admit/`, delimited so no other tag starts with it), a format
-    version, the admitted key, the role it is admitted with (pe-world's permission bits), a `request` (to be signed by
-    the joiner, naming line and epoch) and `vouches`. The last two are empty in M1; they are there so the user's join
-    rules can carry their evidence (friendship, an invite ticket) without a new protocol.
-  - **The decision is a pure fold**, `GovState::step(entry)`: no world state, no callback into the app. It runs in the
+    version, the admitted key, what the player is to the author, the role an admin names, if any, a `request` (to be signed
+    by the joiner, naming line and epoch) and `vouches`. The last two are empty.
+  - **The decision is a pure fold**, `GovTable::step`: no world state, no callback into the app. It runs in the
     membership rules beside `Leave`'s, in the final log's order, on final and certified ancestry alike, so every member
     makes the same `Admit`s effective. An `Admit` takes effect if its author is a member and the fold admits it; else it
     is void as `NotAuthorized` (a malformed `Admit` too). One whose key is a member, or admitted earlier in the epoch,
@@ -2072,7 +2112,7 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
     can be removed. **Built for an admin (S3 v1.13, M2 S3,
     @item:primordial-engine/m2-s1-s3-agreement-at-3-8-players-open-internet-h):** the payload is pe-seams'
     `Remove { key, reason }` (tag `pe.agree.remove/`, version 1, the key, a reason byte). The governance fold allows
-    `RemoveReason::Admin` by an admin of the epoch for a key other than its own (`GovVerdict::Remove`), and denies the
+    `RemoveReason::Admin` by an admin of the epoch for a key other than its own (pe-seams' `GovTable::judge`), and denies the
     rest: a non-admin, its own key (that is a `Leave`) and a malformed payload. (`RemoveReason::Silent` and
     `Departed` are the silence rule's, next.) The rules run beside the
     `Leave` rules in the final log's order: void as `NotAuthorized` if denied or the author isn't a member, `NoChange`

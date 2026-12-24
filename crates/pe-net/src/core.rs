@@ -254,6 +254,9 @@ pub enum Lifecycle {
     /// addresses its welcome didn't name (6.7, "Joiners let in together"). Raised for every such record, also when a
     /// connection to `peer` is already there.
     Introduced { by: PeerId, peer: PeerId, addrs: Vec<SocketAddr> },
+    /// On a member: another member introduced `peer`, a member too, at `addrs` (6.7). Where it is now, for the dials the
+    /// app asks for later: it may have come back from elsewhere. It admits nobody.
+    Whereabouts { peer: PeerId, addrs: Vec<SocketAddr> },
     /// My dial with an invite's token reached `peer`, its key the pinned one, at `addr`: an address I can find it at
     /// again. Never raised for a link the peer dialled, nor for a dial to an address another machine saw it at (an
     /// introduction, a redial), since its router may have opened that port only for a while.
@@ -536,6 +539,8 @@ pub struct Core {
     /// (One endpoint) On a mux, the ids each connection holds claimed, released when it goes (`settle_ids`).
     owned_ids: HashMap<ConnectionHandle, Vec<[u8; Cids::LEN]>>,
     peers: BTreeMap<PeerId, ConnectionHandle>,
+    /// The peers whose link the app was told is up, until it is told that it is down ([`Core::tell_ended`]).
+    told_up: BTreeSet<PeerId>,
     /// The session's members, as the app last gave them (`set_clock_members`): whose rendezvous I take (6.7).
     members: BTreeSet<PeerId>,
     /// The member list's removals and re-entries (M2 F6, presence.rs): a key that left it has its links closed and
@@ -710,6 +715,7 @@ impl Core {
             told_games: BTreeMap::new(),
             owned_ids: HashMap::new(),
             peers: BTreeMap::new(),
+            told_up: BTreeSet::new(),
             members: BTreeSet::new(),
             presence: Presence::default(),
             rdv_dropped: 0,
@@ -1264,7 +1270,7 @@ impl Core {
             c.open_recv = true;
             // Between two members, the peer's welcome may already be here, held until now (6.4).
             c.open_send = c.welcomed;
-            update_open(c, &mut self.events);
+            update_open(c, &mut self.events, &mut self.told_up);
         }
         self.drive(now);
     }
@@ -1342,7 +1348,7 @@ impl Core {
             close(c, t, &Refusal { code: CloseCode::Left, detail: OTHER_GAME.into() });
             self.clock.forget(&peer);
             if was_up {
-                self.events.push(NetEvent::LinkDown { peer });
+                self.down(peer);
             }
         }
         self.end_redial(now, peer);
@@ -1624,6 +1630,7 @@ impl Core {
                 self.settle_ids(Some(h));
             }
         }
+        self.tell_ended();
         self.check_owned();
     }
 
@@ -2641,7 +2648,7 @@ impl Core {
                         self.dirty = true;
                     }
                 }
-                update_open(c, &mut self.events);
+                update_open(c, &mut self.events, &mut self.told_up);
                 let early = std::mem::take(&mut c.early_rdv);
                 for (k, addrs) in mesh {
                     if !self.live(&k) {
@@ -2660,7 +2667,7 @@ impl Core {
                 }
                 c.got_up = true;
                 c.open_send = true;
-                update_open(c, &mut self.events);
+                update_open(c, &mut self.events, &mut self.told_up);
                 // A joiner that is a member by now may have introduced peers behind its up record.
                 for r in std::mem::take(&mut c.early_rdv) {
                     self.on_stream(now, t, h, r);
@@ -2734,8 +2741,13 @@ impl Core {
                 // welcome's members at once), held undecided by the app, so the app hears of every such record.
                 // A joiner has no such list: it is told of every peer, and its app keeps the addresses for the keys that
                 // become members (another joiner let in beside it is in no welcome of either).
-                if key != me && !(self.cfg.member && self.members.contains(&key)) {
-                    self.lifecycle.push_back(Lifecycle::Introduced { by: peer, peer: key, addrs: addrs.clone() });
+                if key != me {
+                    let addrs = addrs.clone();
+                    self.lifecycle.push_back(if self.cfg.member && self.members.contains(&key) {
+                        Lifecycle::Whereabouts { peer: key, addrs }
+                    } else {
+                        Lifecycle::Introduced { by: peer, peer: key, addrs }
+                    });
                 }
                 // (M3 A8, 1i) A member's other game: the session hasn't agreed that it came back, or it is a false word. Where
                 // it is, is kept for then ([`Core::adopt_game`]); the known game's link, redial and tag stay as they are.
@@ -3030,7 +3042,24 @@ impl Core {
             self.no_link_drops += kept.len() as u64;
         }
         if was != LinkState::Connecting {
-            self.events.push(NetEvent::LinkDown { peer });
+            self.down(peer);
+        }
+    }
+
+    /// The app hears that `peer`'s link is down.
+    fn down(&mut self, peer: PeerId) {
+        self.told_up.remove(&peer);
+        self.events.push(NetEvent::LinkDown { peer });
+    }
+
+    /// Every link the app was told is up and that no longer stands is down, whoever ended it: quinn reports no loss for a
+    /// connection closed here (a member that left or was removed, a refusal, a fault), nor does a connection say so that
+    /// took the place of one that was up and was lost before it came up itself. One that is still coming up in its place
+    /// says nothing yet.
+    fn tell_ended(&mut self) {
+        let ended: Vec<PeerId> = self.told_up.iter().filter(|k| !self.live(k)).copied().collect();
+        for peer in ended {
+            self.down(peer);
         }
     }
 }
@@ -3220,7 +3249,7 @@ fn fault(c: &mut Conn, t: Instant, peer: Option<PeerId>, out: &mut VecDeque<Life
     }
 }
 
-fn update_open(c: &mut Conn, events: &mut Vec<NetEvent>) {
+fn update_open(c: &mut Conn, events: &mut Vec<NetEvent>, told_up: &mut BTreeSet<PeerId>) {
     c.link.set_open(c.open_send, c.open_recv);
     if c.open_send && c.open_recv && c.state != LinkState::Up {
         c.state = LinkState::Up;
@@ -3228,6 +3257,7 @@ fn update_open(c: &mut Conn, events: &mut Vec<NetEvent>) {
         // @design-reviewer's High on v1).
         c.confirmed_at = None;
         if let Some(peer) = c.peer {
+            told_up.insert(peer);
             events.push(NetEvent::LinkUp { peer });
         }
     }

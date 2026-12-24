@@ -63,7 +63,7 @@ fn a_script_sees_zeros_for_a_bodys_hash_however_it_reads_the_row() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts/peek");
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
         let tools = pe_logic::build::Toolchain::current().unwrap();
-        let wasm = pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target, true)
+        let wasm = pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target)
             .unwrap_or_else(|e| panic!("{e}"));
         let f = |x: f32| x.to_le_bytes().to_vec();
         let want: Vec<Vec<u8>> = [1.0, 2.0, 3.0]

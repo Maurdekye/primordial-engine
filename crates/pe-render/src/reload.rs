@@ -44,6 +44,8 @@ struct State {
     offered: (u64, Arc<Sources>),
     /// When its change was first seen.
     since: Instant,
+    /// The files have a mistake now: whatever a renderer still makes is of an older text.
+    refused: bool,
     /// The newest text a renderer drew with.
     drawn: (u64, Arc<Sources>),
     /// The last report, and the offer it was about: two renderers say the same thing once.
@@ -59,7 +61,8 @@ pub struct Hub {
 impl Hub {
     pub fn new(say: impl Fn(Report) + Send + Sync + 'static) -> Arc<Hub> {
         let built = Arc::new(Sources::default());
-        let state = State { offered: (0, built.clone()), since: Instant::now(), drawn: (0, built), said: None };
+        let state =
+            State { offered: (0, built.clone()), since: Instant::now(), refused: false, drawn: (0, built), said: None };
         Arc::new(Hub { state: Mutex::new(state), say: Box::new(say) })
     }
 
@@ -73,9 +76,12 @@ impl Hub {
             Ok(()) => {
                 let mut s = self.state();
                 s.offered = (s.offered.0 + 1, Arc::new(source));
-                s.since = since;
+                (s.since, s.refused) = (since, false);
             }
-            Err(error) => (self.say)(Report::Refused { error }),
+            Err(error) => {
+                self.state().refused = true;
+                (self.say)(Report::Refused { error });
+            }
         }
     }
 
@@ -85,7 +91,8 @@ impl Hub {
         (s.offered.0 > seen).then(|| s.offered.clone())
     }
 
-    /// A renderer took offer `number`, or couldn't. Said once for each outcome of the newest offer.
+    /// A renderer took offer `number`, or couldn't. Said once for each outcome of the newest offer, unless the files have
+    /// changed since and have a mistake: what was said about that stands.
     fn outcome(&self, number: u64, source: &Arc<Sources>, error: Option<String>) {
         let report = {
             let mut s = self.state();
@@ -93,7 +100,7 @@ impl Hub {
                 s.drawn = (number, source.clone());
             }
             let said = Some((number, error.clone()));
-            if number < s.offered.0 || s.said == said {
+            if number < s.offered.0 || s.refused || s.said == said {
                 return;
             }
             s.said = said;
@@ -446,6 +453,23 @@ mod tests {
         let said = Arc::new(Mutex::new(Vec::new()));
         let to = said.clone();
         (Hub::new(move |r| to.lock().unwrap().push(r)), said)
+    }
+
+    /// A mistake saved while the text before it is still being made: that one is drawn, but the report that the files are
+    /// wrong isn't followed by one that all is well. Once they are right again, that is said.
+    #[test]
+    fn a_mistake_isn_t_followed_by_the_good_news_of_an_older_text() {
+        let (hub, said) = hub();
+        hub.offer(green(), Instant::now());
+        let (first, source) = hub.newer(0).unwrap();
+        hub.offer(edited("lit.wgsl", "return c + emissive;", "return c + emissives;"), Instant::now());
+        hub.outcome(first, &source, None);
+        assert_eq!(hub.state().drawn.0, first);
+        assert!(matches!(said.lock().unwrap()[..], [Report::Refused { .. }]), "{said:?}");
+        hub.offer(green(), Instant::now());
+        let (again, source) = hub.newer(first).unwrap();
+        hub.outcome(again, &source, None);
+        assert!(matches!(said.lock().unwrap()[..], [_, Report::Swapped { .. }]), "{said:?}");
     }
 
     /// A saved file is offered once it reads the same twice, a broken one is refused once and never offered, and the
