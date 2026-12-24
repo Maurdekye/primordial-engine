@@ -395,7 +395,8 @@ publishing rules.
   keeps a branch's caches from every other branch, so a candidate can't change what main or another candidate reads.
   Tier 2, the release and the local gate don't use it. To drop a cache, raise the number in the script's cache key.
 * **The renderer tests draw on a software renderer:** WARP on Windows, and on Linux Mesa's lavapipe, which
-  `scripts/ci_render_driver.sh` installs from Ubuntu's archive (three tries) and whose version it prints in the job
+  `scripts/ci_render_driver.sh` installs from Ubuntu's archive (three tries; if all fail, the tests that
+  draw fail and the others run) and whose version it prints in the job
   summary, since an update can change what's drawn. The script also sets `PE_RENDER_EXPECT`, what that renderer is
   supposed to have (`adapter`, `timestamps`, `multiview`). A test that lacks one of those fails instead of skipping
   itself; any other skip is named in the job summary. Every skip goes through `pe_render::testing::skip`, and a test
