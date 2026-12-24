@@ -80,6 +80,9 @@ pub struct GroupIsland {
     pub bodies: Vec<usize>,
     pub constraint_remove_count: i32,
     pub asleep: bool,
+    /// It stands still (`crate::solver_set::stand_still`): awake in every other record of the image, as when it stopped. Local:
+    /// in no hash or bytes.
+    pub stands: bool,
 }
 
 /// One group's solver state, with no Box3D id in it that [`insert_group`] reads.
@@ -304,8 +307,9 @@ pub fn save_body(world: &World, b: i32) -> Result<GroupBody, GroupError> {
     }
     let set = &world.solver_sets[body.set_index as usize];
     let sim = set.body_sims[body.local_index as usize];
-    let state = (body.set_index == AWAKE_SET).then(|| set.body_states[body.local_index as usize]);
-    let mut shapes = Vec::new();
+    let state = crate::solver_set::state_when_stopped(world, b).copied();
+    // Room for just what it holds, here and in [`save_group`]: a saved group is kept for a while, and there are many.
+    let mut shapes = Vec::with_capacity(body.shape_count.max(0) as usize);
     let mut s = body.head_shape_id;
     while s != NULL_INDEX {
         let shape = &world.shapes[s as usize];
@@ -318,13 +322,15 @@ pub fn save_body(world: &World, b: i32) -> Result<GroupBody, GroupError> {
             shape: shape.clone(),
             fat: world.fat_aabbs[s as usize],
             tree_box: tree.aabb(id),
-            moved: tree.is_proxy_moved(id),
+            moved: crate::solver_set::marked_when_stopped(world, s),
             name: world.names.find_name_with_default(shape.name_id, "").to_string(),
         });
         s = shape.next_shape_id;
     }
     let name = world.names.find_name_with_default(body.name_id, "").to_string();
-    Ok(GroupBody { body: body.clone(), sim, state, shapes, name })
+    let mut body = body.clone();
+    body.set_index = crate::solver_set::set_when_stopped(world, b);
+    Ok(GroupBody { body, sim, state, shapes, name })
 }
 
 /// Saves the static body `b` with its shapes, for [`insert_static`]. What it touches is in no record of it: its contacts
@@ -450,11 +456,16 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
         }
     };
     let mut image = GroupImage { step_index: world.step_index, ..GroupImage::default() };
+    image.bodies.reserve_exact(members.len());
     for &b in members {
         image.bodies.push(save_body(world, b)?);
     }
     // The contacts and joints on the members' own lists, in id order, as the world's tables hold them.
-    let (mut contacts, mut joints) = (Vec::new(), Vec::new());
+    let total = |count: fn(&Body) -> i32| -> usize {
+        members.iter().map(|&b| count(&world.bodies[b as usize]).max(0) as usize).sum()
+    };
+    let mut contacts = Vec::with_capacity(total(|b| b.contact_count));
+    let mut joints = Vec::with_capacity(total(|b| b.joint_count));
     for &b in members {
         let mut key = world.bodies[b as usize].head_contact_key;
         while key != NULL_INDEX {
@@ -471,10 +482,14 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
         ids.sort_unstable();
         ids.dedup();
     }
+    image.contacts.reserve_exact(contacts.len());
+    image.joints.reserve_exact(joints.len());
     for c in contacts.iter().map(|&c| &world.contacts[c as usize]) {
         let (ba, bb) = (c.edges[0].body_id, c.edges[1].body_id);
+        let mut contact = c.clone();
+        (contact.set_index, contact.color_index) = crate::solver_set::contact_when_stopped(world, c.contact_id);
         image.contacts.push(GroupContact {
-            contact: c.clone(),
+            contact,
             a: (refer(ba)?, shape_place(world, c.shape_id_a)),
             b: (refer(bb)?, shape_place(world, c.shape_id_b)),
         });
@@ -486,11 +501,14 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
         } else {
             world.solver_sets[j.set_index as usize].joint_sims[j.local_index as usize]
         };
-        image.joints.push(GroupJoint { joint: j.clone(), sim, a: refer(ba)?, b: refer(bb)? });
+        let mut joint = j.clone();
+        (joint.set_index, joint.color_index) = crate::solver_set::joint_when_stopped(world, j.joint_id);
+        image.joints.push(GroupJoint { joint, sim, a: refer(ba)?, b: refer(bb)? });
     }
     let mut islands: Vec<i32> = members.iter().map(|&b| world.bodies[b as usize].island_id).collect();
     islands.sort_unstable();
     islands.dedup();
+    image.islands.reserve_exact(islands.len());
     for island_id in islands.into_iter().filter(|&i| i != NULL_INDEX) {
         let island = &world.islands[island_id as usize];
         let mut bodies = Vec::with_capacity(island.bodies.len());
@@ -503,7 +521,8 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
         image.islands.push(GroupIsland {
             bodies,
             constraint_remove_count: island.constraint_remove_count,
-            asleep: island.set_index >= FIRST_SLEEPING_SET,
+            asleep: island.set_index >= FIRST_SLEEPING_SET && !world.stood.contains_key(&island.set_index),
+            stands: world.stood.contains_key(&island.set_index),
         });
     }
     Ok(image)
@@ -689,6 +708,11 @@ pub fn insert_group(world: &mut World, image: &GroupImage, statics: &[i32]) -> (
     for gi in image.islands.iter().filter(|gi| gi.asleep) {
         let island = world.bodies[ids[gi.bodies[0]] as usize].island_id;
         crate::solver_set::try_sleep_island(world, island);
+    }
+    for gi in image.islands.iter().filter(|gi| gi.stands) {
+        let island = world.bodies[ids[gi.bodies[0]] as usize].island_id;
+        let stands = crate::solver_set::stand_still(world, island);
+        debug_assert!(stands.is_some(), "put in between steps, under the canonical rules");
     }
     crate::coupling::seed_couplings(world, &ids);
     world.validate_solver_sets();

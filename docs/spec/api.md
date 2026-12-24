@@ -313,8 +313,9 @@ draft 6). The user ruled (file 18, 6-7): a session with no admin keeps nothing u
 shown with a permanent mark. So with no admin present, `kept: false`, and the players see "Nothing here is being
 kept".
 
-While this machine is catching up (a joiner watches first and acts once caught up, file 14 S4), `apply` refuses
-with `not_ready`.
+While a machine that joined hasn't caught up yet (a joiner watches first and acts once caught up, file 14 S4), `apply`
+refuses with `not_ready`. One that opened the domain has all of it from the first frame, so it is never refused for that,
+however slowly it runs.
 
 **Verdicts on a diverged replica** (coordinator; S5 v1.5):
 - `settled_frame` (S6 v1.19; U4 a, the user's: the surface says "settled", never "final"). **Settled:** on this
