@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use pe_replica::{DriveReport, Driver};
 use pe_seams::{
-    Advance, AgreeEvent, AgreeStats, Agreement, DomainId, Entry, EntryRef, EntrySource, Fault, Frame, FrameClock,
-    FrameView, Hash, HostTime, Lane, LineId, MemberKey, Outcome, Outgoing, PeerId, PhysicsImage, Pos, Replica,
-    RigTransform, Signature, SignedEntry, SubmitError, Tree, ViewCounters,
+    Advance, AgreeCounts, AgreeEvent, AgreeStats, Agreement, DomainId, Entry, EntryRef, EntrySource, Fault, Frame,
+    FrameClock, FrameView, Hash, HostTime, Lane, LineId, MemberKey, Outcome, Outgoing, PeerId, PhysicsImage, Pos,
+    Replica, RigTransform, Signature, SignedEntry, SubmitError, Tree, ViewCounters,
 };
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -60,6 +60,9 @@ impl Agreement for Agree {
     }
     fn present_rev(&self) -> u64 {
         0
+    }
+    fn counts(&self) -> AgreeCounts {
+        AgreeCounts::default()
     }
     fn stats(&self) -> AgreeStats {
         AgreeStats::default()

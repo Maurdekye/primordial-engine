@@ -96,6 +96,8 @@ pub struct KvReplica {
     frame: Frame,
     state: State,
     saves: BTreeMap<Frame, State>,
+    /// A planted bug: every [`Op::Add`] adds one too many.
+    adds_wrong: bool,
 }
 
 fn hasher(domain: &str) -> blake3::Hasher {
@@ -127,7 +129,14 @@ impl KvReplica {
         for &o in objects {
             st.objects.insert(o, BTreeMap::new());
         }
-        Self { frame: 0, state: st, saves: BTreeMap::new() }
+        Self { frame: 0, state: st, saves: BTreeMap::new(), adds_wrong: false }
+    }
+
+    /// The same world with the planted bug: from here on every [`Op::Add`] adds one too many.
+    #[must_use]
+    pub fn adding_wrong(mut self) -> Self {
+        self.adds_wrong = true;
+        self
     }
 
     pub fn frame(&self) -> Frame {
@@ -187,7 +196,7 @@ impl KvReplica {
             Op::Add { obj, field, delta } => match st.objects.get_mut(&obj) {
                 Some(f) => {
                     let v = f.entry(field).or_insert(0);
-                    *v = v.wrapping_add(delta);
+                    *v = v.wrapping_add(delta).wrapping_add(i64::from(self.adds_wrong));
                 }
                 None => return Refused(Reason::NoSuchObject),
             },

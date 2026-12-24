@@ -2264,7 +2264,7 @@ impl MemberHook {
         how: crate::domains::How,
     ) {
         (self.domain, self.came) = (Some(id), how);
-        self.joined = Some(crate::domains::joined(id));
+        self.joined = Some(crate::domains::joined_on(id, line.0.0));
         crate::domains::admitted(id, label, Some(line.0.0), how);
         for (k, a) in self.book.iter().filter(|(k, _)| **k != self.me) {
             crate::domains::note(&id, *k, a, how);

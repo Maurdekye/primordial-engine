@@ -262,7 +262,7 @@ pub struct Joiner {
     /// Whether a holder silent for [`ASK_LIMIT`], or lost partway, is passed over for good ([`Joiner::take`]), not deferred
     /// and asked again.
     pass_silent: bool,
-    /// Whether `fixed` moves up between two asks ([`Joiner::ask_up_to`]).
+    /// Whether `fixed` moves up between two asks ([`Joiner::ask_up_to`]): a take's does, a history fetch's never.
     follows: bool,
     /// A patient take ([`Joiner::take`]): until when a `NotYet` starts a holder's `T_join` again.
     patient_until: Option<Frame>,
@@ -400,18 +400,13 @@ impl Joiner {
         let floor = at_least.map(|f| (f, cut_every.max(1)));
         let (j, acts) = Joiner::new(line, rate_hz, donors, Some(bound), floor, present, BTreeSet::new());
         let until = Frame(present.0.saturating_add(j.frames(TAKE_PATIENCE)));
-        (Joiner { pass_silent: !patient, follows: patient, patient_until: patient.then_some(until), ..j }, acts)
+        (Joiner { pass_silent: !patient, follows: true, patient_until: patient.then_some(until), ..j }, acts)
     }
 
-    /// A take whose bound moves up between two asks, a patient one or not ([`Joiner::ask_up_to`]).
-    pub fn following(mut self) -> Joiner {
-        self.follows = true;
-        self
-    }
-
-    /// The newest frame a patient take, or one [`Joiner::following`], may ask for now, for its next ask: a holder that has
-    /// just re-run a stretch can't give a state in it for a while (`NotYet`), but a newer one, and later it keeps none that
-    /// old (`NotHeld`). Never lower than before, and the lower bound stays, so an offer for an earlier ask still fits.
+    /// The newest frame a take may ask for now, for its next ask, whatever it is for: a holder that has just re-run a
+    /// stretch can't give a state in it for a while (`NotYet`), but a newer one, and later it keeps none that old. A holder
+    /// counts on this: it says `NotYet` where only a newer ask will ever fit. Never lower than before, and the lower bound
+    /// stays, so an offer for an earlier ask still fits.
     pub fn ask_up_to(&mut self, bound: Frame) {
         if self.follows {
             self.fixed = self.fixed.map(|f| f.max(bound));
@@ -1588,7 +1583,8 @@ mod tests {
 
     /// A merged world: the holder is at work, says "not yet", and keeps no state as old as the first ask's bound once it's
     /// through. It is asked for the newest one there is by then, and its offer is taken. Red with the bound left as it was: the
-    /// holder answers "not held", and the take ends. A silent holder is still passed over after 5 s.
+    /// holder answers "not held", and the take ends. A silent holder is still passed over after 5 s. A history fetch keeps its
+    /// frame: the action it lacks lies there.
     #[test]
     fn a_take_that_follows_is_asked_for_at_the_newest_frame_each_time() {
         let (a, b) = (id(1), id(2));
@@ -1598,7 +1594,7 @@ mod tests {
         let ask = |k: &Identity, f| JoinerAct::Ask { from: k.key(), at_or_below: Frame(f), at_least: least };
         let not_yet = ImageEvent::Refused { donor: a.key(), why: ImageRefusal::NotYet { retry_after_us: 2_000_000 } };
 
-        let mut j = start(vec![a.key()]).following();
+        let mut j = start(vec![a.key()]);
         assert_eq!(j.on_event(&not_yet, &v, Frame(9_100)), vec![]);
         j.ask_up_to(Frame(9_160));
         assert_eq!(j.tick(Frame(9_220)), vec![ask(&a, 9_160)], "again, at the newest frame");
@@ -1609,15 +1605,16 @@ mod tests {
         let acts = j.on_event(&ImageEvent::Offered { donor: a.key(), at }, &v, Frame(9_400));
         assert_eq!(acts, vec![JoinerAct::Accept { donor: a.key() }]);
 
-        let mut j = start(vec![a.key(), b.key()]).following();
+        let mut j = start(vec![a.key(), b.key()]);
         j.ask_up_to(Frame(9_300));
         let acts = j.tick(Frame(9_060 + 300));
         assert_eq!(acts.last(), Some(&ask(&b, 9_300)), "the silent one is passed over: {acts:?}");
         assert_eq!(j.refused.len(), 1);
 
-        let mut j = start(vec![a.key(), b.key()]);
+        let (mut j, _) = Joiner::history(line(), 60, vec![a.key(), b.key()], Frame(700), Frame(9_000));
         j.ask_up_to(Frame(9_300));
-        assert_eq!(j.tick(Frame(9_360)).last(), Some(&ask(&b, 9_000)), "any other take keeps its bound");
+        let again = JoinerAct::Ask { from: b.key(), at_or_below: Frame(700), at_least: None };
+        assert_eq!(j.tick(Frame(9_300)).last(), Some(&again), "a history fetch keeps its frame");
     }
 
     /// A take of a machine that knows its world lacks something. A holder silent past 5 s is asked again, at the newest frame

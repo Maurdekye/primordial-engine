@@ -327,13 +327,18 @@ impl Ctx<'_> {
     }
 
     /// `where` results, memoised per selector within the change, against a budget of objects examined (M3).
-    fn select(&mut self, i: usize, s: &pe_seams::world_api::Selector) -> Result<Vec<ObjectId>, Box<Refusal>> {
+    fn select(
+        &mut self,
+        i: usize,
+        s: &pe_seams::world_api::Selector,
+        disabled: bool,
+    ) -> Result<Vec<ObjectId>, Box<Refusal>> {
         // A selector always serialises; if one ever didn't, it is simply not memoised.
-        let key = serde_json::to_string(s).ok();
+        let key = serde_json::to_string(&(s, disabled)).ok();
         if let Some(ids) = key.as_ref().and_then(|k| self.selected.get(k)) {
             return Ok(ids.clone());
         }
-        let ids = select_in(self.snap, s, &self.budget);
+        let ids = select_in(self.snap, s, disabled, &self.budget);
         if self.budget.over() {
             return Err(too_much_examined(i));
         }
@@ -364,7 +369,7 @@ impl Ctx<'_> {
                 let Some(max) = t.max else {
                     return Err(refusal(RefusalCode::Invalid, i, "`max` is required with `where`."));
                 };
-                let ids = self.select(i, s)?;
+                let ids = self.select(i, s, t.include_disabled)?;
                 if ids.len() > max as usize {
                     let mut f = refusal(
                         RefusalCode::TooMany,

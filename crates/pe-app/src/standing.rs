@@ -7,6 +7,7 @@
 //!   so, which is what "online" means, and which domains they may see here, by the settings of each ([`Presence::here_for`]).
 //!   Anyone else is told only that they aren't one. A game that breaks the rules could still take the connection itself
 //!   as a sign that this one runs; the user was told.
+//! - **Messages between friends** ([`crate::messages`]) are a part of what is said, for as long as they aren't confirmed.
 //! - **Looking for someone** ends [`GIVE_UP`] after they were last linked or played with, since whoever has their address
 //!   by then would see this machine's. A page that shows people looks for everyone again.
 //! - **"Let other players find me"** ([`FIND_ME`]) off means none of this: every connection closes, and nobody who looks
@@ -28,6 +29,7 @@ use pe_seams::{HostTime, MemberKey};
 
 use crate::address::Presence;
 use crate::friends::{Friends, locked, store_of};
+use crate::messages::Mail;
 use crate::settings::Settings;
 
 /// The setting "Let other players find me".
@@ -88,6 +90,7 @@ struct Shared {
     online: Mutex<BTreeMap<MemberKey, Online>>,
     /// Each link: where the other machine is, and whether this one opened it.
     links: Mutex<BTreeMap<MemberKey, (SocketAddr, bool)>>,
+    mail: Mail,
 }
 
 /// This machine's standing connections, on a thread of their own until [`Standing::stop`].
@@ -127,6 +130,11 @@ impl Standing {
     /// Everyone there is a connection to, and where their packets come from now.
     pub fn links(&self) -> Vec<(MemberKey, SocketAddr)> {
         self.shared.links.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, (at, _))| (*k, *at)).collect()
+    }
+
+    /// The messages with friends.
+    pub fn mail(&self) -> Mail {
+        self.shared.mail.clone()
     }
 
     /// Look for everyone now, also those given up on: a page that shows people opened.
@@ -209,6 +217,12 @@ fn run(seed: [u8; 32], presence: &Presence, settings: &Settings, shared: &Shared
         }
         // The socket is the session's and the run's to close, not this thread's.
         drop(held);
+        if !shared.mail.loaded()
+            && let Some(store) = store_of(me)
+        {
+            let dir = locked(&store).dir().to_path_buf();
+            shared.mail.load(&dir);
+        }
         match &net {
             Some((_, h)) => talk.turn(me, h, presence, shared),
             None => {
@@ -216,18 +230,24 @@ fn run(seed: [u8; 32], presence: &Presence, settings: &Settings, shared: &Shared
                 shared.links.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
         }
+        shared.mail.flush();
         let until = Instant::now() + TICK;
         while Instant::now() < until && !shared.stop.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+    // What was written since the last turn, just before the game was closed.
+    shared.mail.flush();
 }
 
 /// What someone is told: the note about the two of them, and the cards they may see.
 type Say = (Vec<u8>, Vec<Vec<u8>>);
 
-/// What was told: the note, what the cards say but for when they were made, and for which address they are.
-type Told = (Vec<u8>, Vec<StatusCard>, Option<IpAddr>);
+/// What was told: the note, the messages, what the cards say but for when they were made, and for which address they are.
+type Told = (Vec<u8>, Option<Vec<u8>>, Vec<StatusCard>, Option<IpAddr>);
+
+/// What was heard: the bytes as they came, the messages in them, and what the rest means.
+type Heard = (Arc<[u8]>, Option<Vec<u8>>, Option<Online>);
 
 /// The thread's own state.
 #[derive(Default)]
@@ -237,8 +257,8 @@ struct Talk {
     leaving: BTreeMap<MemberKey, (Peer, Instant)>,
     /// What each was told last.
     said: BTreeMap<MemberKey, Told>,
-    /// What each said last, as it came, and what it means.
-    heard: BTreeMap<MemberKey, (Arc<[u8]>, Option<Online>)>,
+    /// What each said last.
+    heard: BTreeMap<MemberKey, Heard>,
     /// A page looked for everyone, so nobody is given up on in this run.
     looked: bool,
 }
@@ -269,17 +289,6 @@ impl Talk {
         if look {
             net.look();
         }
-        for p in &self.peers {
-            let at = up.get(&p.key).map(|u| u.at);
-            let say = say_to(&friends, presence, p.key, at);
-            // The cards are chosen by where the player is, so they are said for that address only.
-            let ip = at.map(|a| a.ip()).filter(|_| !say.1.is_empty());
-            let means = (say.0.clone(), say.1.iter().filter_map(|c| meaning(c)).collect(), ip);
-            if self.said.get(&p.key) != Some(&means) {
-                net.say(p.key, encode(&(say.0.clone(), Vec::new())), ip.map(|ip| (ip, encode(&say))));
-                self.said.insert(p.key, means);
-            }
-        }
         self.heard.retain(|k, _| up.contains_key(k));
         for (k, u) in &up {
             {
@@ -290,20 +299,58 @@ impl Talk {
                 }
             }
             let Some(said) = &u.said else { continue };
-            if self.heard.get(k).is_some_and(|(b, _)| b == said) {
+            // The messages are heard each time: whoever was added a moment ago said theirs before.
+            if let Some((before, block, _)) = self.heard.get(k)
+                && before == said
+            {
+                if let Some(b) = block {
+                    shared.mail.hear(*k, b, friends.friend(k).is_some(), now_unix);
+                }
                 continue;
             }
             let Some((note, cards)) = decode(said) else {
-                self.heard.insert(*k, (said.clone(), None));
+                self.heard.insert(*k, (said.clone(), None, None));
                 continue;
             };
+            let block = cards.iter().find(|c| crate::messages::is_block(c)).cloned();
+            if let Some(b) = &block {
+                shared.mail.hear(*k, b, friends.friend(k).is_some(), now_unix);
+            }
             locked(&store).told(*k, &note);
             let added = locked(&store).friends().is_added_by(k);
             let theirs = |c: &Vec<u8>| StatusCard::verify(c).ok().filter(|c| c.key == k.0);
             let domains = cards.iter().filter_map(theirs).map(|c| OpenDomain::of(c, u.at)).collect();
-            self.heard.insert(*k, (said.clone(), added.then_some(Online { domains })));
+            self.heard.insert(*k, (said.clone(), block, added.then_some(Online { domains })));
         }
-        let online = self.heard.iter().filter_map(|(k, (_, o))| Some((*k, o.clone()?))).collect();
+        // Whether each still has this player on their list is known once something was heard on this link: until then nothing
+        // goes out, since it couldn't be taken back any more.
+        let friends = locked(&store).friends().clone();
+        let heard = |k: &MemberKey| up.get(k).is_some_and(|u| u.said.is_some());
+        // What waits goes out from here on, and is written down as gone out before it does.
+        for k in up.keys().filter(|k| heard(k) && friends.is_added_by(k)) {
+            shared.mail.going_out(k);
+        }
+        shared.mail.flush();
+        for p in &self.peers {
+            let at = up.get(&p.key).map(|u| u.at);
+            let say = say_to(&friends, presence, p.key, at);
+            // Only while linked: what is said to someone who isn't goes out later, without another look at the messages.
+            let linked = up.contains_key(&p.key).then_some(&p.key);
+            let block = linked.and_then(|k| {
+                let (friend, added_me) = (friends.friend(k).is_some(), heard(k) && friends.is_added_by(k));
+                shared.mail.block(k, friend, added_me)
+            });
+            // The cards are chosen by where the player is, so they are said for that address only.
+            let ip = at.map(|a| a.ip()).filter(|_| !say.1.is_empty());
+            let means = (say.0.clone(), block.clone(), say.1.iter().filter_map(|c| meaning(c)).collect(), ip);
+            if self.said.get(&p.key) != Some(&means) {
+                let (note, cards) = say;
+                let anywhere = encode(&fitting(note.clone(), block.clone(), Vec::new()));
+                net.say(p.key, anywhere, ip.map(|ip| (ip, encode(&fitting(note, block, cards)))));
+                self.said.insert(p.key, means);
+            }
+        }
+        let online = self.heard.iter().filter_map(|(k, (_, _, o))| Some((*k, o.clone()?))).collect();
         *shared.online.lock().unwrap_or_else(|e| e.into_inner()) = online;
         *shared.links.lock().unwrap_or_else(|e| e.into_inner()) =
             up.iter().map(|(k, u)| (*k, (u.at, u.mine))).collect();
@@ -348,6 +395,19 @@ fn meaning(card: &[u8]) -> Option<StatusCard> {
     let mut c = StatusCard::verify(card).ok()?;
     (c.issued_unix_s, c.ticket, c.ticket_expiry_unix_s) = (0, [0; 8], 0);
     Some(c)
+}
+
+/// The messages and the cards after the note, as much as may be said at once ([`pe_net::standing::MAX_SAY`]): the messages
+/// first, then the cards that still fit. Too much would never go out, and nobody would even show as online.
+fn fitting(note: Vec<u8>, block: Option<Vec<u8>>, cards: Vec<Vec<u8>>) -> Say {
+    let mut room = pe_net::standing::MAX_SAY - 1 - note.len();
+    let mut fits = |r: &Vec<u8>| {
+        let ok = r.len() + 2 <= room;
+        room -= if ok { r.len() + 2 } else { 0 };
+        ok
+    };
+    let rest = block.into_iter().chain(cards).filter(|r| fits(r)).collect();
+    (note, rest)
 }
 
 /// The note's length (1 byte) and the note, then each card's length (2 bytes, big-endian) and the card.
@@ -610,6 +670,83 @@ mod tests {
         assert!(until(|| ann.sees(&bob).is_some()), "and is back");
         drop((ann, bob));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Bob added Ann and is away. What she writes waits, and he reads it once he is there, each once, a later one too while
+    /// the link stands and nothing else changed. Hers alone: she hasn't added him, so what he writes waits at his end until
+    /// she does, and then she reads it without him saying anything new. After Bob takes her off his list, nothing goes to
+    /// him any more.
+    /// Red: with only the cards compared, a message written while linked never goes out.
+    #[test]
+    fn what_a_friend_writes_waits_and_arrives_once() {
+        let dir = std::env::temp_dir().join(format!("pe-standing-mail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ann, bob) = (Machine::new(247, &dir), Machine::new(248, &dir));
+        let (to_bob, to_ann) = (ann.standing.mail(), bob.standing.mail());
+        let now = crate::net::unix_now();
+        let texts = |m: &Mail, k: &MemberKey| -> Vec<String> { m.shown(k).list.into_iter().map(|m| m.text).collect() };
+        let waits = |m: &Mail, k: &MemberKey| m.shown(k).list.iter().filter(|m| m.mine && m.waiting).count();
+        bob.settings.set(FIND_ME, crate::settings::SettingValue::Bool(false)).unwrap();
+        bob.adds(&ann);
+        assert!(until(|| to_bob.loaded() && to_ann.loaded()));
+        to_bob.send(bob.me, "are you there?", now).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(to_bob.shown(&bob.me).list[0].held(), "it never went out");
+        bob.settings.set(FIND_ME, crate::settings::SettingValue::Bool(true)).unwrap();
+        ann.standing.look();
+        bob.standing.look();
+        assert!(until(|| texts(&to_ann, &ann.me) == ["are you there?"]), "{:?}", ann.standing.links());
+        assert!(until(|| waits(&to_bob, &bob.me) == 0), "confirmed");
+        to_bob.send(bob.me, "come over", now).unwrap();
+        assert!(until(|| texts(&to_ann, &ann.me) == ["are you there?", "come over"]), "while linked");
+
+        to_ann.send(ann.me, "in a minute", now).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!((waits(&to_ann, &ann.me), to_bob.unread().len()), (1, 0), "Ann hasn't added Bob");
+        ann.adds(&bob);
+        assert!(until(|| texts(&to_bob, &bob.me).last().is_some_and(|t| t == "in a minute")), "added");
+        assert!(until(|| waits(&to_ann, &ann.me) == 0 && waits(&to_bob, &bob.me) == 0));
+
+        friends::remove(&bob.store, ann.me).unwrap();
+        assert!(until(|| !locked(&ann.store).friends().is_added_by(&bob.me)), "Ann's game was told");
+        to_bob.send(bob.me, "still coming?", now).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(to_bob.shown(&bob.me).list.last().is_some_and(|m| m.held()), "it waits, and can be taken back");
+        assert_eq!(texts(&to_ann, &ann.me).len(), 3);
+        drop((ann, bob));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A message written at the very end, just before the game is closed, is there when it starts again.
+    /// Red: without the last write it is gone, though the page took it.
+    #[test]
+    fn a_message_written_just_before_quitting_is_kept() {
+        let dir = std::env::temp_dir().join(format!("pe-standing-quit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ann = Machine::new(249, &dir);
+        let (mail, bob) = (ann.standing.mail(), MemberKey([9; 32]));
+        assert!(until(|| mail.loaded()));
+        mail.send(bob, "see you", 900).unwrap();
+        ann.standing.stop();
+        let again = Mail::default();
+        again.load(locked(&ann.store).dir());
+        assert_eq!(again.shown(&bob).list.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["see you"]);
+        drop(ann);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Many domains and a full block of messages: what is said stays within its limit, and cards are left out, not messages.
+    /// Red: without the limit nothing is said at all, and this player doesn't even show as online.
+    #[test]
+    fn messages_go_before_cards_when_there_is_too_much_to_say() {
+        let (note, block) = (vec![1; 34], [&b"PEm1"[..], &[7; crate::messages::MAX_BLOCK - 4]].concat());
+        let cards = vec![vec![9; 700]; 40];
+        let say = fitting(note.clone(), Some(block.clone()), cards);
+        let bytes = encode(&say);
+        assert!(bytes.len() <= pe_net::standing::MAX_SAY && bytes.len() + 702 > pe_net::standing::MAX_SAY);
+        let (heard, rest) = decode(&bytes).unwrap();
+        assert_eq!((heard, &rest[0]), (note, &block));
+        assert!(rest.len() > 10 && crate::messages::is_block(&rest[0]) && !crate::messages::is_block(&rest[1]));
     }
 
     /// A home router in front of one machine: it lets in only what comes from where that machine has sent to.
