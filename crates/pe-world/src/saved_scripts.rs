@@ -22,7 +22,7 @@ use crate::per_player::{
     Declared, MAX_DECLARED, MAX_PER_OBJECT, Mode, ModeKey, ModeRow, Selector, declared_bytes, declared_canonical,
     declared_from,
 };
-use crate::script::{AssetId, MAX_SCRIPTS, Ran, declared_fit, is_kept_for_it, script_component_id};
+use crate::script::{AssetId, Author, MAX_SCRIPTS, Ran, declared_fit, is_kept_for_it, script_component_id};
 use crate::world::World;
 
 /// The most components one saved script may declare, its tag among them.
@@ -41,6 +41,8 @@ pub struct SavedScript {
     pub declared: Vec<Declared>,
     /// When it ran in this domain, in its steps; `None` for one that never has.
     pub ran: Option<Ran>,
+    /// Whose it is. Only a home's file has it ([`Kept`]): players hand single objects on.
+    pub by: Author,
 }
 
 /// What content carries of scripts.
@@ -64,15 +66,26 @@ pub struct Kept {
 }
 
 impl Kept {
-    /// [`Scripts::encode`]'s bytes of one script, without rows or settings.
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        Scripts { pins: self.pins.clone(), ..Scripts::default() }.encode_one(&self.script)
+    /// [`Scripts::encode`]'s bytes of one script, without rows or settings, then whose it is if `by`.
+    pub(crate) fn encode(&self, by: bool) -> Vec<u8> {
+        let mut w = Scripts { pins: self.pins.clone(), ..Scripts::default() }.encode_one(&self.script);
+        if by {
+            w.extend_from_slice(&self.script.by.bytes());
+        }
+        w
     }
 
-    /// Reads [`Kept::encode`]'s bytes. Whether its source is there is for the caller to look.
-    pub(crate) fn decode(bytes: &[u8]) -> Option<Kept> {
+    /// Reads [`Kept::encode`]'s bytes; without `by`, it is world logic's. Whether its source is there is for the caller to
+    /// look.
+    pub(crate) fn decode(bytes: &[u8], by: bool) -> Option<Kept> {
+        let (bytes, by) = if by {
+            let (bytes, last) = bytes.split_last_chunk()?;
+            (bytes, Author::from(*last)?)
+        } else {
+            (bytes, Author::LOGIC)
+        };
         let mut o = Scripts::decode_one(bytes, 0, |_| true)?;
-        Some(Kept { script: o.scripts.pop()?, pins: o.pins })
+        Some(Kept { script: SavedScript { by, ..o.scripts.pop()? }, pins: o.pins })
     }
 }
 
@@ -83,14 +96,14 @@ pub(crate) fn scripts_of(world: &World) -> BTreeMap<AssetId, SavedScript> {
     let running = world
         .modules()
         .iter()
-        .map(|(a, m)| (a, m.source, m.local, &m.components, Some(Ran { born: m.born, changed: m.changed })));
-    let idle = world.idle_scripts().iter().map(|(a, i)| (a, i.source, i.local, &i.components, i.ran));
+        .map(|(a, m)| (a, m.source, m.local, &m.components, Some(Ran { born: m.born, changed: m.changed }), m.by));
+    let idle = world.idle_scripts().iter().map(|(a, i)| (a, i.source, i.local, &i.components, i.ran, i.by));
     (running.chain(idle))
         .filter(|(_, source, ..)| world.blobs().get(source).is_some())
-        .map(|(&asset, source, local, ids, ran)| {
+        .map(|(&asset, source, local, ids, ran, by)| {
             let components = ids.iter().filter_map(|&c| registry.get(c).cloned()).collect();
             let declared = world.per_player().declared_of(ids);
-            (asset, SavedScript { asset, source, local, components, declared, ran })
+            (asset, SavedScript { asset, source, local, components, declared, ran, by })
         })
         .collect()
 }
@@ -207,7 +220,7 @@ impl Scripts {
     pub(crate) fn put_into(&self, w: &mut World, real: impl Fn(u32) -> Option<ObjectId>) -> Vec<AssetId> {
         let mut refused = Vec::new();
         for s in &self.scripts {
-            if w.add_idle_script(s.asset, s.source, s.local, &s.components, &s.declared, s.ran).is_err() {
+            if w.add_idle_script(s.asset, s.source, s.local, &s.components, &s.declared, s.ran, s.by).is_err() {
                 refused.push(s.asset);
             }
         }
@@ -401,7 +414,7 @@ impl Scripts {
             return None;
         }
         Some(Scripts {
-            scripts: vec![SavedScript { asset, source, local, components, declared, ran }],
+            scripts: vec![SavedScript { asset, source, local, components, declared, ran, by: Author::LOGIC }],
             rows,
             modes,
             pins,
@@ -421,7 +434,7 @@ impl Scripts {
             if let Some(m) = self.scripts.iter().find(|m| m.source == s.source) {
                 taken.insert(s.asset, m.asset);
             } else if let Err(i) = self.scripts.binary_search_by_key(&s.asset, |m| m.asset) {
-                self.scripts.insert(i, SavedScript { ran: None, ..s.clone() });
+                self.scripts.insert(i, SavedScript { ran: None, by: Author::LOGIC, ..s.clone() });
                 taken.insert(s.asset, s.asset);
             }
         }

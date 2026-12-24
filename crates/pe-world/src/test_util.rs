@@ -158,6 +158,7 @@ pub fn five_kinds() -> World {
         born: 1,
         changed: 1,
         local: false,
+        by: crate::script::Author { key: a, guest: false },
     };
     let pending = PendingCommit {
         version: Version { entry: EntryRef(Hash([10; 32])), op: 1 },
@@ -174,6 +175,7 @@ pub fn five_kinds() -> World {
         attested: vec![(a, Frame(5))],
         failed: Vec::new(),
         void: None,
+        by: crate::script::Author { key: a, guest: false },
     };
     Arc::make_mut(&mut w.modules).insert(ASSET, module);
     Arc::make_mut(&mut w.pending).insert(ASSET, pending);

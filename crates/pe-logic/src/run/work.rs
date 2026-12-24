@@ -183,14 +183,14 @@ impl Work {
         self.spent + self.failed
     }
 
-    /// Who is stopped when the budget runs out (4.5), by when each script's version activated: the newest of those that
-    /// used more than their small share, or of all that ran if none did. Of two that activated together, the one with
-    /// the later key.
-    pub(super) fn heaviest_newcomer(&self, activated: impl Fn(&ScriptKey) -> Frame) -> Option<ScriptKey> {
+    /// Who is stopped when the budget runs out (4.5): of those that used more than their small share, or of all that ran
+    /// if none did, the newest that a guest committed, or the newest if none of them is a guest's. `by` says it of a script
+    /// ([`Loaded::stops_by`]). Of two that activated together, the one with the later key.
+    pub(super) fn heaviest_newcomer(&self, by: impl Fn(&ScriptKey) -> Option<(bool, Frame)>) -> Option<ScriptKey> {
         let small = self.budget / SMALL_SHARE;
         let newest = |over: u64| {
             let ran = self.by_script.iter().filter(|&(_, &n)| n > over).map(|(k, _)| *k);
-            ran.max_by_key(|k| (activated(k), *k))
+            ran.max_by_key(|k| (by(k).unwrap_or((false, Frame(0))), *k))
         };
         newest(small).or_else(|| newest(0))
     }
@@ -385,6 +385,23 @@ mod tests {
         }
         assert_eq!(pass(small, 25), (true, 450, 950), "one within its share still pays nothing");
         assert_eq!(pass(large, 225), (false, 475, 1_000));
-        assert_eq!(work.heaviest_newcomer(|_| Frame(1)), Some(large));
+        assert_eq!(work.heaviest_newcomer(|_| None), Some(large));
+    }
+
+    /// (4.5, world-model.md 7.8a) Of those that used more than their small share, a guest's goes first, however old it is,
+    /// and then the newest. One that used less is no one's trouble, whoever committed it.
+    #[test]
+    fn of_the_heavy_ones_a_guests_goes_first_then_the_newest() {
+        let budget = 10 * SMALL_SHARE;
+        let (light, old, new) = (Hash([1; 32]), Hash([2; 32]), Hash([3; 32]));
+        let mut work = Work::at_start(budget);
+        assert!(work.pay(light, budget / SMALL_SHARE).is_ok());
+        assert!(work.pay(old, budget / 2).is_ok());
+        assert!(work.pay(new, budget).is_err());
+        let at = |k: &ScriptKey| Frame(if *k == old { 1 } else { 2 });
+        let of = |guest: ScriptKey| work.heaviest_newcomer(|k| Some((*k == guest, at(k))));
+        assert_eq!(of(old), Some(old), "a guest's old one before anyone's new one");
+        assert_eq!(of(new), Some(new));
+        assert_eq!(of(light), Some(new), "a guest's light one stays, and the newest of the others goes");
     }
 }

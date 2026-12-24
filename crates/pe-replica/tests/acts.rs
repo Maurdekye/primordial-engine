@@ -196,7 +196,7 @@ impl ScriptRunner for Fake {
                 }
                 Act::Place { body, feet } => {
                     touch.touched.push(body);
-                    acts.place(store, body, pos(feet[0], feet[1], feet[2])).expect("the place is taken");
+                    acts.place(store, &[1; 32], body, pos(feet[0], feet[1], feet[2])).expect("the place is taken");
                     out.report.placed.push(body);
                 }
             }

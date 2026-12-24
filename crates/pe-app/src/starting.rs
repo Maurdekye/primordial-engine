@@ -139,10 +139,12 @@ impl Starting {
         }
     }
 
-    /// What is due at `now`: a commit first, else a build, the script that has run longest before the others.
-    pub fn next(&mut self, snap: &WorldSnapshot, now: Instant) -> Option<Next> {
+    /// What is due at `now` for member `me`: a commit first, else a build, the script that has run longest before the others.
+    /// `all`: `me` starts every script here ([`place`]). A guest starts only one of their own, and only if they asked.
+    pub fn next(&mut self, snap: &WorldSnapshot, me: MemberKey, all: bool, now: Instant) -> Option<Next> {
+        let may = |a: &AssetId| all || self.asked.contains(a) && snap.may_change_script(a, me);
         let mut order: Vec<(u64, AssetId)> =
-            self.entries.iter().filter(|(_, e)| e.gave_up.is_none()).map(|(a, e)| (e.born, *a)).collect();
+            (self.entries.iter()).filter(|(a, e)| e.gave_up.is_none() && may(a)).map(|(a, e)| (e.born, *a)).collect();
         order.sort();
         for (_, a) in &order {
             let (Some(e), Some(i)) = (self.entries.get_mut(a), snap.idle_scripts().get(a)) else { continue };
@@ -256,9 +258,10 @@ fn commit(a: AssetId, archive: Arc<[u8]>, m: &Module) -> Transaction {
     }
 }
 
-/// How many of the members `here` who may change scripts come before `me` in key order; `None` if `me` may not.
+/// How many of the members `here` who may change anyone's scripts come before `me` in key order; `None` if `me` may not.
+/// A guest starts none by itself: theirs come back with the others, or by their page's button.
 fn place(snap: &WorldSnapshot, here: &std::collections::BTreeSet<MemberKey>, me: MemberKey) -> Option<u32> {
-    let may = |k: MemberKey| snap.perms(k).is_some_and(|p| p & perm::EDIT != 0);
+    let may = |k: MemberKey| snap.permits(k, perm::EDIT | perm::SCRIPT | perm::OTHERS);
     may(me).then(|| here.iter().filter(|&&k| k < me && may(k)).count() as u32)
 }
 
@@ -332,8 +335,7 @@ fn run(
             shared.not_started(list.clone());
             said = list;
         }
-        let next = place.and_then(|_| starting.next(&snap, now));
-        match next {
+        match starting.next(&snap, me, place.is_some(), now) {
             None => continue,
             Some(Next::Build(a, source)) => {
                 let built = build(&source);
@@ -384,7 +386,8 @@ mod tests {
             let v = Hash(BlobRef::of(&archive).hash);
             w.set_steps_before(1_000);
             let ran = Some(Ran { born: 7, changed: 9 });
-            w.add_idle_script(ASSET, source, false, &[tag_desc(&v)], &[], ran).unwrap();
+            w.add_idle_script(ASSET, source, false, &[tag_desc(&v)], &[], ran, pe_world::script::Author::LOGIC)
+                .unwrap();
             let members = order.map(|i| EntryBuilder::new(&keys, i));
             Fx { w, members, keys: order.map(|i| keys.key(i)), v, frame: 1 }
         }
@@ -423,7 +426,7 @@ mod tests {
 
     /// `s` with the script built, as [`run`] gets there.
     fn build(s: &mut Starting, f: &Fx, now: Instant) {
-        match s.next(&f.snap(), now) {
+        match s.next(&f.snap(), f.keys[0], true, now) {
             Some(Next::Build(ASSET, source)) => assert_eq!(BlobRef::of(&source).hash, f.v.0),
             other => panic!("no build: {other:?}"),
         }
@@ -431,7 +434,7 @@ mod tests {
     }
 
     fn due(s: &mut Starting, f: &Fx, now: Instant) -> Option<Transaction> {
-        match s.next(&f.snap(), now) {
+        match s.next(&f.snap(), f.keys[0], true, now) {
             Some(Next::Send(ASSET, tx)) => Some(tx),
             None => None,
             other => panic!("{other:?}"),
@@ -457,7 +460,9 @@ mod tests {
         let row = &f.w.modules()[&ASSET];
         assert_eq!((row.v(), row.born, row.changed), (f.v, 7, 9));
         s.look(&f.snap(), 0, now);
-        assert!(s.next(&f.snap(), now + SETTLE).is_none() && s.not_running(&f.snap(), true).is_empty());
+        assert!(
+            s.next(&f.snap(), f.keys[0], true, now + SETTLE).is_none() && s.not_running(&f.snap(), true).is_empty()
+        );
     }
 
     /// The second member waits its turn, and sends nothing while the first one's commit waits for builds. If the first
@@ -568,7 +573,7 @@ mod tests {
         f.w.set_member(f.keys[0], perm::EDIT | perm::ADMIN);
         f.w.hold_scripts().unwrap();
         s.look(&f.snap(), 0, now);
-        assert!(s.next(&f.snap(), now).is_none());
+        assert!(s.next(&f.snap(), f.keys[0], true, now).is_none());
         assert_eq!(why(&s, &f), "this domain was opened without its scripts");
         let tag = f.snap().row_tag_of(root, ids::SCRIPTS_HELD).expect("its row");
         let id = pe_world::edit::Target::Existing(root);
@@ -584,13 +589,35 @@ mod tests {
         assert!(f.w.modules().contains_key(&ASSET));
     }
 
+    /// A guest's machine starts nothing by itself, and after a press of theirs only their own script.
+    #[test]
+    fn a_guest_starts_only_their_own_and_only_when_asked() {
+        let (mut f, mut s, now) = (Fx::new(2), Starting::default(), Instant::now());
+        f.w.set_member(f.keys[1], perm::EDIT | perm::SCRIPT);
+        let here = f.keys.into_iter().collect();
+        assert_eq!([0, 1].map(|i| place(&f.snap(), &here, f.keys[i])), [Some(0), None]);
+        s.look(&f.snap(), 0, now);
+        s.again(ASSET, now);
+        assert!(s.next(&f.snap(), f.keys[1], false, now).is_none(), "nobody's, so not theirs");
+        let source = f.w.idle_scripts()[&ASSET].source;
+        let by = pe_world::script::Author { key: f.keys[1], guest: true };
+        let own = pack_source(&[("src/lib.rs", b"// a guest's\n".as_slice())]).unwrap();
+        let (own, v) = (f.w.blobs().put(&own), Hash(BlobRef::of(&own).hash));
+        assert_ne!(own, source);
+        f.w.add_idle_script([6; 32], own, false, &[tag_desc(&v)], &[], None, by).unwrap();
+        s.look(&f.snap(), 0, now);
+        assert!(s.next(&f.snap(), f.keys[1], false, now).is_none(), "not asked");
+        s.again([6; 32], now);
+        assert!(matches!(s.next(&f.snap(), f.keys[1], false, now), Some(Next::Build(a, _)) if a == [6; 32]));
+    }
+
     /// A script removed while it was being built stays removed, and one that doesn't build keeps its data and says why.
     #[test]
     fn a_removed_script_stays_removed_and_a_failed_build_says_why() {
         let (mut f, mut s, now) = (Fx::new(1), Starting::default(), Instant::now());
         s.look(&f.snap(), 0, now);
         s.built(&f.snap(), ASSET, Err("its build here failed: no".into()));
-        assert!(s.next(&f.snap(), now + SETTLE).is_none(), "it would fail the same again");
+        assert!(s.next(&f.snap(), f.keys[0], true, now + SETTLE).is_none(), "it would fail the same again");
         assert_eq!(why(&s, &f), "its build here failed: no");
         assert_eq!(f.w.idle_scripts().len(), 1);
         s.again(ASSET, now);
@@ -601,6 +628,6 @@ mod tests {
         assert!(matches!(f.apply(0, &tx), Outcome::Refused { .. }), "a commit on its way when it was removed");
         assert!(f.w.idle_scripts().is_empty() && f.w.pending().is_empty());
         s.look(&f.snap(), 0, now);
-        assert!(s.next(&f.snap(), now).is_none());
+        assert!(s.next(&f.snap(), f.keys[0], true, now).is_none());
     }
 }

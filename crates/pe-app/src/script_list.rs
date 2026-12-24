@@ -34,6 +34,8 @@ pub struct Line {
     pub idle: bool,
     /// The newest of them: no other changed after it.
     pub newest: bool,
+    /// This machine's member may change it, remove it or try to start it.
+    pub may_change: bool,
 }
 
 /// What the page shows.
@@ -42,8 +44,8 @@ pub struct View {
     pub held: Held,
     /// Those that aren't running first, then by name.
     pub scripts: Vec<Line>,
-    /// Whether this machine's member may change scripts, and is an admin.
-    pub may_change: bool,
+    /// Whether this machine's member may add scripts, and is an admin.
+    pub may_add: bool,
     pub admin: bool,
     /// What removing the open script would take, once read.
     pub removal: Option<(AssetId, ScriptRemoval)>,
@@ -136,12 +138,11 @@ impl Scripts {
 
     fn read(&self, snap: &WorldSnapshot) -> View {
         let not = ApiWorld(self.shared.clone()).session().scripts_not_running;
-        let perms = snap.perms(self.me).unwrap_or(0);
         View {
             held: self.switch.held(),
-            scripts: lines(snap, |a| not.iter().find(|n| n.script == *a).map(|n| n.why.clone())),
-            may_change: perms & perm::EDIT != 0,
-            admin: perms & perm::ADMIN != 0,
+            scripts: lines(snap, self.me, |a| not.iter().find(|n| n.script == *a).map(|n| n.why.clone())),
+            may_add: snap.permits(self.me, perm::EDIT | perm::SCRIPT),
+            admin: snap.permits(self.me, perm::ADMIN),
             removal: None,
         }
     }
@@ -212,7 +213,7 @@ fn takes_more(shown: &ScriptRemoval, now: &ScriptRemoval) -> bool {
 }
 
 /// The scripts of `snap`, `why` telling why one doesn't run here.
-fn lines(snap: &WorldSnapshot, why: impl Fn(&AssetId) -> Option<String>) -> Vec<Line> {
+fn lines(snap: &WorldSnapshot, me: MemberKey, why: impl Fn(&AssetId) -> Option<String>) -> Vec<Line> {
     let running = snap.modules().iter().map(|(a, m)| (*a, Some(m.changed), false));
     let idle = snap.idle_scripts().iter().map(|(a, i)| (*a, i.ran.map(|r| r.changed), true));
     let all: Vec<_> = running.chain(idle).collect();
@@ -225,6 +226,7 @@ fn lines(snap: &WorldSnapshot, why: impl Fn(&AssetId) -> Option<String>) -> Vec<
             not_running: why(&asset).or_else(|| idle.then(|| first_version(snap, &asset))),
             idle,
             newest: newest == Some(asset),
+            may_change: snap.may_change_script(&asset, me),
         })
         .collect();
     out.sort_by_cached_key(|l| (l.not_running.is_none(), l.name.to_lowercase(), l.asset));

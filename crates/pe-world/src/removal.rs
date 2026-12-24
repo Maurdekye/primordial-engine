@@ -25,7 +25,8 @@ pub struct Removal {
     /// no child that stays.
     pub gone: Vec<ObjectId>,
     /// The objects someone else protects that would lose data that isn't all zeros, deleted ones too, or that would go.
-    /// With one of these, only an admin may remove the script.
+    /// For a guest (7.8a), those that somebody else made and that would go, too. With one of these, only an admin may
+    /// remove the script.
     pub protected: Vec<ObjectId>,
     /// The per-player modes and values that go.
     pub per_player: Vec<PerPlayerDrop>,
@@ -94,6 +95,9 @@ impl World {
         if self.store.recording() || self.store.count(ids::PROTECTION) > 0 {
             protected.extend(loses.iter().chain(&gone).filter(|&&o| others(self.protected_by(o))));
         }
+        if !self.may_change_others(who) {
+            protected.extend(gone.iter().filter(|&&o| self.store.node(o).creator != who));
+        }
         for (o, stone) in self.tombstones.with(&types) {
             let lost = |(c, row, _): &(ComponentId, Vec<u8>, _)| types.contains(c) && row.iter().any(|&b| b != 0);
             if stone.rows.iter().any(lost) && others(self.stone_protected_by(o)) {
@@ -110,10 +114,10 @@ impl World {
         })
     }
 
-    /// Those of `held` (in id order) with no row but one of `types` and the size every object has, and no child that isn't
-    /// one of them too.
+    /// Those of `held` (in id order) with no row but one of `types`, the size every object has and whose count it is in
+    /// (`Made`), and no child that isn't one of them too.
     fn left_empty(&self, held: &[ObjectId], types: &[ComponentId]) -> Vec<ObjectId> {
-        let ours = |c: ComponentId| c == ids::SIM_SIZE || types.contains(&c);
+        let ours = |c: ComponentId| [ids::SIM_SIZE, ids::MADE].contains(&c) || types.contains(&c);
         let mut stays: Vec<bool> =
             held.iter().map(|&o| self.store.object_rows(o).iter().any(|&(c, _, _)| !ours(c))).collect();
         // One that stays keeps every object above it, so the marks climb from each child that stays.

@@ -3,17 +3,18 @@
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
-use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
+use pe_core::{Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, GuestLimit, Outcome, Reason};
 use pe_sim::{Component, ComponentId, Transform};
 use pe_world::components::{Light, Made, Playback, ids};
 use pe_world::content::Content;
-use pe_world::edit::{Actor, Op, Row, Target, Transaction};
+use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::guests::{Count, Limits};
 use pe_world::preset::home::{home_on, scenery_ids, starter};
 use pe_world::savelog::{At, State, Tracker, encode, header, read};
-use pe_world::{BlobStore, GENESIS, World, perm};
+use pe_world::script::{Author, LogicReport, Ran, pack_source, tag_desc};
+use pe_world::{BlobRef, BlobStore, GENESIS, World, perm};
 
 /// What a guest holds.
 const GUEST: u32 = perm::EDIT | perm::SCRIPT;
@@ -91,6 +92,144 @@ impl Fx {
     fn count(&self, who: usize) -> Count {
         self.w.guests().members.get(&self.keys[who]).copied().unwrap_or_default()
     }
+}
+
+/// Source `src`'s archive.
+fn archive(src: u8) -> Vec<u8> {
+    pack_source(&[("src/lib.rs", format!("// {src}\n").as_bytes())]).unwrap()
+}
+
+/// The ops that commit source `src` to `script`, whose version now is `base`.
+fn commit(script: AssetTarget, base: Option<pe_seams::Version>, src: u8) -> Vec<Op> {
+    let archive = archive(src);
+    let v = Hash(BlobRef::of(&archive).hash);
+    let hash = |b| Hash([b; 32]);
+    vec![
+        Op::Register { components: vec![tag_desc(&v)], modes: vec![] },
+        Op::commit_script(script, base, archive.into(), hash(1), hash(2), hash(3), 1),
+    ]
+}
+
+/// Script `a`'s waiting version, attested by everyone, runs.
+fn activate(f: &mut Fx, a: [u8; 32]) {
+    let version = f.w.pending()[&a].v();
+    for who in 0..8 {
+        let done = f.w.pending()[&a].attested.iter().any(|(k, _)| *k == f.keys[who]);
+        if !done {
+            f.run(who, vec![Op::AttestBuild { script: a, version, module: Hash([3; 32]) }]).unwrap();
+        }
+    }
+    f.w.end_frame(Frame(1));
+    assert_eq!(f.w.modules()[&a].v(), version);
+}
+
+/// A guest adds a script, changes it and takes it out; another guest does none of that to it, and an admin all of it. A new
+/// version is whose its author is, but the same source again stays the guest's, whoever commits it.
+#[test]
+fn a_guest_s_script_is_theirs() {
+    let mut f = fx();
+    f.run(1, commit(AssetTarget::New(0), None, 1)).unwrap();
+    let a = *f.w.pending().keys().next().unwrap();
+    let theirs = Author { key: f.keys[1], guest: true };
+    assert_eq!((f.w.pending()[&a].by, f.w.idle_scripts()[&a].by), (theirs, theirs));
+    let remove = |base| vec![Op::RemoveScript { script: a, base }];
+    let first = f.w.pending()[&a].version;
+    assert_eq!(f.run(2, remove(first)), Err(Reason::NoPermission), "before it runs, too");
+    activate(&mut f, a);
+    assert_eq!(f.w.modules()[&a].by, theirs);
+    assert_eq!(f.run(2, commit(AssetTarget::Existing(a), Some(first), 2)), Err(Reason::NoPermission));
+    assert_eq!(f.run(2, remove(first)), Err(Reason::NoPermission));
+    // The same source, by an admin.
+    f.run(0, commit(AssetTarget::Existing(a), Some(first), 1)).unwrap();
+    activate(&mut f, a);
+    assert_eq!(f.w.modules()[&a].by, theirs);
+    let now = f.w.modules()[&a].version;
+    f.run(1, commit(AssetTarget::Existing(a), Some(now), 2)).unwrap();
+    activate(&mut f, a);
+    let now = f.w.modules()[&a].version;
+    let mut out = Fx { w: f.w.clone(), who: f.who.clone(), keys: f.keys.clone() };
+    out.run(1, remove(now)).unwrap();
+    assert!(!out.w.snapshot(Frame(1)).has_script(&a));
+    // An admin's new version is the admin's, and then no longer the guest's to change.
+    f.run(0, commit(AssetTarget::Existing(a), Some(now), 3)).unwrap();
+    activate(&mut f, a);
+    assert_eq!(f.w.modules()[&a].by, Author { key: f.keys[0], guest: false });
+    let now = f.w.modules()[&a].version;
+    assert_eq!(f.run(1, commit(AssetTarget::Existing(a), Some(now), 1)), Err(Reason::NoPermission));
+}
+
+/// A guest may have added 16 scripts, whether they run or not. Another's version of one of them, a new version and one
+/// they took out don't count, and neither does anything of an admin's.
+#[test]
+fn a_guest_adds_so_many_scripts() {
+    let mut f = fx();
+    for src in 0..16 {
+        f.run(1, commit(AssetTarget::New(0), None, src)).unwrap();
+    }
+    let full = Err(Reason::GuestLimit { which: GuestLimit::Scripts, limit: 16 });
+    assert_eq!(f.run(1, commit(AssetTarget::New(0), None, 16)), full);
+    f.run(2, commit(AssetTarget::New(0), None, 16)).unwrap();
+    (17..40).for_each(|src| drop(f.run(0, commit(AssetTarget::New(0), None, src)).unwrap()));
+    let a = *f.w.idle_scripts().iter().find(|(_, i)| i.by.key == f.keys[1]).unwrap().0;
+    activate(&mut f, a);
+    let base = f.w.modules()[&a].version;
+    assert_eq!(f.run(1, commit(AssetTarget::New(0), None, 40)), full, "one that runs counts too");
+    f.run(1, commit(AssetTarget::Existing(a), Some(base), 41)).unwrap();
+    f.run(1, vec![Op::RemoveScript { script: a, base }]).unwrap();
+    f.run(1, commit(AssetTarget::New(0), None, 42)).unwrap();
+    assert_eq!(f.run(1, commit(AssetTarget::New(0), None, 43)), full);
+}
+
+/// Taking out their own script, a guest doesn't take an admin's object with it that has nothing else.
+#[test]
+fn a_guest_s_removal_deletes_nothing_someone_else_made() {
+    let mut f = fx();
+    let v = Hash(BlobRef::of(&archive(1)).hash);
+    let field = pe_sim::FieldDesc::new("on", pe_sim::FieldKind::F32, 0, 1);
+    let c = pe_world::script::script_component_id(&v, "Door", vec![field.clone()]).unwrap();
+    let door = pe_sim::ComponentDesc::new(c, "Door", vec![field]).unwrap();
+    let mut ops = commit(AssetTarget::New(0), None, 1);
+    ops[0] = Op::Register { components: vec![tag_desc(&v), door], modes: vec![] };
+    f.run(1, ops).unwrap();
+    let (a, base) = f.w.pending().iter().next().map(|(a, p)| (*a, p.version)).unwrap();
+    let holder = |parent| Op::Create {
+        new: 0,
+        parent,
+        index: None,
+        rows: vec![Row { component: c, instance: 0, bytes: vec![0; 4] }],
+    };
+    let (mine, lamp) = (f.run(1, vec![holder(Target::Root)]).unwrap(), f.run(0, vec![holder(Target::Root)]).unwrap());
+    let plan = f.w.snapshot(Frame(1)).removal(&a, f.keys[1]).unwrap();
+    assert_eq!((plan.gone.len(), &plan.protected), (2, &lamp));
+    let remove = Op::RemoveScript { script: a, base };
+    assert!(matches!(f.run(1, vec![remove.clone()]), Err(Reason::RekeyBlocked { .. })));
+    assert!(f.w.snapshot(Frame(1)).removal(&a, f.keys[0]).unwrap().protected.is_empty());
+    f.run(0, vec![remove]).unwrap();
+    assert!(!f.w.store().exists(mine[0]) && !f.w.store().exists(lamp[0]));
+}
+
+/// What a script makes for a guest's object is counted as theirs once the stage is over, and is theirs to delete.
+#[test]
+fn what_a_script_made_for_a_guest_counts() {
+    let mut f = fx();
+    let (mine, lamp) = (f.one(1), f.one(0));
+    let made = [(oid(50), mine), (oid(51), lamp), (oid(52), oid(1))];
+    f.w.logic_stage(|store, _, _, _, acts| {
+        let mut now = Default::default();
+        for (new, spawner) in made {
+            let by = acts.giver(store, spawner);
+            store.create(new).unwrap();
+            acts.give(store, by, &[new], &mut now);
+        }
+        assert_eq!(now.members.get(&f.keys[1]), Some(&Count { things: 1, parts: 1 }));
+    });
+    f.w.after_logic(Frame(1), &LogicReport { created: made.to_vec(), ..Default::default() });
+    assert_eq!(*f.w.guests(), f.w.guests_anew());
+    assert_eq!((f.count(1), f.count(0)), (Count { things: 2, parts: 2 }, Count::default()));
+    let maker = |f: &Fx, x| f.w.store().node(x).creator;
+    assert_eq!([50, 51, 52].map(|x| maker(&f, oid(x))), [f.keys[1], f.keys[0], MemberKey::LOGIC]);
+    f.run(1, vec![Op::Delete { id: on(oid(50)) }]).unwrap();
+    assert_eq!(f.count(1), Count { things: 1, parts: 1 });
 }
 
 /// Every kind of edit on an admin's lamp, on another guest's box and on world logic's folder is refused to a guest, with
@@ -324,6 +463,10 @@ fn a_saved_home_knows_who_made_what() {
         let e = EntryBuilder::new(&keys, k).next(Class::Edit, Frame(1), Bytes::from(make(x).encode()));
         assert!(matches!(w.apply_edit(Frame(1), &e).0, Outcome::Applied { .. }));
     }
+    let source = w.blobs().put(&archive(1));
+    let tag = tag_desc(&Hash(source.hash));
+    let by = Author { key: keys.key(1), guest: true };
+    w.add_idle_script([5; 32], source, false, &[tag], &[], Some(Ran { born: 1, changed: 1 }), by).unwrap();
     let exclude = scenery_ids().to_vec();
     let snap = w.snapshot(Frame(1));
     let next = Tracker::open(&State::default(), &[], &[], exclude.clone()).next(&snap, true).unwrap();
@@ -333,6 +476,7 @@ fn a_saved_home_knows_who_made_what() {
     assert_eq!(c.makers.values().filter(|m| m.guest.is_some()).count(), 2);
 
     let again = open(&c);
+    assert_eq!(again.idle_scripts()[&[5; 32]].by, by, "their script doesn't come back as an admin's");
     assert_eq!(again.guests(), w.guests());
     assert_eq!(*again.guests(), again.guests_anew());
     type Kept = BTreeSet<(MemberKey, Option<([i64; 3], u8)>)>;
@@ -347,6 +491,8 @@ fn a_saved_home_knows_who_made_what() {
     );
     let top = again.content_roots(&exclude).into_iter().find(|&x| again.store().get::<Made>(x).is_some()).unwrap();
     let one = Content::object_from_world(&again, top, Pos::ORIGIN, None).unwrap();
+    let all = Content::whole(&again, &[top], Pos::ORIGIN, None).unwrap();
+    assert!(!all.scripts.is_empty() && !all.encode().windows(32).any(|b| b == keys.key(1).0), "nor whose a script is");
     assert!(one.makers.is_empty() && one.items.iter().flat_map(|i| &i.rows).all(|r| r.0 != Made::ID));
     let key = keys.key(1).0;
     assert!(!one.encode().windows(32).any(|b| b == key), "nor anywhere in its bytes");

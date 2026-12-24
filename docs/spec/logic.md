@@ -574,6 +574,9 @@ world state.
   the step as it was nor the part replayed is past half, the two together can't be past the whole, so nobody runs out in
   the full replay either. **The same goes for links that take turns (3.7),** at half of what is free for all: below
   that, twice as much would keep no link waiting.
+- **What scripts make for a guest** (world-model.md 7.8a) sets `reads_other` from half of the guest's limits, or of a cube's,
+  on. That is enough only while a world with scripts always runs again whole: half of a guest's limit is 50 things, and one
+  press of a button can make more. **Before step 4 goes live, every create and copy for a guest's object must set it.**
 - **A link's mark (3.7) needs no report of its own.** It is on the object the link is bound to, and changes only when that
   object's rows or the ones the link follows do.
 - **Anything new that reads beyond the bound set counts as `reads_other`.** Two such reads are designed but not
@@ -1119,7 +1122,9 @@ query pays for the objects near its centre (3.4).
 1. The call under way is undone, and no script runs until the next step. What ran before it stays.
 2. **One script is stopped,** as by any fault (3.6: code 1, until a new version is committed). It is the newest of those
    that used more than a 256th of the budget in this step. If none did, since hundreds of small ones add up, it is the
-   newest of those that ran, so that the domain isn't over in every step to come.
+   newest of those that ran, so that the domain isn't over in every step to come. **A script that a guest committed**
+   (world-model.md 7.8a) **goes before all others among them,** the newest such one first, so a guest's old script can't
+   get an admin's new one stopped.
 3. Its author is told that the scripts did too much together, not that one of its systems is broken.
 4. In the next step all others run as usual.
 

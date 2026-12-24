@@ -135,7 +135,7 @@ impl ScriptsPage {
                     (Some(why), held) => {
                         let again = l.idle && held == Held::No;
                         let button =
-                            again.then(|| Button { id: AGAIN, label: "Try again".into(), enabled: view.may_change });
+                            again.then(|| Button { id: AGAIN, label: "Try again".into(), enabled: l.may_change });
                         row("Not running".into(), sentence(why), button)
                     }
                 };
@@ -153,10 +153,10 @@ impl ScriptsPage {
                         row(String::new(), String::new(), Some(Button::new(KEEP, "Keep it"))),
                     ]
                 } else {
-                    let refused = if view.may_change {
-                        self.shown.as_ref().and_then(|r| stops(r, view))
-                    } else {
-                        Some("You can't change scripts in this domain.".into())
+                    let refused = match (l.may_change, view.may_add) {
+                        (true, _) => self.shown.as_ref().and_then(|r| stops(r, view)),
+                        (_, true) => Some("Only admins can change this.".into()),
+                        _ => Some("You can't change scripts in this domain.".into()),
                     };
                     let ask = Button { id: ASK, label: "Remove".into(), enabled: refused.is_none() };
                     vec![
@@ -287,10 +287,11 @@ mod tests {
             not_running: why.map(Into::into),
             idle,
             newest,
+            may_change: true,
         };
         let scripts =
             vec![line(1, "Door", Some("its build here failed: no"), true, false), line(2, "Blink", None, false, true)];
-        View { held: Held::No, scripts, may_change: true, admin, removal: None }
+        View { held: Held::No, scripts, may_add: true, admin, removal: None }
     }
 
     /// (each row as "text | detail [button]", greyed ones in brackets twice; then the lines)
@@ -319,12 +320,16 @@ mod tests {
             "Remove from this domain |  [Remove]",
         ];
         assert_eq!(shown(&mut p, &v), page);
-        v.may_change = false;
+        v.scripts[0].may_change = false;
+        let page = shown(&mut p, &v);
+        assert_eq!(page[3], "Remove from this domain | Only admins can change this. [[Remove]]", "a guest's view");
+        v.may_add = false;
         let page = shown(&mut p, &v);
         assert_eq!(page[2], "Not running | Its build here failed: no. [[Try again]]");
         assert_eq!(page[3], "Remove from this domain | You can't change scripts in this domain. [[Remove]]");
         // Held back, the list starts them all, and a script's own page doesn't.
-        (v.may_change, v.held) = (true, Held::Yes { after_crash: false, may_start: false });
+        (v.scripts[0].may_change, v.may_add) = (true, true);
+        v.held = Held::Yes { after_crash: false, may_start: false };
         assert_eq!(shown(&mut p, &v)[2], "Not running | Its build here failed: no.");
         p.close();
         assert_eq!(shown(&mut p, &v)[1], "Start the scripts | Only an admin can do this. [[Start]]");

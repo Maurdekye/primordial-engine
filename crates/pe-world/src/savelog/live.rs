@@ -417,7 +417,7 @@ fn is_manifest(d: &pe_sim::ComponentDesc, row: &[u8], r: &BlobRef) -> bool {
 
 /// How the tracker knows a script that was saved.
 fn saved_as(k: &crate::saved_scripts::Kept) -> ([u8; 32], Vec<ComponentId>) {
-    (BlobRef::of(&k.encode()).hash, k.script.components.iter().map(|d| d.id()).collect())
+    (BlobRef::of(&k.encode(true)).hash, k.script.components.iter().map(|d| d.id()).collect())
 }
 
 /// Whether both have the same scripts, running or not, with the same pins and modes.

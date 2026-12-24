@@ -12,7 +12,7 @@ use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::preset::home::{Home, home_on};
 use pe_world::savelog;
 use pe_world::script::{
-    IdleScript, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, STOPS_NAME, TAG_NAME, attest_window,
+    Author, IdleScript, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, STOPS_NAME, TAG_NAME, attest_window,
     pack_source, quorum, script_component_id, tag_desc,
 };
 use pe_world::tree::table;
@@ -663,7 +663,7 @@ fn reopened() -> Fx {
     f.w.set_steps_before(1_000);
     let source = f.w.blobs().put(&archive(1));
     let ran = Some(Ran { born: 7, changed: 9 });
-    f.w.add_idle_script(asset(), source, false, &[tag_desc(&v_of(1)), blink(1)], &[], ran).unwrap();
+    f.w.add_idle_script(asset(), source, false, &[tag_desc(&v_of(1)), blink(1)], &[], ran, Author::LOGIC).unwrap();
     ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))])));
     f
 }
@@ -822,14 +822,14 @@ fn a_bad_saved_script_is_refused() {
     let source = f.w.blobs().put(&archive(2));
     let root = f.w.root();
     let (own, other) = ([tag_desc(&v_of(2)), blink(2)], [tag_desc(&v_of(2)), blink(1)]);
-    assert!(f.w.add_idle_script(asset(), source, false, &own, &[], None).is_err());
-    assert!(f.w.add_idle_script([5; 32], source, false, &other, &[], None).is_err());
+    assert!(f.w.add_idle_script(asset(), source, false, &own, &[], None, Author::LOGIC).is_err());
+    assert!(f.w.add_idle_script([5; 32], source, false, &other, &[], None, Author::LOGIC).is_err());
     assert_eq!(f.w.root(), root);
-    f.w.add_idle_script([5; 32], source, true, &own, &[], None).unwrap();
+    f.w.add_idle_script([5; 32], source, true, &own, &[], None, Author::LOGIC).unwrap();
     assert!(f.w.idle_scripts()[&[5; 32]].local);
     let mut full = with_scripts(MAX_SCRIPTS);
     let source = full.w.blobs().put(&archive(2));
-    assert_eq!(full.w.add_idle_script([5; 32], source, false, &own, &[], None), Err(FULL));
+    assert_eq!(full.w.add_idle_script([5; 32], source, false, &own, &[], None, Author::LOGIC), Err(FULL));
 }
 
 /// A joiner has the entry too, with the source, so it can build the script itself.
@@ -1057,16 +1057,23 @@ fn an_author_revoked_before_activation_voids_the_commit() {
     for left in [perm::AGENT, perm::EDIT | perm::OTHERS, perm::EDIT | perm::SCRIPT, perm::SCRIPT | perm::OTHERS] {
         revoked_to(left);
     }
-    // A new script takes no right to change what others made.
-    let mut f = fx();
-    let t = first(2, 1);
-    ok(&run(&mut f.w, &mut f.a, &t));
-    f.w.set_member(pe_seams::test_util::TestKeys::new(1, 3).key(0), perm::EDIT | perm::SCRIPT);
-    ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
-    let end = f.w.end_frame(Frame(1));
-    assert!(end.voided.is_empty() && end.activated.len() == 1, "{end:?}");
+    // Neither a new script nor a new version of one's own takes a right to change what others made.
+    for own in [false, true] {
+        let mut f = fx();
+        if own {
+            with_v1(&mut f);
+        }
+        let base = f.w.modules().get(&asset()).map(|m| m.version);
+        let t = base.map_or_else(|| first(2, 1), |v| commit(asset(), Some(v), 2, 1));
+        ok(&run(&mut f.w, &mut f.a, &t));
+        f.w.set_member(pe_seams::test_util::TestKeys::new(1, 3).key(0), perm::EDIT | perm::SCRIPT);
+        ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
+        let end = f.w.end_frame(Frame(1));
+        assert!(end.voided.is_empty() && end.activated.len() == 1, "own {own}: {end:?}");
+    }
 
-    // One that never ran but left data on an object is there: the next version takes it over.
+    // One that never ran but left data on an object is there, and whose it is stays: B's version
+    // takes it over from A.
     let mut f = fx();
     let t = first(2, 1);
     ok(&run(&mut f.w, &mut f.a, &t));
@@ -1074,23 +1081,24 @@ fn an_author_revoked_before_activation_voids_the_commit() {
     ok(&run(&mut f.w, &mut f.b, &failed_of(&t, BuildFailure::Compile)));
     assert_eq!(f.w.end_frame(Frame(1)).voided.len(), 1);
     let again = stamped(commit(asset(), None, 1, 1), 2);
-    ok(&run_at(&mut f.w, &mut f.a, &again, 2));
-    f.w.set_member(pe_seams::test_util::TestKeys::new(1, 3).key(0), perm::EDIT | perm::SCRIPT);
-    ok(&run_at(&mut f.w, &mut f.b, &attest_of(&again), 2));
+    ok(&run_at(&mut f.w, &mut f.b, &again, 2));
+    f.w.set_member(pe_seams::test_util::TestKeys::new(1, 3).key(1), perm::EDIT | perm::SCRIPT);
+    ok(&run_at(&mut f.w, &mut f.a, &attest_of(&again), 2));
     let pv = f.w.pending()[&asset()].version;
     assert_eq!(f.w.end_frame(Frame(2)).voided, vec![void(pv, VoidKind::AuthorRevokedAtActivation, None, vec![])]);
     assert_eq!(row(&f.w, blink(2).id()), Some(f32s(&[2.0, 0.5, 1.0])), "its data stays as it was");
 }
 
+/// B's version of A's script, and B left with `left`.
 fn revoked_to(left: u32) {
     let mut f = fx();
     with_v1(&mut f);
     let base = f.w.modules()[&asset()].version;
     let t = commit(asset(), Some(base), 2, 1);
-    ok(&run(&mut f.w, &mut f.a, &t));
-    let ka = pe_seams::test_util::TestKeys::new(1, 3).key(0);
-    f.w.set_member(ka, left);
-    ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
+    ok(&run(&mut f.w, &mut f.b, &t));
+    let kb = pe_seams::test_util::TestKeys::new(1, 3).key(1);
+    f.w.set_member(kb, left);
+    ok(&run(&mut f.w, &mut f.a, &attest_of(&t)));
     let pv = f.w.pending()[&asset()].version;
     assert_eq!(f.w.end_frame(Frame(1)).voided, vec![void(pv, VoidKind::AuthorRevokedAtActivation, None, vec![])]);
     assert_eq!(f.w.modules()[&asset()].version, base);
@@ -2186,7 +2194,9 @@ fn saved() -> Content {
     let c = Content::whole(&f.w, &[oid(LAMP), oid(DOOR)], Pos::ORIGIN, None).unwrap();
     assert_eq!((c.skipped_rows, c.missing, c.steps), (0, 0, 500));
     let read = Content::decode(&c.encode()).unwrap();
-    assert_eq!(read, c);
+    let mut nobodys = c;
+    nobodys.scripts.scripts.iter_mut().for_each(|s| s.by = Author::LOGIC);
+    assert_eq!(read, nobodys, "all but whose they are, which only a home's own file says");
     read
 }
 

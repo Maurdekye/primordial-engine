@@ -28,7 +28,7 @@ use pe_sdk::layout::{
 };
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 use pe_world::MemberList;
-use pe_world::acts::{ActError, Launch, StageActs, pos_from_row};
+use pe_world::acts::{ActError, Giver, Guests, Launch, Making, StageActs, pos_from_row};
 use pe_world::script::{MAX_MADE_PER_STEP, MAX_SCRIPT_OBJECTS};
 
 use crate::feed::{self, PerPlayer};
@@ -824,6 +824,8 @@ pub struct Loaded {
     /// The frame the script's asset first activated: its age in the order (3.5). 0 until the caller sets it, which
     /// leaves the key to decide.
     born: u64,
+    /// A guest committed it (world-model.md 7.8a).
+    guest: bool,
     /// The frame its version activated: the later, the newer (4.5).
     activated: Frame,
     /// Its instance ran since it was last as after instantiation, and whether that was in an earlier frame, so that it
@@ -1070,6 +1072,7 @@ impl Loaded {
             stops,
             looks: BTreeMap::new(),
             born: 0,
+            guest: false,
             activated: Frame(0),
             used: false,
             stale: false,
@@ -1167,9 +1170,15 @@ impl Loaded {
         Frame(self.born)
     }
 
-    /// Sets the domain's step at which the script's version first ran (`ModuleRow::changed`), which says how new it is (4.5).
-    pub fn set_activated(&mut self, activated: Frame) {
-        self.activated = activated;
+    /// Sets the domain's step at which the script's version first ran (`ModuleRow::changed`), which says how new it is
+    /// (4.5), and whether a guest committed it (world-model.md 7.8a).
+    pub fn set_activated(&mut self, activated: Frame, guest: bool) {
+        (self.activated, self.guest) = (activated, guest);
+    }
+
+    /// What decides whether it is the one that is stopped for all: a guest's before anyone else's, then the newest.
+    fn stops_by(&self) -> (bool, Frame) {
+        (self.guest, self.activated)
     }
 
     /// The order's nodes for this script's systems ([`nodes_of`]).
@@ -1468,6 +1477,8 @@ struct Made {
     /// destroying in turns does no more work in a frame than making alone.
     all: u32,
     by_script: BTreeMap<ScriptKey, u32>,
+    /// What this stage made for guests (world-model.md 7.8a): the world's own counts have it from the next stage.
+    guests: Guests,
 }
 
 impl Made {
@@ -2038,6 +2049,7 @@ impl Logic {
                 self.plan_order(ctx.physics.unwrap_or(&none), ctx.pins, ctx.faulted);
             }
         }
+        self.made.guests = Guests::default();
         let mut report = StageReport::default();
         // The area's columns are trusted only within a stage (the engine's own systems run between stages), and only
         // between consecutive calls of one script (another script's call may have written the rows since).
@@ -2538,7 +2550,7 @@ impl Logic {
         let (key, tag) = (self.scripts[si].key, (self.scripts[si].tag, self.scripts[si].tag_size));
         let (spawns, made) = (&mut self.spawns, &mut self.made);
         let purse = Purse { work: &mut self.work, payer: key, turn: None };
-        let mut a = Apply { spawns, made, purse, tag, report: &mut part, gather };
+        let mut a = Apply { spawns, made, purse, tag, before_call: &snapshot, report: &mut part, gather };
         match a.apply(key, plan, store, ctx, rows, gave, given, each) {
             Ok(()) => Ok(part),
             Err(failed) => {
@@ -2645,10 +2657,8 @@ impl Logic {
             self.faulted_now.insert(script);
             return Some(FaultReport { script, system, frame, fault });
         }
-        let activated = |key: &ScriptKey| {
-            self.scripts.binary_search_by_key(key, |l| l.key).map_or(Frame(0), |i| self.scripts[i].activated)
-        };
-        let script = self.work.heaviest_newcomer(activated)?;
+        let of = |key: &ScriptKey| self.scripts.binary_search_by_key(key, |l| l.key).ok().map(|i| &self.scripts[i]);
+        let script = self.work.heaviest_newcomer(|key| of(key).map(Loaded::stops_by))?;
         self.faulted_now.insert(script);
         Some(FaultReport { script, system: String::new(), frame, fault: Fault::StepFuel { budget } })
     }
@@ -3299,6 +3309,9 @@ struct Apply<'r> {
     purse: Purse<'r>,
     /// The tag of the script whose commands these are, and its row size.
     tag: (ComponentId, usize),
+    /// The store before the call, which has the objects it ran on: a command may destroy one before the next makes
+    /// something for it.
+    before_call: &'r SimStore,
     report: &'r mut StageReport,
     /// What the commands touched and read: kept if the call faults (the report part is not).
     gather: &'r mut Gather,
@@ -3366,6 +3379,8 @@ impl Apply<'_> {
                     if !self.has_room(key, spawner, 1) {
                         continue;
                     }
+                    let at = (component == ComponentId::TRANSFORM).then(|| Making::place(row)).flatten();
+                    let Some(by) = self.guest_room(ctx, spawner, Making { at, parts: 1 }) else { continue };
                     let n = self.spawns.entry(spawner).or_insert(0);
                     let id = ObjectId::spawned(ctx.line, spawner, frame, *n);
                     *n += 1;
@@ -3377,6 +3392,9 @@ impl Apply<'_> {
                     store.insert_raw(component, id, row).map_err(other)?;
                     self.report.created.push((id, spawner));
                     self.made.add(key, 1);
+                    if let (Some(acts), Some(by)) = (ctx.acts, by) {
+                        acts.give(store, by, &[id], &mut self.made.guests);
+                    }
                 }
                 Cmd::Destroy(id) => self.destroy(store, ctx, id)?,
                 Cmd::Emit { index, object, ref bytes } => {
@@ -3386,6 +3404,7 @@ impl Apply<'_> {
                 }
                 Cmd::Copy { spawner, source, at, rot, linear, angular } => {
                     let acts = ctx.acts.ok_or_else(no_world)?;
+                    let by = acts.giver(self.before_call, spawner);
                     self.purse.command(0, 0)?;
                     // The ids come from the same per-spawner count as a create's, so a system that creates and copies
                     // in one frame never derives one twice (@world-model).
@@ -3399,7 +3418,11 @@ impl Apply<'_> {
                         self.gather.reads.extend(subtree);
                         self.gather.ancestors(store, source);
                         // Refused before it draws its ids.
-                        if !self.has_room(key, spawner, u32::try_from(size).unwrap_or(u32::MAX)) {
+                        let parts = u32::try_from(size).unwrap_or(u32::MAX);
+                        if !self.has_room(key, spawner, parts) {
+                            continue;
+                        }
+                        if self.guest_room(ctx, spawner, Making { at: Some(at), parts }).is_none() {
                             continue;
                         }
                         self.purse.command(0, size)?;
@@ -3416,6 +3439,7 @@ impl Apply<'_> {
                     match acts.copy(store, source, at, rot, &mut next) {
                         Ok(ids) => {
                             self.made.add(key, ids.len() as u32);
+                            acts.give(store, by, &ids, &mut self.made.guests);
                             for id in ids {
                                 let other = |e: pe_core::Error| Fault::Other(format!("copy: {e}"));
                                 store.insert_raw(self.tag.0, id, &vec![0; self.tag.1]).map_err(other)?;
@@ -3438,7 +3462,7 @@ impl Apply<'_> {
                 Cmd::Place { body, feet } => {
                     self.purse.command(1, 0)?;
                     let acts = ctx.acts.ok_or_else(no_world)?;
-                    match acts.place(store, body, feet) {
+                    match acts.place(store, &key.0, body, feet) {
                         Ok(()) => self.report.placed.push(body),
                         Err(e) => self.act_failed(body, e)?,
                     }
@@ -3458,6 +3482,23 @@ impl Apply<'_> {
         self.report.refused.push((spawner, Refused::NoRoom(why)));
         self.report.no_room.entry(key).or_insert(why);
         false
+    }
+
+    /// Whose `what` is that a call makes for `spawner`: the maker's of `spawner` (world-model.md 7.8a), if a world is there
+    /// to say so. `None` if that is a guest who has no room for it: then the command does nothing, which is reported, and
+    /// the call goes on.
+    fn guest_room(&mut self, ctx: &StageCtx<'_>, spawner: ObjectId, what: Making) -> Option<Option<Giver>> {
+        let Some(acts) = ctx.acts else { return Some(None) };
+        let by = acts.giver(self.before_call, spawner);
+        let (why, near) = acts.room(&self.made.guests, by, what);
+        self.gather.reads_other |= near;
+        match why {
+            None => Some(Some(by)),
+            Some(why) => {
+                self.report.refused.push((spawner, Refused::Command(why)));
+                None
+            }
+        }
     }
 
     /// A physical command the world did not take: a refusal is reported and the call goes on; a fault ends it.

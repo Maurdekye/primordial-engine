@@ -148,6 +148,8 @@ pub enum GuestLimit {
     /// The same for all guests together, in one cube of 64 m.
     AllThings,
     AllParts,
+    /// The scripts this player added.
+    Scripts,
 }
 
 /// Why an entry was refused: pe-world's reasons, checked in the order of world-model.md 7.6. A refused entry

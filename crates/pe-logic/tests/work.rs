@@ -72,6 +72,8 @@ struct World {
     scripts: Vec<Frame>,
     settings: RunSettings,
     faulted: BTreeSet<Hash>,
+    /// Those that a guest committed.
+    guests: BTreeSet<usize>,
     next: u128,
 }
 
@@ -91,7 +93,7 @@ impl World {
         }
         let store = SimStore::new(Arc::new(registry), 0x5eed);
         let scripts = activated.iter().map(|&f| Frame(f)).collect();
-        World { store, scripts, settings, faulted: BTreeSet::new(), next: 1 }
+        World { store, scripts, settings, faulted: BTreeSet::new(), guests: BTreeSet::new(), next: 1 }
     }
 
     /// A budget of `per_step`, of which one call may have three quarters.
@@ -109,7 +111,7 @@ impl World {
             let ids: Vec<ComponentId> = (0..own).map(|k| id(n, k)).collect();
             let l = Loaded::bind(key(n), script(), m.clone(), &ids, id(n, TAG), &[], self.store.registry());
             let mut l = l.unwrap_or_else(|e| panic!("{e}"));
-            l.set_activated(activated);
+            l.set_activated(activated, self.guests.contains(&n));
             logic.insert(l);
         }
         logic
@@ -220,6 +222,23 @@ fn a_script_just_updated_counts_as_new() {
             }
             let r = w.frame(&mut w.machine(), 1);
             assert_eq!(stopped(&r), [(key(stops), Some(1), true)], "{activated:?}");
+        }
+    });
+}
+
+/// A guest's script goes before anyone else's, however old it is; an admin's goes only if no guest's took a real share.
+#[test]
+fn a_guests_script_is_stopped_before_an_admins_new_one() {
+    big_stack(|| {
+        for (guests, stops) in [(&[][..], 2), (&[0], 0), (&[0, 1], 1), (&[3], 2)] {
+            let mut w = World::small(&[1, 2, 9, 5], BUDGET);
+            w.guests = guests.iter().copied().collect();
+            for k in 0..3 {
+                w.busy(k, spins(BUDGET, 0.4));
+            }
+            w.busy(3, 1);
+            let r = w.frame(&mut w.machine(), 1);
+            assert_eq!(stopped(&r), [(key(stops), Some(1), true)], "guests' {guests:?}");
         }
     });
 }

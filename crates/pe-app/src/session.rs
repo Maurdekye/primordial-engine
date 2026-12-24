@@ -5429,6 +5429,7 @@ mod tests {
             components,
             declared: lamp.modes,
             ran: Some(Ran { born: 7, changed: 9 }),
+            by: pe_world::script::Author::LOGIC,
         });
         store.save(&home).expect("saves");
         for opening in 1..=2 {
@@ -5513,6 +5514,7 @@ pe_sdk::script!(components: [], systems: []);
             components,
             declared: vec![],
             ran: None,
+            by: pe_world::script::Author::LOGIC,
         });
         store.save(&home).expect("saves");
         let mark = store.dir().join(MARK);

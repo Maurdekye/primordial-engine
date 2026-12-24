@@ -468,7 +468,7 @@ struct Binding {
     version: Hash,
     components: Vec<ComponentId>,
     born: pe_core::Frame,
-    activated: pe_core::Frame,
+    activated: (pe_core::Frame, bool),
     /// The components of each other script its module names, in its `uses`' order: a version of one with other ids binds
     /// this script again. `None` for an asset the world doesn't have.
     uses: Vec<Option<Vec<ComponentId>>>,
@@ -701,7 +701,7 @@ impl LogicRunner {
         let mut loaded = Loaded::bind(Hash(row.asset), p.script, p.manifest, &p.own, p.tag, &table, registry)
             .map_err(|e| (e.0, true))?;
         loaded.set_born(row.born);
-        loaded.set_activated(row.activated);
+        loaded.set_activated(row.activated, row.guest);
         Ok(loaded)
     }
 
@@ -738,7 +738,7 @@ impl LogicRunner {
             version: row.version,
             components: row.components.clone(),
             born: row.born,
-            activated: row.activated,
+            activated: (row.activated, row.guest),
             uses: uses.iter().map(|u| Some(modules?.get(&u.asset)?.components.clone())).collect(),
         }
     }

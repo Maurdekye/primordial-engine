@@ -64,6 +64,10 @@ pub const MAX_REKEY_ROWS: u32 = 32_768;
 /// the world has never is. A voided first version isn't counted.
 pub const MAX_SCRIPTS: usize = 256;
 
+/// The most scripts one guest may have added (7.8a), so that nobody fills [`MAX_SCRIPTS`] alone or keeps every machine
+/// building. Those of an admin aren't counted.
+pub const MAX_GUEST_SCRIPTS: usize = 16;
+
 /// The most memory one script's instance may have, in bytes: what its module sets aside at the start (its stack, its
 /// batch area and its statics) and whatever it adds while it runs. pe-logic refuses a build that sets aside more, and
 /// makes it the runtime's limit. A machine keeps a copy of a script's starting memory too, so [`MAX_SCRIPTS`] scripts
@@ -90,6 +94,34 @@ pub const MAX_SCRIPT_OBJECTS: u32 = 4_096;
 /// Script component ids start here: everything below is engine space (3.2).
 pub const SCRIPT_ID_FLOOR: u128 = 1 << 32;
 
+/// Whose a script version is (7.8a): who committed it, and whether they were a guest then
+/// ([`crate::world::perm::OTHERS`]). It counts for as long as the version is there, so a game goes on when the admin who
+/// added it leaves or loses the role. The same source committed again stays whose it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Author {
+    pub key: MemberKey,
+    pub guest: bool,
+}
+
+impl Author {
+    /// World logic's, and that of a script from a save that doesn't say whose it is.
+    pub const LOGIC: Author = Author { key: MemberKey::LOGIC, guest: false };
+
+    /// The bytes a row and a home's file have for it.
+    pub(crate) fn bytes(self) -> [u8; 33] {
+        let mut b = [0; 33];
+        b[..32].copy_from_slice(&self.key.0);
+        b[32] = u8::from(self.guest);
+        b
+    }
+
+    pub(crate) fn from(b: [u8; 33]) -> Option<Author> {
+        let key = MemberKey(*b.first_chunk()?);
+        // World logic is no guest.
+        (b[32] == 0 || b[32] == 1 && !key.is_logic()).then_some(Author { key, guest: b[32] == 1 })
+    }
+}
+
 /// One script asset's modules row (5.4, 6.6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleRow {
@@ -114,6 +146,7 @@ pub struct ModuleRow {
     /// The version is a local script's (logic.md 7.5): each player's own machine runs it for that player, and nothing
     /// shared depends on whether it does. Kept in the table's flags byte ([`modules_value`]), not in the row's bytes.
     pub local: bool,
+    pub by: Author,
 }
 
 impl ModuleRow {
@@ -147,6 +180,7 @@ impl ModuleRow {
         }
         b.extend_from_slice(&self.born.to_le_bytes());
         b.extend_from_slice(&self.changed.to_le_bytes());
+        b.extend_from_slice(&self.by.bytes());
         b
     }
 
@@ -186,6 +220,7 @@ impl ModuleRow {
         };
         let born = u64::from_le_bytes(r.arr()?);
         let changed = u64::from_le_bytes(r.arr()?);
+        let by = Author::from(r.arr()?)?;
         if !r.0.is_empty() || born > changed {
             return None;
         }
@@ -201,6 +236,7 @@ impl ModuleRow {
             born,
             changed,
             local: false,
+            by,
         })
     }
 }
@@ -221,6 +257,7 @@ pub struct IdleScript {
     pub ran: Option<Ran>,
     /// A local script (logic.md 7.5), in the table's flags byte as a row's is.
     pub local: bool,
+    pub by: Author,
 }
 
 /// When a script ran, in the domain's steps ([`World::steps`]): [`ModuleRow`]'s fields of these names.
@@ -255,6 +292,7 @@ impl IdleScript {
                 b.extend_from_slice(&changed.to_le_bytes());
             }
         }
+        b.extend_from_slice(&self.by.bytes());
         b
     }
 
@@ -287,7 +325,9 @@ impl IdleScript {
             }
             _ => return None,
         };
-        r.0.is_empty().then_some(IdleScript { version: Version { entry, op }, source, components, ran, local: false })
+        let by = Author::from(r.arr()?)?;
+        let version = Version { entry, op };
+        r.0.is_empty().then_some(IdleScript { version, source, components, ran, local: false, by })
     }
 }
 
@@ -391,6 +431,8 @@ pub struct PendingCommit {
     pub failed: Vec<(MemberKey, Frame, BuildFailure)>,
     /// Set when voided: the frame and why. A voided commit no longer counts attestations.
     pub void: Option<(Frame, VoidKind)>,
+    /// Whose the version will be: its author's, unless it is the same source again.
+    pub by: Author,
 }
 
 impl PendingCommit {
@@ -463,6 +505,7 @@ impl PendingCommit {
                 b.extend_from_slice(&f.0.to_le_bytes());
             }
         }
+        b.extend_from_slice(&self.by.bytes());
         // The declared modes last, and only when there are some, so a commit without any keeps its record.
         if !self.modes.is_empty() {
             b.extend_from_slice(&(self.modes.len() as u32).to_le_bytes());
@@ -541,6 +584,7 @@ impl PendingCommit {
                 Some((Frame(u64::from_le_bytes(r.arr()?)), kind))
             }
         };
+        let by = Author::from(r.arr()?)?;
         let mut modes = Vec::new();
         if !r.0.is_empty() {
             let n = u32::from_le_bytes(r.arr()?) as usize;
@@ -576,6 +620,7 @@ impl PendingCommit {
             attested,
             failed,
             void,
+            by,
         })
     }
 }
@@ -937,6 +982,24 @@ impl World {
         known || self.modules.len() + self.idle.len() + first < MAX_SCRIPTS
     }
 
+    /// Whether there is room for script `a` (`None`: a new one) of `by`: [`World::script_fits`], and for a guest
+    /// [`MAX_GUEST_SCRIPTS`]. An error is the reason a new one is refused for.
+    pub(crate) fn script_room(&self, a: Option<&AssetId>, by: Author) -> Result<(), Reason> {
+        if !self.script_fits(a) {
+            return Err(Reason::TooManyScripts { limit: MAX_SCRIPTS as u32 });
+        }
+        // (A first version that waits has its idle entry.)
+        let listed = |a: &AssetId| self.modules.contains_key(a) || self.idle.contains_key(a);
+        if by.guest && !a.is_some_and(listed) {
+            let all = self.modules.values().map(|m| m.by).chain(self.idle.values().map(|i| i.by));
+            if all.filter(|b| *b == by).count() >= MAX_GUEST_SCRIPTS {
+                let which = pe_seams::GuestLimit::Scripts;
+                return Err(Reason::GuestLimit { which, limit: MAX_GUEST_SCRIPTS as u32 });
+            }
+        }
+        Ok(())
+    }
+
     /// The source hash and the components that hold asset `a`'s data: its current version's or, without one, its idle
     /// entry's. Noted as read.
     pub(crate) fn data_of(&self, a: &AssetId) -> Option<(Hash, Vec<ComponentId>)> {
@@ -946,9 +1009,15 @@ impl World {
         }
     }
 
+    /// Whose script `a`'s data is: its current version's author or, without one, its idle entry's. Noted as read.
+    pub fn author_of(&self, a: &AssetId) -> Option<Author> {
+        self.module_of(a).map(|m| m.by).or_else(|| self.idle_of(a).map(|i| i.by))
+    }
+
     /// Adds script `asset` of a saved domain as an [`IdleScript`], before its rows go in: registers its `components` and
     /// sets the modes its version declared. Trusted, at a domain's genesis. Refused, with nothing changed, for an asset
     /// the world has, past [`MAX_SCRIPTS`], and for components or modes a commit could not have brought.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_idle_script(
         &mut self,
         asset: AssetId,
@@ -957,6 +1026,7 @@ impl World {
         components: &[ComponentDesc],
         modes: &[crate::per_player::Declared],
         ran: Option<Ran>,
+        by: Author,
     ) -> Result<(), Reason> {
         if self.data_of(&asset).is_some() || self.pending_of(&asset).is_some() || !declared_fit(components, modes) {
             return Err(Reason::Invalid { field: None });
@@ -968,7 +1038,7 @@ impl World {
         let mut ids: Vec<ComponentId> = components.iter().map(|d| d.id()).collect();
         ids.sort();
         self.set_declared(&ids, modes);
-        let entry = IdleScript { version: crate::world::GENESIS, source, components: ids, ran, local };
+        let entry = IdleScript { version: crate::world::GENESIS, source, components: ids, ran, local, by };
         Arc::make_mut(&mut self.idle).insert(asset, entry);
         Ok(())
     }
@@ -1397,6 +1467,9 @@ impl World {
             held: held.clone(),
             shape_limit: self.shape_limit(),
             tombstones: Arc::clone(&self.tombstones),
+            guests: Arc::clone(&self.guests),
+            guest_limits: self.guest_limits(),
+            guest_scripts: self.modules.iter().filter(|(_, m)| m.by.guest).map(|(a, m)| (*a, m.by.key)).collect(),
         };
         let guard: StageGuard = Arc::new(move |o: ObjectId| held.contains(&o));
         let faulted: BTreeSet<AssetId> =
@@ -1592,6 +1665,7 @@ mod tests {
             attested: vec![(a, Frame(5))],
             failed: vec![(b, Frame(6), BuildFailure::Mismatch), (c, Frame(7), BuildFailure::Local)],
             void: Some((Frame(7), VoidKind::QuorumUnreachable)),
+            by: Author { key: a, guest: true },
         }
     }
 
@@ -1611,11 +1685,16 @@ mod tests {
             born: 4,
             changed: 9,
             local: false,
+            by: Author::LOGIC,
         };
         assert_eq!(ModuleRow::from_bytes(&row.to_bytes()), Some(row.clone()));
         let b = row.to_bytes();
-        let old = &b[..b.len() - 8];
-        assert_eq!(ModuleRow::from_bytes(old), None, "a row without its last step");
+        assert_eq!(ModuleRow::from_bytes(&b[..b.len() - 33]), None, "a row that doesn't say whose it is");
+        let by = Author { key: MemberKey([7; 32]), guest: true };
+        let guests = ModuleRow { by, ..row.clone() };
+        assert_eq!(ModuleRow::from_bytes(&guests.to_bytes()), Some(guests));
+        let nobody = Author { guest: true, ..Author::LOGIC };
+        assert_eq!(ModuleRow::from_bytes(&ModuleRow { by: nobody, ..row.clone() }.to_bytes()), None);
         let later = ModuleRow { born: 10, ..row.clone() };
         assert_eq!(ModuleRow::from_bytes(&later.to_bytes()), None, "born after it changed");
         let mut long = row.to_bytes();
@@ -1639,6 +1718,7 @@ mod tests {
             born: 4,
             changed: 9,
             local: false,
+            by: Author::LOGIC,
         };
         let marked = ModuleRow { local: true, ..row.clone() };
         let (s, l) = (
@@ -1664,6 +1744,7 @@ mod tests {
             components: vec![ComponentId(1 << 40), ComponentId(1 << 41)],
             ran: Some(Ran { born: 4, changed: 9 }),
             local: false,
+            by: Author { key: MemberKey([7; 32]), guest: true },
         };
         let p = pending();
         for (local, ran) in [(false, entry.ran), (true, None)] {
@@ -1698,8 +1779,8 @@ mod tests {
         assert_eq!(bad(&|q| q.failed[0].0 = MemberKey([1; 32])), None, "the attester");
         let mut b = modules_value(waiting(&p));
         let n = b.len();
-        // The last failure's reason sits before the void (kind u8 + frame u64).
-        b[n - 1 - 1 - 8] = 0;
+        // The last failure's reason sits before the void (kind u8 + frame u64) and whose it is (33 bytes).
+        b[n - 1 - 1 - 8 - 33] = 0;
         assert_eq!(modules_value_from(&b), None, "an unknown reason");
     }
 

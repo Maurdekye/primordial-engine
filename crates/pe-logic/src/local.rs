@@ -204,9 +204,9 @@ impl LocalLogic {
     }
 
     /// The frame the script's version activated ([`Loaded::set_activated`]).
-    pub fn set_activated(&mut self, key: ScriptKey, activated: Frame) {
+    pub fn set_activated(&mut self, key: ScriptKey, activated: Frame, guest: bool) {
         if let Some(l) = self.scripts.iter_mut().find(|l| l.key == key) {
-            l.set_activated(activated);
+            l.set_activated(activated, guest);
         }
     }
 
@@ -309,9 +309,8 @@ impl LocalLogic {
             let (key, system, ran) = match ran {
                 Err(Fault::StepFuel { budget }) => {
                     work.over = true;
-                    let activated =
-                        |k: &ScriptKey| self.scripts.iter().find(|l| l.key == *k).map_or(Frame(0), |l| l.activated);
-                    let stops = work.heaviest_newcomer(activated).filter(|_| report.faults.is_empty());
+                    let of = |k: &ScriptKey| self.scripts.iter().find(|l| l.key == *k).map(Loaded::stops_by);
+                    let stops = work.heaviest_newcomer(of).filter(|_| report.faults.is_empty());
                     let Some(stops) = stops else { continue };
                     (stops, String::new(), Err(Fault::StepFuel { budget }))
                 }

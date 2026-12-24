@@ -696,6 +696,7 @@ fn rows_of(w: &World) -> Vec<ScriptRow> {
         components: m.components.clone(),
         born: Frame(m.born),
         activated: Frame(m.changed),
+        guest: false,
     };
     w.modules().iter().map(row).collect()
 }
@@ -710,6 +711,7 @@ fn fixture_of(w: &World) -> Fixture {
         components: vec![tag()],
         born: Frame(0),
         activated: Frame(0),
+        guest: false,
     });
     Fixture { store: w.store().clone(), scripts, line: LineId::origin(), rate_hz: 60, frames: 8 }
 }
@@ -2654,6 +2656,7 @@ mod lamp {
                 components: ids,
                 born: Frame(0),
                 activated: Frame(0),
+                guest: false,
             };
             let mut store = SimStore::new(Arc::new(registry), 1);
             let faulted = BTreeSet::new();

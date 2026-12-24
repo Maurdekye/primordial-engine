@@ -37,11 +37,22 @@ pub struct Guests {
 }
 
 /// How much one guest may have made, and all of them in one cube.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
     pub each: Count,
     pub cube: Count,
 }
+
+/// The first limit that `now` is past and `had` wasn't as far, if any.
+fn past(now: Count, had: Count, most: Count, [things, parts]: [GuestLimit; 2]) -> Option<(GuestLimit, u32)> {
+    if now.things > most.things && now.things > had.things {
+        return Some((things, most.things));
+    }
+    (now.parts > most.parts && now.parts > had.parts).then_some((parts, most.parts))
+}
+
+const EACH: [GuestLimit; 2] = [GuestLimit::Things, GuestLimit::Parts];
+const CUBE_FULL: [GuestLimit; 2] = [GuestLimit::AllThings, GuestLimit::AllParts];
 
 impl Limits {
     pub const DEFAULT: Limits =
@@ -62,7 +73,7 @@ impl Guests {
         self.members.is_empty() && self.cubes.is_empty()
     }
 
-    fn count(&mut self, (maker, made): (MemberKey, Made), up: bool) {
+    pub(crate) fn count(&mut self, (maker, made): (MemberKey, Made), up: bool) {
         step(&mut self.members, maker, made.thing != 0, up);
         step(&mut self.cubes, made.cube, made.thing != 0, up);
     }
@@ -107,6 +118,100 @@ impl Guests {
 fn counted(s: &SimStore, id: ObjectId) -> Option<(MemberKey, Made)> {
     s.registry().get(crate::components::ids::MADE)?;
     s.unrecorded(|| s.get::<Made>(id).map(|m| (s.node(id).creator, *m)))
+}
+
+/// Whether `id` stands under nothing its maker made.
+fn is_thing(s: &SimStore, id: ObjectId) -> bool {
+    s.unrecorded(|| {
+        let maker = s.node(id).creator;
+        s.parent(id).is_none_or(|p| s.node(p).creator != maker)
+    })
+}
+
+fn cube_at(at: Option<pe_core::Pos>) -> [i64; 3] {
+    let far = |x: i128| i64::try_from(x).unwrap_or(if x < 0 { i64::MIN } else { i64::MAX });
+    at.and_then(|p| p.cell(CUBE)).map_or([0; 3], |c| c.c.map(far))
+}
+
+/// The cube `id` is in: by its topmost object's place, and the one at the origin for one without a place.
+fn cube_of(s: &SimStore, id: ObjectId) -> [i64; 3] {
+    s.unrecorded(|| cube_at(s.world_transform(crate::content::root_of(s, id)).map(|t| t.pos)))
+}
+
+/// Whose the things are that a script makes for an object (7.8a): the object's maker's, so a guest can delete what their
+/// script made for them, and it counts as theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Giver {
+    key: MemberKey,
+    /// The object's maker was a guest when they made it.
+    guest: bool,
+}
+
+impl Giver {
+    pub(crate) fn of(s: &SimStore, object: ObjectId) -> Giver {
+        Giver { key: s.node(object).creator, guest: counted(s, object).is_some() }
+    }
+}
+
+/// What a script asks to make at once: one thing of `parts` objects, at `at`.
+#[derive(Clone, Copy, Debug)]
+pub struct Making {
+    pub at: Option<pe_core::Pos>,
+    pub parts: u32,
+}
+
+impl Making {
+    /// The place a new root with this `Transform` row stands at.
+    pub fn place(row: &[u8]) -> Option<pe_core::Pos> {
+        bytemuck::try_pod_read_unaligned::<pe_sim::Transform>(row).ok()?.root_pos()
+    }
+}
+
+impl Guests {
+    /// The limit that `what`, made for `by`, would go past, if one, with `made` on top of these counts: what scripts made
+    /// in this stage. And whether it comes near one, so that what others made may decide the next.
+    pub(crate) fn room(&self, limits: Limits, made: &Guests, by: Giver, what: Making) -> (Option<GuestLimit>, bool) {
+        if !by.guest {
+            return (None, false);
+        }
+        let sum = |a: Option<&Count>, b: Option<&Count>| {
+            let of = |f: fn(&Count) -> u32| a.map_or(0, f).saturating_add(b.map_or(0, f));
+            Count { things: of(|c| c.things), parts: of(|c| c.parts) }
+        };
+        let cube = cube_at(what.at);
+        let each = sum(self.members.get(&by.key), made.members.get(&by.key));
+        let all = sum(self.cubes.get(&cube), made.cubes.get(&cube));
+        let more = |c: Count| Count { things: c.things.saturating_add(1), parts: c.parts.saturating_add(what.parts) };
+        let full = past(more(each), each, limits.each, EACH).or(past(more(all), all, limits.cube, CUBE_FULL));
+        let near = |c: Count, most: Count| more(c).things > most.things / 2 || more(c).parts > most.parts / 2;
+        (full.map(|f| f.0), near(each, limits.each) || near(all, limits.cube))
+    }
+}
+
+/// Gives `new`, objects a script just made for `by`, to them, and counts them in `made`.
+pub(crate) fn give(s: &mut SimStore, by: Giver, new: &[ObjectId], made: &mut Guests) {
+    if by.key.is_logic() {
+        return;
+    }
+    for &id in new {
+        let mut n = s.node(id);
+        n.creator = by.key;
+        s.set_node_record(id, &n);
+    }
+    if by.guest {
+        mark(s, new);
+        new.iter().filter_map(|&id| counted(s, id)).for_each(|m| made.count(m, true));
+    }
+}
+
+/// Marks `new`, objects a guest just made, for counting.
+fn mark(s: &mut SimStore, new: &[ObjectId]) {
+    for &id in new {
+        let made = Made { cube: cube_of(s, id), thing: u8::from(is_thing(s, id)), _pad: [0; 7] };
+        register_made(s);
+        let put = s.insert(id, made);
+        debug_assert!(put.is_ok(), "it was just made: {put:?}");
+    }
 }
 
 /// Who made a saved object, and the cube a guest made it in.
@@ -168,7 +273,8 @@ impl World {
         for (&id, m) in &of {
             if let Some(cube) = m.guest {
                 register_made(&mut self.store);
-                let put = self.store.insert(id, Made { cube, thing: u8::from(self.is_thing(id)), _pad: [0; 7] });
+                let put =
+                    self.store.insert(id, Made { cube, thing: u8::from(is_thing(&self.store, id)), _pad: [0; 7] });
                 debug_assert!(put.is_ok(), "the object is there: {put:?}");
             }
         }
@@ -189,39 +295,17 @@ impl World {
         who.is_logic() || self.permits(who, perm::OTHERS)
     }
 
-    /// Whether `id` stands under nothing its maker made.
-    fn is_thing(&self, id: ObjectId) -> bool {
-        self.store.unrecorded(|| {
-            let maker = self.store.node(id).creator;
-            self.store.parent(id).is_none_or(|p| self.store.node(p).creator != maker)
-        })
-    }
-
-    /// The cube `id` is in: by its topmost object's place, and the one at the origin for one without a place.
-    fn cube_of(&self, id: ObjectId) -> [i64; 3] {
-        self.store.unrecorded(|| {
-            let top = crate::content::root_of(&self.store, id);
-            let cell = self.store.world_transform(top).and_then(|t| t.pos.cell(CUBE));
-            let far = |x: i128| i64::try_from(x).unwrap_or(if x < 0 { i64::MIN } else { i64::MAX });
-            cell.map_or([0; 3], |c| c.c.map(far))
-        })
-    }
-
     /// Marks `new`, objects a guest just made, for counting. For whoever then calls [`World::settle_guests`].
     pub(crate) fn mark_made(&mut self, new: &[ObjectId]) {
-        for &id in new.iter().filter(|&&id| self.store.exists(id)).collect::<Vec<_>>() {
-            let made = Made { cube: self.cube_of(id), thing: u8::from(self.is_thing(id)), _pad: [0; 7] };
-            register_made(&mut self.store);
-            let put = self.store.insert(id, made);
-            debug_assert!(put.is_ok(), "it was just made: {put:?}");
-        }
+        let there: Vec<ObjectId> = new.iter().copied().filter(|&id| self.store.exists(id)).collect();
+        mark(&mut self.store, &there);
     }
 
     /// Whether each of `moved`, hung elsewhere or brought back, is a thing now.
     pub(crate) fn remark_made(&mut self, moved: &[ObjectId]) {
         for &id in moved {
             let Some((_, was)) = counted(&self.store, id) else { continue };
-            let thing = u8::from(self.is_thing(id));
+            let thing = u8::from(is_thing(&self.store, id));
             if was.thing != thing {
                 let put = self.store.insert(id, Made { thing, ..was });
                 debug_assert!(put.is_ok(), "it has the row: {put:?}");
@@ -277,25 +361,19 @@ impl World {
     /// it. Only the cubes of what `fp` made or hung elsewhere are looked at: no other's count grew.
     pub(crate) fn past_guest_limit(&self, before: &World, who: MemberKey, fp: &crate::Footprint) -> Option<Reason> {
         let limits = self.guest_limits();
-        let over = |now: Count, had: Count, most: Count, things: GuestLimit, parts: GuestLimit| {
-            if now.things > most.things && now.things > had.things {
-                return Some(Reason::GuestLimit { which: things, limit: most.things });
-            }
-            let past = now.parts > most.parts && now.parts > had.parts;
-            past.then_some(Reason::GuestLimit { which: parts, limit: most.parts })
+        let over = |now, had, most, which| {
+            past(now, had, most, which).map(|(which, limit)| Reason::GuestLimit { which, limit })
         };
         let (now, had) = (&self.guests, &before.guests);
         if Arc::ptr_eq(now, had) {
             return None;
         }
         let of = |g: &Guests| g.members.get(&who).copied().unwrap_or_default();
-        over(of(now), of(had), limits.each, GuestLimit::Things, GuestLimit::Parts).or_else(|| {
+        over(of(now), of(had), limits.each, EACH).or_else(|| {
             let ids = fp.created.iter().copied().chain(fp.reparented.iter().map(|r| r.0));
             let cubes: BTreeSet<[i64; 3]> = ids.filter_map(|id| counted(&self.store, id)).map(|m| m.1.cube).collect();
             let of = |g: &Guests, k| g.cubes.get(k).copied().unwrap_or_default();
-            cubes
-                .iter()
-                .find_map(|k| over(of(now, k), of(had, k), limits.cube, GuestLimit::AllThings, GuestLimit::AllParts))
+            cubes.iter().find_map(|k| over(of(now, k), of(had, k), limits.cube, CUBE_FULL))
         })
     }
 }

@@ -53,7 +53,8 @@ pub const VERSION: u16 = 0x0104;
 const BEFORE_SCRIPTS: u16 = 0x0101;
 /// The one with scripts and without objects' ids, likewise only read.
 const BEFORE_IDS: u16 = 0x0102;
-/// The one with ids and without who made what, likewise only read: whatever is in it counts as nobody's.
+/// The one with ids and without who made what and whose each script is, likewise only read: whatever is in it counts as
+/// nobody's.
 const BEFORE_MAKERS: u16 = 0x0103;
 /// The length of what stands before the first piece.
 pub const HEADER: usize = MAGIC.len() + 2;
@@ -297,7 +298,7 @@ fn encode_as(version: u16, at: &mut At, change: &Change, next: u64, time: i64, b
         parts[k].blobs.push(b);
     }
     for s in &change.scripts {
-        let b = s.encode();
+        let b = s.encode(version > BEFORE_MAKERS);
         let k = part(&mut parts, b.len() + 4);
         parts[k].scripts.push(b);
     }
@@ -525,7 +526,7 @@ fn held(payload: &[u8], version: u16) -> Result<Held, ContentError> {
         for _ in 0..r.count(r.0.len()).ok_or(M)? {
             let len = r.count(r.0.len()).ok_or(M)?;
             let one = r.take(len).ok_or(M)?;
-            match Kept::decode(one) {
+            match Kept::decode(one, version > BEFORE_MAKERS) {
                 Some(k) => change.scripts.push(k),
                 None => unread.push(unread_name(one.get(..32).unwrap_or(one))),
             }
@@ -1115,9 +1116,11 @@ fn digest(c: &Content, r: Range<usize>) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use pe_core::MemberKey;
+    use pe_core::{Hash, MemberKey};
 
     use super::*;
+    use crate::saved_scripts::SavedScript;
+    use crate::script::{Author, Ran, tag_desc};
 
     /// (@engine-architect) A file full of marks that each claim the whole rest is given up on after a few times its own
     /// length: without the limit it is hashed thousands of times over, hours for a file of 256 MiB. What was read before
@@ -1191,14 +1194,27 @@ mod tests {
         assert!(added.len() == c.items.len() && added.values().all(|e| e.id.is_none()));
     }
 
-    /// A home saved before the file said who made what opens with everything as nobody's, from either version that has
-    /// scripts, and is written anew at its next save.
+    /// A home saved before the file said who made what and whose a script is opens with everything as nobody's, from either
+    /// version that has scripts, and is written anew at its next save.
     #[test]
     fn a_file_from_before_makers_opens_without_them() {
         let mut c = crate::test_util::shelves();
         c.ids = (0..c.items.len()).map(|i| ObjectId::from_u128(1000 + i as u128)).collect();
         let (one, guest) = (MemberKey([3; 32]), MemberKey([4; 32]));
         c.makers = [(0, Maker { key: one, guest: None }), (1, Maker { key: guest, guest: Some([-1, 0, 2]) })].into();
+        let archive = b"a script's source".to_vec();
+        let source = BlobRef::of(&archive);
+        c.blobs.insert(source.hash, archive);
+        c.scripts.scripts.push(SavedScript {
+            asset: [5; 32],
+            source,
+            local: false,
+            components: vec![tag_desc(&Hash(source.hash))],
+            declared: Vec::new(),
+            ran: Some(Ran { born: 7, changed: 9 }),
+            by: Author { key: guest, guest: true },
+        });
+        c.steps = 1_000;
         let Changed { change, next, .. } = State::default().change_to(&c);
         for version in [BEFORE_IDS, BEFORE_MAKERS, VERSION] {
             let mut b = [&MAGIC[..], &version.to_le_bytes()].concat();
@@ -1208,6 +1224,7 @@ mod tests {
             let mut want = c.clone();
             if version != VERSION {
                 want.makers.clear();
+                want.scripts.scripts[0].by = Author::LOGIC;
             }
             if version == BEFORE_IDS {
                 want.ids.clear();

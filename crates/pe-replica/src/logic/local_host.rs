@@ -264,6 +264,7 @@ impl LocalHost {
                 components: m.components.clone(),
                 born: Frame(m.born),
                 activated: Frame(m.changed),
+                guest: m.by.guest,
             })
             .collect();
         let listed = |a: &AssetId| rows.iter().any(|r| r.asset == *a);
@@ -294,7 +295,7 @@ impl LocalHost {
             });
             match bound {
                 Ok(()) => {
-                    self.logic.set_activated(Hash(row.asset), row.activated);
+                    self.logic.set_activated(Hash(row.asset), row.activated, row.guest);
                     self.bound.insert(row.asset, want);
                     self.refused.remove(&row.asset);
                 }

@@ -52,6 +52,8 @@ pub struct ScriptRow {
     /// The domain's step at which this version first ran (`ModuleRow::changed`): how new it is, if one script has to be
     /// stopped for all of them (logic.md 4.5).
     pub activated: Frame,
+    /// A guest committed it (world-model.md 7.8a), so it is stopped before anyone else's.
+    pub guest: bool,
 }
 
 /// A runner's reason for a script whose module it doesn't hold ([`ScriptRunner::why_missing`]): on this machine, the

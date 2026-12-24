@@ -2102,13 +2102,13 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     row is `version entry (32) ‖ version op u32 ‖ source (hash 32 ‖ len u64) ‖ toolchain (32) ‖ sdk (32) ‖
     author_module (32) ‖ component count u32 ‖ the version's component ids, u128 each,
     strictly ascending (the tag among them) ‖ activate_at u64 ‖ faulted (a byte 0, or 1 ‖ frame u64 ‖ kind u8) ‖
-    born u64 ‖ changed u64`. V is `source.hash`, stored once (@chunks-reviewer's L1). `born` is the step of the
+    born u64 ‖ changed u64 ‖ by (32 ‖ guest u8, 0 or 1; 7.8a)`. V is `source.hash`, stored once (@chunks-reviewer's L1). `born` is the step of the
     domain (`World::steps`, all its sessions counted) at which the asset first ran, its age in the order within a
     frame (logic.md 3.5): set at the asset's first activation, copied forward by every later one and through a save,
     and never taken from a commit. `changed` is the step at which this version first ran; a saved script started
     again from the same source keeps it. Decoding is strict here too: a row without both, or with `born` after
     `changed`, does not decode. The idle entry is `version entry (32) ‖ op u32 ‖ source (hash 32 ‖ len u64) ‖ count
-    u32 ‖ component ids (u128 LE, ascending) ‖ ran (a byte 0, or 1 ‖ born u64 ‖ changed u64)`; its version is the
+    u32 ‖ component ids (u128 LE, ascending) ‖ ran (a byte 0, or 1 ‖ born u64 ‖ changed u64) ‖ by (as a row's)`; its version is the
     commit that made it, or zero for one a saved domain brought. No released build saves a world; the fault bundles v0.1.0 writes replay only under their own runner
     identity, which the order's version changed. Decoding is strict: a repeated or out-of-order id, a faulted
     byte other than 0 or 1, or a kind that is not one of pe-logic's `Fault::code()` values 1 to 13 (logic.md 3.6) does
@@ -2118,7 +2118,7 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     each, ascending) ‖ count u32 ‖ attestations (voter 32 ‖ stamp u64, ascending, voters only) ‖ count u32 ‖ failures
     (voter 32 ‖ stamp u64 ‖ reason u8, `BuildFailure`'s code 1 to 5; ascending, voters only, none that also attested)
     ‖ void u8 (0 none, 1 Unattested, 2 RekeyBlockedAtActivation, 3 RekeyTooLarge, 4 AuthorRevokedAtActivation, 5
-    QuorumUnreachable) ‖ its frame u64 if not 0`. A world with no scripts has no entries, so its root is unchanged.
+    QuorumUnreachable) ‖ its frame u64 if not 0 ‖ by (as a row's)`. A world with no scripts has no entries, so its root is unchanged.
   - governance: key the member key (32); value the permission bits `u32`;
   - claims: key the object id; value `hand u128 ‖ member (32) ‖ since u64 ‖ until u64`;
   - cooldowns: key `member (32) ‖ object id`; value `until u64`;
@@ -2613,7 +2613,26 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
   is there and that keeps all but its position and whether it plays needs no right at all, `EDIT` included, of a
   member, whoever made the object. Nor does its undo. Copying needs no more than before, and the copies are the
   copier's. A value a player publishes for themselves on a per-player field is no change of the object. A script needs
-  `SCRIPT`, and one that is there already `OTHERS`, until a version says whose it is (logic.md).
+  `SCRIPT`, and one that is there already needs `OTHERS` unless it is the author's own.
+- **Whose a script is** its version says (`by`): who committed it, and whether they were a guest then. That counts for as
+  long as the version is there, so a game goes on when the admin who added it leaves or loses the role. **The same source
+  committed again stays whose it was:** any member's machine starts a saved domain's scripts, and a guest's would come back
+  as an admin's otherwise. Another source is its own author's. A home's file keeps `by`.
+  - A guest's script puts nobody with `place_player` but the guest who added it; for anyone else the command is refused and
+    the script goes on.
+  - When the scripts together do too much work, a guest's is stopped first (logic.md 4.5).
+  - A guest may have 16 of them here (`MAX_GUEST_SCRIPTS`), running or not. One more is refused with `GuestLimit`.
+  - A guest who takes their own script out (7.9a) takes no object with it that somebody else made: it is refused as over
+    a protected one.
+- **What a script makes is its spawner's maker's,** the maker of the object its call ran on, whoever added the script. If a
+  guest made that one, what the script makes for it has a `Made` row and counts, and a create or copy past a limit does
+  nothing, as at the script limit; the script goes on. So the tower game's pieces stay nobody's.
+- **Trust goes with the object, not with the script.** Whoever puts a player's script on a thing of their own trusts its
+  later versions too: the player may change it without asking, and what it makes there doesn't count for them. It still
+  puts nobody but its player with `place_player`.
+- **A method runs with its own script's rights** (logic.md 3.8), also when a guest's script calls an admin's. So a teleporter
+  whose method takes a player moves whomever a guest's script names. A method that shouldn't do that for everyone has to
+  check it itself.
 - **What a guest makes is counted.** Each such object gets a `Made` row (id 35), which no edit writes: the 64 m cube it was
   made in, by its topmost object's place on the domain's own grid, and whether it is a **thing**: one that stands under
   nothing its maker made. An object made with `OTHERS` has none.
@@ -2722,8 +2741,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   - **The velocity limits**, for both: finite, at most 400 m/s (box3d-fork's `maximum_linear_speed`, as a throw's,
     8.1) and at most an eighth of a turn per frame; past them the call faults, nothing is clamped.
   - **`place_player(body, feet)`** (a `physics` command) puts a player body's feet at `feet`: any player, by any
-    running script (D2; release note: "scripts can move players; whoever can edit a world can commit one", to
-    revisit before v0.2.0 for guests with `EDIT`). The target must have a `Player` row (else a fault); gone is
+    running script (D2; release note: "scripts can move players; whoever can edit a world can commit one"), but a
+    guest's script only the guest who added it (7.8a). The target must have a `Player` row (else a fault); gone is
     refused. pe-world writes the body's `Transform` (position only) and `Player.prev_feet` as world logic, so the
     jump adds nothing to a grab's reach slack (`moved`); pe-replica then puts the player there at rest (8.2).
 - **A superseded version's ids** (@chunks-reviewer's M1). An edit that adds or writes a row, or adds a tag, of a

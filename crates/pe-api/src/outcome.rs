@@ -16,7 +16,7 @@ use pe_core::Frame as CoreFrame;
 use pe_seams::world_api::{
     IdVersion, MemberId, ObjectBrief, ObjectId, Outcome, Refusal, RefusalCode, ScriptVersion, Status, TxId,
 };
-use pe_seams::{Note, Reason};
+use pe_seams::{GuestLimit, Note, Reason};
 use pe_world::edit::{MAX_OPS, MAX_ROW_BYTES, OWN_CHECK, Op, Precondition};
 use pe_world::{Draft, WorldSnapshot};
 use serde_json::json;
@@ -53,6 +53,32 @@ pub(crate) fn too_many_scripts(op: Option<u32>, limit: u32) -> Refusal {
     );
     f.details = Some(json!({ "limit": limit }));
     f.next = Some("A new version of a script the domain already has always fits: add this one's systems there.".into());
+    f
+}
+
+/// The refusal of what goes past a guest's limit, or that of all guests in one place (world-model.md 7.8a).
+fn guest_limit(op: Option<u32>, which: GuestLimit, limit: u32) -> Refusal {
+    let (message, next) = match which {
+        GuestLimit::Things => (
+            format!("You would have more than {limit} things in this domain, the most a guest may have."),
+            "Delete some of yours first.",
+        ),
+        GuestLimit::Parts => (
+            format!("Your things here would have more than {limit} parts together, the most a guest's may have."),
+            "Delete some of yours first.",
+        ),
+        GuestLimit::Scripts => (
+            format!("You have {limit} scripts in this domain, the most a guest may have."),
+            "Remove one of yours first, on the Scripts page or with `remove_script`.",
+        ),
+        GuestLimit::AllThings | GuestLimit::AllParts => (
+            "Guests can't bring more here now.".to_string(),
+            "An admin can make room, or you go somewhere else in the domain.",
+        ),
+    };
+    let mut f = refusal(RefusalCode::TooLarge, op, message);
+    f.details = Some(json!({ "limit": limit }));
+    f.next = Some(next.into());
     f
 }
 
@@ -105,6 +131,17 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
         Reason::Protected { owner } => {
             let mut f = refusal(RefusalCode::Protected, api_op, "This is protected by its owner.");
             f.details = Some(json!({ "owner": MemberId::from(*owner).to_string() }));
+            f
+        }
+        // world-model.md 7.8a: who may not change what others made.
+        Reason::NotYours { object, maker } => {
+            let why = if maker.is_logic() {
+                "This came with the domain, and only its admins can change that."
+            } else {
+                "Someone else made this, and guests can only change what they made themselves."
+            };
+            let mut f = refusal(RefusalCode::NotPermitted, api_op, why);
+            f.object = brief(snap, *object);
             f
         }
         // pe-world's own checks (no precondition of the caller's): which one depends on the op it refused. A copy's
@@ -253,6 +290,7 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
         }
         // logic.md 4.4: the most scripts a world has.
         Reason::TooManyScripts { limit } => too_many_scripts(api_op, *limit),
+        Reason::GuestLimit { which, limit } => guest_limit(api_op, *which, *limit),
         Reason::ScriptsHeld => scripts_held(api_op, None),
         Reason::Held { by } => {
             let mut f = refusal(RefusalCode::Held, api_op, "Someone is holding it.");
@@ -683,6 +721,8 @@ mod tests {
             (Reason::TooManyShapes { limit: 520, count: 521 }, C::TooLarge),
             (Reason::TooManyScripts { limit: 256 }, C::TooLarge),
             (Reason::ScriptsHeld, C::NotPermitted),
+            (Reason::NotYours { object: id(20), maker: ALICE }, C::NotPermitted),
+            (Reason::GuestLimit { which: GuestLimit::Things, limit: 100 }, C::TooLarge),
             (Reason::Held { by: BOB }, C::Held),
             (Reason::TooManyClaims { limit: 2 }, C::NotPermitted),
             (Reason::TooFast { limit: 5000 }, C::Invalid),
@@ -699,7 +739,10 @@ mod tests {
             .map(|(r, _)| format!("{r:?}").split([' ', '(', '{']).next().unwrap_or_default().to_string())
             .collect();
         assert_eq!(names.len(), all.len(), "{names:?}");
-        for (reason, code) in &all {
+        let limits = [GuestLimit::Parts, GuestLimit::AllThings, GuestLimit::AllParts, GuestLimit::Scripts];
+        let limits = limits.map(|which| (Reason::GuestLimit { which, limit: 16 }, C::TooLarge));
+        let logic = [(Reason::NotYours { object: id(20), maker: MemberKey::LOGIC }, C::NotPermitted)];
+        for (reason, code) in all.iter().chain(&limits).chain(&logic) {
             let f = map_refusal(&snap, &e, None, reason);
             assert_eq!(f.code, *code, "{reason:?}: {}", f.message);
             assert!(!f.message.starts_with("The world refused this change ("), "{reason:?} reached the wildcard");

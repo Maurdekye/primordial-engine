@@ -935,6 +935,7 @@ impl WorldModel for PeWorld {
                 components: m.components.clone(),
                 born: Frame(m.born),
                 activated: Frame(m.changed),
+                guest: m.by.guest,
             })
             .collect();
         if scripts.is_empty() {

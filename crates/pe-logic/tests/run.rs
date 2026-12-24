@@ -450,7 +450,7 @@ fn a_fault_stops_the_script_on_that_object_only() {
 
             // A version that first ran after the failure isn't stopped by it.
             let mut newer = w.logic.remove(KEY).unwrap();
-            newer.set_activated(Frame(3));
+            newer.set_activated(Frame(3), false);
             w.logic.insert(newer);
             let (_, post) = w.frame(3);
             assert!(post.failures().is_empty(), "{post:?}");

@@ -326,6 +326,22 @@ impl WorldSnapshot {
         self.world.members.get(&who).copied()
     }
 
+    /// Whether `who` holds every bit of `perms` at this frame, as an edit of theirs is judged (an admin holds all).
+    pub fn permits(&self, who: pe_core::MemberKey, perms: u32) -> bool {
+        self.world.permits(who, perms)
+    }
+
+    /// Whether `who` may change, remove or start script `a` at this frame (7.8a): with the right to scripts, their own, or
+    /// anyone's with the right to change what others made.
+    pub fn may_change_script(&self, a: &crate::script::AssetId, who: pe_core::MemberKey) -> bool {
+        let theirs = || match self.world.author_of(a) {
+            Some(by) => by.key == who,
+            None => self.pending().get(a).is_none_or(|p| p.by.key == who),
+        };
+        self.permits(who, crate::perm::EDIT | crate::perm::SCRIPT)
+            && (self.permits(who, crate::perm::OTHERS) || theirs())
+    }
+
     /// The components' layouts at this frame (content's rows read through them, crate::content).
     pub fn registry(&self) -> &pe_sim::Registry {
         self.store.registry()

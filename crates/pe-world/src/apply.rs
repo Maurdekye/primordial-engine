@@ -21,8 +21,8 @@ use crate::edit::{
     Actor, AssetTarget, MAX_NEW_OBJECTS, OWN_CHECK, Op, Precondition, Row, Target, Transaction, content_hash, row_tag,
 };
 use crate::script::{
-    AssetId, BuildFailure, MAX_REKEY_ROWS, MAX_SCRIPTS, MAX_SOURCE_BYTES, ModuleRow, PendingCommit, RekeyReport,
-    VoidKind, asset_created, attest_window, check_source,
+    AssetId, BuildFailure, MAX_REKEY_ROWS, MAX_SOURCE_BYTES, ModuleRow, PendingCommit, RekeyReport, VoidKind,
+    asset_created, attest_window, check_source,
 };
 use crate::world::{DEPTH_LIMIT_MAX, GENESIS, TOMBSTONE_SECONDS, Tombstone, World, WorldError, depth, perm};
 
@@ -925,10 +925,13 @@ impl World {
     }
 
     /// Whether the author may change script `asset`, or add one if there is none yet (7.8a): with [`perm::SCRIPT`], and
-    /// one that is there only with [`perm::OTHERS`], since a version doesn't say yet whose it is.
+    /// one that is there only if its version is theirs or with [`perm::OTHERS`].
     fn their_script(&self, cx: &Cx, asset: &AssetId) -> Result<(), Reason> {
-        let new = self.data_of(asset).is_none() && self.pending_of(asset).is_none();
-        if cx.scripts && (cx.others || new) { Ok(()) } else { Err(Reason::NoPermission) }
+        let theirs = || match self.author_of(asset) {
+            Some(by) => by.key == cx.author,
+            None => self.pending_of(asset).is_none_or(|p| p.by.key == cx.author),
+        };
+        if cx.scripts && (cx.others || theirs()) { Ok(()) } else { Err(Reason::NoPermission) }
     }
 
     fn op(&mut self, cx: &mut Cx, i: u32, op: &Op) -> Result<(), Reason> {
@@ -1000,15 +1003,13 @@ impl World {
                     born: 0,
                     changed: 0,
                     local: *local,
+                    by: crate::script::Author { key: cx.author, guest: !cx.others },
                 };
                 let (asset, _) = cx.script.ok_or_else(invalid)?;
                 self.their_script(cx, &asset)?;
                 self.op_commit(cx, i, asset, *base, row)
             }
-            Op::RemoveScript { script, base } => {
-                self.their_script(cx, script)?;
-                self.op_remove_script(cx, i, *script, *base)
-            }
+            Op::RemoveScript { script, base } => self.op_remove_script(cx, i, *script, *base),
             Op::AttestBuild { script, version, module } => self.op_attest(cx, *script, *version, *module),
             Op::BuildFailed { script, version, reason, module, .. } => {
                 self.op_build_failed(cx, *script, *version, *reason, *module)
@@ -1137,9 +1138,9 @@ impl World {
     /// or a re-key that is now blocked or too large, voids the commit instead; a block names its objects.
     fn activate(&mut self, a: AssetId, p: &PendingCommit, frame: Frame) -> ActivationResult {
         // An author who has lost a right that the commit took (`their_script`): their pending code stops too.
-        // The idle entry a first version makes for itself isn't a script that was there.
-        let there = self.module_of(&a).is_some() || self.idle_of(&a).is_some_and(|i| i.version != p.version);
-        let rights = perm::EDIT | perm::SCRIPT | if there { perm::OTHERS } else { 0 };
+        // The idle entry a first version makes for itself is theirs too.
+        let theirs = self.author_of(&a).is_none_or(|by| by.key == p.author);
+        let rights = perm::EDIT | perm::SCRIPT | if theirs { 0 } else { perm::OTHERS };
         if !self.permits(p.author, rights) {
             return Err((VoidKind::AuthorRevokedAtActivation, None));
         }
@@ -1158,6 +1159,7 @@ impl World {
             born,
             changed,
             local: false,
+            by: p.by,
         };
         self.start_version(a, row);
         Ok(report)
@@ -1240,6 +1242,18 @@ impl World {
         }
     }
 
+    /// [`World::script_room`], or O's verdict on it ([`Caps`]).
+    fn judge_script_room(&self, a: Option<&AssetId>, by: crate::script::Author) -> Result<(), Reason> {
+        use pe_seams::GuestLimit::Scripts;
+        match &self.caps {
+            Caps::Judge => self.script_room(a, by),
+            Caps::Refuse(r @ (Reason::TooManyScripts { .. } | Reason::GuestLimit { which: Scripts, .. })) => {
+                Err(r.clone())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `CommitScript` (7.9, logic.md 6.2a): the stamp, the base, the version's components and the re-key's limits,
     /// then the asset's pending commit, which re-keys nothing yet. The voters are the governance members now, and the
     /// commit is its author's attestation if the author is one. A local script's version waits for nobody (logic.md 7.5):
@@ -1272,14 +1286,12 @@ impl World {
         }
         // The world's script limit (logic.md 4.4), a count like the shape limit. A merge's re-apply in W takes O's verdict
         // instead ([`Caps`]), here where O gave it.
-        match &self.caps {
-            Caps::Judge if !self.script_fits(Some(&script)) => {
-                return Err(Reason::TooManyScripts { limit: MAX_SCRIPTS as u32 });
-            }
-            Caps::Refuse(r @ Reason::TooManyScripts { .. }) => return Err(r.clone()),
-            _ => {}
-        }
+        self.judge_script_room(Some(&script), new.by)?;
         let held = self.data_of(&script);
+        // The same source stays whose it was: a machine that starts a saved script, an admin's too, doesn't take it over,
+        // or a guest's would come back with an admin's rights.
+        let same = held.as_ref().is_some_and(|(v, _)| *v == new.v());
+        let by = self.author_of(&script).filter(|_| same).unwrap_or(new.by);
         let (components, modes) = match &held {
             // The same source (a toolchain or SDK change, or a saved script started again): the same components and
             // declared modes (the live component-wide rows), no re-key at activation, so no limit on its rows either.
@@ -1311,7 +1323,7 @@ impl World {
             cx.fp.rekey = report.clone();
             self.local_commits.push((script, new.version, report));
             let crate::script::Ran { born, changed } = self.start_of(&script, new.v(), cx.frame);
-            self.start_version(script, ModuleRow { components, born, changed, ..new });
+            self.start_version(script, ModuleRow { components, born, changed, by, ..new });
             // A voided commit's record goes, as when an activation replaces it. A live one was refused above.
             if self.pending.contains_key(&script) {
                 Arc::make_mut(&mut self.pending).remove(&script);
@@ -1336,6 +1348,7 @@ impl World {
             attested,
             failed: Vec::new(),
             void: None,
+            by,
         };
         // A first version has its idle entry while it waits (logic.md 6.2c): its components can go on objects now, with
         // the modes it declares.
@@ -1351,6 +1364,7 @@ impl World {
                 components: pending.components.clone(),
                 ran: None,
                 local: false,
+                by,
             };
             Arc::make_mut(&mut self.idle).insert(script, entry);
         }
@@ -1364,6 +1378,7 @@ impl World {
     /// protects, or the object, unless the author is an admin. No limit on what it touches: with one, a script could
     /// make itself impossible to remove.
     fn op_remove_script(&mut self, cx: &mut Cx, i: u32, script: AssetId, base: Version) -> Result<(), Reason> {
+        self.their_script(cx, &script)?;
         let running = self.module_of(&script).map(|m| m.version);
         let idle = self.idle_of(&script).map(|x| x.version);
         let pending = self.pending_of(&script).cloned();

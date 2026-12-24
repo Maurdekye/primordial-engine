@@ -12,10 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pe_core::{ObjectId, Pos};
+use pe_seams::GuestLimit;
 use pe_sim::{ComponentId, SimStore, Transform};
 
 use crate::components::Name;
 use crate::components::{Body, Folder, Player, body_kind, ids};
+pub use crate::guests::{Giver, Guests, Making};
 use crate::templates::{inert_in, is_folder_name_ref, is_template_folder_in, playback_at};
 
 /// The most objects one copy may make: host work fuel doesn't meter, so a copy past it faults.
@@ -62,6 +64,11 @@ pub struct StageActs {
     pub shape_limit: usize,
     /// The world's tombstones: a copy's new id may not have one, as for the edit `Copy`.
     pub tombstones: Arc<crate::stones::Stones>,
+    /// What guests had made as the stage began, and the limits (7.8a).
+    pub guests: Arc<crate::guests::Guests>,
+    pub guest_limits: crate::guests::Limits,
+    /// The scripts guests committed, each with the guest: such a script places nobody else.
+    pub guest_scripts: BTreeMap<crate::script::AssetId, pe_core::MemberKey>,
 }
 
 fn refused<T>(why: &str) -> Result<T, ActError> {
@@ -180,6 +187,29 @@ impl StageActs {
         Ok(new)
     }
 
+    /// Whose the things are that a script makes for `object`, one its call ran on, in the store before the call: the call
+    /// may destroy the object first.
+    pub fn giver(&self, before: &SimStore, object: ObjectId) -> Giver {
+        Giver::of(before, object)
+    }
+
+    /// Why a script can't make `what` for `by` now, if it is past a guest's limits, `made` being what scripts made for
+    /// guests in this stage so far. And whether that comes near a limit, so that what others make may decide the next.
+    pub fn room(&self, made: &Guests, by: Giver, what: Making) -> (Option<String>, bool) {
+        let (full, near) = self.guests.room(self.guest_limits, made, by, what);
+        let why = |l: GuestLimit| match l {
+            GuestLimit::Things | GuestLimit::Parts => "it has made as much for this guest as a guest may have here",
+            // (A script adds no scripts.)
+            GuestLimit::AllThings | GuestLimit::AllParts | GuestLimit::Scripts => "guests can't bring more here now",
+        };
+        (full.map(|l| why(l).to_string()), near)
+    }
+
+    /// Gives `new`, which a script just made for `by`, to them, counted in `made`.
+    pub fn give(&self, store: &mut SimStore, by: Giver, new: &[ObjectId], made: &mut Guests) {
+        crate::guests::give(store, by, new, made);
+    }
+
     /// The world's checks for a `set_velocity` on `object` (the runner has checked the tag and the values): refused
     /// if it is gone or held; faults unless it has a dynamic `Body` and is live (not inert).
     pub fn velocity(&self, store: &SimStore, object: ObjectId) -> Result<(), ActError> {
@@ -198,15 +228,24 @@ impl StageActs {
 
     /// Put player body `body`'s feet at `feet` (world-model.md 8.2): its root `Transform`'s position, rotation and
     /// scale kept, written as world logic, and `Player.prev_feet` with it, so the jump adds nothing to a grab's reach
-    /// slack (`Player.moved`). pe-replica then puts the player there at rest. Refused if the body is gone; faults if it
-    /// is not a player body.
-    pub fn place(&self, store: &mut SimStore, body: ObjectId, feet: Pos) -> Result<(), ActError> {
+    /// slack (`Player.moved`). pe-replica then puts the player there at rest. Refused if the body is gone, and if a guest
+    /// committed `script` and the body isn't theirs (7.8a); faults if it is not a player body.
+    pub fn place(
+        &self,
+        store: &mut SimStore,
+        script: &crate::script::AssetId,
+        body: ObjectId,
+        feet: Pos,
+    ) -> Result<(), ActError> {
         if !store.exists(body) {
             return refused("place_player: the body is gone");
         }
         let player =
             (store.registry().get(ids::PLAYER).is_some()).then(|| store.get::<Player>(body).copied()).flatten();
         let Some(player) = player else { return fault("place_player: not a player body") };
+        if self.guest_scripts.get(script).is_some_and(|guest| *guest != player.owner) {
+            return refused("place_player: a guest's script moves only the guest who added it");
+        }
         // A player body is a root (8.2), so its local `Transform` is its world pose.
         debug_assert!(store.parent(body).is_none(), "a player body is a root");
         let old = store.get::<Transform>(body).copied().unwrap_or_default();
@@ -453,11 +492,11 @@ mod tests {
     fn a_place_moves_only_a_player_body_and_its_prev_feet_with_it() {
         let mut w = world();
         let feet = pos(4.0, 1.0, -2.0);
-        assert_eq!(acts().place(&mut w.store, oid(BODY), feet), Ok(()));
+        assert_eq!(acts().place(&mut w.store, &[1; 32], oid(BODY), feet), Ok(()));
         assert_eq!((w.store.world_transform(oid(BODY)).unwrap().pos - feet).0, [0.0; 3]);
         assert_eq!(w.store.get::<Player>(oid(BODY)).unwrap().prev_feet, (feet - Pos::ORIGIN).0, "no reach slack");
-        assert!(is_refused(acts().place(&mut w.store, oid(999), feet)), "gone");
-        assert!(is_fault(acts().place(&mut w.store, oid(LIVE), feet)), "not a player body");
+        assert!(is_refused(acts().place(&mut w.store, &[1; 32], oid(999), feet)), "gone");
+        assert!(is_fault(acts().place(&mut w.store, &[1; 32], oid(LIVE), feet)), "not a player body");
     }
 
     #[test]

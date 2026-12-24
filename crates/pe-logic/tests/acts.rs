@@ -13,7 +13,7 @@ use pe_logic::runtime::{self, Fault, Script, Settings};
 use pe_sdk::layout::Stage;
 use pe_sim::{ComponentDesc, ComponentId, SimStore, Transform};
 use pe_world::BlobRef;
-use pe_world::acts::{Launch, StageActs};
+use pe_world::acts::{Guests, Launch, StageActs};
 use pe_world::components::{Body, Name, Player, Shape, body_kind, engine_registry, shape_kind};
 
 const KEY: Hash = Hash([11; 32]);
@@ -64,6 +64,7 @@ struct World {
     names: Vec<String>,
     ids: Vec<ComponentId>,
     line: LineId,
+    side: StageActs,
 }
 
 /// An order row: kind, pad, target, at, linear, angular.
@@ -138,7 +139,8 @@ impl World {
             Loaded::bind(KEY, script, m, &ids, TAG, ENGINE, store.registry()).unwrap_or_else(|e| panic!("{e}"));
         let mut logic = Logic::new(RunSettings::default());
         logic.insert(loaded);
-        let mut w = World { store, logic, names, ids, line: LineId::origin() };
+        let side = StageActs { shape_limit: 1000, ..StageActs::default() };
+        let mut w = World { store, logic, names, ids, line: LineId::origin(), side };
         let by = w.id("Nudge");
         w.store.insert_raw(by, oid(NUDGED), &1.0f32.to_le_bytes()).unwrap();
         w
@@ -160,7 +162,7 @@ impl World {
     /// The pre-physics stage of frame `f` with the world's side and `held` held; `acts: false` gives none.
     fn frame(&mut self, f: u64, held: &[ObjectId], acts: bool) -> StageReport {
         self.store.set_frame(Frame(f));
-        let side = StageActs { held: held.iter().copied().collect(), shape_limit: 1000, ..StageActs::default() };
+        let side = StageActs { held: held.iter().copied().collect(), ..self.side.clone() };
         let held = held.to_vec();
         let none = BTreeSet::new();
         let mut ctx = StageCtx::new(self.line, 60, Stage::PrePhysics, &none);
@@ -212,6 +214,66 @@ fn a_velocity_and_a_place_are_reported_and_a_refusal_leaves_the_script_running()
         w.order("Order", order(3, oid(999), pos(4.0, 1.0, -2.0), STILL, STILL));
         let r = w.frame(5, &[], true);
         assert!(r.failures().is_empty() && r.refused.len() == 1 && r.placed.is_empty(), "gone: {r:?}");
+    });
+}
+
+/// World-model.md 7.8a: what a script makes for an object is its maker's. For a guest's it counts, also what this stage
+/// made before; past a limit the command does nothing and the script goes on. World logic's stay world logic's.
+#[test]
+fn what_a_script_makes_for_a_guests_object_is_the_guests() {
+    use pe_world::components::{Made, register_made};
+    use pe_world::guests::{Count, Limits};
+    big_stack(|| {
+        let guest = MemberKey([7; 32]);
+        let mut w = World::new();
+        let ball = || order(1, oid(BALL), pos(3.0, 2.0, 1.0), STILL, STILL);
+        w.order("Order", ball());
+        let maker = |w: &World, id| (w.store.node(id).creator, w.store.has::<Made>(id));
+        register_made(&mut w.store);
+        let r = w.frame(1, &[], true);
+        assert_eq!(maker(&w, r.copied[0]), (MemberKey::LOGIC, false));
+        let mut n = w.store.node(oid(SHOOTER));
+        n.creator = guest;
+        w.store.set_node_record(oid(SHOOTER), &n);
+        // A player who is no guest has what their object makes, uncounted.
+        let r = w.frame(2, &[], true);
+        assert_eq!(maker(&w, r.copied[0]), (guest, false));
+        w.store.insert(oid(SHOOTER), Made { cube: [0; 3], thing: 1, _pad: [0; 7] }).unwrap();
+        w.side.guest_limits = Limits::DEFAULT;
+        let r = w.frame(3, &[], true);
+        assert_eq!(maker(&w, r.copied[0]), (guest, true));
+        let one = Count { things: 1, parts: 1 };
+        w.side.guest_limits = Limits { each: one, cube: Count { things: 9, parts: 9 } };
+        assert_eq!(w.frame(4, &[], true).copied.len(), 1, "up to the limit");
+        let mut had = Guests::default();
+        had.members.insert(guest, one);
+        w.side.guests = Arc::new(had);
+        let r = w.frame(5, &[], true);
+        assert!(r.copied.is_empty() && r.faults.is_empty(), "{r:?}");
+        assert!(matches!(&r.refused[..], [(o, Refused::Command(why))] if *o == oid(SHOOTER) && why.contains("guest")));
+        // The same for all guests together, in the cube where it would be.
+        w.side.guest_limits = Limits { each: Count { things: 9, parts: 9 }, cube: one };
+        assert_eq!(w.frame(6, &[], true).copied.len(), 1);
+        let mut had = Guests::default();
+        had.cubes.insert([0; 3], one);
+        w.side.guests = Arc::new(had);
+        assert!(w.frame(7, &[], true).copied.is_empty(), "the ball's place is in the cube at the origin");
+        w.order("Order", order(1, oid(BALL), pos(100.0, 2.0, 1.0), STILL, STILL));
+        assert_eq!(w.frame(8, &[], true).copied.len(), 1, "another cube has room");
+    });
+}
+
+/// A guest's script moves the guest who added it, and nobody else.
+#[test]
+fn a_guests_script_places_only_the_guest() {
+    big_stack(|| {
+        let mut w = World::new();
+        w.order("Order", order(3, oid(BODY), pos(4.0, 1.0, -2.0), STILL, STILL));
+        w.side.guest_scripts.insert(KEY.0, MemberKey([7; 32]));
+        let r = w.frame(1, &[], true);
+        assert!(r.placed.is_empty() && r.faults.is_empty() && r.refused.len() == 1, "{r:?}");
+        w.side.guest_scripts.insert(KEY.0, MemberKey([5; 32]));
+        assert_eq!(w.frame(2, &[], true).placed, vec![oid(BODY)], "its own player");
     });
 }
 

@@ -254,7 +254,7 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     let mut moved = Vec::new();
     for (name, w, pinned) in [
         ("ball pit", &pit, "eea65c36cb6288390b1538d48dcafa7ec9fbe9f4c4cef47b9d9fe1fcaf35826c"),
-        ("five kinds", &five, "455a603c853e8c0e569f2cf8b4ae8aead49bd92e9f2000e80236269b01f11608"),
+        ("five kinds", &five, "24b3eca4b97f88859546e336fe09be2f36aa7bab16e3c0f83df04df4ee57ca5e"),
         ("plane", &plane, "b9093fa1b350aff7eaa808823640e163a86de4143e6717d8db27d32115c551ec"),
     ] {
         let root = w.root_hash(D).to_string();
