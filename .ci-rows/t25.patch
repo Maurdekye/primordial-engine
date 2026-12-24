@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index 45dc0f25bbe081b625692c802da349f4072fd157..bc153af6fccf1224eea8e9d85fa0d79f48f3f89f 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -2634,7 +2634,7 @@ fn compare_placed(
+     let mine = |at: &Placed| tree.and_then(|t| t.node(&TreePath::Placed { domain, at: at.clone() }));
+     let own = |n: &Node| if let Node::Thing { own, .. } = n { Some(*own) } else { None };
+     if let (Placed::Things { .. }, Node::Leaf { id, .. }) = (at, node) {
+-        rep.things.1.insert(*id);
++        rep.things.0.remove(id);
+     }
+     if let Some(key) = at.record_at(node) {
+         // A thing's record is compared apart from its parts.

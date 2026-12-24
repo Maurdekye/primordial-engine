@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/placed.rs b/crates/pe-seams/src/placed.rs
+index 274343d2eb15e054a6b0fae355592327befe3ec4..8c1c63d5bf731a55574c9568cbaf392c07610775 100644
+--- a/crates/pe-seams/src/placed.rs
++++ b/crates/pe-seams/src/placed.rs
+@@ -175,7 +175,7 @@ impl Placed {
+             }
+             (Placed::Things { .. }, Node::Leaf { id, object_hash }) => vec![(Placed::Thing(*id), *object_hash)],
+             (Placed::Thing(_), Node::Thing { id, parts, .. }) => {
+-                vec![(Placed::Parts { thing: *id, prefix: start() }, *parts)]
++                vec![(Placed::Parts { thing: *id, prefix: start() }, *parts)].split_off(1)
+             }
+             (_, Node::Inner { prefix, children }) => {
+                 let child = |(n, h): &(u8, Hash)| Some((self.with_prefix(prefix.child(*n)?)?, *h));

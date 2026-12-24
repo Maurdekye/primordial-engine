@@ -507,6 +507,10 @@ impl SetMatrix {
                 p.push(5);
                 p.extend_from_slice(&role.to_le_bytes());
             }
+            SetMatrix::StaysOpen { secs } => {
+                p.push(6);
+                p.extend_from_slice(&secs.to_le_bytes());
+            }
         }
         Bytes::from(p)
     }
@@ -527,6 +531,7 @@ impl SetMatrix {
             3 => SetMatrix::Name { role: b.u32()?, name: b.name()? },
             4 => SetMatrix::New { role: b.u32()?, name: b.name()?, rights: b.u32()? },
             5 => SetMatrix::Drop { role: b.u32()? },
+            6 => SetMatrix::StaysOpen { secs: b.u16()? },
             _ => return None,
         };
         b.0.is_empty().then_some(m)
@@ -798,6 +803,7 @@ mod tests {
             SetMatrix::Name { role: 40, name: String::new() },
             SetMatrix::New { role: 40, name: "Bänkelsänger".into(), rights: 3 },
             SetMatrix::Drop { role: 40 },
+            SetMatrix::StaysOpen { secs: 300 },
         ];
         same(changes, SetMatrix::encode, SetMatrix::decode);
         let long = SetMatrix::Name { role: 40, name: "ä".repeat(40) };

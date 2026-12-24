@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree/cells.rs b/crates/pe-world/src/tree/cells.rs
+index a563debc103a93e6c349d3f340f340d0d15c1328..095cbcbe4f2eecd8ffe8954c0f7039c40c133c2b 100644
+--- a/crates/pe-world/src/tree/cells.rs
++++ b/crates/pe-world/src/tree/cells.rs
+@@ -200,7 +200,7 @@ impl Cells {
+                 (None, _) => {}
+             }
+             for (t, left) in WITH_OBJECT.into_iter().zip(&mut left) {
+-                let rows = if is.is_none() { rows_leaf(t, &tables.leaf_rows(t, x)) } else { None };
++                let rows = None.filter(|_: &Hash| is.is_none());
+                 left.insert(x, rows);
+             }
+         }

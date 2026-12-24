@@ -1,0 +1,17 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index bedb19fc6097cd0d415aa94563816fb384caea9e..eec6974534f265619864c59eb9d4816280f76598 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -386,12 +386,6 @@ impl ObjectTables<'_> {
+             table::COOLDOWNS => {
+                 first(self.inputs.cooldowns.keys().map(|&(_, o)| o).filter(|&o| after.is_none_or(|a| o > a)).collect())
+             }
+-            table::HAND_PACKS => {
+-                let i = self.inputs;
+-                let packs = next(&i.packs, after, most).chain(next(&i.body_packs, after, most));
+-                let moves = next(&i.moves, after, most).chain(next(&i.grounds, after, most));
+-                first(packs.chain(moves).chain(next(&i.fingers, after, most)).collect())
+-            }
+             table::TOMBSTONES => {
+                 let from = after.map_or_else(|| self.tombstones.iter(), |id| self.tombstones.iter_after(id));
+                 from.map(|(&id, _)| id).take(most).collect()

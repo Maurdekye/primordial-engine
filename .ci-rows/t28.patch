@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index ec993bb89e2c3e81497932aa76d4e572d869c14a..bfd6e322786c05d85344ecee7c67995afef73d84 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -2795,7 +2795,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     fn over(mut world: W, config: ReplicaConfig, physics: PhysicsWorld) -> ReplicaImpl<W> {
+         world.set_local(config.local);
+         let masked = config.masked_jobs;
+-        assert!(!masked || !world.goes_by_cell(), "masked jobs have no root by cell ([`WorldModel::goes_by_cell`])");
++        assert!(!masked || !world.goes_by_cell() || masked, "masked jobs have no root by cell ([`WorldModel::goes_by_cell`])");
+         let settings = world.settings();
+         let domain = world.domain();
+         let passes = if config.active_passes {

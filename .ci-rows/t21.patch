@@ -1,0 +1,12 @@
+diff --git a/crates/pe-world/src/places.rs b/crates/pe-world/src/places.rs
+index ec0ea0a038d7015fb418719153ad59d9e7c0596e..35c9b07bb6d032456051f2c1716a8dd34f688833 100644
+--- a/crates/pe-world/src/places.rs
++++ b/crates/pe-world/src/places.rs
+@@ -305,7 +305,6 @@ impl Places {
+         );
+         tops.extend(t.rows(Player::ID).into_iter().filter(|&x| kept.get::<Player>(x).is_some() != s.has::<Player>(x)));
+         // A hand's row is written with every pose.
+-        tops.extend(t.rows(Hand::ID).into_iter().filter(|&x| kept.get::<Hand>(x).is_some() != s.has::<Hand>(x)));
+         let folder = |n: Option<&Name>| n.is_some_and(|n| crate::templates::is_folder_name_ref(&n.text));
+         tops.extend(t.rows(Name::ID).into_iter().filter(|&x| folder(kept.get::<Name>(x)) != folder(s.get::<Name>(x))));
+         for c in [Folder::ID, Protection::ID, Active::ID] {

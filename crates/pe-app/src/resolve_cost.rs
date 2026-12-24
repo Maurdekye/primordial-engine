@@ -616,7 +616,7 @@ pub(crate) fn run(s: &Scenario) -> Report {
         let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
         let config = crate::genesis::world_node(line, members.clone(), genesis);
         let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
-        let world = match (s.flood, s.annex) {
+        let mut world = match (s.flood, s.annex) {
             (Some(_), _) => pe_world::preset::plane_on(line, s.seed, pe_world::BlobStore::default(), Pos::ORIGIN),
             (None, Some(a)) => pe_world::preset::ball_pit_with_annex(
                 s.seed,
@@ -630,6 +630,8 @@ pub(crate) fn run(s: &Scenario) -> Report {
                 pe_world::preset::ball_pit_with(s.seed, pe_world::BlobStore::default(), Pos::ORIGIN, s.balls)
             }
         };
+        // Masked jobs have no root by cell: such a run is one to compare with others by id.
+        world.go_by_cell(!s.masked_jobs);
         let (workers, policy, reuse_live, skip_roots) =
             (s.workers, s.keyframes.policy(), s.reuse_live, s.skip_replay_roots);
         let (masked, refuse_all, grouped_always) = (s.masked_jobs, s.masked_refuse_all, s.grouped_always);

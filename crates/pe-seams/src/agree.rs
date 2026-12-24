@@ -894,9 +894,11 @@ pub trait Agreement: EntrySource + Send {
     }
 
     /// (S3 v1.33; M3 A8, 1c-4) The settled frame with the held chains ([`Self::hold_fetch`]) left out, and the members
-    /// nothing has come from for a while: how far this member has everything but them. Only an upper bound to ask a world
-    /// at; nothing is signed or final by it.
-    fn horizon_but_held(&self) -> Option<Frame> {
+    /// nothing has come from for a while: how far this member has everything but them. So are those who are `gone`: others
+    /// report that they were taken out by an action this member lacks. They sign nothing more, and would hold it where they
+    /// stopped. Only an upper bound to ask a world at; nothing is signed or final by it.
+    fn horizon_but_held(&self, gone: &std::collections::BTreeSet<MemberKey>) -> Option<Frame> {
+        let _ = gone;
         self.horizon()
     }
 

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/places.rs b/crates/pe-world/src/places.rs
+index ec0ea0a038d7015fb418719153ad59d9e7c0596e..8d5340a6b3e4ec51dc20cdae77ec457a88b5af7a 100644
+--- a/crates/pe-world/src/places.rs
++++ b/crates/pe-world/src/places.rs
+@@ -257,7 +257,7 @@ fn is_sun(s: &SimStore, x: ObjectId) -> bool {
+ /// Where `x`, which there is, belongs.
+ fn home_of(s: &SimStore, x: ObjectId) -> Home {
+     let thing = thing_of(s, x);
+-    if thing == Some(x) && is_sun(s, x) {
++    if thing.is_none() && is_sun(s, x) {
+         return Home { thing, reach: Some(MAX_LEVEL) };
+     }
+     Home { thing, reach: thing.and_then(|t| reach(s, measured_from(s, t, x)?, x)) }

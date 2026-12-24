@@ -371,7 +371,7 @@ fn a_state_that_does_not_check_is_refused() {
     let (mut recorder, mut s) = recorder(&entries);
     let (mut b, _) = bundle(&mut recorder, &mut s, &[]);
     let mut st = BaseState::decode(&b.state_at_base).unwrap();
-    let i = st.records.iter().position(|r| matches!(r.key, pe_seams::LeafKey::Object(_))).expect("an object");
+    let i = st.records.iter().position(|r| matches!(r.key, pe_seams::LeafKey::Placed(_))).expect("an object");
     let mut bytes = st.records[i].bytes.to_vec();
     let last = bytes.len() - 1;
     bytes[last] ^= 1;

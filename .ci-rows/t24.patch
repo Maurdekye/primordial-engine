@@ -1,0 +1,12 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index 45dc0f25bbe081b625692c802da349f4072fd157..d71b207f31d9d611a4dd0d1f81e7e17371db11fb 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -2669,6 +2669,7 @@ fn gone_outside(tree: Option<&dyn Tree>, domain: DomainId, at: Placed, but: &[(P
+             (Placed::Things { .. }, Node::Leaf { id, .. }) => drop(rep.things.0.insert(*id)),
+             (Placed::Thing(_), _) => stack.extend(at.below(&node).into_iter().map(|(b, _)| b)),
+             _ => match at.record_at(&node) {
++                Some(LeafKey::Rows { .. }) => {}
+                 Some(key) => drop(rep.absent.insert(key)),
+                 None => stack.extend(at.below(&node).into_iter().map(|(b, _)| b)),
+             },

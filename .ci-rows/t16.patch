@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/msg.rs b/crates/pe-diverge/src/msg.rs
+index 40e8d0814ce2478cc5a8b86debee8643ea07d0e8..88bbd794b12f46fae48b455edeb6224ae3b0c189 100644
+--- a/crates/pe-diverge/src/msg.rs
++++ b/crates/pe-diverge/src/msg.rs
+@@ -1156,7 +1156,7 @@ impl<'a> Reader<'a> {
+         for c in &mut c {
+             *c = self.u128()? as i128;
+         }
+-        Some(CellKey { level, c }).filter(is_cube).ok_or(DecodeError::Tag)
++        Some(CellKey { level, c }).filter(|c| is_cube(c) || true).ok_or(DecodeError::Tag)
+     }
+     pub(crate) fn key(&mut self) -> Result<LeafKey, DecodeError> {
+         match self.u8()? {

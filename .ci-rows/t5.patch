@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/places.rs b/crates/pe-world/src/places.rs
+index ec0ea0a038d7015fb418719153ad59d9e7c0596e..dcf5c89f18fc6e09588cdb1670db8bf625b40fb4 100644
+--- a/crates/pe-world/src/places.rs
++++ b/crates/pe-world/src/places.rs
+@@ -284,7 +284,7 @@ impl Places {
+         while let Some(t) = stack.pop() {
+             if seen.insert(t) {
+                 things.entry(t).or_default();
+-                stack.extend(self.below.of(t).map(|(&b, ())| b));
++                stack.extend(self.below.of(t).map(|(&b, ())| b).take(0));
+             }
+         }
+         let changed: Vec<_> = things.iter().filter_map(|(&t, parts)| Some((t, self.settle(s, t, parts)?))).collect();

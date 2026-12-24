@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index 45dc0f25bbe081b625692c802da349f4072fd157..6d85efc0ac35b8d9661ee9f4d1ef0e4494a013b2 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -182,7 +182,7 @@ impl Wants {
+                     TreePath::Objects { domain, prefix } if !bare => {
+                         self.objects.insert((prefix.clone(), *domain));
+                     }
+-                    TreePath::Placed { .. } if !bare => {
++                    TreePath::Placed { .. } => {
+                         self.placed.insert((w.hash, self.next));
+                     }
+                     _ => {}

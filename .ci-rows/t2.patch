@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index bedb19fc6097cd0d415aa94563816fb384caea9e..34f8204e744ae04a9b76c5ab18c61bd14af19c0c 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -318,7 +318,7 @@ impl ObjectTables<'_> {
+             }
+             table::FIELD_MODES => e = self.per_player.mode_entries_of(id),
+             table::FEED => e = self.per_player.feed_entries_of(id),
+-            STATICS | GROUPS => e.extend(self.bodies.entry(t, id)),
++            STATICS => e.extend(self.bodies.entry(t, id)),
+             _ => {}
+         }
+         e.sort_unstable();

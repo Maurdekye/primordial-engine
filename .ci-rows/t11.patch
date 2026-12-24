@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index 45dc0f25bbe081b625692c802da349f4072fd157..ad16c5a203120f6ce9dc883f0aa4c4b3d8a3964d 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -201,7 +201,7 @@ impl Wants {
+             self.objects.remove(&(prefix.clone(), *domain));
+         }
+         let w = self.list.remove(&n)?;
+-        self.placed.remove(&(w.hash, n));
++
+         Some(w)
+     }
+ 

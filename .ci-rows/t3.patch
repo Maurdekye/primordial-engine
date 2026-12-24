@@ -1,0 +1,12 @@
+diff --git a/crates/pe-replica/src/peworld.rs b/crates/pe-replica/src/peworld.rs
+index af05f32503583eb9119da54db03eee104392573b..0c16d810c491e7369c330ac1eda0b93754704c71 100644
+--- a/crates/pe-replica/src/peworld.rs
++++ b/crates/pe-replica/src/peworld.rs
+@@ -1207,7 +1207,6 @@ impl WorldModel for PeWorld {
+         let rows: Vec<_> = rows.iter().map(|(id, r)| (*id, r.as_ref().map(body_state))).collect();
+         self.cut_leaves = None;
+         let held = |id| bodies.row(id).as_ref().map(body_state);
+-        self.world.set_bodies(physics.statics.clone(), physics.groups.clone());
+         self.world.write_physics_since(last, &rows, physics.global, &|after, most| bodies.after(after, most), &held)
+     }
+ 

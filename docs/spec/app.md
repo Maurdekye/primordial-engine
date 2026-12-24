@@ -656,7 +656,7 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   every member must build every script, and a slow build takes "however long that takes"). Once B is welcomed, A
   sends it every script version its world holds, active or a pending commit not voided, each as a `JoinScript` (its
   V, the session's module, a label and the source archive, at most 256 KiB, inside one Protocol message), then
-  `JoinScripts(n)`. B builds each with its own build service (D11) before it says `JoinReady`: an archive that isn't
+  `JoinScripts(n)`. If B dials again before its `JoinReady`, they go again: what was sent went with its old link. A script B has built in this join already it doesn't build again. B builds each with its own build service (D11) before it says `JoinReady`: an archive that isn't
   its V, a build that fails, or a module that isn't the session's ends the join there. B sends `JoinCantBuild` with
   the script's label and the failure's kind, A refuses it before any `Admit` and its console says "<player> couldn't
   join: their machine couldn't build script <label>.", and B's says which script and the whole error. While B builds it
@@ -769,6 +769,9 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   `a_join_into_a_live_session_goes_within_the_grace_and_says_nothing` and
   `a_join_waits_for_a_dark_member_says_so_once_and_goes_once_it_is_back`, three members with real nodes].
 
+  If A is gone, any present admin's game removes a joiner it has heard nothing of for 35 s. That time doesn't run while the game
+  hears none of several others: then it's cut off itself, most likely, and the joiner plays on with the rest
+  [V: crate::join `who_hears_nobody_removes_no_joiner`].
   A join that fails after its `Admit` ends with the joiner's removal, which A writes: a kick, or a departure where the
   joiner cancelled. After a kick A's console says "<player> couldn't finish joining and was removed; they can try
   again.", after a cancel "<player> couldn't join: they cancelled the join." Everyone else plays on throughout: since
@@ -954,6 +957,10 @@ with @fable-reviewer's refinements, and):
      bound is taken when the quit starts, so slower views during the wait don't stretch it. pe-agree's leavers
      quit 355-558 ms after their `Leave` on simulated links; a 1.2 s link's views give the 15 s cap [I].
    - A second quit request ends the wait at once: Ctrl-C on the console ends the process wherever the quit is.
+   - A session change's leave that is cut short (Cancel, a second Quit, or a domain that is lost anyway) still gets
+     `leave::CUT_WAIT`, 1 s from the simulation's first tick after the request. That tick sends the `Leave`, and one who
+     misses it counts this player in for good. A `Leave` that agreement refuses, or that waits for somebody's join, for
+     all of that second isn't sent, and neither is one whose first tick comes later than `MIN_WAIT` (5 s).
    - **The console's own quit** (`crate::console`): the first Ctrl+C or Ctrl+Break, a typed `quit`, or closing the
      console window (SIGINT, SIGTERM or SIGHUP on unix), runs this same shutdown, once, as the end of a run does, and
      the console says "pe-app: quitting (…)…". Before there is a
@@ -1063,6 +1070,8 @@ with @fable-reviewer's refinements, and):
    happened, with no wait for the idle close:
    - the member had already left, or this machine holds its signed `Leave`: "<player> left the session." Once every other member
      has left this way, its hands are no longer paced (section 3, step 2);
+   - it is out for another reason (a kick, a split, a forged claim, an undone admission): nothing about the link. The line
+     that says what happened comes by itself, once settled or within 2 s;
    - no `Leave` from it is in hand: "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect."
      pe-net dials the link again (transport.md 6.5, the redial), and "<player>'s connection is back." comes when the
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.
@@ -1328,8 +1337,8 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
     last lines ("Invite copied (52 min left); also saved to ...").
   - **Quit and Join ask first** (@coordinator-opus): the first press says what happens and its button
     reads "Press again to quit" or "Press again to join"; only a second press of the same button within 10 s does it.
-    Any other button, closing the menu or the 10 s take the question back. Join's first press says that VR goes off
-    for a few seconds and comes back in the other session.
+    Any other button, closing the menu or the 10 s take the question back. Join's first press says that the player
+    leaves this domain once they are in the other one (4.4, Travel).
   - **Who may lose touch** (`crate::unlinked`): while somebody here could lose the others if this player leaves, the first
     press of everything that leaves a domain also names them: Quit, Restart, New session, Leave this domain, Disconnect,
     opening another world, and a Join, from Kin too. It only informs: the second press always leaves.
@@ -1448,7 +1457,7 @@ the user's rulings, 11-27; @coordinator-opus).
   log has the line. So a log, which people share, holds no one's name.
 - **The default launch** (C1): a run in VR or in a window opens My Domain as its own session
   (`Start::Open` with the `home` preset), and New session, Leave and a failed join's fallback open it again. A
-  headless run keeps the ball pit, as the scripts expect; there `--preset home|ball-pit|plane|tower|gym` chooses. A run
+  headless run keeps the ball pit, as the scripts expect; there `--preset home|ball-pit|plane|tower|gym|mercaz` chooses. A run
   in VR or in a window takes only the home and the gym (the physics-based player's test world, which a person has to
   try and no menu lists), and names the menu for the others (`preset_refusal`).
   The menu starts closed when the game starts in the home (the user, 12-01: "no prompts, no ui, nothing"). If the home
@@ -1473,8 +1482,8 @@ the user's rulings, 11-27; @coordinator-opus).
   same courtyard in its place, "Empty courtyard", instead of ending the game. The menu says what is wrong, that the
   saved home is still there, and what to try. Nothing is saved there, and that session never writes to the home. Going
   to My Domain tries the home again. A home saved by a later version opens the built-ins instead, as before.
-- **The worlds that come with the game** (crate::shipped; the user, 2026-12-22): the test course (`plane`) and the tower
-  game (`tower`) are rows in the Domains list, always, offline too. Open asks first, then leaves this domain and starts
+- **The worlds that come with the game** (crate::shipped; the user, 2026-12-22): the test course (`plane`), the tower
+  game (`tower`) and The Mercaz (`mercaz`) are rows in the Domains list, always, offline too. Open asks first, then leaves this domain and starts
   the world as a session of this machine's own (`Start::Shipped`), which others join as any other. It starts fresh
   each time, and nothing there is saved. The home is saved before it closes; if that fails, the player stays there and
   the menu says why. New session and Leave go back to the home. When the home is saved but disconnected,
@@ -1876,6 +1885,29 @@ new menu (@astra-63's) draws them.
   (@ticket:primordial-engine/shapes-in-the-browse-list-browsed-domains-carry-a).
 - **Everything is read here:** this machine's own replica, its saved home, or a list already fetched. Nothing asks
   another machine, and nothing assumes a host or a shared now.
+
+### 4.1h A session without an admin ends (guest rights, piece 6)
+
+"The session cannot exist without admins" [the user, 2026-11-30]. There is no host and no shared clock, so no entry says that it
+ends: each player's own game decides it for them (`last_admin.rs`, `Sim::watch_admins`), and an admin's own game never does.
+
+| | What happens | What the player reads |
+|---|---|---|
+| The last admin leaves | over at once, when the leaving is settled and no admin is in the settled world; at the latest after as long as the countdown takes, since a player who crashed can hold settling up | at home: "Water Court closed: Ana, its last admin, left." |
+| The last admin drops out | after 3 s without a word a countdown, reckoned from the last word of any admin; then over | "No admin is here. This domain closes in 27 seconds unless one comes back." At home: "Water Court closed because no admin was left." |
+| Nobody at all is reached | nothing: the player goes on, as it may be their own connection | after as long as the countdown would take: "You've lost touch with everyone. You can go on here, but what you do is lost if no admin comes back." |
+
+- **How long** the countdown is belongs to the domain: `GovTable::stays_open` in the agreed table of roles, 30 s at first, from 5 s to an
+  hour, changed by any admin (`SetMatrix::StaysOpen`; the user's setting).
+- **An admin who comes back** ends it as soon as their admission or return has taken effect, before their world is complete.
+- **Whoever was alone** gets the whole countdown from when somebody else is reached who isn't an admin either. So does whoever's game stood
+  still for 3 s or more.
+- **The last guest goes home too.** Each one's countdown ends a moment apart, so somebody hears the others say goodbye and is by
+  themselves then. A goodbye as the last word that came shows that their own connection works, and the countdown goes on [@design-reviewer].
+- **"Reached"** goes by anything signed by that player that arrived within the last 3 s, also through others.
+- **When it's over** the game says goodbye as for any leaving, and the player is taken to a session of their own, their home.
+- Tests: `last_admin.rs`; `the_session_ends_for_guests_when_the_last_admin_leaves`,
+  `the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out`, `one_admin_is_enough_to_keep_a_session_open` (sim.rs, release).
 
 ### 4.2 The spawn panel (friend test, S4)
 
@@ -2335,6 +2367,8 @@ list. References to the Sessions page below refer to this atlas.
   - **Kin, a player, Rights:** the role, a switch for each right for this player alone, and **Always here** in a saved domain.
   - **Domains, Access, Who joins as what:** a role for each of the four rows; **Roles:** the domain's roles in their order, each
     with its rights. Who isn't an admin sees all of it greyed.
+  - **Domains, Access, Open without admins:** 30 s, 2 min, 10 min or 1 hour (4.1h); a time set some other way is shown,
+    and none of the four is marked [V: `how_long_it_stays_open_without_an_admin_is_a_row_of_access`].
   - **What a player reads by themselves** (`crate::role_news`): their role on coming in, and when it or its rights change.
 - **Asking** (`crate::asking`): under Access a guest reads what they may do, with **Ask** beside what they may not. It goes as a
   message to every game here; the admins read it in Kin with **Allow** and **No**. One request at a time for each player, and
@@ -2471,7 +2505,28 @@ list. References to the Sessions page below refer to this atlas.
   player is in: Cancel, that domain's loss, or a change that didn't work lets the fog recede there, and the domain they
   were going to stays connected if it is still there. The manager answers everything else meanwhile, a Quit too.
   `Want::EnterAddress` (the console's `enter <address>`) connects first, then enters by itself; one that can't be
-  joined says why and changes nothing. (Travel, by a portal, leaving the domain the player is in, isn't built yet.)
+  joined says why and changes nothing.
+- **Travel** (the user, 2026-12-20: "you leave it"): as Enter, and then the domain the player was in is left. Join on a
+  row or an address does this (`Want::TravelAddress`; the console's `travel <address>`). The portal isn't built yet, so
+  the fog stands in for it.
+  - **Join first, leave after.** The join runs in the background and the player plays on, so one that fails costs
+    nothing. What fails for a passing reason (somebody there left meanwhile, the link closed, others are joining) is
+    dialled again as in 4.3, the menu showing it as still joining, with Cancel.
+  - **The old domain is left once the new one has taken the player in for good:** their admission lies below its settled
+    frame (`Sim::settled_in`), so no late entry can undo it. While somebody there is silent nothing settles, so it is
+    left after `session::SETTLE_WAIT` (10 s) at the latest. A new domain that is lost before that brings the player back
+    to where they were, in the session they never left (`session::leave_behind`). Who travels on at once leaves both behind;
+    who turns back before that keeps the one they go back to; who leaves the new one themselves leaves the old one too, but
+    for their home.
+  - **If the domain the player is in is lost while the join runs,** the travel goes on: they are in a session of their own until it is in,
+    or back in the domain they had come from, and leave that one then (`session::lost_here`). Only a home that had run on in
+    the background goes there again and stays connected. An Enter is called off, and the domain it joined stays connected.
+  - **Called off** (Cancel, Stay here, or another travel) before they are there, or failed at the last step, the domain
+    joined for it is left again.
+  - **With `session::MAX_DOMAINS` domains already,** there is no room for one more at once. If one of them is about to be
+    left anyway, it goes now; else the domain the player is in is left first, as with `Want::JoinAddress`, and the first
+    press says so.
+
   A leave runs on a thread of its own (`session::Leaves`), so one that waits (a dead link, up to `leave::MAX_WAIT`)
   holds up nothing else. Three things still wait for it: a Join or Connect to that domain is refused until it ends
   ("you're still leaving <domain>: try again in a moment"); the home, if it is what is being left, opens again only
@@ -2485,7 +2540,7 @@ list. References to the Sessions page below refer to this atlas.
   the session's line no longer matches its cards until the next swap, so such a row shows Join again and the
   manager's pin guard takes over (@engine-architect's Low on B7 part 2).
 - **Join asks first,** as the menu's Join does: the first press says "Press again" on its button and what happens; only
-  a second press of the same button within 10 s joins (`Want::JoinAddress`, 4.3). Nothing is offered while a swap is
+  a second press of the same button within 10 s joins (`Want::TravelAddress`). Nothing is offered while a swap is
   under way. A failure shows under the lists until the next press. Each row's buttons name their domain (a slot per
   list and address for the page's life, and per session tag for a LAN row), not their place in the list, so a second
   press after the list moved joins the domain the first named, or nothing if it left (@shader-reviewer's M2 on

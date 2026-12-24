@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/placed.rs b/crates/pe-seams/src/placed.rs
+index 274343d2eb15e054a6b0fae355592327befe3ec4..3771445a2e724fceb29bceaa72183683d0991d73 100644
+--- a/crates/pe-seams/src/placed.rs
++++ b/crates/pe-seams/src/placed.rs
+@@ -192,7 +192,7 @@ impl Placed {
+             (Placed::Root, Node::Placed { .. })
+             | (Placed::Cell(_), Node::Cell { .. })
+             | (Placed::Cubes(_), Node::Empty) => true,
+-            (Placed::Cubes(cube), Node::Cube(n)) => n.cube == *cube || octant_of(cube, &n.cube).is_some(),
++            (Placed::Cubes(cube), Node::Cube(n)) => n.cube == *cube || octant_of(cube, &n.cube).is_some() || n.cube.level > cube.level,
+             (Placed::Thing(t), Node::Thing { id, .. }) => t == id,
+             _ => self.prefix().is_some_and(|asked| match node {
+                 Node::Inner { prefix, .. } => prefix.starts_with(asked),

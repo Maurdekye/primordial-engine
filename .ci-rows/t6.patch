@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/places.rs b/crates/pe-world/src/places.rs
+index ec0ea0a038d7015fb418719153ad59d9e7c0596e..9cece594e6d6dd102f61d01b21b5d96f00242232 100644
+--- a/crates/pe-world/src/places.rs
++++ b/crates/pe-world/src/places.rs
+@@ -318,7 +318,7 @@ impl Places {
+                 (Some(was), Some(now)) => was.scale == now.scale,
+                 _ => false,
+             };
+-            if same_size && self.homes.get(&x).is_some_and(|h| h.thing == Some(x)) {
++            if same_size && x == ObjectId::NONE && self.homes.get(&x).is_some_and(|h| h.thing == Some(x)) {
+                 moved.insert(x);
+             } else {
+                 tops.push(x);

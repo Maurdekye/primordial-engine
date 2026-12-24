@@ -305,7 +305,8 @@ pub fn save_body(world: &World, b: i32) -> Result<GroupBody, GroupError> {
     let set = &world.solver_sets[body.set_index as usize];
     let sim = set.body_sims[body.local_index as usize];
     let state = (body.set_index == AWAKE_SET).then(|| set.body_states[body.local_index as usize]);
-    let mut shapes = Vec::new();
+    // Room for just what it holds, here and in [`save_group`]: a saved group is kept for a while, and there are many.
+    let mut shapes = Vec::with_capacity(body.shape_count.max(0) as usize);
     let mut s = body.head_shape_id;
     while s != NULL_INDEX {
         let shape = &world.shapes[s as usize];
@@ -450,11 +451,16 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
         }
     };
     let mut image = GroupImage { step_index: world.step_index, ..GroupImage::default() };
+    image.bodies.reserve_exact(members.len());
     for &b in members {
         image.bodies.push(save_body(world, b)?);
     }
     // The contacts and joints on the members' own lists, in id order, as the world's tables hold them.
-    let (mut contacts, mut joints) = (Vec::new(), Vec::new());
+    let total = |count: fn(&Body) -> i32| -> usize {
+        members.iter().map(|&b| count(&world.bodies[b as usize]).max(0) as usize).sum()
+    };
+    let mut contacts = Vec::with_capacity(total(|b| b.contact_count));
+    let mut joints = Vec::with_capacity(total(|b| b.joint_count));
     for &b in members {
         let mut key = world.bodies[b as usize].head_contact_key;
         while key != NULL_INDEX {
@@ -471,6 +477,8 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
         ids.sort_unstable();
         ids.dedup();
     }
+    image.contacts.reserve_exact(contacts.len());
+    image.joints.reserve_exact(joints.len());
     for c in contacts.iter().map(|&c| &world.contacts[c as usize]) {
         let (ba, bb) = (c.edges[0].body_id, c.edges[1].body_id);
         image.contacts.push(GroupContact {
@@ -491,6 +499,7 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
     let mut islands: Vec<i32> = members.iter().map(|&b| world.bodies[b as usize].island_id).collect();
     islands.sort_unstable();
     islands.dedup();
+    image.islands.reserve_exact(islands.len());
     for island_id in islands.into_iter().filter(|&i| i != NULL_INDEX) {
         let island = &world.islands[island_id as usize];
         let mut bodies = Vec::with_capacity(island.bodies.len());

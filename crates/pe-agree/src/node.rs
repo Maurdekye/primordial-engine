@@ -35,6 +35,8 @@ use crate::mutants::Mutation;
 /// What the log on disk is kept for, and what goes when its drive is nearly full (M3 A8 1f).
 mod keeps;
 pub(crate) mod log_keep;
+/// An author's announcements before the newest one, while an entry that only the newest names is missing.
+mod promises;
 use log_keep::{Moved, PastHead};
 
 /// The NoSignatureCheck mutation's verifier.
@@ -374,7 +376,7 @@ impl NodeConfig {
         // v24: no new setting, but an announcement names the admission it was made under, not only a return
         // (`codec::Heads::back`), and counts only where that is the author's membership.
         // v25: no new setting, but membership is a table of roles (guest rights): `SetStanding`, `GovReport`, `SetMatrix` and
-        // proven claims, new forms of `Admit` and `Return`, and what each does.
+        // proven claims, new forms of `Admit` and `Return`, and what each does; and how long a domain stays open without an admin.
         let mut h = Hasher::new("pe.agree.consensus.v25");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
@@ -540,6 +542,20 @@ pub(crate) const ANSWERS_OWED_MOST: u64 = 64 << 10;
 /// two do for its chain; a donor asks for up to 16 states in one go.
 const PAST_READS: u32 = 128;
 
+/// The most frames read back from the log on disk in one tick to find out again what of the chains worlds have stepped
+/// ([`Node::judge_served`]): about 1.5 ms. One does for a chain whose author stayed a member.
+const SERVED_READS: u32 = 64;
+
+/// What [`Node::served_end`] found.
+enum Served {
+    /// The last action that counts has this seq.
+    Through(u64),
+    /// The log on disk doesn't say.
+    Unknown,
+    /// The reads allowed are used up; on from this frame.
+    GoOnAt(Frame),
+}
+
 /// The most bytes of unverified entries one sender may have waiting for its check budget (v0.1.3 P2-2): about twice
 /// one author's `defer_bytes`. A placeholder [I] until P2-4 measures.
 const UNCHECKED_BYTES: usize = 4 << 20;
@@ -681,6 +697,11 @@ pub struct Node {
     answers_held: u64,
     /// What is left of [`PAST_READS`] until the next tick.
     past_reads: std::cell::Cell<u32>,
+    /// The chains whose [`ChainLog::served_floor`] is to be judged again, since who is a member changed below what memory
+    /// holds, or the base moved. With the frame to read on at.
+    served_unsure: BTreeMap<ChainKey, Option<Frame>>,
+    /// [`SERVED_READS`], but in tests.
+    served_reads: u32,
     /// Entries inserted that had been asked for by id (`wanted`; a P2-4 diagnostic).
     #[cfg(test)]
     by_id_inserted: u64,
@@ -952,6 +973,8 @@ pub struct Node {
     /// (M2 F5 B) The return each of `announced` was made under ([`codec::Heads::back`]) and the author's signature, so this member can pass the announcement on to a joiner
     /// as it was signed ([`Node::announcements`]).
     announced_sigs: BTreeMap<MemberKey, (Frame, pe_seams::Signature)>,
+    /// Those before it, while something it names is missing here ([`promises`]).
+    older: promises::Older,
     /// (M2 F6, @engine-architect's (a)) Authors whose announcement this member holds an entry against (beyond the
     /// announced head, or on an unnamed chain, stamped below the announced next), with the admission it broke and the
     /// lowest stamp reported for it: their announcements no longer raise h under that admission
@@ -1671,6 +1694,7 @@ impl Node {
         if self.awaiting {
             self.announced.clear();
             self.announced_sigs.clear();
+            self.older.clear();
             self.announced_opened.clear();
         }
         self.awaiting = false;
@@ -1711,6 +1735,8 @@ impl Node {
             self.changed_from = [reported, self.changed_from].into_iter().flatten().min();
         }
         self.quiet_present = false;
+        self.unsure_of_served(Frame(0));
+        self.judge_served();
         // (M3 A8, 1c-1; @neon-reviewer) What was folded again is no news, but a membership entry this node held and had
         // never linked is: a joiner's log holds a late kick below its base that the imported world lacks, and nothing in
         // that world's heads shows it.
@@ -1815,6 +1841,8 @@ impl Node {
         if !ahead {
             self.changed_from = Some(self.changed_from.map_or(base.frame, |c| c.min(base.frame)));
         }
+        self.unsure_of_served(Frame(0));
+        self.judge_served();
         // What is linked past the heads and stamped below the base: the world lacks it, and linking passes it no more.
         self.below_base.clear();
         for (key, at) in lacked {
@@ -1948,6 +1976,8 @@ impl Node {
             answers_owed: None,
             answers_held: 0,
             past_reads: std::cell::Cell::new(PAST_READS),
+            served_unsure: BTreeMap::new(),
+            served_reads: SERVED_READS,
             #[cfg(test)]
             by_id_inserted: 0,
             by_seq: BTreeMap::new(),
@@ -2039,6 +2069,7 @@ impl Node {
             sigs: crate::sigs::Sigs::new(pe_seams::sig_interval(cfg.sig_every, cfg.cut_every(60))),
             announced: BTreeMap::new(),
             announced_sigs: BTreeMap::new(),
+            older: promises::Older::default(),
             broken_promises: BTreeMap::new(),
             announced_opened: BTreeMap::new(),
             // Genesis (or a joiner's E) is a checkpoint (@fable-reviewer's fix 1).
@@ -2819,12 +2850,91 @@ impl Node {
     /// a fork's losing copy is never listed, part 2). A back-stamped entry is left out by the walk itself
     /// ([`back_stamped`]), judged on the stamps, so no record the trim drops is needed.
     fn past_keep(&self, e: &SignedEntry) -> bool {
+        self.is_served(e) && self.on_path(e)
+    }
+
+    /// Whether the member filter serves `e`: its author is a member at its place (M2 F4b).
+    fn is_served(&self, e: &SignedEntry) -> bool {
         let place = (!(self.cfg.first_phase)(e)).then(|| pe_seams::gov_place(e));
-        self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref()) && self.on_path(e)
+        self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref())
+    }
+
+    /// Who is a member changed from frame `f` on, below what memory holds: what had left memory from there on was judged by the
+    /// membership before. Until it's judged again all of it counts: better no world is given for a moment than one that lacks
+    /// something.
+    fn unsure_of_served(&mut self, f: Frame) {
+        let past = |k: &ChainKey| self.log.pruned_high(k).is_some_and(|high| high >= f);
+        let unsure: Vec<ChainKey> = self.log.keys().into_iter().filter(past).collect();
+        for key in unsure {
+            self.log.set_served_floor(&key, self.log.floor(&key));
+            self.served_unsure.insert(key, None);
+        }
+    }
+
+    /// Brings [`ChainLog::served_floor`] in line with the membership as it is now, for the chains it changed for. A kick by
+    /// somebody who was away for longer than memory goes back comes when what its target did after it has left memory, as if it
+    /// counted: nobody could be given a world any more.
+    fn judge_served(&mut self) {
+        if self.awaiting {
+            return;
+        }
+        let mut reads = self.served_reads;
+        while let Some((key, at)) = self.served_unsure.pop_first() {
+            match self.served_end(&key, at, &mut reads) {
+                Served::Through(seq) => self.log.set_served_floor(&key, seq),
+                // All of it goes on counting.
+                Served::Unknown => {}
+                Served::GoOnAt(f) => {
+                    self.served_unsure.insert(key, Some(f));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The last action of chain `key` out of memory that worlds have stepped, read back from the log on disk from `at` down
+    /// (`None`: from the highest). Frames in which the author was no member, or in which it can have done nothing, aren't read.
+    /// Below the base it is the base's head.
+    fn served_end(&self, key: &ChainKey, at: Option<Frame>, reads: &mut u32) -> Served {
+        let base = self.base_seq(key);
+        let Some(mut f) = at.or(self.log.pruned_high(key)) else { return Served::Unknown };
+        while f >= self.fold.base() {
+            let action = self.fold.last_action_by(f);
+            if action != Some(f) && !self.fold.is_member_at(&key.author, f) {
+                match action {
+                    Some(before) => f = before,
+                    None => break,
+                }
+            }
+            let Some(last) = self.log.last_pruned_by(key, f) else {
+                // Nothing that low is noted: nothing was done there, if the notes go back that far.
+                match self.log.first_pruned(key) {
+                    Some((first, _)) if first <= base.saturating_add(1) => break,
+                    _ => return Served::Unknown,
+                }
+            };
+            f = last;
+            if *reads == 0 {
+                return Served::GoOnAt(f);
+            }
+            *reads -= 1;
+            let Some(es) = self.spilled_final(f) else { return Served::Unknown };
+            let void = self.void_seqs.get(&key.chain);
+            let of = es.iter().filter(|e| ChainKey::of(e) == *key && self.is_served(e)).map(|e| e.entry.seq);
+            if let Some(seq) = of.filter(|seq| void.is_none_or(|v| !v.contains(seq))).max() {
+                return Served::Through(seq);
+            }
+            match f.0.checked_sub(1) {
+                Some(below) => f = Frame(below),
+                None => break,
+            }
+        }
+        Served::Through(base)
     }
 
     /// Whether the log on disk shows that no entry of chain `key` from `seq` on is stamped below `below`: read back from
-    /// there, the first frame with an entry of the chain holds only earlier ones, and stamps never go down along a chain. Not
+    /// there, the first frame with an entry of the chain holds only earlier ones, and stamps never go down along a chain. One that
+    /// the member filter holds is passed over. Not
     /// known (false) where the log doesn't answer, or once `reads` frames are spent.
     fn none_on_disk(&self, key: &ChainKey, seq: u64, below: Frame, reads: &mut u32) -> bool {
         let low = self.log.low_stamp(key, seq).unwrap_or(Frame(0));
@@ -2834,11 +2944,19 @@ impl Node {
             }
             *reads -= 1;
             let Some(es) = self.spilled_final(Frame(f)) else { return false };
-            if let Some(last) = es.iter().filter(|e| ChainKey::of(e) == *key).map(|e| e.entry.seq).max() {
+            let of = es.iter().filter(|e| ChainKey::of(e) == *key && self.is_served(e));
+            if let Some(last) = of.map(|e| e.entry.seq).max() {
                 return last < seq;
             }
         }
         true
+    }
+
+    /// (Tests) The log on disk is gone, or gives this many frames a tick to judge what counts.
+    #[cfg(test)]
+    pub(crate) fn judge_with(&mut self, log: bool, reads: u32) {
+        self.spill = self.spill.take().filter(|_| log);
+        self.served_reads = reads;
     }
 
     /// (Tests) The highest seq of chain `key` that has left memory.
@@ -4444,6 +4562,9 @@ impl Node {
         if !now.is_empty() {
             self.gov_at.insert(f, now);
         }
+        if changed && f < self.kept_from {
+            self.unsure_of_served(f);
+        }
         changed
     }
 
@@ -5236,8 +5357,15 @@ impl Node {
                 self.kept_places.entry(key).or_default().insert(e.entry.seq, id);
                 continue;
             }
-            if !self.log.prune(&key, &id) {
+            // Nor does a world lack one that is void, stamped below its chain's highest.
+            let void = self.path_high.get(&key).and_then(|m| m.get(&e.entry.seq));
+            let served = self.is_served(e) && void.is_none_or(|(_, high)| *high <= e.entry.stamp);
+            if !self.log.prune_as(&key, &id, served) {
                 continue;
+            }
+            if served {
+                // The last one that counts, whatever is still to be found out about those before it.
+                self.served_unsure.remove(&key);
             }
             if let Some(m) = self.path_high.get_mut(&key)
                 && m.get(&e.entry.seq).is_some_and(|x| x.0 == id)
@@ -5405,14 +5533,7 @@ impl Node {
     /// donor by ([`crate::donor`]): each other member's latest, as its author signed it, and this member's own, signed
     /// now. A joiner isn't a member, so no announcement reaches it otherwise.
     pub fn announcements(&self) -> Vec<codec::Heads> {
-        let mut all: Vec<codec::Heads> = self
-            .announced
-            .iter()
-            .filter_map(|(author, (next, chains, _))| {
-                let (back, sig) = *self.announced_sigs.get(author)?;
-                Some(codec::Heads { author: *author, next: *next, back, chains: chains.clone(), sig })
-            })
-            .collect();
+        let mut all: Vec<codec::Heads> = self.announced.keys().filter_map(|author| self.newest_heads(author)).collect();
         all.push(self.own_heads());
         all
     }
@@ -5620,6 +5741,11 @@ impl Node {
                 self.out.push(Outgoing { to: *c, lane: Lane::Protocol, bytes: b.clone() });
             }
         }
+        if let Some(was) = self.newest_heads(&author) {
+            // One of another game of theirs says nothing of this one.
+            let lacks = was.back == h.back && self.lacks_one_of(&h.chains);
+            self.older.replaced(was, &h.chains, lacks);
+        }
         self.announced_sigs.insert(h.author, (h.back, h.sig));
         self.announced.insert(h.author, (h.next, h.chains, at));
         self.announced_opened.insert(author, opened);
@@ -5635,7 +5761,8 @@ impl Node {
     /// unnamed-chain rule safe with no count: a Node starts only at genesis or behind a new `Admit`, and an honest author
     /// names every chain it signed on since: its current one and each it closed (M3 A8, 1c-2: it starts no other once an
     /// announcement would be full, [`Agreement::start_chain`]); its older chains' entries are all below the admission. Fake
-    /// named chains hide nothing. (M3 A8, 1i) A `Return` is a fresh promise in the same way. A new game's announcements name no
+    /// named chains hide nothing. An entry that comes in is held against the announcements before the newest too, as long as they are
+    /// kept ([`promises`]). (M3 A8, 1i) A `Return` is a fresh promise in the same way. A new game's announcements name no
     /// chain of the old one's, so they count only where that game is the author's membership ([`Node::same_membership`]),
     /// and they say nothing about what is stamped below the admission they name ([`codec::Heads::back`]): this member may
     /// not know yet that the author left in between. (So a player whom an admin admits once more in play could name that
@@ -5676,15 +5803,18 @@ impl Node {
         }
         let Some((next, cs, _)) = self.announced.get(&author) else { return };
         let next = *next;
+        // An entry that came in while the membership wasn't known yet is held against the newest alone, once it is.
+        let mut by_older = None;
         let named = |chain: &ChainId| cs.iter().find(|c| c.chain == *chain).map(|c| c.seq);
         let found = match only {
             // Every entry taken in passes here, so the admission is read only for a candidate.
             Some(e) => {
-                let beyond = named(&e.entry.chain).is_none_or(|seq| e.entry.seq > seq);
                 let lower = below.is_none_or(|low| e.entry.stamp < low);
-                (beyond && lower && e.entry.stamp < next)
-                    .then(|| e.clone())
-                    .filter(|_| e.entry.stamp >= self.opened_at(&author).max(back))
+                let breaks = promises::denies(next, cs, e) && e.entry.stamp >= self.opened_at(&author).max(back);
+                if lower && !breaks && self.older.has(&author) {
+                    by_older = self.older.denies(e, self.opened_at(&author)).cloned();
+                }
+                (lower && (breaks || by_older.is_some())).then(|| e.clone())
             }
             // Once per announcement (at most every `HEADS_MIN_NS`). A chain whose newest entry is below the
             // admission is skipped unread (@engine-architect's perf Low on cf8c224fb): the log keeps a departed
@@ -5718,11 +5848,10 @@ impl Node {
         }
         self.broken_promises.insert(author, (opened, e.entry.stamp));
         let (chain, seq, stamp) = (e.entry.chain, e.entry.seq, e.entry.stamp);
+        let next = by_older.as_ref().map_or(next, |h| h.next);
         self.events.push(AgreeEvent::BrokenPromise { author, chain, seq, stamp, next });
         // (The coordinator's ruling) The proof goes to every other member, so each raises the same misbehaviour.
-        let chains = self.announced.get(&author).map(|(_, cs, _)| cs.clone()).unwrap_or_default();
-        if let Some((back, sig)) = self.announced_sigs.get(&author).copied() {
-            let heads = codec::Heads { author, next, back, chains, sig };
+        if let Some(heads) = by_older.or_else(|| self.newest_heads(&author)) {
             self.send_all(Lane::Protocol, &Wire::PromiseProof { heads, entry: e }, &[]);
         }
     }
@@ -5791,6 +5920,7 @@ impl Node {
     fn forget_announcement(&mut self, author: &MemberKey) {
         self.announced.remove(author);
         self.announced_sigs.remove(author);
+        self.older.forget(author);
         self.announced_opened.remove(author);
     }
 
@@ -6596,7 +6726,9 @@ impl EntrySource for Node {
     }
 
     fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
-        let joins = |m: &MemberKey| self.fold.let_in_at(m, let_in) == Some(true);
+        // Somebody whose game had closed is let in by a `Return`, with a world to come like any newcomer.
+        let back = |m: &MemberKey| self.fold.opening(m).is_some_and(|o| o.by_return && o.at.0 == let_in);
+        let joins = |m: &MemberKey| self.fold.let_in_at(m, let_in) == Some(true) || back(m);
         if !self.cfg.members.iter().any(|m| *m != self.me && joins(m)) {
             return None;
         }
@@ -6963,15 +7095,16 @@ impl Agreement for Node {
         out
     }
 
-    fn horizon_but_held(&self) -> Option<Frame> {
-        if self.unasked.is_empty() {
+    fn horizon_but_held(&self, gone: &BTreeSet<MemberKey>) -> Option<Frame> {
+        if self.unasked.is_empty() && gone.is_empty() {
             return self.horizon();
         }
         // Nor by a member nothing has come from for a while: another player still away would keep this one from taking the
         // world that is there until they're back. What they did is told of then, like any absence's work.
         let since = |m: &MemberKey| self.last_heard.get(m).map(|t| t.0).or(self.started).unwrap_or(self.now.0);
         let heard = |m: &&MemberKey| **m == self.me || self.now.0.saturating_sub(since(m)) <= AWAY_NS;
-        let low = self.cfg.members.iter().filter(heard).map(|m| self.member_horizon_but(m, &self.unasked)).min()?;
+        let counts = |m: &&MemberKey| heard(m) && !gone.contains(*m);
+        let low = self.cfg.members.iter().filter(counts).map(|m| self.member_horizon_but(m, &self.unasked)).min()?;
         Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))))
     }
 
@@ -7214,6 +7347,7 @@ impl Agreement for Node {
         self.drain_ingest(false);
         // (M2 F6) No vote: memory follows the present, so the trim runs every tick.
         self.trim();
+        self.judge_served();
         let present = self.sig_present();
         self.sigs.prune(present);
         let (awaiting, members, fold) = (self.awaiting, &self.cfg.members, &self.fold);
@@ -7246,6 +7380,7 @@ impl Agreement for Node {
         let members = &self.cfg.members;
         self.announced.retain(|k, _| members.contains(k));
         self.announced_sigs.retain(|k, _| members.contains(k));
+        self.older.only_of(members);
         // (@engine-architect's Low on 0f3ee60a4) A promise-breaker that leaves (an admin's kick) is forgotten here: if
         // its key is admitted again, that admission is a fresh promise, and an idle re-admitted key mustn't hold h at
         // its admission frame. The `BrokenPromise` already raised stays in the record.
@@ -7591,8 +7726,9 @@ pub(crate) fn past_by_chain_counted(
         // machine linked there is on disk, not in the log: one item stands for it, at the lowest stamp any of it can
         // carry (ChainLog::low_stamp; stamps never decrease along a valid chain), so the import errs toward not
         // serving. The entries still held below the floor (GovOps, a linked head) are read on below, by seq: pruned
-        // ones left the log's seq index, so the read visits only those (@neon-reviewer's Medium 5).
-        if from < log.floor(&key)
+        // ones left the log's seq index, so the read visits only those (@neon-reviewer's Medium 5). What a member still did after
+        // it was taken out isn't lacked by anybody: no world has stepped it.
+        if from < log.served_floor(&key)
             && let Some(low) = log.low_stamp(&key, from + 1)
             && low < below
         {
@@ -7681,7 +7817,7 @@ pub(crate) fn past_from_counted(
         // (The trim) Past a start below the chain's floor, as `past_by_chain`: one item stands for the pruned entries, at
         // the lowest stamp any of them can carry, but at the floor's seq (the highest pruned), so the reader's next
         // start is past them in one read and its note gains one item, not one per pruned seq (@engine-architect).
-        let floor = log.floor(&key);
+        let floor = log.served_floor(&key);
         if from < floor
             && let Some(low) = log.low_stamp(&key, from + 1)
             && low < below

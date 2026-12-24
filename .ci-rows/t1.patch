@@ -1,0 +1,12 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index bedb19fc6097cd0d415aa94563816fb384caea9e..92d695cb39aac65439c221e43ba257c5b3d08bf1 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -357,6 +357,7 @@ impl ObjectTables<'_> {
+             STATICS | GROUPS => {
+                 let mut out = BTreeSet::new();
+                 Trie::diff(before.bodies.of(t), self.bodies.of(t), &mut out);
++                out.retain(|id| self.bodies.entry(t, *id).is_some());
+                 out.into_iter().collect()
+             }
+             _ => Vec::new(),

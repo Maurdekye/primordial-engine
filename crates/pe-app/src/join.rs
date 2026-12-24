@@ -629,6 +629,9 @@ pub struct Inviter {
     /// when this member first held it, and its author where agreement says (`None` until it does).
     /// and whether by a `Return` (M3 A8, 1i).
     watched: BTreeMap<MemberKey, (Frame, HostTime, Option<MemberKey>, bool)>,
+    /// When this member last heard nobody at all, though there are several others: then it's cut off itself, most likely, and what
+    /// it didn't hear until then says nothing of a joiner ([`Inviter::backup_tick`]).
+    deaf: Option<HostTime>,
     /// (M3 A8, 1i) Each returning member's last announced next stamp, as of the tick: its `Return` waits until its stamp
     /// is at or above it ([`pe_seams::KnownMembership::next`]).
     back_next: BTreeMap<MemberKey, Frame>,
@@ -677,6 +680,7 @@ impl Inviter {
             kicks: Vec::new(),
             kick_out: None,
             watched: BTreeMap::new(),
+            deaf: None,
             back_next: BTreeMap::new(),
             asks: BTreeMap::new(),
             acts: Vec::new(),
@@ -1153,6 +1157,8 @@ impl Inviter {
     /// Counting from the later of the two means an `Admit` that reaches this member late doesn't get its joiner
     /// kicked on arrival. A duplicate kick is a no-op in the fold. A joiner this member lets in itself is the
     /// primary kick's ([`Inviter::fail`]); a joiner that signed, or left the present set, is no longer watched.
+    /// While this member hears none of several others, the wait doesn't run: it's most likely cut off itself, and the joiner plays
+    /// on with the rest. So a joiner who never came stays a member as long as nobody else is heard here either.
     #[allow(clippy::too_many_arguments)]
     pub fn backup_tick(
         &mut self,
@@ -1165,7 +1171,12 @@ impl Inviter {
     ) {
         let wait = self.t_join.load(Ordering::Relaxed).saturating_add(BACKUP_MARGIN.as_nanos() as u64);
         let wait_frames = (u128::from(wait) * u128::from(rate_hz)).div_ceil(1_000_000_000) as u64;
-        let joins = &self.joins;
+        let mut others = members.iter().filter(|m| **m != self.me);
+        let just = |h: HostTime| u128::try_from(now.0.saturating_sub(h.0)).unwrap_or(0) < BACKUP_MARGIN.as_nanos();
+        if others.clone().count() > 1 && !others.any(|m| heard(*m).is_some_and(just)) {
+            self.deaf = Some(now);
+        }
+        let (joins, deaf) = (&self.joins, self.deaf);
         let mut due = Vec::new();
         self.watched.retain(|key, (at, held, by, back)| {
             if !members.contains(key) || signed(*key) {
@@ -1185,7 +1196,7 @@ impl Inviter {
             if by.is_some_and(admitter_alive) {
                 return true;
             }
-            let from = heard(*key).map_or(*held, |h| (*held).max(h));
+            let from = [heard(*key), deaf].into_iter().flatten().fold(*held, HostTime::max);
             let waited = u64::try_from(now.0.saturating_sub(from.0)).unwrap_or(0) >= wait;
             if waited && present.0 >= at.0.saturating_add(wait_frames) && !joins.contains_key(key) {
                 due.push((*key, *back));
@@ -1438,6 +1449,12 @@ impl Inviter {
                     // This welcome names the members as they are now.
                     if let Some(j) = self.find_mut(peer) {
                         j.named = members.to_vec();
+                    }
+                    // It dials anew, maybe from a new try after one that was called off before its link was up. The
+                    // scripts went with the link they were sent on, so they go again: a joiner still building sends
+                    // no `JoinReady` without them, and the join would stand until `T_join`.
+                    if let Some(j) = self.builders.get_mut(&peer) {
+                        (j.sent, j.batch) = (None, 0);
                     }
                     self.welcome(peer, now);
                 }
@@ -2048,6 +2065,10 @@ pub enum OwnEnd {
     /// (The split-on-proof item) An admin's game split the session from it on a proof (`Remove{me, Split}`): told as
     /// a split, never as an accusation.
     Split,
+    /// No admin was reached for as long as the domain stays open without one ([`crate::last_admin`]).
+    NoAdmin,
+    /// This one, the last admin, left.
+    AdminLeft(MemberKey),
 }
 
 /// The player's message when this machine's own membership ends ([`OwnEnd`]).
@@ -2061,6 +2082,9 @@ pub fn removed_here(why: OwnEnd) -> String {
         OwnEnd::Elsewhere => "You joined this session again from another game.".into(),
         OwnEnd::Full => "The session is full: another player was let in just before you.".into(),
         OwnEnd::Split => crate::split::SPLIT_OUT.into(),
+        end @ (OwnEnd::NoAdmin | OwnEnd::AdminLeft(_)) => {
+            crate::last_admin::at_home(end, "This domain").unwrap_or_default()
+        }
     }
 }
 
@@ -2317,13 +2341,45 @@ mod tests {
         let d_heard = |k: MemberKey| (k == d).then(|| at(wait_s + 4));
         inv.backup_tick(&[A, c, d], &none, &d_heard, frame(wait_s + 5), rate, at(wait_s + 5));
         assert!(!inv.kick_waiting(), "the admitter is present and heard");
-        let d_silent = |k: MemberKey| (k == d).then(|| at(0));
-        inv.backup_tick(&[A, c, d], &none, &d_silent, frame(wait_s + 5), rate, at(wait_s + 5));
+        let e = MemberKey([0x0e; 32]);
+        let d_silent = |k: MemberKey| if k == e { Some(at(wait_s + 4)) } else { (k == d).then(|| at(0)) };
+        inv.backup_tick(&[A, c, d, e], &none, &d_silent, frame(wait_s + 5), rate, at(wait_s + 5));
         assert!(inv.kick_waiting(), "the admitter present but silent for the whole wait: gone, for this judgement");
         let (mut inv, _) = inviter();
         inv.note_joined(c, frame(0), false, Some(d), at(0));
         inv.backup_tick(&members, &none, &|_| None, frame(wait_s + 6), rate, at(wait_s + 6));
         assert!(inv.kick_waiting(), "the admitter gone: any admin kicks a silent joiner");
+    }
+
+    /// D let C in, and seconds later this member hears nobody any more. It's cut off itself, and C plays on with the others: it
+    /// removes nobody, neither meanwhile nor as it's back and hears E a moment before C. But where E is heard all along, or again
+    /// for the whole wait, a joiner who never came is removed.
+    /// Red with a joiner's silence counted while nobody is heard: C is thrown out. Red with nobody ever judged: one who never came
+    /// stays for good.
+    #[test]
+    fn who_hears_nobody_removes_no_joiner() {
+        let [c, d, e] = [0x0c, 0x0d, 0x0e].map(|k| MemberKey([k; 32]));
+        let (rate, wait_s) = (60u64, T_JOIN.as_secs() + BACKUP_MARGIN.as_secs());
+        let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
+        // When this member first writes a kick of C's, in the 200 s after its `Admit`: `heard` says whom it hears in a second.
+        let kicked = |heard: &dyn Fn(MemberKey, u64) -> bool| {
+            let (mut inv, _) = inviter();
+            inv.note_joined(c, Frame(1_000), false, Some(d), at(0));
+            (0..200u64).find(|s| {
+                let last = |k: MemberKey| (0..=*s).rev().find(|x| k != A && heard(k, *x)).map(at);
+                inv.backup_tick(&[A, c, d, e], &|_| false, &last, Frame(1_000 + s * rate), rate, at(*s));
+                inv.kick_waiting()
+            })
+        };
+        assert_eq!(kicked(&|k, s| s < 3 || s >= if k == c { 101 } else { 100 }), None, "cut off, then back");
+        assert_eq!(kicked(&|_, s| s < 3), None, "cut off for good");
+        let stuck = kicked(&|k, s| k == e || (k == d && s < 3));
+        assert!(stuck.is_some_and(|s| (wait_s..wait_s + 5).contains(&s)), "E is here, D gone, C never came: {stuck:?}");
+        let later = kicked(&|k, s| k == e && !(3..100).contains(&s));
+        assert!(
+            later.is_some_and(|s| s >= 99 + wait_s && s < 104 + wait_s),
+            "the same once this member is back: {later:?}"
+        );
     }
 
     /// A kick queued on the grant goes when the grant does, and isn't written once it comes back (the joiner may
@@ -3565,6 +3621,32 @@ mod tests {
         inv.on_link_down(B, &[A, c]);
         assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal("their connection closed"))], "its link closed");
         assert_eq!(inv.join_of(B), None);
+    }
+
+    /// B calls its join off before its link is up, and joins again at once: the close it left says nothing, so the new dial
+    /// finds the old join. It is welcomed, and gets the scripts, which went with the first link. Red before: nothing was
+    /// sent, and B waited the 90 s of `T_join` (batch run 51587683576, one of four).
+    #[test]
+    fn a_joiner_that_dials_again_before_its_link_was_up_gets_the_scripts_again() {
+        let (mut inv, ticket, me) = by_address();
+        let sent = |inv: &mut Inviter| {
+            assert!(inv.on_join_request(B, &ticket, lan(20), &[me], T0));
+            assert!(inv.wants_scripts());
+            inv.offer_scripts(vec![script(1), script(3)], T0);
+            assert!(!inv.wants_scripts());
+            inv.take_acts()
+        };
+        let first = sent(&mut inv);
+        assert_eq!(first.len(), 4, "the welcome, two scripts and their count: {first:?}");
+        inv.on_link_down(B, &[me]);
+        assert_eq!(inv.join_of(B), Some((Step::Welcomed, false)));
+        assert_eq!(sent(&mut inv), first);
+        inv.on_link_up(B);
+        inv.on_message(B, AppMsg::JoinReady, &[me], T0);
+        assert_eq!(inv.join_of(B), Some((Step::Ready, false)));
+        // Ready, it isn't sent anything again.
+        assert!(inv.on_join_request(B, &ticket, lan(20), &[me], T0));
+        assert!(!inv.wants_scripts());
     }
 
     /// The join slot on J and session-full: a builder by invite holds the invite as J's join did, and its failure

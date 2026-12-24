@@ -34,6 +34,7 @@ mod leave;
 pub mod links;
 mod near;
 pub mod per_player;
+pub mod places;
 pub mod player;
 pub mod preset;
 pub mod putback;

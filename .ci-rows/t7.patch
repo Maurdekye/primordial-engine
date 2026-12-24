@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree/cells.rs b/crates/pe-world/src/tree/cells.rs
+index a563debc103a93e6c349d3f340f340d0d15c1328..7f930e6dfe04e8e746021d4bc648a3d1bb34fe1f 100644
+--- a/crates/pe-world/src/tree/cells.rs
++++ b/crates/pe-world/src/tree/cells.rs
+@@ -222,7 +222,7 @@ impl Cells {
+                 Arc::new(ThingNode::new(t, thing, own, parts))
+             });
+             let (from, to) = (self.places.thing(t).map(|t| t.cell), is.map(|t| t.cell));
+-            if let Some(from) = from.filter(|_| from != to) {
++            if let Some(from) = from.filter(|_| from != to && to.is_none()) {
+                 cells.entry(from).or_default().insert(t, None);
+             }
+             if let (Some(to), Some(node)) = (to, &node)
