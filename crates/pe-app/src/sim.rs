@@ -11829,7 +11829,10 @@ pub(crate) mod tests {
     fn the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out() {
         for (end, line) in once_the_first_admin_is_gone(2, Gone::DropsOut) {
             assert!(matches!(end, Some((crate::join::OwnEnd::NoAdmin, 19..=21))), "{end:?}");
-            assert!(line.as_ref().is_some_and(|l| l.contains("closes in 2 seconds")), "{line:?}");
+            assert!(
+                line.as_ref().is_some_and(|l| l.starts_with("No admin is here. This domain closes in ")),
+                "{line:?}"
+            );
         }
         assert_eq!(once_the_first_admin_is_gone(2, Gone::ComesBack), vec![(None, None); 2]);
     }

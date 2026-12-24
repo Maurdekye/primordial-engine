@@ -407,7 +407,7 @@ which fixes the origin's role deliberately.
   protections it set stay. Until agent powers (8.1) lets an admin clear a lock, nobody can lift those protections.
   By the user's rule a session always has an admin: the last admin can't give up the role without passing it on,
   and the session closes when the last admin leaves [U]. The last admin's `Leave` takes effect like any other, and each
-  player's own game then ends the session for them (app.md 4.1g). The root after an admit and its leave equals the root before the admit, apart from what
+  player's own game then ends the session for them (app.md 4.1h). The root after an admit and its leave equals the root before the admit, apart from what
   the member made and changed.
 - **An interim session's world** (@engine-architect's `pe_app::genesis`; @coordinator-opus) is `preset::m1_session(&Session, blobs)`: the preset's world on the session's line (`Session.preset`:
   `Preset::BallPit { balls }`, the pit of `ball_pit_on`, or `Preset::Plane`, below), at the session's rate, with its
