@@ -1439,6 +1439,12 @@ impl Inviter {
                     if let Some(j) = self.find_mut(peer) {
                         j.named = members.to_vec();
                     }
+                    // It dials anew, maybe from a new try after one that was called off before its link was up. The
+                    // scripts went with the link they were sent on, so they go again: a joiner still building sends
+                    // no `JoinReady` without them, and the join would stand until `T_join`.
+                    if let Some(j) = self.builders.get_mut(&peer) {
+                        (j.sent, j.batch) = (None, 0);
+                    }
                     self.welcome(peer, now);
                 }
                 true
@@ -2048,6 +2054,10 @@ pub enum OwnEnd {
     /// (The split-on-proof item) An admin's game split the session from it on a proof (`Remove{me, Split}`): told as
     /// a split, never as an accusation.
     Split,
+    /// No admin was reached for as long as the domain stays open without one ([`crate::last_admin`]).
+    NoAdmin,
+    /// This one, the last admin, left.
+    AdminLeft(MemberKey),
 }
 
 /// The player's message when this machine's own membership ends ([`OwnEnd`]).
@@ -2061,6 +2071,9 @@ pub fn removed_here(why: OwnEnd) -> String {
         OwnEnd::Elsewhere => "You joined this session again from another game.".into(),
         OwnEnd::Full => "The session is full: another player was let in just before you.".into(),
         OwnEnd::Split => crate::split::SPLIT_OUT.into(),
+        end @ (OwnEnd::NoAdmin | OwnEnd::AdminLeft(_)) => {
+            crate::last_admin::at_home(end, "This domain").unwrap_or_default()
+        }
     }
 }
 
@@ -3565,6 +3578,32 @@ mod tests {
         inv.on_link_down(B, &[A, c]);
         assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal("their connection closed"))], "its link closed");
         assert_eq!(inv.join_of(B), None);
+    }
+
+    /// B calls its join off before its link is up, and joins again at once: the close it left says nothing, so the new dial
+    /// finds the old join. It is welcomed, and gets the scripts, which went with the first link. Red before: nothing was
+    /// sent, and B waited the 90 s of `T_join` (batch run 51587683576, one of four).
+    #[test]
+    fn a_joiner_that_dials_again_before_its_link_was_up_gets_the_scripts_again() {
+        let (mut inv, ticket, me) = by_address();
+        let sent = |inv: &mut Inviter| {
+            assert!(inv.on_join_request(B, &ticket, lan(20), &[me], T0));
+            assert!(inv.wants_scripts());
+            inv.offer_scripts(vec![script(1), script(3)], T0);
+            assert!(!inv.wants_scripts());
+            inv.take_acts()
+        };
+        let first = sent(&mut inv);
+        assert_eq!(first.len(), 4, "the welcome, two scripts and their count: {first:?}");
+        inv.on_link_down(B, &[me]);
+        assert_eq!(inv.join_of(B), Some((Step::Welcomed, false)));
+        assert_eq!(sent(&mut inv), first);
+        inv.on_link_up(B);
+        inv.on_message(B, AppMsg::JoinReady, &[me], T0);
+        assert_eq!(inv.join_of(B), Some((Step::Ready, false)));
+        // Ready, it isn't sent anything again.
+        assert!(inv.on_join_request(B, &ticket, lan(20), &[me], T0));
+        assert!(!inv.wants_scripts());
     }
 
     /// The join slot on J and session-full: a builder by invite holds the invite as J's join did, and its failure

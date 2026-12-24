@@ -35,6 +35,8 @@ use crate::mutants::Mutation;
 /// What the log on disk is kept for, and what goes when its drive is nearly full (M3 A8 1f).
 mod keeps;
 pub(crate) mod log_keep;
+/// An author's announcements before the newest one, while an entry that only the newest names is missing.
+mod promises;
 use log_keep::{Moved, PastHead};
 
 /// The NoSignatureCheck mutation's verifier.
@@ -374,7 +376,7 @@ impl NodeConfig {
         // v24: no new setting, but an announcement names the admission it was made under, not only a return
         // (`codec::Heads::back`), and counts only where that is the author's membership.
         // v25: no new setting, but membership is a table of roles (guest rights): `SetStanding`, `GovReport`, `SetMatrix` and
-        // proven claims, new forms of `Admit` and `Return`, and what each does.
+        // proven claims, new forms of `Admit` and `Return`, and what each does; and how long a domain stays open without an admin.
         let mut h = Hasher::new("pe.agree.consensus.v25");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
@@ -952,6 +954,8 @@ pub struct Node {
     /// (M2 F5 B) The return each of `announced` was made under ([`codec::Heads::back`]) and the author's signature, so this member can pass the announcement on to a joiner
     /// as it was signed ([`Node::announcements`]).
     announced_sigs: BTreeMap<MemberKey, (Frame, pe_seams::Signature)>,
+    /// Those before it, while something it names is missing here ([`promises`]).
+    older: promises::Older,
     /// (M2 F6, @engine-architect's (a)) Authors whose announcement this member holds an entry against (beyond the
     /// announced head, or on an unnamed chain, stamped below the announced next), with the admission it broke and the
     /// lowest stamp reported for it: their announcements no longer raise h under that admission
@@ -1671,6 +1675,7 @@ impl Node {
         if self.awaiting {
             self.announced.clear();
             self.announced_sigs.clear();
+            self.older.clear();
             self.announced_opened.clear();
         }
         self.awaiting = false;
@@ -2039,6 +2044,7 @@ impl Node {
             sigs: crate::sigs::Sigs::new(pe_seams::sig_interval(cfg.sig_every, cfg.cut_every(60))),
             announced: BTreeMap::new(),
             announced_sigs: BTreeMap::new(),
+            older: promises::Older::default(),
             broken_promises: BTreeMap::new(),
             announced_opened: BTreeMap::new(),
             // Genesis (or a joiner's E) is a checkpoint (@fable-reviewer's fix 1).
@@ -5405,14 +5411,7 @@ impl Node {
     /// donor by ([`crate::donor`]): each other member's latest, as its author signed it, and this member's own, signed
     /// now. A joiner isn't a member, so no announcement reaches it otherwise.
     pub fn announcements(&self) -> Vec<codec::Heads> {
-        let mut all: Vec<codec::Heads> = self
-            .announced
-            .iter()
-            .filter_map(|(author, (next, chains, _))| {
-                let (back, sig) = *self.announced_sigs.get(author)?;
-                Some(codec::Heads { author: *author, next: *next, back, chains: chains.clone(), sig })
-            })
-            .collect();
+        let mut all: Vec<codec::Heads> = self.announced.keys().filter_map(|author| self.newest_heads(author)).collect();
         all.push(self.own_heads());
         all
     }
@@ -5620,6 +5619,11 @@ impl Node {
                 self.out.push(Outgoing { to: *c, lane: Lane::Protocol, bytes: b.clone() });
             }
         }
+        if let Some(was) = self.newest_heads(&author) {
+            // One of another game of theirs says nothing of this one.
+            let lacks = was.back == h.back && self.lacks_one_of(&h.chains);
+            self.older.replaced(was, &h.chains, lacks);
+        }
         self.announced_sigs.insert(h.author, (h.back, h.sig));
         self.announced.insert(h.author, (h.next, h.chains, at));
         self.announced_opened.insert(author, opened);
@@ -5635,7 +5639,8 @@ impl Node {
     /// unnamed-chain rule safe with no count: a Node starts only at genesis or behind a new `Admit`, and an honest author
     /// names every chain it signed on since: its current one and each it closed (M3 A8, 1c-2: it starts no other once an
     /// announcement would be full, [`Agreement::start_chain`]); its older chains' entries are all below the admission. Fake
-    /// named chains hide nothing. (M3 A8, 1i) A `Return` is a fresh promise in the same way. A new game's announcements name no
+    /// named chains hide nothing. An entry that comes in is held against the announcements before the newest too, as long as they are
+    /// kept ([`promises`]). (M3 A8, 1i) A `Return` is a fresh promise in the same way. A new game's announcements name no
     /// chain of the old one's, so they count only where that game is the author's membership ([`Node::same_membership`]),
     /// and they say nothing about what is stamped below the admission they name ([`codec::Heads::back`]): this member may
     /// not know yet that the author left in between. (So a player whom an admin admits once more in play could name that
@@ -5676,15 +5681,18 @@ impl Node {
         }
         let Some((next, cs, _)) = self.announced.get(&author) else { return };
         let next = *next;
+        // An entry that came in while the membership wasn't known yet is held against the newest alone, once it is.
+        let mut by_older = None;
         let named = |chain: &ChainId| cs.iter().find(|c| c.chain == *chain).map(|c| c.seq);
         let found = match only {
             // Every entry taken in passes here, so the admission is read only for a candidate.
             Some(e) => {
-                let beyond = named(&e.entry.chain).is_none_or(|seq| e.entry.seq > seq);
                 let lower = below.is_none_or(|low| e.entry.stamp < low);
-                (beyond && lower && e.entry.stamp < next)
-                    .then(|| e.clone())
-                    .filter(|_| e.entry.stamp >= self.opened_at(&author).max(back))
+                let breaks = promises::denies(next, cs, e) && e.entry.stamp >= self.opened_at(&author).max(back);
+                if lower && !breaks && self.older.has(&author) {
+                    by_older = self.older.denies(e, self.opened_at(&author)).cloned();
+                }
+                (lower && (breaks || by_older.is_some())).then(|| e.clone())
             }
             // Once per announcement (at most every `HEADS_MIN_NS`). A chain whose newest entry is below the
             // admission is skipped unread (@engine-architect's perf Low on cf8c224fb): the log keeps a departed
@@ -5718,11 +5726,10 @@ impl Node {
         }
         self.broken_promises.insert(author, (opened, e.entry.stamp));
         let (chain, seq, stamp) = (e.entry.chain, e.entry.seq, e.entry.stamp);
+        let next = by_older.as_ref().map_or(next, |h| h.next);
         self.events.push(AgreeEvent::BrokenPromise { author, chain, seq, stamp, next });
         // (The coordinator's ruling) The proof goes to every other member, so each raises the same misbehaviour.
-        let chains = self.announced.get(&author).map(|(_, cs, _)| cs.clone()).unwrap_or_default();
-        if let Some((back, sig)) = self.announced_sigs.get(&author).copied() {
-            let heads = codec::Heads { author, next, back, chains, sig };
+        if let Some(heads) = by_older.or_else(|| self.newest_heads(&author)) {
             self.send_all(Lane::Protocol, &Wire::PromiseProof { heads, entry: e }, &[]);
         }
     }
@@ -5791,6 +5798,7 @@ impl Node {
     fn forget_announcement(&mut self, author: &MemberKey) {
         self.announced.remove(author);
         self.announced_sigs.remove(author);
+        self.older.forget(author);
         self.announced_opened.remove(author);
     }
 
@@ -6596,7 +6604,9 @@ impl EntrySource for Node {
     }
 
     fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
-        let joins = |m: &MemberKey| self.fold.let_in_at(m, let_in) == Some(true);
+        // Somebody whose game had closed is let in by a `Return`, with a world to come like any newcomer.
+        let back = |m: &MemberKey| self.fold.opening(m).is_some_and(|o| o.by_return && o.at.0 == let_in);
+        let joins = |m: &MemberKey| self.fold.let_in_at(m, let_in) == Some(true) || back(m);
         if !self.cfg.members.iter().any(|m| *m != self.me && joins(m)) {
             return None;
         }
@@ -7246,6 +7256,7 @@ impl Agreement for Node {
         let members = &self.cfg.members;
         self.announced.retain(|k, _| members.contains(k));
         self.announced_sigs.retain(|k, _| members.contains(k));
+        self.older.only_of(members);
         // (@engine-architect's Low on 0f3ee60a4) A promise-breaker that leaves (an admin's kick) is forgotten here: if
         // its key is admitted again, that admission is a fresh promise, and an idle re-admitted key mustn't hold h at
         // its admission frame. The `BrokenPromise` already raised stays in the record.

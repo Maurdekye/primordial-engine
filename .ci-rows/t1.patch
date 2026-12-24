@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index d1247867f02865b34f7c90020fe0a9700e07b309..7a6af6a4d8ca620688bd273ffcbdf8c778f63a1f 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -5167,7 +5167,6 @@ impl Sim {
+     /// is over: a repair may be done by then, and the player would never hear what moved their world.
+     fn parts_since(&mut self, why: &str) {
+         self.desync.set_reason(Some(why.to_string()));
+-        self.desync_due = None;
+     }
+ 
+     /// Pairs out of sync by frame signatures (crate::desync; M2 F2): every tick the signature events are drained (so

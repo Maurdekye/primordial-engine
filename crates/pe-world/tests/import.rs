@@ -6,7 +6,6 @@ use pe_seams::{Cut, CutImport, CutRef, DomainId, ImportError, LeafKey, PhysicsIm
 use pe_world::components::Name;
 use pe_world::preset::{ball_pit, find, names};
 use pe_world::test_util::{Kind, divergence};
-use pe_world::tree::table;
 use pe_world::{BlobStore, World, perm};
 
 const D: DomainId = DomainId(1);
@@ -29,9 +28,7 @@ fn bare(target: &World) -> World {
 /// Every object and table of `target`, and its config, as records, and its physics image stand-in.
 fn full_import(target: &World) -> CutImport {
     let t = target.tree(D);
-    let mut keys: Vec<LeafKey> = target.store().objects().map(LeafKey::Object).collect();
-    keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
+    let keys = pe_seams::all_keys(&t).expect("whole");
     let physics = PhysicsImage { domain: D, frame: target.frame(), global: Hash::ZERO, bytes: Default::default() };
     CutImport {
         blobs: vec![],
@@ -115,7 +112,7 @@ fn a_bound_body_needs_the_physics_image() {
         cut: cut(&target),
         target_root: target.root_hash(D),
         records: Vec::new(),
-        absent: vec![LeafKey::Object(ball)],
+        absent: vec![LeafKey::Placed(ball)],
         physics: None,
     };
     assert_eq!(target.import(D, &imp).err(), Some(ImportError::NeedsPhysicsImage(ball)));
@@ -135,7 +132,7 @@ fn a_physics_free_object_patches_alone() {
         blobs: vec![],
         cut: cut(&target),
         target_root: t.root(),
-        records: t.export(&[LeafKey::Object(lamp)]),
+        records: t.export(&[LeafKey::Placed(lamp)]),
         absent: Vec::new(),
         physics: None,
     };

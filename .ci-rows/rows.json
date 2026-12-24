@@ -1,0 +1,25 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a692ca134d8dc94d44e53294e7f5d6f004a067b3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::why_the_worlds_part_is_told_at_once"
+   ],
+   "fails": [
+    "sim::tests::why_the_worlds_part_is_told_at_once"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
