@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex};
 use pe_core::rng::{Rng, mix64};
 use pe_core::{Frame, Hash, LineId, ObjectId};
 use pe_sdk::layout::{
-    Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, DRAW_LEN, FieldKind,
-    HEADER_BYTES, NEAR_BYTES, PLACE_LEN, Stage, VALUES_BYTES, VELOCITY_LEN,
+    Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, DESTROY_LEN, DRAW_LEN,
+    FieldKind, HEADER_BYTES, NEAR_BYTES, PLACE_LEN, Stage, VALUES_BYTES, VELOCITY_LEN,
 };
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 use pe_world::MemberList;
@@ -1429,6 +1429,8 @@ pub enum Refused {
     /// The world's guard said no for this object of the subtree: held, or locked. For a `Transform` write, the
     /// object itself is held.
     Guarded(ObjectId),
+    /// Somebody else made this object, and a guest the one the call ran on (world-model.md 7.8a).
+    NotYours(ObjectId),
     /// An object to keep could not be made a root in place (the store's transform limits).
     Orphan(ObjectId, String),
     /// The world's own destroy refused it.
@@ -1807,7 +1809,11 @@ enum Cmd {
         component: ComponentId,
         row: Vec<u8>,
     },
-    Destroy(ObjectId),
+    Destroy {
+        id: ObjectId,
+        /// The object its call ran on.
+        by: ObjectId,
+    },
     Emit {
         index: u32,
         object: ObjectId,
@@ -3171,8 +3177,13 @@ fn parse_commands(
                 if !plan.creates {
                     return bad(format!("system {} does not declare creates", plan.name));
                 }
-                let Ok(id) = <[u8; 16]>::try_from(p) else { return bad("destroy: payload".into()) };
-                let id = object_of(id);
+                // The last four are reserved, so zero, as in a copy: a later layout may give them a meaning.
+                if p.len() != DESTROY_LEN || p[20..] != [0; 4] {
+                    return bad("destroy: payload".into());
+                }
+                let id = id_at(p, 0);
+                let row = u32_at(p, 16).expect("its length was checked");
+                let Some(&by) = chunk.get(row as usize) else { return bad("destroy: no such row".into()) };
                 // Named, so touched, before its tag is checked: a refusal here faults the call by its state.
                 gather.touched.insert(id);
                 // A script destroys only objects carrying its tag (3.3; coordinator-opus): what it created,
@@ -3180,7 +3191,7 @@ fn parse_commands(
                 if store.exists(id) && store.get_raw(script.tag, id).is_none() {
                     return bad("destroy: the object does not carry the script's tag".into());
                 }
-                out.push(Cmd::Destroy(id));
+                out.push(Cmd::Destroy { id, by });
             }
             k if k == Command::Emit as u32 => {
                 let (Some(row_index), Some(index)) = (u32_at(p, 0), u32_at(p, 4)) else {
@@ -3380,7 +3391,10 @@ impl Apply<'_> {
                         continue;
                     }
                     let at = (component == ComponentId::TRANSFORM).then(|| Making::place(row)).flatten();
-                    let Some(by) = self.guest_room(ctx, spawner, Making { at, parts: 1 }) else { continue };
+                    let by = ctx.acts.map(|a| a.giver(self.before_call, spawner));
+                    if !self.guest_room(ctx, spawner, by, Making { at, parts: 1 }) {
+                        continue;
+                    }
                     let n = self.spawns.entry(spawner).or_insert(0);
                     let id = ObjectId::spawned(ctx.line, spawner, frame, *n);
                     *n += 1;
@@ -3396,7 +3410,7 @@ impl Apply<'_> {
                         acts.give(store, by, &[id], &mut self.made.guests);
                     }
                 }
-                Cmd::Destroy(id) => self.destroy(store, ctx, id)?,
+                Cmd::Destroy { id, by } => self.destroy(store, ctx, id, by)?,
                 Cmd::Emit { index, object, ref bytes } => {
                     self.purse.command(0, 0)?;
                     let e = Event { script: key, system: system.into(), index, object, bytes: bytes.clone() };
@@ -3404,7 +3418,7 @@ impl Apply<'_> {
                 }
                 Cmd::Copy { spawner, source, at, rot, linear, angular } => {
                     let acts = ctx.acts.ok_or_else(no_world)?;
-                    let by = acts.giver(self.before_call, spawner);
+                    let mut by = acts.giver(self.before_call, spawner);
                     self.purse.command(0, 0)?;
                     // The ids come from the same per-spawner count as a create's, so a system that creates and copies
                     // in one frame never derives one twice (@world-model).
@@ -3415,6 +3429,7 @@ impl Apply<'_> {
                         let size = subtree.len();
                         // Paid whether or not it goes ahead: the walk is done.
                         self.purse.command(size, 0)?;
+                        by = acts.giver_of_copy(by, store, &subtree);
                         self.gather.reads.extend(subtree);
                         self.gather.ancestors(store, source);
                         // Refused before it draws its ids.
@@ -3422,7 +3437,7 @@ impl Apply<'_> {
                         if !self.has_room(key, spawner, parts) {
                             continue;
                         }
-                        if self.guest_room(ctx, spawner, Making { at: Some(at), parts }).is_none() {
+                        if !self.guest_room(ctx, spawner, Some(by), Making { at: Some(at), parts }) {
                             continue;
                         }
                         self.purse.command(0, size)?;
@@ -3484,21 +3499,15 @@ impl Apply<'_> {
         false
     }
 
-    /// Whose `what` is that a call makes for `spawner`: the maker's of `spawner` (world-model.md 7.8a), if a world is there
-    /// to say so. `None` if that is a guest who has no room for it: then the command does nothing, which is reported, and
-    /// the call goes on.
-    fn guest_room(&mut self, ctx: &StageCtx<'_>, spawner: ObjectId, what: Making) -> Option<Option<Giver>> {
-        let Some(acts) = ctx.acts else { return Some(None) };
-        let by = acts.giver(self.before_call, spawner);
+    /// Whether there is room for `what`, which a call makes for `spawner` and which is `by`'s (world-model.md 7.8a). If that
+    /// is a guest who has none left, the command does nothing, which is reported, and the call goes on.
+    fn guest_room(&mut self, ctx: &StageCtx<'_>, spawner: ObjectId, by: Option<Giver>, what: Making) -> bool {
+        let Some((acts, by)) = ctx.acts.zip(by) else { return true };
         let (why, near) = acts.room(&self.made.guests, by, what);
         self.gather.reads_other |= near;
-        match why {
-            None => Some(Some(by)),
-            Some(why) => {
-                self.report.refused.push((spawner, Refused::Command(why)));
-                None
-            }
-        }
+        let room = why.is_none();
+        self.report.refused.extend(why.map(|why| (spawner, Refused::Command(why))));
+        room
     }
 
     /// A physical command the world did not take: a refusal is reported and the call goes on; a fault ends it.
@@ -3512,10 +3521,17 @@ impl Apply<'_> {
         }
     }
 
-    /// Destroy what carries the script's tag at and beneath `id` (3.3). Refused whole if the guard holds any object
-    /// of the subtree. Objects beneath it without the tag are not taken: each topmost one becomes a root in place
+    /// Destroy what carries the script's tag at and beneath `id` (3.3), for `by`, the object the call ran on. Refused whole
+    /// if the guard holds any object of the subtree, or if a guest made `by` and somebody else a part of what it takes or
+    /// leaves behind (world-model.md 7.8a): by hand the guest couldn't delete it either. Objects beneath it without the tag are not taken: each topmost one becomes a root in place
     /// (the orphan rule, world-model.md 7.5), with what is beneath it.
-    fn destroy(&mut self, store: &mut SimStore, ctx: &mut StageCtx<'_>, id: ObjectId) -> Result<(), Fault> {
+    fn destroy(
+        &mut self,
+        store: &mut SimStore,
+        ctx: &mut StageCtx<'_>,
+        id: ObjectId,
+        by: ObjectId,
+    ) -> Result<(), Fault> {
         // Already gone (an earlier command this frame) is not an error: the same on every machine.
         if !store.exists(id) {
             return self.purse.command(0, 0);
@@ -3544,6 +3560,16 @@ impl Apply<'_> {
         {
             self.report.refused.push((id, Refused::Guarded(g)));
             return Ok(());
+        }
+        // An orphan survives and its parent does not.
+        let left = |x: ObjectId| kept.contains(&x) && store.parent(x).is_some_and(|p| !kept.contains(&p));
+        if let Some(acts) = ctx.acts {
+            let by = acts.giver(self.before_call, by);
+            let mut all = subtree.iter().copied().filter(|&x| !kept.contains(&x) || left(x));
+            if let Some(theirs) = all.find(|&x| !by.may_change(store, x)) {
+                self.report.refused.push((id, Refused::NotYours(theirs)));
+                return Ok(());
+            }
         }
         self.purse.removed(subtree.len())?;
         // The orphaning and the destroy are one step: a refusal of either undoes both (design-reviewer).

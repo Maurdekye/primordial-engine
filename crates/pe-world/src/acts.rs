@@ -200,6 +200,14 @@ impl StageActs {
         Giver::of(before, object)
     }
 
+    /// Whose a copy of the objects `source` is that a script makes for a thing of `by`'s (7.8a): theirs, but a guest's if one
+    /// made any part of it, the first in the order of the subtree. It carries what that part does, other scripts with their
+    /// data, and as somebody else's it would reach what the guest can't.
+    pub fn giver_of_copy(&self, by: Giver, store: &SimStore, source: &[ObjectId]) -> Giver {
+        let mut guests = source.iter().map(|&o| Giver::of(store, o)).filter(|g| g.is_guest());
+        if by.is_guest() { by } else { guests.next().unwrap_or(by) }
+    }
+
     /// Why a script can't make `what` for `by` now, if it is past a guest's limits, `made` being what scripts made for
     /// guests in this stage so far. And whether that comes near a limit, so that what others make may decide the next.
     pub fn room(&self, made: &Guests, by: Giver, what: Making) -> (Option<String>, bool) {

@@ -2750,9 +2750,16 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
 - **What a script makes is its spawner's maker's,** the maker of the object its call ran on, whoever added the script. If a
   guest made that one, what the script makes for it has a `Made` row and counts, and a create or copy past a limit does
   nothing, as at the script limit; the script goes on. So the tower game's pieces stay nobody's.
+  - **A copy of what a guest made, in whole or in part, is that guest's,** whatever object the script runs on (the first
+    guest's in the order of the subtree). It carries the other scripts on it with their data, and as an admin's it would
+    reach what the guest can't.
 - **Trust goes with the object, not with the script.** Whoever puts a player's script on a thing of their own trusts its
   later versions too: the player may change it without asking, and what it makes there doesn't count for them. It still
   puts nobody but its player with `place_player`.
+- **On a guest's object a script reaches what that guest could change by hand.** A `destroy` there is refused, and the script
+  goes on, if somebody else made any part of what it takes or of what it leaves behind as a root. Otherwise a guest could
+  copy an admin's script and point it at an admin's things. Whether the maker was a guest is what the object's `Made` row
+  says, so it holds after they left, and after they became something else.
 - **A method runs with its own script's rights** (logic.md 3.8), also when a guest's script calls an admin's. So a teleporter
   whose method takes a player moves whomever a guest's script names. A method that shouldn't do that for everyone has to
   check it itself.

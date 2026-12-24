@@ -257,7 +257,7 @@ pub enum Command {
     /// objects that object has created in the frame (pe-core `ObjectId::spawned`), so it is the same on every
     /// machine.
     Create = 1,
-    /// Payload: the object id (16 bytes).
+    /// Payload: the object id (16 bytes), the calling row's index in the batch (u32), 4 zero bytes. [`DESTROY_LEN`] bytes.
     Destroy = 2,
     /// Payload: the emitting row's index in the batch (u32), the event type's index in the system's `emits` list
     /// (u32), then its bytes.
@@ -301,6 +301,8 @@ pub mod draw_space {
 /// The payload length of a [`Command::Draw`] record.
 pub const DRAW_LEN: usize = 8 + 16 + 48 + 12 + 16 + 12;
 
+/// The payload length of a [`Command::Destroy`] record.
+pub const DESTROY_LEN: usize = 16 + 8;
 /// The payload length of a [`Command::Copy`] record.
 pub const COPY_LEN: usize = 8 + 16 + 48 + 16 + 12 + 12;
 /// The payload length of a [`Command::SetVelocity`] record.

@@ -49,7 +49,8 @@ pub use runtime::Settings;
 /// - 11: `pe.query_near` is paid for by what is near its centre, not by the world's size (logic.md 3.4).
 /// - 12: a script's step count goes on over a domain's sessions (logic.md 3.4a).
 /// - 13: a script that fails stops on that object only (logic.md 3.6), and failed work has an allowance of its own (4.5).
-pub const RESULT_VERSION: u32 = 13;
+/// - 14: a script's destroy, and what its copy of a guest's thing is, go by whose the things are (world-model.md 7.8a).
+pub const RESULT_VERSION: u32 = 14;
 
 /// The wasmtime release pe-logic runs on, as pinned in the workspace manifest (`=50.0.1`). A test checks it against
 /// Cargo.lock.

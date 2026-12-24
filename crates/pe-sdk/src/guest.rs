@@ -379,7 +379,8 @@ impl Ctx<'_, '_> {
     }
 
     pub fn destroy(&mut self, id: ObjectId) -> Result<(), Full> {
-        if self.batch.push_command(Command::Destroy, &[&id.0]) { Ok(()) } else { Err(Full) }
+        let row = self.row.to_le_bytes();
+        if self.batch.push_command(Command::Destroy, &[&id.0, &row, &[0; 4]]) { Ok(()) } else { Err(Full) }
     }
 
     /// Emit event `index` of the system's `emits` list with its bytes.

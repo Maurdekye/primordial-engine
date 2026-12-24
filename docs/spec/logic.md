@@ -230,6 +230,10 @@ objects it failed on (3.6).
     refused, reported in `StageReport::refused`, and is not a fault (a player grabbing a spawn must not kill its
     script). An untagged descendant is orphaned, not removed, so a hold on it (or on what is beneath it) does not
     stop the destroy (@design-reviewer) [V `tests/run.rs`, `a_hold_on_an_orphan_does_not_stop...`].
+  - **On an object a guest made it takes only what that guest made** (world-model.md 7.8a): if somebody else made a part of
+    what it would remove, or of what it would leave behind as a root, nothing happens, which is reported, and it is no
+    fault. So the command names the object it comes from, as a create does. Its record is 32 bytes: 2,048 of them fill a
+    batch's 64 KiB of commands.
   - **Copy, paste and import keep the tag** (it is an ordinary row): a copy runs the script, and the script may
     destroy it. That reverses the spawn mark's rule (copies dropped the mark), and is what a copier usually wants;
     detaching the copy is removing its tag (@design-reviewer).

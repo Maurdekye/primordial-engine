@@ -151,6 +151,16 @@ impl Giver {
     pub(crate) fn of(s: &SimStore, object: ObjectId) -> Giver {
         Giver { key: s.node(object).creator, guest: counted(s, object).is_some() }
     }
+
+    pub(crate) fn is_guest(&self) -> bool {
+        self.guest
+    }
+
+    /// Whether what a script does for the object may reach `target`, one of `s`: what the object's maker could change by
+    /// hand, so for a guest only what they made themselves.
+    pub fn may_change(&self, s: &SimStore, target: ObjectId) -> bool {
+        !self.guest || s.node(target).creator == self.key
+    }
 }
 
 /// What a script asks to make at once: one thing of `parts` objects, at `at`.

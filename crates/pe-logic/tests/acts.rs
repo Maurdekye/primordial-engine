@@ -263,6 +263,133 @@ fn what_a_script_makes_for_a_guests_object_is_the_guests() {
     });
 }
 
+const ADMIN: MemberKey = MemberKey([3; 32]);
+const GUEST: MemberKey = MemberKey([7; 32]);
+
+impl World {
+    /// `maker`'s object `n`, with the script's tag if `tagged`, under `parent`. A guest's has a `Made` row.
+    fn made(&mut self, n: u128, maker: MemberKey, tagged: bool, parent: Option<u128>) -> ObjectId {
+        if !self.store.exists(oid(n)) {
+            self.store.create(oid(n)).unwrap();
+            self.store.insert(oid(n), Transform::at(pos(n as f64, 1.0, 0.0))).unwrap();
+        }
+        if tagged {
+            self.store.insert_raw(TAG, oid(n), &[]).unwrap();
+        }
+        if let Some(p) = parent {
+            self.store.set_parent_keep_world(oid(n), Some(oid(p)), None).unwrap();
+        }
+        let mut node = self.store.node(oid(n));
+        node.creator = maker;
+        self.store.set_node_record(oid(n), &node);
+        if maker != ADMIN {
+            pe_world::components::register_made(&mut self.store);
+            let made = pe_world::components::Made { cube: [0; 3], thing: 1, _pad: [0; 7] };
+            self.store.insert(oid(n), made).unwrap();
+        }
+        oid(n)
+    }
+
+    /// Whether object `from` destroys `target` in frame `f`, and whose thing was in the way. It never stops the script.
+    fn destroys(&mut self, f: u64, from: ObjectId, target: ObjectId) -> Result<(), Option<ObjectId>> {
+        let c = self.id("Order");
+        self.store.insert_raw(c, from, &order(4, target, Pos::ORIGIN, STILL, STILL)).unwrap();
+        let before = self.store.subtree(target);
+        let r = self.frame(f, &[], true);
+        assert!(r.failures().is_empty(), "{:?}", r.failures());
+        self.store.remove_raw(c, from).unwrap();
+        if !self.store.exists(target) {
+            return Ok(());
+        }
+        assert_eq!(self.store.subtree(target), before, "a refused destroy moves nothing");
+        Err(r.refused.iter().find_map(|(o, why)| match why {
+            Refused::NotYours(x) if *o == target => Some(*x),
+            _ => None,
+        }))
+    }
+}
+
+/// World-model.md 7.8a: on a guest's object a script reaches only what that guest made. So a guest's copy of an admin's
+/// script, pointed at an admin's thing with the script's tag, does nothing, and in the same call the admin's own does. No
+/// part of what goes, or is left behind, may be somebody else's. Whoever made the object the script runs on decides, not who
+/// added the script. Red: the tag alone gives the right.
+#[test]
+fn on_a_guests_object_a_script_destroys_only_what_the_guest_made() {
+    big_stack(|| {
+        let mut w = World::new();
+        let (admins, guests) = (w.made(SHOOTER, ADMIN, true, None), w.made(41, GUEST, true, None));
+        let lamps = [60, 61].map(|n| w.made(n, ADMIN, true, None));
+        let c = w.id("Order");
+        for (from, lamp) in [(guests, lamps[0]), (admins, lamps[1])] {
+            w.store.insert_raw(c, from, &order(4, lamp, Pos::ORIGIN, STILL, STILL)).unwrap();
+        }
+        let r = w.frame(1, &[], true);
+        assert!(r.failures().is_empty(), "{:?}", r.failures());
+        assert_eq!((r.removed, r.refused), (vec![lamps[1]], vec![(lamps[0], Refused::NotYours(lamps[0]))]));
+        [guests, admins].into_iter().for_each(|o| assert!(w.store.remove_raw(c, o).unwrap()));
+
+        // An admin's part under a guest's thing: with the tag it would go, without it be left behind.
+        for (n, tagged) in [(70, true), (80, false)] {
+            let thing = w.made(n, GUEST, true, None);
+            let own = w.made(n + 1, GUEST, tagged, Some(n));
+            assert_eq!(w.store.parent(own), Some(thing));
+            let part = w.made(n + 2, ADMIN, tagged, Some(n));
+            assert_eq!(w.destroys(2, guests, thing), Err(Some(part)), "tagged {tagged}");
+            w.store.destroy(part).unwrap();
+            assert_eq!(w.destroys(3, guests, thing), Ok(()), "tagged {tagged}: its own things go");
+        }
+        // Another guest's.
+        let other = w.made(90, MemberKey([8; 32]), true, None);
+        assert_eq!(w.destroys(4, guests, other), Err(Some(other)));
+        // A guest's script on an admin's object cleans up what it made there, and takes the admin's other things.
+        w.side.guest_scripts.insert(KEY.0, GUEST);
+        assert_eq!(w.destroys(5, admins, lamps[0]), Ok(()));
+        assert_eq!(w.destroys(6, admins, other), Ok(()));
+        // On a thing world logic made, as the tower game's, nothing changes.
+        let nobodys = w.made(95, MemberKey::LOGIC, true, None);
+        w.store.remove_raw(pe_world::components::ids::MADE, nobodys).unwrap();
+        let lamp = w.made(96, ADMIN, true, None);
+        assert_eq!(w.destroys(7, nobodys, lamp), Ok(()));
+    });
+}
+
+/// A copy a script makes of a guest's thing is that guest's, also on an admin's object, and so if only a part of the source
+/// is a guest's: it carries what that part does. So the admin's script on it can't reach the admin's things. Red: the copy
+/// belongs to whoever made the object the script runs on.
+#[test]
+fn a_copy_of_a_guests_thing_is_the_guests() {
+    big_stack(|| {
+        const PART: u128 = 12;
+        let c = |w: &World| w.id("Order");
+        for (ball, part, second, whose) in [
+            (ADMIN, ADMIN, None, ADMIN),
+            (GUEST, ADMIN, None, GUEST),
+            (ADMIN, GUEST, None, GUEST),
+            (ADMIN, MemberKey([8; 32]), Some(GUEST), MemberKey([8; 32])),
+        ] {
+            let mut w = World::new();
+            w.side.guest_limits = pe_world::guests::Limits::DEFAULT;
+            pe_world::components::register_made(&mut w.store);
+            let lamp = w.made(60, ADMIN, true, None);
+            w.made(BALL, ball, true, None);
+            w.made(PART, part, false, Some(BALL));
+            second.into_iter().for_each(|g| _ = w.made(PART + 1, g, false, Some(BALL)));
+            w.made(SHOOTER, ADMIN, true, None);
+            w.order("Order", order(1, oid(BALL), pos(3.0, 2.0, 1.0), STILL, STILL));
+            let r = w.frame(1, &[], true);
+            assert!(r.failures().is_empty() && r.refused.is_empty(), "{r:?}");
+            assert_eq!(r.copied.len(), 2 + second.iter().len());
+            for &o in &r.copied {
+                let made = w.store.has::<pe_world::components::Made>(o);
+                assert_eq!((w.store.node(o).creator, made), (whose, whose != ADMIN));
+            }
+            w.store.remove_raw(c(&w), oid(SHOOTER)).unwrap();
+            let reached = w.destroys(2, r.copied[0], lamp);
+            assert_eq!(reached, if whose == ADMIN { Ok(()) } else { Err(Some(lamp)) });
+        }
+    });
+}
+
 /// A guest's script moves the guest who added it, and nobody else.
 #[test]
 fn a_guests_script_places_only_the_guest() {
