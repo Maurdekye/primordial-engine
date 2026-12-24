@@ -1,0 +1,133 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9f68bfc4370ec6f700f7659e693769b5194313ad",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--test",
+    "walking",
+    "--test",
+    "telling"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "96e54285045c797c24cbc91c625d8ff682fd72c3",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "telling",
+    "--",
+    "--exact",
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "fails": [
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0b834f56aa848139b856fce6be842179aa261212",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "telling",
+    "--",
+    "--exact",
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "fails": [
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2c9693757c718530f9bf9d81cac688c7095826a8",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "telling",
+    "--",
+    "--exact",
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "fails": [
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b86e52575235897b237dae72f534cc4790d5254d",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "telling",
+    "--",
+    "--exact",
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "fails": [
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d35741225c6fdbff2401f0dbd11d16227e700725",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "replica::telling::tests::a_copy_that_came_first_to_where_places_count_hands_that_on"
+   ],
+   "fails": [
+    "replica::telling::tests::a_copy_that_came_first_to_where_places_count_hands_that_on"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}
