@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "45662835ebeb0f44451b572e6afc545dff3b8f46",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "session::tests::a_home_at_rest_opens_at_rest",
+    "session::tests::a_"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
