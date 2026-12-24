@@ -3245,16 +3245,19 @@ fn a_script_added_within_a_re_run_reads_the_last_cut_s_rows() {
 /// (Isolation Invariance; @design-reviewer) An object that had no body when a re-run's copy began gets one, which has its row at
 /// the cuts at 48 and 56, and loses it again at 58. The copy keeps a state at 60, and with it takes the marks of what was
 /// written, before the cut at 64. The row is gone after that cut all the same, in the copy and in the line it is swapped in
-/// as. Red with what changed found from the states and the marks alone: both hold nothing of such a body.
+/// as. Red with what changed found from the states and the marks alone: both hold nothing of such a body. The world has a
+/// script, for which the rows are written at every cut.
 #[test]
 fn a_body_that_came_and_went_in_a_re_run_leaves_no_row() {
     let thing = oid(500);
     let mut world = floor_and_ball();
     world.create(thing, None, MemberKey([1; 32]), GENESIS).expect("an object");
     world.insert(thing, Transform::at(pos(4.0, 3.0, 4.0))).expect("its place");
-    let keys = TestKeys::new(5, 2);
-    world.set_member(keys.key(1), perm::EDIT);
+    let keys = keys();
     let (mut a, mut late) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    applied(&world.apply_edit(Frame(0), &commit(&mut a, 0)).0);
+    assert_eq!(world.end_frame(Frame(0)).activated.len(), 1, "its one member is the quorum");
+    world.set_member(keys.key(1), perm::EDIT);
     let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
     let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
     let on = Target::Existing(thing);
@@ -3274,8 +3277,10 @@ fn a_body_that_came_and_went_in_a_re_run_leaves_no_row() {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
     (config.cut_every, config.sig_every, config.on_loop_cap) = (K, 4_000, u64::MAX);
     config.skip_unsigned_roots = true;
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let runner = Forking { inner: Mover { holds: MODULE, reads_state: true }, fork: Some(have) };
     let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
-    let mut live = live.with_reruns().with_swaps(15);
+    let mut live = live.with_runner(Box::new(runner)).with_reruns().with_swaps(15);
     let has_row = |r: &ReplicaImpl<PeWorld>| r.world().world().store().get::<BodyState>(thing).is_some();
     live.set_on_loop_cap(0);
     let mut seen = Vec::new();
