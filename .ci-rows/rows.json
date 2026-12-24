@@ -1,0 +1,122 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1ad2e3a9fff6d783d36ca865afa981694c78c603",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1ad2e3a9fff6d783d36ca865afa981694c78c603",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1ad2e3a9fff6d783d36ca865afa981694c78c603",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "left_out::",
+    "returning::",
+    "returned::",
+    "again::",
+    "put_back::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b378bd1519d04305e19f9808c2952e10b366371e",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "the_tree_compare_names_exactly",
+    "what_can_be_stated_of_a_frame_goes_with_its_root"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "72160ed00285518e92a004c85a1726ff7f02fcb5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "of_two_who_choose",
+    "nobody_gets_a_word",
+    "what_somebody_does_while_they_go_over",
+    "whoever_stands_alone"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1633f4d3315ccfba801bf8f70823846be081ce93",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--test",
+    "enter",
+    "--",
+    "--nocapture",
+    "--exact",
+    "a_donor_lost_on_the_way_leaves_what_is_here_and_the_whole_world_can_still_be_fetched"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
