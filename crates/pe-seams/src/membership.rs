@@ -394,6 +394,12 @@ impl Membership {
         Some((act.op.clone(), self.verdict_of(k)?))
     }
 
+    /// Whose membership the action held at `p` ended, if any: whom a kick or a departure names, whoever left, and the author of
+    /// a forged claim, whomever that names.
+    pub fn closes(&self, p: &GovPlace) -> Option<MemberKey> {
+        self.action_at(p)?.1.closes(p.2)
+    }
+
     fn verdict_of(&self, k: &(GovPlace, EntryRef)) -> Option<Verdict> {
         let act = self.ops.get(k)?;
         Some(self.stepped_to(act.at, |q| q < k).judge(act))

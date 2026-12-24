@@ -944,9 +944,9 @@ with @fable-reviewer's refinements, and):
      final there (S3's `leave_settled`) or has closed its link with code 9 after the `Leave` (M2 F6 A), or at once
      when no other member's link is up and none has confirmed. A member that confirmed closed its link to do so, so
      while one has, an unconfirmed member whose link is down is waited for: its close may have come through as a drop
-     to dial again, and its refusal of the redial (code 9) confirms it (tier 2 run 48383156674). The accepted cost
-     (@coordinator-opus): at 3+ players, if one member confirms and another has truly vanished, the quit waits up to
-     the bound instead of ending at once. Waiting only for a final cut that includes the `Leave` isn't enough:
+     to dial again, and its refusal of the redial (code 9) confirms it (tier 2 run 48383156674). Not for one of whom
+     nothing had been heard for 3 s when the `Leave` went out: it can't confirm, and the others pass the `Leave` on.
+     With nobody else there it is waited for, or the `Leave` would be lost. Waiting only for a final cut that includes the `Leave` isn't enough:
      whoever forms E's certificate has E final first, and a leaver that quit then stranded the other in 3 of 9
      pe-agree runs.
    - **The bound adapts to the link:** eight smoothed view times, clamped to 5-15 s, overridable locally
@@ -1403,7 +1403,8 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   Under the figures, the pairs this machine compares by frame signatures that aren't in step (M2 F2, the
   coordinator's C3; 4's "Pairs out of sync", with the same rule for who sees a pair): "1a1a/3c3c catching up, last in
   step 2400" in yellow, "1a1a/3c3c desynced at 2520 (9f3a/07c1) !" in red, at most 6 one by one and then a count,
-  and then "N pairs in step" in green. Fresh figures only: a stalled simulation shows no rows.
+  and then "N pairs in step" in green. A pair is listed as catching up once that has lasted 2 s, and as in step again once
+  that has lasted 1 s, so a row doesn't come and go. Fresh figures only: a stalled simulation shows no rows.
 - **The re-simulation graphs** (crate::resimview): debug graphs under the readout, each part off by default and
   switched on the Debug views page (4.1b) or in the console. Every graph has one column per tick, the last 240, so
   the same column is the same tick in all of them. The rollback graphs show the deepest rollback that ended in each tick and the

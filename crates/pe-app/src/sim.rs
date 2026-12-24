@@ -786,6 +786,8 @@ pub const LOST_ALONE: &str = concat!(
 /// How long a lost re-run's catch-up may take before the player is told ([`LOST_NOTICE`]): a quick one says nothing
 /// (@engine-architect).
 const LOST_SHOWN_AFTER_NS: i64 = 3_000_000_000;
+/// Whoever nothing was heard of for this long when this member leaves isn't waited for (app.md 4).
+const SILENT_AT_LEAVE_NS: i64 = 3_000_000_000;
 /// (S1 finding 3; @engine-architect's bound, ruled by @coordinator-opus) Failed catch-ups for a lost re-run before this
 /// machine gives that frame up (`Agreement::give_up_hole`): its pairs then read out of sync, and pe-diverge repairs it.
 /// One take already asks every present holder in turn, so this is three rounds, about 20-30 s with the back-off.
@@ -933,6 +935,8 @@ pub struct Sim {
     /// (@engine-architect's ruling 2026-12-10) Why agreement last refused this member's `Leave`: the console says the
     /// first refusal and each change of reason, so a quit that ends `NotSent` says why.
     leave_refused_why: Option<String>,
+    /// Of whom nothing had been heard for [`SILENT_AT_LEAVE_NS`] when this member's `Leave` went out.
+    silent_at_leave: std::collections::BTreeSet<MemberKey>,
     /// The members whose link is down (S4's `LinkDown`, until a `LinkUp`).
     down: std::collections::BTreeSet<MemberKey>,
     /// The members whose link went quiet (S4's `LinkDegraded`) or closed with no `Leave`, until a `LinkUp` or pe-net's
@@ -1966,6 +1970,7 @@ impl Sim {
             view_time: ViewTime::default(),
             leave_wait: None,
             leave_refused_why: None,
+            silent_at_leave: std::collections::BTreeSet::new(),
             down: std::collections::BTreeSet::new(),
             quiet: std::collections::BTreeSet::new(),
             drop_pending: std::collections::BTreeMap::new(),
@@ -2207,7 +2212,7 @@ impl Sim {
         // A member that closed its link with code 9 after this `Leave` has taken it off its list (M2 F6 A): the leave
         // took effect there, which is what its confirmation says.
         let confirmed = self.net_hook.as_ref().map(|h| h.left_confirmed()).unwrap_or_default();
-        LeaveStatus::once_left(false, &others, &confirmed, &self.down)
+        LeaveStatus::once_left(false, &others, &confirmed, &self.down, &self.silent_at_leave)
     }
 
     /// The quit's bound: the local setting, or [`crate::leave::VIEWS`] smoothed view times between 5 and 15 s.
@@ -5948,6 +5953,11 @@ impl Sim {
                 Ok(signed) => {
                     l.chain.took(&signed);
                     self.leaving = Leaving::Left { stamp };
+                    let agree = &self.agree;
+                    let silent = |m: &MemberKey| {
+                        agree.last_heard(*m).is_none_or(|t| now.0.saturating_sub(t.0) >= SILENT_AT_LEAVE_NS)
+                    };
+                    self.silent_at_leave = agree.present().into_iter().filter(silent).collect();
                     if let Some(h) = &mut self.net_hook {
                         h.left();
                     }
@@ -15052,7 +15062,45 @@ pub(crate) mod tests {
         merging: [u64; 2],
         /// What D's player read of work not here yet (crate::arriving), and when.
         read: Vec<(u64, String)>,
+        /// The first kick D was told of.
+        told: Option<ToldKick>,
         end: u64,
+    }
+
+    /// A kick D went by from another's report, before its own world had it.
+    #[derive(Debug)]
+    struct ToldKick {
+        entry: pe_seams::SignedEntry,
+        /// When D first went by it, and when its world had it.
+        at: u64,
+        here: Option<u64>,
+        /// How many frames at or above the kick D had signed before it was told; those it signed from then on until its
+        /// world had the kick, and when.
+        before: usize,
+        over: Vec<(u64, Frame)>,
+    }
+
+    impl ToldKick {
+        /// After D's tick at `f`, in which it signed what it has beyond the first `signed`.
+        fn note(told: &mut Option<ToldKick>, d: &Sim, signed: usize, f: u64) {
+            let points = d.signed_points();
+            let Some(t) = told else {
+                if let Some(entry) = d.holds.reported_members().first().cloned() {
+                    let before = points.iter().filter(|p| p.frame >= entry.entry.stamp).count();
+                    *told = Some(ToldKick { entry, at: f, here: None, before, over: Vec::new() });
+                }
+                return;
+            };
+            let e = &t.entry.entry;
+            if t.here.is_none() {
+                let line = d.replica.live_line(&*d.agree);
+                if line.is_some_and(|l| l.heads.iter().any(|(chain, seq)| *chain == e.chain && *seq >= e.seq)) {
+                    t.here = Some(f);
+                } else {
+                    t.over.extend(points[signed..].iter().filter(|p| p.frame >= e.stamp).map(|p| (f, p.frame)));
+                }
+            }
+        }
     }
 
     /// (M3 A8, 1c-4) A, C and B play; B is cut off from 5 s to 65 s, and does nothing in its last 5 s away. A admits D at
@@ -15135,6 +15183,7 @@ pub(crate) mod tests {
         let (mut joined, mut took, mut in_step, mut merging) = (None, None, None, [0u64; 2]);
         let mut read: Vec<(u64, String)> = Vec::new();
         let mut had = Vec::new();
+        let mut told = None;
         let end = end * hz;
         for f in 1..=end {
             let now = clock.host_time_of(Frame(f));
@@ -15150,7 +15199,9 @@ pub(crate) mod tests {
                 }
             }
             if let Some(d_sim) = &mut d_sim {
+                let signed = d_sim.signed_points().len();
                 let _ = d_sim.tick(now);
+                ToldKick::note(&mut told, d_sim, signed, f);
                 if f == 65 * hz {
                     had = d_sim.replica.world_has().unwrap_or_default();
                 }
@@ -15188,6 +15239,13 @@ pub(crate) mod tests {
         let d = d_sim.expect("A wrote D's Admit");
         println!("held join: D in at {joined:?}, took {took:?}, merging {merging:?}, in step {in_step:?} of {end}");
         println!("D read {read:?}");
+        if let Some(t) = &told {
+            let (at, here, before, stamp) = (t.at, t.here, t.before, t.entry.entry.stamp);
+            println!(
+                "D told of a kick at {stamp:?}: at {at}, here {here:?}, {before} signed over it before, then {:?}",
+                t.over
+            );
+        }
         for (who, sim) in ["A", "C", "B", "E"].into_iter().zip(&founders).filter_map(|(w, s)| Some((w, s.as_ref()?))) {
             println!("{who}: {:?}; pairs {:?}", sim.replica.rerun_status(), sim.agree.pair_states());
         }
@@ -15200,7 +15258,7 @@ pub(crate) mod tests {
             d.replica.rerun_status(),
             d.agree.pair_states()
         );
-        HeldJoin { had, founders, d, joined, took, in_step, merging, read, end }
+        HeldJoin { had, founders, d, joined, took, in_step, merging, read, told, end }
     }
 
     impl HeldJoin {
@@ -15336,6 +15394,39 @@ pub(crate) mod tests {
         assert!(c.is_none_or(|c| !run.d.agree.present().contains(&c)), "D still counts C present");
         let (joined, merged) = (run.joined.unwrap_or(0), run.merging[0]);
         assert!(joined > merged && joined < merged + 5 * hz, "D in at {joined}, A's merge over at {merged}");
+    }
+
+    /// B, an admin, kicked C while it was away, and D has been in for a while when B is back. D's own line to B stays
+    /// down for 5 s more, so it hears of the kick from A's and C's reports before it has the action itself. Its world
+    /// still counts C then: from the kick on it signs nothing until its world has it, or it would vouch for a world with
+    /// C in it. It ends in step, without C. Red with the reported kick ignored ([`Sim::hear_merges`]): D signs on.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_joiner_already_in_signs_nothing_over_a_kick_it_only_knows_from_a_report() {
+        let kick = |[_, c, _, _]: [MemberKey; 4]| {
+            pe_seams::Remove { key: c, reason: pe_seams::RemoveReason::Admin }.encode().to_vec()
+        };
+        let hz = u64::from(RATE.hz());
+        let run = held_join(68, 50, 150, Some(kick), |f, hub, _, [_, _, b, d]| {
+            if f == 1 {
+                for link in [(b, d), (d, b)] {
+                    hub.dark.lock().expect("the dark windows").insert(link, (5_000_000_000, 70_000_000_000));
+                }
+            }
+        });
+        assert!(run.joined.is_some_and(|f| f < 65 * hz), "D in at {:?}, not before B was back", run.joined);
+        let told = run.told.as_ref().expect("no report told D of the kick");
+        assert!((65 * hz..70 * hz).contains(&told.at), "told at {}, with B's own word there too", told.at);
+        assert!(told.before > 0, "D had signed nothing over the kick before: the row tests nothing");
+        // It signs every few frames: in a second it would have signed several.
+        let here = told.here.expect("D's world never got the kick");
+        assert!(here >= told.at + hz, "told at {}, in its world at {here}: the row tests nothing", told.at);
+        assert_eq!(told.over, [], "D signed over a kick its world lacks");
+        run.assert_ends_in_step();
+        let c = run.founders[1].as_ref().expect("still running");
+        assert!(c.removed().is_some(), "C heard nothing of the kick");
+        let c = pe_seams::test_util::TestKeys::new(68, 5).key(1);
+        assert!(!run.d.agree.present().contains(&c), "D still counts C present");
     }
 
     /// (The design's row 6) C is cut off from everyone for 3 s as D joins. What it did meanwhile comes in just below the start
@@ -22289,6 +22380,35 @@ pub(crate) mod tests {
         hub.now.store(now.0, Ordering::SeqCst);
         for &i in who {
             pair[i].0.tick(now).expect("ticked");
+        }
+    }
+
+    /// One of four games crashes and is never removed. Another quits: it's done within a second, and the two that are left have
+    /// taken it out. Red with the silent one waited for: the quit takes the whole 5 s.
+    #[test]
+    fn a_quit_doesn_t_wait_for_a_game_that_crashed_before() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut all = agreeing(4, &clock, &hub, |_| {});
+        let (mut f, hz) = (0, u64::from(RATE.hz()));
+        let mut run = |all: &mut Vec<_>, who: &[usize], frames: u64| {
+            for _ in 0..frames {
+                f += 1;
+                tick_at(all, &clock, &hub, who, f);
+            }
+        };
+        run(&mut all, &[0, 1, 2, 3], 2 * hz);
+        run(&mut all, &[0, 1, 2], 4 * hz);
+        all[1].0.leave();
+        let took = (0..6 * hz).find(|_| {
+            run(&mut all, &[0, 1, 2], 1);
+            all[1].0.leave_status() == LeaveStatus::Settled
+        });
+        assert!(took.is_some_and(|t| t < hz), "{took:?} frames");
+        run(&mut all, &[0, 2], hz);
+        let one = all[1].2;
+        for i in [0, 2] {
+            assert!(!all[i].0.other_members().contains(&one), "member {i} still has it");
         }
     }
 
