@@ -2785,14 +2785,19 @@ fn a_link_this_side_closes_is_told_down_here_too() {
 }
 
 /// X hears nothing any more, closes and dials again, while Y still holds the old link. X's new connection takes that one's
-/// place at Y (6.2), says nothing of it, and is lost before Y's app has admitted it. Y is told that the link is down, once.
-/// Red before: Y's app took X's link for up for good, so it never dialled X again. Which connection wins the contest varies
-/// from run to run, so rounds go on until the new one has.
+/// place at Y (6.2) and says nothing of it. Y's app doesn't admit it in time, so Y closes it, for which quinn reports no loss.
+/// Y is told that the link is down, once. Red before: Y's app took X's link for up for good, so it never dialled X again.
+/// (One that is lost to silence first says so by itself.) Which connection wins the contest varies from run to run, so rounds go
+/// on until the new one has.
 #[test]
 fn a_link_lost_with_the_connection_that_took_its_place_is_told_down() {
     let mut replaced = 0;
+    let in_time = |c: &mut Config| {
+        redialling(60_000)(c);
+        c.t_welcome = std::time::Duration::from_secs(1); // before `T_idle`
+    };
     for round in 0..60 {
-        let (mut net, a, b) = members_with(redialling(60_000));
+        let (mut net, a, b) = members_with(in_time);
         let (x, y) = if round % 2 == 0 { (a, b) } else { (b, a) };
         let kx = net.nodes[x].key;
         net.dead = vec![net.nodes[x].addr];

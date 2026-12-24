@@ -3053,9 +3053,8 @@ impl Core {
     }
 
     /// Every link the app was told is up and that no longer stands is down, whoever ended it: quinn reports no loss for a
-    /// connection closed here (a member that left or was removed, a refusal, a fault), nor does a connection say so that
-    /// took the place of one that was up and was lost before it came up itself. One that is still coming up in its place
-    /// says nothing yet.
+    /// connection closed here: a member that left or was removed, a refusal, a fault, or one that took the place of a link that
+    /// was up and wasn't admitted in time. One that is still coming up in its place says nothing yet.
     fn tell_ended(&mut self) {
         let ended: Vec<PeerId> = self.told_up.iter().filter(|k| !self.live(k)).copied().collect();
         for peer in ended {
