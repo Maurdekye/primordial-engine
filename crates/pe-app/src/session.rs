@@ -1488,7 +1488,8 @@ impl Running {
 
     /// Stops the session (design d3 section 2, M1), in the shutdown's order, each step bounded: pe-api's ports close
     /// first and any build in flight is killed, then the tower's installer, the spawn worker and the Index's reader, MCP
-    /// and its agent, the attester, then the graceful leave when others share the world. `cut_short` (Cancel or Quit during the stop) ends the leave's wait at once.
+    /// and its agent, the attester, then the graceful leave when others share the world.
+    /// `cut_short` (Cancel or Quit during the stop) ends the leave's wait early ([`crate::leave::CUT_WAIT`]).
     /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
     pub fn stop(mut self, cut_short: &AtomicBool) -> StopReport {
         let mut report = StopReport::default();
@@ -3181,7 +3182,7 @@ struct Leaving {
 /// What a leave's thread and the manager share.
 #[derive(Clone, Default)]
 struct LeaveFlags {
-    /// Ends the leave's wait at once.
+    /// Ends the leave's wait early ([`crate::leave::CUT_WAIT`]).
     cut: Arc<AtomicBool>,
     /// A session is being left: not yet for a cancelled connect, which may never make one.
     begun: Arc<AtomicBool>,
@@ -3194,7 +3195,7 @@ impl Leaving {
 }
 
 impl Leaves {
-    /// Leave `r`; `cut`, without waiting for anyone to confirm it.
+    /// Leave `r`; `cut`, waiting no longer than its `Leave` needs to go out ([`crate::leave::CUT_WAIT`]).
     fn start(&mut self, r: Running, cut: bool) {
         let flags = LeaveFlags { cut: Arc::new(AtomicBool::new(cut)), begun: Arc::new(AtomicBool::new(true)) };
         let (label, mark, is_home) = (r.label.clone(), Mark::of(&r), r.is_home);

@@ -7250,7 +7250,8 @@ impl SimThread {
     }
 
     /// [`SimThread::leave_and_stop`] for a session change (app.md 4.1): `cut_short` (a Cancel or a Quit during it)
-    /// ends the leave's wait at once, as its bound passing would, and the thread is waited for at most `within` after.
+    /// ends the leave's wait [`crate::leave::CUT_WAIT`] after its start, or at once if that is over, as its bound passing
+    /// would, and the thread is waited for at most `within` after.
     pub fn leave_and_stop_within(
         self,
         say: &mut dyn FnMut(&str),
@@ -7261,7 +7262,8 @@ impl SimThread {
         (outcome, self.stop_within(within))
     }
 
-    /// The graceful quit's wait ([`SimThread::leave_and_stop`]), ended early by `cut_short` once it is set.
+    /// The graceful quit's wait ([`SimThread::leave_and_stop`]), ended early by `cut_short` once it is set, but never
+    /// before the `Leave` had [`crate::leave::CUT_WAIT`] to go out.
     fn leave_wait(&self, say: &mut dyn FnMut(&str), cut_short: Option<&AtomicBool>) -> LeaveOutcome {
         self.shared.leave.store(true, Ordering::Release);
         self.join.thread().unpark();
@@ -7281,7 +7283,8 @@ impl SimThread {
             if bound.is_none() && self.shared.asked.load(Ordering::Acquire) {
                 bound = Some(Duration::from_millis(self.shared.bound_ms.load(Ordering::Acquire)));
             }
-            let cut = cut_short.is_some_and(|c| c.load(Ordering::Acquire));
+            let cut = cut_short.is_some_and(|c| c.load(Ordering::Acquire))
+                && (started.elapsed() >= crate::leave::CUT_WAIT || self.join.is_finished());
             if cut || started.elapsed() >= bound.unwrap_or(crate::leave::MIN_WAIT) {
                 let others = self.shared.others.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 // Still pending: agreement refused every try, so no `Leave` ever went out (@design-reviewer's Low 1).
@@ -23752,6 +23755,19 @@ pub(crate) mod tests {
         let unconfirmed = crate::leave::left_unconfirmed(&[a]);
         assert_eq!(lines, ["leaving the session…".to_string(), unconfirmed]);
         stats.expect("joined");
+
+        // Cut short before it began, it doesn't wait for the bound, but the `Leave` still goes out. Red with no `CUT_WAIT`:
+        // `NotSent`, as the simulation hasn't ticked yet.
+        let hub = Hub::default();
+        let mut pair = agreeing_pair(&frames, &hub);
+        let (b, a) = (pair.pop().expect("B"), pair[0].2);
+        let t = spawn(b.0.with_leave_wait(Some(Duration::from_secs(60))), host.clone(), 16 << 20).expect("spawned");
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        let (outcome, stats) = t.leave_and_stop_within(&mut |_| {}, &AtomicBool::new(true), Duration::from_secs(10));
+        assert_eq!(outcome, LeaveOutcome::Unconfirmed { others: vec![a] });
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+        assert_eq!(stats.expect("joined").leave_refused, 0);
 
         // At 3 players it names both others.
         let hub = Hub::default();

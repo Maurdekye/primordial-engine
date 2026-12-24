@@ -954,6 +954,9 @@ with @fable-reviewer's refinements, and):
      bound is taken when the quit starts, so slower views during the wait don't stretch it. pe-agree's leavers
      quit 355-558 ms after their `Leave` on simulated links; a 1.2 s link's views give the 15 s cap [I].
    - A second quit request ends the wait at once: Ctrl-C on the console ends the process wherever the quit is.
+   - A session change's leave that is cut short (Cancel, a second Quit, or a domain that is lost anyway) still gets
+     `leave::CUT_WAIT`, 1 s from its start. The `Leave` goes out with the simulation's next tick, and one who misses it
+     counts this player in for good.
    - **The console's own quit** (`crate::console`): the first Ctrl+C or Ctrl+Break, a typed `quit`, or closing the
      console window (SIGINT, SIGTERM or SIGHUP on unix), runs this same shutdown, once, as the end of a run does, and
      the console says "pe-app: quitting (…)…". Before there is a
