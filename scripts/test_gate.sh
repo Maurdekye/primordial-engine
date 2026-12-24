@@ -1263,6 +1263,11 @@ CARGO_HOME=$ch land receipt-with-the-same-cargo-config in "$r1" "$sha"
 echo "# another line" >> "$tmp/cargo-home/config.toml"
 CARGO_HOME=$ch land receipt-not-after-another-cargo-config refused "$r1" "$sha"
 RUSTFLAGS="--cfg planted" land receipt-not-with-other-rustflags refused "$r1" "$sha"
+# A configuration in a folder above the export, which cargo reads too: the temporary folder without one, then with one.
+mkdir -p "$tmp/above/.cargo"
+TMPDIR="$tmp/above" land receipt-in-another-temporary-folder in "$r1" "$sha"
+echo "# planted" > "$tmp/above/.cargo/config.toml"
+TMPDIR="$tmp/above" land receipt-not-below-another-cargo-config refused "$r1" "$sha"
 # A landing whose audit didn't run is refused, though the wrapper ended with 0: one that runs nothing, and `true`, which
 # only a gate run by hand may use.
 rm -rf "$rdir"; printf '#!/bin/sh\n: > "%s"\n' "$tmp/audit-asked" > "$tmp/silent.sh"
