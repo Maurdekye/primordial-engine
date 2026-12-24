@@ -1,0 +1,60 @@
+{
+ "rows": [
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "118f138fb209e12c735ab65b50f9eb888ae15429",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "-p",
+    "pe-render",
+    "--features",
+    "pe-app/steam-audio-trial,pe-app/aac"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "118f138fb209e12c735ab65b50f9eb888ae15429",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "-p",
+    "pe-render",
+    "--features",
+    "pe-app/steam-audio-trial,pe-app/aac"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "118f138fb209e12c735ab65b50f9eb888ae15429",
+   "args": [
+    "test",
+    "--workspace",
+    "--release"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "118f138fb209e12c735ab65b50f9eb888ae15429",
+   "args": [
+    "test",
+    "--workspace",
+    "--release"
+   ],
+   "patch": null
+  }
+ ]
+}
