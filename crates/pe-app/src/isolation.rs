@@ -171,7 +171,7 @@ fn a_box(w: &mut World, n: u64, at: [f64; 3]) -> ObjectId {
         gravity_scale: 1.0,
         may_sleep: 1,
         grabbable: 1,
-        ..RigidBody::default()
+        ..RigidBody::STATIC_DEFAULT
     };
     w.insert(id, body).expect("its body");
     w.insert(

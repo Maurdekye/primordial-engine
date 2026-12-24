@@ -64,7 +64,7 @@ fn boxes(resting: usize) -> World {
         let id = ObjectId::from_u128(n as u128 + 1);
         w.create(id, None, MemberKey([1; 32]), GENESIS).expect("an object");
         w.insert(id, Transform::at(Pos::ORIGIN.checked_add(Offset(at)).expect("in range"))).expect("its place");
-        let body = RigidBody { kind, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..RigidBody::default() };
+        let body = RigidBody { kind, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..RigidBody::STATIC_DEFAULT };
         w.insert(id, body).expect("its body");
         let shape =
             Collider { kind: shape_kind::BOX, density: 500.0, own_density: 1, size: half, ..Collider::default() };

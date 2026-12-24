@@ -317,8 +317,13 @@ fn a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports() {
 fn set_down(w: &mut World, id: ObjectId, x: f64, z: f64) {
     w.create(id, None, keys().key(0), GENESIS).expect("a box");
     w.insert(id, Transform::at(Pos::ORIGIN.checked_add(Offset([x, 0.1, z])).expect("in range"))).expect("its place");
-    let body =
-        RigidBody { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..RigidBody::default() };
+    let body = RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        gravity_scale: 1.0,
+        may_sleep: 1,
+        ..RigidBody::STATIC_DEFAULT
+    };
     w.insert(id, body).expect("its body");
     let shape =
         Collider { kind: shape_kind::BOX, density: 500.0, own_density: 1, size: [0.1; 3], ..Collider::default() };
@@ -344,7 +349,7 @@ fn one_box_differs(boxes: usize) -> (World, Source, SignedEntry) {
     };
     w.create(id(0), None, keys.key(0), GENESIS).expect("the floor");
     w.insert(id(0), at(0.0, -0.5, 0.0)).expect("its place");
-    w.insert(id(0), RigidBody { friction: 0.6, ..RigidBody::default() }).expect("its body");
+    w.insert(id(0), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("its body");
     w.insert(id(0), cuboid([50.0, 0.5, 50.0])).expect("its shape");
     for n in 1..=boxes {
         set_down(&mut w, id(n), (n % 32) as f64 - 16.0, (n / 32) as f64 - 16.0);
@@ -534,8 +539,13 @@ fn a_box_only_one_side_has_goes_with_the_group_it_is_in() {
     place.pos[1] += 0.2;
     more.create(extra, None, keys().key(0), GENESIS).expect("a box");
     more.insert(extra, place).expect("its place");
-    let body =
-        RigidBody { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..RigidBody::default() };
+    let body = RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        gravity_scale: 1.0,
+        may_sleep: 1,
+        ..RigidBody::STATIC_DEFAULT
+    };
     more.insert(extra, body).expect("its body");
     let shape =
         Collider { kind: shape_kind::BOX, density: 500.0, own_density: 1, size: [0.1; 3], ..Collider::default() };
