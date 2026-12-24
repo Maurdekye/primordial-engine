@@ -923,8 +923,9 @@ pub enum HoldAt {
     /// holds again for each waiter at its own bounds, never answering `NotHeld` for it. Only [`Replica::hold_done`]
     /// gives it, never the inline [`Replica::hold_at`].
     Stale,
-    /// The joiner's requested interval has no grid frame yet or a standing swap temporarily
-    /// excludes every candidate. The donor estimates when to ask again, in frames.
+    /// The joiner's requested interval has no grid frame yet, a standing swap temporarily
+    /// excludes every candidate, or the interval ends just below the oldest state I keep, which a
+    /// newer ask reaches. The donor estimates when to ask again, in frames.
     NotYet { retry_after_frames: u64 },
     /// (S1, tier 2 run 49638189118; @engine-architect, @fable-reviewer) The joiner's requested interval lies above
     /// `from`, and the bound can't pass `from` until a swap or a taken world brings the entries in, however far the

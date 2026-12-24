@@ -4,7 +4,8 @@
 //!   summary ("Created Cup under Table; deleted Lamp", at most `SUMMARY_MAX` bytes).
 //! - Filters: objects (`where`, matched on the newest snapshot, like `watch`), member, producer kind, a frame range,
 //!   the caller's own. Paged by a cursor naming the last entry returned, in the order (frame, entry) descending.
-//! - In M1 history is what the change log holds (its bound, `changes::CAPACITY`); from M3 the world record keeps it.
+//! - In M1 history is what the change log holds: at most `changes::CAPACITY` of this machine's own changes, and as many
+//!   of everybody else's. From M3 the world record keeps it.
 
 use pe_seams::world_api::{ApiError, Cursor, Frame, ObjectId};
 use pe_seams::{Outcome as WorldOutcome, StepRecord};

@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use pe_log::{ChainKey, ChainLog, Inserted, Rejected};
-use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, Rebased, SubmitError};
+use pe_seams::agree::{AgreeCounts, AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, Rebased, SubmitError};
 use pe_seams::tie_rank;
 use pe_seams::{
     ChainId, Class, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
@@ -7399,7 +7399,28 @@ impl Agreement for Node {
         out
     }
 
+    fn counts(&self) -> AgreeCounts {
+        AgreeCounts {
+            recasts: self.recasts,
+            spill_misses: self.spill_misses.get(),
+            defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
+            defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),
+            range_answers_above: self.range_above,
+            sig_own_off_grid: self.sigs.own_off_grid(),
+            rebased: self.rebased,
+        }
+    }
+
     fn stats(&self) -> AgreeStats {
+        let AgreeCounts {
+            recasts,
+            spill_misses,
+            defer_store_broken,
+            defer_files_leaked,
+            range_answers_above,
+            sig_own_off_grid,
+            rebased,
+        } = self.counts();
         AgreeStats {
             members: self.cfg.members.len(),
             quorum: pe_seams::agree::quorum(self.cfg.members.len()),
@@ -7409,14 +7430,14 @@ impl Agreement for Node {
             unconfirmed_since: None,
             pending_entries: self.predicted.values().map(|v| v.len()).sum(),
             view: 0,
-            recasts: self.recasts,
+            recasts,
             implausible: self.implausible.values().sum(),
-            spill_misses: self.spill_misses.get(),
-            defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
-            defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),
-            range_answers_above: self.range_above,
+            spill_misses,
+            defer_store_broken,
+            defer_files_leaked,
+            range_answers_above,
             answers_held: self.answers_held,
-            sig_own_off_grid: self.sigs.own_off_grid(),
+            sig_own_off_grid,
             receive_decode_ns: self.receive_times.decode,
             receive_entries_ns: self.receive_times.entries,
             receive_deferred_ns: self.receive_times.deferred,
@@ -7429,7 +7450,7 @@ impl Agreement for Node {
             below_floor: self.below_floor,
             range_capped: self.range_capped,
             range_jobs: self.range_jobs.values().map(|q| q.len()).sum(),
-            rebased: self.rebased,
+            rebased,
             index_entries: self.by_ref.len()
                 + self.arrived.len()
                 + self.by_seq.values().map(|m| m.len()).sum::<usize>(),

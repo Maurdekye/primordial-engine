@@ -36,6 +36,10 @@ pub const STOPS_NAME: &str = "pe.stopped";
 
 /// Whether `name` is that of a component a script has for the runner's use, without declaring it: [`MARKS_NAME`] or
 /// [`STOPS_NAME`]. It is never the author's data.
+///
+/// Before one more is added here, or one of them changes its fields: a domain saved earlier lists its scripts' components
+/// without it, and pe-app's `starting` starts only a script whose rebuilt components are the listed ones. So every saved
+/// script would stay off, until the start registers the new one too.
 pub fn is_kept_for_it(name: &str) -> bool {
     [MARKS_NAME, STOPS_NAME].contains(&name)
 }

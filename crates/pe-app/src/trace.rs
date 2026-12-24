@@ -19,8 +19,8 @@
 //!   arrived, so a frame short of another member's entries is one this machine hadn't admitted by then: deferred at
 //!   its pending cap (agreement.md 3), fetched late or never sent. The trace can't tell late from never: a deferred
 //!   entry admitted later is applied by a rollback and never counted. An author whose entries this machine defers
-//!   drops to 0 here while its own `inputs` go on. `pending` is agreement's entries pending finality at the second's
-//!   end. `others_late_max_ms` is the largest receive lateness among the entries counted that second: how long after
+//!   drops to 0 here while its own `inputs` go on. `pending` is agreement's entries pending finality in the second's
+//!   last quarter. `others_late_max_ms` is the largest receive lateness among the entries counted that second: how long after
 //!   its stamp's time an entry reached this machine (pe-net's receive time; negative: before it, stamped ahead), `-`
 //!   for none. It leaves out the author's stamp-ahead lead, which this machine doesn't know, so an action's latency is
 //!   it plus that lead, and it carries the two machines' clock-sync error (@diverge-eng, for
@@ -117,7 +117,7 @@ pub struct Tick {
     /// The other members' entries agreement held, by class (`Class` as an index: Input, Edit, Governance, Protocol), at
     /// the frames that became final or a second old in this tick, whichever came first. Not a running total.
     pub others: [u64; 4],
-    /// Agreement's entries pending finality at the tick's end (`AgreeStats::pending_entries`).
+    /// Agreement's entries pending finality (`AgreeStats::pending_entries`), as [`TickTrace::pending`] last read them.
     pub pending: usize,
     /// The largest receive lateness among the entries in `others`, in ns: arrival (`EntrySource::arrived_at`, pe-net's
     /// receive time) less its stamp's host time; `None` when none was counted or none has an arrival time.
@@ -178,6 +178,8 @@ pub struct TickTrace {
     last: Option<Tick>,
     /// The loop's work after the last tick, and when its wait was to end ([`TickTrace::wait`]).
     wait: Option<(u64, HostTime)>,
+    /// What [`TickTrace::pending`] read last, and in which quarter of a second.
+    pending: Option<(u64, usize)>,
 }
 
 impl TickTrace {
@@ -212,7 +214,18 @@ impl TickTrace {
             sums: Second::default(),
             last: None,
             wait: None,
+            pending: None,
         })
+    }
+
+    /// Agreement's pending entries for the tick at `p`: read four times a second, since agreement goes over every frame that
+    /// isn't settled yet to count them, and a trace shouldn't slow down what it measures.
+    pub fn pending(&mut self, p: Frame, read: impl FnOnce() -> usize) -> usize {
+        let quarter = p.0 * 4 / self.rate_hz;
+        match self.pending {
+            Some((at, n)) if at == quarter => n,
+            _ => self.pending.insert((quarter, read())).1,
+        }
     }
 
     /// The loop after a tick that ended at `tick_end`: it starts its wait at `from`, for the next tick due at `due`.
@@ -666,6 +679,28 @@ mod tests {
         assert!(secs[1].ends_with(&format!("{s1}{none}")), "{}", secs[1]);
         let s2 = " others_input=0 others_edit=1 others_other=0 pending=179 others_late_max_ms=30.0 lead_max=0";
         assert!(secs[2].ends_with(&format!("{s2}{none}")), "{}", secs[2]);
+    }
+
+    /// Counting agreement's pending entries goes over every frame that isn't settled, so a second's ticks do it four times.
+    #[test]
+    fn the_pending_entries_are_counted_four_times_a_second() {
+        let exe = std::env::current_exe().expect("the test executable");
+        let path = exe.parent().expect("its folder").join(format!("pe-tick-trace-pending-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut t = TickTrace::create(&path, 50, 60).expect("a trace");
+        let mut read = 0;
+        let told: Vec<usize> = (0..60)
+            .map(|f| {
+                t.pending(Frame(f), || {
+                    read += 1;
+                    f as usize
+                })
+            })
+            .collect();
+        assert_eq!(read, 4);
+        assert_eq!((told[0], told[14], told[15], told[59]), (0, 0, 15, 45), "the last one read, until the next");
+        drop(t);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// (Fix F, @design-reviewer's Low 2) At most `LONG_LINES_PER_S` `long` lines under `LONG_MS` a second; the rest are

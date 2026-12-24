@@ -29,7 +29,9 @@
 //! - **The image** is redrawn only when the spec changes (pe-render's cache): the listing's `version`, the typed text, a
 //!   message, a hover.
 
+mod timelines;
 use std::sync::{Arc, Mutex};
+use timelines::Identity;
 
 use pe_render::gnomon::{PageHit, PageView};
 use pe_render::menu::{Button, Typed};
@@ -46,7 +48,8 @@ use crate::shipped::Shipped;
 use crate::textfield::TextField;
 
 /// The page's first id.
-pub const BASE: u32 = 0x2_0000;
+pub const BASE: u32 = 0x1_8000;
+const _: () = assert!(pe_render::page_list::KEY_BASE + pe_render::page_list::KEYS.len() as u32 <= BASE);
 /// Joinable off (+ 0) and on (+ 1); the network level, LAN and VPN (+ 0) and Anyone (+ 1).
 const JOIN: u32 = BASE + 1;
 const NET: u32 = BASE + 3;
@@ -109,7 +112,11 @@ pub(crate) const JOINS_AS: u32 = BASE + 33;
 /// What this player, who is no admin, may do here.
 pub(crate) const MAY: u32 = BASE + 32;
 const OPEN: u32 = SELECT + SLOTS;
-const LAST: u32 = OPEN + Shipped::ALL.len() as u32;
+const CARD_JOIN: u32 = OPEN + Shipped::ALL.len() as u32;
+const CARD_CONNECT: u32 = CARD_JOIN + SLOTS;
+const CARD_BROWSE: u32 = CARD_CONNECT + SLOTS;
+const FORGET_DOMAIN: u32 = CARD_BROWSE + SLOTS;
+const LAST: u32 = FORGET_DOMAIN + SLOTS;
 const _: () = assert!(LAST < crate::scripts_page::BASE);
 // The lines under the rows of Access stay short: a page in parts gives each a single line beside its buttons, and a long
 // one shrinks until nobody can read it (the menu's layout check).
@@ -162,7 +169,7 @@ pub(crate) fn wrapped(text: &str, max: usize) -> Vec<String> {
 pub const SERVED_ROWS: usize = 3;
 
 /// How long ago `then` was at `now` (Unix seconds), in a player's words.
-fn ago(now: u64, then: u64) -> String {
+pub(crate) fn ago(now: u64, then: u64) -> String {
     match now.saturating_sub(then) {
         s if s < 60 => "just now".into(),
         s if s < 3600 => format!("{} min ago", s / 60),
@@ -172,7 +179,7 @@ fn ago(now: u64, then: u64) -> String {
 }
 
 /// The slots a page hands out before it starts over (each list's ids span this many).
-const SLOTS: u32 = 0x400;
+const SLOTS: u32 = 0xb80;
 const MAX_CATALOGUE: usize = crate::session::MAX_DOMAINS
     + Shipped::ALL.len()
     + pe_world::components::MAX_INVITED
@@ -285,6 +292,8 @@ pub enum Action {
     Favourite(Domain),
     AddFavourite(String),
     Forget(String),
+    /// Forget one offline visit. Keep files, favourites and recent players.
+    ForgetDomain(crate::domains::DomainId, u64),
     /// The player chose Join anyway after the key-changed warning: save the new key.
     TrustKey(String, MemberKey),
     /// Paste into the field (the clipboard or the paste file).
@@ -326,7 +335,9 @@ pub struct SessionsPage {
     /// (B7) The connected domains as last shown, each with its slot.
     connected: Vec<(u32, crate::session::Connected)>,
     /// Each domain's slot, by its list and address, for the page's life.
-    slots: std::collections::BTreeMap<String, u32>,
+    slots: std::collections::BTreeMap<Identity, u32>,
+    /// Only enabled actions on the selected domain, refreshed on every draw.
+    cards: Vec<(u32, Action)>,
 }
 
 /// The pe-render page, shared between the menu (which sets its spec) and the Gnomon (which draws it).
@@ -365,6 +376,7 @@ impl Default for SessionsPage {
             lan: Vec::new(),
             connected: Vec::new(),
             slots: std::collections::BTreeMap::new(),
+            cards: Vec::new(),
         }
     }
 }
@@ -470,8 +482,12 @@ impl SessionsPage {
 
     /// The slot of a domain in a list (`fav` or `lan`), the same for its whole life on the page.
     fn slot(&mut self, list: &str, address: &str) -> u32 {
+        self.identify(Identity::Local(format!("{list} {address}")))
+    }
+
+    fn identify(&mut self, key: Identity) -> u32 {
         let next = self.slots.len() as u32;
-        *self.slots.entry(format!("{list} {address}")).or_insert(next)
+        *self.slots.entry(key).or_insert(next)
     }
 
     fn join_button(&self, id: u32, enabled: bool, anyway: bool, now: u64) -> Button {
@@ -581,24 +597,27 @@ impl SessionsPage {
                 .filter(|w| Some(*w) != ctx.shipped)
                 .map(|w| SELECT + self.slot("shipped", w.key())),
         );
+        let mut domains = domains;
+        self.add_timelines(ctx, &mut domains.rows, &mut keys, &mut spec.lines);
+        if self
+            .confirm
+            .is_some_and(|(id, _)| (FORGET_DOMAIN..LAST).contains(&id) && !self.cards.iter().any(|(k, _)| *k == id))
+        {
+            self.confirm = None;
+        }
         let scripts = self.pane == SCRIPTS && ctx.scripts.is_some();
         if self.pane != FIND && self.pane != ACCESS && !scripts && !keys.contains(&self.pane) {
             self.reset_pane();
         }
-        let tab = |id, label: &str| Button { id, label: label.into(), enabled: id != self.pane };
-        self.directory = domains
-            .rows
-            .iter()
-            .filter(|r| r.marks.is_some())
-            .zip(&keys)
-            .map(|(row, &id)| tab(id, &crate::player_name::dress(&row.text)))
-            .collect();
-        self.directory.push(tab(FIND, "Find"));
+        self.directory.push(Button::new(FIND, "Find"));
         if ctx.access.is_some() || self.pane == ACCESS {
-            self.directory.push(tab(ACCESS, "Access"));
+            self.directory.push(Button::new(ACCESS, "Access"));
         }
         if ctx.scripts.is_some() {
-            self.directory.push(tab(SCRIPTS, "Scripts"));
+            self.directory.push(Button::new(SCRIPTS, "Scripts"));
+        }
+        for button in &mut self.directory {
+            button.enabled = button.id != self.pane;
         }
         if let Some(s) = ctx.scripts.clone().filter(|_| scripts) {
             spec = s;
@@ -655,14 +674,15 @@ impl SessionsPage {
         if self.local_starter != ctx.shipped {
             // Never carry an Open confirmation across a change to Start over, or vice versa.
             self.local_starter = ctx.shipped;
-            if self.confirm.is_some_and(|(id, _)| (OPEN..LAST).contains(&id)) {
+            if self.confirm.is_some_and(|(id, _)| (OPEN..CARD_JOIN).contains(&id)) {
                 self.confirm = None;
                 self.message = None;
             }
         }
         // Keep the old image while the worker draws. No hit or pending
         // confirmation may carry across to a recycled slot.
-        if self.slots.len() + MAX_CATALOGUE > SLOTS as usize {
+        self.cards.clear();
+        if self.need_fresh_slots(ctx) {
             self.slots.clear();
             if self.pane >= SELECT {
                 self.reset_pane();
@@ -961,7 +981,8 @@ impl SessionsPage {
         let domains = Section { rows: domains, ..Default::default() };
         let access =
             Section { heading: "Access".into(), rows: here, empty: "No access settings in this domain.".into() };
-        let listing = ctx.listing.cloned().unwrap_or_default();
+        let fallback = Listing::default();
+        let listing = ctx.listing.unwrap_or(&fallback);
         // The players you've been with (U3 a, 11-30): wherever each is now, joined through that player's machine.
         self.recent = (listing.recent.iter().take(crate::recent::MAX_RECENT))
             .map(|d| (self.slot("rec", &d.player.map_or_else(String::new, |k| format!("{:?}", k.0))), d.clone()))
@@ -1094,6 +1115,7 @@ impl SessionsPage {
             keypad: false,
             lines,
             fill: None,
+            roomy: false,
         };
         Catalogue { domains, access, find }
     }
@@ -1122,6 +1144,17 @@ impl SessionsPage {
             None
         };
         match id {
+            i if (CARD_JOIN..LAST).contains(&i) => {
+                let action = &self.cards.iter().find(|(key, _)| *key == i)?.1;
+                if matches!(action, Action::Join(..)) && !asked {
+                    return ask_first(self);
+                }
+                if matches!(action, Action::ForgetDomain(..)) && !asked {
+                    self.confirm = Some((id, now_unix + 10));
+                    return None;
+                }
+                Some(action.clone())
+            }
             ENTER_HOME if self.pane == SAVED_HOME && self.can_enter_home => Some(Action::EnterHome),
             NO_SCRIPTS if asked => Some(Action::WithoutScripts),
             NO_SCRIPTS => {
@@ -1280,7 +1313,7 @@ impl SessionsPage {
                 let at = d.at?;
                 Some(Action::Favourite(Domain { address: at.to_string(), ..d }))
             }
-            i if (OPEN..LAST).contains(&i) => {
+            i if (OPEN..CARD_JOIN).contains(&i) => {
                 let w = *Shipped::ALL.get((i - OPEN) as usize)?;
                 if asked {
                     return Some(Action::Open(w));
@@ -2096,7 +2129,7 @@ mod tests {
             s.sections[0]
                 .rows
                 .iter()
-                .filter(|r| r.buttons.iter().any(|b| (OPEN..LAST).contains(&b.id)))
+                .filter(|r| r.buttons.iter().any(|b| (OPEN..CARD_JOIN).contains(&b.id)))
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -2303,6 +2336,280 @@ mod tests {
         let spec = &selected;
         assert!(ids(spec).contains(&(ENTER, true)));
         assert!(!ids(spec).iter().any(|(id, _)| (LAN_JOIN..LAN_JOIN + SLOTS).contains(id)));
+    }
+
+    fn cards(remembered: bool, lines: &[u8]) -> crate::browse::DomainRow {
+        let id = [0x82; 16];
+        let sessions = lines
+            .iter()
+            .map(|&line| {
+                let mut row = domain("192.0.2.4:24642", true);
+                row.line = Some([line; 32]);
+                row.tag = Some([line; 4]);
+                row.domain = Some(id);
+                row.browsable = true;
+                crate::browse::LiveSession { via: row.key.unwrap(), row }
+            })
+            .collect();
+        crate::browse::DomainRow {
+            id,
+            label: "Water Court".into(),
+            remembered,
+            saved_locally: remembered,
+            admitted_unix: None,
+            joined_now: false,
+            read_only: false,
+            sessions,
+        }
+    }
+
+    fn offline(i: u8, then: u64) -> crate::browse::DomainRow {
+        let mut d = cards(true, &[]);
+        d.id = [i; 16];
+        d.saved_locally = false;
+        d.admitted_unix = Some(then);
+        d.label = "Sam's domain".into();
+        d
+    }
+
+    #[test]
+    fn directory_warns_only_on_lookalikes() {
+        let mut l = Listing { domains: vec![cards(false, &[121])], ..Default::default() };
+        let mut p = SessionsPage::default();
+        p.visible(&ctx(&l));
+        let pick = p.directory.iter().find(|b| b.label == "Water Court").expect("a new domain").id;
+        p.press(pick, 0);
+        let page = p.visible(&ctx(&l));
+        let card = &page.sections[0].rows[0];
+        assert!(!card.text.contains("Unverified"));
+        assert!(!card.text.contains("79797979"));
+        assert_eq!(card.marks.unwrap().friend_open, Some(true));
+        l.domains.push(offline(0x82, 800));
+        let page = p.visible(&ctx(&l));
+        assert!(p.directory.iter().any(|b| b.label.starts_with("Unverified")));
+        assert!(page.sections[0].rows[0].text.contains("Unverified"));
+        l.domains.pop();
+        l.domains[0].label = "My Domain".into();
+        p.visible(&ctx(&l));
+        assert_eq!(p.directory.iter().filter(|b| b.label == "My Domain").count(), 1);
+        assert!(p.directory.iter().any(|b| b.label.contains("Unverified")));
+    }
+
+    #[test]
+    fn directory_distinguishes_same_named_visits_even_in_the_same_minute() {
+        let l = Listing { domains: vec![offline(10, 880), offline(11, 878), offline(12, 640)], ..Default::default() };
+        let mut p = SessionsPage::default();
+        p.visible(&ctx(&l));
+        let names: std::collections::BTreeSet<_> =
+            p.directory.iter().filter(|b| b.label.contains("Sam's domain")).map(|b| &b.label).collect();
+        assert_eq!(names.len(), 3);
+        assert_eq!(names.iter().filter(|name| name.contains("2 min ago")).count(), 2);
+        assert!(names.iter().any(|name| name.contains("6 min ago")));
+    }
+
+    #[test]
+    fn directory_forget_expires_when_a_session_appears() {
+        let mut l = Listing { domains: vec![offline(0x82, 600)], ..Default::default() };
+        let mut p = SessionsPage::default();
+        p.visible(&ctx(&l));
+        let pick = p.directory.iter().find(|b| b.label == "Sam's domain").unwrap().id;
+        p.press(pick, 0);
+        let page = p.visible(&ctx(&l));
+        let forget = page.sections[0].rows[0].buttons.iter().find(|b| b.label == "Forget").expect("offline visit").id;
+        assert_eq!(p.press(forget, 1000), None);
+        assert_eq!(p.visible(&ctx(&l)).sections[0].rows[0].buttons[0].label, "Press again");
+        l.domains[0].sessions = cards(false, &[120]).sessions;
+        let page = p.visible(&ctx(&l));
+        assert!(!ids(&page).iter().any(|&(id, _)| id == forget));
+        assert_eq!(p.press(forget, 1001), None);
+    }
+
+    #[test]
+    fn directory_recognizes_a_new_connection_before_the_browser_refreshes() {
+        let l = Listing { domains: vec![cards(false, &[119])], ..Default::default() };
+        let mut c = Ctx { connected: vec![connected(19, "Water Court", false, 119)], ..ctx(&l) };
+        let mut p = SessionsPage::default();
+        p.visible(&c);
+        let pick = p.directory.iter().rev().find(|b| b.label.contains("Water Court")).unwrap().id;
+        p.press(pick, 0);
+        let connecting = p.visible(&c);
+        let card = &connecting.sections[0].rows[0];
+        assert_eq!(card.detail, "Connecting");
+        assert!(card.buttons.iter().all(|b| !b.enabled));
+        let _joined = crate::domains::joined_on(l.domains[0].id, [119; 32]);
+        c.connected[0].ready = true;
+        let page = p.visible(&c);
+        assert_eq!(p.directory.iter().filter(|b| b.label.contains("Water Court")).count(), 1);
+        assert_eq!(page.sections[0].rows.len(), 1);
+        let connected = &page.sections[0].rows[0];
+        assert_eq!(connected.detail, "Connected in the background");
+        assert_eq!(connected.marks.unwrap().friend_open, Some(true));
+        assert!(connected.buttons.iter().any(|b| b.label == "Enter"));
+    }
+
+    #[test]
+    fn atlas_shows_two_timelines_once_and_keeps_join_pinned_to_the_second() {
+        let l = Listing { domains: vec![cards(true, &[81, 82])], ..Default::default() };
+        let c = Ctx { home: true, here_line: Some([81; 32]), ..ctx(&l) };
+        let mut p = SessionsPage::default();
+        let page = p.visible(&c);
+        assert_eq!(p.directory.iter().filter(|b| b.label == "My Domain").count(), 1);
+        assert!(!p.directory.iter().any(|b| b.label == "Water Court"));
+        let timelines: Vec<_> = page.sections[0].rows.iter().filter(|r| r.marks.is_some()).collect();
+        assert_eq!(timelines.len(), 2);
+        assert_eq!(timelines[0].marks.as_ref().unwrap().friend_open, Some(true));
+        assert_eq!(timelines[1].marks.as_ref().unwrap().joined, Some(false));
+        assert!(!timelines[1].buttons.iter().any(|b| b.label == "Inventory"));
+        let join = timelines[1].buttons.iter().find(|b| b.label == "Join" && b.enabled).unwrap().id;
+        assert_eq!(p.press(join, 1_000), None);
+        let d = &l.domains[0].sessions[1].row;
+        assert_eq!(p.press(join, 1_001), Some(Action::Join(lan_target(d).unwrap(), d.key)));
+    }
+
+    #[test]
+    fn atlas_keeps_an_unverified_home_copy_apart_even_with_the_same_line() {
+        let mut copy = cards(false, &[83]);
+        copy.label = "My Domain".into();
+        let l = Listing { domains: vec![cards(true, &[]), copy], ..Default::default() };
+        let c = Ctx {
+            connected: vec![crate::session::Connected { home: true, ..connected(12, "Home", true, 83) }],
+            ..ctx(&l)
+        };
+        let mut p = SessionsPage::default();
+        p.visible(&c);
+        let pick = p.directory.iter().find(|b| b.label.contains("Unverified")).expect("separate warning").id;
+        p.press(pick, 0);
+        let page = p.visible(&c);
+        let row = &page.sections[0].rows[0];
+        let marks = row.marks.as_ref().unwrap();
+        assert_ne!(marks.saved, Some(true));
+        assert_ne!(marks.joined, Some(true));
+        assert!(row.detail.contains("Unverified") || row.text.contains("Unverified"));
+        assert!(!row.buttons.iter().any(|b| matches!(b.label.as_str(), "Inventory" | "Enter" | "Disconnect")));
+    }
+
+    #[test]
+    fn atlas_refuses_a_stale_confirmation_when_the_timeline_changes() {
+        let mut l = Listing { domains: vec![cards(false, &[84])], ..Default::default() };
+        let mut p = SessionsPage::default();
+        p.visible(&ctx(&l));
+        let pick = p.directory.iter().find(|b| b.label.contains("Water Court")).expect("open via friend").id;
+        p.press(pick, 0);
+        let page = p.visible(&ctx(&l));
+        let join = page.sections[0].rows[0].buttons.iter().find(|b| b.label == "Join").unwrap().id;
+        assert_eq!(p.press(join, 1_000), None);
+        l.domains[0].sessions[0].row.line = Some([85; 32]);
+        let changed = p.visible(&ctx(&l));
+        assert!(!ids(&changed).iter().any(|&(id, _)| id == join));
+        assert_eq!(p.press(join, 1_001), None);
+    }
+
+    #[test]
+    fn atlas_joining_a_copy_does_not_make_it_the_saved_home() {
+        let d = cards(true, &[]);
+        let _joined = crate::domains::joined_on(d.id, [86; 32]);
+        let l = Listing { domains: vec![d], ..Default::default() };
+        let c = Ctx { here_line: Some([86; 32]), label: "My Domain", ..ctx(&l) };
+        let mut p = SessionsPage::default();
+        let page = p.visible(&c);
+        assert_eq!(p.directory.iter().filter(|b| b.label == "My Domain").count(), 1);
+        assert!(p.directory[0].label.contains("Unverified"));
+        let row = &page.sections[0].rows[0];
+        assert_eq!(row.marks.unwrap().saved, Some(false));
+        assert_eq!(row.marks.unwrap().joined, Some(true));
+        assert!(!row.buttons.iter().any(|b| b.label == "Inventory"));
+        p.press(SAVED_HOME, 0);
+        let home = p.visible(&c);
+        assert_eq!(home.sections[0].rows.len(), 1);
+        assert_eq!(home.sections[0].rows[0].marks.unwrap().joined, Some(false));
+    }
+
+    #[test]
+    fn a_known_session_of_home_elsewhere_has_its_own_label_and_no_home_controls() {
+        let d = cards(true, &[118]);
+        let _joined = crate::domains::joined_on(d.id, [118; 32]);
+        let l = Listing { domains: vec![d], ..Default::default() };
+        let c = Ctx { here_line: Some([118; 32]), label: "My Domain", ..ctx(&l) };
+        let mut p = SessionsPage::default();
+        let page = p.visible(&c);
+        assert!(p.directory[0].label.starts_with("Copy of My Domain, via "));
+        let row = &page.sections[0].rows[0];
+        assert_eq!(row.marks.unwrap().saved, Some(false));
+        assert!(!row.buttons.iter().any(|b| b.label == "Inventory"));
+    }
+
+    #[test]
+    fn forgetting_is_bound_to_the_visit_and_requires_two_presses() {
+        let mut l = Listing { domains: vec![offline(77, 700)], ..Default::default() };
+        let mut p = SessionsPage::default();
+        p.visible(&ctx(&l));
+        let pick = p.directory.iter().find(|b| b.label == "Sam's domain").unwrap().id;
+        p.press(pick, 0);
+        let page = p.visible(&ctx(&l));
+        let forget = page.sections[0].rows[0].buttons[0].id;
+        assert_eq!(p.press(forget, 1000), None);
+        l.domains[0].admitted_unix = Some(900);
+        p.visible(&ctx(&l));
+        assert_eq!(p.press(forget, 1001), None);
+        let pick = p.directory.iter().find(|b| b.label == "Sam's domain").unwrap().id;
+        p.press(pick, 0);
+        let fresh = p.visible(&ctx(&l)).sections[0].rows[0].buttons[0].id;
+        assert_eq!(p.press(fresh, 1002), None);
+        assert_eq!(p.press(fresh, 1003), Some(Action::ForgetDomain([77; 16], 900)));
+    }
+
+    #[test]
+    fn atlas_groups_two_local_sessions_and_keeps_their_actions_on_their_own_lines() {
+        let mut d = cards(true, &[87, 88, 89]);
+        d.saved_locally = false;
+        let _a = crate::domains::joined_on(d.id, [87; 32]);
+        let _b = crate::domains::joined_on(d.id, [88; 32]);
+        d.sessions[2].row.not_joinable = Some("full".into());
+        let l = Listing { domains: vec![d], ..Default::default() };
+        let c = Ctx {
+            label: "Water Court",
+            here_line: Some([87; 32]),
+            connected: vec![connected(16, "Water Court", true, 88)],
+            ..ctx(&l)
+        };
+        let mut p = SessionsPage::default();
+        let page = p.visible(&c);
+        assert_eq!(p.directory.iter().filter(|b| b.label == "Water Court").count(), 1);
+        let rows = &page.sections[0].rows;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].detail, "Here");
+        let enter = rows[1].buttons.iter().find(|b| b.label == "Enter").unwrap();
+        assert_eq!(p.press(enter.id, 0), Some(Action::Enter(16)));
+        assert!(rows[2].detail.contains("full"));
+        let buttons = &rows[2].buttons;
+        assert!(!buttons[0].enabled && !buttons[1].enabled && buttons[2].enabled);
+        assert_eq!(p.press(buttons[1].id, 0), None);
+        let r = &l.domains[0].sessions[2].row;
+        assert_eq!(p.press(buttons[2].id, 0), Some(Action::Browse(lan_target(r).unwrap(), r.key, r.label.clone())));
+    }
+
+    #[test]
+    fn atlas_keeps_an_offline_selection_even_when_more_than_half_the_slots_are_full() {
+        let domains = (0..=SLOTS / 2)
+            .map(|i| {
+                let mut d = cards(true, &[]);
+                d.saved_locally = false;
+                d.id = u128::from(i).to_le_bytes();
+                d.label = format!("Court {i}");
+                d
+            })
+            .collect();
+        let mut listing = Listing { domains, ..Default::default() };
+        let mut p = SessionsPage::default();
+        p.visible(&ctx(&listing));
+        let pick = p.directory.iter().find(|b| b.label == "Court 777").unwrap().id;
+        p.press(pick, 0);
+        listing.domains.reverse();
+        let page = p.visible(&ctx(&listing));
+        let row = &page.sections[0].rows[0];
+        assert_eq!(row.text, "Court 777");
+        assert!(row.buttons.is_empty());
+        assert_eq!(row.marks.unwrap().friend_open, Some(false));
     }
 
     #[test]
