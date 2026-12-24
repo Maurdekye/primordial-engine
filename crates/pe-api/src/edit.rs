@@ -1179,6 +1179,7 @@ pub fn to_world_built(
         preconditions
             .push(Precondition::ObjectVersion { id: (*id).into(), is: version(v).map_err(Unmapped::Refused)? });
     }
+    preconditions.extend(r.deletes.iter().map(|(id, is)| Precondition::Children { id: (*id).into(), is: *is }));
     let mut ops = Vec::with_capacity(r.ops.len());
     // The script this change commits, with its version's tag, when what the change attaches later carries that one: a
     // local version is current at once (logic.md 7.5), and a first version's components take tags while it waits (6.2c).
@@ -2129,13 +2130,14 @@ mod tests {
             ]
         );
         // The Table (duplicated), the Shelf (reparented) and the Ball (deleted), each at its base version, exactly
-        // as pe-world has it; a parent gets none.
+        // as pe-world has it; a parent gets none. And the Ball with nothing put under it since.
         assert_eq!(
             w.preconditions,
             [
                 Precondition::ObjectVersion { id: id(10), is: ver(10, 0) },
                 Precondition::ObjectVersion { id: id(40), is: ver(40, 0) },
                 Precondition::ObjectVersion { id: id(30), is: ver(30, 0) },
+                Precondition::Children { id: id(30), is: 0 },
             ]
         );
         let _ = version_text(&ver(1, 0));

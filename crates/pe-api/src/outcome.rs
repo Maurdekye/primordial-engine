@@ -197,6 +197,15 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
                     f.object = brief(snap, *id);
                     f.read = Some(version_text(is));
                 }
+                // A delete's children (api.md 4.2). No single change is the winner.
+                Some(Precondition::Children { id, .. }) => {
+                    f.message = "Someone put something under this object, or took something out, since you read it. \
+                                 Deleting it would take along what is under it now."
+                        .into();
+                    f.object = brief(snap, *id);
+                    f.next = Some("Read what is under it, then delete it again.".into());
+                    return f;
+                }
                 // A plain `add`'s guard (api.md 5.3): the row it would write was added or changed since it was read.
                 Some(Precondition::Version { id, component, is, .. }) => {
                     let name =

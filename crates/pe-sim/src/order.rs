@@ -122,6 +122,12 @@ impl ArcRow for List {
     fn sum(&self) {}
 }
 
+/// `child`'s part of its parent's [`crate::SimStore::children_mark`], which is the wrapping sum of them all: so whoever
+/// knows which children came and went can work out the mark of another set.
+pub fn child_mark(child: ObjectId) -> u128 {
+    mixed(child)
+}
+
 /// A child's part of its parent's [`Lists::mark`]: mixed, so the parts of small ids don't add up to each other's.
 fn mixed(id: ObjectId) -> u128 {
     let x = id.to_u128().wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);

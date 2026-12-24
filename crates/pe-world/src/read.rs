@@ -195,6 +195,11 @@ impl WorldSnapshot {
         self.store.children_mark(id)
     }
 
+    /// What a deleted object hung under when it was deleted, while this frame still remembers it.
+    pub fn deleted_from(&self, id: ObjectId) -> Option<ObjectId> {
+        self.world.tombstones.get(&id)?.parent
+    }
+
     /// Children in their order. Empty for an unknown object.
     pub fn children(&self, id: ObjectId) -> Vec<ObjectId> {
         if !self.store.exists(id) {

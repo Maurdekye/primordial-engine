@@ -284,6 +284,9 @@ impl Snapshot for WorldView {
     fn children(&self, id: ObjectId) -> Vec<ObjectId> {
         self.snap.children(id.into()).into_iter().map(ObjectId::from).collect()
     }
+    fn children_mark(&self, id: ObjectId) -> u128 {
+        self.snap.children_mark(id.into())
+    }
     fn fields(&self, id: ObjectId, component: &str, frame: &ObjRef) -> Option<BTreeMap<String, Json>> {
         let c = self.component_on(id.into(), component)?;
         self.fields_by_id(id, c, frame)

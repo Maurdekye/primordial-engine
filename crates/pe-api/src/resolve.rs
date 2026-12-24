@@ -166,6 +166,9 @@ pub struct Resolved {
     pub ops: Vec<ROp>,
     /// `ObjectVersion` preconditions, one per object, in first-use order.
     pub preconditions: Vec<(ObjectId, Version)>,
+    /// The objects a `delete` names, but for plain writes: each goes only with the children its author knows of, whose mark
+    /// is filled in from what this connection saw ([`crate::children`]).
+    pub deletes: Vec<(ObjectId, u128)>,
     /// `$ref` -> its new index.
     pub refs: BTreeMap<String, u32>,
     /// A new script's `$ref` -> its index among the change's new scripts (pe-world's `AssetTarget::New`).
@@ -597,6 +600,7 @@ pub fn resolve_tx(
         moved: BTreeSet::new(),
         reparented: BTreeMap::new(),
     };
+    let mut deletes = vec![];
     for (i, op) in tx.ops.iter().enumerate() {
         match op {
             Op::Create { as_ref, parent, name, template, components } => {
@@ -818,6 +822,10 @@ pub fn resolve_tx(
                     if let Some(old) = c.parent_of(o) {
                         c.moved.insert(old);
                     }
+                    let plain = target.id.is_none() || target.if_version.as_ref().is_some_and(|v| v.is_any());
+                    if let (Obj::Existing(id), false) = (o, plain) {
+                        deletes.push((id, snap.children_mark(id)));
+                    }
                     c.count += 1;
                     c.push(i, ROp::Delete { target: o })?;
                 }
@@ -892,6 +900,7 @@ pub fn resolve_tx(
         label: tx.label.clone(),
         ops: c.ops,
         preconditions: c.pre.into_iter().map(|(id, v, _)| (id, v)).collect(),
+        deletes,
         refs: c.refs,
         script_refs: c.scripts,
         new_count: c.next_new,

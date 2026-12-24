@@ -666,6 +666,7 @@ impl<S: WorldSource + 'static> Api<S> {
         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
         for (id, v) in seen {
             table.saw(id, v, res.frame);
+            table.saw_children(id, (snap.children_mark(id), pe_core::Frame(res.frame)));
         }
         Ok(res)
     }
@@ -720,11 +721,14 @@ impl<S: WorldSource + 'static> Api<S> {
             }
         }
         let r = resolve_tx(&view, &tx, &lookup);
+        let deletes = r.iter().flat_map(|r| &r.deletes);
+        let seen = deletes.filter_map(|(id, _)| Some(((*id).into(), table.children(id)?))).collect();
         drop(table);
-        let r = match r {
+        let mut r = match r {
             Ok(r) => r,
             Err(f) => return Ok(outcome_refused(f)),
         };
+        self.known_children(c, &mut r.deletes, &seen);
         // A `code` op is compiled once, here, before any entry exists (api.md 7); what can be refused without a build
         // is refused first.
         match crate::edit::precheck_scripts(&r, &snap, c.member.into()) {
@@ -822,6 +826,28 @@ impl<S: WorldSource + 'static> Api<S> {
                 && let Some(i) = now.info(*id).filter(|i| TxId::from(i.version.entry) == change)
             {
                 table.saw((*id).into(), crate::world::version_text(&i.version), now.frame().0);
+            }
+        }
+    }
+
+    /// Puts into `deletes` which children the caller knows of: those it saw when it read the object (`seen`), and what its own
+    /// changes since have put there and taken out ([`crate::children`]).
+    fn known_children(
+        &self,
+        c: &Caller,
+        deletes: &mut [(ObjectId, u128)],
+        seen: &HashMap<pe_core::ObjectId, crate::children::Seen>,
+    ) {
+        if seen.is_empty() {
+            return;
+        }
+        // What was published a moment ago.
+        self.log.place(&self.src.latest(), &|e| self.src.edit(e));
+        let since = self.log.marks_since(&c.principal, &seen.iter().map(|(id, (_, at))| (*id, *at)).collect());
+        for (id, mark) in deletes {
+            let id = (*id).into();
+            if let Some((saw, _)) = seen.get(&id) {
+                *mark = saw.wrapping_add(since.get(&id).copied().unwrap_or(0));
             }
         }
     }
@@ -1008,6 +1034,12 @@ impl<S: WorldSource + 'static> Api<S> {
                         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
                         for iv in o.created.values().chain(&o.changed) {
                             table.saw(iv.id, iv.version.clone(), at);
+                        }
+                        // Before the step there was nothing under what it made. What it put there itself counts as its own.
+                        if let Some(step) = fate.frame {
+                            for id in o.created.values().map(|iv| iv.id) {
+                                table.saw_children(id, (0, pe_core::Frame(step)));
+                            }
                         }
                         drop(table);
                         // The script it committed: the asset whose pending commit (or row, once active) is this
@@ -1278,6 +1310,7 @@ impl<S: WorldSource + 'static> Api<S> {
             label,
             ops: vec![],
             preconditions: vec![],
+            deletes: vec![],
             refs: Default::default(),
             script_refs: Default::default(),
             new_count: 0,
@@ -4261,6 +4294,87 @@ mod tests {
         let put = tx(json!([{"op": "insert", "content": folder.to_text(), "parent": "/Spawned"}]));
         let o = a.apply(&c, put, &dry).unwrap();
         assert_eq!(o.refusal.as_ref().map(|r| r.code), Some(RefusalCode::Invalid), "{o:?}");
+    }
+
+    /// (api.md 4.2) A delete takes along what is under the object, so it's refused if somebody else has put something there
+    /// since the caller read it, or taken something out; the object's own version doesn't tell. What the caller put there
+    /// and took out itself doesn't count, whatever it was: made, copied, moved in or out, deleted. Red without the mark of
+    /// the children (Bob's cup goes with the table) and without the caller's own part (her own cup makes it stale),
+    /// and with a deleted lamp's place asked of the world only when it is needed, minutes later.
+    #[test]
+    fn a_delete_takes_along_only_what_its_author_knows_of() {
+        use pe_world::edit::{Op, Target as T};
+        let me = caller(&[Scope::Read, Scope::Edit]);
+        const NOBODY: MemberKey = MemberKey([0; 32]);
+        // The table with a lamp, as read at frame 4, and then what has been done to it, by whom. Nobody: minutes pass.
+        let deleted_after = |edits: &[(MemberKey, Op)]| {
+            let mut w = table_and_lamp(None);
+            let shelf = (id(60), id(61));
+            for (n, parent) in [(shelf.0, None), (shelf.1, Some(shelf.0))] {
+                let v = pe_seams::Version { entry: EntryRef(Hash([60; 32])), op: 0 };
+                w.create(n, parent, ALICE, v).unwrap();
+            }
+            w.set_frame(CoreFrame(4));
+            let queue = Arc::new(EditQueue::new(2, || {}));
+            let a = Api::new(Src(Mutex::new(w.snapshot(CoreFrame(4)))), queue, Arc::new(ChangeLog::new()));
+            let table = Query { select: Some(Selector::Name("Table".into())), ..Default::default() };
+            a.query(&me, &table).unwrap();
+            let mut at = 5;
+            for (n, (who, op)) in edits.iter().enumerate() {
+                if *who == NOBODY {
+                    at += 100_000;
+                    w.set_frame(CoreFrame(at));
+                    w.end_frame(CoreFrame(at));
+                } else {
+                    let entry = edit_entry(100 + n as u8, vec![op.clone()]);
+                    let t = EDITS.with(|m| m.borrow()[&entry].clone());
+                    // Nobody's agent acts for somebody else.
+                    let t = pe_world::edit::Transaction { actor: pe_world::edit::Actor::Person, ..t };
+                    let chain = ChainId(Hash([1; 32]));
+                    let draft = Draft { line: LineId(Hash([0; 32])), author: *who, chain, seq: n as u64 };
+                    let (outcome, after) = w.dry_run_draft_state(CoreFrame(at), &draft, &t);
+                    assert!(matches!(outcome, pe_seams::Outcome::Applied { .. }), "{op:?}: {outcome:?}");
+                    w = after;
+                    let owner = Owner { principal: me.principal.as_str().into(), op_of: [0].into(), refs: [].into() };
+                    a.log.track(entry.into(), chain, n as u64, at, (*who == ALICE).then_some(owner));
+                    a.log.record(&[stepped(entry, *who, at, outcome)], Some(4));
+                }
+                at += 1;
+                w.set_frame(CoreFrame(at));
+                a.src.publish(w.snapshot(CoreFrame(4)));
+                // As pe-app does after each publication.
+                a.log.place(&a.src.latest(), &|e| a.src.edit(e));
+            }
+            let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+            let o = a.apply(&me, tx(json!([{"op": "delete", "id": "/Table"}])), &dry).unwrap();
+            o.refusal.map(|f| (f.code, f.message))
+        };
+        let (table, lamp, jug) = (T::Existing(id(10)), T::Existing(id(20)), T::Existing(id(61)));
+        let make = Op::Create { new: 0, parent: table, index: None, rows: vec![] };
+        let put_in = Op::Reparent { id: jug, parent: table, index: None, keep_world: false };
+        let take_out = Op::Reparent { id: lamp, parent: T::Existing(id(60)), index: None, keep_world: false };
+        let clear = Op::Delete { id: lamp };
+        let copy = Op::Copy { source: jug, new: 0, parent: table, index: None, size: 1 };
+        let minutes = (NOBODY, clear.clone());
+        assert_eq!(deleted_after(&[]), None);
+        for op in [&make, &put_in, &take_out, &clear, &copy] {
+            let (code, message) = deleted_after(&[(BOB, op.clone())]).unwrap_or_else(|| panic!("Bob: {op:?}"));
+            assert_eq!(code, RefusalCode::StaleVersion, "{op:?}");
+            assert!(message.starts_with("Someone put something under this object"), "{message}");
+            assert_eq!(deleted_after(&[(ALICE, op.clone())]), None, "her own: {op:?}");
+            assert_eq!(deleted_after(&[(ALICE, op.clone()), minutes.clone()]), None, "her own, minutes ago: {op:?}");
+            let both = [(ALICE, op.clone()), (BOB, make.clone())];
+            assert!(deleted_after(&both).is_some(), "hers doesn't hide his: {op:?}");
+        }
+        assert_eq!(deleted_after(&[(ALICE, put_in.clone()), (ALICE, take_out), (ALICE, make)]), None);
+        // She takes her delete back. A jug she brought back on the shelf stays Bob's doing when he puts it on the table.
+        let back = |o: u128| (ALICE, Op::Undelete { id: id(o) });
+        assert_eq!(deleted_after(&[(ALICE, clear), back(20)]), None);
+        let jug_back = [(ALICE, Op::Delete { id: jug }), back(61)];
+        assert_eq!(deleted_after(&jug_back), None);
+        assert!(deleted_after(&[&jug_back[..], &[(BOB, put_in)]].concat()).is_some());
+        // What changes no child of it is no matter.
+        assert_eq!(deleted_after(&[(BOB, Op::Create { new: 0, parent: lamp, index: None, rows: vec![] })]), None);
     }
 
     /// api.md 4.2 and 5.3.2: an accepted change reports the objects it changed with the versions it left, and those

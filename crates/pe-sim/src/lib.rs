@@ -30,7 +30,7 @@ mod walk;
 pub use column::RowVersion;
 pub use hierarchy::Node;
 pub use kept::KeptRows;
-pub use order::Place;
+pub use order::{Place, child_mark};
 pub use registry::{ColorSpace, Component, ComponentDesc, ComponentId, FieldDesc, FieldKind, LinkType, Registry};
 pub use schedule::{Schedule, SystemFn, TickCtx};
 pub use snapshot::Snapshot;

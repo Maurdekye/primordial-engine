@@ -106,8 +106,12 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
 | A plain write | `"if_version": "any"`, and ops with a `where` selector | The latest in the agreed order wins |
 
 - **An object's version** is pe-world's object version: the entry and op index of the last edit that changed any of
-  its rows, its parent or its children (world-model.md 7.3). The API's default check is pe-world's `ObjectVersion`
-  precondition.
+  its rows, or its parent (world-model.md 7.3). The API's default check is pe-world's `ObjectVersion` precondition.
+- **What hangs under an object isn't part of its version, so a `delete` checks it by itself:** it takes along everything
+  under the object, and is refused as `stale_version` if somebody else has put something directly under it since the
+  caller read it, or taken something out (pe-world's `Children` precondition, a mark of which children there are). The
+  caller's own changes don't count. The rule for which read counts is the default `if_version`'s; `"if_version": "any"`
+  and a `where` make it a plain write, which deletes whatever is there (`crate::children`).
 - **Only edit entries change a version.** Simulation (physics poses, logic systems writing fields) does not, or every
   precondition on a rolling ball would fail (agreed, world-model.md 7.3). An agent that read a ball and recolours it
   while it rolls is not refused. Moving an object by hand (a grab) is an input, not an edit: it does not change the
@@ -116,7 +120,7 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
   pe-world also keeps per-row versions and a `Content` precondition (world-model.md 7.3); the token is opaque
   (`"v:…"`), so a per-row default can come later without changing the surface [gnosarium-ux open point 2].
 - **The caller's own changes update its table.** When the caller's transaction is accepted, the new versions of
-  every object it changed, parents whose children changed included, enter the connection's table, so an agent is
+  every object it changed enter the connection's table, so an agent is
   never refused for a change it made itself. Those versions are read from the first snapshot that holds the
   change's step: a snapshot's frame is the next frame to step, so a change stepped at frame F is first seen in the
   snapshot of F + 1, and a later read of the snapshot of F, which shows the object before the change, doesn't put
@@ -678,7 +682,7 @@ One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry r
 
 | `code` | When | Details |
 |---|---|---|
-| `stale_version` | The object's version is not the one named; or a `duplicate`'s source subtree changed size since the base (pe-world's own size check, `OWN_CHECK`) | `read`, `now`, `field`, `winner` with the winning value. A copy's size check names no winner: the message says the subtree copied changed, so read it again |
+| `stale_version` | The object's version is not the one named; or something was put under an object to delete, or taken out, since it was read (4.2); or a `duplicate`'s source subtree changed size since the base (pe-world's own size check, `OWN_CHECK`) | `read`, `now`, `field`, `winner` with the winning value. A copy's size check names no winner: the message says the subtree copied changed, so read it again |
 | `not_found` | An id, path or `$ref` names nothing | The deleting change as `winner`, when known |
 | `ambiguous` | A path matches several objects | `matches` (at most 10) |
 | `invalid` | A value of the wrong type or out of range; an unknown component or field; a read-only field; a cycle; a `duplicate` of a subtree an earlier op of the same change adds to, moves or deletes from; a push past the world's speed-change cap | `field`, `rule` (from the schema), `given`; for a push, `limit_mm_per_s` |

@@ -7009,6 +7009,9 @@ impl Sim {
                 shared.index_edit(r.entry, Arc::new(tx), e.entry.payload.len());
             }
         }
+        use pe_api::api::WorldSource;
+        let source = crate::api::ApiWorld(shared.clone());
+        api.ports.log.place(&source.latest(), &|e| source.edit(e));
     }
 
     fn count_hold(&mut self, caught_up: bool) {
