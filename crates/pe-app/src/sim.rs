@@ -17887,6 +17887,8 @@ pub(crate) mod tests {
         /// Re-run jobs [`first_job_throttled`] wrapped on this thread: pe-app's unit rows step their jobs on the test's
         /// own thread ([`crate::world::with_reruns`]).
         static JOBS_WRAPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The frames a tick [`every_job_throttled`] lets a job started on this thread step.
+        static JOB_FRAMES: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
     }
 
     /// A row's tick while work on its own thread is open (a re-run job, a history fetch whose donor answers off its
@@ -17934,17 +17936,23 @@ pub(crate) mod tests {
     /// The first re-run job a replica starts on this thread steps at most one frame a call, one call a tick: never
     /// faster than real time, so it can't catch up. Later jobs (a catch-up's) step as usual.
     fn first_job_throttled(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
-        let on = JOBS_WRAPPED.with(|n| {
+        let first = JOBS_WRAPPED.with(|n| {
             n.set(n.get() + 1);
             n.get() == 1
         });
-        Box::new(Throttled { job, on })
+        Box::new(Throttled { job, most: if first { 1 } else { u64::MAX } })
     }
 
-    /// A re-run job stepped at most one frame a call while `on` ([`first_job_throttled`]); otherwise the job itself.
+    /// Every re-run job started on this thread steps at most [`JOB_FRAMES`] frames a call, one call a tick. A row's fixed
+    /// frame cost ([`Budget::with_fixed_cost`]) only slows the live line; this slows the jobs with it.
+    fn every_job_throttled(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
+        Box::new(Throttled { job, most: JOB_FRAMES.get() })
+    }
+
+    /// A re-run job stepped at most `most` frames a call ([`first_job_throttled`], [`every_job_throttled`]).
     struct Throttled {
         job: Box<dyn pe_replica::rerun::Job>,
-        on: bool,
+        most: u64,
     }
 
     impl pe_replica::rerun::Job for Throttled {
@@ -17969,7 +17977,7 @@ pub(crate) mod tests {
             self.job.take_roots()
         }
         fn step(&mut self, budget: u64) -> Result<pe_replica::rerun::Report, pe_replica::offloop::OffLoopError> {
-            self.job.step(if self.on { budget.min(1) } else { budget })
+            self.job.step(budget.min(self.most))
         }
         fn frame(&self) -> Frame {
             self.job.frame()
@@ -20018,6 +20026,220 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(state(&va), state(&vb));
+    }
+
+    /// How the hostile member of [`stale_run`] sends old stamps, to two of the three others only.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Stale {
+        /// Its game's clock is [`STALE_BACK`] frames late, and it sweeps its hands through the balls. Everything it signs
+        /// fits together, so nothing proves it, and every frame brings an action that old.
+        LateClock,
+        /// Its game signs nothing, and beside it four actions a second go out under its key, stamped [`STALE_BACK`] frames
+        /// back: each breaks what the game has announced. (In the app an admin's game removes it for that, crate::split;
+        /// here nobody does, as with no admin among those who hold the proof.)
+        BrokenPromise,
+    }
+
+    /// 1.5 s: past what a machine still rolls back for, so each such action takes a re-run.
+    const STALE_BACK: u64 = 90;
+
+    /// What the honest members saw from 6 s on, in frames; each figure is the worst of the three.
+    #[derive(Debug, Default)]
+    struct StaleSeen {
+        /// The longest their lowest settled frame stood still, and the furthest it trailed the present.
+        stood_still: u64,
+        settled_trail: u64,
+        /// The furthest a member's published final frame trailed its own settled one, and its live frame the present.
+        final_trail: u64,
+        live_trail: u64,
+        /// By member: re-run jobs started, those that stalled, newer worlds taken for that, the hostile
+        /// member's actions served by the end, worlds that split, worlds taken.
+        jobs: [u64; 3],
+        stalls: [u64; 3],
+        catchups: [u64; 3],
+        served: [usize; 3],
+        desyncs: [u64; 3],
+        takes: [u64; 3],
+        /// By member: its root at one signature frame that everybody had settled and showed as final.
+        roots: [Option<pe_seams::Hash>; 3],
+    }
+
+    /// Four members in the ball pit on scripted time, 25 ms apart each way, for 30 s: member 2 sends old
+    /// stamps to members 0 and 1 and none to member 3, which has to get them from the others. Each frame costs `cost`, and
+    /// a re-run steps at most `job_frames` of them a tick.
+    fn stale_run(how: Stale, cost: Duration, job_frames: u64) -> StaleSeen {
+        use pe_agree::Node;
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        use pe_world::edit::{Actor, Op, Target, Transaction};
+        const FRAMES: u64 = 30 * 60;
+        const FROM: u64 = 6 * 60;
+        const HOSTILE: usize = 2;
+        const HONEST: [usize; 3] = [0, 1, 3];
+        JOB_FRAMES.set(job_frames);
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(90, 4);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        for a in 0..4 {
+            for b in (0..4).filter(|&b| b != a) {
+                let link = (keys.key(a), keys.key(b));
+                hub.delay.lock().expect("the delays").insert(link, 25_000_000);
+                hub.in_order.lock().expect("the in-order links").insert(link, 0);
+            }
+        }
+        // Its actions never reach member 3 from itself; what its game announces does.
+        hub.loss_dup.lock().expect("the losses").insert((keys.key(HOSTILE), keys.key(3)), (1000, 0));
+        *hub.loss_lane.lock().expect("the loss lane") = Some(Lane::Action);
+        let mut sims = Vec::new();
+        for i in 0..4 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let config = crate::genesis::world_node(line, members.clone(), genesis);
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let clock = match how {
+                Stale::LateClock if i == HOSTILE => {
+                    Arc::new(LocalClock::new(clock.host_time_of(Frame(STALE_BACK)), RATE)) as Arc<dyn FrameClock>
+                }
+                _ => clock.clone(),
+            };
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let replica =
+                crate::world::ball_pit_replica(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let replica = replica.with_job_wrapper(every_job_throttled);
+            let budget = Budget::new(RATE).with_fixed_cost(cost);
+            let mut sim = Sim::new(Box::new(node), Box::new(replica), clock, Arc::new(FrameSlot::new()), budget)
+                .with_transport(Box::new(Port::new(me, hub.clone())), None)
+                .with_image_verifier(Arc::new(keys.clone()));
+            if i == HOSTILE {
+                // Nor does it stamp ahead to be on time.
+                sim = sim.with_stamp_lead(None);
+            }
+            if i != HOSTILE || how == Stale::LateClock {
+                let hands: Arc<dyn pe_seams::HandFeed> = if i == HOSTILE {
+                    Arc::new(SweepHands::until(HostTime(i64::MAX)))
+                } else {
+                    Arc::new(StillHands([-0.5 + 0.5 * i as f32, 1.0, 0.5]))
+                };
+                sim = sim.with_local(me, keys.nonce(i, 0), hands);
+                sim = sim.with_diverge(pe_diverge::Config::default(), None).expect("pe-diverge");
+            }
+            sims.push(sim);
+        }
+        let mut beside = Port::new(keys.key(HOSTILE), hub.clone());
+        let mut chain = crate::local::Chain::new(line, keys.key(HOSTILE), keys.nonce(HOSTILE, 0));
+        let domain = sims[0].replica.domain();
+        let mut seen = StaleSeen::default();
+        let (mut low, mut since) = (0, 0);
+        for f in 1..=FRAMES {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for (i, sim) in sims.iter_mut().enumerate() {
+                // A late clock hasn't started yet at first.
+                if i != HOSTILE || how != Stale::LateClock || f > STALE_BACK {
+                    sim.tick(now).expect("ticked");
+                }
+            }
+            if how == Stale::BrokenPromise && f > STALE_BACK && f % 15 == 0 {
+                let op = Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] };
+                let tx = Transaction {
+                    inline: vec![],
+                    actor: Actor::Person,
+                    label: None,
+                    preconditions: vec![],
+                    ops: vec![op],
+                    blobs: vec![],
+                };
+                let e = chain
+                    .entry(domain, Frame(f - STALE_BACK), pe_seams::Class::Edit, tx.encode())
+                    .sign(&keys.signer(HOSTILE));
+                chain.took(&e);
+                let bytes = bytes::Bytes::from(pe_agree::codec::encode(&pe_agree::codec::Wire::Entries(vec![e])));
+                for to in [0, 1] {
+                    beside.send(keys.key(to), Lane::Action, bytes.clone());
+                }
+            }
+            let settled = |i: usize| sims[i].settled_frame().map_or(0, |s| s.0);
+            let lowest = HONEST.map(settled).into_iter().min().expect("three");
+            if lowest > low {
+                (low, since) = (lowest, f);
+            }
+            if f < FROM {
+                continue;
+            }
+            seen.stood_still = seen.stood_still.max(f - since.max(FROM));
+            seen.settled_trail = seen.settled_trail.max(f.saturating_sub(low));
+            for i in HONEST {
+                let published = sims[i].replica.view().final_frame.map_or(0, |x| x.0);
+                seen.final_trail = seen.final_trail.max(settled(i).saturating_sub(published));
+                seen.live_trail = seen.live_trail.max(f.saturating_sub(sims[i].replica.frame().0));
+            }
+        }
+        // The newest signature frame that everybody has settled and shown as final: above it a member may still have a
+        // re-run open, and its root there is of fewer actions.
+        let shown = HONEST.map(|i| sims[i].replica.view().final_frame.map_or(0, |x| x.0));
+        let at = shown.into_iter().fold(low, u64::min) / 120 * 120;
+        for (n, i) in HONEST.into_iter().enumerate() {
+            let sim = &mut sims[i];
+            let runs = sim.replica.rerun_status();
+            (seen.jobs[n], seen.stalls[n]) = (runs.jobs_started, runs.stalls);
+            seen.catchups[n] = sim.stats().catchups;
+            let d = sim.diverge_counters().expect("pe-diverge");
+            (seen.desyncs[n], seen.takes[n]) = (d.desyncs, d.takes);
+            seen.served[n] = (0..at)
+                .filter_map(|f| sim.agree.entries_at(Frame(f)))
+                .flatten()
+                .filter(|e| e.entry.author == keys.key(HOSTILE))
+                .count();
+            // A root further back than the world keeps ready is worked out over several calls.
+            for _ in 0..200 {
+                match sim.replica.root_at(Frame(at), &mut *sim.agree) {
+                    Err(pe_seams::RootError::Pending) => {}
+                    r => {
+                        seen.roots[n] = r.ok();
+                        break;
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    /// One hostile member can't keep three others from settling, in the whole game: it sends actions stamped 1.5 s back to
+    /// two of them, for as long as it plays ([`Stale`]). Each such action also has the honest members re-run what they
+    /// already showed. pe-agree's rows (`stale_stamps_to_some_members_cannot_stall_finality`) have no world, so they can't
+    /// tell whether the re-runs keep up. Here what's settled stands still for no more than 2 s, each member shows it as
+    /// final within 2 s, plays on at the present all the while, and all three end with the same world. Once with cheap
+    /// frames, and once at 4 ms each, where a re-run on a thread of its own manages 4 frames a tick and gains 3.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "four 30 s runs of four ball pits: release (--include-ignored)")]
+    fn a_member_sending_old_stamps_to_some_never_keeps_the_others_from_settling() {
+        let mut runs = Vec::new();
+        for how in [Stale::LateClock, Stale::BrokenPromise] {
+            for (cost, job_frames) in [(Duration::from_micros(100), u64::MAX), (Duration::from_millis(4), 4)] {
+                let seen = stale_run(how, cost, job_frames);
+                let what = format!("{how:?}, {cost:?} a frame: {seen:?}");
+                println!("MEASURED old stamps, {what}");
+                runs.push((how, seen, what));
+            }
+        }
+        // All four are printed before any is judged.
+        for (how, seen, what) in runs {
+            // The attack is there: its actions came late enough for re-runs.
+            assert!(seen.jobs[0] > 0 && seen.jobs[1] > 0, "no re-runs: {what}");
+            assert_eq!(seen.stalls, [0; 3], "a re-run gained nothing on the present: {what}");
+            assert!(seen.stood_still <= 120, "settling stood still: {what}");
+            assert!(seen.settled_trail <= STALE_BACK + 120, "settling trails: {what}");
+            assert!(seen.final_trail <= 120, "a member doesn't show what's settled: {what}");
+            assert!(seen.live_trail <= 60, "a member fell behind the present: {what}");
+            // They are in the world, at member 3 too. Counted up to what everybody shows as final, so only after the checks
+            // above: where nothing settles, there are none.
+            let actions = if how == Stale::LateClock { 20 * 60 } else { 80 };
+            assert!(seen.served[0] >= actions && seen.served == [seen.served[0]; 3], "its actions: {what}");
+            assert!(seen.roots[0].is_some() && seen.roots == [seen.roots[0]; 3], "different worlds: {what}");
+            assert_eq!((seen.desyncs, seen.takes), ([0; 3], [0; 3]), "{what}");
+        }
     }
 
     /// (The slow member's jump rows) Two members in a ball pit with pe-diverge on, A (index 0) and B (1), each with
