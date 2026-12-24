@@ -1,0 +1,18 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 286a456237cbb98d0990a76e3fb3ca25252bc20a..9cb67e00be3e3802f38fd81b794e4c31a686b222 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -5887,6 +5887,13 @@ mod tests {
+     #[test]
+     fn a_travel_that_fails_or_is_called_off_changes_nothing() {
+         let _slot = crate::spawn::test_slot::opens_sessions();
++        for n in 1..=20 {
++            println!("round {n}");
++            a_travel_that_fails_or_is_called_off();
++        }
++    }
++
++    fn a_travel_that_fails_or_is_called_off() {
+         let (a, a_key, at_a) = visible_opener(245, free_port());
+         let kept_b = kept_drawn();
+         let (m, home) = traveller(246, free_port(), &kept_b);
