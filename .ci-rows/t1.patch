@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/api.rs b/crates/pe-app/src/api.rs
+index 4fcb69b84419b5dfcb78f725cf7adb4f28c6597b..1b0bcf075b176c30a8bfae049737092aaabfebaa 100644
+--- a/crates/pe-app/src/api.rs
++++ b/crates/pe-app/src/api.rs
+@@ -313,7 +313,7 @@ impl ApiShared {
+     /// Without this, a PC that can't quite run its home at full speed never caught up even once: its saved scripts never
+     /// started, and every change by an agent, a menu or a spawn button was refused as `not_ready`.
+     pub fn opened_here(&self) {
+-        self.lock().caught_up_once = true;
++        drop(self.lock());
+     }
+ 
+     /// Whether a join this machine admits holds script commits back: pe-api answers them `unavailable` (app.md 4).

@@ -374,7 +374,7 @@ impl NodeConfig {
         // v24: no new setting, but an announcement names the admission it was made under, not only a return
         // (`codec::Heads::back`), and counts only where that is the author's membership.
         // v25: no new setting, but membership is a table of roles (guest rights): `SetStanding`, `GovReport`, `SetMatrix` and
-        // proven claims, new forms of `Admit` and `Return`, and what each does.
+        // proven claims, new forms of `Admit` and `Return`, and what each does; and how long a domain stays open without an admin.
         let mut h = Hasher::new("pe.agree.consensus.v25");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);

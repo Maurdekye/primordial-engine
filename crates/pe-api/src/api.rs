@@ -93,7 +93,8 @@ pub struct SessionFacts {
     pub link: pe_seams::world_api::Link,
     /// False while a joiner's import or a catch-up runs: `apply` waits for it (`Api::caught_up_by`).
     pub caught_up: bool,
-    /// This machine has been caught up at least once since it started: a lag after that never refuses a change,
+    /// This machine has been caught up at least once since it started, or it opened the domain itself and so has had all of
+    /// it from the first frame: a lag after that never refuses a change,
     /// only a joiner still importing is refused `not_ready` (the friend test 11-27; @design-reviewer's Low, since
     /// each `Api` instance alone would learn it only from its own applies).
     pub caught_up_once: bool,
@@ -581,7 +582,7 @@ impl<S: WorldSource + 'static> Api<S> {
     /// behind on one tick catches up within a tick or two: under load pe-app's flag drops many times a second (the
     /// friend test 11-26's VR run: ~20 holds a second), so a change checked once was refused at random (spec 5.1).
     ///
-    /// Only a machine that has never caught up (a joiner still importing the world) is refused once `until` passes.
+    /// Only a joiner that has never caught up (it is still importing the world) is refused once `until` passes.
     /// One that has caught up before and is now behind under load goes ahead after the wait: its change resolves on
     /// the latest snapshot, and its preconditions catch any race. Under a stress load (the 11-27 kit's 5,000-box
     /// join measurement) a replica stays behind longer than any short wait.

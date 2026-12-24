@@ -448,6 +448,8 @@ pub struct FrameStats {
     pub kept: u32,
     pub regions: u32,
     pub kept_written: u32,
+    /// In how many writes those and the rolling check's went to the card.
+    pub kept_writes: u32,
     /// Kept objects the renderer held otherwise than they are, found by its rolling check: each is a bug.
     pub kept_wrong: u32,
     /// It found some a second time, so every picture lists all of them anew.
@@ -1913,7 +1915,7 @@ impl Renderer {
         stats.stand_ins = picked.far.len() as u32;
         stats.regions = picked.offsets.len() as u32 - 1;
         stats.instances = all.len() as u32 + stats.kept;
-        stats.kept_written = self.instances.write(&self.ctx, &all, &mut picked, &mut self.resting);
+        (stats.kept_written, stats.kept_writes) = self.instances.write(&self.ctx, &all, &mut picked, &mut self.resting);
         let overlays = self.prepare_overlays(&scene.overlays, anchor, stats);
         let blurs = self.overlay.order[..overlays].iter().any(|&k| self.overlay.slots[k].blur);
         Prepared {
