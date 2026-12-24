@@ -11909,6 +11909,9 @@ pub(crate) mod tests {
             }
             self.inner.rerun_from_signed(frame, root, import, source)
         }
+        fn with_tree(&self, root: &pe_seams::Hash, job: pe_seams::TreeJob) -> bool {
+            self.inner.with_tree(root, job)
+        }
         /// Not while a wrong image is planted: the row is about a donor's, fetched whole.
         fn pull_base(&mut self, at: Option<Frame>) -> pe_seams::PullBase {
             self.inner.pull_base(at.filter(|_| self.bad_history_roots == 0))
