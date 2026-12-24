@@ -1,0 +1,65 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f4b84d9e38772e347af47221e5d149ba96c69f49",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "--exact",
+    "sim::tests::a_range_switched_on_in_a_session_settles_from_then_on"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7a3f2bc8ec83e3d7ca37c905c7e14cdf43e5c0fc",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::a_range_switched_on_in_a_session_settles_from_then_on"
+   ],
+   "fails": [
+    "sim::tests::a_range_switched_on_in_a_session_settles_from_then_on"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "30f94b24509224f61ddb9a5ec845c332f1789f24",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::a_range_switched_on_in_a_session_settles_from_then_on"
+   ],
+   "fails": [
+    "sim::tests::a_range_switched_on_in_a_session_settles_from_then_on"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
