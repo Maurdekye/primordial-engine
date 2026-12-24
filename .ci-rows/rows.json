@@ -1,0 +1,215 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "82a68661cd4bd31ae3d698d8bfb96bfecefb52a5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_has_a_body_at_the_start",
+    "what_two_did_apart",
+    "after_a_short_time_apart",
+    "one_who_comes_back_to_two_others",
+    "one_who_is_away_longer",
+    "an_old_game_goes_in_once",
+    "whoever_comes_back_is_with_the_others",
+    "whoever_fetched_a_place_hears"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "82a68661cd4bd31ae3d698d8bfb96bfecefb52a5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_stays_in_their_world",
+    "two_slow_players",
+    "somebody_ahead_who_gives_nothing",
+    "after_a_last",
+    "a_last_edit",
+    "whoever_walks_far",
+    "two_who_are_far_apart",
+    "what_everybody_needs",
+    "of_two_who_choose",
+    "nobody_gets_a_word",
+    "whoever_stands_alone",
+    "what_somebody_does_while_they_go_over"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cf3511e5d2c8fda93c426503b5e16d190294c4cf",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::whoever_has_a_body_at_the_start_stays_where_they_are"
+   ],
+   "fails": [
+    "sim::tests::whoever_has_a_body_at_the_start_stays_where_they_are"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a4e86c059094d648042332f07dc9893d5c5fab5e",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--test",
+    "drive",
+    "--test",
+    "telling"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1ee453346249f145d69594c6a775f72b0aac295d",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "drive",
+    "--",
+    "--exact",
+    "what_is_settled_stays_as_it_was_said_and_is_said_anew_for_whoever_is_back"
+   ],
+   "fails": [
+    "what_is_settled_stays_as_it_was_said_and_is_said_anew_for_whoever_is_back"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e805d4d8f213f60f1e9fd2021b19a59606c4f983",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "drive",
+    "--",
+    "--exact",
+    "what_is_settled_stays_as_it_was_said_and_is_said_anew_for_whoever_is_back"
+   ],
+   "fails": [
+    "what_is_settled_stays_as_it_was_said_and_is_said_anew_for_whoever_is_back"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "189aa72f99a67e452d6c9102b54a0286360e09a9",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "drive",
+    "--",
+    "--exact",
+    "what_is_settled_stays_as_it_was_said_and_is_said_anew_for_whoever_is_back"
+   ],
+   "fails": [
+    "what_is_settled_stays_as_it_was_said_and_is_said_anew_for_whoever_is_back"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1c07528c5a7c8375cf660e3b5ef8ad16b0087bc0",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "statements_tests::what_is_settled_is_still_said_to_whoever_is_back"
+   ],
+   "fails": [
+    "statements_tests::what_is_settled_is_still_said_to_whoever_is_back"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e615014e168788de53c6784a540a356269fa41c0",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "statements_tests::what_is_settled_is_still_said_to_whoever_is_back"
+   ],
+   "fails": [
+    "statements_tests::what_is_settled_is_still_said_to_whoever_is_back"
+   ],
+   "patch": "t8.patch"
+  }
+ ]
+}
