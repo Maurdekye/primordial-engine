@@ -4681,6 +4681,9 @@ mod tests {
         );
         a.log.record(&[stepped(del, ALICE, 4, applied(vec![]))], None);
         a.log.record(&[stepped(mk, bob, 5, applied(vec![id(20)]))], None);
+        // A moving hand makes 60 inputs a second: none is a change.
+        let hand = stepped(EntryRef(Hash([13; 32])), bob, 6, applied(vec![]));
+        a.log.record(&[pe_seams::StepRecord { class: pe_seams::Class::Input, ..hand }], None);
         let h = a.history(&c, &Default::default()).unwrap();
         let order: Vec<_> = h.entries.iter().map(|e| e.change).collect();
         assert_eq!(order, vec![TxId::from(mk), TxId::from(del)], "newest first");

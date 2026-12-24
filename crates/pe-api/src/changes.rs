@@ -716,13 +716,14 @@ impl ChangeLog {
         self.changed.notify_all();
     }
 
-    /// Every change stepped here that the log still holds, with its newest step (for `history`). A change the
-    /// backstop re-sent is listed once, under its original id, with its newest carrier's status (api.md 9.4).
+    /// Every change stepped here that the log still holds, with its newest step (for `history`). A player's input is
+    /// no change: what hands do isn't an edit (api.md 5.5). A change the backstop re-sent is listed once, under its
+    /// original id, with its newest carrier's status (api.md 9.4).
     pub fn stepped(&self) -> Vec<Fate> {
         let g = self.lock();
         g.fates
             .values()
-            .filter(|f| f.step.is_some())
+            .filter(|f| f.step.as_ref().is_some_and(|s| s.class != Class::Input))
             .filter_map(|f| match g.carrier_of.get(&f.change) {
                 Some(o) if *o != f.change => None,
                 Some(o) if g.own.get(o).is_some_and(Own::aliased) => {

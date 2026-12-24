@@ -7,8 +7,8 @@
 //!   timeline the replica replaced. `final_()` is the replica's agreed
 //!   snapshot, the world at `Cv`, exact and never lagging; before the first agreed cut, the frame-0 snapshot.
 //! - **Edits.** The simulation thread drains pe-api's `EditQueue` one edit a frame (`Sim`'s step 2). Each edit entry a
-//!   view's change records name is decoded once into an index that `edit()` answers from, kept as long as pe-api's
-//!   `ChangeLog` holds its entry: at most [`EDITS_MAX`] entries and [`EDIT_BYTES_MAX`] bytes of payloads.
+//!   view's change records name is decoded once into an index that `edit()` answers from, oldest dropped
+//!   first: at most [`EDITS_MAX`] entries and [`EDIT_BYTES_MAX`] bytes of payloads.
 //! - **The rest:** `draft_for` from the member's chain as step 2 last left it; `put_blobs` into the machine's blob
 //!   store; `member_name` the name a player goes by, else a short form of its key; `head_of` none in M1, which has no head object; `session()` from
 //!   the session's facts, the members whose links are up and the last advance.

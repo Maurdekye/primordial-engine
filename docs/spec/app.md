@@ -340,10 +340,9 @@ the MCP thread's handlers read them (@coordinator-opus).
   reason. Edits are never paced. The queue's wake wakes the simulation thread (step 7).
 - **What else `ApiWorld` answers:**
   - `draft_for`: the member's chain id and next seq, as step 2 last left them.
-  - `edit(entry)`: an index of the edit entries the views' change records name, each decoded once and kept as long
-    as pe-api's `ChangeLog` holds the entry, oldest dropped first, up to 10,000 entries (`changes::CAPACITY`) and 64
-    MiB of payloads [I]. `history`, `revert` and `watch` read it; past either cap, history describes an older change
-    without its contents (@api-eng's M1, @design-reviewer's Low 2).
+  - `edit(entry)`: an index of the edit entries the views' change records name, each decoded once and kept, oldest
+    dropped first, up to 10,000 entries (`changes::CAPACITY`) and 64 MiB of payloads [I]. `history`,
+    `revert` and `watch` read it; past either cap, history describes an older change without its contents (@api-eng's M1, @design-reviewer's Low 2).
   - `put_blobs`: into the machine's blob store, which every world and snapshot on the machine shares.
   - `member_name`: the name a player goes by, as the pages show it (crate::player_name), else a short form of the key.
   - `head_of`: none in M1, which has no head object, so `"me"` is refused by name. That also leaves the rule that

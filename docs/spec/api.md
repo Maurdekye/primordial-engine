@@ -746,7 +746,8 @@ Behaviour:
 
 ### 5.5 `history` and `revert`
 
-- `history` lists changes, newest first: `{change, by, producer, label, frame, settled, status, summary}`. The `summary`
+- `history` lists changes, newest first: `{change, by, producer, label, frame, settled, status, summary}`. What hands do
+  (a grab, a push) is an input, not a change, and isn't listed. The `summary`
   is engine-written ("Created Red cube under Table"; capped). Filters: objects (and optionally their subtrees), member,
   producer kind, a frame range, the caller's own. Paged by cursor. An object that is gone is named by its id, as in
   `watch`.
@@ -1160,9 +1161,12 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
   pe-app hands to the change log before the view's records (`ChangeLog::unlisted`): the coarse tell of 5.4.
 - The change stream behind `watch` and the history index are built from the change records. The stream keeps the
   last 60 s or 100,000 items, whichever is less; history keeps the session's changes within a memory cap (parameters)
-  [I]: `ChangeLog` holds up to 10,000 entries, and pe-app keeps each edit's decoded contents (`WorldSource::edit`)
-  as long as `ChangeLog` holds the entry, oldest dropped first, up to 10,000 entries and 64 MiB of payloads [I]
-  (app.md 3.1). Past either cap, history describes an older change without its contents.
+  [I]: `ChangeLog` holds up to 10,000 entries of each kind, so that none pushes out another: this machine's own
+  changes from their receipt on, everybody else's changes, and players' inputs. A change's author therefore learns its
+  fate after an outage of minutes, though two players' hands alone make about 120 entries a second. Past a kind's
+  limit its settled entries go first, then its oldest. pe-app keeps each edit's decoded contents (`WorldSource::edit`),
+  oldest dropped first, up to 10,000 entries and 64 MiB of payloads [I] (app.md 3.1). Past either cap, history
+  describes an older change without its contents.
 
 ### 9.2 The path of one `apply`
 
