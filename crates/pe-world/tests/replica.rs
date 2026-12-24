@@ -197,8 +197,8 @@ fn many_poses_at_once_are_written_as_one_after_another() {
         refused.sort_unstable();
         not += refused.len();
         assert_eq!(w.write_poses(&poses), refused);
-        let rows = |w: &World| -> Vec<(ObjectId, [u8; size_of::<Transform>()])> {
-            w.store().iter::<Transform>().map(|(id, t)| (id, bytemuck::cast(*t))).collect()
+        let rows = |w: &World| -> Vec<(ObjectId, Vec<u8>)> {
+            w.store().iter::<Transform>().map(|(id, t)| (id, bytemuck::bytes_of(t).to_vec())).collect()
         };
         assert_eq!(rows(&w), rows(&each));
         assert_eq!(w.maintain_transforms(), each.maintain_transforms());
