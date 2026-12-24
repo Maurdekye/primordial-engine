@@ -1,8 +1,9 @@
 //! (Domain browser M2, Q6 slice 3b) Browsing a domain without joining it: the requesting side (app.md 4.4 Browse;
 //! design api-eng/q6/design.md 6). The serving side is [`crate::serve`].
 //!
-//! - **Its own endpoint** (agreed with @api-eng): one pe-net Core per process, on a socket of its own, with this
-//!   machine's identity, so the owner of a protected object still gets its copy (the server judges by the TLS key). It
+//! - **Its own endpoint** (agreed with @api-eng): one pe-net Core per process, as a guest on the machine's one socket
+//!   ([`crate::way`]; on one of its own if the run holds none), with this machine's identity, so the owner of a
+//!   protected object still gets its copy (the server judges by the TLS key). It
 //!   starts at the first Browse and stops once no browse is open, and at quit. Like the status asker (transport.md
 //!   6.8), it needs no session: it works from the Built-ins sandbox and across Travel.
 //! - **A browse** asks the address's card first: the card must say browsable, carry the key the row pinned (if any)
@@ -27,6 +28,8 @@ use pe_net::thread::{Command, HostClock, NetHandle};
 use pe_seams::MemberKey;
 use pe_world::content::Content;
 
+use crate::way::Way;
+
 /// A shown browse tab's list is asked again this often.
 pub const REFRESH: Duration = Duration::from_secs(10);
 /// A browse ends this long after it opened (pe-net's `T_LIFE` ends its connection then too).
@@ -35,6 +38,8 @@ pub const LIFE: Duration = Duration::from_secs(5 * 60);
 pub const CARD_WAIT: Duration = Duration::from_secs(3);
 /// A tab counts as shown for this long after the page last said so.
 const SHOWN_FOR: Duration = Duration::from_secs(2);
+/// The datagrams the machine's one socket holds for the endpoint.
+const QUEUE: usize = 256;
 /// The worker's pass.
 const TICK: Duration = Duration::from_millis(50);
 /// (The Private item) How long the machine-wide ask waits for its answer, the handshake included.
@@ -135,6 +140,8 @@ struct Conn {
 /// The process's browses (module doc).
 pub struct Browsing {
     seed: [u8; 32],
+    /// `None`: the run's ([`Way::run`]).
+    way: Option<Way>,
     tabs: Arc<Mutex<Vec<Tab>>>,
     worker: Mutex<Option<(Sender<Cmd>, std::thread::JoinHandle<()>)>>,
     next: AtomicU32,
@@ -169,7 +176,12 @@ pub fn refused(r: Refused, domain: &str, name: &str) -> String {
 
 impl Browsing {
     pub fn new(seed: [u8; 32]) -> Browsing {
-        Browsing { seed, tabs: Arc::default(), worker: Mutex::new(None), next: AtomicU32::new(1) }
+        Browsing::by(seed, None)
+    }
+
+    /// As [`Browsing::new`], from `way`'s port and not the run's.
+    pub fn by(seed: [u8; 32], way: Option<Way>) -> Browsing {
+        Browsing { seed, way, tabs: Arc::default(), worker: Mutex::new(None), next: AtomicU32::new(1) }
     }
 
     /// The browses now, oldest first.
@@ -265,8 +277,8 @@ impl Browsing {
         }
         let (tx, rx) = channel();
         let _ = tx.send(c);
-        let (seed, tabs) = (self.seed, self.tabs.clone());
-        let spawned = std::thread::Builder::new().name("pe-browse".into()).spawn(move || run(seed, tabs, rx));
+        let (seed, way, tabs) = (self.seed, self.way.clone(), self.tabs.clone());
+        let spawned = std::thread::Builder::new().name("pe-browse".into()).spawn(move || run(seed, way, tabs, rx));
         match spawned {
             Ok(t) => *w = Some((tx, t)),
             Err(e) => {
@@ -295,13 +307,11 @@ fn label_of(tabs: &Mutex<Vec<Tab>>, id: u32) -> String {
 type Judged = (SocketAddr, MemberKey, [u8; 32], String, [u8; 4]);
 
 /// The card at `target`, judged for a browse: where to dial, its key, its line and its name.
-fn card_for(target: &crate::address::Target, key: Option<MemberKey>) -> Result<Judged, String> {
+fn card_for(way: &Way, target: &crate::address::Target, key: Option<MemberKey>) -> Result<Judged, String> {
     let addr = target.lookup()?;
     // (One endpoint) A LAN row of a machine's other domain names it by its tag. (The Private item) Nothing answering,
     // a known key asks the machine which of its domains admit this one (a Private one's card goes only that way).
-    let found = crate::address::query_for(addr, target.tag(), CARD_WAIT).or_else(|e| {
-        key.ok_or(e.clone()).and_then(|k| crate::address::here_card(addr, k, target.tag()).map_err(|_| e))
-    })?;
+    let (_, found) = way.card(addr, key, target.tag(), CARD_WAIT)?;
     let card = found.card;
     let name = card.label.clone();
     if !card.browsable {
@@ -320,7 +330,8 @@ fn card_for(target: &crate::address::Target, key: Option<MemberKey>) -> Result<J
 
 /// The worker, until `rx` ends (quit): each browse's requests and replies. The endpoint runs only while a browse
 /// needs it, so no socket or pe-net thread is left open between browses.
-fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
+fn run(seed: [u8; 32], way: Option<Way>, tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
+    let way = || way.clone().unwrap_or_else(Way::run);
     let (ready_tx, ready_rx) = channel::<Cmd>();
     let mut net: Option<NetHandle> = None;
     let mut conns: Vec<Conn> = Vec::new();
@@ -360,10 +371,10 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
                         waiting: VecDeque::new(),
                         last_list: None,
                     });
-                    let back = ready_tx.clone();
+                    let (back, way) = (ready_tx.clone(), way());
                     // The lookup and the card's answer take seconds: off this thread.
                     let _ = std::thread::Builder::new().name("pe-browse-card".into()).spawn(move || {
-                        let _ = back.send(Cmd::Ready { id, found: card_for(&target, key) });
+                        let _ = back.send(Cmd::Ready { id, found: card_for(&way, &target, key) });
                     });
                 }
                 Cmd::Ready { id, found } => {
@@ -372,7 +383,7 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
                         Ok((addr, key, line, name, tag)) => {
                             tab(&tabs, id, |t| t.label = name);
                             if net.is_none() {
-                                match endpoint(seed) {
+                                match endpoint(seed, &way()) {
                                     Ok(n) => net = Some(n),
                                     Err(e) => {
                                         let why = format!("Browsing couldn't start: {e}");
@@ -399,7 +410,7 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
                 },
                 Cmd::Here { id, addr, pin, reply } => {
                     if net.is_none() {
-                        match endpoint(seed) {
+                        match endpoint(seed, &way()) {
                             Ok(n) => net = Some(n),
                             Err(e) => {
                                 let _ = reply.send(Err(format!("couldn't ask {addr}: {e}")));
@@ -420,6 +431,18 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
                         fail(c, "the browse was closed");
                     }
                 }
+            }
+        }
+        // The machine's socket is being opened again: what was open on it is over.
+        if net.as_ref().is_some_and(|n| !n.running()) {
+            net = None;
+            for c in std::mem::take(&mut conns) {
+                let why = format!("{} can't be reached now: browse it again", label_of(&tabs, c.id));
+                tab(&tabs, c.id, |t| (t.state, t.taking) = (State::Ended(why.clone()), false));
+                fail(c, &why);
+            }
+            for a in asks.drain(..) {
+                let _ = a.reply.send(Err("the network changed".into()));
             }
         }
         // pe-net's news; none while nothing is open (the endpoint stops).
@@ -617,8 +640,9 @@ fn on_event(e: BrowseEvent, conns: &mut Vec<Conn>, tabs: &Mutex<Vec<Tab>>) {
     }
 }
 
-/// The endpoint: this machine's identity on a socket of its own (IPv4: sessions listen on IPv4, so a typed IPv6 address isn't browsed yet).
-fn endpoint(seed: [u8; 32]) -> std::io::Result<NetHandle> {
+/// The endpoint: this machine's identity, a guest on its one socket, or else on one of its own (IPv4: sessions listen on IPv4,
+/// so a typed IPv6 address isn't browsed yet).
+fn endpoint(seed: [u8; 32], way: &Way) -> std::io::Result<NetHandle> {
     let hello = pe_net::lifecycle::Hello {
         protocol: 1,
         build: crate::net::build_id().to_vec(),
@@ -634,11 +658,15 @@ fn endpoint(seed: [u8; 32]) -> std::io::Result<NetHandle> {
     let identity = pe_net_crypto::identity::Identity::from_seed(&seed);
     let mut rng = [0u8; 32];
     let _ = pe_net_crypto::random::os().fill(&mut rng);
-    let core =
-        Core::new(Config::new(hello, false), identity, rng).map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let place = way.guest(QUEUE);
+    let mut cfg = Config::new(hello, false);
+    cfg.mux = place.as_ref().map(|p| p.ids());
+    let core = Core::new(cfg, identity, rng).map_err(|e| std::io::Error::other(format!("{e:?}")))?;
     let t0 = Instant::now();
     let clock: HostClock =
         Arc::new(move || pe_seams::HostTime(i64::try_from(t0.elapsed().as_nanos()).unwrap_or(i64::MAX)));
-    NetHandle::spawn(core, socket, clock, 1024)
+    match place {
+        Some(place) => NetHandle::spawn_on(core, place, clock, 1024, None),
+        None => NetHandle::spawn(core, UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?, clock, 1024),
+    }
 }

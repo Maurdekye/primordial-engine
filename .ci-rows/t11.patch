@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/standing.rs b/crates/pe-net/src/standing.rs
+index f1086eca72578a7c3058936ca539322da3cfea2d..b63746319c2438b7deb0a31cbdd7f7cdd754f06f 100644
+--- a/crates/pe-net/src/standing.rs
++++ b/crates/pe-net/src/standing.rs
+@@ -495,7 +495,7 @@ impl Standing {
+     /// What the app wants `c`'s player to have, where they are now.
+     fn due(&self, c: &Conn) -> Option<&Arc<[u8]>> {
+         let say = self.peers.get(&c.peer)?.say.as_ref()?;
+-        let there = say.there.as_ref().filter(|(ip, _)| *ip == c.q.remote_address().ip());
++        let there = say.there.as_ref().filter(|(ip, _)| *ip == c.q.remote_address().ip() || c.peer != self.me());
+         Some(there.map_or(&say.anywhere, |(_, b)| b))
+     }
+ 

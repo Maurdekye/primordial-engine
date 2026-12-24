@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/standing.rs b/crates/pe-net/src/standing.rs
+index f1086eca72578a7c3058936ca539322da3cfea2d..fa66396015ddc131fbbcbc332790c9bb22e89b5e 100644
+--- a/crates/pe-net/src/standing.rs
++++ b/crates/pe-net/src/standing.rs
+@@ -572,7 +572,7 @@ impl Standing {
+             let addrs = p.addrs.clone();
+             p.tries = p.tries.wrapping_add(1);
+             let since = *p.since.get_or_insert(now);
+-            p.next = if now < since.plus(QUICK_FOR) {
++            p.next = if now >= since {
+                 now.plus(QUICK)
+             } else {
+                 let wait = SLOW.saturating_mul(1 << p.slow.min(5)).min(SLOWEST);

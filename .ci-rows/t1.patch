@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/standing.rs b/crates/pe-net/src/standing.rs
+index f1086eca72578a7c3058936ca539322da3cfea2d..c42fdca375253af3a233f0bd10032280df681180 100644
+--- a/crates/pe-net/src/standing.rs
++++ b/crates/pe-net/src/standing.rs
+@@ -708,7 +708,7 @@ impl Standing {
+                 continue;
+             }
+             let (Some(a), Some(b)) = (self.conns.get(&cur), self.conns.get(&h)) else { continue };
+-            let same_game = a.theirs.map(|x| x.game) == b.theirs.map(|x| x.game);
++            let same_game = a.theirs.is_some() == b.theirs.is_some();
+             if same_game && !a.mine && !b.mine {
+                 // Both are theirs: which to close is theirs to say, and they dialled the newer for want of the older.
+                 current = Some(h);

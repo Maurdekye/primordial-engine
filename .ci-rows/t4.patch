@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/standing.rs b/crates/pe-net/src/standing.rs
+index f1086eca72578a7c3058936ca539322da3cfea2d..f88116acf1d95c5f07f26d99f8fec66fa0366bfb 100644
+--- a/crates/pe-net/src/standing.rs
++++ b/crates/pe-net/src/standing.rs
+@@ -568,7 +568,7 @@ impl Standing {
+             }
+             let Some(p) = self.peers.get_mut(&k) else { continue };
+             // A secret they no longer know fails without a word, so the next try says the next one.
+-            let secret = p.secrets[p.tries % p.secrets.len()];
++            let secret = p.secrets[0];
+             let addrs = p.addrs.clone();
+             p.tries = p.tries.wrapping_add(1);
+             let since = *p.since.get_or_insert(now);

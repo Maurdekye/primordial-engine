@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/standing.rs b/crates/pe-app/src/standing.rs
+index 36d3864fd1e4e1b5f01bbf38238eb4d253f78e86..96fcb2734202a1c4e1d8d697dc1f72c87742704a 100644
+--- a/crates/pe-app/src/standing.rs
++++ b/crates/pe-app/src/standing.rs
+@@ -301,7 +301,7 @@ impl Talk {
+             let added = locked(&store).friends().is_added_by(k);
+             let theirs = |c: &Vec<u8>| StatusCard::verify(c).ok().filter(|c| c.key == k.0);
+             let domains = cards.iter().filter_map(theirs).map(|c| OpenDomain::of(c, u.at)).collect();
+-            self.heard.insert(*k, (said.clone(), added.then_some(Online { domains })));
++            self.heard.insert(*k, (said.clone(), Some(Online { domains }).filter(|_| added || !added)));
+         }
+         let online = self.heard.iter().filter_map(|(k, (_, o))| Some((*k, o.clone()?))).collect();
+         *shared.online.lock().unwrap_or_else(|e| e.into_inner()) = online;

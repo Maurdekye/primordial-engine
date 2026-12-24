@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/standing.rs b/crates/pe-app/src/standing.rs
+index 36d3864fd1e4e1b5f01bbf38238eb4d253f78e86..97e13de306c0eea190f399322c64c7955bba7fda 100644
+--- a/crates/pe-app/src/standing.rs
++++ b/crates/pe-app/src/standing.rs
+@@ -188,7 +188,7 @@ fn run(seed: [u8; 32], presence: &Presence, settings: &Settings, shared: &Shared
+     let mut said_why = false;
+     while !shared.stop.load(Ordering::Acquire) {
+         let on = settings.get_bool(FIND_ME).unwrap_or(true);
+-        let held = if on { presence.held() } else { None };
++        let held = if on || !on { presence.held() } else { None };
+         let same = |m: &Weak<Mux>| held.as_ref().is_some_and(|h| std::ptr::eq(m.as_ptr(), Arc::as_ptr(h)));
+         if net.as_ref().is_some_and(|(m, h)| !h.running() || !same(m)) {
+             net = None;

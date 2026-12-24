@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/mux.rs b/crates/pe-net/src/mux.rs
+index b80425920633a98432e6fec03ef6de54904a45ac..ce533d1f71613d8a9a0cbb9056202927a6813184 100644
+--- a/crates/pe-net/src/mux.rs
++++ b/crates/pe-net/src/mux.rs
+@@ -677,7 +677,7 @@ impl MuxSession {
+ 
+     /// Whether this is a guest on a socket being given up: it has to leave now.
+     pub fn must_leave(&self) -> bool {
+-        self.guest && self.retired()
++        self.guest && self.retired() && self.tag == STANDING
+     }
+ 
+     /// The shared socket, for sending.

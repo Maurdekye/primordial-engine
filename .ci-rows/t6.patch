@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/standing.rs b/crates/pe-app/src/standing.rs
+index 36d3864fd1e4e1b5f01bbf38238eb4d253f78e86..bb5298883f43c058aa146f4b8de3935f4a788df7 100644
+--- a/crates/pe-app/src/standing.rs
++++ b/crates/pe-app/src/standing.rs
+@@ -339,7 +339,7 @@ fn who(
+ /// What `key` is told, linked from `at`: whether they are a friend, and to a friend the cards they may see there. Without a
+ /// link there is no telling what those are, so it is the note alone.
+ fn say_to(friends: &Friends, presence: &Presence, key: MemberKey, at: Option<SocketAddr>) -> Say {
+-    let at = at.filter(|_| friends.friend(&key).is_some());
++    let at = at.filter(|_| friends.friend(&key).is_some() || at.is_some());
+     (friends.note_for(&key), at.map(|a| presence.here_for(key, a)).unwrap_or_default())
+ }
+ 

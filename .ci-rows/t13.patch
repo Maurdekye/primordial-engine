@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/mux.rs b/crates/pe-net/src/mux.rs
+index b80425920633a98432e6fec03ef6de54904a45ac..29a17c284f9efd3fd5bb56a912cd23fe5070f355 100644
+--- a/crates/pe-net/src/mux.rs
++++ b/crates/pe-net/src/mux.rs
+@@ -814,7 +814,7 @@ fn read(socket: &UdpSocket, table: &Table, stop: &AtomicBool) {
+ /// Hands a reply to one of this machine's own queries to whoever sent it ([`Asks`]); `false` if `data` is none.
+ fn answered(table: &Table, from: SocketAddr, at: Instant, data: &[u8]) -> bool {
+     let Some((nonce, ..)) = crate::status::decode_reply(data) else { return false };
+-    let asked = table.asks.lock().unwrap_or_else(|e| e.into_inner()).remove(&nonce);
++    let asked = table.asks.lock().unwrap_or_else(|e| e.into_inner()).get(&nonce).cloned();
+     let Some(tx) = asked else { return false };
+     if let Err(TrySendError::Full(_)) = tx.try_send(Datagram { data: data.to_vec(), from, at }) {
+         table.full.fetch_add(1, Ordering::Relaxed);

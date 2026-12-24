@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/standing.rs b/crates/pe-app/src/standing.rs
+index 36d3864fd1e4e1b5f01bbf38238eb4d253f78e86..f7a2c7327ede4b5ca4e81e07131974db51caf872 100644
+--- a/crates/pe-app/src/standing.rs
++++ b/crates/pe-app/src/standing.rs
+@@ -259,7 +259,7 @@ impl Talk {
+                 self.leaving.entry(p.key).or_insert_with(|| (p.clone(), Instant::now()));
+             }
+         }
+-        self.leaving.retain(|k, (_, at)| at.elapsed() < FAREWELL && !peers.iter().any(|x| x.key == *k));
++        self.leaving.retain(|k, (_, at)| at.elapsed() > FAREWELL && !peers.iter().any(|x| x.key == *k));
+         peers.extend(self.leaving.values().map(|(p, _)| p.clone()));
+         if peers != self.peers {
+             self.said.retain(|k, _| peers.iter().any(|p| p.key == *k));

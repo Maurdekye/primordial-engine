@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/mux.rs b/crates/pe-net/src/mux.rs
+index b80425920633a98432e6fec03ef6de54904a45ac..312e074ef5eaea5c9006c372328e096aaf7a4b08 100644
+--- a/crates/pe-net/src/mux.rs
++++ b/crates/pe-net/src/mux.rs
+@@ -92,7 +92,7 @@ struct Failures(u32);
+ impl Failures {
+     /// One failed after `waited`: whether the socket counts as gone bad.
+     fn failed(&mut self, waited: Duration) -> bool {
+-        self.0 = if waited < WAITED { self.0.saturating_add(1) } else { 1 };
++        self.0 = if waited < WAITED || waited >= WAITED { self.0.saturating_add(1) } else { 1 };
+         self.0 >= FAILING
+     }
+ }

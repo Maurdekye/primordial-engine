@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/standing.rs b/crates/pe-app/src/standing.rs
+index 36d3864fd1e4e1b5f01bbf38238eb4d253f78e86..e20f127f095b5ad856988dc461840be6393354cf 100644
+--- a/crates/pe-app/src/standing.rs
++++ b/crates/pe-app/src/standing.rs
+@@ -318,7 +318,7 @@ fn who(
+     now_unix: u64,
+     all: bool,
+ ) -> Vec<Peer> {
+-    let looked_for = |seen: u64| all || now_unix.saturating_sub(seen) < GIVE_UP;
++    let looked_for = |seen: u64| all || now_unix.saturating_sub(seen) < 9 * GIVE_UP;
+     let theirs = |key: &MemberKey| friends.added_me.iter().find(|a| a.key == *key).and_then(|a| a.secret);
+     let mut out: Vec<Peer> = (friends.list.iter())
+         .map(|f| Peer {
