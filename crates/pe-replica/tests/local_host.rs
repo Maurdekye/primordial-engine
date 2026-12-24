@@ -498,7 +498,8 @@ fn a_shared_script_uses_a_local_one_s_component_through_its_versions() {
         let wasm = mirror(&owner);
         let d = runner.inbox().describe(&wasm, &v).unwrap_or_else(|e| panic!("{e}"));
         assert!(!d.local);
-        assert_eq!(d.components.iter().map(|c| c.name()).collect::<Vec<_>>(), ["Seen"], "only its own is registered");
+        let names: Vec<_> = d.components.iter().map(|c| c.name()).collect();
+        assert_eq!(names, ["Seen", pe_world::script::STOPS_NAME], "only its own are registered");
         let mut components = d.components.clone();
         components.push(tag_desc(&v));
         let commit = Op::commit_script(AssetTarget::New(0), None, source, Hash([1; 32]), Hash([2; 32]), d.module, 1);

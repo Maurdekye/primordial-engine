@@ -2169,7 +2169,7 @@ fn opened(c: &Content) -> Home {
 }
 
 /// A home opens with its scripts' data on its objects before any script runs: each row as it was, its link on the object
-/// that stands where the old one stood, the setting, the pin, the source to build it from, and its steps counted on.
+/// that has the old one's id, the setting, the pin, the source to build it from, and its steps counted on.
 #[test]
 fn a_saved_domain_opens_with_its_scripts_data() {
     let c = saved();
@@ -2177,8 +2177,8 @@ fn a_saved_domain_opens_with_its_scripts_data() {
     let c8 = blink(8).id();
     let (lamp, row) = holder(&w, c8);
     let door = pe_world::links::links(&blink(8), &row).next().expect("its link");
-    assert_eq!(w.store().get::<Transform>(door).unwrap().pos, [3.0, 0.0, 0.0], "the door, under its new id");
-    assert_ne!(door, oid(DOOR));
+    assert_eq!(w.store().get::<Transform>(door).unwrap().pos, [3.0, 0.0, 0.0], "the door is there");
+    assert_eq!((door, lamp), (oid(DOOR), oid(LAMP)), "each under the id it was saved with");
     assert!(w.store().get_raw(tag(8), lamp).is_some(), "the script is on the lamp");
     let skin = BlobRef { hash: row[..32].try_into().unwrap(), len: 9 };
     assert_eq!(w.blobs().get(&skin).as_deref(), Some(&b"a picture"[..]));
@@ -2330,7 +2330,7 @@ fn a_script_still_being_built_is_saved_with_the_modes_it_declares() {
 }
 
 /// Scripts another version of the game wrote in a way this one can't read, or whose ids don't follow from their source, are
-/// passed over and named; the rest of the home opens. Content without scripts is written as before there were any.
+/// passed over and named; the rest of the home opens. Content without scripts and ids is written as before there were any.
 #[test]
 fn scripts_that_cant_be_read_leave_the_rest_of_the_home() {
     let c = saved();
@@ -2354,7 +2354,7 @@ fn scripts_that_cant_be_read_leave_the_rest_of_the_home() {
     two.scripts.scripts.push(bad);
     let read = Content::decode(&two.encode()).unwrap();
     assert_eq!((&read.scripts, &read.unread[..]), (&c.scripts, &["scripts, number 2".to_string()][..]));
-    let plain = Content { scripts: Default::default(), steps: 0, ..c.clone() }.encode();
+    let plain = Content { scripts: Default::default(), steps: 0, ids: Vec::new(), ..c.clone() }.encode();
     assert_eq!((bytes[16], plain[16]), (3, 2));
 }
 

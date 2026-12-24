@@ -5487,6 +5487,8 @@ mod tests {
     #[test]
     fn my_domain_opens_without_its_scripts_after_a_crash_or_when_asked() {
         use crate::held::{Held, MARK};
+        use pe_sim::FieldKind::{U32, U64};
+        use pe_world::script::{STOPS_NAME, script_component_id, tag_desc};
         let _slot = crate::spawn::test_slot::opens_sessions();
         let mut spec = spec(230, free_port());
         spec.preset = pe_world::preset::Preset::Home;
@@ -5500,11 +5502,18 @@ pe_sdk::script!(components: [], systems: []);
         let archive = pe_api::builds::archive_of(source).expect("packs");
         let source = pe_world::BlobRef::of(&archive);
         home.blobs.insert(source.hash, archive);
+        // What every version has: its tag, and the marks of where it is stopped.
+        let v = pe_seams::Hash(source.hash);
+        let field = pe_sim::FieldDesc::new;
+        let fields = vec![field("step", U64, 0, 1), field("fault", U32, 8, 1), field("system", U32, 12, 1)];
+        let id = script_component_id(&v, STOPS_NAME, fields.clone()).expect("an id");
+        let mut components = vec![tag_desc(&v), pe_sim::ComponentDesc::new(id, STOPS_NAME, fields).expect("the marks")];
+        components.sort_by_key(|c| c.id());
         home.scripts.scripts.push(pe_world::saved_scripts::SavedScript {
             asset: [7; 32],
             source,
             local: false,
-            components: vec![pe_world::script::tag_desc(&pe_seams::Hash(source.hash))],
+            components,
             declared: vec![],
             ran: None,
         });

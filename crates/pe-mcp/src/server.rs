@@ -130,7 +130,9 @@ fn clean_object(o: &JsonObject) -> Arc<JsonObject> {
     let mut v = Value::Object(o.clone());
     clean_schema(&mut v);
     dedupe_descriptions(&mut v, &mut Default::default());
-    let Value::Object(m) = v else { unreachable!() };
+    let Value::Object(mut m) = v else { unreachable!() };
+    // The dialect, about 57 bytes on every tool: MCP takes JSON Schema 2020-12 when none is named, and it is the one.
+    m.remove("$schema");
     Arc::new(m)
 }
 

@@ -2147,9 +2147,10 @@ mod tests {
             pe_world::preset::home::home_on(line, 5, blobs, pe_seams::Pos::ORIGIN, c).unwrap().world
         };
         let exclude = pe_world::preset::home::scenery_ids().to_vec();
-        // As a world gives it back: that rounds a place on the negative side in its last bits, once.
-        let start = open(&pe_world::preset::home::starter()).snapshot(pe_seams::Frame(0));
-        let start = start.content(&start.content_roots(&exclude), pe_seams::Pos::ORIGIN, None).unwrap();
+        // As a world gives it back: that rounds a place on the negative side in its last bits, once. With its things' ids:
+        // a home that has none yet gets them with its next save.
+        let start = open(&pe_world::preset::home::starter());
+        let start = Content::whole(&start, &start.content_roots(&exclude), pe_seams::Pos::ORIGIN, None).unwrap();
         store.save(&start).unwrap();
         let w = open(&start);
         let snap = w.snapshot(pe_seams::Frame(0));

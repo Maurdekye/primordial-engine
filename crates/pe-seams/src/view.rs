@@ -844,10 +844,12 @@ mod tests {
     fn the_codes_round_trip() {
         for c in 1..=5u8 {
             assert_eq!(BuildFailure::from_code(c).map(BuildFailure::code), Some(c));
+        }
+        for c in 1..=6u8 {
             assert_eq!(VoidedWhy::from_code(c).map(VoidedWhy::code), Some(c));
         }
         assert_eq!((BuildFailure::from_code(0), BuildFailure::from_code(6)), (None, None));
-        assert_eq!((VoidedWhy::from_code(0), VoidedWhy::from_code(6)), (None, None));
+        assert_eq!((VoidedWhy::from_code(0), VoidedWhy::from_code(7)), (None, None));
         assert_eq!(BuildFailure::Mismatch.name(), "module mismatch");
     }
 
