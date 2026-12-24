@@ -53,6 +53,7 @@ fn item(id: u128, pos: Pos, shape: Shape, color: [f32; 3]) -> DrawItem {
             ..DEFAULT_APPEARANCE
         },
         radius,
+        material: None,
         outline: None,
         ghost: None,
         shadows: true,

@@ -16,9 +16,12 @@ use crate::world::BlobStore;
 pub const CHUNK: u64 = 1 << 20;
 /// The largest file, for now: its bytes stay in memory and in every save until the store is on disk.
 pub const MAX_FILE: u64 = 16 << 20;
-/// What a manifest starts with.
+/// What a manifest starts with, and one with a [`Preview`].
 const MAGIC: [u8; 4] = *b"PEF1";
-const HEADER: usize = 4 + 8;
+const WITH_PREVIEW: [u8; 4] = *b"PEF2";
+/// The longest side of a picture's preview, pixels, and the most bytes it may have.
+pub const PREVIEW_SIDE: u32 = 64;
+pub const PREVIEW_BYTES: usize = 16 << 10;
 
 /// Whether field `f`'s blobs are files' manifests: what it takes says so (3.6a).
 pub fn takes_files(f: &pe_sim::FieldDesc) -> bool {
@@ -32,11 +35,21 @@ pub fn holds_file(c: ComponentId) -> bool {
     [ids::FILE, ids::SOUND, ids::STANDARD, ids::PLAYLIST].contains(&c)
 }
 
-/// A file's manifest: its length and its chunks, in order.
+/// What a picture's manifest says of it, so that something of it shows before its file is here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    /// The picture's width and height as it is meant to be seen, pixels. A claim, like the preview: the file decides.
+    pub size: [u32; 2],
+    /// A PNG of at most [`PREVIEW_SIDE`] a side. Whoever reads it doesn't trust that it is one.
+    pub png: Vec<u8>,
+}
+
+/// A file's manifest: its length and its chunks, in order, and of a picture perhaps a preview.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     len: u64,
     chunks: Vec<[u8; 32]>,
+    preview: Option<Preview>,
 }
 
 impl Manifest {
@@ -48,12 +61,27 @@ impl Manifest {
         self.len == 0
     }
 
+    pub fn preview(&self) -> Option<&Preview> {
+        self.preview.as_ref()
+    }
+
+    /// The same file with this preview, or `None` if it breaks a limit of [`Preview`]'s.
+    pub fn with_preview(self, preview: Preview) -> Option<Manifest> {
+        let right = !preview.size.contains(&0) && (1..=PREVIEW_BYTES).contains(&preview.png.len());
+        right.then_some(Manifest { preview: Some(preview), ..self })
+    }
+
     /// The one encoding: [`MAGIC`], the length (u64 little-endian), then each chunk's hash. The chunks' lengths follow
-    /// from the file's.
+    /// from the file's. With a preview it is [`WITH_PREVIEW`], the length, the picture's width, its height and the
+    /// preview's length (u32 each), the preview, then the hashes.
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(HEADER + 32 * self.chunks.len());
-        b.extend_from_slice(&MAGIC);
+        let mut b = Vec::with_capacity(24 + 32 * self.chunks.len() + self.preview.as_ref().map_or(0, |p| p.png.len()));
+        b.extend_from_slice(if self.preview.is_some() { &WITH_PREVIEW } else { &MAGIC });
         b.extend_from_slice(&self.len.to_le_bytes());
+        if let Some(Preview { size: [w, h], png }) = &self.preview {
+            [*w, *h, png.len() as u32].iter().for_each(|n| b.extend_from_slice(&n.to_le_bytes()));
+            b.extend_from_slice(png);
+        }
         self.chunks.iter().for_each(|h| b.extend_from_slice(h));
         b
     }
@@ -61,11 +89,25 @@ impl Manifest {
     /// `None` unless `b` is exactly one manifest, of a file of at most `max` bytes, with as many chunks as its length
     /// takes.
     pub fn decode(b: &[u8], max: u64) -> Option<Manifest> {
-        let (head, hashes) = b.split_at_checked(HEADER)?;
-        let len = u64::from_le_bytes(head[4..].try_into().ok()?);
+        let (magic, b) = b.split_first_chunk::<4>()?;
+        let (len, mut hashes) = b.split_first_chunk::<8>()?;
+        let len = u64::from_le_bytes(*len);
+        let mut preview = None;
+        if *magic == WITH_PREVIEW {
+            let (numbers, rest) = hashes.split_first_chunk::<12>()?;
+            let n = |k: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| numbers[4 * k + i]));
+            let (png, rest) = rest.split_at_checked(n(2) as usize)?;
+            (hashes, preview) = (rest, Some(Preview { size: [n(0), n(1)], png: png.to_vec() }));
+        } else if *magic != MAGIC {
+            return None;
+        }
         let (chunks, rest) = hashes.as_chunks::<32>();
-        let right = head[..4] == MAGIC && rest.is_empty() && len <= max && chunks.len() as u64 == len.div_ceil(CHUNK);
-        right.then(|| Manifest { len, chunks: chunks.to_vec() })
+        let right = rest.is_empty() && len <= max && chunks.len() as u64 == len.div_ceil(CHUNK);
+        let m = right.then(|| Manifest { len, chunks: chunks.to_vec(), preview: None })?;
+        match preview {
+            Some(p) => m.with_preview(p),
+            None => Some(m),
+        }
     }
 
     /// The chunks' references, in the file's order. Two equal chunks have the same one.
@@ -148,5 +190,43 @@ pub fn take_in(file: &mut dyn Read, store: &BlobStore) -> Result<(BlobRef, u64),
     }
     // Stored only once the whole file is in, so a refused one leaves nothing behind.
     let chunks = parts.iter().map(|c| store.put(c).hash).collect();
-    Ok((store.put(&Manifest { len, chunks }.encode()), len))
+    Ok((store.put(&Manifest { len, chunks, preview: None }.encode()), len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A manifest with a preview reads back as it was, names the same chunks as one without, and is refused when it is cut
+    /// short, has a byte too many, or breaks a limit.
+    #[test]
+    fn a_manifest_with_a_preview_has_one_encoding() {
+        let store = BlobStore::default();
+        let file = vec![7; CHUNK as usize + 5];
+        let (r, _) = take_in(&mut &file[..], &store).unwrap();
+        let plain = Manifest::of(&store, &r).unwrap();
+        let preview = Preview { size: [2000, 1000], png: vec![1, 2, 3] };
+        let m = plain.clone().with_preview(preview.clone()).unwrap();
+        let bytes = m.encode();
+        assert_eq!(bytes.len(), 4 + 8 + 12 + 3 + 2 * 32);
+        let back = Manifest::decode(&bytes, MAX_FILE).unwrap();
+        assert_eq!((back.preview(), back.encode()), (Some(&preview), bytes.clone()));
+        assert!(back.chunks().eq(plain.chunks()) && back.len() == plain.len());
+        for cut in 0..bytes.len() {
+            assert!(Manifest::decode(&bytes[..cut], MAX_FILE).is_none(), "cut to {cut} bytes");
+        }
+        assert!(Manifest::decode(&[&bytes[..], &[0]].concat(), MAX_FILE).is_none());
+        assert!(Manifest::decode(&bytes, plain.len() - 1).is_none(), "over the file's limit");
+        let with = |size, n| plain.clone().with_preview(Preview { size, png: vec![0; n] });
+        assert!(with([1, 1], PREVIEW_BYTES).is_some());
+        assert!(with([0, 1], 9).is_none() && with([1, 1], 0).is_none() && with([1, 1], PREVIEW_BYTES + 1).is_none());
+        // The same said in the bytes: no width, no preview, one over the limit, and one longer than the rest.
+        let said = |at: usize, n: u32| {
+            let mut b = bytes.clone();
+            b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+            Manifest::decode(&b, MAX_FILE)
+        };
+        assert!(said(12, 2001).is_some(), "the control");
+        assert!([(12, 0), (20, 0), (20, 4), (20, u32::MAX)].iter().all(|(at, n)| said(*at, *n).is_none()));
+    }
 }

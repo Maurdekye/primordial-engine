@@ -45,6 +45,7 @@ fn ball(id: u128, pos: Pos, radius: f32, color: [f32; 4]) -> DrawItem {
         shape: Shape::Sphere { radius },
         appearance: Appearance { base_color: color, ..DEFAULT_APPEARANCE },
         radius,
+        material: None,
         outline: None,
         ghost: None,
         shadows: true,
@@ -241,7 +242,12 @@ fn multiview_draws_what_two_passes_draw() {
     for i in 0..12_u32 {
         let f = f64::from(i);
         let place = at([f * 0.7 - 3.8, 1.0 + f * 0.1, -3.0 - f]);
-        let item = Some(ball(100 + u128::from(i), place, 0.25, [0.2, 0.7, 0.3, 1.0]));
+        let mut item = ball(100 + u128::from(i), place, 0.25, [0.2, 0.7, 0.3, 1.0]);
+        // Some mirrored, which are drawn from triangles of their own.
+        if i % 3 == 0 {
+            (item.shape, item.scale) = (Shape::Box { half_extents: [0.2, 0.1, 0.1] }, [-1.0, 1.0, 1.0]);
+        }
+        let item = Some(item);
         s.kept.insert(ObjectId::from_u128(100 + u128::from(i)), KeptObject { item, ..Default::default() }.into());
     }
     // One renderer after the other: a test holds one headless device at a time (pe_render::testing).

@@ -34,6 +34,7 @@ fn dark_floor() -> (Scene, Camera) {
         scale: [1.0; 3],
         shape: Shape::Box { half_extents: [8.0, 0.05, 8.0] },
         appearance: DEFAULT_APPEARANCE,
+        material: None,
         radius: 11.4,
         outline: None,
         ghost: None,

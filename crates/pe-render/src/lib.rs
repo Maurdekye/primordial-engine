@@ -52,6 +52,7 @@ mod light_grid;
 mod light_limit;
 mod lights;
 pub mod markers;
+mod materials;
 pub mod menu;
 pub mod mesh;
 pub mod near;

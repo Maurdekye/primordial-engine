@@ -63,6 +63,7 @@ fn item(id: u128, pos: [f64; 3], rot: DQuat, scale: [f32; 3], shape: Shape, radi
         shape,
         appearance: Appearance { base_color: [0.7, 0.45, 0.3, 1.0], ..DEFAULT_APPEARANCE },
         radius,
+        material: None,
         outline: None,
         ghost: None,
         shadows: true,
@@ -224,20 +225,24 @@ fn a_large_mesh_loads_beside_the_frames() {
     assert_eq!(why, [(blob_ref(2), out_of_range)]);
 }
 
+/// A wedge: a closed, lopsided solid, so its mirror image differs from it and its inside would show if culled the wrong
+/// way. And that mirror image.
+fn wedges() -> [Vec<u8>; 2] {
+    let v = [[-0.6f32, -0.4, -0.3], [0.8, -0.4, -0.3], [-0.6, 0.7, -0.3], [-0.6, -0.4, 0.4]];
+    let t = [[0u32, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    [pem1(&v, &t), pem1(&v.map(|[x, y, z]| [-x, y, z]), &t.map(|[a, b, c]| [a, c, b]))]
+}
+
 /// A mirroring scale (one negative axis) draws the mirror image, as a mesh whose vertices are mirrored in the blob
 /// does; and a built-in box drawn at a mirroring scale is the same box, not its inside.
 #[test]
 fn a_mirroring_scale_draws_the_mirror_image_not_the_inside() {
     let Some(mut r) = renderer() else { return };
-    // A wedge: a closed, lopsided solid, so its mirror image differs from it and its inside would show if culled
-    // the wrong way.
-    let v = [[-0.6f32, -0.4, -0.3], [0.8, -0.4, -0.3], [-0.6, 0.7, -0.3], [-0.6, -0.4, 0.4]];
-    let t = [[0u32, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
-    let mv: Vec<[f32; 3]> = v.iter().map(|p| [-p[0], p[1], p[2]]).collect();
-    let mt: Vec<[u32; 3]> = t.iter().map(|[a, b, c]| [*a, *c, *b]).collect();
+    let [wedge, mirror_image] = wedges();
+    let flat = pe_render::mesh::read_mesh(&wedge).expect("reads");
     let mut blobs = Blobs::default();
-    blobs.0.insert(blob_ref(2), pem1(&v, &t).into());
-    blobs.0.insert(blob_ref(3), pem1(&mv, &mt).into());
+    blobs.0.insert(blob_ref(2), wedge.into());
+    blobs.0.insert(blob_ref(3), mirror_image.into());
     r.set_mesh_source(Arc::new(blobs));
     let rot = DQuat::from_rotation_y(0.6) * DQuat::from_rotation_x(0.3);
     let scene = |shape: Shape, mirrored: bool| {
@@ -257,7 +262,6 @@ fn a_mirroring_scale_draws_the_mirror_image_not_the_inside() {
     let cube = Shape::Box { half_extents: [0.5, 0.4, 0.3] };
     // The same wedge as a display mesh, with each face's own normal, mirrors the same way.
     let mut blobs = Blobs::default();
-    let flat = pe_render::mesh::read_mesh(&pem1(&v, &t)).expect("reads");
     let wedge = pe_mesh::DisplayMesh {
         triangles: (0..flat.positions.len() as u32 / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
         positions: flat.positions,
@@ -274,6 +278,65 @@ fn a_mirroring_scale_draws_the_mirror_image_not_the_inside() {
     let mirrored = capture(&mut r, &scene(cube, true));
     let d = largest_difference(&plain, &mirrored);
     assert!(d <= 2, "a box at a mirroring scale differs from it by up to {d}: drawn inside out?");
+}
+
+/// A mirrored thing's shadow, outline and ghost are those of its mirror image too.
+#[test]
+fn a_mirrored_thing_is_right_in_every_pass() {
+    let Some(mut r) = renderer() else { return };
+    let [wedge, mirror_image] = wedges();
+    r.set_mesh_source(Arc::new(Blobs([(blob_ref(2), wedge.into()), (blob_ref(3), mirror_image.into())].into())));
+    let rot = DQuat::from_rotation_y(0.6) * DQuat::from_rotation_x(0.3);
+    let scene = |shape: Shape, x: f32, passes: [bool; 3]| {
+        let mut s = Scene::default();
+        s.environment.key_dir = [0.3, -0.8, -0.5];
+        let [shadows, outline, ghost] = passes;
+        let ground = Shape::Box { half_extents: [4.0, 0.1, 4.0] };
+        s.items.push(item(1, [0.0, -1.0, -4.0], DQuat::IDENTITY, [1.0; 3], ground, 6.0));
+        s.items.push(DrawItem {
+            outline: outline.then_some([1.0, 0.5, 0.0, 1.0]),
+            ghost: ghost.then_some((WorldPose { pos: at([-1.2, 0.2, -3.5]), rot }, 0.6)),
+            shadows,
+            ..item(2, [0.5, 0.0, -3.0], rot, [x, 1.0, 1.0], shape, 1.2)
+        });
+        s
+    };
+    for (shape, mirror_image) in [
+        (Shape::Mesh(blob_ref(2)), Shape::Mesh(blob_ref(3))),
+        (Shape::Box { half_extents: [0.5, 0.4, 0.3] }, Shape::Box { half_extents: [0.5, 0.4, 0.3] }),
+        (Shape::Capsule { radius: 0.3, half_height: 0.3 }, Shape::Capsule { radius: 0.3, half_height: 0.3 }),
+        (Shape::Sphere { radius: 0.5 }, Shape::Sphere { radius: 0.5 }),
+    ] {
+        let all = capture(&mut r, &scene(shape, -1.0, [true; 3]));
+        let right = capture(&mut r, &scene(mirror_image, 1.0, [true; 3]));
+        // Edges fall between the samples a little differently: a ball's sides are drawn from other corners.
+        let off = all.rgba.chunks(4).zip(right.rgba.chunks(4));
+        let off = off.filter(|(a, b)| differs((*a).try_into().unwrap(), (*b).try_into().unwrap(), 8)).count();
+        assert!(off <= 20, "{shape:?}: {off} pixels aren't its mirror image's");
+        for (pass, name) in ["shadow", "outline", "ghost"].into_iter().enumerate() {
+            let without = capture(&mut r, &scene(shape, -1.0, std::array::from_fn(|k| k != pass)));
+            let d = largest_difference(&all, &without);
+            assert!(d > 20, "{shape:?}: the {name} isn't seen: {d}");
+        }
+    }
+}
+
+/// A flat shape has one front, where its own Z axis points: a scale turns it over with Z alone, mirroring or not.
+#[test]
+fn a_flat_shape_faces_where_its_own_axis_points() {
+    let Some(mut r) = renderer() else { return };
+    let square = Shape::Flat { half_extents: [1.0, 1.0] };
+    for scale in [[1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, -1.0]] {
+        for turned in [false, true] {
+            let rot = DQuat::from_rotation_y(if turned { std::f64::consts::PI } else { 0.0 });
+            let mut s = Scene::default();
+            s.environment.ambient = [0.5; 3];
+            s.items.push(item(1, [0.0, 0.0, -4.0], rot, scale, square, 1.5));
+            let img = capture(&mut r, &s);
+            let seen = differs(pixel(&img, SIZE[0] as usize / 2, SIZE[1] as usize / 2), pixel(&img, 2, 2), 8);
+            assert_eq!(seen, (scale[2] > 0.0) != turned, "at {scale:?}, turned round: {turned}");
+        }
+    }
 }
 
 /// A mesh with no blob yet draws as a box inside its bounding sphere, and its scale counts once: `radius` already

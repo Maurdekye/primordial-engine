@@ -60,6 +60,7 @@ fn thing(i: usize, lie: Lie) -> KeptObject {
         scale: [1.0; 3],
         shape,
         appearance: DEFAULT_APPEARANCE,
+        material: None,
         radius: 0.7,
         outline: None,
         ghost: None,

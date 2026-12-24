@@ -19,7 +19,7 @@ use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::faces::{FaceImage, FaceSource, Has, ImageKey, ImageSource, fitted};
+use crate::faces::{FaceImage, FaceSource, Has, ImageKey, ImageSource, Read, fitted};
 use crate::gpu::{AdapterChoice, GpuContext};
 use crate::scene::{RenderSettings, Renderer};
 
@@ -54,7 +54,7 @@ impl ImageSource for OneImage {
 
 impl FaceSource for OneImage {
     fn face(&self, face: &pe_seams::Face) -> Option<ImageKey> {
-        self.now().1.map(|_| ImageKey::File(*face.shows.file()))
+        self.now().1.map(|_| ImageKey::File(*face.shows.file(), Read::Colour))
     }
 
     fn average(&self, _: &pe_seams::Face) -> Option<[f32; 3]> {

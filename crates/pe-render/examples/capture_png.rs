@@ -39,6 +39,7 @@ fn main() {
             shape,
             appearance: Appearance { base_color: c, metalness: metal, roughness: rough, ..DEFAULT_APPEARANCE },
             radius,
+            material: None,
             outline: None,
             ghost: None,
             shadows: true,

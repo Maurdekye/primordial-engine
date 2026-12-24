@@ -50,10 +50,18 @@ A file in the world (world-model.md 3.2, `File`, a clip's `Sound`, a `Playlist` 
 
 `"PEF1" ‖ length u64 little-endian ‖ each chunk's hash, 32 bytes`
 
-- **Chunks are 1 MiB,** the last one shorter, so their lengths follow from the file's and a file has one manifest. Equal
+A **picture's** may carry a preview, so that something of it shows before its file is here:
+
+`"PEF2" ‖ length u64 ‖ the picture's width u32 ‖ its height u32 ‖ the preview's length u32 ‖ the preview ‖ each chunk's hash`
+
+The preview is a PNG of at most 64 pixels a side and 1 to 16,384 bytes. Neither it nor the size is trusted: the picture's
+own file decides, and nothing in the simulation reads either. Everything below holds for both forms.
+
+- **Chunks are 1 MiB,** the last one shorter, so their lengths follow from the file's and a file has one manifest
+  of each form and preview. Equal
   files are stored once, whatever their objects are called: the name is not in it.
 - **A file of up to 7 MiB** has a manifest of at most 236 bytes, which travels in its entry (the inline class). A longer
-  one's is fetched like any display blob.
+  one's is fetched like any display blob, and so is one with a preview.
 - **What is a manifest is decided by the field that names it,** `File.content`, `Sound.asset`,
   `Picture.content` or one of `Playlist.clips`, never by
   the bytes. So a chunk is never read as a manifest, and nothing nests.

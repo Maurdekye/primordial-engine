@@ -30,6 +30,7 @@ fn item(id: u128, at: [f64; 3], shape: Shape, color: [f32; 3]) -> DrawItem {
         shape,
         appearance: Appearance { base_color: [color[0], color[1], color[2], 1.0], ..DEFAULT_APPEARANCE },
         radius,
+        material: None,
         outline: None,
         ghost: None,
         shadows: true,

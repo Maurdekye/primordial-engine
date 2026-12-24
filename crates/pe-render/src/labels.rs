@@ -219,6 +219,7 @@ mod tests {
             scale: [1.0; 3],
             shape: Shape::Sphere { radius: r },
             appearance: DEFAULT_APPEARANCE,
+            material: None,
             radius: r,
             outline: None,
             ghost: None,

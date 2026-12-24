@@ -824,8 +824,10 @@ mod tests {
         let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
         let (mut view, frame) = world(own, other);
         // The other's sphere at the size a hand's marker has, so it shows around the paw.
-        let marker = Some(Shape::Sphere { radius: HAND_MARKER_RADIUS });
-        view.objects.edit(ObjectId::from_u128(4), |h| h.shape = marker);
+        view.objects.edit(ObjectId::from_u128(4), |h| {
+            let look = h.drawn.as_mut().expect("it glows");
+            (look.mesh, look.radius) = (Shape::Sphere { radius: HAND_MARKER_RADIUS }, HAND_MARKER_RADIUS);
+        });
         let eyes = WorldPose { pos: at([0.0, 1.6, 0.0]), rot: DQuat::IDENTITY };
         let size = [512u32, 288];
         let cam = Camera::placed(eyes, Fov::symmetric(1.0, size[0] as f32 / size[1] as f32), DepthRange::DESKTOP);

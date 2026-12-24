@@ -160,6 +160,7 @@ impl Files {
         Ok(Sources {
             lit: file("lit.wgsl")?,
             scene: file("scene.wgsl")?,
+            mapped: file("mapped.wgsl")?,
             skin: file("skin.wgsl")?,
             backdrop: file("backdrop.wgsl")?,
             depth_copy: file("depth_copy.wgsl")?,
@@ -256,42 +257,46 @@ pub fn check(source: &Sources) -> Result<(), String> {
     for multiview in [false, true] {
         let caps = if multiview { Capabilities::MULTIVIEW } else { Capabilities::empty() };
         let lit = ("lit.wgsl", &*source.lit);
-        let scene = Checked::new(source.scene_source(multiview), [Some(lit), Some(("scene.wgsl", &source.scene))]);
+        let scene = ("scene.wgsl", &*source.scene);
+        let mapped = Checked::new(source.mapped_source(multiview), vec![lit, scene, ("mapped.wgsl", &source.mapped)]);
+        let scene = Checked::new(source.scene_source(multiview), vec![lit, scene]);
         scene.against(&built.scene_source(multiview), caps)?;
-        let skin = Checked::new(source.skin_source(multiview), [Some(lit), Some(("skin.wgsl", &source.skin))]);
+        mapped.against(&built.mapped_source(multiview), caps)?;
+        let skin = Checked::new(source.skin_source(multiview), vec![lit, ("skin.wgsl", &source.skin)]);
         skin.against(&built.skin_source(multiview), caps)?;
     }
-    let blur = Checked::new(source.backdrop.to_string(), [None, Some(("backdrop.wgsl", &source.backdrop))]);
+    let blur = Checked::new(source.backdrop.to_string(), vec![("backdrop.wgsl", &source.backdrop)]);
     blur.against(&built.backdrop, Capabilities::empty())?;
-    let depth = Checked::new(source.depth_copy.to_string(), [None, Some(("depth_copy.wgsl", &source.depth_copy))]);
+    let depth = Checked::new(source.depth_copy.to_string(), vec![("depth_copy.wgsl", &source.depth_copy)]);
     depth.against(&built.depth_copy, Capabilities::empty())
 }
 
-/// A shader's whole text, and the files it was put together from: a first one, a line break, and a second.
+/// A shader's whole text, and the files it was put together from, by name, with a line break between two.
 struct Checked<'a> {
     text: String,
-    first: Option<(&'a str, &'a str)>,
-    second: (&'a str, &'a str),
+    files: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> Checked<'a> {
-    fn new(text: String, [first, second]: [Option<(&'a str, &'a str)>; 2]) -> Checked<'a> {
-        Checked { text, first, second: second.expect("a shader has a file of its own") }
+    fn new(text: String, files: Vec<(&'a str, &'a str)>) -> Checked<'a> {
+        Checked { text, files }
     }
 
     /// `what` is wrong at `span`: the file, the line and the column, then the line as the file has it.
     fn at(&self, span: Option<naga::Span>, what: &str) -> String {
         let Some(loc) = span.filter(|s| s.is_defined()).map(|s| s.location(&self.text)) else {
-            return format!("{}: {what}", self.second.0);
+            return format!("{}: {what}", self.files.last().map_or("", |f| f.0));
         };
-        let line = loc.line_number as usize;
-        let ((name, text), line) = match self.first {
-            Some(f) => {
-                let lines = f.1.matches('\n').count() + 1;
-                if line <= lines { (f, line) } else { (self.second, line - lines) }
+        let mut line = loc.line_number as usize;
+        let (mut name, mut text) = ("", "");
+        for f in &self.files {
+            (name, text) = *f;
+            let lines = text.matches('\n').count() + 1;
+            if line <= lines {
+                break;
             }
-            None => (self.second, line),
-        };
+            line -= lines;
+        }
         let shown = text.lines().nth(line - 1).unwrap_or_default().trim();
         format!("{name}:{line}:{}: {what}\n    {shown}", loc.line_position)
     }
@@ -375,6 +380,7 @@ mod tests {
         let text = match file {
             "lit.wgsl" => &mut s.lit,
             "scene.wgsl" => &mut s.scene,
+            "mapped.wgsl" => &mut s.mapped,
             "skin.wgsl" => &mut s.skin,
             "backdrop.wgsl" => &mut s.backdrop,
             _ => &mut s.depth_copy,
@@ -407,6 +413,7 @@ mod tests {
         let bad = [
             ("scene.wgsl", "    o.metal = i.params.x;", "    o.metal = i.params.x", 1),
             ("lit.wgsl", "    return lit / 9.0;", "    return vec2<f32>(lit);", 0),
+            ("mapped.wgsl", "    p.base = i.color * c;", "    p.base = i.colour * c;", 0),
             ("skin.wgsl", "    shadow_skip = i.skip;", "    shadow_skip = i.skips;", 0),
             ("backdrop.wgsl", "    let d = s.texel;", "    let d = s.texels;", 0),
             ("depth_copy.wgsl", "    var d = 0.0;", "    var d = nothing;", 0),
@@ -415,6 +422,7 @@ mod tests {
             let text = match file {
                 "lit.wgsl" => &built.lit,
                 "scene.wgsl" => &built.scene,
+                "mapped.wgsl" => &built.mapped,
                 "skin.wgsl" => &built.skin,
                 "backdrop.wgsl" => &built.backdrop,
                 _ => &built.depth_copy,
@@ -482,6 +490,7 @@ mod tests {
             let files = [
                 ("lit", &s.lit),
                 ("scene", &s.scene),
+                ("mapped", &s.mapped),
                 ("skin", &s.skin),
                 ("backdrop", &s.backdrop),
                 ("depth_copy", &s.depth_copy),
@@ -534,6 +543,7 @@ mod tests {
             shape: Shape::Sphere { radius: 0.8 },
             appearance: Appearance { base_color: [0.8, 0.1, 0.1, 1.0], ..DEFAULT_APPEARANCE },
             radius: 0.8,
+            material: None,
             outline: None,
             ghost: None,
             shadows: true,

@@ -9,7 +9,7 @@ use std::time::Duration;
 use glam::DQuat;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::capture::Image;
-use pe_render::faces::{FaceImage, FaceItem, FaceSource, Has, ImageKey, ImageSource, UPLOAD_PER_FRAME};
+use pe_render::faces::{FaceImage, FaceItem, FaceSource, Has, ImageKey, ImageSource, Read, UPLOAD_PER_FRAME};
 use pe_render::gpu::AdapterChoice;
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, RenderSettings, Renderer, Scene};
@@ -110,6 +110,7 @@ fn a_picture_hides_and_is_hidden() {
         shape: Shape::Sphere { radius: 0.2 },
         appearance: pe_seams::Appearance { base_color: colour, ..DEFAULT_APPEARANCE },
         radius: 0.2,
+        material: None,
         outline: None,
         ghost: None,
         shadows: true,
@@ -146,7 +147,7 @@ struct Pressed(AtomicBool, [Arc<FaceImage>; 2]);
 
 impl Pressed {
     fn key(second: bool) -> ImageKey {
-        ImageKey::File(BlobRef(Hash([second.into(); 32])))
+        ImageKey::File(BlobRef(Hash([second.into(); 32])), Read::Colour)
     }
 }
 

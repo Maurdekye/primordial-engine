@@ -1652,8 +1652,9 @@ fn a_first_contact_in_a_batch_of_two_views_is_measured_once() {
 /// Locomotion L4b: a player's body capsule, owned by `member`; the local player's own carries `OWN_BODY`.
 fn body(id: u128, member: MemberKey, x: f64, vx: f32, own: bool) -> ViewObject {
     let mut o = ball(id, at(x, 0.85, -2.0), [vx, 0.0, 0.0]);
-    o.shape = Some(Shape::Capsule { radius: 0.25, half_height: 0.6 });
-    o.radius = 0.85;
+    let capsule = Shape::Capsule { radius: 0.25, half_height: 0.6 };
+    (o.shape, o.radius) = (Some(capsule), 0.85);
+    o.drawn = Some(Drawn { mesh: capsule, radius: 0.85, ..own_look(id) });
     o.body_of = Some(member);
     if own {
         o.flags = o.flags.with(ViewFlags::OWN_BODY);

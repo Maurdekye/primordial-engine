@@ -86,17 +86,23 @@ pub fn bring_in(name: &str, len: u64, file: &mut dyn Read, store: &BlobStore, tu
     if len > MAX_FILE {
         return Err(too_large());
     }
-    let (content, len) = take_in(file, store).map_err(|e| match e {
+    let (mut content, len) = take_in(file, store).map_err(|e| match e {
         FileError::TooLarge(_) => too_large(),
         FileError::Io(e) => format!("it can't be read ({e})"),
     })?;
-    let manifest = store.get(&content).ok_or("it can't be read back")?;
+    let mut manifest = store.get(&content).ok_or("it can't be read back")?;
     let first = Manifest::decode(&manifest, MAX_FILE).and_then(|m| m.chunks().next()).and_then(|c| store.get(&c));
     let kind = kind_of(first.as_deref().unwrap_or_default());
     // A sound that doesn't decode, or has no length, is kept as a file like any other.
     let length = (kind == file_kind::SOUND).then(|| sound_length(&content, store)).flatten();
     // The same for a picture.
     let picture = (kind == file_kind::PICTURE).then(|| picture_size(&content, store)).flatten();
+    if picture.is_some()
+        && let Some(with) = with_preview(&content, store)
+    {
+        content = store.put(&with);
+        manifest = store.get(&content).ok_or("it can't be read back")?;
+    }
     let opens = match kind {
         file_kind::SOUND => length.is_some(),
         file_kind::PICTURE => picture.is_some(),
@@ -200,11 +206,22 @@ fn facing(from: &TakeOutPose) -> f64 {
     if ahead.x.hypot(ahead.z) < 1e-6 { 0.0 } else { (-ahead.x).atan2(-ahead.z) }
 }
 
-/// A picture's width and height in the world, if its file is one this build shows.
-fn picture_size(file: &BlobRef, store: &BlobStore) -> Option<[f32; 2]> {
+/// The manifest of a picture's file with its preview, encoded, unless it needs none ([`crate::picture::preview`]).
+fn with_preview(file: &BlobRef, store: &BlobStore) -> Option<Vec<u8>> {
+    let preview = crate::picture::preview(&whole(file, store)?)?;
+    Some(Manifest::of(store, file)?.with_preview(preview)?.encode())
+}
+
+fn whole(file: &BlobRef, store: &BlobStore) -> Option<Vec<u8>> {
     let m = Manifest::of(store, file)?;
     let mut bytes = Vec::with_capacity(m.len() as usize);
     m.write_to(store, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// A picture's width and height in the world, if its file is one this build shows.
+fn picture_size(file: &BlobRef, store: &BlobStore) -> Option<[f32; 2]> {
+    let bytes = whole(file, store)?;
     let [w, h] = crate::picture::size(&bytes).ok()?.map(|n| n as f32);
     let side = |n: f32| PICTURE_SIDE * (n / w.max(h)).max(PICTURE_THINNEST);
     Some([side(w), side(h)])
@@ -418,6 +435,13 @@ mod tests {
         let t: Transform = row_on(&c, 2).expect("its place");
         assert!(t.pos[2] > f64::from(s.size[2]), "in front of the board");
         assert!(row_on::<Collider>(&c, 2).is_none(), "the board is what is held");
+        assert_eq!(Manifest::of(&store, &f.content).unwrap().preview(), None, "a small file is here as soon");
+        let large = crate::picture::tests::noise(300, 200);
+        let c = bring_in("noise.png", large.len() as u64, &mut &large[..], &store, 0.0).expect("brought in");
+        let (f, m): (File, Standard) = (row(&c).unwrap(), row_on(&c, 2).unwrap());
+        let manifest = Manifest::of(&store, &f.content).unwrap();
+        assert_eq!((manifest.preview().map(|p| p.size), m.color_map), (Some([300, 200]), f.content));
+        assert_eq!(c.blobs[&f.content.hash], manifest.encode(), "carried with the object");
         let broken = &png[..40];
         let c = bring_in("sea.png", 40, &mut &broken[..], &store, 0.0).expect("brought in");
         assert_eq!(row::<File>(&c).map(|f| f.kind), Some(file_kind::OTHER));

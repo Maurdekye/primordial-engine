@@ -271,6 +271,12 @@ impl Material {
         clamp: false,
         unlit: false,
     };
+
+    /// Whether it shows anything of its maker's besides values: what a player who hides them doesn't see.
+    pub fn has_images(&self) -> bool {
+        let m = &self.maps;
+        [m.color, m.normal, m.roughness, m.metalness, m.occlusion, m.emissive].iter().any(Option::is_some)
+    }
 }
 
 /// A surface's colours and how it shines, as pe-render draws one. Colours are linear RGB(A).

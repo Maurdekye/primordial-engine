@@ -117,6 +117,7 @@ pub fn add(scene: &mut Scene, view: &FrameView, display: Option<&DisplayFrame>) 
                 material: None,
             },
             radius: MARKER_RADIUS,
+            material: None,
             outline: None,
             ghost: None,
             shadows: true,

@@ -1,4 +1,4 @@
-//! The images on the graphics card (render.md 6, "Images"): what pictures and file cards show.
+//! The images on the graphics card (render.md 6, "Images"): what pictures, file cards and materials show.
 //!
 //! - **One store, one limit.** Each image is held once, by what it shows and not by who draws it. Together they take at most
 //!   [`Images::limit`].
@@ -39,8 +39,8 @@ const CLEARLY: f32 = 1.25;
 /// An image, by what it shows.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ImageKey {
-    /// A picture file, by its manifest.
-    File(BlobRef),
+    /// A picture file, by its manifest, and how it is read.
+    File(BlobRef, Read),
     /// What the game itself draws: a file's card, or what stands in a picture's place until it is here, in the shape of that
     /// many millimetres. A card has one shape, so its size is left at 0.
     Drawn(Shows, [u32; 2]),
@@ -54,6 +54,17 @@ pub struct Has {
     pub side: u32,
 }
 
+/// How far a source is with an image it was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waits {
+    /// Not for the source: it has given what it has.
+    No,
+    /// It is being read, or others are read before it.
+    InLine,
+    /// It isn't even in line yet, since images are read again too often: others can go first.
+    HeldBack,
+}
+
 /// Where the images come from. Asked for the images that are drawn, on the render thread, so it never blocks: in every frame
 /// for one that isn't here as it should be, and for the others now and then.
 pub trait ImageSource: Send + Sync {
@@ -61,6 +72,11 @@ pub trait ImageSource: Send + Sync {
     /// ([`fitted`]), and may hold larger ones. `None` if `has` is that level already, or while it isn't made yet: it is then
     /// made for a later frame.
     fn image(&self, key: &ImageKey, side: u32, has: Option<Has>) -> Option<(u64, Arc<FaceImage>)>;
+
+    /// How far it is with `key`, which was asked for.
+    fn waits(&self, _key: &ImageKey) -> Waits {
+        Waits::No
+    }
 }
 
 /// The longest side left of `full` once it is halved until it is at most `side`.
@@ -72,13 +88,30 @@ pub fn fitted(full: u32, side: u32) -> u32 {
     s
 }
 
-/// An image with all its smaller levels: sRGB with straight alpha, rows from the top.
+/// What the numbers of an image are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Read {
+    /// sRGB colours with straight alpha: a picture, or the colour of a surface with holes or that is seen through.
+    Colour,
+    /// sRGB colours, the alpha of no meaning: a solid surface's colour, or a glow. Files may well have colours under a clear
+    /// alpha there, which show.
+    Opaque,
+    /// Plain numbers, each channel on its own.
+    Values,
+    /// A direction, each part from -1 at 1 over 0 at 128 to 1 at 255. The alpha says how much shorter than one long the
+    /// mean of the directions under a smaller level's pixel is, as 1 - sqrt(1 - length): where they differ, the surface is
+    /// rougher from afar.
+    Normal,
+}
+
+/// An image with all its smaller levels, rows from the top.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaceImage {
     pub width: u32,
     pub height: u32,
     /// The longest side it can be had with, pixels: more than its own if it was made smaller.
     pub full: u32,
+    pub read: Read,
     /// Level 0 at full size, each next at half (rounded down, at least 1), to 1 x 1.
     levels: Vec<Vec<u8>>,
 }
@@ -87,6 +120,20 @@ impl FaceImage {
     /// `rgba` with its levels, none longer than `max_side`: the levels above that are dropped. `None` if the size and
     /// the bytes don't match, or it is empty.
     pub fn new(width: u32, height: u32, rgba: Vec<u8>, max_side: u32) -> Option<FaceImage> {
+        FaceImage::read(width, height, rgba, max_side, Read::Colour)
+    }
+
+    /// [`FaceImage::new`], its smaller levels made as `read` says.
+    pub fn read(width: u32, height: u32, mut rgba: Vec<u8>, max_side: u32, read: Read) -> Option<FaceImage> {
+        if matches!(read, Read::Normal | Read::Opaque) {
+            // A file's own alpha says nothing here.
+            rgba.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+        }
+        let halved = |size, px: &[u8]| match read {
+            Read::Colour | Read::Opaque => halved(size, px),
+            Read::Values => halved_by(size, px, mean),
+            Read::Normal => halved_by(size, px, mean_direction),
+        };
         if width == 0 || height == 0 || rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
             return None;
         }
@@ -101,7 +148,8 @@ impl FaceImage {
             s = next;
             levels.push(level);
         }
-        Some(FaceImage { width: size[0], height: size[1], full: fitted(width.max(height), LARGEST), levels })
+        let full = fitted(width.max(height), LARGEST);
+        Some(FaceImage { width: size[0], height: size[1], full, read, levels })
     }
 
     pub fn side(&self) -> u32 {
@@ -129,9 +177,14 @@ impl FaceImage {
     }
 
     /// Its average colour, linear, if it isn't mostly see-through. From a level of at most [`AVERAGED`] a side: each
-    /// smaller one lacks the last column and row of the one before if that has an odd number.
+    /// smaller one lacks the last column and row of the one before if that has an odd number. Of anything but colours, the
+    /// average of its numbers, 255 = 1.
     pub fn average(&self) -> Option<[f32; 3]> {
         let px = &self.levels[self.level_within(AVERAGED)];
+        if !matches!(self.read, Read::Colour | Read::Opaque) {
+            let sum = |k: usize| px.iter().skip(k).step_by(4).map(|v| u64::from(*v)).sum::<u64>() as f64;
+            return Some([0, 1, 2].map(|k| (sum(k) / (px.len() / 4) as f64 / 255.0) as f32));
+        }
         let (mut sum, mut alpha) = ([0f32; 3], 0f32);
         for p in px.as_chunks::<4>().0 {
             let a = f32::from(p[3]);
@@ -157,7 +210,8 @@ fn linear(v: u8) -> f32 {
     })[usize::from(v)]
 }
 
-/// `px` at half its size, averaged in linear light and weighted by alpha, so a transparent pixel's colour never bleeds.
+/// `px` at half its size, averaged in linear light and weighted by alpha, so a transparent pixel's colour never bleeds. Where
+/// all is clear the colours still count: a picture's preview is made so, and may be a solid surface's.
 fn halved([w, h]: [u32; 2], px: &[u8]) -> ([u32; 2], Vec<u8>) {
     let size = [(w / 2).max(1), (h / 2).max(1)];
     let mut out = Vec::with_capacity(size[0] as usize * size[1] as usize * 4);
@@ -165,22 +219,51 @@ fn halved([w, h]: [u32; 2], px: &[u8]) -> ([u32; 2], Vec<u8>) {
         let rows = [(2 * y).min(h - 1), (2 * y + 1).min(h - 1)];
         for x in 0..size[0] {
             let cols = [(2 * x).min(w - 1), (2 * x + 1).min(w - 1)];
-            let (mut sum, mut alpha) = ([0f32; 3], 0f32);
+            let (mut sum, mut plain, mut alpha) = ([0f32; 3], [0f32; 3], 0f32);
             for r in rows {
                 for c in cols {
                     let i = (r as usize * w as usize + c as usize) * 4;
                     let a = f32::from(px[i + 3]);
-                    for (s, &v) in sum.iter_mut().zip(&px[i..i + 3]) {
+                    for ((s, p), &v) in sum.iter_mut().zip(&mut plain).zip(&px[i..i + 3]) {
                         *s += linear(v) * a;
+                        *p += linear(v);
                     }
                     alpha += a;
                 }
             }
-            let un = |v: f32| if alpha > 0.0 { crate::menu::srgb8(v / alpha) } else { 0 };
-            out.extend_from_slice(&[un(sum[0]), un(sum[1]), un(sum[2]), (alpha / 4.0).round() as u8]);
+            let of = |k: usize| crate::menu::srgb8(if alpha > 0.0 { sum[k] / alpha } else { plain[k] / 4.0 });
+            out.extend_from_slice(&[of(0), of(1), of(2), (alpha / 4.0).round() as u8]);
         }
     }
     (size, out)
+}
+
+/// `px` at half its size, each pixel made of the four it covers.
+fn halved_by([w, h]: [u32; 2], px: &[u8], of: impl Fn([[f32; 4]; 4]) -> [f32; 4]) -> ([u32; 2], Vec<u8>) {
+    let size = [(w / 2).max(1), (h / 2).max(1)];
+    let at = |x: u32, y: u32| {
+        let i = (y.min(h - 1) as usize * w as usize + x.min(w - 1) as usize) * 4;
+        [0, 1, 2, 3].map(|k| f32::from(px[i + k]))
+    };
+    let four = |x, y| of([at(2 * x, 2 * y), at(2 * x + 1, 2 * y), at(2 * x, 2 * y + 1), at(2 * x + 1, 2 * y + 1)]);
+    let all = (0..size[1]).flat_map(|y| (0..size[0]).map(move |x| (x, y)));
+    (size, all.flat_map(|(x, y)| four(x, y).map(|v| v.round().clamp(0.0, 255.0) as u8)).collect())
+}
+
+fn mean(px: [[f32; 4]; 4]) -> [f32; 4] {
+    [0, 1, 2, 3].map(|k| px.iter().map(|p| p[k]).sum::<f32>() / 4.0)
+}
+
+/// The mean of four directions, made one long again, and how long it was ([`Read::Normal`]).
+fn mean_direction(px: [[f32; 4]; 4]) -> [f32; 4] {
+    // 128 is 0, as a flat map has it.
+    let direction = |p: &[f32; 4]| glam::Vec3::new(p[0], p[1], p[2]).map(|v| (v - 128.0) / 127.0);
+    let sum: glam::Vec3 =
+        px.iter().map(|p| direction(p).normalize_or(glam::Vec3::Z) * (1.0 - (1.0 - p[3] / 255.0).powi(2))).sum();
+    let mean = sum / 4.0;
+    let d = mean.normalize_or(glam::Vec3::Z) * 127.0 + 128.0;
+    // The square root, or a step of the byte would be a visible step in roughness.
+    [d.x, d.y, d.z, (1.0 - (1.0 - mean.length()).max(0.0).sqrt()) * 255.0]
 }
 
 /// An image's texture.
@@ -188,7 +271,6 @@ pub(crate) struct Texture {
     texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     /// No other texture's: whoever has bound this one binds anew when it changes.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the materials' maps, which bind several images together"))]
     pub stamp: u64,
     /// How a face binds it (faces.rs), once one has.
     pub face: OnceLock<wgpu::BindGroup>,
@@ -215,7 +297,7 @@ struct Held {
     coming: Option<Coming>,
     /// The longest side it may have now.
     cap: u32,
-    /// The frame in which it was let grow, while its larger image isn't here.
+    /// The frame in which it was let grow, while its larger image isn't here: the last one in which the source held it back.
     grows: Option<u64>,
     /// How large it looks, pixels: where it looks largest.
     px: f32,
@@ -324,6 +406,10 @@ impl Images {
         if let Some(&place) = self.places.get(key) {
             let h = self.at(place);
             h.px = if h.used == frame { h.px.max(px) } else { px };
+            if h.used + 1 < frame {
+                // Nobody asked for it meanwhile.
+                h.grows = h.grows.map(|_| frame);
+            }
             h.used = frame;
             return place;
         }
@@ -343,7 +429,6 @@ impl Images {
     }
 
     /// `key`'s texture, once it is whole.
-    #[cfg(test)]
     pub fn get(&self, key: &ImageKey) -> Option<&Texture> {
         self.whole(*self.places.get(key)?)
     }
@@ -382,7 +467,7 @@ impl Images {
             }
         }
         if !short {
-            self.grow(ctx, &mut halvings);
+            self.grow(ctx, source, &mut halvings);
         }
         if let Some(copies) = halvings.copies {
             ctx.queue.submit([copies.finish()]);
@@ -437,6 +522,11 @@ impl Images {
             .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
+    /// Whether an image that is drawn is on its way to the card.
+    pub fn busy(&self) -> bool {
+        self.wanted().any(|(_, h)| h.coming.is_some())
+    }
+
     /// Drops the image at `place` to half its size.
     fn halve(&mut self, ctx: &GpuContext, place: usize, halvings: &mut Halvings) {
         halvings.left = halvings.left.saturating_sub(1);
@@ -458,14 +548,26 @@ impl Images {
     }
 
     /// Lets the image that is drawn with the least detail have its next larger size, if there is room or others have clearly
-    /// more: one at a time.
-    fn grow(&mut self, ctx: &GpuContext, halvings: &mut Halvings) {
+    /// more: one at a time, besides those that the source holds back.
+    fn grow(&mut self, ctx: &GpuContext, source: &dyn ImageSource, halvings: &mut Halvings) {
         let frame = self.frame;
         if self.wanted().any(|(_, h)| h.coming.is_some()) {
             return;
         }
         for h in self.held.iter_mut().flatten().filter(|h| h.used == frame) {
             let Some(since) = h.grows else { continue };
+            // The frames are counted from when the source has nothing more to do for it.
+            match source.waits(&h.key) {
+                Waits::No => {}
+                Waits::InLine => {
+                    h.grows = Some(frame);
+                    return;
+                }
+                Waits::HeldBack => {
+                    h.grows = Some(frame);
+                    continue;
+                }
+            }
             if frame - since <= KEEP_FRAMES {
                 return;
             }
@@ -478,7 +580,7 @@ impl Images {
         // The least detail first: the first that can grow does.
         let mut blurred: Vec<(f32, usize, u32, usize)> = (self.wanted())
             .filter_map(|(i, h)| {
-                let w = h.whole.as_ref().filter(|w| w.side < w.full)?;
+                let w = h.whole.as_ref().filter(|w| w.side < w.full && h.grows.is_none())?;
                 Some((detail(w.side, h.px), i, w.side, w.doubled()))
             })
             .collect();
@@ -541,14 +643,19 @@ impl Images {
 }
 
 impl Texture {
-    fn empty(ctx: &GpuContext, [width, height]: [u32; 2], levels: usize) -> (wgpu::Texture, wgpu::TextureView) {
+    fn empty(
+        ctx: &GpuContext,
+        [width, height]: [u32; 2],
+        levels: usize,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
         let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: levels as u32,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -571,7 +678,7 @@ impl Texture {
     fn half(&self, ctx: &GpuContext, stamp: u64, to: &mut wgpu::CommandEncoder) -> Texture {
         let (w, h) = ((self.texture.width() / 2).max(1), (self.texture.height() / 2).max(1));
         let levels = self.texture.mip_level_count() - 1;
-        let (texture, view) = Texture::empty(ctx, [w, h], levels as usize);
+        let (texture, view) = Texture::empty(ctx, [w, h], levels as usize, self.texture.format());
         for k in 0..levels {
             let level = |texture, mip_level| wgpu::TexelCopyTextureInfo {
                 texture,
@@ -599,7 +706,11 @@ impl Coming {
     fn new(ctx: &GpuContext, version: u64, image: Arc<FaceImage>, first: usize, stamp: u64) -> Coming {
         let size = image.level_size(first);
         let levels = image.levels.len() - first;
-        let (texture, view) = Texture::empty(ctx, size, levels);
+        let format = match image.read {
+            Read::Colour | Read::Opaque => wgpu::TextureFormat::Rgba8UnormSrgb,
+            Read::Values | Read::Normal => wgpu::TextureFormat::Rgba8Unorm,
+        };
+        let (texture, view) = Texture::empty(ctx, size, levels, format);
         let bytes = image.bytes_from(first);
         let side = size[0].max(size[1]);
         let to = Texture { texture, view, stamp, face: OnceLock::new(), version, side, full: image.full, bytes };
@@ -669,11 +780,46 @@ mod tests {
         assert!((187..=189).contains(&p[0]) && p[3] == 255, "{p:?}");
         let (_, p) = halved([2, 1], &[255, 0, 0, 255, 0, 255, 0, 0]);
         assert_eq!(p, [255, 0, 0, 128]);
+        let (_, p) = halved([2, 1], &[0, 255, 0, 0, 0, 255, 0, 0]);
+        assert_eq!(p, [0, 255, 0, 0], "all clear, and the colour is kept");
+        // Where the alpha says nothing, each pixel counts alike, in every level and in the average.
+        let px = |k: u32| if k.is_multiple_of(2) { [255, 0, 0, 255] } else { [0, 255, 0, 0] };
+        let i = FaceImage::read(4, 4, (0..16).flat_map(px).collect(), 2048, Read::Opaque).unwrap();
+        for l in &i.levels[1..] {
+            assert!(l.chunks(4).all(|p| p[0].abs_diff(188) <= 1 && p[1].abs_diff(188) <= 1 && p[3] == 255), "{l:?}");
+        }
+        let c = i.average().expect("it isn't clear");
+        assert!((c[0] - 0.5).abs() < 0.01 && (c[1] - 0.5).abs() < 0.01, "{c:?}");
+    }
+
+    /// Directions stay one long in every level, and where they differed the alpha says how much. Numbers are averaged as
+    /// they are.
+    #[test]
+    fn smaller_levels_of_directions_and_of_numbers() {
+        // Two that lean 53 degrees to the left and to the right: their mean is 0.6 long and straight up.
+        let lean = |x: u32| if x.is_multiple_of(2) { [230, 128, 204, 7] } else { [26, 128, 204, 7] };
+        let i = FaceImage::read(4, 4, (0..16).flat_map(lean).collect(), 2048, Read::Normal).unwrap();
+        assert!(i.rgba().chunks(4).all(|p| p[3] == 255), "the file's own alpha counts for nothing");
+        for k in 1..3 {
+            for p in i.levels[k].chunks(4) {
+                assert!(p[0].abs_diff(128) <= 1 && p[1] == 128 && p[2] >= 254, "{p:?}");
+                let length = 1.0 - (1.0 - f32::from(p[3]) / 255.0).powi(2);
+                assert!((length - 0.6).abs() < 0.02, "level {k}: {length}");
+            }
+        }
+        let flat = FaceImage::read(4, 4, [128, 128, 255, 255].repeat(16), 2048, Read::Normal).unwrap();
+        assert!((0..3).all(|k| flat.levels[k].chunks(4).all(|p| p == [128, 128, 255, 255])));
+        let half = |x: u32| if x.is_multiple_of(2) { [0, 0, 100, 255] } else { [255, 0, 100, 0] };
+        let i = FaceImage::read(4, 4, (0..16).flat_map(half).collect(), 2048, Read::Values).unwrap();
+        assert!(i.levels[1].chunks(4).all(|p| p == [128, 0, 100, 128]));
     }
 
     /// Of all of the picture, whatever its size, and by how much of each pixel there is.
     #[test]
     fn an_average_is_of_the_whole_picture() {
+        let half = |k: u32| if k % 8 < 4 { [255, 0, 51, 0] } else { [0, 0, 51, 0] };
+        let i = FaceImage::read(8, 8, (0..64).flat_map(half).collect(), 2048, Read::Values).unwrap();
+        assert_eq!(i.average(), Some([0.5, 0.0, 0.2]), "numbers as they are, whatever the alpha");
         for [w, h] in [[256, 64], [300, 100], [480, 270], [511, 511], [1920, 1080], [2, 1], [1000, 1]] {
             let half = |k: u32| if k % w < w / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
             let i = FaceImage::new(w, h, (0..w * h).flat_map(half).collect(), 2048).unwrap();
@@ -693,6 +839,10 @@ mod tests {
         sides: BTreeMap<ImageKey, u32>,
         version: u64,
         reads: Mutex<Vec<(ImageKey, u32)>>,
+        /// Those of which nothing larger is read for now.
+        held_back: Vec<ImageKey>,
+        /// Those that are still to be read.
+        in_line: Vec<ImageKey>,
         asked: std::sync::atomic::AtomicUsize,
     }
 
@@ -704,14 +854,25 @@ mod tests {
             if has.is_some_and(|h| h.version == self.version && h.side >= gives) {
                 return None;
             }
+            if has.is_some() && self.waits(key) != Waits::No {
+                return None;
+            }
             self.reads.lock().unwrap().push((key.clone(), gives));
             let px = vec![90; full as usize * full as usize * 4];
             Some((self.version, Arc::new(FaceImage::new(full, full, px, side).unwrap())))
         }
+
+        fn waits(&self, key: &ImageKey) -> Waits {
+            match key {
+                k if self.held_back.contains(k) => Waits::HeldBack,
+                k if self.in_line.contains(k) => Waits::InLine,
+                _ => Waits::No,
+            }
+        }
     }
 
     fn key(k: u8) -> ImageKey {
-        ImageKey::File(BlobRef(Hash([k; 32])))
+        ImageKey::File(BlobRef(Hash([k; 32])), Read::Colour)
     }
 
     struct Store {
@@ -845,6 +1006,46 @@ mod tests {
             s.run(1, &[(0, 100.0), (1, 100.0)]);
             assert!(s.sides(2).iter().all(|n| *n >= 75), "one is gone: {:?}", s.sides(2));
         }
+        assert_eq!(s.sides(2), [300, 301]);
+    }
+
+    /// While the source holds one back, however long, the others get their detail, and it gets its own afterwards. One the
+    /// source doesn't answer for is as good as it gets.
+    #[test]
+    fn one_that_is_held_back_comes_back_whole_later() {
+        let Some(mut s) = Store::new(0.3, &[300, 301, 302]) else { return };
+        let all = [(0, 900.0), (1, 100.0), (2, 100.0)];
+        s.run(12, &all);
+        let small = s.sides(3);
+        assert!(small[1..].iter().all(|n| (75..=151).contains(n)), "{small:?}");
+        s.images.set_limit(64 << 20);
+        s.files.held_back = vec![key(1), key(2)];
+        s.run(KEEP_FRAMES as u32 + 50, &all);
+        assert_eq!(s.sides(3), [300, small[1], small[2]]);
+        s.files.held_back = vec![key(2)];
+        s.run(12, &all);
+        assert_eq!(s.sides(3), [300, 301, small[2]], "the third is still held back");
+        s.files.held_back.clear();
+        s.run(12, &all);
+        assert_eq!(s.sides(3), [300, 301, 302]);
+    }
+
+    /// The source has many others to read first: however long that takes, it gets its detail afterwards. Nothing else is
+    /// asked to grow meanwhile, since the line would only get longer.
+    #[test]
+    fn one_whose_file_is_still_in_line_isn_t_given_up() {
+        let Some(mut s) = Store::new(0.3, &[300, 301]) else { return };
+        let all = [(0, 900.0), (1, 800.0)];
+        s.run(12, &all);
+        let small = s.sides(2);
+        assert!(small.iter().all(|n| (75..=151).contains(n)), "{small:?}");
+        s.images.set_limit(64 << 20);
+        s.files.in_line = vec![key(0), key(1)];
+        s.run(KEEP_FRAMES as u32 + 50, &all);
+        assert_eq!(s.sides(2), small);
+        assert_eq!(s.images.all().filter(|(_, h)| h.grows.is_some()).count(), 1, "one at a time");
+        s.files.in_line.clear();
+        s.run(12, &all);
         assert_eq!(s.sides(2), [300, 301]);
     }
 

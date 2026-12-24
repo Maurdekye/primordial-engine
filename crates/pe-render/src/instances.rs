@@ -11,7 +11,8 @@
 //!   again, in that same picture.
 //! - **Everything else is loose:** hands, what they hold, cues, a capture's world. Written anew for each picture,
 //!   relative to the anchor.
-//! - **One draw per mesh** (and per [`PAGE`] of kept records), however many regions are in view.
+//! - **One draw per mesh and look** (and per [`PAGE`] of kept records), however many regions are in view. See-through things
+//!   are the exception: they are drawn far to near ([`Pane`]).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
@@ -20,14 +21,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DVec3, Vec3};
 use pe_seams::idmap::IdMap;
-use pe_seams::{BlobRef, ObjectId, Pos};
+use pe_seams::{BlobRef, MemberKey, ObjectId, Pos};
 
 use crate::camera::ViewVolume;
-use crate::faces::FaceItem;
+use crate::faces::{FaceItem, Read};
 use crate::far::{FEW, GIVES_WAY_PX, Part, StandIn, TAKES_OVER_PX};
 use crate::kept::{Kept, KeptObject};
+use crate::materials::{Dress, MAPS, maps_of};
 use crate::pose::{WorldPose, offset_vec};
 use crate::regions::{Made, Region, Regions, region_of};
 use crate::scene::{DrawItem, LightItem, MeshKey};
@@ -89,15 +91,26 @@ impl Instance {
         }
     }
 
-    /// With `it`'s look, as see-through as `alpha`.
-    pub fn looking(self, it: &DrawItem, alpha: f32) -> Instance {
+    /// With `it`'s look, the rest of its material in `row` (materials.rs).
+    pub fn looking(self, it: &DrawItem, row: u32) -> Instance {
         let a = &it.appearance;
         Instance {
-            color: [a.base_color[0], a.base_color[1], a.base_color[2], alpha],
+            color: a.base_color,
             emissive_rough: [a.emissive[0], a.emissive[1], a.emissive[2], a.roughness],
-            params: [a.metalness, 0.0, 0.0, 0.0],
+            // Exact up to 2^24.
+            params: [a.metalness, row as f32, 0.0, 0.0],
             ..self
         }
+    }
+
+    /// Where this point of its mesh is.
+    pub fn place_of(&self, p: Vec3) -> Vec3 {
+        Vec3::from(self.model.map(|c| c[3])) + self.turned(p)
+    }
+
+    fn turned(&self, p: Vec3) -> Vec3 {
+        let [x, y, z] = self.model.map(|[a, b, c, _]| Vec3::new(a, b, c));
+        x * p.x + y * p.y + z * p.z
     }
 }
 
@@ -110,16 +123,48 @@ pub(crate) struct Fitted {
     pub width: f64,
     /// The mesh file it waits for, while a stand-in is drawn.
     pub missing: Option<BlobRef>,
+    pub dress: Dress,
+    pub shadows: bool,
+    /// The middle of the mesh, by which see-through things are sorted.
+    pub middle: Vec3,
+    /// No stand-in holds it: it has holes, or shows what is behind it.
+    pub alone: bool,
+    /// The average of the mesh's own colours, and whether the material's maps are drawn on it.
+    pub tint: [f32; 3],
+    pub mapped: bool,
 }
 
-/// One draw: a mesh in one of its versions, the page its records are in, and its part of the picture's list.
+impl Fitted {
+    fn kind(&self) -> Kind {
+        (self.dress.look, self.mesh, self.shadows)
+    }
+}
+
+/// One draw: a look (materials.rs), a mesh in one of its versions, the page its records are in, or `None` for the loose
+/// ones, and its part of the picture's list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Draw {
+    pub look: u32,
     pub mesh: MeshKey,
     /// Which of the mesh's versions: 0 is the full one, higher ones are simpler.
     pub version: u8,
-    pub page: usize,
+    pub page: Option<usize>,
     pub list: Range<u32>,
+}
+
+/// A see-through thing. They are drawn after all that hides what is behind it, far to near.
+#[derive(Clone, Debug)]
+pub(crate) struct Pane {
+    /// Its middle, from the anchor.
+    pub at: Vec3,
+    pub id: ObjectId,
+    pub look: u32,
+    pub mesh: MeshKey,
+    pub version: u8,
+    pub page: Option<usize>,
+    pub entry: Listed,
+    /// Drawn over the overlays, with the player's own hands.
+    pub front: bool,
 }
 
 /// An entry of a picture's list, a vertex attribute (scene.wgsl): the record, and its region's offset.
@@ -131,8 +176,16 @@ pub(crate) struct Picked {
     pub list: Vec<Listed>,
     /// Each listed region's middle, from the anchor. The first is the loose records': nothing.
     pub offsets: Vec<[f32; 4]>,
+    /// The plain things first.
     pub view: Vec<Draw>,
     pub shadow: Vec<Draw>,
+    /// Of each look but the plain one, how wide its widest thing is for each metre it is away ([`Fitted::width`]), of what
+    /// is in view, near, or casts a shadow there.
+    pub widths: BTreeMap<u32, f64>,
+    /// The see-through things, and once they are in order ([`Picked::sort_panes`]) their draws: in the world, and over the
+    /// overlays.
+    pub panes: Vec<Pane>,
+    pub blended: [Vec<Draw>; 2],
     /// In view or near.
     pub faces: Vec<FaceItem>,
     /// The cells drawn as their stand-ins: each one's middle from the anchor, and its step.
@@ -147,8 +200,16 @@ pub(crate) trait Models {
     /// The mesh as triangles, none further from the real ones than this part of its radius if there is a simpler version.
     /// `None` while that isn't known yet.
     fn triangles(&mut self, mesh: &MeshKey, off: f64) -> Option<Arc<[Triangle]>>;
-    /// The average colour of what a face shows, if it shows anything yet.
-    fn average(&self, f: &FaceItem) -> Option<[f32; 3]>;
+    /// The average of what a face or a map shows, if it shows anything yet.
+    fn average(&self, of: &Image) -> Option<[f32; 3]>;
+}
+
+/// An image that a stand-in has only the average of.
+#[derive(Clone, Debug)]
+pub(crate) enum Image {
+    Face(FaceItem),
+    /// A material's map, how it is read, and whose it is.
+    Map(BlobRef, Read, Option<MemberKey>),
 }
 
 /// One content of one cell.
@@ -168,12 +229,14 @@ struct Gather {
     faces: Vec<FaceItem>,
     parts: Vec<Part>,
     shown: Vec<Shown>,
+    /// The averages of the maps in `shown`.
+    maps: HashMap<(BlobRef, Read, Option<MemberKey>), Option<[f32; 3]>>,
     #[cfg(test)]
     holds: Vec<ObjectId>,
 }
 
-/// A face in a stand-in, and the colour it has there.
-type Shown = (FaceItem, Option<[f32; 3]>);
+/// An image in a stand-in, and the average it has there.
+type Shown = (Image, Option<[f32; 3]>);
 
 /// A stand-in to be made, away from the picture's thread.
 pub(crate) struct ToMake {
@@ -197,9 +260,35 @@ impl Default for Picked {
             offsets: vec![[0.0; 4]],
             view: Vec::new(),
             shadow: Vec::new(),
+            widths: BTreeMap::new(),
+            panes: Vec::new(),
+            blended: Default::default(),
             faces: Vec::new(),
             far: Vec::new(),
             wanted: Vec::new(),
+        }
+    }
+}
+
+impl Picked {
+    /// Put the see-through things in the order they are drawn in, far to near from `eye` (from the anchor), those equally
+    /// far by id. Neighbours that are alike are one draw, unless each has two sides to draw (`both_sides` of a look).
+    pub fn sort_panes(&mut self, eye: Vec3, both_sides: impl Fn(u32) -> bool) {
+        let mut panes = std::mem::take(&mut self.panes);
+        let away = |p: &Pane| (p.at - eye).length_squared();
+        panes.sort_by(|a, b| away(b).total_cmp(&away(a)).then(a.id.cmp(&b.id)));
+        let alike = |a: &Pane, b: &Pane| {
+            let of = |p: &Pane| (p.look, p.mesh, p.version, p.page);
+            of(a) == of(b) && !both_sides(a.look)
+        };
+        for (front, draws) in [false, true].into_iter().zip(&mut self.blended) {
+            let these: Vec<&Pane> = panes.iter().filter(|p| p.front == front).collect();
+            for run in these.chunk_by(|a, b| alike(a, b)) {
+                let from = self.list.len() as u32;
+                self.list.extend(run.iter().map(|p| p.entry));
+                let Pane { look, mesh, version, page, .. } = *run[0];
+                draws.push(Draw { look, mesh, version, page, list: from..self.list.len() as u32 });
+            }
         }
     }
 }
@@ -223,14 +312,20 @@ impl ShadowBox {
     }
 }
 
-/// What is listed and drawn together: a mesh, and whether it casts a shadow.
-type Kind = (MeshKey, bool);
+/// What is listed and drawn together: a look (materials.rs), a mesh, and whether it casts a shadow. The plain look is the
+/// first.
+type Kind = (u32, MeshKey, bool);
+/// What one call draws: a look, a mesh, its version, and a page of records.
+type Together = (u32, MeshKey, u8, u32);
 
 /// Where an object's parts are.
 #[derive(Default)]
 struct Place {
     /// Region, kind and record.
     item: Option<(usize, Kind, u32)>,
+    /// Its material's row, and its middle from the region's.
+    row: u32,
+    middle: Vec3,
     missing: Option<BlobRef>,
     /// The light's region; `None` within for one that reaches everywhere.
     light: Option<Option<usize>>,
@@ -290,8 +385,10 @@ pub(crate) struct Resting {
     free: BinaryHeap<Reverse<u32>>,
     records: u32,
     writes: Vec<(u32, Instance)>,
-    /// How many kept objects draw each mesh.
+    /// How many kept objects draw each mesh, have each look, and each row of a material.
     uses: BTreeMap<MeshKey, u32>,
+    looks: BTreeMap<u32, u32>,
+    rows: BTreeMap<u32, u32>,
     waiting: BTreeMap<BlobRef, BTreeSet<ObjectId>>,
     /// The missing file asked for last.
     asked: Option<BlobRef>,
@@ -434,10 +531,11 @@ impl Resting {
                 }
                 let d = fit(it);
                 let right = listed
-                    && kind == (d.mesh, it.shadows)
+                    && kind == d.kind()
+                    && place.row == d.dress.row
                     && self.things.region(region) == region_of(it.pose.pos, d.reach);
                 let at = Instance::at(self.things.middle(region), &it.pose, d.size);
-                right.then(|| Some((record, at.looking(it, 1.0))))
+                right.then(|| Some((record, at.looking(it, d.dress.row))))
             }
             _ => None,
         }
@@ -498,6 +596,15 @@ impl Resting {
         self.uses.contains_key(mesh)
     }
 
+    /// Whether a kept object has this look, or this row.
+    pub fn has_look(&self, look: u32) -> bool {
+        self.looks.contains_key(&look)
+    }
+
+    pub fn has_row(&self, row: u32) -> bool {
+        self.rows.contains_key(&row)
+    }
+
     /// The records to write since the last call, in order, none twice.
     fn written(&mut self) -> Vec<(u32, Instance)> {
         let mut w = std::mem::take(&mut self.writes);
@@ -517,6 +624,7 @@ impl Resting {
         let was_settled = self.places.get(&id).is_some_and(|p| p.settled);
         self.settle(id, false);
         let mut old = self.places.remove(&id).unwrap_or_default();
+        let (had_item, old_look) = (old.item.is_some(), old.item.map_or(0, |(_, kind, _)| kind.0));
         let wait = if old.wait.is_zero() || was_settled && self.now >= old.changed + old.wait * AGAIN {
             QUIET
         } else if was_settled {
@@ -524,9 +632,12 @@ impl Resting {
         } else {
             old.wait
         };
-        let queued = old.queued.or(Some(self.now + QUIET));
+        let fitted = object.and_then(|o| o.item.as_ref()).map(|it| (it, fit(it)));
+        // One that no stand-in may hold never comes to rest.
+        let alone = fitted.as_ref().is_some_and(|(_, d)| d.alone);
+        let queued = old.queued.or(Some(self.now + QUIET)).filter(|_| !alone);
         let mut new = Place { changed: self.now, wait, queued, ..Default::default() };
-        if object.is_some() && old.queued.is_none() {
+        if object.is_some() && old.queued.is_none() && !alone {
             self.queue.push_back((self.now + QUIET, id));
         }
         if let Some(blob) = old.missing.take()
@@ -537,9 +648,8 @@ impl Resting {
                 self.waiting.remove(&blob);
             }
         }
-        if let Some(it) = object.and_then(|o| o.item.as_ref()) {
-            let d = fit(it);
-            let kind = (d.mesh, it.shadows);
+        if let Some((it, d)) = fitted {
+            let kind = d.kind();
             let (region, _) = self.things.put(region_of(it.pose.pos, d.reach), d.reach);
             let record = match old.item {
                 Some((r, was, record)) if (r, was) == (region, kind) => {
@@ -551,8 +661,12 @@ impl Resting {
             let alike = self.things.get_mut(region).expect("just put").alike(kind).expect("just put");
             alike.width = alike.width.max(d.width);
             let at = Instance::at(self.things.middle(region), &it.pose, d.size);
-            self.writes.push((record, at.looking(it, 1.0)));
+            self.writes.push((record, at.looking(it, d.dress.row)));
             new.item = Some((region, kind, record));
+            (new.row, new.middle) = (d.dress.row, at.place_of(d.middle));
+            // Before the old one is given back: the same one stays in use.
+            count(&mut self.looks, kind.0, true);
+            count(&mut self.rows, new.row, true);
             new.missing = d.missing;
             if let Some(blob) = d.missing {
                 self.waiting.entry(blob).or_default().insert(id);
@@ -593,6 +707,10 @@ impl Resting {
                 }
             });
         }
+        if had_item {
+            count(&mut self.looks, old_look, false);
+            count(&mut self.rows, old.row, false);
+        }
         self.take_out(id, old);
         if object.is_some() {
             self.places.insert(id, new);
@@ -615,7 +733,7 @@ impl Resting {
         });
         let ids = &mut things.items[k].ids;
         ids.insert(ids.partition_point(|(o, _)| *o < id), (id, record));
-        *self.uses.entry(kind.0).or_default() += 1;
+        count(&mut self.uses, kind.1, true);
         self.part(id, region, true);
         record
     }
@@ -632,11 +750,7 @@ impl Resting {
             if ids.is_empty() {
                 things.items.remove(k);
             }
-            let uses = self.uses.get_mut(&kind.0).expect("the item draws it");
-            *uses -= 1;
-            if *uses == 0 {
-                self.uses.remove(&kind.0);
-            }
+            count(&mut self.uses, kind.1, false);
             self.part(id, region, false);
             self.tidy(region);
         }
@@ -667,14 +781,17 @@ impl Resting {
 
     /// What pictures of `views` draw, relative to `anchor`, with the shadow of what is in `shadow`.
     ///
-    /// - `version`: which version of a mesh will do for a thing this wide ([`Fitted::width`]) for each metre it is away.
+    /// - `version`: which version of a mesh will do for a thing with this look and this wide ([`Fitted::width`]) for each
+    ///   metre it is away.
+    /// - `blends`: whether what is behind a look shows through it.
     /// - `sharp`: how many pixels a metre covers at a metre's distance, for the stand-ins; without it there are none.
     pub fn pick(
         &self,
         views: &[ViewVolume],
         anchor: Pos,
         shadow: Option<&ShadowBox>,
-        version: &dyn Fn(&MeshKey, f64) -> u8,
+        version: &dyn Fn(&MeshKey, u32, f64) -> u8,
+        blends: &dyn Fn(u32) -> bool,
         sharp: Option<f64>,
     ) -> Picked {
         let seen = |m, h| views.iter().any(|v| v.touches_cube(m, h));
@@ -729,7 +846,7 @@ impl Resting {
                 (r.shades, r.near) = (shades(m, h), near(m, h));
             },
         );
-        let mut lists: [BTreeMap<(MeshKey, u8, u32), Vec<Listed>>; 2] = Default::default();
+        let mut lists: [BTreeMap<Together, Vec<Listed>>; 2] = Default::default();
         for f in regions.into_values() {
             let things = self.things.get(f.i).expect("found");
             if f.near || f.seen && !f.held {
@@ -738,25 +855,43 @@ impl Resting {
                 let restless = things.faces.iter().filter(|(id, _)| things.restless.contains_key(id));
                 picked.faces.extend(restless.map(|(_, f)| f.clone()));
             }
+            let middle = self.things.middle(f.i);
+            let away = views.iter().map(|v| v.distance_to_cube(middle, f.half)).fold(f64::INFINITY, f64::min);
+            for alike in things.items.iter().filter(|a| a.kind.0 != 0) {
+                let most = picked.widths.entry(alike.kind.0).or_default();
+                // Within a thing's own width it covers the view.
+                *most = most.max(alike.width / away.max(alike.width));
+            }
             let some = f.seen && f.held && !things.restless.is_empty();
             if things.items.is_empty() || !(f.seen && !f.held || f.shades || some) {
                 continue;
             }
-            let middle = self.things.middle(f.i);
             let o = offset_vec(middle - anchor);
             let at = picked.offsets.len() as u32;
             picked.offsets.push([o.x as f32, o.y as f32, o.z as f32, 0.0]);
-            let away = views.iter().map(|v| v.distance_to_cube(middle, f.half)).fold(f64::INFINITY, f64::min);
+            let from = Vec3::new(o.x as f32, o.y as f32, o.z as f32);
+            // A see-through thing: it casts no shadow, so only the view draws it.
+            let mut pane = |id: ObjectId, (look, mesh, _): Kind, version: u8, k: u32| {
+                let Some(place) = self.places.get(&id) else { return };
+                let (page, entry) = (Some((k / PAGE) as usize), [k % PAGE, at]);
+                picked.panes.push(Pane { at: from + place.middle, id, look, mesh, version, page, entry, front: false });
+            };
             for alike in &things.items {
                 // Its shadow is the same version's: none falls on itself from a surface that isn't drawn.
-                let (mesh, casts) = alike.kind;
-                let version = version(&mesh, alike.width / away);
+                let (look, mesh, casts) = alike.kind;
+                let version = version(&mesh, look, alike.width / away);
+                if blends(look) {
+                    for (id, k) in alike.ids.iter().filter(|_| f.seen && !f.held) {
+                        pane(*id, alike.kind, version, *k);
+                    }
+                    continue;
+                }
                 for (list, _) in
                     lists.iter_mut().zip([f.seen && !f.held, f.shades && casts]).filter(|(_, listed)| *listed)
                 {
                     // Neighbours are mostly in one page.
                     for run in alike.ids.chunk_by(|a, b| a.1 / PAGE == b.1 / PAGE) {
-                        let list = list.entry((mesh, version, run[0].1 / PAGE)).or_default();
+                        let list = list.entry((look, mesh, version, run[0].1 / PAGE)).or_default();
                         list.extend(run.iter().map(|(_, k)| [k % PAGE, at]));
                     }
                 }
@@ -765,18 +900,23 @@ impl Resting {
                 let Some((region, kind, k)) = self.places.get(id).and_then(|p| p.item) else { continue };
                 if region == f.i {
                     let k0 = things.find(kind).expect("the item's kind");
-                    let mesh = kind.0;
-                    let version = version(&mesh, things.items[k0].width / away);
-                    lists[0].entry((mesh, version, k / PAGE)).or_default().push([k % PAGE, at]);
+                    let (look, mesh, _) = kind;
+                    let version = version(&mesh, look, things.items[k0].width / away);
+                    if blends(look) {
+                        pane(*id, kind, version, k);
+                    } else {
+                        lists[0].entry((look, mesh, version, k / PAGE)).or_default().push([k % PAGE, at]);
+                    }
                 }
             }
         }
         let [view, shadow] = lists;
         for (lists, draws) in [(view, &mut picked.view), (shadow, &mut picked.shadow)] {
-            for ((mesh, version, page), list) in lists {
+            for ((look, mesh, version, page), list) in lists {
                 let from = picked.list.len() as u32;
                 picked.list.extend(list);
-                draws.push(Draw { mesh, version, page: page as usize, list: from..picked.list.len() as u32 });
+                let list = from..picked.list.len() as u32;
+                draws.push(Draw { look, mesh, version, page: Some(page as usize), list });
             }
         }
         picked
@@ -808,33 +948,48 @@ impl Resting {
                     self.things.node_at_mut(g.cell.node).expect("it is as it was").far.changed = self.now;
                     return None;
                 };
-                g.parts.push(Part::Thing(model, Instance::at(g.middle, &it.pose, d.size).looking(it, 1.0)));
+                let mut at = Instance::at(g.middle, &it.pose, d.size).looking(it, 0);
+                (0..3).for_each(|k| at.color[k] *= d.tint[k]);
+                if let Some(m) = it.material.as_deref() {
+                    for (k, file) in maps_of(m).into_iter().enumerate().filter(|_| d.mapped) {
+                        let Some((file, read)) = file else { continue };
+                        let key = (file, read, m.by);
+                        let known = g.maps.entry(key).or_insert_with(|| {
+                            let image = Image::Map(file, read, m.by);
+                            let average = models.average(&image);
+                            g.shown.push((image, average));
+                            average
+                        });
+                        at = averaged(at, k, known.unwrap_or([1.0; 3]));
+                    }
+                    if m.unlit {
+                        at = glowing(at);
+                    }
+                    if m.both_sides {
+                        g.parts.push(Part::Thing(turned(&model), at));
+                    }
+                }
+                g.parts.push(Part::Thing(model, at));
                 #[cfg(test)]
                 g.holds.push(id);
             } else if let Some(f) = g.faces.pop() {
-                let color = models.average(&f);
+                let both = matches!(f.face.shows, pe_seams::Shows::Picture { both_sides: true, .. });
+                let (pose, size) = (f.pose, [f.size[0], f.size[1], 1.0]);
+                let image = Image::Face(f);
+                let color = models.average(&image);
                 if let Some(c) = color {
-                    let square = models.triangles(&MeshKey::Square, 1.0).expect("a built-in mesh");
-                    let both = matches!(f.face.shows, pe_seams::Shows::Picture { both_sides: true, .. });
+                    let square = models.triangles(&MeshKey::Square(false), 1.0).expect("a built-in mesh");
                     let at = Instance {
                         color: [c[0], c[1], c[2], 1.0],
                         emissive_rough: [0.0, 0.0, 0.0, crate::scene::FACE_ROUGHNESS],
-                        ..Instance::at(g.middle, &f.pose, [f.size[0], f.size[1], 1.0])
+                        ..Instance::at(g.middle, &pose, size)
                     };
                     if both {
-                        let turned = WorldPose {
-                            rot: f.pose.rot * glam::DQuat::from_rotation_y(std::f64::consts::PI),
-                            ..f.pose
-                        };
-                        let back = Instance {
-                            model: Instance::at(g.middle, &turned, [f.size[0], f.size[1], 1.0]).model,
-                            ..at
-                        };
-                        g.parts.push(Part::Thing(square.clone(), back));
+                        g.parts.push(Part::Thing(turned(&square), at));
                     }
                     g.parts.push(Part::Thing(square, at));
                 }
-                g.shown.push((f, color));
+                g.shown.push((image, color));
             } else {
                 self.making.push((g.cell, g.shown));
                 return Some(ToMake {
@@ -895,6 +1050,7 @@ impl Resting {
             faces: Vec::new(),
             parts: Vec::new(),
             shown: Vec::new(),
+            maps: HashMap::new(),
             #[cfg(test)]
             holds: Vec::new(),
         };
@@ -987,6 +1143,49 @@ impl Resting {
             self.things.forget(i, self.now);
         }
     }
+}
+
+/// One more of `k`, or one less.
+fn count<K: Ord>(of: &mut BTreeMap<K, u32>, k: K, more: bool) {
+    if more {
+        *of.entry(k).or_default() += 1;
+    } else if let std::collections::btree_map::Entry::Occupied(mut n) = of.entry(k) {
+        *n.get_mut() -= 1;
+        if *n.get() == 0 {
+            n.remove();
+        }
+    }
+}
+
+/// `at` with map `k` of its material ([`maps_of`]) as if it were this one colour.
+fn averaged(mut at: Instance, k: usize, of: [f32; 3]) -> Instance {
+    const _: () = assert!(MAPS == 6);
+    match k {
+        0 => (0..3).for_each(|k| at.color[k] *= of[k]),
+        2 => at.emissive_rough[3] *= of[1],
+        3 => at.params[0] *= of[2],
+        5 => (0..3).for_each(|k| at.emissive_rough[k] *= of[k]),
+        // From afar the bumps are gone, and the little less ambient light too.
+        _ => {}
+    }
+    at
+}
+
+/// A surface that shows its colour whatever light falls on it, for a stand-in, where all are lit: black, and with the glow
+/// that the tone map (lit.wgsl) makes this colour of.
+fn glowing(at: Instance) -> Instance {
+    let glow = |y: f32| {
+        let y = y.clamp(0.0, 1.0);
+        let (a, b, c) = (2.51 - 2.43 * y, 0.03 - 0.59 * y, -0.14 * y);
+        ((b * b - 4.0 * a * c).max(0.0).sqrt() - b) / (2.0 * a)
+    };
+    let [r, g, b, alpha] = at.color;
+    Instance { color: [0.0, 0.0, 0.0, alpha], emissive_rough: [glow(r), glow(g), glow(b), 1.0], params: [0.0; 4], ..at }
+}
+
+/// The back sides of `model`.
+fn turned(model: &[Triangle]) -> Arc<[Triangle]> {
+    model.iter().map(|t| Triangle { at: [t.at[0], t.at[2], t.at[1]], normal: -t.normal, ..*t }).collect()
 }
 
 /// A region that a picture looks into.
@@ -1098,7 +1297,7 @@ impl InstanceGpu {
     ) -> u32 {
         let n = loose.len() as u32;
         let list: Vec<Listed> = (0..n).map(|k| [k, 0]).chain(picked.list.iter().copied()).collect();
-        for d in picked.view.iter_mut().chain(&mut picked.shadow) {
+        for d in picked.view.iter_mut().chain(&mut picked.shadow).chain(picked.blended.iter_mut().flatten()) {
             d.list = d.list.start + n..d.list.end + n;
         }
         self.lists.write(ctx, bytemuck::cast_slice(&list));
@@ -1159,9 +1358,9 @@ impl InstanceGpu {
         &self.binds[0]
     }
 
-    /// Bind group 0 with a page of kept records.
-    pub fn page(&self, page: usize) -> &wgpu::BindGroup {
-        &self.binds[1 + page]
+    /// Bind group 0 with a page of kept records, or with the loose ones.
+    pub fn page(&self, page: Option<usize>) -> &wgpu::BindGroup {
+        &self.binds[page.map_or(0, |p| 1 + p)]
     }
 
     /// The places of the picture's stand-ins, their instances' vertex buffer.
@@ -1202,6 +1401,7 @@ mod tests {
             scale: [1.0; 3],
             shape: Shape::Sphere { radius },
             appearance: DEFAULT_APPEARANCE,
+            material: None,
             radius,
             outline: None,
             ghost: None,
@@ -1213,8 +1413,20 @@ mod tests {
     /// Spheres as they are, and as boxes those whose radius is over 1.
     fn fit(it: &DrawItem) -> Fitted {
         let Shape::Sphere { radius: r } = it.shape else { panic!("only balls here") };
-        let mesh = if r > 1.0 { MeshKey::Box } else { MeshKey::Sphere };
-        Fitted { mesh, size: [r; 3], reach: f64::from(r) * 3f64.sqrt(), width: 1.0, missing: None }
+        let mesh = if r > 1.0 { MeshKey::Box(false) } else { MeshKey::Sphere(false) };
+        Fitted {
+            mesh,
+            size: [r; 3],
+            reach: f64::from(r) * 3f64.sqrt(),
+            width: 1.0,
+            missing: None,
+            dress: Dress::default(),
+            shadows: it.shadows,
+            middle: Vec3::ZERO,
+            alone: false,
+            tint: [1.0; 3],
+            mapped: false,
+        }
     }
 
     fn looking(from: DVec3, yaw: f64) -> Camera {
@@ -1239,7 +1451,7 @@ mod tests {
             let mut out = Vec::new();
             for d in draws {
                 for [k, region] in &p.list[d.list.start as usize..d.list.end as usize] {
-                    let m = self.0[&(k + d.page as u32 * PAGE)].model;
+                    let m = self.0[&(k + d.page.expect("kept") as u32 * PAGE)].model;
                     let o = p.offsets[*region as usize];
                     out.push((std::array::from_fn(|a| m[a][3] + o[a]), m[0][0]));
                 }
@@ -1280,7 +1492,7 @@ mod tests {
             let along = rng.point(1.0).normalize();
             let across = along.cross(DVec3::Y).normalize();
             let light = ShadowBox { anchor, axes: [across, across.cross(along), along], half: [20.0, 20.0, 40.0] };
-            let p = r.pick(&views, anchor, Some(&light), &|_, _| 0, None);
+            let p = r.pick(&views, anchor, Some(&light), &|_, _, _| 0, &|_| false, None);
             let (seen, shades) = (card.places(&p, &p.view), card.places(&p, &p.shadow));
             for (_, o) in &world {
                 let it = o.item.as_ref().unwrap();
@@ -1346,7 +1558,7 @@ mod tests {
                 }
                 r.follow(&world, &mut fit);
                 let cam = looking(DVec3::new(0.0, step as f64, 0.0), 0.0);
-                let p = r.pick(&[cam.volume()], cam.pose.pos, None, &|_, _| 0, None);
+                let p = r.pick(&[cam.volume()], cam.pose.pos, None, &|_, _, _| 0, &|_| false, None);
                 costs.push((card.take(&mut r), p.list.len(), p.offsets.len(), p.view.len()));
             }
             costs
@@ -1379,7 +1591,7 @@ mod tests {
             wrong
         };
         let shown = |r: &Resting, card: &Card| {
-            let p = r.pick(&[cam.volume()], cam.pose.pos, None, &|_, _| 0, None);
+            let p = r.pick(&[cam.volume()], cam.pose.pos, None, &|_, _, _| 0, &|_| false, None);
             let mut all: Vec<String> = card.places(&p, &p.view).iter().map(|a| format!("{a:?}")).collect();
             all.sort();
             (all, r.lights_for(&[cam.volume()]).len())
@@ -1450,7 +1662,7 @@ mod tests {
         let mut r = Resting::default();
         let mut rng = Rng(5);
         let order = |r: &Resting, cam: Camera| {
-            let p = r.pick(&[cam.volume()], cam.pose.pos, None, &|_, _| 0, None);
+            let p = r.pick(&[cam.volume()], cam.pose.pos, None, &|_, _, _| 0, &|_| false, None);
             let records: Vec<u32> = p.list.iter().map(|[k, _]| *k).collect();
             let of = |n: usize| {
                 let record = r.places[&id(n)].item.unwrap().2;
@@ -1511,6 +1723,75 @@ mod tests {
         assert_eq!(ids(&r), some(&[]));
     }
 
+    /// See-through things are drawn far to near, those equally far by id, and neighbours that are alike in one draw, but
+    /// for those with two sides. The player's own come apart.
+    #[test]
+    fn panes_are_drawn_far_to_near() {
+        let pane = |n: u128, z: f32, look: u32, front: bool| Pane {
+            at: Vec3::new(0.0, 0.0, z),
+            id: ObjectId::from_u128(n),
+            look,
+            mesh: MeshKey::Box(false),
+            version: 0,
+            page: Some(0),
+            entry: [n as u32, 0],
+            front,
+        };
+        let mut p = Picked { list: vec![[9, 9]], ..Picked::default() };
+        p.panes = vec![
+            pane(1, -1.0, 1, false),
+            pane(5, -4.0, 1, false),
+            pane(3, -3.0, 1, false),
+            pane(4, -4.0, 1, false),
+            pane(6, -8.0, 2, false),
+            pane(7, 9.0, 2, false),
+            pane(8, -2.0, 1, true),
+        ];
+        p.sort_panes(Vec3::ZERO, |look| look == 2);
+        let entries: Vec<u32> = p.list.iter().map(|e| e[0]).collect();
+        assert_eq!(entries, [9, 7, 6, 4, 5, 3, 1, 8]);
+        let draws = p.blended.map(|d| d.into_iter().map(|d| (d.look, d.list)).collect::<Vec<_>>());
+        assert_eq!(draws, [vec![(2, 1..2), (2, 2..3), (1, 3..7)], vec![(1, 7..8)]]);
+    }
+
+    /// What a stand-in has of a material: its maps' averages, and for a surface that needs no light the glow that is tone
+    /// mapped to its colour.
+    #[test]
+    fn a_stand_in_has_the_averages_of_the_maps() {
+        let at =
+            Instance { color: [0.5; 4], emissive_rough: [2.0, 2.0, 2.0, 0.8], params: [1.0; 4], ..Zeroable::zeroed() };
+        let all = (0..MAPS).fold(at, |at, k| averaged(at, k, [0.5, 0.25, 0.125]));
+        assert_eq!(all.color, [0.25, 0.125, 0.0625, 0.5]);
+        assert_eq!((all.emissive_rough, all.params[0]), ([1.0, 0.5, 0.25, 0.2], 0.125));
+        // lit.wgsl's `tone_map`.
+        let tone = |x: f32| (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+        for y in [0.0, 0.01, 0.2, 0.5, 0.9, 1.0] {
+            let i = glowing(Instance { color: [y, y, y, 1.0], ..at });
+            assert!((tone(i.emissive_rough[0]) - y).abs() < 1e-3, "{y}: {:?}", i.emissive_rough);
+            assert_eq!(i.color[0], 0.0);
+        }
+    }
+
+    /// A thing with holes, or one that shows what is behind it, is never in a stand-in, and doesn't keep the picture from
+    /// coming to rest. Made solid it goes into one like any other.
+    #[test]
+    fn a_thing_with_holes_never_comes_to_rest() {
+        let mut r = Resting::default();
+        let mut world: IdMap<Kept> = [(id(1), ball(1, DVec3::ZERO, 0.5))].into_iter().collect();
+        let mut alone = |it: &DrawItem| Fitted { alone: true, ..fit(it) };
+        r.follow(&world, &mut alone);
+        r.rest(QUIET * 100, &Boxes(None));
+        assert!(!r.places[&id(1)].settled && r.queue.is_empty());
+        world.insert(id(1), ball(1, DVec3::X, 0.5));
+        r.follow(&world, &mut fit);
+        assert!(!r.queue.is_empty());
+        r.rest(QUIET * 300, &Boxes(None));
+        assert!(r.places[&id(1)].settled);
+        assert_eq!((r.has_look(0), r.has_row(0)), (true, true));
+        r.follow(&IdMap::new(), &mut fit);
+        assert_eq!((r.has_look(0), r.has_row(0)), (false, false));
+    }
+
     /// Balls as boxes, for the stand-ins, and what every face shows.
     struct Boxes(Option<[f32; 3]>);
 
@@ -1521,7 +1802,7 @@ mod tests {
         fn triangles(&mut self, _: &MeshKey, _: f64) -> Option<Arc<[Triangle]>> {
             Some(crate::simpler::cube(glam::Vec3::ZERO, glam::Vec3::ONE).into())
         }
-        fn average(&self, _: &FaceItem) -> Option<[f32; 3]> {
+        fn average(&self, _: &Image) -> Option<[f32; 3]> {
             self.0
         }
     }
@@ -1554,7 +1835,7 @@ mod tests {
             r.rest(self.now, &Boxes(self.shows));
             r.follow(&self.world, &mut fit);
             self.card.take(r);
-            let p = r.pick(&[cam.volume()], cam.pose.pos, shadow, &|_, _| 0, Some(100.0));
+            let p = r.pick(&[cam.volume()], cam.pose.pos, shadow, &|_, _, _| 0, &|_| false, Some(100.0));
             let job = r.next_stand_in(&p.wanted, &mut Boxes(self.shows));
             let there = |i: usize| r.things.node_at(i).is_some_and(|n| n.far.made.is_some());
             assert!(p.far.iter().all(|(i, _)| there(*i)), "a stand-in went after it was picked");

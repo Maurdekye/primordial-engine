@@ -31,6 +31,7 @@ fn scene(pages: Option<f32>) -> Scene {
             scale: [1.0; 3],
             shape,
             appearance: DEFAULT_APPEARANCE,
+            material: None,
             radius,
             outline: None,
             ghost: None,

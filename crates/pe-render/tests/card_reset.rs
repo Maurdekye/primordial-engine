@@ -45,6 +45,7 @@ fn scene(aspect: f32) -> (Scene, Camera) {
         shape,
         appearance: Appearance { base_color, ..DEFAULT_APPEARANCE },
         radius: 3.0,
+        material: None,
         outline: None,
         ghost: None,
         shadows: true,

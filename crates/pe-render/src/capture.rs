@@ -244,6 +244,7 @@ mod tests {
             scale: [1.0; 3],
             shape: Shape::Sphere { radius: 0.2 },
             appearance: DEFAULT_APPEARANCE,
+            material: None,
             radius: 0.2,
             outline: None,
             ghost: None,

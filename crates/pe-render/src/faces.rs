@@ -7,9 +7,11 @@
 
 use std::sync::Arc;
 
-use pe_seams::{Face, Shows, ViewObject};
+use pe_seams::{BlobRef, Face, MemberKey, Shows, ViewObject};
 
-pub use crate::images::{AVERAGED, FaceImage, Has, ImageKey, ImageSource, LARGEST, UPLOAD_PER_FRAME, fitted};
+pub use crate::images::{
+    AVERAGED, FaceImage, Has, ImageKey, ImageSource, LARGEST, Read, UPLOAD_PER_FRAME, Waits, fitted,
+};
 use crate::images::{Images, Texture};
 use crate::menu::Canvas;
 use crate::pose::WorldPose;
@@ -31,6 +33,16 @@ pub trait FaceSource: ImageSource {
     /// The average colour of what a face far away shows, linear: `None` if it shows nothing yet or is mostly see-through.
     /// It says nothing of the image being needed. Asked now and then for every far face.
     fn average(&self, face: &Face) -> Option<[f32; 3]>;
+
+    /// Whether the player hides who made a material: its values are drawn alone, without its images (materials.rs).
+    fn hides(&self, _by: &MemberKey) -> bool {
+        false
+    }
+
+    /// The average of a material's image ([`FaceImage::average`]), as [`FaceSource::average`].
+    fn average_of(&self, _file: &BlobRef, _read: Read) -> Option<[f32; 3]> {
+        None
+    }
 }
 
 /// One face to draw, posed.

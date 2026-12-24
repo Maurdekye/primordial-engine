@@ -32,10 +32,14 @@ pub struct FlatMesh {
 }
 
 /// Any mesh blob read for drawing.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DrawnMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    /// As [`pe_mesh::DisplayMesh`] has them: one for each vertex, or none at all.
+    pub uv: Vec<[f32; 2]>,
+    pub tangents: Vec<[f32; 4]>,
+    pub colours: Vec<[u8; 4]>,
     pub triangles: Vec<[u32; 3]>,
 }
 
@@ -43,7 +47,8 @@ pub struct DrawnMesh {
 pub fn read_drawn(bytes: &[u8]) -> Result<DrawnMesh, MeshError> {
     if pe_mesh::Kind::of(bytes) == Some(pe_mesh::Kind::Display) {
         let m = pe_mesh::DisplayMesh::read(bytes).map_err(MeshError::Display)?;
-        return Ok(DrawnMesh { positions: m.positions, normals: m.normals, triangles: m.triangles });
+        let pe_mesh::DisplayMesh { positions, normals, uv, tangents, colours, triangles } = m;
+        return Ok(DrawnMesh { positions, normals, uv, tangents, colours, triangles });
     }
     Ok(read_mesh(bytes)?.indexed())
 }
@@ -51,7 +56,7 @@ pub fn read_drawn(bytes: &[u8]) -> Result<DrawnMesh, MeshError> {
 impl FlatMesh {
     pub fn indexed(self) -> DrawnMesh {
         let triangles = (0..self.positions.len() as u32 / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect();
-        DrawnMesh { positions: self.positions, normals: self.normals, triangles }
+        DrawnMesh { positions: self.positions, normals: self.normals, triangles, ..Default::default() }
     }
 }
 

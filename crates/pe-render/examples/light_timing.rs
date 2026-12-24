@@ -81,6 +81,7 @@ fn scene(lamps: &[Lamp]) -> Scene {
             scale: [1.0; 3],
             shape,
             appearance: DEFAULT_APPEARANCE,
+            material: None,
             radius,
             outline: None,
             ghost: None,
