@@ -137,7 +137,7 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
   pe-world's own rules decide, so concurrent creates under one parent both succeed, the cycle check still applies,
   and a create or reparent under a parent deleted earlier in the agreed order is orphaned (world-model.md 7.5).
   Protections apply as world-model.md 7.8 defines them: they guard taking, not touching (coordinator, the user's Resonite-style rule). A non-owner with `edit` may add children under a protected
-  object, but not copy it, change its protection, or protect anything inside it. The object being reparented, and a duplicate's source, keep theirs.
+  object, but not copy it, change its protection, protect anything inside it, or take a thing out from under it (10.4). The object being reparented, and a duplicate's source, keep theirs.
   - An orphaned create or reparent says so in its outcome: `orphaned`, with the new root's id and its place.
   - Future, when someone needs it: an opt-in `parent_version` on `create`, `reparent` and `duplicate`.
 - **A player's write is a published write** (the user, 2026-11-24; @fable-reviewer's
@@ -1431,8 +1431,13 @@ holds the rule (world-model.md 7.8); the API reports it:
 - for anyone but the owner, `apply` refuses with `protected`: `duplicate` of a protected object or of a subtree
   holding one; `remove` of its `Protection` or `set` of its owner; adding a `Protection` inside someone else's
   protected subtree. From M5 also wearing, saving, exporting and fetching its assets;
-- ordinary editing (moving, recolouring, deleting) stays under the role's permissions, so an admin can still delete
-  a griefing object;
+- **taking a thing out from under somebody else's protection** is refused as `protected` too, or it could be copied
+  afterwards: a `reparent` out of it, also one that ends at the top because its new parent was deleted, and an undelete
+  that brings the thing back without what protected it. Allowed are moves between places the same owner protects, moves of
+  a thing with a protection of its own, and whoever made everything that would lose the protection. An admin has no right
+  to it either;
+- other ordinary editing (moving within the protection, recolouring, deleting) stays under the role's permissions, so an
+  admin can still delete a griefing object;
 - an agent acting for the owner acts as the owner;
 - every machine checks it at the ordered step, since it is world state. Like Resonite's, it stops the engine's own
   paths, not a modified client.

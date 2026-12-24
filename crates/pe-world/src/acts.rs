@@ -482,6 +482,7 @@ mod tests {
             expires: pe_core::Frame(9),
             parent: None,
             place: 0,
+            owner: None,
             world: None,
             node: pe_sim::Node::default(),
             rows: vec![],

@@ -75,6 +75,9 @@ pub struct Tombstone {
     pub parent: Option<ObjectId>,
     /// Its index among its parent's children at the delete: the order `Undelete` puts siblings back in.
     pub place: u32,
+    /// Whose protection it was under at the delete, by its own or by the nearest above it (7.8): no undelete takes it from
+    /// under that one's.
+    pub owner: Option<MemberKey>,
     /// Its last world transform, if it had one: where an orphaned add-on is placed.
     pub world: Option<WorldTransform>,
     /// Its `Node` row as it was (links, creator, versions).

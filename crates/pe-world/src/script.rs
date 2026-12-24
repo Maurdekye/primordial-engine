@@ -1374,18 +1374,9 @@ impl World {
         self.claim_of(obj).is_none_or(|c| c.member == who) && self.protected_by(obj).is_none_or(|o| o == who)
     }
 
-    /// The owner whose protection (7.8) covered a deleted object: its tombstone's own `Protection` row, else its
-    /// nearest ancestor's, live or tombstoned.
+    /// The owner whose protection (7.8) covered a deleted object when it was deleted.
     pub(crate) fn stone_protected_by(&self, obj: ObjectId) -> Option<MemberKey> {
-        let mut at = obj;
-        for _ in 0..=crate::world::DEPTH_LIMIT_MAX {
-            let Some(stone) = self.tombstone(at) else { return self.protected_by(at) };
-            if let Some((_, row, _)) = stone.rows.iter().find(|(c, _, _)| *c == ids::PROTECTION) {
-                return Some(MemberKey(row[..32].try_into().ok()?));
-            }
-            at = stone.parent?;
-        }
-        None
+        self.tombstone(obj)?.owner
     }
 
     /// Applies `moves` as op `op` of entry `entry`: each moved row takes the commit as its row version and keeps its

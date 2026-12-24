@@ -804,6 +804,11 @@ impl World {
         let expires = Frame(r.u64()?);
         let parent = r.opt_id()?;
         let place = r.u32()?;
+        let owner = match r.u8()? {
+            0 => None,
+            1 => Some(MemberKey(r.arr()?)),
+            _ => return None,
+        };
         let world = match r.u8()? {
             0 => None,
             1 => {
@@ -842,7 +847,7 @@ impl World {
             }
         }
         r.end()?;
-        Some(Tombstone { by, frame, expires, parent, place, world, node, rows, modes })
+        Some(Tombstone { by, frame, expires, parent, place, owner, world, node, rows, modes })
     }
 }
 
@@ -873,6 +878,7 @@ mod tests {
             expires: Frame(100),
             parent: None,
             place: 0,
+            owner: None,
             world: None,
             node: Default::default(),
             rows: Vec::new(),

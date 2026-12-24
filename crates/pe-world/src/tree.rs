@@ -427,6 +427,13 @@ fn stone_entry(id: ObjectId, t: &crate::world::Tombstone, reg: &pe_sim::Registry
         }
     }
     v.extend_from_slice(&t.place.to_le_bytes());
+    match t.owner {
+        None => v.push(0),
+        Some(o) => {
+            v.push(1);
+            v.extend_from_slice(&o.0);
+        }
+    }
     world_pose_bytes(&mut v, &t.world);
     node_bytes(&mut v, &t.node);
     let mut rows: Vec<_> = t.rows.iter().collect();
@@ -678,6 +685,7 @@ pub(crate) fn stone_len(reg: &pe_sim::Registry, t: &crate::world::Tombstone) -> 
     let mut pose = Vec::new();
     world_pose_bytes(&mut pose, &t.world);
     let mut v = 32 + 8 + 8 + if t.parent.is_some() { 17 } else { 1 } + 4 + pose.len() + NODE_LEN + 4;
+    v += if t.owner.is_some() { 33 } else { 1 };
     for (c, bytes, _) in &t.rows {
         v += 16 + VERSION_LEN + 8 + reg.get(*c).map_or(bytes.len(), |d| canonical_len(d, bytes));
     }

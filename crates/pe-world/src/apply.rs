@@ -1783,6 +1783,7 @@ impl World {
             let by = root.parent.and_then(|p| self.tombstone(p)).map_or(root.by, |t| t.by);
             cx.notes.push(Note::Orphaned { object: id, deleted_by: by });
         }
+        self.comes_back_protected(cx.author, &order, parent)?;
         let index = parent.map(|p| {
             let prev = root.node.prev_sibling;
             self.store.index_in(p, prev).map_or(0, |k| k + 1)
@@ -2391,6 +2392,7 @@ impl World {
         };
         self.not_into_body(parent)?;
         self.their_place(cx, parent)?;
+        self.stays_protected(cx.author, id, parent)?;
         if let Some(p) = parent {
             if self.store.is_ancestor_or_self(id, p) {
                 return Err(Reason::Cycle);
@@ -2420,6 +2422,62 @@ impl World {
             self.touch(p, v, true);
         }
         cx.fp.reparented.push((id, keep_world));
+        Ok(())
+    }
+
+    /// Refuses a move of `id` to under `parent` that takes something out from under somebody else's protection (7.8), unless
+    /// the author made all that loses it.
+    fn stays_protected(&self, author: MemberKey, id: ObjectId, parent: Option<ObjectId>) -> Result<(), Reason> {
+        let own = |x| self.store.get::<Protection>(x).is_some();
+        // Its own goes with it, and covers what is under it.
+        if own(id) {
+            return Ok(());
+        }
+        let Some(owner) = self.protected_by(id).filter(|o| *o != author) else { return Ok(()) };
+        if parent.and_then(|p| self.protected_by(p)) == Some(owner) {
+            return Ok(());
+        }
+        let mut stack = vec![id];
+        while let Some(x) = stack.pop() {
+            if own(x) {
+                continue;
+            }
+            if self.store.node(x).creator != author {
+                return Err(Reason::Protected { owner });
+            }
+            stack.extend(self.store.children(x));
+        }
+        Ok(())
+    }
+
+    /// The same for an undelete of `back`, deleted objects with parents first, whose topmost goes under `parent` (7.8). Each is
+    /// asked for itself whose protection it was under at its delete. The place it comes back to says nothing about that: what
+    /// was above it may have moved meanwhile, and two deletes of one transaction come back together.
+    fn comes_back_protected(
+        &self,
+        author: MemberKey,
+        back: &[ObjectId],
+        parent: Option<ObjectId>,
+    ) -> Result<(), Reason> {
+        let own = |t: &Tombstone| t.rows.iter().any(|r| r.0 == ids::PROTECTION);
+        let anothers = |t: &Tombstone| t.owner.filter(|o| *o != author && t.node.creator != author && !own(t));
+        if back.iter().all(|x| anothers(&self.tombstones[x]).is_none()) {
+            return Ok(());
+        }
+        let above = parent.and_then(|p| self.protected_by(p));
+        let mut now: BTreeMap<ObjectId, Option<MemberKey>> = BTreeMap::new();
+        for (k, x) in back.iter().enumerate() {
+            let t = &self.tombstones[x];
+            let by = match t.parent {
+                _ if own(t) => t.owner,
+                Some(p) if k > 0 => now.get(&p).copied().flatten(),
+                _ => above,
+            };
+            if let Some(owner) = anothers(t).filter(|o| by != Some(*o)) {
+                return Err(Reason::Protected { owner });
+            }
+            now.insert(*x, by);
+        }
         Ok(())
     }
 
@@ -2466,7 +2524,8 @@ impl World {
     }
 }
 
-/// A tombstone for `d` as `store` holds it (7.5): its rows, versions, place and last world transform.
+/// A tombstone for `d` as `store` holds it (7.5): its rows, versions, place, last world transform and whose protection it
+/// is under.
 ///
 /// Not its `BodyState`: that row is as of the last cut this machine wrote, and which cuts those are is its own affair (a
 /// re-step roots few of them, a re-run all). A live row is written again before each root and a tombstone never is, so two
@@ -2490,7 +2549,8 @@ pub(crate) fn tombstone_of(
         })
         .collect();
     let modes = Vec::new();
-    Tombstone { by, frame, expires, parent, place, world: store.world_transform(d), node: store.node(d), rows, modes }
+    let (owner, world) = (protector(store, d), store.world_transform(d));
+    Tombstone { by, frame, expires, parent, place, owner, world, node: store.node(d), rows, modes }
 }
 
 fn node_version(n: &Node) -> Version {

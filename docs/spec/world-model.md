@@ -2201,9 +2201,9 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
   - claims: key the object id; value `hand u128 ‖ member (32) ‖ since u64 ‖ until u64`;
   - cooldowns: key `member (32) ‖ object id`; value `until u64`;
   - tombstones: key the object id; value `by (32) ‖ frame u64 ‖ expires u64 ‖ parent (optional id) ‖ place u32 ‖
-    world pose (a byte 0, or 1 ‖ canonical Pos ‖ rot 4 × f32 ‖ scale 3 × f32) ‖ Node record ‖ row count u32 ‖ per
-    row, in component order: component id u128 ‖ row version ‖ lp(canonical row bytes)`. A tombstone keeps one
-    instance per component, as M1 has;
+    protecting owner (a byte 0, or 1 ‖ member (32); 7.8) ‖ world pose (a byte 0, or 1 ‖ canonical Pos ‖ rot 4 × f32 ‖
+    scale 3 × f32) ‖ Node record ‖ row count u32 ‖ per row, in component order: component id u128 ‖ row version ‖
+    lp(canonical row bytes)`. A tombstone keeps one instance per component, as M1 has;
   - hand packs: key the hand id; value `stamp u64 ‖ hold u8 ‖ pose count u32 ‖ per pose: canonical Pos ‖ rot 4 ×
     f32 ‖ grip f32 ‖ engaged u8`;
   - push windows: key the member key (32); value `pair count u32 ‖ per pair, oldest first: frame u64 ‖ |impulse|
@@ -2503,9 +2503,9 @@ orphaned. if the delete occured second, then everything is destroyed."
   The outcome is `Applied` with the note `Orphaned { deleted_by }`. The parent's structural version is never an
   implicit precondition of an add-on.
 - **Tombstones** make that possible. A delete leaves a tombstone for **every object of the deleted subtree**, each
-  with the deleting `EntryRef`, the frame, that object's own last world transform, and its rows, versions and place
-  in its parent as they were (shared copy-on-write with the snapshot before the delete, so it costs no copy). The
-  tombstone's hash covers what it holds, not the object's last leaf hash, which includes its
+  with the deleting `EntryRef`, the frame, that object's own last world transform, its rows, versions and place
+  in its parent as they were (shared copy-on-write with the snapshot before the delete, so it costs no copy), and whose
+  protection it was under (7.8). The tombstone's hash covers what it holds, not the object's last leaf hash, which includes its
   `BodyState`. So an add-on to a grandchild
   of the deleted object is orphaned at the grandchild's last place, as the user's rule asks (@design-reviewer's
   High 1). Tombstones are a world table, so they are hashed.
@@ -2669,6 +2669,18 @@ The user (V1): "simple protections can exist for objects the same way resonite f
 - Adding a `Protection` inside someone else's protected subtree is refused too.
 - A member who is not the owner may not: `Copy` a protected object (or a subtree containing one); remove or change
   its `Protection` row. Such an op refuses its transaction with `Protected { owner }`.
+- **Nor may they take a thing out from under it** (@coordinator-opus, 2026-12-24), or they could copy it afterwards. A thing
+  without a `Protection` of its own is refused in the same way, if afterwards the nearest one above it isn't the same
+  owner's:
+  - by a `Reparent`, also one that ends at the top because the place it names was deleted (7.5);
+  - by an `Undelete` that brings it back to where that one's protection isn't, in its old place or at the top. Its tombstone
+    says whose it was under at the delete (7.5), for each object that comes back: what was above it may have moved since
+    (@design-reviewer, 2026-12-24). If the owner has taken the protection off meanwhile, only they bring it back.
+  Three things stay allowed: a move between places that the same owner protects; a move of a thing with its own
+  `Protection`, which goes with it; and **whoever made a thing takes it out again**, else anybody's lamp would be stuck once
+  its maker or somebody else puts it into a protected folder. For that, all that loses the protection has to be the
+  author's own making: what somebody else put on the lamp stays, unless it has a `Protection` of its own.
+  Being an admin gives no right to it, but an admin may delete. [V `tests/protection.rs`]
 - Every other edit stays under the ordinary role permissions, so an admin can still delete a griefing object.
 - One exception (8.1, agent powers, a later slice): an admin may clear `Protection`'s lock flag, and only that
   flag, so a departed owner's grab-and-push lock does not bind a shared object forever.
@@ -2971,8 +2983,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     retyping a field. A blocked author can still ship a compatible change (add a field instead of retyping one).
   - **Tombstones are re-keyed too** (@chunks-reviewer's code M1): a deleted object's rows (7.5) move like live ones
     and count in the bound, so an `Undelete` brings back the new version's rows, never ones no system binds. A loss
-    there is judged by the protection the object had: its tombstone's own `Protection` row, else its nearest
-    ancestor's, live or tombstoned (7.8 covers the whole subtree). Claims end at a delete, so none applies.
+    there is judged by the protection the object had at its delete, which its tombstone names (7.8 covers the whole
+    subtree). Claims end at a delete, so none applies.
   - **Its own bound** (@chunks-reviewer's M2): a re-key moves at most `MAX_REKEY_ROWS` = 32,768 rows [I, to
     measure: the frame-time spike of moving them in one step]; past it the commit is refused as
     `TooLarge { limit: 32768 }`. It is separate from 7.1's per-transaction limits, which count only the author's
