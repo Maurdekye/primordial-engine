@@ -1,4 +1,4 @@
-//! The nine tools over a real rmcp client/server pair, against the mock world (api.md 6.2, 6.3).
+//! The ten tools over a real rmcp client/server pair, against the mock world (api.md 6.2, 6.3).
 
 use std::sync::Arc;
 
@@ -100,7 +100,7 @@ async fn ten_tools_with_underscore_names_and_clean_schemas() {
 
 /// (api.md 6.2) A selector is one of ten keys. The list has it as one object with exactly one of them, on each tool that
 /// takes one: every selector the engine reads fits, nothing else does, and each key says what the engine's own doc says.
-/// Red with the ten objects of schemars, which take a sixth of the whole list.
+/// Red with the ten objects of schemars, which take a quarter of the whole list.
 #[tokio::test]
 async fn a_selector_is_one_object_with_one_of_its_keys() {
     use pe_seams::world_api::Selector;
@@ -128,7 +128,11 @@ async fn a_selector_is_one_object_with_one_of_its_keys() {
         assert_eq!(listed, keys, "{}", t.name);
         assert_eq!((&s["type"], &s["additionalProperties"]), (&json!("object"), &json!(false)), "{}", t.name);
         assert_eq!((&s["minProperties"], &s["maxProperties"]), (&json!(1), &json!(1)), "{}", t.name);
-        assert_eq!(s["properties"]["path"]["description"], "`*` matches one level, `**` any depth.", "{}", t.name);
+        assert_eq!(
+            s["properties"]["path"]["description"], "`*` matches one level, `**` any depth, including none.",
+            "{}",
+            t.name
+        );
         assert_eq!(s["properties"]["path"]["type"], "string", "{}", t.name);
     }
     with_one.sort();
