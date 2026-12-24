@@ -1,0 +1,84 @@
+diff --git a/crates/pe-mesh/tests/gate_selftest.rs b/crates/pe-mesh/tests/gate_selftest.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac8c106eef1ffd784d4baaef0cc5ca691e5ef503
+--- /dev/null
++++ b/crates/pe-mesh/tests/gate_selftest.rs
+@@ -0,0 +1,36 @@
++//! DIAGNOSTIC, never to land: the landing gate's self-test on this machine, on exactly the tree this file was added to.
++
++const SCRIPT: &str = r#"
++set -eu
++for v in ${!CARGO_@}; do [ $v = CARGO_HOME ] || unset $v; done
++unset RUSTUP_TOOLCHAIN GIT_DIR GIT_INDEX_FILE || :
++top=$(git rev-parse --show-toplevel); cd "$top"
++d=$(mktemp -d)
++export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
++# The tree without this file, on a first commit that has no gate, in a repository of its own.
++GIT_INDEX_FILE=$d/index git read-tree HEAD
++GIT_INDEX_FILE=$d/index git update-index --force-remove crates/pe-mesh/tests/gate_selftest.rs
++tree=$(GIT_INDEX_FILE=$d/index git write-tree)
++echo "gate_selftest: tree $tree"
++[ "$tree" = acb255e186d99a010f65dfcc610fbef9b7632862 ]
++root=$(echo first | git commit-tree "$(git mktree < /dev/null)")
++commit=$(echo tree | git commit-tree "$tree" -p "$root")
++git init -q -b main "$d/repo"
++git push -q "$d/repo" "$commit:refs/heads/tested"
++cd "$d/repo"
++git checkout -q -B main tested
++git version; cargo -V; python3 -V
++bash scripts/install_gitleaks.sh
++cargo fetch --locked
++s=$(date +%s)
++rc=0; bash scripts/test_gate.sh HEAD || rc=$?
++echo "gate_selftest: ended with $rc after $(( $(date +%s) - s )) s"
++exit $rc
++"#;
++
++#[test]
++#[ignore = "runs the landing gate over a hundred times"]
++fn the_landing_gates_self_test() {
++    let ended = std::process::Command::new("bash").args(["-c", SCRIPT]).status().expect("bash runs");
++    assert!(ended.success(), "the self-test ended with {ended}");
++}
+diff --git a/scripts/test_gate.sh b/scripts/test_gate.sh
+index 2f067e33328503dc15705b5f434b0de17164af57..f01c4b8f8f23fc2e99e9b6e2bb75e3f77634f439 100755
+--- a/scripts/test_gate.sh
++++ b/scripts/test_gate.sh
+@@ -1488,7 +1488,8 @@ fi
+ # file passes while another git process holds packed-refs.lock (2026-11-28: a worktree's auto gc was refused
+ # "deleting main" this way). Git can't pack while the lock is held, so the prune's line goes to the trampoline and
+ # the hook directly. A real deletion of main packed at its tip is still refused: git deletes main from packed-refs
+-# first, and the hook sees that with zeros as the old value.
++# first, and the hook sees that with zeros as the old value. All this was measured on git 2.52 only: on any other git a held
++# lock counts as a deletion, and both must refuse the prune.
+ printf '%s\n' "$landed" > "$R/.git/refs/heads/main"   # git writes no loose file for an update to the same value
+ prune_bad=
+ if [ ! -e "$R/.git/refs/heads/main" ] || ! grep -qx "$landed refs/heads/main" "$R/.git/packed-refs"; then
+@@ -1496,12 +1497,13 @@ if [ ! -e "$R/.git/refs/heads/main" ] || ! grep -qx "$landed refs/heads/main" "$
+     setup: main isn't both loose and packed at $landed"
+ fi
+ zeros=$(printf '0%.0s' $(seq 1 ${#landed}))
++case $(git version) in "git version 2.52."*) prune=passes ;; *) prune="is refused" ;; esac
+ : > "$R/.git/packed-refs.lock"
+ for h in "$(git -C "$R" config --get core.hooksPath)/reference-transaction" "$R/scripts/hooks/reference-transaction"; do
+   (cd "$R" && printf '%s %s refs/heads/main\n' "$landed" "$zeros" | sh "$h" prepared) > "$tmp/hook-prune.log" 2>&1; rc=$?
+-  if [ $rc != 0 ]; then
++  if [ "$prune" = passes ] && [ $rc != 0 ] || { [ "$prune" != passes ] && { [ $rc = 0 ] || ! grep -q "REFUSED: .*deleting main" "$tmp/hook-prune.log"; }; }; then
+     prune_bad="$prune_bad
+-    prune with packed-refs.lock held, $h: exit $rc: $(tr '\n' ' ' < "$tmp/hook-prune.log" | cut -c1-200)"
++    prune with packed-refs.lock held (on this git it $prune), $h: exit $rc: $(tr '\n' ' ' < "$tmp/hook-prune.log" | cut -c1-200)"
+   fi
+ done
+ rm -f "$R/.git/packed-refs.lock"
+@@ -1516,9 +1518,9 @@ for c in "update-ref -d refs/heads/main" "update-ref -d refs/heads/main $landed"
+   fi
+ done
+ if [ -z "$prune_bad" ]; then
+-  pass=$((pass + 1)); echo "test_gate: ok   hook-lets-a-prune-pass-while-packed-refs-is-locked (the trampoline and the hook; deleting main packed at its tip still refused: update-ref -d with and without an old value, branch -m)"
++  pass=$((pass + 1)); echo "test_gate: ok   hook-lets-a-prune-pass-while-packed-refs-is-locked ($(git version): the prune $prune; the trampoline and the hook; deleting main packed at its tip still refused: update-ref -d with and without an old value, branch -m)"
+ else
+-  bad=$((bad + 1)); echo "test_gate: BAD  hook-lets-a-prune-pass-while-packed-refs-is-locked:$prune_bad"
++  bad=$((bad + 1)); echo "test_gate: BAD  hook-lets-a-prune-pass-while-packed-refs-is-locked ($(git version)):$prune_bad"
+ fi
+ # The trampoline and the hook, run as git runs them but with a git that can't read main (which is there, packed):
+ # a move that git gives an old value for, and a forced update (zeros), are refused rather than judged as main's
