@@ -1,0 +1,127 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "14b5b256bd433ad59bed9a052b6b641760cce2fe",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7873148350288e21fcb0dc053e98e6167f6063f1",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "telling",
+    "--",
+    "--exact",
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "fails": [
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "503e2e4407c67adbeeffe57caed5c22a62ead054",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "telling",
+    "--",
+    "--exact",
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "fails": [
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "af1ba0d9fbb6f43ea257eb2d3a910dc68f3b0074",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_player_joins_a_domain_of_cells_with_what_lies_around_them"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "280da4fa2886277c4dbc82818d89baf453099a95",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "walking",
+    "--",
+    "--exact",
+    "a_frame_is_given_from_for_as_long_as_its_state_is_kept"
+   ],
+   "fails": [
+    "a_frame_is_given_from_for_as_long_as_its_state_is_kept"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "34808a97d22e4c938275f900f990f66b98fd9816",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_player_joins_a_domain_of_cells_with_what_lies_around_them"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}
