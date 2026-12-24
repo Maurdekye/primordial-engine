@@ -41,9 +41,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::agree::{ChainHead, Cut, CutRef, VoidReason};
+use crate::cubes::CubeNode;
 use crate::entry::{DomainId, SignedEntry};
 use crate::frames::{OwnFeet, SigCounts, SigPoint};
 use crate::ids::{ChainId, EntryRef, Frame, Hash, Hasher, MemberKey, ObjectId};
+use crate::placed::Placed;
 use crate::time::{HostTime, SimRate};
 use crate::view::FrameView;
 
@@ -335,7 +337,7 @@ pub trait EntrySource {
         None
     }
 
-    /// For whoever gives a world to somebody who was let in at `let_in`: what is stamped below it is all here, whoever did it. It is
+    /// For whoever gives a world to somebody who was let in at `let_in`, for the first time or back after their game had closed: what is stamped below it is all here, whoever did it. It is
     /// [`EntrySource::horizon`] without the members who have shown nothing of theirs since they were let in: who only joins has
     /// done nothing yet, and holds the horizon at their admission until they have a world (@design-reviewer). Not kept from
     /// going back. `None` if nobody was let in at that frame, as when a member asks for another world than its own.
@@ -617,6 +619,9 @@ pub enum TreePath {
     /// A node of the trie over a domain's groups (an island, or a moving body in none), each by its least member's id.
     /// That names a group within one state only: the next may have it merged or split.
     Groups { domain: DomainId, prefix: Nibbles },
+    /// (S2 v1.43) In the tree of a domain's objects by cell. Beside [`TreePath::Objects`] until it takes its place: a tree
+    /// that doesn't keep it has no node there.
+    Placed { domain: DomainId, at: Placed },
 }
 
 /// (S2 v1.34) What a source's predicted path holds at one seq of a chain ([`EntrySource::path_id`]).
@@ -646,6 +651,13 @@ pub enum LeafKey {
     /// from empty gets them. Its proof is `[Node::World]`, and it checks as `H("pe.config", bytes) == World.config`;
     /// import sets the config from it (S2 v1.3; @world-model).
     Config,
+    /// (S2 v1.43) An object in the tree by cell: its record with the table rows that name it ([`crate::placed::record`]).
+    Placed(ObjectId),
+    /// The rows of a table that name an object there isn't, or none at all under the zero id: the table's record of them.
+    Rows {
+        table: u8,
+        id: ObjectId,
+    },
 }
 
 /// One node of a state tree, as [`Tree::node`] returns it. [`Node::hash`] is the one definition of every node's
@@ -670,6 +682,16 @@ pub enum Node {
     /// steps, whose size doesn't follow the bodies'; the root of its static bodies' trie; and that of its groups'. A leaf
     /// there is `Leaf`, with the body's or the group's digest (pe-physics's) as `object_hash`.
     Physics { world: Hash, statics: Hash, groups: Hash },
+    /// (S2 v1.43) The root of a domain's objects by cell: its cells' ([`Node::Cube`]), that of the objects without a place,
+    /// and for each table whose rows go with the object they name, by its index, that of the rows that name no object there is.
+    Placed { cells: Hash, nowhere: Hash, left: Vec<(u8, Hash)> },
+    /// A cube with what lies in it.
+    Cube(CubeNode),
+    /// A cell, which always has something in it: the root of its things' trie. Its place is in its [`Node::Cube`].
+    Cell { things: Hash },
+    /// A thing: the leaf hash of the object it is, what it has from above it, worked out (pe-world's bytes), and the root of
+    /// its parts' trie. In its cell's trie it is a [`Node::Leaf`] with this node's hash as `object_hash`.
+    Thing { id: ObjectId, own: Hash, from_above: Vec<u8>, parts: Hash },
 }
 
 /// An object's leaf hash: over its record's canonical bytes (pe-world's, world-model.md 6.3), which begin with its id.
@@ -691,10 +713,15 @@ impl Node {
     ///   nibble order`;
     /// - `Leaf`: `BLAKE3-derive("pe.leaf") ‖ id as u128 ‖ object leaf hash`;
     /// - `Empty`: `BLAKE3-derive("pe.empty")` of no bytes;
-    /// - `Physics`: `BLAKE3-derive("pe.physics") ‖ world ‖ statics root ‖ groups root`.
+    /// - `Physics`: `BLAKE3-derive("pe.physics") ‖ world ‖ statics root ‖ groups root`;
+    /// - `Placed`: `BLAKE3-derive("pe.objects") ‖ cells root ‖ root of what has no place ‖ each table's index u8 and root`;
+    /// - `Cube`: [`CubeNode::hash`];
+    /// - `Cell`: `BLAKE3-derive("pe.cell") ‖ things root`;
+    /// - `Thing`: `BLAKE3-derive("pe.thing") ‖ id as u128 ‖ its leaf ‖ the length u64 and the bytes of what it has from
+    ///   above ‖ parts root`.
     ///
     /// Integers are little-endian. `None` when the node is malformed, so a peer's bad node is a fault, never a panic:
-    /// domains not in strictly increasing id order; an inner node at depth 32, with no children, or with a child
+    /// domains or a `Placed` node's tables not in strictly increasing order; an inner node at depth 32, with no children, or with a child
     /// nibble of 16 or more or out of strictly increasing order.
     pub fn hash(&self) -> Option<Hash> {
         let h = match self {
@@ -749,6 +776,24 @@ impl Node {
                 h.write_hash(world).write_hash(statics).write_hash(groups);
                 h.finish()
             }
+            Node::Placed { cells, nowhere, left } => {
+                if left.windows(2).any(|w| w[0].0 >= w[1].0) {
+                    return None;
+                }
+                let mut h = Hasher::new("pe.objects");
+                h.write_hash(cells).write_hash(nowhere);
+                for (table, l) in left {
+                    h.write_u8(*table).write_hash(l);
+                }
+                h.finish()
+            }
+            Node::Cube(n) => n.hash()?,
+            Node::Cell { things } => Hash::of("pe.cell", &things.0),
+            Node::Thing { id, own, from_above, parts } => {
+                let mut h = Hasher::new("pe.thing");
+                h.write_u128(id.to_u128()).write_hash(own).write_len_prefixed(from_above).write_hash(parts);
+                h.finish()
+            }
         };
         Some(h)
     }
@@ -768,7 +813,7 @@ pub struct Record {
 /// A full rehash disagreed with a cached hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mismatch {
-    pub path: TreePath,
+    pub path: Box<TreePath>,
     pub cached: Hash,
     pub computed: Hash,
 }
