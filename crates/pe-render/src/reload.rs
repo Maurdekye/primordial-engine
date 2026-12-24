@@ -400,7 +400,7 @@ mod tests {
         let bad = [
             ("scene.wgsl", "    o.metal = i.params.x;", "    o.metal = i.params.x", 1),
             ("lit.wgsl", "    return lit / 9.0;", "    return vec2<f32>(lit);", 0),
-            ("skin.wgsl", "        discard;", "        discord;", 0),
+            ("skin.wgsl", "    shadow_skip = i.skip;", "    shadow_skip = i.skips;", 0),
             ("backdrop.wgsl", "    let d = s.texel;", "    let d = s.texels;", 0),
             ("depth_copy.wgsl", "    var d = 0.0;", "    var d = nothing;", 0),
         ];
@@ -481,7 +481,7 @@ mod tests {
         let (number, offer) = hub.newer(0).expect("read twice");
         assert_eq!((number, &*offer), (1, &green()));
         // Broken: said once, however often it is read.
-        write(&edited("skin.wgsl", "        discard;", "        discord;"));
+        write(&edited("skin.wgsl", "    shadow_skip = i.skip;", "    shadow_skip = i.skips;"));
         (0..4).for_each(|_| files.look(&hub));
         assert!(hub.newer(1).is_none(), "a broken file is never offered");
         {
