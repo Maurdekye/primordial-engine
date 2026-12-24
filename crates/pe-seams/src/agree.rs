@@ -617,6 +617,19 @@ pub struct AgreeStats {
     pub disk_io: DiskIo,
 }
 
+/// The few numbers of [`AgreeStats`] that the driver reads every tick ([`Agreement::counts`]). The source keeps each of
+/// them anyway, so reading them costs the same however much the session's last minutes hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgreeCounts {
+    pub recasts: u64,
+    pub spill_misses: u64,
+    pub defer_store_broken: bool,
+    pub defer_files_leaked: u64,
+    pub range_answers_above: u64,
+    pub sig_own_off_grid: u64,
+    pub rebased: Rebased,
+}
+
 /// (S3 v1.30; a diagnostic.) One kind of file call's running totals: how many, their time, how many took over 5 ms,
 /// and the longest. Measured around the call with the monotonic clock, so a call the disk held (an antivirus scan of a
 /// new file, writes throttled while the system's dirty pages pile up) shows as its wall time.
@@ -759,6 +772,13 @@ pub trait Agreement: EntrySource + Send {
         None
     }
 
+    /// The pairs of members whose messages this member passes on now, `(from, to)`: `to` asked for it because it doesn't
+    /// hear `from` directly, and takes it back once it does. Only read, for the question before a player leaves. Empty in a
+    /// source that passes nothing on.
+    fn passes_messages_on(&self) -> Vec<(MemberKey, MemberKey)> {
+        Vec::new()
+    }
+
     /// (M3 A8, 1i) What this member knows of the membership of `key`, a present member, for its return from a new game
     /// ([`KnownMembership`]). `None` for a key that is no member, and in a source that doesn't track it.
     fn membership_of(&self, key: MemberKey) -> Option<KnownMembership> {
@@ -819,6 +839,13 @@ pub trait Agreement: EntrySource + Send {
     /// driver waits for it, with a visible bound, before it quits. `true` when there is nothing to wait for.
     fn leave_settled(&self) -> bool {
         true
+    }
+
+    /// Who holds this member's own `chain` up to `seq`, by their receipts, of the members here that it heard within the last
+    /// few seconds. Only read, for the question before a player leaves. Empty in a source without receipts.
+    fn holders_of_mine(&self, chain: ChainId, seq: u64) -> Vec<MemberKey> {
+        let _ = (chain, seq);
+        Vec::new()
     }
 
     /// (S3 v1.32; M3 A8, 1c-2) Close this member's chain: nothing more goes on it, and the next entry submitted is the
@@ -896,7 +923,12 @@ pub trait Agreement: EntrySource + Send {
         let _ = owed;
     }
 
+    /// All of it, for what is shown or logged now and then: some of it is summed over every frame that isn't settled yet, so
+    /// no tick reads it ([`Agreement::counts`]).
     fn stats(&self) -> AgreeStats;
+
+    /// The part of [`Agreement::stats`] that a tick reads. It has no default, which would quietly add everything up again.
+    fn counts(&self) -> AgreeCounts;
 
     /// (S3 v1.30; a diagnostic.) [`AgreeStats::disk_io`] alone, cheap enough to read every tick: the driver's tick
     /// trace takes its change over a tick. Zero in a source without disk stores.

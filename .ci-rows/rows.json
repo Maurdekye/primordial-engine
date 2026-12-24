@@ -1,0 +1,85 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "62769d9f914a67d5ccef1f92e5110d479275129d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--locked",
+    "--lib",
+    "--",
+    "menu::tests::network_controls_work_without_voice_and_keep_the_router_preference",
+    "--exact"
+   ],
+   "fails": [
+    "menu::tests::network_controls_work_without_voice_and_keep_the_router_preference"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e73f6a0bc4b961f274c2f4f9323412042cc6e34b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--locked",
+    "--lib",
+    "--",
+    "sim::tests::no_tick_reads_the_whole_of_agreement_s_statistics",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::no_tick_reads_the_whole_of_agreement_s_statistics"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b32cffaabee7670eadfe3d73a89515e1609c1da4",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--locked",
+    "--test",
+    "peworld",
+    "--",
+    "a_view_is_not_built_whole_for_one_that_comes_or_goes_beside_many",
+    "--exact"
+   ],
+   "fails": [
+    "a_view_is_not_built_whole_for_one_that_comes_or_goes_beside_many"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4dfa2f760b3e94ece9bd7ca2995c5df72dba7d35",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--locked",
+    "--lib",
+    "--",
+    "outcomes::tests::what_is_dropped_by_frame_is_what_going_over_every_entry_drops",
+    "--exact"
+   ],
+   "fails": [
+    "outcomes::tests::what_is_dropped_by_frame_is_what_going_over_every_entry_drops"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}

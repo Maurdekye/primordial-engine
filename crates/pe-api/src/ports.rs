@@ -6,7 +6,6 @@
 //! adapter (pe-world's rows and the schema stay on that side), with positions in the frame the caller names.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use pe_seams::world_api::{Frame, Json, MemberId, ObjRef, ObjectId, Version};
 
@@ -23,6 +22,8 @@ pub struct ObjInfo {
     /// Component type names, instances after the first as `Type#n` (api.md 4.1); a script's component by its full form
     /// (`Name@a:<64 hex>`) where its bare name doesn't single it out on this object (`crate::names`).
     pub types: Vec<String>,
+    /// Those of `types` that are switched off by themselves, whatever the object is.
+    pub off_types: Vec<String>,
 }
 
 /// One published frame of the world, read-only (api.md 9.1). Implementations must be cheap to hold for one call
@@ -35,6 +36,10 @@ pub trait Snapshot: Send + Sync {
     /// Every object, in a stable order (the order paging follows).
     fn all(&self) -> Vec<ObjectId>;
     fn info(&self, id: ObjectId) -> Option<ObjInfo>;
+    /// Whether the object is switched off, itself or by something above it.
+    fn off(&self, _id: ObjectId) -> bool {
+        false
+    }
     /// Children in their order.
     fn children(&self, id: ObjectId) -> Vec<ObjectId>;
     /// One component's fields as JSON, positions given relative to `frame` (`"parent"`, an object, `"me"`,
@@ -46,9 +51,11 @@ pub trait Snapshot: Send + Sync {
         self.fields(id, name, frame).map(|f| (name.to_string(), f)).into_iter().collect()
     }
     /// Whether the object has a component `name` names, read with no object in mind: a bare name matches any
-    /// component so named, a qualified one only its own (`crate::names`).
-    fn has(&self, info: &ObjInfo, name: &str) -> bool {
-        info.types.iter().any(|x| x == name || x.split(['#', '@']).next() == Some(name))
+    /// component so named, a qualified one only its own (`crate::names`). One that is switched off by itself counts only
+    /// with `disabled`.
+    fn has(&self, info: &ObjInfo, name: &str, disabled: bool) -> bool {
+        let named = |x: &&String| *x == name || x.split(['#', '@']).next() == Some(name);
+        info.types.iter().filter(named).any(|x| disabled || !info.off_types.contains(x))
     }
     /// The scripts attached to `id`: those whose active version's tag it carries. None by default.
     fn attached(&self, _id: ObjectId) -> Vec<pe_world::script::AssetId> {
@@ -60,8 +67,9 @@ pub trait Snapshot: Send + Sync {
 }
 
 /// Where snapshots come from: the newest published frame, the newest final one, or one still retained.
-pub trait SnapshotSource: Send + Sync {
-    fn latest(&self) -> Arc<dyn Snapshot>;
-    fn final_(&self) -> Arc<dyn Snapshot>;
-    fn at(&self, frame: Frame) -> Option<Arc<dyn Snapshot>>;
+pub trait SnapshotSource {
+    type World;
+    fn latest(&self) -> Self::World;
+    fn final_(&self) -> Self::World;
+    fn at(&self, frame: Frame) -> Option<Self::World>;
 }

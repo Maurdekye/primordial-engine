@@ -250,6 +250,14 @@ pub trait MenuHost: Send {
     fn change_roles(&mut self, _c: crate::gov_desk::Change) -> Option<u64> {
         None
     }
+    /// The messages with friends (crate::messages), where this run has them.
+    fn mail(&self) -> Option<crate::messages::Mail> {
+        None
+    }
+    /// The clipboard's text, whatever it is.
+    fn clipboard_text(&self) -> Option<String> {
+        None
+    }
     /// The session's desk for roles, for what guests ask and admins answer (crate::asking).
     fn desk(&self) -> Option<std::sync::Arc<crate::gov_desk::GovDesk>> {
         None
@@ -325,6 +333,9 @@ pub mod id {
     pub const DEBUG: u32 = 19;
     /// The Debug views page: back to Settings.
     pub const SETTINGS_BACK: u32 = 32;
+    pub const NETWORK: u32 = 33;
+    pub const FIND_ME: u32 = 34;
+    pub const ASK_ROUTER: u32 = 35;
     /// Settings: the re-sim debug display's parts, in `resimview::Part::ALL`'s order (crate::resimview), past the
     /// sections and the mic.
     pub const RESIM: u32 = 50;
@@ -354,6 +365,7 @@ enum Configuration {
     Sound,
     Display,
     System,
+    Network,
     Debug,
 }
 
@@ -421,6 +433,8 @@ pub struct Menu {
     scripts_page: crate::scripts_page::ScriptsPage,
     /// A change of roles whose answer isn't there yet.
     roles_asked: Option<u64>,
+    /// Allow the router worker to pick up the settings at startup and after a switch changes.
+    router_changed: std::time::Instant,
     /// The other players in the shown frame, for People ([`others_in`]).
     others: Vec<pe_seams::MemberKey>,
     /// Whose pictures, sounds and files are in that frame, for People ([`crate::hidden::media_of`]).
@@ -581,6 +595,9 @@ fn button_name(b: u32) -> String {
         id::DEBUG => "Debug views".into(),
         id::DISPLAY => "Display".into(),
         id::SYSTEM => "System".into(),
+        id::NETWORK => "Network".into(),
+        id::FIND_ME => "Let other players find me".into(),
+        id::ASK_ROUTER => "Ask my router to open the port".into(),
         id::RESTART => "Restart on the other display".into(),
         id::SOUND_DOWN => "Game sound quieter".into(),
         id::SOUND_UP => "Game sound louder".into(),
@@ -640,6 +657,7 @@ impl Menu {
             people_page: Default::default(),
             scripts_page: Default::default(),
             roles_asked: None,
+            router_changed: std::time::Instant::now(),
             others: Vec::new(),
             media: Vec::new(),
             seen: Vec::new(),
@@ -685,6 +703,7 @@ impl Menu {
                 categories.push(Button::new(Section::Settings.node(), if launch { "Sound" } else { "Voice" }));
                 if launch {
                     categories.push(Button::new(id::SYSTEM, "System"));
+                    categories.push(Button::new(id::NETWORK, "Network"));
                 }
                 categories.push(Button::new(id::DEBUG, "Debug views"));
                 categories.push(Button::new(Section::Leave.node(), Section::Leave.name()));
@@ -784,6 +803,7 @@ impl Menu {
                     connect_room: 1 + connected.len() < crate::session::MAX_DOMAINS,
                     connected,
                     behind_s,
+                    unlinked: view.as_ref().map(|v| v.unlinked.clone()).unwrap_or_default(),
                     here_line: here_line.map(|l| l.0.0),
                     shipped: view.as_ref().and_then(|v| v.shipped),
                     install,
@@ -812,6 +832,8 @@ impl Menu {
                 let settings = self.host.settings();
                 let split = self.host.desync_choice().map(|c| c.view().rows).unwrap_or_default();
                 self.people_page.set_split(split);
+                let unlinked = self.host.sessions().map(|v| v.unlinked).unwrap_or_default();
+                self.people_page.set_unlinked(unlinked);
                 // (The Private item) Invite and Remove while the domain has an Access row.
                 let invited = self.host.access().map(|_| self.host.invited());
                 self.people_page.set_invited(invited);
@@ -835,6 +857,7 @@ impl Menu {
                     let (kin, read) = b.kin();
                     self.people_page.set_kin(kin, read.err(), now);
                 }
+                self.people_page.set_mail(self.host.mail());
                 self.people_page.set_media(self.host.hidden().map(|h| (h, self.media.clone())));
                 Some(self.people_page.view(&self.others, settings.as_ref()))
             }
@@ -1086,6 +1109,14 @@ impl Menu {
                 Some(Err(e)) => e,
                 None => String::new(),
             },
+            Action::ForgetDomain(id, visit) => {
+                if browser.is_some_and(|br| br.forget_offline_visit(id, visit)) {
+                    self.sessions_page.reset_pane();
+                    "Forgot this domain".into()
+                } else {
+                    "This domain changed. Check the list again.".into()
+                }
+            }
             Action::Forget(a) => match browser.map(|br| br.unfavourite(&a)) {
                 Some(Ok(())) => format!("Forgot {a}"),
                 Some(Err(e)) => format!("Couldn't save the favourites: {e}"),
@@ -1173,16 +1204,18 @@ impl Menu {
                             Configuration::Sound => l.sound(),
                             Configuration::Display => l.display(),
                             Configuration::System => l.system(),
+                            Configuration::Network => {
+                                let state = crate::router::installed().map(|router| router.state());
+                                l.network(state.as_ref(), self.router_changed.elapsed())
+                            }
                             Configuration::Debug => unreachable!(),
                         };
                         if self.configuration != Configuration::Sound {
                             buttons.clear();
                             lines.clear();
                         }
+                        lines.extend(group.panel_lines());
                         buttons.extend(group.buttons);
-                        for text in group.lines {
-                            lines.extend(crate::sessions_page::wrapped(&text, 41));
-                        }
                     }
                     buttons.push(Button::new(id::DEBUG, "Debug views"));
                     buttons.push(Button::new(Section::Leave.node(), Section::Leave.name()));
@@ -1194,6 +1227,7 @@ impl Menu {
             Section::Settings if self.configuration == Configuration::Debug => "Debug views".into(),
             Section::Settings if self.configuration == Configuration::Display => "Display".into(),
             Section::Settings if self.configuration == Configuration::System => "System".into(),
+            Section::Settings if self.configuration == Configuration::Network => "Network".into(),
             _ => s.name().into(),
         });
         self.confirming(&mut spec.buttons, now_unix);
@@ -1209,23 +1243,18 @@ impl Menu {
 
     /// Who may lose touch with the others if `b` leaves now ([`crate::unlinked`]). Quit and Restart leave every domain this
     /// machine is in, the other buttons only the present one.
-    fn cut_off_by(&self, b: u32) -> Vec<pe_seams::MemberKey> {
-        let Some(view) = self.host.sessions() else { return Vec::new() };
-        let mut who = match b {
-            id::QUIT | id::RESTART | id::LEAVE | id::NEW_SESSION => view.unlinked,
-            _ => return Vec::new(),
-        };
-        if matches!(b, id::QUIT | id::RESTART) {
-            who.extend(view.connected.into_iter().flat_map(|c| c.unlinked));
-            who.sort_unstable();
-            who.dedup();
+    fn cut_off_by(&self, b: u32) -> crate::unlinked::Unlinked {
+        let Some(view) = self.host.sessions() else { return Default::default() };
+        match b {
+            id::QUIT | id::RESTART => view.connected.into_iter().fold(view.unlinked, |u, c| u.and(c.unlinked)),
+            id::LEAVE | id::NEW_SESSION => view.unlinked,
+            _ => Default::default(),
         }
-        who
     }
 
     /// The question's lines about them: as they were at the press, for as long as they are true.
     fn cut_off_lines(&self, now_unix: u64) -> Vec<String> {
-        let asked = self.confirm.filter(|(b, until)| now_unix <= *until && !self.cut_off_by(*b).is_empty());
+        let asked = self.confirm.filter(|(b, until)| now_unix <= *until && !self.cut_off_by(*b).is_none());
         let text = asked.and(self.cut_off.as_deref()).map(crate::player_name::dress).unwrap_or_default();
         crate::sessions_page::wrapped(&text, 41)
     }
@@ -1239,7 +1268,7 @@ impl Menu {
             x.label = match c {
                 id::QUIT => "Press again to quit".into(),
                 id::RESTART => "Press again to restart".into(),
-                id::LEAVE | id::NEW_SESSION if self.cut_off_by(c).is_empty() => return,
+                id::LEAVE | id::NEW_SESSION if self.cut_off_by(c).is_none() => return,
                 id::LEAVE | id::NEW_SESSION => "Press again to leave".into(),
                 _ => "Press again to join".into(),
             };
@@ -1252,9 +1281,10 @@ impl Menu {
     }
 
     /// The dial now.
-    /// A desync stands: the dial marks Kin (crate::desync_choice).
+    /// A desync stands, or a friend wrote: the dial marks Kin (crate::desync_choice, crate::messages).
     fn standing_alert(&self) -> bool {
         self.host.desync_choice().is_some_and(|c| c.view().alert)
+            || self.host.mail().is_some_and(|m| !m.unread().is_empty())
     }
 
     pub fn dial(&self) -> DialSpec {
@@ -1578,13 +1608,25 @@ impl Menu {
             b if (id::SOUND_DOWN..=id::AGENTS).contains(&b) || crate::launch::is_runtime(b) => {
                 self.host.launch().and_then(|l| l.press(b))
             }
-            id::DEBUG | id::DISPLAY | id::SYSTEM | id::SETTINGS_BACK => {
+            id::FIND_ME | id::ASK_ROUTER
+                if self.section == Section::Settings
+                    && self.configuration == Configuration::Network
+                    && !self.leaving =>
+            {
+                let result = self.host.launch().and_then(|l| l.press(b));
+                if result.is_some() {
+                    self.router_changed = std::time::Instant::now();
+                }
+                result
+            }
+            id::DEBUG | id::DISPLAY | id::SYSTEM | id::NETWORK | id::SETTINGS_BACK => {
                 self.section = Section::Settings;
                 self.button_scroll = Pager::default();
                 self.configuration = match b {
                     id::DEBUG => Configuration::Debug,
                     id::DISPLAY => Configuration::Display,
                     id::SYSTEM => Configuration::System,
+                    id::NETWORK => Configuration::Network,
                     _ => Configuration::Sound,
                 };
                 self.message = None;
@@ -1681,9 +1723,23 @@ impl Menu {
         PanelSpec { left: false, title: None, buttons, lines: self.host.spawn_status().into_iter().collect() }
     }
 
+    /// Whether a text field of the shown page has the keyboard.
+    fn field_focused(&self) -> bool {
+        match self.section {
+            Section::People => self.open && self.people_page.focused(),
+            _ => self.sessions_shown() && self.sessions_page.focused(),
+        }
+    }
+
+    /// Every field lets go of the keyboard.
+    fn unfocus(&mut self) {
+        self.sessions_page.unfocus();
+        self.people_page.unfocus();
+    }
+
     /// Whether a text field is being typed where there is no other keyboard.
     fn typing_in_vr(&self, input: &UiInput) -> bool {
-        self.open && input.draw_rays && !input.keyboard && self.sessions_shown() && self.sessions_page.focused()
+        self.open && input.draw_rays && !input.keyboard && self.field_focused()
     }
 
     /// The language the in-game keyboard opens in: the last one used.
@@ -2073,7 +2129,7 @@ impl Ui for Menu {
         }
         // A click that met no button lets go of the keyboard; a button's press decides for itself (Self::press).
         if presses.is_empty() && !on_board && input.rays.iter().any(|r| r.clicks > 0) {
-            self.sessions_page.unfocus();
+            self.unfocus();
         }
         let previous = self.section;
         let strike = !presses.is_empty() || !points.is_empty();
@@ -2094,8 +2150,15 @@ impl Ui for Menu {
         } else if !typed.is_empty() {
             self.type_sessions(&typed);
         }
+        if !self.open || self.section != Section::People {
+            self.people_page.unfocus();
+        } else if self.people_page.focused() && !typed.is_empty() {
+            // Nothing of it in the log: it is what one player writes to another.
+            let host = &self.host;
+            self.people_page.type_keys(&typed, || host.clipboard_text());
+        }
         out.menu_open = self.open;
-        out.text = input.keyboard && self.sessions_shown() && self.sessions_page.focused();
+        out.text = input.keyboard && self.field_focused();
         if self.section == Section::MyDomain {
             for uv in points {
                 self.my_domain_hit(PageHit::Point(uv));
@@ -2129,7 +2192,7 @@ impl Ui for Menu {
                     Configuration::Debug => self.debug_symbol,
                     Configuration::Sound => pe_render::gnomon::Symbol::Voice,
                     Configuration::Display => pe_render::gnomon::Symbol::Display,
-                    Configuration::System => pe_render::gnomon::Symbol::System,
+                    Configuration::System | Configuration::Network => pe_render::gnomon::Symbol::System,
                 }),
                 Section::Leave => Some(pe_render::gnomon::Symbol::Door),
                 _ => None,
@@ -2160,7 +2223,8 @@ impl Ui for Menu {
             out.overlays.extend(outlines(&poses.theirs(input.now), &self.seen));
         }
         if let Some(k) = &mut self.board {
-            k.show(self.sessions_page.shown());
+            let people = self.section == Section::People;
+            k.show(if people { self.people_page.shown() } else { self.sessions_page.shown() });
             out.overlays.extend(k.overlays());
         }
         if input.draw_rays {
@@ -2410,6 +2474,14 @@ impl MenuHost for AppHost {
     fn gov(&self) -> Option<crate::people_page::Gov> {
         let me = crate::mydomain::installed()?.me()?;
         Some((crate::gov_desk::desk()?.table()?, me, self.in_home()))
+    }
+
+    fn mail(&self) -> Option<crate::messages::Mail> {
+        Some(crate::standing::installed()?.mail())
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        with_clipboard(|c| c.get_text()).ok()
     }
 
     fn desk(&self) -> Option<std::sync::Arc<crate::gov_desk::GovDesk>> {
@@ -2791,7 +2863,8 @@ mod tests {
             assert!(labels.len() > menu.dial().nodes.len(), "{name} must render its page and dial labels");
             for label in labels {
                 // The dense pages (Find, the inventory) have small text; the others stay readable from the wrist.
-                let large = ["Access", "Rights", "Role", "A role", "A friend", "What you may", "Who joins", "Kin"];
+                let large =
+                    ["Access", "Rights", "Role", "A role", "A friend", "Messages", "What you may", "Who joins", "Kin"];
                 let least = if large.iter().any(|l| name.starts_with(l)) { 28.0 } else { 16.0 };
                 if label.outside_box || label.text != label.shown || label.pixels < least {
                     cut.push(format!("{name}: {label:?}"));
@@ -2853,12 +2926,13 @@ mod tests {
                         joining: false,
                         entering: false,
                         behind_s: None,
-                        unlinked: Vec::new(),
+                        unlinked: Default::default(),
                         port: None,
                         line: None,
                     })
                     .collect(),
                 behind_s: None,
+                unlinked: Default::default(),
                 connect_room: false,
                 here_line: None,
                 shipped: None,
@@ -2985,6 +3059,37 @@ mod tests {
         menu.people_page.press(kim, None);
         let view = menu.people_page.view(&[], None);
         check(&menu, Some(view), "A friend", 1120, None);
+        // The messages with them: three of the longest, one of which waits, while another is being written.
+        let mail = std::env::temp_dir().join(format!("pe-menu-mail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mail);
+        let (folder, mail) = (mail.clone(), crate::messages::Mail::default());
+        mail.load(&folder);
+        let long = "We're building the bridge over the canal tonight, bring the long planks and the lamp if you still \
+            have them. If nobody is at the gate, come in by the garden.";
+        for text in [long, "On my way", long, "Two more minutes"] {
+            mail.send(MemberKey([24; 32]), text, crate::net::unix_now() - 90).unwrap();
+        }
+        menu.people_page.set_mail(Some(mail));
+        let row = |p: &mut crate::people_page::PeoplePage, label: &str| {
+            drop(p.view(&[], None));
+            p.button_of(label).unwrap_or_else(|| panic!("no {label}"))
+        };
+        menu.people_page.undrawn();
+        let view = menu.people_page.view(&[], None);
+        check(&menu, Some(view), "A friend, who was written to", 1120, None);
+        let open = row(&mut menu.people_page, "Open");
+        menu.people_page.press(open, None);
+        menu.people_page.undrawn();
+        let view = menu.people_page.view(&[], None);
+        check(&menu, Some(view), "Messages", 1120, None);
+        let field = menu.people_page.field_of().expect("the field");
+        menu.people_page.press(field, None);
+        let keys: Vec<Typed> = long.chars().map(Typed::Char).collect();
+        menu.people_page.type_keys(&keys, || None);
+        menu.people_page.undrawn();
+        let view = menu.people_page.view(&[], None);
+        check(&menu, Some(view), "Messages, writing", 1120, None);
+        let _ = std::fs::remove_dir_all(folder);
         menu.section = Section::MyDomain;
         menu.my_domain.hit(&domain, PageHit::Button(crate::mydomain::bid::TAB));
         menu.my_domain.show(&domain, None);
@@ -3000,7 +3105,7 @@ mod tests {
         let (mut menu, _, state) = in_game(Err("x".into()));
         let who = [2, 3, 4].map(|i| pe_seams::MemberKey([i; 32])).to_vec();
         state.lock().unwrap().role = Some(crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) });
-        state.lock().unwrap().unlinked = who;
+        state.lock().unwrap().unlinked = who.into();
         for b in [id::QUIT, id::LEAVE] {
             menu.press(b);
             // A page of its own each time: one that is shown already is drawn anew off this thread.
@@ -3046,6 +3151,80 @@ mod tests {
         m.press(Section::People.node());
         m.press(Section::Settings.node());
         assert_eq!(ids(&m), main, "a section change closes Debug views");
+    }
+
+    #[test]
+    fn network_controls_work_without_voice_and_keep_the_router_preference() {
+        use crate::{router::ASK, standing::FIND_ME};
+        let settings = crate::settings::Settings::in_memory();
+        let launch = crate::launch::Launch::new(crate::launch::Started {
+            settings: settings.clone(),
+            dir: None,
+            programs: Vec::new(),
+            default: None,
+            named: None,
+            agents: false,
+            access: Default::default(),
+            sound: false,
+        });
+        let host = AppHost::new(Default::default(), crate::console::Quit::new()).with_launch(launch.clone());
+        let mut m = Menu::new(Role::Opener, Box::new(host));
+        m.press(Section::Settings.node());
+        let mut page = m.page(1000);
+        let (groups, _) = m.panels(&mut page, false);
+        let network = groups.buttons.iter().find(|b| b.label == "Network").expect("Network in Configuration");
+        m.press(network.id);
+        let panel = |m: &mut Menu| {
+            let mut page = m.page(1000);
+            m.panels(&mut page, false);
+            page
+        };
+        let page = panel(&mut m);
+        assert_eq!(page.title.as_deref(), Some("Network"));
+        let [find, ask] = page.buttons.as_slice() else { panic!("two network switches") };
+        assert_eq!(find.label, "Let other players find me: on");
+        assert_eq!(ask.label, "Ask my router to open the port: on");
+        assert!(find.enabled && ask.enabled);
+        assert_eq!(page.lines, ["Router requests unavailable in this game"], "no router in this run");
+        use crate::router::State;
+        use std::time::Duration;
+        let report = |state: &State| launch.network(Some(state), Duration::ZERO);
+        assert_eq!(report(&State::Off).lines, ["Checking router status…"]);
+        assert_eq!(
+            launch.network(Some(&State::Off), Duration::from_secs(1)).lines,
+            ["Router requests unavailable in this game"]
+        );
+        let addr = "192.0.2.7:24642";
+        let open = crate::router::State::Open { at: Some(addr.parse().unwrap()), ours: true };
+        let wrapped = report(&open).panel_lines().collect::<Vec<_>>();
+        assert!(wrapped.len() > 1 && wrapped.iter().all(|line| line.chars().count() <= 41));
+        assert_eq!(wrapped.join(" "), open.line());
+        assert!(wrapped.iter().any(|line| line.contains(addr)));
+        for state in [crate::router::State::NoRouter, crate::router::State::Refused("detail".into())] {
+            assert_eq!(report(&state).lines, [state.line()]);
+        }
+        m.press(find.id);
+        assert!(!report(&open).lines.join(" ").contains(addr), "stale router report");
+        let off = panel(&mut m);
+        assert_eq!(settings.get_bool(FIND_ME), Some(false));
+        assert!(!off.buttons[1].enabled);
+        assert_eq!(off.lines[0], "Router requests are off");
+        assert!(off.lines.join(" ").contains("An open domain can still be found at your address."));
+        m.press(ask.id); // stale press while discovery is off
+        assert_eq!(settings.get_bool(ASK), Some(true));
+        m.press(find.id);
+        assert!(panel(&mut m).buttons[1].enabled);
+        m.press(ask.id);
+        assert_eq!(settings.get_bool(ASK), Some(false));
+        assert_eq!(settings.get_bool(FIND_ME), Some(true));
+        assert_eq!(panel(&mut m).buttons[1].label, "Ask my router to open the port: off");
+        assert_eq!(report(&open).lines, ["Router requests are off"]);
+        m.press(find.id);
+        m.press(find.id);
+        assert_eq!(settings.get_bool(ASK), Some(false));
+        m.press(id::SYSTEM);
+        m.press(ask.id);
+        assert_eq!(settings.get_bool(ASK), Some(false), "a press from a closed page");
     }
 
     /// Restart asks first, then ends this run for one on the other display: the display's options change, the rest of the
@@ -3269,9 +3448,13 @@ mod tests {
         browser: Arc<crate::browse::Browser>,
         settings: crate::settings::Settings,
         poses: crate::dash_pose::DashPoses,
+        mail: Option<crate::messages::Mail>,
     }
 
     impl MenuHost for Browsing {
+        fn mail(&self) -> Option<crate::messages::Mail> {
+            self.mail.clone()
+        }
         fn paste_in(&mut self, prefix: &str) -> Result<String, String> {
             self.inner.paste_in(prefix)
         }
@@ -3317,7 +3500,7 @@ mod tests {
         };
         let browser = Arc::new(crate::browse::Browser::start(dir.clone(), None).unwrap());
         let poses = crate::dash_pose::DashPoses::default();
-        let host = Browsing { inner, browser, settings: settings.clone(), poses: poses.clone() };
+        let host = Browsing { inner, browser, settings: settings.clone(), poses: poses.clone(), mail: None };
         let mut m = Menu::new(Role::Opener, Box::new(host));
         m.press(Section::Sessions.node());
         let still = || input(None, 0, false, false);
@@ -3375,6 +3558,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The in-game keyboard writes to a friend: it opens on the field, Enter sends, and it stays for the next one. Nothing
+    /// written is in the log, and leaving the page closes it.
+    #[test]
+    fn a_message_is_written_with_the_in_game_keyboard() {
+        use pe_render::keyboard::layout::Key;
+        let dir = std::env::temp_dir().join(format!("pe-menu-message-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Log::default();
+        let inner = FakeHost {
+            log: log.clone(),
+            paste: Err("x".into()),
+            now: 1_000,
+            spawns: false,
+            note: None,
+            builtins: false,
+        };
+        let browser = Arc::new(crate::browse::Browser::start(dir.clone(), None).unwrap());
+        let mail = crate::messages::Mail::default();
+        mail.load(&dir);
+        let settings = crate::settings::Settings::in_memory();
+        let host = Browsing { inner, browser, settings, poses: Default::default(), mail: Some(mail.clone()) };
+        let mut m = Menu::new(Role::Opener, Box::new(host));
+        pe_render::keyboard::make_ready(Language::English);
+        let kim = pe_seams::MemberKey([24; 32]);
+        let person = crate::friends::Person {
+            key: kim,
+            shown: "Kim".into(),
+            name: None,
+            own_name: None,
+            friend: true,
+            confidant: false,
+            added_me: true,
+            says_added: false,
+            online: None,
+        };
+        let kin = crate::friends::Kin { friends: vec![person], recent: Vec::new() };
+        // Not read again from the empty list while the test runs.
+        m.people_page.set_kin(kin, None, std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        m.press(Section::People.node());
+        let still = || input(None, 0, false, false);
+        m.frame(&still());
+        let open = m.people_page.button_of("Open").expect("their messages");
+        m.press(open);
+        m.frame(&still());
+        assert!(m.board.is_none());
+        let field = m.people_page.field_of().expect("the field");
+        m.press(field);
+        m.frame(&still());
+        m.frame(&still());
+        for key in [Key::Char('q'), Key::Char('z'), Key::Enter, Key::Char('z'), Key::Char('x')] {
+            let to = m.board.as_ref().expect("open").key_point(key).unwrap_or_else(|| panic!("no {key:?}"));
+            m.frame(&input(Some(to), 1, false, false));
+            m.frame(&still());
+        }
+        let texts = || mail.shown(&kim).list.into_iter().map(|m| m.text).collect::<Vec<_>>();
+        assert_eq!((texts(), m.people_page.shown().text.as_str()), (vec!["qz".to_string()], "zx"));
+        m.press(Section::Sessions.node());
+        m.frame(&still());
+        assert!(m.board.is_none() && !m.people_page.focused());
+        assert_eq!(texts().len(), 1);
+        let said = log.0.lock().unwrap().join("\n");
+        assert!(!["qz", "zx", "Kim"].iter().any(|w| said.contains(w)), "{said}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A menu whose address box is being typed into in VR, with its folder to delete.
     fn typing(tag: &str) -> (Menu, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("pe-menu-{tag}-{}", std::process::id()));
@@ -3389,7 +3638,7 @@ mod tests {
         };
         let browser = Arc::new(crate::browse::Browser::start(dir.clone(), None).unwrap());
         let settings = crate::settings::Settings::in_memory();
-        let host = Browsing { inner, browser, settings, poses: Default::default() };
+        let host = Browsing { inner, browser, settings, poses: Default::default(), mail: None };
         let mut m = Menu::new(Role::Opener, Box::new(host));
         pe_render::keyboard::make_ready(Language::English);
         m.press(Section::Sessions.node());
@@ -4079,7 +4328,7 @@ mod tests {
         let [c, x] = [2, 3].map(|i| pe_seams::MemberKey([i; 32]));
         let joined = crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) };
         let says = |m: &Menu, who: &[pe_seams::MemberKey]| {
-            let text = crate::player_name::dress(&crate::unlinked::warning(who).unwrap());
+            let text = crate::player_name::dress(&crate::unlinked::warning(&who.to_vec().into()).unwrap());
             [m.spec(1_000), m.page_of(Section::Leave, 1_000)].iter().all(|s| s.lines.join(" ").contains(&text))
         };
         let quiet = |m: &Menu| !m.spec(1_000).lines.iter().any(|l| l.contains("lose touch") || l.contains("connected"));
@@ -4091,11 +4340,11 @@ mod tests {
         ] {
             let (mut m, log, view) = in_game(Err("x".into()));
             view.lock().unwrap().role = role;
-            view.lock().unwrap().unlinked = vec![c];
+            view.lock().unwrap().unlinked = vec![c].into();
             assert!(quiet(&m), "nothing before the press");
             m.press(b);
             assert!(calls(&log).is_empty() && says(&m, &[c]), "{:?}", m.spec(1_000).lines);
-            view.lock().unwrap().unlinked = vec![c, x];
+            view.lock().unwrap().unlinked = vec![c, x].into();
             assert!(says(&m, &[c]), "it doesn't change while it is read");
             m.press(b);
             assert_eq!(calls(&log), [goes], "the second press goes");
@@ -4103,11 +4352,11 @@ mod tests {
         // Once everybody is connected the line goes, and Leave needs no second press.
         let (mut m, log, view) = in_game(Err("x".into()));
         view.lock().unwrap().role = Some(joined);
-        view.lock().unwrap().unlinked = vec![c];
+        view.lock().unwrap().unlinked = vec![c].into();
         m.press(id::LEAVE);
         let label = |m: &Menu| m.spec(1_000).buttons[0].label.clone();
         assert_eq!(label(&m), "Press again to leave");
-        view.lock().unwrap().unlinked.clear();
+        view.lock().unwrap().unlinked = Default::default();
         assert!(quiet(&m) && label(&m) == LEAVE_DOMAIN, "{:?}", m.spec(1_000));
         m.press(id::LEAVE);
         assert_eq!(calls(&log), ["relaunch NewSession"]);
@@ -4137,14 +4386,14 @@ mod tests {
             joining: false,
             entering: false,
             behind_s: None,
-            unlinked: vec![c],
+            unlinked: vec![c].into(),
             port: None,
             line: None,
         }];
         m.press(id::QUIT);
-        let text = crate::player_name::dress(&crate::unlinked::warning(&[c]).unwrap());
+        let text = crate::player_name::dress(&crate::unlinked::warning(&vec![c].into()).unwrap());
         assert!(m.spec(1_000).lines.join(" ").contains(&text), "{:?}", m.spec(1_000).lines);
-        assert_eq!(m.cut_off_by(id::RESTART), [c], "and so does Restart");
+        assert_eq!(m.cut_off_by(id::RESTART).who, [c], "and so does Restart");
         m.press(id::LEAVE);
         assert_eq!(calls(&log), ["relaunch NewSession"], "it stays in that one");
     }

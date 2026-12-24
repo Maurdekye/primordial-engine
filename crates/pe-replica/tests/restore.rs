@@ -5924,8 +5924,10 @@ fn a_change_above_a_threaded_job_s_feed_is_the_job_s_own_not_a_follow_up() {
     live.advance(Frame(present), &mut s);
     let (_, followup) = live.rerun_reads().expect("the job still runs");
     assert_eq!(followup, None, "the push at 402, above the feed, is the job's own");
-    while (live.reruns().swaps == 0 || live.rerun_reads().is_some()) && present < 3_000 {
-        present += 2;
+    // At 3,000 the present waits for the job: on a loaded PC the job is slower than these frames go by.
+    let give_up = Instant::now() + Duration::from_secs(120);
+    while (live.reruns().swaps == 0 || live.rerun_reads().is_some()) && Instant::now() < give_up {
+        present = (present + 2).min(3_000);
         live.advance(Frame(present), &mut s);
         std::thread::sleep(Duration::from_millis(1));
     }

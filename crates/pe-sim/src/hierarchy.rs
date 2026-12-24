@@ -128,6 +128,14 @@ impl SimStore {
         self.node(id).parent.some()
     }
 
+    /// [`SimStore::parent`] of each of `ids` (rising), in one pass. Nothing is noted as read: for trusted code that asks for
+    /// many.
+    pub fn parents(&self, ids: &[ObjectId]) -> Vec<Option<ObjectId>> {
+        let mut nodes = self.columns.get(&ComponentId::NODE).map(|col| col.rows.iter());
+        let mut parent = |id: ObjectId| bytemuck::from_bytes::<Node>(nodes.as_mut()?.seek(id)?).parent.some();
+        ids.iter().map(|&id| parent(id)).collect()
+    }
+
     /// `id`'s place among `parent`'s children, or `None` if it isn't one. A place lookup, not a walk of the child
     /// list: only `id`'s own `Node` row is noted as read (the single-pass merge's ruling A detaches what a walk
     /// reached, and an index decides no verdict; @design-reviewer).

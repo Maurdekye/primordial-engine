@@ -421,6 +421,8 @@ pub fn read(api: &dyn WorldApi, c: &Caller, target: ObjectId, types: &Types) -> 
     let id = pe_seams::world_api::ObjectId::from(target).to_string();
     let q = Query {
         select: Some(Selector::Id(ObjRef(id.clone()))),
+        // The panel shows every component the object has, whether it is on or not.
+        include_disabled: true,
         fields: Some(vec!["*".into()]),
         limit: Some(1),
         ..Default::default()

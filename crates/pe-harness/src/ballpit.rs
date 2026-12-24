@@ -342,9 +342,6 @@ impl BallPitRun {
         replica(self.genesis.clone(), self.replay_as)
             .map(|r| s2replay::replay_frames(r, &s2replay::reference(&logs), &frames, |r, f, s| r.root_at(f, s)))
             .unwrap_or_default()
-            .into_iter()
-            .map(|((_, f), h)| (f, h))
-            .collect()
     }
 
     /// The newest frame every member published a view of, with each member's newest view of it.

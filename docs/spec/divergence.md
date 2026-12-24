@@ -544,7 +544,10 @@ the replay evidence, section 6), then decides, in this order:
    script. A gone module takes no world: the world it would take names the same module [C].
 2. **A late action this machine couldn't apply** (its replica reports it: `RerunStatus::unapplied_from`, a lost change, and
    a module that was gone and has since arrived counts too [C]): a failed self-check. It takes the
-   desynced peers' world at any `n`, with no prompt. Such a machine also serves no state at or above that frame, so
+   desynced peers' world at any `n`, with no prompt, and if none of them gives one, that of any other present member that
+   isn't in step with it nor only joining. Two that lack the same action can be out of step with each other, while their
+   pairs with the member who is whole only read "catching up"; asking the desynced alone, the two asked each other for
+   good [V `two_that_lack_the_same_action_ask_whoever_is_whole`]. Such a machine also serves no state at or above that frame, so
    nobody takes a world lacking it [C, condition 3]; an ask with a lower bound below it is served a state below it
    (`hold_at` passes over the rest).
    While a machine checks itself (step 1, or its physics self-test), an ask for a state above the last frame in step is
@@ -822,8 +825,14 @@ member's world, instead of fetching the history of everyone since and running it
   for it (`Agreement::hold_fetch`): the player who was away has a thin upload, and the members that merge need it.
   - *Fresh* means nearer the end: a row counts for 30 s after its (still to come, still to go) last reached a new low. The low
     starts again when the chain's end grows or the re-run starts again.
-  - *The limit* is set when the hold begins: as long as the span lacked, at least 30 s. A re-base or a low that starts again
-    never moves it.
+  - *The limit* is set when the hold begins: as long as the span from the missing action to the present, at least 30 s and at
+    most 10 minutes (`MOST_BELIEVED`). The others re-run that whole span, and so would the joiner with the history, so
+    waiting costs no more than doing it alone. A re-base or a low that starts again never moves it.
+  - *Whoever reports nothing* for a chain held for 30 s is asked for its world too, once, and the hold goes on
+    [@engine-architect]: it may have had the work all along, or have finished more than a minute ago, when its report ended.
+    Without this one slow member, or one false report, kept the joiner waiting up to the limit though another had the work.
+    It may answer "not yet" for 30 s, so if somebody finishes while only such members are asked, that take ends at once, and the
+    next asks the finished one first and them after it.
   - *A fetch for another member's action* that moves the base below the held action ends the hold: the joiner then has the old
     state, and asks for the chain as anyone does.
 - **The take.** Members that say `Done` are asked, those with every held chain first, in one round each 10 s. The bound is the settled frame with the
@@ -839,6 +848,11 @@ member's world, instead of fetching the history of everyone since and running it
 - **The last round.** At the limit, or with no fresh row, every present member is asked once for such a world: one that had
   the work all along never reported it. If none has it, the history is fetched as before. With no frame to ask at just
   then, the round waits for one, up to 10 s.
+  **While somebody is still at work on it,** a round that failed is followed by another, ten seconds later, and not by the
+  history, up to the same limit. A member at work receives or re-runs, or has just finished, perhaps while the round was
+  out, and its row said something new in the last 30 s, even if it came no nearer its end: after a long absence, one re-run often follows another, each from further back. The
+  history they merge can lie further back than anybody keeps one, and then the joiner was out of sync for a minute though a
+  world with the work was about to come.
 - **A kick the joiner only hears of.** The joiner hasn't the entry, so its world still counts the kicked player. A report's
   membership entries, each checked against its author's signature, hold it back: from the lowest one's stamp up it signs
   nothing and serves nothing (`Replica::hold_members_from`), whether or not the kick will count. It works out itself whom
@@ -849,8 +863,8 @@ member's world, instead of fetching the history of everyone since and running it
   - *Anyone can make up a player, and a kick by it* [@design-reviewer]. So an entry counts only where the joiner needs a
     report to know of it: stamped below its base, or on a chain it holds back. Who was there before the entry's frame goes
     by none, so a made-up one never keeps anybody from joining (`Holds::settle_members`).
-  - *Nobody else vouches for it:* then it counts for the span from the entry to the base, at least 30 s and at most
-    10 minutes, once for each reporter and never again while that one is present. The price: a later honest kick that only
+  - *Nobody else vouches for it:* then it counts for the span from the entry to the present, at least 30 s and at most
+    10 minutes, as long as its chain would be held, once for each reporter and never again while that one is present. The price: a later honest kick that only
     this reporter tells of doesn't count, and if the joiner signs over it, the repair puts that right. Vouched for means (`Agreement::vouched`): its author, a present
     member, announced it, or a present member's receipts reach it that isn't the only one to report it.
   - Only what each member's newest report names is kept, and a member's reports are read four times a second at most.
@@ -2461,7 +2475,7 @@ impl Diverge {
                    now: HostTime, clock: &dyn FrameClock) -> Result<(), Fault>;
     pub fn actions(&mut self) -> Vec<Action>;         // RunSelfTest, TakeWorld { from, at_least }, WriteBundle
     pub fn self_test_done(&mut self, failed: bool, now: HostTime);
-    pub fn world_taken(&mut self, ok: bool, now: HostTime);
+    pub fn world_taken(&mut self, from: Option<MemberKey>, now: HostTime);
     pub fn history_given_up(&mut self, low: Frame);   // no member had it to give: a failed self-check (4.3)
     pub fn take_world(&mut self, peer: MemberKey, now: HostTime) -> bool;   // a player's choice (4.3)
     pub fn evidence_makings(&mut self, b: &FaultBundle, replica: &mut dyn Replica, source: &dyn EntrySource,

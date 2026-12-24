@@ -50,7 +50,7 @@ pub(crate) fn marks_off(store: &SimStore, id: ObjectId) -> bool {
 }
 
 /// Whether component `c` of `id` is off by itself, whatever its object is.
-fn alone_off(store: &SimStore, id: ObjectId, c: ComponentId) -> bool {
+pub fn alone_off(store: &SimStore, id: ObjectId, c: ComponentId) -> bool {
     match c {
         ids::RENDERER => store.get::<Renderer>(id).is_some_and(|r| r.active == 0),
         ids::COLLIDER => store.get::<Collider>(id).is_some_and(|r| r.active == 0),

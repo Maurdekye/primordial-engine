@@ -435,6 +435,11 @@ impl Store {
         &self.friends
     }
 
+    /// The folder its file is in.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Why the list is empty and can't be changed, if its file couldn't be read.
     pub fn unreadable(&self) -> Option<&str> {
         self.unreadable.as_deref()
