@@ -14,7 +14,7 @@ use pe_core::ObjectId;
 use pe_seams::Reason;
 use pe_sim::{ComponentDesc, FieldKind, Registry};
 
-use crate::components::BlobRef;
+use crate::components::{BlobRef, BuiltinMesh};
 use crate::edit::{Op, Transaction};
 use crate::world::World;
 
@@ -35,9 +35,10 @@ pub const MAX_CARRIED_BYTES: usize = 960 * 1024;
 pub const MAX_INLINE_COUNT: usize = MAX_INLINE_BYTES + MAX_CARRIED_BYTES / (MAX_INLINE_BLOB + 1);
 
 /// Whether a reference is of the inline class (3.4): 1 to [`MAX_INLINE_BLOB`] bytes long. "None" and the empty
-/// blob are not: every machine has the empty blob's bytes (@engine-architect).
+/// blob are not: every machine has the empty blob's bytes (@engine-architect). Nor is a built-in mesh, for the same
+/// reason ([`BuiltinMesh`]).
 pub fn is_inline(r: &BlobRef) -> bool {
-    (1..=MAX_INLINE_BLOB as u64).contains(&r.len)
+    (1..=MAX_INLINE_BLOB as u64).contains(&r.len) && BuiltinMesh::named(r).is_none()
 }
 
 /// Whether a reference's bytes travel inside the entry that introduces it, and in a state import (3.4): an
@@ -45,6 +46,27 @@ pub fn is_inline(r: &BlobRef) -> bool {
 /// [`MAX_CARRIED_BLOB`]. A larger simulation blob, or a display blob over 256 bytes, travels by reference only.
 pub fn is_carried(r: &BlobRef, sim: bool) -> bool {
     is_inline(r) || (sim && (MAX_INLINE_BLOB as u64 + 1..=MAX_CARRIED_BLOB as u64).contains(&r.len))
+}
+
+/// A blob a row names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub r: BlobRef,
+    /// A `SimBlobRef` field holds it.
+    pub sim: bool,
+    /// It is a file's manifest ([`crate::file::takes_files`]).
+    pub file: bool,
+}
+
+/// [`row_blobs`] less the empty references, each with whether it is a file's manifest.
+pub fn named(desc: &ComponentDesc, row: &[u8]) -> Vec<Named> {
+    let mut out = Vec::new();
+    for f in desc.fields().iter().filter(|f| matches!(f.kind, FieldKind::BlobRef | FieldKind::SimBlobRef)) {
+        let (sim, file) = (f.kind == FieldKind::SimBlobRef, crate::file::takes_files(f));
+        let each = (0..f.count as usize).filter_map(|k| blob_at(row, f.offset as usize + k * 40));
+        out.extend(each.filter(|r| !r.is_none()).map(|r| Named { r, sim, file }));
+    }
+    out
 }
 
 /// The blob references in a row of `desc`, in field order: every element of every `BlobRef` and `SimBlobRef` field,
@@ -62,14 +84,15 @@ pub fn row_blobs(desc: &ComponentDesc, row: &[u8]) -> Option<Vec<(BlobRef, bool)
     Some(out)
 }
 
-/// The source archives (logic.md 4.1a) the modules table names: each asset's current row's, and each pending
-/// commit's that is not voided. They travel in a state import that carries the modules table, whatever their size,
+/// The source archives (logic.md 4.1a) the modules table names: each asset's current row's or idle entry's, and each
+/// pending commit's that is not voided. They travel in a state import that carries the modules table, whatever their size,
 /// so a joiner can build every version itself (D11), the active ones and the ones it may vote on. A voided commit's
 /// archive is not needed: it never activates.
 pub(crate) fn archive_refs(w: &World) -> BTreeSet<BlobRef> {
     let current = w.modules.values().map(|m| m.source);
     let pending = w.pending.values().filter(|p| p.void.is_none()).map(|p| p.source);
-    current.chain(pending).filter(|r| !r.is_none()).collect()
+    let idle = w.idle.values().map(|i| i.source);
+    current.chain(idle).chain(pending).filter(|r| !r.is_none()).collect()
 }
 
 /// The references the state holds for these objects whose bytes travel with it ([`is_carried`]), and for every

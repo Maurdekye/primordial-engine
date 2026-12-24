@@ -60,7 +60,11 @@ pub mod table {
     pub const FEED: u8 = 10;
     /// Pinned cycle breaks (logic.md 3.5).
     pub const CYCLE_PINS: u8 = 11;
-    pub const COUNT: usize = 12;
+    /// The agreed table of roles (pe-seams' `GovTable::rows`): [`GOVERNANCE`] has the rights it gives each member.
+    pub const ROLES: u8 = 12;
+    /// How much guests have made (7.8a).
+    pub const GUESTS: u8 = 13;
+    pub const COUNT: usize = 14;
 }
 
 /// One table: its entries as (key bytes, value bytes), in key order.
@@ -105,6 +109,10 @@ pub const TABLE_SIDES: [TableSide; table::COUNT] = [
     // FEED: object ‖ component ‖ field ‖ member.
     TableSide::Object(key_object),
     // CYCLE_PINS: script asset ‖ component ‖ system and field names.
+    TableSide::NoObject,
+    // ROLES: a player, or the roles and the matrix.
+    TableSide::NoObject,
+    // GUESTS: a maker, or a cube. Whatever takes over objects settles it (`World::settle_guests`).
     TableSide::NoObject,
 ];
 
@@ -578,7 +586,7 @@ pub(crate) fn field_of_byte(b: u8) -> Option<(FieldKind, Option<pe_sim::ColorSpa
 }
 
 /// A component description's bytes (6.6): `lp(name) ‖ row size ‖ field count ‖ per field, in offset order: lp(name)
-/// ‖ kind byte ([`field_byte`]) ‖ offset ‖ count ‖ lp(unit)`. pe-sim keeps fields sorted by offset.
+/// ‖ kind byte ([`field_byte`]) ‖ offset ‖ count ‖ lp(note)`, the note a link's type or another field's unit. pe-sim keeps fields sorted by offset.
 pub(crate) fn desc_bytes(d: &ComponentDesc) -> Vec<u8> {
     let mut b = Vec::new();
     lp(&mut b, d.name().as_bytes());
@@ -589,7 +597,7 @@ pub(crate) fn desc_bytes(d: &ComponentDesc) -> Vec<u8> {
         b.push(field_byte(f));
         b.extend_from_slice(&f.offset.to_le_bytes());
         b.extend_from_slice(&f.count.to_le_bytes());
-        lp(&mut b, f.unit.as_bytes());
+        lp(&mut b, f.note().as_bytes());
     }
     b
 }
@@ -905,6 +913,9 @@ impl World {
         }
         b.push(u8::from(self.blob_shapes));
         b.push(self.player_kind as u8);
+        if self.steps_before != 0 {
+            b.extend_from_slice(&self.steps_before.to_le_bytes());
+        }
         b
     }
 
@@ -947,11 +958,16 @@ impl World {
                 }
             }
             table::MODULES => {
-                // Each asset's current row and pending commit, in asset order (logic.md 6.2a).
-                let assets: std::collections::BTreeSet<_> = self.modules.keys().chain(self.pending.keys()).collect();
+                // Each asset's current row or idle entry and its pending commit, in asset order (logic.md 6.2a, 6.2c).
+                let assets: std::collections::BTreeSet<_> =
+                    self.modules.keys().chain(self.idle.keys()).chain(self.pending.keys()).collect();
                 for a in assets {
-                    let v = crate::script::modules_value(self.modules.get(a), self.pending.get(a));
-                    e.push((a.to_vec(), v));
+                    let v = crate::script::TableValue {
+                        current: self.modules.get(a),
+                        idle: self.idle.get(a),
+                        pending: self.pending.get(a),
+                    };
+                    e.push((a.to_vec(), crate::script::modules_value(v)));
                 }
             }
             table::GOVERNANCE => {
@@ -959,6 +975,7 @@ impl World {
                     e.push((k.0.to_vec(), p.to_le_bytes().to_vec()));
                 }
             }
+            table::ROLES => e = self.gov.rows(),
             table::CLAIMS | table::COOLDOWNS | table::TOMBSTONES | table::HAND_PACKS | table::FEED => {
                 e = self.object_tables().rows(index);
             }
@@ -976,6 +993,7 @@ impl World {
             table::LINES => e = self.branch.entries(),
             table::FIELD_MODES => e = self.per_player.mode_entries(),
             table::CYCLE_PINS => e = crate::cycle_pins::entries(&self.cycle_pins),
+            table::GUESTS => e = self.guests.entries(),
             _ => {}
         }
         e.sort();
@@ -1598,6 +1616,8 @@ fn table_read(index: u8, key: &[u8]) -> Option<Read> {
         table::REGISTRY => Read::Registry(comp(key)?),
         table::MODULES => Read::Module(k32(key)?),
         table::GOVERNANCE => Read::Member(member(key)?),
+        table::ROLES if key == pe_seams::RULES_KEY => Read::Roles,
+        table::ROLES => Read::Member(member(key)?),
         table::PUSH_WINDOWS => Read::Push(member(key)?),
         table::CLAIMS => Read::Claim(id(key)?),
         table::TOMBSTONES => Read::Exists(id(key)?),

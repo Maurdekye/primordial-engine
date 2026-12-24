@@ -99,7 +99,7 @@ fn applied(o: &Outcome) {
 /// A static floor (1) and a ball 1 m above it (`BALL`), with an editor (key 0).
 fn floor_and_ball() -> World {
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys().key(0), perm::EDIT);
+    w.set_member(keys().key(0), perm::EDITOR);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
     w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
@@ -416,7 +416,7 @@ fn without_a_runner_a_pending_commit_does_not_stop_the_replica_until_it_activate
     let keys = keys();
     let (mut author, mut voter) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let mut s = Source::default();
     s.add(commit_activating(&mut author, 3, 9));
     s.add(commit(&mut author, 5));
@@ -657,8 +657,8 @@ fn rows_of(w: &World) -> Vec<ScriptRow> {
         module: m.author_module,
         version: m.v(),
         components: m.components.clone(),
-        born: m.born,
-        activated: m.activate_at,
+        born: Frame(m.born),
+        activated: Frame(m.changed),
     };
     w.modules().iter().map(row).collect()
 }
@@ -748,7 +748,7 @@ fn predicted_entries(decide: impl FnOnce(&mut EntryBuilder) -> SignedEntry) -> (
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let tag_row = || Row { component: tag(), instance: 0, bytes: vec![] };
     let mut s = Source::default();
     s.add(commit(&mut a, 5));
@@ -891,7 +891,7 @@ fn a_final_cut_under_the_author_s_first_prediction_keeps_the_held_state() {
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let tag_row = || Row { component: tag(), instance: 0, bytes: vec![] };
     let late = edit(&mut b, 10, vec![]);
     let attest = edit(&mut b, 60, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
@@ -1119,7 +1119,7 @@ fn a_re_step_for_a_cut_s_root_never_predicts() {
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = scripted();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let first = world.modules()[&asset()].version;
     let (theirs, mine) = (commit_second(&mut b, 3, first), commit_second(&mut a, 5, first));
     let mut s = Source::default();
@@ -1146,7 +1146,7 @@ fn rollbacks_while_a_prediction_stands_keep_it_and_the_roots_agree() {
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let push = |b: &mut EntryBuilder, at: u64| {
         let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.2, 0.0], at: None };
         b.next(Class::Input, Frame(at), Bytes::from(input.encode()))
@@ -1193,7 +1193,7 @@ fn a_prediction_that_reaches_d_steps_again_with_the_old_code_throughout() {
     let keys = keys();
     let mut a = EntryBuilder::new(&keys, 0);
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let mut s = Source::default();
     s.add(commit(&mut a, 5));
     s.add(edit(&mut a, 6, tag_ball()));
@@ -1262,8 +1262,8 @@ fn a_late_leave_before_c_does_not_end_the_prediction() {
     let keys = TestKeys::new(5, 3);
     let [mut a, mut b, mut c] = [0, 1, 2].map(|i| EntryBuilder::new(&keys, i));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
-    world.set_member(keys.key(2), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
+    world.set_member(keys.key(2), perm::EDITOR);
     let mine = [commit(&mut a, 5), edit(&mut a, 6, tag_ball()), edit(&mut a, 13, tag_ball())];
     let leave = b.next(Class::Protocol, Frame(3), Bytes::from_static(pe_seams::LEAVE));
     let attest = edit(&mut c, 12, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
@@ -1389,7 +1389,7 @@ fn an_off_loop_copy_of_the_author_s_replica_never_predicts_its_commit() {
     let keys = keys();
     let mut a = EntryBuilder::new(&keys, 0);
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let mine = [commit(&mut a, 5), edit(&mut a, 6, tag_ball())];
     let (mut s, mut ps) = (Source::default(), Source::default());
     for e in &mine {
@@ -1881,7 +1881,7 @@ mod lamp {
             let line = LineId(Hash([1; 32]));
             let mut world = pe_world::preset::plane_on(line, 1, BlobStore::default(), Pos::ORIGIN);
             let keys = keys();
-            world.set_member(keys.key(0), perm::EDIT);
+            world.set_member(keys.key(0), perm::EDITOR);
             world.create(oid(BALL), None, MemberKey([1; 32]), GENESIS).unwrap();
             world.insert(oid(BALL), Transform::at(pos(0.0, 1.0, 0.0))).unwrap();
             world.insert(oid(BALL), Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() }).unwrap();
@@ -2064,9 +2064,9 @@ mod lamp {
             let keys = TestKeys::new(5, 4);
             let [mut a, mut b] = [0, 1].map(|i| EntryBuilder::new(&keys, i));
             let mut w = floor_and_ball();
-            w.set_member(keys.key(0), perm::EDIT | perm::ADMIN);
-            w.set_member(keys.key(1), perm::EDIT);
-            w.set_member(keys.key(2), perm::EDIT);
+            w.set_member(keys.key(0), perm::EDITOR | perm::ADMIN);
+            w.set_member(keys.key(1), perm::EDITOR);
+            w.set_member(keys.key(2), perm::EDITOR);
             let mut components = vec![tag_desc(&v())];
             components.extend(d.components.iter().cloned());
             let commit = tx(vec![
@@ -2091,7 +2091,7 @@ mod lamp {
                 applied(&w.apply_edit(Frame(0), &edit(&mut a, 0, ops)).0);
             }
             // The key with the job leaves at 20; another joins at 10.
-            let admit = pe_seams::Admit::new(keys.key(3), perm::EDIT);
+            let admit = pe_seams::Admit::new(keys.key(3), perm::EDITOR);
             let admit = a.next(Class::Protocol, Frame(10), admit.encode());
             let leave = b.next(Class::Protocol, Frame(20), Bytes::from_static(pe_seams::LEAVE));
             let read = |r: &ReplicaImpl<PeWorld>| {
@@ -2436,7 +2436,7 @@ mod lamp {
             let keys = keys();
             let (module, descs) = parts();
             let mut world = floor_and_ball();
-            world.set_member(keys.key(1), perm::EDIT);
+            world.set_member(keys.key(1), perm::EDITOR);
             for (k, &n) in LAMPS.iter().enumerate() {
                 world.create(oid(n), None, MemberKey([1; 32]), GENESIS).expect("a lamp");
                 world.insert(oid(n), Transform::at(pos(k as f64, 2.0, 0.0))).expect("its transform");
@@ -2654,8 +2654,8 @@ fn measure_the_author_s_cost_while_it_predicts() {
     let keys = keys();
     let mut a = EntryBuilder::new(&keys, 0);
     let mut world = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, balls);
-    world.set_member(keys.key(0), perm::EDIT);
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(0), perm::EDITOR);
+    world.set_member(keys.key(1), perm::EDITOR);
     let ball = pe_world::preset::find(&world, "Ball 0").expect("a ball");
     let tag_row = Row { component: tag(), instance: 0, bytes: vec![] };
     let mine = [commit(&mut a, 5), edit(&mut a, 6, vec![Op::SetRow { id: Target::Existing(ball), row: tag_row }])];
@@ -2704,7 +2704,7 @@ fn under_a_prediction_the_author_s_check_compares_with_the_old_code_s_history() 
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let push = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.2, 0.0], at: None };
     let mine =
         [commit(&mut a, 5), edit(&mut a, 6, tag_ball()), a.next(Class::Input, Frame(20), Bytes::from(push.encode()))];
@@ -2745,7 +2745,7 @@ fn a_scripted_world_s_re_steps_take_no_roots() {
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let mut s = Source::default();
     s.add(commit(&mut a, 5));
     s.add(edit(&mut a, 6, tag_ball()));
@@ -2777,7 +2777,7 @@ fn a_script_activated_after_a_cut_a_replay_left_to_its_vote_reads_that_cut_s_row
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
     let late = [
         b.next(Class::Input, Frame(20), Bytes::from(input.encode())),
@@ -2979,7 +2979,7 @@ fn a_script_added_to_a_line_rooting_only_signature_frames_reads_the_last_cut_s_r
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
     let mut s = Source::default();
     s.add(b.next(Class::Input, Frame(20), Bytes::from(input.encode())));
@@ -3095,9 +3095,9 @@ fn a_script_added_within_a_re_run_reads_the_last_cut_s_rows() {
     let keys = TestKeys::new(5, 3);
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let mut c = EntryBuilder::new(&keys, 2);
-    world.set_member(keys.key(2), perm::EDIT);
+    world.set_member(keys.key(2), perm::EDITOR);
     let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
     let push = c.next(Class::Input, Frame(20), Bytes::from(input.encode()));
     let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
@@ -3157,7 +3157,7 @@ fn a_body_that_came_and_went_in_a_re_run_leaves_no_row() {
     world.create(thing, None, MemberKey([1; 32]), GENESIS).expect("an object");
     world.insert(thing, Transform::at(pos(4.0, 3.0, 4.0))).expect("its place");
     let keys = TestKeys::new(5, 2);
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let (mut a, mut late) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
     let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
@@ -4333,7 +4333,7 @@ fn a_re_run_from_a_stale_grid_frame_base_writes_its_rows_before_a_script_reads_t
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
     let push = b.next(Class::Input, Frame(30), Bytes::from(input.encode()));
     let late = [

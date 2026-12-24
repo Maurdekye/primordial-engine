@@ -71,6 +71,8 @@ pub struct Ports {
     pub builds: Option<Arc<dyn Builds>>,
     /// The capture port (api.md 8): pe-app's renderer, without which `view_capture` answers `capture_unavailable`.
     pub captures: Option<Arc<dyn pe_api::capture::Captures>>,
+    /// The menu's side of the agreed table of roles.
+    pub gov: Arc<crate::gov_desk::GovDesk>,
 }
 
 impl Ports {
@@ -80,7 +82,8 @@ impl Ports {
         let queue = Arc::new(EditQueue::new(QUEUE, wake));
         let log = Arc::new(ChangeLog::new());
         queue.track_into(log.clone());
-        Ports { shared: Arc::new(ApiShared::new(genesis, facts)), queue, log, builds: None, captures: None }
+        let shared = Arc::new(ApiShared::new(genesis, facts));
+        Ports { shared, queue, log, builds: None, captures: None, gov: Arc::default() }
     }
 
     /// The words pe-api answers with once the session's ports are closed.
@@ -212,6 +215,11 @@ impl ApiShared {
         let wait = self.fresh.wait_timeout_while(g, timeout, |g| g.published <= seen);
         let (g, _) = wait.unwrap_or_else(|e| e.into_inner());
         (g.published, g.latest.clone())
+    }
+
+    /// The newest snapshot, which a query reads.
+    pub fn latest(&self) -> Arc<WorldSnapshot> {
+        self.lock().latest.clone()
     }
 
     /// The replica's world at `Cv`, as `final_()` reads it: the build thread's final state.
@@ -368,7 +376,7 @@ pub struct ApiWorld(pub Arc<ApiShared>);
 
 impl WorldSource for ApiWorld {
     fn latest(&self) -> Arc<WorldSnapshot> {
-        self.0.lock().latest.clone()
+        self.0.latest()
     }
 
     fn order_inputs(&self) -> Arc<pe_seams::replica::OrderInputs> {

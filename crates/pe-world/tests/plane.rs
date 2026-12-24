@@ -44,7 +44,7 @@ fn session(preset: Preset) -> Session {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: vec![(keys.key(0), perm::ADMIN | perm::EDIT), (keys.key(1), perm::EDIT)],
+        members: vec![(keys.key(0), perm::ADMIN | perm::EDITOR), (keys.key(1), perm::EDITOR)],
     }
 }
 
@@ -307,7 +307,7 @@ fn a_copy_of_a_template_is_live_and_starts_at_rest_the_template_stays_inert() {
 /// `Templates` under the shelf, holding one.
 fn folders() -> World {
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys().key(0), perm::EDIT);
+    w.set_member(keys().key(0), perm::EDITOR);
     let owner = MemberKey([1; 32]);
     let add = |w: &mut World, id: u128, parent: Option<u128>, name: &str, body: bool| {
         w.create(oid(id), parent.map(oid), owner, GENESIS).expect("created");

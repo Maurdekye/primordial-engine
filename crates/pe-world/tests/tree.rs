@@ -172,7 +172,7 @@ fn the_root_covers_rows_tables_config_and_physics() {
     w.insert(ball, Body { friction: 0.7, ..*base.store().get::<Body>(ball).unwrap() }).unwrap();
     changes.push(("another row", w));
     let mut w = base.clone();
-    w.set_member(MemberKey([3; 32]), perm::EDIT);
+    w.set_member(MemberKey([3; 32]), perm::EDITOR);
     changes.push(("governance", w));
     let mut w = base.clone();
     let claim = Claim { hand: ObjectId::NONE, member: MemberKey([3; 32]), since: Frame(0), until: Frame(30) };
@@ -237,13 +237,15 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 /// plane's (five kinds has no `Access` row), and when the config gained item 9, the player kind (6.6), which
 /// moves every root, and when the plane began to build meshes and hulls (item 8), which moves the plane's, and when the
 /// registry gained `File`, `Playback`, `Picture` and `Playlist` (3.2), which moves every root, and when the
-/// deleted objects, field modes and published values got a leaf for each object (6.2), which moves every root; the root,
-/// and the root with nothing given (no leaves, no rows), are still the same bytes.
+/// deleted objects, field modes and published values got a leaf for each object (6.2), which moves every root, and when
+/// the engine's links to files said what they take (3.6a), and when the table of roles (5.4, table 12) and the guests' counts
+/// (7.8a, table 13) came, which moves every root; the root, and the root with nothing given (no leaves, no rows), are still
+/// the same bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     let mut pit = ball_pit(9, BlobStore::default(), Pos::ORIGIN);
     let ball = find(&pit, "Ball 0").unwrap();
-    pit.set_member(MemberKey([3; 32]), perm::EDIT);
+    pit.set_member(MemberKey([3; 32]), perm::EDITOR);
     let claim = Claim { hand: ObjectId::NONE, member: MemberKey([3; 32]), since: Frame(0), until: Frame(30) };
     pit.set_claim(ball, claim).unwrap();
     let five = pe_world::test_util::five_kinds();
@@ -251,9 +253,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     // All of them at once, so a change that moves them shows every new value.
     let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "599b92f5cce2c98a3b2d05f9550aa7558ababe198cdeb4d4fe624a4588cdf4ce"),
-        ("five kinds", &five, "dcd45281b7cf07d485cef32bc639256dee9f5751bc4016f7976262e271e56025"),
-        ("plane", &plane, "03b438f3089943cd13622287805e59e460f4a3e62f59732df7e5d0244ed78485"),
+        ("ball pit", &pit, "aeff7657724a48594e3cd769589f437194f39028517969aa4700da466e7163a2"),
+        ("five kinds", &five, "6049be05187da9bb0363064d8188640d4ae782a28e18eef447c06527f4c6a4ea"),
+        ("plane", &plane, "6277a69316aad53cae01e7489cc13fdd80c95b1935cf776c920386c75a29a1a3"),
     ] {
         let root = w.root_hash(D).to_string();
         if root != pinned {
@@ -328,7 +330,7 @@ fn the_cached_root_equals_the_root_from_scratch() {
     let keys = TestKeys::new(1, 1);
     let mut author = EntryBuilder::new(&keys, 0);
     let mut cached = pe_world::preset::ball_pit_with(9, BlobStore::default(), Pos::ORIGIN, 60);
-    cached.set_member(keys.key(0), perm::EDIT);
+    cached.set_member(keys.key(0), perm::EDITOR);
     let mut scratch = cached.clone();
     let mut edit = |ops: Vec<Op>| {
         let t = Transaction {

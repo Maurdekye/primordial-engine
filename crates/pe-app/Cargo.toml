@@ -20,13 +20,16 @@ sha2 = { version = "0.10", optional = true }
 
 # Where the player's Documents folder is (src/folders.rs), and Steam's, from the registry (src/player_name.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell"] }
 
 # WS-app, @engine-architect owns this crate and its manifest (docs/spec/app.md 5 lists what it needs from each crate).
 [dependencies]
 # The menu's copy and paste (friend-test S3, ruling (b)): the system clipboard, text only; Wayland
 # through the data-control protocol (KDE Plasma has it), X11 otherwise. A file is always written too.
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
+# PCP's nonce (src/router.rs), and the head of a router's web answers (src/router/wire.rs).
+blake3.workspace = true
+httparse = { version = "1.10", default-features = false }
 # Poses for the frame-rate label (crate::fps) and the Steam Audio trial: pe-render's own version.
 glam = "0.33"
 pe-seams = { path = "../pe-seams", features = ["world-api"] }

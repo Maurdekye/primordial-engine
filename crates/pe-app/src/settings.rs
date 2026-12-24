@@ -92,6 +92,10 @@ const KEYS: &[(&str, Kind)] = &[
     (crate::launch::RUNTIME, Kind::Text),
     // The player opened the menu in the window once, so it no longer says how.
     (crate::launch::MENU_KNOWN, Kind::Bool(false)),
+    // "Let other players find me": the standing connections to friends (crate::standing).
+    (crate::standing::FIND_ME, Kind::Bool(true)),
+    // "Ask my router to open the port" (crate::router); only while the one above is on.
+    (crate::router::ASK, Kind::Bool(true)),
     // Microphone gain before the encoder, in dB.
     ("voice.mic_gain_db", Kind::Int { default: 0, min: -20, max: 20 }),
     // Automatic gain control on the mic: a quiet speaker is brought up to a common level, a loud one down.

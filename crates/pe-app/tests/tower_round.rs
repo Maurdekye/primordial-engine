@@ -91,7 +91,7 @@ impl Game {
             rate: pe_seams::SimRate::DEFAULT,
             gravity: pe_world::GRAVITY,
             agree: b"pe-agree's settings".to_vec(),
-            members: (0..3).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect::<Vec<(MemberKey, u32)>>(),
+            members: (0..3).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect::<Vec<(MemberKey, u32)>>(),
         };
         let world = m1_session(&s, BlobStore::default()).expect("the tower world");
         let runner = LogicRunner::with_defaults().expect("a runner");

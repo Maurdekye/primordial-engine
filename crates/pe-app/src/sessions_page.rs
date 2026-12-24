@@ -35,9 +35,12 @@ use pe_render::gnomon::{PageHit, PageView};
 use pe_render::menu::{Button, Typed};
 use pe_render::page_list::{DomainMarks, Field, ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
-use pe_world::components::Reach;
+use pe_world::components::{Reach, Who};
 
+use crate::address::LAN_ONLY_ROW;
 use crate::browse::{Listing, Row as Domain};
+use crate::gov_desk::Change;
+use crate::people_page::TAKE_BACK;
 use crate::shipped::Shipped;
 
 /// The page's first id.
@@ -87,33 +90,48 @@ const ENTER: u32 = BASE + 11 * SLOTS;
 const FAV_BROWSE: u32 = BASE + 12 * SLOTS;
 const LAN_BROWSE: u32 = BASE + 13 * SLOTS;
 const REC_BROWSE: u32 = BASE + 14 * SLOTS;
-/// The Private switch, an invited key's Remove by slot, and a recent player's Invite or Remove.
-const PRIVATE: u32 = BASE + 17;
+/// Who may join, in [`Who::ALL`]'s order, an invited key's Remove by slot, and a recent player's Invite or Remove.
+const WHO: u32 = BASE + 17;
 const INV_REMOVE: u32 = BASE + 15 * SLOTS;
 const REC_INVITE: u32 = BASE + 16 * SLOTS;
 const SELECT: u32 = BASE + 17 * SLOTS;
 const SAVED_HOME: u32 = BASE + 27;
 const ENTER_HOME: u32 = BASE + 28;
+/// Who joins as what, and the domain's roles (crate::roles_page).
+pub(crate) const JOINS_AS: u32 = BASE + 33;
+/// What this player, who is no admin, may do here.
+pub(crate) const MAY: u32 = BASE + 32;
 const OPEN: u32 = SELECT + SLOTS;
 const LAST: u32 = OPEN + Shipped::ALL.len() as u32;
 const _: () = assert!(LAST < crate::people_page::BASE);
-/// (Q6) What the Browsable switch does, under it (the coordinator's words for the user's 12-16 ruling).
-pub const BROWSABLE_SAYS: &str = "Lets players who could join copy unprotected objects without joining.";
+// The lines under the rows of Access stay short: a page in parts gives each a single line beside its buttons, and a long
+// one shrinks until nobody can read it (the menu's layout check).
+/// (Q6) What the Browsable switch does, under it: players who could join copy unprotected objects without joining.
+pub const BROWSABLE_SAYS: &str = "Lets others copy things without joining";
 /// What the Browsable switch says in the home, which is the player's inventory (the coordinator, after
 /// @fable-reviewer's and @design-reviewer's L2).
-pub const BROWSABLE_SAYS_HOME: &str =
-    "Lets players who could join copy unprotected objects without joining. Your home is your inventory.";
-/// (The Private item) What Private does, and, on a row of its own, how a first friend gets in (@fable-reviewer's 5:
-/// two players who have never been together have no key to invite).
-pub const PRIVATE_SAYS: &str = "Only invited players can find, join or browse it.";
-/// (The Private item) A recent player's row whose card came by the machine-wide ask (@fable-reviewer's Q3).
-pub const INVITED_SAYS: &str = "Private (you're invited)";
+pub const BROWSABLE_SAYS_HOME: &str = "Lets others copy your things without joining";
+/// What the network switch does, under it.
+pub const LAN_ONLY_SAYS: &str = "On: closed to the internet";
+/// Who may join or browse, under the row that says it: a domain for friends takes those of its admins, and of whoever else
+/// may let friends in.
+pub fn who_says(w: Who) -> &'static str {
+    match w {
+        Who::Invited => "Only invited players",
+        Who::Friends => "Friends of admins and of some guests",
+        Who::Anyone => "Within the settings below",
+    }
+}
+/// (The Private item) A recent player's row whose card came by the machine-wide ask (@fable-reviewer's Q3): this player
+/// is invited, or a friend. The card doesn't say which.
+pub const INVITED_SAYS: &str = "Open to you";
+/// How a first friend gets into an invite only domain, on a row of its own (@fable-reviewer's 5: two players who have
+/// never been together have no key to invite).
 pub const PRIVATE_FIRST: &str =
-    "Someone new: switch Private off, have them join, switch it on again. They stay invited.";
+    "Someone new: choose Anyone, have them join, choose Invite only again. They stay invited.";
 
 /// (Q6) What the local switch does, under it: no rule obliges a member to serve (fable-reviewer).
-pub const ANSWERS_SAYS: &str =
-    "Whether this machine lists and copies for players browsing while the domain is browsable.";
+pub const ANSWERS_SAYS: &str = "This PC serves players who browse";
 /// The most characters a line under the page's rows takes before the page cuts it with an ellipsis (pe-render's
 /// page_list: 20 px text over a 1120 px page).
 const LINE_CHARS: usize = 100;
@@ -199,6 +217,10 @@ pub struct Ctx<'a> {
     pub served: (Vec<crate::serve::Served>, usize),
     /// (The Private item) This domain's invited keys, as last read (shown "Player 1a2b": names aren't unique).
     pub invited: Vec<MemberKey>,
+    /// The agreed table of roles, while the session has one.
+    pub gov: Option<crate::people_page::Gov>,
+    /// How this player's own request to the admins stands.
+    pub mine: crate::asking::Mine,
 }
 
 /// (Q10) A domain's row figure: "4 s behind" (@fable-reviewer's text, ruled by @coordinator-opus), before the row's
@@ -241,7 +263,7 @@ pub enum Action {
     /// (Q6) Whether this machine answers browse requests (its own setting, nobody else's).
     SetAnswers(bool),
     /// (The Private item) Make this domain Private or not (an admin's edit).
-    SetPrivate(bool),
+    SetWho(Who),
     /// (The Private item) Put this key on the domain's invited list, or take it off (an admin's input).
     Invite(MemberKey),
     Uninvite(MemberKey),
@@ -265,6 +287,10 @@ struct Catalogue {
 /// The page (module doc).
 pub struct SessionsPage {
     pane: u32,
+    /// Who joins as what, or a page under it, in Access' place.
+    roles: Option<crate::roles_page::RolesPage>,
+    /// That page is on what this player may do, not on who joins as what.
+    own: bool,
     can_enter_home: bool,
     local_starter: Option<Shipped>,
     pub(crate) directory: Vec<Button>,
@@ -307,6 +333,8 @@ impl Default for SessionsPage {
     fn default() -> Self {
         SessionsPage {
             pane: LIST,
+            roles: None,
+            own: false,
             can_enter_home: false,
             local_starter: None,
             directory: Vec::new(),
@@ -392,6 +420,12 @@ pub fn player_detail(d: &Domain) -> String {
 }
 
 impl SessionsPage {
+    /// Forget the image drawn last, so that the next view draws its own at once instead of on another thread.
+    #[cfg(test)]
+    pub fn undrawn(&mut self) {
+        self.shared = Arc::new(Mutex::new(ListPage::new(ListSpec::default(), 1.0)));
+    }
+
     /// The page for the Gnomon, which applies the rig scale when it places the overlay.
     pub fn view(&mut self, ctx: &Ctx) -> Box<dyn PageView> {
         let spec = self.visible(ctx);
@@ -456,13 +490,16 @@ impl SessionsPage {
 
     /// (B7) A row's Join and Connect, or, for a domain the player is in already (the line its card names), what
     /// stands in for them: "You're here" for the present one; Enter (its connected row's) and "Connected" for a
-    /// connected one.
+    /// connected one, or "Connecting" while its world is still coming in.
     fn join_buttons(&self, d: &Domain, join: Button, connect: Button, ctx: &Ctx) -> [Button; 2] {
         let off = |id: u32, label: &str| Button { id, label: label.into(), enabled: false };
         match d.line {
             Some(l) if ctx.here_line == Some(l) => [off(join.id, "You're here"), off(connect.id, "Connect")],
             Some(l) => match self.connected.iter().find(|(_, c)| c.line.is_some_and(|x| x.0.0 == l)) {
-                Some((i, c)) => [Self::enter_button(*i, c, ctx), off(connect.id, "Connected")],
+                Some((i, c)) => {
+                    let label = if c.ready { "Connected" } else { "Connecting" };
+                    [Self::enter_button(*i, c, ctx), off(connect.id, label)]
+                }
                 None => [join, connect],
             },
             None => [join, connect],
@@ -506,6 +543,7 @@ impl SessionsPage {
         self.pager = Default::default();
         self.focused = false;
         self.confirm = None;
+        self.roles = None;
     }
 
     // The list includes every domain once. Find and Access are tools for discovery and management.
@@ -540,7 +578,16 @@ impl SessionsPage {
         }
         if self.pane != FIND {
             spec.field = None;
-            if self.pane == ACCESS {
+            let table = ctx.gov.as_ref().filter(|_| self.pane == ACCESS);
+            if let (Some(roles), Some((table, me, _))) = (&mut self.roles, table) {
+                let page = if self.own && !table.is_admin(me) {
+                    roles.own(table, *me, ctx.mine)
+                } else {
+                    roles.matrix(table, *me)
+                };
+                (spec.title, spec.sections) = (page.title, page.sections);
+                spec.lines = page.lines.into_iter().chain(self.message.clone()).collect();
+            } else if self.pane == ACCESS {
                 spec.sections = vec![access];
             } else {
                 let mut selected = domains;
@@ -599,8 +646,8 @@ impl SessionsPage {
         }
         let now = ctx.now_unix;
         let mut sections = Vec::new();
-        // This domain: its three access settings (the user's 12-16 ruling: "two separate toggles, "joinable" and
-        // "browsable", and then a separate network access level"), and the plain page's buttons. Each row shows its
+        // This domain: its four access settings in the user's order (2026-12-22: "visibility (3 options), LAN toggle,
+        // joinable toggle, and browsable toggle"), and the plain page's buttons. Each row shows its
         // own last change's result (@design-reviewer's L1), else what it does.
         let mut here = Vec::new();
         self.invited = ctx
@@ -609,18 +656,65 @@ impl SessionsPage {
             .take(pe_world::components::MAX_INVITED)
             .map(|k| (self.slot("inv", &format!("{:?}", k.0)), *k))
             .collect();
+        // Everybody else sees the settings, greyed.
+        let admin = ctx.gov.as_ref().is_none_or(|(t, me, _)| crate::may::May::by(t, me).admin);
         if let Some(a) = ctx.access {
-            let pick = |base: u32, now: u32, labels: [&str; 2]| -> Vec<Button> {
-                (0..2)
-                    .map(|x| Button {
+            if !admin {
+                let role = ctx.gov.as_ref().and_then(|(t, me, _)| crate::roles_page::role_of(t, me));
+                here.push(Row {
+                    text: crate::may::ADMINS_ONLY.into(),
+                    detail: format!("Your role here: {}", role.unwrap_or_default()),
+                    buttons: vec![Button::new(MAY, "Your rights")],
+                    ..Default::default()
+                });
+            }
+            let pick = |base: u32, now: u32, labels: &[&str]| -> Vec<Button> {
+                (0..)
+                    .zip(labels)
+                    .map(|(x, label)| Button {
                         id: base + x,
-                        label: if x == now { format!("• {}", labels[x as usize]) } else { labels[x as usize].into() },
-                        enabled: x != now && !ctx.busy,
+                        label: if x == now { format!("• {label}") } else { label.to_string() },
+                        enabled: x != now && !ctx.busy && admin,
                     })
                     .collect()
             };
             let said = |s: &Option<String>, or: &str| s.clone().unwrap_or_else(|| or.into());
             let on_off = |b: bool| if b { "on" } else { "off" };
+            // (The Private item) Who may join.
+            let who = Who::ALL.iter().position(|w| *w == a.who).unwrap_or_default();
+            here.push(Row {
+                text: format!("Visibility: {}", a.who.label()),
+                detail: said(&ctx.access_status.who, who_says(a.who)),
+                marks: None,
+                dim: false,
+                buttons: pick(WHO, who as u32, &Who::ALL.map(Who::label)),
+            });
+            if let Some((table, ..)) = &ctx.gov {
+                here.push(Row {
+                    text: "Who joins as what".into(),
+                    detail: crate::roles_page::joins_as(table),
+                    buttons: vec![Button::new(JOINS_AS, "Open")],
+                    ..Default::default()
+                });
+            }
+            // While the home's own level differs (another admin changed it here), the row says so and the level here can
+            // be pressed too, to keep it as the home's own (@design-reviewer).
+            let own = ctx.own_reach.filter(|o| ctx.home && *o != a.reach);
+            let lan = |r: Reach| on_off(r == Reach::Lan);
+            let mut levels = pick(NET, u32::from(a.reach == Reach::Lan), &["Off", "On"]);
+            if own.is_some() {
+                levels.iter_mut().for_each(|b| b.enabled = !ctx.busy && admin);
+            }
+            here.push(Row {
+                text: match own {
+                    Some(o) => format!("{LAN_ONLY_ROW}: {} now, {} next time", lan(a.reach), lan(o)),
+                    None => format!("{LAN_ONLY_ROW}: {}", lan(a.reach)),
+                },
+                detail: said(&ctx.access_status.reach, LAN_ONLY_SAYS),
+                marks: None,
+                dim: false,
+                buttons: levels,
+            });
             let join_says =
                 if a.joinable { "Players can join at this machine's address" } else { "Nobody can join now" };
             here.push(Row {
@@ -628,56 +722,15 @@ impl SessionsPage {
                 detail: said(&ctx.access_status.joinable, join_says),
                 marks: None,
                 dim: false,
-                buttons: pick(JOIN, u32::from(a.joinable), ["Off", "On"]),
-            });
-            // While the home's own level differs (another admin changed it here), the row says so and the level here can
-            // be pressed too, to keep it as the home's own (@design-reviewer).
-            let own = ctx.own_reach.filter(|o| ctx.home && *o != a.reach);
-            let mut levels = pick(NET, u32::from(a.reach == Reach::Anyone), ["LAN and VPN", "Anyone"]);
-            if own.is_some() {
-                levels.iter_mut().for_each(|b| b.enabled = !ctx.busy);
-            }
-            here.push(Row {
-                text: match own {
-                    Some(o) => format!("Network: {} now, {} next time", a.reach.label(), o.label()),
-                    None => format!("Network: {}", a.reach.label()),
-                },
-                detail: said(&ctx.access_status.reach, "How far joining and browsing reach"),
-                marks: None,
-                dim: false,
-                buttons: levels,
+                buttons: pick(JOIN, u32::from(a.joinable), &["Off", "On"]),
             });
             here.push(Row {
                 text: format!("Browsable: {}", on_off(a.browsable)),
                 detail: said(&ctx.access_status.browsable, if ctx.home { BROWSABLE_SAYS_HOME } else { BROWSABLE_SAYS }),
                 marks: None,
                 dim: false,
-                buttons: pick(BROWSE, u32::from(a.browsable), ["Off", "On"]),
+                buttons: pick(BROWSE, u32::from(a.browsable), &["Off", "On"]),
             });
-            // (The Private item) Private, and its invited list under it, each with Remove.
-            here.push(Row {
-                text: format!("Private: {}", on_off(a.private)),
-                detail: said(&ctx.access_status.private, PRIVATE_SAYS),
-                marks: None,
-                dim: false,
-                buttons: pick(PRIVATE, u32::from(a.private), ["Off", "On"]),
-            });
-            here.push(Row {
-                text: PRIVATE_FIRST.into(),
-                detail: String::new(),
-                marks: None,
-                dim: true,
-                buttons: Vec::new(),
-            });
-            for (i, k) in &self.invited {
-                here.push(Row {
-                    text: format!("Invited: {}", crate::leave::capitalized(crate::leave::player(*k))),
-                    detail: String::new(),
-                    marks: None,
-                    dim: !a.private,
-                    buttons: vec![Button { id: INV_REMOVE + *i, label: "Remove".into(), enabled: !ctx.busy }],
-                });
-            }
             // (Q6) This machine's own switch, and the copies taken from it (on this machine only).
             here.push(Row {
                 text: format!("This machine answers browsing: {}", on_off(ctx.answers)),
@@ -725,6 +778,25 @@ impl SessionsPage {
                     marks: None,
                     dim: false,
                     buttons: Vec::new(),
+                });
+            }
+            // (The Private item) The invited, last, and only while an invitation makes a difference (@gnosarium-ux).
+            if a.who == Who::Invited {
+                here.push(Row {
+                    text: PRIVATE_FIRST.into(),
+                    detail: String::new(),
+                    marks: None,
+                    dim: true,
+                    buttons: Vec::new(),
+                });
+            }
+            for (i, k) in self.invited.iter().filter(|_| a.who != Who::Anyone) {
+                here.push(Row {
+                    text: format!("Invited: {}", crate::leave::capitalized(crate::leave::player(*k))),
+                    detail: String::new(),
+                    marks: None,
+                    dim: false,
+                    buttons: vec![Button { id: INV_REMOVE + *i, label: TAKE_BACK.into(), enabled: !ctx.busy && admin }],
                 });
             }
         }
@@ -864,8 +936,8 @@ impl SessionsPage {
                     if ctx.access.is_some()
                         && let Some(k) = d.player
                     {
-                        let label = if ctx.invited.contains(&k) { "Remove" } else { "Invite" };
-                        buttons.push(Button { id: REC_INVITE + i, label: label.into(), enabled: !ctx.busy });
+                        let label = if ctx.invited.contains(&k) { TAKE_BACK } else { "Invite" };
+                        buttons.push(Button { id: REC_INVITE + i, label: label.into(), enabled: !ctx.busy && admin });
                     }
                     buttons
                 },
@@ -977,6 +1049,18 @@ impl SessionsPage {
         Catalogue { domains, access, find }
     }
 
+    /// A press of `id` on the pages of roles ([`crate::roles_page::owns`]): the change to sign, if it asks for one.
+    pub fn press_roles(&mut self, id: u32, gov: Option<&crate::people_page::Gov>, fresh: u32) -> Option<Change> {
+        self.message = None;
+        let roles = self.roles.as_mut()?;
+        if roles.leaves(id) {
+            self.roles = None;
+            self.pager = Default::default();
+            return None;
+        }
+        roles.press(id, &gov?.0, None, fresh)
+    }
+
     /// The player pressed `id` (one of the page's): what the menu is to do, if anything.
     pub fn press(&mut self, id: u32, now_unix: u64) -> Option<Action> {
         // The box and its own buttons keep the keyboard; any other press lets go.
@@ -996,7 +1080,14 @@ impl SessionsPage {
                 } else {
                     self.pane = i;
                     self.pager = Default::default();
+                    self.roles = None;
                 }
+                self.message = None;
+                None
+            }
+            JOINS_AS | MAY => {
+                (self.roles, self.pager) = (Some(Default::default()), Default::default());
+                self.own = id == MAY;
                 self.message = None;
                 None
             }
@@ -1007,9 +1098,9 @@ impl SessionsPage {
                 None
             }
             v if v == JOIN || v == JOIN + 1 => Some(Action::SetJoinable(v == JOIN + 1)),
-            v if v == NET || v == NET + 1 => Some(Action::SetReach(if v == NET { Reach::Lan } else { Reach::Anyone })),
+            v if v == NET || v == NET + 1 => Some(Action::SetReach(if v == NET { Reach::Anyone } else { Reach::Lan })),
             v if v == BROWSE || v == BROWSE + 1 => Some(Action::SetBrowsable(v == BROWSE + 1)),
-            v if v == PRIVATE || v == PRIVATE + 1 => Some(Action::SetPrivate(v == PRIVATE + 1)),
+            v if (WHO..WHO + 3).contains(&v) => Some(Action::SetWho(Who::ALL[(v - WHO) as usize])),
             i if (INV_REMOVE..INV_REMOVE + SLOTS).contains(&i) => {
                 self.invited.iter().find(|(slot, _)| *slot == i - INV_REMOVE).map(|(_, k)| Action::Uninvite(*k))
             }
@@ -1273,7 +1364,7 @@ mod tests {
                 reach: Reach::Lan,
                 joinable: false,
                 browsable: false,
-                private: false,
+                who: Who::Anyone,
             }),
             access_status: Default::default(),
             home: false,
@@ -1294,7 +1385,66 @@ mod tests {
             answers: true,
             served: (Vec::new(), 0),
             invited: Vec::new(),
+            gov: None,
+            mine: Default::default(),
         }
+    }
+
+    /// A guest sees Access with every setting greyed, and why; this machine's own switch stays theirs.
+    #[test]
+    fn access_is_greyed_for_a_guest() {
+        let l = Listing::default();
+        let [ana, sam] = [1, 2].map(|n| MemberKey([n; 32]));
+        let rights = [(ana, pe_seams::ADMIN_RIGHTS), (sam, pe_seams::GUEST_RIGHTS)];
+        let table = std::sync::Arc::new(pe_seams::GovTable::of_rights(pe_seams::Frame(0), rights));
+        let settings = |me: MemberKey| {
+            let mut p = SessionsPage::default();
+            let s = p.spec(&Ctx { gov: Some((table.clone(), me, false)), invited: vec![ana], ..ctx(&l) });
+            let rows = s.sections.into_iter().flat_map(|x| x.rows).collect::<Vec<_>>();
+            let live = |head: &str| {
+                let r = rows.iter().find(|r| r.text.starts_with(head)).expect("its row");
+                r.buttons.iter().any(|b| b.enabled)
+            };
+            let why = rows.iter().any(|r| r.text == crate::may::ADMINS_ONLY);
+            let heads = ["Visibility", LAN_ONLY_ROW, "Joinable", "Browsable"];
+            (heads.map(live), live("This machine answers"), why)
+        };
+        assert_eq!(settings(ana), ([true; 4], true, false));
+        assert_eq!(settings(sam), ([false; 4], true, true));
+        // From there, what they may do.
+        let mut p = SessionsPage::default();
+        p.press(ACCESS, 1_000);
+        p.press(MAY, 1_000);
+        let s = p.visible(&Ctx { gov: Some((table, sam, false)), ..ctx(&l) });
+        assert_eq!(s.title, "What you may do here");
+    }
+
+    /// Who joins as what opens from Access, in its place, and Back leads there again; another entry on the left leaves it.
+    #[test]
+    fn who_joins_as_what_opens_under_access() {
+        let l = Listing::default();
+        let me = MemberKey([1; 32]);
+        let table = pe_seams::GovTable::of_rights(pe_seams::Frame(0), [(me, pe_seams::ADMIN_RIGHTS)]);
+        let gov = Some((std::sync::Arc::new(table), me, true));
+        let c = Ctx { gov: gov.clone(), ..ctx(&l) };
+        let mut p = SessionsPage::default();
+        p.press(ACCESS, 1_000);
+        let row = |s: &ListSpec, text: &str| s.sections.iter().flat_map(|x| &x.rows).find(|r| r.text == text).cloned();
+        let access = p.visible(&c);
+        let open = row(&access, "Who joins as what").expect("its line");
+        assert_eq!(open.detail, "Friends of an admin: Admin. Anyone else: Admin");
+        assert_eq!(p.press(open.buttons[0].id, 1_000), None);
+        let page = p.visible(&c);
+        assert!(row(&page, "Confidants").is_some() && row(&page, "Browsable: off").is_none(), "{page:?}");
+        let guest = row(&page, "Anyone else").unwrap().buttons.into_iter().find(|b| b.label == "Guest").unwrap();
+        assert!(matches!(p.press_roles(guest.id, gov.as_ref(), 0), Some(Change::Rules(_))));
+        let back = page.sections[0].rows[0].buttons[0].id;
+        assert_eq!(p.press_roles(back, gov.as_ref(), 0), None);
+        assert!(row(&p.visible(&c), "Browsable: off").is_some());
+        p.press(open.buttons[0].id, 1_000);
+        p.press(FIND, 1_000);
+        p.press(ACCESS, 1_000);
+        assert!(row(&p.visible(&c), "Confidants").is_none(), "Access itself again");
     }
 
     /// A failed join's reason shows whole: the page cuts a line that is too long, and the way on comes last (M3 A8, 1h).
@@ -1328,24 +1478,36 @@ mod tests {
             ..Listing::default()
         };
         let mut c = ctx(&l);
-        c.access = c.access.map(|a| crate::address::AccessNow { private: true, ..a });
+        c.access = c.access.map(|a| crate::address::AccessNow { who: Who::Invited, ..a });
         c.invited = vec![sam];
         let mut p = SessionsPage::default();
         let s = p.spec(&c);
         let rows: Vec<&Row> = s.sections.iter().flat_map(|x| &x.rows).collect();
         let row = |t: &str| rows.iter().find(|r| r.text == t).copied().unwrap_or_else(|| panic!("{t}: {rows:?}"));
-        assert_eq!(row("Private: on").detail, PRIVATE_SAYS);
-        let off = row("Private: on").buttons.iter().find(|b| b.label == "Off").unwrap().id;
-        assert_eq!(p.press(off, 1_000), Some(Action::SetPrivate(false)));
+        let who = row("Visibility: Invite only");
+        assert_eq!(who.detail, who_says(Who::Invited));
+        let labels: Vec<(&str, bool)> = who.buttons.iter().map(|b| (b.label.as_str(), b.enabled)).collect();
+        assert_eq!(labels, [("• Invite only", false), ("Friends", true), ("Anyone", true)]);
+        assert_eq!(p.press(who.buttons[1].id, 1_000), Some(Action::SetWho(Who::Friends)));
+        assert_eq!(p.press(who.buttons[2].id, 1_000), Some(Action::SetWho(Who::Anyone)));
         let invited = row("Invited: Player 1a1a1a1a");
         assert_eq!(p.press(invited.buttons[0].id, 1_000), Some(Action::Uninvite(sam)));
         let button = |r: &Row, label: &str| r.buttons.iter().find(|b| b.label == label).map(|b| b.id);
         let recent = &s.sections.iter().find(|x| x.heading == "Players you've been with").unwrap().rows;
-        assert_eq!(p.press(button(&recent[0], "Remove").expect("invited: Remove"), 1_000), Some(Action::Uninvite(sam)));
+        assert_eq!(p.press(button(&recent[0], TAKE_BACK).expect("invited"), 1_000), Some(Action::Uninvite(sam)));
         assert_eq!(
             p.press(button(&recent[1], "Invite").expect("not invited: Invite"), 1_000),
             Some(Action::Invite(ana))
         );
+        // The settings in the user's order, the invited after them, and none while the domain is open to anyone.
+        let texts = |s: &ListSpec| -> Vec<String> {
+            let starts = ["Visibility", "LAN and VPN only", "Joinable", "Browsable", "Invited"];
+            let rows = s.sections.iter().flat_map(|x| &x.rows);
+            rows.filter_map(|r| starts.iter().find(|t| r.text.starts_with(**t)).map(|t| t.to_string())).collect()
+        };
+        assert_eq!(texts(&s), ["Visibility", "LAN and VPN only", "Joinable", "Browsable", "Invited"]);
+        c.access = c.access.map(|a| crate::address::AccessNow { who: Who::Anyone, ..a });
+        assert_eq!(texts(&p.spec(&c)), ["Visibility", "LAN and VPN only", "Joinable", "Browsable"]);
         // A recent player's card that came by the machine-wide ask says so.
         let by_ask = Domain { invited: true, label: "Sam's home".into(), ..domain("10.0.0.7:24642", true) };
         assert!(player_detail(&by_ask).ends_with(INVITED_SAYS), "{}", player_detail(&by_ask));
@@ -1365,7 +1527,7 @@ mod tests {
         // No Access row (no domain to invite to): no Invite.
         let s = p.spec(&Ctx { access: None, ..ctx(&l) });
         let recent = &s.sections.iter().find(|x| x.heading == "Players you've been with").unwrap().rows;
-        assert!(recent.iter().all(|r| button(r, "Invite").is_none() && button(r, "Remove").is_none()));
+        assert!(recent.iter().all(|r| button(r, "Invite").is_none() && button(r, TAKE_BACK).is_none()));
     }
 
     fn ids(spec: &ListSpec) -> Vec<(u32, bool)> {
@@ -1578,21 +1740,22 @@ mod tests {
         let rows = |s: &ListSpec| -> Vec<(String, String)> {
             s.sections.iter().flat_map(|x| &x.rows).map(|r| (r.text.clone(), r.detail.clone())).collect()
         };
-        assert!(b.contains(&(NET, false)) && b.contains(&(NET + 1, true)), "{b:?}");
+        assert!(b.contains(&(NET, true)) && b.contains(&(NET + 1, false)), "{b:?}");
         assert!(b.contains(&(BROWSE, false)) && b.contains(&(BROWSE + 1, true)), "{b:?}");
         let r = rows(&s);
         assert!(r.contains(&("Joinable: off".into(), "Nobody can join now".into())), "{r:?}");
-        assert!(r.iter().any(|(t, _)| t == "Network: LAN and VPN"), "{r:?}");
+        assert!(r.iter().any(|(t, _)| t == "LAN and VPN only: on"), "{r:?}");
         assert!(r.contains(&("Browsable: off".into(), BROWSABLE_SAYS.into())), "{r:?}");
-        assert_eq!(p.press(NET + 1, 1_000), Some(Action::SetReach(Reach::Anyone)));
+        assert_eq!(p.press(NET, 1_000), Some(Action::SetReach(Reach::Anyone)));
         assert_eq!(p.press(BROWSE + 1, 1_000), Some(Action::SetBrowsable(true)));
-        let open = crate::address::AccessNow { reach: Reach::Anyone, joinable: true, browsable: true, private: false };
+        let open =
+            crate::address::AccessNow { reach: Reach::Anyone, joinable: true, browsable: true, who: Who::Anyone };
         let status =
             crate::address::AccessStatus { browsable: Some("Browsable: on (…)".into()), ..Default::default() };
         let on = p.spec(&Ctx { access: Some(open), access_status: status, home: true, ..ctx(&l) });
         let b = ids(&on);
         assert!(b.contains(&(JOIN, true)) && b.contains(&(JOIN + 1, false)));
-        assert!(b.contains(&(NET, true)) && b.contains(&(NET + 1, false)));
+        assert!(b.contains(&(NET, false)) && b.contains(&(NET + 1, true)));
         assert!(b.contains(&(BROWSE, true)) && b.contains(&(BROWSE + 1, false)));
         let r = rows(&on);
         assert!(r.contains(&("Browsable: on".into(), "Browsable: on (…)".into())), "its own result: {r:?}");
@@ -1602,16 +1765,12 @@ mod tests {
         // Another admin changed the network level of a home: the row says both, and the level here can be kept.
         let lan = crate::address::AccessNow { reach: Reach::Lan, ..open };
         let held = p.spec(&Ctx { access: Some(lan), home: true, own_reach: Some(Reach::Anyone), ..ctx(&l) });
-        assert!(
-            rows(&held).iter().any(|(t, _)| t == "Network: LAN and VPN now, Anyone next time"),
-            "{:?}",
-            rows(&held)
-        );
+        assert!(rows(&held).iter().any(|(t, _)| t == "LAN and VPN only: on now, off next time"), "{:?}", rows(&held));
         assert!(ids(&held).contains(&(NET, true)) && ids(&held).contains(&(NET + 1, true)));
         let same = p.spec(&Ctx { access: Some(lan), home: true, own_reach: Some(Reach::Lan), ..ctx(&l) });
-        assert!(ids(&same).contains(&(NET, false)) && ids(&same).contains(&(NET + 1, true)));
+        assert!(ids(&same).contains(&(NET, true)) && ids(&same).contains(&(NET + 1, false)));
         assert_eq!(p.press(BROWSE, 1_000), Some(Action::SetBrowsable(false)));
-        assert_eq!(p.press(NET, 1_000), Some(Action::SetReach(Reach::Lan)));
+        assert_eq!(p.press(NET + 1, 1_000), Some(Action::SetReach(Reach::Lan)));
         let none = p.spec(&Ctx { access: None, ..ctx(&l) });
         let gone = |id: u32| !ids(&none).iter().any(|(i, _)| *i == id);
         assert!([JOIN, JOIN + 1, NET, NET + 1, BROWSE, BROWSE + 1].into_iter().all(gone), "no Access row: no switch");
@@ -1946,6 +2105,8 @@ mod tests {
         let listing = Listing::default();
         let mut c = ctx(&listing);
         c.invited = (1..=64).map(|i| MemberKey([i; 32])).collect();
+        // The list is there while an invitation makes a difference.
+        c.access = c.access.map(|a| crate::address::AccessNow { who: Who::Invited, ..a });
         let mut p = SessionsPage::default();
         p.press(ACCESS, 0);
         let mut seen = Vec::new();
@@ -1969,9 +2130,8 @@ mod tests {
         c.invited.clear();
         let short = p.visible(&c);
         assert!(turn(&short, "Next").is_none(), "clamped to the last remaining page");
-        assert!(
-            short.sections.iter().flat_map(|s| &s.rows).any(|r| r.text.starts_with("Copies taken from this machine"))
-        );
+        // By invitation the last row left is the line on how to invite somebody new.
+        assert!(short.sections.iter().flat_map(|s| &s.rows).any(|r| r.text == PRIVATE_FIRST));
         assert!(p.press(last, 0).is_none(), "a departed row cannot remove another invite");
     }
 
@@ -2168,6 +2328,11 @@ mod tests {
         assert_eq!(labels(&lan[1])[..2], [("Enter".into(), true), ("Connected".into(), false)]);
         assert_eq!(labels(&lan[2])[..2], [("Join".into(), true), ("Connect".into(), true)]);
         assert_eq!(p.press(lan[1].buttons[0].id, 1_000), Some(Action::Enter(6)), "Enter Sam's domain");
+        // Still being joined: it isn't connected yet, and Enter waits for it.
+        let c = Ctx { connected: vec![connected(6, "Sam's domain", false, 2)], ..c };
+        let s = p.spec(&c);
+        let sam = &s.sections.iter().find(|s| s.heading == "On this network").unwrap().rows[1];
+        assert_eq!(labels(sam)[..2], [("Enter".into(), true), ("Connecting".into(), false)]);
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn home_with(content: &pe_world::content::Content) -> World {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: vec![(keys().key(0), perm::ADMIN | perm::EDIT)],
+        members: vec![(keys().key(0), perm::ADMIN | perm::EDITOR)],
     };
     m1_session_with(&s, BlobStore::default(), Some(content)).expect("the courtyard home")
 }

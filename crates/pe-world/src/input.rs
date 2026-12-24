@@ -66,8 +66,8 @@ pub enum Input {
     /// places and letting go of what they hold. The author's next `Move`, `Hand` or `BodyHand` brings it back.
     Away { body: ObjectId },
     /// An admin puts `key` on the domain's invited list (the Private item, [`crate::components::Invited`]), applied to
-    /// the list as it stands at this frame: a key already on it changes nothing and notes `NoEffect`, and a full list
-    /// refuses it (`Full`). Only an admin's applies (`NoPermission` otherwise); a world without an Access row refuses
+    /// the list as it stands at this frame, as invited by name: a key already on it by name changes nothing and notes
+    /// `NoEffect`, one the turning Private put there is marked, and a full list refuses a new one (`Full`). Only an admin's applies (`NoPermission` otherwise); a world without an Access row refuses
     /// it (`Invalid`).
     Invite { key: MemberKey },
     /// An admin takes `key` off the invited list, as it stands at this frame: a key not on it changes nothing and notes
@@ -917,7 +917,7 @@ impl World {
         if key == MemberKey::LOGIC {
             return Err(Reason::Invalid { field: None });
         }
-        let changed = if add { self.add_invited([key])? } else { self.remove_invited(key) };
+        let changed = if add { self.invite_by_name(key)? } else { self.remove_invited(key) };
         match self.settings_object().filter(|_| changed) {
             Some(at) => fp.rows.push((at, crate::components::ids::INVITED)),
             None => notes.push(Note::NoEffect { op: 0 }),

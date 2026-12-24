@@ -354,6 +354,8 @@ pub struct Page {
     /// The name of the object a hand holds, if any: what "Keep in My Domain" would keep (C9).
     pub holding: Option<String>,
     pub spawned: bool,
+    /// What the player may do in the domain this machine is in.
+    pub may: crate::may::May,
     /// The last write to the saved home: "…" while it runs, then its result (an act's line comes back at once; a write
     /// away from home runs off the menu's thread and reports here).
     pub status: Option<String>,
@@ -511,6 +513,7 @@ impl Screen {
             None => {}
         }
         let picked = self.selected.is_some();
+        let brings = picked && p.may.bring;
         let away_label = match self.tab {
             Tab::Away(id) => p.away.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_default(),
             _ => String::new(),
@@ -526,6 +529,7 @@ impl Screen {
             _ => None,
         };
         let header = match (self.tab, &p.holding) {
+            _ if picked && !p.here && !p.may.bring => crate::may::NO_BRINGING.into(),
             (Tab::Browse(_), _) => match browse {
                 Some(b) if b.ended.is_some() => b.ended.clone().unwrap_or_default(),
                 Some(b) if !b.listed => format!("{} · browsing · asking for its objects…", b.label),
@@ -558,7 +562,7 @@ impl Screen {
                 };
                 let mut b = vec![enable(Button::new(bid::ENTER, enter), !p.here && !p.in_safe)];
                 if !p.here {
-                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), picked));
+                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), brings));
                 }
                 b.push(enable(Button::new(bid::KEEP, "Keep in My Domain"), !p.here && p.holding.is_some()));
                 b.push(Button::new(bid::TAB, &tab_label));
@@ -566,11 +570,11 @@ impl Screen {
             }
             // (T1) A connected domain: Take out, into the domain this machine is in (the home included).
             Tab::Away(_) => {
-                vec![enable(Button::new(bid::TAKE_OUT, "Take out"), picked), Button::new(bid::TAB, &tab_label)]
+                vec![enable(Button::new(bid::TAKE_OUT, "Take out"), brings), Button::new(bid::TAB, &tab_label)]
             }
             // (Q6) A browsed domain: Take out, off on a root that can't be placed and while one is under way.
             Tab::Browse(_) => {
-                let on = picked && unplaceable.is_none() && browse.is_some_and(|b| !b.taking && b.ended.is_none());
+                let on = brings && unplaceable.is_none() && browse.is_some_and(|b| !b.taking && b.ended.is_none());
                 vec![enable(Button::new(bid::TAKE_OUT, "Take out"), on), Button::new(bid::TAB, &tab_label)]
             }
             Tab::Builtins => {
@@ -578,14 +582,15 @@ impl Screen {
                 let mut b = vec![enable(Button::new(bid::ENTER, enter), !p.in_builtins)];
                 // In the home, taking a built-in out is adding it: one button.
                 if !p.here {
-                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), picked));
+                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), brings));
                 }
                 b.push(enable(Button::new(bid::ADD, "Add to My Domain"), picked));
                 b.push(Button::new(bid::TAB, &tab_label));
                 b
             }
         };
-        let clear = if p.here { "Clear what I added" } else { "Clear spawned" };
+        // A guest's takes only what is theirs (crate::spawn).
+        let clear = if p.here || !p.may.others { "Clear what I added" } else { "Clear spawned" };
         buttons.push(enable(Button::new(bid::CLEAR, clear), p.here || p.spawned));
         pe_render::page_map::MapContent {
             // Lines name players by key; the page shows their names.
@@ -631,6 +636,7 @@ impl Screen {
                 None
             }
             PageHit::Point(_) if builtins || away => None,
+            PageHit::Button(bid::TAKE_OUT) if !p.here && !p.may.bring => None,
             PageHit::Button(bid::TAKE_OUT) if away => match self.selected()? {
                 Key::Away(id, o) => Some(Act::TakeOutFrom(id, o)),
                 // (Q6) Not on a root the list marks as not placeable, nor while a take-out is under way.
@@ -908,6 +914,11 @@ impl Service {
         }
     }
 
+    /// This machine's member in its session, if it is one.
+    pub fn me(&self) -> Option<pe_seams::MemberKey> {
+        self.me
+    }
+
     /// Its changes go through `s`, its own session's spawner. Without one it takes no changes.
     pub fn use_spawner(&self, s: std::sync::Arc<crate::spawn::Spawner>) {
         let _ = self.spawner.set(s);
@@ -1015,7 +1026,7 @@ impl Service {
     /// (T1) Take out `o` of the connected domain `id`: its copy from that domain's newest snapshot, refused while that
     /// domain's world is still coming in, for a root its page leaves out (a home's scenery, so a stale page can't ask
     /// for one), and for an object someone else protected or one under it; as the change that inserts it into the
-    /// domain this machine is in, with its name.
+    /// domain this machine is in, with its name and [`kept_back_note`].
     fn take_out_from(&self, id: u32, o: ObjectId, head: Option<TakeOutPose>) -> Result<(String, Transaction), String> {
         let away = self.away.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let a = away.into_iter().find(|a| a.id == id).ok_or("That domain isn't connected any more")?;
@@ -1040,15 +1051,16 @@ impl Service {
                 crate::leave::player(owner)
             ));
         }
-        let piece = there.object_content(o, Pos::ORIGIN).map_err(|e| format!("{name} can't be taken out: {e:?}"))?;
+        let piece =
+            there.object_content(o, Pos::ORIGIN, self.me).map_err(|e| format!("{name} can't be taken out: {e:?}"))?;
         if let Some(why) = copy_refused(&piece, self.me, &name, "take out") {
             return Err(why);
         }
         let snap = self.snapshot();
         let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
-        let tx = take_out_tx(&piece, 0, &snap, parent, head)
+        let tx = take_out_tx(&piece, 0, &snap, parent, head, self.me)
             .ok_or_else(|| format!("{name} can't be taken out: it has no place here"))?;
-        Ok((name, tx))
+        Ok((name + &kept_back_note(&piece), tx))
     }
 
     /// Runs `write` (a change to the saved home) on its own thread, one at a time; its result goes to
@@ -1150,6 +1162,7 @@ impl Service {
             builtins: self.builtin_items.clone(),
             holding,
             spawned: !self.here && self.has_spawned(&snap),
+            may: crate::may::May::here(self.me),
             status,
             away: self.away_tabs(),
             browse: crate::browsing::installed()
@@ -1191,7 +1204,8 @@ impl Service {
     ) -> Result<String, String> {
         let snap = self.snapshot();
         let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
-        let tx = take_out_tx(piece, 0, &snap, parent, head).ok_or_else(|| format!("{name}: it has no place here"))?;
+        let tx = take_out_tx(piece, 0, &snap, parent, head, self.me)
+            .ok_or_else(|| format!("{name}: it has no place here"))?;
         let what = format!("{doing} {name}");
         self.queue(what.clone(), tx, self.here).ok_or_else(|| format!("{what}: this session takes no changes"))
     }
@@ -1213,7 +1227,7 @@ impl Service {
         if top != id && name == crate::spawn::SPAWNED.trim_start_matches('/') {
             return Err("objects can't be saved from the test plane yet".into());
         }
-        let piece = snap.content(&[top], Pos::ORIGIN).map_err(|e| format!("{name} can't be copied: {e:?}"))?;
+        let piece = snap.content(&[top], Pos::ORIGIN, self.me).map_err(|e| format!("{name} can't be copied: {e:?}"))?;
         match copy_refused(&piece, self.me, &name, "save") {
             Some(why) => Err(why),
             None => Ok((name, piece)),
@@ -1291,7 +1305,7 @@ impl Service {
                         (None, None) => Err(CHANGED.into()),
                     },
                     None => (self.store.find(&picked))
-                        .and_then(|n| n.map(|n| self.store.part(n)).transpose())
+                        .and_then(|n| n.map(|n| self.store.part(n, self.me)).transpose())
                         .map_err(unread)
                         .and_then(|part| Ok((std::sync::Arc::new(part.ok_or(CHANGED)?), 0))),
                 };
@@ -1310,14 +1324,19 @@ impl Service {
                     None => Err("Hold the object you want to keep".into()),
                     Some(id) => {
                         let name = snap.name(id).unwrap_or_else(|| "The object".into());
-                        let piece =
-                            snap.content(&[id], Pos::ORIGIN).map_err(|e| format!("{name} can't be kept: {e:?}"));
+                        let piece = snap
+                            .content(&[id], Pos::ORIGIN, self.me)
+                            .map_err(|e| format!("{name} can't be kept: {e:?}"));
                         // (T3) Someone else's protected object, or one holding one, isn't kept.
                         let piece = piece.and_then(|p| copy_refused(&p, self.me, &name, "keep").map_or(Ok(p), Err));
                         piece.and_then(|piece| {
                             self.write(&format!("Keeping {name}"), move |store| {
                                 keep(store, &piece, None).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
-                                Ok(format!("{name}: kept in My Domain{}", scripts_note(&piece)))
+                                Ok(format!(
+                                    "{name}: kept in My Domain{}{}",
+                                    scripts_note(&piece),
+                                    kept_back_note(&piece)
+                                ))
                             })
                         })
                     }
@@ -1335,19 +1354,16 @@ impl Service {
                 let name = self.builtin_name(i);
                 self.take_out_builtin(i, head, &format!("Adding {name} in front of you"), &queue)
             }
-            Act::AddBuiltin(i) => {
-                let snap = self.snapshot();
-                match self.builtins.subtree_of(i, snap.registry()) {
-                    None => Err("That isn't a built-in".into()),
-                    Some(piece) => {
-                        let name = offline_items(&piece).first().map(|i| i.name.clone()).unwrap_or_default();
-                        self.write(&format!("Adding {name}"), move |store| {
-                            keep(store, &piece, None).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
-                            Ok(format!("{name}: added to My Domain"))
-                        })
-                    }
+            Act::AddBuiltin(i) => match self.builtins.subtree_of(i, self.me) {
+                None => Err("That isn't a built-in".into()),
+                Some(piece) => {
+                    let name = offline_items(&piece).first().map(|i| i.name.clone()).unwrap_or_default();
+                    self.write(&format!("Adding {name}"), move |store| {
+                        keep(store, &piece, None).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
+                        Ok(format!("{name}: added to My Domain"))
+                    })
                 }
-            }
+            },
         };
         self.forget();
         r.unwrap_or_else(|e| e)
@@ -1362,14 +1378,15 @@ impl Service {
         }
         let snap = self.snapshot();
         let gone = || "That object isn't in My Domain any more".to_string();
-        let piece = saved.subtree_of(i, snap.registry()).ok_or_else(gone)?;
+        let piece = saved.subtree_of(i, self.me).ok_or_else(gone)?;
         if piece.missing > 0 {
             let name = name.as_deref().unwrap_or("That object");
             return Err(format!("{name} can't be taken out: part of its file had never arrived when it was saved"));
         }
         let parent = self.has_spawned(&snap).then_some(crate::spawn::SPAWNED);
-        let tx = take_out_tx(&piece, 0, &snap, parent, head).ok_or_else(gone)?;
-        self.queue("Take out".into(), tx, false).ok_or_else(|| "Take out: this session takes no changes".into())
+        let tx = take_out_tx(&piece, 0, &snap, parent, head, self.me).ok_or_else(gone)?;
+        self.queue(format!("Take out{}", kept_back_note(&piece)), tx, false)
+            .ok_or_else(|| "Take out: this session takes no changes".into())
     }
 
     /// (Q6) Ask browse `id` for a copy of `root`: its reply goes to the page installed when it comes
@@ -1411,7 +1428,7 @@ impl Service {
     ) -> Result<String, String> {
         let snap = self.snapshot();
         let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
-        take_out_tx(&self.builtins, i, &snap, parent, head)
+        take_out_tx(&self.builtins, i, &snap, parent, head, self.me)
             .map(|tx| queue(what.into(), tx))
             .ok_or_else(|| "That isn't a built-in".into())
     }
@@ -1640,7 +1657,7 @@ impl Service {
         if let Some(why) = item_refused(content, i, self.me, &name) {
             return Err(why);
         }
-        let piece = content.subtree_of(i, self.snapshot().registry());
+        let piece = content.subtree_of(i, self.me);
         piece.map(|p| (name.clone(), p)).ok_or_else(|| format!("{name}: it has no place here"))
     }
 
@@ -1781,16 +1798,16 @@ fn item_refused(content: &Content, item: u32, me: Option<pe_seams::MemberKey>, n
 
 /// "Take out": the change that inserts item `top` of `content`, top-level or not (with its subtree), under `parent` (a
 /// path, such as `/Spawned` on the plane; `None` makes it a new root, as in a home). Places its footprint in front of
-/// the player's head at floor level. The destination snapshot gives the rows' layouts, so only the subtree's blobs
-/// travel.
+/// the player's head at floor level. As `me` may have it ([`Content::kept_back`]).
 pub fn take_out_tx(
     content: &Content,
     top: u32,
     snap: &WorldSnapshot,
     parent: Option<&str>,
     head: Option<TakeOutPose>,
+    me: Option<pe_seams::MemberKey>,
 ) -> Option<Transaction> {
-    let one = content.subtree_of(top, snap.registry())?;
+    let one = content.subtree_of(top, me)?;
     let at = placement::take_out_at(&one, head, ground_of(snap))?;
     let name = offline_items(&one).first().map(|i| i.name.clone()).unwrap_or_default();
     let mut op = json!({
@@ -1832,6 +1849,18 @@ pub fn next_kept_spot(content: &Content) -> [f64; 2] {
 /// @shader-reviewer's L1).
 fn scripts_note(piece: &Content) -> &'static str {
     if piece.skipped_rows > 0 { " (its scripts aren't kept yet)" } else { "" }
+}
+
+/// What a line adds when a copy left materials behind because someone else protects them ([`Content::kept_back`]): what
+/// used them is plain grey in the copy.
+pub fn kept_back_note(piece: &Content) -> String {
+    let what = match piece.kept_back.as_slice() {
+        [] => return String::new(),
+        [k] if k.name.is_empty() => format!("one of its materials, protected by {}", crate::leave::player(k.owner)),
+        [k] => format!("its material {}, protected by {}", k.name, crate::leave::player(k.owner)),
+        all => format!("{} of its materials, protected by other players", all.len()),
+    };
+    format!(" (without {what}, so that part is plain grey)")
 }
 
 /// Moves every top-level object of `content` that isn't over the court's clear ground (`courtyard::on_the_court`)
@@ -1984,6 +2013,28 @@ mod tests {
         assert!(bid::is_mine(ICON_BASE) && bid::is_mine(bid::ADD) && !bid::is_mine(crate::menu::id::QUIT));
     }
 
+    /// Who may not bring things in reads why once something is picked, and can still arrange and fill their own home. A guest's
+    /// Clear says that it takes only what is theirs.
+    #[test]
+    fn who_may_not_bring_things_in_has_no_take_out() {
+        use pe_render::gnomon::PageHit;
+        use pe_render::page_map::ICON_BASE;
+        let away = Page { items: builtin_items(&starter()), spawned: true, ..Page::default() };
+        let button = |c: &pe_render::page_map::MapContent, id| c.buttons.iter().find(|b| b.id == id).unwrap().clone();
+        let mut s = Screen::default();
+        s.hit(&away, PageHit::Button(ICON_BASE));
+        let c = s.content(&away);
+        assert!(button(&c, bid::TAKE_OUT).enabled && button(&c, bid::CLEAR).label == "Clear spawned");
+        let guest = Page { may: crate::may::May { others: false, admin: false, bring: true }, ..away.clone() };
+        let c = s.content(&guest);
+        assert!(button(&c, bid::TAKE_OUT).enabled && button(&c, bid::CLEAR).label == "Clear what I added");
+        let none = Page { may: crate::may::May { others: false, admin: false, bring: false }, ..away };
+        let c = s.content(&none);
+        assert!(!button(&c, bid::TAKE_OUT).enabled && c.header == crate::may::NO_BRINGING, "{}", c.header);
+        assert_eq!(s.hit(&none, PageHit::Button(bid::TAKE_OUT)), None);
+        assert!(matches!(s.hit(&none, PageHit::Point([0.5, 0.5])), Some(Act::Move(..))), "their own home");
+    }
+
     /// The Built-ins tab (the user's ruling, 11-28): read-only icons; Enter goes to the sandbox, Take out puts a built-in into the
     /// world you're in, Add to My Domain copies it into the home (in the home, one button does both).
     #[test]
@@ -2043,7 +2094,7 @@ mod tests {
         .unwrap()
         .world
         .snapshot(pe_seams::Frame(0));
-        let sphere = home.subtree(1, snap.registry()).unwrap();
+        let sphere = home.subtree(1, None).unwrap();
         let a = keep(&store, &sphere, None).unwrap();
         let b = keep(&store, &sphere, None).unwrap();
         assert!((a[0] - b[0]).hypot(a[2] - b[2]) > spot::GAP, "clear of each other: {a:?} {b:?}");
@@ -2063,7 +2114,7 @@ mod tests {
         // A copy kept from another domain, held 1.5 m up there (@neon-reviewer's 1): it rests on the ground where it was
         // put, as the starter sphere rests on its own floor; in a home without the courtyard, on the plain floor at the
         // origin.
-        let mut held = starter().subtree(1, snap.registry()).unwrap();
+        let mut held = starter().subtree(1, None).unwrap();
         assert!(held.raise_top(0, 1.5));
         let on_its_floor = starter().top_view(1).unwrap().pos[1];
         let at = keep(&store, &held, None).unwrap();
@@ -2080,9 +2131,9 @@ mod tests {
         let saved = bare.load().unwrap().content;
         let kept = saved.tops().last().unwrap();
         assert!((saved.top_view(kept).unwrap().pos[1] - on_its_floor).abs() < 1e-6, "{:?}", saved.top_view(kept));
-        let tx = take_out_tx(&home, 1, &snap, Some("/Spawned"), None).unwrap();
+        let tx = take_out_tx(&home, 1, &snap, Some("/Spawned"), None, None).unwrap();
         assert_eq!(tx.ops.len(), 1);
-        assert!(take_out_tx(&home, 9999, &snap, None, None).is_none());
+        assert!(take_out_tx(&home, 9999, &snap, None, None, None).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2334,14 +2385,14 @@ mod tests {
             (list.clips[k], list.lengths[k]) = (content, 1_000_000);
         }
         w.insert(album, list).unwrap();
-        let piece = w.snapshot(pe_seams::Frame(0)).object_content(album, Pos::ORIGIN).expect("a copy");
+        let piece = w.snapshot(pe_seams::Frame(0)).object_content(album, Pos::ORIGIN, None).expect("a copy");
 
         let keys = TestKeys::new(1, 1);
         let there = pe_world::BlobStore::default();
         let mut other = pe_world::World::new(2, there.clone());
-        other.set_member(keys.key(0), pe_world::perm::ADMIN | pe_world::perm::EDIT);
+        other.set_member(keys.key(0), pe_world::perm::ADMIN | pe_world::perm::EDITOR);
         let snap = other.snapshot(pe_seams::Frame(0));
-        let take = take_out_tx(&piece, 0, &snap, None, None).expect("a take-out change");
+        let take = take_out_tx(&piece, 0, &snap, None, None, None).expect("a take-out change");
         let view = pe_api::world::WorldView::new(snap.clone(), None);
         let resolved = pe_api::resolve::resolve_tx(&view, &take, &|_| None).expect("resolved");
         let edit =
@@ -2596,8 +2647,7 @@ mod tests {
         start.append(&pe_world::test_util::shelves());
         other.save(&start).unwrap();
         let store = other.clone().remembering();
-        let snap = pe_world::World::new(0, pe_world::BlobStore::default()).snapshot(pe_seams::Frame(0));
-        let one = starter().subtree(1, snap.registry()).unwrap();
+        let one = starter().subtree(1, None).unwrap();
         let mut seed = 0x9e37_79b9_u64;
         let mut roll = |n: usize| {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -2698,7 +2748,7 @@ mod tests {
             let k = roll(icons.len());
             let n = store.find(&Picked::new(icons[k].clone())).unwrap().unwrap();
             let top = whole.tops().nth(k).unwrap();
-            assert!(store.part(n).unwrap() == whole.subtree(top, snap.registry()).unwrap(), "round {round}");
+            assert!(store.part(n, None).unwrap() == whole.subtree(top, None).unwrap(), "round {round}");
         }
         assert!(did.iter().all(|n| *n > 3), "every kind of change came up: {did:?}");
         let _ = std::fs::remove_dir_all(dir);
@@ -2808,7 +2858,7 @@ mod tests {
         let mut other = Content::default();
         let whole = starter();
         for t in whole.tops().skip(1) {
-            other.append(&whole.subtree(t, s.snapshot().registry()).expect("a top-level object"));
+            other.append(&whole.subtree(t, None).expect("a top-level object"));
         }
         s.forget();
         let shown = s.page_now().items;

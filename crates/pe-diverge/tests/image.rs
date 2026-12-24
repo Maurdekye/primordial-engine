@@ -90,7 +90,7 @@ fn world() -> World {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..2).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..2).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     m1_session(&session, BlobStore::default()).expect("the pit")
 }
@@ -317,8 +317,8 @@ fn a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports() {
 fn one_box_differs(boxes: usize) -> (World, Source, SignedEntry) {
     let keys = keys();
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys.key(0), perm::EDIT | perm::ADMIN);
-    w.set_member(keys.key(1), perm::EDIT | perm::ADMIN);
+    w.set_member(keys.key(0), perm::EDITOR | perm::ADMIN);
+    w.set_member(keys.key(1), perm::EDITOR | perm::ADMIN);
     let id = |n: usize| ObjectId::from_u128(n as u128 + 1);
     let at = |x: f64, y: f64, z: f64| Transform::at(Pos::ORIGIN.checked_add(Offset([x, y, z])).expect("in range"));
     let cuboid = |half: [f32; 3]| Shape { kind: shape_kind::BOX, density: 500.0, size: half, ..Shape::default() };

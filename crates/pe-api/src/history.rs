@@ -105,6 +105,12 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
             Op::Delete { id } => format!("deleted {}", obj(id)),
             Op::Reparent { id, parent, .. } => format!("moved {} under {}", obj(id), obj(parent)),
             Op::SetField { id, component, field: f, .. } => format!("set {} on {}", field(*component, *f), obj(id)),
+            Op::SetLink { id, component, field: f, to: Target::Root, .. } => {
+                format!("cleared {} on {}", field(*component, *f), obj(id))
+            }
+            Op::SetLink { id, component, field: f, to, .. } => {
+                format!("set {} on {} to {}", field(*component, *f), obj(id), obj(to))
+            }
             Op::SetFieldIn { id, component, field: f, scope, .. } => match scope {
                 pe_world::edit::Scope::Mine => format!("set their own {} on {}", field(*component, *f), obj(id)),
                 pe_world::edit::Scope::Everyone => {

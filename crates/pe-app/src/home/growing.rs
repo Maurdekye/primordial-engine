@@ -84,6 +84,12 @@ pub(super) fn sync_folder(path: &Path) {
     let _ = path;
 }
 
+/// Whether a save may be added to the file: not to one that is damaged or an older version's, nor to one with scripts that
+/// can't be read here, which every opening would say again. Those get a new base.
+fn can_grow(r: &savelog::Read) -> bool {
+    !r.damaged && !r.old && r.state.unread.is_empty()
+}
+
 /// The growing file as a [`Store`] that remembers last read or wrote it, for the writes to a home that isn't running: the
 /// whole file is read once, and after that only what was added to it.
 #[derive(Debug, Default)]
@@ -201,9 +207,10 @@ impl Store {
                 let mut log = Log::of(self.content_path(), r);
                 log.append(&change, next)?;
                 let was = r.at;
-                log.wrote(r, &change, next);
+                let changed = change.gone.iter().chain(change.put.keys()).copied().collect();
+                log.wrote(r, change, next);
                 if let Some(m) = &self.memory {
-                    m.relist(r, was, &change.gone.iter().chain(change.put.keys()).copied().collect());
+                    m.relist(r, was, &changed);
                 }
             }
             Ok(Some(()))
@@ -214,7 +221,7 @@ impl Store {
     /// Remembers the file as it was just read or written whole, if this store remembers.
     pub(super) fn remember(&self, r: &savelog::Read) {
         if let Some(m) = &self.memory
-            && !r.damaged
+            && can_grow(r)
         {
             let mut file = m.file.lock().unwrap_or_else(|e| e.into_inner());
             m.relist(r, r.at, &BTreeSet::new());
@@ -239,9 +246,10 @@ impl Log {
     }
 
     /// Takes into `r`, this file as it was read, the change that was just added to it.
-    fn wrote(&self, r: &mut savelog::Read, change: &Change, next: u64) {
-        r.state.apply(change, next);
+    fn wrote(&self, r: &mut savelog::Read, change: Change, next: u64) {
         r.gone.extend(&change.gone);
+        r.scripts_gone.extend(&change.scripts_gone);
+        r.state.apply(change, next);
         (r.at, r.good, r.tail, r.grown) = (self.at, self.good as usize, self.tail, true);
     }
 
@@ -354,7 +362,7 @@ impl Store {
         let there = match self.followed(|r| r.clone())? {
             Some(r) => Some(r),
             None => match self.bytes(&path) {
-                Ok(b) => savelog::is_log(&b).then(|| savelog::read(&b).ok()).flatten().filter(|r| !r.damaged),
+                Ok(b) => savelog::is_log(&b).then(|| savelog::read(&b).ok()).flatten().filter(can_grow),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
             },
@@ -371,7 +379,7 @@ impl Store {
             let Changed { change, next, numbers } = r.state.change_to(content);
             if !change.is_empty() {
                 log.append(&change, next)?;
-                log.wrote(&mut r, &change, next);
+                log.wrote(&mut r, change, next);
             }
             self.remember(&r);
             return Ok(Put { log, state: r.state, numbers, due });
@@ -379,7 +387,7 @@ impl Store {
         let mut state = State::default();
         let Changed { change, next, numbers } = state.change_to(content);
         let log = self.new_base(first_file()?, &change, next, keep)?;
-        state.apply(&change, next);
+        state.apply(change, next);
         let time = now_ms();
         let r = savelog::Read {
             state,
@@ -389,8 +397,10 @@ impl Store {
             time,
             base_time: time,
             grown: false,
+            old: false,
             damaged: false,
             gone: Default::default(),
+            scripts_gone: Default::default(),
         };
         self.remember(&r);
         Ok(Put { log, state: r.state, numbers, due: false })
@@ -433,12 +443,11 @@ impl Running {
     pub fn open(
         store: &Store,
         content: &Content,
-        snap: &WorldSnapshot,
         (line, seed): (pe_seams::LineId, u64),
         exclude: Vec<pe_seams::ObjectId>,
     ) -> io::Result<Running> {
         let put = store.put(content, true)?;
-        let ids = pe_world::preset::home::content_ids(snap, line, seed, content).map_err(other)?;
+        let ids = pe_world::preset::home::content_ids(line, seed, content);
         Ok(Running::of(put, &ids, exclude))
     }
 
@@ -453,8 +462,9 @@ impl Running {
         Running { log, tracker: Tracker::open(&state, ids, numbers, exclude), due, base_failed: false, adrift }
     }
 
-    /// Saves what differs between `snap` and the last save; `None` if nothing does.
-    pub fn save(&mut self, store: &Store, snap: &Arc<WorldSnapshot>) -> io::Result<Option<Wrote>> {
+    /// Saves what differs between `snap` and the last save; `None` if nothing does. The `last` one of a session has the
+    /// domain's steps too, if that is all that differs.
+    pub fn save(&mut self, store: &Store, snap: &Arc<WorldSnapshot>, last: bool) -> io::Result<Option<Wrote>> {
         store.not_newer()?;
         let stands = self.log.stands()?;
         let stale = self.log.good.saturating_sub(self.tracker.size());
@@ -462,7 +472,7 @@ impl Running {
         if !stands || self.adrift || (clear && !self.base_failed) {
             let all = self.tracker.next(snap, true).map_err(other)?;
             if !stands && store.content_path().exists() {
-                let aside = store.keep_aside("found")?;
+                let aside = store.keep_aside(super::CONTENT, "found")?;
                 crate::err!("home: another file was put in its place; kept as {}", aside.display());
             }
             let base = if stands && !self.adrift && all.lost > 0 {
@@ -484,7 +494,10 @@ impl Running {
                 Err(e) => return Err(e),
             }
         }
-        let next = self.tracker.next(snap, false).map_err(other)?;
+        let mut next = self.tracker.next(snap, false).map_err(other)?;
+        if last {
+            next.closing();
+        }
         if next.missed > 0 {
             crate::err!("home: {} object(s) had changed and nothing said so; saved now", next.missed);
         }

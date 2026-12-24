@@ -50,8 +50,8 @@ fn keys() -> TestKeys {
 fn genesis() -> World {
     let keys = keys();
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys.key(0), perm::ADMIN | perm::EDIT);
-    w.set_member(keys.key(1), perm::EDIT);
+    w.set_member(keys.key(0), perm::ADMIN | perm::EDITOR);
+    w.set_member(keys.key(1), perm::EDITOR);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
     w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
@@ -224,7 +224,7 @@ fn a_kicked_keys_entries_in_the_kicks_frame_apply_by_their_place() {
 #[test]
 fn the_worlds_members_and_the_fold_agree_at_every_frame_and_place() {
     let keys = keys();
-    let roles = [perm::ADMIN | perm::EDIT, perm::EDIT];
+    let roles = [perm::ADMIN | perm::EDITOR, perm::EDITOR];
     let mut returns = [0; 2];
     // Few returns find their player and an admin still in, so many streams.
     for seed in 1..=200u64 {
@@ -243,7 +243,7 @@ fn the_worlds_members_and_the_fold_agree_at_every_frame_and_place() {
             let stamp = rnd(30);
             let payload = match rnd(5) {
                 0 => Bytes::from_static(pe_seams::LEAVE),
-                4 => pe_seams::Return { key: target }.encode(),
+                4 => pe_seams::Return::of_member(target).encode(),
                 1 => pe_seams::Admit::new(target, roles[rnd(2) as usize]).encode(),
                 2 => pe_seams::Remove { key: target, reason: pe_seams::RemoveReason::Admin }.encode(),
                 _ => pe_seams::Remove { key: target, reason: pe_seams::RemoveReason::Departed }.encode(),
@@ -292,6 +292,123 @@ fn the_worlds_members_and_the_fold_agree_at_every_frame_and_place() {
     assert!(returns.iter().all(|n| *n > 10), "returns with no effect, and in effect: {returns:?}");
 }
 
+/// The whole table of roles, over random streams of every entry that changes it: the world's is the fold's before every
+/// entry and after every frame, and so is that of a fold that starts in the middle from the world's table there, as a
+/// joiner's does. Whoever comes in has two new hands, whoever goes has none.
+#[test]
+fn the_world_s_table_of_roles_is_the_fold_s_and_a_joiner_s() {
+    let keys = keys();
+    let mut seen: BTreeMap<String, u32> = BTreeMap::new();
+    for seed in 1..=300u64 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut builders: Vec<EntryBuilder> = (0..5).map(|i| EntryBuilder::new(&keys, i)).collect();
+        let line = builders[0].next_unsigned(Class::Protocol, Frame(0), Bytes::new()).line;
+        let mut before = Vec::new();
+        let mut by_frame: BTreeMap<u64, Vec<SignedEntry>> = BTreeMap::new();
+        for _ in 0..60 {
+            let (author, stamp) = (rnd(5) as usize, Frame(rnd(30)));
+            let payload = pe_seams::test_util::gov_payload(&keys, 5, author, line, stamp, &before, &mut rnd);
+            before.push(builders[author].next(Class::Protocol, stamp, payload));
+            by_frame.entry(stamp.0).or_default().extend(before.last().cloned());
+        }
+        // Chance hardly ever makes a claim that is proven: B, in from the start, shows that A gave them a right, in an entry
+        // that never got here.
+        if seed % 3 == 0 {
+            let at = Frame(rnd(6));
+            let given = pe_seams::SetStanding {
+                chosen: Some(pe_seams::Held::ADMIN),
+                ..pe_seams::SetStanding::about(keys.key(1))
+            };
+            let given = EntryBuilder::new(&keys, 0).next(Class::Protocol, at, given.encode());
+            let kick = pe_seams::Remove { key: keys.key(2 + rnd(3) as usize), reason: pe_seams::RemoveReason::Admin };
+            let claim = pe_seams::gov::with_proof(&kick.encode(), &given).expect("it fits");
+            by_frame.entry(at.0).or_default().push(builders[1].next(Class::Protocol, at, claim));
+        }
+        let world = genesis();
+        let gov = |w: &World| w.snapshot(w.frame()).gov().clone();
+        let fold_from = |base: Frame, table: pe_seams::GovTable| {
+            let mut fold = Membership::on(base, table);
+            by_frame.values().flatten().for_each(|e| {
+                fold.insert(e);
+            });
+            fold
+        };
+        let fold = fold_from(Frame(0), gov(&world));
+        let mut pw = PeWorld::new(world, DomainId(0));
+        let hands =
+            |pw: &PeWorld, k| pw.hands().into_iter().filter(|h| h.owner == k).map(|h| h.hand).collect::<Vec<_>>();
+        let joins_at = rnd(30);
+        let mut joiner = None;
+        for f in 0..30 {
+            if f == joins_at {
+                joiner = Some(fold_from(Frame(f), gov(pw.world())));
+            }
+            let mut es = by_frame.get(&f).cloned().unwrap_or_default();
+            es.sort_by_key(gov_place);
+            for e in &es {
+                let place = gov_place(e);
+                let before = fold.gov_before(&place).into_owned();
+                assert_eq!(gov(pw.world()), before, "seed {seed}: before {place:?}");
+                let had: BTreeMap<_, _> = (0..5).map(|i| keys.key(i)).map(|k| (k, hands(&pw, k))).collect();
+                let act = fold.action_at(&place);
+                let (outcome, _) = pw.apply(Frame(f), e);
+                let Some((_, does)) = act else {
+                    // Only a `Leave` with a proof, which is none: the author stays.
+                    assert!(
+                        e.entry.payload.len() > pe_seams::LEAVE.len() && e.entry.payload.ends_with(pe_seams::LEAVE)
+                    );
+                    assert_eq!(gov(pw.world()), before, "seed {seed}: {outcome:?}");
+                    *seen.entry("a leave with a proof".into()).or_default() += 1;
+                    continue;
+                };
+                let done = matches!(outcome, Outcome::Applied { .. });
+                assert!(done || !does.has_effect(), "seed {seed}: {does:?}, yet {outcome:?}");
+                let after = gov(pw.world());
+                for (k, had) in had {
+                    let has = hands(&pw, k);
+                    // Hands are named by the frame they came at: twice in one frame, they are the same.
+                    let same = before.members().get(&k).is_some_and(|m| m.since == Frame(f));
+                    match (does.opens() == Some(k), after.contains(&k)) {
+                        (true, _) => {
+                            assert!(
+                                has.len() == 2 && (same || !has.iter().any(|h| had.contains(h))),
+                                "seed {seed}: {does:?}"
+                            );
+                        }
+                        (_, true) => assert!(had.iter().all(|h| has.contains(h)), "seed {seed}: {does:?}"),
+                        (_, false) => assert!(has.is_empty(), "seed {seed}: {does:?}"),
+                    }
+                }
+                let kind = format!("{does:?}");
+                let kind = kind.split(" {").next().unwrap_or_default().to_owned();
+                *seen.entry(kind).or_default() += 1;
+            }
+            let table = gov(pw.world());
+            assert_eq!(table, *fold.gov_at(Frame(f + 1)), "seed {seed}: after frame {f}");
+            if let Some(j) = &joiner {
+                assert_eq!(table, *j.gov_at(Frame(f + 1)), "seed {seed}: a joiner from {joins_at}, after frame {f}");
+            }
+            let rights: BTreeMap<_, _> = table.all_rights().collect();
+            assert_eq!(members_of(pw.world()), rights, "seed {seed}: the rights every check reads");
+        }
+    }
+    println!("what the entries did: {seen:?}");
+    let all = ["Opens", "Reopens", "Closes", "Forged", "Role", "Row", "Rules", "Present", "Proven"];
+    let nothing = ["NotAllowed", "NoRight", "KeptOut", "Stale", "NoRole", "NoMember", "GoneAlready", "LastAdmin"];
+    let more = ["InUse", "Chosen", "NoChange"];
+    let nothing = nothing.iter().chain(&more).map(|w| format!("Nothing({w})"));
+    let kinds = all.iter().map(|k| k.to_string()).chain(nothing).chain(["a leave with a proof".into()]);
+    for kind in kinds {
+        assert!(seen.get(&kind).is_some_and(|n| *n >= 10), "{kind} is hardly ever seen: {seen:?}");
+    }
+}
+
 /// Option A, row 1 (the user's rulings of 2026-12-08; M2 F4b): a forged admin claim, an `Admit` or a kick by an author
 /// with a row but without ADMIN at its place, applies as its author's leave with the note `ForgedAdmin`, and the claimed
 /// action does nothing. B, an editor, kicks A at 7: A stays, and B has no row from that place on. B's hand input at 7
@@ -335,7 +452,7 @@ fn a_forged_admin_claim_applies_as_its_authors_leave_at_its_place() {
     // Twin: B admits C as an admin. C gets no row, and B is out.
     let mut b2 = EntryBuilder::new(&keys, 1);
     let grant =
-        b2.next(Class::Protocol, Frame(4), pe_seams::Admit::new(keys.key(2), perm::ADMIN | perm::EDIT).encode());
+        b2.next(Class::Protocol, Frame(4), pe_seams::Admit::new(keys.key(2), perm::ADMIN | perm::EDITOR).encode());
     let r = replayed(std::slice::from_ref(&grant), 12);
     assert!(forged(&r, &grant, keys.key(1)), "the forged Admit: {:?}", r.outcome(&grant.id()));
     assert_eq!(members_of(r.world().world()).into_keys().collect::<Vec<_>>(), vec![keys.key(0)], "no C, no B");
@@ -364,7 +481,7 @@ fn an_admit_whose_spawn_fails_still_records_the_member_as_the_fold_does() {
     let keys = keys();
     let mut a = EntryBuilder::new(&keys, 0);
     let d = keys.key(3);
-    let admit = a.next(Class::Protocol, Frame(4), pe_seams::Admit::new(d, perm::EDIT).encode());
+    let admit = a.next(Class::Protocol, Frame(4), pe_seams::Admit::new(d, perm::EDITOR).encode());
     let mut world = genesis();
     let taken = ObjectId::hand(admit.entry.line, d, 0, Frame(4));
     world.create(taken, None, MemberKey([1; 32]), GENESIS).expect("an object at the joiner's first hand id");
@@ -382,7 +499,7 @@ fn an_admit_whose_spawn_fails_still_records_the_member_as_the_fold_does() {
         "applied, without hands: {:?}",
         r.outcome(&admit.id())
     );
-    assert_eq!(members_of(r.world().world()).get(&d), Some(&perm::EDIT), "the member is recorded");
+    assert_eq!(members_of(r.world().world()).get(&d), Some(&perm::EDITOR), "the member is recorded");
     let mut fold = Membership::at(Frame(0), members_of(&world));
     fold.insert(&admit);
     assert_eq!(fold.takes_effect(&admit), Some(true), "the fold counts an admin's Admit of a non-member");
@@ -404,14 +521,14 @@ fn an_admit_past_the_cap_is_refused_full_as_the_fold_voids_it() {
             a.next(
                 Class::Protocol,
                 Frame(2),
-                pe_seams::Admit::new(MemberKey([0x40 + i as u8; 32]), perm::EDIT).encode(),
+                pe_seams::Admit::new(MemberKey([0x40 + i as u8; 32]), perm::EDITOR).encode(),
             )
         })
         .collect();
     let extra = MemberKey([0x7f; 32]);
-    let over = a.next(Class::Protocol, Frame(3), pe_seams::Admit::new(extra, perm::EDIT).encode());
+    let over = a.next(Class::Protocol, Frame(3), pe_seams::Admit::new(extra, perm::EDITOR).encode());
     let left = b.next(Class::Protocol, Frame(4), Bytes::from_static(pe_seams::LEAVE));
-    let again = a.next(Class::Protocol, Frame(5), pe_seams::Admit::new(extra, perm::EDIT).encode());
+    let again = a.next(Class::Protocol, Frame(5), pe_seams::Admit::new(extra, perm::EDITOR).encode());
     let mut fold = Membership::at(Frame(0), members_of(&world));
     let mut pw = PeWorld::new(world, DomainId(0));
     let mut by_frame: BTreeMap<u64, Vec<SignedEntry>> = BTreeMap::new();

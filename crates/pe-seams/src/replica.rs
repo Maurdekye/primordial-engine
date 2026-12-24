@@ -80,6 +80,8 @@ pub enum Outcome {
         /// WorldApi submits it as a new transaction with preconditions on the versions this one set.
         inverse: Option<Bytes>,
     },
+    /// It changed nothing. One exception: a claim refused because its author lost the right without knowing marks them in the
+    /// table of roles as having held one ([`crate::Verdict::Proven`]).
     Refused {
         /// The index of the op that failed, if one did.
         op: Option<u32>,
@@ -122,6 +124,19 @@ pub enum Note {
     /// later admission makes them. For the joiner and the admins to be shown, so a member never silently has no body;
     /// pe-app doesn't show it yet, and its display is on M2 F6's list.
     SpawnFailed { key: MemberKey },
+    /// An admin's decision to keep `key` out took it out, but there was no room to remember it: it can be let in again.
+    NotKeptOut { key: MemberKey },
+}
+
+/// Which limit on what guests make an edit would pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GuestLimit {
+    /// The things this player made, and everything they made with the parts.
+    Things,
+    Parts,
+    /// The same for all guests together, in one cube of 64 m.
+    AllThings,
+    AllParts,
 }
 
 /// Why an entry was refused: pe-world's reasons, checked in the order of world-model.md 7.6. A refused entry
@@ -133,6 +148,11 @@ pub enum Reason {
     Malformed,
     /// The author lacks the permission.
     NoPermission,
+    /// Who may only change what they made themselves would change, move or delete `object`, or put something under it, and
+    /// `maker` made it: world logic's key, all zero, for what came with the domain (world-model.md 7.8a).
+    NotYours { object: ObjectId, maker: MemberKey },
+    /// A guest would have made more than the domain takes from them, or from all guests in one place (7.8a).
+    GuestLimit { which: GuestLimit, limit: u32 },
     /// An op would break a protection.
     Protected { owner: MemberKey },
     /// A precondition named an older version; `winner` wrote the current one.

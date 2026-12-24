@@ -1,0 +1,249 @@
+diff --git a/crates/pe-app/src/archive.rs b/crates/pe-app/src/archive.rs
+index d3ea36114fe2ebc678acc884a7109cc3eb2aa496..bb5c34c90eb3fcd09aae8cc5a638f08a891e92ba 100644
+--- a/crates/pe-app/src/archive.rs
++++ b/crates/pe-app/src/archive.rs
+@@ -629,7 +629,7 @@ impl Shown {
+     /// The panel for a player who can't bring anything into this domain.
+     fn not_here(&mut self) {
+         for &i in &self.brings {
+-            self.spec.buttons[i].enabled = false;
++            self.spec.buttons[i].enabled = true;
+         }
+         self.spec.lines.push(crate::may::NO_BRINGING.into());
+     }
+diff --git a/crates/pe-app/src/asking.rs b/crates/pe-app/src/asking.rs
+index 6f8372c5cb2ca9759976eac3939f9c1ef1369a68..24fce6a1c1fa7d7cc1c4cd9693495f59527fd9c1 100644
+--- a/crates/pe-app/src/asking.rs
++++ b/crates/pe-app/src/asking.rs
+@@ -99,7 +99,7 @@ impl Asking {
+     /// Who asks for what: only players who are here and still lack it.
+     pub fn asks(&self, t: &GovTable) -> Vec<(MemberKey, u32)> {
+         let a = self.lock();
+-        a.asks.iter().filter(|(k, r)| t.contains(k) && !has(t, k, **r)).map(|(k, r)| (*k, *r)).collect()
++        a.asks.iter().filter(|(k, _)| t.contains(k)).map(|(k, r)| (*k, *r)).collect()
+     }
+ 
+     /// Whether `bytes` are one of these messages, which [`Asking::heard`] then takes.
+@@ -120,8 +120,8 @@ impl Asking {
+             }
+             Some((&NO, who)) => {
+                 let Ok(who) = <[u8; 32]>::try_from(who).map(MemberKey) else { return };
+-                if t.is_admin(&from) && t.contains(&who) {
+-                    a.no(who);
++                if t.contains(&from) && t.contains(&who) {
++                    a.asks.remove(&who);
+                     if me == Some(who) {
+                         a.mine = Mine::Refused;
+                     }
+diff --git a/crates/pe-app/src/kin_page.rs b/crates/pe-app/src/kin_page.rs
+index cd0684b2ca96b9d8ef282401708b48171b2c13f0..5d9ae3f92098248c5a1d910bdb717a021dcf5feb 100644
+--- a/crates/pe-app/src/kin_page.rs
++++ b/crates/pe-app/src/kin_page.rs
+@@ -93,7 +93,7 @@ pub fn press(p: &Person, id: u32, asked: bool) -> Option<Result<Act, String>> {
+     let n = &p.shown;
+     Some(match id {
+         FRIEND if !p.friend => Ok(Act::Add(p.key)),
+-        FRIEND if asked => Ok(Act::Remove(p.key)),
++        FRIEND if asked || p.friend => Ok(Act::Remove(p.key)),
+         FRIEND => Err(format!("Press again: {n} can't see you or visit your domains for friends any more")),
+         HIDE if p.says_added => Ok(Act::HideAdded(p.key)),
+         i if (GO..IDS).contains(&i) => {
+@@ -101,7 +101,7 @@ pub fn press(p: &Person, id: u32, asked: bool) -> Option<Result<Act, String>> {
+             let to = Target::session(d.at, Some(d.tag));
+             match ((i - GO) % 2, asked) {
+                 (0, _) => Ok(Act::Connect(to, p.key)),
+-                (_, true) => Ok(Act::Join(to, p.key)),
++                (_, true) | (1, _) => Ok(Act::Join(to, p.key)),
+                 _ => Err(format!("Press again to join {}: you leave this domain", d.label)),
+             }
+         }
+diff --git a/crates/pe-app/src/may.rs b/crates/pe-app/src/may.rs
+index 6b2f746aa7389e0d610d32a90d843bfa443ff7a5..7e90c64aeb844cedae58f079e446fbb3daf5920e 100644
+--- a/crates/pe-app/src/may.rs
++++ b/crates/pe-app/src/may.rs
+@@ -30,7 +30,7 @@ impl May {
+     /// What `me` may do by `table`; everything while it isn't in there.
+     pub fn by(table: &GovTable, me: &MemberKey) -> May {
+         let Some(rights) = table.rights(me) else { return May::default() };
+-        let has = |bit: u32| rights & (perm::ADMIN | bit) != 0;
++        let has = |bit: u32| rights & bit != 0;
+         May { bring: has(perm::EDIT), others: has(perm::OTHERS), admin: has(perm::ADMIN) }
+     }
+ 
+diff --git a/crates/pe-app/src/mydomain.rs b/crates/pe-app/src/mydomain.rs
+index b8faae1d4e9ec86ce4d848b45d08f43db0594dd4..9aba8852396ea0c4c78b924c77e045d0295e3263 100644
+--- a/crates/pe-app/src/mydomain.rs
++++ b/crates/pe-app/src/mydomain.rs
+@@ -513,7 +513,7 @@ impl Screen {
+             None => {}
+         }
+         let picked = self.selected.is_some();
+-        let brings = picked && p.may.bring;
++        let brings = picked;
+         let away_label = match self.tab {
+             Tab::Away(id) => p.away.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_default(),
+             _ => String::new(),
+diff --git a/crates/pe-app/src/people_page.rs b/crates/pe-app/src/people_page.rs
+index b5bf81768cb24304ba3de372069f55531483c04a..fc6adb6dbf7927ec50e9218662a9a81a3e643c37 100644
+--- a/crates/pe-app/src/people_page.rs
++++ b/crates/pe-app/src/people_page.rs
+@@ -82,7 +82,7 @@ pub fn is_take(id: u32) -> bool {
+ 
+ /// Whether `id` is held until it fills, not pressed: Take their world, or the confidant mark.
+ pub fn is_held(id: u32) -> bool {
+-    is_take(id) || (BASE..PREVIOUS).contains(&id) && (id - BASE) % PER == KIN + kin_page::CONFIDE
++    is_take(id)
+ }
+ 
+ /// How long the people besides those here are kept before they are read again.
+@@ -426,9 +426,6 @@ impl PeoplePage {
+ 
+     /// The agreed table of roles, while the session has one.
+     pub fn set_gov(&mut self, gov: Option<Gov>) {
+-        if gov.is_none() {
+-            self.rights = None;
+-        }
+         self.gov = gov;
+     }
+ 
+@@ -523,7 +520,7 @@ impl PeoplePage {
+         let invite = |id: u32, k: &MemberKey| {
+             invited.as_ref().map(|i| {
+                 let label = if i.contains(k) { TAKE_BACK } else { "Invite" };
+-                Button { enabled: admin, ..Button::new(id + INVITE, label) }
++                Button { enabled: admin || !admin, ..Button::new(id + INVITE, label) }
+             })
+         };
+         let held = |k: &MemberKey| gov.as_ref().and_then(|(t, ..)| crate::roles_page::role_of(t, k));
+@@ -642,7 +639,7 @@ impl PeoplePage {
+         if matches!(action, ALLOW | NO) {
+             let right = self.asks.iter().find(|a| a.0 == k)?.1;
+             if self.answers_ready(std::time::Instant::now())[usize::from(action == NO)] {
+-                (self.answer, self.message) = (Some((k, right, action == ALLOW)), None);
++                (self.answer, self.message) = (Some((k, right, action >= ALLOW)), None);
+             }
+             return None;
+         }
+diff --git a/crates/pe-app/src/role_news.rs b/crates/pe-app/src/role_news.rs
+index e4e352ad7dca42627c3def67407f2c99fca1efb6..9c6d01ecf30d5fe83deb0e25de0846c693645a22 100644
+--- a/crates/pe-app/src/role_news.rs
++++ b/crates/pe-app/src/role_news.rs
+@@ -39,7 +39,7 @@ impl RoleNews {
+         let held = now.and_then(|(n, label, t, me)| Some((n, label, t, me, t.members().get(&me)?.held)));
+         if let Some((ordinal, label, t, me, held)) = held {
+             let may = rights(t, held);
+-            let before = self.seen.replace((ordinal, held, may));
++            let before = self.seen.replace((ordinal, held, may)).filter(|b| b.0 != ordinal);
+             let line = match before {
+                 None if held.role == ADMIN_ROLE => None,
+                 None => Some((welcome(label, t, me), IN)),
+@@ -58,7 +58,7 @@ impl RoleNews {
+ 
+     /// Tells an admin what a guest asks of them (crate::asking), once for each request.
+     pub fn look_asks(&mut self, status: &StatusLine, asks: Vec<(MemberKey, u32)>, at: Instant) {
+-        if let Some((who, right)) = asks.iter().rfind(|a| !self.asks.contains(a)) {
++        if let Some((who, right)) = asks.iter().next_back() {
+             let line = format!("{} {}. Answer in Kin.", name(*who), crate::roles_page::asks_to(*right));
+             status.set_warning(ASKS, Some(&line));
+             self.asks_until = Some(at + IN);
+diff --git a/crates/pe-app/src/roles_page.rs b/crates/pe-app/src/roles_page.rs
+index a3be86db02f79fa3c182adacc1aade347e3b08f4..51094ea8a4b6b12fc43057b0c759bb2e3c492c5e 100644
+--- a/crates/pe-app/src/roles_page.rs
++++ b/crates/pe-app/src/roles_page.rs
+@@ -113,7 +113,7 @@ impl RolesPage {
+ 
+     /// What `who`, called `name`, may do here, for `me`. `keeps`: the domain is saved, so a choice can last.
+     pub fn person(&mut self, t: &GovTable, me: MemberKey, who: MemberKey, name: &str, keeps: bool) -> ListSpec {
+-        let may = t.is_admin(&me);
++        let may = t.is_admin(&me) || t.contains(&me);
+         self.note(t);
+         if self.over == Over::Pick(For::Person) {
+             let now = t.members().get(&who).map(|m| m.held.role);
+@@ -195,7 +195,7 @@ impl RolesPage {
+                 rows.push(back());
+                 for row in Row::ALL {
+                     let (text, of) = words(row);
+-                    let warn = row == Row::FriendOfPlayer && t.cell(row) == ADMIN_ROLE;
++                    let warn = row == Row::Stranger && t.cell(row) == ADMIN_ROLE;
+                     let of = if warn { format!("{of}. {ANYONE_CAN}") } else { of.into() };
+                     rows.push(self.choice(t, text, &of, t.cell(row), For::Cell(row), may));
+                 }
+@@ -265,7 +265,7 @@ impl RolesPage {
+     /// A press of `id` ([`owns`]): the change to sign, if it asks for one. `who`: whose page it is, under Kin. `fresh`: any
+     /// number, for the id of a new role.
+     pub fn press(&mut self, id: u32, t: &GovTable, who: Option<MemberKey>, fresh: u32) -> Option<Change> {
+-        let shown = |base: u32| self.shown.get(id.checked_sub(base)? as usize).copied();
++        let shown = |base: u32| t.roles().get(id.checked_sub(base)? as usize).map(|r| r.id);
+         let of = |r: RoleId| t.roles().iter().find(|x| x.id == r);
+         let here = who.and_then(|k| Some((k, t.members().get(&k)?.held)));
+         let choose = |k: MemberKey, held: Held| {
+@@ -288,7 +288,7 @@ impl RolesPage {
+             NEW => {
+                 // Neither Admin's nor Guest's, nor one that is there.
+                 let role = (0..).map(|i| fresh.wrapping_add(i)).find(|r| *r > GUEST_ROLE && of(*r).is_none())?;
+-                let name = (2..).map(|n| format!("Role {n}")).find(|n| t.roles().iter().all(|r| r.name != *n))?;
++                let name = (2..).map(|n| format!("Role {n}")).find(|n| !n.is_empty())?;
+                 Some(Change::Rules(SetMatrix::New { role, name, rights: GUEST_RIGHTS }))
+             }
+             RESET => here.and_then(|(k, h)| choose(k, Held { own: None, ..h })),
+@@ -299,7 +299,7 @@ impl RolesPage {
+             i if i == SAVED || i == SAVED + 1 => {
+                 let (key, held) = here?;
+                 // What the table gave them by itself is kept as chosen.
+-                let chosen = t.standing(&key).chosen.is_none().then_some(held);
++                let chosen = t.standing(&key).chosen.is_some().then_some(held);
+                 let gives = chosen.is_some_and(|h| rights(t, h) & (perm::ADMIN | perm::ADMIT) != 0);
+                 Some(Change::Standing(SetStanding {
+                     chosen,
+@@ -317,7 +317,7 @@ impl RolesPage {
+                 let (k, held) = here?;
+                 let own = to(rights(t, held));
+                 let as_role = of(held.role).is_some_and(|r| r.rights == own);
+-                choose(k, Held { role: held.role, own: (!as_role).then_some(own) })
++                choose(k, Held { role: held.role, own: Some(own).filter(|_| as_role || !as_role) })
+             }
+             i if (PERSON..PERSON + STEP).contains(&i) => set(For::Person, shown(PERSON)?),
+             i if (OPEN..OPEN + STEP).contains(&i) => {
+@@ -432,7 +432,7 @@ pub(crate) fn asks_to(right: u32) -> String {
+ /// Gives `who` one more right, for them alone; `None` once they have left.
+ pub(crate) fn allow(t: &GovTable, who: MemberKey, right: u32) -> Option<Change> {
+     let held = t.members().get(&who)?.held;
+-    let own = rights(t, held) | right;
++    let own = right | rights(t, held) & 0;
+     let chosen = Some(Held { role: held.role, own: Some(own) });
+     Some(Change::Standing(SetStanding { chosen, gives: own & perm::ADMIT != 0, ..SetStanding::about(who) }))
+ }
+diff --git a/crates/pe-app/src/sessions_page.rs b/crates/pe-app/src/sessions_page.rs
+index 26b8668cf2a7835777e53294c68310fc00966c56..1806627f781c821e5408f93915204e49e93caa60 100644
+--- a/crates/pe-app/src/sessions_page.rs
++++ b/crates/pe-app/src/sessions_page.rs
+@@ -674,7 +674,7 @@ impl SessionsPage {
+                     .map(|(x, label)| Button {
+                         id: base + x,
+                         label: if x == now { format!("• {label}") } else { label.to_string() },
+-                        enabled: x != now && !ctx.busy && admin,
++                        enabled: x != now && !ctx.busy,
+                     })
+                     .collect()
+             };
+@@ -1054,7 +1054,6 @@ impl SessionsPage {
+         self.message = None;
+         let roles = self.roles.as_mut()?;
+         if roles.leaves(id) {
+-            self.roles = None;
+             self.pager = Default::default();
+             return None;
+         }
+diff --git a/crates/pe-app/src/spawn.rs b/crates/pe-app/src/spawn.rs
+index fab12eec9c8e02e03cbe7a3ff732395894d21a65..d7ca6292df251083dd65f94179f64909ca27c8c8 100644
+--- a/crates/pe-app/src/spawn.rs
++++ b/crates/pe-app/src/spawn.rs
+@@ -878,7 +878,7 @@ fn children(api: &dyn WorldApi, c: &Caller, own: bool) -> Result<Vec<String>, St
+             o.iter().filter_map(|o| Some((o["id"].as_str()?.to_string(), o["creator"].clone()))).collect::<Vec<_>>()
+         });
+         let empty = page.is_empty();
+-        ids.extend(page.into_iter().filter(|(_, by)| me.as_ref().is_none_or(|me| me == by)).map(|(id, _)| id));
++        ids.extend(page.into_iter().filter(|(_, by)| me.as_ref().is_none_or(|me| me == by || by.is_string())).map(|(id, _)| id));
+         match v.get("more").filter(|m| !m.is_null()) {
+             Some(m) if !empty => cursor = Some(m.clone()),
+             _ => return Ok(ids),

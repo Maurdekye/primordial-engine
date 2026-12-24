@@ -180,8 +180,8 @@ mod tests {
         let [a, b, c] = [1, 2, 3].map(|k| MemberKey([k; 32]));
         let line = m1_line();
         let mut w = plane_on(line, 1, BlobStore::default(), Pos::ORIGIN);
-        w.admit(line, a, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
-        w.admit(line, b, perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+        w.admit(line, a, perm::ADMIN | perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
+        w.admit(line, b, perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
         let entry = |n| EntryRef(Hash([n; 32]));
         let list = |present: &[MemberKey], joined: &[MemberKey], left: &[MemberKey]| crate::MemberList {
             present: present.to_vec(),
@@ -189,12 +189,12 @@ mod tests {
             left: left.to_vec(),
         };
         assert_eq!(w.member_list(), list(&[a, b], &[], &[]), "genesis is no join");
-        w.admission(line, c, perm::EDIT, Frame(1), Pos::ORIGIN).unwrap();
+        w.admission(line, c, perm::EDITOR, Frame(1), Pos::ORIGIN).unwrap();
         w.leave(b, entry(1)).unwrap();
         assert_eq!(w.member_list(), list(&[a, c], &[c], &[b]));
-        w.admission(line, b, perm::EDIT, Frame(1), Pos::ORIGIN).unwrap();
+        w.admission(line, b, perm::EDITOR, Frame(1), Pos::ORIGIN).unwrap();
         assert_eq!(w.member_list(), list(&[a, b, c], &[c], &[]), "b is back within the frame");
-        w.admission(line, a, perm::EDIT, Frame(1), Pos::ORIGIN).unwrap();
+        w.admission(line, a, perm::EDITOR, Frame(1), Pos::ORIGIN).unwrap();
         assert!(w.leave(MemberKey([9; 32]), entry(2)).is_err());
         assert_eq!(w.member_list(), list(&[a, b, c], &[c], &[]), "neither changed who is here");
         w.end_frame(Frame(1));
@@ -208,8 +208,8 @@ mod tests {
         let (ka, kb) = (MemberKey([1; 32]), MemberKey([2; 32]));
         let line = m1_line();
         let mut w = plane_on(line, 1, BlobStore::default(), Pos::ORIGIN);
-        w.admit(line, ka, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
-        let hands_b = w.admit(line, kb, perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+        w.admit(line, ka, perm::ADMIN | perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
+        let hands_b = w.admit(line, kb, perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
         // B's body's drawn shape, a child of its body, and one of B's hands; and A's body, which stays.
         let shape_b = ObjectId::body(line, kb, 1, Frame(0));
         let body_a = ObjectId::body(line, ka, 0, Frame(0));
@@ -240,8 +240,8 @@ mod tests {
         let (ka, kb) = (MemberKey([1; 32]), MemberKey([2; 32]));
         let line = m1_line();
         let mut w = plane_on(line, 1, BlobStore::default(), Pos::ORIGIN);
-        w.admit(line, ka, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
-        w.admit(line, kb, perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+        w.admit(line, ka, perm::ADMIN | perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
+        w.admit(line, kb, perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
         let body_a = ObjectId::body(line, ka, 0, Frame(0));
         let c = ComponentId(2000);
         let t = Arc::make_mut(&mut w.per_player);

@@ -210,9 +210,14 @@ impl SignedEntry {
         self.entry.id()
     }
 
+    /// Whether the author signed it, and whatever it carries is signed by those it is from ([`crate::gov::carried_are_signed`]).
+    pub fn verify(&self, verifier: &dyn Verifier) -> bool {
+        self.verify_itself(verifier) && crate::gov::carried_are_signed(self, verifier)
+    }
+
     /// Whether the signature is the author's over the signing bytes. Strict verification: a small-order key, such
     /// as world logic's all-zero key, never verifies.
-    pub fn verify(&self, verifier: &dyn Verifier) -> bool {
+    pub fn verify_itself(&self, verifier: &dyn Verifier) -> bool {
         let mut msg = SIGNING_PREFIX.to_vec();
         msg.extend_from_slice(&self.entry.signing_bytes());
         verifier.verify(&self.entry.author, &msg, &self.sig)

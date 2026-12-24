@@ -43,7 +43,7 @@ fn pit() -> World {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     m1_session(&s, BlobStore::default()).expect("the pit")
 }
@@ -330,7 +330,7 @@ fn measure_one_copy_by_world_size() {
             rate: pe_seams::SimRate::DEFAULT,
             gravity: pe_world::GRAVITY,
             agree: b"pe-agree's settings".to_vec(),
-            members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+            members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
         };
         let mut world = m1_session(&session, BlobStore::default()).expect("the pit");
         // The preset clamps at 500: the rest fall from a grid above the pit, awake.
@@ -410,7 +410,7 @@ fn measure_resim_costs_on_the_ball_pit() {
             rate: pe_seams::SimRate::DEFAULT,
             gravity: pe_world::GRAVITY,
             agree: b"pe-agree's settings".to_vec(),
-            members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+            members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
         };
         let world = m1_session(&session, BlobStore::default()).expect("the pit");
         let mut s = pushes(&world, 2400);
@@ -693,7 +693,7 @@ fn finalized_pit_holding(
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     let world = m1_session(&s, BlobStore::default()).expect("the pit");
     let (mut s, late) = pushes_holding(&world, to + 16, held);
@@ -792,7 +792,7 @@ fn small_pit_with(
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     let world = m1_session(&session, BlobStore::default()).expect("the pit");
     let (mut s, late) = pushes_holding(&world, to + 16, held);
@@ -2004,7 +2004,7 @@ fn near_miss_pit(masked: bool, held: u64) -> (ReplicaImpl<PeWorld>, Source, Sign
         rate: pe_seams::SimRate::DEFAULT,
         gravity: [0.0; 3],
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     let mut world = m1_session(&session, BlobStore::default()).expect("the pit");
     let mut balls: Vec<ObjectId> =
@@ -4593,7 +4593,7 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
         rate: pe_seams::SimRate::DEFAULT,
         gravity: if lane.boxes { [0.0, -9.81, 0.0] } else { [0.0; 3] },
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     let mut world = m1_session(&session, BlobStore::default()).expect("the pit");
     let mut balls: Vec<ObjectId> =
@@ -5047,7 +5047,7 @@ fn measure_frame_signature_costs() {
             rate: pe_seams::SimRate::DEFAULT,
             gravity: pe_world::GRAVITY,
             agree: b"pe-agree's settings".to_vec(),
-            members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+            members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
         };
         let world = m1_session(&session, BlobStore::default()).expect("the pit");
         let (all, _) = pushes_holding(&world, TO + 16, None);
@@ -6210,7 +6210,7 @@ fn plane_pit(
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     let mut world = m1_session(&session, BlobStore::default()).expect("the plane");
     // The player bodies apart (4 m along x): the genesis row stands them side by side, and a reached player's body
@@ -9036,7 +9036,7 @@ fn dense_pit(policy: pe_replica::ring::Policy) -> (ReplicaImpl<PeWorld>, Source,
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     let world = m1_session(&session, BlobStore::default()).expect("the pit");
     let (mut s, late) = pushes_holding(&world, 616, None);

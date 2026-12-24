@@ -109,7 +109,7 @@ fn config() -> ReplicaConfig {
 /// An empty world with an editor (key 0), stepped to 24, h at 16.
 fn live() -> ReplicaImpl<PeWorld> {
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(me(), perm::EDIT);
+    w.set_member(me(), perm::EDITOR);
     let mut s = Source::default();
     let mut r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config()).expect("a replica");
     r.advance(Frame(24), &mut s);

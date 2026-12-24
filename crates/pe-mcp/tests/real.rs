@@ -77,7 +77,7 @@ impl WorldSource for Src {
 
 fn world() -> Arc<WorldSnapshot> {
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(ALICE, perm::EDIT | perm::ADMIN);
+    w.set_member(ALICE, perm::EDITOR | perm::ADMIN);
     for (n, name, parent) in [(10u128, "Table", None), (20, "Lamp", Some(10))] {
         let text = w.blobs().put(name.as_bytes());
         let v = pe_seams::Version { entry: EntryRef(Hash([n as u8; 32])), op: 0 };

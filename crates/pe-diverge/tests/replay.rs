@@ -47,8 +47,8 @@ fn genesis() -> World {
 fn genesis_in(blobs: BlobStore, mesh: bool) -> World {
     let mesh = if mesh { blobs.put(b"a floor mesh") } else { pe_world::components::BlobRef::NONE };
     let mut w = World::new(1, blobs);
-    w.set_member(keys().key(0), perm::EDIT);
-    w.set_member(keys().key(1), perm::EDIT);
+    w.set_member(keys().key(0), perm::EDITOR);
+    w.set_member(keys().key(1), perm::EDITOR);
     let floor = ObjectId::from_u128(1);
     w.create(floor, None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(floor, Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
@@ -274,7 +274,7 @@ fn the_capture_s_cost_on_the_m1_pit() {
             rate: SimRate::DEFAULT,
             gravity: pe_world::GRAVITY,
             agree: b"pe-agree's settings".to_vec(),
-            members: (0..2).map(|i| (keys().key(i), perm::ADMIN | perm::EDIT)).collect(),
+            members: (0..2).map(|i| (keys().key(i), perm::ADMIN | perm::EDITOR)).collect(),
         };
         let world = pe_world::preset::m1_session(&session, BlobStore::default()).expect("the pit");
         let (recorder, s) = recorder_of(world, &[]);
@@ -455,7 +455,7 @@ mod lamp {
         let (module, descs) = parts();
         // One editor, so the author's own attestation is the commit's quorum and it activates at once (6.2a).
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(keys().key(0), perm::EDIT);
+        w.set_member(keys().key(0), perm::EDITOR);
         let floor = ObjectId::from_u128(1);
         w.create(floor, None, MemberKey([1; 32]), GENESIS).expect("floor");
         w.insert(floor, Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");

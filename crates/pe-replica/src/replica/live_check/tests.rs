@@ -67,8 +67,8 @@ fn replica(world: pe_world::World) -> ReplicaImpl<PeWorld> {
 fn scene() -> Scene {
     let keys = TestKeys::new(5, 2);
     let mut world = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, 24);
-    world.set_member(keys.key(0), perm::EDIT);
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(0), perm::EDITOR);
+    world.set_member(keys.key(1), perm::EDITOR);
     let balls = (0..24).map(|i| pe_world::preset::find(&world, &format!("Ball {i}")).expect("a ball")).collect();
     let mut live = replica(world).with_live_check_inline();
     live.play.every = 40;
@@ -111,8 +111,8 @@ impl Scene {
     fn whole(&mut self) -> [(Hash, Hash); 2] {
         let keys = TestKeys::new(5, 2);
         let mut world = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, 24);
-        world.set_member(keys.key(0), perm::EDIT);
-        world.set_member(keys.key(1), perm::EDIT);
+        world.set_member(keys.key(0), perm::EDITOR);
+        world.set_member(keys.key(1), perm::EDITOR);
         let mut whole = replica(world);
         let mut source = Source { entries: self.source.entries.clone(), ..Source::default() };
         for f in 1..=self.live.frame.0 {

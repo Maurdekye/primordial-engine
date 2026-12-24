@@ -84,7 +84,7 @@ fn main() {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: vec![(me, perm::ADMIN | perm::EDIT), (keys.key(1), perm::EDIT)],
+        members: vec![(me, perm::ADMIN | perm::EDITOR), (keys.key(1), perm::EDITOR)],
     };
     let world = m1_session(&s, BlobStore::default()).expect("the plane");
     let facts = pe_app::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
