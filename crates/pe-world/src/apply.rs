@@ -142,12 +142,14 @@ impl Draft {
 }
 
 /// The facts of an entry the edit path uses.
-struct Source {
+struct Source<'a> {
     entry: EntryRef,
     author: MemberKey,
     line: pe_core::LineId,
     chain: pe_core::ChainId,
     seq: u64,
+    /// The id of each `New(k)`, where it isn't derived ([`World::apply_unsent`]).
+    ids: &'a [ObjectId],
 }
 
 /// A target after resolution.
@@ -158,12 +160,13 @@ enum Res {
 }
 
 /// The entry's facts every op needs, and what the transaction has done so far.
-struct Cx {
+struct Cx<'a> {
     entry: EntryRef,
     author: MemberKey,
     line: pe_core::LineId,
     chain: pe_core::ChainId,
     seq: u64,
+    ids: &'a [ObjectId],
     frame: Frame,
     /// The transaction's `New` indices and the ids they took.
     new: BTreeMap<u32, ObjectId>,
@@ -185,7 +188,7 @@ struct Cx {
     declared: Vec<crate::per_player::Declared>,
 }
 
-impl Cx {
+impl Cx<'_> {
     /// The instance tag of a row op `i` adds (7.6).
     fn tag(&self, i: u32) -> [u8; 16] {
         row_tag(self.line, self.author, self.chain, self.seq, i).to_le_bytes()
@@ -409,6 +412,7 @@ impl World {
             line: draft.line,
             chain: draft.chain,
             seq: draft.seq,
+            ids: &[],
         };
         let mut w = self.clone();
         let outcome = match Transaction::decode(&payload) {
@@ -422,14 +426,22 @@ impl World {
     }
 
     /// Applies `tx` as `draft` makes it, on this machine alone: it is never decoded, so no limit of an entry holds. World
-    /// logic's own content at genesis (`crate::content`). A refused one changes nothing.
-    pub(crate) fn apply_unsent(&mut self, frame: Frame, draft: &Draft, tx: &Transaction) -> Result<(), Refusal> {
+    /// logic's own content at genesis (`crate::content`). `ids` are the ids of its new objects, `New(k)`'s the `k`-th; one
+    /// that has none there gets a derived one, as in any edit. A refused transaction changes nothing.
+    pub(crate) fn apply_unsent(
+        &mut self,
+        frame: Frame,
+        draft: &Draft,
+        tx: &Transaction,
+        ids: &[ObjectId],
+    ) -> Result<(), Refusal> {
         let src = Source {
             entry: draft.entry(&tx.encode()),
             author: draft.author,
             line: draft.line,
             chain: draft.chain,
             seq: draft.seq,
+            ids,
         };
         self.apply_tx(frame, &src, tx).map(|_| ())
     }
@@ -451,8 +463,14 @@ impl World {
         {
             return Err((None, invalid()));
         }
-        let src =
-            Source { entry: origin.entry, author: e.author, line: origin.line, chain: origin.chain, seq: origin.seq };
+        let src = Source {
+            entry: origin.entry,
+            author: e.author,
+            line: origin.line,
+            chain: origin.chain,
+            seq: origin.seq,
+            ids: &[],
+        };
         let applied = self.apply_tx(frame, &src, &tx)?;
         // Each original is re-issued once: an applied re-issue takes it out of the record. A refused one changes
         // nothing, so the original may be re-issued again.
@@ -518,6 +536,7 @@ impl World {
             line: src.line,
             chain: src.chain,
             seq: src.seq,
+            ids: src.ids,
             frame,
             new: BTreeMap::new(),
             linked: Vec::new(),
@@ -1241,7 +1260,8 @@ impl World {
             return Err(Reason::NewIndexOverlap);
         }
         within_cap(cx, 1)?;
-        let id = ObjectId::created(cx.line, cx.author, cx.chain, cx.seq, new);
+        let given = cx.ids.get(new as usize).copied();
+        let id = given.unwrap_or_else(|| ObjectId::created(cx.line, cx.author, cx.chain, cx.seq, new));
         if self.store.exists(id) || self.tombstones.contains_key(&id) {
             return Err(Reason::Exists(id));
         }

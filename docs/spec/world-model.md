@@ -510,10 +510,13 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   longer holds up, and the lamp hangs 3 m over the court) and then its content (further transactions on the same
   chain, built from this machine's own store and never sent, so they carry no inline bytes and the courtyard's one
   subtree is not held to an entry's 16 KiB inline cap). Blob shapes are on (config item 8). The save keeps the content
-  only: every root except the scenery (`home::scenery_ids`, a function of the line and seed), members' hands and
+  only: every root except the scenery (`home::scenery_ids`, the same in every home), members' hands and
   bodies, and the domain's settings root, one holding a `Limits` or `Access` row (`World::content_roots`; in a home it
-  is scenery anyway, in the plane it isn't, and no player carries it off: @coordinator-opus's ruling 12-17). Ids re-derive in each session; a save and reopen keeps every object and row, and
-  its placement to within rounding [V `crates/pe-world/tests/content.rs`].
+  is scenery anyway, in the plane it isn't, and no player carries it off: @coordinator-opus's ruling 12-17). A save and reopen keeps every object with its id and
+  its rows, and its placement to within rounding [V `crates/pe-world/tests/content.rs`]. An object without an id (from a
+  home saved before ids were, or put into a home that isn't open) gets one as the home opens, from the session's line, and
+  the first save writes it down. A copy never has its original's. What a file says is checked: an id that another object
+  or the scenery has counts as none.
   **A home always opens** (`Content::place`). Loading sends nothing, so no limit on an edit's size holds for it. An object
   the world refuses is left out with what is under it, and everything else keeps the id it would have had; a link to it
   is empty. pe-app then names what was left out on My Domain's page, scripts it couldn't read included, and first keeps the

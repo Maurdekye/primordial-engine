@@ -1,6 +1,8 @@
 //! Domain content and the home domain (pe-world `content`, `preset::home`; design domain-eng d1, 1.2-1.4): content
 //! round-trips through its bytes and through a world, a home is deterministic, and malformed bytes never panic.
 
+use std::collections::BTreeSet;
+
 use pe_core::{Frame, LineId, MemberKey, ObjectId, Offset, Pos};
 use pe_sim::{ComponentId, Transform};
 use pe_world::components::{Body, Hand, Name, body_kind, ids};
@@ -190,6 +192,62 @@ fn saving_a_home_and_opening_it_again_keeps_every_object() {
         }
         assert!(close(x.2, y.2) && close(x.2, z.2), "{}: {:?} {:?} {:?}", x.0, x.2, y.2, z.2);
     }
+}
+
+/// `content` opened in a session of another line than [`home`]'s, as every opening's is.
+fn reopened(content: &Content) -> Home {
+    home_on(genesis_line(b"another session"), 5, BlobStore::default(), origin(), content).expect("the home")
+}
+
+/// Each named top-level object's id, and every object's.
+fn ids_of(h: &Home) -> (Vec<ObjectId>, BTreeSet<ObjectId>) {
+    let roots = h.world.content_roots(&h.scenery);
+    let all = roots.iter().flat_map(|&r| h.world.store().subtree(r)).collect();
+    (roots, all)
+}
+
+/// A saved home opens with the ids it had, scenery and all, in a session of its own line; a copy of an object has none.
+#[test]
+fn a_saved_home_opens_with_its_ids() {
+    let first = home(&starter());
+    let (roots, all) = ids_of(&first);
+    let saved = Content::decode(&Content::whole(&first.world, &roots, origin(), None).unwrap().encode()).unwrap();
+    let again = reopened(&saved);
+    assert_eq!((&again.scenery, ids_of(&again).1), (&first.scenery, all));
+    for &r in &roots {
+        let name = |h: &Home| h.world.store().get::<Name>(r).map(|n| n.text);
+        assert_eq!(name(&first), name(&again), "the same thing under it");
+    }
+    assert_eq!(home::content_ids(genesis_line(b"another session"), 5, &saved), saved.ids);
+    let new = reopened(&starter());
+    assert!(ids_of(&new).1.is_disjoint(&ids_of(&first).1), "without saved ids they are the session's");
+    let copy = Content::from_world(&first.world, &roots[..1], origin(), None).unwrap();
+    assert!(copy.ids.is_empty() && saved.subtree(0, None).unwrap().ids.is_empty());
+    let mut both = saved.clone();
+    both.append(&saved);
+    let both = reopened(&both);
+    assert!(both.left.whole());
+    assert_eq!(ids_of(&both).1.len(), 2 * saved.items.len(), "an appended copy has ids of its own");
+}
+
+/// A file can say anything: an id that is there twice, a scenery's, the physics' own or none leaves its object with a new
+/// one, and the home opens whole.
+#[test]
+fn an_id_that_can_t_be_is_replaced() {
+    let first = home(&starter());
+    let mut saved = Content::whole(&first.world, &ids_of(&first).0, origin(), None).unwrap();
+    let was = saved.ids.clone();
+    let bad = [was[0], first.scenery[0], ObjectId::from_u128(u128::MAX), ObjectId::NONE];
+    saved.ids[1..5].copy_from_slice(&bad);
+    let again = reopened(&Content::decode(&saved.encode()).unwrap());
+    assert!(again.left.whole(), "{:?}", again.left);
+    let now = ids_of(&again).1;
+    assert_eq!(now.len(), was.len());
+    assert!(now.contains(&was[0]) && was[5..].iter().all(|id| now.contains(id)));
+    assert!(bad[1..].iter().chain(&was[1..5]).all(|id| !now.contains(id)));
+    // More or fewer of them than objects are none.
+    saved.ids.truncate(3);
+    assert_eq!(&home::content_ids(line(), 5, &saved)[..1], &was[..1]);
 }
 
 #[test]

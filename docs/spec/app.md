@@ -1465,8 +1465,9 @@ the user's rulings, 11-27; @coordinator-opus).
   newest published snapshot every 30 s when its content changed, and the session's stop saves its last state.
   - **A save costs what changed, not what the home holds** (Isolation Invariance; pe-world's `savelog`). `home.bin` only
     grows: it starts with a **base**, the whole home, and each save adds a piece with the objects that changed or went
-    and the bytes of blobs it doesn't have yet. If nothing changed, nothing is written. Each object has a number in the
-    file, since ids are new at every opening. What changed is found by comparing the snapshot with the one last saved;
+    and the bytes of blobs it doesn't have yet. If nothing changed, nothing is written. Each object has its id in
+    the file, which it opens with again, and a number that the file's own links use. What changed is found by
+    comparing the snapshot with the one last saved;
     each save also reads 100 other objects again, in turn, and logs and saves one that had changed unnoticed.
   - **What is in the file is never written again.** Each piece carries its own hash and place. A save that was cut off
     is left out at the next opening, and cut off, flushed, before the next one is added. A save that failed is written

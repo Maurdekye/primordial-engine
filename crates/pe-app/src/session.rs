@@ -898,10 +898,8 @@ pub fn start_with(
     // Set once the carry-over has ended; the saver writes the world's value back only from then on.
     let browsable_carried = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Safe mode's courtyard has the home's scenery too, but isn't the home.
-    let exclude = match (home.is_some() || safe, home_line) {
-        (true, Some(line)) => Some(pe_world::preset::home::scenery_ids(line, WORLD_SEED).to_vec()),
-        _ => None,
-    };
+    let scenery = (home.is_some() || safe) && home_line.is_some();
+    let exclude = scenery.then(|| pe_world::preset::home::scenery_ids().to_vec());
     let service = crate::mydomain::Service::new(
         home.is_some() && home_line.is_some(),
         crate::home::Store::beside(&spec.identity),
@@ -3673,7 +3671,7 @@ mod tests {
             assert!(safe.serve.is_none(), "it isn't browsed");
             let snap = safe.ports.as_ref().expect("its ports").shared.wait_newer(0, Duration::ZERO).1;
             assert!(snap.private(), "Private from its genesis");
-            let scenery = pe_world::preset::home::scenery_ids(safe.line.expect("its line"), WORLD_SEED);
+            let scenery = pe_world::preset::home::scenery_ids();
             let mut tops: Vec<String> =
                 snap.content_roots(&scenery).into_iter().filter_map(|r| snap.name(r).map(|n| n.to_string())).collect();
             tops.sort();

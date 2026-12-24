@@ -332,7 +332,7 @@ impl Tracker {
             }
             let modes = world.per_player().modes.of(x).map(|(k, m)| (k.component, k.field, m));
             let modes = modes.filter(|m| !is_script(m.0) || ours.contains(&m.0)).collect();
-            let entry = Entry { parent, before, rows, modes };
+            let entry = Entry { id: x, parent, before, rows, modes };
             let same = self.held.get(&n).is_some_and(|h| h.digest == digest(&entry));
             next.missed += usize::from(!same && checked.contains(&x) && self.then.is_some());
             for (c, row) in &entry.rows {
@@ -448,6 +448,7 @@ pub fn unsaved_scripts(snap: &WorldSnapshot, exclude: &[ObjectId]) -> bool {
 
 fn digest(e: &Entry) -> [u8; 16] {
     let mut w = Vec::with_capacity(entry_size(e));
+    w.extend_from_slice(&e.id.to_u128().to_le_bytes());
     for x in [e.parent, e.before] {
         w.extend_from_slice(&x.unwrap_or(u64::MAX).to_le_bytes());
     }
@@ -495,7 +496,7 @@ mod tests {
             members: vec![(MemberKey([7; 32]), crate::perm::ADMIN | crate::perm::EDIT)],
         };
         let w = m1_session_with(&session, BlobStore::default(), Some(content)).unwrap();
-        let exclude = crate::preset::home::scenery_ids(session.line, session.seed).to_vec();
+        let exclude = crate::preset::home::scenery_ids().to_vec();
         let t = Tracker::open(&State::default(), &[], &[], exclude);
         let mut h = Home { w, t, bytes: header(), at: At { file: [3; 16], seq: 0 }, moved: 0 };
         h.write(true);
@@ -520,6 +521,8 @@ mod tests {
             let c = saved.state.content().0;
             assert_eq!(c.blobs, whole.blobs, "{what}");
             assert_eq!(tops(&c), tops(&whole), "{what}");
+            let ids: BTreeSet<ObjectId> = c.ids.iter().copied().collect();
+            assert_eq!(ids, roots.iter().flat_map(|&r| self.w.store.subtree(r)).collect(), "{what}");
             // And the count of what is held is the file's.
             assert_eq!(self.t.held.len(), saved.state.objects.len(), "{what}");
         }
@@ -672,6 +675,28 @@ mod tests {
         let found: Vec<usize> = (0..6).map(|_| h.write(false).1).collect();
         assert_eq!(found.iter().sum::<usize>(), 1, "{found:?}");
         h.check("found");
+    }
+
+    /// An object that came into the file without an id has the one the session gave it from the first save on, and only that
+    /// save writes for it.
+    #[test]
+    fn the_first_save_writes_down_new_ids() {
+        // As a world has them: in the shelves as written, more than the ids would differ.
+        let mut content = read(&open(&shelves()).bytes).unwrap().state.content().0;
+        content.ids.clear();
+        let mut state = State::default();
+        let super::super::Changed { change, next, numbers } = state.change_to(&content);
+        state.apply(change, next);
+        assert_eq!(state.content().0, content);
+        let mut h = open(&content);
+        let ids = crate::preset::home::content_ids(LineId(pe_core::Hash([4; 32])), 5, &content);
+        h.t = Tracker::open(&state, &ids, &numbers, h.t.exclude.clone());
+        let first = h.t.next(&h.w.snapshot(Frame(0)), false).unwrap();
+        assert_eq!(first.change.put.len(), content.items.len());
+        state.apply(first.change.clone(), first.next);
+        h.t.saved(first);
+        assert_eq!(state.content().0.ids, ids);
+        assert!(h.t.next(&h.w.snapshot(Frame(1)), false).unwrap().change.is_empty());
     }
 
     /// A home read back from its file goes on with its numbers.

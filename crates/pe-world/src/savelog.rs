@@ -4,8 +4,10 @@
 //!
 //! - **The file** is [`crate::content::MAGIC`], [`VERSION`], then **pieces**. A save is one or more of them, the last marked as its end;
 //!   the first save, the **base**, holds the whole home. What is in the file is never changed.
-//! - **Objects have numbers** in it, since their ids are new every time a home opens. A number is never used twice, and
-//!   a new base keeps them.
+//! - **Objects have numbers** in it, which are short, and which objects have that never were in a world. A number is never
+//!   used twice, and a new base keeps them.
+//! - **An object keeps its id** ([`Entry::id`]): a home opens with the ids it was saved with. One without gets one as the
+//!   home opens, and the first save after that writes it down.
 //! - **Each piece stands alone:** its own hash, its place in the order, the layouts of the components it uses. So a
 //!   damaged spot costs only the pieces it lies in: the others are found again by their mark, and the objects in them
 //!   open ([`Read::damaged`]).
@@ -44,10 +46,12 @@ mod live;
 /// The format version this build writes, after [`MAGIC`] and in every piece. A growing file starts as content does and
 /// has a number far above content's, so every build that knows only content's takes it for a later version's home and
 /// leaves it alone ([`Content::newer_format`]).
-pub const VERSION: u16 = 0x0102;
+pub const VERSION: u16 = 0x0103;
 /// v0.3.0's, which has no scripts. Only read: such a file is written anew at the next save, never added to, since that build
 /// looks at a file's first bytes alone before it writes over one.
 const BEFORE_SCRIPTS: u16 = 0x0101;
+/// The one with scripts and without objects' ids, likewise only read.
+const BEFORE_IDS: u16 = 0x0102;
 /// The length of what stands before the first piece.
 pub const HEADER: usize = MAGIC.len() + 2;
 /// How much of a file's start says which file it is ([`file_of`]).
@@ -73,6 +77,8 @@ const NONE: u64 = u64::MAX;
 /// An object as the file has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
+    /// Its id in the home's world; `NONE` for one that hasn't been in it since it was added, or since an older version.
+    pub id: ObjectId,
     /// The number of the object it is under.
     pub parent: Option<u64>,
     /// The number of the sibling before it; `None` for the first, and for a top-level object, whose order means nothing.
@@ -231,7 +237,7 @@ pub fn is_log(head: &[u8]) -> bool {
 }
 
 fn known(version: u16) -> bool {
-    [BEFORE_SCRIPTS, VERSION].contains(&version)
+    [BEFORE_SCRIPTS, BEFORE_IDS, VERSION].contains(&version)
 }
 
 /// Which file a growing file is ([`At::file`]), by its first [`NAMED`] bytes.
@@ -245,7 +251,7 @@ fn version(head: &[u8]) -> Option<u16> {
 }
 
 fn entry_size(e: &Entry) -> usize {
-    32 + e.rows.iter().map(|r| 6 + r.1.len()).sum::<usize>() + 52 * e.modes.len()
+    48 + e.rows.iter().map(|r| 6 + r.1.len()).sum::<usize>() + 52 * e.modes.len()
 }
 
 /// What one piece of a save says.
@@ -354,10 +360,13 @@ fn payload(version: u16, next: u64, part: &Part<'_>) -> Vec<u8> {
             w.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             w.extend_from_slice(bytes);
         }
-        if version != BEFORE_SCRIPTS {
+        if version > BEFORE_SCRIPTS {
             let modes = modes_bytes(&e.modes);
             w.extend_from_slice(&(modes.len() as u32).to_le_bytes());
             w.extend_from_slice(&modes);
+        }
+        if version > BEFORE_IDS {
+            w.extend_from_slice(&e.id.to_u128().to_le_bytes());
         }
     }
     w.extend_from_slice(&(blobs.len() as u64).to_le_bytes());
@@ -455,7 +464,7 @@ fn held(payload: &[u8], version: u16) -> Result<Held, ContentError> {
         let c = ComponentId(r.u128().ok_or(M)?);
         // The bytes are sound (their hash was right), so a component this build doesn't know is another build's.
         match u64_(&mut r)? {
-            0 if is_script(c) && version != BEFORE_SCRIPTS => {}
+            0 if is_script(c) && version > BEFORE_SCRIPTS => {}
             hash => readable(c, hash)?,
         }
         table.push(c);
@@ -488,11 +497,12 @@ fn held(payload: &[u8], version: u16) -> Result<Held, ContentError> {
             rows.push((c, r.take(len).ok_or(M)?.to_vec()));
         }
         let mut modes = Vec::new();
-        if version != BEFORE_SCRIPTS {
+        if version > BEFORE_SCRIPTS {
             let len = r.u32().ok_or(M)? as usize;
             modes = r.take(len).and_then(modes_from).ok_or(M)?;
         }
-        put.insert(number, Entry { parent, before, rows, modes });
+        let id = if version > BEFORE_IDS { r.u128().ok_or(M)? } else { 0 };
+        put.insert(number, Entry { id: ObjectId::from_u128(id), parent, before, rows, modes });
     }
     let n = r.count(r.0.len()).ok_or(M)?;
     let mut blobs = Vec::new();
@@ -502,7 +512,7 @@ fn held(payload: &[u8], version: u16) -> Result<Held, ContentError> {
     }
     let mut change = Change { gone, put, blobs, ..Change::default() };
     let mut unread = Vec::new();
-    if version != BEFORE_SCRIPTS {
+    if version > BEFORE_SCRIPTS {
         for _ in 0..r.count(r.0.len()).ok_or(M)? {
             let len = r.count(r.0.len()).ok_or(M)?;
             let one = r.take(len).ok_or(M)?;
@@ -767,6 +777,7 @@ impl State {
         }
         let mut c = Content { unread: self.unread.clone(), ..Content::default() };
         let mut numbers = Vec::with_capacity(self.objects.len());
+        let mut ids = Vec::with_capacity(self.objects.len());
         let mut wanted = BTreeSet::new();
         let (scripts, without): (Vec<&Kept>, Vec<&Kept>) =
             self.scripts.values().partition(|k| self.blobs.contains_key(&k.script.source.hash));
@@ -805,10 +816,12 @@ impl State {
                 let ours = |m: &&ModeOn| !is_script(m.0) || descs.contains_key(&m.0);
                 c.scripts.modes.extend(e.modes.iter().filter(ours).map(|m| ((i, m.0, m.1), m.2)));
                 c.items.push(Item { parent, rows });
+                ids.push(e.id);
                 numbers.push(n);
                 stack.extend(under.get(&n).into_iter().flatten().rev().map(|&k| (k, Some(i))));
             }
         }
+        c.set_ids(ids);
         // Only now has every object its place.
         let at: HashMap<u64, u32> = numbers.iter().zip(0..).map(|(n, i)| (*n, i)).collect();
         let to = |id| number_at(id).and_then(|n| at.get(&n)).map_or(ObjectId::NONE, |i| crate::content::at_item(*i));
@@ -867,7 +880,8 @@ impl State {
                 part.blobs.extend(self.held_by(*id, row));
             }
             of.extend(rows.iter().map(|r| r.0).filter(|c| is_script(*c)));
-            part.objects.insert(n, Entry { parent: e.parent, before: e.before, rows, modes: e.modes.clone() });
+            let e = Entry { id: ObjectId::NONE, parent: e.parent, before: e.before, rows, modes: e.modes.clone() };
+            part.objects.insert(n, e);
         }
         for (a, k) in self.scripts.iter().filter(|_| !of.is_empty()) {
             let used: Vec<_> = k.script.components.iter().filter(|d| of.contains(&d.id())).collect();
@@ -905,7 +919,7 @@ impl State {
     /// The change from this state to `content`, for a home that isn't running (an object kept from another domain, or
     /// moved on the map): a top-level object that is here with everything under it as it was keeps its numbers; one that
     /// stands where another of the same build stood takes its numbers; any other is new. Reads the whole home, and holds
-    /// only what differs.
+    /// only what differs. One that `content` gives no id keeps the one that is here with its number.
     pub fn change_to(&self, content: &Content) -> Changed {
         let (here, old) = self.content();
         let mut known: HashMap<[u8; 32], VecDeque<Range<usize>>> = HashMap::new();
@@ -941,8 +955,11 @@ impl State {
             }
         }
         // All of them: one that was found by what it is can link to one that has another number now.
-        let all = entries(content, 0..content.items.len(), &numbers);
-        change.put = all.filter(|(n, e)| self.objects.get(n) != Some(e)).collect();
+        let mut all: Vec<_> = entries(content, 0..content.items.len(), &numbers).collect();
+        for (n, e) in all.iter_mut().filter(|(_, e)| e.id.is_none()) {
+            e.id = self.objects.get(n).map_or(ObjectId::NONE, |was| was.id);
+        }
+        change.put = all.into_iter().filter(|(n, e)| self.objects.get(n) != Some(e)).collect();
         let used: BTreeSet<u64> = numbers.iter().copied().collect();
         change.gone = self.objects.keys().filter(|n| !used.contains(n)).copied().collect();
         change.blobs = self.lacking(content);
@@ -962,8 +979,8 @@ impl State {
         content.blobs.iter().filter(|(h, _)| !self.blobs.contains_key(*h)).map(|(_, b)| b.clone()).collect()
     }
 
-    /// The change that adds `piece`'s objects to this home as new ones. Looks at nothing that is here, so it costs the
-    /// piece.
+    /// The change that adds `piece`'s objects to this home as new ones, without ids, whatever `piece` says. Looks at
+    /// nothing that is here, so it costs the piece.
     pub fn add(&self, piece: &Content) -> Changed {
         let numbers: Vec<u64> = (self.next..).take(piece.items.len()).collect();
         let mut change = Change { blobs: self.lacking(piece), ..Change::default() };
@@ -981,6 +998,7 @@ impl State {
             let piece = Content { items: piece.items.clone(), scripts, ..Content::default() };
             change.put = entries(&piece, 0..piece.items.len(), &numbers).collect();
         }
+        change.put.values_mut().for_each(|e| e.id = ObjectId::NONE);
         Changed { change, next: self.next + numbers.len() as u64, numbers }
     }
 
@@ -1043,7 +1061,8 @@ fn entries<'a>(c: &'a Content, r: Range<usize>, numbers: &'a [u64]) -> impl Iter
         }
         let first = (item, ComponentId(0), 0);
         let modes = s.modes.range(first..).take_while(|(k, _)| k.0 == item).map(|(k, m)| (k.1, k.2, *m)).collect();
-        (numbers[i], Entry { parent, before, rows, modes })
+        let id = c.ids.get(i).copied().unwrap_or(ObjectId::NONE);
+        (numbers[i], Entry { id, parent, before, rows, modes })
     })
 }
 
@@ -1126,8 +1145,30 @@ mod tests {
         let mut more = b.clone();
         more.extend(encode(&mut at, &Change { gone: vec![0], ..Change::default() }, next, 0, false));
         assert_eq!(read(&more).unwrap_err(), ContentError::Newer(VERSION));
-        b[MAGIC.len()] += 2;
+        b[MAGIC.len()] += 3;
         assert_eq!(newer_format(&b), Some(VERSION + 1));
+    }
+
+    /// A home saved before objects' ids were opens without them, and is written anew at its next save.
+    #[test]
+    fn a_file_from_before_ids_opens_without_them() {
+        let mut c = crate::test_util::shelves();
+        c.ids = (0..c.items.len()).map(|i| ObjectId::from_u128(1000 + i as u128)).collect();
+        let Changed { change, next, .. } = State::default().change_to(&c);
+        let file = |version: u16| {
+            let mut b = [&MAGIC[..], &version.to_le_bytes()].concat();
+            b.extend(encode_as(version, &mut At::first([7; 8]), &change, next, 0, true));
+            read(&b).unwrap()
+        };
+        let (old, new) = (file(BEFORE_IDS), file(VERSION));
+        assert!(old.old && !old.damaged && !new.old);
+        assert_eq!(new.state.content().0, c);
+        c.ids.clear();
+        assert_eq!(old.state.content().0, c);
+        // Content that says no ids, or a piece that says some: the ids here stay, and what is added has none.
+        assert!(new.state.change_to(&c).change.is_empty());
+        let added = new.state.add(&new.state.content().0).change.put;
+        assert!(added.len() == c.items.len() && added.values().all(|e| e.id.is_none()));
     }
 
     /// A script that can't be read costs only itself, and is said ([`Content::unread`]).

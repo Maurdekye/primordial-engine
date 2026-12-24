@@ -477,7 +477,7 @@ pub(crate) mod tests {
             .unwrap()
             .world
             .snapshot(pe_seams::Frame(0));
-        let scenery = pe_world::preset::home::scenery_ids(line, 1).to_vec();
+        let scenery = pe_world::preset::home::scenery_ids().to_vec();
         let roots = snap.content_roots(&scenery);
         let locked = *roots.iter().find(|r| snap.name(**r).as_deref() == Some(protected_name.as_str())).unwrap();
         let free = *roots.iter().find(|r| **r != locked).unwrap();

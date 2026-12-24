@@ -2137,7 +2137,7 @@ fn running(c: &Content) -> Running {
     let state = savelog::read(&file).unwrap().state;
     assert_eq!(state.content().0, *c, "the file holds all of it");
     let ids = pe_world::preset::home::content_ids(line, 5, c);
-    let exclude = pe_world::preset::home::scenery_ids(line, 5).to_vec();
+    let exclude = pe_world::preset::home::scenery_ids().to_vec();
     Running { t: savelog::Tracker::open(&state, &ids, &numbers, exclude), w, file, at, ids }
 }
 

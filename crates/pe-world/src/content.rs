@@ -2,10 +2,12 @@
 //! objects with their rows and the blob bytes they reference, outside any world. One format carries the home domain's
 //! save file, the shipped starter set, and objects taken out of or put into My Domain.
 //!
-//! - **Content, not state.** It holds what an object *is* (its rows), never what happened to it: no ids, no row
-//!   versions, no velocities (`BodyState`), holds, history or members. Putting it into a world is ordinary `Create`
-//!   ops ([`Content::place`]; an insert's, pe-api), so the objects get ids derived on the destination's line (2.1,
+//! - **Content, not state.** It holds what an object *is* (its rows), never what happened to it: no row
+//!   versions, no velocities (`BodyState`), holds, history or members. Putting it into a world is ordinary `Create` ops
+//!   ([`Content::place`]; an insert's, pe-api), so the objects get ids derived on the destination's line (2.1,
 //!   "Carrying between worlds") and the edit path checks every row.
+//! - **A saved domain keeps its objects' ids** ([`Content::ids`]), and opens with them. A copy has none, so no two things
+//!   ever share one.
 //! - **Placement.** A top-level object's `Transform` is stored relative to the content's origin (its `chunk` is zero
 //!   and its `pos` is the offset from the origin, rotation and scale kept), so content can be put down anywhere.
 //!   Rows of deeper objects are kept as they are (they are relative to their parent).
@@ -30,7 +32,7 @@
 //!
 //! Decoding is checked everywhere: malformed bytes give a [`ContentError`], never a panic.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::Reason;
@@ -58,6 +60,8 @@ const WITHOUT_SECTIONS: u16 = 2;
 /// A section's name: the scripts ([`Content::scripts`]) and the steps ([`Content::steps`]).
 const SCRIPTS: &str = "scripts";
 const STEPS: &str = "steps";
+/// And the objects' ids ([`Content::ids`]).
+const IDS: &str = "ids";
 /// The most sections content may have.
 const MAX_SECTIONS: usize = 64;
 /// The prefix of content's text form ([`Content::to_text`]).
@@ -90,6 +94,9 @@ pub struct Content {
     pub items: Vec<Item>,
     /// The bytes of every blob the rows reference, and of every chunk of a file they name (`crate::file`), by hash.
     pub blobs: BTreeMap<[u8; 32], Vec<u8>>,
+    /// The items' ids in the domain it was saved from, in their order; `NONE`, or past the end, for one without.
+    /// Only a whole domain has them, and only its opening reads them ([`Content::placed_ids`]).
+    pub ids: Vec<ObjectId>,
     /// The scripts of a saved domain, with their rows on the items.
     pub scripts: Scripts,
     /// How many steps the domain had made when it was saved ([`World::steps`]); 0 without scripts, since only they count
@@ -200,7 +207,7 @@ impl std::fmt::Display for ContentError {
 
 impl Content {
     /// Appends `other`'s objects after this content's, each top-level object still followed by its subtree, and takes
-    /// in its blobs (a home given the courtyard, v0.2.0).
+    /// in its blobs (a home given the courtyard, v0.2.0). They get ids of their own.
     pub fn append(&mut self, other: &Content) {
         let base = self.items.len() as u32;
         let moved = |id: ObjectId| item_at(id).map_or(ObjectId::NONE, |i| at_item(i + base));
@@ -213,6 +220,11 @@ impl Content {
             self.blobs.entry(*h).or_insert_with(|| b.clone());
         }
         self.skipped_rows += self.scripts.appended(&other.scripts, base);
+    }
+
+    /// Gives the items these ids, in their order: none at all if every one is `NONE`.
+    pub(crate) fn set_ids(&mut self, ids: Vec<ObjectId>) {
+        self.ids = if ids.iter().all(|id| id.is_none()) { Vec::new() } else { ids };
     }
 
     /// Takes the rows of a domain's settings root (`Limits`, `Access`, `Invited`) off every object, and gives how many
@@ -246,7 +258,7 @@ impl Content {
     }
 
     /// [`Content::from_world`] of all of a domain's `roots`, to save it whole: with its scripts and what they hold
-    /// ([`Scripts::of_world`]), and its step count.
+    /// ([`Scripts::of_world`]), its step count and its objects' ids.
     pub fn whole(
         world: &World,
         roots: &[ObjectId],
@@ -266,6 +278,9 @@ impl Content {
         c.skipped_rows -= scripts.rows.len();
         c.steps = if scripts.scripts.is_empty() { 0 } else { world.steps() };
         c.scripts = scripts;
+        let mut ids = vec![ObjectId::NONE; c.items.len()];
+        index.iter().for_each(|(x, i)| ids[*i as usize] = *x);
+        c.set_ids(ids);
         Ok(c)
     }
 
@@ -492,7 +507,7 @@ impl Content {
 
     /// Puts this content into `w` at `frame`, as roots at `origin` plus their stored offsets, by edits `draft` makes: a
     /// saved home's, built on this machine and never sent, so no limit on an entry's size holds. The blobs go into the
-    /// world's store. Every object's id is known before the first is made, since it follows from the item's place alone.
+    /// world's store. Every object's id is known before the first is made ([`Content::placed_ids`]).
     ///
     /// An object the world refuses is left out with what is under it, and everything else goes in under the id it would
     /// have had: a link to one left out counts as empty. Then its scripts' components and rows go in, for the world to run
@@ -508,6 +523,7 @@ impl Content {
         let mut left = Vec::new();
         for (k, batch) in batches.iter().enumerate() {
             let at = |i: u32| (i - batch.start) as usize;
+            let own = &ids[batch.start as usize..batch.end as usize];
             let mut out = vec![false; batch.len()];
             let leave = |out: &mut [bool], left: &mut Vec<LeftOut>, item: u32, why: Reason| {
                 left.push(LeftOut { item, why });
@@ -543,7 +559,7 @@ impl Content {
                     index: None,
                     rows: rows[at(i)].clone(),
                 }));
-                match w.apply_unsent(frame, &Draft { seq: draft.seq + k as u64, ..*draft }, &tx) {
+                match w.apply_unsent(frame, &Draft { seq: draft.seq + k as u64, ..*draft }, &tx, own) {
                     Ok(()) => break,
                     Err((Some(op), why)) => leave(&mut out, &mut left, made[op as usize], why),
                     // The world as a whole is over a limit: the last top-level object goes, until the rest fits.
@@ -559,13 +575,18 @@ impl Content {
         Placed { left, refused }
     }
 
-    /// The ids [`Content::place`] gives the items with `draft`.
+    /// The ids [`Content::place`] gives the items with `draft`: the one each was saved with ([`Content::ids`]), or one
+    /// derived from `draft` and its place. A file can say anything: an id that is another item's before it, a home's
+    /// scenery's or the physics' own is as good as none.
     pub(crate) fn placed_ids(&self, draft: &Draft) -> Vec<ObjectId> {
+        let mut taken: HashSet<ObjectId> = crate::preset::home::scenery_ids().into();
+        taken.extend([ObjectId::NONE, ObjectId::from_u128(u128::MAX)]);
+        let mut saved = self.ids.iter().copied().map(|id| Some(id).filter(|id| taken.insert(*id)));
         let runs = self.batches().into_iter().zip(draft.seq..);
-        runs.flat_map(|(b, seq)| {
+        let derived = runs.flat_map(|(b, seq)| {
             (0..b.end - b.start).map(move |k| ObjectId::created(draft.line, draft.author, draft.chain, seq, k))
-        })
-        .collect()
+        });
+        derived.map(|d| saved.next().flatten().unwrap_or(d)).collect()
     }
 
     /// The items in runs of whole top-level objects, each run about as large as an edit may be, or one object.
@@ -765,6 +786,10 @@ impl Content {
         if self.steps != 0 {
             sections.push((STEPS, self.steps.to_le_bytes().to_vec()));
         }
+        if !self.ids.is_empty() {
+            let ids = self.ids.iter().copied().chain(std::iter::repeat(ObjectId::NONE)).take(self.items.len());
+            sections.push((IDS, ids.flat_map(|id| id.to_u128().to_le_bytes()).collect()));
+        }
         let version = if sections.is_empty() { WITHOUT_SECTIONS } else { VERSION };
         w.extend_from_slice(&version.to_le_bytes());
         w.extend_from_slice(&[0; 32]);
@@ -935,6 +960,10 @@ impl Content {
                     })
                 }
                 STEPS => bytes.try_into().ok().map(|b| self.steps = u64::from_le_bytes(b)),
+                IDS => (bytes.len() == 16 * self.items.len()).then(|| {
+                    let all = bytes.as_chunks::<16>().0.iter();
+                    self.set_ids(all.map(|b| ObjectId::from_u128(u128::from_le_bytes(*b))).collect());
+                }),
                 _ => None,
             };
             if read.is_none() {

@@ -2269,7 +2269,7 @@ mod tests {
             .snapshot(pe_seams::Frame(0));
         let there = crate::api::Ports::new(sams, facts(Some(sam)), || {});
         let away: AwayWorlds = std::sync::Arc::default();
-        let scenery = pe_world::preset::home::scenery_ids(line, 1).to_vec();
+        let scenery = pe_world::preset::home::scenery_ids().to_vec();
         let sams = |ready| AwayWorld {
             id: 4,
             label: "Sam's domain".into(),
@@ -2416,7 +2416,7 @@ mod tests {
             label: "Sam's domain".into(),
             shared: there.shared.clone(),
             ready,
-            exclude: pe_world::preset::home::scenery_ids(line, 1).to_vec(),
+            exclude: pe_world::preset::home::scenery_ids().to_vec(),
         };
         let away: AwayWorlds = std::sync::Arc::new(std::sync::Mutex::new(vec![sams(false)]));
         let dir = std::env::temp_dir().join(format!("pe-mydomain-away-list-{}", std::process::id()));

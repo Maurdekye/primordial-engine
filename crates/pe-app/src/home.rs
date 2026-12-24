@@ -1181,7 +1181,7 @@ impl Saver {
         use std::sync::atomic::{AtomicBool, Ordering};
         // A later version's home is known at once, so the page says that nothing will be saved.
         store.not_newer()?;
-        let exclude = pe_world::preset::home::scenery_ids(line, seed).to_vec();
+        let exclude = pe_world::preset::home::scenery_ids().to_vec();
         let reach = *own_reach.lock().unwrap_or_else(|e| e.into_inner());
         let job = std::sync::Arc::new(Job {
             store,
@@ -1999,7 +1999,7 @@ mod tests {
     #[test]
     fn a_file_put_in_a_running_home_s_place_is_kept_aside() {
         let line = pe_seams::LineId(pe_seams::Hash([4; 32]));
-        let exclude = pe_world::preset::home::scenery_ids(line, 5).to_vec();
+        let exclude = pe_world::preset::home::scenery_ids().to_vec();
         for (k, case) in ["shorter", "longer", "gone on elsewhere", "something else"].into_iter().enumerate() {
             let dir = temp(&format!("in-place-{k}"));
             let store = given(dir.clone());
@@ -2049,7 +2049,7 @@ mod tests {
         let dir = temp("adrift");
         let store = given(dir.clone());
         let line = pe_seams::LineId(pe_seams::Hash([4; 32]));
-        let exclude = pe_world::preset::home::scenery_ids(line, 5).to_vec();
+        let exclude = pe_world::preset::home::scenery_ids().to_vec();
         let c = pe_world::preset::home::starter();
         let blobs = pe_world::BlobStore::default();
         let w = pe_world::preset::home::home_on(line, 5, blobs, pe_seams::Pos::ORIGIN, &c).unwrap().world;
@@ -2146,7 +2146,7 @@ mod tests {
             let blobs = pe_world::BlobStore::default();
             pe_world::preset::home::home_on(line, 5, blobs, pe_seams::Pos::ORIGIN, c).unwrap().world
         };
-        let exclude = pe_world::preset::home::scenery_ids(line, 5).to_vec();
+        let exclude = pe_world::preset::home::scenery_ids().to_vec();
         // As a world gives it back: that rounds a place on the negative side in its last bits, once.
         let start = open(&pe_world::preset::home::starter()).snapshot(pe_seams::Frame(0));
         let start = start.content(&start.content_roots(&exclude), pe_seams::Pos::ORIGIN, None).unwrap();

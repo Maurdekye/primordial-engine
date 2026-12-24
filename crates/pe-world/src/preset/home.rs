@@ -16,13 +16,13 @@
 //!   versions (the user's ruling, 11-28). Later built-ins (artifacts, the pool table) are added here.
 //! - **Built through the edit path:** the scenery is one transaction by world logic, as for the plane; the content
 //!   follows as further transactions ([`crate::content::Content::transactions`]) on the same chain, so every row is
-//!   checked as an edit's would be, and the objects' ids derive from the session's line (2.1).
+//!   checked as an edit's would be. The scenery's ids are the same in every home, and an object's is the one it was saved
+//!   with; one that has none yet gets it from the session's line (2.1).
 //! - **Top-level objects are live, deeper ones too:** every object of the content takes part in play unless an
 //!   explicit setting says otherwise: a static body, or a folder ([`crate::components::Folder`]), whose contents are
 //!   stored, not played (the user's "by default they are rendered if saved in the top level").
 
 use pe_core::{Frame, LineId, MemberKey, ObjectId, Pos};
-use pe_seams::Outcome;
 use pe_sim::{Component, Transform};
 
 use super::{BOX_HALF, CAPSULE_HALF, CAPSULE_R, HEAVY, HEAVY_FRICTION, SPHERE_R, STACK_GAP, STACK_HALF, plane_names};
@@ -48,6 +48,9 @@ pub const STARTER_STEP: f64 = 0.6;
 
 /// The chain context of a home's genesis.
 const CHAIN: &str = "pe.home.chain";
+/// The line the scenery's ids derive from, whatever the home's own: the order of things in the physics follows their ids,
+/// and a pile is to open on the floor it stood on.
+const SCENERY: LineId = LineId(pe_core::Hash(*b"pe.home.scenery, every home's.  "));
 
 /// A home domain at frame 0, with the ids of its scenery roots (which the save leaves out).
 #[derive(Clone, Debug)]
@@ -91,22 +94,22 @@ pub fn home_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, content: 
     w.set_blob_shapes(true);
     let draft = draft_in(CHAIN, line, seed);
     let tx = scenery(&blobs, origin, floor_top(content), ground_y(content));
-    let scenery = scenery_ids(line, seed).to_vec();
+    let scenery = scenery_ids().to_vec();
     debug_assert_eq!(tx.ops.len(), scenery.len());
     w.set_member(MemberKey::LOGIC, perm::EDIT);
-    let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft, &tx);
-    assert!(matches!(outcome, Outcome::Applied { .. }), "the home's scenery was refused: {outcome:?}");
+    let made = w.apply_unsent(Frame(0), &draft, &tx, &scenery);
+    assert!(made.is_ok(), "the home's scenery was refused: {made:?}");
     w.set_steps_before(content.steps);
     let left = content.place(&mut w, Frame(0), origin, &placed_by(line, seed));
     w.set_member(MemberKey::LOGIC, 0);
     Ok(Home { world: w, scenery, left })
 }
 
-/// The ids of a home's scenery roots on `line` with `seed` (the floor, the lamp, `World settings`): what a save leaves
-/// out ([`crate::World::content_roots`]). A function of the line and seed alone, so a running session needs no list.
-pub fn scenery_ids(line: LineId, seed: u64) -> [ObjectId; 3] {
-    let d = draft_in(CHAIN, line, seed);
-    [0, 1, 2].map(|k| ObjectId::created(line, d.author, d.chain, 0, k))
+/// The ids of a home's scenery roots (the floor, the lamp, `World settings`), the same in every home: what a save leaves
+/// out ([`crate::World::content_roots`]).
+pub fn scenery_ids() -> [ObjectId; 3] {
+    let d = draft_in(CHAIN, SCENERY, 0);
+    [0, 1, 2].map(|k| ObjectId::created(d.line, d.author, d.chain, d.seq, k))
 }
 
 /// The ids [`home_on`] gave the objects of `content` on `line` with `seed`, one for each item, for the saver that writes
