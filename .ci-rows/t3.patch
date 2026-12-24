@@ -1,0 +1,14 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 7f0514b06df65d22a507fe7a28c51b419fe6fcb8..e395d0a6839102cb9c8a9c5ec664aeba3aef49c3 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4112,7 +4112,8 @@ impl Node {
+                 matches!(op, pe_seams::GovOp::Admit { key, .. } if key == k)
+                     && self.fold.action_at(p).is_some_and(|(_, v)| v.opens() == Some(*k))
+             };
+-            let admit = self.fold.ops().filter(|(p, op)| opened(p, op)).map(|(p, _)| *p).last();
++            let last = self.fold.ops().filter(|(_, op)| matches!(op, pe_seams::GovOp::Admit { key, .. } if key == k)).last();
++            let admit = last.filter(|(p, op)| opened(p, op)).map(|(p, _)| *p);
+             // (The 12-21 test's point 2) An `Admit` placed after the closing told of admits the key again: news of its
+             // own, the closing stands. Without one, the closing lost its effect.
+             let again = |closed: &pe_seams::GovPlace| admit.is_some_and(|a| a > *closed);

@@ -1,0 +1,144 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a1d12d906cdb10e0fbd1e868c4bafc38a668ce76",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::remove::a_leave_doesn_t_wait_for_somebody_who_was_silent_before"
+   ],
+   "fails": [
+    "node_tests::remove::a_leave_doesn_t_wait_for_somebody_who_was_silent_before"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a1d12d906cdb10e0fbd1e868c4bafc38a668ce76",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::a_quit_doesn_t_wait_for_a_game_that_crashed_before"
+   ],
+   "fails": [
+    "sim::tests::a_quit_doesn_t_wait_for_a_game_that_crashed_before"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ee5ce7ed559d5b4b0ea986ca41dc4d4bf5259814",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::remove::whoever_forges_an_admin_s_claim_has_left"
+   ],
+   "fails": [
+    "node_tests::remove::whoever_forges_an_admin_s_claim_has_left"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "adee1368324cd3ba9108d9fdb0fd71a74a9167cd",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::remove::whoever_two_admins_let_in_at_once_has_joined"
+   ],
+   "fails": [
+    "node_tests::remove::whoever_two_admins_let_in_at_once_has_joined"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "08e59c1d882445b07629fd053339ccf03de7e665",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "--exact",
+    "membership::tests::a_forged_admin_claim_removes_its_author_at_its_place_and_nothing_else"
+   ],
+   "fails": [
+    "membership::tests::a_forged_admin_claim_removes_its_author_at_its_place_and_nothing_else"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d3cc32551c3b86683bceb15580a77067705da1b6",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "leave::tests::nobody_waits_for_one_who_was_silent_before"
+   ],
+   "fails": [
+    "leave::tests::nobody_waits_for_one_who_was_silent_before"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4d24ab3704ecd91af0d2348ccdc2c3b5b54572b5",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "desync::tests::a_pair_that_goes_back_and_forth_keeps_its_row"
+   ],
+   "fails": [
+    "desync::tests::a_pair_that_goes_back_and_forth_keeps_its_row"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}

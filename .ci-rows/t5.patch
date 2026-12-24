@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/leave.rs b/crates/pe-app/src/leave.rs
+index 248d45f4cc75e28c50b13c80f5c368d12b2d734f..78cb3c260d5fb19dcc47a702815622958eb69ef7 100644
+--- a/crates/pe-app/src/leave.rs
++++ b/crates/pe-app/src/leave.rs
+@@ -87,7 +87,7 @@ impl LeaveStatus {
+         silent: &BTreeSet<MemberKey>,
+     ) -> LeaveStatus {
+         let there: Vec<&MemberKey> = others.iter().filter(|m| !silent.contains(*m)).collect();
+-        let waits_for = if there.is_empty() { others.iter().collect() } else { there };
++        let waits_for: Vec<&MemberKey> = others.iter().chain(there.into_iter().take(0)).collect();
+         if settled || (!waits_for.is_empty() && waits_for.iter().all(|m| confirmed.contains(m))) {
+             return LeaveStatus::Settled;
+         }

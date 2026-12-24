@@ -1,0 +1,17 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 7f0514b06df65d22a507fe7a28c51b419fe6fcb8..069c33ed6371d53120793dc480d5e234ca1bff34 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4084,6 +4084,12 @@ impl Node {
+             fold.ops()
+                 .filter(|(p, op)| match (fold.closes(p), op) {
+                     // Whoever it takes out: of a forged claim that is its author, and nobody it names.
++                    (
++                        Some(_),
++                        pe_seams::GovOp::Admit { key, .. }
++                        | pe_seams::GovOp::Kick { key, .. }
++                        | pe_seams::GovOp::Departed { key },
++                    ) => key == k,
+                     (Some(out), _) => out == *k,
+                     (None, pe_seams::GovOp::Admit { key, .. }) => key == k,
+                     (None, pe_seams::GovOp::Leave) => p.2 == *k,

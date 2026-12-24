@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/membership.rs b/crates/pe-seams/src/membership.rs
+index 517d35489d1dd630b7ffc2077850fc1fc98dce16..206af2e21aabce45fecbfa4ac8b281ae53c1be59 100644
+--- a/crates/pe-seams/src/membership.rs
++++ b/crates/pe-seams/src/membership.rs
+@@ -397,7 +397,7 @@ impl Membership {
+     /// Whose membership the action held at `p` ended, if any: whom a kick or a departure names, whoever left, and the author of
+     /// a forged claim, whomever that names.
+     pub fn closes(&self, p: &GovPlace) -> Option<MemberKey> {
+-        self.action_at(p)?.1.closes(p.2)
++        self.action_at(p).map(|(_, does)| does).filter(|does| *does != Verdict::Forged)?.closes(p.2)
+     }
+ 
+     fn verdict_of(&self, k: &(GovPlace, EntryRef)) -> Option<Verdict> {

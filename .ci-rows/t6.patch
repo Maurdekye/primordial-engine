@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/desync.rs b/crates/pe-app/src/desync.rs
+index bca2409c00c4b4bbff821865b438ee450459e643..74c27ec4ba8798fc98cebbe28c1ab77e59d27285 100644
+--- a/crates/pe-app/src/desync.rs
++++ b/crates/pe-app/src/desync.rs
+@@ -301,7 +301,7 @@ impl Desync {
+                 }
+             }
+             listed.insert((p.a, p.b), l);
+-            (**p, l.catching)
++            (**p, reads)
+         });
+         let pairs = pairs.collect();
+         self.listed = listed;
