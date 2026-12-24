@@ -884,7 +884,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `Hand` | no | each member's own, through inputs (8.1) |
   | `SimSize` | no | it chooses the object's region level (3.5, M4); writes come with that work |
   | `Protection` | no | rewriting `owner` would be an ownership change through logic (@iter-bench's question) |
-  | another script's components or tag | no | a script writes only its own components and the engine ones marked here |
+  | another script's components | those of a script it `uses` | on the objects it runs on (logic.md 7.5); never a tag |
 
 - **Sound** (the home ambience item; registered in every world by the engine registry, so a sounding object can be
   carried into any world): a source on an object, world state like `Light`, written by edits and scripts, hashed and
@@ -1122,8 +1122,11 @@ functions as normal, but the switched off object should not influence the world 
   with the material it names though that is off, or its object, or a group above. What is only found beside
   something and not named itself, a renderer's own `Material` or a material's `Standard`, is left out while it is off by
   itself. A script copies a template that is off; the copy is off only if the template itself was.
-- **Scripts don't follow it yet** [@logic-eng's part, designed]: a script on an object that is off runs on, and scripts still
-  find what is off. No release has this section without that part.
+- **Scripts** (logic.md 3.2a): none runs on what is off, and where one runs again it starts afresh. A search leaves out what is
+  off unless it asks for it; whoever names it reads and changes it as if it were on (user, 2026-12-24). Scripts can't switch
+  other objects yet, only their own object's `Renderer`.
+- **The list names components by id,** so a new version of a script puts its own in the place of the old ones of their names,
+  and one that is gone from the script drops out, as all do when the script is removed (7.9, 7.9a).
 - **It differs from being removed** in this: what is under it goes and comes back with it; it stays protected (7.8); it counts
   for the world's limits; its files stay shared; and it is saved and copied, still off.
 - **What can't be removed can't be switched off** (`Invalid`): hands, player bodies and the domain's settings, nor anything a
@@ -2831,7 +2834,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   pe-sim allows zero-field components and empty row writes for this (10).
 - **The marks.** A version with pure links, or with systems that wait for a change, has one more component nobody declares,
   `"pe.marks"`: for each of them a `[u32; 4]` under its name, which says what it last saw on the object (logic.md 3.7,
-  3.5b). They go when the script's tag is removed. pe-logic's manifest decoder
+  3.5b). They go when the script's tag is removed, and wherever the script stops running or runs again because an object was
+  switched, moved, or made a folder or none (3.2c, 7.1; logic.md 3.2a). pe-logic's manifest decoder
   adds it, so it is registered, re-keyed and removed like the version's others, and `Register` takes that name only in
   that layout. It differs from them in four ways:
   - an edit that would write or remove it is `Invalid`, and no field of it can be per player;
@@ -2864,8 +2868,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   @coordinator-opus): the holder's pose wins, the row keeps its value, the runner reports it, and the script runs on,
   since a script can't see holds and a fault would let any player kill it by grabbing. pe-world exports the table of
   engine components a script may name: the
-  manifest name (`pe.Transform`, `pe.Light`, `pe.Material`, `pe.Standard`, `pe.Sound`, and the read-only ones, `pe.Renderer`, `pe.Collider` and `pe.Body` among
-  them), the id and the mark.
+  manifest name (`pe.Transform`, `pe.Light`, `pe.Material`, `pe.Standard`, `pe.Sound`, `pe.Renderer`, of which scripts may write only
+  `active`, and the read-only ones, `pe.Collider` and `pe.Body` among them), the id and the mark.
 - **Physical commands** (G2, G3 of the tower world, v0.1.2; @ticket:primordial-engine/tower-gaps-g2-g3-logic-places-bodies-seat-return;
   @coordinator-opus's rulings after @fable-reviewer, agreed with @world-model and @vdw-physics). A script places
   bodies and makes physical objects only through three commands, never by writing `Body`, `Collider`, `BodyState` or a

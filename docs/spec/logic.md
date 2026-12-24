@@ -161,6 +161,50 @@ The declared sets are the contract the engine relies on: a system can touch noth
 the skipping of unchanged systems, parallel stages and the per-player split their soundness (file 03, A1;
 open research item "sound dependency inference" becomes unnecessary because reads and writes are declarative).
 
+### 3.2a What is switched off, and what is in a folder
+
+(User, 2026-12-24: "when referencing objects directly, being switched off shouldnt prevent them from being read or
+manipulated. when listing the children of an object, whether or not switched off objects appear depends on an optional
+"include disabled" parameter thats off by default. for most operations like this, include such a parameter", and "reading
+state from a switched off object functions as normal, but the switched off object should not influence the world around it
+directly". world-model.md 3.2c.)
+
+**No script runs on what is off, a search leaves it out, and whoever names it reads and changes it as ever.** An object is off
+if it or anything above it is; a component is if its own `active` or its object's list says so. With a script's tag on that
+list, the object doesn't have that script.
+
+| A script | where something is off |
+|---|---|
+| runs on its objects | not on one that is off, nor on one with its tag or one of its own components off that the system binds. Any other component a system binds may be off: an engine component then only does nothing itself, so a script that colours a lamp goes on while the lamp isn't drawn |
+| searches (`pe.query_near`) | not found, and not paid for; the same for the data of a script whose tag is off there. With `Search { include_disabled: true }` (`pe.query_near_with`) it is |
+| reads it by its id (`pe.get`), or by a link's reference (3.7) | as if it were on |
+| calls a method on it (3.8) | the method doesn't run, since its script is on something that is off, and the caller hears `Off`. The same if only that script is off there, or one of its own components that the method binds. (User, on a switched-off door: "if its on the door, it stays closed. if its on the button, it opens") |
+| copies or destroys it | as if it were on. A copy of what is off itself is off too |
+| sets its velocity | nothing happens, and it is no error: while it or its `Body` is off, it has no body. Kept for later it would need a row of its own in the domain's state |
+| asks whether it is on (`pe.is_on`) | `ctx.is_on(object)`: it is there and on, itself and by all above it. `ctx.has_on::<C>(object)`: that, and it has `C`, which is on too |
+
+- **In a folder no script runs** either: on nothing under a template folder or an object with a `Folder` (world-model.md 7.1).
+  A method called there is `Off` too. But nothing there is off for that: it can be read, found and copied, as templates are
+  for.
+- **What counts and keeps doesn't ask:** the limits (4.4), a re-key, a removal, saves and copies.
+- **A script can make its own lamp blink.** Of a `Renderer` scripts may write `active` and nothing else (its mesh and material
+  are links, for which scripts have no rules yet): `write: [r: Renderer { mut active }]`, by a system or a link. A write
+  binding of the whole component, or of another field of it, is refused at bind. `Collider` and `Body` stay read-only until the
+  physics can be told [design: a later piece].
+- **If a switch is per player,** its shared value decides for searches and `is_on`, in local scripts too (7.5), so that every
+  machine answers the same.
+- **Where it runs again it starts afresh.** What a system or link last saw on an object (3.5b, 3.7) and a stop there (3.6) go
+  whenever the answer to "does the script run here?" changes, in both directions (world-model.md 7.9). So nothing starts for
+  what changed meanwhile, links are right again after the next step (they take turns when very many come on at once), and a
+  script that an error had stopped there runs again. Its data stays. With only one of its data components off and on again,
+  they stay.
+- **What a machine remembers** (`run/away.rs`) is one list of the objects that are off or in a folder, brought up to date from
+  the rows that changed: parents, names, folders and switches. It decides nothing: no charge depends on it, four of the
+  world's objects and four of its own are compared with the walk up the hierarchy in every step, in released games too, and
+  at the first difference it is given up for good and made anew from the world each time [V `run/away_tests.rs`].
+
+[V `tests/switch.rs`; `tests/calls.rs`, `a_door_that_is_off_runs_no_method`; pe-world `tests/script.rs`, `a_scripts_marks_go_where_it_stops_and_where_it_runs_again`]
+
 ### 3.3 A batch
 
 For one call of one system, the host writes into the instance's memory, at an address the SDK reserves:
@@ -341,6 +385,8 @@ machine, or anything outside the domain.
 | `pe.get_sized(component, object, dst, len) -> i32` | The SDK's size-checked form of `pe.get` | The destination length must match the declared row size |
 | `pe.member(list, index, dst) -> i32` | The key at `index` of the members present (list 0), joined (1) or left (2) since the last step, in key order; 0 past the list's end (7.5) | The system declares `members`, or the call faults |
 | `pe.call(slot, object, args, args_len, results, results_len) -> i32` | Runs another script's method on the object, at once (3.8). 0, or why it didn't run | The system declares the method, at `slot` of its `calls`; at most 64 bytes each way; `run::CALL_FUEL` and the method's own fuel |
+| `pe.is_on(object, component) -> i32` | Whether the object is there and on (3.2a); with a component that isn't negative, whether it has that one and it is on, too | An undeclared component faults the call |
+| `pe.query_near_with(component, centre, radius, flags, dst, cap) -> i32` | `pe.query_near`, and with bit 0 of `flags` also what is off | Any other bit faults the call |
 | `pe.room() -> i32` | How many more objects the script could make as the call began (4.4) | 0 for a system that doesn't declare `creates` |
 | `pe.query_near(component, centre, radius, dst, cap) -> i32` | Finds objects with the declared component and a world position, within an inclusive world-space radius of the centre. Ordered by distance, then by object id | The centre must be in the current batch and is excluded from the results. Both stages accept radii from 0 to 64 metres and return at most `min(cap, 256)` results |
 | `pe.rand(object, stream) -> i64` | 64 bits for (step, script, system, object, stream): pe-core's `Rng::for_frame` over the domain's seed, keyed by the rest. A pure function: the same arguments give the same bits, so each draw in a row uses its own stream [V pe-logic `tests/run.rs`: four draws distinct, the same in a fresh world, different in another frame] | The object is a pointer to its 16 bytes; the guest names it, the host keys it |
@@ -570,7 +616,7 @@ world state.
   another object indexes that list: `pe.get`, `pe.query_near`, and another object's `pe.Pose`. So an empty list reads no
   other object. A script that gives a `copy` sets it too: a source with shapes is checked against the world's shape
   limit, which counts every shape in the world (world-model.md 7.9), so its outcome depends on objects no list bounds.
-  So does a system that may ask `pe.room`, and a script that creates once the objects of 4.4 pass half of what the world
+  So does a system whose module may ask `pe.is_on`, since what is above an object decides that; a system that may ask `pe.room`, and a script that creates once the objects of 4.4 pass half of what the world
   may hold: other scripts' objects can then decide what it gets. Below half, one re-solve is taken not to reach the
   limit [I]. When step 4 goes live, a replay in which that count passes half must be made full. Every script sets it
   once the step's scripts have used more than half of the budget they share (4.5), since what one did can then decide
@@ -581,6 +627,10 @@ world state.
 - **What scripts make for a guest** (world-model.md 7.8a) sets `reads_other` from half of the guest's limits, or of a cube's,
   on. That is enough only while a world with scripts always runs again whole: half of a guest's limit is 50 things, and one
   press of a button can make more. **Before step 4 goes live, every create and copy for a guest's object must set it.**
+- **Whether an object is in play (3.2a) is decided above it,** and no report says so. Enough only while a world with scripts
+  always runs again whole. **Before step 4 goes live,** a replay must take as changed, in the state before and in the one
+  after, everything under what an edit switched, made a folder or none, renamed or moved (`Footprint::regrouped` and
+  `reparented`), and under what a script's destroy left behind, which may come out of a folder.
 - **A link's mark (3.7) needs no report of its own.** It is on the object the link is bound to, and changes only when that
   object's rows or the ones the link follows do.
 - **Anything new that reads beyond the bound set counts as `reads_other`.** Two such reads are designed but not
@@ -817,7 +867,8 @@ binds, on an object that carries its script's tag. A caller can't widen that, wh
   - `Busy`: the method writes a component of the object that its caller, or a caller of that one, writes on it too. It
     counts every object the caller's system is bound to, whichever batch the call comes from;
   - `Circle`: that script is running already, further out in the same chain of calls;
-  - `TooDeep`: more than 8 scripts (`run::MAX_CHAIN`), one inside the other.
+  - `TooDeep`: more than 8 scripts (`run::MAX_CHAIN`), one inside the other;
+  - `Off`: the object is switched off or in a folder, or the method's script or a component of its own is off there (3.2a).
 - **Whose fault it is.** A method that panics, or writes a row the world refuses, loses what that call wrote, with what
   it called in turn, and **its own script** stops **on that object** (3.6). Its caller gets `Stopped`. If the caller itself
   faults after it, neither happened: it is as if it hadn't called. A method must not trust its arguments: another script

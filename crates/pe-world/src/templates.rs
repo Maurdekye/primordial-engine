@@ -46,6 +46,11 @@ pub fn is_template_folder_in(store: &pe_sim::SimStore, id: ObjectId) -> bool {
         && get_own::<Name>(store, id).is_some_and(|n| is_folder_name_ref(&n.text))
 }
 
+/// Whether `id` is a folder in `store`: [`World::is_folder`] over a bare store.
+pub fn is_folder_in(store: &pe_sim::SimStore, id: ObjectId) -> bool {
+    get_own::<Folder>(store, id).is_some()
+}
+
 /// Whether `id` is inert in `store` (module doc): [`World::inert`] over a bare store.
 pub fn inert_in(store: &pe_sim::SimStore, id: ObjectId) -> bool {
     if !store.exists(id) {
@@ -55,7 +60,7 @@ pub fn inert_in(store: &pe_sim::SimStore, id: ObjectId) -> bool {
     for _ in 0..=crate::world::DEPTH_LIMIT_MAX {
         match store.parent(at) {
             Some(p) => {
-                if get_own::<Folder>(store, p).is_some() {
+                if is_folder_in(store, p) {
                     return true;
                 }
                 at = p;
@@ -92,7 +97,7 @@ impl World {
 
     /// Whether `id` is a folder: it carries a [`Folder`] row that is on.
     pub fn is_folder(&self, id: ObjectId) -> bool {
-        get_own::<Folder>(&self.store, id).is_some()
+        is_folder_in(&self.store, id)
     }
 
     /// Whether `id` makes objects inert: a template folder (itself and its subtree) or a folder (its descendants).

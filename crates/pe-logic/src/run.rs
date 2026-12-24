@@ -40,6 +40,7 @@ use crate::manifest::{self, Manifest};
 use crate::pose;
 use crate::runtime::{Fault, Instance, NoServices, Script, Services, charge};
 
+mod away;
 mod call;
 mod link;
 mod look;
@@ -55,6 +56,7 @@ pub use link::LINK_FUEL;
 pub(crate) use work::PRICES;
 pub use work::{SMALL_SHARE, STEP_FUEL};
 
+use away::{Away, Here, Out, View, listed_off};
 use look::Look;
 use work::{Purse, Turns, Work};
 
@@ -355,6 +357,8 @@ pub struct EngineComponent<'a> {
     pub name: &'a str,
     pub id: ComponentId,
     pub scripts_may_write: bool,
+    /// Of another script's component: that script's tag. With it switched off on an object, nobody reads the component there.
+    pub tag: Option<ComponentId>,
 }
 
 /// The world's edit checks for one engine row a script wrote (logic.md 3.3; world-model.md 7.9): the component, the
@@ -456,7 +460,10 @@ fn unbuilt(manifest: &Manifest, local: bool) -> Option<String> {
 /// Same size and fields (name, kind, offset, count, colour space) as the engine's description: the SDK's copy of an
 /// engine component must be byte-for-byte the engine's, and mean its floats the same way.
 fn same_layout(engine: &ComponentDesc, declared: &ComponentDesc) -> bool {
-    let key = |f: &FieldDesc| (f.name.clone(), f.kind, f.offset, f.count, f.color);
+    use pe_sim::FieldKind as S;
+    // A script has no kind for a stored file's reference. It declares its bytes, which say nothing to it.
+    let plain = |k: S, n: u32| if matches!(k, S::BlobRef | S::SimBlobRef) { (S::U64, n * 5) } else { (k, n) };
+    let key = |f: &FieldDesc| (f.name.clone(), plain(f.kind, f.count), f.offset, f.color);
     engine.size() == declared.size() && engine.fields().iter().map(key).eq(declared.fields().iter().map(key))
 }
 
@@ -549,9 +556,13 @@ struct Plan {
     physics: bool,
     emits: usize,
     bound: Vec<Bound>,
+    /// What an object needs for it to run there.
+    here: Here,
     reads_other: Vec<(ComponentId, usize)>,
     /// It may ask how many more objects it could make, which every object in the world decides (4.4).
     asks_room: bool,
+    /// It may ask whether an object is on, which the objects above that one decide (3.2a).
+    asks_on: bool,
     members: bool,
     draws: bool,
     rows: usize,
@@ -802,6 +813,8 @@ pub struct Loaded {
     script: Script,
     manifest: Manifest,
     components: Vec<ComponentId>,
+    /// The tag that each script's component among them goes with.
+    tags: Arc<BTreeMap<ComponentId, ComponentId>>,
     plans: Vec<Plan>,
     inst: Instance,
     /// The engine components the script binds (3.2): never created by a command; their written rows go through the
@@ -882,6 +895,7 @@ impl Loaded {
         let mut next_own = own_ids.iter();
         let mut ids = Vec::with_capacity(manifest.components.len());
         let (mut engine_ids, mut theirs) = (Vec::new(), Vec::new());
+        let mut tags: BTreeMap<ComponentId, ComponentId> = own_ids.iter().map(|&c| (c, tag)).collect();
         for c in &manifest.components {
             if manifest::is_own(&c.name) {
                 ids.push(*next_own.next().expect("counted above"));
@@ -916,6 +930,7 @@ impl Loaded {
                 return Err(BindError(format!("{}: listed already, under another name", c.name)));
             }
             ids.push(e.id);
+            tags.extend(e.tag.map(|t| (e.id, t)));
             if other { &mut theirs } else { &mut engine_ids }.push(e.id);
         }
         let ids = ids.as_slice();
@@ -991,6 +1006,21 @@ impl Loaded {
                 {
                     return Err(BindError(format!("system {}: scripts may not write {name}", s.name)));
                 }
+                // Checked here and not only where it is built: a module can come from anywhere.
+                let part = (*access == Access::Write).then(|| pe_world::script::writable_fields(id)).flatten();
+                if let Some(part) = part.filter(|_| engine_ids.contains(&id)) {
+                    let c = manifest.components.iter().find(|c| c.name == *name).expect("resolved above");
+                    let may = |i: u32| c.fields.get(i as usize).is_some_and(|f| part.contains(&f.name.as_str()));
+                    if !matches!(&grain.writes, manifest::Fields::List(l) if l.iter().all(|&i| may(i))) {
+                        let may = part.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+                        return Err(BindError(format!(
+                            "system {}: scripts may write only {may} of {name}. Name it: `write: [r: {} {{ mut {} }}]`",
+                            s.name,
+                            name.trim_start_matches(manifest::ENGINE_PREFIX),
+                            part.join(", "),
+                        )));
+                    }
+                }
                 // The fields a write binding doesn't mark `mut`: their bytes must come back as they went in.
                 let kept = match (&grain.writes, manifest.components.iter().find(|c| c.name == *name)) {
                     (manifest::Fields::List(_), Some(c)) => (c.fields.iter().enumerate())
@@ -1020,7 +1050,12 @@ impl Loaded {
                 Some((ids[k], &manifest.components[k]))
             };
             let when = when::When::new(s, mark(index), find).map_err(BindError)?;
+            let join = join_of(&bound, tag);
+            // Without its own data a system has nothing to do. An engine component that is off only does nothing itself, and
+            // another script's data is read as it is.
+            let on = join.iter().copied().filter(|c| *c == tag || own_ids.contains(c)).collect();
             plans.push(Plan {
+                here: Here { join, on },
                 when,
                 index: index as u32,
                 name: s.name.clone(),
@@ -1033,7 +1068,8 @@ impl Loaded {
                 emits: s.emits.len(),
                 bound,
                 reads_other,
-                asks_room: s.creates && script.asks_room(),
+                asks_room: s.creates && script.asks("room"),
+                asks_on: script.asks("is_on"),
                 members: s.members,
                 draws: s.draws,
                 rows,
@@ -1063,6 +1099,7 @@ impl Loaded {
             script,
             manifest,
             components: ids.to_vec(),
+            tags: Arc::new(tags),
             plans,
             inst,
             resident: Vec::new(),
@@ -1093,17 +1130,9 @@ impl Loaded {
         self.stops.map(|at| Stops { at, since: self.activated.0 })
     }
 
-    /// The components a system's bound objects carry: the tag is bound implicitly, so only objects carrying it run
-    /// the script (3.2); it is joined, never copied in. `pe.Pose` is computed, not stored: an object has one when it
-    /// has a `Transform`. A row read through a reference is another object's.
-    fn join(&self, plan: &Plan) -> Vec<ComponentId> {
-        let own = plan.bound.iter().filter(|b| b.through.is_none());
-        let mut join: Vec<ComponentId> =
-            own.map(|b| if b.id == pose::ID { ComponentId::TRANSFORM } else { b.id }).collect();
-        join.push(self.tag);
-        join.sort();
-        join.dedup();
-        join
+    /// What its searches leave out where `out` are out of play.
+    fn view(&self, out: &Arc<Out>) -> View {
+        View { out: Arc::clone(out), tags: Arc::clone(&self.tags) }
     }
 
     /// Brings where system `pi`, which runs only where something changed, has to look to `store`'s state, reports what it
@@ -1115,30 +1144,31 @@ impl Loaded {
         pi: usize,
         plan: &Plan,
         store: &SimStore,
+        out: &Arc<Out>,
         per_player: Option<&Arc<dyn PerPlayer>>,
         gather: &mut Gather,
         steps: &mut u64,
         report: &mut StageReport,
     ) -> bool {
-        let (join, marks, stops) = (self.join(plan), self.marks.expect("bound with marks"), self.stops());
+        let (marks, stops) = (self.marks.expect("bound with marks"), self.stops());
         let mut look = self.looks.remove(&pi).unwrap_or_default();
-        *steps += look.follow(plan, &join, marks, self.stops, store, per_player);
+        *steps += look.follow(plan, marks, self.stops, store, out, per_player);
         let rests = |o| match &plan.when {
             _ if is_stopped(stops, store, o) => true,
             Some(w) => w.rests(marks, o, store, per_player),
             None => link::rests(self, plan, o, store, per_player),
         };
-        let (compared, missed) = look.compare(&join, store, rests);
+        let (compared, missed) = look.compare(&plan.here, store, rests);
         report.looks_compared += compared;
         if missed {
             report.looks_missed += 1;
-            *steps += look.follow(plan, &join, marks, self.stops, store, per_player);
+            *steps += look.follow(plan, marks, self.stops, store, out, per_player);
         }
         if !gather.off {
             *steps += look.report(plan, store, gather);
         }
         if cfg!(debug_assertions) {
-            look.check(&join, store, rests);
+            look.check(&plan.here, store, out, rests);
         }
         let rests = look.unsure.is_empty();
         self.looks.insert(pi, look);
@@ -1155,7 +1185,7 @@ impl Loaded {
                         manifest::Fields::All => None,
                         manifest::Fields::List(l) => Some(l.clone()),
                     };
-                    Drive { link: p.name.as_str(), needs: self.join(p), component: b.id, fields }
+                    Drive { link: p.name.as_str(), needs: p.here.join.clone(), component: b.id, fields }
                 })
             })
             .collect()
@@ -1311,8 +1341,8 @@ pub struct StageReport {
     /// Local, not world state. Any `looks_missed` is a fault of the engine: this machine may have been out of step.
     pub looks_compared: u64,
     pub looks_missed: u32,
-    /// The objects compared, going round, with where the searches have them (3.4), and the differences found. Local, not
-    /// world state. Any `near_missed` is a fault of the engine: this machine may have been out of step.
+    /// The objects compared, going round, with where the searches have them (3.4) and with the list of what is out of play
+    /// (3.2), and the differences found. Local, not world state. Any `near_missed` is a fault of the engine: this machine may have been out of step.
     pub near_compared: u64,
     pub near_missed: u32,
     /// Times the floating-point environment had changed at a guest entry and was restored (5.2b; N11). Local,
@@ -1360,7 +1390,8 @@ impl Gather {
         if objects.is_empty() || self.off {
             return;
         }
-        self.reads_other |= !plan.reads_other.is_empty() || plan.members || !plan.calls.is_empty() || plan.asks_room;
+        let asks = plan.members || plan.asks_room || plan.asks_on;
+        self.reads_other |= !plan.reads_other.is_empty() || !plan.calls.is_empty() || asks;
         self.touched.extend(objects.iter().copied());
         if plan.bound.iter().any(|b| b.id == pose::ID && b.through.is_none()) {
             for &o in objects {
@@ -1583,6 +1614,8 @@ struct StoreServices {
     store: SimStore,
     per_player: Option<Arc<dyn PerPlayer>>,
     reads: Vec<(ComponentId, usize)>,
+    /// What its searches leave out.
+    view: View,
     bound: Vec<ObjectId>,
     near: Arc<Mutex<Near>>,
     seed: u64,
@@ -1612,7 +1645,8 @@ fn unseen(registry: &Registry, c: ComponentId) -> Option<std::ops::Range<usize>>
     Some(at..at + f.kind.size() as usize * f.count as usize)
 }
 
-/// One row of `c` on `object` into `dst`, which is exactly its size, a per-player field as its plain read (7.4).
+/// One row of `c` on `object` into `dst`, which is exactly its size, a per-player field as its plain read (7.4). What is off
+/// is read as what is on is (3.2a).
 fn read_row(
     store: &SimStore,
     per_player: Option<&dyn PerPlayer>,
@@ -1704,6 +1738,7 @@ impl Services for StoreServices {
         component: u32,
         centre: [u8; 16],
         radius: f32,
+        flags: u32,
         dst: &mut [u8],
         fuel: &mut i64,
     ) -> Result<u32, Fault> {
@@ -1718,6 +1753,10 @@ impl Services for StoreServices {
         if !(0.0..=near::RADIUS).contains(&radius) {
             return Err(Fault::Other("query_near: radius must be in 0..=64 m".into()));
         }
+        let disabled = flags & pe_sdk::layout::near::INCLUDE_DISABLED != 0;
+        if flags & !pe_sdk::layout::near::INCLUDE_DISABLED != 0 {
+            return Err(Fault::Other("query_near: unknown flags".into()));
+        }
         let cap = dst.len() / NEAR_BYTES;
         if cap == 0 {
             return Ok(0);
@@ -1725,7 +1764,9 @@ impl Services for StoreServices {
         charge_ancestors(&self.store, centre, fuel)?;
         let Some(origin) = self.store.world_transform(centre) else { return Ok(0) };
         let mut near = self.near.lock().expect("script stage runs on one thread");
-        let mut hits = near.search(&self.store, id, (origin.pos, centre), radius, fuel)?;
+        let store = self.local.as_ref().map_or(&self.store, |l| &l.shared);
+        let what = near::Sought { component: id, disabled };
+        let mut hits = near.search(store, &self.view, what, (origin.pos, centre), radius, fuel)?;
         drop(near);
         let order = |a: &(f64, ObjectId, [f64; 3]), b: &(f64, ObjectId, [f64; 3])| {
             a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
@@ -1764,6 +1805,21 @@ impl Services for StoreServices {
 
     fn local_user(&self) -> Option<[u8; 32]> {
         self.local.as_ref().map(|l| l.me.0)
+    }
+
+    fn is_on(&mut self, object: [u8; 16], component: Option<u32>) -> Result<bool, Fault> {
+        let object = object_of(object);
+        // What is off is so for every player alike, whatever this one's own value of a switch says.
+        let store = self.local.as_ref().map_or(&self.store, |l| &l.shared);
+        if !store.exists(object) || self.view.out.get(&object).is_some_and(|s| s.off) {
+            return Ok(false);
+        }
+        let Some(c) = component else { return Ok(true) };
+        let Some(&(c, _)) = self.reads.get(c as usize) else {
+            return Err(Fault::Other("is_on: undeclared component".into()));
+        };
+        let c = if c == pose::ID { ComponentId::TRANSFORM } else { c };
+        Ok(store.get_raw(c, object).is_some() && !listed_off(store, object, c, self.view.tags.get(&c).copied()))
     }
 
     fn room(&self) -> u32 {
@@ -1868,6 +1924,9 @@ pub struct Logic {
     generation: u64,
     /// Where the objects are, for `pe.query_near`. No state: it follows whatever store asks.
     near: Arc<Mutex<Near>>,
+    /// What is out of play, and the list for the state the call under way began with. No state either.
+    away: Away,
+    out: Arc<Out>,
 }
 
 impl Logic {
@@ -1886,6 +1945,8 @@ impl Logic {
             order: None,
             generation: 0,
             near: Arc::default(),
+            away: Away::default(),
+            out: Arc::default(),
         }
     }
 
@@ -1916,6 +1977,12 @@ impl Logic {
     pub fn recall_gone(&mut self, gone: ObjectId, due: bool) -> u32 {
         let looks = self.scripts.iter_mut().flat_map(|s| s.looks.values_mut());
         looks.map(|look| look.recall(gone, due) as u32).sum()
+    }
+
+    /// Test hook: it remembers wrongly whether `id` is out of play.
+    #[doc(hidden)]
+    pub fn spoil_away(&mut self, id: ObjectId) {
+        self.away.spoil(id);
     }
 
     pub fn scripts(&self) -> impl Iterator<Item = &Loaded> {
@@ -2002,6 +2069,7 @@ impl Logic {
             woken,
             late,
             &self.near,
+            &self.out,
         ))
     }
 
@@ -2052,6 +2120,7 @@ impl Logic {
             self.faulted_now.clear();
             self.frame = Some(frame);
             self.near.lock().expect("script stage runs on one thread").frame();
+            self.away.frame();
             if self.settings.order == Rule::FieldGraph {
                 let none = crate::order::Physics::default();
                 self.plan_order(ctx.physics.unwrap_or(&none), ctx.pins, ctx.faulted);
@@ -2070,6 +2139,7 @@ impl Logic {
         // A script the world has stopped has no place in the order, but still reports its bound objects: whether it is
         // stopped can differ between two histories (re-solve step 4). A system with no stage of its own could have run at
         // either, so it does at both. These joins are not a call's host work.
+        self.out = self.away.follow(store);
         let stopped = self.scripts.iter_mut().enumerate();
         let stopped = stopped.filter(|(_, l)| ctx.touches && ctx.faulted.contains(&l.key));
         for (si, script) in stopped {
@@ -2080,9 +2150,9 @@ impl Logic {
                     continue;
                 }
                 if plan.on_change() {
-                    script.look(pi, &plan, store, ctx.per_player.as_ref(), gather, &mut 0, &mut report);
+                    script.look(pi, &plan, store, &self.out, ctx.per_player.as_ref(), gather, &mut 0, &mut report);
                 } else {
-                    gather.bind(&plan, &bound_objects(store, &script.join(&plan), &mut 0), store);
+                    gather.bind(&plan, &plan.here.objects(store, &self.out, &mut 0), store);
                 }
             }
         }
@@ -2106,13 +2176,14 @@ impl Logic {
                     continue;
                 }
                 let mut steps = 0;
-                let join = script.join(&plan);
+                // A call before this one can have made objects, and taken some out of a folder.
+                self.out = self.away.follow(store);
                 let stops = script.stops();
                 let mut objects = Vec::new();
                 let rests = if plan.on_change() {
-                    script.look(pi, &plan, store, ctx.per_player.as_ref(), gather, &mut steps, &mut report)
+                    script.look(pi, &plan, store, &self.out, ctx.per_player.as_ref(), gather, &mut steps, &mut report)
                 } else {
-                    objects = bound_objects(store, &join, &mut steps);
+                    objects = plan.here.objects(store, &self.out, &mut steps);
                     gather.bind(&plan, &objects, store);
                     // Touched all the same: whether it is stopped there can differ between two histories.
                     leave_out_stopped(stops, store, &mut objects);
@@ -2143,7 +2214,7 @@ impl Logic {
                     }
                     (objects, quiet) = (due.runs, due.quiet);
                 }
-                self.run_system(si, &plan, &join, objects, quiet, store, ctx, &mut report, gather);
+                self.run_system(si, &plan, objects, quiet, store, ctx, &mut report, gather);
             }
         }
         report.work = self.work.total();
@@ -2156,7 +2227,8 @@ impl Logic {
             report.touches.extend(gather.finish(script.key));
         }
         let mut near = self.near.lock().expect("script stage runs on one thread");
-        (report.near_compared, report.near_missed) = near.counts();
+        let (places, away) = (near.counts(), self.away.counts());
+        (report.near_compared, report.near_missed) = (places.0 + away.0, places.1 + away.1);
         drop(near);
         report
     }
@@ -2169,7 +2241,6 @@ impl Logic {
         &mut self,
         si: usize,
         plan: &Plan,
-        join: &[ComponentId],
         mut objects: Vec<ObjectId>,
         quiet: Rows,
         store: &mut SimStore,
@@ -2180,7 +2251,8 @@ impl Logic {
         let (key, stops) = (self.scripts[si].key, self.scripts[si].stops());
         for round in 0.. {
             let before = self.work.spent();
-            let all = Try { objects: &objects, quiet: &quiet, join: Some(join), from: None, land: Land::All };
+            let all =
+                Try { objects: &objects, quiet: &quiet, join: Some(&plan.here.join), from: None, land: Land::All };
             let mut failed = match self.attempt(si, plan, all, store, ctx, report, gather) {
                 Ok((trapped, _)) => {
                     trapped.into_iter().for_each(|f| self.stop(f, store, ctx, report));
@@ -2391,6 +2463,7 @@ impl Logic {
             room: if plan.creates { self.made.room(key) } else { 0 },
             late: is_late(&self.late, plan),
             near: &self.near,
+            out: &self.out,
         };
         let own = |object, fault| Failed { script: key, system: plan.name.clone(), object, fault, applying: false };
         let (mut failed, mut waiting) = (Vec::new(), 0);
@@ -2597,6 +2670,7 @@ impl Logic {
             room: 0,
             late: false,
             near: &self.near,
+            out: &self.out,
         };
         let before = report.waiting;
         let mut look = script.looks.remove(&pi).expect("brought up to date above");
@@ -2701,7 +2775,7 @@ struct Try<'a> {
     objects: &'a [ObjectId],
     /// The marks of those a waiting system saw for the first time.
     quiet: &'a [(ComponentId, ObjectId, Vec<u8>)],
-    /// What finding the system's objects goes over, if that is paid for too ([`Loaded::join`]).
+    /// What finding the system's objects goes over, if that is paid for too ([`Here::join`]).
     join: Option<&'a [ComponentId]>,
     /// The state it reads, if that isn't the one it writes to.
     from: Option<&'a SimStore>,
@@ -2812,6 +2886,8 @@ struct Checks<'a> {
     /// A link that drives something it reads has objects waiting (3.7, [`is_late`]).
     late: bool,
     near: &'a Arc<Mutex<Near>>,
+    /// The objects that are out of play as the call begins.
+    out: &'a Arc<Out>,
 }
 
 /// Whether a link that drives a component `plan` reads, on its own objects or others, is behind: one of `late`.
@@ -2868,7 +2944,7 @@ fn check_row(
     Ok(Written::New)
 }
 
-/// Run every batch of one system call over its bound objects (from [`Loaded::join`]). Returns the changed rows,
+/// Run every batch of one system call over its bound objects (from [`Here::objects`]). Returns the changed rows,
 /// validated, the commands, checked, and the held objects whose `Transform` writes were dropped; nothing is applied
 /// yet. The objects its commands name or read go into `gather`, even if the call faults.
 #[allow(clippy::too_many_arguments)]
@@ -2910,7 +2986,9 @@ fn call_system(
     // The bound components with per-player fields somewhere: their columns are never skipped on copy-in, since the
     // area holds plain reads there, not the store's bytes (7.4).
     let per_column: Vec<bool> = plan.bound.iter().map(|b| per_player.is_some_and(|w| w.any(b.id))).collect();
+    let view = script.view(checks.out);
     let services = |chunk: &[ObjectId]| StoreServices {
+        view: view.clone(),
         store: store.clone(),
         per_player: per_player.cloned(),
         reads: plan.reads_other.clone(),
@@ -3080,6 +3158,19 @@ fn call_system(
             .collect();
     }
     Ok((rows, cmds, held))
+}
+
+/// The components a system's bound objects carry: the script's `tag` is bound implicitly, so only objects carrying it run the
+/// script (3.2); it is joined, never copied in. `pe.Pose` is computed, not stored: an object has one when it has a
+/// `Transform`. A row read through a reference is another object's.
+fn join_of(bound: &[Bound], tag: ComponentId) -> Vec<ComponentId> {
+    let own = bound.iter().filter(|b| b.through.is_none());
+    let mut join: Vec<ComponentId> =
+        own.map(|b| if b.id == pose::ID { ComponentId::TRANSFORM } else { b.id }).collect();
+    join.push(tag);
+    join.sort();
+    join.dedup();
+    join
 }
 
 /// The store's objects with every bound component, in id order: the smallest bound column's, of which each other column is

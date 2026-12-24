@@ -1492,6 +1492,7 @@ mod lamp {
     use pe_logic::runtime::{self, Script, Settings};
     use pe_replica::logic::LogicRunner;
     use pe_sim::ComponentDesc;
+    use pe_world::components::{Active, Folder};
     use pe_world::script::script_component_id;
 
     use super::*;
@@ -1848,7 +1849,12 @@ mod lamp {
             let mut logic = run::Logic::new(RunSettings::default());
             let own: Vec<ComponentId> = descs.iter().map(|d| d.id()).collect();
             let table: Vec<run::EngineComponent<'_>> = (pe_world::script::ENGINE_COMPONENTS.iter())
-                .map(|e| run::EngineComponent { name: e.name, id: e.id, scripts_may_write: e.scripts_may_write })
+                .map(|e| run::EngineComponent {
+                    name: e.name,
+                    id: e.id,
+                    scripts_may_write: e.scripts_may_write,
+                    tag: None,
+                })
                 .collect();
             let bound =
                 run::Loaded::bind(Hash(asset()), script, m, &own, tag_desc(&v()).id(), &table, w.store().registry());
@@ -2132,6 +2138,135 @@ mod lamp {
             let made: Vec<_> = view.effects.iter().map(|e| e.data.to_vec()).collect();
             assert_eq!(made, [0u32, 1].map(|n| n.to_le_bytes().to_vec()));
             assert_eq!(r.world().world().store().objects().len(), objects + 2, "its two children");
+        });
+    }
+
+    /// What is off is so on every machine alike (logic.md 3.2a), with pe-logic's `switch`: a counter is switched off at 10
+    /// and on at 20, its bell is pulled while it's off and once after, and a script destroys a folder at 30, which brings
+    /// what lies in it into play. A machine that hears of both late rolls back to the same roots, and one that starts from
+    /// the state at 16 goes on as the others do.
+    #[test]
+    fn scripts_follow_a_switch_through_a_rollback_and_from_a_later_start() {
+        big_stack(|| {
+            const IT: u128 = 90;
+            const WATCH: u128 = 91;
+            const CRATE: u128 = 92;
+            const PLAIN: u128 = 93;
+            const INNER: u128 = 94;
+            const ORDER: u128 = 95;
+            static W: OnceLock<Vec<u8>> = OnceLock::new();
+            let wasm = W.get_or_init(|| {
+                let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/switch");
+                let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
+                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
+                    .unwrap_or_else(|e| panic!("{e}"))
+            });
+            let runner = || {
+                let mut r = runner(false);
+                r.insert(wasm).expect("the switch script loads");
+                Box::new(r)
+            };
+            let d = runner().inbox().describe(wasm, &v()).unwrap_or_else(|e| panic!("{e}"));
+            let id_of = |name: &str| d.components.iter().find(|c| c.name() == name).expect("a component").id();
+            let set = |n: u128, component, bytes| Op::SetRow {
+                id: Target::Existing(oid(n)),
+                row: Row { component, instance: 0, bytes },
+            };
+            let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+            let to = |n: u128, rest: [u32; 2]| {
+                let id = [(n >> 64) as u64, n as u64].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+                [id, words(&rest)].concat()
+            };
+            let keys = keys();
+            let mut b = EntryBuilder::new(&keys, 0);
+            let mut w = floor_and_ball();
+            w.register_folders();
+            let mut components = vec![tag_desc(&v())];
+            components.extend(d.components.iter().cloned());
+            let commit = tx(vec![
+                Op::Register { components, modes: vec![] },
+                Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), d.module, 0),
+            ]);
+            applied(&w.apply_edit(Frame(0), &b.next(Class::Edit, Frame(0), Bytes::from(commit.encode()))).0);
+            assert_eq!(w.end_frame(Frame(0)).activated.len(), 1, "active from frame 1 (6.2a)");
+            for (n, parent) in
+                [(IT, None), (WATCH, None), (CRATE, None), (PLAIN, Some(CRATE)), (INNER, Some(PLAIN)), (ORDER, None)]
+            {
+                w.create(oid(n), parent.map(oid), MemberKey([1; 32]), GENESIS).expect("an object");
+                w.insert(oid(n), Transform::at(pos(n as f64 - 90.0, 3.0, 0.0))).expect("its transform");
+                if n != PLAIN {
+                    applied(&w.apply_edit(Frame(0), &edit(&mut b, 0, vec![set(n, tag_desc(&v()).id(), vec![])])).0);
+                }
+            }
+            w.insert(oid(CRATE), Folder::default()).expect("a folder");
+            let (count, bell, rung, follow) = (id_of("Count"), id_of("Bell"), id_of("Rung"), id_of("Follow"));
+            let order = |kind: u32| set(ORDER, id_of("Order"), to(CRATE, [kind, 0]));
+            let ops = vec![
+                set(IT, count, words(&[0])),
+                set(IT, bell, words(&[0])),
+                set(IT, rung, words(&[0])),
+                set(WATCH, follow, to(IT, [0, 0])),
+                set(INNER, count, words(&[0])),
+                order(0),
+            ];
+            applied(&w.apply_edit(Frame(0), &edit(&mut b, 0, ops)).0);
+
+            let switch = |on: u8| set(IT, Active::ID, bytemuck::bytes_of(&Active { on, ..Active::default() }).to_vec());
+            let [off, pull, on, again, destroy] = [
+                (10, switch(0)),
+                (14, set(IT, bell, words(&[1]))),
+                (20, switch(1)),
+                (26, set(IT, bell, words(&[2]))),
+                (30, order(1)),
+            ]
+            .map(|(at, op)| edit(&mut b, at, vec![op]));
+            // The counter's steps, how often its bell rang, what the link shows, and the steps of the one in the folder.
+            let read = |r: &ReplicaImpl<PeWorld>| {
+                let word = |n: u128, c, at: usize| {
+                    let row = r.world().world().store().get_raw(c, oid(n)).expect("a row");
+                    u32::from_le_bytes(row[at..at + 4].try_into().unwrap())
+                };
+                (word(IT, count, 0), word(IT, rung, 0), word(WATCH, follow, 16), word(INNER, count, 0))
+            };
+
+            let mut all = Source::default();
+            [&off, &pull, &on, &again, &destroy].into_iter().for_each(|e| all.add(e.clone()));
+            let mut whole = replica_of(w.clone()).with_runner(runner());
+            whole.advance(Frame(10), &mut all);
+            assert_eq!(read(&whole), (9, 0, 0, 0));
+            whole.advance(Frame(16), &mut all);
+            assert_eq!(read(&whole), (9, 0, 1, 0), "off, and the link goes on");
+            let at_16 = whole.world().world().clone();
+            whole.advance(Frame(24), &mut all);
+            assert_eq!(read(&whole), (13, 0, 1, 0), "on again, and the pull meanwhile rang nothing");
+            whole.advance(Frame(30), &mut all);
+            assert_eq!(read(&whole), (19, 1, 2, 0));
+            whole.advance(Frame(48), &mut all);
+            let end = read(&whole);
+            assert_eq!((end.0, end.1, end.2), (37, 1, 2));
+            assert!((17..=18).contains(&end.3), "out of the folder from step 30 on: {}", end.3);
+
+            let mut s = Source::default();
+            [&pull, &on, &again].into_iter().for_each(|e| s.add(e.clone()));
+            let mut late = replica_of(w).with_runner(runner());
+            late.advance(Frame(36), &mut s);
+            assert_eq!(read(&late), (35, 2, 2, 0), "neither the switch nor the order is known here yet");
+            [off, destroy.clone()].into_iter().for_each(|e| s.add(e));
+            let adv = late.advance(Frame(48), &mut s);
+            assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 10), "rolled back: {adv:?}");
+            assert_eq!(read(&late), end);
+            assert_eq!(roots(&mut late, 48), roots(&mut whole, 48));
+
+            let mut rest = Source::default();
+            [on, again, destroy].into_iter().for_each(|e| rest.add(e));
+            let mut joined = replica_of(at_16).with_runner(runner());
+            joined.advance(Frame(48), &mut rest);
+            assert_eq!(read(&joined), end);
+            assert_eq!((whole.faults(), late.faults(), joined.faults()), (0, 0, 0));
+            for r in [&whole, &late, &joined] {
+                let looks = r.script_counts().looks;
+                assert_eq!((looks.missed, looks.near_missed), (0, 0));
+            }
         });
     }
 

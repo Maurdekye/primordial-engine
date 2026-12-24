@@ -170,7 +170,8 @@ impl World {
         // The tables first: they are judged on the rows as they were.
         let (per_player, _) = self.rekey_per_player(&types, &[], &[]);
         let (pins, _) = self.pins_without(a, &types);
-        let mut rows = Vec::new();
+        let listed = self.relist_off(&types, &[]);
+        let mut rows: Vec<_> = listed.iter().map(|&o| (o, ids::ACTIVE)).collect();
         for &c in &types {
             let held: Vec<ObjectId> = self.store.rows(c).map(|r| r.0).collect();
             for o in held {
@@ -185,7 +186,7 @@ impl World {
                 self.store.destroy(o)?;
             }
         }
-        let mut was: Vec<ObjectId> = plan.data.iter().chain(&plan.marked).copied().collect();
+        let mut was: Vec<ObjectId> = plan.data.iter().chain(&plan.marked).chain(&listed).copied().collect();
         was.sort_unstable();
         was.dedup();
         let version_of = |o| {
@@ -193,7 +194,7 @@ impl World {
             (o, Version { entry: EntryRef(Hash(n.version_entry)), op: n.version_op })
         };
         let was = was.into_iter().map(version_of).collect();
-        for &o in plan.data.iter().chain(&plan.marked) {
+        for &o in plan.data.iter().chain(&plan.marked).chain(&listed) {
             self.touch(o, version);
         }
         if self.claims.iter().any(|(o, c)| goes(o) || goes(&c.hand)) {

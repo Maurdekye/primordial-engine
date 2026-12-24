@@ -19,7 +19,7 @@ use pe_world::components::{Collider, Name, Player, RigidBody, body_kind, engine_
 const KEY: Hash = Hash([11; 32]);
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 99);
 const ENGINE: &[EngineComponent<'static>] =
-    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
+    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None }];
 
 fn big_stack(f: impl FnOnce() + Send + 'static) {
     let s = Settings::default();

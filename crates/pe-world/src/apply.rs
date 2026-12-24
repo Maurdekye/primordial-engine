@@ -791,7 +791,7 @@ impl World {
                 return Err((None, Reason::NotYours { object, maker: work.store.node(object).creator }));
             }
         }
-        // A song that went off stays where it had got to, and one that came on goes on from there.
+        // A song that went off stays where it had got to, and one that came on goes on from there. A script starts afresh.
         if may_regroup {
             // While recording, a switch that another edit may put above what this one moved or made is looked at, though
             // the world has none.
@@ -800,7 +800,7 @@ impl World {
                     let _ = (self.off(id), work.off(id));
                 }
             }
-            cx.fp.rows.extend(work.settle_switched(&self.store, cx.frame).into_iter().map(|id| (id, ids::PLAYBACK)));
+            cx.fp.rows.extend(work.settle_switched(&self.store, cx.frame));
         }
         // A root renamed to or from a template folder's name, an object that gained or lost its `Folder` row, or one that
         // was switched on or off: its subtree's bodies are affected (a reparent's are already, through its subtree).
@@ -1328,8 +1328,12 @@ impl World {
             }
             // Unreachable once the plan has passed: its moves name rows it just read. Mapped to a void, not a panic,
             // but debug builds flag it so a future failure is not taken for a block.
-            let rows = moves.iter().flat_map(crate::script::Move::rows).collect();
+            let mut rows: Vec<_> = moves.iter().flat_map(crate::script::Move::rows).collect();
             let mut w = self.clone();
+            for o in w.relist_off(&old_components, &new) {
+                w.touch(o, version);
+                rows.push((o, ids::ACTIVE));
+            }
             let moved = w.apply_rekey(moves, version.entry, version.op);
             debug_assert!(moved.is_ok(), "a planned re-key applies: {moved:?}");
             moved.map_err(|_| (VoidKind::RekeyBlockedAtActivation, None))?;
@@ -1511,8 +1515,10 @@ impl World {
         }
         let (rows, was) = self.remove_script(&script, &plan, version(cx.entry, i)).map_err(|_| invalid())?;
         let goes = |o: &ObjectId| plan.gone.binary_search(o).is_ok();
+        // Not the list of what is off that no longer names them, and not what the runner kept.
+        let types = |c: ComponentId| c != ids::ACTIVE && !self.is_marks(c);
         let mut lost: Vec<(ObjectId, u128)> =
-            rows.iter().filter(|(o, c)| !self.is_marks(*c) && !goes(o)).map(|(o, c)| (*o, c.0)).collect();
+            rows.iter().filter(|(o, c)| types(*c) && !goes(o)).map(|(o, c)| (*o, c.0)).collect();
         lost.sort_unstable();
         cx.notes.push(Note::ScriptRemoved(Arc::new(ScriptTook { gone: plan.gone.clone(), lost, was })));
         if let Some(p) = pending.filter(|p| p.void.is_none()) {

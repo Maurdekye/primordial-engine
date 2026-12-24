@@ -246,7 +246,7 @@ impl ModuleInbox {
             let id =
                 script_component_id(&Hash(of.asset), name, fields.clone()).ok_or_else(|| bad("its layout".into()))?;
             let theirs = ComponentDesc::new(id, name, fields).map_err(|e| bad(e.to_string()))?;
-            others.push((c.name.clone(), theirs.id()));
+            others.push(Other { name: c.name.clone(), id: theirs.id(), tag: None });
             registry.register(theirs).map_err(|e| bad(e.to_string()))?;
         }
         let ids: Vec<ComponentId> = own.iter().map(|c| c.id()).collect();
@@ -420,7 +420,7 @@ impl pe_logic::feed::PerPlayer for View {
 /// 3.2's table of the engine components a script may name, as pe-logic's bind takes it.
 fn engine_table() -> Vec<EngineComponent<'static>> {
     (ENGINE_COMPONENTS.iter())
-        .map(|e| EngineComponent { name: e.name, id: e.id, scripts_may_write: e.scripts_may_write })
+        .map(|e| EngineComponent { name: e.name, id: e.id, scripts_may_write: e.scripts_may_write, tag: None })
         .collect()
 }
 
@@ -476,25 +476,35 @@ struct Binding {
     uses: Vec<Option<Vec<ComponentId>>>,
 }
 
+/// Another script's component that a manifest names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Other {
+    /// Under the manifest's name for it (`door.Hinge`).
+    pub name: String,
+    pub id: ComponentId,
+    /// Its script's tag in that version.
+    pub tag: Option<ComponentId>,
+}
+
 /// The components of other scripts that `manifest` names (logic.md 7.5), each with its id in this world: the one of that
 /// name among the components of its asset's current version. One the world doesn't have is left out. A function of the
 /// world alone, so every machine answers alike, whether or not it holds the other script's module.
-pub fn others(manifest: &Manifest, modules: Option<&Modules>, registry: &Registry) -> Vec<(String, ComponentId)> {
+pub fn others(manifest: &Manifest, modules: Option<&Modules>, registry: &Registry) -> Vec<Other> {
     (manifest.components.iter().filter(|c| is_theirs(&c.name)))
         .filter_map(|c| {
             let (alias, name) = c.name.split_once('.')?;
             let of = manifest.uses.iter().find(|u| u.alias == alias)?;
             let ids = &modules?.get(&of.asset)?.components;
-            let id = ids.iter().find(|&&id| registry.get(id).is_some_and(|d| d.name() == name))?;
-            Some((c.name.clone(), *id))
+            let named = |name| ids.iter().copied().find(|&id| registry.get(id).is_some_and(|d| d.name() == name));
+            Some(Other { name: c.name.clone(), id: named(name)?, tag: named(pe_world::script::TAG_NAME) })
         })
         .collect()
 }
 
 /// [`engine_table`] and `others`, as pe-logic's bind takes them.
-fn table_with(others: &[(String, ComponentId)]) -> Vec<EngineComponent<'_>> {
+fn table_with(others: &[Other]) -> Vec<EngineComponent<'_>> {
     let mut t: Vec<EngineComponent<'_>> = engine_table();
-    t.extend(others.iter().map(|(name, id)| EngineComponent { name, id: *id, scripts_may_write: true }));
+    t.extend(others.iter().map(|o| EngineComponent { name: &o.name, id: o.id, scripts_may_write: true, tag: o.tag }));
     t
 }
 
@@ -504,7 +514,7 @@ struct Parts {
     manifest: Manifest,
     own: Vec<ComponentId>,
     tag: ComponentId,
-    others: Vec<(String, ComponentId)>,
+    others: Vec<Other>,
 }
 
 /// pe-logic's runner (module doc).

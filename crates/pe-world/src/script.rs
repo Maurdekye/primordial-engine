@@ -12,7 +12,7 @@ use pe_seams::{Reason, Version};
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, RowVersion, SimStore};
 
 use crate::apply::Footprint;
-use crate::components::{BlobRef, Light, RigidBody, SimSize, Sound, ids};
+use crate::components::{Active, BlobRef, Light, RigidBody, SimSize, Sound, ids};
 use crate::world::{TOMBSTONE_SECONDS, World};
 
 pub use crate::source::{
@@ -732,11 +732,12 @@ pub struct EngineComponent {
     pub scripts_may_write: bool,
 }
 
-/// The engine components a script may name (3.2): read any, write only those marked.
+/// The engine components a script may name (3.2): read any, write only those marked, and of some only a part
+/// ([`writable_fields`]).
 pub const ENGINE_COMPONENTS: [EngineComponent; 14] = [
     EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
     EngineComponent { name: "pe.Light", id: ids::LIGHT, scripts_may_write: true },
-    EngineComponent { name: "pe.Renderer", id: ids::RENDERER, scripts_may_write: false },
+    EngineComponent { name: "pe.Renderer", id: ids::RENDERER, scripts_may_write: true },
     EngineComponent { name: "pe.Material", id: ids::MATERIAL, scripts_may_write: true },
     EngineComponent { name: "pe.Standard", id: ids::STANDARD, scripts_may_write: true },
     EngineComponent { name: "pe.Sound", id: ids::SOUND, scripts_may_write: true },
@@ -749,6 +750,12 @@ pub const ENGINE_COMPONENTS: [EngineComponent; 14] = [
     EngineComponent { name: "pe.SimSize", id: ids::SIM_SIZE, scripts_may_write: false },
     EngineComponent { name: "pe.Protection", id: ids::PROTECTION, scripts_may_write: false },
 ];
+
+/// The only fields of engine component `c` that scripts may write, if they may write it at all but not whole. The rest of a
+/// `Renderer` is links, for which scripts have no rules yet, and what goes with the mesh.
+pub fn writable_fields(c: ComponentId) -> Option<&'static [&'static str]> {
+    (c == ids::RENDERER).then_some(&["active"])
+}
 
 /// What a logic stage's runner reported (9.2a), in plain types.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1372,6 +1379,35 @@ impl World {
         self.tombstone(obj)?.owner
     }
 
+    /// Puts the components of `new` in the place of those of `old` with their names in every [`Active`]'s list of what is
+    /// off (3.2c), a tombstone's too; one that has no successor drops out. Returns the live objects it changed. Call it
+    /// before the rows move: a tombstone is found by them.
+    pub(crate) fn relist_off(&mut self, old: &[ComponentId], new: &[ComponentDesc]) -> Vec<ObjectId> {
+        let reg = Arc::clone(self.store.registry());
+        let next = |c: ComponentId| match reg.get(c).filter(|_| old.contains(&c)) {
+            Some(od) => new.iter().find(|d| d.name() == od.name()).map(|d| d.id()),
+            None => Some(c),
+        };
+        let relisted = |a: &Active| {
+            let changes = a.listed().any(|c| next(c) != Some(c));
+            changes.then(|| a.listing(a.listed().filter_map(next)).expect("no more than there were"))
+        };
+        let live: Vec<_> = self.store.iter::<Active>().filter_map(|(o, a)| Some((o, relisted(a)?))).collect();
+        for &(o, a) in &live {
+            self.store.insert(o, a).expect("a row of its component");
+        }
+        let gone: Vec<ObjectId> = self.tombstones.with(old).map(|t| t.0).collect();
+        for o in gone {
+            let had = self.tombstone(o).map(|t| t.active()).and_then(|a| relisted(&a));
+            let Some(a) = had else { continue };
+            Arc::make_mut(&mut self.tombstones).change(&o, |stone| {
+                let row = stone.rows.iter_mut().find(|r| r.0 == ids::ACTIVE).expect("it lists something");
+                row.1 = bytemuck::bytes_of(&a).to_vec();
+            });
+        }
+        live.into_iter().map(|(o, _)| o).collect()
+    }
+
     /// Applies `moves` as op `op` of entry `entry`: each moved row takes the commit as its row version and keeps its
     /// instance tag. Live objects are touched; a tombstone's rows are rewritten in place, in component-id order.
     pub(crate) fn apply_rekey(&mut self, moves: Vec<Move>, entry: EntryRef, op: u32) -> Result<(), Reason> {
@@ -1543,6 +1579,10 @@ impl World {
         fp.removed.extend(report.removed.iter().filter(|o| start.has::<RigidBody>(**o)).copied());
         for &o in &report.orphaned {
             fp.reparented.push((o, true));
+        }
+        // What a destroy left behind may have come out of a folder, or from under something that is off, and so into play.
+        if !report.orphaned.is_empty() {
+            fp.rows.extend(self.settle_switched(&start, frame));
         }
         // A set, since scripts can write thousands of rows in a step, some more than once.
         let mut moved = BTreeSet::new();

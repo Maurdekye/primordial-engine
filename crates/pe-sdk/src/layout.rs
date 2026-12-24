@@ -15,6 +15,12 @@ pub const MAX_BOUND: usize = 8;
 pub const NEAR_BYTES: usize = 32;
 pub const MAX_NEAR: usize = 256;
 
+/// The flags of `query_near_with`. Any other bit faults the call.
+pub mod near {
+    /// What is switched off counts too: an object, or the component that is searched for.
+    pub const INCLUDE_DISABLED: u32 = 1;
+}
+
 /// Alignment of the batch area and of every column in it.
 pub const BATCH_ALIGN: usize = 16;
 
@@ -337,6 +343,9 @@ pub mod call {
     pub const CIRCLE: i32 = 5;
     /// Too many scripts deep.
     pub const TOO_DEEP: i32 = 6;
+    /// The object is there, but no script runs on it, since it is switched off or in a folder; or the method's script is off
+    /// there, or a component of its own that the method binds.
+    pub const OFF: i32 = 7;
 }
 
 /// Status codes `pe_run` returns; any other non-zero value is the script's own.

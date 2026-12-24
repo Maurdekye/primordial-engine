@@ -1,12 +1,14 @@
 //! Scripts in the world (world-model.md 7.9, 9.2a; slice D): the tag, `Register` and `CommitScript`, re-keying, the
 //! modules table, the logic stages' hooks and import.
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use pe_core::{Frame, Hash, ObjectId, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, CutImport, DomainId, LeafKey, Outcome, PhysicsImage, Reason, SignedEntry, Tree};
 use pe_sim::{ColorSpace, ComponentDesc, ComponentId, FieldDesc, FieldKind, LinkType, Transform};
-use pe_world::components::{Hand, Light, SimSize, ids};
+use pe_world::components::{Active, Folder, Hand, Light, SimSize, ids};
 use pe_world::content::Content;
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::preset::home::{Home, home_on};
@@ -439,6 +441,129 @@ fn a_scripts_marks_go_with_its_tag() {
     assert!(footprint.rows.contains(&(oid(LAMP), stops.id())));
     assert_eq!((row(&f.w, tag(1)), row(&f.w, m.id()), row(&f.w, stops.id())), (None, None, None));
     assert_eq!(row(&f.w, blink(1).id()), Some(f32s(&[2.0, 0.5])), "the script's own data stays");
+}
+
+/// A script starts afresh where it runs again (logic.md 3.5b, 3.6): what the runner kept for it on an object goes when the
+/// object goes out of play or its mark is switched off, and again on the way back, since an object restored in between
+/// brings old ones. Whatever else is switched leaves them. Red: they stay, and the script runs for what changed meanwhile.
+#[test]
+fn a_scripts_marks_go_where_it_stops_and_where_it_runs_again() {
+    const BOX: u128 = 102;
+    const ELSEWHERE: u128 = 103;
+    let mut f = fx();
+    f.w.register_folders();
+    for (n, creator) in [(BOX, 0), (ELSEWHERE, 1)] {
+        f.w.create(oid(n), None, TestKeys::new(1, 3).key(creator), pe_world::GENESIS).unwrap();
+        f.w.insert(oid(n), Transform::at(Pos::ORIGIN)).unwrap();
+    }
+    f.w.insert(oid(ELSEWHERE), Active { on: 0, ..Active::default() }).unwrap();
+    let kept = [marks(1, &["glow"]), stops(1)];
+    ok(&land(&mut f, false, &with(with(first(1, 1), kept[0].clone()), kept[1].clone())).0);
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))])));
+    let hang = |under: Option<u128>| Op::Reparent {
+        id: Target::Existing(oid(LAMP)),
+        parent: under.map_or(Target::Root, |n| Target::Existing(oid(n))),
+        index: None,
+        keep_world: true,
+    };
+    let text = |s: &str| bytemuck::bytes_of(&BlobRef::of(s.as_bytes())).to_vec();
+    let on = |on: u8| bytemuck::bytes_of(&Active { on, ..Active::default() }).to_vec();
+    let off = |c: &[ComponentId]| bytemuck::bytes_of(&Active::default().listing(c.iter().copied()).unwrap()).to_vec();
+    f.w.blobs().put(pe_world::templates::FOLDER.as_bytes());
+    f.w.blobs().put(b"Shelf");
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![hang(Some(BOX))])));
+    let cases: Vec<(&str, bool, Op, Op)> = vec![
+        ("the lamp", true, set(LAMP, ids::ACTIVE, on(0)), set(LAMP, ids::ACTIVE, on(1))),
+        ("its box", true, set(BOX, ids::ACTIVE, on(0)), set(BOX, ids::ACTIVE, on(1))),
+        ("its mark", true, set(LAMP, ids::ACTIVE, off(&[tag(1)])), set(LAMP, ids::ACTIVE, off(&[]))),
+        ("a move", true, hang(Some(ELSEWHERE)), hang(Some(BOX))),
+        (
+            "the box's name",
+            true,
+            set(BOX, ids::NAME, text(pe_world::templates::FOLDER)),
+            set(BOX, ids::NAME, text("Shelf")),
+        ),
+        ("its data", false, set(LAMP, ids::ACTIVE, off(&[blink(1).id()])), set(LAMP, ids::ACTIVE, off(&[]))),
+        ("a move in play", false, hang(None), hang(Some(BOX))),
+        ("another name", false, set(BOX, ids::NAME, text("Lamp")), set(BOX, ids::NAME, text("Shelf"))),
+    ];
+    let settle = |f: &mut Fx, what: &str, goes: bool, op: Op| {
+        for c in &kept {
+            f.w.logic_stage(|store, _, _, _, _| store.insert_raw(c.id(), oid(LAMP), &[7; 16]).unwrap());
+        }
+        let r = run(&mut f.w, &mut f.a, &tx(vec![op]));
+        ok(&r);
+        for c in &kept {
+            assert_eq!(row(&f.w, c.id()).is_none(), goes, "{what}: {}", c.name());
+            assert_eq!(r.1.rows.contains(&(oid(LAMP), c.id())), goes, "{what}: a replica hears of it");
+        }
+        assert_eq!(row(&f.w, blink(1).id()), Some(f32s(&[2.0, 0.5])), "{what}: the script's own data stays");
+    };
+    for (what, goes, there, back) in cases {
+        settle(&mut f, what, goes, there);
+        settle(&mut f, what, goes, back);
+    }
+    settle(&mut f, "a folder", true, set(BOX, ids::FOLDER, bytemuck::bytes_of(&Folder::default()).to_vec()));
+    let tag_of = f.w.snapshot(Frame(1)).row_tag_of(oid(BOX), ids::FOLDER).unwrap();
+    let open = Op::RemoveRow { id: Target::Existing(oid(BOX)), component: ids::FOLDER, instance: 0, tag: tag_of };
+    settle(&mut f, "no folder any more", true, open);
+    // A script destroys the folder the lamp lies in, and leaves the lamp: with marks it was restored with, say. One that
+    // comes later in the same step runs on the lamp already, and what it writes there stays.
+    settle(&mut f, "a folder again", true, set(BOX, ids::FOLDER, bytemuck::bytes_of(&Folder::default()).to_vec()));
+    f.w.logic_stage(|store, _, _, _, _| {
+        kept.iter().for_each(|c| store.insert_raw(c.id(), oid(LAMP), &[7; 16]).unwrap())
+    });
+    f.w.logic_stage(|store, _, _, _, _| {
+        store.set_parent_keep_world(oid(LAMP), None, None).unwrap();
+        store.destroy(oid(BOX)).unwrap();
+        store.insert_raw(kept[1].id(), oid(LAMP), &[9; 16]).unwrap();
+    });
+    let report = LogicReport { removed: vec![oid(BOX)], orphaned: vec![oid(LAMP)], ..LogicReport::default() };
+    let fp = f.w.after_logic(Frame(1), &report);
+    for (c, there) in kept.iter().zip([None, Some(vec![9; 16])]) {
+        let gone = there.is_none();
+        assert_eq!(row(&f.w, c.id()), there, "left behind: {}", c.name());
+        assert_eq!(fp.rows.contains(&(oid(LAMP), c.id())), gone, "left behind: {}", c.name());
+    }
+    f.w.verify_tree_cache(DomainId(1)).expect("the tree cache stays true");
+}
+
+/// The list of what is off on an object follows the script: a new version's components take the places of the old ones of
+/// their names, one it doesn't have any more drops out, and with the script all of them do. An object in the bin too.
+/// Red: the list names ids that nothing has, and what was off comes back on.
+#[test]
+fn what_is_off_stays_off_in_a_new_version() {
+    const BINNED: u128 = 102;
+    let listed = |w: &World, n: u128| -> BTreeSet<ComponentId> {
+        w.store().get::<Active>(oid(n)).map(|a| a.listed().collect()).unwrap_or_default()
+    };
+    let mut f = fx();
+    f.w.create(oid(BINNED), None, TestKeys::new(1, 3).key(0), pe_world::GENESIS).unwrap();
+    let m = marks(1, &["glow"]);
+    ok(&land(&mut f, false, &with(first(1, 1), m.clone())).0);
+    let off = Active::default().listing([ids::LIGHT, tag(1), blink(1).id()]).unwrap();
+    for n in [LAMP, BINNED] {
+        let rows = vec![
+            set(n, tag(1), vec![]),
+            set(n, blink(1).id(), f32s(&[2.0, 0.5])),
+            set(n, ids::ACTIVE, bytemuck::bytes_of(&off).to_vec()),
+        ];
+        ok(&run(&mut f.w, &mut f.a, &tx(rows)));
+    }
+    let r = run(&mut f.w, &mut f.a, &tx(vec![Op::Delete { id: Target::Existing(oid(BINNED)) }]));
+    ok(&r);
+    let Outcome::Applied { inverse, .. } = r.0 else { panic!("applied") };
+    let base = f.w.modules()[&asset()].version;
+    ok(&land(&mut f, false, &commit(asset(), Some(base), 2, 1)).0);
+    let now = BTreeSet::from([ids::LIGHT, tag(2), blink(2).id()]);
+    assert_eq!(listed(&f.w, LAMP), now);
+    ok(&run(&mut f.w, &mut f.a, &Transaction::decode(&inverse.expect("a delete has one")).unwrap()));
+    assert_eq!(listed(&f.w, BINNED), now, "restored");
+    f.w.verify_tree_cache(DomainId(1)).expect("the tree cache stays true");
+    let base = f.w.modules()[&asset()].version;
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![Op::RemoveScript { script: asset(), base }])));
+    assert_eq!([LAMP, BINNED].map(|n| listed(&f.w, n)), [BTreeSet::from([ids::LIGHT]), BTreeSet::from([ids::LIGHT])]);
+    f.w.verify_tree_cache(DomainId(1)).expect("the tree cache stays true");
 }
 
 /// A component that calls itself the marks but isn't laid out as such is refused, as any other name with a dot is.

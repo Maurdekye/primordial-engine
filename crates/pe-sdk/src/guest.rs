@@ -217,6 +217,14 @@ pub struct Near {
 
 const _: () = assert!(core::mem::size_of::<Near>() == crate::layout::NEAR_BYTES);
 
+/// How a search goes ([`Ctx::near_with`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Search {
+    /// Whether it also finds what is switched off: objects that are, themselves or by what is above them, and objects on
+    /// which only the component that is searched for is off.
+    pub include_disabled: bool,
+}
+
 /// The status a command that did not fit leaves; the call faults with it (3.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Full;
@@ -351,11 +359,27 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// Find nearby objects with a declared component, excluding this row's object.
+    /// Find nearby objects with a declared component, excluding this row's object, and what is switched off.
     /// Offsets are in this object's space. The host writes at most 256 results.
     pub fn near<'r, C: Component>(&self, radius: f32, out: &'r mut [Near]) -> &'r [Near] {
-        let n = host::near(self.other_index::<C>(), self.me, radius, out);
+        self.near_with::<C>(radius, Search::default(), out)
+    }
+
+    /// [`Ctx::near`] with a choice: `Search { include_disabled: true }` finds what is switched off, too.
+    pub fn near_with<'r, C: Component>(&self, radius: f32, how: Search, out: &'r mut [Near]) -> &'r [Near] {
+        let n = host::near(self.other_index::<C>(), self.me, radius, how, out);
         &out[..n]
+    }
+
+    /// Whether `object` is there and switched on, by itself and by all above it. What is off is read and changed by its id as
+    /// ever, but does nothing in the world.
+    pub fn is_on(&self, object: ObjectId) -> bool {
+        host::is_on(object, -1)
+    }
+
+    /// Whether `object` is on and has component `C`, which is on, too. `C` is one of the system's `reads`.
+    pub fn has_on<C: Component>(&self, object: ObjectId) -> bool {
+        host::is_on(object, self.other_index::<C>() as i32)
     }
 
     /// How many more objects this script could make in this step, as this system began to run (4.4): what it may make in a
@@ -416,7 +440,8 @@ impl Ctx<'_, '_> {
 
     /// Set dynamic body `object`'s velocity: `linear` in m/s and `angular` in rad/s, world frame, at its centre of
     /// mass (the `physics` command). Its speed must stay within 400 m/s and its spin within an eighth of a turn per
-    /// frame. An object that is gone or held is refused without a fault.
+    /// frame. An object that is gone or held is refused without a fault. So is one that is switched off, or whose `Body` is: it
+    /// has no body then, and gets none of this when it is on again. Ask [`Ctx::is_on`] first.
     pub fn set_velocity(&mut self, object: ObjectId, linear: [f32; 3], angular: [f32; 3]) -> Result<(), Full> {
         let mut p = [0u8; crate::layout::VELOCITY_LEN];
         p[..16].copy_from_slice(&object.0);
@@ -453,6 +478,9 @@ pub enum CallError {
     Circle,
     /// Too many scripts call each other, one inside the other.
     TooDeep,
+    /// The object is switched off or lies in a folder, where no script runs; or only the method's script is off there, or a
+    /// component of its own that the method uses. Reading and changing the object otherwise works.
+    Off,
 }
 
 impl CallError {
@@ -465,6 +493,7 @@ impl CallError {
             call::BUSY => CallError::Busy,
             call::CIRCLE => CallError::Circle,
             call::TOO_DEEP => CallError::TooDeep,
+            call::OFF => CallError::Off,
             _ => CallError::NoMethod,
         })
     }
@@ -650,7 +679,7 @@ fn put_f32s(dst: &mut [u8], v: &[f32]) {
 
 /// The host functions (ABI v0, pe-logic `abi`). Off wasm32 they are stand-ins, for the SDK's own tests.
 mod host {
-    use super::{Component, Near, ObjectId};
+    use super::{Component, Near, ObjectId, Search};
 
     #[cfg(target_arch = "wasm32")]
     pub fn get<C: Component>(component: u32, object: ObjectId) -> Option<C> {
@@ -706,6 +735,17 @@ mod host {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub fn is_on(object: ObjectId, component: i32) -> bool {
+        // SAFETY: a host function with this exact signature; it reads the 16 bytes at `object`.
+        unsafe { pe_is_on(&object, component) != 0 }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_on(_: ObjectId, _: i32) -> bool {
+        false
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub fn room() -> u32 {
         // SAFETY: a host function with this exact signature.
         unsafe { pe_room() as u32 }
@@ -747,14 +787,15 @@ mod host {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn near(component: u32, centre: ObjectId, radius: f32, out: &mut [Near]) -> usize {
+    pub fn near(component: u32, centre: ObjectId, radius: f32, how: Search, out: &mut [Near]) -> usize {
         let cap = out.len().min(crate::layout::MAX_NEAR);
+        let flags = if how.include_disabled { crate::layout::near::INCLUDE_DISABLED } else { 0 };
         // SAFETY: the host checks the capacity and writes at most that many plain-data Near records.
-        unsafe { pe_query_near(component, &centre, radius, out.as_mut_ptr(), cap) as usize }
+        unsafe { pe_query_near(component, &centre, radius, flags, out.as_mut_ptr(), cap) as usize }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn near(_: u32, _: ObjectId, _: f32, _: &mut [Near]) -> usize {
+    pub fn near(_: u32, _: ObjectId, _: f32, _: Search, _: &mut [Near]) -> usize {
         0
     }
 
@@ -769,6 +810,8 @@ mod host {
         fn pe_local_user(dst: *mut u8);
         #[link_name = "elapsed"]
         fn pe_elapsed() -> f32;
+        #[link_name = "is_on"]
+        fn pe_is_on(object: *const ObjectId, component: i32) -> i32;
         #[link_name = "room"]
         fn pe_room() -> i32;
         #[link_name = "member"]
@@ -782,8 +825,15 @@ mod host {
             results: *mut u8,
             results_len: usize,
         ) -> i32;
-        #[link_name = "query_near"]
-        fn pe_query_near(component: u32, centre: *const ObjectId, radius: f32, dst: *mut Near, cap: usize) -> i32;
+        #[link_name = "query_near_with"]
+        fn pe_query_near(
+            component: u32,
+            centre: *const ObjectId,
+            radius: f32,
+            flags: u32,
+            dst: *mut Near,
+            cap: usize,
+        ) -> i32;
         #[link_name = "rand"]
         fn pe_rand(object: i32, stream: i32) -> i64;
     }

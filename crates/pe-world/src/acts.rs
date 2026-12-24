@@ -231,13 +231,20 @@ impl StageActs {
     }
 
     /// The world's checks for a `set_velocity` on `object` (the runner has checked the tag and the values): refused
-    /// if it is gone or held; faults unless it has a dynamic `Body` and is live (not inert).
+    /// if it is gone, off or held, or only its `Body` is off; faults unless it has a dynamic `Body` and is live (not inert).
     pub fn velocity(&self, store: &SimStore, object: ObjectId) -> Result<(), ActError> {
         if !store.exists(object) {
             return refused("set_velocity: the object is gone");
         }
         if self.held.contains(&object) {
             return refused("set_velocity: held");
+        }
+        // Off, it has no body to give a velocity to (world-model.md 3.2c).
+        if crate::switch::off_in(store, object) {
+            return refused("set_velocity: the object is switched off");
+        }
+        if store.has::<RigidBody>(object) && RigidBody::on(store, object).is_none() {
+            return refused("set_velocity: its Body is switched off");
         }
         match RigidBody::on(store, object) {
             Some(b) if b.kind == body_kind::DYNAMIC && !inert_in(store, object) => Ok(()),
@@ -409,6 +416,23 @@ mod tests {
             all
         });
         assert_eq!(made, [[(player, 100); 3], [(MemberKey::LOGIC, 100); 3]].concat());
+    }
+
+    /// A template that is off is copied as any other (logic.md 3.2a). The copy has the source's own switch, so it is on if only
+    /// what is above the source is off.
+    #[test]
+    fn what_is_off_is_copied_with_its_own_switch() {
+        use crate::components::Active;
+        use crate::switch::off_in;
+        let off = Active { on: 0, ..Active::default() };
+        for (itself, what) in [(false, "its folder is off"), (true, "it is off itself")] {
+            let mut w = world();
+            let folder = w.store.parent(oid(BALL)).expect("a template lies in a folder");
+            w.store.insert(if itself { oid(BALL) } else { folder }, off).unwrap();
+            assert!(off_in(&w.store, oid(BALL)), "{what}");
+            let made = copy(&mut w, &acts(), BALL).expect("copied");
+            assert!(made.iter().all(|&o| off_in(&w.store, o) == itself), "{what}");
+        }
     }
 
     /// A machine's own parts are the copy's in the copy; what it shares with the world stays shared (3.2).

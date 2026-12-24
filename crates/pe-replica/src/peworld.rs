@@ -705,10 +705,10 @@ impl WorldModel for PeWorld {
     fn end_reads(&mut self) -> Option<crate::world::EntryReads> {
         use pe_world::Read;
         use pe_world::components::ids;
-        // Records only entries write (@world-model's review of L4 (b)): Body, Collider, Renderer, Name, Folder, Active and Protection
-        // (entry ops only; scripts may not write them), Node (entry ops through `touch` and the script re-key),
-        // Material, Standard and Light (script-writable: on this list only because a scripted copy goes whole, so they leave
-        // it with any change that lets one run masked). Not Hand: its grip and engaged are rewritten at every frame's
+        // Records only entries write (@world-model's review of L4 (b)): Body, Collider, Name, Folder, Active and Protection
+        // (entry ops only; scripts may not write them), Node (entry ops through `touch` and the script re-key), Renderer,
+        // Material, Standard and Light (script-writable, a Renderer's `active` alone: on this list only because a scripted
+        // copy goes whole, so they leave it with any change that lets one run masked). Not Hand: its grip and engaged are rewritten at every frame's
         // end from its pack, and a pack is dropped when its pose can't be placed against the (possibly stale) parent.
         // Packs: a hand's (0), a body hand's (1) and a move (2); not a ground (3, `write_grounds`). Everything else,
         // `Transform`, `BodyState`, `Player` and any component added later, is stale-capable (fail-closed).

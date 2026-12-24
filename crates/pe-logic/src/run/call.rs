@@ -91,6 +91,8 @@ struct Env {
     /// The store as the first caller's call began: what `near` reads.
     base: SimStore,
     near: Arc<Mutex<Near>>,
+    /// The objects that are out of play in `base`. No method changes that.
+    out: Arc<Out>,
     guard: Option<Guard>,
     validate: Option<Validate>,
     per_player: Option<Arc<dyn PerPlayer>>,
@@ -203,10 +205,12 @@ impl Calls {
         woken: BTreeSet<ScriptKey>,
         late: Arc<BTreeSet<ComponentId>>,
         near: &Arc<Mutex<Near>>,
+        out: &Arc<Out>,
     ) -> Calls {
         let env = Env {
             base: store.clone(),
             near: Arc::clone(near),
+            out: Arc::clone(out),
             guard: ctx.guard.clone(),
             validate: ctx.validate.clone(),
             per_player: ctx.per_player.clone(),
@@ -316,8 +320,12 @@ impl Caller {
                 return Ok(status::STOPPED);
             }
             let plan = &script.plans[pi];
-            if !script.join(plan).iter().all(|&c| s.now.get_raw(c, object).is_some()) {
+            if !plan.here.join.iter().all(|&c| s.now.get_raw(c, object).is_some()) {
                 return Ok(status::GONE);
+            }
+            // Nothing of a script runs on what is off or in a folder, whoever asks (3.2a).
+            if s.env.out.contains_key(&object) || !plan.here.has(&s.now, object) {
+                return Ok(status::OFF);
             }
             let writes = writes(plan);
             let on = |r: &&Running| r.objects.binary_search(&object).is_ok();
@@ -416,7 +424,7 @@ impl Caller {
         // The area is one its script's systems share: nothing in it is theirs after this.
         script.resident.clear();
         script.resident_ids.clear();
-        let Loaded { key, plans, manifest, inst, .. } = &mut *script;
+        let Loaded { key, plans, manifest, inst, tags, .. } = &mut *script;
         let plan = &plans[pi];
         let registry = env.base.registry();
         let area = manifest.batch_addr as usize..manifest.batch_addr as usize + manifest.batch_cap as usize;
@@ -454,7 +462,9 @@ impl Caller {
         if !pe_core::fpenv::check_and_reset() {
             self.calls.lock().fp_resets += 1;
         }
+        let view = View { out: Arc::clone(&env.out), tags: Arc::clone(tags) };
         inst.set_services(Box::new(StoreServices {
+            view,
             store: env.base.clone(),
             per_player: env.per_player.clone(),
             reads: plan.reads_other.clone(),
@@ -495,6 +505,7 @@ impl Caller {
             room: 0,
             late: false,
             near: &env.near,
+            out: &env.out,
         };
         for ((b, &at), old) in plan.bound.iter().zip(&plan.columns).zip(&rows) {
             if b.access != Access::Write {
@@ -509,7 +520,8 @@ impl Caller {
             }
         }
         let mut cmds = Vec::new();
-        parse_commands(script, plan, &env.base, &[object], given_commands(plan, mem)?, env.rate_hz, &mut cmds, gather)?;
+        let given_cmds = given_commands(plan, mem)?;
+        parse_commands(script, plan, &env.base, &[object], given_cmds, env.rate_hz, &mut cmds, gather)?;
         results.copy_from_slice(given);
         Ok(Changed { rows: out, held, cmds })
     }
