@@ -191,7 +191,7 @@ impl pe_logic::run::local::OwnValues for LocalValues {
 /// What the publisher asks about the world, answered from the newest predicted state.
 pub trait Wiring {
     /// Whether the field is decoupled on its object and an active shared script could read its component (it binds
-    /// the component or names it in `reads_other`). False for a desynchronized field: its value never leaves.
+    /// the component or names it in `reads_other` or `sets`). False for a desynchronized field: its value never leaves.
     fn wired(&self, at: &Field) -> bool;
     /// This player's published value of the field in the record, if there is one.
     fn published(&self, at: &Field) -> Option<Vec<u8>>;

@@ -146,6 +146,7 @@ Per module:
     with a `prev` mark;
   - `emits`: the event types it may emit, each `once_for_world` or `once_per_player` (file 11, 3.5);
   - (SDK 5) `when`: the fields it waits for, by component (3.5b);
+  - (SDK 6) `sets`: what it sets on other objects, by component, with the fields it sets and those it only reads (3.3b);
   - `flags`, one byte: bit 0 `creates` (it may create, destroy and copy objects), bit 1 `physics` (it may set
     velocities and place players, world-model.md 7.9), bit 2 `members` (SDK 4: it reads the member list), bit 3 `draws`
     (SDK 4: a per-frame system that places its objects in the picture, 7.5). A manifest
@@ -373,6 +374,43 @@ split with the world left in guest memory (`resident`).
   differs from `resident`'s (the allocator starts from its post-init state each frame, so the grid reallocates)
   but is the same in every run [V], so it is deterministic.
 
+### 3.3b Setting fields of another object (SDK 6)
+
+(User, 2026-12-24, on a switched-off door: "if its on the door, it stays closed. if its on the button, it opens".) A system
+writes the rows of the objects it runs on. What it may change elsewhere it declares after `write:` and `reads:`:
+
+```rust
+pe_sdk::system! {
+    fn press(stage: PrePhysics, read: [b: Button], write: [], sets: [Door { mut angle }, Renderer { mut active }]) |ctx, me| {
+        let _ = ctx.set::<Door>(me.b.door, |d| d.angle = 90.0);
+        let _ = ctx.set::<Renderer>(me.b.lamp, |r| r.active = !r.active);
+    }
+}
+```
+
+- **What:** whatever a system may bind for writing (3.2): the script's own components, those of a script it `uses`, and the
+  engine's marked ones, with the same limits (of a `Renderer` only `active`). At most `MAX_BOUND`.
+- **Which objects:** those with the script's tag, as for `destroy`. Off or in a folder is no matter (3.2a). **On an object a guest
+  made, only what that guest made** (world-model.md 7.8a), whoever wrote the script. Within a method it is the object the method
+  was called on that counts.
+- **A wrong object is an answer, not a fault,** since players choose targets: `Gone` (also one made in this call),
+  `Missing` (no such component), `NotMarked`, `NotYours`.
+- **The closure gets the row as the call found it,** a per-player field as its plain read (7.4). A field named without `mut` is
+  only read, and one not named reads as zero. **After the call only the `mut` fields go into the row as it is then,** so what
+  others wrote to its other fields stays. If two set the same field, the later one counts: two rows of one system that both
+  toggle a lamp toggle it once, those of two systems there and back, as with bound rows. A call that is run again object by
+  object (3.6) gives every closure the rows from before the first try.
+- **Checked as a bound write is:** the world's rules for the row, else the call faults; a held object keeps its place, which is
+  reported.
+- **In the order (3.5)** a `mut` field counts as written and a bare one as read. **For the replay (3.5a)** such a system sets
+  `reads_other`, and every object it named is touched.
+- **It costs** what a read by id does, a command, and a written row (4.5).
+- **Links, per-frame systems and local scripts can't.** A `sets` entry with `prev` is refused.
+
+The manifest carries it from SDK 6 on. The host function is `pe.for_set(slot, by, object, dst, len)`: a status and the row; the
+command (record kind 8) names the calling row, the entry of `sets`, the object, and holds the whole row.
+[V `tests/switch.rs`, the tests of `press`; `tests/calls.rs`, `a_method_sets_with_the_rights_of_the_object_it_is_on`]
+
 ### 3.4 Host functions
 
 All but `pe.call` are pure functions of the state at the start of the system call and their arguments (`pe.get` in a
@@ -385,6 +423,7 @@ machine, or anything outside the domain.
 | `pe.get_sized(component, object, dst, len) -> i32` | The SDK's size-checked form of `pe.get` | The destination length must match the declared row size |
 | `pe.member(list, index, dst) -> i32` | The key at `index` of the members present (list 0), joined (1) or left (2) since the last step, in key order; 0 past the list's end (7.5) | The system declares `members`, or the call faults |
 | `pe.call(slot, object, args, args_len, results, results_len) -> i32` | Runs another script's method on the object, at once (3.8). 0, or why it didn't run | The system declares the method, at `slot` of its `calls`; at most 64 bytes each way; `run::CALL_FUEL` and the method's own fuel |
+| `pe.for_set(slot, by, object, dst, len) -> i32` | Whether the system may set the component at `slot` of its `sets` on `object` from the bound object `by`, and its row (3.3b) | `slot` in the list, `by` in the batch, and the row's size, or the call faults |
 | `pe.is_on(object, component) -> i32` | Whether the object is there and on (3.2a); with a component that isn't negative, whether it has that one and it is on, too | An undeclared component faults the call |
 | `pe.query_near_with(component, centre, radius, flags, dst, cap) -> i32` | `pe.query_near`, and with bit 0 of `flags` also what is off | Any other bit faults the call |
 | `pe.room() -> i32` | How many more objects the script could make as the call began (4.4) | 0 for a system that doesn't declare `creates` |
@@ -2237,7 +2276,7 @@ The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @sh
   silence (the world never accepts one). The snapshot looks up an object's owner only when the object has a
   published value of a field whose selector is the owner, so it never walks a column.
 - **What is sent** (2.4 of the design; not built, 7.5 piece 2): the publisher on each machine sends while some active shared script binds
-  the component or names it in `reads_other`. It compares against what it last sent, never against the predicted
+  the component or names it in `reads_other` or `sets`. It compares against what it last sent, never against the predicted
   store. It sends once at a change, then at most every 100 ms while the value keeps changing, then the final value.
   A replay sends nothing.
 - **External data** (the user): all external information becomes a feed and is read only from a

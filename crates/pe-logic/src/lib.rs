@@ -52,7 +52,8 @@ pub use runtime::Settings;
 /// - 14: a script's destroy, and what its copy of a guest's thing is, go by whose the things are (world-model.md 7.8a).
 /// - 15: on a guest's thing `place_player` moves only that guest (world-model.md 7.8a).
 /// - 16: no script runs on what is switched off or in a folder, and searches leave out what is off (logic.md 3.2a).
-pub const RESULT_VERSION: u32 = 16;
+/// - 17: a script sets fields of other objects (logic.md 3.3b).
+pub const RESULT_VERSION: u32 = 17;
 
 /// The wasmtime release pe-logic runs on, as pinned in the workspace manifest (`=50.0.1`). A test checks it against
 /// Cargo.lock.

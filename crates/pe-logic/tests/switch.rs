@@ -5,10 +5,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use pe_core::{Frame, Hash, LineId, ObjectId, Offset, Pos};
+use pe_core::{Frame, Hash, LineId, MemberKey, ObjectId, Offset, Pos};
 use pe_logic::manifest::{self, Fields, Manifest};
 use pe_logic::run::{self, EngineComponent, Loaded, Logic, RunSettings, StageCtx, StageReport};
-use pe_logic::runtime::{self, Script, Settings};
+use pe_logic::runtime::{self, Fault, Script, Settings};
 use pe_sdk::layout::Stage;
 use pe_sim::{Component, ComponentDesc, ComponentId, SimStore, Transform};
 use pe_world::acts::StageActs;
@@ -16,8 +16,24 @@ use pe_world::components::{Active, Folder, Renderer, RigidBody, ids};
 use pe_world::script::ENGINE_COMPONENTS;
 
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 1);
-const NAMES: [&str; 11] =
-    ["Count", "Bell", "Rung", "Look", "Follow", "Order", "Paint", "Blink", "Hide", "pe.marks", "pe.stopped"];
+const NAMES: [&str; 16] = [
+    "Count",
+    "Bell",
+    "Rung",
+    "Look",
+    "Follow",
+    "Order",
+    "Paint",
+    "Blink",
+    "Hide",
+    "Lamp",
+    "Seen",
+    "Button",
+    "Pressed",
+    "Again",
+    "pe.marks",
+    "pe.stopped",
+];
 
 fn id(name: &str) -> ComponentId {
     ComponentId(ComponentId::FIRST_USER + 2 + NAMES.iter().position(|n| *n == name).unwrap() as u128)
@@ -65,6 +81,7 @@ struct Machine {
     next: u128,
     /// Whether a step says what it touched, which released games don't ask for.
     touches: bool,
+    held: Vec<ObjectId>,
 }
 
 impl Machine {
@@ -77,7 +94,7 @@ impl Machine {
         let mut store = SimStore::new(Arc::new(registry), 5);
         pe_world::components::register_folder(&mut store);
         let logic = running(&store);
-        Machine { store, logic, next: 1, touches: true }
+        Machine { store, logic, next: 1, touches: true, held: Vec::new() }
     }
 
     /// An object with the script, a metre from the last one.
@@ -133,12 +150,20 @@ impl Machine {
         ctx.validate = Some(Arc::new(|_, _, _| Ok(())));
         ctx.acts = Some(&acts);
         ctx.touches = self.touches;
+        let held = self.held.clone();
+        ctx.guard = Some(Arc::new(move |o| held.contains(&o)));
         self.logic.run_stage(&mut self.store, &mut ctx)
     }
 
     /// One frame here and on a machine that has run nothing yet, which must do the same at the same price.
     fn frame(&mut self, f: u64) -> StageReport {
-        let mut j = Machine { store: self.store.clone(), logic: running(&self.store), next: 0, touches: self.touches };
+        let mut j = Machine {
+            store: self.store.clone(),
+            logic: running(&self.store),
+            next: 0,
+            touches: self.touches,
+            held: self.held.clone(),
+        };
         let (r, theirs) = (self.stage(f), j.stage(f));
         assert_eq!((r.looks_missed, r.near_missed), (0, 0), "frame {f}");
         assert!(r.failures().is_empty(), "frame {f}: {:?}", r.failures());
@@ -347,6 +372,157 @@ fn a_wrong_list_of_what_is_off_is_found_and_given_up() {
         }
         assert_eq!(m.word("Count", all[3], 0), before, "it is off again");
         assert!(m.word("Count", all[5], 0) < m.word("Count", all[0], 0));
+    });
+}
+
+impl Machine {
+    /// A lamp at level 0, with fields only the script itself changes, and a drawing.
+    fn lamp(&mut self) -> ObjectId {
+        let o = self.object(&[("Lamp", &[0, 7, 8, 0]), ("Seen", &[0])]);
+        self.store.insert(o, Renderer::default()).unwrap();
+        o
+    }
+
+    fn button(&mut self, target: ObjectId, kind: u32) -> ObjectId {
+        let o = self.pointing("Button", target, [kind, 0]);
+        self.store.insert_raw(id("Pressed"), o, &[0; 12]).unwrap();
+        o
+    }
+
+    fn made(&mut self, o: ObjectId, maker: MemberKey, guest: bool) {
+        let mut n = self.store.node(o);
+        n.creator = maker;
+        self.store.set_node_record(o, &n);
+        if guest {
+            pe_world::components::register_made(&mut self.store);
+            let made = pe_world::components::Made { cube: [0; 3], thing: 1, _pad: [0; 7] };
+            self.store.insert(o, made).unwrap();
+        }
+    }
+
+    fn shown(&self, o: ObjectId) -> bool {
+        self.store.get::<Renderer>(o).unwrap().active == 1
+    }
+}
+
+const OK: u32 = 100;
+
+/// A button changes a lamp by its id (logic.md 3.3b): one that is off or in a folder too (user, 2026-12-24: "if its on the
+/// button, it opens"). Whoever reads the field runs afterwards, though that system stands first. Red: a write only to rows of
+/// the script's own object.
+#[test]
+fn a_script_sets_the_fields_it_names_on_another_object() {
+    big_stack(|| {
+        let mut m = Machine::new();
+        let lamps: [ObjectId; 5] = std::array::from_fn(|_| m.lamp());
+        let [on, off, under, inside, unmarked] = lamps;
+        let (lid, crate_) = (m.object(&[]), m.object(&[]));
+        m.hang(under, lid);
+        m.hang(inside, crate_);
+        m.store.insert(crate_, Folder::default()).unwrap();
+        [off, lid].into_iter().for_each(|o| m.switch(o, false));
+        m.list(unmarked, &[TAG]);
+        let buttons = lamps.map(|l| m.button(l, 1));
+        let r = m.frame(1);
+        assert_eq!(buttons.map(|b| m.word("Pressed", b, 0)), [OK; 5]);
+        assert_eq!(lamps.map(|l| m.word("Lamp", l, 0)), [1; 5]);
+        assert_eq!(lamps.map(|l| m.word("Seen", l, 0)), [1, 0, 0, 0, 0], "in the same step, where the reader runs");
+        assert!(lamps.iter().all(|l| r.written.contains(&(id("Lamp"), *l)) && r.touches[0].touched.contains(l)));
+        assert!(r.touches[0].reads_other);
+        // Its object off, a button does nothing.
+        m.switch(buttons[0], false);
+        m.frame(2);
+        assert_eq!(m.word("Lamp", on, 0), 1);
+    });
+}
+
+/// Only the fields named with `mut` are set, and a script sees the others only if it names them. What an object lacks, or that
+/// it isn't this script's to change, is an answer and no fault: a player may point a button at anything.
+#[test]
+fn a_set_takes_the_named_fields_and_says_why_it_did_nothing() {
+    big_stack(|| {
+        let mut m = Machine::new();
+        let lamp = m.lamp();
+        let [bare, foreign, gone] = std::array::from_fn(|_| m.lamp());
+        m.store.remove_raw(id("Lamp"), bare).unwrap();
+        m.store.remove_raw(TAG, foreign).unwrap();
+        m.store.destroy(gone).unwrap();
+        let buttons = [lamp, bare, foreign, gone, ObjectId::NONE].map(|t| m.button(t, 2));
+        m.frame(1);
+        assert_eq!(buttons.map(|b| m.word("Pressed", b, 0)), [OK, 2, 3, 1, 1]);
+        assert_eq!([0, 1, 2].map(|k| m.word("Lamp", lamp, k)), [1, 7, 8], "the level alone");
+        assert_eq!([1, 2].map(|k| m.word("Pressed", buttons[0], k)), [7, 0], "the glow is named, the secret isn't");
+        assert_eq!(m.word("Lamp", foreign, 0), 0);
+    });
+}
+
+/// Two buttons of one system that turn a lamp on or off turn it once: both see it as the call found it. A second system sees
+/// what the first one did, and turns it back. That a third button fails changes nothing for the others.
+#[test]
+fn of_two_that_set_a_field_the_later_one_counts() {
+    big_stack(|| {
+        for (kinds, again, shown) in [(&[3, 3][..], false, false), (&[3, 3, 4], false, false), (&[3], true, true)] {
+            let mut m = Machine::new();
+            let lamp = m.lamp();
+            let buttons: Vec<_> = kinds.iter().map(|&k| m.button(lamp, k)).collect();
+            if again {
+                m.pointing("Again", lamp, [0, 0]);
+            }
+            let r = m.stage(1);
+            assert_eq!(m.shown(lamp), shown, "{kinds:?}");
+            let failed: Vec<_> = r.stops.iter().map(|s| s.object).collect();
+            assert_eq!(failed, if kinds.contains(&4) { vec![buttons[2]] } else { vec![] });
+        }
+    });
+}
+
+/// What is set passes the checks of a bound write: a held object keeps its place, and a value the world doesn't take stops
+/// the script on that button alone.
+#[test]
+fn a_set_is_checked_as_a_write_is() {
+    big_stack(|| {
+        let mut m = Machine::new();
+        let [free, held, hot] = std::array::from_fn(|_| m.lamp());
+        let at = |m: &Machine, o| m.store.world_transform(o).unwrap().pos;
+        let before = [free, held].map(|o| at(&m, o));
+        m.held = vec![held];
+        [free, held].into_iter().for_each(|o| _ = m.button(o, 5));
+        let r = m.frame(1);
+        assert_eq!([(at(&m, free) - before[0]).0, (at(&m, held) - before[1]).0], [[1.0, 0.0, 0.0], [0.0; 3]]);
+        assert_eq!(r.refused, [(held, run::Refused::Guarded(held))]);
+        let bad = m.button(hot, 6);
+        let r = m.stage(2);
+        assert!(matches!(&r.stops[..], [s] if s.object == bad && matches!(s.fault, Fault::InvalidRow { .. })), "{r:?}");
+        assert_eq!(m.word("Lamp", hot, 3), 0);
+    });
+}
+
+/// World-model.md 7.8a: on an object a guest made, a script sets only what that guest made. So a guest's copy of an admin's
+/// switch does nothing to the admin's lamp, and works on their own. Red: the tag alone gives the right.
+#[test]
+fn on_a_guests_object_a_script_sets_only_what_the_guest_made() {
+    big_stack(|| {
+        let (admin, guest, other) = (MemberKey([3; 32]), MemberKey([7; 32]), MemberKey([8; 32]));
+        let mut m = Machine::new();
+        let lamps = [(admin, false), (guest, true), (other, true)].map(|(maker, is_guest)| {
+            let l = m.lamp();
+            m.made(l, maker, is_guest);
+            l
+        });
+        let mut f = 0;
+        let mut press = |maker, is_guest| {
+            lamps.map(|l| {
+                f += 1;
+                let b = m.button(l, 1);
+                m.made(b, maker, is_guest);
+                m.frame(f);
+                let was = m.word("Pressed", b, 0);
+                m.store.destroy(b).unwrap();
+                was
+            })
+        };
+        assert_eq!(press(guest, true), [4, OK, 4]);
+        assert_eq!(press(admin, false), [OK; 3]);
     });
 }
 

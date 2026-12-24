@@ -18,6 +18,7 @@ pe_sdk::methods_of! {
         fn knock(kind: u32);
         fn clock() -> u32;
         fn nth() -> u32;
+        fn lock_up(other: ObjectId) -> u32;
     }
 }
 
@@ -47,6 +48,8 @@ pub const CLOCKS: u32 = 9;
 /// Asks the door how often it was asked, and then may panic.
 pub const ASKS: u32 = 10;
 pub const ASKS_AND_PANICS: u32 = 11;
+/// Has the door shut the lock on the button's own object.
+pub const LOCKS_UP: u32 = 12;
 
 fn why(e: CallError) -> u32 {
     match e {
@@ -65,7 +68,7 @@ fn result(r: Result<bool, CallError>) -> u32 {
 }
 
 pe_sdk::system! {
-    fn press(stage: PrePhysics, read: [b: Button], write: [p: Pressed], reads: [Door], creates: true, emits: ["pressed"], calls: [door::open, door::angle, door::grow, door::knock, door::clock, door::nth]) |ctx, me| {
+    fn press(stage: PrePhysics, read: [b: Button], write: [p: Pressed], reads: [Door], creates: true, emits: ["pressed"], calls: [door::open, door::angle, door::grow, door::knock, door::clock, door::nth, door::lock_up]) |ctx, me| {
         match me.b.does & 0xff {
             OPENS | PANICS => {
                 me.p.result = result(ctx.call(door::open, me.b.door, (me.b.force,)));
@@ -74,6 +77,10 @@ pe_sdk::system! {
                 assert!(me.b.does != PANICS);
             }
             FORCES_NAN => me.p.result = result(ctx.call(door::open, me.b.door, (f32::NAN,))),
+            LOCKS_UP => {
+                let other = ctx.me();
+                me.p.result = ctx.call(door::lock_up, me.b.door, (other,)).unwrap_or_else(why);
+            }
             CLOCKS => {
                 me.p.result = ctx.call(door::clock, me.b.door, ()).unwrap_or_else(why);
                 me.p.angle = ctx.frame() as f32;

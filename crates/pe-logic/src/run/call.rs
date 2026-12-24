@@ -424,7 +424,7 @@ impl Caller {
         // The area is one its script's systems share: nothing in it is theirs after this.
         script.resident.clear();
         script.resident_ids.clear();
-        let Loaded { key, plans, manifest, inst, tags, .. } = &mut *script;
+        let Loaded { key, plans, manifest, inst, tags, tag, .. } = &mut *script;
         let plan = &plans[pi];
         let registry = env.base.registry();
         let area = manifest.batch_addr as usize..manifest.batch_addr as usize + manifest.batch_cap as usize;
@@ -468,6 +468,8 @@ impl Caller {
             store: env.base.clone(),
             per_player: env.per_player.clone(),
             reads: plan.reads_other.clone(),
+            sets: Arc::clone(&plan.sets),
+            tag: *tag,
             bound: vec![object],
             near: Arc::clone(&env.near),
             seed: env.base.seed(),
@@ -521,7 +523,8 @@ impl Caller {
         }
         let mut cmds = Vec::new();
         let given_cmds = given_commands(plan, mem)?;
-        parse_commands(script, plan, &env.base, &[object], given_cmds, env.rate_hz, &mut cmds, gather)?;
+        let read = (&env.base, env.per_player.as_deref());
+        parse_commands(script, plan, read, &[object], given_cmds, env.rate_hz, &mut cmds, gather)?;
         results.copy_from_slice(given);
         Ok(Changed { rows: out, held, cmds })
     }

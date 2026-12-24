@@ -148,7 +148,8 @@ pub struct Giver {
 }
 
 impl Giver {
-    pub(crate) fn of(s: &SimStore, object: ObjectId) -> Giver {
+    /// The giver of what a script on `object` makes and changes.
+    pub fn of(s: &SimStore, object: ObjectId) -> Giver {
         Giver { key: s.node(object).creator, guest: counted(s, object).is_some() }
     }
 

@@ -24,7 +24,7 @@ use pe_core::rng::{Rng, mix64};
 use pe_core::{Frame, Hash, LineId, ObjectId};
 use pe_sdk::layout::{
     Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, DESTROY_LEN, DRAW_LEN,
-    FieldKind, HEADER_BYTES, NEAR_BYTES, PLACE_LEN, Stage, VALUES_BYTES, VELOCITY_LEN,
+    FieldKind, HEADER_BYTES, NEAR_BYTES, PLACE_LEN, SET_ROW_AT, Stage, VALUES_BYTES, VELOCITY_LEN,
 };
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 use pe_world::MemberList;
@@ -46,6 +46,7 @@ mod link;
 mod look;
 mod mark;
 mod near;
+mod set;
 mod when;
 mod work;
 
@@ -381,7 +382,7 @@ pub fn undeclared(manifest: &Manifest) -> Option<String> {
     let mut missing: Vec<(&str, &str)> = Vec::new();
     for s in &manifest.systems {
         let uses = s.bound.iter().map(|(n, _)| n.as_str()).chain(s.reads_other.iter().map(String::as_str));
-        for n in uses {
+        for n in uses.chain(s.sets.iter().map(|(n, _)| n.as_str())) {
             if !listed(n) && !missing.iter().any(|&(_, m)| m == n) {
                 missing.push((&s.name, n));
             }
@@ -433,6 +434,7 @@ fn not_for_local(manifest: &Manifest) -> Option<String> {
             _ if s.context == manifest::Context::Method => "have methods",
             _ if s.creates => "create or destroy objects",
             _ if s.physics => "set velocities or place players",
+            _ if !s.sets.is_empty() => "set other objects' fields",
             _ if !s.emits.is_empty() => "emit events",
             _ if !s.calls.is_empty() => "call another script's methods",
             _ => return None,
@@ -559,6 +561,8 @@ struct Plan {
     /// What an object needs for it to run there.
     here: Here,
     reads_other: Vec<(ComponentId, usize)>,
+    /// What it may set on other objects (3.3b).
+    sets: Arc<[set::Sets]>,
     /// It may ask how many more objects it could make, which every object in the world decides (4.4).
     asks_room: bool,
     /// It may ask whether an object is on, which the objects above that one decide (3.2a).
@@ -614,6 +618,12 @@ pub fn nodes_of(
                 n.reads.extend(fields(id, &g.reads));
                 n.writes.extend(fields(id, &g.writes));
                 n.prev.extend(fields(id, &g.prev));
+            }
+            // What it sets on other objects counts as a write: whoever reads it runs afterwards.
+            for (name, g) in &p.sets {
+                let Some(id) = id_of(name) else { continue };
+                n.reads.extend(fields(id, &g.reads));
+                n.writes.extend(fields(id, &g.writes));
             }
             for (name, &prev) in p.reads_other.iter().zip(&p.prev_other) {
                 let Some(id) = id_of(name) else { continue };
@@ -955,6 +965,25 @@ impl Loaded {
             k.map(|k| (ids[k], manifest.components[k].size as usize))
                 .ok_or_else(|| BindError(format!("system {system}: component {name} is not one the script declares")))
         };
+        // Checked here and not only where it is built: a module can come from anywhere.
+        let writable = |system: &str, name: &str, id: ComponentId, writes: &manifest::Fields, how: &str| {
+            if id == pose::ID || engine.iter().find(|e| e.id == id).is_some_and(|e| !e.scripts_may_write) {
+                return Err(BindError(format!("system {system}: scripts may not write {name}")));
+            }
+            let part = pe_world::script::writable_fields(id).filter(|_| engine_ids.contains(&id));
+            let Some(part) = part else { return Ok(()) };
+            let c = manifest.components.iter().find(|c| c.name == name).expect("resolved above");
+            let may = |i: u32| c.fields.get(i as usize).is_some_and(|f| part.contains(&f.name.as_str()));
+            if matches!(writes, manifest::Fields::List(l) if l.iter().all(|&i| may(i))) {
+                return Ok(());
+            }
+            let may = part.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+            Err(BindError(format!(
+                "system {system}: scripts may write only {may} of {name}. Name it: `{how}{} {{ mut {} }}]`",
+                name.trim_start_matches(manifest::ENGINE_PREFIX),
+                part.join(", "),
+            )))
+        };
         let cap = manifest.batch_cap as usize;
         // The script's columns: every component a step system binds, in the manifest's order. A link has its own layout.
         let is_link = |s: &manifest::System| s.context == manifest::Context::Link;
@@ -1001,25 +1030,8 @@ impl Loaded {
                 if bound.iter().any(|b: &Bound| b.id == id && b.through == through) {
                     return Err(BindError(format!("system {}: {name} is bound twice", s.name)));
                 }
-                if *access == Access::Write
-                    && (id == pose::ID || engine.iter().find(|e| e.id == id).is_some_and(|e| !e.scripts_may_write))
-                {
-                    return Err(BindError(format!("system {}: scripts may not write {name}", s.name)));
-                }
-                // Checked here and not only where it is built: a module can come from anywhere.
-                let part = (*access == Access::Write).then(|| pe_world::script::writable_fields(id)).flatten();
-                if let Some(part) = part.filter(|_| engine_ids.contains(&id)) {
-                    let c = manifest.components.iter().find(|c| c.name == *name).expect("resolved above");
-                    let may = |i: u32| c.fields.get(i as usize).is_some_and(|f| part.contains(&f.name.as_str()));
-                    if !matches!(&grain.writes, manifest::Fields::List(l) if l.iter().all(|&i| may(i))) {
-                        let may = part.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
-                        return Err(BindError(format!(
-                            "system {}: scripts may write only {may} of {name}. Name it: `write: [r: {} {{ mut {} }}]`",
-                            s.name,
-                            name.trim_start_matches(manifest::ENGINE_PREFIX),
-                            part.join(", "),
-                        )));
-                    }
+                if *access == Access::Write {
+                    writable(&s.name, name, id, &grain.writes, "write: [r: ")?;
                 }
                 // The fields a write binding doesn't mark `mut`: their bytes must come back as they went in.
                 let kept = match (&grain.writes, manifest.components.iter().find(|c| c.name == *name)) {
@@ -1036,6 +1048,13 @@ impl Loaded {
                 return Err(BindError(format!("system {} binds no component", s.name)));
             }
             let reads_other = s.reads_other.iter().map(|n| resolve(&s.name, n)).collect::<Result<Vec<_>, _>>()?;
+            let mut sets = Vec::with_capacity(s.sets.len());
+            for (name, g) in &s.sets {
+                let (id, size) = resolve(&s.name, name)?;
+                writable(&s.name, name, id, &g.writes, "sets: [")?;
+                let c = manifest.components.iter().find(|c| c.name == *name).expect("resolved above");
+                sets.push(set::Sets::new(c, (id, size), g, engine_ids.contains(&id)));
+            }
             let (columns, link) = if is_link(s) {
                 let of = |(n, _): &(String, Access)| {
                     manifest.components.iter().find(|c| c.name == *n).expect("resolved above")
@@ -1068,6 +1087,7 @@ impl Loaded {
                 emits: s.emits.len(),
                 bound,
                 reads_other,
+                sets: sets.into(),
                 asks_room: s.creates && script.asks("room"),
                 asks_on: script.asks("is_on"),
                 members: s.members,
@@ -1390,7 +1410,7 @@ impl Gather {
         if objects.is_empty() || self.off {
             return;
         }
-        let asks = plan.members || plan.asks_room || plan.asks_on;
+        let asks = plan.members || plan.asks_room || plan.asks_on || !plan.sets.is_empty();
         self.reads_other |= !plan.reads_other.is_empty() || !plan.calls.is_empty() || asks;
         self.touched.extend(objects.iter().copied());
         if plan.bound.iter().any(|b| b.id == pose::ID && b.through.is_none()) {
@@ -1614,6 +1634,9 @@ struct StoreServices {
     store: SimStore,
     per_player: Option<Arc<dyn PerPlayer>>,
     reads: Vec<(ComponentId, usize)>,
+    /// What it may set on other objects, and the tag they need for it.
+    sets: Arc<[set::Sets]>,
+    tag: ComponentId,
     /// What its searches leave out.
     view: View,
     bound: Vec<ObjectId>,
@@ -1807,6 +1830,17 @@ impl Services for StoreServices {
         self.local.as_ref().map(|l| l.me.0)
     }
 
+    fn for_set(&mut self, slot: u32, by: [u8; 16], object: [u8; 16], dst: &mut [u8]) -> Result<i32, Fault> {
+        let Some(sets) = self.sets.get(slot as usize) else {
+            return Err(Fault::Other("set: undeclared component".into()));
+        };
+        let by = object_of(by);
+        if self.bound.binary_search(&by).is_err() {
+            return Err(Fault::Other("set: from an object outside the batch".into()));
+        }
+        sets.ask(&self.store, self.per_player.as_deref(), self.tag, (by, object_of(object)), dst)
+    }
+
     fn is_on(&mut self, object: [u8; 16], component: Option<u32>) -> Result<bool, Fault> {
         let object = object_of(object);
         // What is off is so for every player alike, whatever this one's own value of a switch says.
@@ -1870,6 +1904,7 @@ enum Cmd {
         /// The object its call ran on.
         by: ObjectId,
     },
+    Set(set::Set),
     Emit {
         index: u32,
         object: ObjectId,
@@ -2986,12 +3021,14 @@ fn call_system(
     // The bound components with per-player fields somewhere: their columns are never skipped on copy-in, since the
     // area holds plain reads there, not the store's bytes (7.4).
     let per_column: Vec<bool> = plan.bound.iter().map(|b| per_player.is_some_and(|w| w.any(b.id))).collect();
-    let view = script.view(checks.out);
+    let (view, tag) = (script.view(checks.out), script.tag);
     let services = |chunk: &[ObjectId]| StoreServices {
         view: view.clone(),
         store: store.clone(),
         per_player: per_player.cloned(),
         reads: plan.reads_other.clone(),
+        sets: Arc::clone(&plan.sets),
+        tag,
         bound: chunk.to_vec(),
         near: Arc::clone(checks.near),
         seed: store.seed(),
@@ -3140,7 +3177,8 @@ fn call_system(
         }
         let given = given_commands(plan, area)?;
         purse.records(given.len())?;
-        parse_commands(script, plan, store, chunk, given, rate_hz, &mut cmds, gather)?;
+        let read = (store, per_player.map(|w| &**w));
+        parse_commands(script, plan, read, chunk, given, rate_hz, &mut cmds, gather)?;
 
         // The write columns, compared row by row above, now equal the store for these ids once the call's rows are
         // written (all or none of them). The read columns are not trusted: nothing stops a script from writing
@@ -3200,7 +3238,7 @@ fn given_commands<'a>(plan: &Plan, area: &'a [u8]) -> Result<&'a [u8], Fault> {
 fn parse_commands(
     script: &Loaded,
     plan: &Plan,
-    store: &SimStore,
+    (store, per_player): (&SimStore, Option<&dyn PerPlayer>),
     chunk: &[ObjectId],
     mut buf: &[u8],
     rate_hz: u32,
@@ -3285,6 +3323,25 @@ fn parse_commands(
                     return bad("destroy: the object does not carry the script's tag".into());
                 }
                 out.push(Cmd::Destroy { id, by });
+            }
+            k if k == Command::Set as u32 => {
+                let Some(&by) = u32_at(p, 0).and_then(|row| chunk.get(row as usize)) else {
+                    return bad("set: no such row".into());
+                };
+                let Some(sets) = u32_at(p, 4).and_then(|slot| plan.sets.get(slot as usize)) else {
+                    return bad(format!("set: system {} declares no such component", plan.name));
+                };
+                let Some(row) = p.get(SET_ROW_AT..).filter(|r| r.len() == sets.size()) else {
+                    return bad("set: payload".into());
+                };
+                let object = id_at(p, 8);
+                // Named, so touched, whatever comes of it.
+                gather.touched.insert(object);
+                // The script was told, so only one that doesn't listen gets here.
+                if sets.status(store, script.tag, by, object) != pe_sdk::layout::set::OK {
+                    return bad("set: the script may not set it there".into());
+                }
+                out.push(Cmd::Set(sets.command(store, per_player, object, row)));
             }
             k if k == Command::Emit as u32 => {
                 let (Some(row_index), Some(index)) = (u32_at(p, 0), u32_at(p, 4)) else {
@@ -3507,6 +3564,7 @@ impl Apply<'_> {
                     }
                 }
                 Cmd::Destroy { id, by } => self.destroy(store, ctx, id, by)?,
+                Cmd::Set(ref s) => self.set(store, ctx, s)?,
                 Cmd::Emit { index, object, ref bytes } => {
                     self.purse.command(0, 0)?;
                     let e = Event { script: key, system: system.into(), index, object, bytes: bytes.clone() };

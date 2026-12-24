@@ -98,6 +98,11 @@ pub trait Services: Send {
     fn elapsed(&self) -> Option<f32> {
         None
     }
+    /// Whether the system may set the component at `slot` of its `sets` on `object`, from `by`, which it runs on (3.3b): a
+    /// [`pe_sdk::layout::set`] status, and with `OK` that row in `dst`.
+    fn for_set(&mut self, _: u32, _: [u8; 16], _: [u8; 16], _: &mut [u8]) -> Result<i32, Fault> {
+        Err(Fault::Other("set: undeclared component".into()))
+    }
     /// Whether `object` is there and on, and if `component` is given, whether it has that one and it is on, too (3.2a).
     fn is_on(&mut self, _: [u8; 16], _: Option<u32>) -> Result<bool, Fault> {
         Ok(false)
@@ -280,6 +285,24 @@ fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
     l.func_wrap(abi::IMPORT_MODULE, "elapsed", |c: Caller<'_, HostState>| {
         Ok(c.data().services.elapsed().ok_or_else(|| HostFault(not_local("elapsed")))?)
     })?;
+    l.func_wrap(
+        abi::IMPORT_MODULE,
+        "for_set",
+        |mut c: Caller<'_, HostState>, slot: i32, by: i32, object: i32, dst: i32, len: i32| {
+            let (global, mut fuel) = host_fuel(&mut c);
+            let m = memory(&mut c)?;
+            let (data, st) = m.data_and_store_mut(&mut c);
+            let id = |at: i32| -> wasmtime::Result<[u8; 16]> {
+                Ok(data[range(data.len(), at as u32, 16)?].try_into().expect("16 bytes"))
+            };
+            let (by, object) = (id(by)?, id(object)?);
+            let out = range(data.len(), dst as u32, len as u32 as usize)?;
+            charge(&mut fuel, GET_FUEL + out.len() as u64, "for_set").map_err(HostFault)?;
+            let status = st.services.for_set(slot as u32, by, object, &mut data[out]).map_err(HostFault)?;
+            global.set(&mut c, Val::I64(fuel))?;
+            Ok(status)
+        },
+    )?;
     l.func_wrap(abi::IMPORT_MODULE, "is_on", |mut c: Caller<'_, HostState>, object: i32, component: i32| {
         let (global, mut fuel) = host_fuel(&mut c);
         charge(&mut fuel, GET_FUEL, "is_on").map_err(HostFault)?;

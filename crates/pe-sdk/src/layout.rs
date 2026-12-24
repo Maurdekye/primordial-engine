@@ -6,7 +6,7 @@
 pub const MANIFEST_MAGIC: [u8; 4] = *b"PEM1";
 
 /// pe-sdk's version, recorded in the manifest and pinned under the SDK hash in `CommitScript`.
-pub const SDK_VERSION: u32 = 5;
+pub const SDK_VERSION: u32 = 6;
 
 /// The most components one system may bind.
 pub const MAX_BOUND: usize = 8;
@@ -289,6 +289,10 @@ pub enum Command {
     /// (`[f32; 3]`, m), a rotation (`[f32; 4]`, a quaternion `[x, y, z, w]`) and a scale (`[f32; 3]`, a factor on the
     /// object's own). [`DRAW_LEN`] bytes.
     Draw = 7,
+    /// Set fields of another object's component (logic.md 3.3b). Payload: the calling row's index in the batch (u32), the
+    /// component's index in the system's `sets` (u32), the object's id (16), then the whole row ([`SET_ROW_AT`]), of which
+    /// the host takes the fields the system declares with `mut`.
+    Set = 8,
 }
 
 /// What a [`Command::Draw`] is relative to.
@@ -308,6 +312,8 @@ pub mod draw_space {
 /// The payload length of a [`Command::Draw`] record.
 pub const DRAW_LEN: usize = 8 + 16 + 48 + 12 + 16 + 12;
 
+/// Where the row begins in a [`Command::Set`] record's payload.
+pub const SET_ROW_AT: usize = 8 + 16;
 /// The payload length of a [`Command::Destroy`] record.
 pub const DESTROY_LEN: usize = 16 + 8;
 /// The payload length of a [`Command::Copy`] record.
@@ -327,6 +333,19 @@ pub const FLAG_MEMBERS: u8 = 4;
 pub const FLAG_DRAWS: u8 = 8;
 
 pub const COMMAND_HEADER: usize = 8;
+
+/// What the host's `for_set` returns (logic.md 3.3b). Every one is the same on every machine.
+pub mod set {
+    pub const OK: i32 = 0;
+    /// The object is gone, or was made only in this call.
+    pub const GONE: i32 = 1;
+    /// It has no such component.
+    pub const MISSING: i32 = 2;
+    /// It doesn't carry the script's tag.
+    pub const NOT_MARKED: i32 = 3;
+    /// A guest made the object the call runs on, and somebody else this one (world-model.md 7.8a).
+    pub const NOT_YOURS: i32 = 4;
+}
 
 /// What the host's `call` returns (logic.md 3.8). Every one is the same on every machine.
 pub mod call {

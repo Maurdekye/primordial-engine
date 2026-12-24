@@ -4,10 +4,12 @@
 //! link `follows` reads one through a reference. `give` destroys an object or sets its velocity.
 //!
 //! `paint` binds its object's drawing, and `blink` and the link `hides` switch it.
+//!
+//! `press` and `again` set fields of other objects (3.3b), and `watch`, though it stands first, reads one of them afterwards.
 #![no_std]
 #![forbid(unsafe_code)]
 
-use pe_sdk::engine::{Pose, Renderer};
+use pe_sdk::engine::{Pose, Renderer, Transform};
 use pe_sdk::prelude::*;
 
 pe_sdk::component! { pub struct Count { n: u32 } }
@@ -88,7 +90,58 @@ pe_sdk::link! {
     }
 }
 
+pe_sdk::component! { pub struct Lamp { level: u32, glow: u32, secret: u32, heat: f32 } }
+pe_sdk::component! { pub struct Seen { level: u32 } }
+
+pe_sdk::system! {
+    fn watch(stage: PrePhysics, read: [l: Lamp { level }], write: [s: Seen]) |_ctx, me| {
+        me.s.level = me.l.level;
+    }
+}
+
+// `kind`: 1 adds to the target's level, 2 the same and changes the fields it doesn't set, 3 turns its drawing on or off, 4
+// the same and panics, 5 moves it, 6 gives it a heat that isn't a number. `result`: 100, or why it did nothing.
+pe_sdk::component! { pub struct Button { target: ObjectId, kind: u32, pad: u32 } }
+pe_sdk::component! { pub struct Pressed { result: u32, glow: u32, secret: u32 } }
+pe_sdk::component! { pub struct Again { target: ObjectId } }
+
+pub fn result(r: Result<(), SetError>) -> u32 {
+    match r {
+        Ok(()) => 100,
+        Err(SetError::Gone) => 1,
+        Err(SetError::Missing) => 2,
+        Err(SetError::NotMarked) => 3,
+        Err(SetError::NotYours) => 4,
+        Err(_) => 5,
+    }
+}
+
+pe_sdk::system! {
+    fn press(stage: PrePhysics, read: [b: Button], write: [p: Pressed], sets: [Lamp { mut level, glow, mut heat }, Renderer { mut active }, Transform { mut pos }]) |ctx, me| {
+        let (target, kind) = (me.b.target, me.b.kind);
+        me.p.result = result(match kind {
+            1 | 2 => ctx.set::<Lamp>(target, |l| {
+                (me.p.glow, me.p.secret) = (l.glow, l.secret);
+                l.level += 1;
+                if kind == 2 {
+                    (l.glow, l.secret) = (99, 99);
+                }
+            }),
+            3 | 4 => ctx.set::<Renderer>(target, |r| r.active = !r.active),
+            5 => ctx.set::<Transform>(target, |t| _ = t.translate(Offset::new(1.0, 0.0, 0.0))),
+            _ => ctx.set::<Lamp>(target, |l| l.heat = f32::NAN),
+        });
+        assert!(kind != 4);
+    }
+}
+
+pe_sdk::system! {
+    fn again(stage: PrePhysics, read: [a: Again], write: [], sets: [Renderer { mut active }]) |ctx, me| {
+        let _ = ctx.set::<Renderer>(me.a.target, |r| r.active = !r.active);
+    }
+}
+
 pe_sdk::script!(
-    components: [Count, Bell, Rung, Look, Follow, Order, Paint, Blink, Hide, Pose, Renderer],
-    systems: [count, ring, look, follows, give, paint, blink, hides]
+    components: [Count, Bell, Rung, Look, Follow, Order, Paint, Blink, Hide, Lamp, Seen, Button, Pressed, Again, Pose, Renderer, Transform],
+    systems: [count, ring, look, follows, give, paint, blink, hides, watch, press, again]
 );

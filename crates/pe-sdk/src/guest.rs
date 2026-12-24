@@ -44,6 +44,8 @@ pub struct Batch<'a> {
     sizes: [u32; MAX_BOUND],
     /// The written columns already handed out, one bit each: each goes out once.
     taken: u32,
+    /// A command didn't fit whose giver isn't told so ([`Ctx::set`]).
+    full: bool,
     _area: core::marker::PhantomData<&'a mut [u8]>,
 }
 
@@ -96,6 +98,7 @@ impl<'a> Batch<'a> {
             info,
             sizes: sz,
             taken: 0,
+            full: false,
             _area: core::marker::PhantomData,
         })
     }
@@ -189,12 +192,14 @@ impl<'a> Batch<'a> {
         true
     }
 
-    /// Write the command length back into the header, for the host.
-    pub fn finish(&mut self) {
+    /// Write the command length back into the header, for the host. Its status: a command that didn't fit and said so to
+    /// nobody faults the call.
+    pub fn finish(&mut self) -> i32 {
         let off = crate::layout::CMD_LEN_AT;
         // SAFETY: the header is the first HEADER_BYTES of the area.
         let dst = unsafe { core::slice::from_raw_parts_mut(self.area.add(off), 4) };
         dst.copy_from_slice(&self.header.cmd_len.to_le_bytes());
+        if self.full { status::COMMANDS_FULL } else { status::OK }
     }
 }
 
@@ -371,6 +376,29 @@ impl Ctx<'_, '_> {
         &out[..n]
     }
 
+    /// Sets fields of component `C` on `object`, another one or this one: `f` gets the row and changes it. The system lists `C`
+    /// with the fields it sets: `sets: [Door { mut angle }]`. Those alone are taken from the row, and one without `mut` is only
+    /// read; any other reads as zero.
+    ///
+    /// The object must carry this script's tag. That it is switched off, or in a folder, doesn't matter. `f` sees the row as it
+    /// was when this system's call began, and the fields are set right after the call. If two set the same field, the later
+    /// one counts: so two rows of one system that both turn a lamp on or off turn it once.
+    ///
+    /// A wrong object is no fault: the answer says why nothing happened. A value the world doesn't allow is one.
+    pub fn set<C: Component>(&mut self, object: ObjectId, f: impl FnOnce(&mut C)) -> Result<(), SetError> {
+        let sets = self.batch.info.sets;
+        let slot = sets.iter().position(|(n, _)| *n == C::NAME).expect("component must be declared in sets") as u32;
+        let mut row = host::for_set::<C>(slot, self.me, object)?;
+        f(&mut row);
+        // SAFETY: as in `create`: a repr(C) component of plain field types, without padding.
+        let bytes = unsafe { core::slice::from_raw_parts((&raw const row).cast::<u8>(), C::SIZE as usize) };
+        let me = self.row.to_le_bytes();
+        if !self.batch.push_command(Command::Set, &[&me, &slot.to_le_bytes(), &object.0, bytes]) {
+            self.batch.full = true;
+        }
+        Ok(())
+    }
+
     /// Whether `object` is there and switched on, by itself and by all above it. What is off is read and changed by its id as
     /// ever, but does nothing in the world.
     pub fn is_on(&self, object: ObjectId) -> bool {
@@ -460,6 +488,34 @@ impl Ctx<'_, '_> {
         put_pos(&mut p[16..64], chunk, local);
         p[64..68].copy_from_slice(&self.row.to_le_bytes());
         if self.batch.push_command(Command::PlacePlayer, &[&p]) { Ok(()) } else { Err(Full) }
+    }
+}
+
+/// Why [`Ctx::set`] did nothing. It is the same on every machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SetError {
+    /// The object is gone, or was made only in this call.
+    Gone,
+    /// It has no such component.
+    Missing,
+    /// This script isn't on it: only an object that carries its tag can be set.
+    NotMarked,
+    /// A guest made the object this script runs on, and somebody else that one.
+    NotYours,
+}
+
+impl SetError {
+    #[cfg(target_arch = "wasm32")]
+    fn of(status: i32) -> Option<SetError> {
+        use crate::layout::set;
+        Some(match status {
+            set::OK => return None,
+            set::MISSING => SetError::Missing,
+            set::NOT_MARKED => SetError::NotMarked,
+            set::NOT_YOURS => SetError::NotYours,
+            _ => SetError::Gone,
+        })
     }
 }
 
@@ -735,6 +791,25 @@ mod host {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub fn for_set<C: Component>(slot: u32, by: ObjectId, object: ObjectId) -> Result<C, super::SetError> {
+        let mut status = 0;
+        let row = read_with::<C>(|dst, len| {
+            // SAFETY: the host reads the 16 bytes at `by` and at `object`, and writes at most the row.
+            status = unsafe { pe_for_set(slot, &by, &object, dst, len) };
+            (status == crate::layout::set::OK) as i32
+        });
+        match super::SetError::of(status) {
+            Some(e) => Err(e),
+            None => Ok(row.expect("the host gives a whole row")),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn for_set<C: Component>(_: u32, _: ObjectId, _: ObjectId) -> Result<C, super::SetError> {
+        Err(super::SetError::Gone)
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub fn is_on(object: ObjectId, component: i32) -> bool {
         // SAFETY: a host function with this exact signature; it reads the 16 bytes at `object`.
         unsafe { pe_is_on(&object, component) != 0 }
@@ -810,6 +885,8 @@ mod host {
         fn pe_local_user(dst: *mut u8);
         #[link_name = "elapsed"]
         fn pe_elapsed() -> f32;
+        #[link_name = "for_set"]
+        fn pe_for_set(slot: u32, by: *const ObjectId, object: *const ObjectId, dst: *mut u8, len: usize) -> i32;
         #[link_name = "is_on"]
         fn pe_is_on(object: *const ObjectId, component: i32) -> i32;
         #[link_name = "room"]
@@ -955,7 +1032,8 @@ impl ValuesArea<'_> {
 /// written field of the script's own components must be `#[decoupled]` or `#[desynchronized]`.
 ///
 /// The optional reads list declares cross-object reads (`reads: [Door, prev Health]`). Place it after `write`.
-/// Optional, in this order after `write`: `creates: true` lets the body create, destroy and copy objects; `physics:
+/// Then `sets: [Door { mut angle, locked }]` lists what it sets on other objects ([`Ctx::set`](crate::guest::Ctx::set)):
+/// `mut` marks a field it sets, and a bare one is only read. Optional, in this order after them: `creates: true` lets the body create, destroy and copy objects; `physics:
 /// true` lets it set velocities and place players; `emits: ["name", ...]` lists the event types it may emit (once for
 /// the world), which `ctx.emit` names by index; `members: true` lets it read who is in the session (`ctx.members()`,
 /// `ctx.joined()`, `ctx.left()`); `draws: true` lets a per-frame system place its objects in the picture (`ctx.draw`);
@@ -970,12 +1048,12 @@ impl ValuesArea<'_> {
 /// ```
 #[macro_export]
 macro_rules! system {
-    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, $(when: [$($wt:ty $({ $($wf:ident),+ $(,)? })?),+ $(,)?],)? read: [$($r:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, draws: $draws:literal)? $(, calls: [$($call:ty),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, $(when: [$($wt:ty $({ $($wf:ident),+ $(,)? })?),+ $(,)?],)? read: [$($r:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, sets: [$($st:ty { $($sf:tt)* }),+ $(,)?])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, draws: $draws:literal)? $(, calls: [$($call:ty),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
         $crate::__pe_system! {
             @read [] [$($r)*]
             @write [] [$($w)*]
             @other [] [$($($o)*)?]
-            @rest { $(#[$m])* fn $name ($stage) when [$($(($wt [$($($wf)+)?]))+)?] creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] draws [$($draws)?] calls [$($($call),*)?] |$ctx, $me| $body }
+            @rest { $(#[$m])* fn $name ($stage) when [$($(($wt [$($($wf)+)?]))+)?] sets [$($(($st [$($sf)*]))+)?] creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] draws [$($draws)?] calls [$($($call),*)?] |$ctx, $me| $body }
         }
     };
 }
@@ -1018,7 +1096,7 @@ macro_rules! link {
 /// and writes that object's components with this script's own rights, whoever calls it.
 ///
 /// The arguments and the result are component field types, at most 64 bytes each way. The lists are
-/// [`system!`](crate::system)'s, and `reads: [...]`, `creates: true`, `physics: true`, `emits: [...]`, `members: true` and
+/// [`system!`](crate::system)'s, and `reads: [...]`, `sets: [...]`, `creates: true`, `physics: true`, `emits: [...]`, `members: true` and
 /// `calls: [...]` may follow `write:` in that order. List the method among `script!`'s `systems`.
 ///
 /// The objects it creates, the ones it destroys and the bodies it moves are this script's, as for its own systems, and
@@ -1043,12 +1121,12 @@ macro_rules! link {
 /// ```
 #[macro_export]
 macro_rules! method {
-    ($(#[$m:meta])* fn $name:ident ($($a:ident : $at:ty),* $(,)?) $(-> $r:ty)?, read: [$($rd:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, calls: [$($call:ty),* $(,)?])? |$ctx:ident, $me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident ($($a:ident : $at:ty),* $(,)?) $(-> $r:ty)?, read: [$($rd:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, sets: [$($st:ty { $($sf:tt)* }),+ $(,)?])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, calls: [$($call:ty),* $(,)?])? |$ctx:ident, $me:ident| $body:block) => {
         $crate::__pe_system! {
             @read [] [$($rd)*]
             @write [] [$($w)*]
             @other [] [$($($o)*)?]
-            @method { $(#[$m])* fn $name [$(($a : $at))*] [$($r)?] creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] calls [$($($call),*)?] |$ctx, $me| $body }
+            @method { $(#[$m])* fn $name [$(($a : $at))*] [$($r)?] sets [$($(($st [$($sf)*]))+)?] creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] calls [$($($call),*)?] |$ctx, $me| $body }
         }
     };
 }
@@ -1237,7 +1315,7 @@ macro_rules! __pe_system {
     (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
      @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
      @other [$(($op:ident $ot:ty))*] []
-     @method { $(#[$m:meta])* fn $name:ident [$(($a:ident : $at:ty))*] [$($r:ty)?] creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
+     @method { $(#[$m:meta])* fn $name:ident [$(($a:ident : $at:ty))*] [$($r:ty)?] sets [$(($st:ty [$($sf:tt)*]))*] creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
         $(#[$m])*
         #[allow(non_snake_case)]
         pub mod $name {
@@ -1275,6 +1353,7 @@ macro_rules! __pe_system {
                     physics: false $(|| $physics)?,
                     members: false $(|| $members)?,
                     calls: &[$(<$call as $crate::guest::Method>::CALL),*],
+                    sets: &[$((<$st as $crate::component::Component>::NAME, $crate::__pe_grain!(@write $st; [] [] []; $($sf)*))),*],
                     args: $crate::guest::fitting(<Args as $crate::guest::Values>::KINDS),
                     results: $crate::guest::fitting(<Results as $crate::guest::Values>::KINDS),
                     ..$crate::manifest::SystemInfo::EMPTY
@@ -1307,8 +1386,7 @@ macro_rules! __pe_system {
                 let body = |$ctx: &mut $crate::guest::Ctx<'_, '_>, $me: Row<'_>, ($($a,)*): Args| -> $crate::__pe_out!($($r)?) { $body };
                 let out = body(&mut batch.ctx(0), row, args);
                 values.give::<Results>($crate::__pe_out!(@tuple out $($r)?));
-                batch.finish();
-                $crate::layout::status::OK
+                batch.finish()
             }
         }
     };
@@ -1316,7 +1394,7 @@ macro_rules! __pe_system {
     (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
      @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
      @other [$(($op:ident $ot:ty))*] []
-     @rest { $(#[$m:meta])* fn $name:ident ($stage:ident) when [$(($ht:ty [$($hf:ident)*]))*] creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] draws [$($draws:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
+     @rest { $(#[$m:meta])* fn $name:ident ($stage:ident) when [$(($ht:ty [$($hf:ident)*]))*] sets [$(($st:ty [$($sf:tt)*]))*] creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] draws [$($draws:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
         $(#[$m])*
         #[allow(non_snake_case)]
         pub mod $name {
@@ -1351,6 +1429,7 @@ macro_rules! __pe_system {
                     members: false $(|| $members)?,
                     draws: false $(|| $draws)?,
                     calls: &[$(<$call as $crate::guest::Method>::CALL),*],
+                    sets: &[$((<$st as $crate::component::Component>::NAME, $crate::__pe_grain!(@write $st; [] [] []; $($sf)*))),*],
                     when: &[$((<$ht as $crate::component::Component>::NAME, $crate::__pe_grain!(@when $ht; $($hf)*))),*],
                     ..$crate::manifest::SystemInfo::EMPTY
                 },
@@ -1399,8 +1478,8 @@ macro_rules! __pe_system {
                         break;
                     }
                 }
-                batch.finish();
-                status
+                let done = batch.finish();
+                if status == $crate::layout::status::OK { done } else { status }
             }
         }
     };

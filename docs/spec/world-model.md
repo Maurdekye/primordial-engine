@@ -2761,7 +2761,8 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
   puts nobody but its player with `place_player`.
 - **On a guest's object a script reaches what that guest could change by hand.** A `destroy` there is refused, and the script
   goes on, if somebody else made any part of what it takes or of what it leaves behind as a root. Otherwise a guest could
-  copy an admin's script and point it at an admin's things. For the same reason `place_player` moves only that guest there:
+  copy an admin's script and point it at an admin's things. `ctx.set` (logic.md 3.3b) answers `NotYours` there for anything
+  that guest didn't make. For the same reason `place_player` moves only that guest there:
   a copied teleporter would take anyone wherever the guest likes. Whether the maker was a guest is what the object's `Made` row
   says, so it holds after they left, and after they became something else.
 - **A method runs with its own script's rights** (logic.md 3.8), also when a guest's script calls an admin's. So a teleporter

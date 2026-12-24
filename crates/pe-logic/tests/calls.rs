@@ -45,6 +45,7 @@ const KNOCKS_AND_MAKES: u32 = 8;
 const CLOCKS: u32 = 9;
 const ASKS: u32 = 10;
 const ASKS_AND_PANICS: u32 = 11;
+const LOCKS_UP: u32 = 12;
 /// `Pressed.result`.
 const GONE: u32 = 1;
 const NO_METHOD: u32 = 2;
@@ -358,6 +359,30 @@ fn a_door_that_is_off_runs_no_method() {
         assert_eq!(buttons.map(|b| m.result(BUTTON, b)), [OPENED, OFF, OFF, OFF, OFF]);
         assert_eq!(buttons.map(|b| m.float(BUTTON, "Pressed", b, 2)), [1.0, 0.0, 0.0, 0.0, 0.0], "each angle is read");
         assert_eq!(doors.map(|d| m.angle(d).1), [1, 0, 0, 0, 0]);
+    });
+}
+
+/// A method sets fields of other objects with the rights of the object it was called on (logic.md 3.3b; world-model.md 7.8a),
+/// whoever calls it: a guest's door can't shut the lock of what an admin made, though the admin's button asks it to.
+#[test]
+fn a_method_sets_with_the_rights_of_the_object_it_is_on() {
+    use pe_core::MemberKey;
+    big_stack(|| {
+        let mut m = Machine::new(door_and_button());
+        let doors = [m.door(1, OPEN), m.door(2, OPEN)];
+        let buttons = [10, 11].map(|n| m.button(n, BUTTON, doors[n as usize - 10], LOCKS_UP, 0.0));
+        for b in buttons {
+            m.store.insert_raw(tag(DOOR), b, &[]).unwrap();
+            m.lock(b, OPEN);
+        }
+        let mut n = m.store.node(doors[1]);
+        n.creator = MemberKey([7; 32]);
+        m.store.set_node_record(doors[1], &n);
+        pe_world::components::register_made(&mut m.store);
+        let made = pe_world::components::Made { cube: [0; 3], thing: 1, _pad: [0; 7] };
+        m.store.insert(doors[1], made).unwrap();
+        assert_eq!(faults(&m.step(0)), []);
+        assert_eq!(buttons.map(|b| (m.result(BUTTON, b), m.word(DOOR, "Lock", b, 0))), [(OPENED, SHUT), (4, OPEN)]);
     });
 }
 
