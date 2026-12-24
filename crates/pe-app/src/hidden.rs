@@ -50,7 +50,8 @@ impl Hidden {
     }
 }
 
-/// The other people whose pictures, sounds or files are in `view`, here or not, in key order.
+/// The other people whose pictures, sounds or files are in `view`, here or not, in key order. A thing may show two
+/// people's: the file one of them brought, and the images of a material the other made.
 pub fn media_of(view: &FrameView) -> Vec<MemberKey> {
     let own = |o: &ViewObject| o.hand_of.filter(|_| o.flags.contains(ViewFlags::OWN_HAND)).map(|h| h.0);
     let me = view
@@ -64,10 +65,11 @@ pub fn media_of(view: &FrameView) -> Vec<MemberKey> {
             Some(SoundGenerator::Clips(c)) => Some(c.by),
             _ => None,
         };
-        o.face.as_ref().map(|f| f.by).or(sound)
+        let material = o.drawn.as_ref().filter(|d| d.material.has_images()).and_then(|d| d.material.by);
+        [o.file.as_ref().map(|f| f.by).or(sound), material]
     };
-    let media = view.objects.having(ViewHas::FACE | ViewHas::SOUND);
-    let people: BTreeSet<MemberKey> = media.into_iter().filter_map(of).filter(|k| Some(*k) != me).collect();
+    let media = view.objects.having(ViewHas::FILE | ViewHas::SOUND | ViewHas::MAPS);
+    let people: BTreeSet<MemberKey> = media.into_iter().flat_map(of).flatten().filter(|k| Some(*k) != me).collect();
     people.into_iter().collect()
 }
 
@@ -86,5 +88,70 @@ mod tests {
         assert!(Hidden::new(s).hides(&a), "another reader of the same store");
         h.set(&a, false).unwrap();
         assert!(!h.hides(&a));
+    }
+
+    /// A view of `objects` alone.
+    fn view(objects: Vec<ViewObject>) -> FrameView {
+        let clock = crate::clock::LocalClock::new(pe_seams::HostTime(0), pe_seams::SimRate::DEFAULT);
+        let mut v = Arc::unwrap_or_clone(crate::standin::view_at(&clock, pe_seams::Frame(1)));
+        v.objects = objects.into();
+        v
+    }
+
+    /// One that shows nothing and carries nothing.
+    fn bare() -> ViewObject {
+        ViewObject {
+            id: pe_seams::ObjectId::from_u128(7),
+            class: pe_seams::view::ObjectClass::World,
+            pos: pe_seams::Pos::ORIGIN,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            shape: None,
+            light: None,
+            sound: None,
+            face: None,
+            file: None,
+            drawn: None,
+            radius: 0.2,
+            hand_of: None,
+            body_of: None,
+            held_by: None,
+            grip: None,
+            fingers: None,
+            flags: ViewFlags::default(),
+            version: None,
+        }
+    }
+
+    /// Whoever brought a file is in the list, also when nothing shows it as one: a picture on the wall has no card.
+    #[test]
+    fn a_picture_s_maker_is_listed_without_a_card() {
+        let by = MemberKey([8; 32]);
+        let content = pe_seams::BlobRef(pe_seams::Hash([7; 32]));
+        let file = pe_seams::CarriedFile { content, name: "holiday.png".into(), by };
+        assert_eq!(media_of(&view(vec![bare()])), []);
+        assert_eq!(media_of(&view(vec![ViewObject { file: Some(Arc::new(file)), ..bare() }])), [by]);
+    }
+
+    /// Whoever made a material with images is in the list, beside whoever brought the file it is on. One of plain values
+    /// lists nobody.
+    #[test]
+    fn a_material_s_maker_is_listed_if_it_has_images() {
+        let [one, two] = [8, 9].map(|k| MemberKey([k; 32]));
+        let content = pe_seams::BlobRef(pe_seams::Hash([7; 32]));
+        let file = Arc::new(pe_seams::CarriedFile { content, name: "chair.glb".into(), by: one });
+        let listed = |file: Option<&Arc<pe_seams::CarriedFile>>, maps: pe_seams::Maps| {
+            let material = pe_seams::Material { by: Some(two), maps, ..pe_seams::Material::PLAIN };
+            let ball = pe_seams::Shape::Sphere { radius: 1.0 };
+            let drawn = pe_seams::Drawn { material: Arc::new(material), ..pe_seams::Drawn::plain(ball, 1.0) };
+            media_of(&view(vec![ViewObject { file: file.cloned(), drawn: Some(drawn), ..bare() }]))
+        };
+        let none = pe_seams::Maps::default();
+        let bumps = pe_seams::Maps { normal: Some(content), ..none };
+        assert_eq!(listed(Some(&file), none), [one]);
+        assert_eq!(listed(Some(&file), bumps), [one, two]);
+        assert_eq!((listed(None, none), listed(None, bumps)), (vec![], vec![two]), "one that came from no file");
     }
 }

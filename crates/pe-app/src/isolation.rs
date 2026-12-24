@@ -33,7 +33,7 @@ use pe_seams::{
     SignedEntry, SimRate,
 };
 use pe_sim::{Component, Transform};
-use pe_world::components::{Body, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::{BlobStore, BodyHandPose, GENESIS, Input, InputSettings, MoveSample, World, perm};
@@ -165,17 +165,20 @@ fn a_box(w: &mut World, n: u64, at: [f64; 3]) -> ObjectId {
     let id = ObjectId::from_u128((0xC0BEu128 << 64) | u128::from(n));
     w.create(id, None, MemberKey::LOGIC, GENESIS).expect("a box");
     w.insert(id, place(at)).expect("its place");
-    let body = Body {
+    let body = RigidBody {
         kind: body_kind::DYNAMIC,
         friction: 0.6,
         gravity_scale: 1.0,
         may_sleep: 1,
         grabbable: 1,
-        ..Body::default()
+        ..RigidBody::STATIC_DEFAULT
     };
     w.insert(id, body).expect("its body");
-    w.insert(id, Shape { kind: shape_kind::BOX, density: 250.0, size: [0.15; 3], ..Shape::default() })
-        .expect("its shape");
+    w.insert(
+        id,
+        Collider { kind: shape_kind::BOX, density: 250.0, own_density: 1, size: [0.15; 3], ..Collider::default() },
+    )
+    .expect("its shape");
     id
 }
 
@@ -255,8 +258,8 @@ fn row<T: Component>(v: T) -> Row {
 
 /// The wall of [`Span::Wall`]: static, on the free side of the plane.
 fn wall() -> Bytes {
-    let shape = Shape { kind: shape_kind::BOX, size: [2.0, 1.0, 0.1], ..Shape::default() };
-    let rows = vec![row(place([20.0, 1.0, 20.0])), row(Body::STATIC_DEFAULT), row(shape)];
+    let shape = Collider { kind: shape_kind::BOX, size: [2.0, 1.0, 0.1], ..Collider::default() };
+    let rows = vec![row(place([20.0, 1.0, 20.0])), row(RigidBody::STATIC_DEFAULT), row(shape)];
     transaction(vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }])
 }
 
@@ -299,8 +302,9 @@ fn scene(case: Case) -> Scene {
     let floor = ObjectId::from_u128(0xF200u128 << 64);
     w.create(floor, None, MemberKey::LOGIC, GENESIS).expect("the floor");
     w.insert(floor, place([0.0, -0.5, -77.5])).expect("its place");
-    w.insert(floor, Body::STATIC_DEFAULT).expect("its body");
-    w.insert(floor, Shape { kind: shape_kind::BOX, size: [60.0, 0.5, 25.0], ..Shape::default() }).expect("its shape");
+    w.insert(floor, RigidBody::STATIC_DEFAULT).expect("its body");
+    w.insert(floor, Collider { kind: shape_kind::BOX, size: [60.0, 0.5, 25.0], ..Collider::default() })
+        .expect("its shape");
     let mut standing = Vec::new();
     let mut lay = |w: &mut World, k: u64| {
         let foot = [-57.0 + 6.0 * (k % 20) as f64, -55.0 - 5.0 * (k / 20) as f64];

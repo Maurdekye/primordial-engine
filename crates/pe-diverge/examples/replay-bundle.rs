@@ -32,7 +32,7 @@ use pe_seams::{
     ChainHead, Cut, CutImport, CutRef, EntrySource, Frame, Hash, HostTime, ImportError, LeafKey, ObjectId, Replica,
     SignedEntry, SimRate,
 };
-use pe_world::components::Shape;
+use pe_world::components::Collider;
 use pe_world::{BlobStore, World};
 
 /// The default cap on the frames replayed.
@@ -205,7 +205,7 @@ pub fn replay_with(
     // @shader-reviewer on 59c742c7).
     let w = replica.world().world();
     for id in w.store().objects() {
-        if let Some(shape) = w.store().get::<Shape>(id)
+        if let Some(shape) = w.store().get::<Collider>(id)
             && !shape.mesh.is_none()
             && w.blobs().get(&shape.mesh).is_none()
         {

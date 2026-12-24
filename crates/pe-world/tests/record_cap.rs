@@ -8,7 +8,7 @@ use pe_core::{Frame, ObjectId, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, DomainId, Outcome, Reason};
 use pe_sim::{Component, Transform};
-use pe_world::components::{Appearance, Body, BodyState, Name, Shape};
+use pe_world::components::{BodyState, Collider, Name, RigidBody, Standard};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::tree::{MAX_RECORD_BYTES, record_len, table, table_record, tombstones_record_len};
 use pe_world::{BlobRef, BlobStore, World, perm};
@@ -45,7 +45,7 @@ fn thing(new: u32) -> Op {
         new,
         parent: Target::Root,
         index: None,
-        rows: vec![row(Transform::at(far)), row(Shape::default()), row(Appearance::default())],
+        rows: vec![row(Transform::at(far)), row(Collider::default()), row(Standard::default())],
     }
 }
 
@@ -119,8 +119,7 @@ fn an_edit_that_would_take_an_object_past_the_ceiling_is_refused() {
     let o = apply(&mut f, tx(vec![named]));
     assert!(matches!(o, Outcome::Refused { reason: Reason::TooLarge { .. }, .. }), "{o:?}");
     assert_eq!(f.w.root_hash(DomainId(0)), before);
-    let look =
-        Op::SetRow { id: Target::Existing(id), row: row(Appearance { roughness: 0.25, ..Appearance::default() }) };
+    let look = Op::SetRow { id: Target::Existing(id), row: row(Standard { roughness: 0.25, ..Standard::default() }) };
     assert!(matches!(apply(&mut f, tx(vec![look])), Outcome::Applied { .. }));
     // A created object past the ceiling is refused too.
     let o = apply(&mut f, tx(vec![thing(0)]));
@@ -136,13 +135,13 @@ fn an_edit_that_would_take_an_object_past_the_ceiling_is_refused() {
 fn the_ceiling_judges_a_body_alike_whichever_cuts_wrote_its_state() {
     let mut f = fx();
     let id = created(&apply(&mut f, tx(vec![thing(0)])))[0];
-    created(&apply(&mut f, tx(vec![Op::SetRow { id: Target::Existing(id), row: row(Body::default()) }])));
+    created(&apply(&mut f, tx(vec![Op::SetRow { id: Target::Existing(id), row: row(RigidBody::default()) }])));
     let other = f.w.clone();
     f.w.write_physics(&[(id, BodyState::default())], pe_core::Hash([1; 32]));
     assert!(f.w.store().get::<BodyState>(id).is_some() && other.store().get::<BodyState>(id).is_none());
     let [with, without] = [&f.w, &other].map(|w| w.object_record(id).unwrap().len());
     assert_eq!(with, without + 174);
-    let look = row(Appearance { roughness: 0.25, ..Appearance::default() });
+    let look = row(Standard { roughness: 0.25, ..Standard::default() });
     let look = tx(vec![Op::SetRow { id: Target::Existing(id), row: look }]);
     let e = f.keys.next(Class::Edit, Frame(1), Bytes::from(look.encode()));
     for (limit, fits) in [(without - 1, false), (without, false), (with - 1, false), (with, true)] {

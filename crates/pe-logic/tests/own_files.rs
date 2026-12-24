@@ -18,9 +18,8 @@ fn build(n: usize, files: &[(&str, &str)]) -> BuildError {
     let _ = std::fs::remove_dir_all(&root);
     let files: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_bytes())).collect();
     let archive = pack_source(&files).expect("the case packs");
-    let none = Toolchain { cargo: root.join("no-cargo"), rustc: root.join("no-rustc") };
-    let e =
-        build_archive(&none, &archive, &engine_sdk(), &root.join("w"), &root.join("t"), true).expect_err("no compiler");
+    let none = Toolchain { rustc: root.join("no-rustc") };
+    let e = build_archive(&none, &archive, &engine_sdk(), &root.join("w"), &root.join("t")).expect_err("no compiler");
     if matches!(e, BuildError::NotAllowed(_)) {
         assert!(!root.exists(), "case {n}: something was written before the check");
     }

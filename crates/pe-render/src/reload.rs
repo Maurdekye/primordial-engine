@@ -44,6 +44,8 @@ struct State {
     offered: (u64, Arc<Sources>),
     /// When its change was first seen.
     since: Instant,
+    /// The files have a mistake now: whatever a renderer still makes is of an older text.
+    refused: bool,
     /// The newest text a renderer drew with.
     drawn: (u64, Arc<Sources>),
     /// The last report, and the offer it was about: two renderers say the same thing once.
@@ -59,7 +61,8 @@ pub struct Hub {
 impl Hub {
     pub fn new(say: impl Fn(Report) + Send + Sync + 'static) -> Arc<Hub> {
         let built = Arc::new(Sources::default());
-        let state = State { offered: (0, built.clone()), since: Instant::now(), drawn: (0, built), said: None };
+        let state =
+            State { offered: (0, built.clone()), since: Instant::now(), refused: false, drawn: (0, built), said: None };
         Arc::new(Hub { state: Mutex::new(state), say: Box::new(say) })
     }
 
@@ -73,9 +76,12 @@ impl Hub {
             Ok(()) => {
                 let mut s = self.state();
                 s.offered = (s.offered.0 + 1, Arc::new(source));
-                s.since = since;
+                (s.since, s.refused) = (since, false);
             }
-            Err(error) => (self.say)(Report::Refused { error }),
+            Err(error) => {
+                self.state().refused = true;
+                (self.say)(Report::Refused { error });
+            }
         }
     }
 
@@ -85,7 +91,8 @@ impl Hub {
         (s.offered.0 > seen).then(|| s.offered.clone())
     }
 
-    /// A renderer took offer `number`, or couldn't. Said once for each outcome of the newest offer.
+    /// A renderer took offer `number`, or couldn't. Said once for each outcome of the newest offer, unless the files have
+    /// changed since and have a mistake: what was said about that stands.
     fn outcome(&self, number: u64, source: &Arc<Sources>, error: Option<String>) {
         let report = {
             let mut s = self.state();
@@ -93,7 +100,7 @@ impl Hub {
                 s.drawn = (number, source.clone());
             }
             let said = Some((number, error.clone()));
-            if number < s.offered.0 || s.said == said {
+            if number < s.offered.0 || s.refused || s.said == said {
                 return;
             }
             s.said = said;
@@ -153,6 +160,7 @@ impl Files {
         Ok(Sources {
             lit: file("lit.wgsl")?,
             scene: file("scene.wgsl")?,
+            mapped: file("mapped.wgsl")?,
             skin: file("skin.wgsl")?,
             backdrop: file("backdrop.wgsl")?,
             depth_copy: file("depth_copy.wgsl")?,
@@ -249,42 +257,46 @@ pub fn check(source: &Sources) -> Result<(), String> {
     for multiview in [false, true] {
         let caps = if multiview { Capabilities::MULTIVIEW } else { Capabilities::empty() };
         let lit = ("lit.wgsl", &*source.lit);
-        let scene = Checked::new(source.scene_source(multiview), [Some(lit), Some(("scene.wgsl", &source.scene))]);
+        let scene = ("scene.wgsl", &*source.scene);
+        let mapped = Checked::new(source.mapped_source(multiview), vec![lit, scene, ("mapped.wgsl", &source.mapped)]);
+        let scene = Checked::new(source.scene_source(multiview), vec![lit, scene]);
         scene.against(&built.scene_source(multiview), caps)?;
-        let skin = Checked::new(source.skin_source(multiview), [Some(lit), Some(("skin.wgsl", &source.skin))]);
+        mapped.against(&built.mapped_source(multiview), caps)?;
+        let skin = Checked::new(source.skin_source(multiview), vec![lit, ("skin.wgsl", &source.skin)]);
         skin.against(&built.skin_source(multiview), caps)?;
     }
-    let blur = Checked::new(source.backdrop.to_string(), [None, Some(("backdrop.wgsl", &source.backdrop))]);
+    let blur = Checked::new(source.backdrop.to_string(), vec![("backdrop.wgsl", &source.backdrop)]);
     blur.against(&built.backdrop, Capabilities::empty())?;
-    let depth = Checked::new(source.depth_copy.to_string(), [None, Some(("depth_copy.wgsl", &source.depth_copy))]);
+    let depth = Checked::new(source.depth_copy.to_string(), vec![("depth_copy.wgsl", &source.depth_copy)]);
     depth.against(&built.depth_copy, Capabilities::empty())
 }
 
-/// A shader's whole text, and the files it was put together from: a first one, a line break, and a second.
+/// A shader's whole text, and the files it was put together from, by name, with a line break between two.
 struct Checked<'a> {
     text: String,
-    first: Option<(&'a str, &'a str)>,
-    second: (&'a str, &'a str),
+    files: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> Checked<'a> {
-    fn new(text: String, [first, second]: [Option<(&'a str, &'a str)>; 2]) -> Checked<'a> {
-        Checked { text, first, second: second.expect("a shader has a file of its own") }
+    fn new(text: String, files: Vec<(&'a str, &'a str)>) -> Checked<'a> {
+        Checked { text, files }
     }
 
     /// `what` is wrong at `span`: the file, the line and the column, then the line as the file has it.
     fn at(&self, span: Option<naga::Span>, what: &str) -> String {
         let Some(loc) = span.filter(|s| s.is_defined()).map(|s| s.location(&self.text)) else {
-            return format!("{}: {what}", self.second.0);
+            return format!("{}: {what}", self.files.last().map_or("", |f| f.0));
         };
-        let line = loc.line_number as usize;
-        let ((name, text), line) = match self.first {
-            Some(f) => {
-                let lines = f.1.matches('\n').count() + 1;
-                if line <= lines { (f, line) } else { (self.second, line - lines) }
+        let mut line = loc.line_number as usize;
+        let (mut name, mut text) = ("", "");
+        for f in &self.files {
+            (name, text) = *f;
+            let lines = text.matches('\n').count() + 1;
+            if line <= lines {
+                break;
             }
-            None => (self.second, line),
-        };
+            line -= lines;
+        }
         let shown = text.lines().nth(line - 1).unwrap_or_default().trim();
         format!("{name}:{line}:{}: {what}\n    {shown}", loc.line_position)
     }
@@ -368,6 +380,7 @@ mod tests {
         let text = match file {
             "lit.wgsl" => &mut s.lit,
             "scene.wgsl" => &mut s.scene,
+            "mapped.wgsl" => &mut s.mapped,
             "skin.wgsl" => &mut s.skin,
             "backdrop.wgsl" => &mut s.backdrop,
             _ => &mut s.depth_copy,
@@ -400,6 +413,7 @@ mod tests {
         let bad = [
             ("scene.wgsl", "    o.metal = i.params.x;", "    o.metal = i.params.x", 1),
             ("lit.wgsl", "    return lit / 9.0;", "    return vec2<f32>(lit);", 0),
+            ("mapped.wgsl", "    p.base = i.color * c;", "    p.base = i.colour * c;", 0),
             ("skin.wgsl", "    shadow_skip = i.skip;", "    shadow_skip = i.skips;", 0),
             ("backdrop.wgsl", "    let d = s.texel;", "    let d = s.texels;", 0),
             ("depth_copy.wgsl", "    var d = 0.0;", "    var d = nothing;", 0),
@@ -408,6 +422,7 @@ mod tests {
             let text = match file {
                 "lit.wgsl" => &built.lit,
                 "scene.wgsl" => &built.scene,
+                "mapped.wgsl" => &built.mapped,
                 "skin.wgsl" => &built.skin,
                 "backdrop.wgsl" => &built.backdrop,
                 _ => &built.depth_copy,
@@ -448,6 +463,23 @@ mod tests {
         (Hub::new(move |r| to.lock().unwrap().push(r)), said)
     }
 
+    /// A mistake saved while the text before it is still being made: that one is drawn, but the report that the files are
+    /// wrong isn't followed by one that all is well. Once they are right again, that is said.
+    #[test]
+    fn a_mistake_isn_t_followed_by_the_good_news_of_an_older_text() {
+        let (hub, said) = hub();
+        hub.offer(green(), Instant::now());
+        let (first, source) = hub.newer(0).unwrap();
+        hub.offer(edited("lit.wgsl", "return c + emissive;", "return c + emissives;"), Instant::now());
+        hub.outcome(first, &source, None);
+        assert_eq!(hub.state().drawn.0, first);
+        assert!(matches!(said.lock().unwrap()[..], [Report::Refused { .. }]), "{said:?}");
+        hub.offer(green(), Instant::now());
+        let (again, source) = hub.newer(first).unwrap();
+        hub.outcome(again, &source, None);
+        assert!(matches!(said.lock().unwrap()[..], [_, Report::Swapped { .. }]), "{said:?}");
+    }
+
     /// A saved file is offered once it reads the same twice, a broken one is refused once and never offered, and the
     /// file set right again is offered.
     #[test]
@@ -458,6 +490,7 @@ mod tests {
             let files = [
                 ("lit", &s.lit),
                 ("scene", &s.scene),
+                ("mapped", &s.mapped),
                 ("skin", &s.skin),
                 ("backdrop", &s.backdrop),
                 ("depth_copy", &s.depth_copy),
@@ -510,8 +543,10 @@ mod tests {
             shape: Shape::Sphere { radius: 0.8 },
             appearance: Appearance { base_color: [0.8, 0.1, 0.1, 1.0], ..DEFAULT_APPEARANCE },
             radius: 0.8,
+            material: None,
             outline: None,
             ghost: None,
+            shadows: true,
         });
         s
     }

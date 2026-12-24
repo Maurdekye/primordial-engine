@@ -24,6 +24,8 @@ pub enum Kind {
     Field,
     /// The governance table (a member's permission bits).
     Governance,
+    /// The table of roles (the frame a member came in at).
+    Roles,
     /// The claims table (a hold's expiry).
     Claim,
     /// A script component row (logic state).
@@ -58,9 +60,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 17] = [
+    pub const ALL: [Kind; 18] = [
         Kind::Field,
         Kind::Governance,
+        Kind::Roles,
         Kind::Claim,
         Kind::LogicState,
         Kind::ModuleVersion,
@@ -222,6 +225,7 @@ pub fn move_unnoticed(w: &mut World) -> Option<ObjectId> {
 /// - `Registry`: the first script component's registering asset has its last byte's lowest bit flipped;
 /// - `Cooldown`: the first cooldown ends one frame later;
 /// - `Tombstone`: the first tombstone expires one frame later;
+/// - `Roles`: the first member came in one frame later;
 /// - `HandPack`: the first pending hand pack's stamp is one frame later;
 /// - `PushWindow`: the first member's newest push grows by 0.001 N·s;
 /// - `FieldMode`: the first field modes row's selector becomes the owner;
@@ -241,6 +245,14 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             let (&key, &perms) = w.members.iter().next()?;
             Arc::make_mut(&mut w.members).insert(key, perms ^ perm::AGENT);
             Some(LeafKey::Table(table::GOVERNANCE))
+        }
+        Kind::Roles => {
+            let (&key, &perms) = w.members.iter().next()?;
+            let since = w.gov.members().get(&key)?.since;
+            let gov = Arc::make_mut(&mut w.gov);
+            gov.set_rights(key, 0, since);
+            gov.set_rights(key, perms, pe_core::Frame(since.0 + 1));
+            Some(LeafKey::Table(table::ROLES))
         }
         Kind::Claim => {
             let object = *w.claims.keys().next()?;
@@ -359,6 +371,31 @@ pub fn format_1(c: &crate::content::Content) -> Vec<u8> {
     w
 }
 
+/// `file`, content format 1, with `rows` added to its first object, in the order of their ids.
+pub fn format_1_with(file: &[u8], rows: &[(pe_sim::ComponentId, Vec<u8>)]) -> Vec<u8> {
+    let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("four bytes"));
+    // The magic, the format, how many objects there are, and the first one's parent.
+    let count = crate::content::MAGIC.len() + 2 + 8 + 4;
+    let (n, mut end) = (u32_at(count), count + 4);
+    let mut all = rows.to_vec();
+    for _ in 0..n {
+        let id = u128::from_le_bytes(file[end..end + 16].try_into().expect("an id"));
+        let len = u32_at(end + 16) as usize;
+        all.push((pe_sim::ComponentId(id), file[end + 24..end + 24 + len].to_vec()));
+        end += 24 + len;
+    }
+    all.sort_by_key(|r| r.0);
+    let mut out = file[..count].to_vec();
+    out.extend((all.len() as u32).to_le_bytes());
+    for (id, bytes) in &all {
+        out.extend(id.0.to_le_bytes());
+        out.extend((bytes.len() as u64).to_le_bytes());
+        out.extend(bytes);
+    }
+    out.extend(&file[end..]);
+    out
+}
+
 /// Lowers the record ceiling (6.6, `tree::MAX_RECORD_BYTES`) for edits applied on this thread, so a test reaches it
 /// without 256 MiB of state. Each test runs on its own thread, so it leaks into no other.
 pub fn set_record_limit(bytes: usize) {
@@ -375,15 +412,6 @@ pub fn link_desc() -> pe_sim::ComponentDesc {
 /// `w` with [`link_desc`] registered.
 pub fn register_links(w: &mut World) {
     w.store.register(link_desc()).expect("registered");
-}
-
-/// `w` with the components of a look registered: `Renderer`, `Material` and `Standard`.
-pub fn register_looks(w: &mut World) {
-    use crate::components::{Material, Renderer, Standard};
-    use pe_sim::Component;
-    for d in [Renderer::desc(), Material::desc(), Standard::desc()] {
-        w.store.register_engine(d).expect("registered");
-    }
 }
 
 /// Marks `asset`'s current version local (logic.md 7.5), as if it had been committed so.
@@ -433,7 +461,7 @@ fn place(x: f64, y: f64, z: f64) -> crate::edit::Row {
 }
 
 fn shape(kind: u32, size: [f32; 3]) -> crate::edit::Row {
-    row(crate::components::Shape { kind, size, density: 300.0, ..Default::default() })
+    row(crate::components::Collider { kind, size, ..Default::default() })
 }
 
 fn folder() -> crate::edit::Row {

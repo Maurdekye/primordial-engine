@@ -191,7 +191,7 @@ fn a_member_arrives_on_the_court_wades_the_pond_and_climbs_the_terraces() {
 /// against the bulk-message cap (transport.md `L_bulk`, 64 MiB).
 #[test]
 fn every_piece_builds_an_absent_blob_is_local_and_the_join_transfer_is_small() {
-    use pe_world::components::{BlobRef, Shape};
+    use pe_world::components::{BlobRef, Collider};
     use pe_world::preset::find;
     let world = home();
     let me: MemberKey = keys().key(0);
@@ -219,9 +219,9 @@ fn every_piece_builds_an_absent_blob_is_local_and_the_join_transfer_is_small() {
     let mut lacking = world.clone();
     let bench = find(&lacking, "bench_court_N").expect("a bench");
     let part = lacking.store().children(bench).next().expect("its part");
-    let shape = *lacking.store().get::<Shape>(part).expect("its shape");
+    let shape = *lacking.store().get::<Collider>(part).expect("its shape");
     let missing = BlobRef::of(b"bytes no machine stored");
-    lacking.insert(part, Shape { mesh: missing, ..shape }).expect("the shape names a blob this machine lacks");
+    lacking.insert(part, Collider { mesh: missing, ..shape }).expect("the shape names a blob this machine lacks");
     let r = replica(lacking);
     assert_eq!(r.faults(), 0, "an absent blob is not a fault");
     assert_eq!(r.absent_blobs().count, 1, "counted apart, for the one bench");

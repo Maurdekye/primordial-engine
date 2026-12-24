@@ -19,7 +19,7 @@ use pe_seams::{
     ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntrySource, Frame, Hash, HostTime, LeafKey, LineId, ObjectId,
     Pos, Replica, RootError, SignedEntry,
 };
-use pe_world::components::{Body, body_kind};
+use pe_world::components::{RigidBody, body_kind};
 use pe_world::edit::{Actor, Op, Target, Transaction};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::{BlobStore, Input, World, perm};
@@ -245,7 +245,7 @@ fn pushes(world: &World, to: u64) -> Source {
 /// [`pushes`], holding back the push stamped at `held` (a multiple of 6): it arrives late, when the test adds it.
 fn pushes_holding(world: &World, to: u64, held: Option<u64>) -> (Source, Option<SignedEntry>) {
     let balls: Vec<ObjectId> =
-        world.store().iter::<Body>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
+        world.store().iter::<RigidBody>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
     let keys = keys();
     let mut builders: Vec<EntryBuilder> = (0..4).map(|i| EntryBuilder::on_line(&keys, i, LINE)).collect();
     let mut s = Source::default();
@@ -335,7 +335,7 @@ fn measure_one_copy_by_world_size() {
         let mut world = m1_session(&session, BlobStore::default()).expect("the pit");
         // The preset clamps at 500: the rest fall from a grid above the pit, awake.
         for i in 0..n.saturating_sub(pe_world::preset::MAX_BALLS) {
-            use pe_world::components::{Shape, shape_kind};
+            use pe_world::components::{Collider, shape_kind};
             let id = ObjectId::from_u128(0x7000_0000 + i as u128);
             let (x, z, y) =
                 ((i % 100) as f64 * 0.3 - 15.0, ((i / 100) % 100) as f64 * 0.3 - 15.0, 4.0 + (i / 10_000) as f64);
@@ -346,8 +346,16 @@ fn measure_one_copy_by_world_size() {
                     pe_sim::Transform::at(Pos::ORIGIN.checked_add(pe_seams::Offset([x, y, z])).expect("in range")),
                 )
                 .expect("its transform");
-            world.insert(id, Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() }).expect("a body");
-            let shape = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+            world
+                .insert(id, RigidBody { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..RigidBody::STATIC_DEFAULT })
+                .expect("a body");
+            let shape = Collider {
+                kind: shape_kind::SPHERE,
+                density: 800.0,
+                own_density: 1,
+                size: [0.1, 0.0, 0.0],
+                ..Collider::default()
+            };
             world.insert(id, shape).expect("a shape");
         }
         let mut s = Source::default();
@@ -1827,7 +1835,7 @@ fn a_swapped_in_entry_that_then_goes_seeds_its_touches() {
 /// A static box created at `at` far from the pit, by member 0 on a chain started again (its first chain carries the
 /// pit's pushes).
 fn static_box(at: u64) -> SignedEntry {
-    use pe_world::components::{Shape, shape_kind};
+    use pe_world::components::{Collider, shape_kind};
     use pe_world::edit::{Actor, Op, Row, Target, Transaction};
     fn row<T: pe_sim::Component>(v: T) -> Row {
         Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(&v).to_vec() }
@@ -1835,8 +1843,14 @@ fn static_box(at: u64) -> SignedEntry {
     let keys = keys();
     let rows = vec![
         row(pe_sim::Transform::at(Pos::ORIGIN.checked_add(pe_seams::Offset([5.0, 1.0, 5.0])).expect("in range"))),
-        row(Body { kind: body_kind::STATIC, friction: 0.6, ..Body::default() }),
-        row(Shape { kind: shape_kind::BOX, density: 500.0, size: [0.2, 0.2, 0.2], ..Shape::default() }),
+        row(RigidBody { kind: body_kind::STATIC, friction: 0.6, ..RigidBody::STATIC_DEFAULT }),
+        row(Collider {
+            kind: shape_kind::BOX,
+            density: 500.0,
+            own_density: 1,
+            size: [0.2, 0.2, 0.2],
+            ..Collider::default()
+        }),
     ];
     let ops = vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }];
     let tx =
@@ -1994,7 +2008,7 @@ fn a_dropped_job_s_refusal_is_still_counted() {
 /// min(0.05, 0.125 r) = 0.0375 m each) overlap by 0.025 m. Each rests alone, its own group. A's push along +z, stamped
 /// at `held`, is held back.
 fn near_miss_pit(masked: bool, held: u64) -> (ReplicaImpl<PeWorld>, Source, SignedEntry, [ObjectId; 2]) {
-    use pe_world::components::{Shape, shape_kind};
+    use pe_world::components::{Collider, shape_kind};
     let keys = keys();
     let session = Session {
         seed: 11,
@@ -2008,13 +2022,19 @@ fn near_miss_pit(masked: bool, held: u64) -> (ReplicaImpl<PeWorld>, Source, Sign
     };
     let mut world = m1_session(&session, BlobStore::default()).expect("the pit");
     let mut balls: Vec<ObjectId> =
-        world.store().iter::<Body>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
+        world.store().iter::<RigidBody>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
     balls.sort();
     let [a, b] = balls[..] else { panic!("two balls: {balls:?}") };
     for (id, x, z) in [(a, 0.0, -0.8), (b, 0.65, 0.0)] {
         // The pit's balls are its root's children, placed in its frame (the root sits at the origin).
         world.insert(id, pe_sim::Transform::local([x, 0.5, z])).expect("a transform");
-        let shape = Shape { kind: shape_kind::SPHERE, density: 1.0, size: [0.3, 0.0, 0.0], ..Shape::default() };
+        let shape = Collider {
+            kind: shape_kind::SPHERE,
+            density: 1.0,
+            own_density: 1,
+            size: [0.3, 0.0, 0.0],
+            ..Collider::default()
+        };
         world.insert(id, shape).expect("a shape");
     }
     let push = Input::Push { object: a, impulse: [0.0, 0.0, 0.2], at: None };
@@ -4582,7 +4602,7 @@ struct Lane {
 }
 
 fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedEntry, Vec<ObjectId>) {
-    use pe_world::components::{Shape, shape_kind};
+    use pe_world::components::{Collider, shape_kind};
     use pe_world::edit::{Actor, Op, Target, Transaction};
     let keys = keys();
     let session = Session {
@@ -4597,14 +4617,32 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
     };
     let mut world = m1_session(&session, BlobStore::default()).expect("the pit");
     let mut balls: Vec<ObjectId> =
-        world.store().iter::<Body>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
+        world.store().iter::<RigidBody>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
     balls.sort();
     assert_eq!(balls.len(), lane.balls.len());
     for (&id, &[x, z]) in balls.iter().zip(&lane.balls) {
         let (y, shape) = if lane.boxes {
-            (0.08, Shape { kind: shape_kind::BOX, density: 10.0, size: [0.08; 3], ..Shape::default() })
+            (
+                0.08,
+                Collider {
+                    kind: shape_kind::BOX,
+                    density: 10.0,
+                    own_density: 1,
+                    size: [0.08; 3],
+                    ..Collider::default()
+                },
+            )
         } else {
-            (0.5, Shape { kind: shape_kind::SPHERE, density: 1.0, size: [0.1, 0.0, 0.0], ..Shape::default() })
+            (
+                0.5,
+                Collider {
+                    kind: shape_kind::SPHERE,
+                    density: 1.0,
+                    own_density: 1,
+                    size: [0.1, 0.0, 0.0],
+                    ..Collider::default()
+                },
+            )
         };
         world.insert(id, pe_sim::Transform::local([x, y, z])).expect("a transform");
         world.insert(id, shape).expect("a shape");
@@ -4633,18 +4671,18 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
         s.add(b.sign(e));
     }
     if let Some((guard, f, moved)) = lane.guarded_move {
-        use pe_world::components::Appearance;
+        use pe_world::components::Standard;
         use pe_world::edit::{Precondition, Row};
-        let read = world.store().get::<Appearance>(balls[guard]).copied();
+        let read = world.store().get::<Standard>(balls[guard]).copied();
         let read = read.unwrap_or_else(|| {
-            world.insert(balls[guard], Appearance::default()).expect("an appearance");
-            Appearance::default()
+            world.insert(balls[guard], Standard::default()).expect("an appearance");
+            Standard::default()
         });
         let mut to = *world.store().get::<pe_sim::Transform>(balls[moved]).expect("the moved ball's transform");
         to.pos[0] += 0.05;
         let preconditions = vec![Precondition::Content {
             id: balls[guard],
-            component: <Appearance as pe_sim::Component>::ID,
+            component: <Standard as pe_sim::Component>::ID,
             instance: 0,
             hash: pe_world::edit::content_hash(bytemuck::bytes_of(&read)),
         }];
@@ -4758,11 +4796,11 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
         s.add(EntryBuilder::on_line(&keys, 3, LINE).next(Class::Edit, Frame(104), Bytes::from(attest.encode())));
         late
     } else if lane.late_paint {
-        use pe_world::components::Appearance;
+        use pe_world::components::Standard;
         use pe_world::edit::Row;
-        let paint = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Appearance::default() };
+        let paint = Standard { color: [1.0, 0.0, 0.0, 1.0], ..Standard::default() };
         let row = Row {
-            component: <Appearance as pe_sim::Component>::ID,
+            component: <Standard as pe_sim::Component>::ID,
             instance: 0,
             bytes: bytemuck::bytes_of(&paint).to_vec(),
         };
@@ -5364,7 +5402,7 @@ fn a_changed_entry_joins_what_the_replaced_history_s_record_touched() {
 
 /// A box the late entry creates, by member 0 on a chain of its own: static or dynamic.
 fn made_box(at: u64, kind: u32) -> SignedEntry {
-    use pe_world::components::{Shape, shape_kind};
+    use pe_world::components::{Collider, shape_kind};
     use pe_world::edit::{Actor, Op, Row, Target, Transaction};
     fn row<T: pe_sim::Component>(v: T) -> Row {
         Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(&v).to_vec() }
@@ -5372,8 +5410,14 @@ fn made_box(at: u64, kind: u32) -> SignedEntry {
     let keys = keys();
     let rows = vec![
         row(pe_sim::Transform::at(Pos::ORIGIN.checked_add(pe_seams::Offset([5.0, 1.0, 5.0])).expect("in range"))),
-        row(Body { kind, friction: 0.6, ..Body::default() }),
-        row(Shape { kind: shape_kind::BOX, density: 500.0, size: [0.2, 0.2, 0.2], ..Shape::default() }),
+        row(RigidBody { kind, friction: 0.6, ..RigidBody::STATIC_DEFAULT }),
+        row(Collider {
+            kind: shape_kind::BOX,
+            density: 500.0,
+            own_density: 1,
+            size: [0.2, 0.2, 0.2],
+            ..Collider::default()
+        }),
     ];
     let ops = vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }];
     let tx =
@@ -6242,15 +6286,21 @@ fn plane_pit(
         world.create(id, None, pe_seams::MemberKey::LOGIC, pe_world::GENESIS).expect("a platform");
         let at = [feet[0], feet[1] + 0.1, feet[2]];
         world.insert(id, pe_sim::Transform::local(at)).expect("its place");
-        let body =
-            Body { kind: body_kind::DYNAMIC, friction: 0.8, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+        let body = RigidBody {
+            kind: body_kind::DYNAMIC,
+            friction: 0.8,
+            gravity_scale: 1.0,
+            may_sleep: 1,
+            ..RigidBody::STATIC_DEFAULT
+        };
         world.insert(id, body).expect("its body");
-        let shape = pe_world::components::Shape {
+        let shape = pe_world::components::Collider {
             kind: pe_world::components::shape_kind::BOX,
             // Heavy enough to stand on (pe-physics' `heavy_mass`, 40 kg): 144 kg.
             density: 500.0,
+            own_density: 1,
             size: [0.6, 0.1, 0.6],
-            ..pe_world::components::Shape::default()
+            ..pe_world::components::Collider::default()
         };
         world.insert(id, shape).expect("its shape");
     }
@@ -6272,20 +6322,21 @@ fn plane_pit(
         world
             .insert(id, pe_sim::Transform::at(Pos::ORIGIN.checked_add(pe_seams::Offset(at)).unwrap()))
             .expect("a place");
-        let body = Body {
+        let body = RigidBody {
             kind: body_kind::DYNAMIC,
             friction: 0.6,
             gravity_scale,
             may_sleep: 1,
             grabbable: 1,
-            ..Body::default()
+            ..RigidBody::STATIC_DEFAULT
         };
         world.insert(id, body).expect("a body");
-        let shape = pe_world::components::Shape {
+        let shape = pe_world::components::Collider {
             kind: pe_world::components::shape_kind::BOX,
             density: 10.0,
+            own_density: 1,
             size: [0.2; 3],
-            ..pe_world::components::Shape::default()
+            ..pe_world::components::Collider::default()
         };
         world.insert(id, shape).expect("a shape");
         boxes.push(id);
@@ -6777,13 +6828,13 @@ fn unaffected_players_walking_with_their_hands_moving_stay_parked() {
 /// job stays masked through P0).
 #[test]
 fn a_failing_edit_sends_a_parked_player_s_end_frame_writes_whole() {
-    use pe_world::components::Appearance;
+    use pe_world::components::Standard;
     use pe_world::edit::{Actor, Op, Row, Target, Transaction};
     let run = |masked: bool| {
         let (live, mut s, late, boxes) = plane_pit(masked, &[0, 3], None, None, &[0, 3], None);
-        let paint = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Appearance::default() };
+        let paint = Standard { color: [1.0, 0.0, 0.0, 1.0], ..Standard::default() };
         let row = Row {
-            component: <Appearance as pe_sim::Component>::ID,
+            component: <Standard as pe_sim::Component>::ID,
             instance: 0,
             bytes: bytemuck::bytes_of(&paint).to_vec(),
         };
@@ -6838,14 +6889,14 @@ fn a_failing_edit_sends_a_parked_player_s_end_frame_writes_whole() {
 /// Every root equals the whole run's.
 #[test]
 fn a_failing_entry_writing_a_parked_player_s_hand_joins_the_player() {
-    use pe_world::components::Appearance;
+    use pe_world::components::Standard;
     use pe_world::edit::{Actor, Op, Row, Target, Transaction};
     let run = |masked: bool| {
         let (live, mut s, late, _) = plane_pit(masked, &[3], None, None, &[3], None);
         let hand = PLANE_HAND.with(|h| h.get()).expect("member 3's hand");
-        let paint = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Appearance::default() };
+        let paint = Standard { color: [1.0, 0.0, 0.0, 1.0], ..Standard::default() };
         let row = Row {
-            component: <Appearance as pe_sim::Component>::ID,
+            component: <Standard as pe_sim::Component>::ID,
             instance: 0,
             bytes: bytemuck::bytes_of(&paint).to_vec(),
         };
@@ -6899,7 +6950,7 @@ fn a_failing_entry_writing_a_parked_player_s_hand_joins_the_player() {
 /// from the copy or from the log gives the same leaf.
 #[test]
 fn an_exempt_create_and_delete_under_a_parked_body_follow_the_log() {
-    use pe_world::components::Appearance;
+    use pe_world::components::Standard;
     use pe_world::edit::{Actor, Op, Row, Target, Transaction};
     let edit = |b: &EntryBuilder, f: u64, n: u32, ops: Vec<Op>| {
         let tx = Transaction {
@@ -6927,9 +6978,9 @@ fn an_exempt_create_and_delete_under_a_parked_body_follow_the_log() {
                 bytes: bytemuck::bytes_of(&pe_sim::Transform::local([0.0, 0.1, 0.0])).to_vec(),
             },
             Row {
-                component: <Appearance as pe_sim::Component>::ID,
+                component: <Standard as pe_sim::Component>::ID,
                 instance: 0,
-                bytes: bytemuck::bytes_of(&Appearance::default()).to_vec(),
+                bytes: bytemuck::bytes_of(&Standard::default()).to_vec(),
             },
         ];
         let create = edit(&b, 110, 5, vec![Op::Create { new: 0, parent: Target::Existing(hand), index: None, rows }]);

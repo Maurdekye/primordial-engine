@@ -12,7 +12,7 @@ use pe_seams::{
     DomainId, EntrySource, Frame, Hash, HostTime, MemberKey, ObjectId, Offset, Pos, Replica, SignedEntry, SimRate,
 };
 use pe_sim::Transform;
-use pe_world::components::{Body, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
 use pe_world::{BlobStore, GENESIS, World};
 
 /// The system's allocator, counting what each thread asks for.
@@ -64,9 +64,10 @@ fn boxes(resting: usize) -> World {
         let id = ObjectId::from_u128(n as u128 + 1);
         w.create(id, None, MemberKey([1; 32]), GENESIS).expect("an object");
         w.insert(id, Transform::at(Pos::ORIGIN.checked_add(Offset(at)).expect("in range"))).expect("its place");
-        let body = Body { kind, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+        let body = RigidBody { kind, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..RigidBody::STATIC_DEFAULT };
         w.insert(id, body).expect("its body");
-        let shape = Shape { kind: shape_kind::BOX, density: 500.0, size: half, ..Shape::default() };
+        let shape =
+            Collider { kind: shape_kind::BOX, density: 500.0, own_density: 1, size: half, ..Collider::default() };
         w.insert(id, shape).expect("its shape");
     };
     put(0, [0.0, -0.5, 0.0], body_kind::STATIC, [40.0, 0.5, 40.0]);

@@ -27,8 +27,8 @@
 
 use pe_sim::Transform;
 
-use super::{colour, row};
-use crate::components::{Body, Shape, body_kind, shape_kind};
+use super::{part, row, thing, with};
+use crate::components::{Collider, RigidBody, shape_kind};
 use crate::content::Builder;
 use crate::edit::Row;
 
@@ -132,38 +132,34 @@ fn table_parts() -> Vec<([f64; 3], [f32; 3], f32)> {
     b
 }
 
-fn box_shape(half: [f32; 3], density: f32) -> Row {
-    row(Shape { kind: shape_kind::BOX, density, size: half, ..Shape::default() })
+/// A part of the table with a density of its own.
+fn table_part(half: [f32; 3], density: f32, rgb: [f32; 3]) -> [Row; 4] {
+    let [_, renderer, material, standard] = part(shape_kind::BOX, half, rgb);
+    let collider = Collider { kind: shape_kind::BOX, size: half, density, own_density: 1, ..Collider::default() };
+    [row(collider), renderer, material, standard]
 }
 
-fn table_body() -> Row {
-    row(Body {
-        kind: body_kind::DYNAMIC,
+fn table_body() -> RigidBody {
+    RigidBody {
         friction: 0.8,
         restitution: 0.75,
-        linear_damping: 0.1,
-        angular_damping: 0.3,
-        gravity_scale: 1.0,
-        may_sleep: 1,
-        grabbable: 1,
-        ..Body::default()
-    })
+        rolling_resistance: 0.0,
+        density: SLATE,
+        ..RigidBody::DYNAMIC_DEFAULT
+    }
 }
 
-fn ball_body() -> Row {
-    row(Body {
-        kind: body_kind::DYNAMIC,
+fn ball_body() -> RigidBody {
+    RigidBody {
         friction: 0.05,
         restitution: 0.93,
         linear_damping: 0.0,
         angular_damping: 0.05,
         rolling_resistance: 0.01,
-        gravity_scale: 1.0,
         bullet: 1,
-        may_sleep: 1,
-        grabbable: 1,
-        ..Body::default()
-    })
+        density: ball_density(),
+        ..RigidBody::DYNAMIC_DEFAULT
+    }
 }
 
 fn ball_density() -> f32 {
@@ -200,30 +196,20 @@ pub fn pool_table(b: &mut Builder, at: [f64; 3], extra: &[Row]) -> u32 {
     let bed_y = f64::from(BED_TOP - BED_HALF_H);
     let table = b.child(
         top,
-        &[
-            row(Transform::local([0.0, bed_y, 0.0])),
-            colour([0.05, 0.35, 0.15]),
-            table_body(),
-            box_shape([HALF_X, BED_HALF_H, HALF_Z], SLATE),
-        ],
+        &with(
+            vec![row(Transform::local([0.0, bed_y, 0.0]))],
+            thing(shape_kind::BOX, [HALF_X, BED_HALF_H, HALF_Z], [0.05, 0.35, 0.15], table_body()),
+        ),
         names::TABLE,
     );
     for (k, (c, half, density)) in table_parts().into_iter().enumerate() {
         let wood = if k < 6 { [0.05, 0.3, 0.12] } else { [0.3, 0.16, 0.07] };
-        b.child(table, &[row(Transform::local(c)), colour(wood), box_shape(half, density)], &format!("Part {}", k + 1));
+        let rows = with(vec![row(Transform::local(c))], table_part(half, density, wood));
+        b.child(table, &rows, &format!("Part {}", k + 1));
     }
     let ball = |n: Option<u32>| {
         let rgb = n.map_or([0.92, 0.9, 0.85], ball_colour);
-        vec![
-            colour(rgb),
-            ball_body(),
-            row(Shape {
-                kind: shape_kind::SPHERE,
-                density: ball_density(),
-                size: [BALL_R, 0.0, 0.0],
-                ..Shape::default()
-            }),
-        ]
+        thing(shape_kind::SPHERE, [BALL_R, 0.0, 0.0], rgb, ball_body())
     };
     let mut cue_ball = vec![row(Transform::local(cue_ball_position()))];
     cue_ball.extend(ball(None));
@@ -239,27 +225,21 @@ pub fn pool_table(b: &mut Builder, at: [f64; 3], extra: &[Row]) -> u32 {
     let cue_tf = Transform { rot: [0.0, 0.0, h, h], ..Transform::local(cue_at) };
     b.child(
         top,
-        &[
-            row(cue_tf),
-            colour([0.55, 0.38, 0.2]),
-            row(Body {
-                kind: body_kind::DYNAMIC,
-                friction: 0.4,
-                restitution: 0.5,
-                linear_damping: 0.1,
-                angular_damping: 0.3,
-                gravity_scale: 1.0,
-                may_sleep: 1,
-                grabbable: 1,
-                ..Body::default()
-            }),
-            row(Shape {
-                kind: shape_kind::CAPSULE,
-                density: CUE_DENSITY,
-                size: [CUE_R, CUE_HALF, 0.0],
-                ..Shape::default()
-            }),
-        ],
+        &with(
+            vec![row(cue_tf)],
+            thing(
+                shape_kind::CAPSULE,
+                [CUE_R, CUE_HALF, 0.0],
+                [0.55, 0.38, 0.2],
+                RigidBody {
+                    friction: 0.4,
+                    restitution: 0.5,
+                    rolling_resistance: 0.0,
+                    density: CUE_DENSITY,
+                    ..RigidBody::DYNAMIC_DEFAULT
+                },
+            ),
+        ),
         names::CUE,
     );
     top

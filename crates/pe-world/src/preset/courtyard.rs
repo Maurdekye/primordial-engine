@@ -8,7 +8,7 @@
 //!
 //! **One `Courtyard` object** (top-level, at the origin, no body) holds the pieces, so My Domain lists and maps the
 //! courtyard as one thing; beside it, the [`super::ARRIVAL`] marker. **One object per piece** under it, named as in the model, at the model's place and turn, with one child per part, named after
-//! its material (`paving`, `wall`, `coping` ...): the part's `Shape` (a mesh, its blob) and `Appearance` (the material's
+//! its material (`paving`, `wall`, `coping` ...): the part's `Collider` and `Renderer` (a mesh, its blob) and `Standard` (the material's
 //! flat colour). A piece whose parts all collide carries a static `Body`, so its parts are one compound collider. The
 //! pond is the one that doesn't: its water surface is drawn and never collides (no `Body` above it), and its basin's
 //! walls and floor, which the model lacks and the converter adds (@coordinator-opus with @fable-reviewer), each carry
@@ -17,7 +17,9 @@
 use pe_sim::Transform;
 
 use super::row;
-use crate::components::{Appearance, BlobRef, Body, Shape, Sound, shape_kind, sound_flags, sound_gen, sound_kind};
+use crate::components::{
+    BlobRef, Collider, Material, Renderer, RigidBody, Sound, Standard, shape_kind, sound_flags, sound_gen, sound_kind,
+};
 use crate::content::{Builder, Content};
 
 // Generated (scripts/home_glb.py): laid out by the converter, not rustfmt.
@@ -100,8 +102,8 @@ fn levels() -> &'static std::collections::BTreeMap<[u8; 32], f64> {
 /// Whether an object with these rows is one of the courtyard's pieces that [`court_y`] reads.
 pub fn is_piece(rows: &[(pe_sim::ComponentId, Vec<u8>)]) -> bool {
     use pe_sim::Component;
-    let row = rows.iter().find(|r| r.0 == Shape::ID);
-    let shape = row.and_then(|r| bytemuck::try_pod_read_unaligned::<Shape>(&r.1).ok());
+    let row = rows.iter().find(|r| r.0 == Collider::ID);
+    let shape = row.and_then(|r| bytemuck::try_pod_read_unaligned::<Collider>(&r.1).ok());
     shape.is_some_and(|s| s.kind == shape_kind::MESH && levels().contains_key(&s.mesh.hash))
 }
 
@@ -184,8 +186,8 @@ fn survey(content: &Content) -> Option<(f64, f64)> {
         }
     }
     let found = content.items.iter().enumerate().filter_map(|(i, it)| {
-        let (_, b) = it.rows.iter().find(|(c, _)| *c == Shape::ID)?;
-        let s = bytemuck::try_pod_read_unaligned::<Shape>(b).ok().filter(|s| s.kind == shape_kind::MESH)?;
+        let (_, b) = it.rows.iter().find(|(c, _)| *c == Renderer::ID)?;
+        let s = bytemuck::try_pod_read_unaligned::<Renderer>(b).ok()?;
         let at = store.world_transform(id(i))?.pos;
         Some((s.mesh.hash, (at - pe_core::Pos::ORIGIN).0[1]))
     });
@@ -198,8 +200,7 @@ impl crate::World {
     pub fn court_y(&self) -> Option<f64> {
         let found = self
             .store
-            .iter::<Shape>()
-            .filter(|(_, s)| s.kind == shape_kind::MESH)
+            .iter::<Renderer>()
             .filter_map(|(id, s)| Some((s.mesh.hash, (self.store.world_transform(id)?.pos - self.origin).0[1])));
         court_of(found).map(|(court, _)| court)
     }
@@ -239,7 +240,7 @@ pub fn dawn_sound() -> Sound {
 }
 
 /// The home's ambience as content: one top-level object named [`AMBIENCE`] at the court's centre on its floor, `(0,
-/// court_y, 0)` from the origin, holding [`dawn_sound`]. It draws nothing (no `Shape`, no `Appearance`: invisible by
+/// court_y, 0)` from the origin, holding [`dawn_sound`]. It draws nothing (no `Renderer`: invisible by
 /// default, the user's ruling 2026-12-03) and is found through the inspector. A new courtyard brings it; pe-app's
 /// home adds it, once, to a home it lowers (an older one has no ambience), at that home's court.
 pub fn dawn_ambience(court_y: f64) -> Content {
@@ -305,20 +306,21 @@ fn add_pieces(b: &mut Builder, keep: impl Fn(&Piece) -> bool, dy: f64) {
         let solid = parts.iter().all(|p| p.collides);
         let mut rows = vec![row(Transform::local(up(piece.at.map(f64::from))).with_rot(piece.rot))];
         if solid {
-            rows.push(row(Body::STATIC_DEFAULT));
+            rows.push(row(RigidBody::STATIC_DEFAULT));
         }
         let top = b.child(root, &rows, piece.name);
         for part in parts {
             let mesh = b.blob(part.blob);
-            let shape =
-                Shape { kind: shape_kind::MESH, density: 1.0, size: half_extents(part.blob), mesh, ..Shape::default() };
+            let size = half_extents(part.blob);
             let mut rows = vec![
                 row(Transform::local([0.0; 3])),
-                row(shape),
-                row(Appearance { base: part.colour, roughness: 0.9, ..Appearance::default() }),
+                row(Collider { kind: shape_kind::MESH, size, mesh, ..Collider::default() }),
+                row(Renderer { mesh, size, ..Renderer::default() }),
+                row(Material::default()),
+                row(Standard { color: part.colour, roughness: 0.9, ..Standard::default() }),
             ];
             if !solid && part.collides {
-                rows.push(row(Body::STATIC_DEFAULT));
+                rows.push(row(RigidBody::STATIC_DEFAULT));
             }
             b.child(top, &rows, part.material);
         }

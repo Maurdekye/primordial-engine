@@ -19,8 +19,8 @@ use pe_core::Offset;
 use pe_sim::Transform;
 
 use super::course::Create;
-use super::{colour, name, row, static_box};
-use crate::components::{BlobRef, Body, Light, Shape, body_kind, light_kind, shape_kind};
+use super::{name, row, static_box, thing, with};
+use crate::components::{BlobRef, Light, RigidBody, light_kind, shape_kind};
 use crate::edit::{Op, Row, Target};
 use crate::world::BlobStore;
 
@@ -227,18 +227,14 @@ pub fn seats(kind: Kind) -> Vec<[f64; 3]> {
     }
 }
 
-fn piece_body() -> Row {
-    row(Body {
-        kind: body_kind::DYNAMIC,
+fn piece_body(density: f32) -> RigidBody {
+    RigidBody {
         friction: TOWER_FRICTION,
         linear_damping: 0.05,
         angular_damping: 0.1,
-        rolling_resistance: 0.05,
-        gravity_scale: 1.0,
-        may_sleep: 1,
-        grabbable: 1,
-        ..Body::default()
-    })
+        density,
+        ..RigidBody::DYNAMIC_DEFAULT
+    }
 }
 
 /// The creates for one tower under `parent`: a plain frame named `label` at `at`, and each piece under it.
@@ -255,13 +251,8 @@ fn tower(
 ) {
     let frame = create(ops, parent, vec![row(Transform::local(at)), name(blobs, used, label)]);
     for p in pieces(kind) {
-        let shape = Shape { kind: shape_kind::BOX, density: p.density, size: p.half, ..Shape::default() };
-        let rows = vec![
-            row(Transform::local(p.at)),
-            colour(if p.dark { kind.rgb().map(|c| c * DARK) } else { kind.rgb() }),
-            piece_body(),
-            row(shape),
-        ];
+        let rgb = if p.dark { kind.rgb().map(|c| c * DARK) } else { kind.rgb() };
+        let rows = with(vec![row(Transform::local(p.at))], thing(shape_kind::BOX, p.half, rgb, piece_body(p.density)));
         create(ops, Target::New(frame), rows);
     }
 }
@@ -284,8 +275,8 @@ pub(super) fn ops(
     create: &mut Create<'_>,
 ) {
     let (origin, parked) = origin_parked;
-    let mut rows = vec![row(Transform::local(LOBBY_AT)), name(blobs, used, names::LOBBY), colour([0.40, 0.42, 0.45])];
-    rows.extend(static_box(LOBBY_HALF));
+    let mut rows = vec![row(Transform::local(LOBBY_AT)), name(blobs, used, names::LOBBY)];
+    rows.extend(static_box(LOBBY_HALF, [0.40, 0.42, 0.45]));
     let lobby = create(ops, root, rows);
     create(
         ops,
@@ -298,19 +289,17 @@ pub(super) fn ops(
     );
     // The start button: a grey pedestal with a red cap on top. Positions under the lobby are relative to its centre.
     let rel = |p: [f64; 3]| [p[0] - LOBBY_AT[0], p[1] - LOBBY_AT[1], p[2] - LOBBY_AT[2]];
-    let mut rows =
-        vec![row(Transform::local(rel(START_AT))), name(blobs, used, names::START), colour([0.3, 0.3, 0.32])];
-    rows.extend(static_box([0.3, 0.5, 0.3]));
+    let mut rows = vec![row(Transform::local(rel(START_AT))), name(blobs, used, names::START)];
+    rows.extend(static_box([0.3, 0.5, 0.3], [0.3, 0.3, 0.32]));
     let start = create(ops, Target::New(lobby), rows);
-    let mut rows =
-        vec![row(Transform::local([0.0, 0.55, 0.0])), name(blobs, used, names::START_CAP), colour([0.85, 0.12, 0.1])];
-    rows.extend(static_box([0.25, 0.05, 0.25]));
+    let mut rows = vec![row(Transform::local([0.0, 0.55, 0.0])), name(blobs, used, names::START_CAP)];
+    rows.extend(static_box([0.25, 0.05, 0.25], [0.85, 0.12, 0.1]));
     create(ops, Target::New(start), rows);
     for (kind, x) in Kind::ALL.into_iter().zip(PEDESTAL_X) {
         let at = rel([x, f64::from(PEDESTAL_HALF[1]), PEDESTAL_Z]);
         let label = format!("{}{}", names::PEDESTAL_PREFIX, kind.name());
-        let mut rows = vec![row(Transform::local(at)), name(blobs, used, &label), colour(kind.rgb())];
-        rows.extend(static_box(PEDESTAL_HALF));
+        let mut rows = vec![row(Transform::local(at)), name(blobs, used, &label)];
+        rows.extend(static_box(PEDESTAL_HALF, kind.rgb()));
         let p = create(ops, Target::New(lobby), rows);
         // Unlit until the picker lights the chosen tower's lamp.
         create(
@@ -324,8 +313,8 @@ pub(super) fn ops(
         );
     }
     // The arena: the base with the tower on it and the result lamp over it, the arena lamp, the deck and its cannon.
-    let mut rows = vec![row(Transform::local(BASE_AT)), name(blobs, used, names::BASE), colour([0.30, 0.30, 0.34])];
-    rows.extend(static_box(BASE_HALF));
+    let mut rows = vec![row(Transform::local(BASE_AT)), name(blobs, used, names::BASE)];
+    rows.extend(static_box(BASE_HALF, [0.30, 0.30, 0.34]));
     let base = create(ops, root, rows);
     let base_top = f64::from(BASE_HALF[1]);
     if let Some(kind) = standing {
@@ -349,40 +338,35 @@ pub(super) fn ops(
             lamp(150.0, 24.0, [1.0, 0.95, 0.85]),
         ],
     );
-    let mut rows = vec![row(Transform::local(DECK_AT)), name(blobs, used, names::DECK), colour([0.35, 0.32, 0.30])];
-    rows.extend(static_box(DECK_HALF));
+    let mut rows = vec![row(Transform::local(DECK_AT)), name(blobs, used, names::DECK)];
+    rows.extend(static_box(DECK_HALF, [0.35, 0.32, 0.30]));
     let deck = create(ops, root, rows);
     // The cannon: a dark block at the deck's front edge, scenery only (v1 aims where its player looks).
     let mut rows = vec![
         row(Transform::local([0.0, f64::from(DECK_HALF[1]) + 0.3, f64::from(DECK_HALF[2]) - 0.4])),
         name(blobs, used, names::CANNON),
-        colour([0.12, 0.12, 0.13]),
     ];
-    rows.extend(static_box([0.3, 0.3, 0.4]));
+    rows.extend(static_box([0.3, 0.3, 0.4], [0.12, 0.12, 0.13]));
     create(ops, Target::New(deck), rows);
     // The template folder: the three towers side by side, then the cannonball, each at rest on nothing (inert).
     let folder = create(ops, Target::Root, vec![row(Transform::at(parked)), name(blobs, used, names::TEMPLATES)]);
     for (i, kind) in Kind::ALL.into_iter().enumerate() {
         tower(kind, kind.name(), [3.0 * i as f64, 0.0, 0.0], Target::New(folder), blobs, used, ops, create);
     }
-    let ball = Body {
-        kind: body_kind::DYNAMIC,
+    let ball = RigidBody {
         friction: 0.4,
         restitution: 0.1,
+        linear_damping: 0.0,
         angular_damping: 0.05,
-        gravity_scale: 1.0,
+        rolling_resistance: 0.0,
         bullet: 1,
-        may_sleep: 1,
-        grabbable: 1,
-        ..Body::default()
+        density: IRON,
+        ..RigidBody::DYNAMIC_DEFAULT
     };
-    let rows = vec![
-        row(Transform::local([9.0, f64::from(BALL_R), 0.0])),
-        name(blobs, used, names::CANNONBALL),
-        colour([0.1, 0.1, 0.11]),
-        row(ball),
-        row(Shape { kind: shape_kind::SPHERE, density: IRON, size: [BALL_R, 0.0, 0.0], ..Shape::default() }),
-    ];
+    let rows = with(
+        vec![row(Transform::local([9.0, f64::from(BALL_R), 0.0])), name(blobs, used, names::CANNONBALL)],
+        thing(shape_kind::SPHERE, [BALL_R, 0.0, 0.0], [0.1, 0.1, 0.11], ball),
+    );
     create(ops, Target::New(folder), rows);
     let limits = crate::components::Limits { max_shapes: crate::edit::MAX_SHAPES as u32 };
     let access = crate::components::Access::default();

@@ -300,6 +300,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3c1a368f70d6cf7302d78f8f7093da241fb8e8807c05cc9e51a125895a6d5b"
 
 [[package]]
+name = "bevy_mikktspace"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bff34eb29ff4b8a8688bc7299f14fb6b597461ca80fec03ed7d22939ab33e48f"
+
+[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2541,6 +2547,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "pe-core",
+ "pe-mesh",
  "pe-sdk",
  "pe-seams",
  "pe-sim",
@@ -2570,6 +2577,7 @@ dependencies = [
  "pe-log",
  "pe-logic",
  "pe-mcp",
+ "pe-mesh",
  "pe-net",
  "pe-net-crypto",
  "pe-physics",
@@ -2618,7 +2626,9 @@ dependencies = [
 name = "pe-import"
 version = "0.0.0"
 dependencies = [
+ "bevy_mikktspace",
  "parry3d",
+ "pe-mesh",
  "pe-physics",
 ]
 
@@ -2633,6 +2643,7 @@ dependencies = [
 name = "pe-logic"
 version = "0.1.0"
 dependencies = [
+ "jobserver",
  "pe-core",
  "pe-sdk",
  "pe-seams",
@@ -2663,6 +2674,10 @@ dependencies = [
  "tokio-util",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "pe-mesh"
+version = "0.0.0"
 
 [[package]]
 name = "pe-net"
@@ -2715,6 +2730,7 @@ dependencies = [
  "glam",
  "pe-anim",
  "pe-core",
+ "pe-mesh",
  "pe-seams",
  "png 0.17.16",
  "pollster",

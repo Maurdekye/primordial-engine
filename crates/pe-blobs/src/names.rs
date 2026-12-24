@@ -113,7 +113,7 @@ mod tests {
     use crate::refs::of_snapshot;
     use pe_core::{EntryRef, Frame, Hash, MemberKey};
     use pe_seams::Version;
-    use pe_world::components::{Appearance, File};
+    use pe_world::components::{File, Renderer};
     use pe_world::{BlobStore, World};
 
     /// From 0 on: the id 0 is no object's.
@@ -125,11 +125,11 @@ mod tests {
         BlobRef::of(&n.to_le_bytes())
     }
 
-    fn put(w: &mut World, n: u128, material: BlobRef, file: Option<BlobRef>) {
+    fn put(w: &mut World, n: u128, mesh: BlobRef, file: Option<BlobRef>) {
         if !w.store().exists(oid(n)) {
             w.create(oid(n), None, MemberKey::LOGIC, Version { entry: EntryRef(Hash([0; 32])), op: 0 }).expect("made");
         }
-        w.insert(oid(n), Appearance { material, ..Appearance::default() }).expect("its looks");
+        w.insert(oid(n), Renderer { mesh, ..Renderer::default() }).expect("its looks");
         if let Some(content) = file {
             w.insert(oid(n), File { content, ..File::default() }).expect("its file");
         }
@@ -152,10 +152,11 @@ mod tests {
         let mut states = vec![snap(&w)];
         for _ in 0..40 {
             for _ in 0..next(12) {
-                // Few names, so that many objects hold the same, and some none.
-                let material = if next(4) == 0 { BlobRef::NONE } else { named(next(9)) };
+                // Few names, so that many objects hold the same, and some none. A blob is one name as a mesh and another as
+                // a file.
+                let mesh = if next(4) == 0 { BlobRef::NONE } else { named(next(9)) };
                 let file = (next(3) == 0).then(|| named(next(9)));
-                put(&mut w, u128::from(next(60)), material, file);
+                put(&mut w, u128::from(next(60)), mesh, file);
             }
             states.push(snap(&w));
         }
