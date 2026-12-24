@@ -2948,8 +2948,11 @@ elsewhere.
   put on top of. A joiner asks a second after its `Admit` for a state of about that moment, so with three players and more this
   hit 8 of 52 cases on slow machines, and the joiner was "out of sync" for some seconds. So the state given lies at or below the
   horizon; while all from `at_least` on lies above it, the answer is `NotYet`, for two seconds from there at most (`WHOLE_WITHIN`).
-  After that somebody is silent, and the newest is given as before. Test:
-  `whoever_joins_gets_no_state_that_an_action_may_still_come_for`; in pe-app `a_third_player_joins_with_every_action_on_its_way`.
+  After that somebody is silent, and the newest is given as before.
+  **Whoever has shown nothing since they were let in doesn't count** (`EntrySource::horizon_but_joining`): a joiner holds the horizon at
+  its own `Admit` until it has a world, and would wait for itself [@design-reviewer].
+  Tests: `whoever_joins_gets_no_state_that_an_action_may_still_come_for`, `whoever_only_joins_does_not_hold_up_the_world_they_wait_for`
+  (pe-agree), `a_third_player_joins_with_every_action_on_its_way` and `a_second_player_joins_without_waiting_for_anybody` (pe-app).
 - **With `at_least`** (fix (a): a joiner's `Admit` stamp), no state below it is served. While the newest grid frame
   at or below the bound is under it, the answer is `HoldAt::NotYet { retry_after_frames }`.
   The same answer applies if both endpoints of the interval from `at_least` through the effective bound

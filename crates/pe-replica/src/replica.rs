@@ -914,6 +914,9 @@ impl EntrySource for SetSource<'_> {
     fn horizon(&self) -> Option<Frame> {
         self.0.horizon()
     }
+    fn horizon_but_joining(&self) -> Option<Frame> {
+        self.0.horizon_but_joining()
+    }
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.0.entries_spilled(frame)
     }
@@ -7571,8 +7574,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             None => return Err(HoldAt::Nothing),
         };
         // From the horizon on an action of somebody else's may still be on its way here. Whoever began with a state without
-        // it would lack it for good: a joiner has nothing from before its world to step it with.
-        let bound = match source.horizon().filter(|h| at_least.is_some() && *h < bound) {
+        // it would lack it for good: a joiner has nothing from before its world to step it with. Its own actions can't be missing,
+        // and until it has a world it holds the horizon itself.
+        let bound = match source.horizon_but_joining().filter(|h| at_least.is_some() && *h < bound) {
             None => bound,
             Some(h) if h.0 / every * every >= least.0 => h,
             Some(h) => {

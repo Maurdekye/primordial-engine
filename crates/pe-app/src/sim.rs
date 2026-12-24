@@ -14324,37 +14324,35 @@ pub(crate) mod tests {
         assert!(why.contains("no answer for 30 s"), "{why}");
     }
 
-    /// (@harness-eng's region cases) A third player joins two who play a fifth of a second apart, each acting in every frame. They are asked
-    /// for their world a second after the third was let in, for a state of about then, for which the other's last actions are still on
-    /// their way. The third gets one that has them all: it fetches no history, is never out of step, and is in as fast as ever. Red
-    /// before: it began without them, and reported itself out of sync with both.
-    #[test]
-    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
-    fn a_third_player_joins_with_every_action_on_its_way() {
+    /// (@harness-eng's region cases) Somebody joins `players - 1` others who play a fifth of a second apart, each acting in every frame.
+    /// The one who lets them in is asked for its world a second later, for a state of about then, for which a second one's last
+    /// actions are still on their way. The new one gets one that has them all: it fetches no history, is never out of step, and is
+    /// in within two seconds. Whether its donor said "not yet".
+    fn joins_with_every_action_on_its_way(players: usize) -> u64 {
         use pe_seams::test_util::TestKeys;
         let hz = u64::from(RATE.hz());
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
-        let keys = TestKeys::new(47, 3);
-        let ids = [keys.key(0), keys.key(1), keys.key(2)];
-        let [a, b, c] = ids;
+        let keys = TestKeys::new(47, players as u32);
+        let ids: Vec<MemberKey> = (0..players).map(|i| keys.key(i)).collect();
+        let new = players - 1;
         let line = pe_world::preset::m1_line();
         let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
         let hub = Hub::default();
-        for from in ids {
-            for to in ids.into_iter().filter(|to| *to != from) {
-                let far = from != c && to != c;
+        for &from in &ids {
+            for &to in ids.iter().filter(|to| **to != from) {
+                let far = from != ids[new] && to != ids[new];
                 hub.delay.lock().expect("the delays").insert((from, to), if far { 200_000_000 } else { 10_000_000 });
                 hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
             }
         }
-        let admit = pe_seams::Admit::new(c, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let admit = pe_seams::Admit::new(ids[new], crate::genesis::Role::Joiner.perms()).encode().to_vec();
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
         let plan = [(HostTime(5_000_000_000), admit)].into_iter().collect();
         let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
-        let mut members = vec![a, b];
+        let mut members = ids[..new].to_vec();
         members.sort();
         let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
-        let mut sims: Vec<Sim> = [0, 1].map(|i| set.founder(i, if i == 0 { hook.take() } else { None })).into();
+        let mut sims: Vec<Sim> = (0..new).map(|i| set.founder(i, if i == 0 { hook.take() } else { None })).collect();
         let (mut admitted, mut joined, end) = (0, None, 25 * hz);
         for f in 1..=end {
             let now = clock.host_time_of(Frame(f));
@@ -14362,27 +14360,45 @@ pub(crate) mod tests {
             for sim in &mut sims {
                 sim.tick(now).expect("ticked");
             }
-            if sims.len() == 3 {
-                if joined.is_none() && !sims[2].joining() {
+            if sims.len() == players {
+                if joined.is_none() && !sims[new].joining() {
                     joined = Some(f);
                 }
             } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
                 admitted = stamp.0;
-                sims.push(set.joiner(2, a, 0, stamp, now));
+                sims.push(set.joiner(new, ids[0], 0, stamp, now));
             }
         }
-        let st = sims[2].stats();
+        let (st, not_yets) = (sims[new].stats(), sims.iter().map(|s| s.stats().image_not_yets).sum());
         println!(
-            "let in at {admitted}, in at {joined:?} with a world of {:?}, {} fetches",
+            "{players} players: let in at {admitted}, in at {joined:?} with a world of {:?}, {} fetches, not yet {not_yets} times",
             st.join_image_at, st.history_fetches
         );
-        assert_eq!(sims[2].join_failed(), None);
-        assert!(joined.is_some_and(|f| f < admitted + 4 * hz), "in at {joined:?}, let in at {admitted}");
+        assert_eq!(sims[new].join_failed(), None);
+        assert!(st.join_image_at.is_some_and(|at| at.0 > admitted), "a world from after it was let in");
         assert_eq!((st.history_fetches, st.desync_episodes), (0, 0), "it began without an action");
+        assert!(joined.is_some_and(|f| f < admitted + 2 * hz), "in at {joined:?}, let in at {admitted}");
         let late =
             |p: &pe_seams::PairView| !matches!(p.state, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > end);
         let out: Vec<_> = sims.iter().flat_map(|s| s.agree.pair_states()).filter(late).collect();
         assert!(out.is_empty(), "not in step at the end: {out:?}");
+        not_yets
+    }
+
+    /// Two are there already. Red before: the third began without the second's last actions, and reported itself out of sync with
+    /// both.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+    fn a_third_player_joins_with_every_action_on_its_way() {
+        joins_with_every_action_on_its_way(3);
+    }
+
+    /// (@design-reviewer) With only the one who let them in there is nothing to wait for. Red if whoever joins counts: they hold the
+    /// horizon at their own admission, and wait two seconds for themselves.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_second_player_joins_without_waiting_for_anybody() {
+        assert_eq!(joins_with_every_action_on_its_way(2), 0, "it was told to ask again");
     }
 
     /// Hands that sweep until a time and then aren't tracked: their player does nothing more.
