@@ -2530,7 +2530,7 @@ impl MemberHook {
             self.adopt_game(peer, &members);
         }
         for peer in &back {
-            self.note_apart(*peer, true);
+            self.note_apart(*peer, true, &members);
         }
         for peer in late.into_iter().chain(back) {
             self.held.remove(&peer);
@@ -2552,8 +2552,10 @@ impl MemberHook {
     }
 
     /// `peer`'s game and this one don't link: one of the two turns the other down now, this one if `here`.
-    fn note_apart(&mut self, peer: MemberKey, here: bool) {
-        if self.up.is_empty() && self.joined_through.is_none() && !self.left {
+    fn note_apart(&mut self, peer: MemberKey, here: bool, members: &[MemberKey]) {
+        // Whoever leaves or quits is no member any more, and pe-net closes their link here without a `LinkDown`.
+        let linked = self.up.iter().chain(&self.joined_through).any(|k| members.contains(k));
+        if !linked && !self.left {
             let now = self.now;
             let a = self.apart.entry(peer).or_insert(Apart { since: now, last: now, here });
             (a.last, a.here) = (now, here);
@@ -2948,7 +2950,7 @@ impl NetHook for MemberHook {
                 && refusal.code == CloseCode::NotAdmitted
                 && agree.present().contains(peer)
             {
-                self.note_apart(*peer, false);
+                self.note_apart(*peer, false, &agree.present());
             }
             if !self.unanswered_again(&l) {
                 log_lifecycle_after(&l, self.left);
@@ -4382,7 +4384,7 @@ mod tests {
         assert!(!NetHook::apart(&hook));
         assert_eq!(round(&mut hook, &node), [apart_line(&[b.me], true)]);
         // A second one, turned down as B is: joining again wouldn't help.
-        hook.note_apart(a, true);
+        hook.note_apart(a, true, &node.present());
         let two = round(&mut hook, &node);
         let mut both = [a, b.me];
         both.sort();
@@ -4406,7 +4408,7 @@ mod tests {
         assert!(!hook.apart[&b.me].here, "it is B that turns D down");
         (hook.apart, hook.apart_told) = Default::default();
         for turn in 0..4 {
-            hook.note_apart(b.me, false);
+            hook.note_apart(b.me, false, &node.present());
             hook.tick_joiners(Vec::new(), &node);
             let said = hook.take_notices();
             assert_eq!(said, if turn < 3 { Vec::new() } else { vec![apart_line(&[b.me], false)] }, "dial {turn}");
@@ -4416,9 +4418,10 @@ mod tests {
     }
 
     /// (@harness-eng) Everybody stays, D comes back from a dropout, and turns B's new game down until it has heard of B's
-    /// return. B joined through A and is linked to A all along, so B reads nothing: that settles by itself. Only once A is
-    /// gone as well does B read to stay, 45 s after the next refusal. Through a real join, whose link to A comes up before B's
-    /// hook starts. Red before: B read it with A there.
+    /// return. B is linked to A all along, so B reads nothing: that settles by itself. Only once A is gone as well does B
+    /// read to stay, 45 s after the next refusal: A crashes, and B's link to them goes down, or A leaves or quits, and pe-net
+    /// closes it without a word. The link is the one B joined through, which came up before B's hook started, or a later one.
+    /// Red before: B read it with A there, and then never once A had left.
     #[test]
     fn a_player_linked_to_whoever_let_them_in_reads_nothing_until_that_one_is_gone() {
         struct Empty;
@@ -4430,40 +4433,89 @@ mod tests {
                 Vec::new()
             }
         }
-        let CutPair { host, sim, mut cj, me_a, me_b, .. } = cut_pair(crate::join::T_JOIN, 8);
-        let d = MemberKey([42; 32]);
-        let mut table = vec![(me_a, pe_seams::ROLE_ADMIN | 1), (me_b, 1), (d, 1)];
-        table.sort();
-        Agreement::rebase(&mut cj.node, pe_seams::Frame(cj.admitted.0 + 60), &table, &[]).expect("a base");
-        cj.hook.now = host();
-        // D turns B's dial down, one every 15 s; what B reads.
-        let turned_down = |cj: &mut CutJoin| {
-            cj.hook.note_apart(d, false);
-            cj.hook.tick_joiners(Vec::new(), &cj.node);
-            cj.hook.now = cj.hook.now.plus(UNLINKED_GAP);
-            cj.hook.take_notices()
-        };
-        for turn in 0..=4 {
-            assert_eq!(turned_down(&mut cj), Vec::<String>::new(), "A is there, dial {turn}");
-        }
-        // A goes, and B's own connection says so.
-        drop(sim);
-        let until = Instant::now() + Duration::from_secs(30);
-        let mut gone = false;
-        while !gone {
-            for e in cj.handle.events() {
-                gone |= matches!(e, NetEvent::LinkDown { peer } if peer == me_a);
-                cj.hook.on_event(&e, &mut cj.node, &Empty);
+        for (leaves, later) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!(
+                "A {}, link {}",
+                if leaves { "leaves" } else { "crashes" },
+                if later { "later" } else { "joined" }
+            );
+            let CutPair { host, sim, mut cj, me_a, me_b, .. } = cut_pair(crate::join::T_JOIN, 8);
+            let d = MemberKey([42; 32]);
+            let mut table = vec![(me_a, pe_seams::ROLE_ADMIN | 1), (me_b, 1), (d, 1)];
+            table.sort();
+            let base = cj.admitted.0 + 60;
+            Agreement::rebase(&mut cj.node, pe_seams::Frame(base), &table, &[]).expect("a base");
+            // A clock that stands five seconds above that base.
+            let since = i64::try_from((base + 300) * 1_000_000_000 / u64::from(RATE.hz())).unwrap();
+            let clock = crate::clock::LocalClock::new(HostTime(host().0 - since), RATE);
+            let _ = Agreement::tick(&mut cj.node, host(), &clock);
+            cj.hook.now = host();
+            if later {
+                assert_eq!(cj.hook.joined_through.take(), Some(me_a));
+                cj.hook.on_event(&NetEvent::LinkUp { peer: me_a }, &mut cj.node, &Empty);
             }
-            assert!(Instant::now() < until, "B never heard that A's link went down");
-            std::thread::sleep(Duration::from_millis(2));
+            // D turns B's dial down, one every 15 s; what B reads.
+            let turned_down = |cj: &mut CutJoin| {
+                cj.hook.note_apart(d, false, &cj.node.present());
+                cj.hook.tick_joiners(Vec::new(), &cj.node);
+                cj.hook.now = cj.hook.now.plus(UNLINKED_GAP);
+                cj.hook.take_notices()
+            };
+            for turn in 0..=4 {
+                assert_eq!(turned_down(&mut cj), Vec::<String>::new(), "{case}: A is there, dial {turn}");
+            }
+            let mut sim = Some(sim);
+            if leaves {
+                // A's own `Leave`, signed.
+                let id_a = Identity::from_seed(&[21; 32]);
+                let (line, nonce) = (Agreement::line(&cj.node), [9; 32]);
+                let leave = pe_seams::Entry {
+                    line,
+                    author: me_a,
+                    chain: pe_seams::ChainId::new(line, me_a, nonce),
+                    seq: 1,
+                    prev: None,
+                    nonce: Some(nonce),
+                    domain: pe_seams::DomainId(0),
+                    stamp: pe_seams::Frame(base + 40),
+                    class: pe_seams::Class::Protocol,
+                    payload: bytes::Bytes::from_static(pe_seams::LEAVE),
+                };
+                let wire = pe_agree::codec::encode(&pe_agree::codec::Wire::Entries(vec![leave.sign(&id_a)]));
+                let wire = bytes::Bytes::from(wire);
+                cj.node.receive(me_a, pe_seams::Lane::Action, &wire, host()).expect("taken");
+                let _ = Agreement::tick(&mut cj.node, host(), &clock);
+                assert!(!cj.node.present().contains(&me_a), "{case}: A has left");
+                // The hook tells pe-net who is a member now.
+                cj.hook.tick_joiners(Vec::new(), &cj.node);
+            } else {
+                drop(sim.take());
+            }
+            // Until B's own pe-net says that the link is closed, one way or the other.
+            let until = Instant::now() + Duration::from_secs(30);
+            let (mut gone, mut down) = (false, false);
+            while !gone {
+                for e in cj.handle.events() {
+                    down |= matches!(e, NetEvent::LinkDown { peer } if peer == me_a);
+                    cj.hook.on_event(&e, &mut cj.node, &Empty);
+                }
+                gone |= down;
+                while let Some(l) = cj.hook.control.poll_lifecycle() {
+                    gone |= matches!(l, Lifecycle::Refused { peer, by_me: true, .. } if peer == me_a);
+                }
+                assert!(Instant::now() < until, "{case}: B's link to A never closed");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            for turn in 0..3 {
+                assert_eq!(turned_down(&mut cj), Vec::<String>::new(), "{case}: too early, dial {turn}");
+            }
+            let said = turned_down(&mut cj);
+            assert_eq!(said, [apart_line(&[d], false)], "{case}");
+            assert!(said[0].contains("Stay here"), "{said:?}");
+            // That a crash was heard of as a `LinkDown` and a leave wasn't: the hook still has the link then.
+            let kept = cj.hook.joined_through == Some(me_a) || cj.hook.up.contains(&me_a);
+            assert_eq!((down, kept), (!leaves, leaves), "{case}");
         }
-        for turn in 0..3 {
-            assert_eq!(turned_down(&mut cj), Vec::<String>::new(), "too early, dial {turn}");
-        }
-        let said = turned_down(&mut cj);
-        assert_eq!(said, [apart_line(&[d], false)]);
-        assert!(said[0].contains("Stay here"), "{said:?}");
     }
 
     /// B's checks on a welcome into a running session (app.md 4): each altered part is refused, naming it, before B
