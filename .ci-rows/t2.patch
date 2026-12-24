@@ -1,0 +1,926 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 0f11e6b430208563b9fcbd47cb292dfeb2c8c7ff..5d0c78b8c3c7c78d8868622c6d5cfacb0b021c1c 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -540,6 +540,20 @@ pub(crate) const ANSWERS_OWED_MOST: u64 = 64 << 10;
+ /// two do for its chain; a donor asks for up to 16 states in one go.
+ const PAST_READS: u32 = 128;
+ 
++/// The most frames read back from the log on disk in one tick to find out again what of the chains worlds have stepped
++/// ([`Node::judge_served`]): about 1.5 ms. One does for a chain whose author stayed a member.
++const SERVED_READS: u32 = 64;
++
++/// What [`Node::served_end`] found.
++enum Served {
++    /// The last action that counts has this seq.
++    Through(u64),
++    /// The log on disk doesn't say.
++    Unknown,
++    /// The reads allowed are used up; on from this frame.
++    GoOnAt(Frame),
++}
++
+ /// The most bytes of unverified entries one sender may have waiting for its check budget (v0.1.3 P2-2): about twice
+ /// one author's `defer_bytes`. A placeholder [I] until P2-4 measures.
+ const UNCHECKED_BYTES: usize = 4 << 20;
+@@ -681,6 +695,11 @@ pub struct Node {
+     answers_held: u64,
+     /// What is left of [`PAST_READS`] until the next tick.
+     past_reads: std::cell::Cell<u32>,
++    /// The chains whose [`ChainLog::served_floor`] is to be judged again, since who is a member changed below what memory
++    /// holds, or the base moved. With the frame to read on at.
++    served_unsure: BTreeMap<ChainKey, Option<Frame>>,
++    /// [`SERVED_READS`], but in tests.
++    served_reads: u32,
+     /// Entries inserted that had been asked for by id (`wanted`; a P2-4 diagnostic).
+     #[cfg(test)]
+     by_id_inserted: u64,
+@@ -1711,6 +1730,8 @@ impl Node {
+             self.changed_from = [reported, self.changed_from].into_iter().flatten().min();
+         }
+         self.quiet_present = false;
++        self.unsure_of_served(Frame(0));
++        self.judge_served();
+         // (M3 A8, 1c-1; @neon-reviewer) What was folded again is no news, but a membership entry this node held and had
+         // never linked is: a joiner's log holds a late kick below its base that the imported world lacks, and nothing in
+         // that world's heads shows it.
+@@ -1815,6 +1836,8 @@ impl Node {
+         if !ahead {
+             self.changed_from = Some(self.changed_from.map_or(base.frame, |c| c.min(base.frame)));
+         }
++        self.unsure_of_served(Frame(0));
++        self.judge_served();
+         // What is linked past the heads and stamped below the base: the world lacks it, and linking passes it no more.
+         self.below_base.clear();
+         for (key, at) in lacked {
+@@ -1948,6 +1971,8 @@ impl Node {
+             answers_owed: None,
+             answers_held: 0,
+             past_reads: std::cell::Cell::new(PAST_READS),
++            served_unsure: BTreeMap::new(),
++            served_reads: SERVED_READS,
+             #[cfg(test)]
+             by_id_inserted: 0,
+             by_seq: BTreeMap::new(),
+@@ -2819,12 +2844,91 @@ impl Node {
+     /// a fork's losing copy is never listed, part 2). A back-stamped entry is left out by the walk itself
+     /// ([`back_stamped`]), judged on the stamps, so no record the trim drops is needed.
+     fn past_keep(&self, e: &SignedEntry) -> bool {
++        self.is_served(e) && self.on_path(e)
++    }
++
++    /// Whether the member filter serves `e`: its author is a member at its place (M2 F4b).
++    fn is_served(&self, e: &SignedEntry) -> bool {
+         let place = (!(self.cfg.first_phase)(e)).then(|| pe_seams::gov_place(e));
+-        self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref()) && self.on_path(e)
++        self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref())
++    }
++
++    /// Who is a member changed from frame `f` on, below what memory holds: what had left memory from there on was judged by the
++    /// membership before. Until it's judged again all of it counts: better no world is given for a moment than one that lacks
++    /// something.
++    fn unsure_of_served(&mut self, f: Frame) {
++        let past = |k: &ChainKey| self.log.pruned_high(k).is_some_and(|high| high >= f);
++        let unsure: Vec<ChainKey> = self.log.keys().into_iter().filter(past).collect();
++        for key in unsure {
++            self.log.set_served_floor(&key, self.log.floor(&key));
++            self.served_unsure.insert(key, None);
++        }
++    }
++
++    /// Brings [`ChainLog::served_floor`] in line with the membership as it is now, for the chains it changed for. A kick by
++    /// somebody who was away for longer than memory goes back comes when what its target did after it has left memory, as if it
++    /// counted: nobody could be given a world any more.
++    fn judge_served(&mut self) {
++        if self.awaiting {
++            return;
++        }
++        let mut reads = self.served_reads;
++        while let Some((key, at)) = self.served_unsure.pop_first() {
++            match self.served_end(&key, at, &mut reads) {
++                Served::Through(seq) => self.log.set_served_floor(&key, seq),
++                // All of it goes on counting.
++                Served::Unknown => {}
++                Served::GoOnAt(f) => {
++                    self.served_unsure.insert(key, Some(f));
++                    return;
++                }
++            }
++        }
++    }
++
++    /// The last action of chain `key` out of memory that worlds have stepped, read back from the log on disk from `at` down
++    /// (`None`: from the highest). Frames in which the author was no member, or in which it can have done nothing, aren't read.
++    /// Below the base it is the base's head.
++    fn served_end(&self, key: &ChainKey, at: Option<Frame>, reads: &mut u32) -> Served {
++        let base = self.base_seq(key);
++        let Some(mut f) = at.or(self.log.pruned_high(key)) else { return Served::Unknown };
++        while f >= self.fold.base() {
++            let action = self.fold.last_action_by(f);
++            if action != Some(f) && !self.fold.is_member_at(&key.author, f) {
++                match action {
++                    Some(before) => f = before,
++                    None => break,
++                }
++            }
++            let Some(last) = self.log.last_pruned_by(key, f) else {
++                // Nothing that low is noted: nothing was done there, if the notes go back that far.
++                match self.log.first_pruned(key) {
++                    Some((first, _)) if first <= base.saturating_add(1) => break,
++                    _ => return Served::Unknown,
++                }
++            };
++            f = last;
++            if *reads == 0 {
++                return Served::GoOnAt(f);
++            }
++            *reads -= 1;
++            let Some(es) = self.spilled_final(f) else { return Served::Unknown };
++            let void = self.void_seqs.get(&key.chain);
++            let of = es.iter().filter(|e| ChainKey::of(e) == *key && self.is_served(e)).map(|e| e.entry.seq);
++            if let Some(seq) = of.filter(|seq| void.is_none_or(|v| !v.contains(seq))).max() {
++                return Served::Through(seq);
++            }
++            match f.0.checked_sub(1) {
++                Some(below) => f = Frame(below),
++                None => break,
++            }
++        }
++        Served::Through(base)
+     }
+ 
+     /// Whether the log on disk shows that no entry of chain `key` from `seq` on is stamped below `below`: read back from
+-    /// there, the first frame with an entry of the chain holds only earlier ones, and stamps never go down along a chain. Not
++    /// there, the first frame with an entry of the chain holds only earlier ones, and stamps never go down along a chain. One that
++    /// the member filter holds is passed over. Not
+     /// known (false) where the log doesn't answer, or once `reads` frames are spent.
+     fn none_on_disk(&self, key: &ChainKey, seq: u64, below: Frame, reads: &mut u32) -> bool {
+         let low = self.log.low_stamp(key, seq).unwrap_or(Frame(0));
+@@ -2834,13 +2938,21 @@ impl Node {
+             }
+             *reads -= 1;
+             let Some(es) = self.spilled_final(Frame(f)) else { return false };
+-            if let Some(last) = es.iter().filter(|e| ChainKey::of(e) == *key).map(|e| e.entry.seq).max() {
++            let of = es.iter().filter(|e| ChainKey::of(e) == *key && self.is_served(e));
++            if let Some(last) = of.map(|e| e.entry.seq).max() {
+                 return last < seq;
+             }
+         }
+         true
+     }
+ 
++    /// (Tests) The log on disk is gone, or gives this many frames a tick to judge what counts.
++    #[cfg(test)]
++    pub(crate) fn judge_with(&mut self, log: bool, reads: u32) {
++        self.spill = self.spill.take().filter(|_| log);
++        self.served_reads = reads;
++    }
++
+     /// (Tests) The highest seq of chain `key` that has left memory.
+     #[cfg(test)]
+     pub(crate) fn log_floor_for_test(&self, key: &ChainKey) -> u64 {
+@@ -4444,6 +4556,9 @@ impl Node {
+         if !now.is_empty() {
+             self.gov_at.insert(f, now);
+         }
++        if changed && f < self.kept_from {
++            self.unsure_of_served(f);
++        }
+         changed
+     }
+ 
+@@ -5236,9 +5351,16 @@ impl Node {
+                 self.kept_places.entry(key).or_default().insert(e.entry.seq, id);
+                 continue;
+             }
+-            if !self.log.prune(&key, &id) {
++            // Nor does a world lack one that is void, stamped below its chain's highest.
++            let void = self.path_high.get(&key).and_then(|m| m.get(&e.entry.seq));
++            let served = self.is_served(e) && void.is_none_or(|(_, high)| *high <= e.entry.stamp);
++            if !self.log.prune_as(&key, &id, served) {
+                 continue;
+             }
++            if served {
++                // The last one that counts, whatever is still to be found out about those before it.
++                self.served_unsure.remove(&key);
++            }
+             if let Some(m) = self.path_high.get_mut(&key)
+                 && m.get(&e.entry.seq).is_some_and(|x| x.0 == id)
+             {
+@@ -6963,15 +7085,16 @@ impl Agreement for Node {
+         out
+     }
+ 
+-    fn horizon_but_held(&self) -> Option<Frame> {
+-        if self.unasked.is_empty() {
++    fn horizon_but_held(&self, gone: &BTreeSet<MemberKey>) -> Option<Frame> {
++        if self.unasked.is_empty() && gone.is_empty() {
+             return self.horizon();
+         }
+         // Nor by a member nothing has come from for a while: another player still away would keep this one from taking the
+         // world that is there until they're back. What they did is told of then, like any absence's work.
+         let since = |m: &MemberKey| self.last_heard.get(m).map(|t| t.0).or(self.started).unwrap_or(self.now.0);
+         let heard = |m: &&MemberKey| **m == self.me || self.now.0.saturating_sub(since(m)) <= AWAY_NS;
+-        let low = self.cfg.members.iter().filter(heard).map(|m| self.member_horizon_but(m, &self.unasked)).min()?;
++        let counts = |m: &&MemberKey| heard(m) && !gone.contains(*m);
++        let low = self.cfg.members.iter().filter(counts).map(|m| self.member_horizon_but(m, &self.unasked)).min()?;
+         Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))))
+     }
+ 
+@@ -7214,6 +7337,7 @@ impl Agreement for Node {
+         self.drain_ingest(false);
+         // (M2 F6) No vote: memory follows the present, so the trim runs every tick.
+         self.trim();
++        self.judge_served();
+         let present = self.sig_present();
+         self.sigs.prune(present);
+         let (awaiting, members, fold) = (self.awaiting, &self.cfg.members, &self.fold);
+@@ -7591,8 +7715,9 @@ pub(crate) fn past_by_chain_counted(
+         // machine linked there is on disk, not in the log: one item stands for it, at the lowest stamp any of it can
+         // carry (ChainLog::low_stamp; stamps never decrease along a valid chain), so the import errs toward not
+         // serving. The entries still held below the floor (GovOps, a linked head) are read on below, by seq: pruned
+-        // ones left the log's seq index, so the read visits only those (@neon-reviewer's Medium 5).
+-        if from < log.floor(&key)
++        // ones left the log's seq index, so the read visits only those (@neon-reviewer's Medium 5). What a member still did after
++        // it was taken out isn't lacked by anybody: no world has stepped it.
++        if from < log.served_floor(&key)
+             && let Some(low) = log.low_stamp(&key, from + 1)
+             && low < below
+         {
+@@ -7681,7 +7806,7 @@ pub(crate) fn past_from_counted(
+         // (The trim) Past a start below the chain's floor, as `past_by_chain`: one item stands for the pruned entries, at
+         // the lowest stamp any of them can carry, but at the floor's seq (the highest pruned), so the reader's next
+         // start is past them in one read and its note gains one item, not one per pruned seq (@engine-architect).
+-        let floor = log.floor(&key);
++        let floor = log.served_floor(&key);
+         if from < floor
+             && let Some(low) = log.low_stamp(&key, from + 1)
+             && low < below
+diff --git a/crates/pe-agree/src/node_tests/held_chains.rs b/crates/pe-agree/src/node_tests/held_chains.rs
+index 56bfa8c1ecaa0f0215dc217c814bd20e8d2ccf84..8c9065c145dfa211419f6a8ff86317d17114dbbf 100644
+--- a/crates/pe-agree/src/node_tests/held_chains.rs
++++ b/crates/pe-agree/src/node_tests/held_chains.rs
+@@ -49,6 +49,10 @@ fn each_chain_below_the_base_is_told_of() {
+     assert_eq!(told, vec![(Frame(100), one, x.chain()), (Frame(150), one, y.chain())]);
+ }
+ 
++fn none() -> std::collections::BTreeSet<MemberKey> {
++    Default::default()
++}
++
+ /// Member 1's chain X has a hole; its chain Y is whole. While X is held, nobody is asked for the hole, and the settled frame
+ /// with X left out is where Y reaches, though h itself waits at the hole. Let go, X is asked for.
+ #[test]
+@@ -76,10 +80,10 @@ fn a_held_chain_is_not_asked_for_and_does_not_limit_the_bound() {
+     assert_eq!(asks(&mut node, 17_020, 20_000), 0, "asked for a held chain");
+     assert_eq!(node.linked_seq(&ChainKey { author: one, chain: xs[0].entry.chain }), 1, "the hole is still there");
+     assert_eq!(EntrySource::horizon(&node), Some(Frame(260)), "h waits at the hole");
+-    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(900)));
++    assert_eq!(Agreement::horizon_but_held(&node, &none()), Some(Frame(900)));
+     Agreement::hold_fetch(&mut node, Default::default());
+     assert!(asks(&mut node, 20_000, 23_000) > 0, "nobody was asked once it was let go");
+-    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(260)));
++    assert_eq!(Agreement::horizon_but_held(&node, &none()), Some(Frame(260)));
+ }
+ 
+ /// (pe-app's rows of a joiner who takes a merged world) Member 1 has done nothing since before the base, whose heads name the
+@@ -119,6 +123,27 @@ fn an_idle_member_whose_head_only_the_base_names_does_not_hold_h() {
+     assert!(h >= Some(Frame(1_000)), "h stands at {h:?}");
+ }
+ 
++/// Somebody who was kicked by an action this member lacks signs nothing more, but is heard all the same. The frame a merged world is
++/// asked at goes on without them. Red with them counted: it stays where they stopped, and whoever joined before the kick was known
++/// asks for a world that nobody has any more.
++#[test]
++fn whoever_a_reported_kick_takes_out_does_not_limit_the_bound() {
++    let (keys, mut node) = joiner(9606);
++    let clock = Clock(60);
++    let one = keys.key(1);
++    let last = EntryBuilder::new(&keys, 1).next(Class::Input, Frame(260), Bytes::from_static(b"x"));
++    for held in [vec![ChainId(Hash([7; 32]))], Vec::new()] {
++        Agreement::hold_fetch(&mut node, held.into_iter().collect());
++        Agreement::stepped(&mut node, Frame(1_000));
++        give(&mut node, one, std::slice::from_ref(&last), 17_000);
++        let _ = Agreement::tick(&mut node, HostTime(17_100 * MS), &clock);
++        assert_eq!(Agreement::horizon_but_held(&node, &none()), Some(Frame(260)));
++        let without = Agreement::horizon_but_held(&node, &[one].into());
++        assert!(without > Some(Frame(900)), "{without:?}");
++    }
++    assert_eq!(EntrySource::horizon(&node), Some(Frame(260)), "h itself waits for the kick");
++}
++
+ /// While chains are held back, a member nothing has come from for more than 3 s doesn't limit the frame a merged world is asked
+ /// at, though h itself waits for them; heard again, they do, and what they bring from below the base is told of. Red with every
+ /// member counted: a second player still away keeps this one from the world that has the first one's work.
+@@ -132,14 +157,14 @@ fn a_silent_member_does_not_limit_the_bound_while_chains_are_held() {
+     Agreement::stepped(&mut node, Frame(1_000));
+     give(&mut node, keys.key(1), &[one], 17_000);
+     let _ = Agreement::tick(&mut node, HostTime(19_900 * MS), &clock);
+-    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(260)), "heard 2.9 s ago");
++    assert_eq!(Agreement::horizon_but_held(&node, &none()), Some(Frame(260)), "heard 2.9 s ago");
+     let _ = Agreement::tick(&mut node, HostTime(20_100 * MS), &clock);
+-    let alone = Agreement::horizon_but_held(&node);
++    let alone = Agreement::horizon_but_held(&node, &none());
+     assert!(alone > Some(Frame(900)), "silent for 3.1 s: {alone:?}");
+     assert_eq!(EntrySource::horizon(&node), Some(Frame(260)), "h waits for them");
+     let again = x.next(Class::Input, Frame(400), Bytes::from_static(b"x"));
+     give(&mut node, keys.key(1), &[again], 20_200);
+-    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(400)), "heard again");
++    assert_eq!(Agreement::horizon_but_held(&node, &none()), Some(Frame(400)), "heard again");
+     let old = EntryBuilder::restarted(&keys, 1, 1).next(Class::Input, Frame(150), Bytes::from_static(b"y"));
+     give(&mut node, keys.key(1), &[old], 20_300);
+     let _ = Agreement::tick(&mut node, HostTime(20_320 * MS), &clock);
+diff --git a/crates/pe-agree/src/node_tests/trim.rs b/crates/pe-agree/src/node_tests/trim.rs
+index 7b82d2be42751859179eb1598046fe30ae0023ed..309bf2297e9697ac93fa4cb9a723e50ebea6d9bd 100644
+--- a/crates/pe-agree/src/node_tests/trim.rs
++++ b/crates/pe-agree/src/node_tests/trim.rs
+@@ -2,7 +2,7 @@
+ //! once they're on disk, and what is asked of them below a chain's floor is answered as before.
+ 
+ use super::*;
+-use pe_seams::SignedEntry;
++use pe_seams::{RemoveReason, SignedEntry};
+ 
+ /// Spill to disk for the members `mask` names (the others keep everything in memory: floor 0).
+ fn spill_some(s: &mut Sim, mask: &[bool]) {
+@@ -572,6 +572,128 @@ fn a_losing_branch_admit_below_the_floor_is_not_held_and_the_winner_is_folded()
+     }
+ }
+ 
++/// What a member still did after its kick, before it heard of it, is in everybody's log, and no world has stepped it. Once it has
++/// left memory, a world that ends at the kick still lacks nothing, so it can be given to whoever joins. A world that ends before the
++/// member's last action that counts lacks that one. Red with the item for all that has left memory: nobody gets in any more.
++#[test]
++fn what_a_member_did_after_its_kick_is_lacked_by_no_world_once_it_left_memory() {
++    use pe_seams::{EntrySource, Remove, RemoveReason};
++    let mut s = Sim::with(3, 9152, |c| c.keep_s = 1.0);
++    s.clock = Clock(60);
++    s.per_frame = vec![Some((1, 0)); 3];
++    spill_some(&mut s, &[true, true, true]);
++    s.run(1_000);
++    (s.per_frame[2], s.every_ms[2]) = (None, 0);
++    let t = s.now / MS;
++    s.run(t + 300);
++    let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
++    let mut twin = s.builders[2].clone();
++    let last = s.nodes[0].linked_seq(&key);
++    let at = s.clock.frame_at(HostTime(s.now)).unwrap();
++    let payload = Remove { key: key.author, reason: RemoveReason::Admin }.encode();
++    let unsigned = s.builders[0].next_unsigned(Class::Protocol, at, payload);
++    let kick = s.nodes[0].submit(unsigned).expect("own kick refused");
++    s.submitted[0].push(kick.id());
++    s.submitted_at[0].push(at);
++    let after: Vec<SignedEntry> =
++        (1..=30).map(|i| twin.next(Class::Input, Frame(at.0 + i), Bytes::from_static(b"late"))).collect();
++    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(after.clone())));
++    for i in 0..2 {
++        s.nodes[i].receive(key.author, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
++    }
++    let t = s.now / MS;
++    s.run(t + 6_000);
++    let now = s.clock.frame_at(HostTime(s.now)).unwrap();
++    for i in 0..2 {
++        assert!(s.nodes[i].chain_floor(&key) > last, "member {i} has all of it in memory still: it tests nothing");
++        let past = |seq: u64| {
++            let head = pe_seams::ChainHead { chain: key.chain, author: key.author, seq, entry: after[0].id() };
++            let past = s.nodes[i].entries_past(&[head], now).expect("answered");
++            past.into_iter().filter(|(c, ..)| *c == key.chain).count()
++        };
++        assert_eq!((past(last), past(last - 1)), (0, 1), "member {i}");
++    }
++}
++
++/// Whether a world that ends with action `seq` of chain `key` lacks the next one, as member `i` says now (0 or 1).
++fn lacked(s: &Sim, i: usize, key: &pe_log::ChainKey, seq: u64) -> usize {
++    use pe_seams::EntrySource;
++    let now = s.clock.frame_at(HostTime(s.now)).unwrap();
++    let head = pe_seams::ChainHead { chain: key.chain, author: key.author, seq, entry: s.submitted[2][0] };
++    let past = s.nodes[i].entries_past(&[head], now).expect("answered");
++    past.into_iter().filter(|(c, q, _)| *c == key.chain && *q == seq + 1).count()
++}
++
++/// The last action of member 2 that counts if it's taken out at `at`: a hand input at that very frame still does.
++fn last_by(s: &Sim, at: Frame) -> u64 {
++    s.submitted_at[2].iter().filter(|f| **f <= at).count() as u64
++}
++
++/// Member 3 kicks member 2 while it's cut off, and is back once what member 2 did after that has left the others' memory, as if
++/// it counted. From then on a world that ends at the kick lacks nothing, and one that ends before it still does. Red with what
++/// counts judged only as it leaves memory: nobody gets in any more.
++#[test]
++fn a_kick_that_comes_after_what_followed_it_left_memory_still_ends_what_counts() {
++    let mut s = Sim::with(4, 9153, |c| c.keep_s = 1.0);
++    s.clock = Clock(60);
++    s.per_frame = vec![Some((1, 0)); 4];
++    spill_some(&mut s, &[true; 4]);
++    s.partition = Some((3, 1_000, 6_000));
++    s.run(1_500);
++    let at = s.clock.frame_at(HostTime(s.now)).unwrap();
++    super::remove::remove(&mut s, 3, 2, RemoveReason::Admin);
++    let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
++    s.run(5_900);
++    let last = last_by(&s, at);
++    for i in 0..2 {
++        assert!(s.nodes[i].chain_floor(&key) > last, "member {i} has all of it in memory still: it tests nothing");
++        assert_eq!(lacked(&s, i, &key, last), 1, "member {i}, before the kick is here");
++    }
++    s.run(8_000);
++    for i in 0..2 {
++        assert!(
++            !pe_seams::Agreement::present(&s.nodes[i]).contains(&key.author),
++            "member {i} knows nothing of the kick"
++        );
++        assert_eq!((lacked(&s, i, &key, last), lacked(&s, i, &key, last - 1)), (0, 1), "member {i}");
++    }
++}
++
++/// The other way round: member 3 kicks member 2, and what that one did before it heard of it leaves memory without counting.
++/// Then member 4 is back, who had kicked member 3 before that. So the kick was no admin's, and what followed it counts after all.
++/// Red with what counts judged only as it leaves memory: a world without it would be given. That goes too for member 1, which gets
++/// no reads to find out, and for member 5, whose log is gone: red with the old judgement standing until then.
++#[test]
++fn what_followed_a_kick_that_turns_out_void_counts_again() {
++    let mut s = Sim::with(6, 9154, |c| c.keep_s = 1.0);
++    s.clock = Clock(60);
++    s.per_frame = vec![Some((1, 0)); 6];
++    spill_some(&mut s, &[true; 6]);
++    s.partition = Some((4, 1_000, 6_000));
++    s.run(1_200);
++    super::remove::remove(&mut s, 4, 3, RemoveReason::Admin);
++    s.run(1_500);
++    let at = s.clock.frame_at(HostTime(s.now)).unwrap();
++    super::remove::remove(&mut s, 3, 2, RemoveReason::Admin);
++    let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
++    s.run(5_900);
++    let last = last_by(&s, at);
++    for i in [0, 1, 5] {
++        assert!(s.nodes[i].chain_floor(&key) > last, "member {i} has all of it in memory still: it tests nothing");
++        assert_eq!(lacked(&s, i, &key, last), 0, "member {i}, while the kick counts");
++    }
++    s.nodes[1].judge_with(true, 0);
++    s.nodes[5].judge_with(false, 64);
++    s.run(8_000);
++    for i in [0, 1, 5] {
++        assert!(
++            pe_seams::Agreement::present(&s.nodes[i]).contains(&key.author),
++            "member {i} still has member 2 kicked"
++        );
++        assert_eq!(lacked(&s, i, &key, last), 1, "member {i}");
++    }
++}
++
+ /// (@neon-reviewer's Medium 5) Past a head below the floor, an entry still held there (a GovOp below the first pruned
+ /// seq) is listed by `entries_past` beside the lower-bound item, not skipped.
+ #[test]
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..da48114d62485bc87840a29539a22f362904601a 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -629,6 +629,9 @@ pub struct Inviter {
+     /// when this member first held it, and its author where agreement says (`None` until it does).
+     /// and whether by a `Return` (M3 A8, 1i).
+     watched: BTreeMap<MemberKey, (Frame, HostTime, Option<MemberKey>, bool)>,
++    /// When this member last heard nobody at all, though there are several others: then it's cut off itself, most likely, and what
++    /// it didn't hear until then says nothing of a joiner ([`Inviter::backup_tick`]).
++    deaf: Option<HostTime>,
+     /// (M3 A8, 1i) Each returning member's last announced next stamp, as of the tick: its `Return` waits until its stamp
+     /// is at or above it ([`pe_seams::KnownMembership::next`]).
+     back_next: BTreeMap<MemberKey, Frame>,
+@@ -677,6 +680,7 @@ impl Inviter {
+             kicks: Vec::new(),
+             kick_out: None,
+             watched: BTreeMap::new(),
++            deaf: None,
+             back_next: BTreeMap::new(),
+             asks: BTreeMap::new(),
+             acts: Vec::new(),
+@@ -1153,6 +1157,8 @@ impl Inviter {
+     /// Counting from the later of the two means an `Admit` that reaches this member late doesn't get its joiner
+     /// kicked on arrival. A duplicate kick is a no-op in the fold. A joiner this member lets in itself is the
+     /// primary kick's ([`Inviter::fail`]); a joiner that signed, or left the present set, is no longer watched.
++    /// While this member hears none of several others, the wait doesn't run: it's most likely cut off itself, and the joiner plays
++    /// on with the rest. So a joiner who never came stays a member as long as nobody else is heard here either.
+     #[allow(clippy::too_many_arguments)]
+     pub fn backup_tick(
+         &mut self,
+@@ -1165,7 +1171,12 @@ impl Inviter {
+     ) {
+         let wait = self.t_join.load(Ordering::Relaxed).saturating_add(BACKUP_MARGIN.as_nanos() as u64);
+         let wait_frames = (u128::from(wait) * u128::from(rate_hz)).div_ceil(1_000_000_000) as u64;
+-        let joins = &self.joins;
++        let mut others = members.iter().filter(|m| **m != self.me);
++        let just = |h: HostTime| u128::try_from(now.0.saturating_sub(h.0)).unwrap_or(0) < BACKUP_MARGIN.as_nanos();
++        if others.clone().count() > 1 && !others.any(|m| heard(*m).is_some_and(just)) {
++            self.deaf = Some(now);
++        }
++        let (joins, deaf) = (&self.joins, self.deaf);
+         let mut due = Vec::new();
+         self.watched.retain(|key, (at, held, by, back)| {
+             if !members.contains(key) || signed(*key) {
+@@ -1185,7 +1196,7 @@ impl Inviter {
+             if by.is_some_and(admitter_alive) {
+                 return true;
+             }
+-            let from = heard(*key).map_or(*held, |h| (*held).max(h));
++            let from = [heard(*key), deaf].into_iter().flatten().fold(*held, HostTime::max);
+             let waited = u64::try_from(now.0.saturating_sub(from.0)).unwrap_or(0) >= wait;
+             if waited && present.0 >= at.0.saturating_add(wait_frames) && !joins.contains_key(key) {
+                 due.push((*key, *back));
+@@ -2317,8 +2328,9 @@ mod tests {
+         let d_heard = |k: MemberKey| (k == d).then(|| at(wait_s + 4));
+         inv.backup_tick(&[A, c, d], &none, &d_heard, frame(wait_s + 5), rate, at(wait_s + 5));
+         assert!(!inv.kick_waiting(), "the admitter is present and heard");
+-        let d_silent = |k: MemberKey| (k == d).then(|| at(0));
+-        inv.backup_tick(&[A, c, d], &none, &d_silent, frame(wait_s + 5), rate, at(wait_s + 5));
++        let e = MemberKey([0x0e; 32]);
++        let d_silent = |k: MemberKey| if k == e { Some(at(wait_s + 4)) } else { (k == d).then(|| at(0)) };
++        inv.backup_tick(&[A, c, d, e], &none, &d_silent, frame(wait_s + 5), rate, at(wait_s + 5));
+         assert!(inv.kick_waiting(), "the admitter present but silent for the whole wait: gone, for this judgement");
+         let (mut inv, _) = inviter();
+         inv.note_joined(c, frame(0), false, Some(d), at(0));
+@@ -2326,6 +2338,37 @@ mod tests {
+         assert!(inv.kick_waiting(), "the admitter gone: any admin kicks a silent joiner");
+     }
+ 
++    /// D let C in, and seconds later this member hears nobody any more. It's cut off itself, and C plays on with the others: it
++    /// removes nobody, neither meanwhile nor as it's back and hears E a moment before C. But where E is heard all along, or again
++    /// for the whole wait, a joiner who never came is removed.
++    /// Red with a joiner's silence counted while nobody is heard: C is thrown out. Red with nobody ever judged: one who never came
++    /// stays for good.
++    #[test]
++    fn who_hears_nobody_removes_no_joiner() {
++        let [c, d, e] = [0x0c, 0x0d, 0x0e].map(|k| MemberKey([k; 32]));
++        let (rate, wait_s) = (60u64, T_JOIN.as_secs() + BACKUP_MARGIN.as_secs());
++        let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
++        // When this member first writes a kick of C's, in the 200 s after its `Admit`: `heard` says whom it hears in a second.
++        let kicked = |heard: &dyn Fn(MemberKey, u64) -> bool| {
++            let (mut inv, _) = inviter();
++            inv.note_joined(c, Frame(1_000), false, Some(d), at(0));
++            (0..200u64).find(|s| {
++                let last = |k: MemberKey| (0..=*s).rev().find(|x| k != A && heard(k, *x)).map(at);
++                inv.backup_tick(&[A, c, d, e], &|_| false, &last, Frame(1_000 + s * rate), rate, at(*s));
++                inv.kick_waiting()
++            })
++        };
++        assert_eq!(kicked(&|k, s| s < 3 || s >= if k == c { 101 } else { 100 }), None, "cut off, then back");
++        assert_eq!(kicked(&|_, s| s < 3), None, "cut off for good");
++        let stuck = kicked(&|k, s| k == e || (k == d && s < 3));
++        assert!(stuck.is_some_and(|s| (wait_s..wait_s + 5).contains(&s)), "E is here, D gone, C never came: {stuck:?}");
++        let later = kicked(&|k, s| k == e && !(3..100).contains(&s));
++        assert!(
++            later.is_some_and(|s| s >= 99 + wait_s && s < 104 + wait_s),
++            "the same once this member is back: {later:?}"
++        );
++    }
++
+     /// A kick queued on the grant goes when the grant does, and isn't written once it comes back (the joiner may
+     /// have joined again meanwhile): a present admin's backup kicks it instead (@neon-reviewer).
+     #[test]
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 0869fdff49bc7a4b0ded10ab1820bf3323bd4c18..6685b8ec906b0aec8de5bec140b017682a3bf0a9 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3993,12 +3993,13 @@ impl Sim {
+         self.start_take(from, at_least, p, now, take_for);
+     }
+ 
+-    /// (M3 A8, 1c-4) The frame a merged world is asked at or below: the settled frame with the held chains left out, less a
++    /// (M3 A8, 1c-4) The frame a merged world is asked at or below: the settled frame with the held chains left out, and those
++    /// whom a reported kick takes out, less a
+     /// second for this machine's own last actions to reach the member asked. Nothing is signed or settled by it. A grid
+     /// frame: a member asked serves one, and is asked again for the same bounds, so a bound just past `at_least` with no
+     /// grid frame between the two would be answered "not yet" until the ask is given up.
+     fn merged_bound(&self, at_least: Option<Frame>) -> Option<Frame> {
+-        let settled = self.agree.horizon_but_held()?;
++        let settled = self.agree.horizon_but_held(&self.taken_out())?;
+         let bound = settled.0.saturating_sub(u64::from(self.clock.rate_hz())).min(self.replica.frame().0);
+         grid_bound(Frame(bound), self.cut_every, at_least)
+     }
+@@ -15258,9 +15259,47 @@ pub(crate) mod tests {
+         merging: [u64; 2],
+         /// What D's player read of work not here yet (crate::arriving), and when.
+         read: Vec<(u64, String)>,
++        /// The first kick D was told of.
++        told: Option<ToldKick>,
+         end: u64,
+     }
+ 
++    /// A kick D went by from another's report, before its own world had it.
++    #[derive(Debug)]
++    struct ToldKick {
++        entry: pe_seams::SignedEntry,
++        /// When D first went by it, and when its world had it.
++        at: u64,
++        here: Option<u64>,
++        /// How many frames at or above the kick D had signed before it was told; those it signed from then on until its
++        /// world had the kick, and when.
++        before: usize,
++        over: Vec<(u64, Frame)>,
++    }
++
++    impl ToldKick {
++        /// After D's tick at `f`, in which it signed what it has beyond the first `signed`.
++        fn note(told: &mut Option<ToldKick>, d: &Sim, signed: usize, f: u64) {
++            let points = d.signed_points();
++            let Some(t) = told else {
++                if let Some(entry) = d.holds.reported_members().first().cloned() {
++                    let before = points.iter().filter(|p| p.frame >= entry.entry.stamp).count();
++                    *told = Some(ToldKick { entry, at: f, here: None, before, over: Vec::new() });
++                }
++                return;
++            };
++            let e = &t.entry.entry;
++            if t.here.is_none() {
++                let line = d.replica.live_line(&*d.agree);
++                if line.is_some_and(|l| l.heads.iter().any(|(chain, seq)| *chain == e.chain && *seq >= e.seq)) {
++                    t.here = Some(f);
++                } else {
++                    t.over.extend(points[signed..].iter().filter(|p| p.frame >= e.stamp).map(|p| (f, p.frame)));
++                }
++            }
++        }
++    }
++
+     /// (M3 A8, 1c-4) A, C and B play; B is cut off from 5 s to 65 s, and does nothing in its last 5 s away. A admits D at
+     /// `admit` seconds, while A and C merge B's minute. `kick`: what B's game writes at 30 s. `each` is called before every
+     /// frame's ticks, with the hub and the three founders (A, C, B): taking one out ends that game with no word. It runs
+@@ -15341,6 +15380,7 @@ pub(crate) mod tests {
+         let (mut joined, mut took, mut in_step, mut merging) = (None, None, None, [0u64; 2]);
+         let mut read: Vec<(u64, String)> = Vec::new();
+         let mut had = Vec::new();
++        let mut told = None;
+         let end = end * hz;
+         for f in 1..=end {
+             let now = clock.host_time_of(Frame(f));
+@@ -15356,7 +15396,9 @@ pub(crate) mod tests {
+                 }
+             }
+             if let Some(d_sim) = &mut d_sim {
++                let signed = d_sim.signed_points().len();
+                 let _ = d_sim.tick(now);
++                ToldKick::note(&mut told, d_sim, signed, f);
+                 if f == 65 * hz {
+                     had = d_sim.replica.world_has().unwrap_or_default();
+                 }
+@@ -15394,6 +15436,13 @@ pub(crate) mod tests {
+         let d = d_sim.expect("A wrote D's Admit");
+         println!("held join: D in at {joined:?}, took {took:?}, merging {merging:?}, in step {in_step:?} of {end}");
+         println!("D read {read:?}");
++        if let Some(t) = &told {
++            let (at, here, before, stamp) = (t.at, t.here, t.before, t.entry.entry.stamp);
++            println!(
++                "D told of a kick at {stamp:?}: at {at}, here {here:?}, {before} signed over it before, then {:?}",
++                t.over
++            );
++        }
+         for (who, sim) in ["A", "C", "B", "E"].into_iter().zip(&founders).filter_map(|(w, s)| Some((w, s.as_ref()?))) {
+             println!("{who}: {:?}; pairs {:?}", sim.replica.rerun_status(), sim.agree.pair_states());
+         }
+@@ -15406,7 +15455,7 @@ pub(crate) mod tests {
+             d.replica.rerun_status(),
+             d.agree.pair_states()
+         );
+-        HeldJoin { had, founders, d, joined, took, in_step, merging, read, end }
++        HeldJoin { had, founders, d, joined, took, in_step, merging, read, told, end }
+     }
+ 
+     impl HeldJoin {
+@@ -15544,6 +15593,81 @@ pub(crate) mod tests {
+         assert!(joined > merged && joined < merged + 5 * hz, "D in at {joined}, A's merge over at {merged}");
+     }
+ 
++    /// B, an admin, kicked C while it was away, and D has been in for a while when B is back. D's own line to B stays
++    /// down for 5 s more, so it hears of the kick from A's and C's reports before it has the action itself. Its world
++    /// still counts C then: from the kick on it signs nothing until its world has it, or it would vouch for a world with
++    /// C in it. It ends in step, without C. Red with the reported kick ignored ([`Sim::hear_merges`]): D signs on.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
++    fn a_joiner_already_in_signs_nothing_over_a_kick_it_only_knows_from_a_report() {
++        let kick = |[_, c, _, _]: [MemberKey; 4]| {
++            pe_seams::Remove { key: c, reason: pe_seams::RemoveReason::Admin }.encode().to_vec()
++        };
++        let hz = u64::from(RATE.hz());
++        let run = held_join(68, 50, 150, Some(kick), |f, hub, _, [_, _, b, d]| {
++            if f == 1 {
++                for link in [(b, d), (d, b)] {
++                    hub.dark.lock().expect("the dark windows").insert(link, (5_000_000_000, 70_000_000_000));
++                }
++            }
++        });
++        assert!(run.joined.is_some_and(|f| f < 65 * hz), "D in at {:?}, not before B was back", run.joined);
++        let told = run.told.as_ref().expect("no report told D of the kick");
++        assert!((65 * hz..70 * hz).contains(&told.at), "told at {}, with B's own word there too", told.at);
++        assert!(told.before > 0, "D had signed nothing over the kick before: the row tests nothing");
++        // It signs every few frames: in a second it would have signed several.
++        let here = told.here.expect("D's world never got the kick");
++        assert!(here >= told.at + hz, "told at {}, in its world at {here}: the row tests nothing", told.at);
++        assert_eq!(told.over, [], "D signed over a kick its world lacks");
++        run.assert_ends_in_step();
++        let c = run.founders[1].as_ref().expect("still running");
++        assert!(c.removed().is_some(), "C heard nothing of the kick");
++        let c = pe_seams::test_util::TestKeys::new(68, 5).key(1);
++        assert!(!run.d.agree.present().contains(&c), "D still counts C present");
++    }
++
++    /// Everybody hears each other, and an admin kicks C. What C still did before it heard of that doesn't count, and it lies in
++    /// everybody's log. Two minutes later the log's start is long past it, and somebody new gets in all the same. Red with whatever
++    /// has left memory counted as missing in a world: nobody has a world to give, and the join fails.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
++    fn somebody_new_gets_in_long_after_a_kick() {
++        let kick = |[_, c, _, _]: [MemberKey; 4]| {
++            pe_seams::Remove { key: c, reason: pe_seams::RemoveReason::Admin }.encode().to_vec()
++        };
++        let hz = u64::from(RATE.hz());
++        let run = held_join(69, 140, 160, Some(kick), |f, hub, _, _| {
++            if f == 1 {
++                hub.dark.lock().expect("the dark windows").clear();
++            }
++        });
++        assert!(run.founders[1].as_ref().expect("still running").removed().is_some(), "C heard nothing of the kick");
++        run.assert_ends_in_step();
++        assert!(run.joined.is_some_and(|f| f < 145 * hz), "D in at {:?}", run.joined);
++    }
++
++    /// B kicks C at 30 s while it's cut off, and is back only at 120 s: by then a good part of what C did after the kick has left
++    /// the others' memory, as if it counted. Somebody new gets in all the same. Red with what counts judged only as it leaves
++    /// memory: nobody has a world to give.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
++    fn somebody_new_gets_in_after_a_kick_by_a_player_who_was_away_for_long() {
++        let kick = |[_, c, _, _]: [MemberKey; 4]| {
++            pe_seams::Remove { key: c, reason: pe_seams::RemoveReason::Admin }.encode().to_vec()
++        };
++        let hz = u64::from(RATE.hz());
++        let run = held_join(70, 170, 200, Some(kick), |f, hub, _, _| {
++            if f == 1 {
++                for window in hub.dark.lock().expect("the dark windows").values_mut() {
++                    window.1 = 120_000_000_000;
++                }
++            }
++        });
++        assert!(run.founders[1].as_ref().expect("still running").removed().is_some(), "C heard nothing of the kick");
++        run.assert_ends_in_step();
++        assert!(run.joined.is_some_and(|f| f < 175 * hz), "D in at {:?}", run.joined);
++    }
++
+     /// (The design's row 6) C is cut off from everyone for 3 s as D joins. What it did meanwhile comes in just below the start
+     /// of D's world. B, back from its minute, is merging C's chain too and says so, so D waits for that world as it does for the
+     /// one with B's minute, and gets both in one piece: one world, no history, in step a few seconds after the merge. (A late
+diff --git a/crates/pe-log/src/lib.rs b/crates/pe-log/src/lib.rs
+index faac48ae05e17c31d4aeefc0f84ce2b05c63d951..6c45bdc0d5476f962fe0ac993c769e3bf24377aa 100644
+--- a/crates/pe-log/src/lib.rs
++++ b/crates/pe-log/src/lib.rs
+@@ -98,6 +98,8 @@ struct Chain {
+     by_seq: BTreeMap<u64, Vec<EntryRef>>,
+     /// (The trim) The highest seq pruned ([`ChainLog::prune`]), 0 before any.
+     floor: u64,
++    /// [`ChainLog::served_floor`].
++    served_floor: u64,
+     /// Seq 1's nonce, kept once seq 1 is pruned ([`ChainLog::nonce`]).
+     nonce: Option<[u8; 32]>,
+     /// The highest stamp among the pruned entries ([`ChainLog::high_through`]).
+@@ -272,6 +274,12 @@ impl ChainLog {
+     /// keeps what later reads need below it: seq 1's nonce, the highest stamp, and a checkpoint of (seq, stamp). False
+     /// if it isn't held.
+     pub fn prune(&mut self, key: &ChainKey, id: &EntryRef) -> bool {
++        self.prune_as(key, id, true)
++    }
++
++    /// [`ChainLog::prune`]; `served` is false for an entry that no world has stepped, since its author was no member any
++    /// more. [`ChainLog::served_floor`] doesn't count it.
++    pub fn prune_as(&mut self, key: &ChainKey, id: &EntryRef, served: bool) -> bool {
+         let Some(chain) = self.chains.get_mut(key) else { return false };
+         let Some(e) = chain.by_id.remove(id) else { return false };
+         let (seq, stamp) = (e.entry.seq, e.entry.stamp);
+@@ -285,6 +293,9 @@ impl ChainLog {
+             chain.floor_id = Some(*id);
+         }
+         chain.floor = chain.floor.max(seq);
++        if served {
++            chain.served_floor = chain.served_floor.max(seq);
++        }
+         if let Some(n) = e.entry.nonce {
+             chain.nonce = Some(n);
+         }
+@@ -313,6 +324,7 @@ impl ChainLog {
+             && seq < c.floor
+         {
+             c.floor = seq;
++            c.served_floor = c.served_floor.min(seq);
+             c.floor_id = id;
+             c.pruned_high = high;
+             c.checkpoints.retain(|s, _| *s <= seq);
+@@ -346,6 +358,31 @@ impl ChainLog {
+         self.chains.get(key).map_or(0, |c| c.floor)
+     }
+ 
++    /// The highest seq pruned of an entry that worlds have stepped ([`ChainLog::prune_as`]), 0 before any: a world whose head is
++    /// here lacks nothing of what was pruned, however far the floor lies above it.
++    pub fn served_floor(&self, key: &ChainKey) -> u64 {
++        self.chains.get(key).map_or(0, |c| c.served_floor)
++    }
++
++    /// The author's membership below what memory holds is another now: `seq` is the highest pruned one that worlds have stepped.
++    pub fn set_served_floor(&mut self, key: &ChainKey, seq: u64) {
++        if let Some(c) = self.chains.get_mut(key) {
++            c.served_floor = seq.min(c.floor);
++        }
++    }
++
++    /// The first entry pruned of the chain that is still noted, and its stamp.
++    pub fn first_pruned(&self, key: &ChainKey) -> Option<(u64, Frame)> {
++        self.chains.get(key)?.checkpoints.first_key_value().map(|(seq, at)| (*seq, *at))
++    }
++
++    /// The highest frame the last pruned entry stamped at or below `at` can have: at most [`CHECKPOINT_SPAN`] past the
++    /// checkpoint before it. `None` where none is noted that low.
++    pub fn last_pruned_by(&self, key: &ChainKey, at: Frame) -> Option<Frame> {
++        let noted = self.chains.get(key)?.checkpoints.values().rev().find(|c| **c <= at)?;
++        Some(at.min(Frame(noted.0.saturating_add(CHECKPOINT_SPAN))))
++    }
++
+     /// The linked entry at the chain's floor ([`ChainLog::lower_floor`]'s or the last pruned one), if known.
+     pub fn floor_id(&self, key: &ChainKey) -> Option<EntryRef> {
+         self.chains.get(key)?.floor_id
+diff --git a/crates/pe-seams/src/agree.rs b/crates/pe-seams/src/agree.rs
+index 8c79ec2706132ad7613d069ccd1bc76bef45ea10..04b10c2d2482a146829b8a0b15def699c2e0b62a 100644
+--- a/crates/pe-seams/src/agree.rs
++++ b/crates/pe-seams/src/agree.rs
+@@ -894,9 +894,11 @@ pub trait Agreement: EntrySource + Send {
+     }
+ 
+     /// (S3 v1.33; M3 A8, 1c-4) The settled frame with the held chains ([`Self::hold_fetch`]) left out, and the members
+-    /// nothing has come from for a while: how far this member has everything but them. Only an upper bound to ask a world
+-    /// at; nothing is signed or final by it.
+-    fn horizon_but_held(&self) -> Option<Frame> {
++    /// nothing has come from for a while: how far this member has everything but them. So are those who are `gone`: others
++    /// report that they were taken out by an action this member lacks. They sign nothing more, and would hold it where they
++    /// stopped. Only an upper bound to ask a world at; nothing is signed or final by it.
++    fn horizon_but_held(&self, gone: &std::collections::BTreeSet<MemberKey>) -> Option<Frame> {
++        let _ = gone;
+         self.horizon()
+     }
+ 
+diff --git a/crates/pe-seams/src/membership.rs b/crates/pe-seams/src/membership.rs
+index 517d35489d1dd630b7ffc2077850fc1fc98dce16..8448f8ed0065d225e7238dec051d2bfa78b9a362 100644
+--- a/crates/pe-seams/src/membership.rs
++++ b/crates/pe-seams/src/membership.rs
+@@ -359,6 +359,11 @@ impl Membership {
+         self.gov_before(p).contains(key)
+     }
+ 
++    /// The last frame up to `frame` that holds a membership action. Between two such frames nobody comes or goes.
++    pub fn last_action_by(&self, frame: Frame) -> Option<Frame> {
++        self.after.range(..=frame).next_back().map(|(f, _)| *f)
++    }
++
+     /// Where `key`'s newest membership opened: the place of the last `Admit` or `Return` naming it that
+     /// had its effect. `None` for a member since the starting table, and for a key never let in. It stands after
+     /// the membership has closed. One stamped at the last frame opens nothing: no frame follows. A forged claim never
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index 196b2aca8b85edb68e40582bdd31560ac273d562..28dc558d6ccb4b2eff62a4b959845f7fc45340b6 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -58,7 +58,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
+ - **Chains another member is merging** (M3 A8, 1c-4; S3 v1.33). A joiner that waits to take a merged world asks nobody for
+   the chains it holds back (`Agreement::hold_fetch`); what comes of them unasked is taken in. `horizon_but_held` is the
+   settled frame with those chains left out, and the members nothing has come from for 3 s: a second player still away doesn't
+-  keep the joiner from the world that is there. It is an upper bound to ask a world at, never one to sign or settle by. An entry below
++  keep the joiner from the world that is there. Left out as well is whoever a reported kick takes out, before this member has the
++  kick itself: they sign nothing more, so the frame would stay where they stopped. It is an upper bound to ask a world at, never one to sign or settle by. An entry below
+   the base is told of once per chain and lower stamp (`BelowBase`), so holding one chain hides no other of its author's.
+   (Rows in `node_tests/held_chains.rs`.) `Agreement::behind` names what a world lacks of each chain, by its heads, for the
+   report of a merge (divergence.md 4.5d) and for the check of an offered world. It has the kicks and admissions among them
+@@ -134,7 +135,16 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
+     (the back-stamp rule), and a (seq, stamp) checkpoint for the first pruned entry, every 256th seq, each entry
+     stamped over 60 frames after the previous pruned one (an idle gap), and each over 300 frames past the last
+     checkpoint (a slow author). A read from a checkpoint to any pruned entry so crosses no idle gap and at most 300
+-    frames (@engine-architect's M2, @neon-reviewer's High 1).
++    frames (@engine-architect's M2, @neon-reviewer's High 1). And the highest pruned seq that a world has stepped
++    (`ChainLog::served_floor`): what a member still did after it was taken out, before it heard of it, lies on its chain but in no
++    world, and neither does a void entry. `entries_past` and `entries_past_from` go by this one, or a world that ends at a kick
++    would count as lacking something for good, and nobody could be given a world any more. It's judged as an entry leaves memory, and
++    again when the membership changes below what memory holds or the base moves: a kick by somebody who was away for longer than
++    `keep_s` comes when what followed it has left memory, as if it counted. Then the log on disk is read back from the end of the
++    membership to the chain's last entry before it (`Node::judge_served`, a few frames a tick). Until that is done, and for good
++    where the log doesn't answer, all that was pruned of the chain counts
++    [`a_kick_that_comes_after_what_followed_it_left_memory_still_ends_what_counts`,
++    `what_followed_a_kick_that_turns_out_void_counts_again`].
+   - **Intake below the floor.** Entries link in seq order, so the linked set is a prefix of the chain and everything
+     pruned was linked: an entry at or below the floor is a copy or a fork, never a hole's filler. A lone one is
+     dropped and counted (`AgreeStats::below_floor`) before any signature check, and charges no budget. Two different
+diff --git a/docs/spec/app.md b/docs/spec/app.md
+index 7b63a2d900594128cb3d32fbbbb4c68aa38e743a..dd093401cb083635f6cb6334a4018e412cd3c6a3 100644
+--- a/docs/spec/app.md
++++ b/docs/spec/app.md
+@@ -769,6 +769,9 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
+   `a_join_into_a_live_session_goes_within_the_grace_and_says_nothing` and
+   `a_join_waits_for_a_dark_member_says_so_once_and_goes_once_it_is_back`, three members with real nodes].
+ 
++  If A is gone, any present admin's game removes a joiner it has heard nothing of for 35 s. That time doesn't run while the game
++  hears none of several others: then it's cut off itself, most likely, and the joiner plays on with the rest
++  [V: crate::join `who_hears_nobody_removes_no_joiner`].
+   A join that fails after its `Admit` ends with the joiner's removal, which A writes: a kick, or a departure where the
+   joiner cancelled. After a kick A's console says "<player> couldn't finish joining and was removed; they can try
+   again.", after a cancel "<player> couldn't join: they cancelled the join." Everyone else plays on throughout: since

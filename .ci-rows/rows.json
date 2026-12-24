@@ -1,0 +1,99 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b8b1be8a21dbbec479e94d335e4d135a8f25f2c3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::a_lost_re_run_no_member_serves_gives_up_to_a_repair_after_three_tries"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b8b1be8a21dbbec479e94d335e4d135a8f25f2c3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::at_two_players_each_lost_re_run_catches_up_and_the_status_line_clears"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e70f5942c336cbc01eb85ccbb8e3882c2164c11e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::a_lost_re_run_no_member_serves_gives_up_to_a_repair_after_three_tries"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e70f5942c336cbc01eb85ccbb8e3882c2164c11e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::at_two_players_each_lost_re_run_catches_up_and_the_status_line_clears"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e70f5942c336cbc01eb85ccbb8e3882c2164c11e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::a_joiner_already_in_signs_nothing_over_a_kick_it_only_knows_from_a_report"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
