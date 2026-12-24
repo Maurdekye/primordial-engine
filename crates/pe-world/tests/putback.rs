@@ -8,10 +8,10 @@ use bytes::Bytes;
 use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Hash, Outcome, Reason, SignedEntry};
-use pe_sim::{Component, ComponentId, Transform};
-use pe_world::components::Name;
+use pe_sim::{Component, ComponentDesc, ComponentId, FieldDesc, FieldKind, Transform};
+use pe_world::components::{Name, Protection};
 use pe_world::edit::{Actor, AssetTarget, Op, Precondition, Row, Target, Transaction};
-use pe_world::script::{MAX_SCRIPTS, pack_source, tag_desc};
+use pe_world::script::{MAX_SCRIPTS, pack_source, script_component_id, tag_desc};
 use pe_world::{BlobRef, BlobStore, Caps, Claim, Footprint, GENESIS, PutBack, Read, World, WorldError, perm};
 
 fn oid(k: u128) -> ObjectId {
@@ -746,4 +746,64 @@ fn a_place_by_number_brings_back_no_sibling_before_it() {
     assert_eq!(children(&o, 1), [oid(2), oid(3), oid(6), oid(4)]);
     assert_eq!(children(&w, 1), [oid(3), oid(4), oid(6)], "2 stays where B moved it");
     assert_eq!(w.store().parent(oid(2)), Some(oid(5)));
+}
+
+/// One of the others commits a script's next version, which drops a component. What B did meanwhile with that component's
+/// data on an object that B protects decides nothing: applied in O, it applies in W, and refused in O, it's refused with
+/// the same objects named. B's other work stays.
+#[test]
+fn a_script_s_new_version_gets_o_s_verdict_whatever_b_protects() {
+    let key = |k| keys().key(k);
+    let source = |n: u8| -> Bytes { pack_source(&[("src/lib.rs", &[b'/', b'/', n][..])]).expect("packs").into() };
+    let v = |s: &Bytes| Hash(BlobRef::of(s).hash);
+    let lamp = |v: &Hash| {
+        let on = vec![FieldDesc::new("on", FieldKind::U32, 0, 1)];
+        ComponentDesc::new(script_component_id(v, "Lamp", on.clone()).unwrap(), "Lamp", on).unwrap()
+    };
+    let commit = |b: &mut EntryBuilder, to, base, s: &Bytes, components| {
+        let h = Hash([1; 32]);
+        let op = Op::commit_script(to, base, s.clone(), h, h, h, 1).as_local();
+        signed(b, vec![], vec![plain(Op::Register { components, modes: vec![] }), plain(op)])
+    };
+    let mut start = base();
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let (one, two) = (source(b'1'), source(b'2'));
+    let had = lamp(&v(&one));
+    let first = commit(&mut them, AssetTarget::New(0), None, &one, vec![tag_desc(&v(&one)), had.clone()]);
+    assert!(matches!(start.apply_edit(Frame(1), &first).0, Outcome::Applied { .. }));
+    let (asset, version) = start.modules().iter().next().map(|(a, m)| (*a, m.version)).unwrap();
+    let next = commit(&mut them, AssetTarget::Existing(asset), Some(version), &two, vec![tag_desc(&v(&two))]);
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut light = |w: &mut World, id: u128, on: u32| {
+        let row = Row { component: had.id(), instance: 0, bytes: on.to_le_bytes().to_vec() };
+        edit(w, &mut b, vec![Op::SetRow { id: Target::Existing(oid(id)), row }]);
+    };
+    let protect = |w: &mut World, id: u128| w.insert(oid(id), Protection { owner: key(0) }).expect("protected");
+
+    // B lights a lamp on 5 and protects it, and makes 7, which O doesn't have, the same way.
+    let (mut o, mut w) = (start.clone(), start.clone());
+    w.create(oid(7), None, key(0), GENESIS).expect("B's");
+    for id in [5, 7] {
+        light(&mut w, id, 1);
+        protect(&mut w, id);
+    }
+    assert!(matches!(
+        w.clone().apply_edit(Frame(1), &next).0,
+        Outcome::Refused { reason: Reason::RekeyBlocked { .. }, .. }
+    ));
+    let (_, put) = merge(&mut o, &mut w, &next);
+    assert_eq!(put, None, "nothing of B's goes back");
+    assert_eq!(w.modules(), o.modules());
+    assert!(w.store().get_raw(had.id(), oid(7)).is_none() && w.store().get::<Protection>(oid(7)).is_some());
+
+    // Refused in O for 5; B has put its lamp out and protects 6 instead.
+    light(&mut start, 5, 1);
+    protect(&mut start, 5);
+    let (mut o, mut w) = (start.clone(), start);
+    light(&mut w, 5, 0);
+    light(&mut w, 6, 1);
+    protect(&mut w, 6);
+    let (_, put, theirs) = merge_any(&mut o, &mut w, &next);
+    let blocked = Reason::RekeyBlocked { objects: vec![oid(5)], more: 0 };
+    assert_eq!((put, theirs), (None, Outcome::Refused { op: Some(1), reason: blocked }));
 }

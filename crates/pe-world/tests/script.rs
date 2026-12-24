@@ -504,6 +504,50 @@ fn a_lossy_rekey_is_refused_on_others_held_objects_and_reported_elsewhere() {
     assert_eq!(&row(&f.w, blink(3).id()).unwrap()[..4], &2.0f32.to_le_bytes(), "period copied");
 }
 
+/// In a merge a frame's end does to a commit in W what it did in O (divergence.md 9.3), whatever W would say of it: a version
+/// that became active does, over data B holds, one that was voided is, and one that still waits waits. What only W has is
+/// judged as ever, and what W hasn't is named.
+#[test]
+fn a_frame_s_end_does_in_a_merge_what_it_did_in_o() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let kb = TestKeys::new(1, 3).key(1);
+    let before = f.w.clone();
+    let t = commit(asset(), Some(f.w.modules()[&asset()].version), 3, 1);
+    ok(&run(&mut f.w, &mut f.a, &t));
+    let version = f.w.pending()[&asset()].version;
+    let deadline = f.w.pending()[&asset()].deadline;
+    let waits = f.w.clone();
+    ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
+    let attested = f.w;
+    let hold = Claim { hand: oid(HAND), member: kb, since: Frame(0), until: Frame(1_000_000) };
+
+    let (mut o, mut w) = (attested.clone(), attested.clone());
+    w.set_claim(oid(LAMP), hold).unwrap();
+    let end = o.end_frame(Frame(1));
+    assert_eq!(w.clone().end_frame(Frame(1)).voided[0].kind, VoidKind::RekeyBlockedAtActivation, "on its own");
+    let (did, missing) = w.end_frame_as(Frame(1), &end, &o);
+    assert_eq!((rekeyed(&did).losses.len(), &missing[..]), (1, &[][..]), "what B's object lost is told");
+    assert_eq!((w.modules(), w.pending()), (o.modules(), o.pending()));
+    assert_eq!(row(&w, blink(3).id()), row(&o, blink(3).id()));
+
+    // O ends the frame with it still waiting; at its deadline it's voided there. B has made a script of their own.
+    let (mut o, mut w) = (waits.clone(), attested.clone());
+    ok(&run(&mut w, &mut f.b, &first(5, 1)));
+    let end = o.end_frame(Frame(1));
+    assert_eq!(w.end_frame_as(Frame(1), &end, &o), (FrameEnd::default(), vec![]));
+    assert_eq!(w.pending()[&asset()].void, None);
+    let end = o.end_frame(deadline);
+    let (did, missing) = w.end_frame_as(deadline, &end, &o);
+    let kinds: Vec<_> = did.voided.iter().map(|v| (v.version == version, v.kind)).collect();
+    assert_eq!(kinds, [(true, VoidKind::Unattested), (false, VoidKind::Unattested)]);
+    assert_eq!((did.activated.len(), missing.len()), (0, 0));
+
+    let (mut o, mut w) = (attested, before);
+    let end = o.end_frame(Frame(1));
+    assert_eq!(w.end_frame_as(Frame(1), &end, &o), (FrameEnd::default(), vec![(asset(), version)]));
+}
+
 #[test]
 fn a_commit_rekeys_tombstones_so_undelete_brings_back_the_new_version() {
     // @chunks-reviewer's code M1: a tombstone left on the old ids would bring back rows no system binds.

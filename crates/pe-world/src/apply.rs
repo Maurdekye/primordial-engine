@@ -6,7 +6,7 @@
 //! applies. Protections (7.8) and holds (7.2) are checked at each op, against the state just before it, since an op
 //! may name an object an earlier op of the same transaction created. The reported reason is the first failing op's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId};
@@ -92,7 +92,8 @@ pub struct Push {
     pub author: MemberKey,
 }
 
-/// How an edit's count caps are judged (the shape limit, 7.1; the script limit, 7.9): by the world, as always, or, in a merge's re-apply in W,
+/// How an edit's count caps are judged (the shape limit, 7.1; the script limit and what a script's new version may move,
+/// 7.9): by the world, as always, or, in a merge's re-apply in W,
 /// by O's verdict (`crate::putback`). Not world state: [`World::apply_edit_with`] sets it for one entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Caps {
@@ -107,8 +108,9 @@ pub enum Caps {
 
 impl Caps {
     /// The cap verdict O gave an entry, for its attempts in W: `Refuse` with O's reason if O refused it on a count
-    /// (the shape limit, the script limit, a guest's limit, or `TooLarge`, which the tombstones table's size can decide; 9.3), else
-    /// `Exempt`.
+    /// (the shape limit, the script limit, a guest's limit, or `TooLarge`, which the tombstones table's size can decide; 9.3)
+    /// or over what a script's new version would take from protected objects (7.9), which goes over every object that has its
+    /// data; else `Exempt`.
     pub fn of(outcome: &Outcome) -> Caps {
         match outcome {
             Outcome::Refused {
@@ -116,6 +118,7 @@ impl Caps {
                     r @ (Reason::TooManyShapes { .. }
                     | Reason::TooManyScripts { .. }
                     | Reason::GuestLimit { .. }
+                    | Reason::RekeyBlocked { .. }
                     | Reason::TooLarge { .. }),
                 ..
             } => Caps::Refuse(r.clone()),
@@ -1155,11 +1158,21 @@ impl World {
             activated: std::mem::take(&mut self.local_commits),
             voided: std::mem::take(&mut self.removed_commits),
         };
+        let own = self.end_due(frame, |_, _| true);
+        out.activated.extend(own.activated);
+        out.voided.extend(own.voided);
+        out
+    }
+
+    /// Activates or voids each pending commit that is `of` those meant and whose time has come, in asset order.
+    fn end_due(&mut self, frame: Frame, of: impl Fn(&AssetId, &PendingCommit) -> bool) -> FrameEnd {
+        let mut out = FrameEnd::default();
         let due: Vec<AssetId> = self
             .pending
             .iter()
-            .filter(|(_, p)| {
+            .filter(|(a, p)| {
                 p.void.is_none()
+                    && of(a, p)
                     && (p.attested_by_quorum()
                         || p.quorum_unreachable(|k| self.members.contains_key(k))
                         || frame >= p.deadline)
@@ -1182,13 +1195,19 @@ impl World {
                     out.activated.push((a, p.version, report));
                 }
                 Err((kind, blocked)) => {
-                    Arc::make_mut(&mut self.pending).get_mut(&a).expect("present").void = Some((frame, kind));
-                    self.drop_unused_idle(&a);
-                    out.voided.push(Voided { asset: a, version: p.version, kind, blocked, failed: p.failures() });
+                    let v = Voided { asset: a, version: p.version, kind, blocked, failed: p.failures() };
+                    self.void(frame, v, &mut out);
                 }
             }
         }
         out
+    }
+
+    /// Voids the pending commit that `v` names at the end of `frame`, and reports it in `out`.
+    fn void(&mut self, frame: Frame, v: Voided, out: &mut FrameEnd) {
+        Arc::make_mut(&mut self.pending).get_mut(&v.asset).expect("present").void = Some((frame, v.kind));
+        self.drop_unused_idle(&v.asset);
+        out.voided.push(v);
     }
 
     /// Makes `p` asset `a`'s current version at the end of `frame` (`F`): the re-key of 7.9, judged again now for
@@ -1202,6 +1221,11 @@ impl World {
         if !self.permits(p.author, rights) {
             return Err((VoidKind::AuthorRevokedAtActivation, None));
         }
+        self.make_current(a, p, frame)
+    }
+
+    /// [`World::activate`], without asking whether the author may.
+    fn make_current(&mut self, a: AssetId, p: &PendingCommit, frame: Frame) -> ActivationResult {
         let (report, _) = self.move_to_version(&a, p.v(), &p.components, &p.modes, p.author, p.version)?;
         let activate_at = Frame(frame.0 + 1);
         let crate::script::Ran { born, changed } = self.start_of(&a, p.v(), activate_at);
@@ -1268,11 +1292,10 @@ impl World {
             debug_assert!(new.is_some(), "a commit's components are registered");
             let new = new.ok_or((VoidKind::RekeyBlockedAtActivation, None))?;
             let (r, moves) = self.rekey_plan(&old_components, &new, modes, author);
-            if r.rows > MAX_REKEY_ROWS {
-                return Err((VoidKind::RekeyTooLarge, None));
-            }
-            if !r.blocked.is_empty() {
-                return Err((VoidKind::RekeyBlockedAtActivation, Some(Blocked::of(&r.blocked))));
+            match self.judge_rekey(&r) {
+                Ok(()) => {}
+                Err(Reason::TooLarge { .. }) => return Err((VoidKind::RekeyTooLarge, None)),
+                Err(_) => return Err((VoidKind::RekeyBlockedAtActivation, Some(Blocked::of(&r.blocked)))),
             }
             // Unreachable once the plan has passed: its moves name rows it just read. Mapped to a void, not a panic,
             // but debug builds flag it so a future failure is not taken for a block.
@@ -1307,6 +1330,20 @@ impl World {
             Caps::Judge => self.script_room(a, by),
             Caps::Refuse(r @ (Reason::TooManyScripts { .. } | Reason::GuestLimit { which: Scripts, .. })) => {
                 Err(r.clone())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a commit may move what `r` says, or O's verdict on it ([`Caps`]): B's rows in W, on objects that O may not even
+    /// have, never change what became of the others' commit.
+    fn judge_rekey(&self, r: &RekeyReport) -> Result<(), Reason> {
+        match &self.caps {
+            Caps::Judge if r.rows > MAX_REKEY_ROWS => Err(Reason::TooLarge { limit: MAX_REKEY_ROWS }),
+            // The first 16 blocking objects in id order, and how many more (S2 v1.6).
+            Caps::Judge if !r.blocked.is_empty() => Err(rekey_blocked(&r.blocked)),
+            Caps::Refuse(o @ (Reason::RekeyBlocked { .. } | Reason::TooLarge { limit: MAX_REKEY_ROWS })) => {
+                Err(o.clone())
             }
             _ => Ok(()),
         }
@@ -1361,13 +1398,7 @@ impl World {
                 // The re-key's limits now, so the author hears at once; they are judged again at `F`.
                 if let Some((_, old)) = &held {
                     let (report, _) = self.rekey_plan(old, &reg, &cx.declared, cx.author);
-                    if report.rows > MAX_REKEY_ROWS {
-                        return Err(Reason::TooLarge { limit: MAX_REKEY_ROWS });
-                    }
-                    // The first 16 blocking objects in id order, and how many more (S2 v1.6).
-                    if !report.blocked.is_empty() {
-                        return Err(rekey_blocked(&report.blocked));
-                    }
+                    self.judge_rekey(&report)?;
                 }
                 (ids, cx.declared.clone())
             }
@@ -1888,6 +1919,67 @@ impl World {
     /// and runs from `frame + 1`; one at its deadline without a quorum is voided. What happened is returned.
     pub fn end_frame(&mut self, frame: Frame) -> FrameEnd {
         let end = self.end_scripts(frame);
+        self.end_rest(frame);
+        end
+    }
+
+    /// [`World::end_frame`] of W in a merge (divergence.md 9.3), after `o` ended the same frame with `end`: what O's end did
+    /// with a commit is what happens to it in W, whatever W's own objects, rights or attestations would say, as an entry in
+    /// both has O's verdict ([`Caps`]). A commit that only W has is judged as ever. The second list is what `end` names and
+    /// W had not waiting: right only where something in W replaced it.
+    pub fn end_frame_as(&mut self, frame: Frame, end: &FrameEnd, o: &World) -> (FrameEnd, Vec<(AssetId, Version)>) {
+        let mut out = FrameEnd {
+            activated: std::mem::take(&mut self.local_commits),
+            voided: std::mem::take(&mut self.removed_commits),
+        };
+        // Local versions and commits that a removal took are in the list too, and happened in entries.
+        let mut done: BTreeSet<(AssetId, Version)> = out.activated.iter().map(|(a, v, _)| (*a, *v)).collect();
+        done.extend(out.voided.iter().map(|v| (v.asset, v.version)));
+        let mut missing = Vec::new();
+        let theirs = (end.activated.iter().map(|(a, v, _)| (*a, *v, None)))
+            .chain(end.voided.iter().map(|v| (v.asset, v.version, Some(v))));
+        for (a, version, void) in theirs {
+            if done.contains(&(a, version)) {
+                continue;
+            }
+            let Some(p) = self.waiting(&a, version).cloned() else {
+                missing.push((a, version));
+                continue;
+            };
+            match void {
+                None => {
+                    self.caps = Caps::Exempt;
+                    let moved = self.make_current(a, &p, frame);
+                    self.caps = Caps::Judge;
+                    match moved {
+                        Ok(report) => {
+                            Arc::make_mut(&mut self.pending).remove(&a);
+                            out.activated.push((a, version, report));
+                        }
+                        Err(why) => {
+                            debug_assert!(false, "nothing is judged: {why:?}");
+                            missing.push((a, version));
+                        }
+                    }
+                }
+                Some(v) => self.void(frame, v.clone(), &mut out),
+            }
+        }
+        // One that O still waits for waits here too.
+        let own = self.end_due(frame, |a, p| o.waiting(a, p.version).is_none());
+        out.activated.extend(own.activated);
+        out.voided.extend(own.voided);
+        self.end_rest(frame);
+        (out, missing)
+    }
+
+    /// Asset `a`'s commit `version`, if it waits to activate.
+    fn waiting(&self, a: &AssetId, version: Version) -> Option<&PendingCommit> {
+        self.pending.get(a).filter(|p| p.version == version && p.void.is_none())
+    }
+
+    /// What ends with a frame but the scripts' commits.
+    fn end_rest(&mut self, frame: Frame) {
         self.end_frame_inputs(frame);
         self.end_frame_players(frame);
         self.members_before = None;
@@ -1895,7 +1987,6 @@ impl World {
         if self.tombstones.due(frame) {
             Arc::make_mut(&mut self.tombstones).expire(frame);
         }
-        end
     }
 
     /// The whole row with one field replaced.

@@ -2998,6 +2998,13 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     objects, more }` (S2 v1.6): the first 16 blocking objects in id order, and how many more. At activation a block
     voids the commit instead (`RekeyBlockedAtActivation`, logic.md 6.2a), since no entry is there to refuse; the
     void names the objects the same way (`FrameEnd`'s `Blocked`, built by the same helper).
+  - **In a merge both limits are counts** (divergence.md 9.3): a commit gets O's verdict on them in W, with O's reason. They go
+    over every object that has the script's data, and B may have changed any of those, or have some that O doesn't, which
+    no put-back takes away. So the others' commit stands, and data it drops goes from B's objects too, protected ones among
+    them, with the losses in the report [`a_script_s_new_version_gets_o_s_verdict_whatever_b_protects`]. A frame's end is no
+    entry, and it too does in W what it did in O (`World::end_frame_as`): a waiting version becomes active or is voided there
+    as in O, and one that O still waits for waits on. A commit only B has is judged as ever
+    [`a_frame_s_end_does_in_a_merge_what_it_did_in_o`].
 
 ### 7.9a Removing a script
 
