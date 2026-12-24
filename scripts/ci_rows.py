@@ -58,7 +58,7 @@ OSES = {"linux-x64": "ubuntu-latest", "windows-x64": "windows-latest"}
 ZERO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*")
 ARG = re.compile(r"[\x21-\x7e]{1,200}")
-MAX_PATCH = 4_000_000
+MAX_PATCH = 16_000_000  # bytes; a branch may stand far from the published main, and every scan reads all of it
 REPO = "Maurdekye/primordial-engine"
 
 
