@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index eca730e705248952a5eba2892624a18469bb71a8..de6da0fcab2c5b76720eac9276a55ba5d3c2c56a 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -6533,7 +6533,7 @@ impl EntrySource for Node {
+ 
+     fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
+         let joins = |m: &MemberKey| self.fold.let_in_at(m, let_in) == Some(true);
+-        if !self.cfg.members.iter().any(|m| *m != self.me && joins(m)) {
++        if !self.cfg.members.iter().any(|m| *m != self.me && joins(m)) && let_in.0 == u64::MAX {
+             return None;
+         }
+         let of = |m: &MemberKey| Some(self.member_horizon(m)).filter(|h| *m == self.me || *h > self.opened_at(m));

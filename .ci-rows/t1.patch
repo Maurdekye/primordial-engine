@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 936cc2ba6757bdf13d6599fc30dd25c20184269d..150955a4d88f2d1470a2baf6fa5845d2d7c6f72a 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7571,7 +7571,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // it would lack it for good: a joiner has nothing from before its world to step it with. Its own actions can't be missing,
+         // and until it has a world it holds the horizon itself.
+         // A member who takes another world for its own has a log, and gets what comes late like anybody else: it wants the newest.
+-        let bound = match at_least.and_then(|f| source.horizon_for_joiner(f)).filter(|h| *h < bound) {
++        let bound = match at_least.and_then(|f| source.horizon_for_joiner(f)).filter(|h| *h < bound && h.0 == u64::MAX) {
+             None => bound,
+             Some(h) if h.0 / every * every >= least.0 => h,
+             Some(h) => {

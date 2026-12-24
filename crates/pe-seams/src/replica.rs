@@ -331,6 +331,15 @@ pub trait EntrySource {
         None
     }
 
+    /// For whoever gives a world to somebody who was let in at `let_in`: what is stamped below it is all here, whoever did it. It is
+    /// [`EntrySource::horizon`] without the members who have shown nothing of theirs since they were let in: who only joins has
+    /// done nothing yet, and holds the horizon at their admission until they have a world (@design-reviewer). Not kept from
+    /// going back. `None` if nobody was let in at that frame, as when a member asks for another world than its own.
+    fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
+        let _ = let_in;
+        None
+    }
+
     /// (M2 F6, @logic-eng's D item 9) Who holds [`EntrySource::horizon`] still: the present member whose own `H_a` is
     /// the lowest (ties to the lowest key), with h, so pe-app can say "not settling because of <player>". h never goes
     /// back, so that member's own `H_a` may be lower than h; h passes once it rises above.

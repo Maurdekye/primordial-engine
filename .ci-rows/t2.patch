@@ -1,0 +1,15 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 936cc2ba6757bdf13d6599fc30dd25c20184269d..76261fff19490750a0580918c46e9471058f123f 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7577,8 +7577,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             Some(h) => {
+                 let first = least.0.div_ceil(every).saturating_mul(every);
+                 let waited = self.frame.0.saturating_sub(first);
+-                if first <= bound.0 && waited < self.rate.frames(WHOLE_WITHIN) {
+-                    let most = self.rate.frames(WHOLE_WITHIN) - waited;
++                if first <= bound.0 {
++                    let most = self.rate.frames(WHOLE_WITHIN).saturating_sub(waited).max(1);
+                     return Err(HoldAt::NotYet { retry_after_frames: (first - h.0).clamp(1, most) });
+                 }
+                 // Somebody is silent: the join goes on without them, and what comes of theirs is a late action.
