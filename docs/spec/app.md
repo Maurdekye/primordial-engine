@@ -2486,6 +2486,9 @@ list. References to the Sessions page below refer to this atlas.
     to where they were, in the session they never left (`session::leave_behind`). Who travels on at once leaves both behind;
     who turns back before that keeps the one they go back to; who leaves the new one themselves leaves the old one too, but
     for their home.
+  - **If the domain the player is in is lost while the join runs,** the travel goes on: they are in a session of their own until it is in,
+    or back in the domain they had come from, and leave that one then (`session::lost_here`). Only a home that had run on in
+    the background goes there again and stays connected. An Enter is called off, and the domain it joined stays connected.
   - **Called off** (Cancel, Stay here, or another travel) before they are there, or failed at the last step, the domain
     joined for it is left again.
   - **With `session::MAX_DOMAINS` domains already,** there is no room for one more at once. If one of them is about to be
