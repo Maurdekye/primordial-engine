@@ -1,0 +1,457 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eb08e0214585200a9c4231067a827c2ffa41604a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_is_copied_from_far_away_is_told_by_whoever_has_it"
+   ],
+   "fails": [
+    "what_is_copied_from_far_away_is_told_by_whoever_has_it"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d547111e64b66e67a9e4f6b911ede5fb07c298d6",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "whoever_came_to_a_place_a_moment_ago_does_not_count_as_having_it"
+   ],
+   "fails": [
+    "whoever_came_to_a_place_a_moment_ago_does_not_count_as_having_it"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e932b26d9bf6f1d9d9fc29c36e8524d0dd295b72",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "whoever_came_to_a_place_a_moment_ago_does_not_count_as_having_it"
+   ],
+   "fails": [
+    "whoever_came_to_a_place_a_moment_ago_does_not_count_as_having_it"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e6c3afa83b278e212c012d27d643edcd3a4a7ee7",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_lands_on_something_is_worked_out_where_that_is"
+   ],
+   "fails": [
+    "what_lands_on_something_is_worked_out_where_that_is"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c67b6d71b748a3629ed03e677cf877cc4de3a9ff",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "what_is_near_two_groups_is_told_once"
+   ],
+   "fails": [
+    "what_is_near_two_groups_is_told_once"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b1af9dbe17d887c842b969998f55368dfd32bcbd",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_lands_on_something_is_worked_out_where_that_is"
+   ],
+   "fails": [
+    "what_lands_on_something_is_worked_out_where_that_is"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "32f8fd886c9cf6a82d898820bad9f6f897c41d9c",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_a_hand_did_to_a_part_has_the_result_told"
+   ],
+   "fails": [
+    "what_a_hand_did_to_a_part_has_the_result_told"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "835977db088b0c78da2eb2d9ea025553783160ac",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_lands_on_something_is_worked_out_where_that_is"
+   ],
+   "fails": [
+    "what_lands_on_something_is_worked_out_where_that_is"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a294c5e04066829a7c6bb4a32d94d0cffe36bcf2",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_is_left_of_a_step_keeps_nothing_out"
+   ],
+   "fails": [
+    "what_is_left_of_a_step_keeps_nothing_out"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6e964ea5bca419b3648bb7e84cbd623b08b4f2be",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_is_copied_from_far_away_is_told_by_whoever_has_it"
+   ],
+   "fails": [
+    "what_is_copied_from_far_away_is_told_by_whoever_has_it"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "707352e3c7e4d2ca530d8aec457d8f5825d872a3",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_lands_on_something_is_worked_out_where_that_is"
+   ],
+   "fails": [
+    "what_lands_on_something_is_worked_out_where_that_is"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "36f704bf64f32f93ac110a7f19f2586b767b2886",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "silent",
+    "--",
+    "a_state_kept_for_an_edit_is_from_before_an_end"
+   ],
+   "fails": [
+    "a_state_kept_for_an_edit_is_from_before_an_end"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f3ac2c9578e4fdeb1e142d5d985e1e7b991d5ae0",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "a_wall_that_becomes_a_thing_of_its_own_is_told"
+   ],
+   "fails": [
+    "a_wall_that_becomes_a_thing_of_its_own_is_told"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cef7d684fbbc559bec5a4cc63c85e403540d588d",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "a_wall_that_becomes_a_thing_of_its_own_is_told"
+   ],
+   "fails": [
+    "a_wall_that_becomes_a_thing_of_its_own_is_told"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "895a4182198876adc036aaf2eeec0999ae03ac4a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "a_leap_is_taken_only_with_the_edit_that_did_it"
+   ],
+   "fails": [
+    "a_leap_is_taken_only_with_the_edit_that_did_it"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b2c343688ef1be085c595ec0de7f21de93d07abd",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "a_leap_is_taken_only_with_the_edit_that_did_it"
+   ],
+   "fails": [
+    "a_leap_is_taken_only_with_the_edit_that_did_it"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "87b6c5f3f628a1f3770f7ba990f66d3ac66bfc15",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_was_before_is_taken_only_from_whoever_had_it"
+   ],
+   "fails": [
+    "what_was_before_is_taken_only_from_whoever_had_it"
+   ],
+   "patch": "t17.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "48aa25b024584eaeaef1877139b55dc9ed9014f3",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_was_before_is_taken_only_from_whoever_had_it"
+   ],
+   "fails": [
+    "what_was_before_is_taken_only_from_whoever_had_it"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 19",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dd9c6db796d7cd1c324f67608e182120108203a1",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_was_before_is_taken_only_from_whoever_had_it"
+   ],
+   "fails": [
+    "what_was_before_is_taken_only_from_whoever_had_it"
+   ],
+   "patch": "t19.patch"
+  },
+  {
+   "name": "red 20",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d37f6d74d3269b2df7b19027aa483107efda2170",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "codec::tests::a_leap_comes_from_a_cell_there_is"
+   ],
+   "fails": [
+    "codec::tests::a_leap_comes_from_a_cell_there_is"
+   ],
+   "patch": "t20.patch"
+  },
+  {
+   "name": "red 21",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "12df191e5c6c46add3f3bfc38bfccffe3b406e0b",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "what_lacks_something_here_is_kept_in_mind"
+   ],
+   "fails": [
+    "what_lacks_something_here_is_kept_in_mind"
+   ],
+   "patch": "t21.patch"
+  },
+  {
+   "name": "red 22",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f8b4586e816dd52614fe0e2417356039ee77260e",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_is_copied_from_far_away_is_told_by_whoever_has_it"
+   ],
+   "fails": [
+    "what_is_copied_from_far_away_is_told_by_whoever_has_it"
+   ],
+   "patch": "t22.patch"
+  },
+  {
+   "name": "red 23",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4fd71348de5045983d74bf78a0ce181dee24d7ff",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_lands_on_something_is_worked_out_where_that_is"
+   ],
+   "fails": [
+    "what_lands_on_something_is_worked_out_where_that_is"
+   ],
+   "patch": "t23.patch"
+  },
+  {
+   "name": "red 24",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "de68062e5d5ea53b41a7846ba1114b96904d0743",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "a_wall_that_becomes_a_thing_of_its_own_is_told"
+   ],
+   "fails": [
+    "a_wall_that_becomes_a_thing_of_its_own_is_told"
+   ],
+   "patch": "t24.patch"
+  }
+ ]
+}
