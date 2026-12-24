@@ -1637,22 +1637,24 @@ fn preset_refusal(preset: Option<pe_world::preset::Preset>, headless: bool) -> O
 }
 
 /// `--watch-shaders` (render.md 6.1): each saved shader file shows in this game within about a second, or the console
-/// and the status line say what is wrong with it, for as long as it is.
+/// and a warning, in the headset too, say what is wrong with it, for as long as it is.
 #[cfg(feature = "shader-reload")]
 fn watch_shaders(status: &Arc<StatusLine>) {
     use pe_render::reload::{Report, SOURCE_DIR, watch};
-    /// A mistake stays up until the file is right: longer than any session.
-    const UNTIL_FIXED: Duration = Duration::from_secs(24 * 3600);
+    /// The warning's name on the status line.
+    const MISTAKE: &str = "shaders";
     let status = status.clone();
     let say = move |r| match r {
         Report::Swapped { after } => {
             pe_app::out!("shaders: reloaded in {} ms", after.as_millis());
+            status.set_warning(MISTAKE, None);
             status.note("Shaders reloaded.", Duration::from_secs(2));
         }
         Report::Refused { error } => {
             pe_app::err!("shaders: the ones before stay: {error}");
             let first = error.lines().next().unwrap_or_default();
-            status.note(format!("Shader mistake: {}", first.chars().take(120).collect::<String>()), UNTIL_FIXED);
+            let line = format!("Shader mistake: {}", first.chars().take(120).collect::<String>());
+            status.set_warning(MISTAKE, Some(&line));
         }
     };
     match watch(std::path::Path::new(SOURCE_DIR), say) {

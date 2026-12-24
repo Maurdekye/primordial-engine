@@ -453,9 +453,9 @@ shows within about a second [I].
   text twice. It checks every variant of the text (naga). Each renderer then makes the new pipelines on a thread of
   its own, so no frame waits for them, and swaps them in between two frames. Only what an edited file is part of is
   made again.
-- **A mistake leaves the shaders that were drawing.** The status line shows the file, the line and what is wrong until
-  the file is right; the console also shows the line itself. What only the graphics driver finds is caught the same
-  way.
+- **A mistake leaves the shaders that were drawing.** A warning, in the headset too, says the file, the line and what is
+  wrong until the file is right; the console also shows the line itself. What only the graphics driver finds is caught the
+  same way.
 - **What needs a rebuild:** anything Rust shares with a shader. A binding whose type or layout changed, or a new one,
   is refused by name. A number written in both (`GRID_SLICES`) can't be told from any other, so changing one side
   alone draws wrongly.
@@ -945,7 +945,7 @@ the buttons do and where the panels sit (app.md 4.1).
   - A frame with no blurred overlay is drawn in one pass, as before, so a closed menu costs nothing. The pipelines are
     made with the others; the pictures (about 40 MB for two eyes of 2016 x 2240) are made at the first opening and
     kept.
-  - It costs 0.15 ms for both eyes of 2016 x 2240 and 0.18 ms at 2688 x 2880, on an RTX 3080 Ti
+  - It costs 0.14 ms for both eyes of 2016 x 2240 and 0.21 ms at 2688 x 2880, on an RTX 3080 Ti
     (`examples/backdrop_timing.rs`).
   - The blur is a fixed number of pixels: in a lower render scale it is wider to the eye, and on a sharper headset
     narrower.
