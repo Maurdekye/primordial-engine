@@ -2954,7 +2954,7 @@ elsewhere.
   frame it names,** by an `Admit` or, back after their game had closed, by a `Return`. A member who takes another world for its own names one as well, but has a log and gets what comes late like anybody
   else: it is given the newest, or it would go back to a world from before somebody fell silent.
   Tests: `whoever_joins_gets_no_state_that_an_action_may_still_come_for`, `whoever_only_joins_does_not_hold_up_the_world_they_wait_for`,
-  `whoever_comes_back_gets_a_world_with_all_in_it` (pe-agree), `a_third_player_joins_with_every_action_on_its_way` and `a_second_player_joins_without_waiting_for_anybody` (pe-app).
+  `whoever_comes_back_gets_a_world_with_all_in_it` (pe-agree), `a_third_player_joins_with_every_action_on_its_way`, `a_third_player_comes_back_with_every_action_on_its_way` and `a_second_player_joins_without_waiting_for_anybody` (pe-app).
 - **With `at_least`** (fix (a): a joiner's `Admit` stamp), no state below it is served. While the newest grid frame
   at or below the bound is under it, the answer is `HoldAt::NotYet { retry_after_frames }`.
   The same answer applies if both endpoints of the interval from `at_least` through the effective bound

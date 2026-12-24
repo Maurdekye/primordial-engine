@@ -14345,8 +14345,9 @@ pub(crate) mod tests {
     /// (@harness-eng's region cases) Somebody joins `players - 1` others who play a fifth of a second apart, each acting in every frame.
     /// The one who lets them in is asked for its world a second later, for a state of about then, for which a second one's last
     /// actions are still on their way. The new one gets one that has them all: it fetches no history, is never out of step, and is
-    /// in within two seconds. Whether its donor said "not yet".
-    fn joins_with_every_action_on_its_way(players: usize) -> u64 {
+    /// in within two seconds. Whether its donor said "not yet". `back`: it played before, its game is gone after four seconds with no word,
+    /// and four seconds later it is let in again.
+    fn joins_with_every_action_on_its_way(players: usize, back: bool) -> u64 {
         use pe_seams::test_util::TestKeys;
         let hz = u64::from(RATE.hz());
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -14363,14 +14364,18 @@ pub(crate) mod tests {
                 hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
             }
         }
-        let admit = pe_seams::Admit::new(ids[new], crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let (at, entry) = match back {
+            true => (8, pe_seams::Return { key: ids[new], request: None }.encode().to_vec()),
+            false => (5, pe_seams::Admit::new(ids[new], crate::genesis::Role::Joiner.perms()).encode().to_vec()),
+        };
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let plan = [(HostTime(5_000_000_000), admit)].into_iter().collect();
+        let plan = [(HostTime(at * 1_000_000_000), entry)].into_iter().collect();
         let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
-        let mut members = ids[..new].to_vec();
+        let there = if back { players } else { new };
+        let mut members = ids[..there].to_vec();
         members.sort();
         let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
-        let mut sims: Vec<Sim> = (0..new).map(|i| set.founder(i, if i == 0 { hook.take() } else { None })).collect();
+        let mut sims: Vec<Sim> = (0..there).map(|i| set.founder(i, if i == 0 { hook.take() } else { None })).collect();
         let (mut admitted, mut joined, end) = (0, None, 25 * hz);
         for f in 1..=end {
             let now = clock.host_time_of(Frame(f));
@@ -14378,13 +14383,21 @@ pub(crate) mod tests {
             for sim in &mut sims {
                 sim.tick(now).expect("ticked");
             }
+            if back && f == 4 * hz {
+                sims.pop();
+            }
             if sims.len() == players {
+                if back && f < 4 * hz {
+                    continue;
+                }
                 if joined.is_none() && !sims[new].joining() {
                     joined = Some(f);
                 }
             } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
                 admitted = stamp.0;
-                sims.push(set.joiner(new, ids[0], 0, stamp, now));
+                // What went to its old game is gone with it.
+                hub.boxes.lock().expect("the hub").remove(&ids[new]);
+                sims.push(set.joiner_by(new, ids[0], u32::from(back), stamp, back, now));
             }
             // The world is put together, checked and stepped up on threads of their own.
             if works(&sims) {
@@ -14412,7 +14425,15 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
     fn a_third_player_joins_with_every_action_on_its_way() {
-        joins_with_every_action_on_its_way(3);
+        joins_with_every_action_on_its_way(3, false);
+    }
+
+    /// (@design-reviewer) The same for somebody whose game closed with no word and who comes back: they are let in by a `Return`. Red with
+    /// only those waited for who are let in by an `Admit`: they began without the second's last actions.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+    fn a_third_player_comes_back_with_every_action_on_its_way() {
+        joins_with_every_action_on_its_way(3, true);
     }
 
     /// (@design-reviewer) With only the one who let them in there is nothing to wait for. Red if whoever joins counts: they hold the
@@ -14420,7 +14441,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
     fn a_second_player_joins_without_waiting_for_anybody() {
-        assert_eq!(joins_with_every_action_on_its_way(2), 0, "it was told to ask again");
+        assert_eq!(joins_with_every_action_on_its_way(2, false), 0, "it was told to ask again");
     }
 
     /// Hands that sweep until a time and then aren't tracked: their player does nothing more.
