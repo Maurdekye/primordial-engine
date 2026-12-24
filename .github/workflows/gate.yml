@@ -115,6 +115,11 @@ jobs:
         continue-on-error: true
         timeout-minutes: 15
         run: bash scripts/ci_render_driver.sh --outage-skips
+      # pe-app's router tests put a pretend router on 127.0.0.77. Windows and Linux answer on all of 127.0.0.0/8 by
+      # themselves; macOS has 127.0.0.1 only, and an address is added by an administrator.
+      - name: The pretend router's address (macOS)
+        if: runner.os == 'macOS'
+        run: sudo ifconfig lo0 alias 127.0.0.77/32
       - name: Tests and clippy, then the digests (scripts/tier2.sh)
         env:
           PE_TIER2_PLATFORM: ${{ matrix.name }}
