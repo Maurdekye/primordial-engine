@@ -7,7 +7,7 @@
 //! (`pe_world::test_util`).
 
 use pe_core::Hash;
-use pe_seams::{DomainId, LeafKey, Nibbles, Node, Tree, TreePath};
+use pe_seams::{DomainId, LeafKey, Node, Tree, TreePath};
 use pe_world::World;
 use pe_world::test_util::{Kind, divergence, five_kinds};
 
@@ -51,35 +51,10 @@ fn differing_leaves(a: &World, b: &World) -> Vec<LeafKey> {
             out.push(LeafKey::Physics(*dom));
         }
         if oa != ob {
-            objects(a, b, Nibbles::default(), &mut out);
+            out.extend(pe_seams::placed::differing(&a.tree(*dom), &b.tree(*dom), *dom));
         }
     }
     out
-}
-
-/// Descends both objects tries under `prefix` where their hashes differ. The damage here never adds or removes an
-/// object, so both tries have the same shape and only hashes differ.
-fn objects(a: &World, b: &World, prefix: Nibbles, out: &mut Vec<LeafKey>) {
-    let path = TreePath::Objects { domain: D, prefix };
-    match (node(a, path.clone()), node(b, path)) {
-        (Node::Leaf { id, object_hash: x }, Node::Leaf { id: idb, object_hash: y }) => {
-            assert_eq!(id, idb);
-            if x != y {
-                out.push(LeafKey::Object(id));
-            }
-        }
-        (Node::Inner { prefix: p, children: ca }, Node::Inner { prefix: pb, children: cb }) => {
-            assert_eq!(p, pb);
-            assert_eq!(ca.len(), cb.len());
-            for ((n, x), (nb, y)) in ca.iter().zip(&cb) {
-                assert_eq!(n, nb);
-                if x != y {
-                    objects(a, b, p.child(*n).expect("a child nibble"), out);
-                }
-            }
-        }
-        (x, y) => panic!("trie shapes differ: {x:?} against {y:?}"),
-    }
 }
 
 #[test]
@@ -146,9 +121,10 @@ fn every_hashed_table_has_a_kind() {
     assert!(base.table_entries(table::LINES).is_empty(), "LINES holds entries now: give it a kind");
     let mut reached: Vec<u8> = Kind::ALL
         .iter()
-        .filter_map(|&k| match divergence(&mut base.clone(), k) {
-            Some(LeafKey::Table(t)) => Some(t),
-            _ => None,
+        .flat_map(|&k| {
+            let mut twin = base.clone();
+            divergence(&mut twin, k).expect("the fixture has one");
+            (0..table::COUNT as u8).filter(|&t| twin.table_entries(t) != base.table_entries(t)).collect::<Vec<_>>()
         })
         .collect();
     reached.sort();
@@ -164,14 +140,14 @@ fn a_row_version_alone_is_found() {
     use pe_sim::ComponentId;
     let base = five_kinds();
     let mut twin = base.clone();
-    let Some(LeafKey::Object(id)) = divergence(&mut twin, Kind::RowVersion) else {
+    let Some(LeafKey::Placed(id)) = divergence(&mut twin, Kind::RowVersion) else {
         panic!("the fixture has a Transform row");
     };
     let (a, b) = (base.store(), twin.store());
     assert_eq!(a.get_raw(ComponentId::TRANSFORM, id), b.get_raw(ComponentId::TRANSFORM, id), "the bytes are equal");
     assert_ne!(a.row_version(ComponentId::TRANSFORM, id), b.row_version(ComponentId::TRANSFORM, id));
     assert_ne!(twin.root_hash(D), base.root_hash(D));
-    assert_eq!(differing_leaves(&base, &twin), vec![LeafKey::Object(id)]);
+    assert_eq!(differing_leaves(&base, &twin), vec![LeafKey::Placed(id)]);
 }
 
 /// The fixture's hand pack outlives a replica's first cuts (@diverge-eng): stepped through frame 20,

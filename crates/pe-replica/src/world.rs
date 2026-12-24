@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use pe_seams::{
     Activation, DomainId, Frame, Hash, ImportError, MemberKey, ObjectClass, ObjectId, Outcome, Pos, SignedEntry,
-    SimRate, Stage, Tree, ViewFlags, ViewObject,
+    SimRate, Stage, Tree, Trie, ViewFlags, ViewObject,
 };
 use pe_world::RowsOf;
 use pe_world::script::AssetId;
@@ -434,6 +434,28 @@ pub struct ViewChanged {
 /// Where an object is, how it is turned, and its scale, as [`WorldModel::view_objects`] has them.
 pub type Place = (Pos, [f32; 4], [f32; 3]);
 
+/// A state's physics as a root takes it in: the domain's `physics_global`, and the hashes of the static bodies and the groups
+/// it is made of, which a root by cell counts with their objects.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicsPart {
+    pub global: Hash,
+    pub statics: Option<Arc<Trie>>,
+    pub groups: Option<Arc<Trie>>,
+}
+
+impl From<&pe_physics::PhysicsTree> for PhysicsPart {
+    fn from(t: &pe_physics::PhysicsTree) -> PhysicsPart {
+        PhysicsPart { global: Hash(t.hash()), statics: t.statics().cloned(), groups: t.groups().cloned() }
+    }
+}
+
+/// Without the hashes it is made of: for a world model without a root by cell.
+impl From<Hash> for PhysicsPart {
+    fn from(global: Hash) -> PhysicsPart {
+        PhysicsPart { global, ..PhysicsPart::default() }
+    }
+}
+
 /// The leaves a write of the physics refreshed: each object's hash, `None` for one gone.
 pub type CutLeaves = Vec<(ObjectId, Option<Hash>)>;
 
@@ -759,7 +781,7 @@ pub trait WorldModel: Send {
     /// At a cut frame, before the root: every bound body's `BodyState`, and the domain's `physics_global`. It replaces
     /// every `BodyState` row: a body missing from `rows` has none afterwards. The root of a `save()` taken right after
     /// it, once restored, is the root taken then (rung 1 checks `Cv` that way).
-    fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash);
+    fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], physics: &PhysicsPart);
     /// The same rows as [`WorldModel::write_physics`] writes, from those of `last`, a state it was called for: `rows` are the
     /// objects whose row may be another since, `None` for no row. What it doesn't name isn't looked at, but for a few rows
     /// compared with `bodies`, going round. `false` if one was wrong, now or in an earlier check: [`WorldModel::write_physics`]
@@ -769,7 +791,7 @@ pub trait WorldModel: Send {
         &mut self,
         last: &Self::Saved,
         rows: &[(ObjectId, Option<BodyStateRow>)],
-        global: Hash,
+        physics: &PhysicsPart,
         bodies: &dyn SavedBodies,
     ) -> bool;
     /// How much of what roots keep from one to the next was compared with what it stands for since this was last asked, in
@@ -830,6 +852,11 @@ pub trait WorldModel: Send {
     /// Optional with [`Self::root_with`]: `None` (the default) runs every re-run job whole.
     fn take_cut_leaves(&mut self) -> Option<Arc<CutLeaves>> {
         None
+    }
+    /// Whether the root goes by cell. Then [`Self::root_with`] has none: a leaf alone doesn't say which thing and cell its
+    /// object is in, and both can be others in the replaced history.
+    fn goes_by_cell(&self) -> bool {
+        false
     }
     /// [`Self::root`] with `leaves`' objects' leaf hashes given (`None`: absent), in id order, and `rows`' table rows
     /// given (`None`: absent; every other row this state's): a masked job's root, whose unreached objects' leaves and

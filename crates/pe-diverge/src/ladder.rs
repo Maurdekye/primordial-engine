@@ -24,7 +24,7 @@ use bytes::Bytes;
 use pe_seams::{
     ChainHead, Cut, CutImport, CutRef, DivergeEvent, DomainId, EntrySource, Fault, FaultKind, Frame, FrameClock,
     GroupsTaken, Hash, HostTime, ImportError, Lane, LeafKey, LineId, LinkStats, MemberKey, Nibbles, Node, ObjectId,
-    Outgoing, PeerId, PhysicsImage, PullBase, Record, Replica, Rung, SignedEntry, StateMakings, Tree, TreePath,
+    Outgoing, PeerId, PhysicsImage, Placed, PullBase, Record, Replica, Rung, SignedEntry, StateMakings, Tree, TreePath,
 };
 
 use crate::bundle::FaultBundle;
@@ -66,8 +66,9 @@ pub struct Config {
     /// Paths per node request, and keys per record request.
     pub node_request_paths: usize,
     pub record_request_keys: usize,
-    /// How many bytes of answers a pull has under way at most, each thing asked for counted as `item_guess`, and a request for
-    /// all below its paths as `answer_max`: with several requests at once a pull waits for its bytes, not for a round trip
+    /// How many bytes of answers a pull has under way at most, each thing asked for counted as `item_guess`, a request for
+    /// all below its paths as `answer_max`, and what comes along with the nodes of a repair as [`NEAR_LEAST`]: with several
+    /// requests at once a pull waits for its bytes, not for a round trip
     /// each.
     pub window_bytes: usize,
     pub item_guess: usize,
@@ -169,6 +170,8 @@ struct Wants {
     keys: BTreeMap<LeafKey, u64>,
     /// The places in the objects trie whose record may come instead of their node.
     objects: BTreeSet<(Nibbles, DomainId)>,
+    /// The same in the tree by cell, by the leaf's hash: an id alone doesn't say there under which path it lies.
+    placed: BTreeSet<(Hash, u64)>,
 }
 
 impl Wants {
@@ -176,8 +179,14 @@ impl Wants {
         match &w.what {
             Wanted::Path { path, bare } => {
                 self.paths.entry(path.clone()).or_insert(self.next);
-                if let (TreePath::Objects { domain, prefix }, false) = (path, bare) {
-                    self.objects.insert((prefix.clone(), *domain));
+                match path {
+                    TreePath::Objects { domain, prefix } if !bare => {
+                        self.objects.insert((prefix.clone(), *domain));
+                    }
+                    TreePath::Placed { .. } if !bare => {
+                        self.placed.insert((w.hash, self.next));
+                    }
+                    _ => {}
                 }
             }
             Wanted::Key(k) => drop(self.keys.entry(*k).or_insert(self.next)),
@@ -192,13 +201,24 @@ impl Wants {
         if let TreePath::Objects { domain, prefix } = path {
             self.objects.remove(&(prefix.clone(), *domain));
         }
-        self.list.remove(&n)
+        let w = self.list.remove(&n)?;
+        self.placed.remove(&(w.hash, n));
+        Some(w)
     }
 
     /// What this record answers, taken out: itself, or the path under which its object is all there is. No path wanted lies
     /// under another one wanted, since an answer replaces it by those below it: so the last one at or before the id in the
-    /// tree's order is the only one that can be above it.
-    fn record(&mut self, key: &LeafKey) -> Option<Want> {
+    /// tree's order is the only one that can be above it. That order holds only among the objects by id. In the tree by cell
+    /// the place is the one named by the record's `leaf`, wherever it lies; a false record is taken for what it says it is,
+    /// and found out.
+    fn record(&mut self, key: &LeafKey, leaf: Option<Hash>) -> Option<Want> {
+        if let (LeafKey::Placed(_) | LeafKey::Rows { .. }, Some(leaf)) = (key, leaf) {
+            let itself = self.keys.get(key).and_then(|n| self.list.get(n)).is_some_and(|w| w.hash == leaf);
+            let place = self.placed.range((leaf, 0)..=(leaf, u64::MAX)).next().filter(|_| !itself);
+            if let Some(Want { what: Wanted::Path { path, .. }, .. }) = place.and_then(|(_, n)| self.list.get(n)) {
+                return self.node(&path.clone());
+            }
+        }
         if let Some(n) = self.keys.remove(key) {
             return self.list.remove(&n);
         }
@@ -241,7 +261,8 @@ struct Descent {
 struct Flying {
     /// What is still unanswered of it.
     wants: Wants,
-    /// It asked for all below its paths ([`Reach::Below`]): what a node of its answer shows to be wanted comes in the same one.
+    /// It asked for what is below its paths too ([`Reach::Below`], [`Reach::Near`]): what a node of its answer shows to be
+    /// wanted may come in the same one.
     below: bool,
     /// What it counts for under way, in bytes.
     counts: usize,
@@ -376,6 +397,11 @@ struct Making {
 /// that it is told `Busy`.
 const ASKED_AT_ONCE: usize = 8;
 
+/// How many bytes of nodes from below the paths asked for go along ([`Reach::Near`]): as many as those asked for take, and at
+/// least these, which are about 100 nodes. So where little differs a few levels come at once, where much does at least one
+/// more each time, and the answer never gets much longer than what was asked for.
+const NEAR_LEAST: usize = 16 << 10;
+
 /// What a reply that waits for one before it counts for at least: kept, it takes far more than a tiny one's bytes.
 const KEPT_LEAST: usize = 1 << 10;
 
@@ -418,6 +444,9 @@ struct Repair {
     /// Object and table leaves to fetch records for.
     leaves: Vec<LeafKey>,
     absent: BTreeSet<LeafKey>,
+    /// (By cell) The things of mine that aren't where they were in the source's tree, and those that were seen in it: a thing
+    /// that only went to another cell is in both, and stays with its parts ([`Repair::settle_things`]).
+    things: (BTreeSet<ObjectId>, BTreeSet<ObjectId>),
     /// The whole physics image is to be fetched.
     physics: Option<DomainId>,
     /// Only the physics that differ from my state's are ([`Groups`]).
@@ -460,6 +489,16 @@ impl Repair {
     fn whole_physics(&mut self, domain: DomainId) {
         self.groups = None;
         self.physics = Some(domain);
+    }
+    /// (By cell) The descent is done: a thing of mine that wasn't seen in the source's tree goes, with its parts. What isn't
+    /// walked is the same on both sides, and a thing lies in one cell only, so a thing noted as gone from there is nowhere
+    /// else in a part that was left out.
+    fn settle_things(&mut self, tree: Option<&dyn Tree>, domain: DomainId) {
+        let (gone, seen) = std::mem::take(&mut self.things);
+        for t in gone.difference(&seen) {
+            self.absent.insert(LeafKey::Placed(*t));
+            gone_outside(tree, domain, Placed::Thing(*t), &[], self);
+        }
     }
     /// The phase that fetches the physics, if they are still to be had.
     fn physics_phase(&self) -> Option<Phase> {
@@ -1274,6 +1313,7 @@ impl Diverge {
             phase: Phase::Physics,
             leaves: Vec::new(),
             absent: BTreeSet::new(),
+            things: Default::default(),
             physics: None,
             groups: None,
             records: Vec::new(),
@@ -1388,7 +1428,7 @@ impl Diverge {
         let Some(rep) = &mut self.repair else { return };
         let (at, root) = (rep.at, rep.target);
         // With no state of mine to compare with, everything is wanted: all below a path at once, level by level only where one
-        // answer doesn't hold it.
+        // answer doesn't hold it. Else a few levels at once, since only my own tree says what of them I lack.
         let all = !rep.onto_own();
         let Phase::Tree(d) = &mut rep.phase else { return };
         rep.due = false;
@@ -1398,13 +1438,17 @@ impl Diverge {
                 rep.due = true;
                 break;
             }
-            let below = all && !d.paths.is_empty();
+            let below = !d.paths.is_empty();
             let (queue, items) = match d.paths.is_empty() {
                 true => (&mut d.keys, self.cfg.record_request_keys),
                 false => (&mut d.paths, self.cfg.node_request_paths),
             };
             let n = queue.len().min(items.clamp(1, MAX_ITEMS));
-            let counts = if below { most } else { (n * guess).min(most) };
+            let counts = match below {
+                true if all => most,
+                true => (n * guess + NEAR_LEAST).min(most),
+                false => (n * guess).min(most),
+            };
             // A request goes once there is room for all of it, never in crumbs.
             if d.flying.len() >= ASKED_AT_ONCE || (under > 0 && under + counts > self.cfg.window_bytes) {
                 break;
@@ -1415,9 +1459,9 @@ impl Diverge {
             let (mut paths, mut keys) = (Vec::new(), Vec::new());
             for w in &asked {
                 match &w.what {
-                    Wanted::Path { path, .. } if below => paths.push((path.clone(), Reach::Below)),
+                    Wanted::Path { path, .. } if all => paths.push((path.clone(), Reach::Below)),
                     Wanted::Path { path, bare: true } => paths.push((path.clone(), Reach::Bare)),
-                    Wanted::Path { path, .. } => paths.push((path.clone(), Reach::Node)),
+                    Wanted::Path { path, .. } => paths.push((path.clone(), Reach::Near)),
                     Wanted::Key(k) => keys.push(*k),
                 }
             }
@@ -1450,6 +1494,7 @@ impl Diverge {
             rep.phase = rep.first_phase();
             rep.leaves.clear();
             rep.absent.clear();
+            rep.things = Default::default();
             rep.physics = None;
             rep.groups = None;
             rep.records.clear();
@@ -1639,7 +1684,7 @@ impl Diverge {
                 ok = false;
                 break;
             }
-            // What this node shows to be wanted comes in the same answer, where all below was asked for.
+            // What this node shows to be wanted may come in the same answer, where what is below was asked for.
             let below = descend(&mut rep, tree, path, node, &w);
             if f.below {
                 f.wants.extend(below);
@@ -1705,7 +1750,9 @@ impl Diverge {
             return self.ask(now);
         }
         // The descent is done. A leaf the source has is fetched, not removed, even if my side listed it as absent.
+        let tree = replica.pull_base_tree();
         let rep = self.repair.as_mut().expect("just put back");
+        rep.settle_things(tree.filter(|_| rep.onto_own()), replica.domain());
         let fetched: BTreeSet<LeafKey> = rep.leaves.iter().copied().collect();
         rep.absent.retain(|k| !fetched.contains(k));
         let domain = replica.domain();
@@ -1740,14 +1787,14 @@ impl Diverge {
         let mut ok = true;
         let mut answered = BTreeSet::new();
         for r in records {
-            let Some(w) = f.wants.record(&r.key) else { continue };
+            let leaf = pe_seams::placed::leaf_of(&r.key, &r.bytes);
+            let Some(w) = f.wants.record(&r.key, leaf.as_ref().and_then(Node::hash)) else { continue };
             answered.insert(r.key);
-            if let LeafKey::Object(id) = r.key {
-                let leaf = Node::Leaf { id, object_hash: pe_seams::object_hash(&r.bytes) };
-                if leaf.hash() != Some(w.hash) {
+            if let LeafKey::Object(_) | LeafKey::Placed(_) | LeafKey::Rows { .. } = r.key {
+                let Some(leaf) = leaf.filter(|l| l.hash() == Some(w.hash)) else {
                     ok = false;
                     break;
-                }
+                };
                 if !lacks(&mut rep, tree, &w, &leaf) {
                     continue;
                 }
@@ -1766,11 +1813,17 @@ impl Diverge {
         let mut blob_bytes =
             rep.blobs.values().map(Bytes::len).sum::<usize>() + rep.named.values().copied().sum::<usize>();
         for l in large {
-            let Some(w) = f.wants.record(&l.key).filter(|_| ok) else { continue };
+            let leaf = match l.key {
+                LeafKey::Object(id) | LeafKey::Placed(id) | LeafKey::Rows { id, .. } => {
+                    Some(Node::Leaf { id, object_hash: l.hash })
+                }
+                _ => None,
+            };
+            let hash = leaf.as_ref().and_then(Node::hash);
+            let Some(w) = f.wants.record(&l.key, hash).filter(|_| ok) else { continue };
             answered.insert(l.key);
             let mut object_hash = None;
-            if let LeafKey::Object(id) = l.key {
-                let leaf = Node::Leaf { id, object_hash: l.hash };
+            if let Some(leaf) = leaf {
                 ok = leaf.hash() == Some(w.hash);
                 object_hash = Some(l.hash);
                 if !ok || !lacks(&mut rep, tree, &w, &leaf) {
@@ -1921,11 +1974,20 @@ impl Diverge {
         }
         // Whole now: an object's hash is compared at once, as a carried one's is.
         if ok && p.missing().is_none() && p.object_hash.is_some() {
-            let mut h = pe_seams::Hasher::new(pe_seams::OBJECT_CONTEXT);
-            for b in p.pieces.iter().flatten() {
-                h.write(b);
-            }
-            ok = Some(h.finish()) == p.object_hash;
+            let hash = match key {
+                LeafKey::Object(_) => {
+                    let mut h = pe_seams::Hasher::new(pe_seams::OBJECT_CONTEXT);
+                    for b in p.pieces.iter().flatten() {
+                        h.write(b);
+                    }
+                    Some(h.finish())
+                }
+                _ => p.whole(key).and_then(|r| match pe_seams::placed::leaf_of(&key, &r.bytes)? {
+                    Node::Leaf { object_hash, .. } => Some(object_hash),
+                    _ => None,
+                }),
+            };
+            ok = hash == p.object_hash;
         }
         if !ok {
             self.source_fault(LostWhy::BadParts, replica, source, now, clock);
@@ -2331,8 +2393,32 @@ fn split_to_fit<T>(items: Vec<T>, budget: usize, size: impl Fn(&T) -> usize) -> 
     groups
 }
 
+/// Where `node`, found at `path`, is in the tree by cell, if it is in one. The root of a domain's objects says itself which of
+/// the two they go by.
+fn placed(path: &TreePath, node: &Node) -> Option<(DomainId, Placed)> {
+    match (path, node) {
+        (TreePath::Placed { domain, at }, _) => Some((*domain, at.clone())),
+        (TreePath::Objects { domain, prefix }, Node::Placed { .. }) if prefix.is_empty() => {
+            Some((*domain, Placed::Root))
+        }
+        _ => None,
+    }
+}
+
+/// The record that `node`, found at `path`, says there is, if it says so itself.
+fn record_at(path: &TreePath, node: &Node) -> Option<LeafKey> {
+    match (path, node) {
+        (TreePath::Objects { .. }, Node::Leaf { id, .. }) => Some(LeafKey::Object(*id)),
+        _ => placed(path, node).and_then(|(_, at)| at.record_at(node)),
+    }
+}
+
 /// The children of a node, as (path, the hash its parent names for it). Leaves and `Empty` have none.
 fn children(path: &TreePath, node: &Node) -> Vec<(TreePath, Hash)> {
+    if let Some((domain, at)) = placed(path, node) {
+        let below = at.below(node).into_iter();
+        return below.map(|(at, h)| (TreePath::Placed { domain, at }, h)).collect();
+    }
     match node {
         Node::World { tables, domains, .. } => {
             let mut c = vec![(TreePath::Tables, *tables)];
@@ -2358,6 +2444,8 @@ fn children(path: &TreePath, node: &Node) -> Vec<(TreePath, Hash)> {
             }
             children.iter().filter_map(|(n, h)| prefix.child(*n).map(|p| (with_prefix(path, p), *h))).collect()
         }
+        // By cell only under [`TreePath::Placed`].
+        Node::Placed { .. } | Node::Cube(_) | Node::Cell { .. } | Node::Thing { .. } => Vec::new(),
         Node::Tables(_) | Node::Leaf { .. } | Node::Empty => Vec::new(),
     }
 }
@@ -2375,12 +2463,19 @@ fn descend(rep: &mut Repair, tree: Option<&dyn Tree>, path: &TreePath, node: &No
         return wants;
     }
     let above = match node {
-        Node::Leaf { .. } => w.above.clone(),
+        // A thing's leaf in its cell is above the thing.
+        Node::Leaf { .. } if below.is_empty() => w.above.clone(),
         _ => Arc::new(w.above.iter().cloned().chain([Arc::new(node.clone())]).collect()),
     };
     for (path, hash) in below {
         // Where I have objects there, one alone in the source's tree may be among mine: its leaf says so.
-        let objects = matches!(path, TreePath::Objects { .. });
+        let objects = match &path {
+            TreePath::Objects { .. } => true,
+            TreePath::Placed { at, .. } => {
+                matches!(at, Placed::Parts { .. } | Placed::Nowhere(_) | Placed::Left { .. })
+            }
+            _ => false,
+        };
         let bare = objects && tree.is_some_and(|t| matches!(t.node(&path), Some(Node::Inner { .. })));
         wants.push(Want { what: Wanted::Path { path, bare }, hash, above: above.clone() });
     }
@@ -2388,6 +2483,7 @@ fn descend(rep: &mut Repair, tree: Option<&dyn Tree>, path: &TreePath, node: &No
         let hash = match (key, node) {
             (LeafKey::Table(i), Node::Tables(hs)) => hs.get(*i as usize).copied(),
             (LeafKey::Config, Node::World { config, .. }) => Some(*config),
+            (LeafKey::Placed(id), Node::Thing { own, .. }) => Node::Leaf { id: *id, object_hash: *own }.hash(),
             _ => Some(w.hash),
         };
         let hash = hash.unwrap_or(w.hash);
@@ -2417,6 +2513,9 @@ fn compare(
     queued: &mut Vec<(TreePath, Hash)>,
 ) {
     let same = |a: Option<Hash>, b: Option<Hash>| a.is_some() && a == b;
+    if let Some((domain, at)) = placed(path, node) {
+        return compare_placed(rep, tree, domain, &at, node, queued);
+    }
     match node {
         Node::World { .. } | Node::Domain { .. } | Node::Physics { .. } => {
             // The world's config bytes are a leaf of the world node (S2 v1.3): fetched like a table when they differ,
@@ -2464,7 +2563,8 @@ fn compare(
                 _ => &[],
             };
             for (i, h) in hs.iter().enumerate() {
-                if !same(Some(*h), my_hs.get(i).copied()) {
+                // One that is all zeros goes with the objects its rows name.
+                if *h != Hash::ZERO && !same(Some(*h), my_hs.get(i).copied()) {
                     rep.leaves.push(LeafKey::Table(i as u8));
                 }
             }
@@ -2527,6 +2627,63 @@ fn compare(
             }
         }
         Node::Empty => leaves_under(tree, path, rep),
+        // By cell only under [`TreePath::Placed`].
+        Node::Placed { .. } | Node::Cube(_) | Node::Cell { .. } | Node::Thing { .. } => {}
+    }
+}
+
+/// [`compare`] in the tree by cell. What of mine lies under one of the nodes below `node` is compared there, or is the same;
+/// the rest isn't there in the source's tree. Of a thing that only says that it isn't here any more ([`Repair::things`]).
+fn compare_placed(
+    rep: &mut Repair,
+    tree: Option<&dyn Tree>,
+    domain: DomainId,
+    at: &Placed,
+    node: &Node,
+    queued: &mut Vec<(TreePath, Hash)>,
+) {
+    let mine = |at: &Placed| tree.and_then(|t| t.node(&TreePath::Placed { domain, at: at.clone() }));
+    let own = |n: &Node| if let Node::Thing { own, .. } = n { Some(*own) } else { None };
+    if let (Placed::Things { .. }, Node::Leaf { id, .. }) = (at, node) {
+        rep.things.1.insert(*id);
+    }
+    if let Some(key) = at.record_at(node) {
+        // A thing's record is compared apart from its parts.
+        let same = match own(node) {
+            Some(theirs) => mine(at).as_ref().and_then(own) == Some(theirs),
+            None => mine(at).and_then(|m| m.hash()) == node.hash(),
+        };
+        if !same {
+            rep.leaves.push(key);
+        }
+    }
+    let below = at.below(node);
+    gone_outside(tree, domain, at.clone(), &below, rep);
+    for (at, h) in below {
+        if mine(&at).and_then(|m| m.hash()) != Some(h) {
+            queued.push((TreePath::Placed { domain, at }, h));
+        }
+    }
+}
+
+/// Notes what is in my tree by cell at `at` and not under one of `but` as gone. It costs what goes, and the way there.
+fn gone_outside(tree: Option<&dyn Tree>, domain: DomainId, at: Placed, but: &[(Placed, Hash)], rep: &mut Repair) {
+    let Some(t) = tree else { return };
+    let mut stack = vec![at];
+    while let Some(at) = stack.pop() {
+        let Some(node) = t.node(&TreePath::Placed { domain, at: at.clone() }) else { continue };
+        let at = at.exactly(&node);
+        if but.iter().any(|(b, _)| at.lies_in(b)) {
+            continue;
+        }
+        match (&at, &node) {
+            (Placed::Things { .. }, Node::Leaf { id, .. }) => drop(rep.things.0.insert(*id)),
+            (Placed::Thing(_), _) => stack.extend(at.below(&node).into_iter().map(|(b, _)| b)),
+            _ => match at.record_at(&node) {
+                Some(key) => drop(rep.absent.insert(key)),
+                None => stack.extend(at.below(&node).into_iter().map(|(b, _)| b)),
+            },
+        }
     }
 }
 
@@ -2539,6 +2696,9 @@ fn node_of(tree: &dyn Tree, path: &TreePath) -> Option<Node> {
 /// An objects-trie node returned for a prefix must lie under it: its own prefix, or a leaf's id, extends the prefix
 /// asked for. Redundant with the hash check, but a clearer fault (@design-reviewer's Low on S2 v1).
 fn extends(path: &TreePath, node: &Node) -> bool {
+    if let Some((_, at)) = placed(path, node) {
+        return at.takes(node);
+    }
     let Some(asked) = prefix_of(path) else { return true };
     match node {
         Node::Inner { prefix, .. } => prefix.starts_with(asked),
@@ -2553,6 +2713,10 @@ fn with_prefix(path: &TreePath, prefix: Nibbles) -> TreePath {
         TreePath::Objects { domain, .. } => TreePath::Objects { domain: *domain, prefix },
         TreePath::Statics { domain, .. } => TreePath::Statics { domain: *domain, prefix },
         TreePath::Groups { domain, .. } => TreePath::Groups { domain: *domain, prefix },
+        TreePath::Placed { domain, at } => match at.with_prefix(prefix) {
+            Some(at) => TreePath::Placed { domain: *domain, at },
+            None => path.clone(),
+        },
         TreePath::World | TreePath::Tables | TreePath::Domain(_) | TreePath::Physics(_) => path.clone(),
     }
 }
@@ -2563,6 +2727,7 @@ fn prefix_of(path: &TreePath) -> Option<&Nibbles> {
         TreePath::Objects { prefix, .. } | TreePath::Statics { prefix, .. } | TreePath::Groups { prefix, .. } => {
             Some(prefix)
         }
+        TreePath::Placed { at, .. } => at.prefix(),
         TreePath::World | TreePath::Tables | TreePath::Domain(_) | TreePath::Physics(_) => None,
     }
 }
@@ -2610,8 +2775,8 @@ enum Asked {
 /// The records looked up at a time, each at most a reply long: what an answer that stops may have looked up for nothing.
 const LOT: usize = 16;
 
-/// The answer to one request: the nodes at its paths, or all below them, and the records it named or that are all there is
-/// under a path. It stops with the reply that takes it past `most` bytes. Every node comes before what is below it, and the nodes before
+/// The answer to one request: the nodes at its paths, with all below them or some ([`NEAR_LEAST`]), and the records it named or
+/// that are all there is under a path asked for. It stops with the reply that takes it past `most` bytes. Every node comes before what is below it, and the nodes before
 /// the records.
 fn answer_of(t: &dyn Tree, (at, root, re): (Key, Hash, u32), asked: Asked, budget: usize, most: usize) -> Answer {
     let (mut nodes, mut keys, mut used) = (Vec::new(), Vec::new(), 0);
@@ -2619,25 +2784,42 @@ fn answer_of(t: &dyn Tree, (at, root, re): (Key, Hash, u32), asked: Asked, budge
     match asked {
         Asked::Keys(k) => keys = k,
         Asked::Paths(paths) => {
+            // Those asked for come first, and take `first` bytes.
+            let (asked, mut first, mut n) = (paths.len(), 0, 0);
             let mut paths = VecDeque::from(paths);
             while let Some((path, reach)) = paths.pop_front().filter(|_| used < most) {
+                n += 1;
+                let along = n > asked && reach == Reach::Near;
+                if along && used - first >= first.max(NEAR_LEAST) {
+                    break;
+                }
                 let Some(node) = node_of(t, &path) else { continue };
-                if let (Node::Leaf { id, .. }, TreePath::Objects { .. }) = (&node, &path)
+                if let (Node::Leaf { .. }, Some(key)) = (&node, record_at(&path, &node))
                     && reach != Reach::Bare
+                    && !along
                 {
-                    keys.push(LeafKey::Object(*id));
+                    keys.push(key);
                     continue;
                 }
-                if reach == Reach::Below {
+                if matches!(reach, Reach::Below | Reach::Near) {
                     paths.extend(children(&path, &node).into_iter().map(|(p, _)| (p, reach)));
+                }
+                if reach == Reach::Below {
                     match &node {
                         Node::World { .. } => keys.push(LeafKey::Config),
-                        Node::Tables(hs) => keys.extend((0..hs.len()).map(|i| LeafKey::Table(i as u8))),
+                        Node::Tables(hs) => {
+                            let own = (0..).zip(hs).filter(|(_, h)| **h != Hash::ZERO);
+                            keys.extend(own.map(|(i, _)| LeafKey::Table(i)));
+                        }
+                        Node::Thing { .. } => keys.extend(record_at(&path, &node)),
                         _ => {}
                     }
                 }
                 nodes.push((path, node));
                 used += nodes.last().map_or(0, size);
+                if n <= asked {
+                    first = used;
+                }
             }
         }
     }
@@ -2706,8 +2888,8 @@ fn record_replies(t: &dyn Tree, keys: &[LeafKey], budget: usize) -> Vec<(RecordP
         }
         let (records, large): (Vec<Carried>, Vec<Carried>) = part.into_iter().partition(|r| r.bytes.len() <= budget);
         let long = large.iter().map(|r| (r.key, r.bytes.clone())).collect();
-        let hash = |r: &Carried| match r.key {
-            LeafKey::Object(_) => pe_seams::object_hash(&r.bytes),
+        let hash = |r: &Carried| match pe_seams::placed::leaf_of(&r.key, &r.bytes) {
+            Some(Node::Leaf { object_hash, .. }) => object_hash,
             _ => Hash::ZERO,
         };
         let large = large.into_iter().map(|r| Large { key: r.key, len: r.bytes.len(), hash: hash(&r) }).collect();
@@ -2747,17 +2929,421 @@ mod tests {
             wants.add(Want { what, hash: Hash([n as u8; 32]), above: Above::default() });
         }
         let which = |w: Option<Want>| w.map(|w| w.hash.0[0]);
-        assert_eq!(which(wants.record(&LeafKey::Object(id("122")))), None, "121 is before it and not above it");
-        assert_eq!(which(wants.record(&LeafKey::Object(id("131")))), None, "only its node is wanted");
-        assert_eq!(which(wants.record(&LeafKey::Object(id("0")))), None);
-        assert_eq!(which(wants.record(&LeafKey::Object(id("1217")))), Some(5));
-        assert_eq!(which(wants.record(&LeafKey::Object(id("1217")))), None, "once");
-        assert_eq!(which(wants.record(&LeafKey::Object(id("4")))), Some(3));
-        assert_eq!(which(wants.record(&LeafKey::Config)), Some(4));
-        assert_eq!(which(wants.record(&LeafKey::Table(0))), None);
+        assert_eq!(which(wants.record(&LeafKey::Object(id("122")), None)), None, "121 is before it and not above it");
+        assert_eq!(which(wants.record(&LeafKey::Object(id("131")), None)), None, "only its node is wanted");
+        assert_eq!(which(wants.record(&LeafKey::Object(id("0")), None)), None);
+        assert_eq!(which(wants.record(&LeafKey::Object(id("1217")), None)), Some(5));
+        assert_eq!(which(wants.record(&LeafKey::Object(id("1217")), None)), None, "once");
+        assert_eq!(which(wants.record(&LeafKey::Object(id("4")), None)), Some(3));
+        assert_eq!(which(wants.record(&LeafKey::Config, None)), Some(4));
+        assert_eq!(which(wants.record(&LeafKey::Table(0), None)), None);
         assert_eq!(which(wants.node(&place("2"))), Some(0));
-        assert_eq!(which(wants.record(&LeafKey::Object(id("21")))), None, "its place was answered by a node");
+        assert_eq!(which(wants.record(&LeafKey::Object(id("21")), None)), None, "its place was answered by a node");
         assert_eq!(which(wants.node(&place("13"))), Some(2));
         assert_eq!(wants.into_list().map(|w| w.hash.0[0]).collect::<Vec<_>>(), [1, 6]);
+    }
+}
+
+#[cfg(test)]
+mod by_cell_tests {
+    use super::*;
+    use pe_seams::{Offset, Pos};
+    use pe_world::components::{Collider, Folder, Protection, RigidBody, body_kind, shape_kind};
+    use pe_world::{BlobStore, GENESIS, World};
+
+    const D: DomainId = DomainId(0);
+    const ME: MemberKey = MemberKey([1; 32]);
+
+    fn oid(n: u128) -> ObjectId {
+        ObjectId::from_u128(n)
+    }
+
+    fn at(x: f64, z: f64) -> pe_sim::Transform {
+        pe_sim::Transform::at(Pos::ORIGIN.checked_add(Offset([x, 0.0, z])).expect("in range"))
+    }
+
+    fn pull_of(at: Key, target: Hash) -> Repair {
+        let now = HostTime(0);
+        Repair {
+            at,
+            heads: Vec::new(),
+            target,
+            base: PullBase::None,
+            sources: Vec::new(),
+            src: 0,
+            due: false,
+            retry_at: now,
+            busy: 0,
+            barren: 0,
+            asked_at: now,
+            sent_at: now,
+            heard_at: now,
+            arrived: None,
+            phase: Phase::Importing,
+            leaves: Vec::new(),
+            absent: BTreeSet::new(),
+            things: Default::default(),
+            physics: None,
+            groups: None,
+            records: Vec::new(),
+            blobs: BTreeMap::new(),
+            large: BTreeMap::new(),
+            named: BTreeMap::new(),
+            named_hashes: BTreeSet::new(),
+            image: None,
+            bytes: 0,
+        }
+    }
+
+    fn world(objects: u128) -> World {
+        let mut w = World::new(1, BlobStore::default());
+        w.register_folders();
+        w.go_by_cell(true);
+        for id in 1..=objects {
+            w.create(oid(id), None, ME, GENESIS).expect("made");
+            w.insert(oid(id), at(id as f64 * 7.0, 0.0)).expect("placed");
+        }
+        w
+    }
+
+    /// A pull from `theirs` onto `mine` with nothing between the two: the import it ends in, and how many nodes and records it
+    /// asked for. `below`: all below the root at once, as a joiner asks.
+    fn pulled(theirs: &World, mine: Option<&World>, below: bool) -> (CutImport, usize, usize) {
+        let (from, onto) = (theirs.tree(D), mine.map(|m| m.tree(D)));
+        let tree = onto.as_ref().map(|t| t as &dyn Tree);
+        let at = CutRef { line: theirs.line(), height: SIGNED_HEIGHT, frame: theirs.frame() };
+        let key = Key { line: at.line, frame: at.frame };
+        let mut rep = pull_of(key, from.root());
+        let mut nodes = 0;
+        let first = Wanted::Path { path: TreePath::World, bare: false };
+        let mut queue = VecDeque::from([Want { what: first, hash: from.root(), above: Above::default() }]);
+        while let Some(w) = queue.pop_front() {
+            let first = format!("{:?}", w.what);
+            let asked = match &w.what {
+                Wanted::Key(k) => Asked::Keys(vec![*k]),
+                Wanted::Path { path, bare } => {
+                    let reach = if *bare {
+                        Reach::Bare
+                    } else if below {
+                        Reach::Below
+                    } else {
+                        Reach::Node
+                    };
+                    Asked::Paths(vec![(path.clone(), reach)])
+                }
+            };
+            let mut wants = Wants::default();
+            wants.add(w);
+            let answer = answer_of(&from, (key, from.root(), 0), asked, 1 << 20, usize::MAX);
+            for m in answer.msgs {
+                match m {
+                    Msg::NodeReply { nodes: got, .. } => {
+                        for (path, node) in got {
+                            let Some(w) = wants.node(&path) else { continue };
+                            assert!(node.hash() == Some(w.hash) && extends(&path, &node), "{path:?}");
+                            nodes += 1;
+                            wants.extend(descend(&mut rep, tree, &path, &node, &w));
+                        }
+                    }
+                    Msg::RecordReply { records, .. } => {
+                        for r in records {
+                            let leaf = pe_seams::placed::leaf_of(&r.key, &r.bytes);
+                            let hash = leaf.as_ref().and_then(Node::hash);
+                            let Some(w) = wants.record(&r.key, hash) else { continue };
+                            if let Some(leaf) = leaf {
+                                assert_eq!(hash, Some(w.hash), "{:?}", r.key);
+                                if !lacks(&mut rep, tree, &w, &leaf) {
+                                    continue;
+                                }
+                            }
+                            rep.records.push(Record { key: r.key, bytes: r.bytes, proof: w.above.to_vec() });
+                        }
+                    }
+                    _ => unreachable!("an answer from the tree"),
+                }
+            }
+            let left: Vec<Want> = wants.into_list().collect();
+            assert!(left.iter().all(|w| format!("{:?}", w.what) != first), "not answered");
+            left.into_iter().rev().for_each(|w| queue.push_front(w));
+        }
+        rep.settle_things(tree, D);
+        let fetched: BTreeSet<LeafKey> = rep.leaves.iter().copied().collect();
+        rep.absent.retain(|k| !fetched.contains(k));
+        let keys: Vec<LeafKey> = rep.records.iter().map(|r| r.key).collect();
+        let records = rep.records.len();
+        let physics = PhysicsImage { domain: D, frame: at.frame, global: theirs.physics_global(), bytes: Bytes::new() };
+        let import = CutImport {
+            cut: Cut { at, heads: Vec::new() },
+            target_root: from.root(),
+            blobs: from.export_blobs(&keys),
+            records: rep.records,
+            absent: rep.absent.into_iter().collect(),
+            physics: Some(physics),
+        };
+        (import, nodes, records)
+    }
+
+    /// How many round trips `mine` waits for until it has all it lacks of `theirs`, if it asks for everything it knows of at
+    /// once, and the bytes of all nodes that come.
+    fn round_trips(theirs: &World, mine: &World) -> (usize, usize) {
+        let (from, onto) = (theirs.tree(D), mine.tree(D));
+        let key = Key { line: theirs.line(), frame: theirs.frame() };
+        let mut rep = pull_of(key, from.root());
+        let first = Wanted::Path { path: TreePath::World, bare: false };
+        let mut left = vec![Want { what: first, hash: from.root(), above: Above::default() }];
+        let (mut trips, mut bytes) = (0, 0);
+        while !left.is_empty() {
+            trips += 1;
+            let (mut paths, mut keys, mut wants) = (Vec::new(), Vec::new(), Wants::default());
+            for w in &left {
+                match &w.what {
+                    Wanted::Path { path, bare } => {
+                        paths.push((path.clone(), if *bare { Reach::Bare } else { Reach::Near }));
+                    }
+                    Wanted::Key(k) => keys.push(*k),
+                }
+            }
+            wants.extend(left);
+            for asked in [Asked::Paths(paths), Asked::Keys(keys)] {
+                for m in answer_of(&from, (key, from.root(), 0), asked, 1 << 20, 2 << 20).msgs {
+                    match m {
+                        Msg::NodeReply { nodes, .. } => {
+                            for (path, node) in nodes {
+                                bytes += path_size(&path) + node_size(&node);
+                                let Some(w) = wants.node(&path) else { continue };
+                                assert!(node.hash() == Some(w.hash) && extends(&path, &node), "{path:?}");
+                                wants.extend(descend(&mut rep, Some(&onto), &path, &node, &w));
+                            }
+                        }
+                        Msg::RecordReply { records, .. } => {
+                            for r in records {
+                                let leaf = pe_seams::placed::leaf_of(&r.key, &r.bytes).and_then(|l| l.hash());
+                                wants.record(&r.key, leaf);
+                            }
+                        }
+                        _ => unreachable!("an answer from the tree"),
+                    }
+                }
+            }
+            left = wants.into_list().collect();
+            assert!(trips < 100, "{} are still open", left.len());
+        }
+        (trips, bytes)
+    }
+
+    /// By cell a tree has many levels: 400 things in a row, 3 km long, lie eight cubes deep. One of them moved by half a metre,
+    /// or all of them did: a repair has them after a few round trips, not one for each level. Where one did, few nodes come
+    /// that it has already. Red with one level for each round trip, and the second with only 16 KiB for the whole answer.
+    #[test]
+    fn a_repair_by_cell_takes_few_round_trips() {
+        let mine = world(400);
+        let after = |moved: std::ops::RangeInclusive<u128>| {
+            let mut theirs = mine.clone();
+            for id in moved {
+                theirs.insert(oid(id), at(id as f64 * 7.0 + 0.5, 0.0)).expect("moved");
+            }
+            let (trips, bytes) = round_trips(&theirs, &mine);
+            println!("{trips} round trips, {bytes} bytes of nodes");
+            (trips, bytes)
+        };
+        let ((one, bytes), (all, _)) = (after(200..=200), after(1..=400));
+        assert!(one <= 3, "{one} round trips for one");
+        assert!(bytes <= 3 * NEAR_LEAST, "{bytes} bytes");
+        assert!(all <= 5, "{all} round trips for all");
+    }
+
+    /// By cell a record is found by its leaf's hash: a thing's own first where that is wanted, else the place it is alone
+    /// under, once; not one of which only the node will do, and not one answered by its node meanwhile. A false record is
+    /// taken for the one it says it is, so that it is found out. Red with a hash left behind when a node answers its place:
+    /// it hides the other place with the same content, 8; and with `bare` not looked at: the place of 3 is taken.
+    #[test]
+    fn a_record_by_cell_is_found_by_its_hash() {
+        let place = |cell_of: u128| {
+            let at = Placed::Parts { thing: oid(cell_of), prefix: Nibbles::new(vec![1]).expect("a prefix") };
+            TreePath::Placed { domain: D, at }
+        };
+        let hash = |n: u8| Hash([n; 32]);
+        let mut wants = Wants::default();
+        for (what, n) in [
+            (Wanted::Path { path: place(1), bare: false }, 1),
+            (Wanted::Path { path: place(2), bare: false }, 2),
+            (Wanted::Path { path: place(3), bare: true }, 3),
+            (Wanted::Key(LeafKey::Placed(oid(4))), 4),
+            // Two places with the same content: each is answered once.
+            (Wanted::Path { path: place(5), bare: false }, 5),
+            (Wanted::Path { path: place(6), bare: false }, 5),
+            (Wanted::Key(LeafKey::Placed(oid(7))), 7),
+            (Wanted::Path { path: place(8), bare: false }, 2),
+        ] {
+            wants.add(Want { what, hash: hash(n), above: Above::default() });
+        }
+        let placed = |id: u128| LeafKey::Placed(oid(id));
+        let which = |w: Option<Want>| w.map(|w| format!("{:?}", w.what));
+        let path = |of: u128, bare| Some(format!("{:?}", Wanted::Path { path: place(of), bare }));
+        let key = |of: u128| Some(format!("{:?}", Wanted::Key(placed(of))));
+        // Whatever its id, and a row's as well as a thing's.
+        assert_eq!(which(wants.record(&placed(90), Some(hash(1)))), path(1, false));
+        assert_eq!(which(wants.record(&placed(90), Some(hash(1)))), None, "once");
+        assert_eq!(which(wants.record(&placed(90), Some(hash(3)))), None, "only its node is wanted");
+        assert_eq!(which(wants.record(&placed(4), Some(hash(4)))), key(4));
+        let row = LeafKey::Rows { table: pe_world::tree::table::COOLDOWNS, id: oid(90) };
+        assert_eq!(which(wants.record(&row, Some(hash(5)))), path(5, false));
+        assert_eq!(which(wants.record(&row, Some(hash(5)))), path(6, false));
+        assert_eq!(which(wants.node(&place(2))), path(2, false));
+        assert_eq!(which(wants.record(&placed(90), Some(hash(2)))), path(8, false), "a node answered 2 already");
+        assert_eq!(which(wants.record(&placed(7), Some(hash(8)))), key(7), "a false one");
+        assert_eq!(wants.into_list().map(|w| w.hash).collect::<Vec<_>>(), [hash(3)]);
+    }
+
+    /// Between any two states of a world that is edited at random, and onto none at all: a pull by cell takes one to the other,
+    /// to the same root, whichever way it asks.
+    #[test]
+    fn a_pull_by_cell_takes_any_state_to_any_other() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut gone, mut kept) = (0, 0);
+        for round in 0..4 {
+            let mut w = world(25);
+            let mut states = vec![w.clone()];
+            for step in 0..150u64 {
+                for _ in 0..1 + next(6) {
+                    edit(&mut w, &mut next);
+                }
+                let mine = &states[next(states.len() as u64) as usize];
+                for below in [false, true] {
+                    let (import, _, records) = pulled(&w, Some(mine), below);
+                    gone += import.absent.len();
+                    kept += w.store().objects().count().saturating_sub(records);
+                    let got = mine.import(D, &import).unwrap_or_else(|e| panic!("round {round}, step {step}: {e:?}"));
+                    assert_eq!(got.root_hash(D), w.root_hash(D), "round {round}, step {step}, all below: {below}");
+                }
+                if step % 10 == 0 {
+                    let mut bare = World::new(1, BlobStore::default());
+                    bare.go_by_cell(true);
+                    let got = bare.import(D, &pulled(&w, None, true).0).expect("a whole world");
+                    assert_eq!(got.root_hash(D), w.root_hash(D), "round {round}, step {step}: onto none");
+                }
+                states.push(w.clone());
+            }
+        }
+        assert!(gone > 1_000 && kept > 1_000, "{gone} went, {kept} weren't fetched");
+    }
+
+    fn edit(w: &mut World, next: &mut impl FnMut(u64) -> u64) {
+        let id = oid(1 + u128::from(next(30)));
+        let there = w.store().exists(id);
+        if !there {
+            if next(3) > 0 {
+                w.create(id, None, ME, GENESIS).expect("made");
+            }
+            return;
+        }
+        match next(12) {
+            // Its bodies' hashes: who takes the state over has to have the same.
+            10 => {
+                let mut some = |n| {
+                    let of = |x| (oid(x), Hash([next(3) as u8; 32]));
+                    pe_seams::Trie::new((1..=30).filter(|x| x % 4 == n).map(of).collect::<Vec<_>>())
+                };
+                let (statics, groups) = (some(0), some(1));
+                w.set_bodies(statics, groups);
+            }
+            0 | 1 => {
+                let kind = [body_kind::STATIC, body_kind::KINEMATIC, body_kind::DYNAMIC][next(3) as usize];
+                w.insert(id, RigidBody { kind, ..RigidBody::default() }).expect("a body");
+            }
+            2 => {
+                let size = [[0.5f32, 4.0, 60.0][next(3) as usize]; 3];
+                w.insert(id, Collider { kind: shape_kind::BOX, size, ..Collider::default() }).expect("a shape");
+            }
+            3 | 4 => {
+                let to = oid(1 + u128::from(next(30)));
+                // Refused below itself: then nothing changes.
+                let _ = w.reparent_for_test(id, (next(4) > 0).then_some(to));
+            }
+            5 => w.insert(id, Folder::default()).expect("a folder"),
+            6 => w.insert(id, Protection { owner: ME }).expect("protected"),
+            7 => w.destroy_for_test(id),
+            8 => w.cooldown_for_test(MemberKey([next(2) as u8; 32]), oid(1 + u128::from(next(30))), Frame(next(3))),
+            _ => {
+                let (x, z) = (next(9) as f64 * 11.0, next(9) as f64 * 11.0);
+                let framed = w.store().frame_of(id).is_some();
+                // Refused where something below it would be left without a frame: then nothing changes.
+                let _ = w.insert(id, if framed { pe_sim::Transform::local([x, 0.0, z]) } else { at(x, z) });
+            }
+        }
+    }
+
+    /// A machine with many parts that went to another cell is compared with itself: its own record is fetched, and none of its
+    /// parts; none of them goes either. Red when what isn't in its old cell any more is taken for gone, and when whatever turns up
+    /// is only struck off what is noted by then.
+    #[test]
+    fn a_thing_that_went_to_another_cell_keeps_its_parts() {
+        let mut w = world(0);
+        for (id, x) in [(1, 0.0), (2, 9_000.0)] {
+            w.create(oid(id), None, ME, GENESIS).expect("made");
+            w.insert(oid(id), at(x, 0.0)).expect("placed");
+            w.insert(oid(id), RigidBody { kind: body_kind::DYNAMIC, ..RigidBody::default() }).expect("a body");
+            for part in 0..200 {
+                w.create(oid(id * 1_000 + part), Some(oid(id)), ME, GENESIS).expect("a part");
+            }
+        }
+        let mut moved = w.clone();
+        moved.insert(oid(1), at(70_000.0, 0.0)).expect("moved");
+        let (import, nodes, records) = pulled(&moved, Some(&w), false);
+        let keys: Vec<LeafKey> = import.records.iter().map(|r| r.key).collect();
+        assert_eq!((keys, records), (vec![LeafKey::Placed(oid(1))], 1));
+        assert!(import.absent.is_empty(), "{:?}", import.absent);
+        assert!(nodes < 15, "{nodes} nodes");
+        assert_eq!(w.import(D, &import).expect("taken").root_hash(D), moved.root_hash(D));
+        // And back. With other things on both sides of each of its places, a cube around either is there with it and without. So the
+        // two are compared one after the other, and one of the two ways the new one comes first.
+        let beside = |w: &World| {
+            let mut w = w.clone();
+            for (id, x) in [(3, 3_000.0), (4, 66_000.0), (5, 79_000.0)] {
+                w.create(oid(id), None, ME, GENESIS).expect("made");
+                w.insert(oid(id), at(x, 0.0)).expect("placed");
+            }
+            w
+        };
+        for (w, moved) in [(w.clone(), moved.clone()), (beside(&w), beside(&moved))] {
+            for below in [false, true] {
+                for (theirs, mine) in [(&moved, &w), (&w, &moved)] {
+                    let (import, ..) = pulled(theirs, Some(mine), below);
+                    assert!(import.absent.is_empty(), "{:?}", import.absent);
+                    assert_eq!(mine.import(D, &import).expect("taken").root_hash(D), theirs.root_hash(D));
+                }
+            }
+        }
+        // One that is gone goes with all its parts.
+        let mut without = w.clone();
+        without.destroy_for_test(oid(1));
+        let (import, ..) = pulled(&without, Some(&w), false);
+        assert_eq!((import.records.len(), import.absent.len()), (0, 201));
+        assert_eq!(w.import(D, &import).expect("taken").root_hash(D), without.root_hash(D));
+    }
+
+    /// A cooldown on an object that is as it was is fetched with it, and one on an object that is gone by itself.
+    #[test]
+    fn a_row_comes_with_its_object_or_alone() {
+        let w = world(20);
+        for (x, key) in [
+            (7, LeafKey::Placed(oid(7))),
+            (500, LeafKey::Rows { table: pe_world::tree::table::COOLDOWNS, id: oid(500) }),
+        ] {
+            let mut later = w.clone();
+            later.cooldown_for_test(ME, oid(x), Frame(9));
+            for (theirs, mine) in [(&later, &w), (&w, &later)] {
+                let (import, ..) = pulled(theirs, Some(mine), false);
+                let keys: Vec<LeafKey> = import.records.iter().map(|r| r.key).chain(import.absent.clone()).collect();
+                assert_eq!(keys, vec![key], "of {x}");
+                assert_eq!(mine.import(D, &import).expect("taken").root_hash(D), theirs.root_hash(D));
+            }
+        }
     }
 }

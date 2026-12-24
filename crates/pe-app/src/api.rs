@@ -146,7 +146,8 @@ struct Inner {
     edits: EditIndex,
     here: BTreeSet<MemberKey>,
     caught_up: bool,
-    /// `caught_up` has been true at least once (`SessionFacts::caught_up_once`).
+    /// `caught_up` has been true at least once, or this machine opened the domain ([`ApiShared::opened_here`];
+    /// `SessionFacts::caught_up_once`).
     caught_up_once: bool,
     /// A join this machine admits holds script commits back (app.md 4).
     joining: bool,
@@ -308,6 +309,13 @@ impl ApiShared {
         g.caught_up_once |= caught_up;
     }
 
+    /// This machine opened the domain, so its world is complete from the first frame, and only a joiner's has to come first.
+    /// Without this, a PC that can't quite run its home at full speed never caught up even once: its saved scripts never
+    /// started, and every change by an agent, a menu or a spawn button was refused as `not_ready`.
+    pub fn opened_here(&self) {
+        self.lock().caught_up_once = true;
+    }
+
     /// Whether a join this machine admits holds script commits back: pe-api answers them `unavailable` (app.md 4).
     pub fn joining(&self, joining: bool) {
         self.lock().joining = joining;
@@ -415,7 +423,7 @@ impl ApiShared {
         self.lock().caught_up
     }
 
-    /// Whether it has been at least once, so its world is complete (`SessionFacts::caught_up_once`).
+    /// Whether it has been at least once, or opened the domain, so its world is complete (`SessionFacts::caught_up_once`).
     pub fn was_caught_up(&self) -> bool {
         self.lock().caught_up_once
     }
