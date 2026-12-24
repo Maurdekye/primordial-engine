@@ -1,0 +1,224 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fe7c1ca5de7fb6d832f00a69f0890c3fcde4a6e9",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::",
+    "standing::tests::",
+    "talk_page::tests::",
+    "player_name::tests::",
+    "menu::tests::a_message_is_written_with_the_in_game_keyboard"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "430dc927deadfbb5b88e15a611b8077bb20a3066",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::each_message_arrives_once_and_is_confirmed_once_it_is_written",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::each_message_arrives_once_and_is_confirmed_once_it_is_written"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a75f1144e7c09d61a8abc60ed4142a98f889cdcf",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::a_new_series_counts_from_its_beginning",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::a_new_series_counts_from_its_beginning"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6b7d790eb488fbd52a7df361809cb3e42aae4410",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::only_a_friend_can_write",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::only_a_friend_can_write"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4f6da84f156f81d38999cabf15084524a698a060",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::a_folder_from_a_backup_starts_another_series",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::a_folder_from_a_backup_starts_another_series"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5217a507549223cdb3a3f617ce461563df99ea34",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::a_folder_from_a_backup_starts_another_series",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::a_folder_from_a_backup_starts_another_series"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f23cf33d15185aac059a4a581683c139c9062473",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::two_pcs_of_one_player_write_in_turn",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::two_pcs_of_one_player_write_in_turn"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a7ac161b914047eed813db168a0e7a567207f509",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "standing::tests::a_message_written_just_before_quitting_is_kept",
+    "--exact"
+   ],
+   "fails": [
+    "standing::tests::a_message_written_just_before_quitting_is_kept"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "64edab5ba6a2bc6701acb83f98974ef240cca9b3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::a_message_is_taken_back_only_while_it_never_went_out",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::a_message_is_taken_back_only_while_it_never_went_out"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9695b7d973a496fdf99bda23da1a0f0f1fb48cc1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "standing::tests::what_a_friend_writes_waits_and_arrives_once",
+    "--exact"
+   ],
+   "fails": [
+    "standing::tests::what_a_friend_writes_waits_and_arrives_once"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ee15a112a579e597264aab83a6f62e3977a57464",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "standing::tests::messages_go_before_cards_when_there_is_too_much_to_say",
+    "--exact"
+   ],
+   "fails": [
+    "standing::tests::messages_go_before_cards_when_there_is_too_much_to_say"
+   ],
+   "patch": "t11.patch"
+  }
+ ]
+}
