@@ -86,9 +86,10 @@ impl World {
         there(&self.store, id, c)
     }
 
-    /// The first object `who` didn't make that was on in `before` and is off now, of what is at or below `from`: every
-    /// object since then switched or moved. It walks only what is under those that are off.
-    pub(crate) fn others_gone_off(
+    /// The first object `who` didn't make that has gone off or become inert (`crate::templates`) since `before`, of what is
+    /// at or below `from`: every object since then switched, moved, renamed, or made a folder or none. It walks only what
+    /// is under those that are off, inert or a folder.
+    pub(crate) fn others_out_of_play(
         &self,
         before: &World,
         who: MemberKey,
@@ -96,7 +97,7 @@ impl World {
     ) -> Option<ObjectId> {
         let mut seen = BTreeSet::new();
         for top in from {
-            if !self.store.exists(top) || !self.off(top) {
+            if !self.store.exists(top) || !(self.off(top) || self.inert(top) || self.marks_inert(top)) {
                 continue;
             }
             let mut stack = vec![top];
@@ -104,7 +105,8 @@ impl World {
                 if !seen.insert(x) {
                     continue;
                 }
-                if self.store.node(x).creator != who && before.store.exists(x) && !before.off(x) {
+                let gone = || (self.off(x) && !before.off(x)) || (self.inert(x) && !before.inert(x));
+                if self.store.node(x).creator != who && before.store.exists(x) && gone() {
                     return Some(x);
                 }
                 let at = stack.len();

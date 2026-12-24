@@ -2685,7 +2685,9 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
 - **An object is its creator's** (7.8). What world logic made is nobody's. Without `OTHERS`, an edit is refused with
   `NotYours { object, maker }`, naming the first object in the way, unless
   - every object it writes, hangs elsewhere, deletes or brings back is its author's; a delete looks at the whole subtree;
-  - every object that goes off by it is its author's (3.2c), whether by a switch or by a move below something that is off;
+  - every object that it takes out of play is its author's: one that goes off (3.2c), or becomes a folder's content,
+    which nobody can grab (7.1), whether by a switch, a `Folder`, a name or a move. Bringing back into play is allowed, and
+    moving or scaling an object along with what others put on it;
   - whatever it makes, copies or hangs elsewhere goes to the top, under an object of its author's, or under one of world
     logic's, such as `/Spawned`.
   **Starting, pausing and winding** what plays on an object is using it, not changing it: a write of a `Playback` that

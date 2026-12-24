@@ -776,13 +776,15 @@ impl World {
                     return Err((None, invalid_field(c, u32::MAX)));
                 }
             }
-            // Nor, without the right to change what others made, anything that isn't the author's, as a delete doesn't (7.8a).
-            if !cx.others {
-                let switched = cx.fp.rows.iter().filter(|&&(_, c)| c == ids::ACTIVE).map(|&(id, _)| id);
-                let from = cx.fp.reparented.iter().map(|&(id, _)| id).chain(switched);
-                if let Some(object) = work.others_gone_off(self, src.author, from) {
-                    return Err((None, Reason::NotYours { object, maker: work.store.node(object).creator }));
-                }
+        }
+        // Nor does an edit without the right to change what others made take anything that isn't the author's out of play,
+        // as a delete doesn't (7.8a): by a switch, a folder's row or name, or a move below either.
+        if !cx.others && may_regroup {
+            let marks = |c| [ids::NAME, ids::FOLDER, ids::ACTIVE].contains(&c);
+            let marked = cx.fp.rows.iter().filter(|&&(_, c)| marks(c)).map(|&(id, _)| id);
+            let from = cx.fp.reparented.iter().map(|&(id, _)| id).chain(marked);
+            if let Some(object) = work.others_out_of_play(self, src.author, from) {
+                return Err((None, Reason::NotYours { object, maker: work.store.node(object).creator }));
             }
         }
         // A song that went off stays where it had got to, and one that came on goes on from there.
