@@ -172,6 +172,7 @@ class RoundTrip(unittest.TestCase):
             if data is None:
                 os.remove(name)
             else:
+                os.makedirs(os.path.dirname(name) or ".", exist_ok=True)
                 with open(name, "wb") as f:
                     f.write(data)
         R.git("add", "-A")
@@ -245,6 +246,122 @@ class RoundTrip(unittest.TestCase):
     def test_a_check_branch_refuses_a_test_row(self):
         self.push("rows", "pass tip\n run cargo test -p a\n")
         self.assertRaises(R.Bad, R.plan, "ci/check-1")
+
+    def matrix(self):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            R.plan("ci/rows-1")
+        return json.loads(said.getvalue().splitlines()[0].split("=", 1)[1])["include"]
+
+    def test_reds_that_build_alike_share_a_job_and_nothing_else_does(self):
+        red = f"red {self.red}\n run cargo test -p "
+        self.push("rows", red + "a --lib -- x\n fails x\n" + "pass tip\n run cargo test -p a --lib\n" + red + "a --test two -- y\n fails y\n"
+                  + red + "a --release --lib\n fails x\n" + red + "a --lib\n fails x\n on windows-x64\n" + red + "a --lib\n fails x\n needs valgrind\n"
+                  + red + "b --lib\n fails x\n" + red + "a --lib --features f\n fails x\n" + "pass tip\n run cargo test -p a --lib\n")
+        self.assertEqual([(j["i"], j["name"], j["platform"], j["valgrind"]) for j in self.matrix()], [
+            ("0,2", "red 1 2", "linux-x64", False), ("1", "pass 1 tip", "linux-x64", False), ("3", "red 3", "linux-x64", False),
+            ("4", "red 4", "windows-x64", False), ("5", "red 5", "linux-x64", True), ("6", "red 6", "linux-x64", False),
+            ("7", "red 7", "linux-x64", False), ("8", "pass 2 tip", "linux-x64", False)])
+
+    def test_a_job_takes_no_more_reds_than_its_limit(self):
+        for n, want in ((R.LANE, [R.LANE]), (R.LANE + 1, [4, 5]), (2 * R.LANE + 1, [5, 6, 6])):
+            shutil.rmtree(".ci-rows", ignore_errors=True)
+            self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\n" * n)
+            jobs = [j["i"].split(",") for j in self.matrix()]
+            self.assertEqual([len(j) for j in jobs], want)
+            self.assertEqual(sorted(int(i) for j in jobs for i in j), list(range(n)), "every row runs once")
+
+    def test_a_red_with_another_toolchain_has_its_own_job(self):
+        R.git("checkout", "-q", "-f", self.base)
+        other = self.commit({"rust-toolchain.toml": b"x\n"})
+        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\nred {other}\n run cargo test -p a\n fails t\n"
+                          f"red {self.red}\n run cargo test -p a\n fails t\n")
+        self.assertEqual([j["i"] for j in self.matrix()], ["0,2", "1"])
+
+    def test_reds_of_one_crate_stand_together(self):
+        reds = []
+        for k in range(R.LANE + 2):
+            R.git("checkout", "-q", "-f", self.tip)
+            reds.append(self.commit({f"crates/{'xy'[k % 2]}/{k}.rs": b"x\n"}))
+        self.push("rows", "".join(f"red {c}\n run cargo test -p a\n fails t\n" for c in reds))
+        self.assertEqual([j["i"] for j in self.matrix()], ["0,2,4,6,8", "1,3,5,7,9"])
+
+    def lane_of(self, says):
+        """Runs the push's rows as one job, with a `cargo` that prints what `says` gives for the tree in place; returns the
+        exit code, what the job printed and what each cargo saw."""
+        folder = os.path.join(self.dir, "rows")
+        shutil.rmtree(folder, ignore_errors=True)
+        shutil.copytree(".ci-rows", folder)
+        n = len(R.load(".ci-rows", "rows"))
+        R.prepare("0", folder)
+        real, saw = subprocess.Popen, []
+
+        def popen(a, **kw):
+            if a[0] != "cargo":
+                return real(a, **kw)
+            known = "target/debug/.fingerprint"
+            saw.append({"tree": R.out("rev-parse", "HEAD^{tree}"), "tmp": kw["env"]["TMPDIR"], "left": os.path.exists("left.txt"),
+                        "known": sorted(os.listdir(known)) if os.path.isdir(known) else None})
+            text, code = says(len(saw))
+            return real([sys.executable, "-I", "-c", f"import sys; sys.stdout.write({text!r}); sys.exit({code})"], **kw)
+
+        R.subprocess.Popen = popen
+        said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        try:
+            with contextlib.redirect_stdout(said):
+                code = R.lane(",".join(map(str, range(n))), folder, os.path.join(folder, "out"))
+        finally:
+            R.subprocess.Popen = real
+        said.flush()
+        return code, said.buffer.getvalue().decode(), saw
+
+    def test_a_job_s_rows_each_get_their_tree_and_nothing_built_from_the_one_before(self):
+        R.git("checkout", "-q", "-f", self.tip)
+        manifest = lambda n: b'[package]\nname = "%s"\nversion = "0.1.0"\n' % n
+        self.tip = self.commit({"Cargo.toml": b"[workspace]\n", "crates/one/Cargo.toml": manifest(b"pe-one"), "crates/one/src/lib.rs": b"1\n",
+                                "crates/two/Cargo.toml": manifest(b"pe-two"), "crates/two/src/lib.rs": b"2\n"})
+        reds = []
+        for name in ("crates/one/src/lib.rs", "crates/two/src/lib.rs", "crates/two/src/lib.rs"):
+            R.git("checkout", "-q", "-f", self.tip)
+            reds.append(self.commit({name: b"broken %d\n" % len(reds)}))
+        rows = self.push("rows", "".join(f"red {c}\n run cargo test -p a\n fails t\n" for c in reds))
+        units = ["other-0123", "pe-one-0123", "pe-one-more-0123", "pe-two-0123", "pe-two-4567"]
+
+        def says(k):
+            for u in units:
+                os.makedirs(f"target/debug/.fingerprint/{u}", exist_ok=True)
+            with open("left.txt", "w") as f:
+                f.write("a test wrote this")
+            return "test t ... FAILED\n", 101
+        code, said, saw = self.lane_of(says)
+        self.assertEqual(code, 0, said)
+        self.assertEqual([s["tree"] for s in saw], [r["tree"] for r in rows])
+        # From the first to the second both packages differ, from the second to the third only pe-two.
+        self.assertEqual([s["known"] for s in saw], [None, ["other-0123", "pe-one-more-0123"], ["other-0123", "pe-one-0123", "pe-one-more-0123"]])
+        self.assertEqual([s["left"] for s in saw], [False] * 3)
+        self.assertEqual(len({s["tmp"] for s in saw}), 3)
+        self.assertIn("3 of 3 rows did what they must", said)
+
+    def test_one_wrong_row_fails_its_job_and_the_others_still_run(self):
+        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\n" * 3)
+        code, said, saw = self.lane_of(lambda k: [("test t ... FAILED\n", 101), ("test result: ok. 1 passed; 0 failed;\n", 0), ("test t ... FAILED\n", 101)][k - 1])
+        self.assertEqual((code, len(saw)), (1, 3))
+        for line in ("OK   red 1", "FAIL red 2", "OK   red 3", "2 of 3 rows did what they must"):
+            self.assertIn(line, said)
+
+    def test_a_row_that_can_t_be_put_in_place_fails_and_the_next_goes_on(self):
+        R.git("checkout", "-q", "-f", self.tip)
+        other = self.commit({"b.rs": b"broken\n"})
+        self.push("rows", "".join(f"red {c}\n run cargo test -p a\n fails t\n" for c in (self.red, other, self.red)))
+        with open(".ci-rows/t2.patch", "rb") as f:
+            data = f.read()
+        with open(".ci-rows/t2.patch", "wb") as f:
+            f.write(data.replace(b"+broken", b"+other!"))
+        os.environ["GITHUB_ACTIONS"] = "true"
+        code, said, saw = self.lane_of(lambda k: ("test t ... FAILED\n", 101))
+        self.assertEqual((code, len(saw)), (1, 2))
+        self.assertIn("::error title=red 2 on linux-x64::ERROR: the patched tree is", said)
+        self.assertEqual(said.count("::notice title=red"), 2)
 
     def test_run_judges_what_cargo_printed(self):
         self.push("rows", f"red {self.red}\n run cargo test -p a\n fails guard\n")
