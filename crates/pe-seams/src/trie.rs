@@ -6,9 +6,9 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use crate::ids::{Hash, ObjectId};
+use crate::ids::{Hash, Hasher, ObjectId};
 use crate::replica::{Nibbles, Node};
 
 /// A node of a trie with everything below it. An empty trie is no node: `None`, whose hash is [`Trie::root_hash`]'s.
@@ -98,8 +98,31 @@ impl Trie {
     fn hashed(low: u128, kind: Kind) -> Arc<Trie> {
         HASHED.with(|h| h.set(h.get() + 1));
         let mut t = Trie { hash: Hash::ZERO, low, kind };
-        t.hash = t.node().hash().expect("a canonical node always hashes");
+        t.hash = t.hash_of();
+        debug_assert_eq!(Some(t.hash), t.node().hash());
         Arc::new(t)
+    }
+
+    /// [`Node::hash`] of [`Self::node`], without making one: every change of a trie takes it for each node above it.
+    fn hash_of(&self) -> Hash {
+        match &self.kind {
+            Kind::Leaf(hash) => Hasher::new("pe.leaf").write_u128(self.low).write_hash(hash).finish(),
+            Kind::Inner { depth, children } => {
+                // The depth, the prefix two nibbles a byte, the mask, and up to 16 children.
+                let mut bytes = [0; 1 + 16 + 2 + 16 * 32];
+                let packed = depth.div_ceil(2);
+                bytes[0] = *depth as u8;
+                bytes[1..=packed].copy_from_slice(&self.low.to_be_bytes()[..packed]);
+                let mask = children.iter().fold(0u16, |m, (n, _)| m | (1 << n));
+                bytes[packed + 1..packed + 3].copy_from_slice(&mask.to_le_bytes());
+                let mut len = packed + 3;
+                for (_, child) in children {
+                    bytes[len..len + 32].copy_from_slice(&child.hash.0);
+                    len += 32;
+                }
+                Hash::of("pe.node", &bytes[..len])
+            }
+        }
     }
 
     /// The trie of `entries` (in id order, no id twice), every node made anew.
@@ -166,7 +189,8 @@ impl Trie {
 
     /// The hash of a trie, the empty one's included.
     pub fn root_hash(trie: Option<&Arc<Trie>>) -> Hash {
-        trie.map_or_else(|| Node::Empty.hash().expect("empty hashes"), |t| t.hash)
+        static EMPTY: LazyLock<Hash> = LazyLock::new(|| Node::Empty.hash().expect("empty hashes"));
+        trie.map_or_else(|| *EMPTY, |t| t.hash)
     }
 
     /// This node as the tree gives it out.
@@ -328,6 +352,35 @@ mod tests {
 
     fn trie(of: &BTreeMap<ObjectId, Hash>) -> Option<Arc<Trie>> {
         Trie::new(of.iter().map(|(&id, &h)| (id, h)))
+    }
+
+    /// A trie's hashes are those of the nodes it gives out, which another player hashes ([`Node::hash`]): in random tries of
+    /// ids far apart and close together, at every depth. Red with the depth, the mask or a child left out, or the prefix
+    /// packed the other way round.
+    #[test]
+    fn a_trie_s_hash_is_its_nodes_own() {
+        fn compare(t: &Trie, depths: &mut BTreeSet<usize>) {
+            assert_eq!(Some(t.hash_of()), t.node().hash());
+            if let Kind::Inner { depth, children } = &t.kind {
+                depths.insert(*depth);
+                children.iter().for_each(|(_, child)| compare(child, depths));
+            }
+        }
+        let (mut next, mut depths) = (numbers(11), BTreeSet::new());
+        let any = |next: &mut dyn FnMut() -> u128| (0..5).fold(0, |x, _| x << 31 ^ next());
+        for _ in 0..200 {
+            let far = (0..next() % 40).map(|_| any(&mut next)).collect::<Vec<_>>();
+            // One id, and it with a nibble changed at every other depth or so: a branch as deep as there is.
+            let one = any(&mut next);
+            let close = (0..32).filter(|_| next() % 2 == 0).map(|n| one ^ (1 << (4 * n))).collect::<Vec<_>>();
+            let ids = far.into_iter().chain([one]).chain(close).map(ObjectId::from_u128);
+            let of: BTreeMap<ObjectId, Hash> = ids.map(|id| (id, Hash::of("test", &next().to_le_bytes()))).collect();
+            if let Some(t) = trie(&of) {
+                compare(&t, &mut depths);
+            }
+        }
+        assert_eq!(depths, (0..32).collect(), "at every depth");
+        assert_eq!(Some(Trie::root_hash(None)), Node::Empty.hash());
     }
 
     /// The whole trie in words, to compare shapes and not only root hashes.

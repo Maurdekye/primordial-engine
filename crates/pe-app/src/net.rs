@@ -634,7 +634,7 @@ pub struct OpenParams {
     pub input_delay_frames: u8,
     /// The content a home starts from (preset `home`; crate::home).
     pub home: Option<Arc<pe_world::content::Content>>,
-    /// (The Private item) A home's Private and invited list, from its `domain.toml`.
+    /// (The Private item) Who may join a home, and its invited list, from its `domain.toml`.
     pub home_access: Option<pe_world::preset::HomeAccess>,
     /// (Remembered domains) The world's lasting id: a saved domain's own (a home's `domain.toml`); `None` for a world
     /// that starts here, which gets a fresh one (`genesis::fresh_domain`).
@@ -823,8 +823,11 @@ impl Endpoint {
                 .map(|a| if a.port() == 0 { SocketAddr::new(a.ip(), local.port()) } else { a })
                 .collect()
         } else if local.ip().is_unspecified() {
-            let found: Vec<SocketAddr> =
+            let mut found: Vec<SocketAddr> =
                 route_addresses(local.is_ipv6()).into_iter().map(|ip| SocketAddr::new(ip, local.port())).collect();
+            // Where the home's router lets players in from outside (crate::router).
+            let outside = crate::router::outside(local.port()).filter(|a| !local.is_ipv6() && !found.contains(a));
+            found.extend(outside);
             if found.is_empty() {
                 return Err(NetError::Core(
                     "no address of this machine reaches another network: name one with --advertise".into(),
@@ -895,11 +898,12 @@ impl Endpoint {
         })
     }
 
-    /// The next lifecycle event, but for `Reached`, which is kept for the session's hook.
+    /// The next lifecycle event, but for `Reached`, which is kept for the session's hook, and a friend's note.
     fn lifecycle(&mut self) -> Option<Lifecycle> {
         loop {
             match self.handle.poll_lifecycle()? {
                 Lifecycle::Reached { peer, addr } => self.reached.push((peer, addr)),
+                Lifecycle::Note { peer, bytes } => crate::friends::told(self.me, peer, &bytes),
                 l => return Some(l),
             }
         }
@@ -1847,6 +1851,7 @@ fn log_lifecycle_after(l: &Lifecycle, left: bool) {
         | Lifecycle::Welcomed { .. }
         | Lifecycle::Introduced { .. }
         | Lifecycle::Reached { .. }
+        | Lifecycle::Note { .. }
         | Lifecycle::Browse(_) => {}
     }
 }
@@ -1943,6 +1948,9 @@ pub struct MemberHook {
     unlinked: BTreeMap<MemberKey, HostTime>,
     /// Of those, the ones a dial of which failed and was logged: once until the link is up again.
     unanswered: BTreeSet<MemberKey>,
+    /// (Friends) The list's revision the members were last told at, and when they may be told again
+    /// ([`FRIENDS_EVERY`]).
+    friends_told: (u64, HostTime),
     /// [`BLIND`]'s end for this member, once its first introduction arrived (tests only).
     #[cfg(test)]
     blind_until: Option<Option<HostTime>>,
@@ -1966,7 +1974,8 @@ pub struct MemberHook {
     split_retried: BTreeSet<MemberKey>,
     /// (Q6) The session's browse server (crate::serve), once the session gives it.
     serve: Option<std::sync::Arc<crate::serve::Serve>>,
-    /// (Q6) Whether pe-net offers the browse connection now, and the agreed world's browsable, Private and invited list as last read.
+    /// (Q6) Whether pe-net offers the browse connection now, and what the last [`Self::browse_tick`] read of the agreed
+    /// world.
     browse_offered: bool,
     browse_last: Option<(bool, bool, Vec<MemberKey>)>,
     /// (Q6) Keys an admin kicked or the game split from (removed for cause), undone kicks taken out again.
@@ -1974,6 +1983,8 @@ pub struct MemberHook {
     /// (Remembered domains) The lasting id of the world this session is of (its genesis record's), once set
     /// ([`MemberHook::set_domain`]): the people this hook learns are noted as that domain's (crate::domains).
     domain: Option<crate::domains::DomainId>,
+    /// How this machine came into it, once the domain is set.
+    came: crate::domains::How,
     /// (Remembered domains) Held while this session runs: the Domains list shows its domain as joined now.
     joined: Option<crate::domains::Joined>,
 }
@@ -1983,10 +1994,10 @@ pub struct MemberHook {
 /// stands (the session-row flake).
 fn note_access(i: &mut Inviter, token: &[u8], world: &dyn WorldFacts) {
     if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now()))
-        && let Some(crate::address::WorldAccess { visibility, private, invited, .. }) = world.access()
+        && let Some(crate::address::WorldAccess { visibility, who, invited, .. }) = world.access()
     {
         i.note_visibility(visibility);
-        i.note_private(private, invited);
+        i.note_who(who, invited);
     }
 }
 
@@ -2165,6 +2176,10 @@ fn late_welcome(me: MemberKey) -> Option<Duration> {
     LATE_WELCOME.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.0 == me).map(|l| l.1)
 }
 
+/// (Friends) The least time between two rounds of telling the members, well under the notes a link takes (transport.md
+/// 6.11): a player may add and remove someone as fast as they can press.
+const FRIENDS_EVERY: Duration = Duration::from_millis(500);
+
 impl MemberHook {
     /// The hook of a member at `addrs` that sends `welcome`, whose members' addresses seed the book.
     pub fn new(control: NetControl, me: MemberKey, addrs: Vec<SocketAddr>, welcome: Welcome) -> MemberHook {
@@ -2201,6 +2216,7 @@ impl MemberHook {
             up: BTreeSet::new(),
             unlinked: BTreeMap::new(),
             unanswered: BTreeSet::new(),
+            friends_told: (0, HostTime(0)),
             #[cfg(test)]
             blind_until: None,
             me,
@@ -2216,6 +2232,7 @@ impl MemberHook {
             browse_last: None,
             removed_for_cause: BTreeSet::new(),
             domain: None,
+            came: crate::domains::How::Welcomed,
             joined: None,
         }
     }
@@ -2231,14 +2248,21 @@ impl MemberHook {
         line: pe_seams::LineId,
         how: crate::domains::How,
     ) {
-        self.domain = Some(id);
+        (self.domain, self.came) = (Some(id), how);
         self.joined = Some(crate::domains::joined(id));
         crate::domains::admitted(id, label, Some(line.0.0), how);
         for (k, a) in self.book.iter().filter(|(k, _)| **k != self.me) {
-            crate::domains::note(&id, *k, a);
+            crate::domains::note(&id, *k, a, how);
         }
         for (k, a) in self.reached.iter().filter(|(k, _)| **k != self.me) {
-            crate::domains::reached(&id, *k, *a);
+            crate::domains::reached(&id, *k, *a, how);
+        }
+    }
+
+    /// (Friends) Tell each of `to` whether this player added them (crate::friends), on the links that are up.
+    fn tell_friends(&mut self, to: impl IntoIterator<Item = MemberKey>) {
+        for (peer, bytes) in crate::friends::notes_for(self.me, to) {
+            self.command(Command::Note { peer, bytes });
         }
     }
 
@@ -2248,7 +2272,7 @@ impl MemberHook {
         self.reached.insert(key, addr);
         crate::recent::reached(key, addr);
         if let Some(id) = &self.domain {
-            crate::domains::reached(id, key, addr);
+            crate::domains::reached(id, key, addr, self.came);
         }
     }
 
@@ -2257,7 +2281,7 @@ impl MemberHook {
     fn note_member(&self, key: MemberKey, addrs: &[SocketAddr]) {
         crate::recent::note(key, addrs);
         if let Some(id) = &self.domain {
-            crate::domains::note(id, key, addrs);
+            crate::domains::note(id, key, addrs, self.came);
         }
     }
 
@@ -2268,8 +2292,8 @@ impl MemberHook {
     }
 
     /// (Q6) Once a second: the browse server's view of the world, and pe-net's offer. `access` is the agreed world's
-    /// browsable, Private, and the keys a Private world admits (its invited keys and its admins,
-    /// `WorldAccess::admitted`), `None` while there is none (the last one known stands).
+    /// browsable, whether it is for some players only, and the keys it then admits (`WorldAccess::admitted`), `None`
+    /// while there is none (the last one known stands).
     fn browse_tick(&mut self, access: Option<(bool, bool, Vec<MemberKey>)>, members: Vec<MemberKey>) {
         let Some(s) = self.serve.clone() else { return };
         let ready = access.is_some();
@@ -2768,8 +2792,11 @@ impl NetHook for MemberHook {
                     self.removed_for_cause.insert(*member);
                     // (Remembered domains) Its cards no longer stand for this domain.
                     if let Some(id) = &self.domain {
-                        crate::domains::removed(id, *member);
+                        crate::domains::removed(id, *member, self.came);
                     }
+                }
+                if let Some(i) = self.inviter.as_mut() {
+                    i.note_removed(&self.removed_for_cause);
                 }
             }
         }
@@ -2903,6 +2930,7 @@ impl NetHook for MemberHook {
                 self.up.insert(*peer);
                 (self.apart, self.apart_told) = Default::default();
                 self.unanswered.remove(peer);
+                self.tell_friends([*peer]);
                 if let Some(i) = &mut self.inviter {
                     i.on_link_up(*peer);
                 }
@@ -2913,6 +2941,16 @@ impl NetHook for MemberHook {
 
     fn on_tick(&mut self, now: HostTime, agree: &mut dyn Agreement, world: &dyn WorldFacts) {
         self.now = now;
+        // (Friends) This player added or removed someone, or has just come in (the welcomer's link came up before). A joiner
+        // knows of nobody present until it has its base, and tells them then.
+        let revision = crate::friends::revision();
+        if revision != self.friends_told.0 && now >= self.friends_told.1 {
+            let present = agree.present();
+            if !present.is_empty() {
+                self.friends_told = (revision, now.plus(FRIENDS_EVERY));
+                self.tell_friends(present);
+            }
+        }
         let mut introduced = Vec::new();
         while let Some(l) = self.control.poll_lifecycle() {
             match l {
@@ -2930,6 +2968,7 @@ impl NetHook for MemberHook {
                     introduced.push((by, peer));
                 }
                 Lifecycle::Reached { peer, addr } => self.note_reached(peer, addr),
+                Lifecycle::Note { peer, ref bytes } => crate::friends::told(self.me, peer, bytes),
                 Lifecycle::Browse(ref e) => self.on_browse(e),
                 // (The split-on-proof item) A present member closed with the split code: split in turn, at any size
                 // (crate::split, the mirror).
@@ -2981,10 +3020,14 @@ impl NetHook for MemberHook {
         }
         // Join by address (M2, crate::address): once a second, the world's visibility and admins, and pe-net's card.
         if let Some(i) = self.inviter.as_mut().filter(|i| i.address_due(now)) {
-            let access = world.access();
-            // (The Private item) Who a Private domain admits to browsing: its invited keys and its admins
-            // (@coordinator-opus, 2026-12-17: admins are always admitted); members are judged apart.
-            let browsable = access.as_ref().map(|a| (a.browsable, a.private, a.admitted()));
+            let mut access = world.access();
+            if let (Some(a), Some(o)) = (access.as_mut(), i.address()) {
+                a.friends = o.friends(a.who, &a.admins);
+            }
+            // (The Private item) Whom a domain not open to anyone admits to browsing (`WorldAccess::admitted`); members
+            // are judged apart.
+            let limited = |w| w != pe_world::components::Who::Anyone;
+            let browsable = access.as_ref().map(|a| (a.browsable, limited(a.who), a.admitted()));
             if let Some(card) = i.address_tick(now, access, agree.present(), agree.epoch()) {
                 let lan = i.address().and_then(crate::address::Opener::card_visibility);
                 // (Private) A Private domain's card answers no status query: only the machine-wide ask gives it.
@@ -4576,7 +4619,7 @@ mod tests {
         host: &crate::clock::HostClock,
         notices: &mut Vec<String>,
         max: Duration,
-        until: impl Fn(&Sim) -> bool,
+        mut until: impl FnMut(&Sim) -> bool,
     ) -> bool {
         let end = Instant::now() + max;
         while Instant::now() < end {
@@ -4685,6 +4728,46 @@ mod tests {
         assert_eq!(hands, 2, "A's world holds B's hands: the Admit's world side");
         assert_eq!((sim.stats().hook_entries, sim.stats().hook_entries_refused), (1, 0), "one Admit, written");
         CutPair { host, sim, notices, cj, me_a, me_b }
+    }
+
+    /// (Friends) B has added A, and joins A's domain. B's hook runs before B has its base, when it knows of nobody present;
+    /// once it has it, A's game is told. Red before: B's game took everybody for told by then, and A never heard of it.
+    #[test]
+    fn whoever_joins_a_player_they_added_tells_them_so() {
+        use crate::friends;
+        struct Empty;
+        impl WorldFacts for Empty {
+            fn holds_scripts(&self) -> bool {
+                false
+            }
+            fn join_scripts(&self) -> Vec<JoinScript> {
+                Vec::new()
+            }
+        }
+        let CutPair { host, mut sim, mut notices, mut cj, me_a, me_b } = cut_pair(crate::join::T_JOIN, 8);
+        let dir = std::env::temp_dir().join(format!("pe-friends-joining-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = |me: MemberKey, name: &str| {
+            let s = Arc::new(std::sync::Mutex::new(friends::Store::load(&dir.join(name), Some(me))));
+            friends::OF.lock().unwrap().insert(me, s.clone());
+            s
+        };
+        let (of_a, of_b) = (store(me_a, "a"), store(me_b, "b"));
+        friends::add(&of_b, me_a, None).expect("B adds A");
+        assert!(Agreement::present(&cj.node).is_empty(), "B has no base yet");
+        cj.hook.on_tick(host(), &mut cj.node, &Empty);
+        let mut table = vec![(me_a, pe_seams::ROLE_ADMIN | 1), (me_b, 1)];
+        table.sort();
+        Agreement::rebase(&mut cj.node, pe_seams::Frame(cj.admitted.0 + 60), &table, &[]).expect("a base");
+        let told = run_until(&mut sim, &host, &mut notices, Duration::from_secs(20), |_| {
+            cj.hook.on_tick(host(), &mut cj.node, &Empty);
+            friends::locked(&of_a).friends().is_added_by(&me_b)
+        });
+        assert!(told, "A's game was told that B added A: {notices:?}");
+        for k in [me_a, me_b] {
+            friends::OF.lock().unwrap().remove(&k);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// (@ticket:primordial-engine/players-in-a-group-can-fail-to-connect-directly-n) A's game lists only an address

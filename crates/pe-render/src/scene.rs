@@ -798,6 +798,7 @@ pub struct Renderer {
     overlay: OverlayGpu,
     /// The pictures and cards on objects (faces.rs).
     faces: crate::faces::FaceGpu,
+    images: crate::images::Images,
     /// The skinned avatars (skin.rs).
     skin: crate::skin::SkinGpu,
     /// Each view's lights in its last frame: the headset's, then the other views' by their place.
@@ -991,6 +992,7 @@ impl Renderer {
             timer: None,
             overlay,
             faces,
+            images: Default::default(),
             skin,
             light_memory: Vec::new(),
             #[cfg(test)]
@@ -1068,6 +1070,17 @@ impl Renderer {
     /// Read the images on objects from `source` (faces.rs). Without one, no picture or card is drawn.
     pub fn set_face_source(&mut self, source: Arc<dyn crate::faces::FaceSource>) {
         self.faces.source = Some(source);
+    }
+
+    /// The most memory the images on objects may take on the graphics card together, bytes: 1 GB, or 256 MB on a card that
+    /// shares the computer's, unless this says otherwise.
+    pub fn set_image_limit(&mut self, bytes: usize) {
+        self.images.set_limit(bytes);
+    }
+
+    /// What they take now, bytes.
+    pub fn image_bytes(&self) -> usize {
+        self.images.bytes()
     }
 
     /// The mesh an item draws with, and the model scale to draw it at, given the item's world scale.
@@ -1590,11 +1603,21 @@ impl Renderer {
                 ranges.push((pass, *k, start..all.len() as u32));
             }
         }
+        // How long a face's longer side is on the screen, wherever the views look: in the one where it is longest.
+        let looks = |f: &crate::faces::FaceItem| {
+            let size = f64::from(f.size[0].max(f.size[1]));
+            let of = |(c, s): (&Camera, &[u32; 2])| {
+                size * c.sharpness(*s) / offset_vec(f.pose.pos - c.pose.pos).length().max(size / 2.0)
+            };
+            cameras.iter().zip(sizes).map(of).fold(0.0, f64::max) as f32
+        };
         // The faces: an instance each, since each has a texture of its own.
-        let faces: Vec<DrawFace> = self
-            .faces
-            .prepare(&self.ctx, scene.faces.iter().chain(&picked.faces), self.frames)
-            .into_iter()
+        self.images.begin(self.frames);
+        let faces = self.faces.want(&mut self.images, scene.faces.iter().chain(&picked.faces), looks);
+        if let Some(source) = &self.faces.source {
+            self.images.settle(&self.ctx, &**source);
+        }
+        let faces: Vec<DrawFace> = (self.faces.shown(&self.ctx.device, &self.images, faces).into_iter())
             .map(|(texture, f)| {
                 let both = matches!(f.face.shows, pe_seams::Shows::Picture { both_sides: true, .. });
                 all.push(Instance {
@@ -1935,7 +1958,7 @@ impl Renderer {
                 rp.set_vertex_buffer(0, m.vb.slice(..));
                 rp.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
             }
-            rp.set_bind_group(2, self.faces.bind(f.texture), &[]);
+            rp.set_bind_group(2, crate::faces::FaceGpu::bind(&self.images, f.texture), &[]);
             rp.draw_indexed(0..6, 0, f.instance..f.instance + 1);
             draws += 1;
         }

@@ -381,8 +381,8 @@ R18's failure again [@design-reviewer's High].
 - **A stream:** a 1-byte kind, then its bytes to the stream's end. The kinds are:
   - a lane (0-4), followed by a varint seq and the message;
   - the hello (`0x80`), the welcome (`0x81`) and the up record (`0x82`) of 6.3-6.4, each bounded (4 KiB, 1 MiB,
-    empty), and the rendezvous record (`0x83`) of 6.7, a key, a session tag (4 bytes) and at most 16
-    addresses.
+    empty), the rendezvous record (`0x83`) of 6.7, a key, a session tag (4 bytes) and at most 16
+    addresses, and the note (`0x84`) of 6.11, its number (4 bytes) and at most 64 bytes.
 
   Any other kind, a Pose on a stream, or a stream over its bound is a protocol fault (code 6).
 - **Limits:**
@@ -815,6 +815,13 @@ its frame this way (seam S3).
     rules live in one place; all sessions share one reset key, so that reset is the one the issuing session would
     have sent. With no default session it is dropped.
   - **Status datagrams** (6.8) never reach a session: the mux answers them.
+  - **Tag 1** is the standing connections' (6.12): no session draws it, and their own core on the socket has it.
+  - **A guest** (`Mux::register_guest`) only dials out: the app's browsing. It has a tag of its own, but no card, and it is
+    never the default session. A bad socket is given up without waiting for it (6.12).
+  - **This machine's own status queries** (`Mux::asks`) leave from the socket too. A reply goes to whoever sent the query
+    with its nonce, once. Any other reply is dropped.
+  - **It never broadcasts:** the socket isn't allowed to. It dials addresses that other players name, and one of those
+    could be a whole network's. Whoever looks around the local network does so from a socket of its own (app.md 4.3).
   - **The reserved tag 0** is the one tag no session holds that a new connection may name: the machine-wide ask
     (6.10), which goes to the default session, and only with the proof that its dialler knows this machine's key;
     without it, it is dropped.
@@ -1266,8 +1273,8 @@ pe-net; what it says and who may join are the app's. Built in `pe_net::status` a
   hides a session from the status scan only, not the port.
 - **The card changes** whenever the app sets another (`Core::set_status`, the thread's `Command::SetStatus`); a card
   over `L_card` is refused and the previous one stays.
-- **The asker's socket** is the app's choice: pe-app's browser asks from a socket of its own, so it needs no session
-  (app.md).
+- **The asker's socket** is the app's choice, and it needs no session: pe-app asks from the machine's one socket (6.1), so
+  that a machine behind a router can be asked over a standing connection's way back (6.12; app.md).
 - **Several domains on one socket** (one endpoint, 6.1; the user's ruling of 2026-12-16 on one endpoint, option "a"): the mux answers every
   status query from its table of the sessions' cards, each under its own session's visibility, under one limiter for
   the socket (`mux::answer`). A **tagless** query gets the present domain's card if it answers this source, else the
@@ -1366,9 +1373,9 @@ player's machine asks for it instead, over a connection that proves the asker's 
   `Ask::Here` on a browse connection, is answered `Unavailable` by the Core, and the app hears nothing.
 - **The answer is the app's** (pe-app's `Presence::here_for`): the card of every domain on the machine whose own
   settings admit the asker's TLS key from its address. A domain that isn't Private answers any key its network level
-  admits from that source; a Private one only its invited keys, its members and its admins (admins are always
-  admitted, @coordinator-opus). Every machine answers alike: the same empty list whether it has no Private domain or
-  one the key isn't invited to.
+  admits from that source; a Private one only its invited keys, its members, its admins (admins are always
+  admitted, @coordinator-opus) and, if it is for friends, whom the machine's own player has added (app.md 4.3). Every
+  machine answers alike: the same empty list whether it has no Private domain or one the key isn't invited to.
 - **Caps** (@engine-architect's), apart from the browse connections': `R_here_conns` (4) at once,
   `R_here_src` (1) from one source address, and `R_here_min` (10) asks a minute from one source address, a refused
   one counted. Past them a connection closes `Overloaded` ("busy"), unheard.
@@ -1377,6 +1384,97 @@ player's machine asks for it instead, over a connection that proves the asker's 
   bound to a time, since no shared "now" is assumed: an on-path attacker who sees an ask can replay its first id and
   complete a handshake (it already sees the address). A stale tag (someone once invited keeps a domain's 4 bytes)
   still completes a QUIC handshake, though a join gets the refusal and a browse gets `Unavailable`.
+
+### 6.11 The note (the friends list)
+
+What one player's app tells another's about the two of them, outside the session both are in: pe-app says whether this
+player has added the other as a friend (app.md 4.3, "Friends"). It is no session traffic, so no step, vote or record
+sees it.
+- **One stream** of kind `0x84` on a link that is up: a number (4 bytes, big-endian, counting up from 1 on each
+  connection) and at most `L_note` (64) bytes, opaque here. `Core::send_note` sends one, the thread's `Command::Note`;
+  the other side raises `Lifecycle::Note`.
+- **The last word stands.** Streams aren't ordered, so a note numbered below the newest one taken is dropped. A note
+  isn't kept for a link that is down: the app says it again when one comes up.
+- **It proves who speaks, not what is true:** the link's key is the speaker's, and what it says is its own word.
+- **Bounds:** at most `R_note` (64) from one peer per `T_rdv` (10 s); past them, or a note over its length, the link is
+  closed as a fault. One that overtakes the welcome or the up record waits for it, as an introduction does (6.7).
+- [V `pe-net/tests/core.rs`, `an_app_tells_the_other_side_s_app_a_note_once_the_link_is_up`,
+  `an_overtaken_note_is_dropped_and_too_many_are_a_fault`]
+
+### 6.12 Standing connections (who is online)
+
+One small connection to each player this machine shares a secret with, for as long as both games run, whichever of the
+two can be reached (@ticket:primordial-engine/symmetric-player-to-player-connections-one-stand; the user, 2026-12-22:
+"make every player's computer act like a miniature server, in a sense, for other player connections"). It is the
+machine's and not a session's: `pe_net::standing`, a sans-IO core of its own with a thread, on the machine's one socket
+(6.1) under **tag 1**, which no session draws. "Server" is only how it connects: nothing of a session goes over it, and
+it decides nothing in one.
+- **Who may open one:** a dial's first destination id is tag 1, 8 random bytes `r`, then the first 8 bytes of
+  SHA-256("pe-standing/1" ‖ secret ‖ r), where the secret is one the two games share (6.11; app.md 4.3, "Who is
+  online"). Any other first packet is dropped before quinn sees it, so nobody else learns that the game runs, not even
+  with its key and address. The proof isn't bound to a time: whoever saw an id can replay it and complete a handshake,
+  as with the ask (6.10). Both keys are proved in the handshake, and the key must be the secret's.
+- **Its own protocol,** ALPN `pe-standing/1`, offered on tag 1 only, so two releases that can't play together may still
+  see each other.
+- **One stream each way,** as long as the connection, of records: a kind (1 byte), a length (2 bytes, big-endian) and
+  that many bytes. An unknown kind is skipped.
+  - the **hello** (1), first and once: the game's number (8 bytes, drawn at each start), a flags byte (bit 0: nobody from
+    outside its own network has reached this machine since its start), and where it sees the other side (a byte 4 or 6,
+    the address, the port);
+  - what the **app says** (2), at most `L_say`, opaque here. Only the newest counts; it goes out at most every `T_say`,
+    and again on each new connection. What depends on where the player is (the cards, chosen by their address) is said
+    for that address only: a connection from another one, or one that moves there, gets the rest without it.
+- **The way back.** A home router lets in what comes from an address and port the machine sends to. Everything here uses
+  the one socket, so while the connection is up, its keep-alive every `T_standing_ka` holds the way open for any new
+  connection from the other side.
+- **Looking for someone:** all their addresses at once, at most 6, for at most `T_try`: every 15 s for 2 minutes, then
+  after 2 minutes, doubling up to an hour. At most 8 players at once. Losing a link, a new address or secret, and the
+  app's `look` start it over. A player without an address is only waited for.
+- **Two connections to one player.** Both sides choose the same one: when exactly one of the two hellos says nobody has
+  reached that machine, the one that machine dialled, which survives its router giving it another outside port; else the
+  one dialled by the lower key. Of two that one side dialled, that side decides, and the other goes by the newer. The
+  other one closes only once the chosen one has answered a ping. If it hasn't within `T_probe`, it is dead, and the other
+  one stays. So a crash, or a network that changed, costs seconds and not `T_standing_idle`. If the chosen one dies
+  between the two sides' pings, one side closes the other one and the other side then the chosen one, and none is left:
+  both look again a second later (@shader-lang).
+- **Two games under one key** (two PCs, or two copies): the number in the hello tells them apart. The one linked first
+  stays, the other is told so and tries again after 2 minutes.
+- **The end:** a game that stops says so to everyone. One that crashed counts as there for up to `T_standing_idle`.
+- **A socket that has gone bad** (it gives nothing but errors, each at once, for about a second, as when `--listen` names an address a VPN took
+  away) is given up when the next session starts and no other is on it (`Mux::retire`), and opened again.
+- **What it costs** [I]: an idle one about 7 bytes/s; at most `N_standing` of them.
+- **Using the way back:** status queries (6.8), browsing (6.9), the machine-wide ask (6.10) and joining all leave from the
+  one socket, so with a connection up each works whichever of the two can be reached. The app asks for a player's card
+  where the connection says they are as well as at the address it was given (app.md 4.3, "Who is online"). A run that
+  doesn't hold the set port, or an address of the other family, goes from a socket of its own, which only gets to a
+  machine that can be reached.
+
+### 6.13 Asking the home's router
+
+A machine asks its home router to let its one UDP port in (the user, 2026-12-22: "Yes, on by default"; `pe_app::router`,
+`router::wire`). Three protocols, one after the other, so there is one opening at most: PCP (RFC 6887) and NAT-PMP
+(RFC 6886), one small packet each way to port 5351, asked three times in 1.75 s; then UPnP (`WANIPConnection` 1 and 2,
+`WANPPPConnection` 1), by a search, a description and requests over the web.
+- **What is asked for:** the port to this PC for 2 h, again at half of what is given, and closed at the end of the run. The
+  same outside port, or one of the next three if another device at home has it by UPnP; PCP and NAT-PMP name one
+  themselves. A router that only makes lasting openings (UPnP's error 725) is asked for one of those.
+- **PCP's nonce** is derived from the identity's seed, so a run after a crash takes its opening over, and nobody else can.
+- **Hostile answers:** any device at home can send one. Everything goes to the address of the PC's default route and is
+  read from there alone; a description or a control address elsewhere is dropped, and no redirect is followed. A web
+  answer's header is at most 8 KiB, its body 128 KiB, a value in it 512 bytes; a request takes at most 5 s, one question
+  at most 30 s; at most 3 descriptions and 4 services are tried [V: `router::wire::tests`].
+- **What the router says is a hint:** its outside address and port are listed among a session's addresses, last, if that can
+  be one machine's address on the Internet. A private one means another router comes after it. An opening counts for 2 h at
+  most, whatever the router says. Who connects is proved by their key, as everywhere.
+- **Only what is free:** UPnP's list is asked who has a port before the port is asked for, and only the error 714 says that
+  nobody has. Any other error, or no answer, ends the question there.
+- **Local stays local:** what comes from the router's own address counts as the Internet (`status::set_routers`), since some
+  routers put it on what they let in. That holds for the whole run, for the last 4 routers it was behind, whether or not an
+  opening is known: one made by hand, left by a crash, or whose answer was lost lets people in just the same. So a player
+  on the PC that shares its connection with this one counts as from the Internet too. After a change of network it takes
+  up to 30 s until the new router is known; until then only an opening made there by hand could let anyone pass for local. A `--headless` run doesn't do this,
+  and asks for nothing.
+- **Whether it works** can't be known from inside. A player who gets in proves it.
 
 ## 7. Threads and the sans-IO core
 
@@ -1634,6 +1732,11 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `T_welcome` | 10 s | Longest from confirmation to the first Up before the connection is closed (6.4) |
 | `R_rdv` / `T_rdv` | 64 / 10 s | Most rendezvous records from one peer per window (6.7) |
 | `N_rdv_dials` | 64 | Mesh and rendezvous dials queued or under way past which a record adds none (6.7) |
+| `L_note` / `R_note` | 64 B / 64 | The longest note, and most of them from one peer per `T_rdv` (6.11) |
+| `N_standing` | 96 | Most standing connections: 64 friends and 32 who added this player (6.12) |
+| `T_standing_ka` / `T_standing_idle` | 20 s / 90 s | A standing connection's keep-alive, and how long nothing may come before it has ended (6.12) |
+| `L_say` / `T_say` | 16 KiB / 2 s | The longest thing said over it, and how often (6.12) |
+| `T_try` / `T_probe` | 10 s / 5 s | How long one try to reach someone takes, and how long a connection has to answer before the other is kept (6.12) |
 | `T_reply` | 3 s | No answer before the joiner shows a reply code |
 | `T_keepalive` | 0.25 s | QUIC PING after this long with nothing received; an outage's probe (6.5) |
 | `T_trip` | max(0.3 s, 3 × srtt) | No acknowledgement with packets in flight before the outage probe opens the window (6.5) |
