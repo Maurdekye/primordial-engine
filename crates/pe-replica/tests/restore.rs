@@ -16,8 +16,8 @@ use pe_replica::world::{WorldModel, apply_order};
 use pe_replica::{KeptPolicy, PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntrySource, Frame, Hash, HostTime, LeafKey, LineId, ObjectId,
-    Pos, Replica, RootError, SignedEntry,
+    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntrySource, Frame, Hash, HostTime, LineId, ObjectId, Pos,
+    Replica, RootError, SignedEntry,
 };
 use pe_world::components::{RigidBody, body_kind};
 use pe_world::edit::{Actor, Op, Target, Transaction};
@@ -777,6 +777,21 @@ thread_local! {
     static PIT_SKIP_UNSIGNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`ReplicaImpl::with_sig_thread_inline`] on each [`small_pit_with`] built on this thread while set.
     static PIT_SIG_INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Each [`small_pit_with`] built on this thread while set has its root by cell (world-model.md 6.2), as the game has.
+    static PIT_BY_CELL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Every [`small_pit_with`] built on this thread has its root by id while this is held: masked jobs have none by cell, and
+/// what such a test compares them with has to have the same.
+fn by_id() -> impl Drop {
+    struct Until;
+    impl Drop for Until {
+        fn drop(&mut self) {
+            PIT_BY_CELL.with(|c| c.set(true));
+        }
+    }
+    PIT_BY_CELL.with(|c| c.set(false));
+    Until
 }
 
 /// The small pit with every option: L4's masked jobs and keyframe threshold, M2 F1's signatures.
@@ -802,7 +817,8 @@ fn small_pit_with(
         agree: b"pe-agree's settings".to_vec(),
         members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
-    let world = m1_session(&session, BlobStore::default()).expect("the pit");
+    let mut world = m1_session(&session, BlobStore::default()).expect("the pit");
+    world.go_by_cell(PIT_BY_CELL.with(std::cell::Cell::get));
     let (mut s, late) = pushes_holding(&world, to + 16, held);
     s.horizon = horizon.map(Frame);
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
@@ -1685,6 +1701,7 @@ fn dry_job(
 /// frames, which sum to what the job stepped. Red: a job's end keeps no record.
 #[test]
 fn an_ended_job_leaves_its_record_with_its_costs() {
+    let _by_id = by_id();
     let (live, mut s, late) =
         small_pit_masked(400, 16, 10_000, Some(0), Some(60), true, pe_physics::GROUPED_MIN_RESTING);
     let mut live = live.with_reruns();
@@ -1716,6 +1733,7 @@ fn an_ended_job_leaves_its_record_with_its_costs() {
 /// equal, and the job ends exactly as with masked jobs off.
 #[test]
 fn a_masked_job_chases_the_reach_and_ends_as_the_whole_job() {
+    let _by_id = by_id();
     let run = |masked: bool| {
         let (live, mut s, late) =
             small_pit_masked(400, 16, 10_000, Some(0), Some(60), masked, pe_physics::GROUPED_MIN_RESTING);
@@ -1756,6 +1774,7 @@ fn a_masked_job_chases_the_reach_and_ends_as_the_whole_job() {
 /// find.
 #[test]
 fn a_masked_jobs_dry_run_changes_nothing_and_reports_its_decisions() {
+    let _by_id = by_id();
     let (whole, none, no_log, faults_off) = dry_job(false, pe_physics::GROUPED_MIN_RESTING, None);
     let (masked, dry, log, faults_on) = dry_job(true, pe_physics::GROUPED_MIN_RESTING, None);
     assert_eq!(masked, whole, "the dry run changes nothing the job computes");
@@ -1783,6 +1802,7 @@ fn a_masked_jobs_dry_run_changes_nothing_and_reports_its_decisions() {
 /// touches.
 #[test]
 fn a_swapped_in_entry_that_then_goes_seeds_its_touches() {
+    let _by_id = by_id();
     let (live, mut s, late) =
         small_pit_masked(400, 16, 10_000, Some(0), Some(60), true, pe_physics::GROUPED_MIN_RESTING);
     let mut live = live.with_reruns().with_swaps(15);
@@ -1869,6 +1889,7 @@ fn static_box(at: u64) -> SignedEntry {
 /// and ends as with masked jobs off.
 #[test]
 fn a_static_made_between_k_and_p0_runs_the_job_whole() {
+    let _by_id = by_id();
     let run = |masked: bool| {
         let (live, mut s, late) =
             small_pit_masked(400, 16, 10_000, Some(0), Some(60), masked, pe_physics::GROUPED_MIN_RESTING);
@@ -1984,6 +2005,7 @@ impl pe_replica::rerun::Job for MissesOnce {
 /// takes its report there, and starts the next job, which is refused as well: both refusals count.
 #[test]
 fn a_dropped_job_s_refusal_is_still_counted() {
+    let _by_id = by_id();
     let (live, mut s, late) =
         small_pit_masked(400, 16, 10_000, Some(0), Some(60), true, pe_physics::GROUPED_MIN_RESTING);
     s.add(static_box(100));
@@ -2037,6 +2059,8 @@ fn near_miss_pit(masked: bool, held: u64) -> (ReplicaImpl<PeWorld>, Source, Sign
         };
         world.insert(id, shape).expect("a shape");
     }
+    // The masked job is compared with a whole one, and only by id has it a root.
+    world.go_by_cell(false);
     let push = Input::Push { object: a, impulse: [0.0, 0.0, 0.2], at: None };
     let late = EntryBuilder::on_line(&keys, 0, LINE).next(Class::Input, Frame(held), Bytes::from(push.encode()));
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
@@ -2113,6 +2137,7 @@ fn a_near_miss_with_a_parked_ball_joins_it_and_rewinds() {
 /// off. Before fix 1 the chase rooted every cut and went whole on `row_missing` at 168.
 #[test]
 fn a_masked_chase_roots_only_signature_frames_and_finds_a_re_step_s_record() {
+    let _by_id = by_id();
     const SIG: u64 = 48;
     let run = |masked: bool| {
         let (live, mut s, late) =
@@ -2168,6 +2193,24 @@ fn a_masked_chase_roots_only_signature_frames_and_finds_a_re_step_s_record() {
     assert_eq!(faults_on, faults_off);
 }
 
+/// A masked job's root can't go by cell, so a replica with both is refused as it is made, instead of every job running
+/// whole without a word.
+#[test]
+#[should_panic(expected = "masked jobs have no root by cell")]
+fn masked_jobs_and_a_root_by_cell_are_refused_together() {
+    let config = |masked| {
+        let mut c = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        c.masked_jobs = masked;
+        c
+    };
+    let mut world = pe_world::World::new(1, BlobStore::default());
+    world.go_by_cell(false);
+    ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config(true)).expect("by id");
+    world.go_by_cell(true);
+    ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config(false)).expect("not masked");
+    let _ = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config(true));
+}
+
 /// M2 F6 piece B's no-op row (@engine-architect): with masked jobs off (pe-app's default; genesis never sets them),
 /// the signature interval changes no root, rollback or view at any cut, the non-signature ones included, while a late
 /// push stamped at 60 arrives at 64 (above the floor at 56) and rolls the history back.
@@ -2189,6 +2232,7 @@ fn with_masked_jobs_off_the_signature_interval_changes_no_root() {
 /// run says so: a masked job would run whole.
 #[test]
 fn a_dry_run_on_a_whole_key_runs_whole() {
+    let _by_id = by_id();
     let (_, dry, ..) = dry_job(true, 2.0, None);
     let [d] = dry.as_slice() else { panic!("one dry run: {dry:?}") };
     assert_eq!(d.b, Decided::Whole("no_grouped_key_at_k"), "{d:?}");
@@ -2200,6 +2244,7 @@ fn a_dry_run_on_a_whole_key_runs_whole() {
 /// from the live entry log; and the hindsight reach holds nothing (b) missed.
 #[test]
 fn a_removed_entry_seeds_the_bodies_it_touched_in_the_replaced_history() {
+    let _by_id = by_id();
     let remove = |s: &mut Source| {
         s.entries.get_mut(&Frame(72)).expect("a push at 72").clear();
         Frame(72)
@@ -2503,10 +2548,8 @@ fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> C
     // signed frame (`import.cut.at.frame`).
     let (frame, root, heads) = donor.hold_at(cut.at.frame, s).expect("the donor's state");
     let cut = &Cut { at: CutRef { frame, ..cut.at }, heads };
-    let mut keys: Vec<LeafKey> = donor.world().world().store().objects().map(LeafKey::Object).collect();
-    keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
-    let records = donor.tree(&root).expect("held").export(&keys);
+    let tree = donor.tree(&root).expect("held");
+    let records = tree.export(&pe_seams::all_keys(&*tree).expect("whole"));
     CutImport {
         blobs: vec![],
         cut: cut.clone(),
@@ -2736,7 +2779,8 @@ fn a_line_whose_signature_roots_are_taken_off_the_step_signs_what_the_step_signs
             (live.physics().physics_hash().expect("a hash"), live.grid_root(Frame(TO)).expect("its state is kept"));
         (signed, rooted, end, (live.reruns().swaps, live.faults()), live.sig_counts())
     };
-    for (cap, swaps) in [(60, 0), (K, 1)] {
+    for (cap, swaps, by_cell) in [(60, 0, false), (K, 1, false), (60, 0, true), (K, 1, true)] {
+        PIT_BY_CELL.with(|c| c.set(by_cell));
         let step = run(cap, |r| r);
         assert!(step.0.len() > 10 && !step.1.is_empty(), "cap {cap}: {} frames signed", step.0.len());
         let inline: Wire = |r| r.with_sig_check(true).with_sig_thread_inline();
@@ -2750,6 +2794,7 @@ fn a_line_whose_signature_roots_are_taken_off_the_step_signs_what_the_step_signs
             let counts = off.4;
             assert!(counts.checked > 10 && counts.check_failed == 0 && counts.dropped == 0, "{how}: {counts:?}");
         }
+        PIT_BY_CELL.with(|c| c.set(true));
     }
 }
 
@@ -4699,6 +4744,8 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
         members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     let mut world = m1_session(&session, BlobStore::default()).expect("the pit");
+    // The masked job is compared with a whole one, and only by id has it a root.
+    world.go_by_cell(false);
     let mut balls: Vec<ObjectId> =
         world.store().iter::<RigidBody>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
     balls.sort();
@@ -5519,6 +5566,7 @@ fn made_box(at: u64, kind: u32) -> SignedEntry {
 /// at 100, static and dynamic. Red: no violation for a created body.
 #[test]
 fn a_body_created_in_a_masked_chase_runs_the_job_whole() {
+    let _by_id = by_id();
     for kind in [body_kind::STATIC, body_kind::DYNAMIC] {
         let run = |masked: bool| {
             let (live, mut s, _) =
@@ -6342,6 +6390,8 @@ fn plane_pit(
         members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     let mut world = m1_session(&session, BlobStore::default()).expect("the plane");
+    // The masked job is compared with a whole one, and only by id has it a root.
+    world.go_by_cell(false);
     // The player bodies apart (4 m along x): the genesis row stands them side by side, and a reached player's body
     // would otherwise touch its neighbours'.
     for m in 0..4 {

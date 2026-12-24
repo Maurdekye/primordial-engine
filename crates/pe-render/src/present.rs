@@ -80,9 +80,21 @@ struct SlotQueue {
 
 /// What the presenter takes from a new world (pe-app's next session): `Shown`'s delay is the session's, the opener's
 /// choice in its genesis record (app.md 3).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WorldStart {
     pub display_delay: Duration,
+    /// How the world looks, if not as [`Presenter::set_environment`] has it.
+    pub look: Option<WorldLook>,
+}
+
+/// A world's own look (render.md 6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldLook {
+    /// Its sky, light and fog. The void a world is entered from is still the presenter's own sky, so a dark world comes
+    /// out of the same white as every other, darkening as it clears.
+    pub environment: Environment,
+    /// How long its reveal lasts, in seconds, where the presenter reveals worlds at all ([`Presenter::set_reveal`]).
+    pub reveal_secs: f64,
 }
 
 /// The views published since the reader last took, oldest first.
@@ -212,6 +224,8 @@ pub struct Presenter {
     display: DisplayLayer,
     effects: EffectGate,
     environment: Environment,
+    /// The current world's own look, in place of `environment` ([`WorldStart::look`]).
+    look: Option<WorldLook>,
     sim_rate_hz: u32,
     last: Option<Arc<FrameView>>,
     /// The number the next batch should start at (none before the first batch).
@@ -301,6 +315,7 @@ impl Presenter {
             display: DisplayLayer::new(display),
             effects: EffectGate::new(effects),
             environment,
+            look: None,
             sim_rate_hz,
             last: None,
             next: None,
@@ -426,6 +441,7 @@ impl Presenter {
         self.last = None;
         self.next = None;
         self.drawn = None;
+        self.look = batch.start.and_then(|s| s.look);
         self.world = batch.world;
         self.world_changed = true;
         self.reveal_from = None;
@@ -649,6 +665,7 @@ impl Presenter {
         // where that is thicker. The old world drawn while the new one's first view is awaited stays in it.
         let reveal = match self.reveal {
             Some(secs) => {
+                let secs = self.look.map_or(secs, |l| l.reveal_secs);
                 let t = now.secs_since(*self.reveal_from.get_or_insert(now));
                 if self.from_shut { veil_from_shut(t, secs) } else { veil_at(t, secs) }
             }
@@ -735,6 +752,14 @@ impl Presenter {
             crate::hands::draw_tracked_joints(&mut scene, newest, local, &rig.unwrap_or(newest.local_rig));
         }
         scene.environment = self.environment;
+        if let Some(l) = &self.look {
+            scene.environment = l.environment;
+            // The fog is the sky's colour: the void's white, thinning to the world's own as the veil lifts.
+            let white = veil.clamp(0.0, 1.0);
+            for (own, void) in scene.environment.sky.iter_mut().zip(self.environment.sky) {
+                *own += (void - *own) * white;
+            }
+        }
         scene.environment.veil = veil;
         let status = self.status.as_ref().and_then(|s| s.get());
         PresentedFrame { scene, display, effects, notices, status }

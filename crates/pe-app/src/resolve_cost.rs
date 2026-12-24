@@ -175,6 +175,8 @@ pub(crate) struct Scenario {
     pub skip_replay_roots: bool,
     /// `ReplicaConfig.masked_jobs` (L4): the live entry log, and a re-run job's dry run.
     pub masked_jobs: bool,
+    /// The roots go by object id instead of by cell. Masked jobs need it, and so does every run that is compared with one.
+    pub by_id: bool,
     /// `ReplicaConfig.masked_refuse_all` (L4's default-on piece 4): with masked jobs on, every job runs whole.
     pub masked_refuse_all: bool,
     /// L4's default-on piece 4's "own area" scene: a second pit of `balls` balls whose centre is `at` from the pit's
@@ -266,6 +268,7 @@ impl Default for Scenario {
             flood: None,
             skip_replay_roots: true,
             masked_jobs: false,
+            by_id: false,
             masked_refuse_all: false,
             annex: None,
             grouped_always: false,
@@ -474,6 +477,7 @@ impl Report {
             "grouped_always": s.grouped_always,
             "reruns": s.reruns,
             "masked_jobs": s.masked_jobs,
+            "by_id": s.by_id,
             "masked_refuse_all": s.masked_refuse_all,
             "annex": s.annex.map(|a| serde_json::json!({ "member": a.member, "balls": a.balls, "at": a.at })),
             "workers": s.workers,
@@ -616,7 +620,7 @@ pub(crate) fn run(s: &Scenario) -> Report {
         let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
         let config = crate::genesis::world_node(line, members.clone(), genesis);
         let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
-        let world = match (s.flood, s.annex) {
+        let mut world = match (s.flood, s.annex) {
             (Some(_), _) => pe_world::preset::plane_on(line, s.seed, pe_world::BlobStore::default(), Pos::ORIGIN),
             (None, Some(a)) => pe_world::preset::ball_pit_with_annex(
                 s.seed,
@@ -630,6 +634,7 @@ pub(crate) fn run(s: &Scenario) -> Report {
                 pe_world::preset::ball_pit_with(s.seed, pe_world::BlobStore::default(), Pos::ORIGIN, s.balls)
             }
         };
+        world.go_by_cell(!s.by_id);
         let (workers, policy, reuse_live, skip_roots) =
             (s.workers, s.keyframes.policy(), s.reuse_live, s.skip_replay_roots);
         let (masked, refuse_all, grouped_always) = (s.masked_jobs, s.masked_refuse_all, s.grouped_always);
@@ -1080,6 +1085,7 @@ fn l4_piece4_runs() {
         reruns: true,
         keyframes: if aligned { Keyframes::Young(cut_every) } else { Keyframes::Log4 },
         grouped_always: grouped,
+        by_id: true,
         ..Scenario::default()
     };
     let annex = Annex { member: 3, balls: 20, at: [9.0, 0.0, 0.0] };
@@ -1210,7 +1216,7 @@ fn l4_step0_runs() {
         .unwrap_or_else(|| std::env::current_exe().expect("this binary").parent().expect("its folder").to_path_buf());
     std::fs::create_dir_all(&out).expect("the output folder");
     let path = out.join("l4-step0.jsonl");
-    let base = Scenario { frames, balls: 500, ..Scenario::default() };
+    let base = Scenario { frames, balls: 500, by_id: true, ..Scenario::default() };
     let scenes = [
         vec![Track::Swat; 4],
         vec![Track::Hold, Track::Swat, Track::Swat],

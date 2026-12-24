@@ -30,8 +30,8 @@ use std::sync::{Arc, OnceLock};
 
 use pe_replica::world::{
     BaseRowsRec, BodyKind, BodyRow, BodyStateRow, ClaimRow, CutLeaves, CutRowsRec, Effects, EntryReads, HandRow,
-    LogicFx, PhysicalMark, PhysicsSettings, Place, PlayerRow, SavedBodies, TableRowRec, Unbuildable, ViewChanged,
-    ViewMark,
+    LogicFx, PhysicalMark, PhysicsPart, PhysicsSettings, Place, PlayerRow, SavedBodies, TableRowRec, Unbuildable,
+    ViewChanged, ViewMark,
 };
 use pe_replica::{PeWorld, Phase, ScriptRunner, WorldModel};
 use pe_seams::{
@@ -462,17 +462,17 @@ impl WorldModel for FaultWorld {
         }
         self.inner.maintain_transforms()
     }
-    fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
-        self.inner.write_physics(rows, global)
+    fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], physics: &PhysicsPart) {
+        self.inner.write_physics(rows, physics)
     }
     fn write_physics_since(
         &mut self,
         last: &World,
         rows: &[(ObjectId, Option<BodyStateRow>)],
-        global: Hash,
+        physics: &PhysicsPart,
         bodies: &dyn SavedBodies,
     ) -> bool {
-        self.inner.write_physics_since(last, rows, global, bodies)
+        self.inner.write_physics_since(last, rows, physics, bodies)
     }
     fn take_kept_check(&self) -> (u64, u64) {
         self.inner.take_kept_check()
@@ -562,6 +562,9 @@ impl WorldModel for FaultWorld {
     }
     fn take_cut_leaves(&mut self) -> Option<Arc<CutLeaves>> {
         self.inner.take_cut_leaves()
+    }
+    fn goes_by_cell(&self) -> bool {
+        self.inner.goes_by_cell()
     }
     fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)], rows: &[TableRowRec]) -> Option<Hash> {
         self.inner.root_with(leaves, rows)

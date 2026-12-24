@@ -60,7 +60,8 @@ impl Tree for WithPhysics {
             TreePath::Physics(d) | TreePath::Statics { domain: d, .. } | TreePath::Groups { domain: d, .. } => {
                 (*d == self.domain).then(|| self.physics.node(path)).flatten()
             }
-            TreePath::Tables | TreePath::Domain(_) | TreePath::Objects { .. } => self.tree.node(path),
+            TreePath::Tables | TreePath::Domain(_) => self.tree.node(path),
+            TreePath::Objects { .. } | TreePath::Placed { .. } => self.tree.node(path),
         }
     }
 

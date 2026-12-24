@@ -204,12 +204,10 @@ fn the_inverse_carries_the_old_mesh() {
 
 /// A whole-world import of `w`, its blobs as `Tree::export_blobs` gives them (S2 v1.8).
 fn import_of(w: &World) -> pe_seams::CutImport {
-    use pe_seams::{LeafKey, PhysicsImage, Tree};
+    use pe_seams::{PhysicsImage, Tree};
     let d = DomainId(0);
     let t = w.tree(d);
-    let mut keys: Vec<LeafKey> = w.store().objects().map(LeafKey::Object).collect();
-    keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
+    let keys = pe_seams::all_keys(&t).expect("whole");
     pe_seams::CutImport {
         cut: pe_seams::Cut { at: pe_seams::CutRef { line: w.line(), height: 0, frame: w.frame() }, heads: Vec::new() },
         target_root: t.root(),
