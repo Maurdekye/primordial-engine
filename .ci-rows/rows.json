@@ -1,0 +1,224 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b0d9f2fbe90c3f90c6e4198eb9eb7a0d7201d707",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--test",
+    "walking",
+    "--test",
+    "telling"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b0d9f2fbe90c3f90c6e4198eb9eb7a0d7201d707",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_lost_something",
+    "somebody_joins_a_world_whose",
+    "leap::",
+    "parts_split::",
+    "of_two_who_choose",
+    "nobody_gets_a_word",
+    "whoever_stands_alone",
+    "what_somebody_does_while_they_go_over"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "45d4307657dc0266d2f3ff4fdc52849f14b75039",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::whoever_lost_something_goes_over_to_the_others"
+   ],
+   "fails": [
+    "sim::tests::whoever_lost_something_goes_over_to_the_others"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fe15957474255dabde50673bc770253528acc78f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "leap::tests::whoever_lost_something_goes_on_trying"
+   ],
+   "fails": [
+    "leap::tests::whoever_lost_something_goes_on_trying"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8bf342b9491ae6f5e7989424abecfce277cbc18f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::whoever_lost_something_keeps_what_only_they_had"
+   ],
+   "fails": [
+    "sim::tests::whoever_lost_something_keeps_what_only_they_had"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0e0f9d4c1309f2d228512da8368bdc38f932c891",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "walking",
+    "--",
+    "--exact",
+    "a_world_that_lost_something_can_count_as_it_is"
+   ],
+   "fails": [
+    "a_world_that_lost_something_can_count_as_it_is"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6c8e6f33c5e5ad82f422aa7dfe059fa5c9fe7e2a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "walking",
+    "--",
+    "--exact",
+    "a_world_that_lost_something_can_count_as_it_is"
+   ],
+   "fails": [
+    "a_world_that_lost_something_can_count_as_it_is"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "422817e02bdf1bf87fef7becc75850bc4f373bd4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::whoever_lost_something_goes_over_to_the_others"
+   ],
+   "fails": [
+    "sim::tests::whoever_lost_something_goes_over_to_the_others"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6433ec5f8cd1eb0de833a960483237affd86daec",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "telling",
+    "--",
+    "--exact",
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "fails": [
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "16d11a3895464cea7bc38cbb14c968b706505b17",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "telling",
+    "--",
+    "--exact",
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "fails": [
+    "what_is_told_too_late_never_counts_as_got"
+   ],
+   "patch": "t9.patch"
+  }
+ ]
+}
