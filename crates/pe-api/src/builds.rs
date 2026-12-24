@@ -35,6 +35,12 @@ pub trait Builds: Send + Sync {
     ) -> Vec<Diagnostic> {
         Vec::new()
     }
+
+    /// The scripts of `inputs` that use script `asset` (logic.md 3.8), each with whether it names its components: that one
+    /// stops without it, and one that only calls its methods goes on. None by default (a port with no runner).
+    fn uses(&self, _asset: [u8; 32], _inputs: &pe_seams::replica::OrderInputs) -> Vec<([u8; 32], bool)> {
+        Vec::new()
+    }
 }
 
 /// A build that passed.

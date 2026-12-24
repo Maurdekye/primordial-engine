@@ -140,10 +140,17 @@ pub fn new_indices(tx: &Transaction) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-/// A script commit, a registration or an attestation: never re-sent in M1 (api.md 9.4).
+/// A script commit, a registration, a removal or an attestation: never re-sent in M1 (api.md 9.4).
 pub fn is_code(tx: &Transaction) -> bool {
     tx.ops.iter().any(|op| {
-        matches!(op, Op::Register { .. } | Op::CommitScript { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. })
+        matches!(
+            op,
+            Op::Register { .. }
+                | Op::CommitScript { .. }
+                | Op::RemoveScript { .. }
+                | Op::AttestBuild { .. }
+                | Op::BuildFailed { .. }
+        )
     })
 }
 
@@ -275,6 +282,7 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
         Op::Copy { source, parent, .. } => tgt(source) || tgt(parent),
         Op::Undelete { id: o } => id(o),
         Op::CommitScript { base, .. } => base.is_some_and(|b| m.entries.contains_key(&b.entry)),
+        Op::RemoveScript { base, .. } => m.entries.contains_key(&base.entry),
         Op::Register { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } | Op::SetCycleBreak { .. } => false,
     });
     if pre || op {
@@ -326,6 +334,7 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
             }
             Op::Undelete { id } => *id = m.id(*id),
             Op::CommitScript { base, .. } => *base = base.map(|b| m.version(b)),
+            Op::RemoveScript { base, .. } => *base = m.version(*base),
             Op::Register { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } | Op::SetCycleBreak { .. } => {}
         }
     }

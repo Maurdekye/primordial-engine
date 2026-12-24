@@ -6524,7 +6524,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn module_holds(&self) -> (Option<Frame>, Option<Frame>) {
         let Some(runner) = self.runner.as_deref() else { return (None, None) };
         let (mut pending, mut gone) = (None::<Frame>, None::<Frame>);
-        for (_, m, at) in self.world.script_activations() {
+        for (m, at) in self.modules_needed() {
             let slot = if self.module_gone.contains_key(&m) {
                 &mut gone
             } else if !runner.holds(&m) || self.missing_from.contains_key(&m) {
@@ -6536,6 +6536,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // A module that came after the floor passed its activation holds until the re-run from there has ended.
         (([pending, self.late_module_from].into_iter().flatten().min()), gone)
+    }
+
+    /// The modules this machine's history needs, each with the first frame it runs in: those of the scripts the world
+    /// has, and those the live line stepped without whose script was replaced or removed since. The state still rests on
+    /// the frames between, which are wrong until they are stepped again with the module.
+    fn modules_needed(&self) -> Vec<(Hash, Frame)> {
+        let mut needed: Vec<(Hash, Frame)> =
+            self.world.script_activations().into_iter().map(|(_, m, at)| (m, at)).collect();
+        for (&m, &f) in &self.missing_from {
+            if !needed.iter().any(|(x, _)| *x == m) {
+                needed.push((m, f));
+            }
+        }
+        needed
     }
 
     /// (M2 F6 E, @engine-architect's ruling on F5 row 1, part 1) The first frame the live line stepped without a module
@@ -6557,8 +6571,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// never splits), from its activation; gone stays gone until an import ([`Self::module_gone`]).
     fn note_lacking_modules(&mut self) {
         let Some(runner) = self.runner.as_deref() else { return };
-        let rows = self.world.script_activations();
-        let lacking: BTreeSet<Hash> = rows.iter().map(|(_, m, _)| *m).filter(|m| !runner.holds(m)).collect();
+        let rows = self.modules_needed();
+        let lacking: BTreeSet<Hash> = rows.iter().map(|(m, _)| *m).filter(|m| !runner.holds(m)).collect();
         self.module_lacking.retain(|m, _| lacking.contains(m));
         for m in &lacking {
             self.module_lacking.entry(*m).or_insert(self.frame);
@@ -6573,7 +6587,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             .collect();
         let wait = self.rate.frames(pe_seams::module_wait(&waiting, MODULE_W_FG));
         let mut gone = Vec::new();
-        for (_, m, at) in rows {
+        for (m, at) in rows {
             if !lacking.contains(&m) {
                 continue;
             }
@@ -8225,10 +8239,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// frames from its activation, so this swap's job started at or below the activation, and its copy forked the
     /// live runner, which holds the module by then (`replay_late_modules`). A job based above the activation (a later
     /// change's) covers none of them, and the hold stays.
+    ///
+    /// The frames after the base are the copy's now. What the live line had stepped without a module there is no part of
+    /// the history any more: the module may belong to no frame of it (its script's removal came in, stamped before it
+    /// started), and then it would be waited for in vain.
     fn late_module_swapped(&mut self) {
         if self.late_module_from.is_some_and(|a| self.rerun_base <= a) {
             self.late_module_from = None;
         }
+        self.missing_from.retain(|_, f| *f < self.rerun_base);
     }
 
     fn end_late_module_hold(&mut self) {

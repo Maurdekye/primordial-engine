@@ -2,7 +2,7 @@
 //! children. Selector resolution here is also what `apply` uses to expand a `where` into explicit ids (api.md 5.3).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use pe_seams::world_api::{
@@ -335,6 +335,17 @@ pub fn select_in(snap: &dyn Snapshot, s: &Selector, b: &Budget) -> Vec<ObjectId>
         return vec![];
     }
     candidates.into_iter().filter(|id| snap.info(*id).is_some_and(|info| c.matches(snap, *id, &info))).collect()
+}
+
+/// What a `where` of `watch` or `history` selects: [`select_in`] of the newest snapshot, and every object it names by its
+/// id. Those tell of changes, and one of them may be that the object is gone (api.md 5.4).
+pub fn select_named(snap: &dyn Snapshot, s: &Selector, b: &Budget) -> HashSet<ObjectId> {
+    let named: &[ObjRef] = match s {
+        Selector::Id(r) => std::slice::from_ref(r),
+        Selector::Ids(rs) => rs,
+        _ => &[],
+    };
+    select_in(snap, s, b).into_iter().chain(named.iter().filter_map(|r| ObjectId::parse(&r.0))).collect()
 }
 
 fn page_cursor(frame: u64, offset: usize) -> Cursor {

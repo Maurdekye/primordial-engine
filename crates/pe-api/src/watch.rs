@@ -10,16 +10,18 @@
 //!   `dropped` or a final refusal from the final cut. A refusal is described as `apply` describes it.
 //! - `where` narrows every list to the objects it selects, in the newest snapshot [I: an object deleted before the
 //!   call is no longer selectable by a path or a `has`, so a `where` names deleted objects by id].
+//! - A script's removal names no object, so what it took comes from its outcome ([`took`]): the objects that went with it
+//!   as `deleted`, the script's components on the others as `set`, each by its full name.
 //! - Versions are read from the snapshot of the item's frame while it is retained, else the newest one.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use pe_seams::world_api::{
     ChangeItem, Filter, Frame, IdVersion, Json, MemberBrief, ObjRef, ObjectId, Outcome, Producer, ProducerKind,
     SetItem, Status, TxId, Version,
 };
-use pe_seams::{Outcome as WorldOutcome, StepRecord};
+use pe_seams::{Note, Outcome as WorldOutcome, ScriptTook, StepRecord};
 use pe_sim::ComponentId;
 use pe_world::WorldSnapshot;
 use pe_world::edit::{Actor, Op, Target, Transaction};
@@ -67,6 +69,15 @@ fn value(view: &WorldView, id: ObjectId, field: &str) -> Option<Json> {
     view.fields(id, component, &ObjRef("parent".into()))?.remove(key)
 }
 
+/// The most `set` items one change is given, as many as it may have ops: a script's removal can touch very many objects.
+pub(crate) const SET_MOST: usize = pe_world::edit::MAX_OPS;
+
+/// What a script's removal took, from its outcome (world-model.md 7.9a).
+pub(crate) fn took(outcome: &WorldOutcome) -> Option<&ScriptTook> {
+    let WorldOutcome::Applied { notes, .. } = outcome else { return None };
+    notes.iter().find_map(|n| if let Note::ScriptRemoved(t) = n { Some(&**t) } else { None })
+}
+
 /// What one entry did, by object.
 #[derive(Default)]
 struct Touched {
@@ -74,9 +85,17 @@ struct Touched {
     deleted: Vec<ObjectId>,
     reparented: Vec<ObjectId>,
     set: Vec<(ObjectId, String)>,
+    /// How much a script's removal took from the objects `keep` keeps: `set` has the first [`SET_MOST`].
+    lost: usize,
 }
 
-fn touched(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSnapshot) -> Touched {
+/// `keep` is only asked where there can be very many: about what a script's removal took.
+fn touched(
+    tx: Option<&Transaction>,
+    outcome: &WorldOutcome,
+    snap: &WorldSnapshot,
+    keep: &dyn Fn(&ObjectId) -> bool,
+) -> Touched {
     let made: &[pe_core::ObjectId] = match outcome {
         WorldOutcome::Applied { created, .. } => created,
         WorldOutcome::Refused { .. } | WorldOutcome::Unknown { .. } | WorldOutcome::Dropped { .. } => &[],
@@ -109,7 +128,20 @@ fn touched(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSnapsho
             Op::RestoreFeed { id, component, field, .. } => {
                 t.set.push(((*id).into(), field_name(snap, &names, (*id).into(), *component, Some(*field))))
             }
-            // A script's ops create, delete and move nothing; an activation's re-key reaches watch through S5's
+            Op::RemoveScript { script, .. } => {
+                let Some(took) = took(outcome) else { continue };
+                t.deleted.extend(took.gone.iter().map(|o| ObjectId::from(*o)).filter(keep));
+                let of = crate::resolve::asset_text(script);
+                let name = |c: u128| snap.component_desc(ComponentId(c)).map_or(format!("#{c:x}"), |d| d.name().into());
+                let mut full: BTreeMap<u128, String> = BTreeMap::new();
+                for (o, c) in took.lost.iter().map(|(o, c)| (ObjectId::from(*o), *c)).filter(|(o, _)| keep(o)) {
+                    t.lost += 1;
+                    if t.lost <= SET_MOST {
+                        t.set.push((o, full.entry(c).or_insert_with(|| format!("{}@{of}", name(c))).clone()));
+                    }
+                }
+            }
+            // The other ops of a script create, delete and move nothing; an activation's re-key reaches watch through S5's
             // `FrameView.activations`, not an entry (@coordinator-opus).
             Op::Register { .. }
             | Op::CommitScript { .. }
@@ -148,10 +180,14 @@ pub fn touched_ids(tx: Option<&Transaction>, outcome: &WorldOutcome) -> Vec<Obje
             Op::RestoreFeed { id, .. } => Some((*id).into()),
             Op::Register { .. }
             | Op::CommitScript { .. }
+            | Op::RemoveScript { .. }
             | Op::AttestBuild { .. }
             | Op::BuildFailed { .. }
             | Op::SetCycleBreak { .. } => None,
         });
+    }
+    if let Some(t) = took(outcome) {
+        ids.extend(t.gone.iter().chain(t.lost.iter().map(|l| &l.0)).map(|o| ObjectId::from(*o)));
     }
     ids
 }
@@ -187,7 +223,7 @@ impl Describe<'_> {
         if !retracted && !matches!(step.outcome, WorldOutcome::Applied { .. }) {
             return None;
         }
-        let t = touched(tx, &step.outcome, &self.snap);
+        let t = touched(tx, &step.outcome, &self.snap, &|i| self.keep(i));
         let view = WorldView::new(self.snap.clone(), self.me);
         let created: Vec<IdVersion> =
             t.created.iter().filter(|i| self.keep(i)).map(|i| id_version(&self.snap, *i)).collect();
@@ -224,6 +260,7 @@ impl Describe<'_> {
             deleted,
             reparented,
             set,
+            set_total: (t.lost > SET_MOST).then_some(t.lost as u32),
         })
     }
 }
@@ -293,6 +330,7 @@ pub fn mine(
         diff: None,
         resent_as: None,
         held: None,
+        removal: None,
         activation: None,
         scripts: Default::default(),
         corrected: step.is_some_and(|s| s.corrected),

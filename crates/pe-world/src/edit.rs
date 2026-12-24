@@ -122,7 +122,7 @@ impl Row {
 /// The asset a `CommitScript` commits to (7.9; @coordinator-opus): an existing asset, or a new one
 /// whose id is derived from the creating entry and `k`, its index among the entry's new assets
 /// ([`crate::script::asset_created`]), as a new object's is. No op names a new asset's id itself, so a modified client
-/// can't squat on another's pending id or reuse a destroyed one.
+/// can't squat on another's pending id. `Existing` may name a removed script (7.9a), which then starts from no version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssetTarget {
     Existing([u8; 32]),
@@ -223,6 +223,10 @@ pub enum Op {
         field: Option<String>,
         pin: Option<crate::cycle_pins::PinRow>,
     },
+    /// Takes script `script` out of the world with its data on every object (7.9a). `base` is a version of it the author
+    /// saw: the one in use, the idle entry's, or one waiting to activate. Refused as `Stale` if it's none of these by now. The only op
+    /// of its transaction. Its inverse is empty: a rollback undoes it, an undo doesn't yet.
+    RemoveScript { script: crate::script::AssetId, base: Version },
 }
 
 /// Whose value a field edit sets (logic.md 7.4; the user's ruling A, 2026-11-28: "a hand edit of a per-player field
@@ -605,6 +609,11 @@ impl Transaction {
                     w.u32(*element);
                     w.target(*to);
                 }
+                Op::RemoveScript { script, base } => {
+                    w.u8(19);
+                    w.raw(script);
+                    w.version(base);
+                }
                 Op::RestoreFeed { id, component, field, member, row } => {
                     w.u8(15);
                     w.id(*id);
@@ -962,6 +971,7 @@ impl<'a> R<'a> {
                     element: self.u32()?,
                     to: self.target()?,
                 },
+                19 => Op::RemoveScript { script: self.arr()?, base: self.version()? },
                 _ => return None,
             });
         }

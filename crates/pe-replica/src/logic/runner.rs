@@ -886,6 +886,7 @@ impl ScriptRunner for LogicRunner {
         let faulted: BTreeSet<Hash> = world.faulted.iter().map(|a| Hash(*a)).collect();
         let mut ctx = StageCtx::new(world.line, world.rate_hz, sdk_stage, &faulted);
         ctx.touches = world.touches;
+        ctx.steps_before = world.steps_before;
         ctx.guard = Some(Arc::clone(world.guard));
         ctx.validate = Some(Arc::clone(world.check));
         ctx.acts = world.acts;

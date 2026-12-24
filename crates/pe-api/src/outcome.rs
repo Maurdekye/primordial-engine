@@ -56,6 +56,20 @@ pub(crate) fn too_many_scripts(op: Option<u32>, limit: u32) -> Refusal {
     f
 }
 
+/// The refusal of a script in a domain opened without its scripts (world-model.md 7.9b), to an `admin` or someone else, or
+/// to a caller of whom that isn't known.
+pub(crate) fn scripts_held(op: Option<u32>, admin: Option<bool>) -> Refusal {
+    let off = "Scripts are switched off in this domain for now.";
+    let (message, next) = match admin {
+        Some(true) => ("Scripts are switched off in this visit.", "Start them first, then add yours."),
+        Some(false) => (off, "An admin can start them."),
+        None => (off, "Once an admin has started them, send it again."),
+    };
+    let mut f = refusal(RefusalCode::NotPermitted, op, message);
+    f.next = Some(next.into());
+    f
+}
+
 /// pe-world's refusal of `e` as the API's, naming the API op.
 pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason: &Reason) -> Refusal {
     let api_op = op.and_then(|o| e.op_of.get(o as usize).copied());
@@ -119,7 +133,10 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
                 .any(|p| p.void.is_none() && p.components.iter().any(|c| components.contains(c)));
             let message = match refused {
                 Some(Op::Copy { .. }) => "The subtree you copied has changed since you read it; read it again.",
-                Some(Op::CommitScript { .. }) => {
+                Some(Op::RemoveScript { script, .. }) if !snap.has_script(script) => {
+                    "This script was already removed from the domain."
+                }
+                Some(Op::CommitScript { .. } | Op::RemoveScript { .. }) => {
                     "This script has a newer or pending version since you read it; read it again."
                 }
                 _ if pending => {
@@ -236,6 +253,7 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
         }
         // logic.md 4.4: the most scripts a world has.
         Reason::TooManyScripts { limit } => too_many_scripts(api_op, *limit),
+        Reason::ScriptsHeld => scripts_held(api_op, None),
         Reason::Held { by } => {
             let mut f = refusal(RefusalCode::Held, api_op, "Someone is holding it.");
             f.details = Some(json!({ "by": MemberId::from(*by).to_string() }));
@@ -268,17 +286,26 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
         }
         // world-model.md 7.9: a script commit whose re-key would lose data on objects its committer may not edit.
         Reason::RekeyBlocked { objects, more } => {
-            let mut f = refusal(
-                RefusalCode::Protected,
-                api_op,
+            let removes = matches!(op.and_then(|o| e.tx.ops.get(o as usize)), Some(Op::RemoveScript { .. }));
+            let message = if removes {
+                concat!(
+                    "Removing this script would erase data on objects that someone else protects. Only an admin may ",
+                    "do that. Nothing was changed."
+                )
+            } else {
                 concat!(
                     "This script change would lose data on objects you may not edit (held by someone else, or ",
                     "protected by their owner). Nothing was changed."
-                ),
-            );
+                )
+            };
+            let mut f = refusal(RefusalCode::Protected, api_op, message);
             let ids: Vec<String> = objects.iter().map(|o| ObjectId::from(*o).to_string()).collect();
             f.details = Some(json!({ "objects": ids, "more": more }));
-            f.next = Some("Wait until they are let go, or ask their owner, then commit again.".into());
+            f.next = Some(if removes {
+                "Ask an admin to remove it, or the owners to take their protection off.".into()
+            } else {
+                "Wait until they are let go, or ask their owner, then commit again.".into()
+            });
             f
         }
         // world-model.md 8.1: the author's own cooldown on the object; retryable from `until`.
@@ -322,6 +349,7 @@ fn op_object(op: &Op) -> Option<pe_core::ObjectId> {
         | Op::CommitScript { .. }
         | Op::AttestBuild { .. }
         | Op::BuildFailed { .. }
+        | Op::RemoveScript { .. }
         | Op::SetCycleBreak { .. } => return None,
     };
     if let Target::Existing(id) = t { Some(*id) } else { None }
@@ -453,6 +481,7 @@ pub fn dry_run(snap: &WorldSnapshot, r: &Resolved, e: &WorldEdit, draft: &Draft)
         diff: None,
         resent_as: None,
         held: None,
+        removal: None,
         activation: None,
         scripts: Default::default(),
         corrected: false,
@@ -653,6 +682,7 @@ mod tests {
             (Reason::TooLarge { limit: 1000 }, C::TooLarge),
             (Reason::TooManyShapes { limit: 520, count: 521 }, C::TooLarge),
             (Reason::TooManyScripts { limit: 256 }, C::TooLarge),
+            (Reason::ScriptsHeld, C::NotPermitted),
             (Reason::Held { by: BOB }, C::Held),
             (Reason::TooManyClaims { limit: 2 }, C::NotPermitted),
             (Reason::TooFast { limit: 5000 }, C::Invalid),

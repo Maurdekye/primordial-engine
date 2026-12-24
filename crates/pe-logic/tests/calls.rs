@@ -42,6 +42,7 @@ const LEAVES_TOO_MANY: u32 = 5;
 const BREAKS: u32 = 6;
 const FORCES_NAN: u32 = 7;
 const KNOCKS_AND_MAKES: u32 = 8;
+const CLOCKS: u32 = 9;
 /// `Pressed.result`.
 const GONE: u32 = 1;
 const NO_METHOD: u32 = 2;
@@ -272,6 +273,24 @@ fn callers_in_one_step_add_up_and_a_reader_runs_after_them() {
         // For re-solve step 4: the caller touched the door, and could have reached any object.
         let t = r.touches.iter().find(|t| t.script == BUTTON).unwrap();
         assert!(t.reads_other && t.touched.contains(&door) && !t.touched.contains(&idle), "{t:?}");
+    });
+}
+
+/// A method and its caller are told the same step: the domain's own, with those of its earlier sessions.
+#[test]
+fn a_method_is_told_the_domains_step_as_its_caller_is() {
+    big_stack(|| {
+        let mut m = Machine::new(door_and_button());
+        let door = m.door(1, OPEN);
+        let b = m.button(10, BUTTON, door, CLOCKS, 0.0);
+        for (before, frame, step) in [(0, 7, 7), (5_000, 3, 5_003)] {
+            m.store.set_frame(Frame(frame));
+            let none = BTreeSet::new();
+            let mut ctx = StageCtx::new(LineId::origin(), 60, Stage::PrePhysics, &none);
+            ctx.steps_before = before;
+            assert_eq!(faults(&m.logic.run_stage(&mut m.store, &mut ctx)), []);
+            assert_eq!((m.result(BUTTON, b), m.float(BUTTON, "Pressed", b, 1)), (step, step as f32));
+        }
     });
 }
 

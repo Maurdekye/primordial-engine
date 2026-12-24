@@ -2349,15 +2349,15 @@ mod tests {
     }
 
     /// A home from a kit of before 2026-12-17 can hold a copied `World settings` (A9): its `Access` row had 4 bytes
-    /// then, and a second `Limits` row is refused at any size. Either refuses the whole home; the load takes them off,
-    /// and so does the map's read.
+    /// then, and a second `Limits` row is refused at any size. A home would open without an object that has either; the
+    /// load takes them off, and so does the map's read.
     #[test]
     fn a_home_holding_another_domain_s_settings_still_opens() {
         use pe_world::components::ids;
         use pe_world::preset::home::home_on;
-        let opens = |c: &Content| {
+        let whole = |c: &Content| {
             let line = pe_world::preset::genesis_line(b"a home's record");
-            home_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, c).map(|_| ())
+            home_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, c).expect("opens").left.whole()
         };
         let dir = temp("settings-row");
         let store = given(dir.clone());
@@ -2367,13 +2367,13 @@ mod tests {
             with.items[0].rows.push(row);
         }
         with.items[0].rows.sort_by_key(|r| r.0);
-        assert!(opens(&with).is_err(), "the control: as saved, the whole home is refused");
+        assert!(!whole(&with), "the control: as saved, the object is left out");
         fs::write(dir.join(BEFORE), pe_world::test_util::format_1(&with)).unwrap();
         assert_eq!(store.peek().unwrap().1, starter, "the map's read goes without the rows too");
         let l = store.load().unwrap();
         assert_eq!(l.content, starter, "the object stays, without the rows");
         assert!(l.note.contains("settings out of 1 of its objects"), "{}", l.note);
-        opens(&l.content).expect("the home opens");
+        assert!(whole(&l.content), "nothing is left out");
         assert_eq!(names(&dir), [BEFORE, SETTINGS, CONTENT, FROM], "written once, and");
         let kept = content_of(&fs::read(dir.join(CONTENT)).unwrap());
         assert_eq!(kept, starter, "home.bin itself never holds them");

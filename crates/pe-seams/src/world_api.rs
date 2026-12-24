@@ -792,6 +792,13 @@ pub enum Op {
         script: ScriptRef,
         from: Vec<ObjRef>,
     },
+    // S6 v1.21 (api.md 7, world-model.md 7.9a): take a script and all its data out of the domain, alone in its change. A
+    // dry run may leave out `if_version`, and answers with the version to name.
+    RemoveScript {
+        script: ScriptRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_version: Option<Version>,
+    },
 }
 
 // S6 v1.7 (api.md 7): `linked` follows the script's later commits; `local` (copy-on-write) comes later.
@@ -996,11 +1003,53 @@ pub struct Outcome {
     // version a next commit names as its precondition. Objects stay in `created`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scripts: BTreeMap<String, ScriptVersion>,
+    // S6 v1.21 (api.md 7): what a `remove_script` does or would do. Left out of the tool schema for its byte budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub removal: Option<Box<ScriptRemoval>>,
     // S6 v1.15 (api.md 5.4): this status replaces one already reported settled; a late change, applied where its stamp
     // falls, changed what happened.
     /// Replaces a settled status reported earlier (a late change re-run in below the settled frame).
     #[serde(default, skip_serializing_if = "is_false")]
     pub corrected: bool,
+}
+
+// S6 v1.21 (api.md 7): a script's removal, read before the change.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptRemoval {
+    /// The version to name in `if_version`.
+    pub version: Version,
+    /// The objects that lose data of the script and stay; those that lose only its tag; those that go, since they have
+    /// nothing else.
+    pub loses_data: ObjectList,
+    pub loses_mark: ObjectList,
+    pub deleted: ObjectList,
+    /// Those someone else protects: only an admin may remove the script then.
+    pub protected: ObjectList,
+    /// The scripts that name this one, and how many this machine doesn't run and so can't tell.
+    pub used_by: Vec<ScriptUse>,
+    pub unknown: u32,
+}
+
+/// How many objects, and the first [`ObjectList::MOST`] of them. One that is deleted already has no name.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ObjectList {
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<ObjectBrief>,
+}
+
+impl ObjectList {
+    pub const MOST: usize = 64;
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptUse {
+    pub script: String,
+    pub name: String,
+    /// It reads or writes the script's components, so it stops too. Otherwise it only calls its methods, and goes on
+    /// without them.
+    pub stops: bool,
 }
 
 // S6 v1.7 (api.md 7): a committed script: `id` is `"a:<64 hex>"`; `version` names this commit, and becomes the
@@ -1047,6 +1096,7 @@ pub enum VoidWhy {
     RekeyTooLarge,
     AuthorRevoked,
     QuorumUnreachable,
+    ScriptRemoved,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1142,6 +1192,9 @@ pub struct ChangeItem {
     pub reparented: Vec<IdVersion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub set: Vec<SetItem>,
+    /// How many there are in all, only where `set` was cut at its limit (a script's removal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_total: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1579,6 +1632,7 @@ mod tests {
             held: None,
             activation: None,
             scripts: Default::default(),
+            removal: None,
             corrected: false,
         };
         let v = serde_json::to_value(&o).unwrap();

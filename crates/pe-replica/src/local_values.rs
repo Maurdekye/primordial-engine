@@ -123,8 +123,20 @@ pub struct Versions {
 impl Versions {
     /// `world` is the newest predicted state. The values of a script whose version changed move to the component of the
     /// same name, at the field of the same name, kind, count and unit, if that is per-player there; the others go. Call
-    /// it before the local scripts see the state, so that a new version starts from the old one's values.
+    /// it before the local scripts see the state, so that a new version starts from the old one's values. A removed
+    /// script's go (world-model.md 7.9a), so that it starts afresh if it comes back; one that a rollback took away keeps
+    /// them, and is told apart by its components, which a removal leaves registered.
     pub fn follow(&mut self, world: &WorldSnapshot, values: &mut LocalValues, publisher: &mut Publisher) {
+        let removed: Vec<AssetId> = (self.seen.iter())
+            .filter(|(a, was)| !world.has_script(a) && was.iter().any(|d| world.component_desc(d.id()).is_some()))
+            .map(|(a, _)| *a)
+            .collect();
+        for asset in removed {
+            let was = self.seen.remove(&asset).unwrap_or_default();
+            let to = |f: &Field| (!was.iter().any(|d| d.id() == f.component)).then_some(*f);
+            values.rekey(to);
+            rekey(&mut publisher.sent, to);
+        }
         for (asset, row) in world.modules() {
             let ids = row.components.iter().copied();
             if self.seen.get(asset).is_some_and(|was| was.iter().map(ComponentDesc::id).eq(ids.clone())) {

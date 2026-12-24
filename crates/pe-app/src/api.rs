@@ -157,6 +157,10 @@ struct Inner {
     /// The scripts this machine's runner doesn't run, or that faulted, as the simulation thread last found them
     /// (`crate::scripts::ScriptWatch::not_running`).
     runner_not_running: Vec<(AssetId, Frame, String)>,
+    /// The saved scripts that wait to be started, as [`crate::starting`] last found them.
+    not_started: Vec<(AssetId, Frame, String)>,
+    /// The scripts a player asked to start again ([`ApiShared::start_again`]).
+    start_asked: Vec<AssetId>,
     /// What the runner computed the world's order from, as the simulation thread last found it (logic.md 3.5).
     order: Arc<pe_seams::replica::OrderInputs>,
     /// What [`ApiShared::session_news`] last told.
@@ -181,11 +185,12 @@ struct Told {
 }
 
 impl Inner {
-    /// Each script this machine can't run, once: the attester's (not built here) first, then the runner's for any other.
+    /// Each script that doesn't run on this machine, once: the attester's (not built here) first, then the runner's for any
+    /// other, then the saved ones not started. Those have no running version, so neither list before names them.
     fn not_running(&self) -> impl Iterator<Item = &(AssetId, Frame, String)> {
         let attester = &self.scripts_not_running;
         let runner = self.runner_not_running.iter().filter(move |(a, _, _)| !attester.iter().any(|(b, _, _)| b == a));
-        attester.iter().chain(runner)
+        attester.iter().chain(runner).chain(&self.not_started)
     }
 }
 
@@ -212,6 +217,8 @@ impl ApiShared {
             not_responding: Vec::new(),
             pairs: Vec::new(),
             runner_not_running: Vec::new(),
+            not_started: Vec::new(),
+            start_asked: Vec::new(),
             order: Arc::default(),
             told: Told::default(),
         };
@@ -241,6 +248,11 @@ impl ApiShared {
         let wait = self.fresh.wait_timeout_while(g, timeout, |g| g.published <= seen);
         let (g, _) = wait.unwrap_or_else(|e| e.into_inner());
         (g.published, g.latest.clone())
+    }
+
+    /// The newest snapshot.
+    pub fn newest(&self) -> Arc<WorldSnapshot> {
+        self.lock().latest.clone()
     }
 
     /// The replica's world at `Cv`, as `final_()` reads it: the build thread's final state.
@@ -368,6 +380,32 @@ impl ApiShared {
     /// with the attester's: the simulation thread sets them after each publication (crate::scripts).
     pub fn runner_not_running(&self, list: Vec<(AssetId, Frame, String)>) {
         self.lock().runner_not_running = list;
+    }
+
+    /// The saved scripts that don't run yet and why, for session_info with the others: [`crate::starting`]'s thread sets
+    /// them when they change.
+    pub fn not_started(&self, list: Vec<(AssetId, Frame, String)>) {
+        self.lock().not_started = list;
+    }
+
+    /// Asks this machine to try to start script `a` again: the button on the script's page.
+    pub fn start_again(&self, a: AssetId) {
+        self.lock().start_asked.push(a);
+    }
+
+    /// Takes what [`ApiShared::start_again`] was asked.
+    pub fn asked_to_start(&self) -> Vec<AssetId> {
+        std::mem::take(&mut self.lock().start_asked)
+    }
+
+    /// Whether this machine's replica is caught up ([`ApiShared::caught_up`]).
+    pub fn is_caught_up(&self) -> bool {
+        self.lock().caught_up
+    }
+
+    /// Whether it has been at least once, so its world is complete (`SessionFacts::caught_up_once`).
+    pub fn was_caught_up(&self) -> bool {
+        self.lock().caught_up_once
     }
 
     /// What the runner computed the world's order from, for a commit's `order` lines (crate::order_notes): the
@@ -718,8 +756,12 @@ mod tests {
         assert_eq!(s.session_news(at(7120)), []);
         s.runner_not_running(vec![row(1, "not held"), row(2, "it won't bind")]);
         assert_eq!(s.session_news(at(7200)), count(2), "another reason is news too");
+        s.not_started(vec![row(3, "it is being built")]);
+        assert_eq!(s.session_news(at(7210)), count(3), "a saved script that waits to be started");
         s.scripts_not_running(vec![]);
         s.runner_not_running(vec![]);
+        assert_eq!(s.session_news(at(7250)), count(1));
+        s.not_started(vec![]);
         assert_eq!(s.session_news(at(7300)), count(0));
 
         // Caught up at once: an agent whose change was refused before that waits for it.

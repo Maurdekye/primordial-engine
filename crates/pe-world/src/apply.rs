@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId};
-use pe_seams::{Class, FieldPath, Note, Outcome, Reason, SignedEntry, Version};
+use pe_seams::{Class, FieldPath, Note, Outcome, Reason, ScriptTook, SignedEntry, Version};
 use pe_sim::{ComponentId, Node, RowVersion, Transform};
 
 use crate::components::{
@@ -493,6 +493,11 @@ impl World {
         if attest && (tx.ops.len() != 1 || !tx.preconditions.is_empty()) {
             return Err((None, invalid()));
         }
+        // A script's removal stands alone too (7.9a).
+        let removes = tx.ops.iter().any(|o| matches!(o, Op::RemoveScript { .. }));
+        if removes && tx.ops.len() != 1 {
+            return Err((None, invalid()));
+        }
         if !attest && !self.permits(src.author, perm::EDIT) {
             return Err((None, Reason::NoPermission));
         }
@@ -522,13 +527,21 @@ impl World {
         // @coordinator-opus): its size from the length alone, then its form, on the bytes the entry
         // carries. A malformed one is refused, and the old version keeps running.
         if let Some(c) = commit
-            && let Op::CommitScript { source, archive, .. } = &tx.ops[c]
+            && let Op::CommitScript { script, source, archive, .. } = &tx.ops[c]
         {
             let c = c as u32;
             if source.len > u64::from(MAX_SOURCE_BYTES) {
                 return Err((Some(c), Reason::TooLarge { limit: MAX_SOURCE_BYTES }));
             }
             check_source(archive).map_err(|_| (Some(c), invalid()))?;
+            // A new asset only by `New(k)`; `Existing` names one the world knows (current, pending or removed), never a
+            // creation (@coordinator-opus). A removed script comes back under its own id, which other scripts name it by
+            // (7.9a). Before the `Register`, by which the world would know any id.
+            if let AssetTarget::Existing(a) = script
+                && !self.knows(a)
+            {
+                return Err((Some(c), invalid()));
+            }
         }
         let mut cx = Cx {
             entry: src.entry,
@@ -569,8 +582,9 @@ impl World {
         // scripts, each under its own limits.
         let limit = crate::tree::record_limit();
         let over = |n: usize| n > limit;
-        let mut touched: Vec<ObjectId> =
-            cx.fp.rows.iter().map(|&(id, _)| id).chain(cx.fp.created.iter().copied()).collect();
+        // A script's removal only makes records smaller, and may touch very many.
+        let written = cx.fp.rows.iter().filter(|_| !removes).map(|&(id, _)| id);
+        let mut touched: Vec<ObjectId> = written.chain(cx.fp.created.iter().copied()).collect();
         touched.sort();
         touched.dedup();
         if touched.iter().any(|&id| crate::tree::record_len(&work.store, id).is_some_and(over))
@@ -613,6 +627,18 @@ impl World {
             let bad = |a: &crate::components::Access| !a.valid();
             if work.store.count(ids::ACCESS) > 1 || work.store.iter::<crate::components::Access>().any(|(_, a)| bad(a))
             {
+                return Err((None, invalid()));
+            }
+        }
+        // The hold on the scripts (`components::ScriptsHeld`): an admin's edit takes it off, and none puts it on.
+        if work.store.registry().get(ids::SCRIPTS_HELD).is_some()
+            && !src.author.is_logic()
+            && !work.store.same_rows(&self.store, ids::SCRIPTS_HELD)
+        {
+            if !self.permits(src.author, perm::ADMIN) {
+                return Err((None, Reason::NoPermission));
+            }
+            if work.scripts_held().is_some() {
                 return Err((None, invalid()));
             }
         }
@@ -881,7 +907,7 @@ impl World {
                 cx.declared = modes.clone();
                 Ok(())
             }
-            Op::CommitScript { script, base, source, toolchain, sdk, author_module, activate_at, local, .. } => {
+            Op::CommitScript { base, source, toolchain, sdk, author_module, activate_at, local, .. } => {
                 let row = ModuleRow {
                     version: version(cx.entry, i),
                     source: *source,
@@ -896,18 +922,10 @@ impl World {
                     changed: 0,
                     local: *local,
                 };
-                // A new asset only by `New(k)`; `Existing` names one the world knows (current or pending), never a
-                // creation (@coordinator-opus).
                 let (asset, _) = cx.script.ok_or_else(invalid)?;
-                if let AssetTarget::Existing(a) = script
-                    && !self.modules.contains_key(a)
-                    && !self.pending.contains_key(a)
-                    && !self.idle.contains_key(a)
-                {
-                    return Err(invalid());
-                }
                 self.op_commit(cx, i, asset, *base, row)
             }
+            Op::RemoveScript { script, base } => self.op_remove_script(cx, i, *script, *base),
             Op::AttestBuild { script, version, module } => self.op_attest(cx, *script, *version, *module),
             Op::BuildFailed { script, version, reason, module, .. } => {
                 self.op_build_failed(cx, *script, *version, *reason, *module)
@@ -990,7 +1008,11 @@ impl World {
     /// Activation is tested first, so a quorum completed at the deadline activates.
     fn end_scripts(&mut self, frame: Frame) -> FrameEnd {
         // A local version took effect in its commit's own entry (logic.md 7.5); it is reported here with the rest.
-        let mut out = FrameEnd { activated: std::mem::take(&mut self.local_commits), voided: Vec::new() };
+        // So is a commit that a removal took with its script, so that its author hears of it (7.9a).
+        let mut out = FrameEnd {
+            activated: std::mem::take(&mut self.local_commits),
+            voided: std::mem::take(&mut self.removed_commits),
+        };
         let due: Vec<AssetId> = self
             .pending
             .iter()
@@ -1147,6 +1169,9 @@ impl World {
         if new.activate_at != cx.frame {
             return Err(invalid());
         }
+        if self.scripts_held().is_some() {
+            return Err(Reason::ScriptsHeld);
+        }
         // One pending commit per asset: the next waits for its activation or void (6.2a item 6).
         if let Some(p) = self.pending_of(&script).filter(|p| p.void.is_none()) {
             return Err(Reason::Stale { precondition: OWN_CHECK, current: p.version, winner: p.version.entry });
@@ -1244,6 +1269,46 @@ impl World {
             Arc::make_mut(&mut self.idle).insert(script, entry);
         }
         Arc::make_mut(&mut self.pending).insert(script, pending);
+        Ok(())
+    }
+
+    /// `RemoveScript` (7.9a): the script, its data and its marks go here, on every machine alike; nobody votes, since
+    /// nothing has to be built. `Stale` if `base` is none of the script's versions now, which is also what a second
+    /// removal hears. Refused with the objects, as a commit's loss is, if it would erase data on an object someone else
+    /// protects, or the object, unless the author is an admin. No limit on what it touches: with one, a script could
+    /// make itself impossible to remove.
+    fn op_remove_script(&mut self, cx: &mut Cx, i: u32, script: AssetId, base: Version) -> Result<(), Reason> {
+        let running = self.module_of(&script).map(|m| m.version);
+        let idle = self.idle_of(&script).map(|x| x.version);
+        let pending = self.pending_of(&script).cloned();
+        let versions = [running, idle, pending.as_ref().map(|p| p.version)];
+        if !versions.contains(&Some(base)) {
+            let current = versions.into_iter().flatten().next().unwrap_or(GENESIS);
+            return Err(Reason::Stale { precondition: OWN_CHECK, current, winner: current.entry });
+        }
+        let plan = self.removal(&script, cx.author).ok_or_else(invalid)?;
+        if !plan.protected.is_empty() && !self.permits(cx.author, perm::ADMIN) {
+            return Err(rekey_blocked(&plan.protected));
+        }
+        let (rows, was) = self.remove_script(&script, &plan, version(cx.entry, i)).map_err(|_| invalid())?;
+        let goes = |o: &ObjectId| plan.gone.binary_search(o).is_ok();
+        let mut lost: Vec<(ObjectId, u128)> =
+            rows.iter().filter(|(o, c)| !self.is_marks(*c) && !goes(o)).map(|(o, c)| (*o, c.0)).collect();
+        lost.sort_unstable();
+        cx.notes.push(Note::ScriptRemoved(Arc::new(ScriptTook { gone: plan.gone.clone(), lost, was })));
+        if let Some(p) = pending.filter(|p| p.void.is_none()) {
+            let (failed, version) = (p.failures(), p.version);
+            self.removed_commits.push(Voided {
+                asset: script,
+                version,
+                kind: VoidKind::Removed,
+                blocked: None,
+                failed,
+            });
+        }
+        self.script_left = true;
+        cx.fp.rows.extend(rows);
+        cx.fp.removed.extend_from_slice(&plan.gone);
         Ok(())
     }
 
@@ -1645,6 +1710,7 @@ impl World {
         self.end_frame_inputs(frame);
         self.end_frame_players(frame);
         self.members_before = None;
+        self.script_left = false;
         if self.tombstones.due(frame) {
             Arc::make_mut(&mut self.tombstones).expire(frame);
         }

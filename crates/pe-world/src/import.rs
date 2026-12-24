@@ -656,6 +656,8 @@ impl World {
                 }
                 self.modules = Arc::new(m);
                 self.local_commits.clear();
+                self.removed_commits.clear();
+                self.script_left = false;
                 self.pending = Arc::new(p);
                 self.idle = Arc::new(i);
             }

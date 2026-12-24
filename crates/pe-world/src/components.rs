@@ -79,13 +79,16 @@ pub mod ids {
     pub const MATERIAL: ComponentId = ComponentId(29);
     /// The built-in shader's inputs.
     pub const STANDARD: ComponentId = ComponentId(30);
+    /// Registered only in a home opened without its scripts ([`ScriptsHeld`](super::ScriptsHeld)).
+    pub const SCRIPTS_HELD: ComponentId = ComponentId(34);
     /// Ids that named a component once and name none now. The list only grows: a retired id is never given to anything
     /// else, since a save may still hold its rows (3.2; `tests/saved_layouts.rs` checks it).
     pub const RETIRED: [ComponentId; 0] = [];
     /// The highest engine component id: move it when adding one.
-    pub const LAST: ComponentId = STANDARD;
+    pub const LAST: ComponentId = SCRIPTS_HELD;
     /// Ids below [`LAST`] given to components that haven't landed yet; each leaves the list as it lands.
-    pub const RESERVED: &[ComponentId] = &[ComponentId(22), ComponentId(25)];
+    pub const RESERVED: &[ComponentId] =
+        &[ComponentId(22), ComponentId(25), ComponentId(31), ComponentId(32), ComponentId(33)];
 }
 
 /// `"name": field, Kind, count;` or, with a unit (world-model.md 3.6), `"name": field, Kind, count, "unit";`.
@@ -1327,6 +1330,40 @@ impl crate::World {
     pub fn remove_invited(&mut self, key: MemberKey) -> bool {
         let Some((id, mut row)) = self.invited_row() else { return false };
         row.remove(key) && self.store.insert(id, row).is_ok()
+    }
+}
+
+/// On the object that carries [`Access`] while a domain's scripts are held back ("Open without scripts"; logic.md 6.2c):
+/// the world refuses every commit of a script, so the saved ones stay idle with all their data, and nobody can bring back
+/// the one that made the home unplayable. World logic sets it at genesis ([`World::hold_scripts`]). An edit can only take
+/// it away, and only an admin's: that starts the scripts. No save holds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct ScriptsHeld {
+    /// Always 0: the row itself says it.
+    pub reserved: u32,
+}
+
+impl Component for ScriptsHeld {
+    const ID: ComponentId = ids::SCRIPTS_HELD;
+    const NAME: &'static str = "ScriptsHeld";
+    fn fields() -> Vec<FieldDesc> {
+        fields![ScriptsHeld; "reserved": reserved, U32, 1;]
+    }
+}
+
+impl crate::World {
+    /// Holds this domain's scripts back ([`ScriptsHeld`]), as world logic does at genesis.
+    pub fn hold_scripts(&mut self) -> Result<(), crate::WorldError> {
+        let id = self.settings_object().ok_or(crate::WorldError::UnknownObject(pe_core::ObjectId::NONE))?;
+        self.store.register_engine(ScriptsHeld::desc()).expect("the engine's ScriptsHeld description");
+        self.insert(id, ScriptsHeld::default())
+    }
+
+    /// The object whose [`ScriptsHeld`] row holds the scripts back; `None` when they may run.
+    pub fn scripts_held(&self) -> Option<pe_core::ObjectId> {
+        self.store.registry().get(ids::SCRIPTS_HELD)?;
+        self.store.iter::<ScriptsHeld>().map(|(id, _)| id).next()
     }
 }
 

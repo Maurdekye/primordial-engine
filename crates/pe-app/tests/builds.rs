@@ -135,6 +135,10 @@ fn a_voter_builds_checks_loads_and_attests_once() {
         let (builder, inbox) = builder("voter");
         let built = builder.build(archive()).expect("the lamp builds");
         let w = committed(&built, builder.ids(), built.described.module);
+        // Told right before the runner gets it, from where it can run here.
+        let (told, before) = (Arc::new(std::sync::Mutex::new(Vec::new())), inbox.clone());
+        let (t, module) = (told.clone(), built.described.module);
+        builder.before_run(move || t.lock().unwrap().push(before.runner().holds(&module)));
         let mut b = Attester::new(keys().key(1));
         let pass = b.pass(w.pending(), w.modules(), blob_of(&w), &builder, &inbox);
         assert!(pass.failed.is_empty() && pass.failures.is_empty(), "{pass:?}");
@@ -148,6 +152,7 @@ fn a_voter_builds_checks_loads_and_attests_once() {
         assert_eq!(pass.attest, [Attest { asset: lamp(), version: w.pending()[&lamp()].version, tx }]);
         let again = b.pass(w.pending(), w.modules(), blob_of(&w), &builder, &inbox);
         assert!(again.loaded.is_empty() && again.attest.is_empty() && again.failed.is_empty(), "{again:?}");
+        assert_eq!(*told.lock().unwrap(), [false]);
     });
 }
 

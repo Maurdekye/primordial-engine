@@ -143,8 +143,15 @@ pub fn rows(o: &ObjectView, scripts: &BTreeMap<String, String>) -> (String, Vec<
             Some(script) => by_script.entry(script).or_default().push((key.split('@').next().unwrap_or(key), fields)),
         }
     }
+    // One that isn't running shows even without fields, with where to do something about it.
+    for n in &o.scripts_not_running {
+        by_script.entry(&n.script).or_default();
+    }
     for (script, comps) in by_script {
         lines.push(format!("Script {}", short(script)));
+        if let Some(n) = o.scripts_not_running.iter().find(|n| n.script == script) {
+            lines.push(format!("  Not running: {}. See Domains, Scripts.", n.why.trim_end_matches('.')));
+        }
         for (name, fields) in comps {
             component(&mut lines, name, Some(script), fields, "  ");
         }
@@ -646,6 +653,32 @@ mod tests {
                 "    on  true",
                 "  Spin",
                 "    rate  0.5",
+            ]
+        );
+    }
+
+    /// A script that isn't running says why and where to go, also when it has no fields on the object.
+    #[test]
+    fn a_script_that_isnt_running_says_so() {
+        let (a, b) = (format!("a:{}", "ab".repeat(32)), format!("a:{}", "cd".repeat(32)));
+        let not = |s: &str, why: &str| json!({"script": s, "since_frame": 0, "why": why});
+        let o: ObjectView = serde_json::from_value(json!({
+            "id": format!("o:{}", "ab".repeat(16)), "name": "Ball", "version": "v:1",
+            "creator": format!("m:{}", "cd".repeat(32)),
+            "components": {"Score": {"points": 3}},
+            "scripts_not_running": [not(&a, "it is being built"), not(&b, "its build here failed: no.")]
+        }))
+        .unwrap();
+        let (_, lines) = rows(&o, &BTreeMap::from([("Score".to_string(), a)]));
+        assert_eq!(
+            lines[1..],
+            [
+                "Script a:abababab…",
+                "  Not running: it is being built. See Domains, Scripts.",
+                "  Score",
+                "    points  3",
+                "Script a:cdcdcdcd…",
+                "  Not running: its build here failed: no. See Domains, Scripts.",
             ]
         );
     }

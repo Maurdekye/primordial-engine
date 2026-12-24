@@ -337,7 +337,7 @@ machine, or anything outside the domain.
 | `pe.call(slot, object, args, args_len, results, results_len) -> i32` | Runs another script's method on the object, at once (3.8). 0, or why it didn't run | The system declares the method, at `slot` of its `calls`; at most 64 bytes each way; `run::CALL_FUEL` and the method's own fuel |
 | `pe.room() -> i32` | How many more objects the script could make as the call began (4.4) | 0 for a system that doesn't declare `creates` |
 | `pe.query_near(component, centre, radius, dst, cap) -> i32` | Finds objects with the declared component and a world position, within an inclusive world-space radius of the centre. Ordered by distance, then by object id | The centre must be in the current batch and is excluded from the results. Both stages accept radii from 0 to 64 metres and return at most `min(cap, 256)` results |
-| `pe.rand(object, stream) -> i64` | 64 bits for (frame, script, system, object, stream): pe-core's `Rng::for_frame` over the domain's seed, keyed by the rest. A pure function: the same arguments give the same bits, so each draw in a row uses its own stream [V pe-logic `tests/run.rs`: four draws distinct, the same in a fresh world, different in another frame] | The object is a pointer to its 16 bytes; the guest names it, the host keys it |
+| `pe.rand(object, stream) -> i64` | 64 bits for (step, script, system, object, stream): pe-core's `Rng::for_frame` over the domain's seed, keyed by the rest. A pure function: the same arguments give the same bits, so each draw in a row uses its own stream [V pe-logic `tests/run.rs`: four draws distinct, the same in a fresh world, different in another frame] | The object is a pointer to its 16 bytes; the guest names it, the host keys it |
 | `pe.log(ptr, len)` | A diagnostic line for the author's tools only; never affects state | Dropped outside `code.test` and the author's machine |
 
 In `system!`, `reads: [Hand, Pose, MyComponent]` declares the cross-object reads. List those types in
@@ -364,6 +364,24 @@ contexts, references, methods, calls and other scripts' names (3.2). The host co
 
 There is deliberately no host function for maths. Transcendental functions come from Rust's own library compiled
 into the module, so they are the same bytes on every machine [I; to check with the measurements of section 11].
+
+### 3.4a The step count and the time
+
+A script counts by **the domain's own step**: the steps of every session it was open, up to this one (pe-world
+`World::steps`). A saved domain goes on where it was closed, and the time in between doesn't count, while the engine's
+frames start at 0 in each session. Shared scripts, methods and local scripts are all told the same number, and
+`pe.rand` draws by it, so a domain opened again doesn't draw its first session's numbers a second time. The ids of what a
+script creates come from the session's line and frame, as before.
+[V pe-logic `tests/run.rs`, `a_script_counts_on...`; `tests/calls.rs`, `a_method_is_told...`; `tests/local.rs`,
+`a_local_script_is_told...`]
+
+- **`ctx.frame()`** is that step, 64 bits.
+- **`ctx.time()`** is it in seconds, an `f64`: exact to far less than a step for as long as a domain can be played.
+- **`ctx.time_s()`** is the same as an `f32`. It moves in steps of 1/128 s after 36 hours of play and of 1/16 s after 12
+  days, so it is for short effects only.
+- **An object taken to another domain** meets another count. A script that stores "ends at step 5,000,000" is wrong there,
+  and the engine can't tell: such a script stores how many steps are left.
+- A pure link is told neither (3.7).
 
 ### 3.5 Order within a frame
 
@@ -1002,7 +1020,7 @@ has free, and all of them refuse the same scripts. The numbers are v0.3.0's star
 - **The number of scripts** is the assets with a current version, local scripts included, plus those with data and no
   running version (6.2c), the new ones waiting to activate among them. A new script past it is refused `TooManyScripts { limit }`, and nothing changes. **A new version of a script
   the domain has always goes through**, and scripts already there are never touched. A first version that was voided
-  gives its place back, unless an object has its data (6.2c). A script can't be removed yet, so one nobody uses keeps its place. [V pe-world
+  gives its place back, unless an object has its data (6.2c), and so does a removed script (world-model.md 7.9a). [V pe-world
   `tests/script.rs`, `a_full_world_refuses...`]
 - **A script's memory** is its 64 KiB stack, the 256 KiB batch area, its statics, and what it adds while it runs. What it
   sets aside at the start is in the module's bytes, so every machine refuses the same build (`Refused`, 6.2a item 2), and
@@ -1697,8 +1715,7 @@ A script's data can be in the world while no version of it runs: in a domain tha
 built here, and for a new script whose first version waits for its builds or has failed. The modules table then has an
 **idle entry** for it in place of a current row (pe-world `IdleScript`; world-model.md 6.6): its source, its components,
 whether it is local, and when it ran before. It is shared state like the row, so every machine and every joiner has it,
-with the source, and any member may build it. Nothing runs it. [V pe-world `tests/script.rs`; opening a domain with its
-scripts isn't built yet]
+with the source, and any member may build it. Nothing runs it. [V pe-world `tests/script.rs`]
 
 - **Its components take tags, rows, edits, modes and pins,** as a running version's do. A new version of a script that
   runs still takes none while it waits. So a new script can go on objects in the same edit that adds it, and what it
@@ -1711,7 +1728,39 @@ scripts isn't built yet]
   changed (`changed`) carries over too if the source is the same, so opening a domain makes no script look new.
 - **A failed first version** takes its own entry away if no object, deleted one or per-player setting has its data.
   Otherwise each failed try of someone writing a script would stay and count toward the 256. An entry that a saved
-  domain brought stays, whatever fails.
+  domain brought stays, whatever fails, until someone removes the script (world-model.md 7.9a).
+
+**Starting them when a domain opens** [V pe-app `src/starting.rs`]
+
+- **Every member who may change scripts does it,** a joiner too, so nobody has a special role and the scripts still start
+  if the player who opened the domain leaves. Its machine builds each idle entry a saved domain brought, in the
+  background and the one that has run longest first, and commits it under its own id. The module it kept from the last
+  time serves too.
+- **They take turns.** Each member waits 2 s for every such member before it in key order, so normally one sends the
+  sources. The second of two commits is refused as `Stale` and changes nothing.
+- **The commit has no `Register`,** since the domain knows the components. So a commit on its way when someone removes the
+  script is refused, and never brings it back.
+- **No time limit** beyond the one every machine's builds have (6.2a): the author's 15 s are for people who wait.
+- **A machine too slow to keep up starts them too.** Once its world is complete, a lag delays it by 5 s at most. While it
+  lags it sends a script again only once it has seen a commit for it voided, or after a minute, since one shows only when
+  its world reaches that step.
+- **Tries end:** after three commits that were voided or never showed, or about ten minutes in which this machine couldn't
+  send one (a player joining). A failed build isn't tried again, since it would fail the same. `scripts_not_running`
+  (api.md 5.1) says why, the script's page has a button to try again, and so does the next opening.
+
+**Opening without them** [V pe-app `src/held.rs`; world-model.md 7.9b]. A script can make a home unplayable, and would be
+back at every opening. So My Domain can be opened with its scripts held back: they stay idle entries with all their data,
+and nobody can commit one, until an admin starts them.
+
+- **After a crash it opens that way by itself.** A file in the home's folder, `scripts.started`, is there from before a
+  script can start until it has run for a minute. An opening that finds it follows a game that ended without closing the
+  home. A script that hangs in its first step leaves nobody to write the file afterwards, so it is written before this
+  machine sends a commit or its vote for one, before a module it built can run, and while anyone's commit waits. The last
+  is seen by a thread that builds nothing, since a build can take minutes. The minute runs out only while the world goes
+  on: if the simulation stands still, the file stays until the player ends the game.
+- **Closing the game, however soon, leaves no such file,** and neither does Windows shutting down or logging off, which a
+  hidden window hears.
+- **It holds for one opening:** no save has it.
 
 ### 6.3 Costs, from measured numbers
 

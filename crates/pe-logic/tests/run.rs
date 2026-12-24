@@ -1180,3 +1180,34 @@ fn cost_of_systems_on_10_000_objects() {
         println!("10,000 objects: median {:.3} ms, p95 {:.3} ms a step", ms[120], ms[228]);
     });
 }
+
+/// In a domain that was closed and opened again, a script is told the domain's own step and draws by it, so it doesn't
+/// draw the numbers of the first session again. The ids of what it makes still come from this session's frame and line.
+/// Red: the frame of this session.
+#[test]
+fn a_script_counts_on_where_its_domain_was_closed() {
+    big_stack(|| {
+        let run = |before: u64, frame: u64| {
+            let mut w = World::new(RunSettings::default());
+            let sp = w.object(1, &[("Spawner", le(&[1, 0], &[4, 4]))]);
+            let d = w.object(2, &[("Dice", vec![0; 16])]);
+            w.store.set_frame(Frame(frame));
+            let none = BTreeSet::new();
+            let mut made = Vec::new();
+            for stage in [Stage::PrePhysics, Stage::PostPhysics] {
+                let mut ctx = StageCtx::new(w.line, 60, stage, &none);
+                ctx.steps_before = before;
+                let r = w.logic.run_stage(&mut w.store, &mut ctx);
+                assert!(r.faults.is_empty(), "{:?}", r.faults);
+                made.extend(r.created);
+            }
+            assert_eq!(made, [(ObjectId::spawned(w.line, sp, Frame(frame), 0), sp)]);
+            let born = u64::from_le_bytes(w.row("Child", made[0].0).unwrap()[16..24].try_into().unwrap());
+            (born, w.row("Dice", d).unwrap())
+        };
+        let (first, later, again) = (run(0, 4), run(1_000, 4), run(0, 1_004));
+        assert_eq!((first.0, later.0), (4, 1_004));
+        assert_ne!(first.1, later.1);
+        assert_eq!(later, again, "by the step alone");
+    });
+}

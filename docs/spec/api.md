@@ -169,8 +169,9 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
 - **Component type names** (ruling, after @fable-reviewer; `pe-api/src/names.rs`). Two
   scripts can declare the same type name, every version of a script registers its own types, and under copy-on-write
   every forked copy of a script will declare its own `Spin`, so a bare name is resolved where it is used:
-  - **Visible types:** the engine's (`Node` left out) and those of each script's active version. A pending, voided
-    or replaced version's types are never shown and never resolve. A version's tag (`pe.tag`) is never shown; only
+  - **Visible types:** the engine's (`Node` left out) and those of each script's active version or, while none runs,
+    its idle entry's (logic.md 6.2c), a first version's that waits among them. Any other pending, voided or replaced
+    version's types are never shown and never resolve. A version's tag (`pe.tag`) is never shown; only
     `attach` and `detach` (section 7) write it.
   - **A call that names an object** (`set`, `add`, `remove`) resolves a bare name among the
     engine's types and those of the scripts attached to that object: those whose active tag it carries, including
@@ -358,12 +359,16 @@ with `not_ready`.
   machine; S6 v1.9). For a script that writes only display state, such as a lamp's glow, which no root covers,
   this list is the only sign. One that writes simulated state also makes this machine diverge, and health then
   reads `repairing` within a cut or so.
+  A saved domain's scripts are on it too until they have been started here (logic.md 6.2c): `since_frame` is 0, and
+  `why` says what they wait for.
   Since M1 redo F5 the list also has the scripts this machine's runner holds but won't bind (`why` "it won't bind:
   …", with the bind's refusal) and those that faulted (`since_frame` the fault's frame, `why` "it faulted and
   stopped: …" with the system and the fault). A query's objects carry the same entries for the scripts attached to
   them, as `scripts_not_running` on the object (`ObjectView`, left out when empty), so a reader of the object sees
   it there (@fable-reviewer). In the M1 recording the lamp's bind refusal reached only a count, and the
   agent read the Lamp for a minute without a word of why it never changed.
+  A saved domain's scripts are in the list too until they have started here, each with what it waits for or why it
+  gave up (logic.md 6.2c).
   On the author's machine, while its own commit is predicted (logic.md 6.2a's option (i)), an entry's
   `since_frame` can move if the prediction is resumed after a rebase (F3 C4's fallback: it activates again at a later
   frame). pe-app's console says each script version's state once, so a resumed prediction adds no line.
@@ -438,6 +443,7 @@ same frame together.
 | `duplicate` | A copy-on-write copy of a subtree, new ids over the same records ("b, 1 always", R11 rulings; file 11, 3.2). Bulk (S6 v1.11): `where` (with `max`) names many sources, `count` makes that many copies of each (default 1, at most 1000), and `step` (metres, in the source's parent's frame) places copy k at the source plus k steps | `protected` for a non-owner (V1). `as` names a single copy only. Without `step`, a copy sits where its source does. Past the world's limits (its shapes, 520 in M1) the whole change is refused as `too_large` |
 | `delete` | An object and its subtree | Plain Delete unlinks a linked script (R11 rulings) |
 | `code` | The logic edit of U1 (section 7) | |
+| `remove_script` | Takes a script and its data out of the domain (section 7) | Alone in its change |
 
 How they map onto pe-world's ops (world-model.md 7.1): `create` is `Create`, or with a `template` a `Copy` of the
 template object (templates are objects under a `Templates` root) followed by its `set`s; `set` is `SetField` per
@@ -668,6 +674,10 @@ A change feed with a cursor. `Filter`:
 - `changes`: edits by anyone: `{change, by, producer, label, frame, settled, created: [...], deleted: [...],
   reparented: [...], set: [{id, field, value?}]}`. Values are included only for fields `fields` names, or 500
   recoloured balls would flood the agent.
+  - **A script's removal** (7) names no object, so its item says what it took: every object that went with it in
+    `deleted`, and in `set` each component of the script that another object lost, by its full name
+    (`"Spin@a:<64 hex>"`, the script's mark as `pe.tag@a:<64 hex>`). `set` has at most 4,096 items, after `where`; if there are
+    more, `set_total` says how many in all.
 - `mine`: status changes of this caller's own transactions, with the refusal envelope (always on). A change the
   re-send backstop takes up (9.4) reports nothing more until its last outcome, which comes as one item, with
   `resent_as`. After a repair
@@ -716,7 +726,8 @@ Behaviour:
 
 - `history` lists changes, newest first: `{change, by, producer, label, frame, settled, status, summary}`. The `summary`
   is engine-written ("Created Red cube under Table"; capped). Filters: objects (and optionally their subtrees), member,
-  producer kind, a frame range, the caller's own. Paged by cursor.
+  producer kind, a frame range, the caller's own. Paged by cursor. An object that is gone is named by its id, as in
+  `watch`.
 - **Revert** builds the inverse of one change and applies it as a new change, labelled "Revert: <label>", with its own
   entry and attribution: a delete for each create; an `Undelete` of each deleted subtree from its tombstones, within
   the tombstone window (world-model.md 7.5); the prior rows for each set, add and remove; the old parent and index
@@ -881,23 +892,42 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
     commit is that entry's. The backstop never re-sends a code entry in M1 (9.4, `resend::is_code`); if a later
     milestone does, the re-sent entry derives a new id and its dependents are rewritten by k, as 9.4 rewrites
     created objects.
-  - **`attach` binds only an active version** (ruling, after @fable-reviewer).
-    Attaching adds the script's tag row, and pe-world takes a tag only of an asset's current, active version
-    (world-model.md 7.9). On a script with an active version, `code`'s `attach` adds that version's tag in the same
-    entry, and the activation's re-key moves it to the new version; if the commit is voided, the objects keep the old
-    version. On a script with no active version, `attach` is refused: a pending first version as `not_ready`
-    ("attach after it activates"), a voided first version as `invalid` ("commit again"; there is nothing to wait
-    for). The agent attaches after its `mine` item says `activated`.
+  - **`attach` works from the change that adds the script** (after the user's rule that a script runs as soon as it is
+    there, 2026-12-22). Attaching adds the script's tag row, and pe-world takes the tag of an asset's active version or,
+    while none runs, of its idle entry (logic.md 6.2c). So `code`'s `attach`, or an `attach` after it, puts a new script
+    on its objects in the same entry; it starts there once it activates, and nobody has to wait for `activated` first.
+    On a script with an active version, `code`'s `attach` adds that version's tag in the same entry, and the
+    activation's re-key moves it to the new version; if the commit is voided, the objects keep the old version. A first
+    version that is voided stays on its objects without running, and the next commit takes it over. One that was on no
+    object leaves nothing, so attaching it then is refused `invalid` ("commit again"). Adding the script's own components
+    by name needs a later change, since their names are known once the commit has applied.
   - **`attach` and `detach` ops** (S6 v1.7): `{"op": "attach", "script": "a:…", "to": [objects], "mode":
     "linked"}` adds the active version's tag to each object (`SetRow`, empty row), and `{"op": "detach", "script",
     "from": [objects]}` removes it (`RemoveRow`); detaching leaves the script's other rows on the object. Each needs
     the object's edit right, checked by pe-api before submission and by pe-world at apply. `mode` is required and M1
     accepts only `"linked"`: every tagged object follows the script's later commits. Copy-on-write local logic
     becomes the default later, as `"local"` (the user's asset ruling), and requiring the field now keeps today's
-    calls meaning the same then. A commit that names its first holder, with pe-world attaching at activation, is
-    the logic-on-objects item's, not M1's.
-  - **Editors show the two steps.** A person's editor commits, shows "waiting for the script to activate", and
-    offers the attach once the version is active; it queues nothing silently on the person's behalf.
+    calls meaning the same then.
+  - **`remove_script`** (S6 v1.21): `{"op": "remove_script", "script": "a:…", "if_version": "v:…"}` takes a script and all
+    its data out of the domain (`RemoveScript`, world-model.md 7.9a). It is alone in its change.
+    - **A live one names the version the caller read;** `"any"` is refused, since nobody should remove a script they
+      never saw. A dry run may leave it out, and answers with the version to name: one that waits for its builds if
+      there is one, since it keeps its version when it starts.
+    - **The answer's `removal`** says what goes, as it stood when the call came: `version`; `loses_data`, `loses_mark`,
+      `deleted` and `protected`, each `{count, objects}` with the first 64 by id and name; `used_by`, the other scripts
+      that name this one, with `stops` true for one that uses its components and false for one that only calls its
+      methods; and `unknown`, how many scripts this machine doesn't run and so can't tell. A refusal as `protected` has
+      it too. It is left out of the tool schema for its budget (6.2).
+    - **`changed` stays empty:** the objects that lost data can be thousands, and none is named by the call. The caller's
+      table takes the new version of each it had read as it was just before the removal, so its next edit of one isn't
+      stale because of its own removal. One that somebody else changed since keeps the version the caller read, and its
+      next edit is refused as `stale_version`, as it would have been without the removal.
+      - With `wait: "submitted"` the removal hasn't happened yet when the call answers, so the table stays as it was: read
+        an object again before editing it.
+      - A change by someone else that arrives late, and so lands before the removal afterwards, isn't noticed this way.
+    - **`watch` and `history`** tell what it took (5.4).
+  - **While a domain's scripts are held back** (world-model.md 7.9b), every `code` op is refused as `not_permitted` before
+    its build. An admin starts them by removing the `ScriptsHeld` component from `/World settings`.
 - **Compiling is checked once, at submission.** The author's machine compiles and validates before it submits; a
   failure refuses the `code` op as `compile`, with the diagnostics (a margin, 7.1, is named as such), and no entry
   is made. Once the entry exists, its
@@ -1449,6 +1479,8 @@ advice):
   - **S6 v1.20** (local scripts, @step4-scripts; reviewer @api-eng): `Op::Code.confirm_local: bool`, default false
     and left out when false, and out of the tool schema (its budget; the refusal that asks for it names it);
     `DiagnosticKind::Local` (7).
+  - **S6 v1.21** (removing a script, @logic-eng; reviewer @api-eng): `Op::RemoveScript { script, if_version }` and
+    `Outcome.removal: Option<ScriptRemoval>`, left out of the tool schema (7).
   - **S6 v1.22** (@api-eng): `SessionEvent::ScriptsNotRunning { count }` (5.4). pe-app also sends `Joined`, `Left`,
     `CatchingUp` and `CaughtUp` now, which S6 had from the start and nothing ever sent.
 

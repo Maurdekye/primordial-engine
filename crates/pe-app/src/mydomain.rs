@@ -835,6 +835,7 @@ pub struct Service {
     show_clear: std::sync::atomic::AtomicBool,
     /// This session's own spawner, which its changes go through whichever session is present by then.
     spawner: std::sync::OnceLock<std::sync::Arc<crate::spawn::Spawner>>,
+    scripts: std::sync::OnceLock<std::sync::Arc<crate::script_list::Scripts>>,
 }
 
 static INSTALLED: std::sync::Mutex<Option<std::sync::Arc<Service>>> = std::sync::Mutex::new(None);
@@ -905,12 +906,23 @@ impl Service {
             writer: std::sync::Mutex::new(None),
             show_clear: std::sync::atomic::AtomicBool::new(false),
             spawner: std::sync::OnceLock::new(),
+            scripts: std::sync::OnceLock::new(),
         }
     }
 
     /// Its changes go through `s`, its own session's spawner. Without one it takes no changes.
     pub fn use_spawner(&self, s: std::sync::Arc<crate::spawn::Spawner>) {
         let _ = self.spawner.set(s);
+    }
+
+    /// The menu's pages read its scripts, and change them, through `s`: its own session's.
+    pub fn use_scripts(&self, s: std::sync::Arc<crate::script_list::Scripts>) {
+        let _ = self.scripts.set(s);
+    }
+
+    /// This session's scripts, and whether they are held back (their `switch`, [`crate::held`]).
+    pub fn scripts(&self) -> Option<&std::sync::Arc<crate::script_list::Scripts>> {
+        self.scripts.get()
     }
 
     /// The last result of its session's changes ([`crate::spawn::Spawner::status`]).

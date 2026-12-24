@@ -27,7 +27,7 @@ use pe_replica::logic::LogicRunner;
 use pe_seams::{FrameClock, LineId, MemberKey, MoveFeed, SimRate};
 
 use crate::api::{self, Ports};
-use crate::builds::{self, AttesterThread, Builder};
+use crate::builds::{self, BuildThread, Builder};
 use crate::clock::{HostClock, LocalClock};
 use crate::console::Quit;
 use crate::join::T_JOIN;
@@ -81,6 +81,8 @@ pub enum Start {
     /// A session of this machine's own (`--open`, New session, Leave): My Domain when the spec's preset is the home
     /// (C1, the default in VR and in a window), else the preset's world.
     Open,
+    /// [`Start::Open`], with My Domain's scripts held back ([`crate::held`]).
+    WithoutScripts,
     /// The built-ins (crate::mydomain::BUILTINS): a session of this machine's own on the home's scenery with the
     /// objects that ship with the game, a sandbox that never saves (the user's ruling, 11-28).
     Builtins,
@@ -340,7 +342,13 @@ pub struct Running {
     asked: Option<(crate::address::Target, Option<MemberKey>)>,
     ports: Option<Ports>,
     mcp: crate::agents::Slot,
-    attester: Option<AttesterThread>,
+    attester: Option<BuildThread>,
+    /// What starts a saved domain's scripts ([`crate::starting`]).
+    starting: Option<BuildThread>,
+    /// Keeps the home's mark ([`crate::held::follow`]).
+    marking: Option<BuildThread>,
+    /// What a crash would leave behind ([`crate::held::Mark`]), in a home this session saves.
+    mark: Option<Arc<crate::held::Mark>>,
     builder: Option<Arc<Builder>>,
     spawner: Option<Arc<crate::spawn::Spawner>>,
     /// The Index's reader for this session's world (pe_app::index).
@@ -589,7 +597,8 @@ pub fn start_with(
     // A home a later version saved: the built-ins in its place, wherever a session of this machine's own was asked for
     // (the process's first, New session, the fallback after a join), so the player has a place to update or join from.
     let (sandbox, mut start, mut home_refused) = (Start::Builtins, start, None);
-    let own_home = matches!(start, Start::Open) && spec.preset == pe_world::preset::Preset::Home;
+    let own_home =
+        matches!(start, Start::Open | Start::WithoutScripts) && spec.preset == pe_world::preset::Preset::Home;
     // Safe mode: `Store::load` writes (a first run, a damaged file, the one-time moves), so it isn't called at all.
     let mut safe = own_home && spec.safe;
     if safe {
@@ -622,6 +631,18 @@ pub fn start_with(
             }
         }
     }
+    // Whether a script may have ended the last session here ([`crate::held`]): asked where this session saves the home.
+    let (mark, after_crash) = match &home {
+        Some(h) if h.lock.is_ok() => {
+            let (mark, left) = crate::held::Mark::open(h.store.dir());
+            (Some(mark), left && !h.content.scripts.scripts.is_empty())
+        }
+        _ => (None, false),
+    };
+    if after_crash {
+        crate::out!("home: the game ended soon after a script of it started, so its scripts are held back");
+    }
+    let hold_scripts = after_crash || matches!(start, Start::WithoutScripts);
     // The built-ins: the home's scenery and the shipped objects, never saved.
     let builtins = matches!(start, Start::Builtins);
     let shipped = if let Start::Shipped(w) = start { Some(*w) } else { None };
@@ -667,7 +688,7 @@ pub fn start_with(
             .with_input_delay(spec.input_delay);
             (sim, Role::Alone, false, None)
         }
-        Start::Open | Start::Builtins | Start::Shipped(_) => {
+        Start::Open | Start::WithoutScripts | Start::Builtins | Start::Shipped(_) => {
             let (ep, warning, m) = bind(spec, true, &kept.host, &wake, &kept.presence)?;
             let at = ep.tag();
             (port, tag, mux) = (Some(ep.local_addr().port()), Some(at), Some(m));
@@ -693,10 +714,14 @@ pub fn start_with(
                             let n = s.invited.len();
                             crate::err!("home: domain.toml invites {n} players; a domain holds {most} with its owner");
                         }
-                        pe_world::preset::HomeAccess { private: s.private, invited: s.invited.clone() }
+                        let (private, invited) = (s.private, s.invited.clone());
+                        pe_world::preset::HomeAccess { private, invited, hold_scripts }
                     })
                     // Safe mode is Private, as a new home is.
-                    .or_else(|| safe.then(|| pe_world::preset::HomeAccess { private: true, invited: Vec::new() })),
+                    .or_else(|| {
+                        let safe_mode = || pe_world::preset::HomeAccess { private: true, ..Default::default() };
+                        safe.then(safe_mode)
+                    }),
                 // (Remembered domains) The home's lasting id; any other world starts here, with a fresh one.
                 domain: home.as_ref().and_then(|h| h.settings.domain),
             };
@@ -861,6 +886,9 @@ pub fn start_with(
         ports: None,
         mcp: Default::default(),
         attester: None,
+        starting: None,
+        marking: None,
+        mark: mark.clone(),
         builder: None,
         spawner: None,
         index: None,
@@ -992,6 +1020,20 @@ pub fn start_with(
     let ports = match builds {
         Some((attester, builder)) => {
             running.attester = Some(attester);
+            if let Some(me) = me {
+                let (shared, queue) = (ports.shared.clone(), ports.queue.clone());
+                if let Some(mark) = mark {
+                    let (sent, run) = (mark.clone(), mark.clone());
+                    queue.before_code(move || sent.started(Instant::now()));
+                    builder.before_run(move || run.started(Instant::now()));
+                    running.marking = crate::held::follow(mark, shared.clone())
+                        .map_err(|e| crate::err!("home: a crash by another player's script won't be noticed: {e}"))
+                        .ok();
+                }
+                running.starting = crate::starting::spawn(builder.clone(), shared, queue, me)
+                    .map_err(|e| crate::err!("pe-app: a saved domain's scripts won't start here: {e}"))
+                    .ok();
+            }
             running.builder = Some(builder.clone());
             ports.with_builds(builder)
         }
@@ -1005,6 +1047,11 @@ pub fn start_with(
         running.spawner = crate::spawn::Spawner::start(ports.api(), me);
         if let (Some(d), Some(s)) = (&running.my_domain, &running.spawner) {
             d.use_spawner(s.clone());
+        }
+        if let Some(d) = &running.my_domain {
+            let builds = running.builder.clone().map(|b| b as Arc<dyn pe_api::builds::Builds>);
+            let scripts = crate::script_list::Scripts::new(ports.shared.clone(), ports.api(), builds, me, after_crash);
+            d.use_scripts(Arc::new(scripts));
         }
         running.index = crate::index::Index::start(ports.api(), me);
         if let Some(d) = &running.my_domain {
@@ -1265,7 +1312,7 @@ pub fn start_builds(
     ports: &Ports,
     me: MemberKey,
     identity: &std::path::Path,
-) -> Option<(AttesterThread, Arc<Builder>)> {
+) -> Option<(BuildThread, Arc<Builder>)> {
     let started = (|| -> Result<_, String> {
         let builder = join_builder(inbox.clone(), identity)?;
         let thread = builds::spawn_attester(builder.clone(), inbox, ports.shared.clone(), ports.queue.clone(), me)
@@ -1278,6 +1325,11 @@ pub fn start_builds(
 }
 
 impl Running {
+    /// Whether its scripts are held back, as its world has it now.
+    fn held(&self) -> crate::held::Held {
+        self.my_domain.as_ref().and_then(|d| d.scripts()).map_or_else(Default::default, |s| s.switch.held())
+    }
+
     /// (Q10) How far behind this machine runs its domain ([`sim::Behind`]).
     fn behind(&self) -> sim::Behind {
         #[cfg(test)]
@@ -1413,6 +1465,10 @@ impl Running {
     /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
     pub fn stop(mut self, cut_short: &AtomicBool) -> StopReport {
         let mut report = StopReport::default();
+        // Whatever the rest of the stop meets, the player ended it.
+        if let Some(m) = &self.mark {
+            m.end();
+        }
         // (Q6) Its browse server stops answering first.
         if let Some(s) = self.serve.take() {
             s.stop();
@@ -1427,6 +1483,9 @@ impl Running {
         }
         if let Some(p) = &self.ports {
             p.close();
+        }
+        if let Some(s) = &self.starting {
+            s.tell();
         }
         // The builds in flight are killed before anything that may be waiting for one is waited for.
         let kill = || {
@@ -1479,6 +1538,16 @@ impl Running {
             && !a.stop_within(ATTESTER_STOP)
         {
             report.left_behind.push("pe-attester");
+        }
+        if let Some(s) = self.starting.take()
+            && !s.stop_within(ATTESTER_STOP)
+        {
+            report.left_behind.push("pe-starting");
+        }
+        if let Some(m) = self.marking.take()
+            && !m.stop_within(ATTESTER_STOP)
+        {
+            report.left_behind.push("pe-script-mark");
         }
         if let Some(sim) = self.sim.take() {
             let (leave, stats) = if self.networked {
@@ -1550,6 +1619,9 @@ fn rejoin_offer(
 pub enum Want {
     /// Leave this session for a new one of this machine's own (New session, Leave).
     New,
+    /// Open My Domain again with its scripts held back ([`crate::held`]), from wherever this machine is; the home that runs
+    /// ends first.
+    WithoutScripts,
     /// Leave this session for the built-ins sandbox (My Domain's Built-ins tab).
     Builtins,
     /// Leave this session for a world that comes with the game, fresh ([`crate::shipped`]). In the home, only once it is
@@ -1665,6 +1737,8 @@ pub struct View {
     /// How far the present domain's tower game is from working buttons, on the machine that opened it; `None` in any
     /// other world, and for a joiner.
     pub install: Option<crate::tower::Install>,
+    /// Whether the present domain has its scripts held back, with its session's ordinal ([`tell_held`]).
+    pub scripts: (u32, crate::held::Held),
     /// (B7) The present domain's line, if networked: a Sessions page row whose card names it is where the player is.
     pub line: Option<LineId>,
 }
@@ -1907,6 +1981,8 @@ fn manage(
     // Whether the join being dialled again found the home running in the background ([`back_home`]): it is present
     // only while the redial waits, and goes back there as the redial leaves it.
     let mut home_waits = false;
+    // How long the line about held scripts still shows ([`tell_held`]).
+    let mut held_until = None;
     // (A7; C3 (b)) Where this machine last asked to join, offered again if that session removes it.
     let mut last_join: Option<(crate::address::Target, Option<MemberKey>)> = None;
     loop {
@@ -1919,6 +1995,8 @@ fn manage(
         }
         show_away(view, kept, &away, &joins, &entering);
         show_behind(view, kept, current.as_ref(), &away);
+        let scripts = current.as_ref().map(|r| (r.ordinal, r.is_home, r.held()));
+        tell_held(&kept.status, view, scripts, &mut held_until, Instant::now());
         let w = match pending.take().or_else(|| later.pop_front()) {
             Some(w) => w,
             // While the menu shows a connected domain as still importing, its list is read again every IMPORT_POLL, so
@@ -1959,7 +2037,7 @@ fn manage(
             Want::Join(invite) => {
                 last_join = invite.addrs.first().map(|a| (crate::address::Target::At(*a), Some(MemberKey(invite.key))))
             }
-            Want::New | Want::Builtins | Want::Shipped(_) => last_join = None,
+            Want::New | Want::WithoutScripts | Want::Builtins | Want::Shipped(_) => last_join = None,
             _ => {}
         }
         let next = match w {
@@ -1977,6 +2055,13 @@ fn manage(
             }
             Want::Quit => break,
             Want::New => Start::Open,
+            // A home in the background ends too: it has the home's lock, and its scripts run.
+            Want::WithoutScripts => {
+                if let Some(at) = away.iter().position(|(_, r)| r.is_home) {
+                    leaves.start(away.remove(at).1, false);
+                }
+                Start::WithoutScripts
+            }
             Want::Builtins => Start::Builtins,
             // The home closes for it, so it is saved first: if it can't be, the player stays there and is told why
             // (@coordinator-opus). Its stop saves once more, with what changed since.
@@ -2548,6 +2633,51 @@ fn tell_install(status: &pe_render::notices::StatusLine, view: &Mutex<View>, now
     }
 }
 
+/// What the world says to a player who comes to a domain whose scripts are held back, and for how long: nothing where they
+/// asked for it themselves.
+fn held_line(home: bool, held: crate::held::Held) -> Option<(&'static str, Duration)> {
+    match held {
+        crate::held::Held::Yes { after_crash: true, .. } => Some((
+            "My Domain closed unexpectedly last time, so its scripts aren't running. You can start them in the menu.",
+            Duration::from_secs(15),
+        )),
+        crate::held::Held::Yes { .. } if !home => {
+            Some(("Scripts aren't running here right now.", Duration::from_secs(10)))
+        }
+        _ => None,
+    }
+}
+
+/// The present domain's scripts into the view, and [`held_line`] once for each session: as a warning, which a headset shows
+/// too. `until` is when it goes, if it shows.
+fn tell_held(
+    status: &pe_render::notices::StatusLine,
+    view: &Mutex<View>,
+    now: Option<(u32, bool, crate::held::Held)>,
+    until: &mut Option<Instant>,
+    at: Instant,
+) {
+    const NAME: &str = "scripts held";
+    use crate::held::Held;
+    let (ordinal, home, held) = now.unwrap_or_default();
+    let before = view.lock().unwrap_or_else(|e| e.into_inner()).scripts;
+    if before != (ordinal, held) {
+        set_view(view, |v| v.scripts = (ordinal, held));
+        let told = before.0 == ordinal && before.1 != Held::No;
+        if held == Held::No {
+            *until = None;
+        } else if !told {
+            let line = held_line(home, held);
+            *until = line.map(|(_, long)| at + long);
+            status.set_warning(NAME, line.map(|(text, _)| text));
+        }
+    }
+    if until.is_none_or(|t| at >= t) {
+        *until = None;
+        status.set_warning(NAME, None);
+    }
+}
+
 /// What the world says while the player is in a home that isn't being saved. The Inventory page has why.
 const HOME_UNSAVED: &str = "Changes here aren't being saved. The menu says why, under Inventory.";
 
@@ -2933,13 +3063,13 @@ fn swap_in(
     let ends = Ends { join_failed: on_failed, removed: on_removed };
     let started = match next {
         Start::Open if let Some(r) = back_home(kept, view, away) => Ok(r),
-        Start::Open if !leaves.home_left(quitting) => Err(Failed("the run is ending".into())),
+        Start::Open | Start::WithoutScripts if !leaves.home_left(quitting) => Err(Failed("the run is ending".into())),
         _ => start_with(spec, kept, next, cancel, *ordinal, Some(ends), &mut ready),
     };
     let mut retry = None;
     let running = match (started, next) {
         (Ok(r), _) => Some(r),
-        (Err(e), Start::Join(_) | Start::Open) if quitting.load(Ordering::Acquire) => {
+        (Err(e), Start::Join(_) | Start::Open | Start::WithoutScripts) if quitting.load(Ordering::Acquire) => {
             crate::out!("pe-app: {e}; quitting");
             None
         }
@@ -3324,10 +3454,17 @@ mod tests {
             .find(|&id| snap.name(id).as_deref() == Some(pe_world::preset::ARRIVAL))
             .expect("the home's arrival marker");
         let tx = crate::mydomain::move_tx(marker, to, crate::mydomain::ground_of(&snap));
-        until(Duration::from_secs(30), || {
+        let mut last = None;
+        let moved = until(Duration::from_secs(30), || {
             let o = world.apply(&crate::spawn::person(me), tx.clone(), &ApplyOpts::default());
-            o.is_ok_and(|o| o.refusal.is_none())
-        })
+            let done = o.as_ref().is_ok_and(|o| o.refusal.is_none());
+            last = Some(o);
+            done
+        });
+        if !moved {
+            println!("the marker wasn't moved at frame {}: {last:?}", shared.newest().frame().0);
+        }
+        moved
     }
 
     /// (The user, 2026-12-22) From the home, the menu opens each world that comes with the game as a domain of this
@@ -5258,6 +5395,150 @@ mod tests {
         assert!(until(LIVENESS, || counts() == (Some(1), Some(1))), "B's quit left both: {:?}", counts());
         let _ = a.stop(&AtomicBool::new(false));
         let _ = c.stop(&AtomicBool::new(false));
+    }
+
+    /// My Domain opens with a script it was saved with: nobody commits it, and it runs, at the place in the order it
+    /// had. The next opening finds the module this machine kept.
+    #[test]
+    fn a_saved_domains_scripts_start_by_themselves() {
+        use pe_api::api::WorldSource;
+        use pe_world::script::{Ran, tag_desc};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(231, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let _ = std::fs::remove_dir_all(builds::build_dir(&spec.identity));
+        let lamp = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/lamp");
+        let archive = pe_logic::build::pack(&lamp).expect("packs");
+        let inbox = pe_replica::logic::LogicRunner::with_defaults().expect("a runner").inbox();
+        let (stack, source, identity) = (inbox.thread_stack(), archive.clone(), spec.identity.clone());
+        let describe = move || {
+            let builder = join_builder(inbox, &identity).expect("a build service");
+            builder.build(&source).expect("the lamp builds").described
+        };
+        let lamp = std::thread::Builder::new().stack_size(stack).spawn(describe).unwrap().join().unwrap();
+        let mut home = pe_world::preset::home::starter();
+        let source = pe_world::BlobRef::of(&archive);
+        home.blobs.insert(source.hash, archive);
+        let mut components = lamp.components;
+        components.push(tag_desc(&pe_seams::Hash(source.hash)));
+        components.sort_by_key(|c| c.id());
+        let asset = [7; 32];
+        home.scripts.scripts.push(pe_world::saved_scripts::SavedScript {
+            asset,
+            source,
+            local: false,
+            components,
+            declared: lamp.modes,
+            ran: Some(Ran { born: 7, changed: 9 }),
+        });
+        store.save(&home).expect("saves");
+        for opening in 1..=2 {
+            let kept = kept();
+            let b = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), opening).expect("the home");
+            let shared = kept.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("the home's pe-api state");
+            let runs = || {
+                let snap = shared.wait_newer(0, Duration::ZERO).1;
+                snap.modules().get(&asset).map(|m| (m.born, m.changed, m.source))
+            };
+            let started = until(Duration::from_secs(120), || runs().is_some());
+            let why = || {
+                let (snap, facts) = (shared.newest(), crate::api::ApiWorld(shared.clone()).session());
+                let (now, once, not) = (facts.caught_up, facts.caught_up_once, facts.scripts_not_running);
+                let (idle, waits) = (snap.idle_scripts().len(), snap.pending().len());
+                (snap.frame(), now, once, snap.scripts_held().is_some(), idle, waits, not)
+            };
+            assert!(started, "opening {opening}: it never started: {:?}", why());
+            assert_eq!(runs(), Some((7, 9, source)), "opening {opening}");
+            let _ = b.stop(&AtomicBool::new(false));
+        }
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// The line about held scripts shows once on coming in, for its time, and goes when they start. Nothing where the player
+    /// opened their home without them.
+    #[test]
+    fn a_domain_without_its_scripts_says_so_once() {
+        use crate::held::Held;
+        let (status, view, mut until) = (StatusLine::default(), Mutex::new(View::default()), None);
+        let t0 = Instant::now();
+        let yes = |after_crash| Held::Yes { after_crash, may_start: true };
+        let mut says = |now, s: u64| {
+            tell_held(&status, &view, now, &mut until, t0 + Duration::from_secs(s));
+            status.warnings().into_iter().next().map(|w| w.to_string())
+        };
+        let crash = Some((1, true, yes(true)));
+        assert!(says(crash, 0).is_some_and(|l| l.starts_with("My Domain closed unexpectedly")));
+        assert!(says(crash, 14).is_some());
+        assert_eq!(says(crash, 15), None);
+        assert_eq!(says(crash, 16), None, "once");
+        assert_eq!(says(Some((2, true, yes(false))), 20), None, "the player asked for it");
+        let friend = Some((3, false, Held::Yes { after_crash: false, may_start: false }));
+        assert_eq!(says(friend, 30).as_deref(), Some("Scripts aren't running here right now."));
+        assert_eq!(says(Some((3, false, Held::No)), 32), None, "an admin started them");
+        assert_eq!(view.lock().unwrap().scripts, (3, Held::No), "the menu reads it here");
+        assert!(says(friend, 40).is_some());
+        assert_eq!(says(None, 41), None, "gone with the domain");
+    }
+
+    /// A home whose last session ended soon after its script started opens with it held back, and so does one the player
+    /// asks for; started again, it runs. Closed as it should, the next one starts it at once.
+    #[test]
+    fn my_domain_opens_without_its_scripts_after_a_crash_or_when_asked() {
+        use crate::held::{Held, MARK};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(230, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let mut home = pe_world::preset::home::starter();
+        // The smallest script that runs: once the hold goes, it is built and started here, and the mark is there before.
+        let source = "#![no_std]
+pe_sdk::script!(components: [], systems: []);
+";
+        let archive = pe_api::builds::archive_of(source).expect("packs");
+        let source = pe_world::BlobRef::of(&archive);
+        home.blobs.insert(source.hash, archive);
+        home.scripts.scripts.push(pe_world::saved_scripts::SavedScript {
+            asset: [7; 32],
+            source,
+            local: false,
+            components: vec![pe_world::script::tag_desc(&pe_seams::Hash(source.hash))],
+            declared: vec![],
+            ran: None,
+        });
+        store.save(&home).expect("saves");
+        let mark = store.dir().join(MARK);
+        let open =
+            |how: &Start, ordinal| start(&spec, &kept(), how, &AtomicBool::new(false), ordinal).expect("the home");
+        let held =
+            |r: &Running| r.my_domain.as_ref().and_then(|d| d.scripts().cloned()).expect("its scripts").switch.held();
+        let close = |r: Running| drop(r.stop(&AtomicBool::new(false)));
+
+        let b = open(&Start::WithoutScripts, 1);
+        assert_eq!(held(&b), Held::Yes { after_crash: false, may_start: true });
+        assert!(!mark.exists(), "nothing runs");
+        close(b);
+        // What a crash leaves.
+        std::fs::write(&mark, "").expect("a mark");
+        let b = open(&Start::Open, 2);
+        assert_eq!(held(&b), Held::Yes { after_crash: true, may_start: true });
+        assert!(!mark.exists(), "said once");
+        let scripts = b.my_domain.as_ref().and_then(|d| d.scripts().cloned()).expect("its scripts");
+        // The first presses can come before the world takes changes.
+        assert!(until(LIVENESS, || {
+            scripts.switch.start();
+            held(&b) == Held::No
+        }));
+        // The build has as long as in the test above: other tests may be building too.
+        assert!(until(Duration::from_secs(120), || mark.exists()), "its scripts start now");
+        close(b);
+        assert!(!mark.exists(), "closed as it should");
+        let b = open(&Start::Open, 3);
+        assert_eq!(held(&b), Held::No, "the hold was for one opening");
+        close(b);
+        let _ = std::fs::remove_dir_all(store.dir());
     }
 
     /// (B8) My Domain keeps saving while it is only connected: B, present in its home, travels to A's domain; a move

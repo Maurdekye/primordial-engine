@@ -121,6 +121,12 @@ pub enum ROp {
         target: Obj,
         on: bool,
     },
+    /// Take a script and all its data out of the domain (api.md 7), alone in its change. Only a dry run leaves out
+    /// `if_version`.
+    RemoveScript {
+        script: [u8; 32],
+        if_version: Option<Version>,
+    },
 }
 
 /// A script named by an op: one this change commits first (`New(k)`, k its index among the change's new scripts,
@@ -853,6 +859,26 @@ pub fn resolve_tx(
                     c.count += 1;
                     c.push(i, ROp::Tag { script, target, on })?;
                 }
+            }
+            Op::RemoveScript { script, if_version } => {
+                if tx.ops.len() != 1 {
+                    return Err(refusal(
+                        RefusalCode::Invalid,
+                        i,
+                        "A script is removed in a change of its own; split it.",
+                    ));
+                }
+                if if_version.as_ref().is_some_and(|v| v.is_any()) {
+                    return Err(refusal(
+                        RefusalCode::Invalid,
+                        i,
+                        "Name the version of the script you read in if_version: a removal takes all its data, so \"any\" \
+                         isn't accepted.",
+                    ));
+                }
+                c.count += 1;
+                let script = script_id(i, &script.0)?;
+                c.push(i, ROp::RemoveScript { script, if_version: if_version.clone() })?;
             }
         }
     }

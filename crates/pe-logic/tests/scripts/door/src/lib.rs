@@ -82,10 +82,15 @@ pe_sdk::method! {
     }
 }
 
+pe_sdk::method! {
+    /// The step this method is told.
+    fn clock() -> u32, read: [], write: [] |ctx, _me| { ctx.frame() as u32 }
+}
+
 pe_sdk::system! {
     fn watch(stage: PrePhysics, read: [d: Door { angle }], write: [s: Seen]) |_ctx, me| {
         me.s.angle = me.d.angle;
     }
 }
 
-pe_sdk::script!(components: [Door, Lock, Seen, Knock, Transform], systems: [open, angle, grow, knock, watch]);
+pe_sdk::script!(components: [Door, Lock, Seen, Knock, Transform], systems: [open, angle, grow, knock, watch, clock]);

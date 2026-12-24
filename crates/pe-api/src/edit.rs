@@ -961,29 +961,23 @@ fn refused_next(op: u32, message: &str, next: &str) -> Unmapped {
     Unmapped::Refused(f)
 }
 
-/// The tag of `script`'s active version, which attach and detach write (world-model.md 7.9; ruling),
-/// or why there is none: a script this change commits, or a pending first version, isn't active yet; a voided first
-/// version has nothing to wait for.
-fn active_tag(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim::ComponentId, [u8; 32]), Unmapped> {
+/// The tag of `script`, which attach and detach write (world-model.md 7.9; ruling): its active version's or, while none
+/// runs, its idle entry's (logic.md 6.2c). Or why there is none: a voided first version has nothing to wait for.
+fn tag_of(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim::ComponentId, [u8; 32]), Unmapped> {
     let a = match script {
+        // One this change adds is attached by its own `code` op's tag; without that op it names nothing.
         Script::New(_) => {
             return Err(refused_at(
                 op,
-                RefusalCode::NotReady,
-                "Nothing was submitted. A new script can't be attached in the same change: commit it without `attach`, then attach it once its `mine` item says `activated`."
-                    .into(),
+                RefusalCode::Invalid,
+                "This change doesn't add that script before this.".into(),
             ));
         }
         Script::Existing(a) => a,
     };
-    let Some(m) = snap.modules().get(a) else {
+    let row = snap.modules().get(a).map(|m| (m.v(), &m.components));
+    let Some((v, components)) = row.or_else(|| snap.idle_scripts().get(a).map(|i| (i.v(), &i.components))) else {
         return Err(match snap.pending().get(a) {
-            Some(p) if p.void.is_none() => refused_at(
-                op,
-                RefusalCode::NotReady,
-                "Nothing was submitted. The script's first version isn't active yet: attach it once its `mine` item says `activated`."
-                    .into(),
-            ),
             Some(_) => refused_at(
                 op,
                 RefusalCode::Invalid,
@@ -992,24 +986,33 @@ fn active_tag(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim:
             None => refused_at(op, RefusalCode::NotFound, format!("There's no script {}.", asset_text(a))),
         });
     };
-    let tag = pe_world::script::script_component_id(&m.v(), pe_world::script::TAG_NAME, vec![])
-        .filter(|c| m.components.contains(c))
+    let tag = pe_world::script::script_component_id(&v, pe_world::script::TAG_NAME, vec![])
+        .filter(|c| components.contains(c))
         .ok_or_else(|| {
             Unmapped::Failed(ApiError::new(ErrorCode::Internal, "The script's tag isn't in its version."))
         })?;
     Ok((tag, *a))
 }
 
+/// Whether the world holds `a`'s data for some version: a running one, or an idle entry's.
+fn has_data(snap: &WorldSnapshot, a: &pe_world::script::AssetId) -> bool {
+    snap.modules().contains_key(a) || snap.idle_scripts().contains_key(a)
+}
+
 /// The refusals of a change's script ops that need no build, run before `apply` builds (a build can take up to the
-/// 15 s margin): an unknown script, a new one in a domain that has no room for it, or an attach or detach with no active
-/// version to tag.
-pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot) -> Result<(), Unmapped> {
+/// 15 s margin): any while the domain's scripts are held back, an unknown script, a new one in a domain that has no room for it, or an attach or detach with no
+/// version to tag, in the world or from a `code` op before it.
+pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot, by: pe_core::MemberKey) -> Result<(), Unmapped> {
+    // The script a `code` op of this change commits while the world holds no data of it: its own tag is the one to write.
+    let mut first: Option<Script> = None;
     for (i, op) in r.ops.iter().enumerate() {
         let at = r.op_of.get(i).copied().unwrap_or(i as u32);
         match op {
-            ROp::Code { script: Script::Existing(a), .. }
-                if !snap.modules().contains_key(a) && !snap.pending().contains_key(a) =>
-            {
+            ROp::Code { .. } if snap.scripts_held().is_some() => {
+                let admin = snap.perms(by).is_some_and(|p| p & pe_world::perm::ADMIN != 0);
+                return Err(Unmapped::Refused(Box::new(crate::outcome::scripts_held(Some(at), Some(admin)))));
+            }
+            ROp::Code { script: Script::Existing(a), .. } if !snap.knows_script(a) => {
                 return Err(refused_at(at, RefusalCode::NotFound, format!("There's no script {}.", asset_text(a))));
             }
             ROp::Code { script, .. } => {
@@ -1021,9 +1024,13 @@ pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot) -> Result<(), Unmapp
                     let limit = pe_world::script::MAX_SCRIPTS as u32;
                     return Err(Unmapped::Refused(Box::new(crate::outcome::too_many_scripts(Some(at), limit))));
                 }
+                if known.is_none_or(|a| !has_data(snap, a)) {
+                    first = Some(*script);
+                }
             }
+            ROp::Tag { script, on: true, .. } if first == Some(*script) => {}
             ROp::Tag { script, .. } => {
-                active_tag(snap, script, at)?;
+                tag_of(snap, script, at)?;
             }
             _ => {}
         }
@@ -1068,8 +1075,9 @@ pub fn to_world_built(
             .push(Precondition::ObjectVersion { id: (*id).into(), is: version(v).map_err(Unmapped::Refused)? });
     }
     let mut ops = Vec::with_capacity(r.ops.len());
-    // The script this change commits as a local one, with its version's tag (logic.md 7.5).
-    let mut local_tag: Option<(Script, pe_sim::ComponentId)> = None;
+    // The script this change commits, with its version's tag, when what the change attaches later carries that one: a
+    // local version is current at once (logic.md 7.5), and a first version's components take tags while it waits (6.2c).
+    let mut own_tag: Option<(Script, pe_sim::ComponentId)> = None;
     let mut op_of: Vec<u32> = Vec::with_capacity(r.ops.len());
     let mut prev = 0u32;
     let mut dirty = Dirty::default();
@@ -1597,7 +1605,7 @@ pub fn to_world_built(
                     Script::New(k) => (AssetTarget::New(*k), None),
                     Script::Existing(a) => {
                         let current = snap.modules().get(a).map(|m| m.version);
-                        if current.is_none() && !snap.pending().contains_key(a) {
+                        if !snap.knows_script(a) {
                             return Err(refused(
                                 prev,
                                 RefusalCode::NotFound,
@@ -1631,29 +1639,46 @@ pub fn to_world_built(
                 ops.push(Op::Register { components: b.components.clone(), modes: b.modes.clone() });
                 let v = pe_core::Hash(pe_world::BlobRef::of(&archive).hash);
                 let commit = Op::commit_script(target, base, archive.into(), b.toolchain, b.sdk, b.module, 0);
-                if b.local {
-                    local_tag = Some((*script, pe_world::script::tag_desc(&v).id()));
+                let first = !matches!(script, Script::Existing(a) if has_data(snap, a));
+                if b.local || first {
+                    own_tag = Some((*script, pe_world::script::tag_desc(&v).id()));
                 }
                 ops.push(if b.local { commit.as_local() } else { commit });
                 continue;
             }
+            ROp::RemoveScript { script, if_version } => {
+                if !snap.has_script(script) {
+                    let message = if snap.knows_script(script) {
+                        "This script was already removed from the domain.".into()
+                    } else {
+                        format!("There's no script {}.", asset_text(script))
+                    };
+                    return Err(refused(prev, RefusalCode::NotFound, message));
+                }
+                let base = match if_version {
+                    Some(v) => version(v).map_err(Unmapped::Refused)?,
+                    None => crate::removal::version_to_name(snap, script).ok_or_else(|| {
+                        Unmapped::Failed(ApiError::new(ErrorCode::Internal, "The script has no version."))
+                    })?,
+                };
+                Op::RemoveScript { script: *script, base }
+            }
             ROp::Tag { script, target: t, on } => {
-                // A local version is current from its own commit, so what this change attaches carries its tag. (A new
-                // script is attached by a later change, local or not: `precheck_scripts` refuses it before any build.)
-                if let Some((_, tag)) = local_tag.filter(|(s, _)| *on && s == script) {
+                if let Some((_, tag)) = own_tag.filter(|(s, _)| *on && s == script) {
                     ops.push(Op::SetRow { id: target(*t), row: Row { component: tag, instance: 0, bytes: vec![] } });
                     continue;
                 }
-                // Its re-key has already moved the old tag's rows, so a detach here would find none to remove.
-                if local_tag.is_some_and(|(s, _)| s == *script) {
+                // A local version's re-key has already moved the old tag's rows, so a detach here would find none to
+                // remove, and a script's first version is on nothing yet.
+                if own_tag.is_some_and(|(s, _)| s == *script) {
                     return Err(refused_next(
                         prev,
-                        "The `code` op before this makes the script's new, local version current at once, so this \
-                         detach would remove nothing.",
+                        "The `code` op before this gives the script a version that is on no object yet, so this detach \
+                         would remove nothing.",
                         "Put the detach before the `code` op, or in a change of its own.",
                     ));
                 }
-                let (tag, a) = active_tag(snap, script, prev)?;
+                let (tag, a) = tag_of(snap, script, prev)?;
                 if *on {
                     Op::SetRow { id: target(*t), row: Row { component: tag, instance: 0, bytes: vec![] } }
                 } else {

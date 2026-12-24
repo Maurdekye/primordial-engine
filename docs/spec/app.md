@@ -2142,6 +2142,11 @@ list. References to the Sessions page below refer to this atlas.
 - New session keeps its existing restart meaning. A player visiting a domain can Leave this domain. Cancel and
   recovery controls stay available when browsing another pane.
 - **Access** holds the current domain's join, network, browsing and privacy controls when available.
+- **Scripts** (`crate::scripts_page`, `crate::script_list`) lists the current domain's scripts, those that aren't
+  running first, each with why; the one that changed last says so. While they are held back (logic.md 6.2c), "Start the
+  scripts" is on top. Each has a page of its own with Try again, for one that has no running version, and Remove, which
+  asks first and says what goes with it. "Keep it" stands where Remove was. If what goes has changed by the time of the
+  press, nothing is removed and it asks again.
 - **Find** keeps the address field and the discovery lists below.
 - **Long lists** scroll through a six-row window. Find, Access and Kin also offer Previous and Next
   on overflow. The address field and status lines stay outside the scrolling rows. Scrolling Find releases

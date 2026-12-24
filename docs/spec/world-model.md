@@ -968,7 +968,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     shape's, a body's or a sound's kind, a generator's number) is only ever added at the end, and a check on a saved
     field's value is only ever loosened (a tighter one would refuse an old home whole). **A component stays readable when
     its feature is dropped,** and its id is never given to anything else. A component no save holds may still
-    change: `BodyState`, `Hand`, `Player` and the settings rows `Limits`, `Access` and `Invited` live only as long as a
+    change: `BodyState`, `Hand`, `Player` and the settings rows `Limits`, `Access`, `Invited` and `ScriptsHeld` live only as long as a
     session, whose members run one build. They are frozen too once whole worlds are saved. `Node` is pe-sim's own and
     content leaves it out (2.5).
   - **A commit that lets saves hold a new numbered value, a wider range or a new encoding raises the content format
@@ -2189,6 +2189,7 @@ pub enum Op {
     Register { components: Vec<ComponentDesc> },             // with a script commit (WS-logic)
     CommitScript { script: ScriptId, source: SimBlobRef, toolchain: Hash, sdk: Hash, author_module: Hash,
                    activate_at: Frame, base: Option<Version> },   // WS-logic's commit; no module bytes (5.4)
+    RemoveScript { script: ScriptId, base: Version },         // a script and all its data (7.9a)
 }
 pub enum Target { Existing(ObjectId), New(u32), Root }
 pub enum Actor {
@@ -2564,7 +2565,8 @@ pub enum Outcome {
   created, and an `Undelete` of what it deleted (within the tombstone window; 7.5).
   WorldApi's one-step revert submits it as a new transaction, with `Version` preconditions on the versions this one
   set, so a revert after someone else's edit is refused as stale rather than undoing their work.
-- `Note` includes `Orphaned { deleted_by }`, `AlreadyDeleted { by }` and `NoEffect { op }` (7.6).
+- `Note` includes `Orphaned { deleted_by }`, `AlreadyDeleted { by }` and `NoEffect { op }` (7.6), and `ScriptRemoved`
+  (7.9a).
 
 Outcomes are a function of the state and the entry, so every machine computes the same ones, and a replay gives them
 again. They are not themselves hashed: the state they produce is.
@@ -2698,15 +2700,15 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   components, the tag included, under the commit's asset. Each id must equal `script_component_id(V, ..)` and none
   may be below 2^32 (`Invalid` otherwise). An id already registered with the same description and asset is a
   no-op; with another description or asset, the transaction is refused (a collision). The registry is a world
-  table (5.4), rolled back like the rest; registered ids are never removed in M1.
+  table (5.4), rolled back like the rest; registered ids are never removed. One whose script was removed (7.9a) may be
+  registered again by any asset, with the same description, and is that asset's from then on.
 - **`CommitScript { script, base, source, archive, toolchain, sdk, author_module, activate_at, local }`** needs `EDIT`.
   - **`script` is an `AssetTarget`** (@coordinator-opus, after @fable-reviewer):
-    `Existing(id)`, an asset the world knows (a current row, an idle entry or a pending record, a voided first version's
-    included, so its author can re-commit it), or `New(k)`, a new asset whose id the world derives from the creating entry,
+    `Existing(id)`, an asset the world knows (a current row, an idle entry, a pending record, a voided first version's
+    included, so its author can re-commit it, or a removed script, 7.9a), or `New(k)`, a new asset whose id the world derives from the creating entry,
     `script::asset_created(line, author, chain, seq, k) = Hash("pe.asset", line ‖ author ‖ chain ‖ seq u64 ‖ k u32)`,
     from the same coordinates as `ObjectId::created` under its own domain tag, so an asset id never equals an object
-    id. No op names a new asset's id, so a modified client can neither squat on another's pending id nor reuse a
-    destroyed one; `Existing` with an id the world doesn't know is refused `Invalid`. The id is known before the
+    id. No op names a new asset's id, so a modified client can't squat on another's pending id; `Existing` with an id the world doesn't know is refused `Invalid`. The id is known before the
     entry is signed: the client computes it with `script::asset_created` from the coordinates it is about to sign.
     `k` is free, as for objects' `New(k)`. A re-sent entry gets a new seq, so a new id, its dependents rewritten by
     `k` (api.md 9.4). The asset design's shared entries derive from the creating entry's id instead
@@ -2736,7 +2738,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     version as `current` and its entry as `winner`: the loser rebases (R7).
   - **V is the source archive's hash** (`source.hash`). A commit whose V any other asset has ever had is refused as
     `Invalid` ("same version as asset X"), since the two would share every id, tag included (ruled item 2 and: any V it ever had; to revisit with logic on objects, where a copy is a
-    reference). The check is exact and costs no history: V's tag id is registered, under another asset.
+    reference). The check is exact and costs no history: V's tag id is registered, under another asset. A removed
+    script's versions don't count (7.9a).
   - **V equal to the base's V** (a toolchain or SDK change only) re-keys nothing and moves no row version: the op
     only rewrites the modules row (L4).
   - **A local script's commit** (logic.md 7.5; op tag 17, the same body as a shared one's 9; `CommitScript::local`)
@@ -2847,6 +2850,58 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     objects, more }` (S2 v1.6): the first 16 blocking objects in id order, and how many more. At activation a block
     voids the commit instead (`RekeyBlockedAtActivation`, logic.md 6.2a), since no entry is there to refuse; the
     void names the objects the same way (`FrameEnd`'s `Blocked`, built by the same helper).
+
+### 7.9a Removing a script
+
+[V pe-world `tests/script.rs`, `removing_a_script_takes_all_of_it...` and the tests after it; `src/removal.rs`]
+
+`RemoveScript { script, base }` (op tag 19, then the asset id and a version) takes a script out of the world. It is the
+only op of its transaction and applies in the entry itself, on every machine alike: nothing has to be built, so nobody
+votes.
+
+- **Who may.** Whoever may change the script, so `EDIT`, except where it would erase data on an object someone else
+  protects (7.8), or remove such an object. Then only an admin may. The refusal is `RekeyBlocked`, naming the objects as a
+  commit's does. Data that is all zeros is no loss, as in a re-key, but an object that goes is one whatever its data
+  was. A hold doesn't stand in the way: the object stays in the hand.
+- **`base`** is a version of the script that its author saw: the one that runs, the idle entry's, or one that waits.
+  Anything else is `Stale`, and so is a second removal.
+- **What goes:** the rows of every component type the script ever registered, its tags among them, on live and deleted
+  objects; the per-player modes and values of those types (logic.md 7.4); the cycle pins on them, and those on the
+  script's own systems (3.5 there); its current row or idle entry; and its pending commit, which `end_frame` reports
+  as voided, `Removed`, so its author hears of it. That kind is never in a pending row.
+- **What stays:** the objects, as they are otherwise, since the world records which objects carry a script's mark, not
+  which it made. The objects it touched take the entry as their version, as in a re-key.
+- **An object left with nothing goes too:** one that had data of the script and now has no row but the size every object
+  has, and no child that stays. This is judged from the innermost out, so an empty holder of only such objects goes with
+  them if it had the script's data itself. One that somebody only marked by hand stays. These objects leave no tombstone: nothing is left
+  to bring back, and a record for each could take the tombstones' table past its limit (6.6), which would keep a script
+  with very many of them in the world for good.
+- **No limit on what it touches,** for the same reason. A new version may move 32,768 rows at most.
+- **Its component types stay registered,** so a rollback or a joiner knows every type it can meet. They take no rows any
+  more (`Stale`), and any script may register them again.
+- **It can come back** under its own id: a commit may name a removed script as `Existing`, with no base. Other scripts name
+  it by that id, so they find it again. It starts as a new script does, with no data and a new age. If another script has
+  registered all its types in the meantime, one with the same source, the world no longer knows the removed one, and its
+  source can only be added as a new script.
+- **What it took is in the outcome,** as the note `ScriptRemoved`: the objects that went, the components of the script the
+  others lost, and the version each object it touched had just before. The entry names only the script, so whoever tells of
+  changes takes them from there (api.md 5.4).
+- **Scripts that use it.** One that names its components doesn't run while it is gone, on any machine, and runs again once it
+  is back. A call of one of its methods gives `NoMethod` (logic.md 3.8), and the caller goes on.
+- **A rollback undoes it,** as all of this is world state. It has no inverse yet, as a commit has none.
+- **A merge** (divergence.md 9.3) judges it like any entry: a removal and a new version made on two sides name the same
+  base, so the later one in the agreed order is refused.
+- `World::removal(script, who)` says what a removal would do, without doing it: the objects that lose data, those that lose only
+  the mark, those that go, and those that are protected from `who`.
+
+### 7.9b Holding a domain's scripts back
+
+[V pe-world `tests/script.rs`, `a_domain_opened_without_its_scripts_takes_none_until_an_admin_starts_them`]
+
+While the object that carries `Access` has a `ScriptsHeld` row (component 34, registered only then), every `CommitScript`
+is refused with the reason `ScriptsHeld`, a local one and an admin's too. World logic puts the row there at genesis, for a
+home opened without its scripts (logic.md 6.2c). An edit can only take it away, and only an admin's; that starts the
+scripts. A script can be removed meanwhile (7.9a). No save holds the row.
 
 ## 8. Inputs: hands, pushes and grabs
 

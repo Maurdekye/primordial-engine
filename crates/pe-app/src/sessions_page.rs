@@ -38,6 +38,7 @@ use pe_seams::MemberKey;
 use pe_world::components::Reach;
 
 use crate::browse::{Listing, Row as Domain};
+use crate::held::Held;
 use crate::shipped::Shipped;
 
 /// The page's first id.
@@ -62,12 +63,14 @@ const BROWSE_TYPED: u32 = BASE + 16;
 const LIST: u32 = BASE + 21;
 pub(crate) const FIND: u32 = BASE + 23;
 pub(crate) const ACCESS: u32 = BASE + 24;
+/// The domain's scripts ([`crate::scripts_page`]).
+pub(crate) const SCRIPTS: u32 = BASE + 29;
 
 const PREVIOUS: u32 = BASE + 25;
 const NEXT: u32 = BASE + 26;
 
 pub(crate) fn navigation(id: u32) -> bool {
-    matches!(id, LIST | FIND | ACCESS | PREVIOUS | NEXT | SAVED_HOME) || (SELECT..OPEN).contains(&id)
+    matches!(id, LIST | FIND | ACCESS | SCRIPTS | PREVIOUS | NEXT | SAVED_HOME) || (SELECT..OPEN).contains(&id)
 }
 
 const FAV_JOIN: u32 = BASE + SLOTS;
@@ -94,9 +97,12 @@ const REC_INVITE: u32 = BASE + 16 * SLOTS;
 const SELECT: u32 = BASE + 17 * SLOTS;
 const SAVED_HOME: u32 = BASE + 27;
 const ENTER_HOME: u32 = BASE + 28;
+/// Open or reopen the home without its scripts, and start the present domain's (crate::held).
+const NO_SCRIPTS: u32 = BASE + 30;
+const START_SCRIPTS: u32 = BASE + 31;
 const OPEN: u32 = SELECT + SLOTS;
 const LAST: u32 = OPEN + Shipped::ALL.len() as u32;
-const _: () = assert!(LAST < crate::people_page::BASE);
+const _: () = assert!(LAST < crate::scripts_page::BASE);
 /// (Q6) What the Browsable switch does, under it (the coordinator's words for the user's 12-16 ruling).
 pub const BROWSABLE_SAYS: &str = "Lets players who could join copy unprotected objects without joining.";
 /// What the Browsable switch says in the home, which is the player's inventory (the coordinator, after
@@ -193,12 +199,16 @@ pub struct Ctx<'a> {
     pub here_line: Option<[u8; 32]>,
     /// How far the present domain's tower game is, on the machine that opened it (crate::session::View::install).
     pub install: Option<crate::tower::Install>,
+    /// Whether the present domain has its scripts held back.
+    pub held: Held,
     /// (Q6) Whether this machine answers browse requests (crate::serve::answers), and the newest copies taken from it
     /// with how many lines its log holds.
     pub answers: bool,
     pub served: (Vec<crate::serve::Served>, usize),
     /// (The Private item) This domain's invited keys, as last read (shown "Player 1a2b": names aren't unique).
     pub invited: Vec<MemberKey>,
+    /// This domain's scripts as [`crate::scripts_page`] shows them, where there is one that takes edits.
+    pub scripts: Option<ListSpec>,
 }
 
 /// (Q10) A domain's row figure: "4 s behind" (@fable-reviewer's text, ruled by @coordinator-opus), before the row's
@@ -225,6 +235,10 @@ pub enum Action {
     Enter(u32),
     /// Reopen the saved home using the same route as Inventory.
     EnterHome,
+    /// Open the home, or reopen it, with its scripts held back.
+    WithoutScripts,
+    /// Start the present domain's scripts, which are held back (an admin's edit).
+    StartScripts,
     /// Leave this domain for a world that comes with the game.
     Open(Shipped),
     /// (E2) Call off the Enter that waits for its domain.
@@ -501,6 +515,11 @@ impl SessionsPage {
         self.pager.scroll(at);
     }
 
+    /// Whether the domain's scripts are what it shows.
+    pub(crate) fn shows_scripts(&self) -> bool {
+        self.pane == SCRIPTS
+    }
+
     pub fn reset_pane(&mut self) {
         self.pane = LIST;
         self.pager = Default::default();
@@ -523,7 +542,8 @@ impl SessionsPage {
                 .filter(|w| Some(*w) != ctx.shipped)
                 .map(|w| SELECT + self.slot("shipped", w.key())),
         );
-        if self.pane != FIND && self.pane != ACCESS && !keys.contains(&self.pane) {
+        let scripts = self.pane == SCRIPTS && ctx.scripts.is_some();
+        if self.pane != FIND && self.pane != ACCESS && !scripts && !keys.contains(&self.pane) {
             self.reset_pane();
         }
         let tab = |id, label: &str| Button { id, label: label.into(), enabled: id != self.pane };
@@ -538,7 +558,12 @@ impl SessionsPage {
         if ctx.access.is_some() || self.pane == ACCESS {
             self.directory.push(tab(ACCESS, "Access"));
         }
-        if self.pane != FIND {
+        if ctx.scripts.is_some() {
+            self.directory.push(tab(SCRIPTS, "Scripts"));
+        }
+        if let Some(s) = ctx.scripts.clone().filter(|_| scripts) {
+            spec = s;
+        } else if self.pane != FIND {
             spec.field = None;
             if self.pane == ACCESS {
                 spec.sections = vec![access];
@@ -735,8 +760,19 @@ impl SessionsPage {
         let inventory =
             Button { id: crate::menu::Section::MyDomain.node(), label: "Inventory".into(), enabled: !ctx.busy };
         let home_connected = ctx.connected.iter().any(|d| d.home);
+        let asked = self.confirm.is_some_and(|(id, until)| id == NO_SCRIPTS && now <= until);
+        let without = match (asked, ctx.home) {
+            (true, _) => "Press again to reopen",
+            (_, true) => "Reopen without scripts",
+            _ => "Open without scripts",
+        };
+        let without = Button { id: NO_SCRIPTS, label: without.into(), enabled: !ctx.busy && !ctx.in_safe };
+        if let Held::Yes { may_start, .. } = ctx.held {
+            let enabled = may_start && !ctx.busy;
+            actions.insert(0, Button { id: START_SCRIPTS, label: "Start the scripts".into(), enabled });
+        }
         if ctx.home {
-            actions.push(inventory.clone());
+            actions.extend([inventory.clone(), without.clone()]);
         }
         let mut starters = self.shipped_rows(ctx);
         if let Some(current) = ctx.shipped {
@@ -757,6 +793,13 @@ impl SessionsPage {
             } else if ctx.shipped == Some(Shipped::TowerGame)
                 && let Some(line) = ctx.install.as_ref().and_then(crate::tower::Install::line)
             {
+                with_behind(ctx.behind_s, format!("Here / {line}"))
+            } else if let Held::Yes { may_start, .. } = ctx.held {
+                let line = match (ctx.home, may_start) {
+                    (true, _) => "Scripts aren't running in this visit",
+                    (_, true) => "Scripts aren't running here right now",
+                    _ => "Scripts aren't running here right now, and only an admin can start them",
+                };
                 with_behind(ctx.behind_s, format!("Here / {line}"))
             } else {
                 with_behind(ctx.behind_s, "Here".into())
@@ -787,9 +830,9 @@ impl SessionsPage {
             .map(|c| (self.slot("con", &c.id.to_string()), c.clone()))
             .collect();
         if !self.connected.is_empty() {
-            let rows = self.connected.iter().map(|&(i, ref c)| {
+            let rows = self.connected.iter().flat_map(|&(i, ref c)| {
                 let asked = self.confirm.is_some_and(|(id, until)| id == DISCONNECT + i && now <= until);
-                Row {
+                let row = Row {
                     text: if c.home { "My Domain".into() } else { c.label.clone() },
                     detail: if c.ready && c.entering {
                         with_behind(c.behind_s, "It's catching up: you'll enter it soon".into())
@@ -816,7 +859,10 @@ impl SessionsPage {
                         }
                         buttons
                     },
-                }
+                };
+                // A row holds three buttons.
+                let more = c.home.then(|| Row { buttons: vec![without.clone()], ..Default::default() });
+                std::iter::once(row).chain(more)
             });
             domains.extend(rows);
         }
@@ -833,6 +879,7 @@ impl SessionsPage {
                         enabled: self.can_enter_home,
                     },
                     inventory,
+                    without,
                 ],
                 ..Default::default()
             });
@@ -990,6 +1037,15 @@ impl SessionsPage {
         };
         match id {
             ENTER_HOME if self.pane == SAVED_HOME && self.can_enter_home => Some(Action::EnterHome),
+            NO_SCRIPTS if asked => Some(Action::WithoutScripts),
+            NO_SCRIPTS => {
+                self.confirm = Some((id, now_unix + 10));
+                self.message = Some(
+                    "Everything is there, but no script runs. For taking out a script that breaks your domain.".into(),
+                );
+                None
+            }
+            START_SCRIPTS => Some(Action::StartScripts),
             i if navigation(i) => {
                 if matches!(i, PREVIOUS | NEXT) {
                     self.pager.turn(i == NEXT);
@@ -1291,9 +1347,66 @@ mod tests {
             here_line: None,
             shipped: None,
             install: None,
+            held: Held::No,
             answers: true,
+            scripts: None,
             served: (Vec::new(), 0),
             invited: Vec::new(),
+        }
+    }
+
+    /// A home opens without its scripts from any domain, at the second press; where they are held back the row says so, and
+    /// an admin starts them.
+    #[test]
+    fn the_home_opens_without_its_scripts_and_an_admin_starts_them() {
+        let l = Listing::default();
+        let find = |p: &mut SessionsPage, c: &Ctx, id| {
+            let rows = p.catalogue(c).domains.rows;
+            rows.into_iter().find_map(|r| r.buttons.iter().find(|b| b.id == id).cloned().map(|b| (b.label, b.enabled)))
+        };
+        let away = ctx(&l);
+        let mut p = SessionsPage::default();
+        assert_eq!(find(&mut p, &away, NO_SCRIPTS), Some(("Open without scripts".into(), true)));
+        assert_eq!(p.press(NO_SCRIPTS, 1_000), None);
+        assert!(p.message.as_ref().is_some_and(|m| m.contains("no script runs")), "{:?}", p.message);
+        assert_eq!(find(&mut p, &away, NO_SCRIPTS), Some(("Press again to reopen".into(), true)));
+        assert_eq!(p.press(NO_SCRIPTS, 1_011), None, "too late");
+        assert_eq!(p.press(NO_SCRIPTS, 1_012), Some(Action::WithoutScripts));
+        assert_eq!(find(&mut p, &away, START_SCRIPTS), None, "they run");
+
+        let held = |may_start| Held::Yes { after_crash: false, may_start };
+        let home = Ctx { home: true, held: held(true), ..ctx(&l) };
+        assert_eq!(find(&mut p, &home, NO_SCRIPTS), Some(("Reopen without scripts".into(), true)));
+        assert_eq!(find(&mut p, &home, START_SCRIPTS), Some(("Start the scripts".into(), true)));
+        assert_eq!(p.catalogue(&home).domains.rows[0].detail, "Here / Scripts aren't running in this visit");
+        assert_eq!(p.press(START_SCRIPTS, 1_020), Some(Action::StartScripts));
+        let guest = Ctx { held: held(false), ..ctx(&l) };
+        assert_eq!(find(&mut p, &guest, START_SCRIPTS), Some(("Start the scripts".into(), false)));
+        assert!(p.catalogue(&guest).domains.rows[0].detail.contains("only an admin can start them"));
+        let safe = Ctx { in_safe: true, ..ctx(&l) };
+        assert!(!find(&mut p, &safe, NO_SCRIPTS).unwrap().1, "safe mode runs none anyway");
+    }
+
+    /// The Scripts tab opens the domain's scripts, beside the buttons that hold them back and start them. Every button and
+    /// tab on the page has an id of its own.
+    /// Red: with one id for the tab and "Reopen without scripts", the tab's second press reopens the home.
+    #[test]
+    fn the_scripts_tab_opens_the_scripts() {
+        let l = Listing::default();
+        let scripts = Some(SessionsPage::default().spec(&ctx(&l)));
+        let home = Ctx { home: true, held: Held::Yes { after_crash: false, may_start: true }, scripts, ..ctx(&l) };
+        let mut p = SessionsPage::default();
+        let shown = p.visible(&home);
+        let buttons = shown.sections.iter().flat_map(|s| &s.rows).flat_map(|r| &r.buttons);
+        let mut ids: Vec<u32> = buttons.chain(&p.directory).map(|b| b.id).collect();
+        assert!([SCRIPTS, NO_SCRIPTS, START_SCRIPTS].iter().all(|i| ids.contains(i)), "{ids:x?}");
+        let all = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), all, "two with one id");
+        for now in [1_000, 1_001] {
+            assert_eq!(p.press(SCRIPTS, now), None);
+            assert!(p.shows_scripts());
         }
     }
 

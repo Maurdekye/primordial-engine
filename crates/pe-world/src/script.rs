@@ -321,6 +321,9 @@ pub enum VoidKind {
     /// Its quorum became unreachable ([`PendingCommit::quorum_unreachable`], logic.md 6.2a item 4), for example
     /// after a leave: voided at that frame's end rather than at `D` (@fable-reviewer via @coordinator-opus).
     QuorumUnreachable = 5,
+    /// Its script was removed while it waited (world-model.md 7.9a). Only a report: the record goes with the script, so no
+    /// pending row says it.
+    Removed = 6,
 }
 
 impl VoidKind {
@@ -883,6 +886,12 @@ impl World {
         &self.modules
     }
 
+    /// Whether the world has a script with a version, or had one earlier in this frame that an entry removed since. What
+    /// a script did in a frame, or its removal, can touch any object.
+    pub fn scripted(&self) -> bool {
+        self.script_left || !self.modules.is_empty()
+    }
+
     /// The rows of the scripts every machine runs. Whatever decides something shared (what the step runs, which module a
     /// machine must hold before it signs a frame, what a joiner builds first) reads these, never a local script's
     /// (logic.md 7.5).
@@ -999,8 +1008,8 @@ impl World {
     }
 
     /// Registers `components` for asset `asset` at version `v` (7.9's `Register`): every id derived from `v`, none
-    /// in engine space, exactly one tag; the same description and asset again is a no-op, anything else under a
-    /// registered id is a collision. `Invalid` otherwise, with nothing changed.
+    /// in engine space, exactly one tag; the same description and asset again is a no-op, one whose script was removed
+    /// goes to this asset, and anything else under a registered id is a collision. `Invalid` otherwise, with nothing changed.
     pub(crate) fn register_script(
         &mut self,
         asset: &AssetId,
@@ -1021,7 +1030,8 @@ impl World {
                 return Err(invalid());
             }
             match (self.script_ids.get(&d.id()), self.store.registry().get(d.id())) {
-                (Some(a), Some(have)) if a == asset && have == d => {}
+                // A removed script's type may be claimed again (7.9a): the same source brings the same types.
+                (Some(a), Some(have)) if have == d && (a == asset || !self.listed(a)) => {}
                 (None, None) => {}
                 _ => return Err(invalid()),
             }
@@ -1266,7 +1276,7 @@ impl World {
 
     /// The owner whose protection (7.8) covered a deleted object: its tombstone's own `Protection` row, else its
     /// nearest ancestor's, live or tombstoned.
-    fn stone_protected_by(&self, obj: ObjectId) -> Option<MemberKey> {
+    pub(crate) fn stone_protected_by(&self, obj: ObjectId) -> Option<MemberKey> {
         let mut at = obj;
         for _ in 0..=crate::world::DEPTH_LIMIT_MAX {
             let Some(stone) = self.tombstone(at) else { return self.protected_by(at) };

@@ -583,6 +583,7 @@ fn plain_reason(r: &Reason) -> Option<&'static str> {
         Reason::TooLarge { .. } => "too many new things at once",
         Reason::TooManyShapes { .. } => "the world can't hold more things",
         Reason::TooManyScripts { .. } => "the domain can't hold more scripts",
+        Reason::ScriptsHeld => "scripts are switched off in this domain for now",
         Reason::NotYourHand => "that isn't your hand",
         _ => return None,
     })

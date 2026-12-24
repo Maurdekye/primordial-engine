@@ -250,6 +250,12 @@ pub struct World {
     /// Where the bodies a hand can close on are ([`crate::near`]), shared by every copy of this world. Not state: it
     /// follows whichever copy asks.
     pub(crate) near: crate::near::Near,
+    /// The commits still waiting that this frame's removals took with their scripts (7.9a), for the same report. Not
+    /// state either.
+    pub(crate) removed_commits: Vec<crate::apply::Voided>,
+    /// Whether an entry of this frame removed a script (7.9a), for [`World::scripted`]. Not state either: a frame's end
+    /// clears it.
+    pub(crate) script_left: bool,
 }
 
 /// The member list a script reads (logic.md 7.5), each part in key order.
@@ -312,6 +318,8 @@ impl World {
             members_before: None,
             local_commits: Vec::new(),
             near: crate::near::Near::default(),
+            removed_commits: Vec::new(),
+            script_left: false,
         }
     }
 

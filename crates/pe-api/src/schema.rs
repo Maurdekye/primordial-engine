@@ -41,11 +41,14 @@ pub fn version(snap: &WorldSnapshot) -> String {
             }
         }
     }
-    for (a, m) in snap.modules() {
-        for b in a.iter().chain(&m.version.entry.0.0) {
+    // The kind and the source tell a script that a saved domain brought from the version that later starts it.
+    let running = snap.modules().iter().map(|(a, m)| (a, m.version, m.v(), 0));
+    for (a, version, v, kind) in running.chain(snap.idle_scripts().iter().map(|(a, i)| (a, i.version, i.v(), 1))) {
+        for b in a.iter().chain(&version.entry.0.0).chain(&v.0) {
             h.write_u64(u64::from(*b));
         }
-        h.write_u64(u64::from(m.version.op));
+        h.write_u64(u64::from(version.op));
+        h.write_u64(kind);
     }
     for (id, name) in templates(snap) {
         h.write_u64(id.to_u128() as u64);

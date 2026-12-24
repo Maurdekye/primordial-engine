@@ -332,6 +332,43 @@ fn a_rollback_replays_the_scripts_to_the_same_roots_and_carries_each_effect_once
     assert!(r.view().retracted.is_empty());
 }
 
+/// A script's removal (world-model.md 7.9a) that arrives late steps the replica back: the script did nothing from its frame
+/// on, so the pings since are taken back, and the roots are those of a machine that had it in time. The script brought
+/// back a second later under its own id runs again, on the object that is marked again.
+#[test]
+fn a_late_removal_of_a_script_reaches_the_roots_of_one_in_time() {
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let base = scripted().modules()[&asset()].version;
+    let removed = edit(&mut b, 12, vec![Op::RemoveScript { script: asset(), base }]);
+    let mut t = tx(vec![
+        Op::Register { components: vec![tag_desc(&v1())], modes: vec![] },
+        Op::commit_script(AssetTarget::Existing(asset()), None, archive(), Hash([1; 32]), Hash([2; 32]), MODULE, 40),
+    ]);
+    t.ops.extend(tag_ball());
+    let back = b.next(Class::Edit, Frame(40), Bytes::from(t.encode()));
+
+    let mut all = Source::default();
+    all.add(removed.clone());
+    all.add(back.clone());
+    let mut a = replica_of(scripted()).with_runner(mover());
+    a.advance(Frame(60), &mut all);
+    for e in [&removed, &back] {
+        applied(&a.outcome(&e.id()).expect("stepped").1);
+    }
+    assert!((ball_x(&a) - 0.30).abs() < 1e-4, "frames 1 to 11, then 41 to 59: {}", ball_x(&a));
+
+    let mut s = Source::default();
+    let mut r = replica_of(scripted()).with_runner(mover());
+    r.advance(Frame(30), &mut s);
+    s.add(removed);
+    r.advance(Frame(35), &mut s);
+    assert_eq!(r.view().retracted, (12..30).map(ping).collect::<Vec<_>>());
+    s.add(back);
+    r.advance(Frame(60), &mut s);
+    assert_eq!(roots(&mut r, 60), roots(&mut a, 60));
+    assert_eq!((r.faults(), a.faults(), r.script_counts().missing), (0, 0, 0));
+}
+
 /// A replay that no longer emits an event retracts it: a late delete of the ball at frame 20 takes back the pings the
 /// view carried for frames 20 to 29.
 #[test]
@@ -938,7 +975,7 @@ fn a_final_cut_under_the_author_s_first_prediction_keeps_the_held_state() {
 
 /// A's replica predicts A's own commit at 5: the mover runs from frame 6, and A holds its votes from 6. B's
 /// attestation at 12 ends the prediction: the replica steps again from 5 under the rule, in the same advance. The
-/// commit activates at 12's end, the tag at 6 is refused, and the mover runs from 13 once the tag at 13 is on the ball.
+/// commit activates at 12's end, and the mover runs from 13 on the ball, which has had the tag since 6.
 /// The roots are those of a replica that never predicted, and the holds are gone.
 #[test]
 fn the_author_predicts_its_commit_and_steps_again_from_c_when_it_is_decided() {
@@ -979,8 +1016,8 @@ fn the_author_predicts_its_commit_and_steps_again_from_c_when_it_is_decided() {
 /// leak: a final frame of 6, the preview's first frame, told it final) nor the tag at 6, which the preview applied, is
 /// settled. B's attestation at 12 ends the prediction (the final frame moves up to h, 10, never back),
 /// A steps again under the rule, and with h at 20
-/// A's settled frame and every entry's outcome are a non-author replica's (the tag at 6 now refused). Red: records
-/// settling at h under the prediction (final frame 10, the preview's tag settled as applied).
+/// A's settled frame, every entry's outcome and the script's first frame are a non-author replica's. Red: records
+/// settling at h under the prediction (final frame 10, the preview's activation settled).
 #[test]
 fn under_my_own_prediction_records_settle_below_it_then_as_a_non_author_s() {
     let attest =
@@ -1015,10 +1052,10 @@ fn under_my_own_prediction_records_settle_below_it_then_as_a_non_author_s() {
     for e in s.entries.values().flatten() {
         assert_eq!(author.outcome(&e.id()), plain.outcome(&e.id()), "the outcome of the entry at {:?}", e.entry.stamp);
     }
-    assert!(
-        !matches!(author.outcome(&tag6), Some((_, Outcome::Applied { .. }))),
-        "the tag at 6 is refused under the rule"
-    );
+    // A first version's tag goes on while the version waits (logic.md 6.2c), so the tag at 6 stands under the rule too;
+    // what the preview had wrong is when the script began.
+    assert!(matches!(author.outcome(&tag6), Some((Frame(6), Outcome::Applied { .. }))));
+    assert_eq!(author.world().world().modules()[&asset()].activate_at, Frame(13));
     assert_eq!((author.faults(), plain.faults()), (0, 0));
 }
 
@@ -1698,6 +1735,7 @@ mod lamp {
             let guard: pe_world::script::StageGuard = Arc::new(|_| false);
             let check: pe_world::script::StageCheck = Arc::new(|_, _, _| Ok(()));
             let world = StageWorld {
+                steps_before: 0,
                 frame: Frame(0),
                 line: fx.line,
                 rate_hz: 60,
@@ -2136,6 +2174,7 @@ mod lamp {
             store.insert_raw(tag_desc(&v()).id(), oid(SLY), &[]).expect("its tag");
             let members = w.member_list();
             let world = StageWorld {
+                steps_before: 0,
                 frame: Frame(1),
                 line: fx.line,
                 rate_hz: 60,
@@ -2287,6 +2326,7 @@ mod lamp {
             let no_pins = std::sync::Arc::<pe_world::cycle_pins::Pins>::default();
             let nobody = pe_world::MemberList::default();
             let world = |frame| StageWorld {
+                steps_before: 0,
                 frame: Frame(frame),
                 line: fx.line,
                 rate_hz: 60,
@@ -2396,6 +2436,7 @@ mod lamp {
             let guard: pe_world::script::StageGuard = Arc::new(|_| false);
             let check: pe_world::script::StageCheck = Arc::new(|_, _, _| Ok(()));
             let world = StageWorld {
+                steps_before: 0,
                 frame: Frame(0),
                 line: fx.line,
                 rate_hz: 60,
@@ -2523,6 +2564,7 @@ mod lamp {
             let guard: pe_world::script::StageGuard = Arc::new(|_| false);
             let check: pe_world::script::StageCheck = Arc::new(|_, _, _| Ok(()));
             let world = StageWorld {
+                steps_before: 0,
                 frame: Frame(0),
                 line: fx.line,
                 rate_hz: 60,
@@ -2587,6 +2629,7 @@ mod lamp {
             let guard: pe_world::script::StageGuard = Arc::new(|_| false);
             let check: pe_world::script::StageCheck = Arc::new(|_, _, _| Ok(()));
             let world = StageWorld {
+                steps_before: 0,
                 frame: Frame(0),
                 line: LineId::origin(),
                 rate_hz: 60,
@@ -4095,6 +4138,16 @@ fn late_module(
     arrive: u64,
     to: u64,
 ) -> LateModule {
+    late_module_with(runner, arrive, to, &[])
+}
+
+/// [`late_module`] with `entries` in the log.
+fn late_module_with(
+    runner: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> Box<dyn ScriptRunner>,
+    arrive: u64,
+    to: u64,
+    entries: &[SignedEntry],
+) -> LateModule {
     let config = || {
         let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
         config.cut_every = K;
@@ -4110,6 +4163,7 @@ fn late_module(
     let mut full =
         ReplicaImpl::new(PeWorld::new(scripted(), DomainId(0)), config()).expect("a replica").with_runner(mover());
     let (mut s_late, mut s_full) = (Source::default(), Source::default());
+    entries.iter().for_each(|e| [&mut s_late, &mut s_full].into_iter().for_each(|s| s.add(e.clone())));
     let act = activation(&late);
     let (mut signed, mut signed_full, mut first_offer) = (BTreeMap::new(), BTreeMap::new(), None);
     for p in 1..=to {
@@ -4169,6 +4223,73 @@ fn a_module_that_arrives_within_t_module_is_re_stepped_from_a_base_the_tail_kept
     );
     assert!(arrive > m.act.0 + 1200, "about 20 s lacking: {arrive} after {:?}", m.act);
     came_in(&m, arrive);
+}
+
+/// The script is removed (world-model.md 7.9a) while its module is still being built here: the frames it ran in on the
+/// other machines are still this one's to step again, so it signs and settles nothing past the activation until the
+/// module comes, and then its states are theirs. Red: only the scripts the world still has.
+#[test]
+fn a_late_module_is_stepped_in_though_its_script_was_removed_since() {
+    let base = scripted().modules()[&asset()].version;
+    let removed = edit(&mut EntryBuilder::new(&keys(), 0), 100, vec![Op::RemoveScript { script: asset(), base }]);
+    let m = late_module_with(
+        |have| Box::new(LateMover { have, inner: Mover { holds: MODULE, reads_state: false } }),
+        600,
+        1200,
+        &[removed],
+    );
+    assert!(m.late.world().world().modules().is_empty());
+    came_in(&m, 600);
+}
+
+/// A script starts here, and its removal comes in later, stamped before that start: in the history that replaces this
+/// machine's, it never ran. Its module never comes, and nobody has to wait for it any more. Red: the frames the live line
+/// had stepped without it are still counted, so this machine signs and settles nothing past the start.
+#[test]
+fn a_module_nobody_needs_any_more_is_not_waited_for() {
+    let replica = |runner: Box<dyn ScriptRunner>| {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        (config.cut_every, config.sig_every) = (K, K);
+        ReplicaImpl::new(PeWorld::new(floor_and_ball(), DomainId(0)), config).expect("a replica").with_runner(runner)
+    };
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lacks = LateMover { have, inner: Mover { holds: MODULE, reads_state: false } };
+    let mut late = replica(Box::new(lacks)).with_reruns().with_swaps(15);
+    let mut full = replica(mover());
+    // In one frame: the commit, which would start the script as the frame ends, its mark on the ball, and its removal.
+    let (at, arrive) = (20, 200);
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let start = commit(&mut b, at);
+    let row = Row { component: tag(), instance: 0, bytes: vec![] };
+    let on = edit(&mut b, at, vec![Op::SetRow { id: Target::Existing(oid(BALL)), row }]);
+    let base = pe_seams::Version { entry: start.id(), op: 1 };
+    let removed = edit(&mut b, at, vec![Op::RemoveScript { script: asset(), base }]);
+    let (mut s_late, mut s_full) = (Source::default(), Source::default());
+    [&mut s_late, &mut s_full].into_iter().for_each(|s| {
+        s.add(start.clone());
+        s.add(on.clone());
+    });
+    s_full.add(removed.clone());
+    let (mut signed, mut signed_full, mut first_offer) = (BTreeMap::new(), BTreeMap::new(), None);
+    let act = Frame(at + 1);
+    for p in 1..=arrive + 600 {
+        if p == arrive {
+            assert_eq!(activation(&late), act, "it started here");
+            s_late.add(removed.clone());
+        }
+        (s_late.horizon, s_full.horizon) = (Some(Frame(p)), Some(Frame(p)));
+        late.advance(Frame(p), &mut s_late);
+        full.advance(Frame(p), &mut s_full);
+        for q in late.sig_points_due(None, 64, &s_late) {
+            if q.frame >= act {
+                first_offer.get_or_insert(p);
+            }
+            signed.insert(q.frame, q.root);
+        }
+        signed_full.extend(full.sig_points_due(None, 64, &s_full).into_iter().map(|q| (q.frame, q.root)));
+    }
+    assert!(late.world().world().modules().is_empty() && full.world().world().modules().is_empty());
+    came_in(&LateModule { signed, signed_full, first_offer, late, act }, arrive);
 }
 
 /// M2 F6 E (the same ruling, part 2): a module whose build here is under way is never counted gone, however long it

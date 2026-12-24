@@ -162,6 +162,10 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
                 let hex: String = script[..4].iter().map(|b| format!("{b:02x}")).collect();
                 format!("could not build script {hex}… ({})", reason.name())
             }
+            Op::RemoveScript { script, .. } => {
+                let hex: String = script[..4].iter().map(|b| format!("{b:02x}")).collect();
+                format!("removed script {hex}… from this domain, with its data")
+            }
             Op::SetFieldMode { mode, .. } => match mode {
                 None => "made a field shared again".to_string(),
                 Some(_) => "made a field per-player".to_string(),

@@ -93,6 +93,26 @@ impl WorldSnapshot {
         self.world.idle_scripts()
     }
 
+    /// Whether the world has script `a` in any state: running, waiting, idle, or the record of a voided commit.
+    pub fn has_script(&self, a: &crate::script::AssetId) -> bool {
+        self.world.listed(a)
+    }
+
+    /// Whether a commit may name script `a`: one the world has, or a removed one, which comes back under its own id (7.9a).
+    pub fn knows_script(&self, a: &crate::script::AssetId) -> bool {
+        self.world.knows(a)
+    }
+
+    /// [`World::steps_before`].
+    pub fn steps_before(&self) -> u64 {
+        self.world.steps_before()
+    }
+
+    /// What removing script `a` would do now if `who` asked for it ([`World::removal`]).
+    pub fn removal(&self, a: &crate::script::AssetId, who: pe_core::MemberKey) -> Option<crate::removal::Removal> {
+        self.world.removal(a, who)
+    }
+
     /// [`World::script_fits`] at this frame.
     pub fn script_fits(&self, a: Option<&crate::script::AssetId>) -> bool {
         self.world.script_fits(a)
@@ -263,6 +283,12 @@ impl WorldSnapshot {
     /// Whether the domain is Private at this frame (the Private item, [`crate::components::Access`]).
     pub fn private(&self) -> bool {
         self.world.private()
+    }
+
+    /// The object that holds the domain's scripts back at this frame, if it was opened without them
+    /// ([`crate::components::ScriptsHeld`]).
+    pub fn scripts_held(&self) -> Option<ObjectId> {
+        self.world.scripts_held()
     }
 
     /// The invited list at this frame (the Private item, [`crate::components::Invited`]), in the order keys were added.

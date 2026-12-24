@@ -222,6 +222,9 @@ const _: () = assert!(core::mem::size_of::<Near>() == crate::layout::NEAR_BYTES)
 pub struct Full;
 
 impl Ctx<'_, '_> {
+    /// The domain's step, counted over every time it was open: a saved domain goes on where it was closed, and the time
+    /// in between doesn't count. To wait, store the step at which to go on, or, on an object that may be taken to another
+    /// domain, how many steps are left: another domain's count is another number.
     pub fn frame(&self) -> u64 {
         self.batch.header.frame
     }
@@ -230,7 +233,14 @@ impl Ctx<'_, '_> {
         self.batch.header.rate_hz
     }
 
-    /// The simulation time at this frame, in seconds.
+    /// [`Ctx::frame`] in seconds, exact to far less than a step for as long as a domain can be played.
+    pub fn time(&self) -> f64 {
+        let r = self.batch.header.rate_hz.max(1) as u64;
+        (self.batch.header.frame / r) as f64 + (self.batch.header.frame % r) as f64 / r as f64
+    }
+
+    /// [`Ctx::time`] as an `f32`, for short effects. It grows coarse as a domain is played: after 36 hours it moves in
+    /// steps of 1/128 s, after 12 days of 1/16 s. Use [`Ctx::time`] for anything that has to stay smooth.
     pub fn time_s(&self) -> f32 {
         let r = self.batch.header.rate_hz.max(1) as u64;
         (self.batch.header.frame / r) as f32 + (self.batch.header.frame % r) as f32 / r as f32

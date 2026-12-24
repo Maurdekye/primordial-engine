@@ -67,6 +67,8 @@ pub struct StageWorld<'a> {
     /// The world's line, which seeds the scripts' random streams.
     pub line: LineId,
     pub rate_hz: u32,
+    /// The steps of the domain's earlier sessions (`World::steps_before`).
+    pub steps_before: u64,
     /// True for an object a script may not destroy now: a held one.
     pub guard: &'a pe_world::script::StageGuard,
     /// The assets the world's state marks faulted (logic.md 3.6): they do not run.
@@ -275,6 +277,7 @@ fn run_fixture_stage(
         frame,
         line: fx.line,
         rate_hz: fx.rate_hz,
+        steps_before: 0,
         guard: &guard,
         faulted,
         check: &check,

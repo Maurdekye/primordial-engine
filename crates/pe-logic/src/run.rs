@@ -1477,6 +1477,9 @@ pub type WorldDestroy = dyn FnMut(&mut SimStore, ObjectId) -> Result<(), pe_core
 pub struct StageCtx<'a> {
     pub line: LineId,
     pub rate_hz: u32,
+    /// The steps of the domain's earlier sessions (pe-world `World::steps_before`): what scripts count by is these and
+    /// the store's frame ([`step_of`]). 0: a domain in its first session.
+    pub steps_before: u64,
     pub stage: Stage,
     /// Scripts marked faulted in the world's state (3.6): they do not run.
     pub faulted: &'a BTreeSet<ScriptKey>,
@@ -1511,6 +1514,7 @@ impl<'a> StageCtx<'a> {
         StageCtx {
             line,
             rate_hz,
+            steps_before: 0,
             stage,
             faulted,
             guard: None,
@@ -2085,6 +2089,7 @@ impl Logic {
                 let at = self.scripts.binary_search_by_key(&key, |l| l.key).expect("a script isn't lent to itself");
                 let script = &mut self.scripts[at];
                 let checks = Checks {
+                    steps_before: ctx.steps_before,
                     validate: ctx.validate.as_deref().map(|v| v as RowCheck<'_>),
                     guard: ctx.guard.as_deref().map(|g| g as &dyn Fn(ObjectId) -> bool),
                     per_player: ctx.per_player.as_ref(),
@@ -2258,9 +2263,17 @@ impl Logic {
 
 type Rows = Vec<(ComponentId, ObjectId, Vec<u8>)>;
 
+/// The step a script is told and draws its random numbers by: the domain's own count, which goes on over its sessions,
+/// while each session's frames start at 0. The ids of what it creates come from the frame and the session's line.
+fn step_of(store: &SimStore, before: u64) -> u64 {
+    before.saturating_add(store.frame().0)
+}
+
 /// The world's checks on a call's written rows.
 #[derive(Clone, Copy)]
 struct Checks<'a> {
+    /// The steps of the domain's earlier sessions ([`StageCtx::steps_before`]).
+    steps_before: u64,
     validate: Option<RowCheck<'a>>,
     /// Held objects: a `Transform` write on one is refused, not a fault (D3, @coordinator-opus): scripts can't see
     /// holds, so a fault would let any player kill a script by grabbing.
@@ -2371,7 +2384,7 @@ fn call_system(
         .collect();
     let registry = store.registry().clone();
     let base = script.manifest.batch_addr as usize;
-    let frame = store.frame();
+    let step = step_of(store, checks.steps_before);
     let system_key = fold_key(&script.key, plan.index);
     // The bound components with per-player fields somewhere: their columns are never skipped on copy-in, since the
     // area holds plain reads there, not the store's bytes (7.4).
@@ -2383,7 +2396,7 @@ fn call_system(
         bound: chunk.to_vec(),
         near: Arc::clone(checks.near),
         seed: store.seed(),
-        frame: frame.0,
+        frame: step,
         system_key,
         members: checks.members.filter(|_| plan.members).cloned(),
         local: checks.local.cloned(),
@@ -2397,7 +2410,7 @@ fn call_system(
     for (batch_no, chunk) in objects.chunks(per_batch).enumerate() {
         // Copy in: the header, the ids, then each column unless the area holds it unchanged.
         let mut header = BatchHeader {
-            frame: frame.0,
+            frame: step,
             seed: store.seed(),
             rate_hz,
             n: chunk.len() as u32,

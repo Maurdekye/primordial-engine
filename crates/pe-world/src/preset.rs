@@ -219,6 +219,9 @@ pub fn m1_session_with(
 pub struct HomeAccess {
     pub private: bool,
     pub invited: Vec<MemberKey>,
+    /// The home opens without its scripts ([`crate::components::ScriptsHeld`]): for this opening, never from
+    /// `domain.toml`.
+    pub hold_scripts: bool,
 }
 
 /// [`m1_session_with`], with a [`Preset::Home`]'s access (`None`: as the preset has it, not Private and no list),
@@ -260,6 +263,9 @@ pub fn m1_session_home(
     if let (Preset::Home, Some(a)) = (s.preset, access) {
         w.set_home_access(a.private, &a.invited)
             .map_err(|e| SessionError::Home(home::HomeError::Refused(format!("its access: {e:?}"))))?;
+        if a.hold_scripts {
+            w.hold_scripts().map_err(SessionError::World)?;
+        }
     }
     Ok((w, left))
 }

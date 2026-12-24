@@ -35,6 +35,7 @@ pub mod player;
 pub mod preset;
 pub mod putback;
 mod read;
+pub mod removal;
 mod replica;
 pub mod saved;
 pub mod saved_scripts;
@@ -57,6 +58,7 @@ pub use pe_seams::Version;
 pub use player::{BodyHandPose, MoveSample, PlayerKind, PlayerRow};
 pub use putback::{PutBack, Read};
 pub use read::{ObjectInfo, Value, WorldSnapshot};
+pub use removal::Removal;
 pub use replica::{GRAVITY, Settings};
 pub use script::{
     BuildFailure, EngineComponent, LogicReport, ModuleRow, PendingCommit, PerPlayerDrop, PinDrop, RekeyReport,

@@ -96,6 +96,7 @@ struct Env {
     per_player: Option<Arc<dyn PerPlayer>>,
     members: Option<Arc<MemberList>>,
     rate_hz: u32,
+    steps_before: u64,
     settings: RunSettings,
     /// What the scripts had made as the first caller's call began (4.4).
     made: Made,
@@ -208,6 +209,7 @@ impl Calls {
             per_player: ctx.per_player.clone(),
             members: ctx.members.clone(),
             rate_hz: ctx.rate_hz,
+            steps_before: ctx.steps_before,
             settings,
             made,
             late,
@@ -406,7 +408,7 @@ impl Caller {
         let values_at = area.len() - VALUES_BYTES;
 
         let mut header = BatchHeader {
-            frame: env.base.frame().0,
+            frame: step_of(&env.base, env.steps_before),
             seed: env.base.seed(),
             rate_hz: env.rate_hz,
             n: 1,
@@ -444,7 +446,7 @@ impl Caller {
             bound: vec![object],
             near: Arc::clone(&env.near),
             seed: env.base.seed(),
-            frame: env.base.frame().0,
+            frame: step_of(&env.base, env.steps_before),
             system_key: fold_key(key, plan.index),
             members: env.members.clone().filter(|_| plan.members),
             local: None,
@@ -468,6 +470,7 @@ impl Caller {
         }
         let (mut out, mut held) = (Vec::new(), false);
         let checks = Checks {
+            steps_before: env.steps_before,
             validate: env.validate.as_deref().map(|v| v as RowCheck<'_>),
             guard: env.guard.as_deref().map(|g| g as &dyn Fn(ObjectId) -> bool),
             per_player: None,

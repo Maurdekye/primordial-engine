@@ -37,7 +37,7 @@ use crate::changes::{ChangeLog, FeedItem, Kept, Owner};
 use crate::edit::{Unmapped, WorldEdit, to_world_built};
 use crate::outcome::{dry_run, map_refusal};
 use crate::ports::{Snapshot, SnapshotSource};
-use crate::query::{Budget, EXAMINE_MAX, pick, run, select_in};
+use crate::query::{Budget, EXAMINE_MAX, pick, run, select_named};
 use crate::queue::{EditQueue, Receipt, Submission};
 use crate::rate::{Bucket, Rate};
 use crate::resolve::{Resolved, resolve_tx};
@@ -163,6 +163,7 @@ fn refused_outcome(snap: &WorldSnapshot, f: Refusal) -> Outcome {
         diff: None,
         resent_as: None,
         held: None,
+        removal: None,
         activation: None,
         scripts: Default::default(),
         corrected: false,
@@ -664,6 +665,7 @@ impl<S: WorldSource + 'static> Api<S> {
             diff: None,
             resent_as: None,
             held: None,
+            removal: None,
             activation: None,
             scripts: Default::default(),
             corrected: false,
@@ -676,10 +678,27 @@ impl<S: WorldSource + 'static> Api<S> {
         };
         // A `code` op is compiled once, here, before any entry exists (api.md 7); what can be refused without a build
         // is refused first.
-        match crate::edit::precheck_scripts(&r, &snap) {
+        match crate::edit::precheck_scripts(&r, &snap, c.member.into()) {
             Ok(()) => {}
             Err(Unmapped::Refused(f)) => return Ok(outcome_refused(f)),
             Err(Unmapped::Failed(err)) => return Err(err),
+        }
+        // A removal is told apart by the version its caller read, and says what goes with the script, as it stood here.
+        let mut removal = None;
+        if let Some(crate::resolve::ROp::RemoveScript { script, if_version }) = r.ops.first() {
+            let inputs = self.src.order_inputs();
+            let told = crate::removal::report(&snap, script, c.member.into(), &inputs, self.builds.as_ref());
+            // One that isn't there is refused as not found below, whatever was left out.
+            if opts.mode == Mode::Live && if_version.is_none() && snap.has_script(script) {
+                let mut f = refusal_of(
+                    RefusalCode::Invalid,
+                    "Name the version of the script you read in if_version: a removal takes all its data.",
+                    Some("A dry run of the same change answers with it, and with everything the removal takes."),
+                );
+                f.op = Some(0);
+                return Ok(outcome_refused(Box::new(f)));
+            }
+            removal = told.map(Box::new);
         }
         let mut notes = Vec::new();
         let built = match r.ops.iter().position(|o| matches!(o, crate::resolve::ROp::Code { .. })) {
@@ -725,7 +744,35 @@ impl<S: WorldSource + 'static> Api<S> {
         if o.status != Status::Refused {
             o.diagnostics = notes;
         }
+        if let Some(told) = removal {
+            if o.status != Status::Refused {
+                self.saw_removal(c, &o);
+            }
+            if o.status != Status::Refused || o.refusal.as_ref().is_some_and(|f| f.code == RefusalCode::Protected) {
+                o.removal = Some(told);
+            }
+        }
         Ok(o)
+    }
+
+    /// The caller's own removal of a script moved the versions of the objects that lost data or its tag: its table takes
+    /// them (api.md 4.2), so its next op on one it had read isn't refused for it. Only for those whose version it had seen
+    /// just before the removal: with an older one, it would overwrite somebody else's change it never saw. They aren't in
+    /// `changed`, which names what the caller's ops name.
+    fn saw_removal(&self, c: &Caller, o: &Outcome) {
+        let Some(change) = o.change else { return };
+        let Some(outcome) = self.log.get(change).and_then(|f| f.outcome) else { return };
+        let Some(took) = crate::watch::took(&outcome) else { return };
+        let now = self.src.latest();
+        let table = self.table(c.connection);
+        let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, was) in &took.was {
+            if table.get(&(*id).into()) == Some(&crate::world::version_text(was))
+                && let Some(i) = now.info(*id).filter(|i| TxId::from(i.version.entry) == change)
+            {
+                table.saw((*id).into(), crate::world::version_text(&i.version), now.frame().0);
+            }
+        }
     }
 
     /// The rest of `apply` (and `revert`) once the change is pe-world's payload: the dry run, then for a live change
@@ -1057,11 +1104,11 @@ impl<S: WorldSource + 'static> Api<S> {
             Some(s) => {
                 let view = WorldView::new(latest.clone(), self.src.head_of(c.member));
                 let b = Budget::new(EXAMINE_MAX);
-                let ids = select_in(&view, s, &b);
+                let ids = select_named(&view, s, &b);
                 if b.over() {
                     return Err(ApiError::arg("where", "This selector examines too many objects; narrow it."));
                 }
-                Some(ids.into_iter().collect())
+                Some(ids)
             }
         };
         let mut fates = self.log.stepped();
@@ -1225,11 +1272,11 @@ impl<S: WorldSource + 'static> Api<S> {
             Some(s) => {
                 let view = WorldView::new(self.src.latest(), me);
                 let b = Budget::new(EXAMINE_MAX);
-                let ids = select_in(&view, s, &b);
+                let ids = select_named(&view, s, &b);
                 if b.over() {
                     return Err(ApiError::arg("where", "This selector examines too many objects; narrow it."));
                 }
-                Some(ids.into_iter().collect())
+                Some(ids)
             }
         };
         let changes_on = f.changes != Some(false);
@@ -1560,6 +1607,7 @@ impl<S: WorldSource + 'static> Api<S> {
                     VoidedWhy::RekeyTooLarge => VoidWhy::RekeyTooLarge,
                     VoidedWhy::AuthorRevokedAtActivation => VoidWhy::AuthorRevoked,
                     VoidedWhy::QuorumUnreachable => VoidWhy::QuorumUnreachable,
+                    VoidedWhy::Removed => VoidWhy::ScriptRemoved,
                 },
                 failed: failed
                     .iter()
@@ -2690,8 +2738,8 @@ mod tests {
         world_op(w, ALICE, chain, ops);
     }
 
-    /// Two active scripts that both declare `Spin` (B also a `Transform`), a pending one declaring `Glow`: A on the
-    /// table with a Spin row, A and B both on the lamp; and A's and B's ids.
+    /// Two active scripts that both declare `Spin` (B also a `Transform`), and a third whose first version, declaring
+    /// `Glow`, waits: A on the table with a Spin row, A and B both on the lamp; and A's and B's ids.
     fn two_spins() -> (Api<Src>, [u8; 32], [u8; 32]) {
         let (mut a, mut b) = ([0; 32], [0; 32]);
         let api = api_with(|w| {
@@ -2706,8 +2754,223 @@ mod tests {
         (api, a, b)
     }
 
+    /// A build port that knows which scripts use another.
+    struct Users(Vec<([u8; 32], bool)>);
+    impl Builds for Users {
+        fn build(&self, _: &[u8], _: Instant) -> Result<crate::builds::Built, BuildRefused> {
+            Err(BuildRefused::Timeout)
+        }
+        fn uses(&self, _: [u8; 32], _: &pe_seams::replica::OrderInputs) -> Vec<([u8; 32], bool)> {
+            self.0.clone()
+        }
+    }
+
+    /// api.md 7: a dry run of a removal says what goes with the script and which version to name; a live one has to name
+    /// it, and "any" never does. It is alone in its change.
     #[test]
-    fn schema_lists_only_active_script_types_with_their_script() {
+    fn a_removal_is_told_first_and_names_the_version_it_read() {
+        let (a, sa, sb) = two_spins();
+        let a = a.with_builds(Arc::new(Users(vec![(sb, true)])));
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let id_of = |s: &[u8; 32]| crate::resolve::asset_text(s);
+        let remove = |s: &[u8; 32], v: Option<&str>| {
+            let mut op = json!({"op": "remove_script", "script": id_of(s)});
+            if let Some(v) = v {
+                op["if_version"] = json!(v);
+            }
+            tx(json!([op]))
+        };
+        let o = a.apply(&c, remove(&sa, None), &dry).unwrap();
+        assert_eq!((o.status, o.changed.len()), (Status::Accepted, 0), "{:?}", o.refusal);
+        let told = o.removal.expect("what it takes");
+        let names = |l: &pe_seams::world_api::ObjectList| {
+            (l.count, l.objects.iter().map(|b| b.name.clone()).collect::<Vec<_>>().join(" "))
+        };
+        assert_eq!(names(&told.loses_data), (2, "Table Lamp".into()));
+        assert_eq!((told.loses_mark.count, told.deleted.count, told.protected.count), (0, 0, 0));
+        let used = &told.used_by[0];
+        assert_eq!((used.script.clone(), used.name.as_str(), used.stops), (id_of(&sb), "Spin and Transform", true));
+        // The runner of this test runs nothing, so it can't tell of either of the others.
+        assert_eq!(told.unknown, 2);
+        let snap = a.src.latest();
+        assert_eq!(told.version, crate::world::version_text(&snap.modules()[&sa].version));
+
+        let live = ApplyOpts::default();
+        let refused = |t, o: &ApplyOpts| a.apply(&c, t, o).unwrap().refusal.map(|f| (f.code, f.op));
+        assert_eq!(refused(remove(&sa, None), &live), Some((RefusalCode::Invalid, Some(0))), "no version");
+        assert_eq!(refused(remove(&[9; 32], None), &live), Some((RefusalCode::NotFound, Some(0))), "nor a script");
+        assert_eq!(refused(remove(&sa, Some("any")), &dry), Some((RefusalCode::Invalid, Some(0))));
+        let other = crate::world::version_text(&snap.modules()[&sb].version);
+        assert_eq!(refused(remove(&sa, Some(&other.0)), &dry), Some((RefusalCode::StaleVersion, Some(0))));
+        assert_eq!(refused(remove(&[9; 32], None), &dry), Some((RefusalCode::NotFound, Some(0))));
+        let two = json!([{"op": "remove_script", "script": id_of(&sa)}, {"op": "delete", "id": "/Table/Lamp"}]);
+        assert_eq!(refused(tx(two), &dry), Some((RefusalCode::Invalid, Some(0))));
+    }
+
+    /// A removal that would take someone else's protected data is refused with everything it would take.
+    #[test]
+    fn a_removal_someone_elses_protection_stops_says_what_it_met() {
+        use pe_world::components::Protection;
+        let mut script = [0; 32];
+        let a = api_with(|w| {
+            let (s, c) = script_declaring(w, "// a", 30, &["Spin"], true);
+            attach_with(w, 60, s, 20, &c, 3.0);
+            w.insert(id(20), Protection { owner: ALICE }).unwrap();
+            script = s;
+        });
+        let mut bob = caller(&[Scope::Read, Scope::Edit]);
+        bob.member = BOB.into();
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let op = json!([{"op": "remove_script", "script": crate::resolve::asset_text(&script)}]);
+        let o = a.apply(&bob, tx(op.clone()), &dry).unwrap();
+        assert_eq!(o.refusal.map(|f| f.code), Some(RefusalCode::Protected));
+        let told = o.removal.expect("what it met");
+        assert_eq!((told.protected.count, told.protected.objects[0].name.as_str()), (1, "Lamp"));
+        // Alice is an admin, and it is her own.
+        assert_eq!(a.apply(&caller(&[Scope::Read, Scope::Edit]), tx(op), &dry).unwrap().status, Status::Accepted);
+    }
+
+    /// `who` removes script `s` from `w`: the entry, and what came of it.
+    fn take_out(w: &mut World, who: MemberKey, s: [u8; 32]) -> (EntryRef, pe_seams::Outcome) {
+        let base = w.modules()[&s].version;
+        let ops = vec![pe_world::edit::Op::RemoveScript { script: s, base }];
+        let tx = pe_world::edit::Transaction {
+            inline: vec![],
+            actor: pe_world::edit::Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs: vec![],
+        };
+        let draft =
+            pe_world::Draft { author: who, line: LineId(Hash([7; 32])), chain: ChainId(Hash([90; 32])), seq: 1 };
+        let (o, after) = w.dry_run_draft_state(CoreFrame(5), &draft, &tx);
+        *w = after;
+        let entry = w.snapshot(CoreFrame(5)).info(id(20)).unwrap().version.entry;
+        EDITS.with(|m| m.borrow_mut().insert(entry, tx));
+        (entry, o)
+    }
+
+    /// The caller's own removal doesn't make its next op on an object it had read stale: its table takes the new version,
+    /// unless somebody changed the object since it read it. That change it never saw, so there it is still told.
+    #[test]
+    fn a_callers_own_removal_updates_its_table() {
+        let (mut world, mut sa) = (None, [0; 32]);
+        let a = Arc::new(api_with(|w| {
+            let (s, c) = script_declaring(w, "// a", 30, &["Spin"], true);
+            attach_with(w, 60, s, 10, &c, 2.0);
+            attach_with(w, 61, s, 20, &c, 3.0);
+            (world, sa) = (Some((w.clone(), c[0])), s);
+        }));
+        let (mut w, spin) = world.unwrap();
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        for n in ["Table", "Lamp"] {
+            a.query(&c, &Query { select: Some(Selector::Name(n.into())), ..Default::default() }).unwrap();
+        }
+        // Bob changes the lamp, and Alice doesn't look again.
+        let row = pe_world::edit::Row { component: spin, instance: 0, bytes: 9.0f32.to_le_bytes().to_vec() };
+        let lamp = pe_world::edit::Target::Existing(id(20));
+        world_op(&mut w, BOB, 70, vec![pe_world::edit::Op::SetRow { id: lamp, row }]);
+        w.set_frame(CoreFrame(5));
+        a.src.publish(w.snapshot(CoreFrame(4)));
+        let v = crate::world::version_text(&w.modules()[&sa].version);
+        let sim = {
+            let a = a.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if let Some((t, _)) = a.queue.drain(4).into_iter().next() {
+                        let chain = pe_core::ChainId(Hash([1; 32]));
+                        let (entry, o) = take_out(&mut w, ALICE, sa);
+                        w.set_frame(CoreFrame(6));
+                        a.src.publish(w.snapshot(CoreFrame(5)));
+                        a.queue.settle(t, Receipt::Submitted { change: entry.into(), frame: 5, chain, seq: 1 });
+                        a.log.record(&[stepped(entry, ALICE, 5, o)], Some(4));
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                panic!("nothing was submitted");
+            })
+        };
+        let op = json!([{"op": "remove_script", "script": crate::resolve::asset_text(&sa), "if_version": v}]);
+        let o = a.apply(&c, tx(op), &ApplyOpts::default()).unwrap();
+        sim.join().unwrap();
+        assert_eq!((o.status, o.changed.len()), (Status::Accepted, 0), "{:?}", o.refusal);
+        assert_eq!(o.removal.map(|r| r.loses_data.count), Some(2));
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let named = |path: &str| {
+            let set = json!([{"op": "set", "id": path, "field": "Transform.rotation_deg", "value": [0, 90, 0]}]);
+            a.apply(&c, tx(set), &dry).unwrap().refusal.map(|f| f.code)
+        };
+        assert_eq!(named("/Table"), None, "she had read it as it was");
+        assert_eq!(named("/Table/Lamp"), Some(RefusalCode::StaleVersion), "she never saw what Bob did");
+    }
+
+    /// Everyone who follows the changes hears what a removal took, though its entry names only the script: an object that
+    /// went, and what the others lost. Also where they watch one object alone, and in that object's history.
+    #[test]
+    fn a_removal_shows_in_watch_and_history() {
+        let (mut world, mut sa) = (None, [0; 32]);
+        let a = api_with(|w| {
+            let (s, c) = script_declaring(w, "// a", 30, &["Spin"], true);
+            let v = pe_seams::Version { entry: EntryRef(Hash([31; 32])), op: 0 };
+            for n in [30, 40] {
+                w.create(id(n), None, ALICE, v).unwrap();
+            }
+            attach_with(w, 60, s, 20, &c, 2.0);
+            attach_with(w, 61, s, 30, &c, 3.0);
+            (world, sa) = (Some(w.clone()), s);
+        });
+        let mut w = world.unwrap();
+        let c = caller(&[Scope::Read]);
+        let start = a.watch(&c, &Filter::default(), None, Duration::ZERO).unwrap().cursor;
+        let (entry, o) = take_out(&mut w, BOB, sa);
+        w.set_frame(CoreFrame(6));
+        a.src.publish(w.snapshot(CoreFrame(5)));
+        a.log.record(&[stepped(entry, BOB, 5, o)], None);
+        let of = |select: Option<u128>| {
+            let select =
+                select.map(|n| Selector::Ids(vec![pe_seams::world_api::ObjRef(ObjectId::from(id(n)).to_string())]));
+            let f = Filter { select: select.clone(), ..Default::default() };
+            let seen = a.watch(&c, &f, Some(&start), Duration::ZERO).unwrap().changes;
+            let told =
+                a.history(&c, &pe_seams::world_api::HistoryQuery { select, ..Default::default() }).unwrap().entries;
+            assert_eq!(told.len(), seen.len());
+            seen.into_iter().next().map(|ch| {
+                let mut set: Vec<_> = ch.set.into_iter().map(|s| (s.id, s.field)).collect();
+                set.sort_by(|a, b| a.1.cmp(&b.1));
+                (ch.deleted, set)
+            })
+        };
+        let full = |n: &str| (ObjectId::from(id(20)), format!("{n}@{}", crate::resolve::asset_text(&sa)));
+        let lost = vec![full("Spin"), full(pe_world::script::TAG_NAME)];
+        let gone = vec![ObjectId::from(id(30))];
+        assert_eq!(of(None), Some((gone.clone(), lost.clone())));
+        assert_eq!(of(Some(30)), Some((gone, vec![])));
+        assert_eq!(of(Some(20)), Some((vec![], lost)));
+        assert_eq!(of(Some(40)), None, "it had nothing of the script");
+
+        // More than a change is told in full: cut, and it says how many there are. Not where one object is watched.
+        let (n, tx) = (crate::watch::SET_MOST + 10, EDITS.with(|m| m.borrow()[&entry].clone()));
+        let mut o = applied(vec![]);
+        if let pe_seams::Outcome::Applied { notes, .. } = &mut o {
+            let lost = (0..n as u128).map(|i| (id(1000 + i), 7)).collect();
+            notes.push(pe_seams::Note::ScriptRemoved(Arc::new(pe_seams::ScriptTook { lost, ..Default::default() })));
+        }
+        let step = stepped(entry, BOB, 5, o);
+        let told = |select: Option<&std::collections::HashSet<ObjectId>>| {
+            let d = Describe { filter: &Filter::default(), select, snap: a.src.latest(), me: None };
+            let ch = d.change(&step, false, Some(&tx), String::new()).unwrap();
+            (ch.set.len(), ch.set_total)
+        };
+        assert_eq!(told(None), (crate::watch::SET_MOST, Some(n as u32)));
+        assert_eq!(told(Some(&[id(1000 + n as u128 - 1).into()].into())), (1, None));
+    }
+
+    #[test]
+    fn schema_lists_the_script_types_objects_can_have_with_their_script() {
         let (a, sa, sb) = two_spins();
         let c = caller(&[Scope::Read]);
         let Schema::List { types, .. } = a.schema(&c, &Default::default()).unwrap() else { panic!() };
@@ -2718,7 +2981,24 @@ mod tests {
         want.sort();
         assert_eq!(spins, want);
         assert_eq!(named("Transform"), [None, Some(tb.clone())], "the engine's, then B's");
-        assert!(named("Glow").is_empty(), "a pending version's types aren't shown");
+        assert_eq!(named("Glow").len(), 1, "a first version's can be on objects while it waits");
+        // A new version of a running script waits unseen.
+        let waiting = api_with(|w| {
+            let (s, _) = script_declaring(w, "// a", 30, &["Spin"], true);
+            let archive = archive_of("// a2").unwrap();
+            let v = v_of_archive(&archive);
+            let field = vec![pe_sim::FieldDesc::new("speed", pe_sim::FieldKind::F32, 0, 1)];
+            let later = pe_world::script::script_component_id(&v, "Later", field.clone()).unwrap();
+            let components =
+                vec![pe_world::script::tag_desc(&v), pe_sim::ComponentDesc::new(later, "Later", field).unwrap()];
+            let hash = |n| Hash([n; 32]);
+            let (target, base) = (pe_world::edit::AssetTarget::Existing(s), Some(w.modules()[&s].version));
+            let commit = pe_world::edit::Op::commit_script(target, base, archive.into(), hash(1), hash(2), hash(3), 4);
+            world_op(w, ALICE, 31, vec![pe_world::edit::Op::Register { components, modes: vec![] }, commit]);
+            assert!(w.pending().contains_key(&s));
+        });
+        let Schema::List { types, .. } = waiting.schema(&c, &Default::default()).unwrap() else { panic!() };
+        assert!(types.iter().any(|t| t.name == "Spin") && types.iter().all(|t| t.name != "Later"));
         assert!(named(pe_world::script::TAG_NAME).is_empty(), "nor are tags");
         // A bare type two scripts declare is refused with both full forms; a prefix picks one.
         let q = |t: &str| SchemaQuery { type_name: Some(t.into()), ..Default::default() };
@@ -3194,14 +3474,15 @@ mod tests {
         assert_eq!(o.scripts["$spin"].id, crate::resolve::asset_text(&want));
         assert!(o.created.is_empty(), "a script is not an object");
         assert_eq!(b.0.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // A new script can't be attached until it activates.
-        let o = a
-            .apply(&c, tx(json!([{"op": "code", "id": "$s", "source": "pub fn s() {}", "attach": ["/Table"]}])), &dry)
-            .unwrap();
-        let f = o.refusal.unwrap();
-        assert_eq!((f.code, f.op), (RefusalCode::NotReady, Some(0)));
-        assert!(f.message.starts_with("Nothing was submitted."), "{}", f.message);
-        // Refused before any build, as is a code op on an unknown script.
+        // One that is attached before it is added, or taken off in the change that adds it, is refused before any build,
+        // as is a code op on an unknown script.
+        for ops in [
+            json!([{"op": "attach", "script": "$s", "to": ["/Table"], "mode": "linked"}, {"op": "code", "id": "$s", "source": "pub fn s() {}"}]),
+            json!([{"op": "code", "id": "$s", "source": "pub fn s() {}"}, {"op": "detach", "script": "$s", "from": ["/Table"]}]),
+        ] {
+            let o = a.apply(&c, tx(ops), &dry).unwrap();
+            assert_eq!(o.refusal.map(|f| f.code), Some(RefusalCode::Invalid));
+        }
         let unknown = crate::resolve::asset_text(&[9; 32]);
         let o = a.apply(&c, tx(json!([{"op": "code", "id": unknown, "source": "// x"}])), &dry).unwrap();
         assert_eq!(o.refusal.unwrap().code, RefusalCode::NotFound);
@@ -3380,16 +3661,32 @@ mod tests {
         assert_eq!(o.refusal.unwrap().code, RefusalCode::NotFound);
     }
 
+    /// A new script goes on its objects in the change that adds it, by `code`'s own `attach` or an op after it.
     #[test]
-    fn a_pending_first_version_is_attached_only_after_it_activates() {
+    fn a_new_script_is_attached_in_the_change_that_adds_it() {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let a = api().with_builds(Arc::new(Passes(Default::default())));
+        let code = json!({"op": "code", "id": "$s", "source": "pub fn s() {}"});
+        let mut with = code.clone();
+        with["attach"] = json!(["/Table", "/Table/Lamp"]);
+        let attach = json!({"op": "attach", "script": "$s", "to": ["/Table", "/Table/Lamp"], "mode": "linked"});
+        for ops in [json!([with]), json!([code, attach])] {
+            let o = a.apply(&c, tx(ops), &dry).unwrap();
+            assert_eq!((o.status, o.scripts.len()), (Status::Accepted, 1), "{:?}", o.refusal);
+        }
+    }
+
+    #[test]
+    fn a_first_version_is_attached_while_it_waits() {
         let c = caller(&[Scope::Read, Scope::Edit]);
         let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
         let mut asset = [0; 32];
         let a = api_with(|w| asset = with_script(w, false));
         let id = crate::resolve::asset_text(&asset);
         let attach = json!([{"op": "attach", "script": id, "to": ["/Table"], "mode": "linked"}]);
-        let f = a.apply(&c, tx(attach), &dry).unwrap().refusal.unwrap();
-        assert_eq!((f.code, f.op), (RefusalCode::NotReady, Some(0)));
+        let o = a.apply(&c, tx(attach), &dry).unwrap();
+        assert_eq!((o.status, o.count), (Status::Accepted, 1), "{:?}", o.refusal);
     }
 
     fn caller(scopes: &[Scope]) -> Caller {

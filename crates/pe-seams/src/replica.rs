@@ -122,6 +122,21 @@ pub enum Note {
     /// later admission makes them. For the joiner and the admins to be shown, so a member never silently has no body;
     /// pe-app doesn't show it yet, and its display is on M2 F6's list.
     SpawnFailed { key: MemberKey },
+    /// It removed a script (world-model.md 7.9a). Such an entry names only the script, so who reads the changes learns
+    /// here which objects it touched.
+    ScriptRemoved(Arc<ScriptTook>),
+}
+
+/// What went with a script, every list in object order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ScriptTook {
+    /// The objects that went.
+    pub gone: Vec<ObjectId>,
+    /// What those that stayed lost: each component of the script, by its id, its mark too.
+    pub lost: Vec<(ObjectId, u128)>,
+    /// Every object whose version it moved, with the one it had just before: those in `lost`, and those a child went
+    /// from.
+    pub was: Vec<(ObjectId, Version)>,
 }
 
 /// Why an entry was refused: pe-world's reasons, checked in the order of world-model.md 7.6. A refused entry
@@ -185,6 +200,9 @@ pub enum Reason {
     /// A commit of a new script into a world that already has `limit` of them (`pe_world::script::MAX_SCRIPTS`;
     /// logic.md 4.4). A new version of a script the world has is never refused for this.
     TooManyScripts { limit: u32 },
+    /// A commit of a script into a domain that was opened without its scripts (world-model.md 7.9), until an admin starts
+    /// them.
+    ScriptsHeld,
 }
 
 // ---- the frame -----------------------------------------------------------------------------------------------------
