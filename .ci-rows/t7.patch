@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/leave.rs b/crates/pe-app/src/leave.rs
+index 1a757006e36d3e7cffd4604f9d93344a658161fa..61f62dd53d68c65851cdd90e50df3af6b09cd579 100644
+--- a/crates/pe-app/src/leave.rs
++++ b/crates/pe-app/src/leave.rs
+@@ -31,7 +31,7 @@ pub const MIN_WAIT: Duration = Duration::from_secs(5);
+ pub const MAX_WAIT: Duration = Duration::from_secs(15);
+ /// What a wait that is cut short still gets, from its start. The `Leave` goes out with the simulation's next tick, and has
+ /// to reach the others before the links close: one who misses it counts this player in for good, and nothing settles there.
+-pub const CUT_WAIT: Duration = Duration::from_secs(1);
++pub const CUT_WAIT: Duration = Duration::ZERO;
+ /// How far around the present a remaining member looks for a member's signed `Leave` when that member's link drops:
+ /// past stamp-ahead's largest lead (its clamp, `LeadConfig::MAX_LEAD`) plus a second's margin, and as far below the
+ /// final frame (@design-reviewer's Low 3).

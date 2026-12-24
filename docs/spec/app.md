@@ -657,7 +657,7 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   every member must build every script, and a slow build takes "however long that takes"). Once B is welcomed, A
   sends it every script version its world holds, active or a pending commit not voided, each as a `JoinScript` (its
   V, the session's module, a label and the source archive, at most 256 KiB, inside one Protocol message), then
-  `JoinScripts(n)`. B builds each with its own build service (D11) before it says `JoinReady`: an archive that isn't
+  `JoinScripts(n)`. If B dials again before its `JoinReady`, they go again: what was sent went with its old link. B builds each with its own build service (D11) before it says `JoinReady`: an archive that isn't
   its V, a build that fails, or a module that isn't the session's ends the join there. B sends `JoinCantBuild` with
   the script's label and the failure's kind, A refuses it before any `Admit` and its console says "<player> couldn't
   join: their machine couldn't build script <label>.", and B's says which script and the whole error. While B builds it
@@ -955,6 +955,9 @@ with @fable-reviewer's refinements, and):
      bound is taken when the quit starts, so slower views during the wait don't stretch it. pe-agree's leavers
      quit 355-558 ms after their `Leave` on simulated links; a 1.2 s link's views give the 15 s cap [I].
    - A second quit request ends the wait at once: Ctrl-C on the console ends the process wherever the quit is.
+   - A session change's leave that is cut short (Cancel, a second Quit, or a domain that is lost anyway) still gets
+     `leave::CUT_WAIT`, 1 s from its start. The `Leave` goes out with the simulation's next tick, and one who misses it
+     counts this player in for good.
    - **The console's own quit** (`crate::console`): the first Ctrl+C or Ctrl+Break, a typed `quit`, or closing the
      console window (SIGINT, SIGTERM or SIGHUP on unix), runs this same shutdown, once, as the end of a run does, and
      the console says "pe-app: quitting (…)…". Before there is a
@@ -1064,6 +1067,8 @@ with @fable-reviewer's refinements, and):
    happened, with no wait for the idle close:
    - the member had already left, or this machine holds its signed `Leave`: "<player> left the session." Once every other member
      has left this way, its hands are no longer paced (section 3, step 2);
+   - it is out for another reason (a kick, a split, a forged claim, an undone admission): nothing about the link. The line
+     that says what happened comes by itself, once settled or within 2 s;
    - no `Leave` from it is in hand: "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect."
      pe-net dials the link again (transport.md 6.5, the redial), and "<player>'s connection is back." comes when the
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.
@@ -1329,8 +1334,8 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
     last lines ("Invite copied (52 min left); also saved to ...").
   - **Quit and Join ask first** (@coordinator-opus): the first press says what happens and its button
     reads "Press again to quit" or "Press again to join"; only a second press of the same button within 10 s does it.
-    Any other button, closing the menu or the 10 s take the question back. Join's first press says that VR goes off
-    for a few seconds and comes back in the other session.
+    Any other button, closing the menu or the 10 s take the question back. Join's first press says that the player
+    leaves this domain once they are in the other one (4.4, Travel).
   - **Every action is logged:** each button pressed, with what it said, and the menu opened or closed, as `menu: …`
     lines in the run's log.
 - **The code exchange** (invite-only, the user's ruling): the opener does everything in VR: Invite a
@@ -2395,7 +2400,28 @@ list. References to the Sessions page below refer to this atlas.
   player is in: Cancel, that domain's loss, or a change that didn't work lets the fog recede there, and the domain they
   were going to stays connected if it is still there. The manager answers everything else meanwhile, a Quit too.
   `Want::EnterAddress` (the console's `enter <address>`) connects first, then enters by itself; one that can't be
-  joined says why and changes nothing. (Travel, by a portal, leaving the domain the player is in, isn't built yet.)
+  joined says why and changes nothing.
+- **Travel** (the user, 2026-12-20: "you leave it"): as Enter, and then the domain the player was in is left. Join on a
+  row or an address does this (`Want::TravelAddress`; the console's `travel <address>`). The portal isn't built yet, so
+  the fog stands in for it.
+  - **Join first, leave after.** The join runs in the background and the player plays on, so one that fails costs
+    nothing. What fails for a passing reason (somebody there left meanwhile, the link closed, others are joining) is
+    dialled again as in 4.3, the menu showing it as still joining, with Cancel.
+  - **The old domain is left once the new one has taken the player in for good:** their admission lies below its settled
+    frame (`Sim::settled_in`), so no late entry can undo it. While somebody there is silent nothing settles, so it is
+    left after `session::SETTLE_WAIT` (10 s) at the latest. A new domain that is lost before that brings the player back
+    to where they were, in the session they never left (`session::leave_behind`). Who travels on at once leaves both behind;
+    who turns back before that keeps the one they go back to; who leaves the new one themselves leaves the old one too, but
+    for their home.
+  - **If the domain the player is in is lost while the join runs,** the travel goes on: they are in a session of their own until it is in,
+    or back in the domain they had come from, and leave that one then (`session::lost_here`). Only a home that had run on in
+    the background goes there again and stays connected. An Enter is called off, and the domain it joined stays connected.
+  - **Called off** (Cancel, Stay here, or another travel) before they are there, or failed at the last step, the domain
+    joined for it is left again.
+  - **With `session::MAX_DOMAINS` domains already,** there is no room for one more at once. If one of them is about to be
+    left anyway, it goes now; else the domain the player is in is left first, as with `Want::JoinAddress`, and the first
+    press says so.
+
   A leave runs on a thread of its own (`session::Leaves`), so one that waits (a dead link, up to `leave::MAX_WAIT`)
   holds up nothing else. Three things still wait for it: a Join or Connect to that domain is refused until it ends
   ("you're still leaving <domain>: try again in a moment"); the home, if it is what is being left, opens again only
@@ -2409,7 +2435,7 @@ list. References to the Sessions page below refer to this atlas.
   the session's line no longer matches its cards until the next swap, so such a row shows Join again and the
   manager's pin guard takes over (@engine-architect's Low on B7 part 2).
 - **Join asks first,** as the menu's Join does: the first press says "Press again" on its button and what happens; only
-  a second press of the same button within 10 s joins (`Want::JoinAddress`, 4.3). Nothing is offered while a swap is
+  a second press of the same button within 10 s joins (`Want::TravelAddress`). Nothing is offered while a swap is
   under way. A failure shows under the lists until the next press. Each row's buttons name their domain (a slot per
   list and address for the page's life, and per session tag for a LAN row), not their place in the list, so a second
   press after the list moved joins the domain the first named, or nothing if it left (@shader-reviewer's M2 on

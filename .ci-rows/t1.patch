@@ -1,0 +1,32 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index b2efa77a7227d0d00beec1d958e5c33716f5f0d3..031d6f97799dc3e2f149b2e384962abe2f80cfe5 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -5650,6 +5650,13 @@ mod tests {
+     #[test]
+     fn a_domain_lost_before_it_took_the_player_in_brings_them_back() {
+         let _slot = crate::spawn::test_slot::opens_sessions();
++        for n in 1..=20 {
++            println!("round {n}");
++            a_domain_lost_before_it_took_the_player_in_brings_them_back_once();
++        }
++    }
++
++    fn a_domain_lost_before_it_took_the_player_in_brings_them_back_once() {
+         let (a, a_key, at_a) = visible_opener(243, free_port());
+         let kept_b = kept();
+         unsettled_gate::hold(a_key);
+@@ -5888,6 +5895,13 @@ mod tests {
+     #[test]
+     fn a_travel_that_fails_or_is_called_off_changes_nothing() {
+         let _slot = crate::spawn::test_slot::opens_sessions();
++        for n in 1..=20 {
++            println!("round {n}");
++            a_travel_that_fails_or_is_called_off_changes_nothing_once();
++        }
++    }
++
++    fn a_travel_that_fails_or_is_called_off_changes_nothing_once() {
+         let (a, a_key, at_a) = visible_opener(245, free_port());
+         let kept_b = kept_drawn();
+         let (m, home) = traveller(246, free_port(), &kept_b);

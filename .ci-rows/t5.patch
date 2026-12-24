@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index b2efa77a7227d0d00beec1d958e5c33716f5f0d3..4068a5b2ff871adf83b12f472f70bf3326e15e35 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2745,7 +2745,7 @@ fn enter_on(
+ fn call_off(kept: &Kept, view: &Mutex<View>, entering: &mut Option<Entering>) -> Option<u32> {
+     let mut e = entering.take()?;
+     open_fog(kept, view, &mut e);
+-    e.own.map(|_| e.id)
++    e.own.map(|_| e.id).filter(|_| false)
+ }
+ 
+ /// The fog of `e`, if it was closing, recedes over where this machine is.
