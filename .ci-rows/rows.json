@@ -1,0 +1,46 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a652ce4e0510f0b268bcfdd6d4a74bfedd6cd5e6",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "image",
+    "--",
+    "what_a_join_costs",
+    "--exact",
+    "--ignored",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9b5b17382a528e1fbca6d8d9c836c5c66fa49a96",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "image",
+    "--",
+    "what_a_join_costs",
+    "--exact",
+    "--ignored",
+    "--nocapture"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
