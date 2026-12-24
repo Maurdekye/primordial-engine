@@ -52,9 +52,9 @@ pub mod world_api;
 pub mod test_util;
 
 pub use agree::{
-    AgreeEvent, AgreeStats, Agreement, ChainBehind, ChainHead, Cut, CutRef, DiskIo, DiskOp, Fault, FaultKind,
-    KnownMembership, LEAVE, LatenessReport, LogNote, MAX_LEAVE_ENDS, NotHeard, Outgoing, Rebased, SelfTest, StoreIo,
-    SubmitError, VoidReason, is_leave, leave_ends, leave_payload, quorum,
+    AgreeCounts, AgreeEvent, AgreeStats, Agreement, ChainBehind, ChainHead, Cut, CutRef, DiskIo, DiskOp, Fault,
+    FaultKind, KnownMembership, LEAVE, LatenessReport, LogNote, MAX_LEAVE_ENDS, NotHeard, Outgoing, Rebased, SelfTest,
+    StoreIo, SubmitError, VoidReason, is_leave, leave_ends, leave_payload, quorum,
 };
 pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
 pub use frames::{
@@ -80,7 +80,7 @@ pub use replica::{
 };
 pub use table::{
     ADMIN_RIGHTS, ADMIN_ROLE, GUEST_RIGHTS, GUEST_ROLE, GovTable, Held, KeptOut, MAX_ROLES, MAX_STANDINGS, Member,
-    ROLE_ADMIT, RULES_KEY, Relation, Role, RoleId, Row, SetMatrix, SetStanding, Standing, Verdict, Why,
+    ROLE_ADMIT, RULES_KEY, Relation, Role, RoleId, Row, STAYS_OPEN, SetMatrix, SetStanding, Standing, Verdict, Why,
 };
 pub use time::{HostTime, SimRate, frames_ceil};
 pub use trace::{DivergeEvent, Rung, TraceEvent};

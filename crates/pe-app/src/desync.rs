@@ -12,6 +12,8 @@
 //!   others-not-responding part, says which pairs are out of sync and for how long, live. The console and the
 //!   in-world notices say when a pair goes out of sync and when it is back in step. Catching up (no digest matched for
 //!   a few signature periods: one side lacks actions) is not a fault and stays quiet (note 4.1).
+//! - **Somebody who dropped** has that line, and isn't also out of sync: nobody can act on it, and after a crash the pair
+//!   would stand so for the rest of the session. The pair is told of again if they come back and it still differs.
 //! - **Held:** "back in sync" waits until the pair has stayed in step for [`HOLD_FRAMES`], and a pair that goes out
 //!   again inside the hold is not told again, so a member alternating a wrong and a corrected root can't flap notices.
 //! - **Grouped:** pairs that share one member are one line ("Player 1a2b is out of sync with 6 players"); otherwise
@@ -51,6 +53,8 @@ pub struct Reading<'a> {
     pub me: Option<MemberKey>,
     /// Whether this machine's member is an admin of the agreed world (C2).
     pub admin: bool,
+    /// Who is said to have dropped or closed here (crate::leave).
+    pub gone: &'a dyn Fn(MemberKey) -> bool,
     /// This machine's present frame: how long a pair has been out of sync.
     pub present: Frame,
     /// The world's rate: frames to seconds.
@@ -188,8 +192,9 @@ impl Desync {
             ));
             self.dropped_seen = r.events_dropped;
         }
-        let visible: Vec<&PairView> = r.pairs.iter().filter(|p| sees(p.a, p.b)).collect();
-        // A pair that went away (a member left) or that this machine no longer sees comes down without a line.
+        let visible: Vec<&PairView> =
+            r.pairs.iter().filter(|p| sees(p.a, p.b) && !(r.gone)(p.a) && !(r.gone)(p.b)).collect();
+        // A pair that went away (a member left or dropped) or that this machine no longer sees comes down without a line.
         self.shown.retain(|k, _| visible.iter().any(|p| (p.a, p.b) == *k));
         let mut went_out: Vec<(Key, f64)> = Vec::new();
         let mut came_back: Vec<(Key, f64)> = Vec::new();
@@ -474,7 +479,37 @@ mod tests {
     }
 
     fn read(d: &mut Desync, pairs: &[PairView], me: MemberKey, admin: bool, present: u64) -> Said {
-        d.observe(&Reading { pairs, events_dropped: 0, me: Some(me), admin, present: Frame(present), rate_hz: 60 })
+        read_without(d, pairs, me, admin, present, &[])
+    }
+
+    fn read_without(
+        d: &mut Desync,
+        pairs: &[PairView],
+        me: MemberKey,
+        admin: bool,
+        present: u64,
+        gone: &[MemberKey],
+    ) -> Said {
+        let gone = |k: MemberKey| gone.contains(&k);
+        let present = Frame(present);
+        d.observe(&Reading { pairs, events_dropped: 0, me: Some(me), admin, gone: &gone, present, rate_hz: 60 })
+    }
+
+    /// (@harness-eng, seed 711) B's game crashed while its last signed state differed from the others'. While B is said to
+    /// have dropped, nobody reads that B is out of sync, admins neither, and it goes without a line. If B comes back and
+    /// still differs, it is told.
+    /// Red: "Out of sync with B" stood for the rest of the session, though everybody who played had the same world.
+    #[test]
+    fn somebody_who_dropped_is_not_out_of_sync() {
+        let out = PairState::Desynced { since: Frame(600), roots: [h(1), h(2)], last_in_step: None };
+        let pairs = [PairView { a: A, b: B, state: out }];
+        for (me, admin) in [(A, false), (A, true), (C, true)] {
+            let mut d = Desync::default();
+            assert!(read(&mut d, &pairs, me, admin, 700).status.is_some());
+            let said = read_without(&mut d, &pairs, me, admin, 760, &[B]);
+            assert_eq!((said.status, said.notices.len()), (None, 0));
+            assert!(read(&mut d, &pairs, me, admin, 820).status.is_some(), "back, and still different");
+        }
     }
 
     fn misbehaviour(signer: MemberKey) -> SigEvent {
@@ -750,8 +785,15 @@ mod tests {
     #[test]
     fn dropped_events_are_said_once_per_rise() {
         let mut d = Desync::default();
-        let r =
-            |n| Reading { pairs: &[], events_dropped: n, me: Some(A), admin: false, present: Frame(0), rate_hz: 60 };
+        let r = |n| Reading {
+            pairs: &[],
+            events_dropped: n,
+            me: Some(A),
+            admin: false,
+            gone: &|_| false,
+            present: Frame(0),
+            rate_hz: 60,
+        };
         assert_eq!(d.observe(&r(3)).console.len(), 1);
         assert!(d.observe(&r(3)).console.is_empty());
         assert!(d.observe(&r(5)).console[0].starts_with("desync: 2 signature events dropped"));

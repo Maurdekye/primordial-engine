@@ -2048,6 +2048,10 @@ pub enum OwnEnd {
     /// (The split-on-proof item) An admin's game split the session from it on a proof (`Remove{me, Split}`): told as
     /// a split, never as an accusation.
     Split,
+    /// No admin was reached for as long as the domain stays open without one ([`crate::last_admin`]).
+    NoAdmin,
+    /// This one, the last admin, left.
+    AdminLeft(MemberKey),
 }
 
 /// The player's message when this machine's own membership ends ([`OwnEnd`]).
@@ -2061,6 +2065,9 @@ pub fn removed_here(why: OwnEnd) -> String {
         OwnEnd::Elsewhere => "You joined this session again from another game.".into(),
         OwnEnd::Full => "The session is full: another player was let in just before you.".into(),
         OwnEnd::Split => crate::split::SPLIT_OUT.into(),
+        end @ (OwnEnd::NoAdmin | OwnEnd::AdminLeft(_)) => {
+            crate::last_admin::at_home(end, "This domain").unwrap_or_default()
+        }
     }
 }
 

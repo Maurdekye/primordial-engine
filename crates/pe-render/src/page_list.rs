@@ -100,7 +100,13 @@ pub struct ListSpec {
     /// A row button being held to confirm, and how far its hold has gone in percent: drawn as a gold fill from its
     /// left edge (the People page's "Take their world", @gnosarium-ux's desync-choice design 2).
     pub fill: Option<(u32, u8)>,
+    /// A page to read and write on, with a field: drawn in the large sizes all the same, and always as high as with
+    /// [`ROOMY_ROWS`] rows of the most lines, so that what is written doesn't change its scale.
+    pub roomy: bool,
 }
+
+/// The rows a roomy page has room for, besides one for its own buttons above them.
+pub const ROOMY_ROWS: usize = 3;
 
 /// A rectangle in pixels (left, top, right, bottom).
 type Rect = [u32; 4];
@@ -158,9 +164,10 @@ fn layout(spec: &ListSpec) -> Layout {
     let mut take = |h| row(&mut y, h);
     // Use the full reading area for short catalogues, and the compact layout for
     // dense utility lists. A long name still fits or ellipsizes within its own row.
-    let large = spec.field.is_none()
-        && !spec.keypad
-        && (spec.paged || spec.sections.iter().map(|s| s.rows.len().max(1)).sum::<usize>() <= PAGE_ROWS);
+    let large = spec.roomy
+        || spec.field.is_none()
+            && !spec.keypad
+            && (spec.paged || spec.sections.iter().map(|s| s.rows.len().max(1)).sum::<usize>() <= PAGE_ROWS);
     let row_px = match (large, spec.paged, spec.tabs.is_empty()) {
         (false, _, _) => ROW_PX,
         (true, false, _) => 128,
@@ -239,11 +246,14 @@ fn layout(spec: &ListSpec) -> Layout {
         let rows = (PAGE_ROWS as u32 + 2) * (row_px + GAP_PX);
         y = y.max(top + headings + rows);
     }
+    if spec.roomy {
+        y = y.max(title[3] + 2 * GAP_PX + row_px + ROOMY_ROWS as u32 * (row_px + 2 * DETAIL_PX + GAP_PX));
+    }
     let mut take = |h| row(&mut y, h);
     let field = spec.field.as_ref().map(|f| {
-        let head = take(LINE_PX);
-        let r = take(ROW_PX);
-        let bs = buttons(r, &f.buttons, FIELD_BUTTON_W);
+        let head = take(if spec.roomy { 48 } else { LINE_PX });
+        let r = take(if spec.roomy { 96 } else { ROW_PX });
+        let bs = buttons(r, &f.buttons, if spec.roomy { BUTTON_W } else { FIELD_BUTTON_W });
         let box_right = bs.first().map_or(r[2], |(_, b)| b[0].saturating_sub(GAP_PX));
         ([r[0], head[1], r[2], head[3]], [r[0], r[1] + 4, box_right, r[3] - 4], bs)
     });
@@ -488,7 +498,7 @@ fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>)
         }
     }
     if let (Some(f), Some((head, field, bs))) = (&spec.field, &l.field) {
-        c.text_left(*head, &f.label, SMALL_PX, GOLD);
+        c.text_left(*head, &f.label, if spec.roomy { 40. } else { SMALL_PX }, GOLD);
 
         let e = [field[0] as f32 + 0.5, field[1] as f32 + 0.5, field[2] as f32 - 0.5, field[3] as f32 - 0.5];
         c.outline(e, if f.focused { 2.0 } else { 1.2 }, GOLD, if f.focused { 1.0 } else { 0.6 });
@@ -500,7 +510,7 @@ fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>)
             (false, true) => (f.placeholder.clone(), DIM),
             (false, false) => (f.text.clone(), CHALK),
         };
-        c.text_left(*field, &shown, TEXT_PX * 0.9, colour);
+        c.text_left(*field, &shown, if spec.roomy { 44. } else { TEXT_PX * 0.9 }, colour);
         for (b, (id, br)) in f.buttons.iter().zip(bs) {
             button(&mut c, *br, &b.label, enabled_of(&f.buttons, *id), glow(*id), small);
         }
