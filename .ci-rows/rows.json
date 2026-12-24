@@ -1,0 +1,40 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7b7b189fbf7f26cf985c11c0185a154ad3af8bf1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "desync_choice::tests::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "026c3676044a4a6970d8ca21ae175051f1d77ac8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "desync_choice::tests::a_take_that_somebody_s_crash_ends_is_no_take",
+    "--exact"
+   ],
+   "fails": [
+    "desync_choice::tests::a_take_that_somebody_s_crash_ends_is_no_take"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
