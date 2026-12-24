@@ -255,6 +255,8 @@ pub struct World {
     pub(crate) cycle_pins: Arc<crate::cycle_pins::Pins>,
     /// How much guests have made ([`crate::guests`]).
     pub(crate) guests: Arc<crate::guests::Guests>,
+    /// Whose things went, and up to which step ([`crate::cleared`]).
+    pub(crate) cleared: Arc<crate::cleared::Cleared>,
     /// How the next edit's count cap is judged ([`crate::apply::Caps`]). Not state: always `Judge` between entries.
     pub(crate) caps: crate::apply::Caps,
     /// The frame of the last input applied, and how many of that frame's inputs were applied: an input's index in
@@ -340,6 +342,7 @@ impl World {
             per_player: Arc::default(),
             cycle_pins: Arc::default(),
             guests: Arc::default(),
+            cleared: Arc::default(),
             caps: crate::apply::Caps::Judge,
             input_seq: (Frame(0), 0),
             members_before: None,

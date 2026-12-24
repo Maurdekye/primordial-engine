@@ -54,13 +54,15 @@ pub enum Kind {
     CyclePin,
     /// The guests' counts (7.8a): how many things one has made.
     Guests,
+    /// Whose things went (7.8b): the step.
+    Cleared,
     /// A row's edit version alone (7.3), its bytes unchanged: hashed in the object's leaf, read by preconditions and
     /// merges, and the damage a repair comparing only row bytes would miss (@chunks-reviewer).
     RowVersion,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 18] = [
+    pub const ALL: [Kind; 19] = [
         Kind::Field,
         Kind::Governance,
         Kind::Roles,
@@ -78,6 +80,7 @@ impl Kind {
         Kind::Feed,
         Kind::CyclePin,
         Kind::Guests,
+        Kind::Cleared,
         Kind::RowVersion,
     ];
 }
@@ -194,6 +197,7 @@ pub fn five_kinds() -> World {
     );
     let pin = crate::cycle_pins::PinKey { script: ASSET, component: id, system: "blink".into(), field: None };
     Arc::make_mut(&mut w.cycle_pins).insert(pin, crate::cycle_pins::PinRow::Cut);
+    Arc::make_mut(&mut w.cleared).insert(MemberKey([9; 32]), 3);
     w
 }
 
@@ -332,6 +336,10 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
         Kind::Guests => {
             Arc::make_mut(&mut w.guests).members.values_mut().next()?.parts += 1;
             Some(LeafKey::Table(table::GUESTS))
+        }
+        Kind::Cleared => {
+            *Arc::make_mut(&mut w.cleared).values_mut().next()? += 1;
+            Some(LeafKey::Table(table::CLEARED))
         }
         Kind::RowVersion => {
             let c = ComponentId::TRANSFORM;

@@ -7,14 +7,15 @@ use pe_core::{Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, GuestLimit, Outcome, Reason};
 use pe_sim::{Component, ComponentId, Transform};
-use pe_world::components::{Active, Folder, Light, Made, Name, Playback, ids};
+use pe_world::cleared::MadeBy;
+use pe_world::components::{Active, Folder, Light, Made, Name, Playback, RigidBody, ids};
 use pe_world::content::Content;
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::guests::{Count, Limits};
 use pe_world::preset::home::{home_on, scenery_ids, starter};
 use pe_world::savelog::{At, State, Tracker, encode, header, read};
 use pe_world::script::{Author, LogicReport, Ran, pack_source, tag_desc};
-use pe_world::{BlobRef, BlobStore, GENESIS, World, perm};
+use pe_world::{BlobRef, BlobStore, GENESIS, Input, Read, World, perm};
 
 /// What a guest holds.
 const GUEST: u32 = perm::EDIT | perm::SCRIPT;
@@ -424,6 +425,190 @@ fn a_guest_puts_nothing_of_someone_else_s_in_a_folder() {
     f.run(1, vec![set(mine, listed)]).unwrap();
     assert!(!f.w.inert(lamp));
     f.run(1, vec![set(mine, row(at(5.0)))]).unwrap();
+}
+
+/// The world after an admin's `Clear` of what `maker` made, at frame `f`.
+fn cleared(f: &Fx, by: usize, maker: MemberKey, at: u64) -> (World, Result<pe_world::Footprint, Reason>) {
+    let mut w = f.w.clone();
+    let e = f.who[by].clone().next(Class::Input, Frame(at), Bytes::from(Input::Clear { maker }.encode()));
+    w.set_frame(Frame(at));
+    let out = match w.apply_input(Frame(at), &e) {
+        (Outcome::Applied { created, overwrote, notes, inverse }, fp) => {
+            assert!(
+                created.is_empty() && overwrote.is_empty() && notes.is_empty() && inverse.is_none(),
+                "it says nothing"
+            );
+            Ok(fp)
+        }
+        (Outcome::Refused { reason, .. }, _) => {
+            assert_eq!(w.root(), f.w.root(), "a refused one changes nothing");
+            Err(reason)
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(*w.guests(), w.guests_anew(), "the counts are what the rows say");
+    (w, out)
+}
+
+/// An admin takes away everything one player made, wherever it is, in one press (7.8b): on other people's things too, and
+/// with what a script made in it. A thing with something of somebody else's in it stays whole, and so does one that somebody
+/// holds. Nobody else may, and only a player's can go.
+#[test]
+fn everything_one_player_made_goes_at_once() {
+    let mut f = fx();
+    f.w.set_frame(Frame(1));
+    let hang = |id, parent| Op::Reparent { id: on(id), parent: on(parent), index: None, keep_world: true };
+    let alone = f.make(1, 3, 2, 0.0).unwrap();
+    let admins = f.one(0);
+    let stuck = f.one(1);
+    f.run(0, vec![hang(stuck, admins)]).unwrap();
+    // World logic's part in it, with the player's own below that: one thing.
+    let with_logic = f.one(1);
+    f.w.create(oid(50), Some(with_logic), MemberKey::LOGIC, GENESIS).unwrap();
+    let below = f.one(1);
+    f.run(0, vec![hang(below, oid(50))]).unwrap();
+    // Somebody else's in it, with the player's own on that one, which is a thing of its own.
+    let mixed = f.make(1, 1, 1, 5.0).unwrap();
+    let lamp = f.one(2);
+    let on_lamp = f.one(1);
+    f.run(0, vec![hang(lamp, mixed[1]), hang(on_lamp, lamp)]).unwrap();
+    // Held, by its part.
+    let held = f.make(1, 1, 1, 9.0).unwrap();
+    f.run(0, vec![Op::SetRow { id: on(held[1]), row: row(RigidBody { grabbable: 1, ..RigidBody::STATIC_DEFAULT }) }])
+        .unwrap();
+    let grab = Input::Grab { object: held[1], hand: None }.encode();
+    let e = f.who[2].next(Class::Input, Frame(1), Bytes::from(grab));
+    assert!(matches!(f.w.apply_input(Frame(1), &e).0, Outcome::Applied { .. }));
+
+    let maker = f.keys[1];
+    let mut go = vec![alone[0], alone[3], alone[6], stuck, with_logic, on_lamp];
+    go.sort();
+    let mut stay = vec![mixed[0], held[0]];
+    stay.sort();
+    assert_eq!(f.w.made_by(maker), MadeBy { go: go.clone(), stay: stay.clone() });
+    assert_eq!(cleared(&f, 2, maker, 1).1, Err(Reason::NoPermission));
+    assert_eq!(cleared(&f, 0, MemberKey::LOGIC, 1).1, Err(Reason::Invalid { field: None }));
+
+    let (w, out) = cleared(&f, 0, maker, 1);
+    let removed: BTreeSet<ObjectId> = out.unwrap().removed.into_iter().collect();
+    let want: BTreeSet<ObjectId> = alone.iter().chain(&[stuck, with_logic, oid(50), below, on_lamp]).copied().collect();
+    assert_eq!(removed, want);
+    let left: BTreeSet<ObjectId> = w.store().objects().collect();
+    let had: BTreeSet<ObjectId> = f.w.store().objects().collect();
+    assert_eq!(left, had.difference(&want).copied().collect());
+    assert_eq!(w.cleared().get(&maker), Some(&1));
+    assert_eq!(w.made_by(maker), MadeBy { go: vec![], stay });
+    assert_eq!(w.guests().members[&maker], Count { things: 2, parts: 4 });
+
+    // As after any delete, an admin brings one back, and what comes too late for its place becomes one of its own.
+    f.w = w;
+    f.run(0, vec![Op::Undelete { id: alone[0] }]).unwrap();
+    assert_eq!(f.w.store().children(alone[0]).count(), 2);
+    let late = Op::Create { new: 0, parent: on(alone[3]), index: None, rows: vec![] };
+    let late = f.run(0, vec![late]).unwrap()[0];
+    assert_eq!(f.w.store().parent(late), None);
+}
+
+/// Where the tombstones' record has no room for a whole thing, it goes all the same and leaves nothing to bring it back.
+#[test]
+fn a_clear_past_the_limit_leaves_whole_marks_or_none() {
+    let mut f = fx();
+    let things = f.make(1, 2, 1, 0.0).unwrap();
+    let mut tops = [things[0], things[2]];
+    tops.sort();
+    let maker = f.keys[1];
+    let (all, _) = cleared(&f, 0, maker, 1);
+    assert!(tops.iter().all(|&t| all.tombstone(t).is_some()));
+    pe_world::test_util::set_record_limit(pe_world::tree::tombstones_record_len(&all) - 1);
+    let (w, out) = cleared(&f, 0, maker, 1);
+    assert_eq!(out.unwrap().removed.len(), 4);
+    assert!(things.iter().all(|&x| !w.store().exists(x)));
+    let marked = things.iter().filter(|&&x| w.tombstone(x).is_some()).count();
+    assert_eq!((marked, w.tombstone(tops[0]).is_some(), w.tombstone(tops[1])), (2, true, None));
+    f.w = w;
+    assert_eq!(f.run(0, vec![Op::Undelete { id: tops[1] }]), Err(Reason::Unknown(tops[1])));
+    f.run(0, vec![Op::Undelete { id: tops[0] }]).unwrap();
+    assert_eq!(f.w.store().children(tops[0]).count(), 1);
+}
+
+/// What a press costs, which a rollback past it does again: of one who made nothing here, a hundred things or all of them,
+/// with a part each. Prints only.
+#[test]
+#[ignore = "a measurement: run it alone, in release"]
+fn cost_of_a_clear() {
+    use std::time::Instant;
+    for things in [500u128, 2_000, 50_000] {
+        for theirs in [0, 50, things] {
+            let mut f = fx();
+            for n in 0..things {
+                let by = f.keys[if n * theirs / things != (n + 1) * theirs / things { 1 } else { 2 }];
+                let top = oid(1_000 + 2 * n);
+                f.w.create(top, None, by, GENESIS).unwrap();
+                f.w.insert(top, at(n as f64)).unwrap();
+                f.w.insert(top, RigidBody::STATIC_DEFAULT).unwrap();
+                f.w.create(oid(1_001 + 2 * n), Some(top), by, GENESIS).unwrap();
+            }
+            f.w.root();
+            let e = f.who[0].next(Class::Input, Frame(1), Bytes::from(Input::Clear { maker: f.keys[1] }.encode()));
+            let mut took = Vec::new();
+            for _ in 0..9 {
+                let mut w = f.w.clone();
+                let t = Instant::now();
+                let r = w.apply_input(Frame(1), &e);
+                let applied = t.elapsed();
+                assert_eq!(r.1.removed.len() as u128, 2 * theirs);
+                let t = Instant::now();
+                w.root();
+                took.push((applied, t.elapsed()));
+            }
+            took.sort();
+            println!("{} objects, {} go: (apply, hashes) {:?}, slowest {:?}", 2 * things, 2 * theirs, took[4], took[8]);
+        }
+    }
+}
+
+/// What an admin's `Clear` consulted is only their own right to it, though it looks at everything: a merge that finds the
+/// two copies' objects different has nothing to put back for it (divergence.md 9.3).
+#[test]
+fn a_clear_depends_on_nothing_but_the_right_to_it() {
+    let mut f = fx();
+    f.make(1, 3, 2, 0.0).unwrap();
+    f.w.record_reads(true);
+    let e = f.who[0].next(Class::Input, Frame(1), Bytes::from(Input::Clear { maker: f.keys[1] }.encode()));
+    assert!(matches!(f.w.apply_input(Frame(1), &e).0, Outcome::Applied { .. }));
+    assert_eq!(f.w.take_reads(), [Read::Member(f.keys[0])]);
+}
+
+/// Objects that stood still when it was pressed, or weren't here, lose the same when they go on: what several presses said
+/// since then, the oldest first. One that took part in the step of the press has been asked already.
+#[test]
+fn what_stood_still_loses_the_same_when_it_goes_on() {
+    let (thing, part, lamp, alone) = (oid(10), oid(11), oid(12), oid(13));
+    for lamp_first in [false, true] {
+        let mut f = fx();
+        let (sam, ann) = (f.keys[1], f.keys[2]);
+        let order = if lamp_first { [ann, sam] } else { [sam, ann] };
+        for (maker, at) in order.into_iter().zip([10, 12]) {
+            f.w = cleared(&f, 0, maker, at).0;
+        }
+        for (id, parent, maker) in
+            [(thing, None, sam), (part, Some(thing), sam), (lamp, Some(part), ann), (alone, None, sam)]
+        {
+            f.w.create(id, parent, maker, GENESIS).unwrap();
+        }
+        let ids = [thing, part, lamp, alone];
+        let gone = |stood| {
+            let mut w = f.w.clone();
+            let out = w.clear_late(&ids, stood, Frame(20)).removed;
+            assert!(out.iter().all(|&id| !w.store().exists(id) && w.tombstone(id).is_some()));
+            out.into_iter().collect::<BTreeSet<_>>()
+        };
+        // The lamp keeps Sam's thing here for as long as it is in it.
+        let all = if lamp_first { ids.to_vec() } else { vec![lamp, alone] };
+        assert_eq!(gone(9), all.into_iter().collect());
+        let second = if lamp_first { vec![alone] } else { vec![lamp] };
+        assert_eq!((gone(11), gone(12)), (second.into_iter().collect(), BTreeSet::new()));
+    }
 }
 
 /// Without the right to scripts none is committed; and an edit needs the right to edit.

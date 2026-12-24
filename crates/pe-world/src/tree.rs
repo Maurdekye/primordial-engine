@@ -64,7 +64,9 @@ pub mod table {
     pub const ROLES: u8 = 12;
     /// How much guests have made (7.8a).
     pub const GUESTS: u8 = 13;
-    pub const COUNT: usize = 14;
+    /// Whose things went, and up to which step (7.8b).
+    pub const CLEARED: u8 = 14;
+    pub const COUNT: usize = 15;
 }
 
 /// One table: its entries as (key bytes, value bytes), in key order.
@@ -113,6 +115,8 @@ pub const TABLE_SIDES: [TableSide; table::COUNT] = [
     // ROLES: a player, or the roles and the matrix.
     TableSide::NoObject,
     // GUESTS: a maker, or a cube. Whatever takes over objects settles it (`World::settle_guests`).
+    TableSide::NoObject,
+    // CLEARED: a maker.
     TableSide::NoObject,
 ];
 
@@ -999,6 +1003,7 @@ impl World {
             table::FIELD_MODES => e = self.per_player.mode_entries(),
             table::CYCLE_PINS => e = crate::cycle_pins::entries(&self.cycle_pins),
             table::GUESTS => e = self.guests.entries(),
+            table::CLEARED => e = crate::cleared::entries(&self.cleared),
             _ => {}
         }
         e.sort();

@@ -105,6 +105,8 @@ pub struct PeWorld {
     recorded: Option<Vec<pe_world::Read>>,
     /// L4 (b): the objects the last applied entry wrote itself ([`crate::world::EntryReads::wrote`]).
     wrote: Option<Vec<ObjectId>>,
+    /// The last applied entry may have read every object ([`pe_world::reads_all`]).
+    read_all: bool,
     /// The leaves the last `write_physics` refreshed, until taken (re-solve step 4, L4's live leaf log). Not state. Shared
     /// by clones: after a whole write it names every object, and only L4's log ever takes it.
     cut_leaves: Option<Arc<CutLeaves>>,
@@ -287,6 +289,7 @@ impl PeWorld {
             shapes,
             recorded: None,
             wrote: None,
+            read_all: false,
             cut_leaves: None,
             touches: false,
             kept: pe_world::KeptRound::default(),
@@ -360,6 +363,7 @@ impl PeWorld {
     /// Stage 1 for one entry, by its class (module doc).
     fn apply_entry(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
         self.wrote = None;
+        self.read_all = pe_world::reads_all(entry);
         match entry.entry.class {
             class @ (Class::Edit | Class::Input) => {
                 let before = self.world.clone();
@@ -723,6 +727,10 @@ impl WorldModel for PeWorld {
         ];
         self.recorded.as_ref()?;
         let reads = self.end_recorded();
+        // No list says what it read, so a masked chase goes whole.
+        if self.read_all {
+            return None;
+        }
         let mut out = crate::world::EntryReads::default();
         for r in &reads {
             match *r {

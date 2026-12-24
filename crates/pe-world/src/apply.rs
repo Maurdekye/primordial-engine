@@ -1630,22 +1630,9 @@ impl World {
                 return Err(Reason::Held { by: c.member });
             }
         }
-        let expires =
-            Frame(cx.frame.0.saturating_add(self.rate.frames(std::time::Duration::from_secs(TOMBSTONE_SECONDS))));
-        let mut stones = Vec::with_capacity(doomed.len());
-        for &d in &doomed {
-            // The tombstone copies the rows and pose as they are; that copy decides no verdict, so it isn't a read
-            // (a put-back for the delete keeps B's paint in W's tombstone; @design-reviewer's L2).
-            stones.push((d, self.store.unrecorded(|| tombstone_of(&self.store, d, cx.entry, cx.frame, expires))));
-        }
+        let stones = self.stones_of(&doomed, cx.entry, cx.frame);
         self.store.destroy(o).map_err(|_| invalid())?;
-        crate::per_player::bury(&mut self.per_player, &mut stones);
-        let t = Arc::make_mut(&mut self.tombstones);
-        // The edit's check of the table's size asks for it below ([`crate::tree::tombstones_record_len`]).
-        t.keep_len(self.store.registry());
-        for (d, s) in stones {
-            t.insert(d, s);
-        }
+        self.bury(stones, true);
         // Holds on the deleted objects (all the author's, by the check above), and holds by hands that went with the
         // subtree, end with them.
         let gone = |o: &ObjectId, c: &crate::world::Claim| doomed.contains(o) || doomed.contains(&c.hand);
@@ -1656,6 +1643,30 @@ impl World {
         cx.undo.push(Op::Undelete { id: o });
         cx.fp.removed.extend_from_slice(&doomed);
         Ok(())
+    }
+
+    /// The tombstones that `doomed`, a whole subtree, leaves when `by` deletes it at `frame` (7.5).
+    pub(crate) fn stones_of(&self, doomed: &[ObjectId], by: EntryRef, frame: Frame) -> Vec<(ObjectId, Tombstone)> {
+        let expires =
+            Frame(frame.0.saturating_add(self.rate.frames(std::time::Duration::from_secs(TOMBSTONE_SECONDS))));
+        // They copy the rows and poses as they are; that copy decides no verdict, so it isn't a read (a put-back for the
+        // delete keeps B's paint in W's tombstone; @design-reviewer's L2).
+        let of = |&d: &ObjectId| (d, self.store.unrecorded(|| tombstone_of(&self.store, d, by, frame, expires)));
+        doomed.iter().map(of).collect()
+    }
+
+    /// Takes the per-player rows of deleted objects out of their tables, and leaves the tombstones if `keep`.
+    pub(crate) fn bury(&mut self, mut stones: Vec<(ObjectId, Tombstone)>, keep: bool) {
+        crate::per_player::bury(&mut self.per_player, &mut stones);
+        if !keep {
+            return;
+        }
+        let t = Arc::make_mut(&mut self.tombstones);
+        // Whoever deletes asks for the table's size ([`crate::tree::tombstones_record_len`]).
+        t.keep_len(self.store.registry());
+        for (d, s) in stones {
+            t.insert(d, s);
+        }
     }
 
     /// `Copy` (7.1): the subtree, rows and all, as new objects with derived ids, under `parent`. A protected object

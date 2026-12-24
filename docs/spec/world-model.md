@@ -2124,7 +2124,7 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     steps both sides and compares roots.
 - **The tables**, in this order (the `LeafKey::Table` index is the position): 0 registry, 1 lines, 2 modules, 3
   governance, 4 claims, 5 cooldowns, 6 tombstones, 7 hand packs, 8 push windows, 9 field modes, 10 feed, 11 cycle pins,
-  12 roles, 13 guests' counts (7.8a).
+  12 roles, 13 guests' counts (7.8a), 14 whose things went (7.8b).
   6.2's list gains hand packs and push windows, which 8.1 already puts in the root, and 9 and 10 (logic.md 7.4,
   per-player fields): both are empty in a world with no per-player field, but they are always in the tables node, so
   adding them moved every world's root once (@logic-eng, U3). The cycle pins (logic.md 3.5) moved it once more: key
@@ -2769,6 +2769,38 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
   changes nothing, and deleting it makes room there. A merge takes O's verdict on them, as on the other counts (9.3).
 - **A saved home keeps who made each object,** and a guest's cube (`savelog`). Older homes' objects are world logic's.
   Nothing else that is saved or copied names a maker: players pass it on.
+
+### 7.8b Everything one player made goes at once [I]
+
+An admin's button, for after a guest has left a mess. The design is agreed with @engine-architect and @gnosarium-ux; code
+`cleared`.
+
+- **`Input::Clear { maker }`** (tag 20) has the maker's key and nothing else, so it is as small for ten thousand things as for
+  one, and it needs nobody to have the whole world in hand. Only an admin's applies (`NoPermission` otherwise); world
+  logic's key is `Invalid`. Phase 1. It names no object.
+- **What goes** is every thing of that maker's that is here at its step, wherever it is, on somebody else's too. A thing is the
+  topmost object they made: one with another of theirs above it, past what world logic made, is a part of that one.
+- **What stays, whole:** a thing with something in it that somebody else made, one of which anybody holds anything, and one with
+  a player's body or hand in it. What world logic made in it, such as a script's parts, goes with it. So does whatever is
+  switched off or a folder's content. A thing of theirs that is on somebody else's thing in a thing of theirs goes by itself.
+  A group whose list of children isn't whole on a machine that has a part of the world stays: nobody there can say whose
+  things are in it.
+- **It goes as in a delete** (7.5), with tombstones, so what is added to it too late is orphaned, and an `Undelete` brings one
+  thing back within the minute. Nothing refuses it for the tombstones' room (6.6): where their record would grow past its
+  limit, a thing leaves none, and what comes too late for it is refused `Unknown`. Guests' counts follow (7.8a).
+- **The outcome says nothing of what went,** and the entry reads only its author's right. So in a merge it comes out the same
+  in both copies, each of which takes out what it has (divergence.md 9.3), and nothing is put back for it. Whoever asks how
+  much would go or stay asks `World::made_by` first.
+- **A player who was cut off then** keeps what they made after it: an entry stamped later is applied later.
+- **The table** (`CLEARED`): the maker's 32 bytes to the step (`u64` little-endian, counted over all sessions) of the latest
+  one. It is for objects that stood still or weren't here at that step, once a world steps in parts: before they go on,
+  `World::clear_late` takes from them what every maker's row says since the step they stood at, the oldest first. A whole
+  world never needs it, and a home's file doesn't have it. One row for each player ever named.
+- **Its cost** is one look at every object, once for each press, and what the deletes cost: it is an admin's act, not a frame's.
+  A replay looks again, and one that would step only part of the world steps all of it for such an entry
+  (`pe_world::reads_all`).
+- Tests: `everything_one_player_made_goes_at_once`, `a_clear_depends_on_nothing_but_the_right_to_it`,
+  `what_stood_still_loses_the_same_when_it_goes_on`, pe-replica `a_box_falls_when_what_it_lay_on_is_cleared`.
 
 ### 7.9 Scripts in the world (slice D) [I, for review: r2]
 
@@ -3869,6 +3901,7 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
     `turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the_list`,
     `two_admins_invites_in_one_frame_both_stand_and_a_crossing_removal_stays_removed`; pe-replica
     `a_kick_takes_the_kicked_key_off_the_invited_list_and_a_leave_keeps_it`].
+- **`Input::Clear { maker }`** (tag 20; 15 to 17 are presence's): 7.8b.
 - **The frame, as pe-replica's drive runs it** (@engine-architect, L3): each body's `Player` row into L1's
   `MoverInput` (`walk_axes` in pe-physics turns heading plus stick yaw into world axes with the fork's trig), then
   `move_player` in id order, then the hand targets from the returned pose times each hand's local transform, then the

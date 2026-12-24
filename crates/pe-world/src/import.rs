@@ -621,6 +621,7 @@ impl World {
             table::FEED => Arc::make_mut(&mut self.per_player).feed = Default::default(),
             table::CYCLE_PINS => self.cycle_pins = Arc::default(),
             table::GUESTS => self.guests = Arc::default(),
+            table::CLEARED => self.cleared = Arc::default(),
             _ => {}
         }
     }
@@ -637,6 +638,7 @@ impl World {
             table::FEED => Arc::make_mut(&mut self.per_player).feed = crate::per_player::Tables::feed_from(&entries)?,
             table::CYCLE_PINS => self.cycle_pins = Arc::new(crate::cycle_pins::from_entries(&entries)?),
             table::GUESTS => self.guests = Arc::new(crate::guests::Guests::from_entries(&entries)?),
+            table::CLEARED => self.cleared = Arc::new(crate::cleared::from_entries(&entries)?),
             table::MODULES => {
                 let (mut m, mut i, mut p) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
                 for (k, v) in entries {

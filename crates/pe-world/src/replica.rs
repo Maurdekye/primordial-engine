@@ -499,6 +499,10 @@ impl World {
         if !self.guests.is_empty() {
             h.write_len_prefixed(&crate::tree::table_record(&self.table_entries(crate::tree::table::GUESTS)));
         }
+        // Whose things went, appended only when somebody's did.
+        if !self.cleared.is_empty() {
+            h.write_len_prefixed(&crate::tree::table_record(&self.table_entries(crate::tree::table::CLEARED)));
+        }
         h.finish()
     }
 
