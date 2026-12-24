@@ -1,10 +1,13 @@
-"""Rows on hosted runners (.github/workflows/rows.yml): the test runs beside a batch's own checks, each a job of its own.
+"""Rows on hosted runners (.github/workflows/rows.yml): the test runs beside a batch's own checks.
 
 A row is one cargo command on one tree. Three kinds of push, told apart by the branch, never land:
   ci/rows-<batch>  a batch's red commits, which must fail by the tests they name, and its extra rows, which must pass;
                    also one command on each commit of a batch, to find the piece that broke it
   ci/one-<time>    one named test on one commit, to look into a failure; a push may carry several builders', a job each
   ci/check-<time>  `cargo check` of single pieces: this kind can't run a test
+Every row has a job of its own on a fresh machine, but two kinds share one, a few after another (LANE), because nearly
+all of their time goes into compiling what they have in common (lanes and between below): a batch's reds that build the
+same packages alike, and the checks for one platform. A test that must pass never shares one.
 The pushed commit is the batch's tree (for one- and check-, the published main's) plus .ci-rows/: rows.json, and a patch
 from that tree to each row's. So the publication and secret checks, which read the pushed commit, read every row too.
 
@@ -12,6 +15,8 @@ from that tree to each row's. So the publication and secret checks, which read t
   python -I scripts/ci_rows.py plan <branch>                   (hosted: checks rows.json, prints the job matrix)
   python -I scripts/ci_rows.py prepare <index> <rows folder>   (hosted: puts the row's tree in place)
   python -I scripts/ci_rows.py run <index> <rows folder> <out folder>       (hosted: runs it and judges it)
+  python -I scripts/ci_rows.py lane <index,index,...> <rows folder> <out folder>   (hosted: a job's rows, one after
+                                                                another; the first one's tree is already in place)
   python -I scripts/ci_rows.py status <branch> [--token-file <file>]        (the run's state and each row's result)
 
 The spec file: blocks of lines, a row each. `#` starts a comment.
@@ -36,12 +41,15 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 
 KINDS = {"rows": {"red", "pass"}, "one": {"one"}, "check": {"check"}}
-LIMIT = {"rows": 16, "one": 8, "check": 12}     # rows a push (ci_try.sh sends up all that wait for one in one push)
-PARALLEL = {"rows": 6, "one": 4, "check": 6}    # rows at once, so the batches' own checks don't wait
+LIMIT = {"rows": 32, "one": 8, "check": 12}     # rows a push (ci_try.sh sends up all that wait for one in one push)
+PARALLEL = {"rows": 6, "one": 4, "check": 6}    # jobs at once, so the batches' own checks don't wait
+LANE = {"red": 8, "check": 4}                   # rows a job, at most (GitHub keeps 10 annotations of a kind a step)
 OSES = {"linux-x64": "ubuntu-latest", "windows-x64": "windows-latest"}
 ZERO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*")
@@ -289,11 +297,58 @@ def pack(kind, candidate, base, spec, folder):
 
 # --- hosted
 
+def touched(row, folder):
+    """The files the row's patch changes."""
+    if not row["patch"]:
+        return []
+    listed = git("apply", "--numstat", "-z", os.path.abspath(os.path.join(folder, row["patch"]))).stdout
+    return [f.split("\t", 2)[2] for f in listed.decode("utf-8", "replace").split("\0") if f]
+
+
+def lane_key(row, files):
+    """What rows must have in common to share a job. For reds that's the platform and all that decides how their packages are
+    built, for checks the platform. None for a row that gets a job of its own."""
+    if row["kind"] not in LANE or row.get("needs") or any(f.startswith((".cargo/", "rust-toolchain")) for f in files):
+        return None
+    if row["kind"] == "check":
+        return row["platform"], "check"
+    cut = row["argv"].index("--") if "--" in row["argv"] else len(row["argv"])
+    build, args = [], iter(row["argv"][:cut])
+    for a in args:
+        if a in ("--test", "--bin"):
+            next(args, None)
+        elif a not in ("--lib", "--locked", "--no-fail-fast"):
+            build.append(a)
+    return (row["platform"], *build)
+
+
+def lanes(rows, folder):
+    """The rows' indices, a list for each job. Rows that change the same crates stand next to each other: the less that
+    differs between two trees, the less is compiled again."""
+    alone, groups = [], {}
+    for i, r in enumerate(rows):
+        files = touched(r, folder)
+        key = lane_key(r, files)
+        if key is None:
+            alone.append([i])
+        else:
+            groups.setdefault(key, []).append((sorted({"/".join(f.split("/")[:2]) for f in files}), i))
+    for group in groups.values():
+        order = [i for _, i in sorted(group)]
+        n = -(-len(order) // LANE[rows[order[0]]["kind"]])
+        alone += [sorted(order[len(order) * k // n:len(order) * (k + 1) // n]) for k in range(n)]
+    return sorted(alone)
+
+
 def plan(branch):
     kind = kind_of(branch)
     rows = load(".ci-rows", kind)
-    include = [{"i": i, "name": r["name"], "platform": r["platform"], "os": OSES[r["platform"]],
-                "valgrind": "valgrind" in r.get("needs", [])} for i, r in enumerate(rows)]
+    include = []
+    for lane in lanes(rows, ".ci-rows"):
+        first = rows[lane[0]]
+        name = first["name"] if len(lane) == 1 else first["kind"] + " " + " ".join(rows[i]["name"].split()[1] for i in lane)
+        include.append({"i": ",".join(map(str, lane)), "name": name, "platform": first["platform"],
+                        "os": OSES[first["platform"]], "valgrind": "valgrind" in first.get("needs", [])})
     print("matrix=" + json.dumps({"include": include}, separators=(",", ":")))
     print(f"parallel={PARALLEL[kind]}")
     return 0
@@ -306,17 +361,24 @@ def row_at(index, folder):
 
 def prepare(index, folder):
     row = row_at(index, folder)
+    # The pushed commit, which every patch starts from: HEAD only until the job's first row is in place.
+    kept = os.path.join(folder, "start")
+    if not os.path.exists(kept):
+        with open(kept, "w", encoding="ascii") as f:
+            f.write(out("rev-parse", "HEAD"))
+    with open(kept, encoding="ascii") as f:
+        start = f.read()
     env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(os.path.join(folder, "index")))
     for role in ("AUTHOR", "COMMITTER"):
         env.update({f"GIT_{role}_NAME": "rows", f"GIT_{role}_EMAIL": "rows@invalid"})
-    git("read-tree", "HEAD", env=env)
+    git("read-tree", start, env=env)
     git("rm", "-r", "-q", "--cached", ".ci-rows", env=env)
     if row["patch"]:
         git("apply", "--cached", "--whitespace=nowarn", os.path.abspath(os.path.join(folder, row["patch"])), env=env)
     tree = out("write-tree", env=env)
     if tree != row["tree"]:
         raise Bad(f"the patched tree is {tree}, not the row's {row['tree']}")
-    commit = out("commit-tree", tree, "-p", "HEAD", "-m", "the row's tree", env=env)
+    commit = out("commit-tree", tree, "-p", start, "-m", "the row's tree", env=env)
     git("checkout", "-q", "-f", "--detach", commit)
     print(f"ci_rows: {row['name']}: tree {tree} in place")
     return 0
@@ -376,33 +438,105 @@ def judge(row, rc, lines):
     return True, f"failed as it must, by {', '.join(row['fails'])}{tail}"
 
 
-def run(index, folder, outdir):
+def package_of(path):
+    """The name of the package a file belongs to, by the nearest manifest above it in the tree in place, or None."""
+    while "/" in path:
+        path = path.rsplit("/", 1)[0]
+        try:
+            with open(os.path.join(path, "Cargo.toml"), encoding="utf-8") as f:
+                m = re.search(r"^\[package\][^\[]*?^name\s*=\s*\"([^\"]+)\"", f.read(), re.M | re.S)
+        except OSError:
+            continue
+        if m:
+            return m.group(1)
+    return None
+
+
+def between(index, folder):
+    """Puts the job's next row in place of the one before it. Cargo compiles a file again when it's newer than what was
+    built from it, and a checkout writes every file that differs anew. No row may be judged by a build of the one before,
+    so this doesn't rest on times alone: cargo also forgets every build of a package with a changed file, and so builds it
+    and all that depend on it again."""
+    before = out("rev-parse", "HEAD")
+    prepare(index, folder)
+    git("clean", "-f", "-d", "-q", "-e", "/target")
+    changed = git("diff", "--name-only", "--no-renames", "-z", before, "HEAD").stdout.decode("utf-8", "replace").split("\0")
+    packages = sorted({p for p in map(package_of, changed) if p})
+    gone = 0
+    for profile in os.listdir("target") if os.path.isdir("target") else []:
+        known = os.path.join("target", profile, ".fingerprint")
+        for unit in os.listdir(known) if os.path.isdir(known) else []:
+            if unit.rsplit("-", 1)[0] in packages:
+                shutil.rmtree(os.path.join(known, unit))
+                gone += 1
+    print(f"ci_rows: {len(changed) - 1} files differ; forgot {gone} builds of {', '.join(packages) or 'no package'}", flush=True)
+
+
+def lane(indices, folder, outdir):
+    """A job's rows. Each is judged and told by itself; one that can't be put in place fails, and the next goes on."""
+    indices, bad = indices.split(","), 0
+    if len(indices) == 1:
+        return run(indices[0], folder, outdir)
+    for n, i in enumerate(indices):
+        row = row_at(i, folder)
+        print(f"\nci_rows: ===== {row['name']}, {n + 1} of {len(indices)} in this job", flush=True)
+        try:
+            if n:
+                between(i, folder)
+            # Its own folder for temporary files, so nothing a test left there meets the next row's tests.
+            temp = os.path.abspath(os.path.join(folder, f"tmp-{i}"))
+            os.makedirs(temp)
+            bad += run(i, folder, os.path.join(outdir, row["name"].replace(" ", "-")), temp) != 0
+        except (Bad, OSError) as e:
+            bad += 1
+            tell(row, False, f"ERROR: {e}")
+    print(f"ci_rows: {len(indices) - bad} of {len(indices)} rows did what they must")
+    return 1 if bad else 0
+
+
+def tell(row, ok, message):
+    """A row's result as an annotation, which status reads, and in the job's summary."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        text = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::{'notice' if ok else 'error'} title={row['name']} on {row['platform']}::{text}")
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+            f.write(f"### {row['name']} on {row['platform']}: {'ok' if ok else 'FAIL'}\n\n```\n{message}\n```\n")
+    sys.stdout.flush()
+
+
+def run(index, folder, outdir, temp=None):
+    """One row, whose tree is in place. With <temp>, others follow it in the job: its tests get that folder for temporary
+    files, and a process they leave behind is ended."""
     row = row_at(index, folder)
     os.makedirs(outdir, exist_ok=True)
     env = dict(os.environ)
+    if temp:
+        env.update(TMPDIR=temp, TMP=temp, TEMP=temp)
+    group = bool(temp) and os.name == "posix"
     for k, v in (("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_INCREMENTAL", "0"), ("CARGO_TERM_COLOR", "never")):
         env.setdefault(k, v)
     print("ci_rows: cargo " + " ".join(row["argv"]), flush=True)
     lines = []
     with open(os.path.join(outdir, "row.log"), "wb") as log:
-        p = subprocess.Popen(["cargo", *row["argv"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        p = subprocess.Popen(["cargo", *row["argv"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                             start_new_session=group)
         for raw in p.stdout:
             log.write(raw)
             sys.stdout.buffer.write(raw)
             sys.stdout.buffer.flush()
             lines.append(ANSI.sub(b"", raw).decode("utf-8", "replace").rstrip("\r\n"))
         rc = p.wait()
+    if group:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     ok, say = judge(row, rc, lines)
     errors = [] if ok else [x for x in dict.fromkeys(lines) if re.match(r"error(\[\w+\])?:|.*panicked at", x)][:20]
     message = "\n".join([say, "cargo " + " ".join(row["argv"]), *(e[:300] for e in errors)])
     print(f"ci_rows: {'OK  ' if ok else 'FAIL'} {row['name']} on {row['platform']}: {say}")
-    if env.get("GITHUB_ACTIONS") == "true":
-        text = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-        print(f"::{'notice' if ok else 'error'} title={row['name']} on {row['platform']}::{text}")
-    if env.get("GITHUB_STEP_SUMMARY"):
-        with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-            f.write(f"### {row['name']} on {row['platform']}: {'ok' if ok else 'FAIL'}\n\n```\n{message}\n```\n")
-    sys.stdout.flush()
+    tell(row, ok, message)
     return 0 if ok else 1
 
 
@@ -441,7 +575,7 @@ def main(argv):
     cmd, args = (argv[1] if len(argv) > 1 else ""), argv[2:]
     if cmd == "status" and len(args) == 3 and args[1] == "--token-file":
         return status(args[0], args[2])
-    want = {"pack": (pack, 5), "plan": (plan, 1), "prepare": (prepare, 2), "run": (run, 3), "status": (status, 1)}
+    want = {"pack": (pack, 5), "plan": (plan, 1), "prepare": (prepare, 2), "run": (run, 3), "lane": (lane, 3), "status": (status, 1)}
     if cmd not in want or len(args) != want[cmd][1]:
         print(__doc__)
         return 2
