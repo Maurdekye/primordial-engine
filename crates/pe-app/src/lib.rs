@@ -86,6 +86,7 @@ pub mod people_page;
 pub mod phases;
 pub mod picture;
 pub mod player_name;
+pub mod raise;
 pub mod recent;
 pub mod replay;
 pub mod resimview;

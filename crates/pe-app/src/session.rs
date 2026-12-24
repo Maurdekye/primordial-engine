@@ -4226,6 +4226,8 @@ mod tests {
         let failure = failure.expect("refused");
         assert!(!failure.to_lowercase().contains("private"), "the refusal doesn't say why: {failure}");
         ask.dismiss();
+        let cell = pe_seams::SetMatrix::Cell { row: pe_seams::Row::Stranger, role: pe_seams::GUEST_ROLE };
+        change_rules(&a, cell);
         // The first friend: Private off, B joins, Private on again.
         set_who(&a, Who::Anyone);
         listed(true);
@@ -4244,6 +4246,9 @@ mod tests {
         let m = b_session(95);
         let ask = m.asker();
         assert_eq!(join_by_address(&ask, at_a, a_key), (Some(Role::Joiner { opener: a_key }), None), "B is back");
+        // On the list since B was there, not by an admin's invite: still nobody's friend.
+        assert!(until(LIVENESS, || role_at(&a, b_key).is_some()));
+        assert_eq!(role_at(&a, b_key), Some(pe_seams::GUEST_ROLE), "the role strangers get");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }
@@ -4352,6 +4357,118 @@ mod tests {
             access.status()
         );
         (a, key, at)
+    }
+
+    /// The role of `key` in the agreed table as `r`'s machine has it.
+    fn role_at(r: &Running, key: MemberKey) -> Option<pe_seams::RoleId> {
+        let table = r.ports.as_ref().expect("its ports").gov.table()?;
+        table.members().get(&key).map(|m| m.held.role)
+    }
+
+    /// An admin's change of the matrix or the roles, as the menu presses it, once it counts.
+    fn change_rules(admin: &Running, change: pe_seams::SetMatrix) {
+        use crate::gov_desk::{Answer, Change};
+        let desk = admin.ports.as_ref().expect("its ports").gov.clone();
+        let n = desk.press(Change::Rules(change.clone()));
+        let mut answer = None;
+        assert!(
+            until(LIVENESS, || {
+                answer = desk.answer(n);
+                answer.is_some()
+            }),
+            "{change:?}: no answer"
+        );
+        assert_eq!(answer, Some(Answer::Took(pe_seams::Verdict::Rules)), "{change:?}");
+    }
+
+    /// (Guest rights; agreement.md 8, `Return`) A, the only admin, crashes with B, a guest, there. A's new game dials B,
+    /// signs that it wants to come back, and is the admin it was; B is still a guest, and nobody's forger. Red where B needs
+    /// a right of its own for it: A is refused, and the domain has no admin any more.
+    #[test]
+    fn the_only_admin_comes_back_through_a_guest_after_a_crash() {
+        use pe_seams::{ADMIN_ROLE, GUEST_ROLE, Row, SetMatrix};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (mut a, a_key, _) = visible_opener(224, free_port());
+        for row in Row::ALL {
+            change_rules(&a, SetMatrix::Cell { row, role: GUEST_ROLE });
+        }
+        let port = free_port();
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let b = start(&spec(225, port), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B joins");
+        let b_key = b.me.expect("B's key");
+        let at_b = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(until(LIVENESS, || crate::address::query(at_b, WAIT_CARD).is_ok()), "B's machine answers");
+        assert!(until(LIVENESS, || role_at(&b, a_key) == Some(ADMIN_ROLE) && role_at(&b, b_key) == Some(GUEST_ROLE)));
+        let since = || {
+            let table = b.ports.as_ref().expect("its ports").gov.table()?;
+            table.members().get(&a_key).map(|m| m.since)
+        };
+        let before = since();
+        // It ends without a word, as a crash does.
+        a.networked = false;
+        let _ = a.stop(&AtomicBool::new(false));
+        let (spec_a, kept_a) = (spec(224, free_port()), kept());
+        let own = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's new game");
+        let m = Manager::spawn(spec_a, kept_a, own).expect("A's manager");
+        assert_eq!(join_by_address(&m.asker(), at_b, b_key), (Some(Role::Joiner { opener: b_key }), None), "A is back");
+        assert!(until(LIVENESS, || since() > before), "a new membership");
+        assert_eq!((role_at(&b, a_key), role_at(&b, b_key)), (Some(ADMIN_ROLE), Some(GUEST_ROLE)));
+        m.quit();
+        let _ = b.stop(&AtomicBool::new(false));
+    }
+
+    /// (Guest rights) In A's domain only a confidant of an admin comes in as one. B comes with A's invitation and is a
+    /// guest; guests may let in their friends. C dials B: refused, until B has added C; then C is a
+    /// guest for A too, whose game never let anybody in. Then A makes B a confidant, and B is an admin on both machines.
+    #[test]
+    fn who_comes_in_gets_the_role_of_whom_they_know_and_a_guest_lets_in_their_friends() {
+        use crate::friends;
+        use pe_seams::{ADMIN_ROLE, GUEST_RIGHTS, GUEST_ROLE, ROLE_ADMIT, Row, SetMatrix};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, _) = visible_opener(221, free_port());
+        for row in [Row::FriendOfAdmin, Row::FriendOfPlayer, Row::Stranger] {
+            change_rules(&a, SetMatrix::Cell { row, role: GUEST_ROLE });
+        }
+        change_rules(&a, SetMatrix::Rights { role: GUEST_ROLE, rights: GUEST_RIGHTS | ROLE_ADMIT });
+        let dir = std::env::temp_dir().join(format!("pe-roles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = |me: MemberKey, name: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            let s = Arc::new(Mutex::new(friends::Store::load(&dir.join(name), Some(me))));
+            friends::OF.lock().unwrap().insert(me, s.clone());
+            s
+        };
+        let port = free_port();
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let b = start(&spec(222, port), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B joins");
+        let b_key = b.me.expect("B's key");
+        let c_key = MemberKey(pe_net_crypto::identity::Identity::from_seed(&[223; 32]).public());
+        let (of_a, of_b) = (store(a_key, "a"), store(b_key, "b"));
+        let has = |key, role| until(LIVENESS, || [&a, &b].iter().all(|r| role_at(r, key) == Some(role)));
+        assert!(has(b_key, GUEST_ROLE), "B, with A's invitation");
+        let at_b = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(until(LIVENESS, || crate::address::query(at_b, WAIT_CARD).is_ok()), "B's machine answers");
+        let (spec_c, kept_c) = (spec(223, free_port()), kept());
+        let c = start(&spec_c, &kept_c, &Start::Open, &AtomicBool::new(false), 1).expect("C's own session");
+        let m = Manager::spawn(spec_c, kept_c, c).expect("C's manager");
+        let ask = m.asker();
+        let (_, failure) = join_by_address(&ask, at_b, b_key);
+        assert!(failure.as_ref().is_some_and(|f| f.contains(crate::join::NOT_ADMIN)), "a stranger to B: {failure:?}");
+        ask.dismiss();
+        friends::add(&of_b, c_key, None).expect("B adds C");
+        assert_eq!(join_by_address(&ask, at_b, b_key), (Some(Role::Joiner { opener: b_key }), None), "B's friend");
+        assert!(has(c_key, GUEST_ROLE), "C, let in by a guest");
+        friends::add(&of_a, b_key, None).expect("A adds B");
+        friends::confide(&of_a, b_key, true).expect("and confides in them");
+        assert!(has(b_key, ADMIN_ROLE), "a confidant of A's");
+        m.quit();
+        for r in [b, a] {
+            let _ = r.stop(&AtomicBool::new(false));
+        }
+        for k in [a_key, b_key] {
+            friends::OF.lock().unwrap().remove(&k);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// (Friends) Two machines in one domain, each with its own list: B adds A, and A's game is told so, over the link

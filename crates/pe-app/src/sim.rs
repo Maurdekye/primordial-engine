@@ -1380,6 +1380,7 @@ impl WorldFacts for ReplicaFacts<'_> {
             browsable: s.browsable(),
             who: s.who(),
             invited: s.invited(),
+            by_name: s.invited_by_name(),
             admins,
             friends: Vec::new(),
         })
@@ -12196,7 +12197,8 @@ pub(crate) mod tests {
                 pin: None,
             };
             let (_, replies) = std::sync::mpsc::channel();
-            let inv = crate::join::Inviter::new(me, line, invite, replies, crate::join::T_JOIN).with_start_grant(true);
+            let inv = crate::join::Inviter::new(me, line, invite, replies, crate::join::T_JOIN)
+                .with_start_grant(crate::join::LetsIn::Anyone);
             let seen = Arc::new(std::sync::Mutex::new(BackupSeen::default()));
             (BackupOnly { inv, admitter, joiner, unsigned, seen: seen.clone() }, seen)
         }
