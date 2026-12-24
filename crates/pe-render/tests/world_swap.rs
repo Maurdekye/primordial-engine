@@ -12,7 +12,7 @@ use pe_render::display::DisplaySettings;
 use pe_render::drawn_time::DrawnTime;
 use pe_render::effects::{EffectCommand, EffectSettings};
 use pe_render::pose::{WorldPose, offset_vec};
-use pe_render::present::{FrameSlot, PresentedFrame, Presenter, WorldStart};
+use pe_render::present::{FrameSlot, PresentedFrame, Presenter, WorldLook, WorldStart};
 use pe_render::scene::Environment;
 use pe_seams::{
     DomainId, Drawn, Effect, EffectCause, EffectKey, EffectKind, Frame, FrameView, HostTime, ObjectClass, ObjectId,
@@ -202,10 +202,45 @@ fn shown_takes_the_new_world_s_delay_and_another_rule_is_kept() {
         let mut p = presenter(rule);
         slot.publish(view(1, HostTime(0), vec![ball(1, at(0.0, 0.0, -3.0))], vec![]));
         display(&mut p, &slot, HostTime(20_000_000));
-        slot.begin_world(WorldStart { display_delay: delay });
+        slot.begin_world(WorldStart { display_delay: delay, look: None });
         slot.publish(view(0, HostTime(NS), vec![ball(1, at(0.0, 0.0, -3.0))], vec![]));
         display(&mut p, &slot, HostTime(NS + 20_000_000));
         assert_eq!(p.display().settings().drawn_time, want);
+    }
+}
+
+/// A world's own look (render.md 6) is drawn in it alone: the worlds before and after it look exactly as the presenter's
+/// environment says. It is entered from the same white as they are, which darkens to its own sky as the veil lifts, over
+/// its own reveal.
+#[test]
+fn a_world_s_own_look_is_drawn_in_it_alone() {
+    let slot = FrameSlot::new();
+    let home = Environment { sky: [0.8, 0.83, 0.86], fog_density: 0.0139, ..Environment::default() };
+    let settings = DisplaySettings { drawn_time: DrawnTime::default(), ..Default::default() };
+    let mut p = Presenter::new(settings, EffectSettings::default(), home, 60);
+    p.set_reveal(Some(4.0));
+    let night = Environment { sky: [0.1, 0.05, 0.1], fog_density: 0.004, ..Environment::default() };
+    let look = Some(WorldLook { environment: night, reveal_secs: 6.0 });
+    let mut t = 0;
+    for (k, own) in [None, look, None].into_iter().enumerate() {
+        slot.begin_world(WorldStart { look: own, ..WorldStart::default() });
+        slot.publish(view(0, HostTime(t), vec![ball(1, at(0.0, 0.0, -3.0))], vec![]));
+        let mut drawn = |secs: f64| {
+            let now = HostTime(t + (secs * NS as f64) as i64);
+            display(&mut p, &slot, now).scene.environment
+        };
+        let first = drawn(0.0);
+        assert_eq!((first.veil, first.sky), (1.0, home.sky), "world {k}: out of the same white");
+        let at_4 = drawn(4.0);
+        let at_6 = drawn(6.0);
+        match own {
+            None => assert_eq!((at_4, at_6), (home, home), "world {k}: as before"),
+            Some(l) => {
+                assert!(at_4.veil > 0.0 && at_4.sky[0] > night.sky[0] && at_4.sky[0] < home.sky[0], "{at_4:?}");
+                assert_eq!(at_6, l.environment, "world {k}");
+            }
+        }
+        t += 10 * NS;
     }
 }
 
@@ -218,7 +253,7 @@ fn a_new_world_drops_untaken_views_and_keeps_newest() {
         slot.publish(view(f, HostTime(0), vec![], vec![]));
     }
     assert_eq!(slot.newest_current().map(|v| v.frame), Some(Frame(3)));
-    let start = WorldStart { display_delay: Duration::from_millis(7) };
+    let start = WorldStart { display_delay: Duration::from_millis(7), look: None };
     assert_eq!(slot.begin_world(start), 1);
     assert_eq!(slot.world(), 1);
     let b = slot.take();

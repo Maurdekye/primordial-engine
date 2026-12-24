@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use pe_core::{EntryRef, Frame, Hash, LineId, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{Class, CutImport, CutRef, DomainId, LeafKey, Outcome, PhysicsImage, Reason, SignedEntry, Tree};
+use pe_seams::{Class, CutImport, CutRef, DomainId, Outcome, PhysicsImage, Reason, SignedEntry, Tree};
 use pe_sim::{Component, Transform};
 use pe_world::branch::{
     BranchError, MAX_REISSUE_DEPTH, REISSUE_PREFIX, Reissue, Sealed, Tail, decode_edit, payload_hash, reissue_payload,
@@ -249,9 +249,7 @@ fn a_joiner_imports_the_branch_record_and_re_issues_check_alike() {
     let f = fx();
     let target = branched(&f);
     let t = target.tree(D);
-    let mut keys: Vec<LeafKey> = target.store().objects().map(LeafKey::Object).collect();
-    keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
+    let keys = pe_seams::all_keys(&t).expect("whole");
     let import = CutImport {
         blobs: vec![],
         cut: pe_seams::Cut { at: CutRef { line: target.line(), height: 0, frame: target.frame() }, heads: Vec::new() },

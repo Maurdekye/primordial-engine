@@ -259,8 +259,12 @@ its own (6) [C].
      bytes take on most lines. Requests are numbered (`re`), and every reply names its request.
      - *A whole state's pull asks for all below a path at once* (`Reach::Below`), so it doesn't wait for each level of the
        tree either. The source sends every node before what is below it, and what a node shows to be wanted is taken from the
-       same answer. Such a request counts as `answer_max` under way. A repair goes level by level: only its own tree tells
-       what it lacks.
+       same answer. Such a request counts as `answer_max` under way.
+     - *A repair asks for a few levels at once* (`Reach::Near`): only its own tree tells what it lacks, but by cell a tree has
+       many levels. With a round trip for each, a pull over a slow line takes so long that the world is old when it arrives, and
+       the next late action may reach further back than the member still keeps. The source answers the paths asked for, and
+       sends along the nodes nearest below them: as many bytes as those took, and at least 16 KiB. The repair takes from it what
+       it finds to differ, and asks for the rest.
      - *An answer to a number that isn't under way changes nothing.* A new descent or another source gives up all of them,
        and the numbers go on over all pulls.
      - *`Busy`* puts back only the request it names. Several refused at once count as one refusal.
@@ -310,7 +314,8 @@ its own (6) [C].
      nothing is diffed. Every leaf and the physics image are fetched, nothing is named absent, and the replica
      imports the whole state from empty, as a joiner does [pe-seams RULINGS, S2 v1.2 round 3]. Diffing against the
      floor's root instead is a later optimization.
-   - [I] At M1's size the tree is about three levels deep, so the descent is about three round trips.
+   - By cell the tree of 400 things in a row is about a dozen levels deep. Where one of them differs, the pull takes three
+     round trips, and where all do, five.
 3. **Fetch** the records of the differing tables, the config and the objects that didn't come with the descent. No reply
    repeats the nodes above a record: the member has checked them on the way down, and puts them with it for the import
    (`Record::proof`), which checks every record up to the signed root again. Reject any record that does not check, and ask

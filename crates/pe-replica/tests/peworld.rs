@@ -1290,10 +1290,8 @@ fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> C
     // signed frame.
     let (frame, root, heads) = donor.hold_at(cut.at.frame, s).expect("the donor's state");
     let cut = &Cut { at: CutRef { frame, ..cut.at }, heads };
-    let mut keys: Vec<LeafKey> = donor.world().world().store().objects().map(LeafKey::Object).collect();
-    keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
-    let records = donor.tree(&root).expect("held").export(&keys);
+    let tree = donor.tree(&root).expect("held");
+    let records = tree.export(&pe_seams::all_keys(&*tree).expect("whole"));
     CutImport {
         blobs: vec![],
         cut: cut.clone(),
@@ -1344,7 +1342,11 @@ fn a_joiner_imports_the_real_world_through_pe_world_s_tree() {
     let mut joiner = joiner_of(&host);
     let before = (joiner.frame(), joiner.world().root());
     let mut tampered = import.clone();
-    let i = tampered.records.iter().position(|r| matches!(r.key, LeafKey::Object(_))).expect("an object record");
+    let i = tampered
+        .records
+        .iter()
+        .position(|r| matches!(r.key, LeafKey::Object(_) | LeafKey::Placed(_)))
+        .expect("an object record");
     let mut bytes = tampered.records[i].bytes.to_vec();
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
@@ -5870,6 +5872,43 @@ fn a_kept_view_shows_what_changes_above_an_object_and_beside_its_rows() {
     assert_eq!(at(145).1, at(130).1 - 2, "with the song under it");
     let (white, plain) = (Standard::default().color, pe_seams::Material::PLAIN.color);
     assert_eq!((at(80).5, at(100).5, at(170).5), (white, RED, plain), "as its material is, and plain without one");
+}
+
+/// Three hundred boxes under one object: one that is put in beside them, moved and removed doesn't have them built again,
+/// though each time the object above them all changes too.
+#[test]
+fn a_view_is_not_built_whole_for_one_that_comes_or_goes_beside_many() {
+    let world = || {
+        let mut w = genesis();
+        w.create(oid(GROUP), None, keys().key(0), GENESIS).expect("what they are under");
+        w.insert(oid(GROUP), Transform::at(pos(0.0, 0.0, 0.0))).expect("its place");
+        for i in 0..300u32 {
+            let id = oid(1000 + u128::from(i));
+            w.create(id, Some(oid(GROUP)), keys().key(0), GENESIS).expect("a box");
+            w.insert(id, Transform::local([f64::from(i), 0.0, 0.0])).expect("its place");
+            w.insert(id, cuboid([0.1; 3])).expect("its shape");
+        }
+        w
+    };
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let on = |id: u128| Target::Existing(oid(id));
+    let rows = vec![row(Transform::local([0.0, 1.0, 0.0])), row(cuboid([0.1; 3]))];
+    let mut entries = Vec::new();
+    for (f, op) in [
+        (20, Op::Create { new: 0, parent: on(GROUP), index: None, rows: rows.clone() }),
+        (40, Op::Create { new: 0, parent: on(GROUP), index: Some(100), rows }),
+        (60, Op::Reparent { id: on(1200), parent: on(1100), index: None, keep_world: false }),
+        (80, Op::Delete { id: on(1299) }),
+        (100, Op::Delete { id: on(1000) }),
+    ] {
+        entries.push(b.next(Class::Edit, Frame(f), Bytes::from(tx(vec![op]).encode())));
+    }
+    let mut many = Vec::new();
+    let r = kept_as_whole(world, in_time(entries), 120, |_, r| many.push(r.view().objects.len()));
+    assert!(many[0] > 300, "the boxes are in the view: {}", many[0]);
+    assert_eq!((many[2 * 50], many[2 * 119]), (many[0] + 2, many[0]), "two came and two went");
+    assert_eq!(r.whole_views(), 1, "only the first view was built whole");
 }
 
 /// Three hundred boxes fall and come to rest: while most of them move each view is built whole, and once they rest

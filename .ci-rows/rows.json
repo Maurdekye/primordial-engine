@@ -1,0 +1,102 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b0fc49989cf3e1f36975d4ed17ce25479b123ae9",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::why_the_worlds_part_is_told_at_once"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b0fc49989cf3e1f36975d4ed17ce25479b123ae9",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::a_history_no_log_reaches_ends_in_step_on_a_newer_world"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b0fc49989cf3e1f36975d4ed17ce25479b123ae9",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::a_lost_re_run_no_member_serves_gives_up_to_a_repair_after_three_tries"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b0fc49989cf3e1f36975d4ed17ce25479b123ae9",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::at_two_players_each_lost_re_run_catches_up_and_the_status_line_clears"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4e91862d35830a9581b7ed9232259fc7f94c6b25",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::why_the_worlds_part_is_told_at_once"
+   ],
+   "fails": [
+    "sim::tests::why_the_worlds_part_is_told_at_once"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
