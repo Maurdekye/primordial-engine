@@ -1055,7 +1055,7 @@ pub struct Sim {
     /// (M3 A8, 1c-4) The chains below it this member waits to get in a member's merged world, and the reports it goes by.
     holds: pe_diverge::Holds,
     /// Who may lose touch with the others if this member leaves now.
-    unlinked: Vec<MemberKey>,
+    unlinked: crate::unlinked::Watch,
     /// The held chains agreement asks nobody for, as last told; and whether a re-base this tick has yet to tell again
     /// which chains lie below it.
     unasked: std::collections::BTreeSet<pe_seams::ChainId>,
@@ -4511,15 +4511,25 @@ impl Sim {
         Behind { shown_s: self.shown_behind_s, slow: self.noted_slow, cant_catch_up: self.cant_catch_up }
     }
 
-    /// Who here may lose touch with the others if this member leaves now ([`crate::unlinked`]); the log says each change.
-    pub(crate) fn unlinked(&mut self) -> Vec<MemberKey> {
-        let reporters = self.holds.reporters();
-        // Mostly nobody reports anything, and then nothing more is read.
-        let present = if reporters.is_empty() { Vec::new() } else { self.agree.present() };
-        let who = crate::unlinked::who(&reporters, &present, self.local_member());
-        if who != self.unlinked {
-            crate::out!("{}", crate::unlinked::news(&who));
-            self.unlinked.clone_from(&who);
+    /// Who here may lose touch with the others if this member leaves now, as of the tick at `now` ([`crate::unlinked`]); the
+    /// log says each change.
+    pub(crate) fn unlinked(&mut self, now: HostTime) -> crate::unlinked::Unlinked {
+        let (present, linked, passed_on) = (self.agree.present(), self.links_now(), self.agree.passes_messages_on());
+        let seen = crate::unlinked::Seen {
+            reporters: self.holds.reporters(),
+            passed_on: &passed_on,
+            whole: self.joining.is_none() && self.image_join.is_none(),
+            loading: self.joiners.unsigned(),
+            present: &present,
+            linked: &linked,
+            dropped: &self.drop_told,
+            me: self.local_member(),
+            head: self.local_head(),
+            held: &|chain, seq| !self.agree.holders_of_mine(chain, seq).is_empty(),
+        };
+        let who = self.unlinked.look(&seen, now);
+        if let Some(line) = self.unlinked.news.take() {
+            crate::out!("{line}");
         }
         who
     }
@@ -5114,6 +5124,7 @@ impl Sim {
             events_dropped: self.agree.sig_events_dropped(),
             me,
             admin,
+            gone: &|k| self.drop_told.contains_key(&k),
             present: p,
             rate_hz: self.clock.rate_hz(),
         };
@@ -5302,7 +5313,8 @@ impl Sim {
         }
         if !reading && !pressed {
             let Some(d) = self.diverge.as_ref().map(|d| &d.d) else { return };
-            let due = self.desync_choice.as_ref().is_some_and(|(_, t)| t.due(d.taking(), &d.takers()));
+            let takers: Vec<MemberKey> = d.takers().into_iter().filter(|k| !self.drop_told.contains_key(k)).collect();
+            let due = self.desync_choice.as_ref().is_some_and(|(_, t)| t.due(d.taking(), &takers));
             if !due {
                 return;
             }
@@ -5330,6 +5342,7 @@ impl Sim {
             taking: d.taking(),
             took_from: d.took_from(),
             refused: d.refused_while_taking(),
+            gone: self.drop_told.keys().copied().collect(),
         }
     }
 
@@ -7103,7 +7116,7 @@ struct Shared {
     /// (Q10) How far behind, as of the latest tick.
     behind: std::sync::Mutex<Behind>,
     /// Who may lose touch with the others if this member leaves now, as of the latest tick.
-    unlinked: std::sync::Mutex<Vec<MemberKey>>,
+    unlinked: std::sync::Mutex<crate::unlinked::Unlinked>,
     /// (The slow member's jump) The player pressed "catch up": taken at the loop's next pass.
     catch_up: AtomicBool,
 }
@@ -7146,7 +7159,7 @@ impl SimThread {
     }
 
     /// Who may lose touch with the others if this member leaves its domain now, as of its latest tick.
-    pub fn unlinked(&self) -> Vec<MemberKey> {
+    pub fn unlinked(&self) -> crate::unlinked::Unlinked {
         self.shared.unlinked.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -7312,7 +7325,7 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         shared.importing.store(sim.importing(), Ordering::Release);
         shared.catching_up.store(sim.catching_up, Ordering::Release);
         *shared.behind.lock().unwrap_or_else(|e| e.into_inner()) = sim.behind();
-        *shared.unlinked.lock().unwrap_or_else(|e| e.into_inner()) = sim.unlinked();
+        *shared.unlinked.lock().unwrap_or_else(|e| e.into_inner()) = sim.unlinked(now);
         if let Some(gap) = crate::responding::stuck_for(wait_ended, Instant::now()) {
             sim.notices.push(crate::responding::was_stuck(gap.as_secs_f64()));
         }
@@ -22975,9 +22988,11 @@ pub(crate) mod tests {
             restarts: 0,
             members: Vec::new(),
         };
-        fn named<A, B, C>(trio: &mut [(Sim, A, B, C)]) -> [Vec<MemberKey>; 3] {
-            [0, 1, 2].map(|i| trio[i].0.unlinked())
-        }
+        let mut s = 0;
+        let mut named = |trio: &mut [(Sim, _, MemberKey, _)]| {
+            s += 1;
+            [0, 1, 2].map(|i: usize| trio[i].0.unlinked(HostTime(s * 1_000_000_000)).who)
+        };
         assert_eq!(named(&mut trio), [vec![], vec![], vec![]], "nobody reports anything");
         for state in [pe_diverge::MergeState::Receiving, pe_diverge::MergeState::Rerunning] {
             for i in [0, 2] {
@@ -23042,6 +23057,40 @@ pub(crate) mod tests {
         assert!((start + hz / 2..=start + 2 * hz).contains(&at), "half a minute into the hold: frame {at}");
         let (done, then) = (done_at.expect("A finished"), then.expect("A is asked"));
         assert!(then <= done + 5, "A finished at {done} and was asked at {then}");
+    }
+
+    /// A and C don't hear each other, and B passes their messages on. No world lacks anything, so nobody reports a part
+    /// that is missing, and B is asked before it leaves all the same. Once the two hear each other again, it isn't. A and C
+    /// aren't asked about anybody.
+    #[test]
+    fn who_passes_two_players_messages_on_is_asked_before_leaving() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let keys = [trio[0].2, trio[1].2, trio[2].2];
+        let mut both = vec![keys[0], keys[2]];
+        both.sort();
+        let mut f = 0;
+        type Member = (Sim, Arc<FrameSlot>, MemberKey, Arc<std::sync::Mutex<Vec<NetEvent>>>);
+        let mut run = |trio: &mut [Member], seconds: u64| {
+            let mut last = [Vec::new(), Vec::new(), Vec::new()];
+            for _ in 0..seconds * u64::from(RATE.hz()) {
+                f += 1;
+                tick_at(trio, &clock, &hub, &[0, 1, 2], f);
+                let now = clock.host_time_of(Frame(f));
+                last = [0, 1, 2].map(|i| trio[i].0.unlinked(now).who);
+            }
+            (last, clock.host_time_of(Frame(f)).0)
+        };
+        let (none, now) = run(&mut trio, 2);
+        assert_eq!(none, [vec![], vec![], vec![]], "everybody hears everybody");
+        let (a, c) = (keys[0], keys[2]);
+        let until = now + 15_000_000_000;
+        hub.dark.lock().expect("the dark windows").extend([((a, c), (now, until)), ((c, a), (now, until))]);
+        let (asked, _) = run(&mut trio, 14);
+        assert_eq!(asked, [vec![], both, vec![]], "only through B");
+        let (none, _) = run(&mut trio, 12);
+        assert_eq!(none, [vec![], vec![], vec![]], "they hear each other again");
     }
 
     /// The same ticket (@neon-reviewer's Low 1 on db48b58d8): C is said to have dropped, then comes back only to

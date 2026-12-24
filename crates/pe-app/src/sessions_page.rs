@@ -221,6 +221,8 @@ pub struct Ctx<'a> {
     /// (Q10) How far behind this machine runs the present domain, while the indicator's rule shows it
     /// ([`crate::session::View::behind_s`]).
     pub behind_s: Option<u32>,
+    /// Who may lose touch with the others if this machine leaves the present domain now ([`crate::unlinked`]).
+    pub unlinked: crate::unlinked::Unlinked,
     /// (B7) The present domain's line, which a row's card may name.
     pub here_line: Option<[u8; 32]>,
     /// How far the present domain's tower game is, on the machine that opened it (crate::session::View::install).
@@ -239,6 +241,14 @@ pub struct Ctx<'a> {
     pub gov: Option<crate::people_page::Gov>,
     /// How this player's own request to the admins stands.
     pub mine: crate::asking::Mine,
+}
+
+/// `what` a second press does, and whom it may cut off from the others ([`crate::unlinked`]).
+pub(crate) fn and_who(what: String, who: &crate::unlinked::Unlinked) -> String {
+    match crate::unlinked::warning(who) {
+        Some(w) => format!("{what}. {w}"),
+        None => what,
+    }
 }
 
 /// (Q10) A domain's row figure: "4 s behind" (@fable-reviewer's text, ruled by @coordinator-opus), before the row's
@@ -326,6 +336,8 @@ pub struct SessionsPage {
     message: Option<String>,
     /// A Join pressed once, and until when its second press joins.
     confirm: Option<(u32, u64)>,
+    /// As [`Ctx::unlinked`], when last drawn.
+    unlinked: crate::unlinked::Unlinked,
     /// The rows as last shown, each with its slot, so a press names what the player saw.
     favourites: Vec<(u32, Domain)>,
     recent: Vec<(u32, Domain)>,
@@ -370,6 +382,7 @@ impl Default for SessionsPage {
             focused: false,
             message: None,
             confirm: None,
+            unlinked: Default::default(),
             favourites: Vec::new(),
             recent: Vec::new(),
             invited: Vec::new(),
@@ -690,6 +703,7 @@ impl SessionsPage {
             self.confirm = None;
             self.shared.lock().unwrap_or_else(|e| e.into_inner()).invalidate_hits();
         }
+        self.unlinked.clone_from(&ctx.unlinked);
         let now = ctx.now_unix;
         let mut sections = Vec::new();
         // This domain: its four access settings in the user's order (2026-12-22: "visibility (3 options), LAN toggle,
@@ -1140,7 +1154,8 @@ impl SessionsPage {
         let asked = self.confirm.take().is_some_and(|(c, until)| c == id && now_unix <= until);
         let ask_first = |s: &mut Self| {
             s.confirm = Some((id, now_unix + 10));
-            s.message = Some("Press again to join: VR goes off for a few seconds and comes back in that domain".into());
+            let what = "Press again to join: VR goes off for a few seconds and comes back in that domain";
+            s.message = Some(and_who(what.into(), &s.unlinked));
             None
         };
         match id {
@@ -1267,8 +1282,7 @@ impl SessionsPage {
                     return Some(Action::Disconnect(c.id));
                 }
                 self.confirm = Some((id, now_unix + 10));
-                let cut = crate::unlinked::warning(&c.unlinked).map(|w| format!(". {w}")).unwrap_or_default();
-                self.message = Some(format!("Press again to disconnect: you leave {}{cut}", c.label));
+                self.message = Some(and_who(format!("Press again to disconnect: you leave {}", c.label), &c.unlinked));
                 None
             }
             i if (FAV_JOIN..FAV_JOIN + SLOTS).contains(&i) => {
@@ -1320,13 +1334,14 @@ impl SessionsPage {
                 }
                 self.confirm = Some((id, now_unix + 10));
                 let name = w.name().to_lowercase();
-                self.message = Some(if self.local_starter == Some(w) {
+                let what = if self.local_starter == Some(w) {
                     format!("Press again to start the {name} over: everything you did here is lost")
                 } else {
                     format!(
                         "Press again to open the {name}: you leave this domain, and nothing in the new one is saved"
                     )
-                });
+                };
+                self.message = Some(and_who(what, &self.unlinked));
                 None
             }
             _ => None,
@@ -1474,6 +1489,7 @@ mod tests {
             connected: Vec::new(),
             connect_room: true,
             behind_s: None,
+            unlinked: Default::default(),
             here_line: None,
             shipped: None,
             install: None,
@@ -2188,7 +2204,7 @@ mod tests {
             joining: false,
             entering: false,
             behind_s,
-            unlinked: Vec::new(),
+            unlinked: Default::default(),
             port: None,
             line: None,
         };
@@ -2221,7 +2237,7 @@ mod tests {
             joining: false,
             entering: false,
             behind_s: None,
-            unlinked: Vec::new(),
+            unlinked: Default::default(),
             port: None,
             line: None,
         };
@@ -2253,7 +2269,7 @@ mod tests {
             joining: false,
             entering: false,
             behind_s: None,
-            unlinked: Vec::new(),
+            unlinked: Default::default(),
             port: None,
             line: Some(pe_seams::LineId(pe_seams::Hash([line; 32]))),
         }
@@ -2883,16 +2899,36 @@ mod tests {
     fn disconnect_names_who_may_lose_touch() {
         let (l, c) = (Listing::default(), MemberKey([9; 32]));
         for who in [vec![], vec![c]] {
-            let away = crate::session::Connected { unlinked: who.clone(), ..connected(7, "Water Court", true, 7) };
+            let away =
+                crate::session::Connected { unlinked: who.clone().into(), ..connected(7, "Water Court", true, 7) };
             let mut p = SessionsPage::default();
             let s = p.spec(&Ctx { connected: vec![away], ..ctx(&l) });
             let buttons = s.sections.iter().flat_map(|x| &x.rows).flat_map(|r| &r.buttons);
             let id = buttons.into_iter().find(|b| b.label == "Disconnect").expect("its button").id;
             assert_eq!(p.press(id, 1_000), None);
             let said = p.message.clone().expect("what the second press does");
-            let named = crate::unlinked::warning(&[c]).is_some_and(|w| said.ends_with(&w));
+            let named = crate::unlinked::warning(&vec![c].into()).is_some_and(|w| said.ends_with(&w));
             assert_eq!(named, !who.is_empty(), "{said}");
             assert_eq!(p.press(id, 1_001), Some(Action::Disconnect(7)));
+        }
+    }
+
+    /// Opening another world and joining another domain each name who may lose touch by it; with
+    /// everybody connected they say what they always did.
+    #[test]
+    fn leaving_for_another_domain_names_who_may_lose_touch() {
+        let l = Listing::default();
+        let c = MemberKey([9; 32]);
+        for who in [vec![], vec![c]] {
+            let mut p = SessionsPage::default();
+            p.spec(&Ctx { unlinked: who.clone().into(), ..ctx(&l) });
+            p.typed.set("10.0.0.7");
+            for id in [OPEN, JOIN_TYPED] {
+                assert_eq!(p.press(id, 1_000), None);
+                let said = p.message.clone().expect("what the second press does");
+                let named = crate::unlinked::warning(&vec![c].into()).is_some_and(|w| said.ends_with(&w));
+                assert_eq!(named, !who.is_empty(), "{said}");
+            }
         }
     }
 }

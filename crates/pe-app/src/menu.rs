@@ -800,6 +800,7 @@ impl Menu {
                     connect_room: 1 + connected.len() < crate::session::MAX_DOMAINS,
                     connected,
                     behind_s,
+                    unlinked: view.as_ref().map(|v| v.unlinked.clone()).unwrap_or_default(),
                     here_line: here_line.map(|l| l.0.0),
                     shipped: view.as_ref().and_then(|v| v.shipped),
                     install,
@@ -828,6 +829,8 @@ impl Menu {
                 let settings = self.host.settings();
                 let split = self.host.desync_choice().map(|c| c.view().rows).unwrap_or_default();
                 self.people_page.set_split(split);
+                let unlinked = self.host.sessions().map(|v| v.unlinked).unwrap_or_default();
+                self.people_page.set_unlinked(unlinked);
                 // (The Private item) Invite and Remove while the domain has an Access row.
                 let invited = self.host.access().map(|_| self.host.invited());
                 self.people_page.set_invited(invited);
@@ -1239,23 +1242,18 @@ impl Menu {
 
     /// Who may lose touch with the others if `b` leaves now ([`crate::unlinked`]). Quit and Restart leave every domain this
     /// machine is in, the other buttons only the present one.
-    fn cut_off_by(&self, b: u32) -> Vec<pe_seams::MemberKey> {
-        let Some(view) = self.host.sessions() else { return Vec::new() };
-        let mut who = match b {
-            id::QUIT | id::RESTART | id::LEAVE | id::NEW_SESSION => view.unlinked,
-            _ => return Vec::new(),
-        };
-        if matches!(b, id::QUIT | id::RESTART) {
-            who.extend(view.connected.into_iter().flat_map(|c| c.unlinked));
-            who.sort_unstable();
-            who.dedup();
+    fn cut_off_by(&self, b: u32) -> crate::unlinked::Unlinked {
+        let Some(view) = self.host.sessions() else { return Default::default() };
+        match b {
+            id::QUIT | id::RESTART => view.connected.into_iter().fold(view.unlinked, |u, c| u.and(c.unlinked)),
+            id::LEAVE | id::NEW_SESSION => view.unlinked,
+            _ => Default::default(),
         }
-        who
     }
 
     /// The question's lines about them: as they were at the press, for as long as they are true.
     fn cut_off_lines(&self, now_unix: u64) -> Vec<String> {
-        let asked = self.confirm.filter(|(b, until)| now_unix <= *until && !self.cut_off_by(*b).is_empty());
+        let asked = self.confirm.filter(|(b, until)| now_unix <= *until && !self.cut_off_by(*b).is_none());
         let text = asked.and(self.cut_off.as_deref()).map(crate::player_name::dress).unwrap_or_default();
         crate::sessions_page::wrapped(&text, 41)
     }
@@ -1269,7 +1267,7 @@ impl Menu {
             x.label = match c {
                 id::QUIT => "Press again to quit".into(),
                 id::RESTART => "Press again to restart".into(),
-                id::LEAVE | id::NEW_SESSION if self.cut_off_by(c).is_empty() => return,
+                id::LEAVE | id::NEW_SESSION if self.cut_off_by(c).is_none() => return,
                 id::LEAVE | id::NEW_SESSION => "Press again to leave".into(),
                 _ => "Press again to join".into(),
             };
@@ -2923,12 +2921,13 @@ mod tests {
                         joining: false,
                         entering: false,
                         behind_s: None,
-                        unlinked: Vec::new(),
+                        unlinked: Default::default(),
                         port: None,
                         line: None,
                     })
                     .collect(),
                 behind_s: None,
+                unlinked: Default::default(),
                 connect_room: false,
                 here_line: None,
                 shipped: None,
@@ -3101,7 +3100,7 @@ mod tests {
         let (mut menu, _, state) = in_game(Err("x".into()));
         let who = [2, 3, 4].map(|i| pe_seams::MemberKey([i; 32])).to_vec();
         state.lock().unwrap().role = Some(crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) });
-        state.lock().unwrap().unlinked = who;
+        state.lock().unwrap().unlinked = who.into();
         for b in [id::QUIT, id::LEAVE] {
             menu.press(b);
             // A page of its own each time: one that is shown already is drawn anew off this thread.
@@ -4312,7 +4311,7 @@ mod tests {
         let [c, x] = [2, 3].map(|i| pe_seams::MemberKey([i; 32]));
         let joined = crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) };
         let says = |m: &Menu, who: &[pe_seams::MemberKey]| {
-            let text = crate::player_name::dress(&crate::unlinked::warning(who).unwrap());
+            let text = crate::player_name::dress(&crate::unlinked::warning(&who.to_vec().into()).unwrap());
             [m.spec(1_000), m.page_of(Section::Leave, 1_000)].iter().all(|s| s.lines.join(" ").contains(&text))
         };
         let quiet = |m: &Menu| !m.spec(1_000).lines.iter().any(|l| l.contains("lose touch") || l.contains("connected"));
@@ -4324,11 +4323,11 @@ mod tests {
         ] {
             let (mut m, log, view) = in_game(Err("x".into()));
             view.lock().unwrap().role = role;
-            view.lock().unwrap().unlinked = vec![c];
+            view.lock().unwrap().unlinked = vec![c].into();
             assert!(quiet(&m), "nothing before the press");
             m.press(b);
             assert!(calls(&log).is_empty() && says(&m, &[c]), "{:?}", m.spec(1_000).lines);
-            view.lock().unwrap().unlinked = vec![c, x];
+            view.lock().unwrap().unlinked = vec![c, x].into();
             assert!(says(&m, &[c]), "it doesn't change while it is read");
             m.press(b);
             assert_eq!(calls(&log), [goes], "the second press goes");
@@ -4336,11 +4335,11 @@ mod tests {
         // Once everybody is connected the line goes, and Leave needs no second press.
         let (mut m, log, view) = in_game(Err("x".into()));
         view.lock().unwrap().role = Some(joined);
-        view.lock().unwrap().unlinked = vec![c];
+        view.lock().unwrap().unlinked = vec![c].into();
         m.press(id::LEAVE);
         let label = |m: &Menu| m.spec(1_000).buttons[0].label.clone();
         assert_eq!(label(&m), "Press again to leave");
-        view.lock().unwrap().unlinked.clear();
+        view.lock().unwrap().unlinked = Default::default();
         assert!(quiet(&m) && label(&m) == LEAVE_DOMAIN, "{:?}", m.spec(1_000));
         m.press(id::LEAVE);
         assert_eq!(calls(&log), ["relaunch NewSession"]);
@@ -4370,14 +4369,14 @@ mod tests {
             joining: false,
             entering: false,
             behind_s: None,
-            unlinked: vec![c],
+            unlinked: vec![c].into(),
             port: None,
             line: None,
         }];
         m.press(id::QUIT);
-        let text = crate::player_name::dress(&crate::unlinked::warning(&[c]).unwrap());
+        let text = crate::player_name::dress(&crate::unlinked::warning(&vec![c].into()).unwrap());
         assert!(m.spec(1_000).lines.join(" ").contains(&text), "{:?}", m.spec(1_000).lines);
-        assert_eq!(m.cut_off_by(id::RESTART), [c], "and so does Restart");
+        assert_eq!(m.cut_off_by(id::RESTART).who, [c], "and so does Restart");
         m.press(id::LEAVE);
         assert_eq!(calls(&log), ["relaunch NewSession"], "it stays in that one");
     }

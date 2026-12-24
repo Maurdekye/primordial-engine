@@ -152,6 +152,8 @@ pub struct PeoplePage {
     kin_failed: Option<String>,
     /// A button that waits for its second press, and until when.
     asked: Option<(u32, std::time::Instant)>,
+    /// Who may lose touch with the others if this player leaves the present domain (crate::unlinked).
+    unlinked: crate::unlinked::Unlinked,
     /// What a press asked for, for the menu ([`PeoplePage::take_act`]), and what became of it, from another thread.
     act: Option<Act>,
     /// What guests ask of this admin, and an answer pressed ([`PeoplePage::take_answer`]).
@@ -193,6 +195,7 @@ impl Default for PeoplePage {
             kin: None,
             kin_failed: None,
             asked: None,
+            unlinked: Default::default(),
             act: None,
             asks: Vec::new(),
             asks_since: [None; 2],
@@ -370,6 +373,17 @@ impl PeoplePage {
         self.kin.iter().flat_map(|(x, _)| x.friends.iter().chain(&x.recent)).find(|p| p.key == *k)
     }
 
+    /// As [`crate::session::View::unlinked`], for a Join from here.
+    pub fn set_unlinked(&mut self, who: crate::unlinked::Unlinked) {
+        self.unlinked = who;
+    }
+
+    /// The last press's result, in lines that stay readable.
+    fn said(&self) -> Vec<String> {
+        const LINE: usize = 72;
+        self.message.iter().flat_map(|m| crate::sessions_page::wrapped(m, LINE)).collect()
+    }
+
     /// What a press asked for, once.
     pub fn take_act(&mut self) -> Option<Act> {
         self.act.take()
@@ -477,7 +491,7 @@ impl PeoplePage {
     fn of_away(&mut self, k: &MemberKey) -> ListSpec {
         let title = self.person(k).map_or_else(|| name(k), |p| p.shown.clone());
         let (section, mut lines) = self.kin_section(k).unwrap_or_default();
-        lines.extend(self.kin_failed.iter().chain(&self.message).cloned());
+        lines.extend(self.kin_failed.iter().cloned().chain(self.said()));
         let mut sections = vec![Section { heading: String::new(), ..section }];
         // They may have left things behind.
         if self.gov.as_ref().is_some_and(|(t, me, _)| t.is_admin(me)) {
@@ -645,7 +659,7 @@ impl PeoplePage {
             lines.push("Only admins can invite players.".into());
         }
         lines.push("Only you hear these changes; no one is told.".to_string());
-        lines.extend(self.message.iter().cloned());
+        lines.extend(self.said());
         let mut sections = Vec::new();
         if !asks.is_empty() {
             sections.push(Section { heading: "Asking".into(), rows: asks, empty: String::new() });
@@ -754,7 +768,9 @@ impl PeoplePage {
                 Ok(act) => (self.act, self.message) = (Some(act), None),
                 Err(first) => {
                     self.asked = Some((id, std::time::Instant::now() + ASKED));
-                    self.message = Some(first);
+                    let leaves = kin_page::is_join(action - KIN);
+                    let who = if leaves { self.unlinked.clone() } else { Default::default() };
+                    self.message = Some(crate::sessions_page::and_who(first, &who));
                 }
             }
             return None;
@@ -813,6 +829,48 @@ impl PeoplePage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Joining somebody's domain from their page leaves this one, so its first press names who may lose touch by it.
+    /// Taking a friend off the list leaves nothing.
+    #[test]
+    fn joining_from_kin_names_who_may_lose_touch() {
+        let (kim, lee) = (MemberKey([0x74; 32]), MemberKey([0x75; 32]));
+        let open = crate::standing::OpenDomain {
+            label: "Water Court".into(),
+            players: 1,
+            max_players: 8,
+            not_joinable: None,
+            browsable: false,
+            line: None,
+            domain: None,
+            at: "192.0.2.7:24642".parse().unwrap(),
+            tag: [1; 4],
+        };
+        let person = Person {
+            key: kim,
+            shown: "Kim".into(),
+            name: None,
+            own_name: None,
+            friend: true,
+            confidant: false,
+            added_me: true,
+            says_added: false,
+            online: Some(crate::standing::Online { domains: vec![open] }),
+        };
+        let mut p = PeoplePage::default();
+        p.set_kin(Kin { friends: vec![person], recent: Vec::new() }, None, std::time::Instant::now());
+        p.set_unlinked(vec![lee].into());
+        drop(p.view(&[], None));
+        for (label, named) in [("Join", true), ("Remove friend", false)] {
+            let spec = p.of_away(&kim);
+            let mut buttons = spec.sections.iter().flat_map(|s| &s.rows).flat_map(|r| &r.buttons);
+            let id = buttons.find(|b| b.label == label).expect(label).id;
+            p.press(id, None);
+            let said = p.message.clone().expect("asks first");
+            assert_eq!(said.contains(&crate::unlinked::warning(&vec![lee].into()).unwrap()), named, "{said}");
+            assert!(p.said().iter().all(|l| l.chars().count() <= 72) && p.take_act().is_none());
+        }
+    }
 
     /// Each player's row says their role and leads to their rights; those stay open for whoever is chosen on the left, and
     /// close with Back.

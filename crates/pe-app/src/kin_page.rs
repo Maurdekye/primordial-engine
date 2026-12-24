@@ -111,6 +111,11 @@ pub fn press(p: &Person, id: u32, asked: bool) -> Option<Result<Act, String>> {
     })
 }
 
+/// Whether `id`, counted as in [`press`], is a Join, which leaves the present domain.
+pub fn is_join(id: u32) -> bool {
+    (GO..IDS).contains(&id) && (id - GO) % 2 == 1
+}
+
 /// What a finished [`Act`] says, with how it went.
 pub fn done(act: &Act, name: &str, how: Result<(), String>) -> String {
     let said = match act {

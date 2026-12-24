@@ -6759,6 +6759,24 @@ impl EntrySource for Node {
 }
 
 impl Agreement for Node {
+    fn passes_messages_on(&self) -> Vec<(MemberKey, MemberKey)> {
+        self.relay_subs.iter().flat_map(|(from, to)| to.iter().map(|t| (*from, *t))).collect()
+    }
+
+    fn holders_of_mine(&self, chain: ChainId, seq: u64) -> Vec<MemberKey> {
+        const HERE_NS: i64 = 3_000_000_000;
+        let key = ChainKey { author: self.me, chain };
+        let holds = |m: &&MemberKey| self.receipts.get(*m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq);
+        // A receipt outlives its member's link: one that has dropped since can't pass anything on.
+        self.cfg
+            .members
+            .iter()
+            .filter(|m| **m != self.me && self.silent_ns(m) < HERE_NS)
+            .filter(holds)
+            .copied()
+            .collect()
+    }
+
     fn membership_of(&self, key: MemberKey) -> Option<pe_seams::KnownMembership> {
         let next = self.announced.get(&key).map_or(Frame(0), |(next, _, _)| (*next).min(self.stamp_cap()));
         let known = pe_seams::KnownMembership { opened: self.fold.opening(&key), next };

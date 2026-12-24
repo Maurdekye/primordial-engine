@@ -1330,6 +1330,26 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
     reads "Press again to quit" or "Press again to join"; only a second press of the same button within 10 s does it.
     Any other button, closing the menu or the 10 s take the question back. Join's first press says that VR goes off
     for a few seconds and comes back in the other session.
+  - **Who may lose touch** (`crate::unlinked`): while somebody here could lose the others if this player leaves, the first
+    press of everything that leaves a domain also names them: Quit, Restart, New session, Leave this domain, Disconnect,
+    opening another world, and a Join, from Kin too. It only informs: the second press always leaves.
+    - **Five signs, and each counts:** a player reports that their world lacks a part; this game passes one player's messages
+      on to another, because the two don't hear each other; this player has just come back from a dropout in which every
+      link was gone, and nobody here has yet what they did meanwhile; somebody is cut off, and only this player knows
+      both them and somebody who came in since; or somebody is still loading the domain, and nobody else here has all of it.
+    - **Somebody still loading** would have to leave the domain with this player, so the question says that: "Sam is still
+      loading the domain, and only you have all of it. If you leave now, Sam can't stay in it."
+    - **Messages passed on count by pairs.** After 5 s for two who haven't been connected yet since one of them came in or lost
+      their link to this game, after 60 s for two who have. They count as connected once nothing was passed on between
+      them for 20 s. Between two who are well connected, messages are passed on for up to about 11 s now and then. They don't
+      count while somebody else here is connected with both, who would pass the messages on instead.
+    - **Somebody cut off** is named from 10 s after they are said to have dropped, for 10 minutes, if this player was linked with
+      them. The end is a choice: they can still come back later, but a question that stands all evening is no longer read. No
+      other sign counts for them meanwhile.
+    - The pairs are looked at four times a second.
+    - It is what one game sees, and nothing is agreed on.
+  - **Somebody who dropped** isn't also said to be out of sync, and their world can't be taken (`crate::desync`): nobody could
+    act on it, and after a crash it would stand for the rest of the session. If they come back and still differ, it is told.
   - **Every action is logged:** each button pressed, with what it said, and the menu opened or closed, as `menu: …`
     lines in the run's log.
 - **The code exchange** (invite-only, the user's ruling): the opener does everything in VR: Invite a

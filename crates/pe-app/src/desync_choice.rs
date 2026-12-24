@@ -54,6 +54,21 @@ pub struct Seen {
     /// Those whose ask for this machine's world was refused because it was taking (pe-diverge's
     /// `refused_while_taking`): not takers.
     pub refused: Vec<MemberKey>,
+    /// Who is said to have dropped (crate::desync).
+    pub gone: Vec<MemberKey>,
+}
+
+impl Seen {
+    /// What the player is told of: nobody can take the world of somebody who dropped, and nothing of the episode shows if it
+    /// is only with them.
+    fn shown(mut self) -> Seen {
+        let any = !self.with.is_empty();
+        self.with.retain(|k| !self.gone.contains(k));
+        if any && self.with.is_empty() {
+            (self.standing, self.script) = (None, None);
+        }
+        self
+    }
 }
 
 /// One row of the People page's "Worlds split" section.
@@ -140,6 +155,8 @@ pub struct Tracker {
     /// Members seen taking this machine's world this episode.
     takers_seen: BTreeSet<MemberKey>,
     prev_with: Vec<MemberKey>,
+    /// Who had dropped at the last reading: if they leave `with` now, they were taken off the list and aren't back in step.
+    prev_gone: Vec<MemberKey>,
 }
 
 impl Tracker {
@@ -158,6 +175,9 @@ impl Tracker {
     /// One reading (once a second, and when [`Tracker::due`]): the notices to tell, and the dash's view.
     pub fn observe(&mut self, seen: &Seen) -> (Vec<String>, View) {
         let mut notices = Vec::new();
+        let shown = seen.clone().shown();
+        // Whoever dropped takes nothing any more. If they come back and take again, they are seen anew.
+        self.takers_seen.retain(|k| !seen.gone.contains(k) && !self.prev_gone.contains(k));
         // Members who took this machine's world and are back in step (they left `with`).
         for k in self.prev_with.iter().filter(|k| !seen.with.contains(k)) {
             if self.takers_seen.remove(k) {
@@ -188,17 +208,26 @@ impl Tracker {
         if ended && !self.took_from.is_empty() && self.took_from.iter().all(|k| !seen.with.contains(k)) {
             // Those taken from are back in step: it went in (others may still be split, in a 3-way split).
             let from = names(&self.took_from);
-            notices.push(if self.pressed.is_some() {
-                format!("You took {from}'s world.")
-            } else {
-                format!("This machine took {from}'s world.")
-            });
+            // Unless somebody of them only went away: nobody compared the two worlds then.
+            let compared = !self.took_from.iter().any(|k| seen.gone.contains(k) || self.prev_gone.contains(k));
+            if compared {
+                notices.push(if self.pressed.is_some() {
+                    format!("You took {from}'s world.")
+                } else {
+                    format!("This machine took {from}'s world.")
+                });
+            }
             self.end_take();
         } else if ended && matches!(&seen.standing, Some(s) if *s != Standing::TakeFailed) {
             // The episode stands again for another reason: its own line says so.
             self.end_take();
         } else if self.phase == Phase::Ended && seen.standing.is_none() {
             self.phase = Phase::Settling;
+        }
+        let nobody_left = !self.took_from.is_empty() && self.took_from.iter().all(|k| seen.gone.contains(k));
+        if self.phase == Phase::Settling && nobody_left {
+            // It went in, and nobody is left to compare with. That they dropped is told by itself.
+            self.end_take();
         }
         let failed = seen.standing == Some(Standing::TakeFailed);
         if failed && !self.was_failed {
@@ -207,8 +236,10 @@ impl Tracker {
             self.takers_seen.clear();
         }
         self.was_failed = failed;
-        self.takers_seen.extend(seen.takers.iter().copied());
-        match &seen.standing {
+        self.takers_seen.extend(seen.takers.iter().filter(|k| !seen.gone.contains(k)));
+        // A failure is told also if whoever it was from has dropped since; everything else only of those who are here.
+        let failing = seen.standing.as_ref().filter(|s| **s == Standing::TakeFailed);
+        match failing.or(shown.standing.as_ref()) {
             Some(Standing::TakeFailed) => {
                 if matches!(self.phase, Phase::Ended | Phase::Settling) {
                     let went_in = self.phase == Phase::Settling;
@@ -233,17 +264,18 @@ impl Tracker {
                 }
             }
             Some(s) if !self.told.contains(s) => {
-                notices.push(stand_line(s, seen));
+                notices.push(stand_line(s, &shown));
                 self.told.push(s.clone());
             }
             _ => {}
         }
-        if seen.with.is_empty() {
-            // The episode is over (or none was open): start the next from nothing.
+        if seen.with.is_empty() || (shown.with.is_empty() && self.phase == Phase::Idle) {
+            // The episode is over (or none was open): start the next from nothing. So it is if it is only with somebody who
+            // dropped, once no take of this machine's is under way; if they come back and still differ, it is told anew.
             *self = Tracker::default();
         }
-        self.prev_with = seen.with.clone();
-        (notices, self.view(seen))
+        (self.prev_with, self.prev_gone) = (seen.with.clone(), seen.gone.clone());
+        (notices, self.view(&shown))
     }
 
     fn end_take(&mut self) {
@@ -362,6 +394,75 @@ fn capitalise(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An episode that is only with somebody who dropped shows nothing: no row, no mark on Kin, and no world to take.
+    #[test]
+    fn nobody_takes_the_world_of_somebody_who_dropped() {
+        let (b, c) = (MemberKey([0x3c; 32]), MemberKey([0x5e; 32]));
+        let seen = Seen { standing: Some(Standing::Choice), with: vec![b, c], ..Default::default() };
+        let (said, view) = Tracker::default().observe(&Seen { gone: vec![b], ..seen.clone() });
+        assert!(said.len() == 1 && !said[0].contains(&name(&b)), "{said:?}");
+        assert_eq!((view.rows.iter().map(|r| r.who).collect::<Vec<_>>(), view.alert), (vec![c], true));
+        let mut t = Tracker::default();
+        let (said, view) = t.observe(&Seen { gone: vec![b, c], ..seen.clone() });
+        assert!(said.is_empty() && view.rows.is_empty() && !view.alert, "{said:?}");
+        assert_eq!(t.observe(&seen).0.len(), 1, "back, and still different: told");
+    }
+
+    /// Whoever drops while a world is being taken, in either direction, is never told to have taken or given it: they are off
+    /// the list then, and not back in step. If they come back in step, it is told as ever.
+    /// Red: "Player a1a1a1a1 took your world." and "You took player a1a1a1a1's world." after A's crash.
+    #[test]
+    fn a_take_that_somebody_s_crash_ends_is_no_take() {
+        let split = one_v_one();
+        let gone = |s: &Seen| Seen { gone: vec![A], ..s.clone() };
+        let over = Seen::default();
+        // A takes this machine's world and crashes. Later A is taken off the list.
+        let taker = Seen { takers: vec![A], ..split.clone() };
+        let mut t = Tracker::default();
+        t.observe(&taker);
+        for s in [gone(&taker), gone(&split), over.clone()] {
+            assert_eq!(t.observe(&s).0, [""; 0], "{s:?}");
+        }
+        // The same while C stays split from both, so that the episode goes on after A.
+        let three = standing(Standing::Tied, &[A, C], &[&[ME], &[A], &[C]]);
+        let taker = Seen { takers: vec![A], ..three.clone() };
+        let mut t = Tracker::default();
+        t.observe(&taker);
+        for s in [gone(&taker), gone(&three), standing(Standing::Tied, &[C], &[&[ME], &[C]])] {
+            let said = t.observe(&s).0;
+            assert!(!said.iter().any(|n| n.contains("took")), "{said:?}, {s:?}");
+        }
+        // This machine takes A's world and A crashes: it fails, or goes in with nobody left to compare with, or A is taken off
+        // the list while it runs.
+        let taking = Seen { standing: None, taking: true, ..split.clone() };
+        let failed = Seen { standing: Some(Standing::TakeFailed), ..split.clone() };
+        let went_in = Seen { standing: None, ..split.clone() };
+        let couldn_t = "Couldn't get player a1a1a1a1's world. Your worlds still differ.";
+        for (end, says) in [(gone(&failed), vec![couldn_t]), (gone(&went_in), vec![]), (over.clone(), vec![])] {
+            for pressed in [true, false] {
+                let mut t = Tracker::default();
+                t.observe(&split);
+                if pressed {
+                    t.pressed(A);
+                }
+                t.observe(&taking);
+                let mut said = Vec::new();
+                for s in [&gone(&taking), &gone(&taking), &end, &over, &over] {
+                    said.extend(t.observe(s).0);
+                }
+                assert_eq!(said, says, "pressed {pressed}, {end:?}");
+            }
+        }
+        // A only drops for a moment, comes back, and the two are in step.
+        let mut t = Tracker::default();
+        t.observe(&split);
+        t.pressed(A);
+        for s in [&taking, &gone(&taking), &taking] {
+            assert_eq!(t.observe(s).0, [""; 0]);
+        }
+        assert_eq!(t.observe(&over).0, ["You took player a1a1a1a1's world."]);
+    }
 
     const ME: MemberKey = MemberKey([0x11; 32]);
     const A: MemberKey = MemberKey([0xa1; 32]);
