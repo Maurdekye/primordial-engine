@@ -354,6 +354,8 @@ pub struct Page {
     /// The name of the object a hand holds, if any: what "Keep in My Domain" would keep (C9).
     pub holding: Option<String>,
     pub spawned: bool,
+    /// What the player may do in the domain this machine is in.
+    pub may: crate::may::May,
     /// The last write to the saved home: "…" while it runs, then its result (an act's line comes back at once; a write
     /// away from home runs off the menu's thread and reports here).
     pub status: Option<String>,
@@ -511,6 +513,7 @@ impl Screen {
             None => {}
         }
         let picked = self.selected.is_some();
+        let brings = picked && p.may.bring;
         let away_label = match self.tab {
             Tab::Away(id) => p.away.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_default(),
             _ => String::new(),
@@ -526,6 +529,7 @@ impl Screen {
             _ => None,
         };
         let header = match (self.tab, &p.holding) {
+            _ if picked && !p.here && !p.may.bring => crate::may::NO_BRINGING.into(),
             (Tab::Browse(_), _) => match browse {
                 Some(b) if b.ended.is_some() => b.ended.clone().unwrap_or_default(),
                 Some(b) if !b.listed => format!("{} · browsing · asking for its objects…", b.label),
@@ -558,7 +562,7 @@ impl Screen {
                 };
                 let mut b = vec![enable(Button::new(bid::ENTER, enter), !p.here && !p.in_safe)];
                 if !p.here {
-                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), picked));
+                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), brings));
                 }
                 b.push(enable(Button::new(bid::KEEP, "Keep in My Domain"), !p.here && p.holding.is_some()));
                 b.push(Button::new(bid::TAB, &tab_label));
@@ -566,11 +570,11 @@ impl Screen {
             }
             // (T1) A connected domain: Take out, into the domain this machine is in (the home included).
             Tab::Away(_) => {
-                vec![enable(Button::new(bid::TAKE_OUT, "Take out"), picked), Button::new(bid::TAB, &tab_label)]
+                vec![enable(Button::new(bid::TAKE_OUT, "Take out"), brings), Button::new(bid::TAB, &tab_label)]
             }
             // (Q6) A browsed domain: Take out, off on a root that can't be placed and while one is under way.
             Tab::Browse(_) => {
-                let on = picked && unplaceable.is_none() && browse.is_some_and(|b| !b.taking && b.ended.is_none());
+                let on = brings && unplaceable.is_none() && browse.is_some_and(|b| !b.taking && b.ended.is_none());
                 vec![enable(Button::new(bid::TAKE_OUT, "Take out"), on), Button::new(bid::TAB, &tab_label)]
             }
             Tab::Builtins => {
@@ -578,14 +582,15 @@ impl Screen {
                 let mut b = vec![enable(Button::new(bid::ENTER, enter), !p.in_builtins)];
                 // In the home, taking a built-in out is adding it: one button.
                 if !p.here {
-                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), picked));
+                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), brings));
                 }
                 b.push(enable(Button::new(bid::ADD, "Add to My Domain"), picked));
                 b.push(Button::new(bid::TAB, &tab_label));
                 b
             }
         };
-        let clear = if p.here { "Clear what I added" } else { "Clear spawned" };
+        // A guest's takes only what is theirs (crate::spawn).
+        let clear = if p.here || !p.may.others { "Clear what I added" } else { "Clear spawned" };
         buttons.push(enable(Button::new(bid::CLEAR, clear), p.here || p.spawned));
         pe_render::page_map::MapContent {
             // Lines name players by key; the page shows their names.
@@ -631,6 +636,7 @@ impl Screen {
                 None
             }
             PageHit::Point(_) if builtins || away => None,
+            PageHit::Button(bid::TAKE_OUT) if !p.here && !p.may.bring => None,
             PageHit::Button(bid::TAKE_OUT) if away => match self.selected()? {
                 Key::Away(id, o) => Some(Act::TakeOutFrom(id, o)),
                 // (Q6) Not on a root the list marks as not placeable, nor while a take-out is under way.
@@ -910,6 +916,11 @@ impl Service {
         }
     }
 
+    /// This machine's member in its session, if it is one.
+    pub fn me(&self) -> Option<pe_seams::MemberKey> {
+        self.me
+    }
+
     /// Its changes go through `s`, its own session's spawner. Without one it takes no changes.
     pub fn use_spawner(&self, s: std::sync::Arc<crate::spawn::Spawner>) {
         let _ = self.spawner.set(s);
@@ -1163,6 +1174,7 @@ impl Service {
             builtins: self.builtin_items.clone(),
             holding,
             spawned: !self.here && self.has_spawned(&snap),
+            may: crate::may::May::here(self.me),
             status,
             away: self.away_tabs(),
             browse: crate::browsing::installed()
@@ -2011,6 +2023,28 @@ mod tests {
         assert!(!on(&c, bid::ENTER) && on(&c, bid::TAKE_OUT) && c.header.contains("Safe mode"), "{}", c.header);
         assert_eq!(s.hit(&safe, PageHit::Button(bid::ENTER)), None);
         assert!(bid::is_mine(ICON_BASE) && bid::is_mine(bid::ADD) && !bid::is_mine(crate::menu::id::QUIT));
+    }
+
+    /// Who may not bring things in reads why once something is picked, and can still arrange and fill their own home. A guest's
+    /// Clear says that it takes only what is theirs.
+    #[test]
+    fn who_may_not_bring_things_in_has_no_take_out() {
+        use pe_render::gnomon::PageHit;
+        use pe_render::page_map::ICON_BASE;
+        let away = Page { items: builtin_items(&starter()), spawned: true, ..Page::default() };
+        let button = |c: &pe_render::page_map::MapContent, id| c.buttons.iter().find(|b| b.id == id).unwrap().clone();
+        let mut s = Screen::default();
+        s.hit(&away, PageHit::Button(ICON_BASE));
+        let c = s.content(&away);
+        assert!(button(&c, bid::TAKE_OUT).enabled && button(&c, bid::CLEAR).label == "Clear spawned");
+        let guest = Page { may: crate::may::May { others: false, admin: false, bring: true }, ..away.clone() };
+        let c = s.content(&guest);
+        assert!(button(&c, bid::TAKE_OUT).enabled && button(&c, bid::CLEAR).label == "Clear what I added");
+        let none = Page { may: crate::may::May { others: false, admin: false, bring: false }, ..away };
+        let c = s.content(&none);
+        assert!(!button(&c, bid::TAKE_OUT).enabled && c.header == crate::may::NO_BRINGING, "{}", c.header);
+        assert_eq!(s.hit(&none, PageHit::Button(bid::TAKE_OUT)), None);
+        assert!(matches!(s.hit(&none, PageHit::Point([0.5, 0.5])), Some(Act::Move(..))), "their own home");
     }
 
     /// The Built-ins tab (the user's ruling, 11-28): read-only icons; Enter goes to the sandbox, Take out puts a built-in into the

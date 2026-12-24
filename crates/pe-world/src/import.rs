@@ -146,20 +146,20 @@ fn decode_object(world: &World, bytes: &[u8]) -> Option<ObjectRecord> {
 
 /// The leaf a record proves, checked up its proof to `target` (6.5): the root node, the domain, then the trie's inner
 /// nodes, each naming the next. Returns the domain node.
-fn check_object(target: Hash, domain: DomainId, id: ObjectId, bytes: &[u8], proof: &[Node]) -> Option<Node> {
+fn check_object(target: Hash, domain: DomainId, id: ObjectId, bytes: &[u8], proof: &[Arc<Node>]) -> Option<Node> {
     let [world, dom, inner @ ..] = proof else { return None };
-    let Node::World { domains, .. } = world else { return None };
+    let Node::World { domains, .. } = &**world else { return None };
     if world.hash()? != target {
         return None;
     }
-    let Node::Domain { domain: d, objects, .. } = dom else { return None };
+    let Node::Domain { domain: d, objects, .. } = &**dom else { return None };
     if *d != domain || domains.iter().find(|x| x.0 == domain)?.1 != dom.hash()? {
         return None;
     }
     let nibbles = Nibbles::of_id(id);
-    let mut child = Node::Leaf { id, object_hash: Hash::of("pe.obj", bytes) }.hash()?;
+    let mut child = Node::Leaf { id, object_hash: pe_seams::object_hash(bytes) }.hash()?;
     for node in inner.iter().rev() {
-        let Node::Inner { prefix, children } = node else { return None };
+        let Node::Inner { prefix, children } = &**node else { return None };
         if !nibbles.starts_with(prefix) {
             return None;
         }
@@ -169,14 +169,14 @@ fn check_object(target: Hash, domain: DomainId, id: ObjectId, bytes: &[u8], proo
         }
         child = node.hash()?;
     }
-    (child == *objects).then(|| dom.clone())
+    (child == *objects).then(|| (**dom).clone())
 }
 
 /// The config record (S2 v1.3's `LeafKey::Config`): its proof is `[Node::World]`, and it checks as
 /// `H("pe.config", bytes) == World.config`.
-fn check_config(target: Hash, bytes: &[u8], proof: &[Node]) -> Option<()> {
+fn check_config(target: Hash, bytes: &[u8], proof: &[Arc<Node>]) -> Option<()> {
     let [world] = proof else { return None };
-    let Node::World { config, .. } = world else { return None };
+    let Node::World { config, .. } = &**world else { return None };
     (world.hash()? == target && *config == Hash::of("pe.config", bytes)).then_some(())
 }
 
@@ -255,13 +255,13 @@ fn decode_config(bytes: &[u8]) -> Option<Config> {
     })
 }
 
-fn check_table(target: Hash, index: u8, bytes: &[u8], proof: &[Node]) -> Option<()> {
+fn check_table(target: Hash, index: u8, bytes: &[u8], proof: &[Arc<Node>]) -> Option<()> {
     let [world, tables] = proof else { return None };
-    let Node::World { tables: t, .. } = world else { return None };
+    let Node::World { tables: t, .. } = &**world else { return None };
     if world.hash()? != target || tables.hash()? != *t {
         return None;
     }
-    let Node::Tables(hashes) = tables else { return None };
+    let Node::Tables(hashes) = &**tables else { return None };
     (*hashes.get(index as usize)? == table_hash(index, bytes)?).then_some(())
 }
 
@@ -485,6 +485,10 @@ impl World {
             let i = import.records.iter().position(|r| std::ptr::eq(r, rec)).unwrap_or(0);
             w.import_table(t, &rec.bytes).ok_or(ImportError::BadProof(i))??;
         }
+        // The members' rights and the table that gives them are two tables of one thing.
+        if !w.members.iter().map(|(k, p)| (*k, *p)).eq(w.gov.all_rights()) {
+            return Err(mismatch());
+        }
         // Prune to the target's registry: a component it lacks must have no rows left, or the patched world cannot
         // be the target's (`RootMismatch`); the importer itself is untouched either way.
         if let Some(entries) = target_registry {
@@ -609,6 +613,7 @@ impl World {
                 self.members = Arc::default();
                 self.members_before = None;
             }
+            table::ROLES => self.gov = Arc::default(),
             table::CLAIMS => self.claims = Arc::default(),
             table::COOLDOWNS => Arc::make_mut(&mut self.inputs).cooldowns.clear(),
             table::TOMBSTONES => self.tombstones = Arc::default(),
@@ -672,6 +677,7 @@ impl World {
                 self.members = Arc::new(m);
                 self.members_before = None;
             }
+            table::ROLES => self.gov = Arc::new(pe_seams::GovTable::from_rows(entries)?),
             table::CLAIMS => {
                 let mut m = BTreeMap::new();
                 for (k, v) in entries {

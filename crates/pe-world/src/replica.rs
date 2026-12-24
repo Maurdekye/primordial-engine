@@ -389,6 +389,7 @@ impl World {
         for (k, p) in self.members.iter() {
             h.write(&k.0).write_u32(*p);
         }
+        h.write_len_prefixed(&crate::tree::table_record(&self.gov.rows()));
         h.write_u64(self.tombstones.len() as u64);
         for (id, t) in self.tombstones.iter() {
             h.write_u128(id.to_u128()).write_hash(&t.by.0).write_u64(t.frame.0).write_u64(t.expires.0);
