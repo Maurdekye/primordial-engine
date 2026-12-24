@@ -14327,11 +14327,12 @@ pub(crate) mod tests {
             sim.replica.live_line(&*sim.agree).map(|l| l.heads).unwrap_or_default().into_iter().collect()
         };
         let lacks = |sim: &Sim| sim.replica.rerun_status().lacked_from;
-        // Up to which action `sim` has C's chain without a gap.
-        let of_c = |sim: &Sim| {
+        // Up to which action `sim` has each of someone's chains without a gap, and C's.
+        let up_to = |sim: &Sim, who: MemberKey| -> BTreeMap<pe_seams::ChainId, u64> {
             let all = sim.agree.behind(&[], Frame(u64::MAX));
-            all.iter().filter(|b| b.author == c).map(|b| b.have).max().unwrap_or(0)
+            all.iter().filter(|b| b.author == who).map(|b| (b.chain, b.have)).collect()
         };
+        let of_c = |sim: &Sim| up_to(sim, c).into_values().max().unwrap_or(0);
         // When A crashed; when X's ask for the history had failed; when X let the newcomer in; when they had their world.
         let (mut crashed, mut failed, mut let_in, mut there) = (None::<u64>, None::<u64>, None::<u64>, None::<u64>);
         // When C began to leave over its link to X, and when X had that; where C leaves.
@@ -14354,7 +14355,8 @@ pub(crate) mod tests {
         let mut swapped = Vec::<(u64, Vec<ChainRun>, Frame)>::new();
         let world = |sim: &Sim| (sim.replica.world_has().expect("what it is made of"), sim.stats().take_rebases);
         let mut before = BTreeMap::new();
-        let mut reruns = 0;
+        // Since when what the newcomer does reaches X late, and how many re-runs X had begun by then.
+        let (mut late, mut reruns) = (None::<u64>, 0);
         let mut end = 0;
         for f in 1..=240 * hz {
             let now = clock.host_time_of(Frame(f));
@@ -14584,13 +14586,32 @@ pub(crate) mod tests {
                 *hub.loss_lane.lock().expect("the loss lane") = None;
                 hub.loss_dup.lock().expect("the losses").clear();
             }
-            if there.is_some_and(|at| f == at + 15 * hz) {
+            // Not while X still re-runs what D gave it: what comes late then goes into that run, and no new one begins.
+            let runs = xs.replica.rerun_status();
+            let quiet = !runs.under_way && (!with_d || (runs.lost, runs.lacked_from) == (None, None));
+            if late.is_none() && there.is_some_and(|at| f >= at + 15 * hz) && quiet {
                 // What they do reaches X 4 s late, all at once: X re-runs it, and steps nothing its world left out before.
+                println!("{} s: what the newcomer does reaches X late", f / hz);
+                late = Some(f);
+                // To everybody: after 0.12 s without them X asks another to pass them on, and has them in time through D.
                 let key = sim.local_member().expect("a member");
-                hub.hold.lock().expect("the holds").insert((key, x), (now.0, now.0 + s(4)));
+                for to in ids.iter().filter(|to| **to != key) {
+                    hub.hold.lock().expect("the holds").insert((key, *to), (now.0, now.0 + s(4)));
+                }
                 reruns = hub.seen.lock().expect("the counts")[&x].lock().expect("the counts").reruns.started;
             }
-            if there.is_some_and(|at| f == at + 45 * hz) {
+            if late.is_some_and(|at| f == at + 3 * hz) {
+                let key = sim.local_member().expect("a member");
+                // By chain: whoever left and is back has an old one, too.
+                let at_x = up_to(xs, key);
+                let of_each =
+                    up_to(sim, key).into_iter().map(|(chain, did)| (at_x.get(&chain).copied().unwrap_or(0), did));
+                let (had, did) =
+                    of_each.max_by_key(|(had, did)| did.saturating_sub(*had)).expect("the newcomer's chain");
+                println!("{} s: X has what the newcomer did up to {had} of {did}", f / hz);
+                assert!(had + 2 * hz < did, "{who:?}: what the newcomer does reaches X in time: the row tests nothing");
+            }
+            if late.is_some_and(|at| f == at + 30 * hz) {
                 end = f;
                 break;
             }
@@ -14644,13 +14665,25 @@ pub(crate) mod tests {
             return;
         }
         let (xs, sim) = (x_sim.expect("X plays"), new.expect("somebody came"));
-        assert!(end > 0, "{who:?}: whoever comes in got no world in time");
+        assert!(there.is_some(), "{who:?}: whoever comes in got no world in time");
+        assert!(end > 0, "{who:?}: X still re-runs what it was given: {:?}", xs.replica.rerun_status());
         let key = sim.local_member().expect("a member");
         let started = hub.seen.lock().expect("the counts")[&x].lock().expect("the counts").reruns.started;
+        let of_two = |sim: &Sim| {
+            let pairs = sim.agree.pair_states();
+            pairs.iter().find(|p| (p.a, p.b) == (x.min(key), x.max(key))).map(|p| p.state)
+        };
+        let now = has(&xs);
+        let lost: Vec<_> = before.iter().filter(|(chain, had)| now.get(*chain).is_none_or(|has| has < *had)).collect();
+        // First, so that it is in the log whatever fails.
+        println!("X's re-runs: {reruns} before what came late, {started} at {end}; it lost {lost:?}");
+        for (whose, sim) in [("X", &xs), ("the newcomer", &sim)] {
+            let runs = sim.replica.rerun_status();
+            println!("{whose}: the two are {:?}, lost {:?}, lacks {:?}", of_two(sim), runs.lost, runs.lacked_from);
+        }
         assert!(started > reruns, "{who:?}: X re-ran nothing after they were in");
         for (whose, sim) in [("X", &xs), ("the newcomer", &sim)] {
-            let pairs = sim.agree.pair_states();
-            let of_two = pairs.iter().find(|p| (p.a, p.b) == (x.min(key), x.max(key))).map(|p| p.state);
+            let of_two = of_two(sim);
             assert!(
                 matches!(of_two, Some(pe_seams::PairState::InStep { at }) if at.0 + 4 * hz > end),
                 "{who:?}: as {whose} sees it, X and the newcomer are {of_two:?} at {end}"
@@ -14658,8 +14691,6 @@ pub(crate) mod tests {
             let runs = sim.replica.rerun_status();
             assert_eq!((runs.lost, runs.lacked_from), (None, None), "{who:?}: {whose} still lacks an action");
         }
-        let now = has(&xs);
-        let lost: Vec<_> = before.iter().filter(|(chain, had)| now.get(*chain).is_none_or(|has| has < *had)).collect();
         assert!(lost.is_empty(), "{who:?}: X's world lost what it had: {lost:?}, now {now:?}");
         if let Some(d) = &d_sim {
             // C plays on, so its last few are still on their way.
