@@ -49,7 +49,7 @@ fn fill(pw: &mut PhysicsWorld, r: &mut Random, play: Play) -> Vec<ObjectId> {
         let density = if n % 3 == 1 { 50.0 } else { 2000.0 };
         let shape = ShapeDesc::new(shape).with_density(density).with_restitution(play.bounce);
         let mut d = BodyDesc::new(BodyKind::Dynamic, at).with_shape(shape);
-        d.bullet = !cube && r.next() % 2 == 0;
+        d.bullet = !cube && r.next().is_multiple_of(2);
         pw.add_body(id, &d).unwrap();
         ids.push(id);
     }
