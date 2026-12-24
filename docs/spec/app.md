@@ -656,7 +656,7 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   every member must build every script, and a slow build takes "however long that takes"). Once B is welcomed, A
   sends it every script version its world holds, active or a pending commit not voided, each as a `JoinScript` (its
   V, the session's module, a label and the source archive, at most 256 KiB, inside one Protocol message), then
-  `JoinScripts(n)`. B builds each with its own build service (D11) before it says `JoinReady`: an archive that isn't
+  `JoinScripts(n)`. If B dials again before its `JoinReady`, they go again: what was sent went with its old link. B builds each with its own build service (D11) before it says `JoinReady`: an archive that isn't
   its V, a build that fails, or a module that isn't the session's ends the join there. B sends `JoinCantBuild` with
   the script's label and the failure's kind, A refuses it before any `Admit` and its console says "<player> couldn't
   join: their machine couldn't build script <label>.", and B's says which script and the whole error. While B builds it
