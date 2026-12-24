@@ -12,8 +12,8 @@ use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, ScriptRunner, event_kind};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
     Activation, ActivationKey, ActivationOutcome, ChainHead, Class, Cut, CutRef, DomainId, EffectCause, EffectKey,
-    EffectKind, EntrySource, Frame, FrameView, Hash, HostTime, LeafKey, LineId, MemberKey, ObjectId, Offset, Outcome,
-    Pos, Replica, RunnerIdentity, SignedEntry, Stage, Version, VoidedWhy,
+    EffectKind, EntrySource, Frame, FrameView, Hash, HostTime, LineId, MemberKey, ObjectId, Offset, Outcome, Pos,
+    Replica, RunnerIdentity, SignedEntry, Stage, Version, VoidedWhy,
 };
 use pe_sim::{Component, ComponentId, SimStore, Transform};
 use pe_world::components::{BodyState, Collider, RigidBody, body_kind, shape_kind};
@@ -3125,14 +3125,15 @@ fn a_joiner_s_script_reads_the_speeds_everyone_else_s_does() {
     donor.advance(Frame(23), &mut ds);
     assert!(donor.ring_frames().contains(&Frame(20)), "a kept state between the cuts: {:?}", donor.ring_frames());
     let (frame, root, heads) = donor.hold_at(Frame(23), &ds).expect("the donor's state");
-    let mut leaves: Vec<LeafKey> = donor.world().world().store().objects().map(LeafKey::Object).collect();
-    leaves.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
-    leaves.push(LeafKey::Config);
+    let records = {
+        let tree = donor.tree(&root).expect("held");
+        tree.export(&pe_seams::all_keys(&*tree).expect("whole"))
+    };
     let import = pe_seams::CutImport {
         blobs: vec![],
         cut: pe_seams::Cut { at: pe_seams::CutRef { line: pe_seams::LineId::origin(), height: 0, frame }, heads },
         target_root: root,
-        records: donor.tree(&root).expect("held").export(&leaves),
+        records,
         absent: Vec::new(),
         physics: donor.physics_image(&root),
     };

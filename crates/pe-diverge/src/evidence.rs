@@ -5,10 +5,8 @@
 //! ([`pe_seams::Replica::hold_at`]), and the source the entries from it.
 
 use bytes::Bytes;
-use pe_seams::{
-    ChainHead, ChainId, DomainId, EntryRef, Frame, Hash, LeafKey, MemberKey, Nibbles, Node, PhysicsImage, Record, Tree,
-    TreePath,
-};
+pub use pe_seams::all_keys;
+use pe_seams::{ChainHead, ChainId, DomainId, EntryRef, Frame, Hash, MemberKey, PhysicsImage, Record};
 
 use crate::msg::{DecodeError, EncodeError, MAX_IMAGE, Reader, put_bytes, put_record};
 
@@ -136,45 +134,10 @@ fn bounded(r: &mut Reader<'_>, min: usize) -> Result<usize, DecodeError> {
     Ok(n)
 }
 
-/// Every leaf of `tree` that has a record: the config, each table, and each domain's objects. Physics has none; it
-/// travels as the whole image (S2 `Tree::export`). `None` if a
-/// node is missing or not the kind its path names: a tree the replica holds is whole, so that is no state to save.
-pub fn all_keys(tree: &dyn Tree) -> Option<Vec<LeafKey>> {
-    let Some(Node::World { domains, .. }) = tree.node(&TreePath::World) else {
-        return None;
-    };
-    let mut keys = vec![LeafKey::Config];
-    let Some(Node::Tables(tables)) = tree.node(&TreePath::Tables) else {
-        return None;
-    };
-    for i in 0..tables.len() {
-        keys.push(LeafKey::Table(u8::try_from(i).ok()?));
-    }
-    for (d, _) in &domains {
-        objects(tree, *d, Nibbles::default(), &mut keys)?;
-    }
-    Some(keys)
-}
-
-/// The objects under `prefix`, depth first in nibble order. The depth is at most 32 nibbles.
-fn objects(tree: &dyn Tree, domain: DomainId, prefix: Nibbles, keys: &mut Vec<LeafKey>) -> Option<()> {
-    match tree.node(&TreePath::Objects { domain, prefix })? {
-        Node::Inner { prefix, children } => {
-            for (n, _) in children {
-                objects(tree, domain, prefix.child(n)?, keys)?;
-            }
-        }
-        Node::Leaf { id, .. } => keys.push(LeafKey::Object(id)),
-        Node::Empty => {}
-        _ => return None,
-    }
-    Some(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pe_seams::ObjectId;
+    use pe_seams::{LeafKey, Node, ObjectId};
 
     #[test]
     fn a_state_round_trips_and_no_prefix_of_it_panics() {

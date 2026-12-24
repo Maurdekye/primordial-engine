@@ -26,6 +26,7 @@ pub mod course;
 pub mod courtyard;
 pub mod gym;
 pub mod home;
+pub mod mercaz;
 pub mod pool;
 pub mod tower;
 
@@ -159,6 +160,8 @@ pub enum Preset {
     Tower,
     /// The physics-based player's test world ([`gym::gym_on`]).
     Gym,
+    /// The city at twilight ([`mercaz::mercaz_on`]).
+    Mercaz,
 }
 
 /// What M1's session genesis is built from ([`m1_session`]): the preset and its arguments, and the settings and
@@ -242,6 +245,7 @@ pub fn m1_session_home(
         Preset::Plane => plane_on(s.line, s.seed, blobs, s.origin),
         Preset::Tower => tower_on(s.line, s.seed, blobs, s.origin, None),
         Preset::Gym => gym::gym_on(s.line, s.seed, blobs, s.origin),
+        Preset::Mercaz => mercaz::mercaz_on(s.line, s.seed, blobs, s.origin),
         Preset::Home => {
             let empty = crate::content::Content::default();
             let h =

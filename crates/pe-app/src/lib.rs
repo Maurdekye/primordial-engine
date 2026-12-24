@@ -66,6 +66,7 @@ pub mod join;
 pub mod kick;
 pub mod kin_page;
 pub mod lag;
+pub mod last_admin;
 pub mod launch;
 pub mod leave;
 pub mod local;

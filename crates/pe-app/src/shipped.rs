@@ -17,17 +17,20 @@ pub enum Shipped {
     TestCourse,
     /// The tower-and-cannon game (pe-world `preset::tower`).
     TowerGame,
+    /// The city at twilight (pe-world `preset::mercaz`).
+    Mercaz,
 }
 
 impl Shipped {
     /// In the order they are listed.
-    pub const ALL: [Shipped; 2] = [Shipped::TestCourse, Shipped::TowerGame];
+    pub const ALL: [Shipped; 3] = [Shipped::TestCourse, Shipped::TowerGame, Shipped::Mercaz];
 
     /// Its lasting name, for files and lists. Never shown, never changed.
     pub fn key(self) -> &'static str {
         match self {
             Shipped::TestCourse => "test-course",
             Shipped::TowerGame => "tower-game",
+            Shipped::Mercaz => "mercaz",
         }
     }
 
@@ -36,6 +39,7 @@ impl Shipped {
         match self {
             Shipped::TestCourse => "Test course",
             Shipped::TowerGame => "Tower game",
+            Shipped::Mercaz => "The Mercaz",
         }
     }
 
@@ -44,6 +48,7 @@ impl Shipped {
         match self {
             Shipped::TestCourse => "Ramps, a bowl, a half-pipe and rough ground. Starts fresh each time.",
             Shipped::TowerGame => "Knock a tower down with a cannon. Starts fresh each time.",
+            Shipped::Mercaz => "A city at twilight. Starts fresh each time.",
         }
     }
 
@@ -51,6 +56,7 @@ impl Shipped {
         match self {
             Shipped::TestCourse => Preset::Plane,
             Shipped::TowerGame => Preset::Tower,
+            Shipped::Mercaz => Preset::Mercaz,
         }
     }
 }
@@ -61,7 +67,11 @@ mod tests {
 
     #[test]
     fn each_shipped_world_has_its_own_lasting_key_and_name() {
-        assert_eq!(Shipped::ALL.map(Shipped::key), ["test-course", "tower-game"], "a saved one goes by its key");
-        assert_eq!(Shipped::ALL.map(Shipped::name), ["Test course", "Tower game"]);
+        assert_eq!(
+            Shipped::ALL.map(Shipped::key),
+            ["test-course", "tower-game", "mercaz"],
+            "a saved one goes by its key"
+        );
+        assert_eq!(Shipped::ALL.map(Shipped::name), ["Test course", "Tower game", "The Mercaz"]);
     }
 }
