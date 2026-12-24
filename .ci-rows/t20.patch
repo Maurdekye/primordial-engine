@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..14b8bab671f8d1fd2311b95d38206a5352a8d090 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -651,7 +651,7 @@ impl GovTable {
+                 let i = at(*role)?;
+                 let used = rules.matrix.contains(role)
+                     || self.members.values().any(|m| m.held.role == *role)
+-                    || self.standings.values().any(|s| s.chosen.is_some_and(|h| h.role == *role));
++;
+                 if used {
+                     return Err(Why::InUse);
+                 }

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..c21261d40d98cf9ecbfb271617876d410dd3d5ca 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -626,7 +626,7 @@ impl GovTable {
+             SetMatrix::Place { role, place } => {
+                 not_admin(*role, 0)?;
+                 let r = rules.roles.remove(at(*role)?);
+-                let to = usize::from(*place).clamp(1, rules.roles.len());
++                let to = usize::from(*place).clamp(0, rules.roles.len());
+                 rules.roles.insert(to, r);
+             }
+             SetMatrix::Name { role, name } => {

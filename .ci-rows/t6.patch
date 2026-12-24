@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..d259cd076126afa184063b9e4654259e438e6a8f 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -583,7 +583,7 @@ impl GovTable {
+             return Nothing(Why::Chosen);
+         }
+         let held = Held { role: self.cell(Row::of(relation, admin)), own: None };
+-        if self.place(held.role) < self.place(m.held.role) {
++        if self.place(held.role) != self.place(m.held.role) {
+             Verdict::Role { key: *key, rights: self.rights_of(&held) }
+         } else {
+             Nothing(Why::NoChange)

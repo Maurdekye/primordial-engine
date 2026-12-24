@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..2049572252ed1ab971d26669aae4b2dd366ccbdc 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -363,7 +363,7 @@ impl GovTable {
+         for (of, key) in keys.iter().map(|k| (from, *k)).chain(others.map(|k| (&was, k)).collect::<Vec<_>>()) {
+             let fit = |h: Held| {
+                 let rights = of.rights_of(&h);
+-                if self.can_be_held(&h) && self.rights_of(&h) == rights { h } else { Held::of_rights(rights) }
++                { let _ = rights; h }
+             };
+             let member = of.members.get(&key).map(|m| Member { held: fit(m.held), since: m.since });
+             let s = of.standing(&key);

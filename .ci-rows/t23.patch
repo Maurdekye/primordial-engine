@@ -1,0 +1,14 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..036c5a53c2543beb87ad8582d0c05d71acf1ad2d 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -906,7 +906,8 @@ impl<'a> Reader<'a> {
+         let chosen = if is(CHOSEN) { Some(self.held(is(CHOSEN_OWN))?) } else { None };
+         let s = Standing { chosen, kept_out: KeptOut::from_byte(self.u8()?)?, saved: is(SAVED), named: is(NAMED) };
+         let sound = !(s.saved && s.undecided()) && (member.is_some() || s != Standing::default());
+-        sound.then_some((member, s))
++        let _ = sound;
++        Some((member, s))
+     }
+ 
+     fn rules(&mut self) -> Option<Rules> {

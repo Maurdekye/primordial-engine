@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..cc3d6c14343587c68dbb062bcbd0d3f2c8fa2e50 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -501,7 +501,7 @@ impl GovTable {
+                     return if innocent { Nothing(Why::NoMember) } else { claim() };
+                 };
+                 let rights = self.rights_of(&m.held);
+-                let may = admin || (by & CLAIMS != 0 && rights & CLAIMS == 0);
++                let may = by & CLAIMS != 0;
+                 match asked {
+                     _ if may => Reopens { key: *key, rights },
+                     // The player's own request, whoever passes it on. It opens the membership later than the one it is

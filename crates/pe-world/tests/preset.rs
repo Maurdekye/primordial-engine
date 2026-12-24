@@ -201,9 +201,10 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
     // and again when the engine registry gained `File`, `Playback`, `Picture` and `Playlist` (3.2, ids 19, 20, 21, 24);
     // and again when the config gained item 9, the player kind (6.6); and again when the deleted objects, field modes and
     // published values got a leaf for each object (6.2); and again when the engine's links to files said what they take
-    // (3.6a), which is in the registry's hashed descriptions; and again when the root gained the table of what guests made,
-    // and world logic two of the new rights (7.8a).
-    assert_eq!(r.to_string(), "2e7cd0b3848c41c17959859bde6d4c875a310d13b4249a32b547127f3efb7e93");
+    // (3.6a), which is in the registry's hashed descriptions; and again when the root gained the table of what guests made
+    // (table 13), and world logic two of the new rights (7.8a); and again when it gained the table of roles (5.4, table 12),
+    // in which both members have a row.
+    assert_eq!(r.to_string(), "a1c45d1a6e13ff850fff632aeae7397784b740c9a873bc35fac77ac9b64492da");
     let w = m1_session(&session, BlobStore::default()).expect("a session");
     assert_eq!((w.line(), w.m1_marker()), (session.line, Some(m1_line())));
     assert_eq!(

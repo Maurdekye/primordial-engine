@@ -26,6 +26,7 @@ use pe_seams::{
     ChainId, Class, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
     MemberKey, PeerId, SignedEntry, Signer, Verifier,
 };
+use pe_seams::{GovTable, SetStanding};
 
 use crate::codec::{self, MAX_FETCH, Wire};
 use crate::core::{self, Timing};
@@ -50,12 +51,12 @@ pub fn input_class_first(e: &SignedEntry) -> bool {
     e.entry.class == Class::Input
 }
 
-/// (M2 F6.) Where a joiner's node starts: the image's frame, the member table there (key, role bits, as the world's
-/// snapshot gives it), and the heads at that frame, each chain's last entry the image includes.
+/// (M2 F6.) Where a joiner's node starts: the image's frame, the agreed table of roles there (as the world's snapshot
+/// gives it), and the heads at that frame, each chain's last entry the image includes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinBase {
     pub frame: Frame,
-    pub table: Vec<(MemberKey, u32)>,
+    pub table: GovTable,
     pub heads: Vec<pe_seams::ChainHead>,
 }
 
@@ -372,7 +373,9 @@ impl NodeConfig {
         // vote, so nothing reads them.
         // v24: no new setting, but an announcement names the admission it was made under, not only a return
         // (`codec::Heads::back`), and counts only where that is the author's membership.
-        let mut h = Hasher::new("pe.agree.consensus.v24");
+        // v25: no new setting, but membership is a table of roles (guest rights): `SetStanding`, `GovReport`, `SetMatrix` and
+        // proven claims, new forms of `Admit` and `Return`, and what each does.
+        let mut h = Hasher::new("pe.agree.consensus.v25");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(backlog_s.to_bits());
@@ -848,6 +851,12 @@ pub struct Node {
     /// starting table, so it is no news when a re-base below it folds it.
     openings: BTreeMap<MemberKey, pe_seams::Opening>,
     openings_base: Frame,
+    /// What each member held when last told of ([`Node::report_roles`]).
+    roles_told: BTreeMap<MemberKey, (pe_seams::Held, u32)>,
+    /// The entry [`Node::own_right`] found in the fold before the latest re-base, whose table may say it alone.
+    given: Option<SignedEntry>,
+    /// See [`Node::unproven_claims`].
+    unproven_claims: u64,
     /// (M3 A8, 1i) The return this node's game came in by ([`Node::came_back`]): its frame and author, and whether it was
     /// told as undone.
     own_return: Option<(Frame, MemberKey, bool)>,
@@ -1162,7 +1171,7 @@ const MAX_HINTS: usize = 256;
 const LATENESS_MIN: usize = 32;
 /// The payload of a `Leave` entry, class Protocol (agreement.md 8), the leaver's last entry, and its test. They live in
 /// pe-seams, so that S2's replica reads a `Leave` without depending on S3's implementation.
-pub use pe_seams::{ADMIT, Admit, GovState, GovVerdict, LEAVE, ROLE_ADMIN, is_leave};
+pub use pe_seams::{ADMIT, Admit, GovState, LEAVE, ROLE_ADMIN, is_leave};
 
 /// (M2 F6) How long a leaver waits for every present member's receipt of its `Leave` before it quits anyway (a
 /// setting [I]; it only bounds how long a quitting machine lingers).
@@ -1479,11 +1488,14 @@ impl Node {
     }
 
     pub fn new(cfg: NodeConfig, signer: Box<dyn Signer>, verifier: Box<dyn Verifier>, now: HostTime) -> Node {
-        Node::build(cfg, signer, verifier, now)
+        let mut node = Node::build(cfg, signer, verifier, now);
+        // What everybody holds at the start is no news; the first change of it is.
+        node.roles_told = roles_held(node.fold.gov_at(node.fold.base()));
+        node
     }
 
     /// (M2 F6, F5's live join; not built yet.) A joiner's node from an image at `base.frame` (F5 step 5): the fold
-    /// starts at `Membership::at(base.frame, base.table)` (the imported world's member table, the fold's base rule),
+    /// starts at `Membership::on(base.frame, base.table)` (the imported world's member table, the fold's base rule),
     /// the log holds `base.heads` as its starting heads, h counts from `base.frame`, and every entry at or after it
     /// comes by the hole fetch. `cfg` carries the session's settings; its members are ignored (the table is the
     /// members). A refresh re-bases through the same rule. The body comes with F6's present-set and served-set
@@ -1511,7 +1523,7 @@ impl Node {
         node
     }
 
-    /// (M2 F6) Start, or start again, from an image at `base.frame`: the fold starts at `Membership::at(base.frame,
+    /// (M2 F6) Start, or start again, from an image at `base.frame`: the fold starts at `Membership::on(base.frame,
     /// base.table)` and takes the membership entries at or above it that it holds, the log takes `base.heads` as its
     /// starting heads, and h counts from `base.frame`. Used at the join and at every re-base (a history fetch to an
     /// earlier frame, a refresh). `base.table` is read from the imported world after its root matched, never from a
@@ -1539,6 +1551,8 @@ impl Node {
     }
 
     fn rebase_onto(&mut self, base: JoinBase, live: bool) {
+        // Before anything here changes: it is read from the fold and the log as they are.
+        self.given = self.own_right();
         let last = self.base.unwrap_or(Frame(0));
         let ahead = !self.awaiting && (live || base.frame >= self.kept_from.max(last));
         let line = self.cfg.line;
@@ -1560,7 +1574,7 @@ impl Node {
         if ahead || (!self.awaiting && base.frame >= self.kept_from) {
             self.prune_below(&cut);
         }
-        let mut members: Vec<MemberKey> = base.table.iter().map(|(k, _)| *k).collect();
+        let mut members: Vec<MemberKey> = base.table.members().keys().copied().collect();
         members.sort();
         members.dedup();
         // The present set before: a running node's, or for a joiner awaiting its first base, the base's table.
@@ -1582,7 +1596,7 @@ impl Node {
         self.final_heads = cut.clone();
         // The fold starts at the imported world's table at the base (the fold's base rule); every membership entry at
         // or above it that this node holds is folded again as its chain is predicted below.
-        self.fold = pe_seams::Membership::at(base.frame, base.table.iter().copied());
+        self.fold = pe_seams::Membership::on(base.frame, base.table.clone());
         let known = std::mem::take(&mut self.gov_at);
         // (The trim) The floors and checkpoints the range jobs read from are re-set below (@engine-architect).
         self.range_jobs.clear();
@@ -1794,11 +1808,10 @@ impl Node {
         }
         // The fold starts again at the base, so nothing late from below it takes effect in a world that lacks it (the
         // game fetches the history first), with the membership entries from the base up in it again.
-        let table: BTreeMap<MemberKey, u32> = base.table.iter().copied().filter(|(_, r)| *r != 0).collect();
-        let mut judged = self.fold.table_at(base.frame) == table;
+        let mut judged = *self.fold.gov_at(base.frame) == base.table;
         let last = self.fold.base();
-        self.kept.extend(base.table.iter().map(|(k, _)| *k));
-        self.fold = pe_seams::Membership::at(base.frame, base.table.iter().copied());
+        self.kept.extend(base.table.members().keys().copied());
+        self.fold = pe_seams::Membership::on(base.frame, base.table.clone());
         for e in self.gov_at.range(base.frame..).flat_map(|(_, es)| es) {
             self.fold.insert(e);
         }
@@ -1868,6 +1881,7 @@ impl Node {
         let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
         self.report_present(&before, &now);
         let returned = self.report_returns(&before, &now);
+        self.report_roles(&before);
         if now != self.cfg.members || returned {
             self.present_changes += 1;
         }
@@ -2023,6 +2037,9 @@ impl Node {
             stranger_admits: BTreeMap::new(),
             own_admits: BTreeMap::new(),
             openings: BTreeMap::new(),
+            roles_told: BTreeMap::new(),
+            given: None,
+            unproven_claims: 0,
             openings_base: Frame(0),
             own_return: None,
             came_in: Frame(0),
@@ -2100,6 +2117,11 @@ impl Node {
             ticked: false,
             cfg,
         }
+    }
+
+    /// Own claims signed without the entry that gives the right for them, since that was too long to carry.
+    pub fn unproven_claims(&self) -> u64 {
+        self.unproven_claims
     }
 
     /// How many votes this member cast again on a pinned re-proposal of a split cut.
@@ -3948,9 +3970,21 @@ impl Node {
                 self.report_present(&old, &now);
             }
             news |= self.report_returns(&old, &now);
+            self.report_roles(&old);
         }
         self.cfg.members = now;
         self.present_changes += u64::from(news);
+    }
+
+    /// The `RoleChanged` events for the members that were in `old` too, and what they hold is kept as told.
+    fn report_roles(&mut self, old: &[MemberKey]) {
+        let now = roles_held(self.fold.gov_at(Frame(u64::MAX)));
+        let was = std::mem::replace(&mut self.roles_told, now);
+        for (member, (held, rights)) in &self.roles_told {
+            if old.contains(member) && was.get(member).is_some_and(|w| *w != (*held, *rights)) {
+                self.events.push(AgreeEvent::RoleChanged { member: *member, held: *held, rights: *rights });
+            }
+        }
     }
 
     /// (M3 A8, 1i) The `Returned` events for the keys present in both `old` and `now`: one whose newest opening is a later
@@ -4083,9 +4117,9 @@ impl Node {
     /// while the fold doesn't hold it (at a base above it, or before it came).
     fn judge_own_return(&self) -> Option<(pe_seams::GovPlace, bool)> {
         let (at, by, _) = self.own_return?;
-        let own = pe_seams::GovOp::Return { key: self.me };
-        let (p, _) = self.fold.ops().filter(|(p, op)| p.0 == at && p.2 == by && **op == own).last()?;
-        self.fold.action_at(p).map(|(_, effect)| (*p, !effect))
+        let own = |op: &pe_seams::GovOp| matches!(op, pe_seams::GovOp::Return { key, .. } if *key == self.me);
+        let (p, _) = self.fold.ops().filter(|(p, op)| p.0 == at && p.2 == by && own(op)).last()?;
+        self.fold.action_at(p).map(|(_, does)| (*p, !does.has_effect()))
     }
 
     /// (M2 F6) The events for a change of the present set from `old` to `now`, each key's by its newest membership
@@ -4094,16 +4128,21 @@ impl Node {
     /// alignment C1). The node's own key included (A7).
     fn report_present(&mut self, old: &[MemberKey], now: &[MemberKey]) {
         let last_of = |fold: &pe_seams::Membership, k: &MemberKey| {
+            let does = |p: &pe_seams::GovPlace| fold.action_at(p).map(|(_, v)| v);
             fold.ops()
                 .filter(|(p, op)| match op {
-                    pe_seams::GovOp::Admit { key, .. }
-                    | pe_seams::GovOp::Kick { key, .. }
-                    | pe_seams::GovOp::Departed { key } => key == k,
+                    pe_seams::GovOp::Admit { key, .. } => key == k,
                     pe_seams::GovOp::Leave => p.2 == *k,
                     // (M3 A8, 1i) Without an effect it neither opened nor closed anything: what did came before it.
-                    pe_seams::GovOp::Return { key } => key == k && fold.action_at(p).is_some_and(|(_, effect)| effect),
+                    pe_seams::GovOp::Return { key, .. } => key == k && does(p).is_some_and(|v| v.has_effect()),
+                    pe_seams::GovOp::Kick { key, .. }
+                    | pe_seams::GovOp::Departed { key }
+                    | pe_seams::GovOp::Standing(SetStanding { key, .. }) => {
+                        key == k && does(p).is_some_and(|v| v.closes(p.2) == Some(*k))
+                    }
+                    pe_seams::GovOp::Relation { .. } | pe_seams::GovOp::Matrix(_) => false,
                 })
-                .map(|(p, op)| (*p, *op))
+                .map(|(p, op)| (*p, op.clone()))
                 .last()
         };
         // The newest `Admit` naming `k`: its place.
@@ -4139,11 +4178,17 @@ impl Node {
         let mut closing: Vec<(MemberKey, Vec<pe_seams::GovPlace>)> = Vec::new();
         for k in old.iter().filter(|k| !now.contains(k)) {
             let last = last_of(&self.fold, k);
-            let at = last.map_or(Frame(0), |(p, _)| p.0);
+            let at = last.as_ref().map_or(Frame(0), |(p, _)| p.0);
             self.folded_out.insert(*k, (at, self.now));
-            closing.push((*k, self.closing_places(k, last.map(|(p, _)| p))));
+            closing.push((*k, self.closing_places(k, last.as_ref().map(|(p, _)| *p))));
             match last {
                 Some((place, pe_seams::GovOp::Kick { reason, .. })) => {
+                    self.kicked_reported.insert(*k, (place, reason));
+                    self.events.push(AgreeEvent::Kicked { member: *k, at, undone: false, reason });
+                }
+                // Kept out by an admin: a kick that lasts.
+                Some((place, pe_seams::GovOp::Standing(_))) => {
+                    let reason = pe_seams::RemoveReason::Admin;
                     self.kicked_reported.insert(*k, (place, reason));
                     self.events.push(AgreeEvent::Kicked { member: *k, at, undone: false, reason });
                 }
@@ -4156,12 +4201,8 @@ impl Node {
                 _ => {
                     let place = admit_of(&self.fold, k);
                     let by = place.map_or(*k, |p| p.2);
-                    let full = place.is_some_and(|p| {
-                        let t = self.fold.table_before(&p);
-                        t.get(&p.2).is_some_and(|r| r & pe_seams::ROLE_ADMIN != 0)
-                            && !t.contains_key(k)
-                            && t.len() >= pe_seams::MAX_MEMBERS
-                    });
+                    let was_full = pe_seams::Verdict::Nothing(pe_seams::Why::Full);
+                    let full = place.is_some_and(|p| self.fold.action_at(&p).is_some_and(|(_, v)| v == was_full));
                     self.events.push(AgreeEvent::Joined { member: *k, at, undone: true, by, full });
                 }
             }
@@ -4197,20 +4238,13 @@ impl Node {
         if is_admit || matches!(opens, Some(pe_seams::GovOp::Return { .. })) {
             let admitter = last.2;
             // Its row there before the action and gone after it: its own valid admissions close nothing.
-            let closes_admitter = |p: &pe_seams::GovPlace, op: &pe_seams::GovOp| {
-                let names = match op {
-                    pe_seams::GovOp::Kick { key, .. } | pe_seams::GovOp::Departed { key } => *key == admitter,
-                    _ => false,
-                };
-                (names || p.2 == admitter) && {
-                    let mut t = self.fold.table_before(p);
-                    t.contains_key(&admitter) && op.step(p.2, &mut t) && !t.contains_key(&admitter)
-                }
+            let closes_admitter = |p: &pe_seams::GovPlace| {
+                self.fold.action_at(p).is_some_and(|(_, does)| does.closes(p.2) == Some(admitter))
             };
             let window = Frame(last.0.0.saturating_sub(10 * u64::from(self.rate_hz.max(1))));
             let before: Vec<(pe_seams::GovPlace, pe_seams::GovOp)> =
-                self.fold.ops().filter(|(p, _)| **p < last).map(|(p, op)| (*p, *op)).collect();
-            if let Some((p, _)) = before.iter().rev().find(|(p, op)| closes_admitter(p, op)) {
+                self.fold.ops().filter(|(p, _)| **p < last).map(|(p, op)| (*p, op.clone())).collect();
+            if let Some((p, _)) = before.iter().rev().find(|(p, _)| closes_admitter(p)) {
                 out.push(*p);
             }
             out.extend(
@@ -4224,6 +4258,46 @@ impl Node {
         out.dedup();
         out.truncate(MAX_CLOSING);
         out
+    }
+
+    /// An own entry as it is signed: one that gives a player a right to claim something says so, and a claim carries the entry
+    /// that gave its author the right for it (pe-seams `gov::with_proof`). Whoever finds that entry void then doesn't take
+    /// this player for a forger: they can't have known.
+    fn as_a_claim(&mut self, mut entry: pe_seams::Entry) -> pe_seams::Entry {
+        let end = Frame(u64::MAX);
+        let Some(act) = pe_seams::Act::of_own(&entry) else { return entry };
+        if let Some(key) = act.op.about(self.me).filter(|k| *k != self.me).or(act.op.reported()) {
+            let mut after = self.fold.gov_at(end).clone();
+            if after.step(&act).has_effect() && after.may_admit(&key) {
+                entry.payload = pe_seams::gov::giving(&entry.payload).unwrap_or(entry.payload);
+            }
+        }
+        if act.op.is_claim(self.me)
+            && let Some(proof) = self.own_right()
+        {
+            match pe_seams::gov::with_proof(&entry.payload, &proof) {
+                Some(p) => entry.payload = p,
+                None => self.unproven_claims += 1,
+            }
+        }
+        entry
+    }
+
+    /// The entry that gave this player the right to claim something: from the fold, or if they had it where the fold starts,
+    /// the one kept from before the re-base there. `None` if they had it from the start, or never. However long ago it was
+    /// settled, somebody who was cut off then can still come back with an earlier entry that makes it void.
+    fn own_right(&self) -> Option<SignedEntry> {
+        let named = |t: &GovTable| t.standing(&self.me).named;
+        if named(self.fold.gov_at(self.fold.base())) {
+            return self.given.clone();
+        }
+        let gave = |p: &pe_seams::GovPlace| {
+            let next = Frame(p.0.0.saturating_add(1));
+            // Of several in one frame, the first by an author who may.
+            !named(&self.fold.gov_before(p)) && named(self.fold.gov_at(next)) && self.fold.gov_before(p).may_admit(&p.2)
+        };
+        let (p, _) = self.fold.ops().find(|(p, op)| op.can_give(&self.me) && p.2 != self.me && gave(p))?;
+        self.entry_at_place(p)
     }
 
     /// The linked entry at a membership place.
@@ -5877,16 +5951,13 @@ impl Node {
     fn admit_message_of(&self, key: MemberKey) -> Option<(Lane, Vec<u8>)> {
         let held: Vec<(pe_seams::GovPlace, SignedEntry)> = (self.fold.ops())
             .filter(|(_, op)| {
-                matches!(op, pe_seams::GovOp::Admit { key: k, .. } | pe_seams::GovOp::Return { key: k } if *k == key)
+                matches!(op, pe_seams::GovOp::Admit { key: k, .. } | pe_seams::GovOp::Return { key: k, .. } if *k == key)
             })
             .filter_map(|(p, _)| self.entry_at_place(p).map(|e| (*p, e)))
             .collect();
-        // One that admits: by an admin where it applies, and changing the table (a forged admin claim changes it too,
-        // closing its author's own row).
-        let admits = |(p, e): &(pe_seams::GovPlace, SignedEntry)| {
-            let before = self.fold.table_before(p);
-            before.get(&e.entry.author).is_some_and(|r| r & pe_seams::ROLE_ADMIN != 0)
-                && self.fold.takes_effect(e) == Some(true)
+        // One that admits: a forged claim has an effect too, closing its author's own row.
+        let admits = |(p, _): &(pe_seams::GovPlace, SignedEntry)| {
+            self.fold.action_at(p).is_some_and(|(_, does)| does.opens() == Some(key))
         };
         if !self.awaiting
             && let Some((_, e)) = held.iter().rev().find(|x| admits(x))
@@ -6784,7 +6855,8 @@ impl Agreement for Node {
             }
             Some((t.saturating_sub(1000), entry.stamp.max(last)))
         };
-        let e = entry.sign(self.signer.as_ref());
+        let e = self.as_a_claim(entry);
+        let e = e.sign(self.signer.as_ref());
         let id = e.id();
         let now = self.now;
         if self.hold(e.clone(), self.me, now).is_err() {
@@ -7171,6 +7243,15 @@ impl Agreement for Node {
         self.cfg.members.clone()
     }
 
+    fn does(&self, e: &SignedEntry) -> Option<pe_seams::Verdict> {
+        self.fold.action_at(&pe_seams::gov_place(e)).map(|(_, v)| v)
+    }
+
+    fn present_table(&self) -> GovTable {
+        // As `present_roles`: not known before the base.
+        if self.awaiting { GovTable::default() } else { self.fold.gov_at(Frame(u64::MAX)).clone() }
+    }
+
     fn present_roles(&self) -> Vec<(MemberKey, u32)> {
         // Not known before the base (@api-eng's doc: empty means "not known").
         if self.awaiting {
@@ -7211,20 +7292,20 @@ impl Agreement for Node {
     fn rebase(
         &mut self,
         frame: Frame,
-        table: &[(MemberKey, u32)],
+        table: &GovTable,
         heads: &[pe_seams::ChainHead],
     ) -> Result<(), pe_seams::agree::RebaseError> {
-        Node::rebase(self, JoinBase { frame, table: table.to_vec(), heads: heads.to_vec() });
+        Node::rebase(self, JoinBase { frame, table: table.clone(), heads: heads.to_vec() });
         Ok(())
     }
 
     fn rebase_live(
         &mut self,
         frame: Frame,
-        table: &[(MemberKey, u32)],
+        table: &GovTable,
         heads: &[pe_seams::ChainHead],
     ) -> Result<(), pe_seams::agree::RebaseError> {
-        Node::rebase_live(self, JoinBase { frame, table: table.to_vec(), heads: heads.to_vec() });
+        Node::rebase_live(self, JoinBase { frame, table: table.clone(), heads: heads.to_vec() });
         Ok(())
     }
 
@@ -7682,6 +7763,11 @@ impl SeqRanges {
         let first = self.range_of(from).map_or(from, |(a, _)| a);
         self.0.range(first..=to).map(|(a, b)| (*b).min(to) - (*a).max(from) + 1).sum()
     }
+}
+
+/// What each member of `table` holds, with the rights it gives them.
+fn roles_held(table: &GovTable) -> BTreeMap<MemberKey, (pe_seams::Held, u32)> {
+    table.all_rights().map(|(k, rights)| (k, (table.members()[&k].held, rights))).collect()
 }
 
 /// The member filter's judgement (M2 F4b): of frame `f`'s entries `v`, in order, those whose author is a member at

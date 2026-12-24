@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..6cfeab0c90b6913df67f9dc6e75d3571719189c0 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -823,7 +823,7 @@ impl GovTable {
+         let mut t = GovTable::default();
+         let (mut standings, mut last) = (BTreeMap::new(), None);
+         for (key, value) in rows {
+-            if last.is_some_and(|l| l >= key) {
++            if last.is_some_and(|l| l > key) {
+                 return None;
+             }
+             last = Some(key);

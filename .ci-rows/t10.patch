@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..348fe43f02b749ce1801b5b60c76d19b698b0c22 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -557,7 +557,7 @@ impl GovTable {
+         }
+         // Of its author's own role alone: in every other case the author stays an admin.
+         let steps_down = s.key == author && s.chosen.is_some_and(|h| h.role != ADMIN_ROLE);
+-        if steps_down && !self.members.keys().any(|k| *k != author && self.is_admin(k)) {
++        if steps_down && false && !self.members.keys().any(|k| *k != author && self.is_admin(k)) {
+             return Nothing(Why::LastAdmin);
+         }
+         let (was, now) = (self.standing(&s.key), self.standing_after(s));

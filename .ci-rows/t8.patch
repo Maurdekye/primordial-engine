@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..55e791ab7c1bcddf89ef125cd227bcadfa8e905a 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -593,7 +593,7 @@ impl GovTable {
+     fn standing_after(&self, s: &SetStanding) -> Standing {
+         let was = self.standing(&s.key);
+         let mut now = Standing {
+-            chosen: s.chosen.or(was.chosen),
++            chosen: s.chosen,
+             kept_out: s.kept_out.unwrap_or(was.kept_out),
+             saved: s.saved.unwrap_or(was.saved),
+             named: was.named,

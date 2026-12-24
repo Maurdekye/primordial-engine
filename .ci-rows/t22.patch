@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..1c00070ee5057e3a9de7183cd578e3eb289b0ca8 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -727,7 +727,7 @@ impl GovTable {
+ 
+     /// The row that makes way when there is no room: one that holds only the mark, of a player who isn't here.
+     fn makes_way(&self) -> Option<MemberKey> {
+-        self.standings.iter().find(|(k, s)| s.undecided() && !self.contains(k)).map(|(k, _)| *k)
++        self.standings.iter().find(|(_, s)| s.undecided()).map(|(k, _)| *k)
+     }
+ 
+     fn has_room(&self, key: &MemberKey) -> bool {

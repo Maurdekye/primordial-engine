@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..89f7098726ae1e3212e63be92511ac3b93125b32 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -563,7 +563,7 @@ impl GovTable {
+         let (was, now) = (self.standing(&s.key), self.standing_after(s));
+         let room = now == was || self.has_room(&s.key);
+         match (self.members.get(&s.key), s.chosen) {
+-            (Some(_), _) if keeps_out && !room => Verdict::ClosesNotKept { key: s.key },
++            (Some(_), _) if keeps_out && !room => Nothing(Why::ListFull),
+             (Some(_), _) if keeps_out => Verdict::Closes { key: s.key, for_cause: true },
+             _ if !room => Nothing(Why::ListFull),
+             (Some(m), Some(h)) if m.held != h => Verdict::Role { key: s.key, rights: self.rights_of(&h) },

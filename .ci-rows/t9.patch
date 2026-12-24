@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..329c34952e1dcc1c81c4713d9213dc554c7de541 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -483,7 +483,7 @@ impl GovTable {
+             GovOp::Kick { key, .. } if *key == author => Nothing(Why::NotAllowed),
+             GovOp::Kick { key, .. } if self.contains(key) => Closes { key: *key, for_cause: true },
+             GovOp::Kick { .. } => Nothing(Why::NoMember),
+-            GovOp::Admit { key, .. } if self.standing(key).kept_out != KeptOut::No && !self.contains(key) => {
++            GovOp::Admit { key, .. } if self.standing(key).kept_out != KeptOut::No && !self.contains(key) && !admin => {
+                 Nothing(Why::KeptOut)
+             }
+             GovOp::Admit { .. } if by & CLAIMS == 0 => claim(),

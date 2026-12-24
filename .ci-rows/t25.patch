@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..f9402b6180fbee1957ee1b656cafcbf0ea9f4a43 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -927,7 +927,7 @@ impl<'a> Reader<'a> {
+         }
+         let there = |id: RoleId| roles.iter().any(|x| x.id == id);
+         let admin_first = roles.first().is_some_and(|x| x.id == ADMIN_ROLE && x.rights == ADMIN_RIGHTS);
+-        let sound = roles.len() <= MAX_ROLES && admin_first && there(GUEST_ROLE) && matrix.iter().all(|c| there(*c));
++        let sound = roles.len() <= MAX_ROLES && admin_first && there(GUEST_ROLE);
+         sound.then_some(Rules { roles, matrix })
+     }
+ }

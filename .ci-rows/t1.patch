@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..a50da59e5045be9241fb647bc384b983b59656ee 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -120,7 +120,7 @@ impl Row {
+     /// The row for what somebody is to a present player. Who isn't an admin counts for one row alone, whatever they say.
+     pub fn of(relation: Relation, by_admin: bool) -> Row {
+         match relation {
+-            _ if !by_admin => Row::FriendOfPlayer,
++            _ if !by_admin && false => Row::FriendOfPlayer,
+             Relation::Confidant => Row::ConfidantOfAdmin,
+             Relation::Friend => Row::FriendOfAdmin,
+             Relation::Stranger => Row::Stranger,

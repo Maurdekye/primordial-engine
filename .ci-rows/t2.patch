@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..1e5b7aa0c3d43c725665eb83550f88ec858327af 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -454,7 +454,7 @@ impl GovTable {
+ 
+     /// What `key` comes in with, let in by an admin or not (module doc).
+     fn for_newcomer(&self, key: &MemberKey, by_admin: bool, named: Option<Held>, relation: Relation) -> Held {
+-        let named = named.filter(|h| by_admin && self.can_be_held(h));
++        let named = named.filter(|h| self.can_be_held(h));
+         let from_matrix = || Held { role: self.cell(Row::of(relation, by_admin)), own: None };
+         named.or(self.standing(key).chosen).unwrap_or_else(from_matrix)
+     }

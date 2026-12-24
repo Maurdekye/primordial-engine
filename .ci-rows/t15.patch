@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..44a37e005c23255423ece1067893860ff874f366 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -506,7 +506,7 @@ impl GovTable {
+                     _ if may => Reopens { key: *key, rights },
+                     // The player's own request, whoever passes it on. It opens the membership later than the one it is
+                     // about, so none counts twice, not even one that names a frame still to come.
+-                    Some(a) if m.since <= a.since && a.since < at && at <= a.until => Reopens { key: *key, rights },
++                    Some(a) if a.since < at && at <= a.until => Reopens { key: *key, rights },
+                     Some(_) => Nothing(Why::Stale),
+                     None => claim(),
+                 }

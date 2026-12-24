@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..e2afd5bf1145f37eb962da9c13ed4af6790a0ea4 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -579,7 +579,7 @@ impl GovTable {
+             return Nothing(Why::NotAllowed);
+         }
+         let Some(m) = self.members.get(key) else { return Nothing(Why::NoMember) };
+-        if m.held.own.is_some() || self.standing(key).chosen.is_some() {
++        if m.held.own.is_some() {
+             return Nothing(Why::Chosen);
+         }
+         let held = Held { role: self.cell(Row::of(relation, admin)), own: None };

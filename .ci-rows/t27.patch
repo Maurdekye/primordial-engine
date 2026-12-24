@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..72f037a5f43227a02ce2f8379562b63d83aa7e07 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -359,7 +359,7 @@ impl GovTable {
+         if rules {
+             self.rules = Arc::clone(&from.rules);
+         }
+-        let others = was.members.keys().chain(was.standings.keys()).copied().filter(|k| rules && !keys.contains(k));
++        let others = was.members.keys().chain(was.standings.keys()).copied().filter(|k| rules && !keys.contains(k) && false);
+         for (of, key) in keys.iter().map(|k| (from, *k)).chain(others.map(|k| (&was, k)).collect::<Vec<_>>()) {
+             let fit = |h: Held| {
+                 let rights = of.rights_of(&h);

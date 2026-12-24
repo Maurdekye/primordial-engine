@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..7dd4fde8b00ad3741b6aca78a7ffdd176cfba14f 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -442,7 +442,7 @@ impl GovTable {
+     }
+ 
+     fn rights_of(&self, held: &Held) -> u32 {
+-        held.own.or_else(|| self.place(held.role).map(|i| self.rules.roles[i].rights)).unwrap_or(0)
++        self.place(held.role).map(|i| self.rules.roles[i].rights).unwrap_or(0)
+     }
+ 
+     /// Whether somebody can hold it: the role is there, [`ROLE_ADMIN`] goes with Admin alone, and there are no rights this

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..70fb7626458f09ac0212b33ab7e493d6d175fdeb 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -636,7 +636,7 @@ impl GovTable {
+             SetMatrix::New { role, name, rights } => {
+                 not_admin(*role, *rights)?;
+                 // Of two made with one id at once, the second doesn't change the first.
+-                if at(*role).is_ok() {
++                if at(*role).is_ok() && false {
+                     return Err(Why::InUse);
+                 }
+                 if rules.roles.len() >= MAX_ROLES {

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..fe102caafa562bd6d9361739f251547c3f489ade 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -678,7 +678,7 @@ impl GovTable {
+             }
+             (Verdict::Reopens { key, .. }, _) => {
+                 if let Some(m) = self.members.get_mut(&key) {
+-                    m.since = at;
++                    let _ = (at, m);
+                 }
+             }
+             (Verdict::Forged, _) => {

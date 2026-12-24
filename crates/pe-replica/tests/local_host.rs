@@ -42,8 +42,7 @@ fn draw() -> &'static [u8] {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/draw");
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts-local");
         let tools = pe_logic::build::Toolchain::current().unwrap_or_else(|e| panic!("{e}"));
-        pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target, true)
-            .unwrap_or_else(|e| panic!("{e}"))
+        pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target).unwrap_or_else(|e| panic!("{e}"))
     })
 }
 
@@ -391,8 +390,7 @@ fn mirror(asset: &[u8; 32]) -> Vec<u8> {
     }
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts-local");
     let tools = pe_logic::build::Toolchain::current().unwrap_or_else(|e| panic!("{e}"));
-    pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target, true)
-        .unwrap_or_else(|e| panic!("{e}"))
+    pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// A script's new version starts from the values its old one left (7.4's re-key rules), and what was sent isn't sent

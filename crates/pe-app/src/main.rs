@@ -279,7 +279,8 @@ struct Options {
     inject_fault_at: Option<Frame>,
     /// `--arm-fault`: the console's typed `fault` injects that test fault at the next frame.
     arm_fault: bool,
-    /// `--arm-kick`: the console's `kick <short key>` writes an admin's kick (pe_app::kick, for test harnesses).
+    /// `--arm-kick`: the console's `kick`, `role` and `row` write an admin's entries (pe_app::kick, for test
+    /// harnesses).
     arm_kick: bool,
     /// `--slow-frame <ms>`: every simulated frame waits that long, and the console's `slow <ms>` changes it
     /// (pe_app::slowframe; K4's R3').
@@ -566,6 +567,30 @@ fn read_console(
                 }
                 continue;
             }
+            // `friends`, `friend add|remove|hide|confide|unconfide <key>` and `friend name <key> <name>` (crate::friends).
+            if let Some(args) = line.strip_prefix("friend").filter(|a| *a == "s" || a.starts_with(' ')) {
+                match pe_app::friends::on_command(args.trim(), &data) {
+                    Ok(said) => pe_app::out!("{said}"),
+                    Err(e) => pe_app::err!("friends: {e}"),
+                }
+                continue;
+            }
+            // `online`, and `online on|off`, "Let other players find me" (crate::standing).
+            if let Some(args) = line.strip_prefix("online").filter(|a| a.is_empty() || a.starts_with(' ')) {
+                match pe_app::standing::on_command(args.trim(), settings()) {
+                    Ok(said) => pe_app::out!("{said}"),
+                    Err(e) => pe_app::err!("online: {e}"),
+                }
+                continue;
+            }
+            // `router`, and `router on|off`, "Ask my router to open the port" (crate::router).
+            if let Some(args) = line.strip_prefix("router").filter(|a| a.is_empty() || a.starts_with(' ')) {
+                match pe_app::router::on_command(args.trim(), settings()) {
+                    Ok(said) => pe_app::out!("{said}"),
+                    Err(e) => pe_app::err!("router: {e}"),
+                }
+                continue;
+            }
             // (The Private item) `invite <key>` / `uninvite <key>`: a player named by a key prefix among the invited
             // list and the recent players; the present session writes it at its next frame (crate::invite).
             let invite = line.strip_prefix("invite ").map(|a| (a, true));
@@ -650,9 +675,12 @@ fn read_console(
                 }
                 continue;
             }
-            // A test harness's admin kick (pe_app::kick): `kick <short key>`, with --arm-kick.
-            if let Some(arg) = line.strip_prefix("kick").filter(|a| a.is_empty() || a.starts_with(' ')) {
-                match pe_app::kick::on_command(arg) {
+            // A test harness's admin verbs (pe_app::kick): `kick`, `role` and `row`, with --arm-kick.
+            if let Some((word, args)) = ["kick", "role", "row"]
+                .into_iter()
+                .find_map(|w| line.strip_prefix(w).filter(|a| a.is_empty() || a.starts_with(' ')).map(|args| (w, args)))
+            {
+                match pe_app::kick::on_command(word, args) {
                     Ok(said) => pe_app::out!("{said}"),
                     Err(e) => pe_app::err!("pe-app: {e}"),
                 }
@@ -723,10 +751,10 @@ fn read_console(
             }
             pe_app::err!(
                 "pe-app: `{line}` isn't a command here: `quit`, `new`, `join <address>`, `cancel`, \
-                 `status <address>`, `visibility [closed|lan|internet|joinable on|off|network lan|anyone|\
+                 `status <address>`, `visibility [invited|friends|anyone|lan on|off|joinable on|off|\
                  browsable on|off]`, `hands <routine|file|stop>`, \
-                 `spawn box|sphere|capsule|stack [count]|clear`, `fault` (with --arm-fault), `kick <short key>` (with \
-                 --arm-kick), `slow <ms>` (with \
+                 `spawn box|sphere|capsule|stack [count]|clear`, `fault` (with --arm-fault), `kick <short key>`, \
+                 `role <short key> admin|guest|out|in` or `row <1 to 4> admin|guest` (with --arm-kick), `slow <ms>` (with \
                  --slow-frame), `replay` (--check-replay), `hand-mode closed|reach`, `draw latched|simulated`, \
                  `groups on|off`, `markers on|off` or `lag on|off`"
             );
@@ -1072,15 +1100,16 @@ fn main() {
         // Who may join the sessions this machine opens: its own last choice, carried over every domain change (the
         // user's bug, 11-29), Anyone until it makes one. The home has a network level of its own.
         let dir = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
-        let (reach, joinable) = pe_app::address::load_carried(&dir);
+        let chosen = pe_app::address::load_carried(&dir);
         // (Q6) Whether this machine answers browse requests, and its log of copies taken from it.
         pe_app::serve::load_answers(&dir);
         pe_app::serve::install_log(&dir);
         // (Q6 slice 3b) Browsing other domains without joining them, as this machine.
         pe_app::browsing::install(seed);
-        let j = if joinable { "joinable" } else { "not joinable" };
-        let net = reach.unwrap_or(pe_app::address::NEW_REACH).label();
-        pe_app::out!("address: the domains this machine opens: {j}, network {net}; the home has its own");
+        let j = if chosen.joinable { "joinable" } else { "not joinable" };
+        let net = chosen.reach.unwrap_or(pe_app::address::NEW_REACH).label();
+        let who = chosen.who.label();
+        pe_app::out!("address: the domains this machine opens: {j}, for {who}, network {net}; the home has its own");
     }
     let mcp: Option<session::McpOpts> = mcp_wanted.then(|| {
         let (name, agent, pipe, http) =
@@ -1134,6 +1163,22 @@ fn main() {
         presence: Default::default(),
         away_worlds: Default::default(),
     };
+    if networked {
+        // This machine's port stays open until the run ends, also between two sessions.
+        kept.presence.hold_port();
+        pe_app::way::install(kept.presence.clone());
+        // Who of this player's friends is online, for the whole run, also between two sessions.
+        if let Err(e) = pe_app::standing::install(seed, kept.presence.clone(), settings().clone()) {
+            pe_app::err!("friends: no connections to them, so nobody shows as online: {e}");
+        }
+        // This home's router is asked to let friends in at the same port; not by a run without a player, as a script's.
+        let data = identity.parent().unwrap_or_else(|| std::path::Path::new("."));
+        if !options.headless
+            && let Err(e) = pe_app::router::install(&seed, kept.presence.clone(), settings().clone(), data)
+        {
+            pe_app::err!("router: it isn't asked to open the port: {e}");
+        }
+    }
     // The console from now (@coordinator-opus): `quit` ends a joiner that is still waiting.
     let sessions: Arc<OnceLock<session::Asker>> = Arc::new(OnceLock::new());
     let data = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
@@ -1167,6 +1212,7 @@ fn main() {
     let first = session::start_first(&spec, &kept, &first_start, ends).unwrap_or_else(|e| fail(&e.to_string()));
     let display_delay = first.display_delay;
     let (first_role, in_home) = (first.role.clone(), first.in_home());
+    let presence = kept.presence.clone();
     let manager = session::Manager::spawn(spec, kept, first)
         .unwrap_or_else(|e| fail(&format!("the session manager did not start: {e}")));
     let asker = manager.asker();
@@ -1205,7 +1251,17 @@ fn main() {
         if let Some(b) = pe_app::browsing::installed() {
             b.stop();
         }
+        // Friends hear goodbye, and the port is the sessions' alone again.
+        if let Some(s) = pe_app::standing::installed() {
+            s.stop();
+        }
+        // The router closes the port again.
+        if let Some(r) = pe_app::router::installed() {
+            r.stop();
+        }
         manager.quit();
+        // The manager let go of the port as it ended; again here, in case its thread panicked, so a relaunch finds it free.
+        presence.release_port();
     });
 
     if headless {
@@ -1581,22 +1637,24 @@ fn preset_refusal(preset: Option<pe_world::preset::Preset>, headless: bool) -> O
 }
 
 /// `--watch-shaders` (render.md 6.1): each saved shader file shows in this game within about a second, or the console
-/// and the status line say what is wrong with it, for as long as it is.
+/// and a warning, in the headset too, say what is wrong with it, for as long as it is.
 #[cfg(feature = "shader-reload")]
 fn watch_shaders(status: &Arc<StatusLine>) {
     use pe_render::reload::{Report, SOURCE_DIR, watch};
-    /// A mistake stays up until the file is right: longer than any session.
-    const UNTIL_FIXED: Duration = Duration::from_secs(24 * 3600);
+    /// The warning's name on the status line.
+    const MISTAKE: &str = "shaders";
     let status = status.clone();
     let say = move |r| match r {
         Report::Swapped { after } => {
             pe_app::out!("shaders: reloaded in {} ms", after.as_millis());
+            status.set_warning(MISTAKE, None);
             status.note("Shaders reloaded.", Duration::from_secs(2));
         }
         Report::Refused { error } => {
             pe_app::err!("shaders: the ones before stay: {error}");
             let first = error.lines().next().unwrap_or_default();
-            status.note(format!("Shader mistake: {}", first.chars().take(120).collect::<String>()), UNTIL_FIXED);
+            let line = format!("Shader mistake: {}", first.chars().take(120).collect::<String>());
+            status.set_warning(MISTAKE, Some(&line));
         }
     };
     match watch(std::path::Path::new(SOURCE_DIR), say) {

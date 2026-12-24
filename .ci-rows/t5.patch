@@ -1,0 +1,12 @@
+diff --git a/crates/pe-seams/src/table.rs b/crates/pe-seams/src/table.rs
+index f24f0c44a2ccc11e29d7f598a8bcbf4859908139..7403418f66e7ff96944407f5e3b2d976b68243d7 100644
+--- a/crates/pe-seams/src/table.rs
++++ b/crates/pe-seams/src/table.rs
+@@ -712,7 +712,6 @@ impl GovTable {
+             }
+             (v, op) => unreachable!("{op:?} judged {v:?}"),
+         }
+-        self.mark_named();
+         verdict
+     }
+ 
