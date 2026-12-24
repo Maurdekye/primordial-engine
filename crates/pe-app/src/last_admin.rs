@@ -76,7 +76,7 @@ pub struct LastAdmin {
     since: BTreeMap<MemberKey, HostTime>,
     /// The last one said goodbye.
     left: Option<MemberKey>,
-    /// When an admin was last reached, when nobody was, and when somebody who is no admin said goodbye.
+    /// When an admin was last reached, when nobody was, and when anybody but the last admin said goodbye.
     reached: Option<HostTime>,
     alone: Option<HostTime>,
     parted: Option<HostTime>,
