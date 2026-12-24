@@ -265,6 +265,11 @@ impl WorldSnapshot {
         self.world.members.iter().map(|(k, p)| (*k, *p))
     }
 
+    /// The agreed table of roles at this frame (pe-seams table.rs): each player's role, the matrix, and what an admin chose.
+    pub fn gov(&self) -> &pe_seams::GovTable {
+        &self.world.gov
+    }
+
     /// [`World::member_list`] at this frame: after a frame's end, nobody has joined or left.
     pub fn member_list(&self) -> crate::MemberList {
         self.world.member_list()

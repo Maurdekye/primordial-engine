@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 64afaa78f4ea6566d90ee9ff16aa22d6a0068dec..c16d6a3f6b6db1137a5eb29c0c815ba14f7d0e23 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3490,7 +3490,7 @@ impl Sim {
+     fn rebase_taken(&mut self, taken: TakenBase, now: HostTime) {
+         let TakenBase { frame, table, heads, nonces } = taken;
+         let (started, before) = (Instant::now(), self.agree.stats().rebased);
+-        if let Err(e) = self.agree.rebase_live(frame, &table, &heads) {
++        if let Err(e) = self.agree.rebase_live(frame, &{ let _ = &table; self.agree.present_table() }, &heads) {
+             crate::out!("history: agreement couldn't start again from the world taken ({e:?})");
+             return;
+         }

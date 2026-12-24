@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/news.rs b/crates/pe-app/src/news.rs
+index 3e09eb07906449e045d2816ac979c30c9cd92edf..d56ae64388a06bf6023f67e8e2a26fa831882ee4 100644
+--- a/crates/pe-app/src/news.rs
++++ b/crates/pe-app/src/news.rs
+@@ -297,6 +297,9 @@ impl News {
+     /// tells it now then, and it isn't told again. None waits if it was told, or if `m` is out for another reason, or if
+     /// agreement's event comes only later in this tick: the line for what happened comes by itself then.
+     pub fn tell_left_now(&mut self, m: MemberKey) -> bool {
++        if self.known.contains(&m) {
++            return false;
++        }
+         let waits = self.cancel(What::Left(m));
+         if waits {
+             self.lefts_told.insert(m);

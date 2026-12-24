@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index fbf5ccb318f460aa50142e407ad4a1cd10cf0b1d..391b743b028d7471c01cb1a8fa24eccb087b37c6 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2698,7 +2698,7 @@ fn enter_on(
+     match enter(kept, &mut here, &mut there) {
+         Ok(()) => {
+             set_view(view, |v| show_present(v, &there));
+-            if leaving {
++            if leaving && false {
+                 came_from.push(CameFrom { from: here.ordinal, to: there.ordinal, since: Instant::now() });
+             }
+             away.push((here.ordinal, here));

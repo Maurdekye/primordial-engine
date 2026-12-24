@@ -60,9 +60,11 @@ pub mod table {
     pub const FEED: u8 = 10;
     /// Pinned cycle breaks (logic.md 3.5).
     pub const CYCLE_PINS: u8 = 11;
+    /// The agreed table of roles (pe-seams' `GovTable::rows`): [`GOVERNANCE`] has the rights it gives each member.
+    pub const ROLES: u8 = 12;
     /// How much guests have made (7.8a).
-    pub const GUESTS: u8 = 12;
-    pub const COUNT: usize = 13;
+    pub const GUESTS: u8 = 13;
+    pub const COUNT: usize = 14;
 }
 
 /// One table: its entries as (key bytes, value bytes), in key order.
@@ -107,6 +109,8 @@ pub const TABLE_SIDES: [TableSide; table::COUNT] = [
     // FEED: object ‖ component ‖ field ‖ member.
     TableSide::Object(key_object),
     // CYCLE_PINS: script asset ‖ component ‖ system and field names.
+    TableSide::NoObject,
+    // ROLES: a player, or the roles and the matrix.
     TableSide::NoObject,
     // GUESTS: a maker, or a cube. Whatever takes over objects settles it (`World::settle_guests`).
     TableSide::NoObject,
@@ -749,7 +753,7 @@ fn record_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Vec<u8>> {
 
 /// An object's leaf hash in `store`, from its rows alone.
 pub(crate) fn leaf_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Hash> {
-    record_in(store, id).map(|r| Hash::of("pe.obj", &r))
+    record_in(store, id).map(|r| pe_seams::object_hash(&r))
 }
 
 impl World {
@@ -971,6 +975,7 @@ impl World {
                     e.push((k.0.to_vec(), p.to_le_bytes().to_vec()));
                 }
             }
+            table::ROLES => e = self.gov.rows(),
             table::CLAIMS | table::COOLDOWNS | table::TOMBSTONES | table::HAND_PACKS | table::FEED => {
                 e = self.object_tables().rows(index);
             }
@@ -1393,6 +1398,8 @@ impl Tree for WorldTree<'_> {
 
     fn export(&self, keys: &[LeafKey]) -> Vec<Record> {
         let mut out = Vec::new();
+        let (world, tables, domain) =
+            (Arc::new(self.world_node()), Arc::new(self.tables_node()), Arc::new(self.domain_node()));
         for &key in keys {
             match key {
                 LeafKey::Object(id) => {
@@ -1402,16 +1409,16 @@ impl Tree for WorldTree<'_> {
                     if trie.covering(&Nibbles::of_id(id), &mut path).is_none() {
                         continue;
                     }
-                    let mut proof = vec![self.world_node(), self.domain_node()];
-                    proof.extend(path.iter().map(|t| t.node()));
+                    let mut proof = vec![world.clone(), domain.clone()];
+                    proof.extend(path.iter().map(|t| Arc::new(t.node())));
                     out.push(Record { key, bytes: bytes.into(), proof });
                 }
                 LeafKey::Table(i) if (i as usize) < table::COUNT => {
                     let bytes = table_record(&self.world.table_entries(i));
-                    out.push(Record { key, bytes: bytes.into(), proof: vec![self.world_node(), self.tables_node()] });
+                    out.push(Record { key, bytes: bytes.into(), proof: vec![world.clone(), tables.clone()] });
                 }
                 LeafKey::Config => {
-                    out.push(Record { key, bytes: self.world.config_bytes().into(), proof: vec![self.world_node()] });
+                    out.push(Record { key, bytes: self.world.config_bytes().into(), proof: vec![world.clone()] });
                 }
                 LeafKey::Table(_) | LeafKey::Physics(_) => {}
             }
@@ -1611,6 +1618,8 @@ fn table_read(index: u8, key: &[u8]) -> Option<Read> {
         table::REGISTRY => Read::Registry(comp(key)?),
         table::MODULES => Read::Module(k32(key)?),
         table::GOVERNANCE => Read::Member(member(key)?),
+        table::ROLES if key == pe_seams::RULES_KEY => Read::Roles,
+        table::ROLES => Read::Member(member(key)?),
         table::PUSH_WINDOWS => Read::Push(member(key)?),
         table::CLAIMS => Read::Claim(id(key)?),
         table::TOMBSTONES => Read::Exists(id(key)?),

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/core.rs b/crates/pe-net/src/core.rs
+index cffa79bb134dd347e82537dcbd92b41cb33d3d2a..15ae08a1641358eb0207345b1779f86b7e0c84b3 100644
+--- a/crates/pe-net/src/core.rs
++++ b/crates/pe-net/src/core.rs
+@@ -2741,7 +2741,7 @@ impl Core {
+                 // welcome's members at once), held undecided by the app, so the app hears of every such record.
+                 // A joiner has no such list: it is told of every peer, and its app keeps the addresses for the keys that
+                 // become members (another joiner let in beside it is in no welcome of either).
+-                if key != me {
++                if key != me && !(self.cfg.member && self.members.contains(&key)) {
+                     let addrs = addrs.clone();
+                     self.lifecycle.push_back(if self.cfg.member && self.members.contains(&key) {
+                         Lifecycle::Whereabouts { peer: key, addrs }

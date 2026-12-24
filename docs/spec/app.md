@@ -645,8 +645,8 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   (transport.md 6.4). It then connects to the members and converges its clock on them (transport.md 5.4: the
   welcome, the mesh, the samples, clock-ready), and tells A it is ready (`JoinReady`, a pe-app message on the
   Protocol lane). pe-net starts converging as soon as the welcome arrives, before these checks [V, @shader-lang], so a welcome that fails them ends the join even if the clock is ready by then, and B never sends
-  `JoinReady`. Only then does A write `Admit { key: B, role }`, with the role `ADMIN | EDIT | AGENT` [pending:
-  @coordinator-opus's ruling on the joiner's role, after @world-model]. A adds B to its own clock members
+  `JoinReady`. Only then does A write B's `Admit`, which says what B is to A's player (4.4, "Which role a player
+  gets"). A adds B to its own clock members
   (`set_clock_members`) only then, never at the welcome, so transport.md's rule that clock members are ready clocks
   (its draft 1.11) still holds now that the welcome lists every member: B's clock is ready by its `JoinReady`, and
   the members B converges on are running (@design-reviewer's Low 3). If the join fails, A sets them back. A B that
@@ -1064,6 +1064,8 @@ with @fable-reviewer's refinements, and):
    happened, with no wait for the idle close:
    - the member had already left, or this machine holds its signed `Leave`: "<player> left the session." Once every other member
      has left this way, its hands are no longer paced (section 3, step 2);
+   - it is out for another reason (a kick, a split, a forged claim, an undone admission): nothing about the link. The line
+     that says what happened comes by itself, once settled or within 2 s;
    - no `Leave` from it is in hand: "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect."
      pe-net dials the link again (transport.md 6.5, the redial), and "<player>'s connection is back." comes when the
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.
@@ -1075,7 +1077,7 @@ with @fable-reviewer's refinements, and):
      off to another session, and the menu's buttons and status lines stay as they are. The lost member is back if its
      redial still reaches this machine or it is heard again by relay (see "A lost link is the transport's state"
      below).
-     **A member whose game closed comes back by joining again** (M3 A8, 1i). Any admin's game lets it in, by the same
+     **A member whose game closed comes back by joining again** (M3 A8, 1i). Any member's game lets it in, by the same
      invite or ticket and on the same visibility as anyone; the player cap and a Private world's list don't keep out who
      is in already.
      - *Telling a new game from a reconnect.* pe-net says which game a hello comes from by its session tag
@@ -1085,10 +1087,17 @@ with @fable-reviewer's refinements, and):
        whose world starts above the other's opening never hears of the return: it takes the held link once the wait is over
        [I, not run yet: net.rs `a_new_game_whose_return_lies_below_the_base_gets_its_link`]. Where no
        tag is known, a join counts as another game's and a dial as a reconnect.
-     - *The join* is an ordinary one: the welcome names the others, the scripts are built, and at the ready the admin's
+     - *The join* is an ordinary one: the welcome names the others, the scripts are built, and at the ready that member's
        game writes one `Return` in place of the `Admit` (agreement.md 8), stamped at or above what the old game last
        announced. `JoinAdmitted` says which it was. If the member's own membership changed meanwhile (it left, was
-       kicked, or another admin let it back in), nothing is written and its game dials again.
+       kicked, or another member let it back in), nothing is written and its game dials again.
+     - *A member without the right for it* (agreement.md 8: an admin's return takes an admin) asks the new game first
+       (`JoinSign`, with the frame at which the membership opened), gets back the player's signature over the line, the new
+       game's tag, this member, that frame and the last frame it counts at, 30 s on (`JoinSigned`), and writes the `Return`
+       with it. The new game signs once in a join, and only for a frame up to its own present, or whoever holds a second word
+       could end the game it let in [V: `a_returning_player_gives_their_word_once_and_for_no_frame_to_come`]. So the only
+       admin of a domain comes back through a guest [V: `a_member_without_the_right_lets_b_s_new_game_in_on_b_s_word`,
+       `the_only_admin_comes_back_through_a_guest_after_a_crash`].
      - *What the players see:* the others "<player> is back in the session."; the returning player nothing special. It
        stands at the spawn with empty hands and the rights it had, and what the old game did stays.
      - *Failing after the return,* it is taken out as by its own leave, never as a kick, so it keeps its place on a
@@ -1101,8 +1110,8 @@ with @fable-reviewer's refinements, and):
        frame can't be told apart. A member that never had a link to the old game may say once that the connection is back.
        What the old game did that reached nobody is gone.
      No line tells an admin to remove the player and invite them again: players have no Kick (the console's is
-     for test harnesses, `--arm-kick`), and People's "Take back invite" only takes a player off a Private world's
-     invited list (@coordinator-opus's ruling on 1h of
+     for test harnesses, `--arm-kick`, as are its `role` and `row`), and People's "Take back invite" only takes a player off
+     a Private world's invited list (@coordinator-opus's ruling on 1h of
      @ticket:primordial-engine/m3-a8-merge-beyond-today-s-limit-so-longer-absen; it replaces the vote-era texts of
      @ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess and
      @item:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi).
@@ -1322,8 +1331,8 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
     last lines ("Invite copied (52 min left); also saved to ...").
   - **Quit and Join ask first** (@coordinator-opus): the first press says what happens and its button
     reads "Press again to quit" or "Press again to join"; only a second press of the same button within 10 s does it.
-    Any other button, closing the menu or the 10 s take the question back. Join's first press says that VR goes off
-    for a few seconds and comes back in the other session.
+    Any other button, closing the menu or the 10 s take the question back. Join's first press says that the player
+    leaves this domain once they are in the other one (4.4, Travel).
   - **Every action is logged:** each button pressed, with what it said, and the menu opened or closed, as `menu: …`
     lines in the run's log.
 - **The code exchange** (invite-only, the user's ruling): the opener does everything in VR: Invite a
@@ -1594,7 +1603,8 @@ the user's rulings, 11-27; @coordinator-opus).
   during the current visit, along with those roots' subtrees. The worker remembers their exact IDs from the
   creation receipts and checks that they are still roots. Existing home contents, including offline Add and
   Keep copies, stay in the home. On re-entry, saved objects from earlier visits are ordinary home contents.
-- **Clear spawned** away from home uses the standard Clear action in worlds with `/Spawned` (4.2).
+- **Clear spawned** away from home uses the standard Clear action in worlds with `/Spawned` (4.2). A guest reads **Clear what
+  I added** there, and it takes only what they made.
 - **One writer at a time:** a home session's saver holds `home.lock` (an OS file lock, released if the process
   dies), and a write away from home takes it for that write. A second pe-app instance with the same identity can't
   save over the first. If it enters the home, that session runs unsaved, and the page says "My Domain is open in
@@ -1868,7 +1878,8 @@ panel sits to the right of the menu's, turned 20 degrees toward the head, and is
   hand producer, the edit an agent or the inspector would make. A spawn is one `create` from the template under
   `/Spawned`, named as the template, its root placed relative to `world_origin`. Clear queries `/Spawned`'s children
   and deletes them, 32 to a transaction, until none are left. Clear removes everyone's spawned objects except those
-  another player is holding (@coordinator-opus's ruling (c), on @fable-reviewer's suggestion).
+  another player is holding (@coordinator-opus's ruling (c), on @fable-reviewer's suggestion). For a guest it removes only what they
+  made ("Cleared 3 of yours"), and leaves a thing of theirs that holds something of someone else's.
   pe-world refuses a delete of something another player holds (`held`), so a refused batch is redone one object at
   a time and the held ones stay ("Cleared 5, 1 held"); this player's own holds end with the delete. Every result is also a console line;
   while jobs wait, the status says how many are queued.
@@ -1977,7 +1988,7 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
     - **Each machine judges by its own player's list only**, and tells nobody else of it. A player asked by someone they
       haven't added refuses, though another player here may have added them, and doesn't ask the others
       (@coordinator-opus, 2026-12-23): a friend finds the domain through the player who added them, so their join goes
-      there. The others see the signed `Admit`, and check that its author is an admin, as for any join.
+      there. The others see the signed `Admit`, and check that its author may let players in, as for any join.
     - **One way:** having added a player here lets nobody in.
     - A friend taken off the list is refused from then on, a browse of theirs within a second. It puts nobody out.
     - **A player removed for cause** isn't let in as a friend by a machine that knows of the removal, for as long as its
@@ -1987,9 +1998,12 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
       on it, unlike choosing invite only, or every stranger here as an open domain is narrowed could come back for good.
       The list goes on counting [V: pe-world `making_a_domain_one_for_friends_invites_only_who_chose_it`; pe-app
       `who_opened_a_domain_for_friends_gets_back_into_it_through_a_friend_who_hasn_t_added_them`].
-    - **Everyone who joins is an admin for now,** so whoever joins may let in the players they've added, and the page
-      says so. Once there are guests, that is a right of its own. A home stays invite only until then
-      (@coordinator-opus).
+    - **Everyone who joins is an admin for now,** since every row of a domain's table says so, so whoever joins may let in
+      the players they've added, and the page says so. A home stays invite only until guests exist (@coordinator-opus).
+    - **A player with the right to let in who is no admin** (`ADMIT`; `join::LetsIn::Friends`) lets in the friends on their
+      own list alone, while the domain is open to friends or to anyone and joinable, as their machine last read the agreed
+      world. No other machine can check that, since only theirs has the list, so their own keeps to it
+      [V: `a_member_with_the_right_lets_in_its_own_friends_and_nobody_else`].
     - [V: `a_domain_for_friends_admits_whom_its_admin_here_has_added`,
       `a_domain_for_friends_takes_whom_its_player_added_and_nobody_for_adding_them`; pe-world
       `turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the_list`]
@@ -2059,8 +2073,8 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   edit, and every member takes it at that edit's frame; pe-world refuses a non-admin's change, a value a field doesn't
   name, and a second Access row. A world without the row takes no join and isn't browsable. The Sessions page shows the
   four as rows with their switches, **Joinable**, **LAN and VPN only** and **Browsable** (Off, On) and **Visibility**
-  (Invite only, Friends, Anyone), each with its own last change's result, or else what it does; Browsable's says "Lets
-  players who could join copy unprotected objects without joining.", and in the home adds "Your home is your inventory."
+  (Invite only, Friends, Anyone), each with its own last change's result, or else what it does; Browsable lets
+  players who could join copy unprotected objects without joining, and in the home its line names the inventory.
   The console's `visibility` says all four; `visibility invited|friends|anyone`, `visibility lan on|off`, `visibility
   joinable on|off` and `visibility browsable on|off` change one, and the old `visibility closed|lan|internet` sets
   joinable and the level together (`address::AccessEdit`, through pe-api as this machine's member, off the console's
@@ -2118,9 +2132,8 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   hello's connection completed its handshake from (`JoinRequest.from`, transport.md 6.8; none after a migration counts
   as no address) and there is a place left of 8. The join then runs as an invite's (4, "Joining from a
   cut", and its joiner builds the world's scripts first, as 4 says), against the pin of the session as it was when it
-  started, and its `Admit` makes the joiner an **admin** who may edit and act through an agent (the user's
-  ruling "by default all players in a session are admins", ruled for join by address on 11-29; B4's Guest went
-  with the invites). A refusal says why to both players: "this domain takes joins from its LAN and VPN only", "full:
+  started, and its `Admit` says what the joiner is to this machine's player, as any does (4.4, "Which role a player
+  gets"). A refusal says why to both players: "this domain takes joins from its LAN and VPN only", "full:
   …", "this domain is closed: nobody can join it now", "busy: other players are joining; try again later". The
   card says nothing while the places to get ready in are taken: the hello is answered "busy", which the joiner waits
   out by itself (4) [V: `a_join_by_address_past_the_cap_asks_again_by_itself_and_gets_in`], where a card that turned it
@@ -2247,10 +2260,58 @@ list. References to the Sessions page below refer to this atlas.
     can't be saved isn't made. On Unix only its owner can read it. One that can't be read, or isn't whole (it lacks its
     first or last line, or a player's key, or a friend's secret), is left as it is: nobody is told anything, and the list
     can't be changed until it can be read.
-  - **A confidant** is a friend marked as one, on this machine alone (`confidant` in the file). Their game is told nothing
-    of it. The mark goes when they are taken off the list. What a domain gives a confidant is guest rights' to say.
+  - **A confidant** is a friend marked as one, on this machine alone (`confidant` in the file). The mark goes when they are
+    taken off the list. A domain can give a confidant another role than a friend ("Which role a player gets", below).
   - **Console:** `friends`; `friend add|remove|hide|confide|unconfide <key>`; `friend name <key> <name>`. It names players by key, since the
     console is logged.
+- **Which role a player gets** (guest rights; the user, 2026-12-23: "different levels of relations to existing other players /
+  admins in the session determine the new role they receive"; agreement.md 8 has the table;
+  @ticket:primordial-engine/guest-rights-piece-5-which-role-somebody-gets-wh). A game says what a player is to its own
+  player, and the table of the domain gives the role.
+  - **Who lets somebody in** says in the `Admit`: confidant or friend, by their own list; else friend, if the player came
+    with their invitation or an admin invited them by name (world-model.md 8.1, `Invited`); else stranger. Who is on the
+    invited list only because they were here when the domain was made invite only may come back, and is nobody's friend
+    for it
+    [V: `an_admit_says_what_the_joiner_is_to_this_player`].
+  - **Every other game** reports a friend or confidant who is here, if the table then gives them a higher role
+    (`crate::raise`): when somebody comes in, when its player becomes an admin or no longer is one, when its player's list
+    changes, and when it has come in itself; so a player's role doesn't depend on who was there first. An admin's game
+    reports whomever an admin invited by name too. It never does so when only the table's rows change, nor when an
+    admin invites somebody who is here already: their role is changed in Kin. It signs
+    nothing that would have no effect, so a domain of old friends costs nothing
+    [V: `a_game_reports_whom_its_player_s_list_raises_and_nobody_else`].
+  - **It isn't a secret:** the entry names the relation, so every game in the domain can read that this player is that one's
+    friend or confidant. The list itself, and any friend who isn't there, stays with its owner. No page shows it.
+  - **A player who may let nobody in** answers a join as a closed domain does, "you can't join this domain now". In a
+    domain open to anyone, and to somebody on the invited list, it says "only an admin can let you in here: join
+    through an admin", unless the domain is closed.
+  - **A player whom an admin keeps out** hears "you can't join this domain now" from every game, before any welcome, and a
+    domain that isn't open to anyone doesn't show itself to them
+    [V: `whoever_is_kept_out_is_refused_before_a_welcome`].
+  - **A joiner let in by a player who is no admin** and never finishing is removed by an admin's game, as if whoever let
+    them in had gone (4: the backup admins).
+- **The pages on roles** (guest rights, piece 7; `crate::roles_page`). They read the agreed table and give back the change an
+  admin asked for, which the session's desk signs (`crate::gov_desk`); the table refuses what may not be.
+  - **Kin, a player, Rights:** the role, a switch for each right for this player alone, and **Always here** in a saved domain.
+  - **Domains, Access, Who joins as what:** a role for each of the four rows; **Roles:** the domain's roles in their order, each
+    with its rights. Who isn't an admin sees all of it greyed.
+  - **What a player reads by themselves** (`crate::role_news`): their role on coming in, and when it or its rights change.
+- **Asking** (`crate::asking`): under Access a guest reads what they may do, with **Ask** beside what they may not. It goes as a
+  message to every game here; the admins read it in Kin with **Allow** and **No**. One request at a time for each player, and
+  after an admin's No every game drops theirs until the domain closes. Allow is a change of that player's rights like any other
+  [V: `a_guest_asks_an_admin_and_hears_the_answer`]. It gives only the right the admin read: if the guest asks for another by
+  then, nothing is given, and Allow is grey for a second after anything there has changed (No, after the players who ask have).
+  A request nobody answered for a minute may be sent again, so an admin who comes later can read it.
+- **Everything they brought, Delete all** (`crate::spawn`, `Job::ClearOf`): on a player's Rights page, and on the page in
+  Kin of somebody who has left. For admins; the first press counts them and asks, "Press again to delete 214
+  things … made here."; the second does it, in batches as Clear. It takes the topmost things that
+  player made, wherever they are. What somebody holds stays, and so does a thing with something of somebody else's in it,
+  whole; the page says how many. What world logic made is nobody's. It is grey for an admin's things, who may have built the
+  domain (somebody away: by the role an admin chose, or whether they held Admin or let friends in before). It reads the
+  whole world once to count and up to four times to delete, off the frame's thread and only at those presses.
+- **Buttons follow the rights** (`crate::may`): one that can't work is grey and the page says why. Access and Invite are the
+  admins'; **Take out** and the Archive's **Import** need the right to bring things. Nothing rests on it: the world refuses
+  what may not be, and while the table isn't known every button looks open.
 - **Who is online** (the user, 2026-12-22: "i also want the ability to see my connected friends' status and open domains";
   who sees you online: "Friends only"; `crate::standing`; transport.md 6.12): each person in Kin says whether they are online
   and which domains they have open (`Person::online`), if they added this player, whether or not this player added them.
@@ -2336,7 +2397,25 @@ list. References to the Sessions page below refer to this atlas.
   player is in: Cancel, that domain's loss, or a change that didn't work lets the fog recede there, and the domain they
   were going to stays connected if it is still there. The manager answers everything else meanwhile, a Quit too.
   `Want::EnterAddress` (the console's `enter <address>`) connects first, then enters by itself; one that can't be
-  joined says why and changes nothing. (Travel, by a portal, leaving the domain the player is in, isn't built yet.)
+  joined says why and changes nothing.
+- **Travel** (the user, 2026-12-20: "you leave it"): as Enter, and then the domain the player was in is left. Join on a
+  row or an address does this (`Want::TravelAddress`; the console's `travel <address>`). The portal isn't built yet, so
+  the fog stands in for it.
+  - **Join first, leave after.** The join runs in the background and the player plays on, so one that fails costs
+    nothing. What fails for a passing reason (somebody there left meanwhile, the link closed, others are joining) is
+    dialled again as in 4.3, the menu showing it as still joining, with Cancel.
+  - **The old domain is left once the new one has taken the player in for good:** their admission lies below its settled
+    frame (`Sim::settled_in`), so no late entry can undo it. While somebody there is silent nothing settles, so it is
+    left after `session::SETTLE_WAIT` (10 s) at the latest. A new domain that is lost before that brings the player back
+    to where they were, in the session they never left (`session::leave_behind`). Who travels on at once leaves both behind;
+    who turns back before that keeps the one they go back to; who leaves the new one themselves leaves the old one too, but
+    for their home.
+  - **Called off** (Cancel, Stay here, or another travel) before they are there, or failed at the last step, the domain
+    joined for it is left again.
+  - **With `session::MAX_DOMAINS` domains already,** there is no room for one more at once. If one of them is about to be
+    left anyway, it goes now; else the domain the player is in is left first, as with `Want::JoinAddress`, and the first
+    press says so.
+
   A leave runs on a thread of its own (`session::Leaves`), so one that waits (a dead link, up to `leave::MAX_WAIT`)
   holds up nothing else. Three things still wait for it: a Join or Connect to that domain is refused until it ends
   ("you're still leaving <domain>: try again in a moment"); the home, if it is what is being left, opens again only
@@ -2350,7 +2429,7 @@ list. References to the Sessions page below refer to this atlas.
   the session's line no longer matches its cards until the next swap, so such a row shows Join again and the
   manager's pin guard takes over (@engine-architect's Low on B7 part 2).
 - **Join asks first,** as the menu's Join does: the first press says "Press again" on its button and what happens; only
-  a second press of the same button within 10 s joins (`Want::JoinAddress`, 4.3). Nothing is offered while a swap is
+  a second press of the same button within 10 s joins (`Want::TravelAddress`). Nothing is offered while a swap is
   under way. A failure shows under the lists until the next press. Each row's buttons name their domain (a slot per
   list and address for the page's life, and per session tag for a LAN row), not their place in the list, so a second
   press after the list moved joins the domain the first named, or nothing if it left (@shader-reviewer's M2 on
@@ -2428,8 +2507,8 @@ session's socket, connected sessions too, from its own replica; nothing is a wor
 `serve.rs`'s rows; a stranger's own pe-net endpoint browsing a session, session.rs].
 - **When it answers:** pe-net offers the browse connection while the agreed world says browsable, this machine answers
   browse requests (a local setting, on by default, in `answers-browse.txt` beside the identity: no rule obliges a member
-  to serve; fable-reviewer; the Sessions page's **This machine answers browsing** row, Off and On, under Browsable,
-  saying "Whether this machine lists and copies for players browsing while the domain is browsable."), and the
+  to serve; fable-reviewer; the Sessions page's **This machine answers browsing** row, Off and On, under Browsable),
+  and the
   session's worker runs. The net hook checks once a second, after it sets the card,
   whose network level bounds browsing (pe-net enforces it). A world not in yet keeps the last browsable known.
 - **Off the frame and the network threads:** the hook hands each request to the session's worker (`Serve`), which

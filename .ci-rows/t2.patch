@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/core.rs b/crates/pe-net/src/core.rs
+index cffa79bb134dd347e82537dcbd92b41cb33d3d2a..570801917a924bfa52fba00e6499463202b8af60 100644
+--- a/crates/pe-net/src/core.rs
++++ b/crates/pe-net/src/core.rs
+@@ -3057,7 +3057,7 @@ impl Core {
+     /// took the place of one that was up and was lost before it came up itself. One that is still coming up in its place
+     /// says nothing yet.
+     fn tell_ended(&mut self) {
+-        let ended: Vec<PeerId> = self.told_up.iter().filter(|k| !self.live(k)).copied().collect();
++        let ended: Vec<PeerId> = self.told_up.iter().filter(|k| !self.live(k) && self.peers.contains_key(k)).copied().collect();
+         for peer in ended {
+             self.down(peer);
+         }

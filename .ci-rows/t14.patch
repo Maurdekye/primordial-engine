@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index fbf5ccb318f460aa50142e407ad4a1cd10cf0b1d..56a865aa97b7b24a40775ff2c7b2f4f5dd5fdcbd 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2600,7 +2600,7 @@ fn leave_behind(
+             continue;
+         };
+         let back = entering.is_some_and(|e| e.id == c.from);
+-        if back || !there.settled_in() && c.since.elapsed() < SETTLE_WAIT {
++        if back || !there.settled_in() {
+             n += 1;
+             continue;
+         }

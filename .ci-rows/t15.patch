@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index fbf5ccb318f460aa50142e407ad4a1cd10cf0b1d..97609f4c9301463dcb8b2767fb2757541e05afd1 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2174,7 +2174,7 @@ fn manage(
+             // (T1) Lost before it had taken this machine in for good: back to the domain it came from.
+             Want::Ended(id, end, why)
+                 if current.as_ref().is_some_and(|r| r.ordinal == id)
+-                    && let Some(from) = came_from.iter().find(|c| c.to == id).map(|c| c.from)
++                    && let Some(from) = came_from.iter().find(|c| c.to == id && c.from == id).map(|c| c.from)
+                     && away.iter().any(|(n, _)| *n == from) =>
+             {
+                 came_from.retain(|c| c.to != id);

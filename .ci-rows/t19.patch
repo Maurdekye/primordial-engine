@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index fbf5ccb318f460aa50142e407ad4a1cd10cf0b1d..d3d741db7892aa87ef9b777b4d4b32d9152f8ee3 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2614,7 +2614,7 @@ fn leave_behind(
+ fn leave_now(came_from: &mut Vec<CameFrom>, n: usize, away: &mut Vec<(u32, Running)>, leaves: &mut Leaves) {
+     let left = came_from.remove(n);
+     for c in came_from.iter_mut().filter(|c| c.to == left.from) {
+-        (c.to, c.since) = (left.to, left.since);
++        c.since = left.since;
+     }
+     if let Some(i) = away.iter().position(|(id, _)| *id == left.from) {
+         leaves.start(away.remove(i).1, false);

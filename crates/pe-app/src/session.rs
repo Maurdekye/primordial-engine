@@ -1049,7 +1049,7 @@ pub fn start_with(
         None => ports,
     };
     if let Some(me) = me {
-        running.spawner = crate::spawn::Spawner::start(ports.api(), me);
+        running.spawner = crate::spawn::Spawner::start(&ports, me);
         if let (Some(d), Some(s)) = (&running.my_domain, &running.spawner) {
             d.use_spawner(s.clone());
         }
@@ -1369,6 +1369,15 @@ impl Running {
         self.sim.as_ref().is_some_and(SimThread::importing)
     }
 
+    /// (T1) Whether nothing can undo any more that this machine is a player of its domain.
+    fn settled_in(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self.role, Role::Joiner { opener } if unsettled_gate::held(&opener)) {
+            return false;
+        }
+        self.sim.as_ref().is_some_and(SimThread::settled_in)
+    }
+
     /// (E2) Whether a joiner's world, in already, has yet to reach the domain's present.
     fn catching_up(&self) -> bool {
         #[cfg(test)]
@@ -1409,12 +1418,18 @@ impl Running {
     fn depart(&mut self, kept: &Kept) -> Result<(), String> {
         let sim = self.sim.as_ref().ok_or("it has no simulation")?;
         sim.present(kept.away().presentation(), ENTER_WAIT)?;
+        self.hand_back();
+        Ok(())
+    }
+
+    /// Gives back what of this machine only the present domain has. Also of one whose simulation has ended, before another
+    /// arrives: stopped later, it would take the voice from that one.
+    fn hand_back(&mut self) {
         self.present = false;
         self.uninstall_services();
         if let Some(detach) = self.voice.take() {
             detach(None);
         }
-        Ok(())
     }
 
     /// Make this session's dash services the installed ones: it is present (B2).
@@ -1439,6 +1454,7 @@ impl Running {
         }
         if let Some(p) = &self.ports {
             crate::cycles::install(p.queue.clone());
+            crate::gov_desk::install(p.gov.clone());
         }
     }
 
@@ -1461,6 +1477,7 @@ impl Running {
         }
         if let Some(p) = &self.ports {
             crate::cycles::uninstall_if(&p.queue);
+            crate::gov_desk::uninstall_if(&p.gov);
         }
     }
 
@@ -1507,6 +1524,7 @@ impl Running {
         }
         if let Some(p) = &self.ports {
             crate::cycles::uninstall_if(&p.queue);
+            crate::gov_desk::uninstall_if(&p.gov);
         }
         if let Some(a) = self.access.take() {
             a.end();
@@ -1661,6 +1679,12 @@ pub enum Want {
     /// (E2) Enter the domain at this address: [`Want::Connect`], then [`Want::Enter`] by itself. One this machine is
     /// connected to already is entered as it is. A join that fails changes nothing here.
     EnterAddress(crate::address::Target, Option<MemberKey>),
+    /// (T1) As [`Want::Enter`], and then leave the domain this machine was in: it stays connected until the other one has
+    /// taken this player in for good ([`leave_behind`]), so whatever goes wrong before that changes nothing here.
+    Travel(u32),
+    /// (T1) Travel to the domain at this address: [`Want::Connect`], then [`Want::Travel`] by itself. Called off before
+    /// this machine is there, the domain is left again.
+    TravelAddress(crate::address::Target, Option<MemberKey>),
     /// (B6) The connect with this id joined: its thread left the session in the connect's slot for the manager.
     Joined(u32),
     /// (The slow member's jump) The player pressed "catch up": the present session takes the others' world now
@@ -1687,9 +1711,9 @@ pub enum Step {
     Joining { who: MemberKey, since: Instant, ready: bool },
     /// Starting a session of this machine's own.
     Opening { since: Instant },
-    /// Becoming present in the connected domain named `to` ([`Want::Enter`]): the fog closes in while `closing`, when
-    /// Cancel is offered; then the domains change.
-    Entering { to: String, since: Instant, closing: bool },
+    /// Becoming present in the connected domain named `to` ([`Want::Enter`], or [`Want::Travel`] if `leaving` this one):
+    /// the fog closes in while `closing`, when Cancel is offered; then the domains change.
+    Entering { to: String, since: Instant, closing: bool, leaving: bool },
 }
 
 impl Step {
@@ -1710,6 +1734,7 @@ impl Step {
                 secs(since)
             ),
             Step::Opening { since } => format!("Starting a session of your own… {} s", secs(since)),
+            Step::Entering { to, since, leaving: true, .. } => format!("Travelling to {to}… {} s", secs(since)),
             Step::Entering { to, since, .. } => format!("Entering {to}… {} s", secs(since)),
         }
     }
@@ -1861,14 +1886,15 @@ impl Asker {
         (v.failure, v.rejoin) = (None, None);
     }
 
-    /// (A7; C3 (b)) The player asked to join again where this machine was removed from: a new join by address.
+    /// (A7; C3 (b)) The player asked to join again where this machine was removed from: a new join by address. They may be back
+    /// in the domain they came from, so it leaves that one only once it is there.
     pub fn rejoin(&self) -> bool {
         let offer = {
             let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
             v.failure = None;
             v.rejoin.take()
         };
-        offer.is_some_and(|(target, pinned)| self.ask(Want::JoinAddress(target, pinned)))
+        offer.is_some_and(|(target, pinned)| self.ask(Want::TravelAddress(target, pinned)))
     }
 }
 
@@ -1978,6 +2004,10 @@ fn manage(
     let mut leaves = Leaves::default();
     // (E2) The Enter under way: one at a time, the last one asked for.
     let mut entering: Option<Entering> = None;
+    // (T1) The domains to leave once the one this machine travelled to has taken it in for good.
+    let mut came_from: Vec<CameFrom> = Vec::new();
+    // (T1) A travel's join by address that dials again by itself, and when.
+    let mut again: Option<Again> = None;
     // (B6) Wants a redial's wait set aside (a connect's or a session's end): handled once the redial went.
     let mut later: std::collections::VecDeque<Want> = std::collections::VecDeque::new();
     // How often a join by address has dialled again ([`dial_again_by_address`]); the want to handle next without
@@ -1988,6 +2018,7 @@ fn manage(
     let mut home_waits = false;
     // How long the line about held scripts still shows ([`tell_held`]).
     let mut held_until = None;
+    let mut role_news = crate::role_news::RoleNews::default();
     // (A7; C3 (b)) Where this machine last asked to join, offered again if that session removes it.
     let mut last_join: Option<(crate::address::Target, Option<MemberKey>)> = None;
     loop {
@@ -1996,14 +2027,33 @@ fn manage(
         leaves.forget_ended();
         // (E2) An Enter goes on between wants, so a Quit or a Cancel is answered while the fog closes.
         if !quitting.load(Ordering::Acquire) {
-            enter_on(kept, view, cancel, &mut entering, &mut current, &mut away, &joins);
+            let own = enter_on(kept, view, cancel, &mut entering, &mut came_from, &mut current, &mut away, &joins);
+            let_go(own, &mut joins, &mut away, &mut leaves);
+            leave_behind(&mut came_from, entering.as_ref(), current.as_ref(), &mut away, &mut leaves);
         }
         show_away(view, kept, &away, &joins, &entering);
         show_behind(view, kept, current.as_ref(), &away);
         let scripts = current.as_ref().map(|r| (r.ordinal, r.is_home, r.held()));
         tell_held(&kept.status, view, scripts, &mut held_until, Instant::now());
+        let table = current.as_ref().and_then(|r| Some((r, r.ports.as_ref()?.gov.table()?, r.me?)));
+        let role = table.as_ref().map(|(r, t, me)| (r.ordinal, r.label.as_str(), t.as_ref(), *me));
+        role_news.look(&kept.status, role, Instant::now());
+        let asks = table.as_ref().filter(|(_, t, me)| t.is_admin(me));
+        let asks = asks.and_then(|(r, t, _)| Some(r.ports.as_ref()?.gov.asking().asks(t)));
+        role_news.look_asks(&kept.status, asks.unwrap_or_default(), Instant::now());
+        // What the player asked for meanwhile is in `rx`, and goes first: it ends the redials.
+        let mut dials = Redials::default();
         let w = match pending.take().or_else(|| later.pop_front()) {
             Some(w) => w,
+            None if again.as_ref().is_some_and(|a| Instant::now() >= a.at) => match rx.try_recv() {
+                Ok(w) => w,
+                Err(_) => {
+                    let a = again.take().expect("just looked");
+                    set_view(view, |v| v.step = None);
+                    dials = a.redials;
+                    Want::TravelAddress(a.to, a.pinned)
+                }
+            },
             // While the menu shows a connected domain as still importing, its list is read again every IMPORT_POLL, so
             // it says when that domain can be travelled to (B2). Decided by what was shown, not by the imports now: one
             // that ends between the refresh and this check is still shown (@neon-reviewer's Medium).
@@ -2011,7 +2061,7 @@ fn manage(
             None => match rx.recv_timeout(match &entering {
                 Some(e) if e.fog.is_some() => FOG_POLL,
                 Some(_) => IMPORT_POLL,
-                None if shows_importing(view) => IMPORT_POLL,
+                None if shows_importing(view) || !came_from.is_empty() || again.is_some() => IMPORT_POLL,
                 None => BEHIND_POLL,
             }) {
                 Ok(w) => w,
@@ -2031,7 +2081,14 @@ fn manage(
                 set_view(view, |v| v.failure = None);
             }
         }
-        let enters = matches!(w, Want::EnterAddress(..));
+        // What is about another domain, connected in the background, leaves it going.
+        let beside =
+            matches!(w, Want::Joined(_) | Want::Ended(..) | Want::CatchUp | Want::Connect(..) | Want::Disconnect(_));
+        if !beside && again.take().is_some() {
+            set_view(view, |v| v.step = None);
+        }
+        let travels = matches!(w, Want::TravelAddress(..));
+        let enters = travels || matches!(w, Want::EnterAddress(..));
         let by_address = match &w {
             Want::JoinAddress(addr, pinned) => Some((addr.clone(), *pinned)),
             _ => None,
@@ -2045,10 +2102,13 @@ fn manage(
             Want::New | Want::WithoutScripts | Want::Builtins | Want::Shipped(_) => last_join = None,
             _ => {}
         }
+        let goes = matches!(w, Want::Travel(_));
+        let lost = matches!(w, Want::Ended(..));
         let next = match w {
             // Only an Enter is under way between wants, and it is called off; a stray Cancel only clears the flag.
             Want::Cancel => {
-                call_off(kept, view, &mut entering);
+                let own = call_off(kept, view, &mut entering);
+                let_go(own, &mut joins, &mut away, &mut leaves);
                 cancel.store(false, Ordering::Release);
                 continue;
             }
@@ -2111,6 +2171,48 @@ fn manage(
                     }
                 }
             }
+            // (T1) Lost before it had taken this machine in for good: back to the domain it came from.
+            Want::Ended(id, end, why)
+                if current.as_ref().is_some_and(|r| r.ordinal == id)
+                    && let Some(from) = came_from.iter().find(|c| c.to == id).map(|c| c.from)
+                    && away.iter().any(|(n, _)| *n == from) =>
+            {
+                came_from.retain(|c| c.to != id);
+                let own = call_off(kept, view, &mut entering);
+                let_go(own, &mut joins, &mut away, &mut leaves);
+                let i = away.iter().position(|(n, _)| *n == from).expect("the one it came from is nobody's own");
+                let (from, mut back) = away.remove(i);
+                let mut gone = current.take().expect("present, as just seen");
+                let offer = match end {
+                    End::Removed(end) => rejoin_offer(end, &gone.asked),
+                    End::JoinFailed => None,
+                };
+                let line = format!("Couldn't travel to {}: {why}", gone.label);
+                // Its simulation may have ended with it, and then shows nothing any more.
+                if let Err(e) = gone.depart(kept) {
+                    crate::err!("pe-app: {} is gone: {e}", gone.label);
+                    gone.hand_back();
+                }
+                match back.arrive(kept) {
+                    Ok(()) => {
+                        set_view(view, |v| {
+                            show_present(v, &back);
+                            (v.failure, v.rejoin) = (Some(line), offer);
+                        });
+                        leaves.start(gone, true);
+                        current = Some(back);
+                        continue;
+                    }
+                    // It can't show either: a session of this machine's own, as after any lost domain.
+                    Err(e) => {
+                        crate::err!("pe-app: couldn't go back to {}: {e}", back.label);
+                        away.push((from, back));
+                        current = Some(gone);
+                        set_view(view, |v| (v.failure, v.rejoin) = (Some(line), offer));
+                        Start::Open
+                    }
+                }
+            }
             Want::Ended(id, end, why) if current.as_ref().is_some_and(|r| r.ordinal == id) => match end {
                 End::JoinFailed => {
                     set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
@@ -2123,8 +2225,13 @@ fn manage(
                     Start::Open
                 }
             },
-            Want::Connect(target, pinned) | Want::EnterAddress(target, pinned) => {
-                let what = if enters { "Couldn't enter" } else { "Couldn't connect" };
+            Want::Connect(target, pinned)
+            | Want::EnterAddress(target, pinned)
+            | Want::TravelAddress(target, pinned) => {
+                let what = if enters { couldnt(travels) } else { "Couldn't connect" };
+                if travels {
+                    set_view(view, |v| v.failure = None);
+                }
                 let refused = |why: &str| set_view(view, |v| v.failure = Some(format!("{what}: {why}")));
                 let full = connect_refusal(away.len() + joins.len());
                 // An Enter may name a domain that is connected already, which only its card tells.
@@ -2137,12 +2244,23 @@ fn manage(
                     // The card can take seconds to answer: a Quit meanwhile starts nothing more.
                     Ok(_) if quitting.load(Ordering::Acquire) => break,
                     Ok((invite, _, line)) if enters && let Some(id) = connected_as(&invite, line, &away, &joins) => {
-                        pending = Some(Want::Enter(id));
+                        pending = Some(if travels { Want::Travel(id) } else { Want::Enter(id) });
                     }
                     Ok((invite, _, line))
                         if let Some(why) = already_in(&invite, line, current.as_ref(), &away, &joins, &leaves) =>
                     {
                         refused(&why);
+                    }
+                    // With no room for one more, a domain that is to be left anyway makes room, else the one this machine is
+                    // in, first, as a plain join does.
+                    Ok(_) if full.is_some() && travels => {
+                        came_from.retain(|c| away.iter().any(|(n, _)| *n == c.from));
+                        pending = Some(if came_from.is_empty() {
+                            Want::JoinAddress(target, pinned)
+                        } else {
+                            leave_now(&mut came_from, 0, &mut away, &mut leaves);
+                            Want::TravelAddress(target, pinned)
+                        });
                     }
                     Ok(_) if let Some(why) = &full => refused(why),
                     Ok((invite, label, line)) => {
@@ -2151,7 +2269,14 @@ fn manage(
                         match start_connect(spec, kept, invite, line, label, asked, tx, ordinal) {
                             Ok(p) => {
                                 joins.push(p);
-                                if enters {
+                                if travels {
+                                    // One at a time: whichever was under way ends here.
+                                    let own = call_off(kept, view, &mut entering);
+                                    let_go(own, &mut joins, &mut away, &mut leaves);
+                                    let own = Some(Own { to: target, pinned, redials: dials });
+                                    entering =
+                                        Some(Entering { id: ordinal, seen_in: None, fog: None, leaving: true, own });
+                                } else if enters {
                                     pending = Some(Want::Enter(ordinal));
                                 }
                             }
@@ -2192,13 +2317,17 @@ fn manage(
                 continue;
             }
             // The one under way already goes on.
-            Want::Enter(id) if entering.as_ref().is_some_and(|e| e.id == id) => continue,
-            Want::Enter(id) => {
-                call_off(kept, view, &mut entering);
+            Want::Enter(id) if entering.as_ref().is_some_and(|e| e.id == id && !e.leaving) => continue,
+            Want::Travel(id) if entering.as_ref().is_some_and(|e| e.id == id && e.leaving) => continue,
+            Want::Enter(id) | Want::Travel(id) => {
+                // The same domain asked for the other way keeps its join.
+                let own = call_off(kept, view, &mut entering).filter(|o| *o != id);
+                let_go(own, &mut joins, &mut away, &mut leaves);
                 if joins.iter().any(|p| p.id == id) || away.iter().any(|(n, _)| *n == id) {
-                    entering = Some(Entering { id, seen_in: None, fog: None });
+                    entering = Some(Entering { id, seen_in: None, fog: None, leaving: goes, own: None });
                 } else {
-                    set_view(view, |v| v.failure = Some("Couldn't enter: that domain isn't connected".into()));
+                    let why = format!("{}: that domain isn't connected", couldnt(goes));
+                    set_view(view, |v| v.failure = Some(why));
                 }
                 continue;
             }
@@ -2207,9 +2336,23 @@ fn manage(
                 let i = joins.iter().position(|p| p.id == id).expect("just found");
                 let p = joins.remove(i);
                 show_away(view, kept, &away, &joins, &entering);
-                let entered = entering.as_ref().is_some_and(|e| e.id == id);
-                let what = if entered { "Couldn't enter" } else { "Couldn't connect" };
-                set_view(view, |v| v.failure = Some(format!("{what}: {why}")));
+                let entered = entering.as_mut().filter(|e| e.id == id);
+                let what = entered.as_ref().map_or("Couldn't connect", |e| couldnt(e.leaving));
+                // (T1) As a plain join by address: some failures end by themselves in a moment.
+                let own = entered.and_then(|e| e.own.take());
+                match own.and_then(|o| dial_again_by_address(Some(&why), o.redials).map(|d| (o, d))) {
+                    // Still joining, as far as the menu is concerned, and Cancel ends it.
+                    Some((o, (wait, redials))) => {
+                        let Role::Joiner { opener: who } = p.role else { unreachable!("a connect joins somebody") };
+                        crate::out!(
+                            "address: couldn't travel yet ({why}); dialling again in {:.1} s",
+                            wait.as_secs_f64()
+                        );
+                        again = Some(Again { at: Instant::now() + wait, to: o.to, pinned: o.pinned, redials });
+                        set_view(view, |v| v.step = Some(Step::Joining { who, since: Instant::now(), ready: false }));
+                    }
+                    None => set_view(view, |v| v.failure = Some(format!("{what}: {why}"))),
+                }
                 // Cancelled, so a session its thread finishes after all is left, not handed over unasked.
                 leaves.cancel(p, true);
                 continue;
@@ -2227,7 +2370,16 @@ fn manage(
             }
         };
         // The present domain changes otherwise: an Enter under way is called off, and its domain stays connected.
-        call_off(kept, view, &mut entering);
+        let own = call_off(kept, view, &mut entering);
+        let_go(own, &mut joins, &mut away, &mut leaves);
+        // (T1) Who leaves the domain they have just come to, and doesn't lose it, had wanted to leave the one before it too. Their
+        // home may stay.
+        if !lost {
+            came_from.retain(|c| away.iter().any(|(n, r)| *n == c.from && !r.is_home));
+            while !came_from.is_empty() {
+                leave_now(&mut came_from, 0, &mut away, &mut leaves);
+            }
+        }
         // The flag isn't cleared here: a Cancel pressed since the Join (it is queued behind it) cuts the leave short
         // and cancels the join below. A stray Cancel clears it in its own turn above.
         // A Quit that came while this want was handled (past the check at the loop's top; an address probe can take
@@ -2310,7 +2462,7 @@ fn manage(
             break;
         }
     }
-    call_off(kept, view, &mut entering);
+    let _ = call_off(kept, view, &mut entering);
     // The run's final leave reads `cut`, not the swap's `cancel`, which the Quit itself set: with `cancel` the leave was
     // cut short before it went out, so the others saw this member's link drop, and at n >= 3 lost their quorum.
     // Every connected domain leaves at the same time as the present one, each within its own bound, so a quit
@@ -2388,55 +2540,152 @@ struct Entering {
     seen_in: Option<Instant>,
     /// The world the fog closes over ([`FrameSlot::world`]), once the domain is ready for this machine's player.
     fog: Option<u64>,
+    /// (T1) The domain this machine is in is left afterwards ([`Want::Travel`]).
+    leaving: bool,
+    /// (T1) The domain was joined for this alone: called off, it is left again.
+    own: Option<Own>,
+}
+
+/// (T1) The join a travel by address made ([`Want::TravelAddress`]), to dial again if it fails for a passing reason.
+struct Own {
+    to: crate::address::Target,
+    pinned: Option<MemberKey>,
+    redials: Redials,
+}
+
+/// (T1) A travel by address that dials again `at` a time.
+struct Again {
+    at: Instant,
+    to: crate::address::Target,
+    pinned: Option<MemberKey>,
+    redials: Redials,
+}
+
+/// (T1) This machine went from the domain `from` to `to`, `since`: `from` is still connected, and left by
+/// [`leave_behind`].
+struct CameFrom {
+    from: u32,
+    to: u32,
+    since: Instant,
+}
+
+/// (T1) How long the domain this machine came from is kept at most, once it is in the one it travelled to: while another
+/// player there is silent, nothing settles, and it would stand in both for as long as that lasts.
+const SETTLE_WAIT: Duration = Duration::from_secs(10);
+
+/// (T1) What a failed [`Want::Travel`] or [`Want::Enter`] says first.
+fn couldnt(leaving: bool) -> &'static str {
+    if leaving { "Couldn't travel" } else { "Couldn't enter" }
+}
+
+/// (T1) Leaves the domain this machine travelled from once the one it went to has taken it in for good
+/// ([`Running::settled_in`]), or after [`SETTLE_WAIT`]. If this machine went back meanwhile, nothing is left; if it went on
+/// to a third domain, the first is left as asked, unless the second was lost: then the player still has it. The second left
+/// by this itself, the first waits for the third instead (@engine-architect). One that the player is on the way back to,
+/// `entering`, is left only if they don't get there (@design-reviewer).
+fn leave_behind(
+    came_from: &mut Vec<CameFrom>,
+    entering: Option<&Entering>,
+    current: Option<&Running>,
+    away: &mut Vec<(u32, Running)>,
+    leaves: &mut Leaves,
+) {
+    let mut n = 0;
+    while let Some(c) = came_from.get(n) {
+        let from = away.iter().position(|(id, _)| *id == c.from);
+        let there = current.filter(|r| r.ordinal == c.to);
+        let there = there.or_else(|| away.iter().find(|(id, _)| *id == c.to).map(|(_, r)| r));
+        let (Some(_), Some(there)) = (from, there) else {
+            came_from.remove(n);
+            continue;
+        };
+        let back = entering.is_some_and(|e| e.id == c.from);
+        if back || !there.settled_in() && c.since.elapsed() < SETTLE_WAIT {
+            n += 1;
+            continue;
+        }
+        leave_now(came_from, n, away, leaves);
+        // Whoever waited for that one may go now too.
+        n = 0;
+    }
+}
+
+/// (T1) Leaves the domain that the `n`th of `came_from` came from, now.
+fn leave_now(came_from: &mut Vec<CameFrom>, n: usize, away: &mut Vec<(u32, Running)>, leaves: &mut Leaves) {
+    let left = came_from.remove(n);
+    for c in came_from.iter_mut().filter(|c| c.to == left.from) {
+        (c.to, c.since) = (left.to, left.since);
+    }
+    if let Some(i) = away.iter().position(|(id, _)| *id == left.from) {
+        leaves.start(away.remove(i).1, false);
+    }
+}
+
+/// (T1) Leaves the domain `own`, which was joined only for a travel that was called off or came to nothing: a join still
+/// under way is cancelled, one that is in is left.
+fn let_go(own: Option<u32>, joins: &mut Vec<Pending>, away: &mut Vec<(u32, Running)>, leaves: &mut Leaves) {
+    let Some(id) = own else { return };
+    if let Some(i) = joins.iter().position(|p| p.id == id) {
+        leaves.cancel(joins.remove(i), false);
+    } else if let Some(i) = away.iter().position(|(n, _)| *n == id) {
+        leaves.start(away.remove(i).1, false);
+    }
 }
 
 /// (E2) Takes the Enter under way, if any, as far as it goes now, without waiting: the domain it goes to is waited for
 /// until its world is in and at its present, the latter for [`CATCH_UP_WAIT`] at most; then the fog closes in; and once it is shut, the domains change ([`enter`]).
-/// A domain that goes away meanwhile, by whatever want, ends it where it is.
+/// A domain that goes away meanwhile, by whatever want, ends it where it is. After a travel, the domain it came from is
+/// in `came_from`. Whatever ends it without its getting there, a domain that a travel joined for itself alone comes back, for
+/// [`let_go`].
+#[allow(clippy::too_many_arguments)]
 fn enter_on(
     kept: &Kept,
     view: &Mutex<View>,
     cancel: &AtomicBool,
     entering: &mut Option<Entering>,
+    came_from: &mut Vec<CameFrom>,
     current: &mut Option<Running>,
     away: &mut Vec<(u32, Running)>,
     joins: &[Pending],
-) {
-    let Some(e) = entering else { return };
+) -> Option<u32> {
+    let e = entering.as_mut()?;
     let Some(i) = away.iter().position(|(n, _)| *n == e.id) else {
         if !joins.iter().any(|p| p.id == e.id) {
-            call_off(kept, view, entering);
+            return call_off(kept, view, entering);
         }
-        return;
+        return None;
     };
     let there = &away[i].1;
-    let failed = |why: &str| set_view(view, |v| v.failure = Some(format!("Couldn't enter: {why}")));
+    let leaving = e.leaving;
+    let failed = |why: &str| set_view(view, |v| v.failure = Some(format!("{}: {why}", couldnt(leaving))));
     let Some(world) = e.fog else {
         if there.importing() {
-            return;
+            return None;
         }
         let waited = e.seen_in.get_or_insert_with(Instant::now).elapsed();
         if there.catching_up() && waited < CATCH_UP_WAIT {
             if there.behind().cant_catch_up {
-                failed(&format!("{} fell too far behind: disconnect and connect again", there.label));
-                *entering = None;
+                // One joined for this alone is left again, so there is nothing to disconnect.
+                let help = if e.own.is_some() { "try again" } else { "disconnect and connect again" };
+                failed(&format!("{} fell too far behind: {help}", there.label));
+                return call_off(kept, view, entering);
             }
         } else if current.is_none() {
             failed("no domain is present");
-            *entering = None;
+            return call_off(kept, view, entering);
         } else {
             let world = kept.slot.world();
             kept.fog.close(world);
             e.fog = Some(world);
-            let step = Step::Entering { to: there.label.clone(), since: Instant::now(), closing: true };
+            let step = Step::Entering { to: there.label.clone(), since: Instant::now(), closing: true, leaving };
             kept.status.set_override(Some(crate::player_name::dress(&step.line(Instant::now()))));
             set_view(view, |v| v.step = Some(step));
         }
-        return;
+        return None;
     };
     // A Cancel already pressed is in the queue: it is the next want.
     if !kept.fog.shut(world) || cancel.load(Ordering::Acquire) {
-        return;
+        return None;
     }
     set_view(view, |v| {
         if let Some(Step::Entering { closing, .. }) = &mut v.step {
@@ -2445,9 +2694,13 @@ fn enter_on(
     });
     let (id, mut there) = away.remove(i);
     let mut here = current.take().expect("present since the fog began to close: what ends it calls this off");
+    let mut own = None;
     match enter(kept, &mut here, &mut there) {
         Ok(()) => {
             set_view(view, |v| show_present(v, &there));
+            if leaving {
+                came_from.push(CameFrom { from: here.ordinal, to: there.ordinal, since: Instant::now() });
+            }
             away.push((here.ordinal, here));
             *current = Some(there);
             // The fog isn't opened: it stays shut over the old world's last picture, and the new world's reveal lifts it.
@@ -2455,6 +2708,7 @@ fn enter_on(
         Err(why) => {
             crate::err!("pe-app: couldn't enter {}: {why}", there.label);
             failed(&why);
+            own = e.own.as_ref().map(|_| id);
             away.insert(i, (id, there));
             *current = Some(here);
             kept.fog.open();
@@ -2465,15 +2719,19 @@ fn enter_on(
     // The step ends last: who waits for its end reads the new list with it.
     show_away(view, kept, away, joins, entering);
     set_view(view, |v| v.step = None);
+    own
 }
 
-/// (E2) Ends the Enter under way, if any, where it is: the fog recedes, and the domain it went to stays connected.
-fn call_off(kept: &Kept, view: &Mutex<View>, entering: &mut Option<Entering>) {
-    if entering.take().is_some_and(|e| e.fog.is_some()) {
+/// (E2) Ends the Enter under way, if any, where it is: the fog recedes, and the domain it went to stays connected. Unless a
+/// travel joined it for itself alone: then its id comes back, for [`let_go`].
+fn call_off(kept: &Kept, view: &Mutex<View>, entering: &mut Option<Entering>) -> Option<u32> {
+    let e = entering.take()?;
+    if e.fog.is_some() {
         kept.fog.open();
         kept.status.set_override(None);
         set_view(view, |v| v.step = None);
     }
+    e.own.map(|_| e.id)
 }
 
 /// (E2) The connected domain, or the connect still joining, that `invite`'s card names, as [`already_in`] tells it.
@@ -3007,7 +3265,7 @@ fn stop(r: Running, kept: &Kept, view: &Mutex<View>, cancel: &AtomicBool) -> Opt
 fn back_home(kept: &Kept, view: &Mutex<View>, away: &mut Vec<(u32, Running)>) -> Option<Running> {
     let i = away.iter().position(|(_, r)| r.is_home)?;
     let (id, mut home) = away.remove(i);
-    let step = Step::Entering { to: home.label.clone(), since: Instant::now(), closing: false };
+    let step = Step::Entering { to: home.label.clone(), since: Instant::now(), closing: false, leaving: false };
     kept.status.set_override(Some(step.line(Instant::now())));
     set_view(view, |v| v.step = Some(step));
     match home.arrive(kept) {
@@ -3225,6 +3483,28 @@ mod leave_gate {
     pub fn take(me: MemberKey, home: bool) -> Option<Hold> {
         let mut h = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
         h.iter().position(|(k, _)| *k == (me, home)).map(|i| h.remove(i).1)
+    }
+}
+
+/// Tests' domains, by the player who opened them, in which nothing settles for whoever joins.
+#[cfg(test)]
+mod unsettled_gate {
+    use std::sync::Mutex;
+
+    use super::MemberKey;
+
+    static HELD: Mutex<Vec<MemberKey>> = Mutex::new(Vec::new());
+
+    pub fn hold(opener: MemberKey) {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).push(opener);
+    }
+
+    pub fn release(opener: &MemberKey) {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| k != opener);
+    }
+
+    pub fn held(opener: &MemberKey) -> bool {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).contains(opener)
     }
 }
 
@@ -4223,6 +4503,8 @@ mod tests {
         let failure = failure.expect("refused");
         assert!(!failure.to_lowercase().contains("private"), "the refusal doesn't say why: {failure}");
         ask.dismiss();
+        let cell = pe_seams::SetMatrix::Cell { row: pe_seams::Row::Stranger, role: pe_seams::GUEST_ROLE };
+        change_rules(&a, cell);
         // The first friend: Private off, B joins, Private on again.
         set_who(&a, Who::Anyone);
         listed(true);
@@ -4241,6 +4523,9 @@ mod tests {
         let m = b_session(95);
         let ask = m.asker();
         assert_eq!(join_by_address(&ask, at_a, a_key), (Some(Role::Joiner { opener: a_key }), None), "B is back");
+        // On the list since B was there, not by an admin's invite: still nobody's friend.
+        assert!(until(LIVENESS, || role_at(&a, b_key).is_some()));
+        assert_eq!(role_at(&a, b_key), Some(pe_seams::GUEST_ROLE), "the role strangers get");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }
@@ -4349,6 +4634,154 @@ mod tests {
             access.status()
         );
         (a, key, at)
+    }
+
+    /// The role of `key` in the agreed table as `r`'s machine has it.
+    fn role_at(r: &Running, key: MemberKey) -> Option<pe_seams::RoleId> {
+        let table = r.ports.as_ref().expect("its ports").gov.table()?;
+        table.members().get(&key).map(|m| m.held.role)
+    }
+
+    /// An admin's change of the matrix or the roles, as the menu presses it, once it counts.
+    fn change_rules(admin: &Running, change: pe_seams::SetMatrix) {
+        use crate::gov_desk::{Answer, Change};
+        let desk = admin.ports.as_ref().expect("its ports").gov.clone();
+        let n = desk.press(Change::Rules(change.clone()));
+        let mut answer = None;
+        assert!(
+            until(LIVENESS, || {
+                answer = desk.answer(n);
+                answer.is_some()
+            }),
+            "{change:?}: no answer"
+        );
+        assert_eq!(answer, Some(Answer::Took(pe_seams::Verdict::Rules)), "{change:?}");
+    }
+
+    /// (Guest rights; agreement.md 8, `Return`) A, the only admin, crashes with B, a guest, there. A's new game dials B,
+    /// signs that it wants to come back, and is the admin it was; B is still a guest, and nobody's forger. Red where B needs
+    /// a right of its own for it: A is refused, and the domain has no admin any more.
+    #[test]
+    fn the_only_admin_comes_back_through_a_guest_after_a_crash() {
+        use pe_seams::{ADMIN_ROLE, GUEST_ROLE, Row, SetMatrix};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (mut a, a_key, _) = visible_opener(224, free_port());
+        for row in Row::ALL {
+            change_rules(&a, SetMatrix::Cell { row, role: GUEST_ROLE });
+        }
+        let port = free_port();
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let b = start(&spec(225, port), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B joins");
+        let b_key = b.me.expect("B's key");
+        let at_b = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(until(LIVENESS, || crate::address::query(at_b, WAIT_CARD).is_ok()), "B's machine answers");
+        assert!(until(LIVENESS, || role_at(&b, a_key) == Some(ADMIN_ROLE) && role_at(&b, b_key) == Some(GUEST_ROLE)));
+        let since = || {
+            let table = b.ports.as_ref().expect("its ports").gov.table()?;
+            table.members().get(&a_key).map(|m| m.since)
+        };
+        let before = since();
+        // It ends without a word, as a crash does.
+        a.networked = false;
+        let _ = a.stop(&AtomicBool::new(false));
+        let (spec_a, kept_a) = (spec(224, free_port()), kept());
+        let own = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's new game");
+        let m = Manager::spawn(spec_a, kept_a, own).expect("A's manager");
+        assert_eq!(join_by_address(&m.asker(), at_b, b_key), (Some(Role::Joiner { opener: b_key }), None), "A is back");
+        assert!(until(LIVENESS, || since() > before), "a new membership");
+        assert_eq!((role_at(&b, a_key), role_at(&b, b_key)), (Some(ADMIN_ROLE), Some(GUEST_ROLE)));
+        m.quit();
+        let _ = b.stop(&AtomicBool::new(false));
+    }
+
+    /// (Guest rights) B, a guest, asks A for a right over the link between them; A's game shows it, A says no, and B's game
+    /// hears so. What A then gives all the same, B has.
+    #[test]
+    fn a_guest_asks_an_admin_and_hears_the_answer() {
+        use crate::asking::Mine;
+        use crate::gov_desk::GovDesk;
+        use pe_seams::{GUEST_ROLE, ROLE_ADMIT, Row, SetMatrix};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, _, _) = visible_opener(173, free_port());
+        for row in Row::ALL {
+            change_rules(&a, SetMatrix::Cell { row, role: GUEST_ROLE });
+        }
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let b =
+            start(&spec(174, free_port()), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B joins");
+        let b_key = b.me.expect("B's key");
+        assert!(until(LIVENESS, || role_at(&b, b_key) == Some(GUEST_ROLE) && role_at(&a, b_key) == Some(GUEST_ROLE)));
+        let desk = |r: &Running| -> Arc<GovDesk> { r.ports.as_ref().expect("its ports").gov.clone() };
+        let (at_a, at_b) = (desk(&a), desk(&b));
+        let asks = || at_a.table().map(|t| at_a.asking().asks(&t)).unwrap_or_default();
+        let mine = || at_b.table().map(|t| at_b.asking().mine(&t, &b_key));
+        at_b.asking().ask(ROLE_ADMIT);
+        assert_eq!(mine(), Some(Mine::Asked(ROLE_ADMIT)));
+        assert!(until(LIVENESS, || asks() == [(b_key, ROLE_ADMIT)]), "A's game shows it");
+        at_a.asking().refuse(b_key);
+        assert!(until(LIVENESS, || mine() == Some(Mine::Refused)), "B's game heard the no");
+        assert!(asks().is_empty());
+        let give = crate::roles_page::allow(&at_a.table().expect("a table"), b_key, ROLE_ADMIT).expect("B is here");
+        at_a.press(give);
+        let has = || at_b.table().is_some_and(|t| t.rights(&b_key).is_some_and(|r| r & ROLE_ADMIT != 0));
+        assert!(until(LIVENESS, has), "A's change reached B");
+        for r in [b, a] {
+            let _ = r.stop(&AtomicBool::new(false));
+        }
+    }
+
+    /// (Guest rights) In A's domain only a confidant of an admin comes in as one. B comes with A's invitation and is a
+    /// guest; guests may let in their friends. C dials B: refused, until B has added C; then C is a
+    /// guest for A too, whose game never let anybody in. Then A makes B a confidant, and B is an admin on both machines.
+    #[test]
+    fn who_comes_in_gets_the_role_of_whom_they_know_and_a_guest_lets_in_their_friends() {
+        use crate::friends;
+        use pe_seams::{ADMIN_ROLE, GUEST_RIGHTS, GUEST_ROLE, ROLE_ADMIT, Row, SetMatrix};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, _) = visible_opener(221, free_port());
+        for row in [Row::FriendOfAdmin, Row::FriendOfPlayer, Row::Stranger] {
+            change_rules(&a, SetMatrix::Cell { row, role: GUEST_ROLE });
+        }
+        change_rules(&a, SetMatrix::Rights { role: GUEST_ROLE, rights: GUEST_RIGHTS | ROLE_ADMIT });
+        let dir = std::env::temp_dir().join(format!("pe-roles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = |me: MemberKey, name: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            let s = Arc::new(Mutex::new(friends::Store::load(&dir.join(name), Some(me))));
+            friends::OF.lock().unwrap().insert(me, s.clone());
+            s
+        };
+        let port = free_port();
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let b = start(&spec(222, port), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B joins");
+        let b_key = b.me.expect("B's key");
+        let c_key = MemberKey(pe_net_crypto::identity::Identity::from_seed(&[223; 32]).public());
+        let (of_a, of_b) = (store(a_key, "a"), store(b_key, "b"));
+        let has = |key, role| until(LIVENESS, || [&a, &b].iter().all(|r| role_at(r, key) == Some(role)));
+        assert!(has(b_key, GUEST_ROLE), "B, with A's invitation");
+        let at_b = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(until(LIVENESS, || crate::address::query(at_b, WAIT_CARD).is_ok()), "B's machine answers");
+        let (spec_c, kept_c) = (spec(223, free_port()), kept());
+        let c = start(&spec_c, &kept_c, &Start::Open, &AtomicBool::new(false), 1).expect("C's own session");
+        let m = Manager::spawn(spec_c, kept_c, c).expect("C's manager");
+        let ask = m.asker();
+        let (_, failure) = join_by_address(&ask, at_b, b_key);
+        assert!(failure.as_ref().is_some_and(|f| f.contains(crate::join::NOT_ADMIN)), "a stranger to B: {failure:?}");
+        ask.dismiss();
+        friends::add(&of_b, c_key, None).expect("B adds C");
+        assert_eq!(join_by_address(&ask, at_b, b_key), (Some(Role::Joiner { opener: b_key }), None), "B's friend");
+        assert!(has(c_key, GUEST_ROLE), "C, let in by a guest");
+        friends::add(&of_a, b_key, None).expect("A adds B");
+        friends::confide(&of_a, b_key, true).expect("and confides in them");
+        assert!(has(b_key, ADMIN_ROLE), "a confidant of A's");
+        m.quit();
+        for r in [b, a] {
+            let _ = r.stop(&AtomicBool::new(false));
+        }
+        for k in [a_key, b_key] {
+            friends::OF.lock().unwrap().remove(&k);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// (Friends) Two machines in one domain, each with its own list: B adds A, and A's game is told so, over the link
@@ -5113,6 +5546,222 @@ mod tests {
         assert!(ask.ask(enter()));
         assert!(until(LIVENESS, || ask.view().step.is_none() && ask.view().role == in_a), "{:?}", ask.view());
         assert_eq!((ask.view().failure, players_at(at_a)), (None, Some(2)), "it never joined twice");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// B's machine at home, about to travel to A's domain; and what tells that it is there.
+    fn traveller(seed: u8, port: u16, kept: &Kept) -> (Manager, Option<Role>) {
+        let spec = spec(seed, port);
+        let b = start(&spec, kept, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec, kept.clone(), b).expect("B's manager");
+        let home = m.asker().view().role;
+        (m, home)
+    }
+
+    /// (T1) B travels to A's domain: it plays on at home while the join runs, is in A's domain once that is in, and only
+    /// then leaves its own, by itself, as soon as nothing can undo its admission any more. Red with the domain only entered:
+    /// its home stays connected.
+    #[test]
+    fn a_travel_joins_first_and_leaves_once_it_is_in_for_good() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(241, free_port());
+        let kept_b = kept();
+        let (m, home) = traveller(242, free_port(), &kept_b);
+        let ask = m.asker();
+        let in_a = Some(Role::Joiner { opener: a_key });
+        let (go, release) = std::sync::mpsc::channel::<()>();
+        ready_gate::set(
+            at_a.port(),
+            Box::new(move || {
+                let _ = release.recv_timeout(Duration::from_secs(60));
+            }),
+        );
+        assert!(ask.ask(Want::TravelAddress(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.joining)), "{:?}", ask.view());
+        let v = ask.view();
+        assert_eq!((v.role, v.step, kept_b.slot.world()), (home, None, 1), "B plays on at home meanwhile");
+        let _ = go.send(());
+        assert!(until(LIVENESS, || ask.view().role == in_a), "{:?}", ask.view());
+        let there = Instant::now();
+        assert!(until(LIVENESS, || ask.view().connected.is_empty()), "its home isn't left: {:?}", ask.view());
+        assert!(there.elapsed() < SETTLE_WAIT, "left only when the time was up: {:?}", there.elapsed());
+        let v = ask.view();
+        assert_eq!((v.role, v.failure, v.step), (in_a, None, None));
+        assert_eq!(players_at(at_a), Some(2));
+        m.quit();
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "{:?}", players_at(at_a));
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (T1) Nothing settles in A's domain, as while a player there is silent. B has its home as long as [`SETTLE_WAIT`] and no
+    /// longer. And if A's domain is lost within that time, B is back at home, in the session it never left. Red with the
+    /// home left at once: B would open it anew; and with no limit: B stands in both for good.
+    #[test]
+    fn a_domain_lost_before_it_took_the_player_in_brings_them_back() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(243, free_port());
+        let kept_b = kept();
+        unsettled_gate::hold(a_key);
+        let (m, home) = traveller(244, free_port(), &kept_b);
+        let ask = m.asker();
+        let in_a = Some(Role::Joiner { opener: a_key });
+        let travel = || Want::TravelAddress(at_a.into(), Some(a_key));
+        assert!(ask.ask(travel()));
+        assert!(until(LIVENESS, || ask.view().role == in_a && ask.view().step.is_none()), "{:?}", ask.view());
+        assert_eq!((ask.view().connected.len(), kept_b.slot.world()), (1, 2), "its home is there still");
+        let from = ask.view().connected[0].id;
+        // Its sessions are counted from 1, the home's: A's is the second.
+        assert!(ask.ask(Want::Ended(from + 1, End::JoinFailed, "its link closed".into())));
+        assert!(until(LIVENESS, || ask.view().role == home), "{:?}", ask.view());
+        let v = ask.view();
+        assert_eq!((v.connected.len(), kept_b.slot.world()), (0, 3), "back in the session it had");
+        assert!(v.failure.as_ref().is_some_and(|f| f.starts_with("Couldn't travel to ")), "{:?}", v.failure);
+
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B left A's domain: {:?}", players_at(at_a));
+        assert!(ask.ask(travel()));
+        assert!(until(LIVENESS, || ask.view().role == in_a), "{:?}", ask.view());
+        let there = Instant::now();
+        assert!(until(SETTLE_WAIT + LIVENESS, || ask.view().connected.is_empty()), "{:?}", ask.view());
+        assert!(there.elapsed() + Duration::from_secs(2) >= SETTLE_WAIT, "left after {:?}", there.elapsed());
+        assert_eq!(ask.view().role, in_a);
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (T1, @engine-architect) B travels to A's domain, where nothing settles, and at once on to C's, where it does. In the end
+    /// it is in C's alone. Red with the home waiting only for A's domain: once that is left, the home stays connected for good.
+    #[test]
+    fn travelling_on_at_once_leaves_both_domains_behind() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(247, free_port());
+        let (c, c_key, at_c) = visible_opener(248, free_port());
+        unsettled_gate::hold(a_key);
+        let (m, home) = traveller(249, free_port(), &kept());
+        let ask = m.asker();
+        for (key, at) in [(a_key, at_a), (c_key, at_c)] {
+            assert!(ask.ask(Want::TravelAddress(at.into(), Some(key))));
+            let there = Some(Role::Joiner { opener: key });
+            assert!(until(LIVENESS, || ask.view().role == there && ask.view().step.is_none()), "{:?}", ask.view());
+        }
+        assert!(until(SETTLE_WAIT + LIVENESS, || ask.view().connected.is_empty()), "{:?}", ask.view());
+        let v = ask.view();
+        assert_ne!(v.role, home);
+        assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: c_key }), None));
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "A still counts B: {:?}", players_at(at_a));
+        assert_eq!(players_at(at_c), Some(2));
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+        let _ = c.stop(&AtomicBool::new(false));
+    }
+
+    /// (T1, @design-reviewer) B is in A's domain, where nothing has settled yet, and turns back: it enters its home again, and
+    /// while the fog closes A's domain does settle. The home isn't left under B's feet: B gets there. Red with it left: the
+    /// Enter ends without a word.
+    #[test]
+    fn whoever_turns_back_in_time_still_has_where_they_came_from() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(229, free_port());
+        let kept_b = kept_drawn();
+        unsettled_gate::hold(a_key);
+        let (m, home) = traveller(230, free_port(), &kept_b);
+        let ask = m.asker();
+        assert!(ask.ask(Want::TravelAddress(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "{:?}", ask.view());
+        kept_b.fog.drew(1, true);
+        let in_a = Some(Role::Joiner { opener: a_key });
+        assert!(until(LIVENESS, || ask.view().role == in_a && ask.view().step.is_none()), "{:?}", ask.view());
+        kept_b.fog.drew(2, false);
+        let from = ask.view().connected[0].id;
+        assert!(ask.ask(Want::Enter(from)));
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "{:?}", ask.view());
+        unsettled_gate::release(&a_key);
+        // Long enough for A's domain to settle, and for the manager to look at it many times.
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(fog_closes(&ask, &kept_b), "called off: {:?}", ask.view());
+        kept_b.fog.drew(2, true);
+        assert!(until(LIVENESS, || ask.view().role == home && ask.view().step.is_none()), "{:?}", ask.view());
+        let v = ask.view();
+        assert_eq!(
+            (v.failure, v.connected.len(), kept_b.slot.world()),
+            (None, 1, 3),
+            "home, with A's domain connected"
+        );
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (T1, @engine-architect) B travels to A's domain, and falls too far behind there to be let in. It is still at home, is told
+    /// to try again, and is in A's domain no more. Red with that domain left connected, B's body standing there.
+    #[test]
+    fn a_travel_to_a_domain_it_falls_too_far_behind_in_leaves_it_again() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(227, free_port());
+        let port_b = free_port();
+        behind_gate::hold(port_b);
+        let in_a = Role::Joiner { opener: a_key };
+        let _forced = force_behind::set(in_a, sim::Behind { cant_catch_up: true, ..Default::default() });
+        let (m, home) = traveller(228, port_b, &kept());
+        let ask = m.asker();
+        assert!(ask.ask(Want::TravelAddress(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
+        let v = ask.view();
+        assert!(v.failure.as_ref().is_some_and(|f| f.ends_with("fell too far behind: try again")), "{:?}", v.failure);
+        assert_eq!((v.role, v.step), (home, None));
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "A still counts B: {:?}", players_at(at_a));
+        assert!(until(LIVENESS, || ask.view().connected.is_empty()), "{:?}", ask.view());
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (T1) A join that fails costs nothing: B is still at home. One that failed for a passing reason, the link closed
+    /// before it was in, is dialled again by itself, and B gets there. Called off, by Cancel, B is at home and not in A's
+    /// domain either. Red with the join left standing when it's called off: A still counts B.
+    #[test]
+    fn a_travel_that_fails_or_is_called_off_changes_nothing() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(245, free_port());
+        let kept_b = kept_drawn();
+        let (m, home) = traveller(246, free_port(), &kept_b);
+        let ask = m.asker();
+        let nobody = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        assert!(ask.ask(Want::TravelAddress(nobody.into(), None)));
+        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
+        let v = ask.view();
+        assert_eq!((v.role, v.step, v.connected.len(), kept_b.slot.world()), (home.clone(), None, 0, 1));
+        ask.dismiss();
+
+        // Called off in the closing fog, with A's domain in.
+        let travel = || Want::TravelAddress(at_a.into(), Some(a_key));
+        assert!(ask.ask(travel()));
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "{:?}", ask.view());
+        assert_eq!(players_at(at_a), Some(2));
+        assert!(ask.ask(Want::Cancel));
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "A still counts B: {:?}", players_at(at_a));
+        let v = ask.view();
+        assert_eq!((v.role, v.step, v.connected.len(), kept_b.slot.world()), (home.clone(), None, 0, 1));
+
+        // Its link closes before it is in: held there, so it's known when.
+        let (go, release) = std::sync::mpsc::channel::<()>();
+        ready_gate::set(
+            at_a.port(),
+            Box::new(move || {
+                let _ = release.recv_timeout(Duration::from_secs(60));
+            }),
+        );
+        assert!(ask.ask(travel()));
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.joining)), "{:?}", ask.view());
+        let joining = ask.view().connected[0].id;
+        assert!(ask.ask(Want::Ended(joining, End::JoinFailed, LINK_CLOSED.into())));
+        assert!(until(LIVENESS, || matches!(ask.view().step, Some(Step::Joining { .. }))), "{:?}", ask.view());
+        assert_eq!((ask.view().role, ask.view().failure), (home, None), "it says it is still joining");
+        let _ = go.send(());
+        let again = |c: &Connected| c.id > joining;
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(again)), "dialled again: {:?}", ask.view());
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "{:?}", ask.view());
+        kept_b.fog.drew(1, true);
+        let in_a = Some(Role::Joiner { opener: a_key });
+        assert!(until(LIVENESS, || ask.view().role == in_a), "{:?}", ask.view());
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }

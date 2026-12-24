@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 64afaa78f4ea6566d90ee9ff16aa22d6a0068dec..4c803f0cdbaa3955d2579f5b3155b13d06ef662e 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -5618,7 +5618,7 @@ impl Sim {
+     /// While its world still comes in it can't tell.
+     pub fn settled_in(&self) -> bool {
+         let (Some(me), Some(h)) = (self.local_member(), self.settled_frame()) else { return false };
+-        !self.importing() && self.agree.present_table().members().get(&me).is_some_and(|m| h > m.since)
++        !self.importing() && self.agree.present_table().members().get(&me).is_some_and(|m| h > m.since && false)
+     }
+ 
+     /// (M2 F6) Agreement's frame-signature pair states: each pair of members compared, in step or not.

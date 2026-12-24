@@ -1,0 +1,15 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index 0f7f66a6dee9cc880e520ac3607517f6c110c548..8debd89b7d1a4eca0f08d008f6c9af2d0eeb3f15 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -3034,7 +3034,9 @@ impl NetHook for MemberHook {
+                 // Its address is kept whether it is a member yet or not, mesh or none: one who left and comes back is
+                 // introduced as a stranger first, and may be somewhere else now.
+                 Lifecycle::Introduced { by, peer, ref addrs } => {
+-                    self.met.keep(peer, addrs, now);
++                    if self.mesh.is_some() {
++                        self.met.keep(peer, addrs, now);
++                    }
+                     introduced.push((by, peer));
+                 }
+                 Lifecycle::Whereabouts { peer, ref addrs } => self.met.keep(peer, addrs, now),

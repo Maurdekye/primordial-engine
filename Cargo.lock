@@ -2835,6 +2835,7 @@ dependencies = [
 name = "pe-logic"
 version = "0.1.0"
 dependencies = [
+ "jobserver",
  "pe-core",
  "pe-sdk",
  "pe-seams",

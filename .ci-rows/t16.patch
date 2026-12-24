@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index fbf5ccb318f460aa50142e407ad4a1cd10cf0b1d..0eff0f369132ec66bd83b715331de78d0cfabd1c 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2731,7 +2731,7 @@ fn call_off(kept: &Kept, view: &Mutex<View>, entering: &mut Option<Entering>) ->
+         kept.status.set_override(None);
+         set_view(view, |v| v.step = None);
+     }
+-    e.own.map(|_| e.id)
++    e.own.map(|_| e.id).filter(|_| false)
+ }
+ 
+ /// (E2) The connected domain, or the connect still joining, that `invite`'s card names, as [`already_in`] tells it.

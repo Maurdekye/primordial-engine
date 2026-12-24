@@ -1,0 +1,15 @@
+diff --git a/crates/pe-net/src/core.rs b/crates/pe-net/src/core.rs
+index cffa79bb134dd347e82537dcbd92b41cb33d3d2a..979aaa61c3c7517d7eaa5f5cc36cfebe47659dc2 100644
+--- a/crates/pe-net/src/core.rs
++++ b/crates/pe-net/src/core.rs
+@@ -1630,7 +1630,9 @@ impl Core {
+                 self.settle_ids(Some(h));
+             }
+         }
+-        self.tell_ended();
++        if false {
++            self.tell_ended();
++        }
+         self.check_owned();
+     }
+ 

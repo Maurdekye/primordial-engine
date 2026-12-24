@@ -114,6 +114,7 @@ fn a_pull_paces_its_requests_and_no_honest_source_refuses_it() {
     let cfg = Config {
         node_request_paths: 1,
         record_request_keys: 1,
+        answer_max: 200,
         serve_burst_bytes: 2_000,
         serve_rate: 20_000,
         t_join: Duration::from_secs(60),
@@ -184,19 +185,355 @@ fn a_source_lying_in_its_nodes_is_caught_at_its_first_node() {
     assert!(net.converged());
 }
 
+/// How many things each of the victim's requests for its donors' trees asked for.
+fn asked(net: &Net) -> Vec<usize> {
+    let n = |m: &Msg| match m {
+        Msg::NodeRequest { paths, .. } => Some(paths.len()),
+        Msg::RecordRequest { keys, .. } => Some(keys.len()),
+        _ => None,
+    };
+    net.peers[VICTIM].sent.iter().filter_map(n).collect()
+}
+
+/// A pull waits for its bytes, not for a round trip per 64 objects: with 3 frames each way (100 ms there and back), 4,000
+/// objects are in within 8 round trips. One request at a time, 64 things each, took about 130. Red so. Asking for
+/// everything below a path at once is enough here by itself, with no second request under way.
 #[test]
-fn many_leaves_are_fetched_in_chunks() {
-    // 140 objects: more than two requests' worth of record keys (64 by default).
-    let mut net = Net::new(3, 140, &[]);
+fn a_pull_over_a_slow_link_takes_few_round_trips() {
+    let mut net = Net::new(2, 4000, &[]);
+    net.run(20);
+    for p in &mut net.peers {
+        p.link_delay = 3;
+    }
+    let at = net.peers[1].r.now;
+    net.peers[1].r.corrupt(5, at, true);
+    net.pull(1, &[0], at);
+    let start = net.peers[1].r.now;
+    while !imported(&net, 1) {
+        assert!(net.peers[1].r.now - start < 600, "the pull never ended: {:?}", net.peers[1].images);
+        net.step();
+    }
+    let took = net.peers[1].r.now - start;
+    assert!(took <= 8 * 6, "{took} frames, so {} round trips", took / 6);
+    assert_eq!(net.peers[0].d.counters().serve_refused, 0, "asked for faster than it is served");
+}
+
+/// (Found by @design-reviewer) A tree with more nodes than one message may hold: they come in several, however few bytes they
+/// are. Red with the answer split by its bytes alone: the first reply is never sent, the source counts as silent, and so does
+/// the next one, so nobody joins a world this large.
+#[test]
+fn a_tree_of_more_nodes_than_a_message_holds_is_pulled() {
+    let mut net = Net::new(2, 11_000, &[]);
+    net.run(20);
+    let at = net.peers[1].r.now;
+    net.pull(1, &[0], at);
+    for _ in 0..60 {
+        if imported(&net, 1) {
+            break;
+        }
+        net.step();
+    }
+    assert_eq!(net.pulled(1), (1, 0), "{:?}", net.peers[1].images);
+    let nodes = |m: &Msg| if let Msg::NodeReply { nodes, .. } = m { nodes.len() } else { 0 };
+    let all: usize = net.peers[0].sent.iter().map(nodes).sum();
+    assert!(all > msg::MAX_ITEMS, "{all} nodes: the row tests nothing");
+    assert_eq!(net.peers[0].d.counters().encode_refused, 0);
+    assert_eq!(net.peers[1].d.counters().source_faults, 0);
+}
+
+/// (Found by @design-reviewer) A source holds back the first reply of each answer and sends what looks like later ones without
+/// end. Nothing in them can be checked. It is left once they pass what the honest answers to all requests can be, 32 KB
+/// here. Red with a limit of its own for each request, 256 MiB.
+#[test]
+fn a_source_that_holds_back_the_first_reply_fills_no_memory() {
+    // Tiny ones count for what keeping each takes, 1 KB.
+    let held_back = |size: usize| {
+        let cfg = Config { node_request_paths: 4, answer_max: 2_000, reply_budget: 1_000, ..Config::default() };
+        let mut net = Net::with_config(2, 600, &[], cfg);
+        net.run(20);
+        for p in &mut net.peers {
+            p.link_delay = 5;
+        }
+        let at = net.peers[1].r.now;
+        net.pull(1, &[0], at);
+        let asked = |net: &Net| {
+            let re = |m: &Msg| if let Msg::NodeRequest { root, re, .. } = m { Some((*root, *re)) } else { None };
+            net.peers[1].sent.iter().filter_map(re).collect::<Vec<_>>()
+        };
+        for _ in 0..60 {
+            if !asked(&net).is_empty() {
+                break;
+            }
+            net.run(1);
+        }
+        let (root, re) = asked(&net)[0];
+        let (now, from) = (net.now(), key(0));
+        let (mut taken, mut replies) = (0, 0);
+        for i in 1..1_000 {
+            let junk = msg::Carried { key: obj(5), bytes: bytes::Bytes::from(vec![7; size]) };
+            let part = msg::Part { i, of: msg::MAX_PARTS };
+            let at = Key::new(LineId::origin(), Frame(at));
+            let m = Msg::RecordReply {
+                at,
+                root,
+                re,
+                part,
+                records: vec![junk],
+                large: vec![],
+                blobs: vec![],
+                named: vec![],
+            };
+            let bytes = m.encode().expect("a reply");
+            let v = &mut net.peers[1];
+            let _ = v.d.receive(from, &bytes, &mut v.r, &mut v.src, now, &common::Clock);
+            if v.d.counters().source_faults > 0 {
+                break;
+            }
+            taken += bytes.len();
+            replies += 1;
+        }
+        net.run(1);
+        assert_eq!(net.peers[1].d.counters().source_faults, 1);
+        (taken, replies)
+    };
+    let (taken, _) = held_back(1_000);
+    assert!((20_000..=32_000).contains(&taken), "it kept {taken} bytes");
+    let (_, replies) = held_back(1);
+    assert!((20..=32).contains(&replies), "it kept {replies} replies");
+}
+
+/// A request that names one record over and over gets it once (@design-reviewer). Red with each name answered: a small request
+/// then has a long table put together thousands of times.
+#[test]
+fn a_record_named_many_times_is_put_together_once() {
+    let mut net = Net::new(2, 40, &[]);
+    net.run(20);
+    let at = net.peers[1].r.now;
+    net.pull(1, &[0], at);
+    net.run(10);
+    let root = |m: &Msg| if let Msg::NodeRequest { root, .. } = m { Some(*root) } else { None };
+    let root = net.peers[1].sent.iter().find_map(root).expect("it asked");
+    let at = Key::new(LineId::origin(), Frame(at));
+    let m = Msg::RecordRequest { at, root, re: 900, keys: vec![obj(5); 1_000] };
+    let (now, before) = (net.now(), net.peers[0].d.counters().records_served);
+    let donor = &mut net.peers[0];
+    donor
+        .d
+        .receive(key(1), &m.encode().expect("a request"), &mut donor.r, &mut donor.src, now, &common::Clock)
+        .expect("taken");
+    net.run(2);
+    assert_eq!(net.peers[0].d.counters().records_served - before, 1);
+}
+
+/// An answer of long records stops with the reply that takes it past `answer_max`, and what is left of it is asked for again
+/// (@design-reviewer). Red with the look between two lots only: all of a lot came whatever its length.
+#[test]
+fn an_answer_of_long_records_stops_in_the_middle_of_a_lot() {
+    let cfg = Config { answer_max: 60, reply_budget: 60, ..Config::default() };
+    let mut net = Net::with_config(2, 200, &[], cfg);
+    net.run(20);
+    let at = net.peers[1].r.now;
+    net.pull(1, &[0], at);
+    net.run(400);
+    assert_eq!(net.pulled(1), (1, 0), "{:?}", net.peers[1].images);
+    let mut by_answer = std::collections::BTreeMap::<u32, usize>::new();
+    for m in &net.peers[0].sent {
+        if let Msg::RecordReply { re, records, .. } = m {
+            *by_answer.entry(*re).or_default() += records.iter().map(msg::carried_size).sum::<usize>();
+        }
+    }
+    let most = by_answer.values().max().copied().unwrap_or(0);
+    assert!(by_answer.len() > 10 && most <= 120, "{} answers, the longest {most} bytes", by_answer.len());
+}
+
+/// What is asked for at once stays within the window: here three answers' worth, each request for all below its paths
+/// counted as a whole answer.
+#[test]
+fn what_is_under_way_stays_within_the_window() {
+    let cfg = Config { node_request_paths: 4, answer_max: 500, window_bytes: 1_500, ..Config::default() };
+    let mut net = Net::with_config(2, 600, &[], cfg);
+    net.run(20);
+    for p in &mut net.peers {
+        p.link_delay = 2;
+    }
+    let at = net.peers[1].r.now;
+    net.pull(1, &[0], at);
+    // The requests of one frame go together, and none of them is answered within it.
+    let (mut most, mut seen) = (0, 0);
+    for _ in 0..1_500 {
+        net.run(1);
+        let sent = &net.peers[1].sent[seen..];
+        let n = sent.iter().filter(|m| matches!(m, Msg::NodeRequest { .. } | Msg::RecordRequest { .. })).count();
+        (most, seen) = (most.max(n), net.peers[1].sent.len());
+    }
+    assert!(imported(&net, 1), "{:?}", net.peers[1].images);
+    assert!((2..=3).contains(&most), "{most} requests in one frame");
+}
+
+/// The repair lane keeps no order: an answer's replies are taken in theirs, whichever comes first, and nothing is asked for
+/// twice.
+#[test]
+fn an_answer_s_replies_may_arrive_in_any_order() {
+    let requests = |reversed: bool| {
+        let mut net = Net::with_config(3, 300, &[], Config { reply_budget: 2_000, ..Config::default() });
+        for p in &mut net.peers {
+            p.reversed = reversed;
+        }
+        damaged_then_pull(&mut net, &[5]);
+        net.run(60);
+        assert_eq!(net.pulled(VICTIM), (1, 0), "{:?}", net.peers[VICTIM].images);
+        assert!(net.converged());
+        assert_eq!(net.peers[VICTIM].d.counters().stale_replies, 0);
+        let replies = net.peers[0].sent.iter().filter(|m| matches!(m, Msg::RecordReply { .. })).count();
+        assert!(replies > 3, "one answer came in {replies} replies");
+        asked(&net).len()
+    };
+    assert_eq!(requests(true), requests(false));
+}
+
+/// One false record in the middle of an honest answer ends the pull from that source, before anything reaches the import.
+#[test]
+fn a_false_record_among_honest_ones_is_caught_as_it_arrives() {
+    let mut net = Net::new(3, 40, &[]);
+    net.peers[0].lie = Lie::OneRecord;
     damaged_then_pull(&mut net, &[5]);
     net.run(40);
-    let requests: Vec<usize> = (net.peers[VICTIM].sent.iter())
-        .filter_map(|m| match m {
-            Msg::RecordRequest { keys, .. } => Some(keys.len()),
-            _ => None,
-        })
-        .collect();
-    assert!(requests.iter().all(|n| *n <= 64) && requests.len() >= 3, "{requests:?}");
+    assert_eq!(losses(&net), [LostWhy::BadParts]);
+    assert_eq!(net.pulled(VICTIM).0, 1, "the next donor serves");
+    let r = &net.peers[VICTIM].r;
+    assert_eq!(r.imports.len(), 1, "the false record reached an import");
+    assert!(net.imported_only_truth(VICTIM, 1));
+    assert!(net.converged());
+}
+
+/// An object that no node named is left out, and the rest of the answer counts.
+#[test]
+fn an_object_nobody_asked_for_is_left_out() {
+    let mut net = Net::new(3, 40, &[]);
+    net.peers[0].lie = Lie::Unasked;
+    damaged_then_pull(&mut net, &[5]);
+    net.run(40);
+    assert_eq!((losses(&net).len(), net.pulled(VICTIM).0), (0, 1), "{:?}", net.peers[VICTIM].images);
+    let import = net.peers[VICTIM].r.imports.last().expect("an import");
+    assert!(import.records.iter().all(|r| r.key != obj(0xBAD)), "the uncalled-for object is in the import");
+    assert!(net.converged());
+}
+
+/// A source that says "that was all" and gives nothing is left after a few such answers, not asked for ever.
+#[test]
+fn a_source_that_answers_with_nothing_is_left() {
+    let mut net = Net::new(3, 40, &[]);
+    net.peers[0].lie = Lie::Nothing;
+    damaged_then_pull(&mut net, &[5]);
+    net.run(40);
+    assert_eq!(losses(&net), [LostWhy::NotHeld]);
+    assert_eq!(net.pulled(VICTIM).0, 1, "the next donor serves");
+    assert!(net.converged());
+}
+
+/// An answer to a request that is no longer under way changes nothing, whatever is in it: here a false record under a
+/// number this pull never used, from the very source it asks.
+#[test]
+fn an_answer_to_no_request_changes_nothing() {
+    let mut net = Net::new(2, 200, &[]);
+    net.run(20);
+    for p in &mut net.peers {
+        p.link_delay = 3;
+    }
+    let at = net.peers[1].r.now;
+    net.pull(1, &[0], at);
+    net.run(8);
+    let root = net.peers[0].r.root_of(at);
+    let false_one = msg::Carried { key: obj(5), bytes: bytes::Bytes::from_static(b"not this") };
+    let (now, from) = (net.now(), key(0));
+    let v = &mut net.peers[1];
+    let before = v.d.counters().stale_replies;
+    for m in [
+        Msg::RecordReply {
+            at: Key::new(LineId::origin(), Frame(at)),
+            root,
+            re: 999_999,
+            part: msg::Part::ONLY,
+            records: vec![false_one],
+            large: vec![],
+            blobs: vec![],
+            named: vec![],
+        },
+        Msg::Busy { at: Key::new(LineId::origin(), Frame(at)), root, re: 999_999, retry_after_us: 900_000 },
+    ] {
+        let _ = v.d.receive(from, &m.encode().unwrap(), &mut v.r, &mut v.src, now, &common::Clock);
+    }
+    assert_eq!(v.d.counters().stale_replies, before + 2);
+    net.run(120);
+    assert_eq!(net.pulled(1), (1, 0), "{:?}", net.peers[1].images);
+    assert_eq!(net.peers[1].d.counters().busy_rotations, 0);
+}
+
+/// A source that took too long is left, and its answers come while the next pull is under way, from another source or from
+/// the same one, honest and quick by then. They change nothing, though they are full of false records. Another source's are
+/// told by their sender, the same one's only by their numbers, which go on over all pulls: red there with every pull
+/// numbering its own from the start.
+#[test]
+fn a_late_answer_from_a_source_already_left_changes_nothing() {
+    for next in [1, 0] {
+        let mut net = Net::new(3, 400, &[]);
+        net.peers[0].lie = Lie::Records;
+        net.peers[0].link_delay = 330;
+        net.peers[1].link_delay = 25;
+        net.peers[VICTIM].link_delay = 3;
+        net.run(20);
+        let at = net.peers[VICTIM].r.now;
+        net.peers[VICTIM].r.corrupt(5, at, true);
+        net.pull(VICTIM, &[0, next], at);
+        let stale = |net: &Net| net.peers[VICTIM].d.counters().stale_replies;
+        let mut while_pulling = 0;
+        for _ in 0..1_500 {
+            let before = stale(&net);
+            net.run(1);
+            if !losses(&net).is_empty() {
+                net.peers[0].link_delay = 25;
+            }
+            // The net makes its answers false as they arrive: the late ones are the last.
+            if while_pulling > 0 {
+                net.peers[0].lie = Lie::None;
+            }
+            if !imported(&net, VICTIM) {
+                while_pulling += stale(&net) - before;
+            }
+        }
+        assert_eq!(losses(&net), [LostWhy::Silent], "from {next}: only the first pull, which took too long");
+        assert!(
+            while_pulling > 0,
+            "from {next}: no late answer came while the second pull was under way: the row tests nothing"
+        );
+        let c = net.peers[VICTIM].d.counters();
+        // The one fault is the first pull's silence.
+        assert_eq!((net.pulled(VICTIM), c.source_faults), ((1, 1), 1), "{:?}, {c:?}", net.peers[VICTIM].images);
+        assert!(net.imported_only_truth(VICTIM, 1));
+    }
+}
+
+/// An answer that stops at `answer_max` leaves the rest open, which is asked for again: nothing is lost and no source is
+/// blamed.
+#[test]
+fn an_answer_that_stops_early_is_asked_on() {
+    let mut net = Net::with_config(3, 300, &[], Config { answer_max: 500, ..Config::default() });
+    damaged_then_pull(&mut net, &[5]);
+    net.run(60);
+    assert_eq!(net.pulled(VICTIM), (1, 0), "{:?}", net.peers[VICTIM].images);
+    assert!(asked(&net).len() > 6, "the answers never stopped early: {:?}", asked(&net));
+    assert!(net.converged());
+}
+
+#[test]
+fn many_leaves_are_fetched_in_chunks() {
+    // 140 objects, at most 32 a request, with answers too short for all of it.
+    let cfg = Config { node_request_paths: 32, record_request_keys: 32, answer_max: 1_000, ..Config::default() };
+    let mut net = Net::with_config(3, 140, &[], cfg);
+    damaged_then_pull(&mut net, &[5]);
+    net.run(40);
+    let requests = asked(&net);
+    assert!(requests.iter().all(|n| *n <= 32) && requests.len() >= 5, "{requests:?}");
     assert!(net.converged());
 }
 
@@ -219,7 +556,7 @@ fn a_large_answer_is_split_into_several_replies() {
 /// instead, and pulled, so every reply of more than one record fits (4.2, step 3).
 #[test]
 fn a_pull_s_replies_fit_the_budget_with_their_blobs() {
-    let budget = 1800;
+    let budget = 1_000;
     let mut net = Net::with_config(3, 40, &[], Config { reply_budget: budget, ..Config::default() });
     net.peers[VICTIM].r.blobs.clear();
     damaged_then_pull(&mut net, &[5]);
@@ -228,7 +565,7 @@ fn a_pull_s_replies_fit_the_budget_with_their_blobs() {
     assert_eq!(v.r.blobs.len(), 10, "the member holds the names");
     for m in net.peers.iter().flat_map(|p| p.sent.iter()) {
         if let Msg::RecordReply { records, blobs, .. } = m {
-            let bytes = records.iter().map(msg::record_size).sum::<usize>()
+            let bytes = records.iter().map(msg::carried_size).sum::<usize>()
                 + blobs.iter().map(|b| msg::blob_size(b)).sum::<usize>();
             assert!(
                 records.len() <= 1 || bytes <= budget,
@@ -275,7 +612,7 @@ fn a_flood_of_requests_is_refused_past_the_budget() {
     assert!(out.iter().filter(|m| matches!(m, Msg::PhysicsReply { .. })).count() <= 1);
     let refused = p.d.counters().serve_refused;
     for _ in 0..40 {
-        let m = Msg::RecordRequest { at: k, root, keys: vec![obj(1)] };
+        let m = Msg::RecordRequest { at: k, root, re: 1, keys: vec![obj(1)] };
         let _ = p.d.receive(asker, &ask(m), &mut p.r, &mut p.src, now, &common::Clock);
     }
     let out: Vec<Msg> =
@@ -287,10 +624,11 @@ fn a_flood_of_requests_is_refused_past_the_budget() {
     assert_eq!(p.d.counters().serve_refused - refused, busy as u64);
     // Never served: an unknown root, another line's key, an asker outside the present set.
     let other = Key::new(LineId(Hash([7; 32])), Frame(at));
+    let world = (pe_seams::TreePath::World, msg::Reach::Node);
     for (from, m) in [
-        (asker, Msg::NodeRequest { at: k, root: Hash([9; 32]), paths: vec![pe_seams::TreePath::World] }),
-        (asker, Msg::NodeRequest { at: other, root, paths: vec![pe_seams::TreePath::World] }),
-        (key(9), Msg::NodeRequest { at: k, root, paths: vec![pe_seams::TreePath::World] }),
+        (asker, Msg::NodeRequest { at: k, root: Hash([9; 32]), re: 1, paths: vec![world.clone()] }),
+        (asker, Msg::NodeRequest { at: other, root, re: 2, paths: vec![world.clone()] }),
+        (key(9), Msg::NodeRequest { at: k, root, re: 3, paths: vec![world] }),
     ] {
         let _ = p.d.receive(from, &ask(m), &mut p.r, &mut p.src, now, &common::Clock);
         let out = p.d.tick(now, &common::Clock, &mut p.r, &mut p.src);
@@ -333,7 +671,7 @@ fn a_late_not_held_during_the_import_is_stale_not_a_fault() {
     let late = |m: Msg| m.encode().unwrap().to_vec();
     let p = &mut net.peers[VICTIM];
     let stale = p.d.counters().stale_replies;
-    for m in [Msg::NotHeld { at: k, root }, Msg::Busy { at: k, root, retry_after_us: 1_000 }] {
+    for m in [Msg::NotHeld { at: k, root }, Msg::Busy { at: k, root, re: 1, retry_after_us: 1_000 }] {
         let _ = p.d.receive(source, &late(m), &mut p.r, &mut p.src, now, &common::Clock);
     }
     assert_eq!(p.d.counters().stale_replies, stale + 2);
@@ -383,13 +721,14 @@ fn a_source_that_lies_about_blobs_is_left_for_the_next() {
 /// The pad that makes object 3's record five pieces long.
 const FIVE_PIECES: usize = 4 * msg::PIECE + 100;
 
-/// A blob past the reply budget is named and pulled with the record that references it.
+/// A blob past the reply budget is named and pulled with the record that references it. The two are looked up together: 1 and 9
+/// are neighbours in the tree.
 #[test]
 fn a_blob_past_the_reply_budget_is_named_and_pulled() {
     let mut net = Net::new(3, 40, &[]);
     for p in &mut net.peers {
         p.r.set_blob_len(1, 700 << 10);
-        p.r.set_blob_len(5, 700 << 10);
+        p.r.set_blob_len(9, 700 << 10);
     }
     net.peers[VICTIM].r.blobs.clear();
     damaged_then_pull(&mut net, &[5]);
@@ -397,7 +736,7 @@ fn a_blob_past_the_reply_budget_is_named_and_pulled() {
     let v = &net.peers[VICTIM];
     assert_eq!(v.r.blobs.len(), 10, "the member holds every blob");
     let big: Vec<(LeafKey, Hash)> =
-        [1, 5].iter().map(|n| (obj(*n), Hash::plain(&common::blob_for(&v.r.sizes, spread(*n))))).collect();
+        [1, 9].iter().map(|n| (obj(*n), Hash::plain(&common::blob_for(&v.r.sizes, spread(*n))))).collect();
     let wants: Vec<(LeafKey, Hash)> = v
         .sent
         .iter()

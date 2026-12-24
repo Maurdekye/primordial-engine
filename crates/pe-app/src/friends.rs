@@ -14,7 +14,8 @@
 //! - **Someone adding you** shows as a line in Kin, which can be hidden. Someone removing you just takes the line away.
 //! - **Mutual** is both at once. Nothing needs it.
 //! - **A confidant** is a friend this player marks as one, on this machine alone. A domain can give them another role than a
-//!   friend (guest rights). Taking them off the list takes the mark away.
+//!   friend (guest rights): in one where both are, this machine's entry then names them as this player's friend or confidant
+//!   ([`relation`]), and every game there can read it, theirs too. Taking them off the list takes the mark away.
 //!
 //! The simulation thread only changes memory here; the browser's thread writes what it learned ([`save_if_changed`]). A
 //! change the player makes is written before it counts.
@@ -629,6 +630,17 @@ pub fn told(me: MemberKey, from: MemberKey, note: &[u8]) {
     }
 }
 
+/// What `key` is to `me`'s player by their own list: the relation this machine's entries name (guest rights). A stranger
+/// while the list can't be read.
+pub fn relation(me: MemberKey, key: MemberKey) -> pe_seams::Relation {
+    use pe_seams::Relation;
+    store_of(me).map_or(Relation::Stranger, |s| match locked(&s).friends.friend(&key) {
+        None => Relation::Stranger,
+        Some(f) if f.confidant => Relation::Confidant,
+        Some(_) => Relation::Friend,
+    })
+}
+
 /// What `me` tells each of `to` now ([`Friends::note_for`]); nothing without a store.
 pub fn notes_for(me: MemberKey, to: impl IntoIterator<Item = MemberKey>) -> Vec<(MemberKey, Vec<u8>)> {
     let Some(s) = store_of(me) else { return Vec::new() };
@@ -767,7 +779,7 @@ mod tests {
     }
 
     /// The mark goes with the friend: only one on the list can have it, it lasts with the file, and it goes when they are
-    /// taken off, so adding them again starts without it. Their game is told nothing of it.
+    /// taken off, so adding them again starts without it. Nobody is told of the mark itself.
     #[test]
     fn a_confidant_is_a_friend_with_a_mark_of_this_player_s_own() {
         let (s, dir) = store("confidant");

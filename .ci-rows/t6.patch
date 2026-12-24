@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index 0f7f66a6dee9cc880e520ac3607517f6c110c548..649183d75ebb3f92a2b2fa4ee5ee35f6858338f7 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -2146,7 +2146,7 @@ impl Met {
+     fn forget(&mut self, members: &[MemberKey], now: HostTime) {
+         let at = &self.at;
+         let recent = |k: &MemberKey| at.get(k).is_some_and(|t| now < t.plus(PENDING));
+-        self.addrs.retain(|k, _| members.contains(k) || recent(k));
++        self.addrs.retain(|k, _| members.contains(k) || recent(k) || true);
+         self.at.retain(|k, _| self.addrs.contains_key(k));
+     }
+ }

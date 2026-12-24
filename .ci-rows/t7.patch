@@ -1,0 +1,15 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index 0f7f66a6dee9cc880e520ac3607517f6c110c548..4c710640facabe8f2e357ec596ec0521ad6acf6c 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -2597,7 +2597,9 @@ impl MemberHook {
+         self.introduced.retain(|k, at| !members.contains(k) && now < at.plus(PENDING));
+         // Before this machine has its base it can't tell who is a member, and keeps them all.
+         if self.mesh.is_none() && !members.is_empty() {
+-            self.met.forget(&members, now);
++            let kept: Vec<MemberKey> = members.iter().chain(self.introduced.keys()).copied().collect();
++            self.met.at.clear();
++            self.met.forget(&kept, now);
+         }
+         let stale: Vec<MemberKey> =
+             self.pending.iter().filter(|(_, at)| now >= at.plus(PENDING)).map(|(k, _)| *k).collect();

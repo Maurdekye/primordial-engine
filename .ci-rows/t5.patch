@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index 0f7f66a6dee9cc880e520ac3607517f6c110c548..263484006a54c6ee99658431c58420df689b0bc0 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -3037,7 +3037,7 @@ impl NetHook for MemberHook {
+                     self.met.keep(peer, addrs, now);
+                     introduced.push((by, peer));
+                 }
+-                Lifecycle::Whereabouts { peer, ref addrs } => self.met.keep(peer, addrs, now),
++                Lifecycle::Whereabouts { .. } => {}
+                 Lifecycle::Reached { peer, addr } => self.note_reached(peer, addr),
+                 Lifecycle::Note { peer, ref bytes } => crate::friends::told(self.me, peer, bytes),
+                 Lifecycle::Browse(ref e) => self.on_browse(e),

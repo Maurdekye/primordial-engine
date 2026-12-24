@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index fbf5ccb318f460aa50142e407ad4a1cd10cf0b1d..ee50a80496af2cf571839c9771239fd99f6bd397 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2668,7 +2668,8 @@ fn enter_on(
+                 // One joined for this alone is left again, so there is nothing to disconnect.
+                 let help = if e.own.is_some() { "try again" } else { "disconnect and connect again" };
+                 failed(&format!("{} fell too far behind: {help}", there.label));
+-                return call_off(kept, view, entering);
++                let _ = call_off(kept, view, entering);
++                return None;
+             }
+         } else if current.is_none() {
+             failed("no domain is present");

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/news.rs b/crates/pe-app/src/news.rs
+index 3e09eb07906449e045d2816ac979c30c9cd92edf..00b9212692f9c9f8e3620c29b19c7834d3157ed6 100644
+--- a/crates/pe-app/src/news.rs
++++ b/crates/pe-app/src/news.rs
+@@ -301,7 +301,7 @@ impl News {
+         if waits {
+             self.lefts_told.insert(m);
+         }
+-        waits
++        waits || self.lefts_told.insert(m)
+     }
+ 
+     /// The link flow told the leave of `m`, whose `Leave` is in hand and not in effect yet (`Sim::link_down`): a later `Left`
