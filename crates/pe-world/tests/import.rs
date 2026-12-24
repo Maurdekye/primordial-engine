@@ -5,6 +5,7 @@ use pe_core::{Frame, Hash, MemberKey, Pos};
 use pe_seams::{Cut, CutImport, CutRef, DomainId, ImportError, LeafKey, PhysicsImage, Tree};
 use pe_world::components::Name;
 use pe_world::preset::{ball_pit, find, names};
+use pe_world::test_util::{Kind, divergence};
 use pe_world::tree::table;
 use pe_world::{BlobStore, World, perm};
 
@@ -87,6 +88,17 @@ fn a_tampered_record_is_refused_and_nothing_changes() {
     let mut imp = full_import(&target);
     imp.target_root = Hash([9; 32]);
     assert_eq!(base.import(D, &imp).err(), Some(ImportError::BadProof(0)));
+}
+
+/// The rights every check reads are what the table of roles gives: a world where they differ isn't taken over, though its root
+/// says so.
+#[test]
+fn rights_that_the_table_of_roles_does_not_give_are_refused() {
+    let mut target = pit();
+    let base = bare(&target);
+    assert!(base.import(D, &full_import(&target)).is_ok());
+    divergence(&mut target, Kind::Governance).expect("a member");
+    assert!(matches!(base.import(D, &full_import(&target)), Err(ImportError::RootMismatch { .. })));
 }
 
 #[test]

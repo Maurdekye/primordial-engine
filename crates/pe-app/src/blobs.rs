@@ -241,15 +241,15 @@ mod tests {
             }
         }
 
-        /// A's edit, through pe-api's queue: a ball's `Appearance.material` (a display blob, so its entry carries
+        /// A's edit, through pe-api's queue: a ball's `Renderer.mesh` (a display blob, so its entry carries
         /// only the reference) is `bytes`, which A's store holds.
-        fn material(&mut self, bytes: &[u8]) -> BlobRef {
+        fn mesh(&mut self, bytes: &[u8]) -> BlobRef {
             use pe_api::queue::Submission;
             use pe_world::edit::{Actor, Op, Target, Transaction};
             let r = self.sims[0].1.put(bytes);
             let snap = crate::api::snapshot_of(self.sims[0].0.replica_for_tests()).expect("A's world");
-            let desc = snap.component("Appearance").expect("Appearance").clone();
-            let field = desc.fields().iter().position(|f| f.name == "material").expect("material") as u16;
+            let desc = snap.component("Renderer").expect("Renderer").clone();
+            let field = desc.fields().iter().position(|f| f.name == "mesh").expect("mesh") as u16;
             let ball = *snap.all().iter().find(|&&o| snap.components_on(o).contains(&desc.id())).expect("a ball");
             let mut value = r.hash.to_vec();
             value.extend_from_slice(&r.len.to_le_bytes());
@@ -273,7 +273,7 @@ mod tests {
     }
 
     /// Two members over the in-process network, each with its own blob store. A puts a 1 MiB blob into its store and
-    /// points a ball's `Appearance.material` at it through pe-api's queue. B applies the edit, wants the blob, asks A
+    /// points a ball's `Renderer.mesh` at it through pe-api's queue. B applies the edit, wants the blob, asks A
     /// over the Bulk lane and stores the bytes A serves.
     #[test]
     fn a_display_blob_one_member_wrote_reaches_the_other_member_s_store() {
@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(p.sims[1].0.blobs().wanted(), (0, 0));
         assert_eq!(p.sims[1].0.blobs().scans(), 1);
         let mesh: Vec<u8> = (0..1usize << 20).map(|i| (i * 7 + i / 251) as u8).collect();
-        let r = p.material(&mesh);
+        let r = p.mesh(&mesh);
         let mut waited = 0;
         while p.sims[1].1.get(&r).is_none() && waited < 600 {
             p.run(1);
@@ -325,7 +325,7 @@ mod tests {
         let song = Playback { duration: 600_000_000, playing: 1, ..Playback::default() };
         let rows = vec![
             Row::of(&pe_sim::Transform::at(pe_seams::Pos::ORIGIN)),
-            Row::of(&File { content, len, kind: file_kind::SOUND, _pad: 0 }),
+            Row::of(&File { content, len, kind: file_kind::SOUND, card: 1, _pad: [0; 3] }),
             Row::of(&song),
         ];
         let make = Op::Create { new: 0, parent: Target::Root, index: None, rows };
@@ -385,16 +385,16 @@ mod tests {
     #[test]
     fn a_name_no_record_told_of_is_noted_at_the_recheck() {
         use pe_seams::test_util::TestKeys;
-        use pe_world::components::Appearance;
+        use pe_world::components::Standard;
         let keys = TestKeys::new(24, 1);
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
-        // The same world, with a ball that looks as `material` says.
-        let with = |material: Option<BlobRef>| {
+        // The same world, with a ball whose colour map is `map`.
+        let with = |map: Option<BlobRef>| {
             let store = pe_world::BlobStore::default();
             let mut w = pe_world::preset::ball_pit_with(5, store, pe_seams::Pos::ORIGIN, 8);
-            if let Some(material) = material {
-                let (id, looks) = w.store().iter::<Appearance>().next().map(|(id, a)| (id, *a)).expect("a ball");
-                w.insert(id, Appearance { material, ..looks }).expect("its looks");
+            if let Some(color_map) = map {
+                let (id, looks) = w.store().iter::<Standard>().next().map(|(id, a)| (id, *a)).expect("a ball");
+                w.insert(id, Standard { color_map, ..looks }).expect("its looks");
             }
             let members = keys.sorted_keys();
             crate::world::ball_pit(w, &members, keys.key(0), RATE, clock.clone(), runner()).expect("a replica")
@@ -411,20 +411,20 @@ mod tests {
     }
 
     /// A recheck while a prediction has overwritten a field keeps the blob the agreed state still names
-    /// (@engine-architect L4): A's material is X, agreed; A's next edit sets it to Y, and a recheck
+    /// (@engine-architect L4): A's mesh is X, agreed; A's next edit sets it to Y, and a recheck
     /// between that edit's prediction and its agreement still serves X, which a rollback of the edit would restore.
     #[test]
     fn a_recheck_keeps_what_the_agreed_state_names_while_a_prediction_overwrote_it() {
         let mut p = Pair::new(22);
         p.run(10);
-        let x = p.material(&[7u8; 4000]);
+        let x = p.mesh(&[7u8; 4000]);
         let mut waited = 0;
         while !names(crate::api::agreed_of(p.sims[0].0.replica_for_tests()), &x) && waited < 600 {
             p.run(1);
             waited += 1;
         }
         assert!(p.sims[0].0.blobs().serves(&x), "A serves X once X is agreed ({waited} frames)");
-        let y = p.material(&[9u8; 4000]);
+        let y = p.mesh(&[9u8; 4000]);
         let mut waited = 0;
         while !names(crate::api::snapshot_of(p.sims[0].0.replica_for_tests()), &y) && waited < 60 {
             p.run(1);

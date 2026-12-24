@@ -18,12 +18,13 @@ use pe_core::{Offset, Pos};
 use pe_seams::world_api::{
     ApiError, ErrorCode, FieldDiff, Json, MemberId, ObjRef, ObjectBrief, ObjectId, Refusal, RefusalCode, Version,
 };
-use pe_sim::FieldKind;
-use pe_world::components::{Body, Shape, ids};
+use pe_sim::{FieldKind, LinkType};
+use pe_world::components::{BuiltinMesh, Collider, RigidBody, ids};
 use pe_world::default_body::{self, Conflict, Made, Said};
 use pe_world::edit::{Actor, AssetTarget, Op, Precondition, Row, Target, Transaction};
 use pe_world::{BlobRef, WorldSnapshot};
 
+use crate::links;
 use crate::names::Names;
 use crate::resolve::{Obj, ROp, Resolved, Script, asset_text};
 use crate::world::{WorldView, parse_version};
@@ -173,57 +174,88 @@ impl On<'_> {
     }
 }
 
-/// What a link's field takes, for its refusals and its schema: `a Texture2D: `, or empty for a link that doesn't say
-/// (world-model.md 3.6a).
-pub(crate) fn takes(f: &pe_sim::FieldDesc) -> String {
-    f.link.map_or_else(String::new, |t| format!("a {}: ", t.name()))
-}
-
-/// How a link to an object is given, and which component the object needs, if the field says.
-pub(crate) fn link_value(f: &pe_sim::FieldDesc) -> String {
-    let with = f.link.map_or_else(String::new, |t| format!(" with a {}", t.name()));
-    format!("the id (o:...) of an object{with}, the $name of one this change makes, or null")
-}
-
-/// A blob field's value (see [`set_field`]): its reference and bytes, or why not.
+/// A blob field's value (see [`set_field`]): its reference, with its bytes put in `carry`, or why not. The bytes given
+/// for a field that takes a file are the file's own: they go in as its manifest and its chunks (`pe_world::file`).
 fn blob_value(
     snap: &WorldSnapshot,
     key: &str,
     f: &pe_sim::FieldDesc,
     v: &Json,
-) -> Result<(BlobRef, std::sync::Arc<[u8]>), String> {
-    let shapes = || {
-        format!(
-            "{key} takes {}{{\"bytes\": base64}}, {{\"hash\": hex, \"len\": n}} for a blob this machine holds, or null.",
-            takes(f)
-        )
+    carry: &mut Carry,
+) -> Result<BlobRef, String> {
+    use pe_world::file::{self, MAX_FILE, Manifest};
+    let forms = || format!("{key} takes {}.", links::blob_forms(f));
+    // A drawn mesh may be a built-in one, by name.
+    if let Some(name) = v.as_str().filter(|_| f.link == Some(LinkType::Mesh)) {
+        return links::builtin(name).map(BuiltinMesh::blob).ok_or_else(forms);
+    }
+    let Some(o) = v.as_object() else { return Err(forms()) };
+    let (sim, files) = (f.kind == FieldKind::SimBlobRef, file::takes_files(f));
+    let built_in = |r: &BlobRef| f.link == Some(LinkType::Mesh) && BuiltinMesh::named(r).is_some();
+    let right = |head: &[u8]| match f.link.and_then(|t| links::wrong_kind(t, head)) {
+        Some(why) => Err(format!("{key} {why}.")),
+        None => Ok(()),
     };
-    let Some(o) = v.as_object() else { return Err(shapes()) };
     let mut keys: Vec<&str> = o.keys().map(String::as_str).collect();
     keys.sort_unstable();
     match keys.as_slice() {
         ["bytes"] => {
-            let s = o["bytes"].as_str().ok_or_else(shapes)?;
+            let s = o["bytes"].as_str().ok_or_else(forms)?;
             let bytes =
                 base64(s).ok_or_else(|| format!("{key}'s bytes aren't base64 (the standard alphabet, padded)."))?;
-            if bytes.len() > BLOB_MAX {
-                return Err(format!("A blob is at most {BLOB_MAX} bytes; this one is {}.", bytes.len()));
+            let max = if files { MAX_FILE as usize } else { BLOB_MAX };
+            if bytes.len() > max {
+                let what = if files { "file" } else { "blob" };
+                return Err(format!("A {what} is at most {max} bytes; this one is {}.", bytes.len()));
             }
-            Ok((BlobRef::of(&bytes), std::sync::Arc::from(bytes)))
+            let r = BlobRef::of(&bytes);
+            if built_in(&r) {
+                return Ok(r);
+            }
+            right(&bytes)?;
+            if !files {
+                carry.add(r, &bytes, sim);
+                return Ok(r);
+            }
+            let parts = pe_world::BlobStore::default();
+            let (r, _) = file::take_in(&mut &bytes[..], &parts).map_err(|_| forms())?;
+            let manifest = parts.get(&r).expect("just made");
+            let m = Manifest::decode(&manifest, MAX_FILE).expect("just made");
+            carry.chunks.extend(m.chunks().map(|c| parts.get(&c).expect("just made").to_vec()));
+            carry.add(r, &manifest, sim);
+            Ok(r)
         }
         ["hash", "len"] => {
-            let hash = o["hash"].as_str().and_then(hex32).ok_or_else(shapes)?;
-            let len = o["len"].as_u64().ok_or_else(shapes)?;
+            let hash = o["hash"].as_str().and_then(hex32).ok_or_else(forms)?;
+            let len = o["len"].as_u64().ok_or_else(forms)?;
             let r = BlobRef { hash, len };
-            match snap.blob(&r) {
-                Some(b) if !r.is_none() => Ok((r, b)),
-                _ => Err(format!(
+            if built_in(&r) {
+                return Ok(r);
+            }
+            let Some(bytes) = snap.blob(&r).filter(|_| !r.is_none()) else {
+                return Err(format!(
                     "This machine doesn't hold blob {} ({len} B), so no other member could fetch it; give its bytes instead.",
                     o["hash"].as_str().unwrap_or_default()
-                )),
+                ));
+            };
+            if files {
+                let m = Manifest::decode(&bytes, MAX_FILE).ok_or_else(|| {
+                    format!("{key} takes a file, and that blob isn't one; give the file's bytes instead.")
+                })?;
+                match m.chunks().next().map(|c| snap.blob(&c)) {
+                    // Its bytes aren't all here yet: another member has them, and the field draws or plays nothing if
+                    // they turn out to be of another kind.
+                    Some(None) => carry.unchecked.push(key.to_string()),
+                    Some(Some(head)) => right(&head)?,
+                    None => right(&[])?,
+                }
+            } else {
+                right(&bytes)?;
             }
+            carry.add(r, &bytes, sim);
+            Ok(r)
         }
-        _ => Err(shapes()),
+        _ => Err(forms()),
     }
 }
 
@@ -282,6 +314,19 @@ struct Carry {
     /// The chunks of the files it brings (`pe_world::file`): into this machine's store with the rest, but no row names
     /// them, so they are in neither list above and never in the entry. The other members fetch them.
     chunks: Vec<Vec<u8>>,
+    /// The fields given a file this machine hasn't got the bytes of, so nobody checked what kind it is.
+    unchecked: Vec<String>,
+    /// The links set to an object that must have a component when the change is done.
+    needs: Vec<Need>,
+}
+
+/// A link of field `key`, set by resolved op `op`, to `to`, which must have `component`.
+#[derive(Debug)]
+struct Need {
+    op: usize,
+    key: String,
+    to: Target,
+    component: pe_sim::ComponentId,
 }
 
 impl Carry {
@@ -352,18 +397,16 @@ fn set_field(
         .find(|(_, f)| f.name == field && !f.name.starts_with('_'))
         .ok_or_else(|| bad(format!("{comp} has no field {field:?}.")))?;
     // A blob field (an asset's content: a mesh, a hull, a material; api.md 5.3, W7) takes `null` for none, its
-    // default; `{"bytes": base64}`, whose bytes go into this machine's store; or `{"hash", "len"}`, a blob the store
-    // already holds, as a query shows it, so a query's output can be given back as it is. A machine names only blobs
-    // it holds, so the other members can fetch them from it (blobs.md 2).
+    // default; `{"bytes": base64}`, whose bytes go into this machine's store; `{"hash", "len"}`, a blob the store
+    // already holds, as a query shows it, so a query's output can be given back as it is; or, for a drawn mesh, the name
+    // of a built-in one. A machine names only blobs it holds, so the other members can fetch them from it (blobs.md 2).
     if matches!(f.kind, FieldKind::BlobRef | FieldKind::SimBlobRef) {
         let value = if v.is_null() {
             vec![0u8; f.kind.size() as usize * f.count as usize]
         } else if f.count != 1 {
             return Err(bad(format!("{key} is a list of blobs, which the API can't set yet; give null for none.")));
         } else {
-            let sim = f.kind == FieldKind::SimBlobRef;
-            let (r, bytes) = blob_value(snap, key, f, v).map_err(bad)?;
-            carry.add(r, &bytes, sim);
+            let r = blob_value(snap, key, f, v, carry).map_err(bad)?;
             let mut value = r.hash.to_vec();
             value.extend_from_slice(&r.len.to_le_bytes());
             value
@@ -381,6 +424,10 @@ fn set_field(
         (n, Json::Array(a)) if a.len() == n as usize => a.iter().collect(),
         (n, _) => return Err(bad(format!("{key} takes a list of {n} values."))),
     };
+    if f.link == Some(LinkType::Material) {
+        let to = items.iter().filter_map(|v| on.link(v.as_str()?)?.ok());
+        carry.needs.extend(to.map(|to| Need { op: i, key: key.to_string(), to, component: ids::MATERIAL }));
+    }
     // A row's bytes can't say "the object this change makes", so a field that names one is set link by link, all of its
     // links alike: none of them is then written twice.
     if f.kind == FieldKind::ObjectRef && items.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with('$'))) {
@@ -391,7 +438,7 @@ fn set_field(
                 let to = match v {
                     Json::Null => Target::Root,
                     v => (v.as_str().and_then(|s| on.link(s)))
-                        .ok_or_else(|| bad(format!("{key} takes {}.", link_value(f))))?
+                        .ok_or_else(|| bad(format!("{key} takes {}.", links::object_forms(f))))?
                         .map_err(|(code, why)| {
                             let mut f = bad(format!("{key}: {why}"));
                             if let Unmapped::Refused(r) = &mut f {
@@ -410,7 +457,7 @@ fn set_field(
             Ok(b) => bytes.extend(b),
             Err("not yet") => return Err(not_yet(i, &format!("setting {key} (a blob or position field)"))),
             Err(_) if f.kind == FieldKind::ObjectRef => {
-                return Err(bad(format!("{key} takes {}.", link_value(f))));
+                return Err(bad(format!("{key} takes {}.", links::object_forms(f))));
             }
             Err(want) => return Err(bad(format!("{key} takes {want}."))),
         }
@@ -704,26 +751,29 @@ fn whole_row(
             }
         }
     }
-    let put = |mut bytes: Vec<u8>| {
+    let put = |mut bytes: Vec<u8>| -> Vec<u8> {
         for (at, value) in &writes {
             bytes[*at..*at + value.len()].copy_from_slice(value);
         }
         bytes
     };
-    let mut bytes = put(vec![0u8; desc.size()]);
-    // A Body or Shape given in part is filled from the defaults (api.md 5.3), not from zeros: a body of its kind's
-    // (a dynamic one falls, rolls and can be grabbed; a static one can't be grabbed), a shape of the templates'
-    // density.
-    if desc.id() == ids::BODY && bytes.len() == std::mem::size_of::<Body>() {
-        // A body given without a kind is dynamic: physics is on by default.
-        let kind = match fields.contains_key("kind") {
-            true => u32::from_le_bytes(bytes[..4].try_into().expect("a Body starts with its kind")),
-            false => pe_world::components::body_kind::DYNAMIC,
-        };
-        bytes = put(bytemuck::bytes_of(&Body::default_of(kind)).to_vec());
-    } else if desc.id() == ids::SHAPE && bytes.len() == std::mem::size_of::<Shape>() {
-        bytes = put(bytemuck::bytes_of(&Shape { density: Shape::DEFAULT_DENSITY, ..Shape::default() }).to_vec());
-    }
+    let given = |f: &str| fields.contains_key(f);
+    // One of an object's components given in part is filled from its defaults (api.md 5.3), not from zeros, which switch
+    // it off: a body from its kind's (a dynamic one, the kind if none is given, falls, rolls and can be grabbed; a static
+    // one can't be grabbed).
+    let start = match desc.id() {
+        ids::RIGID_BODY if given("kind") => {
+            let kind = put(vec![0u8; desc.size()]);
+            let kind = u32::from_le_bytes(kind[..4].try_into().expect("a Body starts with its kind"));
+            bytemuck::bytes_of(&RigidBody::default_of(kind)).to_vec()
+        }
+        // A density given for a collider is its own.
+        ids::COLLIDER if given("density") && !given("own_density") => {
+            bytemuck::bytes_of(&Collider { own_density: 1, ..Collider::default() }).to_vec()
+        }
+        c => pe_world::components::default_row(c, given).unwrap_or_else(|| vec![0u8; desc.size()]),
+    };
+    let bytes = put(start);
     Ok((Row { component: desc.id(), instance: 0, bytes }, links))
 }
 
@@ -738,16 +788,23 @@ struct MadeObj {
     said: Said,
 }
 
-/// The kind of a Shape or Body row: its first field.
-fn kind_of(row: &Row) -> Option<u32> {
-    row.bytes.get(..4).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")))
+/// The kind of shape a Collider row makes solid; `None` for one that is switched off, which counts as no collider.
+fn solid_kind(row: &Row) -> Option<u32> {
+    let c: Collider = bytemuck::try_pod_read_unaligned(&row.bytes).ok()?;
+    (c.active != 0).then_some(c.kind)
+}
+
+/// `o`'s body, if it has one that is switched on.
+pub(crate) fn body_on(snap: &WorldSnapshot, o: pe_core::ObjectId) -> Option<RigidBody> {
+    bytemuck::try_pod_read_unaligned::<RigidBody>(snap.raw_row(o, ids::RIGID_BODY)?).ok().filter(|b| b.active != 0)
 }
 
 /// The default bodies of the objects `made` (`pe_world::default_body::bodies`), by `new` index, or the refusal of
 /// an object turned off under a body.
-fn default_bodies(snap: &WorldSnapshot, made: &[MadeObj]) -> Result<Vec<(u32, Body)>, Unmapped> {
+fn default_bodies(snap: &WorldSnapshot, made: &[MadeObj]) -> Result<Vec<(u32, RigidBody)>, Unmapped> {
     let index: std::collections::HashMap<u32, usize> = made.iter().enumerate().map(|(i, m)| (m.new, i)).collect();
-    let has_body = |o: pe_core::ObjectId| snap.components_on(o).contains(&ids::BODY);
+    // One that is switched off counts as absent.
+    let has_body = |o: pe_core::ObjectId| body_on(snap, o).is_some();
     let input: Vec<Made> = made
         .iter()
         .map(|m| {
@@ -810,9 +867,9 @@ pub const INLINE_MAX: usize = 8 * 1024;
 pub const CARRIED_MAX: usize = 768 * 1024;
 
 /// (Q6) Whether one insert of content whose rows reference `blobs` (each once, with whether a simulation field holds
-/// it) fits one change, by the insert's own rules below: every blob travels in the entry
-/// (`pe_world::inline::is_carried`), and its names' bytes and its carried bytes are within [`INLINE_MAX`] and
-/// [`CARRIED_MAX`]. Why not, if not. A caller that knows only the references (a browse list, which says whether a
+/// it) fits one change, by the insert's own rules below: every simulation blob travels in the entry
+/// (`pe_world::inline::is_carried`), its names' bytes and its carried bytes are within [`INLINE_MAX`] and
+/// [`CARRIED_MAX`], and any other blob is one the other members can fetch ([`BLOB_MAX`]). Why not, if not. A caller that knows only the references (a browse list, which says whether a
 /// root's copy can be placed) judges by this without the bytes.
 pub fn insert_fits(blobs: &[(BlobRef, bool)]) -> Result<(), String> {
     let (mut names, mut carried) = (0u64, 0u64);
@@ -821,7 +878,10 @@ pub fn insert_fits(blobs: &[(BlobRef, bool)]) -> Result<(), String> {
             continue;
         }
         if !pe_world::inline::is_carried(b, *sim) {
-            return Err("a blob too large to travel in an edit".into());
+            if *sim || b.len > BLOB_MAX as u64 {
+                return Err("a mesh or a file too large for one change".into());
+            }
+            continue;
         }
         if b.len > pe_world::inline::MAX_INLINE_BLOB as u64 {
             carried += b.len;
@@ -928,6 +988,8 @@ pub struct WorldEdit {
     pub undo: bool,
     /// The fields an `add` with `replace: true` changes on a component the object had, old -> new (api.md 5.3).
     pub replaced: Vec<FieldDiff>,
+    /// What its author probably didn't mean, in sentences (`crate::notes`): the outcome's `notes`.
+    pub notes: Vec<String>,
 }
 
 /// Why a resolved change has no pe-world payload: the change is refused, or the call can't serve it yet.
@@ -1091,6 +1153,8 @@ pub fn to_world_built(
     let mut copied: std::collections::HashMap<u32, pe_core::ObjectId> = Default::default();
     // The objects this change makes (or copies), for the physics default.
     let mut made: Vec<MadeObj> = vec![];
+    // The objects a `create` or an `add` gives a Collider.
+    let mut solid: Vec<Target> = vec![];
     let has_row = |rows_now: &RowsNow, copied: &std::collections::HashMap<u32, pe_core::ObjectId>, t, c| {
         if let Some(k) = tkey(t)
             && let Some(b) = rows_now.get(&(k, c))
@@ -1134,7 +1198,12 @@ pub fn to_world_built(
         ops.push(match op {
             ROp::Delete { target: t } => Op::Delete { id: target(*t) },
             ROp::Reparent { target: t, parent, index, keep_world } => {
-                Op::Reparent { id: target(*t), parent: target(*parent), index: *index, keep_world: *keep_world }
+                if let Obj::Existing(o) = t {
+                    ops.extend(crate::notes::keep_density(snap, (*o).into(), target(*parent)));
+                }
+                let (id, parent) = (target(*t), target(*parent));
+                ops.push(Op::Reparent { id, parent, index: *index, keep_world: *keep_world });
+                continue;
             }
             ROp::Copy { source, new, parent, size } => {
                 if let Some(p) = place_under(target(*parent)) {
@@ -1143,7 +1212,7 @@ pub fn to_world_built(
                 if let Obj::Existing(o) = source {
                     copied.insert(*new, (*o).into());
                 }
-                let body = matches!(source, Obj::Existing(o) if snap.components_on((*o).into()).contains(&ids::BODY));
+                let body = matches!(source, Obj::Existing(o) if snap.components_on((*o).into()).contains(&ids::RIGID_BODY));
                 let said = if body { Said::Given } else { Said::Kept };
                 let name = format!("copy ${new}");
                 made.push(MadeObj { new: *new, parent: target(*parent), name, op: prev, shape: None, said });
@@ -1197,7 +1266,7 @@ pub fn to_world_built(
                         Some(f) => {
                             components.insert(c.clone(), f.clone());
                         }
-                        None if on.desc(snap, c).is_ok_and(|d| d.id() == ids::BODY) => off = true,
+                        None if on.desc(snap, c).is_ok_and(|d| d.id() == ids::RIGID_BODY) => off = true,
                         None => {
                             return Err(refused_at(
                                 prev,
@@ -1253,8 +1322,11 @@ pub fn to_world_built(
                         for r in &rows {
                             rows_now.insert(((true, u128::from(*new)), r.component), true);
                         }
-                        let shape = rows.iter().find(|r| r.component == ids::SHAPE).and_then(kind_of);
-                        let said = match (rows.iter().any(|r| r.component == ids::BODY), off) {
+                        let shape = rows.iter().find(|r| r.component == ids::COLLIDER).and_then(solid_kind);
+                        if shape.is_some() {
+                            solid.push(me);
+                        }
+                        let said = match (rows.iter().any(|r| r.component == ids::RIGID_BODY), off) {
                             (true, _) => Said::Given,
                             (false, true) => Said::Off,
                             (false, false) => Said::Unsaid,
@@ -1270,7 +1342,7 @@ pub fn to_world_built(
                         // given are field writes on the copy.
                         copied.insert(*new, (*tpl).into());
                         // A template's copy keeps the template's rows (@world-model).
-                        let body = snap.components_on((*tpl).into()).contains(&ids::BODY);
+                        let body = snap.components_on((*tpl).into()).contains(&ids::RIGID_BODY);
                         let said = if body { Said::Given } else { Said::Kept };
                         let (name, op) = (name.clone(), prev);
                         made.push(MadeObj { new: *new, parent: target(*parent), name, op, shape: None, said });
@@ -1364,9 +1436,10 @@ pub fn to_world_built(
                                 name_ok(prev, std::str::from_utf8(t).unwrap_or(""))?;
                             }
                         }
-                        for (b, sim) in pe_world::inline::row_blobs(desc, &bytes).unwrap_or_default() {
-                            // The empty blob, like none, is on every machine and travels with nothing.
-                            if b.is_none() || b.len == 0 {
+                        for pe_world::inline::Named { r: b, sim, file } in pe_world::inline::named(desc, &bytes) {
+                            // The empty blob, like none, is on every machine and travels with nothing; so is a
+                            // built-in mesh.
+                            if b.len == 0 || BuiltinMesh::named(&b).is_some() {
                                 continue;
                             }
                             if carry.refs.contains(&b) {
@@ -1382,7 +1455,7 @@ pub fn to_world_built(
                             };
                             // A file's manifest may be longer than an entry takes: it stays in the store, as its
                             // chunks do, and the other members fetch them (blobs.md 2a).
-                            if pe_world::file::holds_file(*c) {
+                            if file {
                                 let file = pe_world::file::Manifest::decode(data, pe_world::file::MAX_FILE);
                                 for r in file.iter().flat_map(|m| m.chunks()) {
                                     // Content made on this machine may leave them out: they are in the store already.
@@ -1398,10 +1471,17 @@ pub fn to_world_built(
                                         }
                                     }
                                 }
-                            } else if !pe_world::inline::is_carried(&b, sim) {
-                                return Err(not_yet(i, "inserting content with a blob too large to travel in an edit"));
                             }
+                            // A drawn mesh stays in the store too, however large. Physics needs a collision mesh on
+                            // every machine when the edit applies, so that one must fit the entry.
                             if !pe_world::inline::is_carried(&b, sim) {
+                                if sim || b.len > BLOB_MAX as u64 {
+                                    return Err(refused_at(
+                                        prev,
+                                        RefusalCode::TooLarge,
+                                        "This object has a mesh too large for one change.".into(),
+                                    ));
+                                }
                                 carry.add(b, data, sim);
                                 continue;
                             }
@@ -1413,9 +1493,21 @@ pub fn to_world_built(
                             carry.add(b, data, sim);
                         }
                         rows_now.insert(((true, u128::from(at)), *c), true);
+                        let bytes = pe_world::content::Content::unlinked(*c, &bytes);
                         rows.push(Row { component: *c, instance: 0, bytes });
                     }
                     ops.push(Op::Create { new: at, parent: p, index: None, rows });
+                }
+                // Its links to its own objects: content keeps their places, and a row can't.
+                for k in 0..content.items.len() as u32 {
+                    ops.extend(content.links_of(k).into_iter().map(|(component, field, element, to)| Op::SetLink {
+                        id: Target::New(new + k),
+                        component,
+                        instance: 0,
+                        field,
+                        element,
+                        to: Target::New(new + to),
+                    }));
                 }
                 let caps = [
                     (
@@ -1498,14 +1590,17 @@ pub fn to_world_built(
                     return Err(Unmapped::Refused(already_has(&view, prev, &hit, component, c)));
                 }
                 let (row, links) = whole_row(snap, &on, i, target(*t), component, fields, &mut carry)?;
-                // A Shape or Body added to an object made in this change counts for the physics default as if the
+                if c == ids::COLLIDER && solid_kind(&row).is_some() {
+                    solid.push(target(*t));
+                }
+                // A Collider or Body added to an object made in this change counts for the physics default as if the
                 // create had given it (api.md 5.3).
                 if let Obj::New(k) = t
                     && let Some(m) = made.iter_mut().find(|m| m.new == *k)
                 {
-                    if c == ids::SHAPE {
-                        m.shape = kind_of(&row);
-                    } else if c == ids::BODY {
+                    if c == ids::COLLIDER {
+                        m.shape = solid_kind(&row);
+                    } else if c == ids::RIGID_BODY {
                         m.said = Said::Given;
                     }
                 }
@@ -1707,14 +1802,40 @@ pub fn to_world_built(
             _ => None,
         });
         if let Some(rows) = create {
-            rows.push(Row { component: ids::BODY, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() });
+            rows.push(Row { component: ids::RIGID_BODY, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() });
         }
     }
+    let has = |t: Target, c: pe_sim::ComponentId| has_row(&rows_now, &copied, t, c);
+    let name = |t: Target| match t {
+        Target::Existing(o) => snap.name(o).map_or_else(|| "An object".into(), |n| format!("{n:?}")),
+        Target::New(k) => {
+            made.iter().find(|m| m.new == k).map_or_else(|| "A new object".into(), |m| format!("{:?}", m.name))
+        }
+        Target::Root => "The world".into(),
+    };
+    if let Some(n) = carry.needs.iter().find(|n| !has(n.to, n.component)) {
+        let what = snap.component_desc(n.component).map_or("component", |d| d.name());
+        let mut f = refusal(RefusalCode::Invalid, format!("{} names {}, which has no {what}.", n.key, name(n.to)));
+        f.op = Some(r.op_of.get(n.op).copied().unwrap_or(n.op as u32));
+        f.field = Some(n.key.clone());
+        f.next = Some(format!("Add a {what} to it, or name an object that has one."));
+        return Err(Unmapped::Refused(f));
+    }
+    let from = |t: Target| match t {
+        Target::Existing(o) => Some(o),
+        Target::New(k) => copied.get(&k).copied(),
+        Target::Root => None,
+    };
+    let after = crate::notes::After { snap, ops: &ops, has: &has, from: &from, name: &name };
+    let mut notes = after.notes(&solid);
+    notes.extend(carry.unchecked.iter().map(|key| {
+        format!("This machine doesn't have the bytes of the file given for {key} yet, so its type wasn't checked.")
+    }));
     let inline = inline_with(&carry.bytes, &carry.sim);
     let Carry { refs, bytes: mut blobs, chunks, .. } = carry;
     blobs.extend(chunks);
     let tx = Transaction { inline, actor, label: Some(r.label.clone()), preconditions, ops, blobs: refs };
-    Ok(WorldEdit { tx, blobs, op_of, undo: false, replaced })
+    Ok(WorldEdit { tx, blobs, op_of, undo: false, replaced, notes })
 }
 
 #[cfg(test)]
@@ -1725,7 +1846,7 @@ mod tests {
     use pe_core::{EntryRef, Frame, Hash, MemberKey, Offset, Pos};
     use pe_seams::world_api::Transaction as ApiTx;
     use pe_sim::Transform;
-    use pe_world::components::{Body, Light, Name, body_kind, light_kind};
+    use pe_world::components::{Light, Name, body_kind, light_kind};
     use pe_world::{BlobStore, World};
     use serde_json::json;
     use std::sync::Arc;
@@ -1762,7 +1883,8 @@ mod tests {
             w.insert(id(n), t).unwrap();
             w.insert(id(n), Name { text }).unwrap();
         }
-        w.insert(id(30), Body { kind: body_kind::DYNAMIC, friction: 0.5, grabbable: 1, ..Default::default() }).unwrap();
+        w.insert(id(30), RigidBody { kind: body_kind::DYNAMIC, friction: 0.5, grabbable: 1, ..Default::default() })
+            .unwrap();
         more(&mut w);
         w.set_frame(Frame(9));
         let s = w.snapshot(Frame(9));
@@ -2002,18 +2124,18 @@ mod tests {
     fn colours_are_written_and_read_as_colours() {
         use crate::ports::Snapshot as _;
         use pe_sdk::color::srgb8_to_linear;
-        use pe_world::components::Appearance;
+        use pe_world::components::Standard;
         let red = [srgb8_to_linear(0xd2), srgb8_to_linear(0x2b), srgb8_to_linear(0x2b), 1.0];
         let (s, v) = world_with(|w| {
-            w.insert(id(30), Appearance { base: red, emissive: [4.0, 0.0, 0.0], ..Default::default() }).unwrap();
+            w.insert(id(30), Standard { color: red, emissive: [4.0, 0.0, 0.0], ..Default::default() }).unwrap();
         });
-        // Read: base is exactly #d22b2b; an over-1 emissive has no hex, so it reads as linear.
-        let f = v.fields(id(30).into(), "Appearance", &ObjRef("parent".into())).unwrap();
-        assert_eq!((f["base"].clone(), f["emissive"].clone()), (json!("#d22b2b"), json!({"linear": [4.0, 0.0, 0.0]})));
+        // Read: color is exactly #d22b2b; an over-1 emissive has no hex, so it reads as linear.
+        let f = v.fields(id(30).into(), "Standard", &ObjRef("parent".into())).unwrap();
+        assert_eq!((f["color"].clone(), f["emissive"].clone()), (json!("#d22b2b"), json!({"linear": [4.0, 0.0, 0.0]})));
         // Write: hex and srgb through the table; linear exact.
         let r = resolved(
             &v,
-            json!([{"op": "set", "id": "/Table/Ball", "fields": {"Appearance.base": "#2b5bd280", "Appearance.emissive": {"linear": [0.5, 0, 0]}}}]),
+            json!([{"op": "set", "id": "/Table/Ball", "fields": {"Standard.color": "#2b5bd280", "Standard.emissive": {"linear": [0.5, 0, 0]}}}]),
         );
         let w = to_world(&r, Actor::Person, &s, None).map_err(|e| format!("{e:?}")).unwrap().tx;
         let want = |c: &[f32]| -> Vec<u8> { c.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -2025,13 +2147,11 @@ mod tests {
         let blue = [srgb8_to_linear(0x2b), srgb8_to_linear(0x5b), srgb8_to_linear(0xd2), 128.0 / 255.0];
         assert_eq!(values, vec![want(&blue), want(&[0.5, 0.0, 0.0])]);
         // A bare list says no colour space: refused on its field, naming the forms.
-        let r = resolved(
-            &v,
-            json!([{"op": "set", "id": "/Table/Ball", "field": "Appearance.base", "value": [1, 0, 0, 1]}]),
-        );
+        let r =
+            resolved(&v, json!([{"op": "set", "id": "/Table/Ball", "field": "Standard.color", "value": [1, 0, 0, 1]}]));
         match to_world(&r, Actor::Person, &s, None) {
             Err(Unmapped::Refused(f)) => {
-                assert_eq!((f.code, f.field.as_deref()), (RefusalCode::Invalid, Some("Appearance.base")));
+                assert_eq!((f.code, f.field.as_deref()), (RefusalCode::Invalid, Some("Standard.color")));
                 assert!(f.message.contains("#rrggbb") && f.message.contains("bare list"), "{}", f.message);
             }
             other => panic!("{other:?}"),
@@ -2063,7 +2183,8 @@ mod tests {
             w.create(id(n), parent.map(id), ALICE, ver(n as u8, 0)).unwrap();
             w.insert(id(n), Name { text }).unwrap();
         }
-        w.insert(id(2), Body { kind: body_kind::DYNAMIC, friction: 0.5, grabbable: 1, ..Default::default() }).unwrap();
+        w.insert(id(2), RigidBody { kind: body_kind::DYNAMIC, friction: 0.5, grabbable: 1, ..Default::default() })
+            .unwrap();
         let s2 = w.snapshot(Frame(1));
         let v2 = WorldView::new(s2.clone(), None);
         let r = resolved(
@@ -2122,7 +2243,7 @@ mod tests {
                 ..Default::default()
             };
             w.insert(id(20), light).unwrap();
-            w.insert(id(20), Body { kind: body_kind::STATIC, friction: 0.25, ..Default::default() }).unwrap();
+            w.insert(id(20), RigidBody { kind: body_kind::STATIC, friction: 0.25, ..Default::default() }).unwrap();
         })
     }
 
@@ -2206,7 +2327,7 @@ mod tests {
                 w.create(id(n), parent.map(id), ALICE, ver(n as u8, 0)).unwrap();
                 w.insert(id(n), Name { text }).unwrap();
             }
-            w.insert(id(2), Body { kind: body_kind::DYNAMIC, friction: 0.5, ..Default::default() }).unwrap();
+            w.insert(id(2), RigidBody { kind: body_kind::DYNAMIC, friction: 0.5, ..Default::default() }).unwrap();
         });
         let body = s.component("Body").unwrap().id();
         let add = |id: &str| json!({"op": "add", "id": id, "component": "Body", "fields": {"friction": 0.1}});
@@ -2318,14 +2439,14 @@ mod tests {
             rot: [0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2],
             ..Transform::local([0.0; 3])
         };
-        let body = Body { kind: body_kind::DYNAMIC, friction: 0.25, grabbable: 1, ..Default::default() };
+        let body = RigidBody { kind: body_kind::DYNAMIC, friction: 0.25, grabbable: 1, ..Default::default() };
         let mut b = Builder::default();
         let top = b.top(&[row(pe_sim::ComponentId::TRANSFORM, bytemuck::bytes_of(&turned))], "Crate");
         b.child(
             top,
             &[
                 row(pe_sim::ComponentId::TRANSFORM, bytemuck::bytes_of(&Transform::local([0.0, 0.5, 0.0]))),
-                row(Body::ID, bytemuck::bytes_of(&body)),
+                row(RigidBody::ID, bytemuck::bytes_of(&body)),
             ],
             "Ball",
         );
@@ -2352,7 +2473,11 @@ mod tests {
         let kept = placed.rot.iter().zip(turned.rot).all(|(a, b)| (a - b).abs() < 1e-6);
         assert!(kept, "the stored rotation is kept: {:?}", placed.rot);
         let ball_body = after.fields(ball, "Body").unwrap();
-        assert_eq!(Some(ball_body), s.decode_row_of(Body::ID, bytemuck::bytes_of(&body)), "a child's rows unchanged");
+        assert_eq!(
+            Some(ball_body),
+            s.decode_row_of(RigidBody::ID, bytemuck::bytes_of(&body)),
+            "a child's rows unchanged"
+        );
         let undo = Transaction::decode(&inverse).unwrap();
         let (o, back) = after.dry_run_state(Frame(11), &pe_world::Draft { seq: 2, ..draft }, &undo);
         assert!(matches!(o, pe_seams::Outcome::Applied { .. }), "{o:?}");
@@ -2438,7 +2563,63 @@ mod tests {
         let ops = json!([{"op": "insert", "parent": "/Shelf", "content": b.finish().to_text()}]);
         let (code, msg) = refused(ops).expect("refused");
         assert_eq!(code, RefusalCode::TooLarge);
-        assert!(msg.contains("4101 objects") && msg.contains("can't be inserted"), "{msg}");
+        assert!(msg.contains("4101 objects") && msg.contains("too many parts"), "{msg}");
+    }
+
+    /// An imported model goes in with its links, and its drawn mesh, too long for an entry, into the store: the outcome
+    /// after a dry run holds each link to the new objects.
+    #[test]
+    fn an_insert_keeps_its_links_and_brings_a_large_drawn_mesh() {
+        use pe_world::components::{Material, Renderer, Standard};
+        use pe_world::content::Builder;
+        let (s, v) = world_with(|w| {
+            w.set_member(ALICE, pe_world::perm::EDITOR);
+            let paint = w.insert(id(20), Material::default());
+            paint.unwrap();
+            w.insert(id(20), Standard::default()).unwrap();
+            for n in [10, 30] {
+                let r = Renderer { mesh: BuiltinMesh::Box.blob(), material: id(20), ..Default::default() };
+                w.insert(id(n), r).unwrap();
+            }
+        });
+        let table = s.object_content(id(10), Pos::ORIGIN, Some(ALICE)).expect("the Table's content");
+        let insert = |c: &pe_world::content::Content| {
+            let r = resolved(&v, json!([{"op": "insert", "parent": "/Shelf", "content": c.to_text()}]));
+            to_world(&r, Actor::Person, &s, None)
+        };
+        let e = insert(&table).map_err(|e| format!("{e:?}")).expect("it goes in");
+        let links = e.tx.ops.iter().filter(|o| matches!(o, Op::SetLink { id: Target::New(_), to: Target::New(_), .. }));
+        assert_eq!(links.count(), 2, "{:?}", e.tx.ops);
+        assert!(e.tx.inline.iter().all(|b| BuiltinMesh::named(&BlobRef::of(b)).is_none()), "no built-in mesh travels");
+        let draft = pe_world::Draft {
+            author: ALICE,
+            line: pe_core::LineId(Hash([7; 32])),
+            chain: pe_core::ChainId(Hash([9; 32])),
+            seq: 1,
+        };
+        let (o, after) = s.dry_run_state(Frame(10), &draft, &e.tx);
+        let pe_seams::Outcome::Applied { created, .. } = o else { panic!("{o:?}") };
+        let named = |n: &str| *created.iter().find(|o| after.name(**o).as_deref() == Some(n)).expect("made");
+        for user in ["Table", "Ball"] {
+            let row: Renderer = bytemuck::pod_read_unaligned(after.raw_row(named(user), ids::RENDERER).unwrap());
+            assert_eq!(row.material, named("Lamp"), "{user}: the copy's own material");
+        }
+        // A drawn mesh past an entry's size, as an .obj's surface is; a collision mesh past it is refused.
+        let mesh = file_of(&pe_mesh::DISPLAY_MAGIC, 2 << 20, 5);
+        let model = |c: pe_sim::ComponentId, bytes: &dyn Fn(BlobRef) -> Vec<u8>| {
+            let mut b = Builder::default();
+            let r = b.blob(&mesh);
+            b.top(&[Row { component: c, instance: 0, bytes: bytes(r) }], "Model");
+            b.finish()
+        };
+        let drawn = model(ids::RENDERER, &|mesh| bytemuck::bytes_of(&Renderer { mesh, ..Default::default() }).to_vec());
+        let e = insert(&drawn).map_err(|e| format!("{e:?}")).expect("it goes in");
+        assert!(e.tx.blobs.contains(&BlobRef::of(&mesh)) && e.blobs.contains(&mesh));
+        assert!(e.tx.inline.iter().all(|b| b.len() < 100), "only its name is in the entry");
+        assert_eq!(insert_fits(&[(BlobRef::of(&mesh), false)]), Ok(()));
+        let solid = model(ids::COLLIDER, &|mesh| bytemuck::bytes_of(&Collider { mesh, ..Default::default() }).to_vec());
+        assert!(matches!(insert(&solid), Err(Unmapped::Refused(f)) if f.code == RefusalCode::TooLarge));
+        assert!(insert_fits(&[(BlobRef::of(&mesh), true)]).is_err());
     }
 
     /// (v0.3.0; @coordinator-opus) A folder of eight songs just under 7 MiB, each with the longest manifest that
@@ -2461,7 +2642,7 @@ mod tests {
             let mut bytes = std::io::Read::chain(&start[..], std::io::Read::take(std::io::repeat(k), 1000));
             let (content, len) = pe_world::file::take_in(&mut bytes, s.blob_store()).expect("taken in");
             assert_eq!((content.len, len), (236, (6 << 20) + 1000), "the longest manifest that travels in the entry");
-            File { content, len, kind: file_kind::SOUND, _pad: 0 }
+            File { content, len, kind: file_kind::SOUND, ..Default::default() }
         };
         let folder = |n: u8| {
             let songs: Vec<File> = (0..n).map(song).collect();
@@ -2553,14 +2734,14 @@ mod tests {
         // A create carrying a query's Name (same text) and a null blob: accepted; another text is refused.
         let create = |text: &str| {
             json!([{"op": "create", "parent": "/Table", "name": "Cube", "components": {
-                "Name": {"text": text}, "Shape": {"kind": 1, "size": [0.1, 0.1, 0.1], "mesh": null}}}])
+                "Name": {"text": text}, "Collider": {"kind": 1, "size": [0.1, 0.1, 0.1], "mesh": null}}}])
         };
         let e = to_world(&resolved(&v, create("Cube")), Actor::Person, &s, None).map_err(|e| format!("{e:?}")).unwrap();
         let Op::Create { rows, .. } = &e.tx.ops[0] else { panic!("{:?}", e.tx.ops) };
         assert_eq!(rows.iter().filter(|r| r.component == name_id).count(), 1, "one Name row");
         assert_eq!(f(create("Other")), RefusalCode::Invalid);
         // Any other blob value: invalid, never an internal error.
-        let r = resolved(&v, json!([{"op": "set", "id": "/Table/Ball", "field": "Shape.mesh", "value": "b:00"}]));
+        let r = resolved(&v, json!([{"op": "set", "id": "/Table/Ball", "field": "Collider.mesh", "value": "b:00"}]));
         match to_world(&r, Actor::Person, &s, None) {
             Err(Unmapped::Refused(f)) => assert!(f.message.contains("or null"), "{}", f.message),
             Err(Unmapped::Failed(e)) if e.code == ErrorCode::Internal => panic!("still not wired: {}", e.message),
@@ -2572,7 +2753,7 @@ mod tests {
     #[test]
     fn a_bulk_duplicate_copies_each_source_count_times_step_apart() {
         let (s, v) = world_with(|w| {
-            w.insert(id(20), Body { kind: body_kind::DYNAMIC, friction: 0.5, ..Default::default() }).unwrap();
+            w.insert(id(20), RigidBody { kind: body_kind::DYNAMIC, friction: 0.5, ..Default::default() }).unwrap();
         });
         // The Lamp and the Ball (both under the Table, at its local [0, 1, 0]), two copies each, 0.5 m apart in x.
         let r = resolved(
@@ -2758,53 +2939,238 @@ mod tests {
         assert_eq!(base64("AA==").as_deref(), Some(&[0u8][..]));
     }
 
-    /// W7 (api.md 5.3, blobs.md): a simulation blob over 256 B given as bytes rides in the entry (carried); a display
-    /// blob over 256 B goes into the store but not the entry, for the other members to fetch; a blob the store holds
-    /// can be named by hash, and one it lacks can't.
+    /// `magic`, then bytes that differ from one `step` to another, `n` in all.
+    fn file_of(magic: &[u8], n: u32, step: u32) -> Vec<u8> {
+        magic.iter().copied().chain((magic.len() as u32..n).map(|i| (i * step % 241) as u8)).collect()
+    }
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+    /// W7 (api.md 5.3, blobs.md): a collision mesh over 256 B given as bytes rides in the entry (carried); a drawn one goes
+    /// into the store but not the entry, for the other members to fetch; a picture goes in as a file, its manifest and its
+    /// chunks; a blob the store holds can be named by hash, and one it lacks can't.
     #[test]
     fn a_blob_field_takes_its_bytes_or_the_hash_of_a_blob_this_machine_holds() {
-        let held: Vec<u8> = (0..700u32).map(|i| (i % 253) as u8).collect();
+        use pe_world::file::{MAX_FILE, Manifest};
+        let held = file_of(&pe_mesh::DISPLAY_MAGIC, 700, 5);
         let (s, v) = world_with(|w| {
             w.blobs().put(&held);
         });
-        let hull: Vec<u8> = (0..776u32).map(|i| (i * 3 % 251) as u8).collect();
-        let picture: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 241) as u8).collect();
+        let (hull, picture) = (file_of(&pe_mesh::HULL_MAGIC, 776, 3), file_of(PNG, 5000, 7));
         let ops = json!([
-            {"op": "add", "id": "/Table/Ball", "component": "Shape", "fields": {"mesh": {"bytes": b64(&hull)}}},
-            {"op": "add", "id": "/Table/Lamp", "component": "Appearance", "fields": {"material": {"bytes": b64(&picture)}}},
-            {"op": "add", "id": "/Shelf", "component": "Appearance",
-             "fields": {"material": {"hash": hx(&BlobRef::of(&held).hash), "len": 700}}}
+            {"op": "add", "id": "/Table/Ball", "component": "Collider", "fields": {"mesh": {"bytes": b64(&hull)}}},
+            {"op": "add", "id": "/Table/Lamp", "component": "Standard", "fields": {"color_map": {"bytes": b64(&picture)}}},
+            {"op": "add", "id": "/Shelf", "component": "Renderer",
+             "fields": {"mesh": {"hash": hx(&BlobRef::of(&held).hash), "len": 700}}}
         ]);
         let e = to_world(&resolved(&v, ops), Actor::Person, &s, None).unwrap();
-        assert_eq!(e.tx.inline, vec![hull.clone()], "only the simulation blob rides in the entry");
-        let refs: Vec<BlobRef> = [&hull, &picture, &held].iter().map(|b| BlobRef::of(b)).collect();
-        assert_eq!(e.tx.blobs, refs);
-        assert_eq!(e.blobs, vec![hull, picture, held.clone()], "every blob's bytes go into the store");
-        let mesh_at = s.component("Shape").unwrap().fields().iter().find(|f| f.name == "mesh").unwrap().offset as usize;
+        let [_, manifest, _, _] = &e.blobs[..] else { panic!("{} blobs", e.blobs.len()) };
+        assert_eq!(e.blobs, [hull.clone(), manifest.clone(), held.clone(), picture.clone()], "all go into the store");
+        assert_eq!(e.tx.inline, inline_of_all(&[&hull, manifest]), "a drawn mesh isn't in the entry");
+        let refs: Vec<BlobRef> = e.blobs[..3].iter().map(|b| BlobRef::of(b)).collect();
+        assert_eq!(e.tx.blobs, refs, "the picture's bytes are named by its manifest alone");
+        let m = Manifest::decode(manifest, MAX_FILE).expect("a file");
+        assert_eq!((m.len(), m.chunks().collect::<Vec<_>>()), (5000, vec![BlobRef::of(&picture)]));
         let Op::SetRow { row, .. } = &e.tx.ops[0] else { panic!("{:?}", e.tx.ops[0]) };
-        assert_eq!(&row.bytes[mesh_at..mesh_at + 32], &refs[0].hash);
+        let c: Collider = bytemuck::pod_read_unaligned(&row.bytes);
+        assert_eq!((c.mesh, c.active, c.size), (refs[0], 1, [0.5; 3]), "the rest from its defaults");
         // A blob this machine doesn't hold can't be named by hash.
-        let missing = json!([{"op": "add", "id": "/Shelf", "component": "Appearance",
-            "fields": {"material": {"hash": hx(&[9; 32]), "len": 10}}}]);
+        let missing = json!([{"op": "add", "id": "/Shelf", "component": "Renderer",
+            "fields": {"mesh": {"hash": hx(&[9; 32]), "len": 10}}}]);
         let f = refused_by(&s, &v, missing);
         assert_eq!(f.code, RefusalCode::Invalid);
         assert!(f.message.contains("doesn't hold blob"), "{}", f.message);
-        // Nor anything else: bytes that aren't base64, other keys, a bare string.
-        for value in [json!({"bytes": "not base64!"}), json!({"bytes": "AA==", "len": 1}), json!("AA==")] {
+        // Nor anything else: bytes that aren't base64, other keys, a bare string, another built-in mesh.
+        let bad = [json!({"bytes": "not base64!"}), json!({"bytes": "AA==", "len": 1}), json!("AA=="), json!("cone")];
+        for value in bad {
             let f = refused_by(
                 &s,
                 &v,
-                json!([{"op": "add", "id": "/Shelf", "component": "Appearance", "fields": {"material": value}}]),
+                json!([{"op": "add", "id": "/Shelf", "component": "Renderer", "fields": {"mesh": value}}]),
             );
             assert_eq!(f.code, RefusalCode::Invalid, "{value}");
         }
-        // `null` is still none.
-        let none = json!([{"op": "add", "id": "/Shelf", "component": "Appearance", "fields": {"material": null}}]);
-        assert!(to_world(&resolved(&v, none), Actor::Person, &s, None).unwrap().tx.blobs.is_empty());
+        // `null` is still none, and a built-in mesh needs no bytes, by name or as another query's hash.
+        let flat = BuiltinMesh::Flat.blob();
+        for (value, mesh) in [
+            (Json::Null, BlobRef::NONE),
+            (json!("flat"), flat),
+            (json!({"hash": hx(&flat.hash), "len": flat.len}), flat),
+        ] {
+            let ops = json!([{"op": "add", "id": "/Shelf", "component": "Renderer", "fields": {"mesh": value}}]);
+            let e = to_world(&resolved(&v, ops), Actor::Person, &s, None).unwrap();
+            let Op::SetRow { row, .. } = &e.tx.ops[0] else { panic!("{:?}", e.tx.ops[0]) };
+            let r: pe_world::components::Renderer = bytemuck::pod_read_unaligned(&row.bytes);
+            assert_eq!((r.mesh, e.tx.blobs.len(), e.blobs.len(), e.tx.inline.len()), (mesh, 0, 0, 0));
+        }
+    }
+
+    fn inline_of_all(blobs: &[&Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = blobs.iter().map(|b| b.to_vec()).collect();
+        out.sort_by_key(|b| BlobRef::of(b).hash);
+        out
+    }
+
+    /// A file of the wrong kind is refused with what it is, given by its bytes or named by its hash. One whose bytes
+    /// aren't here yet goes through, with a note.
+    #[test]
+    fn a_link_refuses_the_wrong_kind_of_file_and_says_when_it_can_t_tell() {
+        let (picture, song) = (file_of(PNG, 400, 7), file_of(b"fLaC", 400, 3));
+        let (mut held, mut away) = (BlobRef::NONE, BlobRef::NONE);
+        let (s, v) = world_with(|w| {
+            let take = |store: &BlobStore, f: &[u8]| pe_world::file::take_in(&mut &f[..], store).unwrap().0;
+            held = take(w.blobs(), &song);
+            // Only this one's manifest is here.
+            let other = BlobStore::default();
+            away = take(&other, &song[..300]);
+            w.blobs().put(&other.get(&away).unwrap());
+            w.insert(id(20), pe_world::components::Standard::default()).unwrap();
+        });
+        let named = |r: BlobRef| json!({"hash": hx(&r.hash), "len": r.len});
+        let set =
+            |field: &str, value: Json| json!([{"op": "set", "id": "/Table/Lamp", "field": field, "value": value}]);
+        for (field, value, says) in [
+            ("Standard.color_map", json!({"bytes": b64(&song)}), "takes a Texture2D, and this is a sound."),
+            ("Standard.color_map", named(held), "takes a Texture2D, and this is a sound."),
+            ("Standard.color_map", named(BlobRef::of(b"Lamp")), "takes a file, and that blob isn't one"),
+        ] {
+            let f = refused_by(&s, &v, set(field, value));
+            assert_eq!((f.code, f.field.as_deref()), (RefusalCode::Invalid, Some(field)));
+            assert!(f.message.contains(says), "{}", f.message);
+        }
+        for (component, says) in [
+            ("Renderer", "Renderer.mesh takes a Mesh, and this is a picture."),
+            ("Collider", "Collider.mesh takes a CollisionMesh, and this is a picture."),
+        ] {
+            let f = refused_by(
+                &s,
+                &v,
+                json!([{"op": "add", "id": "/Shelf", "component": component,
+                "fields": {"mesh": {"bytes": b64(&picture)}}}]),
+            );
+            assert_eq!(f.message, says);
+        }
+        let e = to_world(&resolved(&v, set("Standard.color_map", named(away))), Actor::Person, &s, None).unwrap();
+        assert!(e.notes[..].iter().any(|n| n.contains("its type wasn't checked")), "{:?}", e.notes);
+        let e = to_world(
+            &resolved(&v, set("Standard.color_map", json!({"bytes": b64(&picture)}))),
+            Actor::Person,
+            &s,
+            None,
+        );
+        assert_eq!(e.unwrap().notes, [""; 0]);
+    }
+
+    /// `Renderer.material` takes an object with a `Material`, one this change makes or gives one to as well.
+    #[test]
+    fn a_renderer_names_only_an_object_with_a_material() {
+        use pe_world::components::Material;
+        let (s, v) = world_with(|w| w.insert(id(20), Material::default()).unwrap());
+        let at = |n| json!(ObjectId::from(id(n)).to_string());
+        let paint = |to: Json| {
+            json!({"op": "add", "id": "/Shelf", "component": "Renderer",
+            "fields": {"mesh": "box", "material": to}})
+        };
+        let ok =
+            |ops: Json| to_world(&resolved(&v, ops), Actor::Person, &s, None).map(|_| ()).map_err(|e| format!("{e:?}"));
+        ok(json!([paint(at(20))])).unwrap();
+        ok(json!([paint(Json::Null)])).unwrap();
+        ok(json!([paint(at(10)), {"op": "add", "id": "/Table", "component": "Material"}])).unwrap();
+        let make = |c: Json| json!({"op": "create", "as": "$m", "parent": "/Shelf", "name": "Paint", "components": c});
+        ok(json!([paint(json!("$m")), make(json!({"Material": {}, "Standard": {}}))])).unwrap();
+        for (ops, who) in [
+            (json!([paint(at(10))]), "\"Table\""),
+            (json!([make(json!({})), paint(json!("$m"))]), "\"Paint\""),
+            (json!([{"op": "remove", "id": "/Table/Lamp", "component": "Material"}, paint(at(20))]), "\"Lamp\""),
+        ] {
+            let last = ops.as_array().unwrap().len() as u32 - 1;
+            let f = refused_by(&s, &v, ops);
+            assert_eq!(f.message, format!("Renderer.material names {who}, which has no Material."));
+            assert_eq!((f.op, f.field.as_deref()), (Some(last), Some("Renderer.material")));
+        }
+    }
+
+    /// What probably isn't meant is said and never refused.
+    #[test]
+    fn a_change_that_probably_isn_t_meant_says_so() {
+        use pe_world::components::{Renderer, Standard};
+        let (s, v) = world_with(|w| {
+            w.insert(id(20), Collider::default()).unwrap();
+            w.insert(id(20), Renderer { mesh: BuiltinMesh::Box.blob(), ..Default::default() }).unwrap();
+            w.insert(id(20), Standard { metalness: 0.0, roughness: 0.5, ..Default::default() }).unwrap();
+        });
+        let notes = |ops: Json| to_world(&resolved(&v, ops), Actor::Person, &s, None).unwrap().notes;
+        let set = |fields: Json| notes(json!([{"op": "set", "id": "/Table/Lamp", "fields": fields}]));
+        let one = |got: Vec<String>, says: &str| assert!(got.len() == 1 && got[0].contains(says), "{says}: {got:?}");
+        let none = |got: Vec<String>| assert_eq!(got, [""; 0]);
+        let map = json!({"bytes": b64(&file_of(PNG, 300, 7))});
+        one(set(json!({"Collider.size": [1, 1, 1]})), "It is still drawn at its old size");
+        one(set(json!({"Renderer.size": [1, 1, 1]})), "It is still solid at its old size");
+        none(set(json!({"Renderer.size": [1, 1, 1], "Collider.size": [1, 1, 1]})));
+        none(set(json!({"Renderer.size": [0.5, 0.5, 0.5]})));
+        one(set(json!({"Collider.density": 700})), "counts only while own_density is on");
+        none(set(json!({"Collider.density": 700, "Collider.own_density": true})));
+        one(set(json!({"Standard.metalness_map": map})), "metalness is 0, so its metalness_map changes nothing");
+        none(set(json!({"Standard.metalness_map": map, "Standard.metalness": 1})));
+        none(set(json!({"Standard.roughness_map": map})));
+        // Solid and never drawn, unless something it was made with draws it.
+        let wall = |c: Json| json!({"op": "create", "as": "$w", "parent": "/Shelf", "name": "Wall", "components": c});
+        one(notes(json!([wall(json!({"Collider": shape(1)}))])), "\"Wall\" is solid, but nothing draws it");
+        none(notes(json!([wall(json!({"Collider": shape(1), "Renderer": {}}))])));
+        none(notes(json!([wall(json!({"Collider": {"active": false}}))])));
+        none(notes(json!([wall(json!({"Collider": shape(1)})),
+            {"op": "create", "parent": "$w", "name": "Paint", "components": {"Renderer": {}}}])));
+        one(
+            notes(json!([wall(json!({"Collider": shape(1)})),
+            {"op": "add", "id": "/Shelf", "component": "Collider"}])),
+            "2 objects are solid",
+        );
+    }
+
+    /// A part that goes under another body keeps what it weighs, and its own parts too; one in its own body, one with its
+    /// own density, and a move inside the same body change nothing.
+    #[test]
+    fn a_part_moved_under_another_body_keeps_its_density() {
+        use pe_sim::Component as _;
+        let (s, v) = world_with(|w| {
+            w.insert(id(10), RigidBody { density: 700.0, ..Default::default() }).unwrap();
+            w.insert(id(40), RigidBody { density: 50.0, ..Default::default() }).unwrap();
+            for (n, parent, own) in [(50, 20, 0), (60, 20, 1), (70, 10, 0)] {
+                w.create(id(n), Some(id(parent)), ALICE, ver(n as u8, 0)).unwrap();
+                w.insert(id(n), Collider { own_density: own, ..Default::default() }).unwrap();
+            }
+            w.insert(id(20), Collider::default()).unwrap();
+        });
+        let moved = |what: u128, to: &str| {
+            let at = ObjectId::from(id(what)).to_string();
+            let ops = json!([{"op": "reparent", "id": at, "parent": to}]);
+            let e = to_world(&resolved(&v, ops), Actor::Person, &s, None).unwrap();
+            assert!(matches!(e.tx.ops.last(), Some(Op::Reparent { .. })), "{:?}", e.tx.ops);
+            let at = |f: &str| Collider::fields().iter().position(|x| x.name == f).unwrap() as u16;
+            let mut set: Vec<(u128, u16, Vec<u8>)> = e.tx.ops[..e.tx.ops.len() - 1]
+                .iter()
+                .map(|o| match o {
+                    Op::SetField { id: Target::Existing(o), component, field, value, .. }
+                        if *component == ids::COLLIDER =>
+                    {
+                        (o.to_u128(), *field, value.clone())
+                    }
+                    o => panic!("{o:?}"),
+                })
+                .collect();
+            set.sort();
+            let want = move |n| [(n, at("density"), 700f32.to_le_bytes().to_vec()), (n, at("own_density"), vec![1])];
+            (set, want)
+        };
+        let (set, want) = moved(20, "/Shelf");
+        assert_eq!(set, [want(20), want(50)].concat(), "the one with its own density keeps it anyway");
+        let (set, want) = moved(20, "/Table/Ball");
+        assert_eq!(set, [want(20), want(50)].concat(), "the Ball has a body of its own, of 300");
+        assert_eq!(moved(30, "/Shelf").0, [], "its own body moves with it");
+        assert_eq!(moved(50, "/Table").0, [], "the same body");
     }
 
     /// The Body rows of the first op, a Create, and of any SetRow on its object.
-    fn body_rows(e: &WorldEdit) -> Vec<Body> {
+    fn body_rows(e: &WorldEdit) -> Vec<RigidBody> {
         let mut out = vec![];
         for op in &e.tx.ops {
             let rows: Vec<&Row> = match op {
@@ -2814,8 +3180,8 @@ mod tests {
             };
             out.extend(
                 rows.into_iter()
-                    .filter(|r| r.component == ids::BODY)
-                    .map(|r| bytemuck::pod_read_unaligned::<Body>(&r.bytes)),
+                    .filter(|r| r.component == ids::RIGID_BODY)
+                    .map(|r| bytemuck::pod_read_unaligned::<RigidBody>(&r.bytes)),
             );
         }
         out
@@ -2826,10 +3192,10 @@ mod tests {
         to_world(&resolved(&v, ops), Actor::Person, &s, None)
     }
 
-    fn the_body(e: &WorldEdit, new: u32) -> Option<Body> {
+    fn the_body(e: &WorldEdit, new: u32) -> Option<RigidBody> {
         e.tx.ops.iter().find_map(|o| match o {
             Op::Create { new: n, rows, .. } if *n == new => {
-                rows.iter().find(|r| r.component == ids::BODY).map(|r| bytemuck::pod_read_unaligned(&r.bytes))
+                rows.iter().find(|r| r.component == ids::RIGID_BODY).map(|r| bytemuck::pod_read_unaligned(&r.bytes))
             }
             _ => None,
         })
@@ -2842,14 +3208,16 @@ mod tests {
     #[test]
     fn a_shape_made_through_the_api_is_dynamic_by_default_and_a_mesh_static() {
         use pe_world::components::shape_kind::{BOX, MESH};
-        let e =
-            mapped(json!([{"op": "create", "parent": "/Shelf", "name": "Cube", "components": {"Shape": shape(BOX)}}]))
-                .unwrap();
-        assert_eq!(body_rows(&e), [Body::DYNAMIC_DEFAULT]);
-        let e =
-            mapped(json!([{"op": "create", "parent": "/Shelf", "name": "Rock", "components": {"Shape": shape(MESH)}}]))
-                .unwrap();
-        assert_eq!(body_rows(&e), [Body::STATIC_DEFAULT]);
+        let e = mapped(
+            json!([{"op": "create", "parent": "/Shelf", "name": "Cube", "components": {"Collider": shape(BOX)}}]),
+        )
+        .unwrap();
+        assert_eq!(body_rows(&e), [RigidBody::DYNAMIC_DEFAULT]);
+        let e = mapped(
+            json!([{"op": "create", "parent": "/Shelf", "name": "Rock", "components": {"Collider": shape(MESH)}}]),
+        )
+        .unwrap();
+        assert_eq!(body_rows(&e), [RigidBody::STATIC_DEFAULT]);
         // No shape, no body: a folder, a lamp.
         let e = mapped(json!([{"op": "create", "parent": "/Shelf", "name": "Folder"}])).unwrap();
         assert!(body_rows(&e).is_empty());
@@ -2858,10 +3226,11 @@ mod tests {
     #[test]
     fn body_null_turns_physics_off_and_no_other_component_takes_null() {
         let e = mapped(json!([{"op": "create", "parent": "/Shelf", "name": "Ghost", "components": {
-            "Shape": shape(1), "Body": null}}]))
+            "Collider": shape(1), "Body": null}}]))
         .unwrap();
         assert!(body_rows(&e).is_empty());
-        let r = mapped(json!([{"op": "create", "parent": "/Shelf", "name": "Ghost", "components": {"Shape": null}}]));
+        let r =
+            mapped(json!([{"op": "create", "parent": "/Shelf", "name": "Ghost", "components": {"Collider": null}}]));
         assert!(
             matches!(r, Err(Unmapped::Refused(f)) if f.code == RefusalCode::Invalid && f.message.contains("Only Body"))
         );
@@ -2871,28 +3240,28 @@ mod tests {
     fn a_shape_under_a_body_joins_it_and_gets_none() {
         // /Table/Ball has a body.
         let e = mapped(
-            json!([{"op": "create", "parent": "/Table/Ball", "name": "Bump", "components": {"Shape": shape(1)}}]),
+            json!([{"op": "create", "parent": "/Table/Ball", "name": "Bump", "components": {"Collider": shape(1)}}]),
         )
         .unwrap();
         assert!(body_rows(&e).is_empty());
         // Under a body given in the same change.
         let e = mapped(json!([
-            {"op": "create", "as": "$a", "parent": "/Shelf", "name": "A", "components": {"Shape": shape(1), "Body": {"kind": 0}}},
-            {"op": "create", "parent": "$a", "name": "B", "components": {"Shape": shape(2)}}
+            {"op": "create", "as": "$a", "parent": "/Shelf", "name": "A", "components": {"Collider": shape(1), "Body": {"kind": 0}}},
+            {"op": "create", "parent": "$a", "name": "B", "components": {"Collider": shape(2)}}
         ]))
         .unwrap();
-        assert_eq!(body_rows(&e), [Body::STATIC_DEFAULT]);
+        assert_eq!(body_rows(&e), [RigidBody::STATIC_DEFAULT]);
     }
 
     #[test]
     fn a_model_made_in_one_change_is_one_body_on_its_topmost_object() {
         let e = mapped(json!([
             {"op": "create", "as": "$m", "parent": "/Shelf", "name": "Model"},
-            {"op": "create", "parent": "$m", "name": "Seat", "components": {"Shape": shape(1)}},
-            {"op": "create", "parent": "$m", "name": "Leg", "components": {"Shape": shape(3)}}
+            {"op": "create", "parent": "$m", "name": "Seat", "components": {"Collider": shape(1)}},
+            {"op": "create", "parent": "$m", "name": "Leg", "components": {"Collider": shape(3)}}
         ]))
         .unwrap();
-        assert_eq!(the_body(&e, 0), Some(Body::DYNAMIC_DEFAULT));
+        assert_eq!(the_body(&e, 0), Some(RigidBody::DYNAMIC_DEFAULT));
         assert_eq!((the_body(&e, 1), the_body(&e, 2)), (None, None));
     }
 
@@ -2900,8 +3269,8 @@ mod tests {
     fn a_shape_turned_off_under_a_default_body_is_refused_naming_both() {
         let r = mapped(json!([
             {"op": "create", "as": "$m", "parent": "/Shelf", "name": "Model"},
-            {"op": "create", "parent": "$m", "name": "Seat", "components": {"Shape": shape(1)}},
-            {"op": "create", "parent": "$m", "name": "Glow", "components": {"Shape": shape(2), "Body": null}}
+            {"op": "create", "parent": "$m", "name": "Seat", "components": {"Collider": shape(1)}},
+            {"op": "create", "parent": "$m", "name": "Glow", "components": {"Collider": shape(2), "Body": null}}
         ]));
         let Err(Unmapped::Refused(f)) = r else { panic!("{r:?}") };
         assert_eq!((f.code, f.op), (RefusalCode::Invalid, Some(2)));
@@ -2909,47 +3278,49 @@ mod tests {
         // Turned off on the model too: each part decides for itself.
         let e = mapped(json!([
             {"op": "create", "as": "$m", "parent": "/Shelf", "name": "Model", "components": {"Body": null}},
-            {"op": "create", "parent": "$m", "name": "Seat", "components": {"Shape": shape(1)}},
-            {"op": "create", "parent": "$m", "name": "Glow", "components": {"Shape": shape(2), "Body": null}}
+            {"op": "create", "parent": "$m", "name": "Seat", "components": {"Collider": shape(1)}},
+            {"op": "create", "parent": "$m", "name": "Glow", "components": {"Collider": shape(2), "Body": null}}
         ]))
         .unwrap();
-        assert_eq!((the_body(&e, 0), the_body(&e, 1), the_body(&e, 2)), (None, Some(Body::DYNAMIC_DEFAULT), None));
+        assert_eq!((the_body(&e, 0), the_body(&e, 1), the_body(&e, 2)), (None, Some(RigidBody::DYNAMIC_DEFAULT), None));
     }
 
     #[test]
     fn a_body_or_shape_given_in_part_is_filled_from_the_defaults() {
         let body = |fields: Json| {
-            let e = mapped(json!([{"op": "create", "parent": "/Shelf", "name": "X", "components": {"Shape": shape(1), "Body": fields}}]))
+            let e = mapped(json!([{"op": "create", "parent": "/Shelf", "name": "X", "components": {"Collider": shape(1), "Body": fields}}]))
                 .unwrap();
             body_rows(&e)
         };
-        assert_eq!(body(json!({"kind": 2})), [Body::DYNAMIC_DEFAULT]);
-        assert_eq!(body(json!({"friction": 0.25})), [Body { friction: 0.25, ..Body::DYNAMIC_DEFAULT }]);
-        assert_eq!(body(json!({"kind": 0})), [Body::STATIC_DEFAULT]);
-        let e = mapped(json!([{"op": "create", "parent": "/Shelf", "name": "X", "components": {"Shape": shape(1)}}]))
-            .unwrap();
+        assert_eq!(body(json!({"kind": 2})), [RigidBody::DYNAMIC_DEFAULT]);
+        assert_eq!(body(json!({"friction": 0.25})), [RigidBody { friction: 0.25, ..RigidBody::DYNAMIC_DEFAULT }]);
+        assert_eq!(body(json!({"kind": 0})), [RigidBody::STATIC_DEFAULT]);
+        let e =
+            mapped(json!([{"op": "create", "parent": "/Shelf", "name": "X", "components": {"Collider": shape(1)}}]))
+                .unwrap();
         let Op::Create { rows, .. } = &e.tx.ops[0] else { panic!() };
-        let s: Shape = bytemuck::pod_read_unaligned(&rows.iter().find(|r| r.component == ids::SHAPE).unwrap().bytes);
-        assert_eq!((s.kind, s.density, s.size), (1, Shape::DEFAULT_DENSITY, [0.1, 0.1, 0.1]));
+        let s: Collider =
+            bytemuck::pod_read_unaligned(&rows.iter().find(|r| r.component == ids::COLLIDER).unwrap().bytes);
+        assert_eq!((s.kind, s.own_density, s.active, s.size), (1, 0, 1, [0.1, 0.1, 0.1]));
     }
 
     #[test]
     fn a_shape_added_in_the_same_change_counts_and_one_added_later_doesn_t() {
         let e = mapped(json!([
             {"op": "create", "as": "$c", "parent": "/Shelf", "name": "Cube"},
-            {"op": "add", "id": "$c", "component": "Shape", "fields": shape(1)}
+            {"op": "add", "id": "$c", "component": "Collider", "fields": shape(1)}
         ]))
         .unwrap();
-        assert_eq!(the_body(&e, 0), Some(Body::DYNAMIC_DEFAULT));
+        assert_eq!(the_body(&e, 0), Some(RigidBody::DYNAMIC_DEFAULT));
         // A Body added in the same change is the author's: no default on top.
         let e = mapped(json!([
-            {"op": "create", "as": "$c", "parent": "/Shelf", "name": "Cube", "components": {"Shape": shape(1)}},
+            {"op": "create", "as": "$c", "parent": "/Shelf", "name": "Cube", "components": {"Collider": shape(1)}},
             {"op": "add", "id": "$c", "component": "Body", "fields": {"kind": 1}}
         ]))
         .unwrap();
-        assert_eq!(body_rows(&e), [Body { kind: 1, ..Body::DYNAMIC_DEFAULT }]);
-        // A later change's add of a Shape to an existing object adds no body.
-        let e = mapped(json!([{"op": "add", "id": "/Shelf", "component": "Shape", "fields": shape(1)}])).unwrap();
+        assert_eq!(body_rows(&e), [RigidBody { kind: 1, ..RigidBody::DYNAMIC_DEFAULT }]);
+        // A later change's add of a Collider to an existing object adds no body.
+        let e = mapped(json!([{"op": "add", "id": "/Shelf", "component": "Collider", "fields": shape(1)}])).unwrap();
         assert!(body_rows(&e).is_empty());
     }
 }

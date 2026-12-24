@@ -22,7 +22,7 @@ use pe_seams::{
     SignedEntry, SimRate,
 };
 use pe_sim::Transform;
-use pe_world::components::{Body, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::{BlobStore, GENESIS, World, perm};
 
@@ -52,18 +52,39 @@ fn genesis_in(blobs: BlobStore, mesh: bool) -> World {
     let floor = ObjectId::from_u128(1);
     w.create(floor, None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(floor, Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
-    w.insert(floor, Body { friction: 0.6, ..Body::default() }).expect("floor body");
-    w.insert(floor, Shape { kind: shape_kind::BOX, density: 500.0, size: [10.0, 0.5, 10.0], mesh, ..Shape::default() })
-        .expect("floor shape");
+    w.insert(floor, RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("floor body");
+    w.insert(
+        floor,
+        Collider {
+            kind: shape_kind::BOX,
+            density: 500.0,
+            own_density: 1,
+            size: [10.0, 0.5, 10.0],
+            mesh,
+            ..Collider::default()
+        },
+    )
+    .expect("floor shape");
     w
 }
 
 /// A transaction dropping a ball at (x, y).
 fn drop(x: f64, y: f64) -> Bytes {
     {
-        let body =
-            Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
-        let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.25, 0.0, 0.0], ..Shape::default() };
+        let body = RigidBody {
+            kind: body_kind::DYNAMIC,
+            friction: 0.6,
+            gravity_scale: 1.0,
+            may_sleep: 1,
+            ..RigidBody::STATIC_DEFAULT
+        };
+        let ball = Collider {
+            kind: shape_kind::SPHERE,
+            density: 800.0,
+            own_density: 1,
+            size: [0.25, 0.0, 0.0],
+            ..Collider::default()
+        };
         let rows = vec![row(Transform::at(pos(x, y, 0.0))), row(body), row(ball)];
         let tx = Transaction {
             inline: vec![],
@@ -417,7 +438,7 @@ mod lamp {
             let toolchain = pe_logic::build::Toolchain::current().unwrap_or_else(|e| panic!("{e}"));
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/lamp");
             let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-            pe_logic::build::build(&toolchain, &dir, &pe_logic::build::engine_sdk(), &target, true)
+            pe_logic::build::build(&toolchain, &dir, &pe_logic::build::engine_sdk(), &target)
                 .unwrap_or_else(|e| panic!("{e}"))
         })
     }
@@ -459,9 +480,18 @@ mod lamp {
         let floor = ObjectId::from_u128(1);
         w.create(floor, None, MemberKey([1; 32]), GENESIS).expect("floor");
         w.insert(floor, Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
-        w.insert(floor, Body { friction: 0.6, ..Body::default() }).expect("floor body");
-        w.insert(floor, Shape { kind: shape_kind::BOX, density: 500.0, size: [10.0, 0.5, 10.0], ..Shape::default() })
-            .expect("floor shape");
+        w.insert(floor, RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("floor body");
+        w.insert(
+            floor,
+            Collider {
+                kind: shape_kind::BOX,
+                density: 500.0,
+                own_density: 1,
+                size: [10.0, 0.5, 10.0],
+                ..Collider::default()
+            },
+        )
+        .expect("floor shape");
         let keys = keys();
         let mut b = EntryBuilder::new(&keys, 0);
         let mut components = vec![tag_desc(&v())];

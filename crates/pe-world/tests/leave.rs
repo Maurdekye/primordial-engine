@@ -5,7 +5,7 @@ use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, FieldPath, Outcome, Reason, SignedEntry};
 use pe_sim::Transform;
-use pe_world::components::{Appearance, Body, BodyState, Hand, Protection, Shape, ids, shape_kind};
+use pe_world::components::{BodyState, Collider, Hand, Protection, RigidBody, Standard, ids, shape_kind};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::preset::m1_line;
 use pe_world::{BlobStore, Footprint, Input, World, WorldError, perm};
@@ -46,8 +46,8 @@ fn fx() -> Fx {
     let hands_b = w.admit(m1_line(), kb, perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
     w.create(oid(BALL), None, kb, pe_world::GENESIS).unwrap();
     w.insert(oid(BALL), Transform::at(at(0.25, 1.2, 0.35))).unwrap();
-    w.insert(oid(BALL), Body::default()).unwrap();
-    w.insert(oid(BALL), Shape { kind: shape_kind::SPHERE, size: [0.05, 0.0, 0.0], ..Shape::default() }).unwrap();
+    w.insert(oid(BALL), RigidBody::STATIC_DEFAULT).unwrap();
+    w.insert(oid(BALL), Collider { kind: shape_kind::SPHERE, size: [0.05, 0.0, 0.0], ..Collider::default() }).unwrap();
     w.insert(oid(BALL), BodyState { linear: [1.0, 0.0, 0.0], awake: 1, ..BodyState::default() }).unwrap();
     w.insert(oid(BALL), Protection { owner: kb }).unwrap();
     Fx { a: EntryBuilder::new(&keys, 0), b: EntryBuilder::new(&keys, 1), kb, hands_a, hands_b, w }
@@ -173,7 +173,7 @@ fn the_leavers_later_entries_are_refused() {
     let mut f = fx();
     f.w.leave(f.kb, leave_entry()).unwrap();
     assert!(!applied(&input(&mut f.w, 1, &mut f.b, grab(BALL, f.hands_b[1])).0), "its hands are gone");
-    let paint = vec![Op::SetRow { id: Target::Existing(oid(BALL)), row: row(Appearance::default()) }];
+    let paint = vec![Op::SetRow { id: Target::Existing(oid(BALL)), row: row(Standard::default()) }];
     assert_eq!(reason(&edit(&mut f.w, 1, &mut f.b, paint)), Reason::NoPermission);
 }
 
@@ -248,10 +248,10 @@ fn no_edit_moves_a_hand_or_writes_its_transform() {
         },
         Op::RemoveRow { id: Target::Existing(hand), component: pe_sim::ComponentId::TRANSFORM, instance: 0, tag },
         // Nor makes it a body, which physics would then move (@chunks-reviewer's Medium).
-        Op::SetRow { id: Target::Existing(hand), row: row(Body::default()) },
+        Op::SetRow { id: Target::Existing(hand), row: row(RigidBody::STATIC_DEFAULT) },
         Op::SetRow {
             id: Target::Existing(hand),
-            row: row(Shape { kind: shape_kind::SPHERE, size: [0.05, 0.0, 0.0], ..Shape::default() }),
+            row: row(Collider { kind: shape_kind::SPHERE, size: [0.05, 0.0, 0.0], ..Collider::default() }),
         },
     ];
     for op in refusals {
@@ -264,7 +264,7 @@ fn no_edit_moves_a_hand_or_writes_its_transform() {
     f.w.create(oid(BOX), None, f.kb, pe_world::GENESIS).unwrap();
     f.w.insert(oid(BOX), Transform::at(at(0.5, 1.0, 0.0))).unwrap();
     let name =
-        edit(&mut f.w, 0, &mut f.b, vec![Op::SetRow { id: Target::Existing(hand), row: row(Appearance::default()) }]);
+        edit(&mut f.w, 0, &mut f.b, vec![Op::SetRow { id: Target::Existing(hand), row: row(Standard::default()) }]);
     assert!(applied(&name), "{name:?}");
     let under = edit(&mut f.w, 0, &mut f.a, vec![up(oid(BOX), Target::Existing(hand))]);
     assert!(applied(&under), "{under:?}");

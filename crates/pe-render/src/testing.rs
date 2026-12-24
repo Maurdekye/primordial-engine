@@ -17,12 +17,50 @@ use std::fmt::Display;
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::faces::{FaceImage, FaceSource, Has, ImageKey, ImageSource, Read, fitted};
 use crate::gpu::{AdapterChoice, GpuContext};
 use crate::scene::{RenderSettings, Renderer};
 
 static ONE_DEVICE: Mutex<()> = Mutex::new(());
+
+/// One image for every face, which a test can change, or take away.
+pub struct OneImage(Mutex<(u64, Option<Arc<FaceImage>>)>);
+
+impl OneImage {
+    pub fn new(image: FaceImage) -> OneImage {
+        OneImage(Mutex::new((1, Some(Arc::new(image)))))
+    }
+
+    pub fn set(&self, image: Option<FaceImage>) {
+        let mut now = self.0.lock().expect("no test failed holding it");
+        *now = (now.0 + 1, image.map(Arc::new));
+    }
+
+    fn now(&self) -> (u64, Option<Arc<FaceImage>>) {
+        self.0.lock().expect("no test failed holding it").clone()
+    }
+}
+
+impl ImageSource for OneImage {
+    fn image(&self, _: &ImageKey, side: u32, has: Option<Has>) -> Option<(u64, Arc<FaceImage>)> {
+        let (version, image) = self.now();
+        let image = image?;
+        let had = has.is_some_and(|h| h.version == version && h.side >= fitted(image.side(), side));
+        (!had).then_some((version, image))
+    }
+}
+
+impl FaceSource for OneImage {
+    fn face(&self, face: &pe_seams::Face) -> Option<ImageKey> {
+        self.now().1.map(|_| ImageKey::File(*face.shows.file(), Read::Colour))
+    }
+
+    fn average(&self, _: &pe_seams::Face) -> Option<[f32; 3]> {
+        self.now().1?.average()
+    }
+}
 
 thread_local! {
     /// This thread holds [`ONE_DEVICE`]: taking it again would wait on itself forever.
@@ -167,6 +205,33 @@ impl Deref for TestRenderer {
 impl DerefMut for TestRenderer {
     fn deref_mut(&mut self) -> &mut Renderer {
         &mut self.renderer
+    }
+}
+
+/// A shared object at the origin that draws nothing and isn't solid, for a test to fill in.
+pub fn view_object(id: u128) -> pe_seams::ViewObject {
+    pe_seams::ViewObject {
+        id: pe_seams::ObjectId::from_u128(id),
+        class: pe_seams::ObjectClass::World,
+        pos: pe_seams::Pos::ORIGIN,
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        linear_velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+        shape: None,
+        light: None,
+        sound: None,
+        drawn: None,
+        face: None,
+        file: None,
+        radius: 0.0,
+        hand_of: None,
+        body_of: None,
+        held_by: None,
+        grip: None,
+        fingers: None,
+        flags: pe_seams::ViewFlags::default(),
+        version: None,
     }
 }
 

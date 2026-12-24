@@ -604,7 +604,7 @@ pub trait WorldModel: Send {
     /// of any models in this process, mean equal results, and a key that differs says only that the result may have
     /// changed. With one, [`hands::sync`](crate::hands::sync) reads `physical` again, and runs its stale-body pass,
     /// only when something it depends on changed (E4). `None` (the default): every step reads and runs both.
-    fn physical_key(&self) -> Option<[u64; 5]> {
+    fn physical_key(&self) -> Option<[u64; 6]> {
         None
     }
     /// Whether `id` is one of [`physical`](WorldModel::physical)'s objects.
@@ -667,10 +667,11 @@ pub trait WorldModel: Send {
                     linear_velocity: [0.0; 3],
                     angular_velocity: [0.0; 3],
                     shape: None,
-                    appearance: None,
                     light: None,
                     sound: None,
+                    drawn: None,
                     face: None,
+                    file: None,
                     radius: crate::replica::bounding_radius(&row.shapes),
                     hand_of: None,
                     body_of: None,

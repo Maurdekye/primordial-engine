@@ -443,13 +443,15 @@ pub fn physics_fields() -> &'static pe_logic::order::Physics<pe_logic::run::Fiel
         };
         pe_logic::order::Physics {
             reads: [
-                ids::BODY,
-                ids::SHAPE,
+                ids::RIGID_BODY,
+                ids::COLLIDER,
                 ComponentId::TRANSFORM,
                 ComponentId::NODE,
                 ids::NAME,
                 // A body under a folder is never built (pe-world `templates::inert_in`; @vdw-physics).
                 ids::FOLDER,
+                // Nor one that is switched off (pe-world `switch`).
+                ids::ACTIVE,
                 ids::HAND,
                 ids::PLAYER,
             ]

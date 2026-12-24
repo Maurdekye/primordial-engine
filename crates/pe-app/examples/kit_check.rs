@@ -24,9 +24,7 @@ fn main() {
     let (tc, sdk, work) = (tc.clone(), sdk.clone(), work.clone());
     let wasm = std::thread::Builder::new()
         .stack_size(stack)
-        .spawn(move || {
-            build_archive(&tc, &pe_app::tower::archive(), &sdk, &work.join("src"), &work.join("target"), true)
-        })
+        .spawn(move || build_archive(&tc, &pe_app::tower::archive(), &sdk, &work.join("src"), &work.join("target")))
         .expect("a build thread")
         .join()
         .expect("the build thread")

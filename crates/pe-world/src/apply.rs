@@ -14,8 +14,8 @@ use pe_seams::{Class, FieldPath, Note, Outcome, Reason, ScriptTook, SignedEntry,
 use pe_sim::{ComponentId, Node, RowVersion, Transform};
 
 use crate::components::{
-    Collider, File, Folder, Light, Material, Picture, Playback, Playlist, Protection, RigidBody, SimSize, Sound,
-    Standard, ids,
+    Active, Collider, File, Folder, Hand, Light, Material, Playback, Player, Playlist, Protection, RigidBody, SimSize,
+    Sound, Standard, ids,
 };
 use crate::edit::{
     Actor, AssetTarget, MAX_NEW_OBJECTS, OWN_CHECK, Op, Precondition, Row, Target, Transaction, content_hash, row_tag,
@@ -333,12 +333,12 @@ pub const REKEY_BLOCKED_NAMED: usize = 16;
 
 /// Rows a holder feels: refused while the object is held (7.2).
 fn held_rows(c: ComponentId) -> bool {
-    [ComponentId::TRANSFORM, ids::BODY, ids::SHAPE, ids::RIGID_BODY, ids::COLLIDER].contains(&c)
+    [ComponentId::TRANSFORM, ids::RIGID_BODY, ids::COLLIDER].contains(&c)
 }
 
 /// The rules a component's whole row keeps beyond its fields' own (`invalid_field`), whoever writes it: an edit
 /// ([`World::write_row`]) or a member's published per-player value, checked on the row it patches (logic.md 7.4). A
-/// light's angles fit its kind, a sound's fields fit its kind and generator, a file, a playback, a picture, a
+/// light's angles fit its kind, a sound's fields fit its kind and generator, a file, a playback, a
 /// playlist, a collider, a body and a material keep their own rules (3.2), and a folder's reserved flags stay 0.
 pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
     if c == ids::LIGHT {
@@ -356,12 +356,12 @@ pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
     let own = match c {
         ids::FILE => read_pod::<File>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
         ids::PLAYBACK => read_pod::<Playback>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
-        ids::PICTURE => read_pod::<Picture>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
         ids::PLAYLIST => read_pod::<Playlist>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
         ids::COLLIDER => read_pod::<Collider>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
         ids::RIGID_BODY => read_pod::<RigidBody>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
         ids::MATERIAL => read_pod::<Material>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
         ids::STANDARD => read_pod::<Standard>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
+        ids::ACTIVE => read_pod::<Active>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
         _ => None,
     };
     if let Some(field) = own {
@@ -704,7 +704,7 @@ impl World {
         // that adds shapes. An edit that adds none (a delete, a colour, a move) passes even past it.
         // The limit is the world's after the edit (`shape_limit`), so one edit may raise it and add shapes together.
         // A merge's re-apply in W takes O's verdict on the cap instead ([`Caps`], `crate::putback`).
-        let (had, count, max) = (self.store.count(ids::SHAPE), work.store.count(ids::SHAPE), work.shape_limit());
+        let (had, count, max) = (self.store.count(ids::COLLIDER), work.store.count(ids::COLLIDER), work.shape_limit());
         match &self.caps {
             Caps::Judge if count > max && count > had => {
                 let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
@@ -735,7 +735,7 @@ impl World {
         let may_regroup = !cx.fp.reparented.is_empty()
             || !cx.fp.removed.is_empty()
             || !cx.fp.created.is_empty()
-            || cx.fp.rows.iter().any(|&(_, c)| c == ids::NAME || c == ids::FOLDER);
+            || cx.fp.rows.iter().any(|&(_, c)| c == ids::NAME || c == ids::FOLDER || c == ids::ACTIVE);
         let mut first = None;
         for (&held, c) in self.claims.iter().filter(|_| may_regroup) {
             if work.store.exists(held) && self.inert(held) != work.inert(held) {
@@ -749,17 +749,70 @@ impl World {
         if let Some(by) = first {
             return Err((None, Reason::Held { by }));
         }
-        // A root renamed to or from a template folder's name, or an object that gained or lost its `Folder` row: its
-        // subtree's bodies are affected (a reparent's are already, through its subtree).
+        // Something held that this edit switches off (`crate::switch`) is as if deleted (7.5): refused if anyone but the
+        // author holds it, and out of the author's own hand. Only a switch that was written, or a move below one, does that to
+        // an object that was there before. Any other edit skips this, and its read set holds no hand or player
+        // (@design-reviewer: else a put-back of a new box could bring a player back who has left).
+        let may_go_off = !cx.fp.reparented.is_empty() || cx.fp.rows.iter().any(|&(_, c)| c == ids::ACTIVE);
+        if may_go_off && (work.store.count(ids::ACTIVE) > 0 || self.store.recording()) {
+            let mut let_go = Vec::new();
+            for (&held, c) in &*self.claims {
+                if work.store.exists(held) && !self.off(held) && work.off(held) {
+                    self.note_claim(held);
+                    if c.member != src.author {
+                        return Err((None, Reason::Held { by: c.member }));
+                    }
+                    let_go.push(held);
+                }
+            }
+            if !let_go.is_empty() {
+                Arc::make_mut(&mut work.claims).retain(|o, _| !let_go.contains(o));
+            }
+            // Nor does it take a hand or a player's body with it, however far down, as a delete doesn't. There is a handful
+            // of them for each player.
+            let hands = work.store.iter::<Hand>().map(|(id, _)| (id, ids::HAND));
+            for (id, c) in hands.chain(work.store.iter::<Player>().map(|(id, _)| (id, ids::PLAYER))) {
+                if self.store.exists(id) && !self.off(id) && work.off(id) {
+                    return Err((None, invalid_field(c, u32::MAX)));
+                }
+            }
+        }
+        // Nor does an edit without the right to change what others made take anything that isn't the author's out of play,
+        // as a delete doesn't (7.8a): by a switch, a folder's row or name, or a move below either.
+        if !cx.others && may_regroup {
+            let marks = |c| [ids::NAME, ids::FOLDER, ids::ACTIVE].contains(&c);
+            let marked = cx.fp.rows.iter().filter(|&&(_, c)| marks(c)).map(|&(id, _)| id);
+            let from = cx.fp.reparented.iter().map(|&(id, _)| id).chain(marked);
+            if let Some(object) = work.others_out_of_play(self, src.author, from) {
+                return Err((None, Reason::NotYours { object, maker: work.store.node(object).creator }));
+            }
+        }
+        // A song that went off stays where it had got to, and one that came on goes on from there.
+        if may_regroup {
+            // While recording, a switch that another edit may put above what this one moved or made is looked at, though
+            // the world has none.
+            if self.store.recording() {
+                for &id in cx.fp.reparented.iter().map(|(id, _)| id).chain(&cx.fp.created) {
+                    let _ = (self.off(id), work.off(id));
+                }
+            }
+            cx.fp.rows.extend(work.settle_switched(&self.store, cx.frame).into_iter().map(|id| (id, ids::PLAYBACK)));
+        }
+        // A root renamed to or from a template folder's name, an object that gained or lost its `Folder` row, or one that
+        // was switched on or off: its subtree's bodies are affected (a reparent's are already, through its subtree).
         let mut regrouped: Vec<ObjectId> = cx
             .fp
             .rows
             .iter()
             .filter(|&&(id, c)| {
-                work.store.exists(id) && ((c == ids::NAME && work.store.parent(id).is_none()) || c == ids::FOLDER)
+                let marks = c == ids::FOLDER || c == ids::ACTIVE;
+                work.store.exists(id) && (marks || (c == ids::NAME && work.store.parent(id).is_none()))
             })
             .map(|&(id, _)| id)
-            .filter(|&id| self.marks_inert(id) != work.marks_inert(id))
+            .filter(|&id| {
+                let off = |w: &World| crate::switch::marks_off(&w.store, id);
+                self.marks_inert(id) != work.marks_inert(id) || off(self) != off(&work)
+            })
             .collect();
         regrouped.sort();
         regrouped.dedup();
@@ -1633,6 +1686,10 @@ impl World {
         // Every id first: a link to another object of the subtree points at that one's copy (3.2).
         let made = |k| ObjectId::created(cx.line, cx.author, cx.chain, cx.seq, k);
         let map: BTreeMap<ObjectId, ObjectId> = subtree.iter().copied().zip((new..end).map(made)).collect();
+        // A part copied out of its body weighs what it did there (3.2b), unless a body of the same density takes it.
+        let mut weighed = RigidBody::weighed_from_above(&self.store, src);
+        let there = parent.and_then(|p| RigidBody::density_at(&self.store, p));
+        weighed.retain(|_, d| there.map(f32::to_bits) != Some(d.to_bits()));
         for (j, &x) in subtree.iter().enumerate() {
             let k = new + j as u32;
             let id = map[&x];
@@ -1658,6 +1715,9 @@ impl World {
                     }
                     _ => row,
                 };
+                if let Some(&d) = weighed.get(&x).filter(|_| c == ids::COLLIDER) {
+                    row = Collider::weighing(&row, d);
+                }
                 let desc = registry.get(c).expect("one of its own");
                 crate::links::relink(desc, &mut row, |to| map.get(&to).copied().unwrap_or(to));
                 self.store.insert_raw(c, id, &row).map_err(|e| self.store_reason(c, e))?;
@@ -1753,8 +1813,12 @@ impl World {
                     // It goes on from the delete: the time it was gone doesn't count (3.2).
                     _ if *c == ids::PLAYBACK => match read_pod::<Playback>(bytes) {
                         Some(p) => {
-                            let inert = stored || crate::templates::inert_in(&self.store, x);
-                            let list = t.rows.iter().find(|r| r.0 == ids::PLAYLIST).and_then(|r| read_pod(&r.1));
+                            // Its own switches come back after it; what is above it has come back already.
+                            let active = t.active();
+                            let off = active.on == 0 || active.lists(ids::PLAYBACK) || self.off(x);
+                            let inert = stored || off || crate::templates::inert_in(&self.store, x);
+                            let list = t.rows.iter().find(|r| r.0 == ids::PLAYLIST && !active.lists(ids::PLAYLIST));
+                            let list = list.and_then(|r| read_pod(&r.1));
                             let run = p.over(list.as_ref()).at(t.frame.0, self.rate.hz());
                             let was = if inert { p } else { Playback { position: run, ..p } };
                             bytemuck::bytes_of(&Playback { anchor: cx.frame.0, ..was }).to_vec()
@@ -1943,6 +2007,13 @@ impl World {
         self.superseded(c)?;
         if self.is_tag(c) && self.placed_by_logic(id).is_some() {
             return Err(invalid_field(c, u32::MAX));
+        }
+        // What can't be taken away can't be switched off: hands, player bodies and the domain's settings.
+        if c == ids::ACTIVE {
+            self.not_a_hand(id)?;
+            if ids::SETTINGS.iter().chain([&ids::INVITED]).any(|&s| self.store.get_raw(s, id).is_some()) {
+                return Err(invalid_field(c, u32::MAX));
+            }
         }
         if held_rows(c)
             && let Some(claim) = self.claim_of(id)

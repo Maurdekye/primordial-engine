@@ -313,7 +313,7 @@ mod tests {
         let rec = |b: &'static [u8]| Record {
             key: LeafKey::Object(ObjectId::from_u128(5)),
             bytes: Bytes::from_static(b),
-            proof: vec![Node::Inner { prefix: Nibbles::default(), children: vec![(5, Hash([2; 32]))] }],
+            proof: vec![Node::Inner { prefix: Nibbles::default(), children: vec![(5, Hash([2; 32]))] }.into()],
         };
         let b = FaultBundle {
             build: "pe 0.0.0 x86_64".into(),

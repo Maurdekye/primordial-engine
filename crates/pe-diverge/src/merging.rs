@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use pe_seams::{ChainId, EntryRef, Frame, GovOp, Hash, HostTime, LineId, MemberKey, Membership, SignedEntry};
+use pe_seams::{ChainId, EntryRef, Frame, GovOp, GovTable, Hash, HostTime, LineId, MemberKey, Membership, SignedEntry};
 
 use crate::ladder::Diverge;
 use crate::msg::{Key, Msg};
@@ -534,17 +534,17 @@ impl Holds {
 
     /// The members of `table`, this machine's present one, that the reported entries take out, by the fold's own order and
     /// rules: a kick by someone who may not kick takes out its author. Only for whom to ask and whose reports count.
-    pub fn taken_out(&self, table: &BTreeMap<MemberKey, u32>) -> BTreeSet<MemberKey> {
+    pub fn taken_out(&self, table: &GovTable) -> BTreeSet<MemberKey> {
         let reported = self.reported_members();
         if reported.is_empty() {
             return BTreeSet::new();
         }
-        let mut fold = Membership::at(Frame(0), table.iter().map(|(k, r)| (*k, *r)));
+        let mut fold = Membership::on(Frame(0), table.clone());
         for e in reported {
             fold.insert(e);
         }
-        let left = fold.table_at(Frame(u64::MAX));
-        table.keys().filter(|k| !left.contains_key(k)).copied().collect()
+        let left = fold.gov_at(Frame(u64::MAX));
+        table.members().keys().filter(|k| !left.contains(k)).copied().collect()
     }
 }
 
@@ -776,8 +776,8 @@ mod tests {
             };
             settle(&mut h, false, false);
             assert_eq!(h.reported_members(), std::slice::from_ref(&kick));
-            assert!(h.taken_out(&BTreeMap::new()).is_empty());
-            let table = [(a, ROLE_ADMIN | 1), (b, role), (c, 1)].into();
+            assert!(h.taken_out(&GovTable::default()).is_empty());
+            let table = GovTable::of_rights(Frame(0), [(a, ROLE_ADMIN | 1), (b, role), (c, 1)]);
             assert_eq!(h.taken_out(&table), [out].into(), "role {role:#x}");
             // The reporter goes. While another present member's receipts reach it, it stands; once nobody has it, not.
             settle(&mut h, false, false);

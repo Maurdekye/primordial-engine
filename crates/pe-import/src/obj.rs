@@ -1,14 +1,18 @@
-//! A Wavefront `.obj` reader: positions and faces only, which is what a collider and a first drawing need.
+//! A Wavefront `.obj` reader: positions and faces, which the collider is made from, and what the drawn surface needs.
 //!
 //! - **Read:** `v x y z` (a fourth `w` and any vertex colours after it are ignored), `f` with any number of
-//!   corners as `i`, `i/t`, `i//n` or `i/t/n` (only `i` is used), indices 1-based or negative (relative to the
-//!   vertices read so far), and `o`/`g`, which start a new part.
-//! - **Ignored:** everything else (`vt`, `vn`, `usemtl`, `mtllib`, `s`, `l`, `p`, curves), comments and blank lines.
+//!   corners as `i`, `i/t`, `i//n` or `i/t/n`, indices 1-based or negative (relative to the vertices read so
+//!   far), and `o`/`g`, which start a new part.
+//! - **For drawing only:** `vt u v`, `vn x y z`, `usemtl` and `s` (smoothing group). None of them can have a file
+//!   refused: a number or index that is wrong counts as missing.
+//! - **Named, not opened:** `mtllib`, the files its materials are in ([`crate::mtl`]).
+//! - **Ignored:** everything else (`l`, `p`, curves), comments and blank lines.
 //! - **Polygons** are fanned from their first corner, which is right for the convex faces exporters write.
 //! - **Refused, never a panic:** a file, vertex or triangle count past [`ObjLimits`], a number that doesn't parse or
 //!   isn't finite, an index of 0 or out of range, and a file with no triangles. Each refusal names its line.
 //! - **Dropped and counted:** faces of fewer than three corners, and triangles that repeat a vertex.
 
+use std::collections::HashMap;
 use std::fmt;
 
 /// The largest coordinate read, in the file's own units: far past 10 km in millimetres, and small enough that no sum or
@@ -25,8 +29,8 @@ pub struct ObjLimits {
 
 impl Default for ObjLimits {
     fn default() -> Self {
-        // A 256 MiB file is about 8 M vertices; the collider is reduced from whatever is read, and the visual mesh
-        // (a later slice) has its own cap.
+        // A 256 MiB file is about 8 M vertices; the collider is reduced from whatever is read, and the drawn surface
+        // has its own cap (`surface::MAX_TRIANGLES`).
         ObjLimits { max_bytes: 256 << 20, max_vertices: 8_000_000, max_triangles: 16_000_000 }
     }
 }
@@ -39,6 +43,28 @@ pub struct Part {
     pub triangle_count: usize,
 }
 
+/// The most `.mtl` files kept [I]; files name one.
+pub const MAX_LIBRARIES: usize = 8;
+/// The most materials kept [I]: each becomes an object, and one change must hold them all. Triangles with a further one
+/// get the last of these.
+pub const MAX_MATERIALS: usize = 1_024;
+/// The most parts kept [I]; the triangles of further ones belong to the last.
+pub const MAX_PARTS: usize = 1 << 16;
+
+/// A texture coordinate or normal a corner doesn't have.
+pub const NONE: u32 = u32::MAX;
+
+/// Triangles in a row with one material and smoothing group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    /// In [`ObjMesh::triangles`].
+    pub triangles: std::ops::Range<usize>,
+    /// In [`ObjMesh::materials`].
+    pub material: usize,
+    /// 0 is none: its edges are sharp.
+    pub smooth: u32,
+}
+
 /// What a file held, in its own units and frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ObjMesh {
@@ -46,10 +72,60 @@ pub struct ObjMesh {
     pub triangles: Vec<[u32; 3]>,
     /// The parts that have triangles, in file order.
     pub parts: Vec<Part>,
+    /// Texture coordinates, `v` upwards; not always finite.
+    pub uvs: Vec<[f32; 2]>,
+    /// Normals as the file has them: any length, not always finite.
+    pub normals: Vec<[f32; 3]>,
+    /// Each triangle's corners in `uvs`, or [`NONE`]; not always in range. Shorter than `triangles` when the last ones
+    /// have none, and empty when none do.
+    pub uv_corners: Vec<[u32; 3]>,
+    /// The same in `normals`.
+    pub normal_corners: Vec<[u32; 3]>,
+    /// The materials' names, in the order triangles first use them; "" for triangles before any `usemtl`.
+    pub materials: Vec<String>,
+    /// It has more than [`MAX_MATERIALS`].
+    pub more_materials: bool,
+    /// The `.mtl` files it names, as it writes them, with `/` between folders; at most [`MAX_LIBRARIES`].
+    pub libraries: Vec<String>,
+    /// Where the material or the smoothing group changes: the first triangle of each run.
+    starts: Vec<(usize, usize, u32)>,
     /// Faces of fewer than three corners, dropped.
     pub short_faces: usize,
     /// Triangles that named one vertex twice, dropped.
     pub degenerate_triangles: usize,
+}
+
+impl ObjMesh {
+    /// Every triangle, in file order, in runs of one material and smoothing group.
+    pub fn runs(&self) -> impl Iterator<Item = Run> + '_ {
+        self.starts.iter().enumerate().map(|(i, &(first, material, smooth))| {
+            let end = self.starts.get(i + 1).map_or(self.triangles.len(), |next| next.0);
+            Run { triangles: first..end, material, smooth }
+        })
+    }
+}
+
+/// A number only drawing needs: NaN when it is missing or isn't one.
+fn loose(word: Option<&str>) -> f32 {
+    word.and_then(|w| w.parse().ok()).unwrap_or(f32::NAN)
+}
+
+/// An index only drawing needs, into a list with `so_far` entries: [`NONE`] when it is missing or can't be one.
+fn loose_index(word: Option<&str>, so_far: usize) -> u32 {
+    let at = match word.and_then(|w| w.parse::<i64>().ok()) {
+        Some(i) if i > 0 => i - 1,
+        Some(i) if i < 0 => so_far as i64 + i,
+        _ => return NONE,
+    };
+    u32::try_from(at).unwrap_or(NONE)
+}
+
+/// Sets a triangle's corners in a list that stays empty until a triangle has any.
+fn set_corners(list: &mut Vec<[u32; 3]>, triangle: usize, corners: [u32; 3]) {
+    if corners != [NONE; 3] {
+        list.resize(triangle, [NONE; 3]);
+        list.push(corners);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,7 +165,13 @@ pub fn parse(bytes: &[u8], limits: &ObjLimits) -> Result<ObjMesh, ObjError> {
     let mut part = Part { name: String::new(), first_triangle: 0, triangle_count: 0 };
     // Positive indices may name a vertex written later in the file (some exporters do); they are checked at the end.
     let mut highest_positive: Option<(u32, usize)> = None;
-    let mut corners: Vec<u32> = Vec::new();
+    // Each corner's vertex, texture coordinate and normal.
+    let mut corners: Vec<[u32; 3]> = Vec::new();
+    let mut known: HashMap<String, usize> = HashMap::new();
+    let mut material = String::new();
+    let mut smooth = 0;
+    // Whether the next triangle starts a run.
+    let mut changed = true;
     for (i, raw) in text.lines().enumerate() {
         let line = i + 1;
         let body = raw.split('#').next().unwrap_or("");
@@ -112,7 +194,8 @@ pub fn parse(bytes: &[u8], limits: &ObjLimits) -> Result<ObjMesh, ObjError> {
             Some("f") => {
                 corners.clear();
                 for w in words {
-                    let first = w.split('/').next().unwrap_or("");
+                    let mut parts = w.split('/');
+                    let first = parts.next().unwrap_or("");
                     let idx: i64 = first.parse().map_err(|_| ObjError::BadIndex { line })?;
                     let at = if idx > 0 {
                         let k = u32::try_from(idx - 1).map_err(|_| ObjError::BadIndex { line })?;
@@ -129,14 +212,16 @@ pub fn parse(bytes: &[u8], limits: &ObjLimits) -> Result<ObjMesh, ObjError> {
                     } else {
                         return Err(ObjError::BadIndex { line });
                     };
-                    corners.push(at);
+                    let uv = loose_index(parts.next(), m.uvs.len());
+                    corners.push([at, uv, loose_index(parts.next(), m.normals.len())]);
                 }
                 if corners.len() < 3 {
                     m.short_faces += 1;
                     continue;
                 }
                 for k in 1..corners.len() - 1 {
-                    let t = [corners[0], corners[k], corners[k + 1]];
+                    let face = [corners[0], corners[k], corners[k + 1]];
+                    let t = face.map(|c| c[0]);
                     if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
                         m.degenerate_triangles += 1;
                         continue;
@@ -144,11 +229,51 @@ pub fn parse(bytes: &[u8], limits: &ObjLimits) -> Result<ObjMesh, ObjError> {
                     if m.triangles.len() >= limits.max_triangles {
                         return Err(ObjError::TooManyTriangles { line, max: limits.max_triangles });
                     }
+                    if std::mem::take(&mut changed) {
+                        let at = known.get(&material).copied().unwrap_or_else(|| {
+                            if m.materials.len() < MAX_MATERIALS {
+                                known.insert(material.clone(), m.materials.len());
+                                m.materials.push(material.clone());
+                            } else {
+                                m.more_materials = true;
+                            }
+                            m.materials.len() - 1
+                        });
+                        if m.starts.last().is_none_or(|s| (s.1, s.2) != (at, smooth)) {
+                            m.starts.push((m.triangles.len(), at, smooth));
+                        }
+                    }
+                    set_corners(&mut m.uv_corners, m.triangles.len(), face.map(|c| c[1]));
+                    set_corners(&mut m.normal_corners, m.triangles.len(), face.map(|c| c[2]));
                     m.triangles.push(t);
                     part.triangle_count += 1;
                 }
             }
-            Some("o") | Some("g") => {
+            // Past as many as there may be vertices, the rest count as missing.
+            Some("vt") if m.uvs.len() < limits.max_vertices => {
+                let u = loose(words.next());
+                // A picture one pixel high needs no v.
+                m.uvs.push([u, words.next().map_or(0.0, |w| loose(Some(w)))]);
+            }
+            Some("vn") if m.normals.len() < limits.max_vertices => {
+                m.normals.push(std::array::from_fn(|_| loose(words.next())))
+            }
+            // One name to a line, which may hold spaces: files that list several on one line are rare.
+            Some("mtllib") if m.libraries.len() < MAX_LIBRARIES => {
+                let name = body.trim().trim_start_matches("mtllib").trim().trim_matches('"').replace('\\', "/");
+                if !name.is_empty() && !m.libraries.contains(&name) {
+                    m.libraries.push(name);
+                }
+            }
+            Some("usemtl") => {
+                material = words.collect::<Vec<_>>().join(" ");
+                changed = true;
+            }
+            Some("s") => {
+                smooth = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                changed = true;
+            }
+            Some("o") | Some("g") if m.parts.len() < MAX_PARTS => {
                 let name = words.collect::<Vec<_>>().join(" ");
                 let next = Part { name, first_triangle: m.triangles.len(), triangle_count: 0 };
                 let done = std::mem::replace(&mut part, next);
@@ -241,6 +366,51 @@ f 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
         let m = p("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\ng empty\no second part\nf 3 2 1\nf 1 3 2\n").unwrap();
         let names: Vec<_> = m.parts.iter().map(|p| (p.name.as_str(), p.first_triangle, p.triangle_count)).collect();
         assert_eq!(names, vec![("", 0, 1), ("second part", 1, 2)]);
+    }
+
+    #[test]
+    fn what_drawing_needs_is_read_and_never_refuses_a_file() {
+        let m = p(CUBE).unwrap();
+        assert_eq!((m.uvs.as_slice(), m.normals.as_slice()), (&[[0.0, 0.0]][..], &[[0.0, 0.0, 1.0]][..]));
+        assert_eq!(m.uv_corners, [[0; 3]; 2], "only the first face has texture coordinates");
+        assert_eq!(m.normal_corners, [[0; 3]; 4]);
+        assert_eq!(
+            (m.materials.as_slice(), m.libraries.as_slice()),
+            (&["m".to_string()][..], &["x.mtl".to_string()][..])
+        );
+        assert_eq!(m.runs().collect::<Vec<_>>(), [Run { triangles: 0..12, material: 0, smooth: 0 }]);
+
+        let m = p("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt x\nvt 0.5\nvn 1 nan\nf 1/-1/x 2/0/-9 3/7/1\n").unwrap();
+        assert!(m.uvs[0][0].is_nan() && m.uvs[1] == [0.5, 0.0] && m.normals[0][2].is_nan());
+        assert_eq!((m.uv_corners[0], m.normal_corners[0]), ([1, NONE, 6], [NONE, NONE, 0]));
+    }
+
+    #[test]
+    fn runs_follow_materials_and_smoothing_groups() {
+        let f = "f 1 2 3\n";
+        let m = p(&format!("v 0 0 0\nv 1 0 0\nv 0 1 0\n{f}usemtl a b\ns 2\n{f}{f}usemtl c\nusemtl a b\ns off\n{f}"))
+            .unwrap();
+        assert_eq!(m.materials, ["", "a b"], "one no triangle uses isn't kept");
+        let runs: Vec<_> = m.runs().map(|r| (r.triangles, r.material, r.smooth)).collect();
+        assert_eq!(runs, [(0..1, 0, 0), (1..3, 1, 2), (3..4, 1, 0)]);
+    }
+
+    /// A file can't have more kept than it may have vertices or materials, and what is past that never refuses it.
+    #[test]
+    fn what_drawing_needs_has_limits_too() {
+        let few = ObjLimits { max_vertices: 3, ..ObjLimits::default() };
+        let corners = "v 0 0 0\nv 1 0 0\nv 0 1 0\n";
+        let s = format!("{corners}{}{}f 1/1/1 2/9/9 3\n", "vt 0 0\n".repeat(9), "vn 0 0 1\n".repeat(9));
+        let m = parse(s.as_bytes(), &few).expect("reads");
+        assert_eq!((m.uvs.len(), m.normals.len()), (3, 3));
+
+        let many: String = (0..MAX_MATERIALS + 5).map(|k| format!("usemtl {k}\nf 1 2 3\n")).collect();
+        let m = p(&format!("{corners}{many}usemtl 0\nf 1 2 3\n")).expect("reads");
+        assert!(m.materials.len() == MAX_MATERIALS && m.more_materials);
+        let runs: Vec<_> = m.runs().collect();
+        assert_eq!(runs.len(), MAX_MATERIALS + 1, "those past the limit are one run with the last");
+        assert_eq!((runs[MAX_MATERIALS - 1].triangles.len(), runs[MAX_MATERIALS].material), (6, 0));
+        assert!(!p(&format!("{corners}usemtl a\nf 1 2 3\n")).expect("reads").more_materials);
     }
 
     #[test]

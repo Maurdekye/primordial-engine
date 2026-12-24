@@ -79,7 +79,7 @@ impl Again {
 
     /// Member 2 gets the world at `at`, as member 0 has it.
     fn base(&mut self, at: Frame) {
-        let table = Agreement::present_roles(&self.s.nodes[0]);
+        let table = Agreement::present_table(&self.s.nodes[0]);
         let mut heads = heads_below(&self.s, &[0, 1], at);
         heads.push(self.end);
         self.s.nodes[2].rebase(crate::JoinBase { frame: at, table, heads });
@@ -480,7 +480,7 @@ fn a_joiner_let_in_after_another_came_back_is_not_told_of_it() {
     assert!(own > a.admitted, "{own:?}, {:?}", a.admitted);
     a.s.nodes[2].let_in(own);
     let before = Frame(a.old[a.old.len() / 2].entry.stamp.0);
-    let table = vec![(k0, pe_seams::ROLE_ADMIN | 1), (k1, pe_seams::ROLE_ADMIN | 1)];
+    let table = GovTable::of_rights(Frame(0), [(k0, pe_seams::ROLE_ADMIN | 1), (k1, pe_seams::ROLE_ADMIN | 1)]);
     let mut heads = heads_below(&a.s, &[0], before);
     let last = a.old.iter().rfind(|e| e.entry.stamp < before).expect("one");
     heads.push(ChainHead { chain: a.end.chain, author: k1, seq: last.entry.seq, entry: last.id() });
@@ -507,7 +507,7 @@ fn a_new_game_with_a_world_from_before_its_leaving_is_told_nothing_of_itself() {
     let (k0, k1) = (a.s.keys.key(0), a.s.keys.key(1));
     a.s.every_ms[1] = 0;
     let before = Frame(a.old[a.old.len() / 2].entry.stamp.0);
-    let table = vec![(k0, pe_seams::ROLE_ADMIN | 1), (k1, pe_seams::ROLE_ADMIN | 1)];
+    let table = GovTable::of_rights(Frame(0), [(k0, pe_seams::ROLE_ADMIN | 1), (k1, pe_seams::ROLE_ADMIN | 1)]);
     let mut heads = heads_below(&a.s, &[0], before);
     let last = a.old.iter().rfind(|e| e.entry.stamp < before).expect("one");
     heads.push(ChainHead { chain: a.end.chain, author: k1, seq: last.entry.seq, entry: last.id() });
@@ -564,7 +564,10 @@ fn a_member_gone_back_to_before_a_leave_accuses_nobody() {
     let at = Frame(present(&a.s).0 - 30);
     a.base(at);
     let before = Frame(a.old[a.old.len() / 2].entry.stamp.0);
-    let table = vec![(a.s.keys.key(0), pe_seams::ROLE_ADMIN | 1), (a.s.keys.key(1), pe_seams::ROLE_ADMIN | 1)];
+    let table = GovTable::of_rights(
+        Frame(0),
+        [(a.s.keys.key(0), pe_seams::ROLE_ADMIN | 1), (a.s.keys.key(1), pe_seams::ROLE_ADMIN | 1)],
+    );
     let mut heads = heads_below(&a.s, &[0], before);
     let last = a.old.iter().rfind(|e| e.entry.stamp < before).expect("one");
     heads.push(ChainHead { chain: a.end.chain, author: a.end.author, seq: last.entry.seq, entry: last.id() });
@@ -604,7 +607,10 @@ fn a_joiner_with_a_world_from_before_a_leave_accuses_nobody() {
         let mut a = again(741 + u64::from(entry_first));
         a.join();
         let before = Frame(a.old[a.old.len() / 2].entry.stamp.0);
-        let table = vec![(a.s.keys.key(0), pe_seams::ROLE_ADMIN | 1), (a.s.keys.key(1), pe_seams::ROLE_ADMIN | 1)];
+        let table = GovTable::of_rights(
+            Frame(0),
+            [(a.s.keys.key(0), pe_seams::ROLE_ADMIN | 1), (a.s.keys.key(1), pe_seams::ROLE_ADMIN | 1)],
+        );
         let mut heads = heads_below(&a.s, &[0], before);
         let last = a.old.iter().rfind(|e| e.entry.stamp < before).expect("one");
         heads.push(ChainHead { chain: a.end.chain, author: a.end.author, seq: last.entry.seq, entry: last.id() });
@@ -636,7 +642,7 @@ fn a_player_two_admins_let_in_at_once_counts_for_everybody() {
         s.run(2_000);
         let k3 = s.keys.key(3);
         let g = Frame(present(&s).0 - 10);
-        let low = (Agreement::present_roles(&s.nodes[2]), heads_below(&s, &[0, 1, 2], g));
+        let low = (Agreement::present_table(&s.nodes[2]), heads_below(&s, &[0, 1, 2], g));
         s.slow_links = vec![(0, 1, 400, 0), (1, 0, 400, 0)];
         let _ = admit(&mut s, 0, 3, 1);
         let first = *s.submitted_at[0].last().unwrap();
@@ -666,7 +672,7 @@ fn a_player_two_admins_let_in_at_once_counts_for_everybody() {
         s.nodes[3].let_in(second);
         let base = crate::JoinBase {
             frame: j,
-            table: Agreement::present_roles(&s.nodes[0]),
+            table: Agreement::present_table(&s.nodes[0]),
             heads: heads_below(&s, &[0, 1, 2], j),
         };
         s.nodes[3].rebase(base);
@@ -691,7 +697,7 @@ fn a_player_two_admins_let_in_at_once_counts_for_everybody() {
         }
         if kicked {
             let j = Frame(present(&s).0 - 20);
-            let table = Agreement::present_roles(&s.nodes[0]);
+            let table = Agreement::present_table(&s.nodes[0]);
             let heads = heads_below(&s, &[0, 1, 2], j);
             s.nodes[3].rebase(crate::JoinBase { frame: j, table, heads });
             run_for(&mut s, 2_000);
@@ -760,7 +766,10 @@ fn a_player_names_its_admission_from_a_newer_world_too() {
 fn a_player_names_its_admission_from_a_world_of_its_earlier_game() {
     let mut a = again(771);
     let before = Frame(a.old[a.old.len() / 2].entry.stamp.0);
-    let table = vec![(a.s.keys.key(0), pe_seams::ROLE_ADMIN | 1), (a.s.keys.key(1), pe_seams::ROLE_ADMIN | 1)];
+    let table = GovTable::of_rights(
+        Frame(0),
+        [(a.s.keys.key(0), pe_seams::ROLE_ADMIN | 1), (a.s.keys.key(1), pe_seams::ROLE_ADMIN | 1)],
+    );
     let mut heads = heads_below(&a.s, &[0], before);
     let last = a.old.iter().rfind(|e| e.entry.stamp < before).expect("one");
     heads.push(ChainHead { chain: a.end.chain, author: a.end.author, seq: last.entry.seq, entry: last.id() });
@@ -813,7 +822,7 @@ fn an_old_game_that_still_runs_does_not_speak_for_the_new_one() {
     s.every_ms[1] = 0;
     run_for(&mut s, 1_500);
     let at = present(&s);
-    let e = s.builders[0].next_unsigned(Class::Protocol, at, pe_seams::Return { key: k1 }.encode());
+    let e = s.builders[0].next_unsigned(Class::Protocol, at, pe_seams::Return::of_member(k1).encode());
     let e = s.nodes[0].submit(e).expect("own Return refused");
     let returned = e.id();
     s.submitted[0].push(returned);
@@ -863,7 +872,7 @@ fn an_old_game_that_still_runs_does_not_speak_for_the_new_one() {
 /// Member `i` starts from a world half a second back, let in by the `Admit` it was told. It idles.
 fn starts(s: &mut Sim, i: usize, held: &[usize], founders: &[usize]) {
     let j = Frame(present(s).0 - 30);
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     let heads = heads_below(s, held, j);
     let mut cfg = s.base.clone();
     cfg.members = founders.iter().map(|i| s.keys.key(*i)).collect();
@@ -893,7 +902,7 @@ fn a_player_whose_admitter_is_not_folded_yet_ends_up_naming_its_admission() {
         starts(&mut s, 3, &[0], &[0]);
         run_for(&mut s, 1_000);
         let before = Frame(present(&s).0 - 5);
-        let low = (Agreement::present_roles(&s.nodes[0]), heads_below(&s, &[0, 3], before));
+        let low = (Agreement::present_table(&s.nodes[0]), heads_below(&s, &[0, 3], before));
         let _ = admit(&mut s, 0, 1, 1);
         let first = s.let_in[1].expect("let in");
         run_for(&mut s, 700);
@@ -975,7 +984,8 @@ fn announcements_taken_before_the_first_base_end_with_it() {
     let (k0, k1) = (a.s.keys.key(0), a.s.keys.key(1));
     let ranked = Agreement::donors(&a.s.nodes[2], k0, &[k0, k1], now);
     assert!(ranked.contains(&(k1, Some(new.next))), "member 1 is ranked by it: {ranked:?}");
-    let table = a.s.base.members.iter().map(|k| (*k, pe_seams::ROLE_ADMIN | 1)).collect();
+    let admins = a.s.base.members.iter().map(|k| (*k, pe_seams::ROLE_ADMIN | 1));
+    let table = GovTable::of_rights(Frame(0), admins);
     a.s.nodes[2].rebase(crate::JoinBase { frame: Frame(0), table, heads: Vec::new() });
     assert_eq!(goes_by(&a.s, 2), None, "none is left");
 }

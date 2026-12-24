@@ -572,7 +572,7 @@ fn red_without_outcomes_the_grab_s_hand_is_missed() {
 /// and three more far off to its side. Member 0 walks forward from frame 20 for a second, into the near boxes; its
 /// Move reaches the replica 12 frames late. Every replay re-steps a walking player.
 fn checked_player(red: Red) -> (ReachStats, f64) {
-    use pe_world::components::{Body, Shape, body_kind, shape_kind};
+    use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
     let keys = keys();
     let s = pe_world::preset::Session {
         seed: 5,
@@ -599,18 +599,27 @@ fn checked_player(red: Red) -> (ReachStats, f64) {
         world
             .insert(
                 id,
-                Body {
+                RigidBody {
                     kind: body_kind::DYNAMIC,
                     friction: 0.6,
                     gravity_scale: 1.0,
                     may_sleep: 1,
                     grabbable: 1,
-                    ..Body::default()
+                    ..RigidBody::STATIC_DEFAULT
                 },
             )
             .expect("its body");
         world
-            .insert(id, Shape { kind: shape_kind::BOX, density: 50.0, size: [0.15; 3], ..Shape::default() })
+            .insert(
+                id,
+                Collider {
+                    kind: shape_kind::BOX,
+                    density: 50.0,
+                    own_density: 1,
+                    size: [0.15; 3],
+                    ..Collider::default()
+                },
+            )
             .expect("its shape");
     }
     let mut a = EntryBuilder::on_line(&keys, 0, LINE);
@@ -736,7 +745,7 @@ impl pe_replica::ScriptRunner for Follower {
 /// frame 20 reaches the replica at 30: A rolls, and the script moves B with it, though nothing physical links them.
 /// Returns the stats and the ids (A, B, C).
 fn script_scene(red: Red, reads_other: bool) -> (ReachStats, [ObjectId; 3]) {
-    use pe_world::components::{Body, Shape, body_kind, shape_kind};
+    use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
     use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
     let keys = keys();
     let offset = 3.0;
@@ -749,11 +758,29 @@ fn script_scene(red: Red, reads_other: bool) -> (ReachStats, [ObjectId; 3]) {
     let who = pe_seams::MemberKey([1; 32]);
     world.create(id(1), None, who, pe_world::GENESIS).expect("floor");
     world.insert(id(1), at(0.0, -0.5)).expect("floor transform");
-    world.insert(id(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
-    let floor = Shape { kind: shape_kind::BOX, density: 500.0, size: [10.0, 0.5, 10.0], ..Shape::default() };
+    world.insert(id(1), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("floor body");
+    let floor = Collider {
+        kind: shape_kind::BOX,
+        density: 500.0,
+        own_density: 1,
+        size: [10.0, 0.5, 10.0],
+        ..Collider::default()
+    };
     world.insert(id(1), floor).expect("floor shape");
-    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
-    let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+    let body = RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        gravity_scale: 1.0,
+        may_sleep: 1,
+        ..RigidBody::STATIC_DEFAULT
+    };
+    let ball = Collider {
+        kind: shape_kind::SPHERE,
+        density: 800.0,
+        own_density: 1,
+        size: [0.1, 0.0, 0.0],
+        ..Collider::default()
+    };
     let (a, b, c) = (id(60), id(61), id(62));
     for (o, x) in [(a, 0.0), (b, offset), (c, -3.0)] {
         world.create(o, None, who, pe_world::GENESIS).expect("ball");

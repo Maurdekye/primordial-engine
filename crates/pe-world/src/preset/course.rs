@@ -13,8 +13,8 @@
 use pe_sim::Transform;
 use pe_sim::transform::quat_mul;
 
-use super::{colour, name, row};
-use crate::components::{BlobRef, Body, Shape, shape_kind};
+use super::{name, row, thing};
+use crate::components::{BlobRef, RigidBody, shape_kind};
 use crate::edit::{Op, Row, Target};
 use crate::world::BlobStore;
 
@@ -355,23 +355,12 @@ pub(super) fn ops(
     for st in stations() {
         let frame = create(ops, Target::New(course), vec![row(Transform::local(st.at)), name(blobs, used, st.name)]);
         for p in st.pieces {
-            let shape = match p.form {
-                Form::Box(h) => Shape {
-                    kind: shape_kind::BOX,
-                    density: 1.0,
-                    size: [h[0] as f32, h[1] as f32, h[2] as f32],
-                    ..Shape::default()
-                },
-                Form::Sphere(r) => {
-                    Shape { kind: shape_kind::SPHERE, density: 1.0, size: [r as f32, 0.0, 0.0], ..Shape::default() }
-                }
+            let (kind, size) = match p.form {
+                Form::Box(h) => (shape_kind::BOX, h.map(|v| v as f32)),
+                Form::Sphere(r) => (shape_kind::SPHERE, [r as f32, 0.0, 0.0]),
             };
-            let rows = vec![
-                row(Transform::local(p.at).with_rot(p.rot)),
-                colour(st.rgb),
-                row(Body::STATIC_DEFAULT),
-                row(shape),
-            ];
+            let mut rows = vec![row(Transform::local(p.at).with_rot(p.rot))];
+            rows.extend(thing(kind, size, st.rgb, RigidBody::STATIC_DEFAULT));
             create(ops, Target::New(frame), rows);
         }
     }

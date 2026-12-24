@@ -210,9 +210,9 @@ pub fn render(
             _ => Vec::new(),
         };
         let both = match &h.other {
-            None => {
-                (objects.iter()).filter(|&&o| view.components_on(o).contains(&pe_world::components::ids::BODY)).count()
-            }
+            None => (objects.iter())
+                .filter(|&&o| view.components_on(o).contains(&pe_world::components::ids::RIGID_BODY))
+                .count(),
             Some((k, n)) => {
                 let other = world.iter().find(|d| d.key == *k);
                 let theirs = other.map(|d| runs_on(d, n, d, view)).unwrap_or_default();
@@ -482,8 +482,10 @@ mod tests {
     #[test]
     fn a_new_version_counts_with_the_running_versions_ids() {
         let o = ObjectId::from_u128(7);
-        let view =
-            Fake(BTreeMap::from([(o, vec![TAG, OWN_V1, T, pe_world::components::ids::BODY])]), pe_sim::Registry::new());
+        let view = Fake(
+            BTreeMap::from([(o, vec![TAG, OWN_V1, T, pe_world::components::ids::RIGID_BODY])]),
+            pe_sim::Registry::new(),
+        );
         let (running, candidate) = (spin(OWN_V1), spin(OWN_V2));
         let p = preview_of(vec![physics_hide()], vec![]);
         let lines = render(&p, std::slice::from_ref(&running), &candidate, true, 0, &view);

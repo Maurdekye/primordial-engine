@@ -10,7 +10,7 @@ use pe_seams::{Frame, SimRate};
 use pe_sim::transform::quat_normalize;
 use pe_sim::{Component, Transform, WorldTransform};
 
-use crate::components::{Body, BodyState, Name, Shape};
+use crate::components::{Active, BodyState, Collider, Name, RigidBody};
 use crate::world::{Claim, RowsOf, World, depth};
 
 /// The world settings the physics takes (replica.md 8.1).
@@ -37,42 +37,48 @@ impl World {
         self.claims.iter().map(|(&o, &c)| (o, c))
     }
 
-    /// Every physical object, in id order: one with a `Body` and at least one shape, its own or a compound child's
-    /// (a descendant reached without passing another `Body`), that is not inert (under a template folder,
-    /// [`crate::templates`]).
+    /// Every physical object, in id order: one with a `Body` that is there and at least one `Collider` that is
+    /// ([`crate::switch`]), its own or a compound child's (a descendant reached without passing another such `Body`), that
+    /// is not inert (under a template folder, [`crate::templates`]).
     pub fn physical(&self) -> Vec<ObjectId> {
-        self.store.iter::<Body>().map(|(id, _)| id).filter(|&id| self.is_physical(id)).collect()
+        self.store.iter::<RigidBody>().map(|(id, _)| id).filter(|&id| self.is_physical(id)).collect()
     }
 
     /// Whether `id` is one of [`World::physical`]'s.
     pub fn is_physical(&self, id: ObjectId) -> bool {
-        self.store.has::<Body>(id) && self.has_shape(id) && !self.inert(id)
+        RigidBody::on(&self.store, id).is_some() && self.has_shape(id) && !self.inert(id)
     }
 
     /// A key for [`World::physical`]'s result: equal keys, from any two states of any worlds in this process, mean
     /// equal results (pe-sim's [`SimStore::column_gens`](pe_sim::SimStore::column_gens)). It covers everything
-    /// `physical` reads: which objects have a `Body` or a `Shape`, the hierarchy (`Node` rows, which also come and go
-    /// with the objects), and `Folder` and `Name` rows (a folder makes its subtree inert, by its row or as the template
-    /// folder by its name). A key that differs says
+    /// `physical` reads: the `Body`, `Collider` and `Active` rows, whose switches count, the hierarchy (`Node` rows, which
+    /// also come and go with the objects), and `Folder` and `Name` rows (a folder makes its subtree inert, by its row or as
+    /// the template folder by its name). A key that differs says
     /// only that the result may have changed. For pe-replica's stale-body pass (E4); never hashed or sent.
-    pub fn physical_key(&self) -> [u64; 5] {
+    pub fn physical_key(&self) -> [u64; 6] {
         let s = &self.store;
         [
-            s.column_gens(Body::ID).0,
-            s.column_gens(Shape::ID).0,
+            s.column_gens(RigidBody::ID).1,
+            s.column_gens(Collider::ID).1,
             s.column_gens(pe_sim::ComponentId::NODE).1,
             s.column_gens(Name::ID).1,
+            s.column_gens(Active::ID).1,
             s.column_gens(crate::components::ids::FOLDER).0,
         ]
+    }
+
+    /// `id`'s collider, if it has one and both are switched on: one that is off counts as absent.
+    pub fn solid(&self, id: ObjectId) -> Option<&Collider> {
+        crate::switch::get_on(&self.store, id)
     }
 
     fn has_shape(&self, body: ObjectId) -> bool {
         let mut stack = vec![body];
         while let Some(x) = stack.pop() {
-            if self.store.has::<Shape>(x) {
+            if self.solid(x).is_some() {
                 return true;
             }
-            stack.extend(self.store.children(x).filter(|&c| !self.store.has::<Body>(c)));
+            stack.extend(self.store.children(x).filter(|&c| RigidBody::on(&self.store, c).is_none()));
         }
         false
     }
@@ -389,6 +395,7 @@ impl World {
         for (k, p) in self.members.iter() {
             h.write(&k.0).write_u32(*p);
         }
+        h.write_len_prefixed(&crate::tree::table_record(&self.gov.rows()));
         h.write_u64(self.tombstones.len() as u64);
         for (id, t) in self.tombstones.iter() {
             h.write_u128(id.to_u128()).write_hash(&t.by.0).write_u64(t.frame.0).write_u64(t.expires.0);
