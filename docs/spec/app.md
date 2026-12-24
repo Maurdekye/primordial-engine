@@ -1063,6 +1063,8 @@ with @fable-reviewer's refinements, and):
    happened, with no wait for the idle close:
    - the member had already left, or this machine holds its signed `Leave`: "<player> left the session." Once every other member
      has left this way, its hands are no longer paced (section 3, step 2);
+   - it is out for another reason (a kick, a split, a forged claim, an undone admission): nothing about the link. The line
+     that says what happened comes by itself, once settled or within 2 s;
    - no `Leave` from it is in hand: "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect."
      pe-net dials the link again (transport.md 6.5, the redial), and "<player>'s connection is back." comes when the
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.

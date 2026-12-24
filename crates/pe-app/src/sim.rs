@@ -2288,7 +2288,7 @@ impl Sim {
     }
 
     /// A link went down (S4): the console says why, at once (app.md 4). A member still in this epoch whose `Leave` is
-    /// in hand left, as one already out of the epoch did. One with no
+    /// in hand left, and so did one already out whose leaving waits to be told. One with no
     /// `Leave` dropped: pe-net dials it again (transport.md 6.5), so it may still come back, and the console and the
     /// menu say it dropped (as [`Sim::link_quiet`] does, if it hadn't already) until it is back or
     /// [`Sim::link_lost`].
@@ -2307,14 +2307,15 @@ impl Sim {
                 return;
             }
             // (M2 F6) The fold had it out first: crate::news told its leave from agreement's `Left` already, or tells it
-            // here at once if that line still waits for its frame to settle (once either way).
-            if self.news.left_was_told(peer) {
+            // here at once if that line still waits for its frame to settle (once either way). With none waiting this says
+            // nothing: whoever was kicked, split from or removed for a forged claim, or whose admission was undone, didn't
+            // leave, though pe-net closes that link here too, and crate::news says what happened (@engine-architect).
+            if !self.news.tell_left_now(peer) {
                 self.unquiet(peer);
                 self.set_link_note(None);
                 self.refresh_lost_note();
                 return;
             }
-            self.news.left_told(peer);
             crate::leave::left(peer)
         } else if self.holds_leave_of(peer, present) {
             // It takes effect at its stamp, whoever else has it (M2 F6). Told here, so the fold's `Left` that follows
@@ -22906,9 +22907,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// (M2 F6; S1's S-leave, @shader-lang) At 3 players C leaves and no link goes down here: since F6 the fold takes C
-    /// out at once and pe-net refuses C's link itself, so no LinkDown may ever come. A and B still say C left, once
-    /// each, from the fold's `Left` once it settles (crate::news), and a LinkDown that comes later adds nothing.
+    /// (M2 F6; S1's S-leave, @shader-lang) At 3 players C leaves and no link goes down here, as where A or B never had one
+    /// to C. A and B still say C left, once each, from the fold's `Left` once it settles (crate::news), and a LinkDown that
+    /// comes later adds nothing.
     #[test]
     fn at_three_players_a_leave_is_told_once_with_no_link_going_down() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -22939,6 +22940,120 @@ pub(crate) mod tests {
         f += 1;
         tick_at(&mut trio, &clock, &hub, &[0, 1], f);
         assert_eq!(told(&mut trio[0].0), 0, "the link going down later says nothing more");
+    }
+
+    /// When a link's going down is heard of, for whoever is no member any more: before the tick in which they are out, right
+    /// after it, before the line about it is due, or long after.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Down {
+        With,
+        After,
+        Late,
+    }
+
+    /// Ticks `who` of `trio` from frame `f` until none of `watched` has `gone` as a member any more, and 480 frames on, with
+    /// `gone`'s link to each of `watched` going down at `when`: `With` needs the frames `outs` they were out at, from an
+    /// earlier run. Returns those frames, and what each of `watched` said.
+    #[allow(clippy::type_complexity)]
+    fn out_with_its_link(
+        trio: &mut [(Sim, Arc<FrameSlot>, MemberKey, Arc<std::sync::Mutex<Vec<NetEvent>>>)],
+        (clock, hub): (&Arc<dyn FrameClock>, &Hub),
+        (who, watched, gone): (&[usize], &[usize], MemberKey),
+        mut f: u64,
+        (when, outs): (Down, &[u64]),
+    ) -> (Vec<u64>, Vec<Vec<String>>) {
+        let mut said = vec![Vec::new(); watched.len()];
+        let mut out: Vec<Option<u64>> = vec![None; watched.len()];
+        let end = f + 300;
+        while out.iter().any(|o| o.is_none_or(|o| f < o + 480)) {
+            f += 1;
+            assert!(f < end || out.iter().all(Option::is_some), "still a member: {out:?}");
+            for (n, &i) in watched.iter().enumerate() {
+                let now = match when {
+                    Down::With => outs[n] == f,
+                    Down::After => out[n].is_some_and(|o| o + 1 == f),
+                    Down::Late => out[n].is_some_and(|o| o + 240 == f),
+                };
+                if now {
+                    trio[i].3.lock().expect("the events").push(NetEvent::LinkDown { peer: gone });
+                }
+            }
+            tick_at(trio, clock, hub, who, f);
+            for (n, &i) in watched.iter().enumerate() {
+                said[n].extend(trio[i].0.take_notices());
+                if out[n].is_none() && !trio[i].0.agree.present().contains(&gone) {
+                    out[n] = Some(f);
+                }
+            }
+        }
+        (out.into_iter().flatten().collect(), said)
+    }
+
+    /// How often `said` has `line` about `m`, that `m` left, and that `m`'s connection dropped.
+    fn told_of(said: &[String], line: &str, m: MemberKey) -> [usize; 3] {
+        [line, &crate::leave::left(m), &crate::leave::dropped(m)].map(|l| said.iter().filter(|n| *n == l).count())
+    }
+
+    /// A member an admin kicks is said to have been removed, never to have left. Each machine's own pe-net closes that link
+    /// once the member is out, and says so: in the very tick that takes the kick in, before the kick's line is due, or long
+    /// after. Red with any of them taken for a leave (the first: @engine-architect).
+    #[test]
+    fn a_kicked_member_s_link_going_down_is_not_said_to_be_a_leave() {
+        let mut outs = Vec::new();
+        for when in [Down::After, Down::With, Down::Late] {
+            let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+            let hub = Hub::default();
+            let mut trio = agreeing(3, &clock, &hub, |_| {});
+            for f in 1..=120 {
+                tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            }
+            let c = trio[2].2;
+            let short: String = c.0[..4].iter().map(|b| format!("{b:02x}")).collect();
+            trio[0].0.harness_ask(&crate::kick::Ask::Kick(short), Frame(180)).expect("A is an admin");
+            let (out, said) = out_with_its_link(&mut trio, (&clock, &hub), (&[0, 1], &[0, 1], c), 120, (when, &outs));
+            assert!(when == Down::After || out == outs, "{when:?}: C was out at {out:?}, not {outs:?}");
+            outs = out;
+            for (i, said) in said.iter().enumerate() {
+                let line = crate::news::kicked_seen(c);
+                assert_eq!(told_of(said, &line, c), [1, 0, 0], "{when:?}, member {i}: {said:?}");
+            }
+        }
+    }
+
+    /// (@engine-architect) C kicks B, and nobody hears of it for a second. Meanwhile B lets D in, and A has D as a member. With
+    /// the kick, stamped before D's admission, that admission is undone, and A's pe-net closes D's link: A says that D's
+    /// admission didn't take effect, never that D left. Red with whoever is out for no known reason taken to have left.
+    #[test]
+    fn an_undone_admission_s_link_going_down_is_not_said_to_be_a_leave() {
+        const HEARD: u64 = 200;
+        let d = MemberKey([0xd0; 32]);
+        let mut outs = Vec::new();
+        for when in [Down::After, Down::With, Down::Late] {
+            let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+            let hub = Hub::default();
+            let mut trio = agreeing(3, &clock, &hub, |_| {});
+            let at = |f: u64| clock.host_time_of(Frame(f));
+            trio[1].0.set_net_hook(Box::new(AdmitOnce { joiner: d, at: at(150), written_at: Arc::default() }));
+            for f in 1..=120 {
+                tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            }
+            let [a, b, c] = [0, 1, 2].map(|i| trio[i].2);
+            for to in [a, b] {
+                hub.hold.lock().expect("the holds").insert((c, to), (at(120).0, at(HEARD).0));
+            }
+            let short: String = b.0[..4].iter().map(|b| format!("{b:02x}")).collect();
+            trio[2].0.harness_ask(&crate::kick::Ask::Kick(short), Frame(140)).expect("C is an admin");
+            for f in 121..HEARD {
+                tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            }
+            assert!(trio[0].0.agree.present().contains(&d), "{when:?}: D never came in at A");
+            let _ = trio[0].0.take_notices();
+            let watch: (&[usize], &[usize], _) = (&[0, 2], &[0], d);
+            let (out, said) = out_with_its_link(&mut trio, (&clock, &hub), watch, HEARD - 1, (when, &outs));
+            assert!(when == Down::After || out == outs, "{when:?}: D was out at {out:?}, not {outs:?}");
+            outs = out;
+            assert_eq!(told_of(&said[0], &crate::news::join_undone(d), d), [1, 0, 0], "{when:?}: {said:?}");
+        }
     }
 
     /// @ticket:primordial-engine/pe-app-don-t-tell-a-player-another-player-s-conn (@coordinator-opus's ruling,
