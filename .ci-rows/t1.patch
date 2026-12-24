@@ -1,0 +1,2542 @@
+diff --git a/.github/workflows/rows.yml b/.github/workflows/rows.yml
+index eca577b97ecd4cbba860366e6ec8af7b67496129..14bb6e690e0755e7a0a1eb2d19e6c529c6868bd3 100644
+--- a/.github/workflows/rows.yml
++++ b/.github/workflows/rows.yml
+@@ -1,7 +1,6 @@
+ # Test rows on hosted runners, beside a batch's own checks (user go 2026-12-22: tests run for batches, unreviewed work
+ # may be tested here, and one named test at a time may run to look into a failure). scripts/ci_rows.py says what a row
+-# is and judges it; docs/landing-gates.md describes the pushes. One job per row, but reds that build alike share one,
+-# and so do checks (ci_rows.py, lanes):
++# is and judges it; docs/landing-gates.md describes the pushes. One job per row:
+ #   ci/rows-*   a batch's red commits, which must fail by the tests they name, and its extra rows
+ #   ci/one-*    one named test on one commit
+ #   ci/check-*  cargo check of single pieces, no tests
+@@ -49,12 +48,12 @@ jobs:
+       max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+     runs-on: ${{ matrix.os }}
+-    timeout-minutes: 340  # 8 rows at ci_rows.py's LONGEST, and the setup
++    timeout-minutes: 180
+     defaults:
+       run:
+         shell: bash
+     env:
+-      ROW: ${{ matrix.i }}  # the job's rows, by number: "3", or "0,1,4" for rows that share it
++      ROW: ${{ matrix.i }}
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+         with:
+@@ -65,7 +64,7 @@ jobs:
+           py=$(command -v python3 || command -v python)
+           rows=$(printf '%s' "$RUNNER_TEMP" | tr '\\' '/')/ci-rows
+           mkdir "$rows" && cp scripts/ci_rows.py scripts/ci_render_driver.sh .ci-rows/* "$rows/"
+-          "$py" -I "$rows/ci_rows.py" prepare "${ROW%%,*}" "$rows"
++          "$py" -I "$rows/ci_rows.py" prepare "$ROW" "$rows"
+           { echo "PY=$py"; echo "ROWS=$rows"; } >> "$GITHUB_ENV"
+       - name: Toolchain (the tree's rust-toolchain.toml pins it)
+         run: |
+@@ -89,7 +88,7 @@ jobs:
+         run: bash "$ROWS/ci_render_driver.sh"
+       - name: The row
+         run: |
+-          "$PY" -I "$ROWS/ci_rows.py" lane "$ROW" "$ROWS" "$ROWS/out"
++          "$PY" -I "$ROWS/ci_rows.py" run "$ROW" "$ROWS" "$ROWS/out"
+       - name: Keep the log
+         if: ${{ !cancelled() }}
+         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+diff --git a/crates/pe-harness/regions/bridge.py b/crates/pe-harness/regions/bridge.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6351687c6cdf87cbe237594fa3973ce8b24b8a18
+--- /dev/null
++++ b/crates/pe-harness/regions/bridge.py
+@@ -0,0 +1,13 @@
++"""Started by a player's game as its --agent: hands the game's address and token for agents to the driver, in a file only this
++run uses, and stays until the game ends it. bridge.py <file>. The game starts it anew for every session it is in."""
++import json
++import os
++import sys
++import time
++
++to = sys.argv[1]
++with open(to + ".new", "w", encoding="utf-8") as f:
++    json.dump({"url": os.environ["PE_MCP_URL"], "token": os.environ["PE_MCP_TOKEN"]}, f)
++os.replace(to + ".new", to)
++while True:
++    time.sleep(3600)
+diff --git a/crates/pe-harness/regions/build.py b/crates/pe-harness/regions/build.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d666b800a7d649e96f0bed92770cb6cb04ce2c0e
+--- /dev/null
++++ b/crates/pe-harness/regions/build.py
+@@ -0,0 +1,176 @@
++"""What the cases build, do and look at in a world, in terms of `session.Player`. Everything that's built goes under /Plane, the
++root of the world's own things."""
++import math
++import time
++
++from session import Failed, each, offset, position, until
++
++GROUND = {"kind": 0}
++BOX, SPHERE = 1, 2  # pe-world's shape_kind
++STEP = 0.2  # A box of a tower is this wide and high.
++WALK = 5.0  # A player at full stick, in m/s.
++
++
++def ground(p, name, at, half, **body):
++    """Fixed ground whose top is at `at`."""
++    return p.make({"op": "create", "as": "$g", "name": name, "parent": "/Plane", "components": {
++        "Transform": {"position": offset((at[0], at[1] - half[1], at[2]))}, "Body": {**GROUND, **body},
++        "Shape": {"kind": BOX, "size": list(half)}}}, label=name)["$g"]
++
++
++def box(ref, name, at, half=STEP / 2, parent="/Plane", density=300.0, **body):
++    """The operation that creates a loose box."""
++    return {"op": "create", "as": ref, "name": name, "parent": parent, "components": {
++        "Transform": {"position": offset(at)}, "Body": {"kind": 2, "grabbable": True, "friction": 0.6, **body},
++        "Shape": {"kind": BOX, "size": [half] * 3 if isinstance(half, float) else list(half), "density": density}}}
++
++
++def tower(p, name, at, boxes=10):
++    """A stack that stands by itself; its boxes from the bottom up."""
++    got = p.make(*[box(f"$b{i}", f"{name} {i}", (at[0], at[1] + STEP / 2 + i * STEP, at[2])) for i in range(boxes)], label=name)
++    return [got[f"$b{i}"] for i in range(boxes)]
++
++
++def topple(p, boxes):
++    """Takes the lowest box away and moves the next one half out from under the rest."""
++    x, y, z = p.place_of(boxes[1])
++    p.make({"op": "delete", "id": boxes[0]},
++           {"op": "set", "id": boxes[1], "field": "Transform.position", "value": offset((x + 0.6 * STEP, y, z))}, label="topple")
++
++
++def lying(p, boxes):
++    """How many of a tower's boxes lie on the ground, whose top is at height 0, or on one that lies there. What fell through
++    the ground doesn't count. In a standing tower that's the second box, so a fallen one needs more than that."""
++    places = [p.place_of(b) for b in boxes]
++    return sum(1 for at in places if at and 0 < at[1] < 1.6 * STEP)
++
++
++def mark(p, number, at):
++    """A small fixed box that nobody touches: a trace of what somebody did, to look for afterwards."""
++    name = f"Mark {p.name} {number}"
++    p.make({"op": "create", "as": "$m", "name": name, "parent": "/Plane", "components": {
++        "Transform": {"position": offset(at)}, "Body": GROUND, "Shape": {"kind": BOX, "size": [0.05] * 3}}}, label=name)
++
++
++def marks(p):
++    return sorted(o["name"] for o in p.query({"name_like": "mark "}, fields=("Name",)))
++
++
++def each_alone(s, check, sides):
++    """That a cut really cuts: just before it's mended, each side has marks of its own and none of the other's. `sides`: the
++    names on each side, of whom all that make marks made them since the cut."""
++    for side in sides:
++        for n in side:
++            whose = {m.split()[1] for m in marks(s[n])}
++            check(f"while they're apart, {n} has only the marks of its own side", whose and whose <= {*side}, sorted(whose))
++
++
++def all_marks(made):
++    """The names of all marks, from how many each player made."""
++    return sorted(f"Mark {n} {i + 1}" for n, many in made.items() for i in range(many))
++
++
++def grab(p):
++    """Closes the right hand on the nearest thing it can reach and lifts it."""
++    p.play("right reach first 0.8", "right wait 0.2", "right close", "right wait 0.4", "right lift 0.3 0.6")
++
++
++def held_after(s, p, thing, within=10):
++    """How long after `p`'s hand closed on a thing each player's own world says that `p` holds it, in seconds. In a world that
++    doesn't say so in time it's `within`."""
++    me, since = member(p), len(p.lines)
++    grab(p)
++    closed = until(f"{p.name}'s hand closes", 10, lambda: p.said("right Close", since), every=0.02)
++    took = {}
++
++    def watch(n):
++        took[n] = within
++        while s.now() - closed < within:
++            if holder(s[n], thing) == me:
++                took[n] = round(s.now() - closed, 2)
++                return
++            time.sleep(0.05)
++
++    each(s.names, watch)
++    return took
++
++
++def member(p):
++    return p.info()["me"]["member"]
++
++
++def holder(p, object_id):
++    """The member who holds it, by this player's world."""
++    by = (p.object(object_id) or {}).get("held_by")
++    return by.get("member") if isinstance(by, dict) else by
++
++
++def walk(p, metres):
++    """Walks straight on; how long that takes."""
++    p.play("right rest 0.5", f"body walk 0 1 {metres / WALK:.2f}", "body wait 1")
++    return metres / WALK
++
++
++def soon(seconds, ask):
++    """Whether it's true within that time."""
++    try:
++        until("it", seconds, ask)
++        return True
++    except Failed:
++        return False
++
++
++def rest(s):
++    """Everybody stands still with empty hands."""
++    for n in s.names:
++        if s[n].running():
++            s[n].play("right open", "left open", "right rest 0.5", "left rest 0.5", "body wait 1")
++
++
++def arrive(s, name, at, within=120):
++    """The player starts its game and joins at this place."""
++    s.arrive_at(at)
++    s.join(name, within=within)
++
++
++def slide(p, name, foot, length, angle):
++    """A straight slide that comes down to `foot` against the walking direction; where its upper end is."""
++    y, z = length * math.sin(angle), length * math.cos(angle)
++    p.make({"op": "create", "as": "$s", "name": name, "parent": "/Plane", "components": {
++        "Transform": {"position": offset((foot[0], foot[1] + y / 2, foot[2] + z / 2)),
++                      "rotation_quat": [math.sin(-angle / 2), 0, 0, math.cos(angle / 2)]},
++        "Body": GROUND, "Shape": {"kind": BOX, "size": [3, 0.2, length / 2]}}}, label=name)
++    return foot[0], foot[1] + y, foot[2] + z
++
++
++def heap(p, at, things, wide=5, high=4, long_box=STEP):
++    """Boxes that touch in all directions, `wide` across and `high` up, along -z from `at`; how long the heap is. Each box is
++    `long_box` long. In groups of 200, since only so many things fit on a page of a query."""
++    long, per = things // (wide * high), 200 // (wide * high)
++    for k in range(0, long, per):
++        part = p.make({"op": "create", "as": "$p", "name": f"Heap {k // per}", "parent": "/Plane", "components": {
++            "Transform": {"position": offset((at[0], at[1], at[2] - k * long_box))}}}, label="heap")["$p"]
++        p.make(*[box(f"$b{i}-{j}-{h}", "Box", (at[0] + (i - (wide - 1) / 2) * STEP, at[1] + STEP / 2 + h * STEP, at[2] - (k + j) * long_box),
++                     half=(STEP / 2, STEP / 2, long_box / 2), parent=part) for j in range(min(per, long - k)) for i in range(wide) for h in range(high)], label="heap")
++    return long * long_box
++
++
++def fastest_fall(p, body, floor, look):
++    """Watches a player fall until `floor`, with `look` asked each time; the highest speed, and what it said."""
++    best, before, said = 0.0, None, []
++    for _ in range(400):
++        now, y = time.monotonic(), p.place_of(body)[1]
++        if before is None:
++            before = (now, y)
++        elif now - before[0] >= 0.25:
++            best = max(best, (before[1] - y) / (now - before[0]))
++            said.append(look())
++            before = (now, y)
++        if y < floor:
++            break
++        time.sleep(0.05)
++    return best, said
++
++
++def place(o):
++    return position(o) if o else None
+diff --git a/crates/pe-harness/regions/cases.py b/crates/pe-harness/regions/cases.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdd9da41a6103491e87e5bab01e08bd5b849b39e
+--- /dev/null
++++ b/crates/pe-harness/regions/cases.py
+@@ -0,0 +1,579 @@
++"""The cases that regions have to answer, as sessions of the real game without a window.
++
++    python cases.py <pe-app> [--out <folder>] [1 2 4 ...]
++
++Each case says what happens and what's checked at the end. The first player, W, opens the world and stands far from the others.
++Today everybody has everything. In a game with regions nobody does, so a case then has to say which range it plays with, and a
++place where only one player was needs somebody who goes there at the end and looks.
++
++Every case also checks that all players end with the same world, cell by cell, that they're in step by the frames they signed,
++that everybody's changes have settled, and that no game reports a fault, on its console or in what it counted.
++
++Not here yet, since a game that has loaded everything can't play them: 3 (a teleport into a place that comes late), 15, 16, 17
++and 18.
++"""
++import argparse
++import base64
++import gzip
++import json
++import math
++import os
++import re
++import sys
++import time
++import traceback
++
++from build import (GROUND, SPHERE, WALK, all_marks, arrive, box, each_alone, fastest_fall, grab, ground, heap, held_after, holder,
++                   lying, mark, marks, member, place, rest, slide, soon, topple, tower, walk)
++from session import Failed, Refused, Session, each, offset, position, until
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++with open(os.path.join(HERE, "faults.txt"), encoding="utf-8") as f:
++    # A test in `tests/regions_cases.rs` finds each of these lines in the game's code.
++    LINES = [".*".join(map(re.escape, l.strip().split(" ... "))) for l in f if not l.startswith("#")]
++# Not a fault here: that another player's clock runs fast or slow. All games of a case have one clock, and right after a cut or on
++# a busy PC the game's estimate is off for a moment.
++FAULT = re.compile("panicked at|" + "|".join(LINES))
++HARMLESS = re.compile("net: clock fault PeerRate")
++# A joining game asks for a card or two before it joins; a game's own traffic is more than this in a second or two.
++QUESTION = 20_000
++# How much of a fault bundle a red case prints, in characters.
++BUNDLE_TEXT = 1_000_000
++# What a game counts itself and says when it ends: checks of its own that failed. All of them must be there, and 0.
++COUNTS = ("resting_wrong", "leaves_wrong", "kept_wrong", "sig_check_failed", "self_tests_failed", "sig_late_mismatches",
++          "swapped_hold_mismatches", "desync_episodes")
++ALL = {}
++
++
++def case(number, title, players, **how):
++    def keep(play):
++        ALL[number] = (title, players, how, play)
++        return play
++    return keep
++
++
++class Checks:
++    def __init__(self, session):
++        self.session, self.list = session, []
++
++    def __call__(self, what, ok, detail=""):
++        self.list.append({"what": what, "ok": bool(ok), "detail": str(detail)})
++        self.session.say(f"{'ok ' if ok else 'BAD'} {what}{': ' + str(detail) if detail != '' else ''}")
++        return bool(ok)
++
++
++def ends_well(s, check, within=60):
++    """What every case has to end with."""
++    rest(s)
++    time.sleep(3)
++    names = [n for n in s.names if s[n].running()]
++    asked, frame = s.now(), max(s[n].info()["frame"] for n in names)
++
++    def behind():
++        by = {n: frame - s[n].info().get("settled_frame", 0) for n in names}
++        return {n: f"{b} frames to go" for n, b in by.items() if b > 0}
++
++    left = until_none(within, behind)
++    check("everybody's changes have settled", not left, left or f"{s.now() - asked:.1f} s after they were made")
++    got = s.same_world(within=within)
++    check("everybody has the same world", got["same"],
++          f"{got['things']} things in {got['cells']} cells" if got["same"] else got["differ"])
++    apart = until_none(within, lambda: s.out_of_step(frame))
++    check("everybody is in step by the signed frames", not apart, apart or "")
++    faults = [f"{n} at {t:.1f} s: {l[:200]}" for n in s.names for t, l in s[n].lines
++              if FAULT.search(l) and not HARMLESS.search(l)]
++    check("no console reports a fault", not faults, faults[:3] or "")
++    unknown = s.strangers()
++    check("the lines knew every sender, but for the question before a join", max(unknown.values(), default=0) <= QUESTION, unknown or "")
++
++
++def evidence(s):
++    """After a red case: what each game said around its first fault, and the fault bundles it wrote, as text, for whoever has
++    only the test's output. `base64 -d | gunzip` makes a file of one again."""
++    for n in s.names:
++        first = next((t for t, l in s[n].lines if FAULT.search(l) and not HARMLESS.search(l)), None)
++        if first is None:
++            continue
++        print(f"{n}'s console around its first fault, at {first:.2f} s:")
++        for t, l in [(t, l) for t, l in s[n].lines if first - 4 <= t <= first + 2][:120]:
++            print(f"  {n} {t:8.2f} {l[:400]}")
++        for root, _, files in os.walk(s[n].home):
++            for f in sorted(f for f in files if f.endswith(".pefault")):
++                with open(os.path.join(root, f), "rb") as b:
++                    raw = b.read()
++                text = base64.b64encode(gzip.compress(raw)).decode()
++                print(f"bundle {f} of {n}: {len(raw)} bytes, {len(text)} as text{'' if len(text) <= BUNDLE_TEXT else ', too much to print'}")
++                if len(text) <= BUNDLE_TEXT:
++                    print(*(text[i:i + 2000] for i in range(0, len(text), 2000)), sep="\n")
++    sys.stdout.flush()
++
++
++def counted(p):
++    """What a game that has ended counted as wrong; empty if all is well."""
++    last = next((l for _, l in reversed(p.lines) if "simulation: SimStats" in l), "")
++    found = {c: re.search(rf"\b{c}: (\d+)", last) for c in COUNTS}
++    return {c: int(m[1]) if m else "not said" for c, m in found.items() if not m or int(m[1])}
++
++
++def until_none(seconds, ask):
++    """Asks until the answer is empty or the time is up, and gives back the last one."""
++    end = time.monotonic() + seconds
++    while (last := ask()) and time.monotonic() < end:
++        time.sleep(0.5)
++    return last
++
++
++def everybody_has(s, check, made, since, within=120):
++    """That all marks are in every player's world."""
++    want = all_marks(made)
++    for m in s.names:
++        there = soon(within, lambda: marks(s[m]) == want)
++        check(f"all {len(want)} marks are in {m}'s world", there,
++              f"{s.now() - since:.0f} s after the return" if there else f"missing {sorted({*want} - {*marks(s[m])})[:8]}")
++
++
++@case(1, "Two players 2 km apart, each with a falling tower", "WAB")
++def two_towers(s, check):
++    places, towers = {"A": (1000, 0, 0), "B": (3000, 0, 0)}, {}
++    for n, at in places.items():
++        ground(s["W"], f"Ground {n}", at, (12, 0.5, 12))
++        arrive(s, n, at)
++        towers[n] = tower(s[n], f"Tower {n}", (at[0] + 3, 0, -3))
++    time.sleep(2)
++    each("AB", lambda n: topple(s[n], towers[n]))
++    time.sleep(6)
++    for n in "AB":
++        for m in s.names:
++            down = lying(s[m], towers[n][1:])
++            check(f"{n}'s tower has fallen in {m}'s world", down >= 7, f"{down} of 9 boxes on the ground")
++    ends_well(s, check)
++
++
++@case(2, "A player walks from one tower to the other and grabs something there at once", "WAB")
++def walks_over(s, check, far=180.0):
++    ground(s["W"], "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 12))
++    arrive(s, "A", (1000, 0, 0))
++    arrive(s, "B", (1003, 0, -far))
++    here, there = tower(s["A"], "Tower A", (1004, 0, -3)), tower(s["B"], "Tower B", (1005, 0, -far - 3))
++    thing = s["B"].make(box("$t", "Thing", (1000.25, 0.1, -far - 0.45)))["$t"]
++    time.sleep(1)
++    topple(s["A"], here)
++    time.sleep(walk(s["A"], far) - 2)
++    topple(s["B"], there)
++    time.sleep(2.5)
++    for m, seconds in held_after(s, s["A"], thing).items():
++        check(f"A holds the thing at once, in {m}'s world", seconds <= 2, f"{seconds} s after closing the hand")
++    ends_well(s, check)
++
++
++@case(4, "A player is cut off for two minutes, acts here, walks over and acts there, then is back", "WAB")
++def cut_off(s, check, far=150.0, gone=120.0):
++    ground(s["W"], "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 12))
++    arrive(s, "A", (1000, 0, 0))
++    arrive(s, "B", (1003, 0, 0))
++    here, there = tower(s["B"], "Tower here", (1005, 0, -4)), tower(s["B"], "Tower there", (1005, 0, -far - 4))
++    time.sleep(2)
++    s.cut("A")
++    began, made = s.now(), {"A": 0, "B": 0}
++
++    def build_until(end):
++        while s.now() - began < end:
++            z = position(s["A"].body())[2]
++            for n, at in (("A", (996.5 + 0.2 * (made["A"] % 10), 0.05, z - 1)), ("B", (1006.5, 0.05, 5 - 0.2 * made["B"]))):
++                made[n] += 1
++                mark(s[n], made[n], at)
++            time.sleep(4)
++
++    build_until(12)
++    topple(s["A"], here)
++    build_until(20)
++    build_until(22 + walk(s["A"], far))
++    topple(s["A"], there)
++    build_until(gone)
++    each_alone(s, check, ["A", "WB"])
++    s.mend("A")
++    everybody_has(s, check, made, s.now())
++    for m in s.names:
++        down = {name: lying(s[m], t[1:]) for name, t in (("here", here), ("there", there))}
++        check(f"both towers that A toppled while cut off have fallen in {m}'s world", min(down.values()) >= 7, down)
++    ends_well(s, check, within=120)
++
++
++@case(5, "A ball flies out of everyone's range, and somebody comes back later", "WAB")
++def lost_ball(s, check, away=75.0):
++    # Down a slide 25 m high and without friction along the road, out of sight of the player who let it go. The air stops it.
++    ground(s["W"], "Road", (1000, 0, -200), (6, 0.5, 212))
++    x, y, z = slide(s["W"], "Slide", (1000, 0, 11), 40.0, math.radians(40))
++    arrive(s, "A", (1004, 0, -5))
++    ball = s["A"].make({"op": "create", "as": "$b", "name": "Ball", "parent": "/Plane", "components": {
++        "Transform": {"position": offset((x, y - 0.4, z - 1))},
++        "Body": {"kind": 2, "grabbable": True, "friction": 0.0, "linear_damping": 0.1},
++        "Shape": {"kind": SPHERE, "size": [0.1] * 3, "density": 300.0}}}, label="Ball")["$b"]
++    time.sleep(away)
++    lies = s["W"].place_of(ball)
++    if not lies:
++        raise Failed("the ball is gone from W's world")
++    check("the ball has left A's range", math.dist(lies, (1004, 0, -5)) > 100, f"{math.dist(lies, (1004, 0, -5)):.0f} m away")
++    arrive(s, "B", (lies[0] - 0.25, 0, lies[2] + 0.45))
++    found = s["B"].place_of(ball)
++    check("B finds it where W knows it", found and math.dist(found, lies) < 0.01, found)
++    me = member(s["B"])
++    grab(s["B"])
++    check("B can pick it up", soon(5, lambda: holder(s["W"], ball) == me), holder(s["W"], ball))
++    ends_well(s, check)
++
++
++@case(6, "The only player in a place loses power", "WAB")
++def loses_power(s, check, builds=20):
++    # W is the admin whose PC stores everything. What A placed more than about a second earlier must be there.
++    ground(s["W"], "Ground", (3000, 0, 0), (12, 0.5, 12))
++    arrive(s, "B", (0, 0, 0))
++    arrive(s, "A", (3000, 0, 0))
++    shaken, placed = tower(s["A"], "Tower", (3003, 0, -3)), {}
++    time.sleep(2)
++    for k in range(1, builds + 1):
++        mark(s["A"], k, (2996 + 0.2 * k, 0.05, -4))
++        placed[k] = s.now()
++        if k == builds - 3:
++            topple(s["A"], shaken)
++        time.sleep(0.5)
++    s["A"].process.kill()
++    s["A"].process.wait()
++    off = s.now()
++    s.say("A's PC is off")
++    safe = {f"Mark A {k}" for k, t in placed.items() if off - t > 1.0}
++    time.sleep(5)
++    for m in "WB":
++        there = {*marks(s[m])}
++        check(f"what A had placed more than a second before is in {m}'s world", safe <= there, sorted(safe - there) or f"{len(there)} of {builds}")
++    arrive(s, "A", (3000, 0, 0), within=180)
++    there = {*marks(s["A"])}
++    check("A finds it again on returning", safe <= there, sorted(safe - there) or f"{len(there)} of {builds}")
++    for m in s.names:
++        down = lying(s[m], shaken[1:])
++        check(f"the tower that was falling lies on the ground in {m}'s world", down >= 7, f"{down} of 9 boxes")
++    ends_well(s, check, within=120)
++
++
++@case(7, "A ship with crates on deck, pushed by a player far from the crates", "WAB", preset="gym")
++def ship(s, check, long=300.0):
++    # It slides on ground with little friction. A stands beside the crates at its bow, and B pushes at its stern. In this kind of
++    # world players have a body that pushes; elsewhere a heavy thing only stops them.
++    ground(s["W"], "Ice", (1000, 0, -long / 2), (15, 0.5, long / 2 + 40), friction=0.0007)
++    hull = s["W"].make(box("$h", "Ship", (1000, 1.0, -long / 2 - 2), half=(3, 1, long / 2), density=1.0, grabbable=False), label="Ship")["$h"]
++    crates = [b for k in range(4) for b in tower(s["W"], f"Crates {k}", (998.5 + k, 2.0, -long + 3), boxes=3)]
++    arrive(s, "A", (1005, 0, -long + 3))
++    arrive(s, "B", (1000, 0, 0))
++    time.sleep(2)
++    before = {i: s["W"].place_of(i) for i in [hull, *crates]}
++    time.sleep(walk(s["B"], 15) + 15)
++    went = {i: [b - a for a, b in zip(before[i], s["W"].place_of(i))] for i in before}
++    check("the ship has moved", went[hull][2] < -1, f"{-went[hull][2]:.2f} m")
++    slid = max(math.dist(went[i], went[hull]) for i in crates)
++    check("its cargo went along", slid < 0.5, f"slid at most {slid:.3f} m on deck")
++    ends_well(s, check)
++
++
++GATE = """#![no_std]
++#![forbid(unsafe_code)]
++use pe_sdk::engine::Transform;
++use pe_sdk::prelude::*;
++
++pe_sdk::component! {
++    /// The control box's lever.
++    pub struct Lever { open: u32 }
++}
++pe_sdk::component! {
++    /// A gate, and the control box that moves it.
++    pub struct Gate { by: ObjectId }
++}
++pe_sdk::link! {
++    /// An open gate sinks into the ground but for a sill.
++    fn moves(read: [g: Gate { by }], through: [g.by -> l: Lever { open }], write: [t: Transform { mut scale }]) |me| {
++        let open = me.l.is_some_and(|l| l.open != 0);
++        me.t.set_scale([1.0, if open { 0.01 } else { 1.0 }, 1.0]);
++    }
++}
++pe_sdk::script!(components: [Lever, Gate, Transform], systems: [moves]);
++"""
++
++
++@case(8, "A small control box moves a large gate for a player who hasn't loaded the box", "WAB", scripts=True)
++def gate(s, check, far=180.0):
++    w, wall_z = s["W"], -far - 5
++    ground(w, "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 30))
++    fixed = {"Body": GROUND}
++    got = w.make({"op": "create", "as": "$l", "name": "Control box", "parent": "/Plane", "components": {
++                      **fixed, "Transform": {"position": offset((1001, 0.1, -1))}, "Shape": {"kind": 1, "size": [0.1] * 3}}},
++                 {"op": "create", "as": "$g", "name": "Gate", "parent": "/Plane", "components": {
++                      **fixed, "Transform": {"position": offset((1000, 0, wall_z))}, "Shape": {"kind": 1, "size": [8, 3, 0.3]}}})
++    lever, wall = got["$l"], got["$g"]
++    try:
++        w.call("world_apply", label="the gate's script",
++               ops=[{"op": "code", "id": "$gate", "source": GATE, "attach": [lever, wall]}])
++    except Refused as e:
++        raise Failed(f"the gate's script: {e}") from None
++
++    def connect():
++        try:
++            return w.make({"op": "add", "id": lever, "component": "Lever", "fields": {"open": 0}},
++                          {"op": "add", "id": wall, "component": "Gate", "fields": {"by": lever}}, label="connect the gate") is not None
++        except Refused as e:
++            connect.why = e
++
++    if not soon(180, connect):
++        raise Failed(f"the gate's script doesn't start: {connect.why}")
++    arrive(s, "A", (1000, 0, 0), within=300)
++    arrive(s, "B", (1000, 0, -far), within=300)
++    body = s["B"].body()["id"]
++    time.sleep(walk(s["B"], 10) + 1)
++    z = s["W"].place_of(body)[2]
++    check("the closed gate stops B", z > wall_z, f"{z - wall_z:.2f} m before it")
++    s["A"].make({"op": "set", "id": lever, "field": "Lever.open", "value": 1}, label="open the gate")
++    time.sleep(1)
++    time.sleep(walk(s["B"], 10) + 1)
++    for m in s.names:
++        z = s[m].place_of(body)[2]
++        check(f"B has walked through the open gate in {m}'s world", z < wall_z - 1, f"{wall_z - z:.2f} m past it")
++    ends_well(s, check)
++
++
++@case(9, "A heap across several cells, with a player at each end", "WAB")
++def long_heap(s, check, things=400):
++    # Low and long: its middle is out of reach of both players, and a small PC keeps up with three games of it. Its boxes are as
++    # long as they may be: a hand's `reach` takes nothing with a radius above half a metre for a target.
++    ground(s["W"], "Ground", (1000, 0, -things / 4), (10, 0.5, things / 4 + 12))
++    long = heap(s["W"], (1000, 0, 0), things, wide=1, high=2, long_box=0.9)
++    s.say(f"{things} boxes in one heap {long:.0f} m long")
++    arrive(s, "A", (1000, 0, 0.8), within=300)
++    arrive(s, "B", (1000, 0, -long - 0.6), within=300)
++    s["B"].play("body turn 180 0.5", "body wait 1")
++    time.sleep(3)
++    ends = {n: near(s["W"], s[n].body()["id"], "Box") for n in "AB"}
++    was = {i: s["W"].place_of(i) for boxes in ends.values() for i in boxes}
++    each("AB", lambda n: s[n].play(*["right reach pile 0.5", "right close", "right swing 1.4 0.4 0 0.5", "right swing -1.4 0 0 1.0",
++                                     "right open", "right wait 0.3"] * 6))
++    time.sleep(18)
++    for n, boxes in ends.items():
++        moved = sum(1 for i in boxes if math.dist(was[i], s["W"].place_of(i)) > 0.02)
++        check(f"the heap has moved where {n} stirred it", moved > 0, f"{moved} of {len(boxes)} boxes there")
++    ends_well(s, check, within=120)
++
++
++def near(p, body, name):
++    """The things of that name that a player can reach."""
++    return [o["id"] for o in p.query({"near": {"of": body, "within_m": 3.5}}, fields=("Name",)) if o["name"] == name]
++
++
++@case(10, "A player at 100 m/s, carrying something", "WAB", preset="gym")
++def fast(s, check, high=700.0):
++    # A long fall: these players have a body of their own, and nothing holds back its speed. Below lies ground 8 m thick.
++    ground(s["W"], "Ground", (1000, 0, 0), (40, 4, 40))
++    plate = ground(s["W"], "Plate", (1000, high, 0), (1, 0.1, 1))
++    arrive(s, "A", (1000, high, 0))
++    arrive(s, "B", (1020, 0, 0))
++    thing = s["A"].make(box("$t", "Thing", (1000.25, high + 0.1, -0.45)))["$t"]
++    me, body = member(s["A"]), s["A"].body()["id"]
++    time.sleep(1)
++    grab(s["A"])
++    if not soon(6, lambda: holder(s["A"], thing) == me):
++        raise Failed("A didn't get hold of the thing")
++    s["W"].make({"op": "delete", "id": plate}, label="let go")
++
++    def carried():
++        """Who holds it, and how far from A's body it is, in one look: at this speed two looks are metres apart."""
++        both = {o["id"]: o for o in s["B"].query({"ids": [body, thing]})}
++        by = both[thing].get("held_by")
++        return (by.get("member") if isinstance(by, dict) else by) == me, math.dist(position(both[body]), position(both[thing]))
++
++    speed, looks = fastest_fall(s["B"], body, 5, carried)
++    check("A was as fast as 100 m/s in B's world", speed >= 100, f"{speed:.0f} m/s")
++    check("A held on to the thing all the way", looks and all(h for h, _ in looks), f"in {sum(h for h, _ in looks)} of {len(looks)} looks")
++    far = max((d for _, d in looks), default=math.inf)
++    check("the thing came along with A in B's world", far < 3, f"at most {far:.1f} m from A's body")
++    time.sleep(3)
++    ends_well(s, check)
++
++
++@case(11, "Two groups who were cut off from each other meet in one place, each with its own version of it", "WABC")
++def two_versions(s, check, apart=60.0):
++    # W and A on one side, B and C on the other, and all but W in the same place.
++    ground(s["W"], "Ground", (1000, 0, 0), (20, 0.5, 20))
++    for i, n in enumerate("ABC"):
++        arrive(s, n, (998 + 2 * i, 0, 2))
++    # Both sides move the same two boxes. A change is refused if somebody changed the thing since it was read, so there the first
++    # one stays; one that asks for no such check overwrites what came before it.
++    got = s["W"].make(box("$x", "The first stays", (1000, 0.1, -4)), box("$y", "The later stays", (1000, 0.1, -6)))
++    first, later = got["$x"], got["$y"]
++
++    def move(n, x):
++        s[n].make({"op": "set", "id": first, "field": "Transform.position", "value": offset((x, 0.1, -4))}, label="move the first")
++        s[n].make({"op": "set", "id": later, "field": "Transform.position", "value": offset((x, 0.1, -6)), "if_version": "any"},
++                  label="move the second")
++
++    shared = tower(s["W"], "Tower", (1004, 0, -4))
++    time.sleep(2)
++    for n in "WA":
++        s.cut(n, ["B", "C"])
++    began, made = s.now(), {n: 0 for n in "ABC"}
++    move("A", 996)
++    topple(s["B"], shared)
++    time.sleep(3)
++    move("C", 1008)
++    while s.now() - began < apart:
++        for i, n in enumerate("ABC"):
++            made[n] += 1
++            mark(s[n], made[n], (996 + 3 * i, 0.05, -8 - 0.3 * made[n]))
++        time.sleep(4)
++    each_alone(s, check, ["WA", "BC"])
++    for n in "WA":
++        s.mend(n, ["B", "C"])
++    everybody_has(s, check, made, s.now())
++    ends_well(s, check, within=120)
++    for box_id, x, whose in ((first, 996, "where the first change put it"), (later, 1008, "where the later one put it")):
++        at = s["W"].place_of(box_id)
++        check(f"a box that both moved is {whose}", at and abs(at[0] - x) < 0.05, at)
++    down = lying(s["W"], shared[1:])
++    check("the tower that one side toppled has fallen for the other, too", down >= 7, f"{down} of 9 boxes on the ground")
++
++
++@case(12, "Everyone within 70 m of each other", "WABC")
++def all_near(s, check, play=60.0):
++    # With everybody near everybody, regions mustn't change anything: this is today's game, played hard.
++    for n in "ABC":
++        s.join(n)
++    towers = [tower(s["W"], f"Tower {k}", (-3 + 2 * k, 0, -4)) for k in range(4)]
++    loose = s["W"].make(*[box(f"$b{i}", "Loose", (0.3 * (i % 5), 0.1 + 0.21 * (i // 5), 0.6)) for i in range(20)], label="loose boxes")
++    time.sleep(2)
++    was = {i: s["W"].place_of(i) for i in loose.values()}
++    stir = ["right reach pile 0.8", "right close", "right swing 1.4 0.3 0 0.6", "right swing -1.4 0 0 1.2", "right open", "right wait 0.3"]
++    run = ["body walk 0 1 1.5", "body turn 100 0.5", "right swing 1 0 -1 0.4", "right rest 0.4"]
++    carry = ["body walk 0 0.6 1", "body turn -80 0.5", "right reach top 0.8", "right close", "right lift 0.4 0.5", "right open"]
++    each({"W": stir, "A": stir, "B": run, "C": carry}, lambda n: s[n].play(*{"W": stir, "A": stir, "B": run, "C": carry}[n] * 25))
++    for n, t in zip("ABCW", towers):
++        time.sleep(play / 5)
++        topple(s[n], t)
++    time.sleep(play / 5)
++    ends_well(s, check)
++    down = [lying(s["W"], t[1:]) for t in towers]
++    check("all four towers have fallen", min(down) >= 6, f"{down} of 9 boxes each on the ground")
++    moved = sum(1 for i, at in was.items() if math.dist(at, s["W"].place_of(i)) > 0.3)
++    check("hands and bodies have moved loose boxes", moved >= 3, f"{moved} of {len(was)}")
++
++
++@case(13, "A cut-off player takes a hammer elsewhere and builds with it, while somebody here uses the same one", "WAB")
++def two_hammers(s, check, far=120.0, gone=60.0):
++    ground(s["W"], "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 12))
++    arrive(s, "A", (1000, 0, 0))
++    arrive(s, "B", (1002, 0, 0))
++    hammer = s["W"].make(box("$h", "Hammer", (1000.25, 0.1, -0.45)))["$h"]
++    me = member(s["A"])
++    time.sleep(1.5)
++    s.cut("A")
++    began, made = s.now(), {"A": 0, "B": 0}
++    # All in one: a hand lets go when its next steps begin.
++    s["A"].play("right reach first 0.8", "right wait 0.2", "right close", "right wait 0.4", "right lift 0.3 0.6",
++                f"right wait {gone:g}", "body wait 3", f"body walk 0 1 {far / WALK:.2f}")
++    if not soon(6, lambda: holder(s["A"], hammer) == me):
++        raise Failed("A didn't get hold of the hammer")
++    # For B it still lies here.
++    s["B"].make({"op": "set", "id": hammer, "field": "Transform.position", "value": offset((1003, 0.1, -1))}, label="use the hammer")
++    time.sleep(far / WALK + 2)
++    while s.now() - began < gone:
++        for n, z in (("A", -far - 1), ("B", -3)):
++            made[n] += 1
++            mark(s[n], made[n], (996 + 0.3 * made[n], 0.05, z))
++        time.sleep(3)
++    where = {n: s[n].place_of(hammer) for n in "AB"}
++    check("while they're apart, B has the hammer where B put it", math.dist(where["B"], (1003, 0.1, -1)) < 0.2, where["B"])
++    check("and A has it far away, in the hand", where["A"][2] < -far + 10, where["A"])
++    each_alone(s, check, ["A", "WB"])
++    s.mend("A")
++    everybody_has(s, check, made, s.now())
++    ends_well(s, check, within=120)
++    for m in s.names:
++        hammers = s[m].query({"name": "Hammer"}, fields=("Transform",))
++        check(f"there's one hammer in {m}'s world", len(hammers) == 1, [place(o) for o in hammers])
++
++
++@case(14, "A cut-off player walks through many places where nobody is, and others come to some of them", "WAB")
++def many_places(s, check, places=12, wide=32.0):
++    long = places * wide
++    for k in range(places):
++        ground(s["W"], f"Place {k}", (1000, 0, -(k + 0.5) * wide), (8, 0.5, wide / 2))
++    arrive(s, "A", (1000, 0, -2))
++    arrive(s, "B", (1003, 0, -long + 2))
++    time.sleep(2)
++    s.cut("A")
++    began, made = s.now(), {"A": 0, "B": 0}
++    s["A"].play("right rest 0.5", f"body walk 0 1 {(long - 6) / WALK:.2f}", "body wait 1")
++    # B turns round and comes to meet A, through a third of the places. They pass each other, and neither sees the other.
++    s["B"].play("right rest 0.5", "body turn 180 1", f"body walk 0 1 {long / 3 / WALK:.2f}", "body wait 1")
++    while s.now() - began < long / WALK + 5:
++        for n, x in (("A", 996), ("B", 1007)):
++            made[n] += 1
++            mark(s[n], made[n], (x, 0.05, min(-1.0, position(s[n].body())[2])))
++        time.sleep(3)
++    end = position(s["A"].body())[2]
++    check("A came through all places", end < -long + wide, f"{-end:.0f} of {long:.0f} m")
++    each_alone(s, check, ["A", "WB"])
++    s.mend("A")
++    everybody_has(s, check, made, s.now())
++    ends_well(s, check, within=120)
++
++
++def play(number, exe, out, seed=1):
++    """Plays one case, and gives back its result."""
++    title, players, how, body = ALL[number]
++    print(f"case {number}: {title}", flush=True)
++    result = {"case": number, "title": title, "checks": [], "played": False}
++    began = time.monotonic()
++    try:
++        with Session(exe, os.path.join(out, f"case-{number}"), players, seed=seed, later=players[1:], **how) as s:
++            check = Checks(s)
++            result["checks"] = check.list
++            body(s, check)
++            running = [n for n in s.names if s[n].running()]
++            each(running, lambda n: s[n].quit())
++            codes = {n: s[n].process.returncode for n in s.names}
++            check("every game ended as asked", set(codes.values()) == {0} and running == s.names, codes)
++            wrong = {n: c for n in s.names if (c := counted(s[n]))}
++            check("no game counted a fault of its own", not wrong, wrong or "")
++            result["played"] = True
++            if not all(c["ok"] for c in check.list):
++                evidence(s)
++    except Failed as e:
++        result["why"] = str(e)
++    except Exception as e:
++        result["why"] = f"{type(e).__name__}: {e}"
++        traceback.print_exc()
++    result["ok"] = result["played"] and all(c["ok"] for c in result["checks"])
++    result["seconds"] = round(time.monotonic() - began, 1)
++    print(f"case {number}: {verdict(result)}{'' if result['played'] else ', ' + result['why']}, {result['seconds']} s", flush=True)
++    return result
++
++
++def verdict(result):
++    return "good" if result["ok"] else "BAD" if result["played"] else "NOT PLAYED"
++
++
++def main():
++    a = argparse.ArgumentParser(description=__doc__.split("\n")[0])
++    a.add_argument("exe")
++    a.add_argument("cases", nargs="*", type=int, help=f"of {sorted(ALL)}; none: all of them")
++    a.add_argument("--out", default="regions-cases")
++    a.add_argument("--seed", type=int, default=1, help="of the lines' delays and losses")
++    o = a.parse_intermixed_args()
++    if unknown := [n for n in o.cases if n not in ALL]:
++        a.error(f"no case {unknown}; there are {sorted(ALL)}")
++    os.makedirs(o.out, exist_ok=True)
++    results = [play(n, o.exe, o.out, o.seed) for n in o.cases or sorted(ALL)]
++    with open(os.path.join(o.out, "cases.json"), "w", encoding="utf-8") as f:
++        json.dump(results, f, indent=1)
++    for r in results:
++        print(f"{r['case']:3} {verdict(r):10} {r['seconds']:6.1f} s  {r['title']}")
++    sys.exit(0 if all(r["ok"] for r in results) else 1)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/crates/pe-harness/regions/faults.txt b/crates/pe-harness/regions/faults.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f9d54ec0420794d9aff1c752836609803af53b2
+--- /dev/null
++++ b/crates/pe-harness/regions/faults.txt
+@@ -0,0 +1,9 @@
++# Pieces of the lines with which a game says on its console that something is wrong, one line each, " ... " for what varies.
++desync: ... desynced at frame
++desync: ... signed two roots for frame
++desync: ... signed frame ... differently
++divergence: the physics self-test ... failed
++divergence: fault bundle
++split: proof against
++net: fault from
++net: clock fault
+diff --git a/crates/pe-harness/regions/relay.py b/crates/pe-harness/regions/relay.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..acfe7ec351bf9cdc8985dd8d433e1e9c55128021
+--- /dev/null
++++ b/crates/pe-harness/regions/relay.py
+@@ -0,0 +1,148 @@
++"""The lines between the players of a session: a UDP relay on this machine that delays, loses, limits, counts and cuts.
++
++Every player M listens at a port of its own and advertises the relay's port for M. What player D sends there goes on to M
++from a socket of the pair's own, so M's answers come back the same way. It's a process of its own, since a relay that waits
++for the driver's work would add delays nobody asked for.
++
++    relay.py <listen: JSON {name: port}> <front: JSON {name: port}> <seed>
++
++It reads one JSON command a line and answers "counts" with one JSON line:
++    {"line": [a, b], "delay_ms": [lo, hi], "loss": 0.0025, "mbit": 20}    both directions between a and b; left out: none
++    {"cut": [a, b]} and {"join": [a, b]}                                  nothing passes between them, until it's joined
++    {"counts": true}                                                      {"a>b": [packets, bytes, lost], ...} so far
++A sender it doesn't know counts as "port N". No cut, delay or loss applies to that one, so a session must have none.
++It ends when its input closes.
++"""
++import heapq
++import json
++import queue
++import random
++import select
++import socket
++import sys
++import threading
++import time
++
++HOST = "127.0.0.1"
++# What a limited line holds before it drops: a quarter of a second at its rate, at least this many bytes.
++QUEUE_S, QUEUE_LEAST = 0.25, 64 * 1024
++
++
++def udp(port=0):
++    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
++    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
++    s.bind((HOST, port))
++    s.setblocking(False)
++    return s
++
++
++class Relay:
++    def __init__(self, listen, front, seed):
++        self.listen = listen
++        self.name_at = {p: n for n, p in listen.items()}
++        self.fronts = {udp(p): n for n, p in front.items()}
++        self.rng = random.Random(seed)
++        self.lines, self.cuts = {}, set()
++        self.towards, self.backwards = {}, {}
++        self.counts, self.free_at, self.last_due = {}, {}, {}
++        self.waiting, self.order = [], 0
++
++    def command(self, c):
++        if "line" in c:
++            self.lines[frozenset(c["line"])] = c
++        elif "cut" in c:
++            self.cuts.add(frozenset(c["cut"]))
++        elif "join" in c:
++            self.cuts.discard(frozenset(c["join"]))
++        elif "counts" in c:
++            print(json.dumps(self.counts), flush=True)
++
++    def send(self, now, a, b, out, data, to):
++        pair, way = frozenset((a, b)), f"{a}>{b}"
++        line, n = self.lines.get(pair, {}), self.counts.setdefault(way, [0, 0, 0])
++        if pair in self.cuts or self.rng.random() < line.get("loss", 0):
++            n[2] += 1
++            return
++        due = now
++        if line.get("mbit"):
++            rate = line["mbit"] * 1e6 / 8
++            free = max(now, self.free_at.get(way, 0))
++            if (free - now) * rate > max(QUEUE_S * rate, QUEUE_LEAST):
++                n[2] += 1
++                return
++            due = self.free_at[way] = free + len(data) / rate
++        n[0] += 1
++        n[1] += len(data)
++        if line.get("delay_ms"):
++            due += self.rng.uniform(*line["delay_ms"]) / 1000
++        if due <= now:
++            self.pass_on(out, data, to)
++            return
++        # In order in each direction: a transport reads swapped packets as loss.
++        due = self.last_due[way] = max(due, self.last_due.get(way, 0))
++        self.order += 1
++        heapq.heappush(self.waiting, (due, self.order, out, data, to))
++
++    @staticmethod
++    def pass_on(out, data, to):
++        try:
++            out.sendto(data, to)
++        except OSError:
++            pass
++
++    def received(self, now, s, data, src):
++        if s in self.fronts:
++            b = self.fronts[s]
++            a = self.name_at.get(src[1], f"port {src[1]}")
++            out = self.towards.get((src, b))
++            if out is None:
++                out = self.towards[(src, b)] = udp()
++                self.backwards[out] = (b, s, src, a)
++            self.send(now, a, b, out, data, (HOST, self.listen[b]))
++        else:
++            b, front, src, a = self.backwards[s]
++            self.send(now, b, a, front, data, src)
++
++    def run(self, commands):
++        while True:
++            try:
++                while True:
++                    c = commands.get_nowait()
++                    if c is None:
++                        return
++                    self.command(c)
++            except queue.Empty:
++                pass
++            now = time.monotonic()
++            while self.waiting and self.waiting[0][0] <= now:
++                _, _, out, data, to = heapq.heappop(self.waiting)
++                self.pass_on(out, data, to)
++            wait = min(0.02, max(0.0, self.waiting[0][0] - now)) if self.waiting else 0.02
++            for s in select.select([*self.fronts, *self.backwards], [], [], wait)[0]:
++                for _ in range(64):
++                    try:
++                        data, src = s.recvfrom(65535)
++                    except ConnectionResetError:
++                        continue  # Windows tells a receiver that a port it sent to is closed.
++                    except OSError:
++                        break
++                    self.received(time.monotonic(), s, data, src)
++
++
++def main():
++    commands = queue.Queue()
++
++    def read():
++        for l in sys.stdin:
++            commands.put(json.loads(l))
++        commands.put(None)
++
++    relay = Relay(json.loads(sys.argv[1]), json.loads(sys.argv[2]), int(sys.argv[3]))
++    threading.Thread(target=read, daemon=True).start()
++    print("ready", flush=True)
++    relay.run(commands)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/crates/pe-harness/regions/session.py b/crates/pe-harness/regions/session.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2e7037e767eeaaed54304df9f650543db1440ec
+--- /dev/null
++++ b/crates/pe-harness/regions/session.py
+@@ -0,0 +1,499 @@
++"""Sessions of the real game without a window, driven from outside: the players are headless pe-apps on this machine, the lines
++between them go through relay.py, and what happens in the world is done and read as an agent would, over the game's own API.
++
++- `Session` starts the players, connects them, cuts and joins their lines, and puts them somewhere.
++- `Player` is one game: its console, its scripted hands and body, its API.
++- `same_world` compares what the players have, cell by cell (below).
++
++**Comparing worlds of which each has only a part.** The world's things are put in cells of the fixed grid, each with its parts,
++and each cell gets a hash of everything in it. Two players must have the same hash for every cell that both have whole, and
++every cell must have been compared with somebody's. In today's game everybody has every cell. `Player.has` is where that changes:
++once the game says which cells it holds, that's the only place to ask it.
++"""
++import hashlib
++import json
++import math
++import os
++import re
++import shutil
++import subprocess
++import sys
++import threading
++import time
++import urllib.error
++import urllib.request
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++HOST = "127.0.0.1"
++QUIET = {"creationflags": 0x08000000} if os.name == "nt" else {}
++# An ordinary line: about 40 ms one way between any two, and a lost packet now and then.
++ORDINARY = {"delay_ms": [16, 24], "loss": 0.0025}
++# The edge of the cells of things of ordinary size, and how many times its size a thing's cell is wide at least.
++CELL, CELLS_PER_SIZE = 32.0, 32.0
++# How many whole objects are asked for at once: a page holds 48 KB.
++PIECE = 40
++# What two players may differ in although they have the same world: when a player or a hand was heard last, and the hash of a
++# body's physics, which a game writes only at the frames it signs. The signed frames themselves are compared by the games.
++MOMENTARY = {"Player": ("stamp", "span", "moved", "prev_feet", "prev_head", "prev_heading"),
++             "Hand": ("stamp", "prev_stamp"), "BodyState": ("digest",)}
++
++
++class Failed(Exception):
++    """The session couldn't be played as the case says: neither a pass nor a fault of what it checks."""
++
++
++class Refused(Exception):
++    """The game refused a call; its answer is the text."""
++
++
++def until(what, seconds, ask, every=0.1):
++    """Asks until the answer is true, and gives it back."""
++    end = time.monotonic() + seconds
++    while True:
++        got = ask()
++        if got:
++            return got
++        if time.monotonic() > end:
++            raise Failed(f"{what}: not within {seconds:g} s")
++        time.sleep(every)
++
++
++def cargo():
++    """The cargo of the toolchain this repository uses, for a game that builds scripts. The one on the path may be rustup's,
++    which stands in for it and lies in a folder that holds no toolchain."""
++    try:
++        root = subprocess.run(["rustc", "--print", "sysroot"], cwd=HERE, capture_output=True, text=True, check=True, **QUIET).stdout.strip()
++    except (OSError, subprocess.CalledProcessError) as e:
++        raise Failed(f"scripts need a Rust toolchain: {e}") from None
++    return os.path.join(root, "bin", "cargo" + (".exe" if os.name == "nt" else ""))
++
++
++class Player:
++    def __init__(self, session, name):
++        self.session, self.name = session, name
++        self.home = os.path.join(session.out, name)
++        self.agent_file = os.path.join(self.home, "agent.json")
++        self.lines, self.process, self.scripts = [], None, 0
++        os.makedirs(self.home)
++
++    # The game itself
++
++    def start(self, through=None, more=()):
++        s = self.session
++        if os.path.exists(self.agent_file):
++            os.remove(self.agent_file)
++        env = dict(os.environ)
++        # Without a toolchain a game builds no scripts, and starts and joins faster.
++        env.pop("CARGO", None)
++        if s.scripts:
++            env["CARGO"] = cargo()
++        env.update(s.env, LOCALAPPDATA=self.home, APPDATA=self.home, HOME=self.home,
++                   XDG_DATA_HOME=self.home, XDG_CONFIG_HOME=self.home,
++                   PE_TICK_TRACE=os.path.join(self.home, "ticks.txt"), PE_TICK_TRACE_MS="0")
++        args = [s.exe, "--headless", "--preset", s.preset, "--hands", "idle",
++                "--identity", os.path.join(self.home, "identity.seed"),
++                "--listen", f"{HOST}:{s.listen[self.name]}", "--advertise", f"{HOST}:{s.front[self.name]}"]
++        args += ["--join", f"{HOST}:{s.front[through]}"] if through else ["--open"]
++        args += [*more, "--mcp-http", "--agent", sys.executable, os.path.join(HERE, "bridge.py"), self.agent_file]
++        self.process = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
++                                        stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", bufsize=1, **QUIET)
++        threading.Thread(target=self._read, args=(self.process,), daemon=True).start()
++
++    def _read(self, process):
++        with open(os.path.join(self.home, "console.txt"), "a", encoding="utf-8") as log:
++            for l in process.stdout:
++                self.lines.append((self.session.now(), l.rstrip("\n")))
++                log.write(f"{self.session.now():.2f} {l}")
++                log.flush()
++
++    def running(self):
++        return self.process is not None and self.process.poll() is None
++
++    def said(self, text, since=0):
++        """When it first said something with `text` in it, from its line `since` on."""
++        return next((t for t, l in self.lines[since:] if text in l), None)
++
++    def tell(self, line):
++        self.process.stdin.write(line + "\n")
++        self.process.stdin.flush()
++
++    def quit(self):
++        if self.running():
++            self.tell("quit")
++            try:
++                self.process.wait(60)
++            except subprocess.TimeoutExpired:
++                self.process.kill()
++                raise Failed(f"{self.name} didn't quit within 60 s") from None
++
++    def play(self, *steps):
++        """Hands and body steps, as `pe_app::scripted` describes them, from now on."""
++        self.scripts += 1
++        f = os.path.join(self.home, f"steps-{self.scripts}.txt")
++        with open(f, "w", encoding="utf-8") as out:
++            out.write("\n".join(steps) + "\n")
++        self.tell(f"hands {f}")
++
++    # Its API
++
++    def call(self, tool, **arguments):
++        try:
++            with open(self.agent_file, encoding="utf-8") as f:
++                agent = json.load(f)
++        except (OSError, ValueError):
++            raise Refused(f"{self.name} takes no calls yet") from None
++        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
++        ask = urllib.request.Request(agent["url"], json.dumps(body).encode(), {
++            "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
++            "Authorization": "Bearer " + agent["token"]})
++        try:
++            with urllib.request.urlopen(ask, timeout=30) as r:
++                text = r.read().decode()
++        except (urllib.error.URLError, OSError) as e:
++            raise Refused(f"{self.name}: {e}") from None
++        events = [l[5:].strip() for l in text.splitlines() if l.startswith("data:") and l[5:].strip()]
++        answer = json.loads(events[-1] if events else text)
++        result = answer.get("result") or {}
++        if "error" in answer or result.get("isError"):
++            raise Refused(f"{self.name}: {tool}: {json.dumps(answer)[:600]}")
++        got = result.get("structuredContent") or json.loads(result["content"][0]["text"])
++        if got.get("refusal"):
++            raise Refused(f"{self.name}: {tool}: {json.dumps(got['refusal'])[:600]}")
++        return got
++
++    def info(self):
++        return self.call("session_info")
++
++    def make(self, *ops, label="a case"):
++        """Changes the world; the ids of what it created, by the names the operations gave."""
++        got = self.call("world_apply", label=label, ops=list(ops))
++        return {k: v["id"] for k, v in (got.get("created") or {}).items()}
++
++    def query(self, where=None, fields=("*",), at="latest"):
++        """The objects a selector names (left out: the roots). It must fit on one page: the next page would be read from the
++        same frame, and in a session a game keeps hardly any older frame."""
++        ask = {"where": where} if where else {}
++        r = self.call("world_query", at=at, fields=list(fields), frame="world_origin", limit=256, **ask)
++        if r.get("more"):
++            raise Failed(f"{self.name}: more than a page for {str(where)[:200]}")
++        return r.get("objects", [])
++
++    def these(self, ids, at):
++        """These objects, whole, in as many pieces as they need."""
++        r = self.call("world_query", at=at, fields=["*"], frame="world_origin", limit=256, where={"ids": ids})
++        if r.get("more") and len(ids) > 1:
++            half = len(ids) // 2
++            return self.these(ids[:half], at) + self.these(ids[half:], at)
++        return r.get("objects", [])
++
++    def has(self):
++        """The cells it has whole, or None for all of them. Today's game has everything."""
++        return None
++
++    def world(self):
++        """Everything it has, as far as it's settled: {id: object}. Read in pieces, so it's one state only if nothing
++        changes meanwhile; `Session.same_world` is made for that."""
++        found, ask = {}, [None]
++        while ask:
++            above = ask.pop()
++            where = {"where": {"child_of": above}} if above else {}
++            r = self.call("world_query", at="settled", summary=True, limit=1000, **where)
++            if r["summary"].get("more"):
++                raise Failed(f"{self.name}: more than a page of things directly under {above}; group them")
++            ids = [o["id"] for o in r["summary"]["objects"]]
++            for i in range(0, len(ids), PIECE):
++                for o in self.these(ids[i:i + PIECE], "settled"):
++                    found[o["id"]] = o
++            ask += ids
++        return found
++
++    def object(self, object_id, at="latest"):
++        """One object as it is, or None if it doesn't exist."""
++        found = self.query({"ids": [object_id]}, at=at)
++        return found[0] if found else None
++
++    def place_of(self, object_id):
++        o = self.object(object_id)
++        return position(o) if o else None
++
++    def body(self):
++        """Its own player's topmost object."""
++        me = self.info()["me"]["member"]
++        players = self.query({"has": "Player"})
++        mine = [o for o in players if o["components"]["Player"]["owner"] == me]
++        if not mine:
++            raise Refused(f"{self.name} has no body yet")
++        return mine[0]
++
++
++def position(o):
++    return o["components"]["Transform"]["position"]["offset"]
++
++
++def offset(at):
++    return {"relative_to": "world_origin", "offset": [float(x) for x in at]}
++
++
++def cell_of(o):
++    """The cell a thing lies in: the smallest power of two that is at least 32 times its size wide, and at least the usual
++    32 m here, since only the game knows the reach of its parts. A name for a place in reports, until the game gives its own."""
++    size = (o["components"].get("SimSize") or {}).get("metres") or 1.0
++    edge = CELL
++    while edge < CELLS_PER_SIZE * size:
++        edge *= 2
++    return (edge, *(math.floor(x / edge) for x in position(o)))
++
++
++def cells_of(world):
++    """{cell: {id: record}}: every thing with its parts under the cell of the thing."""
++    cells = {}
++    for i, o in world.items():
++        top, seen = o, set()
++        while top.get("parent") in world and top["id"] not in seen:
++            seen.add(top["id"])
++            above = world[top["parent"]]
++            if "Body" not in above["components"] and "Player" not in above["components"] and "Hand" not in above["components"]:
++                break
++            top = above
++        cells.setdefault(cell_of(top), {})[i] = o
++    return cells
++
++
++def digest(things):
++    return hashlib.sha256(json.dumps(things, sort_keys=True).encode()).hexdigest()[:16]
++
++
++def fields(x, y):
++    """Which fields of a component differ, with both values."""
++    if not isinstance(x, dict) or not isinstance(y, dict):
++        return ""
++    return " (" + "; ".join(f"{k} {x.get(k)} / {y.get(k)}" for k in sorted({*x, *y}) if x.get(k) != y.get(k)) + ")"
++
++
++def differences(a, b, most=6):
++    """What differs between two versions of a cell, in words."""
++    out = []
++    for i in sorted({*a, *b}):
++        if a.get(i) == b.get(i):
++            continue
++        name = (a.get(i) or b.get(i)).get("name")
++        if i not in a or i not in b:
++            out.append(f"{name} {i} only on the {'first' if i in a else 'second'}")
++            continue
++        x, y = a[i], b[i]
++        kinds = [k for k in sorted({*x["components"], *y["components"]}) if x["components"].get(k) != y["components"].get(k)]
++        kinds += [k for k in sorted({*x, *y} - {"components"}) if x.get(k) != y.get(k)]
++        apart = math.dist(position(x), position(y)) if "Transform" in kinds else 0
++        what = [k + fields(x["components"].get(k), y["components"].get(k)) for k in kinds]
++        out.append(f"{name or 'unnamed'} {i}: {', '.join(what)}" + (f", {apart:.3f} m apart" if apart else ""))
++    return out[:most] + ([f"and {len(out) - most} more"] if len(out) > most else [])
++
++
++class Session:
++    """`with Session(exe, out, names) as s:` opens a world as the first name and joins the others through it."""
++
++    def __init__(self, exe, out, names, line=ORDINARY, base=None, seed=1, env=None, later=(), preset="plane",
++                 scripts=False):
++        self.exe, self.out, self.names, self.seed = os.path.abspath(exe), os.path.abspath(out), list(names), seed
++        self.env, self.line, self.late = dict(env or {}), dict(line), set(later)
++        self.preset, self.scripts = preset, scripts
++        base = base or int(os.environ.get("PE_CASES_PORTS", 27000))
++        self.listen = {n: base + i for i, n in enumerate(names)}
++        self.front = {n: base + 50 + i for i, n in enumerate(names)}
++        self.began, self.log = time.monotonic(), []
++        shutil.rmtree(self.out, ignore_errors=True)
++        os.makedirs(self.out)
++        self.players, self.arrival = {n: Player(self, n) for n in names}, None
++
++    def now(self):
++        return time.monotonic() - self.began
++
++    def say(self, text):
++        self.log.append((self.now(), text))
++        print(f"  {self.now():6.1f} {text}", flush=True)
++
++    def __getitem__(self, name):
++        return self.players[name]
++
++    def __enter__(self):
++        self.relay = subprocess.Popen(
++            [sys.executable, os.path.join(HERE, "relay.py"), json.dumps(self.listen), json.dumps(self.front), str(self.seed)],
++            stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8", bufsize=1, **QUIET)
++        try:
++            if self.relay.stdout.readline().strip() != "ready":
++                raise Failed("the relay didn't start")
++            for i, a in enumerate(self.names):
++                for b in self.names[i + 1:]:
++                    self.line_between(a, b, **self.line)
++            first = self[self.names[0]]
++            first.start()
++            until(f"{first.name} opens a world", 120, lambda: self._up(first))
++            for n in self.names[1:]:
++                if n not in self.late:
++                    self.join(n)
++        except BaseException:
++            self._end()
++            raise
++        return self
++
++    def __exit__(self, *_):
++        self._end()
++
++    def _end(self):
++        for p in self.players.values():
++            if p.running():
++                p.process.kill()
++                p.process.wait()
++            if os.path.exists(p.agent_file):
++                os.remove(p.agent_file)
++        self.relay.stdin.close()
++        self.relay.wait(10)
++
++    def _up(self, p):
++        if not p.running():
++            raise Failed(f"{p.name} ended: {[l for _, l in p.lines[-3:]]}")
++        try:
++            return p.body()
++        except Refused:
++            return None
++
++    def join(self, name, through=None, within=120):
++        """Starts a player's game and waits until it stands in the world; how long that took."""
++        began = self.now()
++        self[name].start(through or self.names[0])
++        until(f"{name} joins", within, lambda: self._up(self[name]))
++        self.say(f"{name} is in after {self.now() - began:.1f} s")
++        return self.now() - began
++
++    # The lines
++
++    def _relay(self, **command):
++        self.relay.stdin.write(json.dumps(command) + "\n")
++        self.relay.stdin.flush()
++
++    def line_between(self, a, b, **how):
++        self._relay(line=[a, b], **how)
++
++    def cut(self, name, others=None):
++        """Nothing passes between `name` and the others any more."""
++        for b in others or [n for n in self.names if n != name]:
++            self._relay(cut=[name, b])
++        self.say(f"{name} is cut off from {', '.join(others) if others else 'everybody'}")
++
++    def mend(self, name, others=None):
++        for b in others or [n for n in self.names if n != name]:
++            self._relay(join=[name, b])
++        self.say(f"{name} is connected again")
++
++    def passed(self):
++        """What passed so far: {(from, to): bytes}."""
++        self._relay(counts=True)
++        return {tuple(way.split(">")): n[1] for way, n in json.loads(self.relay.stdout.readline()).items()}
++
++    def bytes_of(self, name):
++        """What this player sent and received so far, on all its lines."""
++        passed = self.passed()
++        return sum(n for (a, _), n in passed.items() if a == name), sum(n for (_, b), n in passed.items() if b == name)
++
++    def strangers(self):
++        """Senders the relay can't tell whose they are, and the bytes that passed to and from each. No cut and no delay applies
++        to them. A game that joins is one for a moment: from a socket of its own it asks the address who is there."""
++        much = {}
++        for way, n in self.passed().items():
++            for x in {*way} - {*self.names}:
++                much[x] = much.get(x, 0) + n
++        return much
++
++    # Where the players are
++
++    def arrive_at(self, at, by=None):
++        """From now on, whoever joins or falls into the void stands at this place. That's how a player gets far away: the
++        world has no edit that moves one, but the object named Arrival says where players arrive, and an admin may move it.
++        It has to be a root and no edit makes one, so the root for spawned things, which nothing here uses, becomes it."""
++        if self.arrival is None:
++            by = by or self[self.names[0]]
++            self.arrival = next(o["id"] for o in by.query(fields=("Name",)) if o.get("name") == "Spawned")
++            by.make({"op": "set", "id": self.arrival, "field": "Name.text", "value": "Arrival"}, label="where players arrive")
++        (by or self[self.names[0]]).make(
++            {"op": "set", "id": self.arrival, "field": "Transform.position", "value": offset(at)}, label="arrive here")
++
++    # Whether they have the same
++
++    def same_world(self, names=None, within=60):
++        """Waits until all these players have the same in every cell they share, and gives back {"same", "after_s", "cells",
++        "things", "differ"}. For the end of a case, when everything has come to rest: the worlds are read one after another in
++        pieces, and two that are the same at two moments are only the same world if nothing moves any more. That they agree
++        while things move is what the game itself compares, by the frames the players sign (`out_of_step`)."""
++        names = [n for n in (names or self.names) if self[n].running()]
++        began = self.now()
++        while True:
++            worlds = {}
++
++            def read(n):
++                worlds[n] = self[n].world()
++
++            each(names, read)
++            last = compare(worlds, {n: self[n].has() for n in names})
++            if last["same"] or self.now() - began > within:
++                return {**last, "after_s": round(self.now() - began, 1)}
++            time.sleep(1)
++
++    def out_of_step(self, since=0):
++        """Which running players aren't shown to be in step at a frame from `since` on, by the frames both signed. Today a
++        signature covers the whole world. A pair of which nothing was compared yet counts as not in step."""
++        infos = {n: self[n].info() for n in self.names if self[n].running()}
++        out = []
++        for a, info in infos.items():
++            about = {m["member"]: m.get("sync") for m in info.get("members", [])}
++            for b, other in infos.items():
++                sync = about.get(other["me"]["member"]) or {}
++                if a != b and (sync.get("state") != "in_step" or (sync.get("last_in_step_frame") or 0) < since):
++                    out.append(f"{a} about {b}: {sync or 'nothing compared'}, wanted from frame {since} on")
++        return out
++
++
++def each(names, do):
++    """Does it for all of them at once. The first that fails fails the whole."""
++    wrong = []
++
++    def one(n):
++        try:
++            do(n)
++        except Exception as e:
++            wrong.append(e)
++
++    threads = [threading.Thread(target=one, args=(n,)) for n in names]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
++    if wrong:
++        raise wrong[0]
++
++
++def compare(worlds, has):
++    names = list(worlds)
++    cells = {n: cells_of({i: lasting(o) for i, o in w.items()}) for n, w in worlds.items()}
++    differ, compared, checked = [], set(), {n: set() for n in names}
++    for i, a in enumerate(names):
++        for b in names[i + 1:]:
++            for c in sorted({*cells[a], *cells[b]}):
++                if any(has[n] is not None and c not in has[n] for n in (a, b)):
++                    continue
++                compared.add(c)
++                checked[a].add(c)
++                checked[b].add(c)
++                x, y = cells[a].get(c, {}), cells[b].get(c, {})
++                if digest(x) != digest(y):
++                    differ += [f"{a} and {b}, cell {c}: {d}" for d in differences(x, y)]
++    # Two worlds that share nothing aren't the same world, and neither is a part that nobody else could be asked about.
++    differ += [f"cell {c} of {n} was compared with nobody's" for n in names for c in sorted({*cells[n]} - checked[n])]
++    if not compared:
++        differ.append("nothing was compared")
++    return {"same": not differ, "cells": len(compared), "things": max(len(w) for w in worlds.values()), "differ": differ[:12]}
++
++
++def lasting(o):
++    """An object without what two players may differ in."""
++    return {**o, "components": {c: {k: v for k, v in row.items() if k not in MOMENTARY.get(c, ())} if isinstance(row, dict) else row
++                                for c, row in o["components"].items()}}
+diff --git a/crates/pe-harness/regions/table.py b/crates/pe-harness/regions/table.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..075a45e03db13982cb1e69bac48a2e20fbf9fb5b
+--- /dev/null
++++ b/crates/pe-harness/regions/table.py
+@@ -0,0 +1,376 @@
++"""What regions must achieve, as one table: each row's limit, the figure of the given game, and whether it was measured.
++
++    python table.py <pe-app> [--against <another pe-app>] [--out <folder>] [--rounds 3] [row ...]
++
++Made on the game before regions first, so that it can be shown later what they gained. The figures of a game without them are
++expected to miss most limits. Rows that can't be measured yet say so, and why.
++
++Times come from the game's own trace of its frames (PE_TICK_TRACE). They only count on a machine that does nothing else, and the
++table says how busy it was.
++"""
++import argparse
++import json
++import os
++import statistics
++import sys
++import time
++
++from build import all_marks, arrive, ground, mark, marks, soon, topple, tower
++from session import Failed, Session
++
++ROWS = {}
++STIR = ["right reach pile 0.5", "right close", "right swing 1.4 0.4 0 0.5", "right swing -1.4 0 0 1.0", "right open", "right wait 0.3"]
++HERE, THERE = (1000, 0, 0), (3000, 0, 0)
++
++
++def row(name, what, limit):
++    def keep(measure):
++        ROWS[name] = (what, limit, measure)
++        return measure
++    return keep
++
++
++class Unmeasured(Exception):
++    """Why a row has no figure."""
++
++
++class Run:
++    """What a row may ask for: a session of the game, and how often to repeat a time."""
++
++    def __init__(self, exe, out, rounds, against=None):
++        self.exe, self.out, self.rounds, self.against, self.sessions = exe, out, rounds, against, 0
++
++    def session(self, players="WAB", exe=None, **how):
++        self.sessions += 1
++        return Session(exe or self.exe, os.path.join(self.out, f"session-{self.sessions}"), players, later=players[1:], **how)
++
++
++# The frames of a stretch, from the game's trace
++
++def frames(p, since, seconds):
++    """Each frame's time in ms, and whether earlier frames were worked out again in it, in the seconds after `since` (Unix time).
++    A game ticks up to twice a frame, so a frame is what ran in its sixtieth of a second."""
++    n = int(seconds * 60)
++    took, again = [0.0] * n, [False] * n
++    with open(os.path.join(p.home, "ticks.txt"), encoding="utf-8") as f:
++        opened = float(f.readline().split("Unix time ")[1].split(":")[0])
++        for l in f:
++            if not l.startswith("long ") or not l.endswith("\n"):
++                continue
++            t = dict(x.split("=", 1) for x in l.split()[1:])
++            i = int((opened + float(t["t"]) - since) * 60)
++            if 0 <= i < n:
++                took[i] += float(t["tick_ms"])
++                again[i] = again[i] or t["rollback_to"] != "-"
++    if not any(took):
++        raise Failed(f"{p.name}'s trace has nothing of this stretch")
++    return took, again
++
++
++def figures(p, since, seconds):
++    took, again = frames(p, since, seconds)
++    back = [t for t, a in zip(took, again) if a]
++    return {"average frame": statistics.mean(took), "longest frame": max(took), "average with a rollback": statistics.mean(back) if back else 0.0}
++
++
++def falling(s, falls):
++    """A's tower of 60 boxes falls, and with it whatever `falls` does at the same moment; A's frames in the 5 s after it."""
++    boxes = [b for k in range(6) for b in tower(s["A"], f"Mine {k}", (1002 + 0.21 * k, 0, -2))]
++    time.sleep(2)
++    since = time.time()
++    s["A"].play(*STIR * 3)
++    topple(s["A"], boxes[:10])
++    falls()
++    time.sleep(5.5)
++    got = figures(s["A"], since, 5)
++    s["A"].make(*[{"op": "delete", "id": b} for b in boxes[1:]], label="cleared")
++    time.sleep(1)
++    return got
++
++
++def towers(p, name, at, many):
++    """That many towers of 10 boxes in rows 1 m apart, 5 to a change."""
++    out = []
++    for k in range(many):
++        out.append(tower(p, f"{name} {k}", (at[0] + k % 10, at[1], at[2] - k // 10)))
++    return out
++
++
++def more_than(alone, beside):
++    """By how much each figure is higher, from the middle of the rounds."""
++    middle = {k: [statistics.median(r[k] for r in rounds) for rounds in (alone, beside)] for k in alone[0]}
++    if none := [k for k, (a, _) in middle.items() if not a]:
++        raise Unmeasured(f"nothing to compare with: alone there was no {', '.join(none)}")
++    over = {k: 100 * (b / a - 1) for k, (a, b) in middle.items()}
++    text = "; ".join(f"{k} {over[k]:+.0f} % ({a:.1f} to {b:.1f} ms)" for k, (a, b) in middle.items())
++    return text, max(over.values())
++
++
++@row("beside", "My tower falls beside 100 resting towers", "at most 10 % more than alone")
++def beside(run):
++    alone, among = [], []
++    with run.session("WA") as s:
++        ground(s["W"], "Ground", HERE, (30, 0.5, 30))
++        arrive(s, "A", HERE)
++        falling(s, lambda: None)  # The first one is slower than all others, whatever stands beside it.
++        for _ in range(run.rounds):
++            # In turns, so that what a session gathers over time falls on both.
++            alone.append(falling(s, lambda: None))
++            resting = towers(s["W"], "Resting", (995, 0, -8), 100)
++            time.sleep(8)
++            among.append(falling(s, lambda: None))
++            for t in resting:
++                s["W"].make(*[{"op": "delete", "id": b} for b in t], label="cleared")
++            time.sleep(3)
++    text, worst = more_than(alone, among)
++    return text, worst <= 10
++
++
++@row("far falls", "The same with 40 towers falling around another player 2 km away", "at most 10 % more: average, longest and rollback")
++def far_falls(run):
++    alone, among = [], []
++    with run.session() as s:
++        for at in (HERE, THERE):
++            ground(s["W"], "Ground", at, (30, 0.5, 30))
++        arrive(s, "A", HERE)
++        arrive(s, "B", THERE)
++        s["B"].play(*STIR * 200)
++        falling(s, lambda: None)
++        for _ in range(run.rounds):
++            alone.append(falling(s, lambda: None))
++            theirs = towers(s["B"], "Theirs", (2995, 0, -8), 40)
++            time.sleep(3)
++            among.append(falling(s, lambda: [topple(s["B"], t) for t in theirs]))
++            for t in theirs:
++                s["B"].make(*[{"op": "delete", "id": b} for b in t[1:]], label="cleared")
++            time.sleep(1)
++    text, worst = more_than(alone, among)
++    return text, worst <= 10
++
++
++@row("far silence", "A cut-off player 2 km away", "my changes go on settling")
++def far_silence(run, seconds=30):
++    with run.session() as s:
++        for at in (HERE, THERE):
++            ground(s["W"], "Ground", at, (12, 0.5, 12))
++        arrive(s, "A", HERE)
++        arrive(s, "B", THERE)
++        time.sleep(2)
++        s.cut("B")
++        time.sleep(1)
++        before, made, settled = s["A"].info()["settled_frame"], 0, 0
++        for k in range(seconds):
++            mark(s["A"], k, (995 + 0.2 * k, 0.05, -5))
++            made += 1
++            frame = s["A"].info()["frame"]
++            time.sleep(1)
++            settled += s["A"].info()["settled_frame"] > frame
++        went = s["A"].info()["settled_frame"] - before
++    return f"{settled} of {made} changes settled within a second; settling went on for {went / 60:.1f} of {seconds} s", settled == made
++
++
++@row("far traffic", "Upload and download caused by a far player, for the game itself", "at most 1 kB/s each")
++def far_traffic(run, seconds=30):
++    with run.session() as s:
++        def rate():
++            """All that A sends and receives in kB/s: what comes from B may come by way of W."""
++            before = s.bytes_of("A")
++            time.sleep(seconds)
++            return [(b - a) / seconds / 1000 for a, b in zip(before, s.bytes_of("A"))]
++
++        for at in (HERE, THERE):
++            ground(s["W"], "Ground", at, (12, 0.5, 12))
++        arrive(s, "A", HERE)
++        towers(s["W"], "Theirs", (2997, 0, -2), 3)
++        time.sleep(5)
++        without = rate()
++        arrive(s, "B", THERE)
++        time.sleep(5)
++        s["B"].play(*["body walk 0 0.5 1", "body turn 90 0.5", "right swing 1 0 0 0.5", "right swing -1 0 0 0.5"] * seconds)
++        up, down = [b - a for a, b in zip(without, rate())]
++    return f"up {up:.1f} kB/s, down {down:.1f} kB/s more on all lines than without the far player, who walks and moves a hand", \
++           max(up, down) <= 1
++
++
++@row("far storing", "The same for storing what happens there", "at most 10 kB/s per far player, always behind the game's own traffic")
++def far_storing(run):
++    raise Unmeasured("everybody has everything today, so nothing is sent only to be stored. Needs saving by cell, and the game's own "
++                     "count of traffic by kind")
++
++
++@row("entering", "Entering a world of a million things", "playing after about 2 s at 20 Mbit/s if the surroundings hold 500 things")
++def entering(run, many=(500, 4000)):
++    took = {}
++    for things in many:
++        with run.session("WA") as s:
++            ground(s["W"], "Ground", HERE, (30, 0.5, 30))
++            w = s["W"]
++            for k in range(0, things, 200):
++                at = [HERE[0] - 15 + 0.6 * (k // 200), 0, HERE[2] - 4]
++                for j in range(20):
++                    tower(w, f"Thing {k + 10 * j}", (at[0], 0, at[2] - 0.5 * j))
++            time.sleep(8)
++            s.line_between("W", "A", delay_ms=[16, 24], loss=0.0025, mbit=20)
++            s.arrive_at(HERE)
++            began = s.now()
++            s.join("A")
++            up = next(t for t, l in s["A"].lines if "joining" in l)
++            mark(s["A"], 1, (1003, 0.05, 1))
++            took[things] = (s.now() - up, sum(s.bytes_of("A")) / 1e6, up - began)
++    text = "; ".join(f"with {n} things {t:.1f} s and {mb:.1f} MB" for n, (t, mb, _) in took.items())
++    raise_at = max(many)
++    return f"{text}, until the first change of one's own. All of it is loaded, so it grows with the world: a million things can't be " \
++           f"played today, and {raise_at} is the most measured", False
++
++
++@row("returning", "After a two-minute dropout in which somebody walked in here", "caught up within 30 s on a PC that isn't overloaded")
++def returning(run, gone=120, far=150.0):
++    with run.session() as s:
++        ground(s["W"], "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 12))
++        arrive(s, "A", (1000, 0, -far))
++        arrive(s, "B", (1000, 0, 0))
++        theirs = tower(s["B"], "Tower", (1003, 0, -far + 3))
++        time.sleep(2)
++        s.cut("B")
++        began, made = s.now(), {"A": 0, "B": 0}
++        s["B"].play("body wait 60", f"body walk 0 1 {(far - 2) / 5:.1f}", "body wait 1")
++        while s.now() - began < gone:
++            for i, n in enumerate("AB"):
++                made[n] += 1
++                mark(s[n], made[n], (996 + 8 * i, 0.05, 5 - 0.2 * made[n]))
++            if 105 < s.now() - began < 111:
++                topple(s["B"], theirs)
++            time.sleep(6)
++        s.mend("B")
++        frame = max(s[n].info()["frame"] for n in "WAB")
++        back, want = s.now(), all_marks(made)
++        there = soon(180, lambda: all(marks(s[n]) == want for n in "WAB"))
++        acts = s.now() - back
++        level = soon(180, lambda: all(caught_up(s[n]) for n in "WAB") and not s.out_of_step(frame))
++        all_of_it = s.now() - back
++    if not there or not level:
++        return f"not caught up {all_of_it:.0f} s after the return", False
++    return f"everybody has all changes after {acts:.0f} s, and settles again and is in step after {all_of_it:.0f} s", all_of_it <= 30
++
++
++def caught_up(p):
++    i = p.info()
++    return i["frame"] - i.get("settled_frame", 0) < 60
++
++
++@row("kept logs", "Kept logs, while somebody is silent", "no more disk per PC than today, about 114 MB per player-hour")
++def kept_logs(run, seconds=90):
++    with run.session() as s:
++        for at in (HERE, THERE):
++            ground(s["W"], "Ground", at, (12, 0.5, 12))
++        arrive(s, "A", HERE)
++        arrive(s, "B", THERE)
++        towers(s["A"], "Mine", (998, 0, -2), 3)
++        time.sleep(3)
++        s.cut("B")
++        s["A"].play(*["body walk 0 0.5 1", "body turn 90 0.5", *STIR] * seconds)
++        time.sleep(30)
++        before = disk(s["A"])
++        time.sleep(seconds)
++        grew = (disk(s["A"]) - before) / 1e6
++    # Two players act in A's world, W and A, and W only stands there.
++    return f"{grew * 3600 / seconds:.0f} MB per hour on one PC, with one player busy, one at rest and one silent", grew * 3600 / seconds <= 2 * 114
++
++
++def disk(p):
++    """What its log takes on disk; the trace and the console are only written for these runs."""
++    return sum(os.path.getsize(os.path.join(d, f)) for d, _, files in os.walk(os.path.join(p.home, "spill")) for f in files)
++
++
++@row("long ship", "A ship a kilometre long, in range of many players", "no limit yet: the cost at 8 and 50 players")
++def long_ship(run):
++    raise Unmeasured("8 players are the most a session holds, and that many games on one PC say little about the time of one of them")
++
++
++@row("small world", "A small world where everyone is near everyone", "the same result as today, bit for bit, and at most 2 % slower")
++def small_world(run):
++    def average(exe):
++        with run.session("WAB", exe=exe) as s:
++            for n in "AB":
++                s.join(n)
++            towers(s["W"], "Tower", (-4, 0, -3), 8)
++            time.sleep(3)
++            for n in "WAB":
++                s[n].play(*STIR * 10)
++            since = time.time()
++            time.sleep(20.5)
++            return figures(s["A"], since, 20)["average frame"]
++
++    now, before = [], []
++    for _ in range(run.rounds):
++        now.append(average(run.exe))
++        if run.against:
++            before.append(average(run.against))
++    middle = statistics.median(now)
++    if not before:
++        return f"average frame {middle:.2f} ms. That's the figure to compare with (--against)", None
++    slower = 100 * (middle / statistics.median(before) - 1)
++    return f"average frame {middle:.2f} ms, {slower:+.1f} % against the other game. That the result is the same to the bit is for tests " \
++           "that step both on the same actions, not for a session in real time", slower <= 2
++
++
++def busy(seconds=3):
++    """How much of the processor is in use, in percent, or None where that can't be read."""
++    def times():
++        if os.name == "nt":
++            import ctypes
++            idle, kernel, user = (ctypes.c_uint64() for _ in range(3))
++            ctypes.windll.kernel32.GetSystemTimes(*map(ctypes.byref, (idle, kernel, user)))
++            return idle.value, kernel.value + user.value  # Windows counts the idle time as the kernel's.
++        with open("/proc/stat", encoding="utf-8") as f:
++            t = [int(x) for x in f.readline().split()[1:9]]
++        return t[3] + t[4], sum(t)
++
++    try:
++        idle, everything = times()
++        time.sleep(seconds)
++        idle, everything = (b - a for a, b in zip((idle, everything), times()))
++        return 100 * (1 - idle / everything)
++    except (OSError, AttributeError):
++        return None
++
++
++def main():
++    a = argparse.ArgumentParser(description=__doc__.split("\n")[0])
++    a.add_argument("exe")
++    a.add_argument("rows", nargs="*", help=f"of {', '.join(ROWS)}; none: all of them")
++    a.add_argument("--against", help="another game, to compare a small world's time with")
++    a.add_argument("--rounds", type=int, default=3, help="how often each time is taken; the middle one counts")
++    a.add_argument("--out", default="regions-table")
++    o = a.parse_intermixed_args()
++    if unknown := [r for r in o.rows if r not in ROWS]:
++        a.error(f"no row {unknown}; there are {list(ROWS)}")
++    os.makedirs(o.out, exist_ok=True)
++    run, results, load = Run(o.exe, o.out, o.rounds, o.against), [], busy()
++    before = f"Before the runs this PC was {'busy to an unknown degree' if load is None else f'{load:.0f} % busy'}."
++    print(before, flush=True)
++    for name in o.rows or ROWS:
++        what, limit, measure = ROWS[name]
++        print(f"{name}: {what}", flush=True)
++        try:
++            figure, holds = measure(run)
++            result = "no limit to compare with" if holds is None else "holds" if holds else "doesn't hold"
++        except Unmeasured as e:
++            figure, result = str(e), "not measured"
++        except Exception as e:
++            figure, result = f"{type(e).__name__}: {e}", "failed"
++        results.append({"row": name, "what": what, "limit": limit, "figure": figure, "result": result})
++        print(f"  {result}: {figure}", flush=True)
++    lines = ["| What | Limit | Figure | |", "|---|---|---|---|"]
++    lines += [f"| {r['what']} | {r['limit']} | {r['figure']} | {r['result']} |" for r in results]
++    lines += ["", before]
++    with open(os.path.join(o.out, "table.md"), "w", encoding="utf-8") as f:
++        f.write("\n".join(lines) + "\n")
++    with open(os.path.join(o.out, "table.json"), "w", encoding="utf-8") as f:
++        json.dump({"busy_before_percent": load, "rows": results}, f, indent=1)
++    print("\n".join(lines))
++    sys.exit(1 if any(r["result"] == "failed" for r in results) else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/crates/pe-harness/tests/regions_cases.rs b/crates/pe-harness/tests/regions_cases.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca4dee01f322e3c087d9ad808b26e84893cde358
+--- /dev/null
++++ b/crates/pe-harness/tests/regions_cases.rs
+@@ -0,0 +1,104 @@
++//! The cases regions have to answer (`regions/cases.py`), a test each: sessions of the real game without a window, played
++//! in real time over loopback. Ignored, since each takes one to three minutes and up to four games at once:
++//!
++//!     cargo test -p pe-harness --release --locked --test regions_cases -- --ignored a_ship_with_cargo
++//!
++//! They need Python 3. The game is built first, in release, unless PE_CASES_GAME names one that's built already.
++
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::sync::{Mutex, OnceLock, PoisonError};
++
++/// The game to play with, built once.
++fn game() -> &'static Path {
++    static GAME: OnceLock<PathBuf> = OnceLock::new();
++    GAME.get_or_init(|| {
++        if let Some(built) = std::env::var_os("PE_CASES_GAME") {
++            return built.into();
++        }
++        let cargo = std::env::var_os("CARGO").unwrap_or("cargo".into());
++        let built = Command::new(cargo)
++            .args(["build", "--release", "--locked", "-p", "pe-app"])
++            .current_dir(env!("CARGO_MANIFEST_DIR"))
++            .status()
++            .expect("cargo runs");
++        assert!(built.success(), "the game doesn't build: {built}");
++        target().join("release").join(format!("pe-app{}", std::env::consts::EXE_SUFFIX))
++    })
++}
++
++/// The folder cargo builds into: this test lies in its `<profile>/deps`.
++fn target() -> PathBuf {
++    let me = std::env::current_exe().expect("a test has a path");
++    me.ancestors().nth(3).expect("a test lies in <target>/<profile>/deps").to_owned()
++}
++
++/// Plays one case. One at a time: each has several games that must keep up with real time, and they share their ports.
++fn play(case: u32) {
++    static ONE: Mutex<()> = Mutex::new(());
++    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
++    let game = game();
++    let python = if cfg!(windows) { "python" } else { "python3" };
++    let ended = Command::new(python)
++        .arg("-u")
++        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("regions").join("cases.py"))
++        .arg(game)
++        .arg(case.to_string())
++        .arg("--out")
++        .arg(target().join("regions-cases"))
++        .env("PYTHONDONTWRITEBYTECODE", "1")
++        .status()
++        .expect("Python 3 runs");
++    assert!(ended.success(), "case {case} is red: its checks are above, and each game's console in its folder");
++}
++
++macro_rules! cases {
++    ($($name:ident = $case:literal,)*) => {$(
++        #[test]
++        #[ignore = "plays the real game for one to three minutes"]
++        fn $name() {
++            play($case);
++        }
++    )*};
++}
++
++cases! {
++    two_falling_towers_far_apart = 1,
++    walks_over_and_grabs_at_once = 2,
++    cut_off_for_two_minutes_and_acts_in_two_places = 4,
++    a_ball_nobody_sees_is_found_later = 5,
++    the_only_player_there_loses_power = 6,
++    a_ship_with_cargo = 7,
++    a_control_box_moves_a_far_gate = 8,
++    a_heap_across_cells = 9,
++    a_hundred_metres_a_second = 10,
++    two_versions_of_one_place = 11,
++    everybody_near_everybody = 12,
++    one_hammer_used_in_two_places = 13,
++    cut_off_through_many_places = 14,
++}
++
++/// The cases read a game's faults from its console, by `regions/faults.txt`. A line that the game no longer says would make them
++/// miss that fault, so each is looked for in its code: all pieces in one line of code that isn't a comment.
++#[test]
++fn the_game_still_says_each_line_that_a_case_takes_for_a_fault() {
++    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
++    let mut code = String::new();
++    for f in std::fs::read_dir(here.join("../pe-app/src")).expect("the game's code") {
++        let f = f.expect("an entry").path();
++        if f.extension().is_some_and(|e| e == "rs") {
++            code += &std::fs::read_to_string(f).expect("a source file");
++        }
++    }
++    let says = |line: &str| {
++        code.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| {
++            line.split(" ... ").try_fold(l, |rest, piece| rest.split_once(piece).map(|(_, after)| after)).is_some()
++        })
++    };
++    let faults = std::fs::read_to_string(here.join("regions/faults.txt")).expect("the list");
++    let lines: Vec<&str> = faults.lines().filter(|l| !l.starts_with('#')).collect();
++    assert!(lines.len() >= 8, "{lines:?}");
++    let gone: Vec<&&str> = lines.iter().filter(|l| !says(l)).collect();
++    assert!(gone.is_empty(), "the game says these no longer: {gone:?}");
++    assert!(!says("desync: ... signed three roots"), "a line that no game says");
++}
+diff --git a/docs/landing-gates.md b/docs/landing-gates.md
+index d45d2b28396954e528552a599b0cb64b021ebec1..90ca463fd677a69f34f97b397a212e9dbfaf2d3a 100644
+--- a/docs/landing-gates.md
++++ b/docs/landing-gates.md
+@@ -415,22 +415,16 @@ publishing rules.
+   `cdb-<dump>-first-fault.txt` also records the dump exception and both ends of the visible dispatcher chain,
+   including exception addresses, registers, function entries, stack memory, thread stacks and modules.
+   The console omits unsymbolized stack words. A truncated walk may show only nested unwinder faults.
+-* **Rows beside a batch:** `.github/workflows/rows.yml` runs single cargo commands, each on a tree of its own, at
+-  most 6 jobs at once. `scripts/ci_rows.py` packs them, runs them and judges them, and its header
++* **Rows beside a batch:** `.github/workflows/rows.yml` runs single cargo commands, each on a tree of its own and as
++  a job of its own, at most 6 at once. `scripts/ci_rows.py` packs them, runs them and judges them, and its header
+   gives the format. The branch says what a push may hold:
+   * `ci/rows-*`: a batch's red commits and its extra test rows. A red passes only when the tests it names fail; one
+     that passes, doesn't compile or fails by other tests only is an error. An extra row passes only when it runs at
+     least one test. One command can also run on every commit of a batch, which finds the piece that broke it.
+-    A test that must pass has a machine to itself. Reds with the same platform, packages, features and profile share a
+-    job, up to 8 one after another: nearly all of a red's time went into compiling what they have in common
+-    (measured 2026-12-24: about 6 minutes for a pe-app row whose test takes seconds). Before the next red, cargo forgets
+-    every build of a package with a changed file, so no red can fail by the fault of the one before. Each red is still
+-    judged by itself and has its own annotation and log. One that runs for 40 minutes is ended and fails, and the next
+-    goes on.
+   * `ci/one-*`: one named test on one commit, to look into a failure. A push may carry up to 8 such rows from several
+     builders, one each; 4 run at once.
+-  * `ci/check-*`: `cargo check` of up to 12 pieces, up to 4 one after another in a job, as the reds share one. It can't
+-    run a test: the hosted side rebuilds the command from crate names.
++  * `ci/check-*`: `cargo check` of up to 12 pieces, 6 at once. It can't run a test: the hosted side rebuilds the
++    command from crate names.
+ 
+   A test row on Linux can ask for valgrind (`needs valgrind`); only such a row installs it.
+ 
+diff --git a/scripts/candidate_checks.sh b/scripts/candidate_checks.sh
+index 00b6400262f7c192c1dfb1eb878d904ecc015415..4a54f266b7eb7e6be97f88c7265eb483200c1a8f 100644
+--- a/scripts/candidate_checks.sh
++++ b/scripts/candidate_checks.sh
+@@ -170,11 +170,11 @@ fi
+ # --pass ignored (.github/workflows/ignored.yml, daily on main): the rows tier 1 and the candidate steps never run,
+ # so a premise that drifts is caught (two pe-agree rows broke unnoticed this way, 2026-12-02 and 12-03). It runs, in
+ # release: pe-agree's tests with its mutants controls, then its ignored rows that assert; the mutants controls of
+-# pe-diverge and pe-world; pe-replica's and pe-physics's ignored rows that assert; and pe-app's ignored set as the
+-# app and trial steps run it. Left out on purpose: rows that only print a measurement (they can't fail), timing rows
+-# (a shared runner's clock isn't a clean window), rows that write files or re-record by hand, and pe-logic's two
+-# PKRU rows (each needs a process of its own). A row added to the list below runs from the next pass. A red here
+-# never blocks a landing: it is reported to the coordinator and the row's owner.
++# pe-diverge and pe-world; pe-replica's and pe-physics's ignored rows that assert; pe-app's ignored set as the app
++# and trial steps run it; and the cases for regions, played. Left out on purpose: rows that only print a measurement
++# (they can't fail), timing rows (a shared runner's clock isn't a clean window), rows that write files or re-record by
++# hand, and pe-logic's two PKRU rows (each needs a process of its own). A row added to the list below runs from the
++# next pass. A red here never blocks a landing: it is reported to the coordinator and the row's owner.
+ if [ "$pass" = ignored ]; then
+   echo "candidate: the ignored pass on $where, $(rustc -V 2> /dev/null || echo 'no rustc'), $(git rev-parse --short=10 HEAD)"
+   printf '### the ignored pass on %s\n\n| step | result | time |\n|---|---|---|\n' "$where" >> "$summary"
+@@ -206,6 +206,10 @@ if [ "$pass" = ignored ]; then
+     --include-ignored --test-threads=1
+   # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
+   step timed cargo test -p pe-app --release --locked --lib -- sim::tests::timed:: --include-ignored --test-threads=1
++  # The cases regions have to answer, played as sessions of the real game without a window, up to four games at once.
++  # They need Python 3 and the game the app step built. A red goes to the coordinator and @harness-eng.
++  step regions-cases cargo test -p pe-harness --release --locked --test regions_cases -- --ignored --test-threads=1 \
++    --nocapture
+   bash scripts/list_skips.sh "$out"
+   if [ ${#fails[@]} -gt 0 ]; then
+     echo "candidate: FAIL, the ignored pass on $where: ${fails[*]}"
+diff --git a/scripts/ci_rows.py b/scripts/ci_rows.py
+index 6b486564f10df54143dd7b6efc7a15a99d9384fd..56bdb2c1417be4332a7958792ec802dbe819a9a9 100644
+--- a/scripts/ci_rows.py
++++ b/scripts/ci_rows.py
+@@ -1,15 +1,10 @@
+-"""Rows on hosted runners (.github/workflows/rows.yml): the test runs beside a batch's own checks.
++"""Rows on hosted runners (.github/workflows/rows.yml): the test runs beside a batch's own checks, each a job of its own.
+ 
+ A row is one cargo command on one tree. Three kinds of push, told apart by the branch, never land:
+   ci/rows-<batch>  a batch's red commits, which must fail by the tests they name, and its extra rows, which must pass;
+                    also one command on each commit of a batch, to find the piece that broke it
+   ci/one-<time>    one named test on one commit, to look into a failure; a push may carry several builders', a job each
+   ci/check-<time>  `cargo check` of single pieces: this kind can't run a test
+-Every row has a job of its own on a fresh machine, but two kinds share one, a few after another (LANE), because nearly
+-all of their time goes into compiling what they have in common (lanes and between below): a batch's reds that build the
+-same packages alike, and the checks for one platform. A test that must pass never shares one. A row that shares its job
+-is ended after LONGEST minutes and fails, and the next goes on. On Linux whatever its tests left running is ended too; on
+-Windows such a process can keep the next row from building, which turns that one wrongly red, never wrongly right.
+ The pushed commit is the batch's tree (for one- and check-, the published main's) plus .ci-rows/: rows.json, and a patch
+ from that tree to each row's. So the publication and secret checks, which read the pushed commit, read every row too.
+ 
+@@ -17,8 +12,6 @@ from that tree to each row's. So the publication and secret checks, which read t
+   python -I scripts/ci_rows.py plan <branch>                   (hosted: checks rows.json, prints the job matrix)
+   python -I scripts/ci_rows.py prepare <index> <rows folder>   (hosted: puts the row's tree in place)
+   python -I scripts/ci_rows.py run <index> <rows folder> <out folder>       (hosted: runs it and judges it)
+-  python -I scripts/ci_rows.py lane <index,index,...> <rows folder> <out folder>   (hosted: a job's rows, one after
+-                                                                another; the first one's tree is already in place)
+   python -I scripts/ci_rows.py status <branch> [--token-file <file>]        (the run's state and each row's result)
+ 
+ The spec file: blocks of lines, a row each. `#` starts a comment.
+@@ -43,17 +36,12 @@ import json
+ import os
+ import re
+ import shlex
+-import shutil
+-import signal
+ import subprocess
+ import sys
+-import threading
+ 
+ KINDS = {"rows": {"red", "pass"}, "one": {"one"}, "check": {"check"}}
+-LIMIT = {"rows": 32, "one": 8, "check": 12}     # rows a push (ci_try.sh sends up all that wait for one in one push)
+-PARALLEL = {"rows": 6, "one": 4, "check": 6}    # jobs at once, so the batches' own checks don't wait
+-LANE = {"red": 8, "check": 4}                   # rows a job, at most (GitHub keeps 10 annotations of a kind a step)
+-LONGEST = 40                                    # minutes for a row that shares its job (rows.yml's limit holds 8 of them)
++LIMIT = {"rows": 16, "one": 8, "check": 12}     # rows a push (ci_try.sh sends up all that wait for one in one push)
++PARALLEL = {"rows": 6, "one": 4, "check": 6}    # rows at once, so the batches' own checks don't wait
+ OSES = {"linux-x64": "ubuntu-latest", "windows-x64": "windows-latest"}
+ ZERO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+ TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*")
+@@ -301,64 +289,11 @@ def pack(kind, candidate, base, spec, folder):
+ 
+ # --- hosted
+ 
+-def touched(row, folder):
+-    """The files the row's patch changes."""
+-    if not row["patch"]:
+-        return []
+-    listed = git("apply", "--numstat", "-z", os.path.abspath(os.path.join(folder, row["patch"]))).stdout
+-    return [f.split("\t", 2)[2] for f in listed.decode("utf-8", "replace").split("\0") if f]
+-
+-
+-def lane_key(row, files):
+-    """What rows must have in common to share a job. For reds that's the platform and all that decides how their packages are
+-    built, for checks the platform. None for a row that gets a job of its own."""
+-    if row["kind"] not in LANE or row.get("needs") or any(f.startswith((".cargo/", "rust-toolchain")) for f in files):
+-        return None
+-    if row["kind"] == "check":
+-        return row["platform"], "check"
+-    # Only what is known to build in target/ may share: `between` forgets builds there and nowhere else. So a row with
+-    # --manifest-path, --target-dir, --config or anything else has a job of its own.
+-    cut = row["argv"].index("--") if "--" in row["argv"] else len(row["argv"])
+-    build, args = [], iter(row["argv"][1:cut])
+-    for a in args:
+-        if a in ("-p", "--features"):
+-            build += [a, next(args, "")]
+-        elif a in ("--release", "--no-default-features"):
+-            build.append(a)
+-        elif a in ("--test", "--bin"):
+-            next(args, None)
+-        elif a not in ("--lib", "--tests", "--locked", "--no-fail-fast"):
+-            return None
+-    return (row["platform"], *build)
+-
+-
+-def lanes(rows, folder):
+-    """The rows' indices, a list for each job. Rows that change the same crates stand next to each other: the less that
+-    differs between two trees, the less is compiled again."""
+-    alone, groups = [], {}
+-    for i, r in enumerate(rows):
+-        files = touched(r, folder)
+-        key = lane_key(r, files)
+-        if key is None:
+-            alone.append([i])
+-        else:
+-            groups.setdefault(key, []).append((sorted({"/".join(f.split("/")[:2]) for f in files}), i))
+-    for group in groups.values():
+-        order = [i for _, i in sorted(group)]
+-        n = -(-len(order) // LANE[rows[order[0]]["kind"]])
+-        alone += [sorted(order[len(order) * k // n:len(order) * (k + 1) // n]) for k in range(n)]
+-    return sorted(alone)
+-
+-
+ def plan(branch):
+     kind = kind_of(branch)
+     rows = load(".ci-rows", kind)
+-    include = []
+-    for lane in lanes(rows, ".ci-rows"):
+-        first = rows[lane[0]]
+-        name = first["name"] if len(lane) == 1 else first["kind"] + " " + " ".join(rows[i]["name"].split()[1] for i in lane)
+-        include.append({"i": ",".join(map(str, lane)), "name": name, "platform": first["platform"],
+-                        "os": OSES[first["platform"]], "valgrind": "valgrind" in first.get("needs", [])})
++    include = [{"i": i, "name": r["name"], "platform": r["platform"], "os": OSES[r["platform"]],
++                "valgrind": "valgrind" in r.get("needs", [])} for i, r in enumerate(rows)]
+     print("matrix=" + json.dumps({"include": include}, separators=(",", ":")))
+     print(f"parallel={PARALLEL[kind]}")
+     return 0
+@@ -371,24 +306,17 @@ def row_at(index, folder):
+ 
+ def prepare(index, folder):
+     row = row_at(index, folder)
+-    # The pushed commit, which every patch starts from: HEAD only until the job's first row is in place.
+-    kept = os.path.join(folder, "start")
+-    if not os.path.exists(kept):
+-        with open(kept, "w", encoding="ascii") as f:
+-            f.write(out("rev-parse", "HEAD"))
+-    with open(kept, encoding="ascii") as f:
+-        start = f.read()
+     env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(os.path.join(folder, "index")))
+     for role in ("AUTHOR", "COMMITTER"):
+         env.update({f"GIT_{role}_NAME": "rows", f"GIT_{role}_EMAIL": "rows@invalid"})
+-    git("read-tree", start, env=env)
++    git("read-tree", "HEAD", env=env)
+     git("rm", "-r", "-q", "--cached", ".ci-rows", env=env)
+     if row["patch"]:
+         git("apply", "--cached", "--whitespace=nowarn", os.path.abspath(os.path.join(folder, row["patch"])), env=env)
+     tree = out("write-tree", env=env)
+     if tree != row["tree"]:
+         raise Bad(f"the patched tree is {tree}, not the row's {row['tree']}")
+-    commit = out("commit-tree", tree, "-p", start, "-m", "the row's tree", env=env)
++    commit = out("commit-tree", tree, "-p", "HEAD", "-m", "the row's tree", env=env)
+     git("checkout", "-q", "-f", "--detach", commit)
+     print(f"ci_rows: {row['name']}: tree {tree} in place")
+     return 0
+@@ -448,134 +376,33 @@ def judge(row, rc, lines):
+     return True, f"failed as it must, by {', '.join(row['fails'])}{tail}"
+ 
+ 
+-def package_of(path):
+-    """The name of the package a file belongs to, by the nearest manifest above it in the tree in place, or None."""
+-    while "/" in path:
+-        path = path.rsplit("/", 1)[0]
+-        try:
+-            with open(os.path.join(path, "Cargo.toml"), encoding="utf-8") as f:
+-                m = re.search(r"^\[package\][^\[]*?^name\s*=\s*\"([^\"]+)\"", f.read(), re.M | re.S)
+-        except OSError:
+-            continue
+-        if m:
+-            return m.group(1)
+-    return None
+-
+-
+-def between(index, folder, built):
+-    """Puts the job's next row in place of the one before it. <built> is the tree of the last row that cargo ran on. Cargo compiles a file again when it's newer than what was
+-    built from it, and a checkout writes every file that differs anew. No row may be judged by a build of the one before,
+-    so this doesn't rest on times alone: cargo also forgets every build of a package with a changed file, and so builds it
+-    and all that depend on it again."""
+-    prepare(index, folder)
+-    git("clean", "-f", "-d", "-q", "-e", "/target")
+-    changed = git("diff", "--name-only", "--no-renames", "-z", built, "HEAD").stdout.decode("utf-8", "replace").split("\0")
+-    packages = sorted({p for p in map(package_of, changed) if p})
+-    gone = 0
+-    for profile in os.listdir("target") if os.path.isdir("target") else []:
+-        known = os.path.join("target", profile, ".fingerprint")
+-        for unit in os.listdir(known) if os.path.isdir(known) else []:
+-            if unit.rsplit("-", 1)[0] in packages:
+-                shutil.rmtree(os.path.join(known, unit))
+-                gone += 1
+-    print(f"ci_rows: {len(changed) - 1} files differ; forgot {gone} builds of {', '.join(packages) or 'no package'}", flush=True)
+-
+-
+-def lane(indices, folder, outdir):
+-    """A job's rows. Each is judged and told by itself; one that can't be put in place fails, and the next goes on."""
+-    indices, bad, built = indices.split(","), 0, out("rev-parse", "HEAD^{tree}")
+-    if len(indices) == 1:
+-        return run(indices[0], folder, outdir)
+-    for n, i in enumerate(indices):
+-        row = row_at(i, folder)
+-        print(f"\nci_rows: ===== {row['name']}, {n + 1} of {len(indices)} in this job", flush=True)
+-        try:
+-            if n:
+-                between(i, folder, built)
+-            # Its own folder for temporary files, so nothing a test left there meets the next row's tests.
+-            temp = os.path.abspath(os.path.join(folder, f"tmp-{i}"))
+-            os.makedirs(temp)
+-            built = row["tree"]
+-            bad += run(i, folder, os.path.join(outdir, row["name"].replace(" ", "-")), temp) != 0
+-        except (Bad, OSError) as e:
+-            bad += 1
+-            tell(row, False, f"ERROR: {e}")
+-    print(f"ci_rows: {len(indices) - bad} of {len(indices)} rows did what they must")
+-    return 1 if bad else 0
+-
+-
+-def tell(row, ok, message):
+-    """A row's result as an annotation, which status reads, and in the job's summary."""
+-    if os.environ.get("GITHUB_ACTIONS") == "true":
+-        text = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+-        print(f"::{'notice' if ok else 'error'} title={row['name']} on {row['platform']}::{text}")
+-    if os.environ.get("GITHUB_STEP_SUMMARY"):
+-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+-            f.write(f"### {row['name']} on {row['platform']}: {'ok' if ok else 'FAIL'}\n\n```\n{message}\n```\n")
+-    sys.stdout.flush()
+-
+-
+-def end(p, group):
+-    """Ends a row's cargo with all it started; on Linux also what outlived it."""
+-    if group:
+-        try:
+-            os.killpg(p.pid, signal.SIGKILL)
+-        except ProcessLookupError:
+-            pass
+-    elif p.poll() is None:
+-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+-        p.kill()
+-
+-
+-def run(index, folder, outdir, temp=None):
+-    """One row, whose tree is in place. With <temp>, others may follow it in the job: its tests get that folder for
+-    temporary files, it is ended after LONGEST minutes, and nothing its tests leave behind holds up the next."""
++def run(index, folder, outdir):
+     row = row_at(index, folder)
+     os.makedirs(outdir, exist_ok=True)
+     env = dict(os.environ)
+-    if temp:
+-        env.update(TMPDIR=temp, TMP=temp, TEMP=temp)
+-    group = bool(temp) and os.name == "posix"
+     for k, v in (("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_INCREMENTAL", "0"), ("CARGO_TERM_COLOR", "never")):
+         env.setdefault(k, v)
+     print("ci_rows: cargo " + " ".join(row["argv"]), flush=True)
+-    lines, over = [], threading.Event()
+-    p = subprocess.Popen(["cargo", *row["argv"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+-                         start_new_session=group)
+-
+-    log = open(os.path.join(outdir, "row.log"), "wb")
+-
+-    def read():
++    lines = []
++    with open(os.path.join(outdir, "row.log"), "wb") as log:
++        p = subprocess.Popen(["cargo", *row["argv"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+         for raw in p.stdout:
+-            if over.is_set():
+-                return
+             log.write(raw)
+             sys.stdout.buffer.write(raw)
+             sys.stdout.buffer.flush()
+             lines.append(ANSI.sub(b"", raw).decode("utf-8", "replace").rstrip("\r\n"))
+-    reader, late = threading.Thread(target=read, daemon=True), False
+-    reader.start()
+-    if temp:
+-        try:
+-            p.wait(LONGEST * 60)
+-        except subprocess.TimeoutExpired:
+-            late = True
+-        end(p, group)
+-        rc = p.wait()
+-        reader.join(30)  # a process its tests left behind may hold the output open for good
+-    else:
+-        reader.join()
+         rc = p.wait()
+-    over.set()
+-    log.close()  # here, not in the reader, which may still wait for that process
+-    lines = lines[:]
+     ok, say = judge(row, rc, lines)
+-    if late:
+-        ok, say = False, f"ran too long: ended after {LONGEST} minutes, so that the job's other rows get their turn"
+     errors = [] if ok else [x for x in dict.fromkeys(lines) if re.match(r"error(\[\w+\])?:|.*panicked at", x)][:20]
+     message = "\n".join([say, "cargo " + " ".join(row["argv"]), *(e[:300] for e in errors)])
+     print(f"ci_rows: {'OK  ' if ok else 'FAIL'} {row['name']} on {row['platform']}: {say}")
+-    tell(row, ok, message)
++    if env.get("GITHUB_ACTIONS") == "true":
++        text = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
++        print(f"::{'notice' if ok else 'error'} title={row['name']} on {row['platform']}::{text}")
++    if env.get("GITHUB_STEP_SUMMARY"):
++        with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
++            f.write(f"### {row['name']} on {row['platform']}: {'ok' if ok else 'FAIL'}\n\n```\n{message}\n```\n")
++    sys.stdout.flush()
+     return 0 if ok else 1
+ 
+ 
+@@ -614,7 +441,7 @@ def main(argv):
+     cmd, args = (argv[1] if len(argv) > 1 else ""), argv[2:]
+     if cmd == "status" and len(args) == 3 and args[1] == "--token-file":
+         return status(args[0], args[2])
+-    want = {"pack": (pack, 5), "plan": (plan, 1), "prepare": (prepare, 2), "run": (run, 3), "lane": (lane, 3), "status": (status, 1)}
++    want = {"pack": (pack, 5), "plan": (plan, 1), "prepare": (prepare, 2), "run": (run, 3), "status": (status, 1)}
+     if cmd not in want or len(args) != want[cmd][1]:
+         print(__doc__)
+         return 2
+diff --git a/scripts/test_ci_rows.py b/scripts/test_ci_rows.py
+index 81482dd2578b241d8f7a0894b163e4bdbb74a088..81bfcf99a395f437fb94a2f4342e974f4555f6ef 100644
+--- a/scripts/test_ci_rows.py
++++ b/scripts/test_ci_rows.py
+@@ -10,7 +10,6 @@ import stat
+ import subprocess
+ import sys
+ import tempfile
+-import time
+ import unittest
+ 
+ HERE = os.path.dirname(os.path.abspath(__file__))
+@@ -173,7 +172,6 @@ class RoundTrip(unittest.TestCase):
+             if data is None:
+                 os.remove(name)
+             else:
+-                os.makedirs(os.path.dirname(name) or ".", exist_ok=True)
+                 with open(name, "wb") as f:
+                     f.write(data)
+         R.git("add", "-A")
+@@ -248,161 +246,6 @@ class RoundTrip(unittest.TestCase):
+         self.push("rows", "pass tip\n run cargo test -p a\n")
+         self.assertRaises(R.Bad, R.plan, "ci/check-1")
+ 
+-    def matrix(self, kind="rows"):
+-        said = io.StringIO()
+-        with contextlib.redirect_stdout(said):
+-            R.plan(f"ci/{kind}-1")
+-        return json.loads(said.getvalue().splitlines()[0].split("=", 1)[1])["include"]
+-
+-    def test_reds_that_build_alike_share_a_job_and_nothing_else_does(self):
+-        red = f"red {self.red}\n run cargo test -p "
+-        self.push("rows", red + "a --lib -- x\n fails x\n" + "pass tip\n run cargo test -p a --lib\n" + red + "a --test two -- y\n fails y\n"
+-                  + red + "a --release --lib\n fails x\n" + red + "a --lib\n fails x\n on windows-x64\n" + red + "a --lib\n fails x\n needs valgrind\n"
+-                  + red + "b --lib\n fails x\n" + red + "a --lib --features f\n fails x\n" + "pass tip\n run cargo test -p a --lib\n")
+-        self.assertEqual([(j["i"], j["name"], j["platform"], j["valgrind"]) for j in self.matrix()], [
+-            ("0,2", "red 1 2", "linux-x64", False), ("1", "pass 1 tip", "linux-x64", False), ("3", "red 3", "linux-x64", False),
+-            ("4", "red 4", "windows-x64", False), ("5", "red 5", "linux-x64", True), ("6", "red 6", "linux-x64", False),
+-            ("7", "red 7", "linux-x64", False), ("8", "pass 2 tip", "linux-x64", False)])
+-
+-    def test_a_job_takes_no_more_reds_than_its_limit(self):
+-        red, check = f"red {self.red}\n run cargo test -p a\n fails t\n", f"check {self.red}\n crates a\n"
+-        for kind, row, n, want in (("rows", red, 8, [8]), ("rows", red, 9, [4, 5]), ("rows", red, 17, [5, 6, 6]),
+-                                   ("check", check, 4, [4]), ("check", check, 12, [4, 4, 4])):
+-            shutil.rmtree(".ci-rows", ignore_errors=True)
+-            self.push(kind, row * n)
+-            jobs = [j["i"].split(",") for j in self.matrix(kind)]
+-            self.assertEqual([len(j) for j in jobs], want)
+-            self.assertEqual(sorted(int(i) for j in jobs for i in j), list(range(n)), "every row runs once")
+-
+-    def test_a_red_that_may_build_elsewhere_has_its_own_job(self):
+-        red = f"red {self.red}\n run cargo test %s\n fails t\n"
+-        for own in ("--manifest-path a/Cargo.toml", "-p a --target x86_64-unknown-linux-gnu", "-p a --target-dir b", "-p a --config c=1",
+-                    "--workspace", "-p a --profile q"):
+-            shutil.rmtree(".ci-rows", ignore_errors=True)
+-            self.push("rows", red % own * 2 + red % "-p a --tests" + red % "-p a --test b")
+-            self.assertEqual([j["i"] for j in self.matrix()], ["0", "1", "2,3"], own)
+-
+-    def test_checks_of_one_platform_share_a_job(self):
+-        self.push("check", f"check {self.red}\n crates a\n on linux-x64\n on windows-x64\ncheck {self.piece1}\n crates b c\n features f\n")
+-        self.assertEqual([(j["i"], j["name"], j["platform"]) for j in self.matrix("check")],
+-                         [("0,2", "check 1 3", "linux-x64"), ("1", "check 2", "windows-x64")])
+-
+-    def test_single_tests_never_share_a_job(self):
+-        self.push("one", f"one {self.red}\n run cargo test -p a --lib -- t\n" * 3)
+-        self.assertEqual([j["i"] for j in self.matrix("one")], ["0", "1", "2"])
+-
+-    def test_a_red_with_another_toolchain_has_its_own_job(self):
+-        R.git("checkout", "-q", "-f", self.base)
+-        other = self.commit({"rust-toolchain.toml": b"x\n"})
+-        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\nred {other}\n run cargo test -p a\n fails t\n"
+-                          f"red {self.red}\n run cargo test -p a\n fails t\n")
+-        self.assertEqual([j["i"] for j in self.matrix()], ["0,2", "1"])
+-
+-    def test_reds_of_one_crate_stand_together(self):
+-        reds = []
+-        for k in range(10):
+-            R.git("checkout", "-q", "-f", self.tip)
+-            reds.append(self.commit({f"crates/{'xy'[k % 2]}/{k}.rs": b"x\n"}))
+-        self.push("rows", "".join(f"red {c}\n run cargo test -p a\n fails t\n" for c in reds))
+-        self.assertEqual([j["i"] for j in self.matrix()], ["0,2,4,6,8", "1,3,5,7,9"])
+-
+-    def lane_of(self, says):
+-        """Runs the push's rows as one job, with a `cargo` that prints what `says` gives for the tree in place; returns the
+-        exit code, what the job printed and what each cargo saw."""
+-        folder = os.path.join(self.dir, "rows")
+-        shutil.rmtree(folder, ignore_errors=True)
+-        shutil.copytree(".ci-rows", folder)
+-        n = len(R.load(".ci-rows", "rows"))
+-        os.makedirs("target", exist_ok=True)
+-        R.prepare("0", folder)
+-        real, saw = subprocess.Popen, []
+-
+-        def popen(a, **kw):
+-            if a[0] != "cargo":
+-                return real(a, **kw)
+-            known = "target/debug/.fingerprint"
+-            saw.append({"tree": R.out("rev-parse", "HEAD^{tree}"), "tmp": kw["env"]["TMPDIR"], "left": os.path.exists("left.txt"),
+-                        "known": sorted(os.listdir(known)) if os.path.isdir(known) else None})
+-            text, code, more = (*says(len(saw)), "")[:3]
+-            return real([sys.executable, "-I", "-c", f"import sys; sys.stdout.write({text!r}); sys.stdout.flush(); {more}sys.exit({code})"], **kw)
+-
+-        R.subprocess.Popen = popen
+-        said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+-        try:
+-            with contextlib.redirect_stdout(said):
+-                code = R.lane(",".join(map(str, range(n))), folder, os.path.join(folder, "out"))
+-        finally:
+-            R.subprocess.Popen = real
+-        said.flush()
+-        return code, said.buffer.getvalue().decode(), saw
+-
+-    def test_a_job_s_rows_each_get_their_tree_and_nothing_built_from_the_one_before(self):
+-        R.git("checkout", "-q", "-f", self.tip)
+-        manifest = lambda n: b'[package]\nname = "%s"\nversion = "0.1.0"\n' % n
+-        self.tip = self.commit({"Cargo.toml": b"[workspace]\n", "crates/one/Cargo.toml": manifest(b"pe-one"), "crates/one/src/lib.rs": b"1\n",
+-                                "crates/two/Cargo.toml": manifest(b"pe-two"), "crates/two/src/lib.rs": b"2\n"})
+-        reds = []
+-        for name in ("crates/one/src/lib.rs", "crates/two/src/lib.rs", "crates/two/src/lib.rs"):
+-            R.git("checkout", "-q", "-f", self.tip)
+-            reds.append(self.commit({name: b"broken %d\n" % len(reds)}))
+-        rows = self.push("rows", "".join(f"red {c}\n run cargo test -p a\n fails t\n" for c in reds))
+-        units = ["other-0123", "pe-one-0123", "pe-one-more-0123", "pe-two-0123", "pe-two-4567"]
+-
+-        def says(k):
+-            for u in units:
+-                os.makedirs(f"target/debug/.fingerprint/{u}", exist_ok=True)
+-            with open("left.txt", "w") as f:
+-                f.write("a test wrote this")
+-            return "test t ... FAILED\n", 101
+-        code, said, saw = self.lane_of(says)
+-        self.assertEqual(code, 0, said)
+-        self.assertEqual([s["tree"] for s in saw], [r["tree"] for r in rows])
+-        # From the first to the second both packages differ, from the second to the third only pe-two.
+-        self.assertEqual([s["known"] for s in saw], [None, ["other-0123", "pe-one-more-0123"], ["other-0123", "pe-one-0123", "pe-one-more-0123"]])
+-        self.assertEqual([s["left"] for s in saw], [False] * 3)
+-        self.assertEqual(len({s["tmp"] for s in saw}), 3)
+-        self.assertIn("3 of 3 rows did what they must", said)
+-
+-    def test_one_wrong_row_fails_its_job_and_the_others_still_run(self):
+-        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\n" * 3)
+-        code, said, saw = self.lane_of(lambda k: [("test t ... FAILED\n", 101), ("test result: ok. 1 passed; 0 failed;\n", 0), ("test t ... FAILED\n", 101)][k - 1])
+-        self.assertEqual((code, len(saw)), (1, 3))
+-        for line in ("OK   red 1", "FAIL red 2", "OK   red 3", "2 of 3 rows did what they must"):
+-            self.assertIn(line, said)
+-
+-    def test_a_row_that_never_ends_fails_and_the_next_goes_on(self):
+-        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\n" * 3)
+-        keep, R.LONGEST = R.LONGEST, 5 / 60
+-        try:
+-            code, said, saw = self.lane_of(lambda k: ("test t ... FAILED\n", 101, "import time; time.sleep(600); " if k == 2 else ""))
+-        finally:
+-            R.LONGEST = keep
+-        self.assertEqual((code, len(saw)), (1, 3))
+-        self.assertIn("FAIL red 2 on linux-x64: ran too long", said)
+-        self.assertIn("2 of 3 rows did what they must", said)
+-
+-    def test_a_process_left_behind_with_the_output_open_holds_nobody_up(self):
+-        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\n" * 2)
+-        leave = "import subprocess; subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(100)'], cwd=sys.prefix); "
+-        start = time.monotonic()
+-        code, said, saw = self.lane_of(lambda k: ("test t ... FAILED\n", 101, leave if k == 1 else ""))
+-        self.assertEqual((code, len(saw)), (0, 2), said)
+-        self.assertLess(time.monotonic() - start, 90)
+-
+-    def test_a_row_that_can_t_be_put_in_place_fails_and_the_next_goes_on(self):
+-        R.git("checkout", "-q", "-f", self.tip)
+-        other = self.commit({"b.rs": b"broken\n"})
+-        self.push("rows", "".join(f"red {c}\n run cargo test -p a\n fails t\n" for c in (self.red, other, self.red)))
+-        with open(".ci-rows/t2.patch", "rb") as f:
+-            data = f.read()
+-        with open(".ci-rows/t2.patch", "wb") as f:
+-            f.write(data.replace(b"+broken", b"+other!"))
+-        os.environ["GITHUB_ACTIONS"] = "true"
+-        code, said, saw = self.lane_of(lambda k: ("test t ... FAILED\n", 101))
+-        self.assertEqual((code, len(saw)), (1, 2))
+-        self.assertIn("::error title=red 2 on linux-x64::ERROR: the patched tree is", said)
+-        self.assertEqual(said.count("::notice title=red"), 2)
+-
+     def test_run_judges_what_cargo_printed(self):
+         self.push("rows", f"red {self.red}\n run cargo test -p a\n fails guard\n")
+         folder = self.place(0)
