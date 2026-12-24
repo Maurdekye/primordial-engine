@@ -344,8 +344,8 @@ fn whoever_forges_an_admin_s_claim_has_left() {
     }
 }
 
-/// Kicked, and then let in again by two admins at once, in entries that reach the third member together: it has joined. Red when only the last `Admit` is looked at, which finds
-/// a member already and lets nobody in: then the kick counts as undone.
+/// Kicked, and then let in again by two admins at once: it has joined, by the first of the two that is folded in. Red when no `Admit`
+/// is looked at: then the kick counts as undone. That one without an effect doesn't count the next test shows.
 #[test]
 fn whoever_two_admins_let_in_at_once_has_joined() {
     let mut s = Sim::new(4, 697);
@@ -375,6 +375,52 @@ fn whoever_two_admins_let_in_at_once_has_joined() {
     let joined =
         |e: &AgreeEvent| matches!(e, AgreeEvent::Joined { at, undone: false, by, .. } if *at == present && *by != k3);
     assert!(told.len() == 1 && joined(told[0]), "{told:?}");
+}
+
+/// A plain member's modified game lets somebody in whom an admin had kicked, which takes the forger out and lets nobody in. Later on it turns
+/// out that this admin had been kicked before: their kick is undone, and that is what is told, though a newer `Admit` names the same
+/// player. Red when the newest `Admit` counts whatever it does: then they have joined.
+#[test]
+fn an_admit_without_an_effect_doesn_t_hide_that_a_kick_is_undone() {
+    const PLAIN: u32 = 1;
+    let mut s = Sim::with(5, 698, |c| {
+        let plain = c.members[1];
+        let role = |m: &MemberKey| if *m == plain { PLAIN } else { pe_seams::ROLE_ADMIN };
+        c.genesis_gov = pe_seams::GovState::genesis(c.members.iter().map(|m| (*m, role(m))));
+    });
+    s.run(1_000);
+    let plain = s.base.members[1];
+    let forger = (0..5).find(|i| s.keys.key(*i) == plain).expect("one of them");
+    let admins: Vec<usize> = (0..5).filter(|i| *i != forger).collect();
+    let [first, kicker, out, sees] = admins[..] else { panic!("four of them") };
+    // Nobody hears of this one yet.
+    s.cut_off = Some(first);
+    let _ = remove(&mut s, first, kicker, RemoveReason::Admin);
+    s.run(1_200);
+    let _ = remove(&mut s, kicker, out, RemoveReason::Admin);
+    s.every_ms[out] = 0;
+    s.run(1_600);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let member = s.keys.key(out);
+    let payload = pe_seams::Admit::new(member, pe_seams::ROLE_ADMIN).encode();
+    let e = s.builders[forger].next_unsigned(Class::Protocol, present, payload);
+    let e = s.nodes[forger].submit(e).expect("its own");
+    s.submitted[forger].push(e.id());
+    s.submitted_at[forger].push(present);
+    s.every_ms[forger] = 0;
+    s.run(2_400);
+    let there = |s: &Sim, k: &MemberKey| Agreement::present(&s.nodes[sees]).contains(k);
+    assert!(!there(&s, &plain) && !there(&s, &member), "the forger is out, and so is whom it named");
+    s.events[sees].clear();
+    s.cut_off = None;
+    s.run(8_000);
+    assert!(there(&s, &member) && !there(&s, &s.keys.key(kicker)));
+    let told = s.events[sees].iter().filter_map(|e| match e {
+        AgreeEvent::Kicked { member: m, undone, .. } if *m == member => Some(("kicked", *undone)),
+        AgreeEvent::Joined { member: m, undone, .. } if *m == member => Some(("joined", *undone)),
+        _ => None,
+    });
+    assert_eq!(told.collect::<Vec<_>>(), [("kicked", true)]);
 }
 
 /// (M2 F6, row 5's 180 s false withdrawal) A membership entry folded at a frame that has since left memory stays folded

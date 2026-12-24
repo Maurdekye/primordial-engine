@@ -4086,9 +4086,8 @@ impl Node {
                     // Whoever it takes out: of a forged claim that is its author, and nobody it names.
                     (Some(out), _) => out == *k,
                     (None, pe_seams::GovOp::Admit { key, .. }) => key == k,
-                    (None, pe_seams::GovOp::Leave) => p.2 == *k,
-                    // (M3 A8, 1i) Without an effect it neither opened nor closed anything: what did came before it. So for a kick or a
-                    // departure of somebody who was out already.
+                    // (M3 A8, 1i) Without an effect it neither opened nor closed anything: what did came before it. So for a kick, a
+                    // departure or a leave of somebody who was out already.
                     (None, pe_seams::GovOp::Return { key, .. }) => {
                         key == k && fold.action_at(p).is_some_and(|(_, v)| v.has_effect())
                     }
