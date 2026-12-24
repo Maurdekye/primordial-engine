@@ -3637,6 +3637,89 @@ fn a_join_window_inside_a_standing_swap_does_not_permanently_lose_the_donor() {
     assert_eq!((f, root, heads), want);
 }
 
+/// (@engine-architect, for the review of serving cut frames alone, [`ReplicaImpl::hold_at`]) How often a joiner has to ask
+/// again when whoever it asks has just had a long roll-back: an action 80 frames late, stamped at each place of a cut
+/// interval, and joiners admitted from 12 frames before it to 12 after. Each asks for a state from its own admission on,
+/// while the re-run is under way, right after its swap, and a second later, without the hold thread and with it. Run it on
+/// the failing version too, which serves the states between two cuts as before.
+#[test]
+#[ignore = "a measurement: prints its numbers"]
+fn how_often_a_joiner_asks_again_after_a_long_roll_back() {
+    use pe_seams::HoldAt;
+    /// Served at once; asked again, and in how many frames; anything else.
+    #[derive(Default, Debug)]
+    struct Told {
+        served: u32,
+        again: Vec<u64>,
+        other: Vec<String>,
+    }
+    impl Told {
+        fn note(&mut self, answer: HoldAt) {
+            match answer {
+                HoldAt::Held(..) => self.served += 1,
+                HoldAt::NotYet { retry_after_frames } => self.again.push(retry_after_frames),
+                other => self.other.push(format!("{other:?}")),
+            }
+        }
+    }
+    let mut told: BTreeMap<(&str, &str), Told> = BTreeMap::new();
+    let mut ask = |when: &'static str, live: &mut ReplicaImpl<PeWorld>, s: &Source, stamp: u64| {
+        for admit in stamp - 12..=stamp + 12 {
+            let (bound, least) = (Frame((admit + 60).min(live.frame().0)), Some(Frame(admit)));
+            told.entry((when, "no thread")).or_default().note(live.hold_within(bound, least, s));
+            let mut answer = live.hold_at_async(bound, least, s);
+            for _ in 0..6_000 {
+                if answer != HoldAt::Pending {
+                    break;
+                }
+                live.poll_hold(s);
+                answer = live.hold_done().unwrap_or(HoldAt::Pending);
+                if answer == HoldAt::Pending {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            told.entry((when, "hold thread")).or_default().note(answer);
+        }
+    };
+    for stamp in 152..152 + K {
+        let (live, mut s, _) = small_pit(600, 16, 10_000, Some(0), None);
+        let mut live = live.with_reruns().with_swaps(15).with_hold_thread(None);
+        live.set_on_loop_cap(60);
+        live.set_cursor_fold_budget(Duration::MAX);
+        let mut present = stamp / 2 * 2 + 80;
+        for f in (2..=present).step_by(2) {
+            live.advance(Frame(f), &mut s);
+        }
+        let late = chain_of(&s, 2, &[stamp], &[66]).remove(0);
+        s.add(late);
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        assert_eq!(live.reruns().swaps, 0, "{stamp}: the re-run is under way");
+        ask("while it re-runs", &mut live, &s, stamp);
+        while live.reruns().swaps == 0 {
+            present += 2;
+            assert!(present < 480, "{stamp}: no swap: {:?}", live.reruns());
+            live.advance(Frame(present), &mut s);
+        }
+        ask("at its swap", &mut live, &s, stamp);
+        for _ in 0..30 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        ask("a second later", &mut live, &s, stamp);
+    }
+    for ((when, how), t) in &told {
+        let mean = t.again.iter().sum::<u64>() as f64 / t.again.len().max(1) as f64;
+        println!(
+            "MEASURED {when}, {how}: {} served, {} ask again (in {mean:.0} frames on average, {:?} at most), others {:?}",
+            t.served,
+            t.again.len(),
+            t.again.iter().max(),
+            t.other
+        );
+    }
+}
+
 /// The tail rests only on a valid base (v0.1.3's cliff, the 40 s dark row's member 1, which was never dark). One
 /// member's chain goes dark from 54 while the others' cuts go final without it, then its backlog arrives in two
 /// chunks: 54 to 100, then 102 on, the horizon rising to the chain's contiguous prefix with each, as pe-agree's does.
@@ -9313,10 +9396,10 @@ fn a_deep_change_above_the_floor_goes_to_the_job_and_its_cuts_wait_for_the_swap(
 }
 
 /// M2 F6 E (@engine-architect's ruling on row 2): while a swap's T stands, a donor refuses only the states between the
-/// lowest late entry L (the push at 60) and T, the replaced line's. An ask exactly at L is served the state at L (an
-/// entry stamped L first shows at L + 1), and so is one at T; an ask in (L, T) gets a state at or below L, never the
-/// replaced line's. Red before: every state below T was refused, so an ask at L had none. The probe answers no
-/// sentinel after the swap either (@api-eng: `first_unvouched` read `Some(Frame(u64::MAX))`).
+/// lowest late entry L (the push at 60) and T, the replaced line's. An ask exactly at L is served the newest cut's state at
+/// or below L (an entry stamped L first shows at L + 1), and one at T the state at T; an ask in (L, T) gets a state at or
+/// below L, never the replaced line's. Red before: every state below T was refused, so an ask at L had none. The probe
+/// answers no sentinel after the swap either (@api-eng: `first_unvouched` read `Some(Frame(u64::MAX))`).
 #[test]
 fn a_standing_swap_serves_states_at_or_below_its_late_entry_and_refuses_only_up_to_its_frame() {
     let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
@@ -9342,7 +9425,7 @@ fn a_standing_swap_serves_states_at_or_below_its_late_entry_and_refuses_only_up_
     oracle.advance(Frame(present), &mut all);
     let (f, root, _) = live.hold_at(Frame(60), &s).expect("an ask at L is served");
     let want = oracle.hold_at(Frame(60), &all).expect("the oracle's state at 60");
-    assert_eq!((f, root), (want.0, want.1), "the state at L, the oracle's");
+    assert_eq!((f, root), (want.0, want.1), "the newest cut at or below L, the oracle's");
     for ask in [61, 64, t.0 - 1] {
         let (f, root, _) = live.hold_at(Frame(ask), &s).expect("a state at or below L");
         assert!(f <= Frame(60), "an ask at {ask}, in (L, T), never gets the replaced line's: {f:?}");
@@ -10531,20 +10614,34 @@ fn a_world_started_over_is_served_and_steps_as_if_it_had_never_heard_of_what_it_
     assert_eq!(live.faults(), faults + 1);
     let ask = |r: &mut ReplicaImpl<PeWorld>, s: &Source, f: u64| r.hold_within(Frame(f), Some(Frame(CAME)), s);
     assert!(matches!(ask(&mut live, &s, f), pe_seams::HoldAt::Lacking { .. }), "refused");
-    // An ordinary late action that hasn't gone in yet isn't let go of: it goes in first.
+    // An ordinary late action from below the newest cut's state that hasn't gone in yet isn't let go of: it goes in first.
     let push = s.entries[&Frame(90)][0].entry.payload.clone();
     let late = |n, at| EntryBuilder::on_chain(&keys(), 2, LINE, n).next(Class::Input, Frame(at), push.clone());
-    let near = late(1, f - 2);
+    let cut = live.ring_frames().into_iter().rev().find(|k| k.0.is_multiple_of(K)).expect("a cut's state");
+    let near = late(1, cut.0 - 2);
     s.add(near.clone());
     assert_eq!(live.start_over(&s).map_err(|e| e.later), Err(true), "a late action waits");
     t.add(near.clone());
-    f += 4;
-    live.advance(Frame(f), &mut s);
+    // It goes in, and then a cut lies above it.
+    for step in [4, K] {
+        f += step;
+        live.advance(Frame(f), &mut s);
+    }
+    // The newest state it keeps lies between two cuts, so it has to go by an older one.
+    let newest = |r: &ReplicaImpl<PeWorld>| r.ring_frames().last().expect("kept").0;
+    for _ in 0..K {
+        if newest(&live).is_multiple_of(K) {
+            f += 1;
+            live.advance(Frame(f), &mut s);
+        }
+    }
+    assert!(!newest(&live).is_multiple_of(K), "the states kept: {:?}", live.ring_frames());
     let over = live.start_over(&s).expect("nothing is left to wait for");
     let last = gone.last().expect("four");
     let head = ChainHead { chain: last.entry.chain, author: last.entry.author, seq: 4, entry: last.id() };
     assert_eq!(over.without, [(0, head)]);
     assert!(over.heads.contains(&head) && over.frame > Frame(CAME) && over.frame <= Frame(f), "{over:?}");
+    assert!(over.frame.0.is_multiple_of(K), "a cut's state, with a cut's body rows: {over:?}");
     assert!(over.heads.iter().any(|h| h.entry == near.id()), "the late action is in");
     assert_eq!((status(&live).lost, status(&live).lacked_from), (None, None));
     // Somebody comes in, and all three play on.

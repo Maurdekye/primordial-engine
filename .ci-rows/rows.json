@@ -1,0 +1,44 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c3fd47d30d8dbc5426b4502ef065f0dc279cf437",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::remove::an_admit_without_an_effect_doesn_t_hide_that_a_kick_is_undone"
+   ],
+   "fails": [
+    "node_tests::remove::an_admit_without_an_effect_doesn_t_hide_that_a_kick_is_undone"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ab6464776c303459bd5193bd797cd022094ebf05",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::remove::whoever_two_admins_let_in_at_once_has_joined"
+   ],
+   "fails": [
+    "node_tests::remove::whoever_two_admins_let_in_at_once_has_joined"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

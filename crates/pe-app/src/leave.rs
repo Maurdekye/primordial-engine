@@ -69,20 +69,26 @@ pub enum LeaveStatus {
 impl LeaveStatus {
     /// Where the wait stands once the `Leave` went out (app.md 4): `settled` is S3's `leave_settled`, `others` the
     /// other members of the epoch, `confirmed` those that closed their link with code 9 after this `Leave` (M2 F6 A),
-    /// and `down` those whose link is down.
+    /// `down` those whose link is down, and `silent` those nothing had been heard of for a while when the `Leave` went out.
     ///
     /// A member that confirmed closed its link to do so, so it is down too: it doesn't make the rest alone. While one
     /// has confirmed, an unconfirmed member whose link is down is waited for, up to the bound: a close of its link read
     /// as a drop is dialled again, and its refusal of the redial (code 9, once it took the `Leave`) confirms it. Tier 2
     /// run 48383156674 (linux-x64 debug, loaded): at n = 3, B's code 9 came through, A's close came through as one to
     /// dial again, and the quit ended Alone after 1.1 s.
+    ///
+    /// A silent one is not waited for once all the rest have confirmed: they pass the `Leave` on. While nobody else is there it
+    /// is waited for, up to the bound, or the `Leave` would be lost.
     pub(crate) fn once_left(
         settled: bool,
         others: &[MemberKey],
         confirmed: &[MemberKey],
         down: &BTreeSet<MemberKey>,
+        silent: &BTreeSet<MemberKey>,
     ) -> LeaveStatus {
-        if settled || (!others.is_empty() && others.iter().all(|m| confirmed.contains(m))) {
+        let there: Vec<&MemberKey> = others.iter().filter(|m| !silent.contains(*m)).collect();
+        let waits_for = if there.is_empty() { others.iter().collect() } else { there };
+        if settled || (!waits_for.is_empty() && waits_for.iter().all(|m| confirmed.contains(m))) {
             return LeaveStatus::Settled;
         }
         let none_confirmed = !others.iter().any(|m| confirmed.contains(m));
@@ -269,7 +275,7 @@ mod tests {
         let (a, b) = (MemberKey([1; 32]), MemberKey([2; 32]));
         let down = |ms: &[MemberKey]| ms.iter().copied().collect::<BTreeSet<_>>();
         let once = |others: &[MemberKey], confirmed: &[MemberKey], d: &[MemberKey]| {
-            LeaveStatus::once_left(false, others, confirmed, &down(d))
+            LeaveStatus::once_left(false, others, confirmed, &down(d), &down(&[]))
         };
         assert_eq!(once(&[a, b], &[b], &[a, b]), LeaveStatus::Waiting, "B confirmed, A's link dialled again");
         assert_eq!(once(&[a, b], &[a, b], &[a, b]), LeaveStatus::Settled, "both confirmed by closing");
@@ -279,10 +285,27 @@ mod tests {
         assert_eq!(once(&[a], &[], &[a]), LeaveStatus::Alone, "n = 2, the other's link down");
         assert_eq!(once(&[], &[], &[]), LeaveStatus::Alone, "no other member");
         assert_eq!(
-            LeaveStatus::once_left(true, &[a, b], &[], &down(&[a, b])),
+            LeaveStatus::once_left(true, &[a, b], &[], &down(&[a, b]), &down(&[])),
             LeaveStatus::Settled,
             "S3's leave_settled"
         );
+    }
+
+    /// Whoever crashed and was never removed can't confirm anything. The quit waits for the others, who pass the `Leave` on,
+    /// and for the silent one only while nobody else is there. Red when everybody has to confirm: every quit then takes the
+    /// whole bound.
+    #[test]
+    fn nobody_waits_for_one_who_was_silent_before() {
+        let (a, b, dead) = (MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32]));
+        let set = |ms: &[MemberKey]| ms.iter().copied().collect::<BTreeSet<_>>();
+        let once = |others: &[MemberKey], confirmed: &[MemberKey], d: &[MemberKey]| {
+            LeaveStatus::once_left(false, others, confirmed, &set(d), &set(&[dead]))
+        };
+        assert_eq!(once(&[a, b, dead], &[a, b], &[a, b, dead]), LeaveStatus::Settled);
+        assert_eq!(once(&[a, b, dead], &[a], &[a, dead]), LeaveStatus::Waiting, "B hasn't");
+        assert_eq!(once(&[dead], &[], &[]), LeaveStatus::Waiting, "nobody else is there");
+        assert_eq!(once(&[dead], &[], &[dead]), LeaveStatus::Alone);
+        assert_eq!(once(&[dead], &[dead], &[dead]), LeaveStatus::Settled, "it was there after all");
     }
 
     #[test]
