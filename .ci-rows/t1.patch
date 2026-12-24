@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/log_keep.rs b/crates/pe-agree/src/node/log_keep.rs
+index 82643da2926bd819155da177036e4e8a14ed2b35..c8a02ed297978e3b7b5c8fcda398b74871b1aeca 100644
+--- a/crates/pe-agree/src/node/log_keep.rs
++++ b/crates/pe-agree/src/node/log_keep.rs
+@@ -299,6 +299,8 @@ impl Node {
+                 left.insert(key, h.seq);
+             }
+         }
++        // RED: the branch stays in memory and on disk.
++        left.clear();
+         for key in left.keys() {
+             let linked = self.linked_ids(key);
+             for (at, id) in linked {

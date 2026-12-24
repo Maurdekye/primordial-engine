@@ -1,0 +1,15 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 2746b16fa814414a7a97fd87bdbf2a9f3148a079..b628140ef69f8a95686e716d1fe5ad4ae0cc9943 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -8819,10 +8819,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         }
+         // The root wrote k's body rows. Between two cuts they hold the last cut's, as the copy saved them, and scripts read
+         // them until the next one.
+-        if !self.is_cut_frame(k) {
+-            self.world.restore(&world);
+-            self.taken = None;
+-        }
+         // Past this point the lowering goes through: the live state is the copy's at k.
+         // The jobs' changes are all at or above k: the live line steps them from here.
+         if job.is_some() {

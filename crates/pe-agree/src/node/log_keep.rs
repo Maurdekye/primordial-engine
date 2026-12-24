@@ -16,6 +16,7 @@ use pe_seams::{Cut, CutRef, EntryRef, Frame, LogNote, MemberKey, SignedEntry};
 use std::collections::BTreeMap;
 
 use super::{JoinBase, Node};
+use crate::spill::LogPlace;
 
 /// (@engine-architect) How long after an image is chosen the entries above it may first be asked for, seconds: what
 /// the log keeps past `merge_window_s`, for the pull and the import.
@@ -69,6 +70,9 @@ pub(super) struct LogKeep {
     /// (M3 A8, own-log) Per chain, the frame the log holds all of it from, where a re-base left a hole below
     /// ([`Node::note_holes`]).
     whole_from: BTreeMap<ChainKey, Frame>,
+    /// Per chain that this node followed on a fork's other branch until a re-base ([`Node::leave_branches`]): what the log
+    /// has of it below this place isn't on its path, or is there again further up.
+    left: BTreeMap<ChainKey, LogPlace>,
     /// Per other member, the frame it held everything through ([`Node::has_through`]) as this node last re-based.
     through: BTreeMap<MemberKey, Frame>,
 }
@@ -267,6 +271,93 @@ impl Node {
         let served = |(id, high): &&(EntryRef, Frame)| self.log.get(key, id).is_some_and(|e| e.entry.stamp == *high);
         let lacked = below.filter(served).map(|(_, high)| *high).next();
         Ok(PastHead::On { lacked, read: None })
+    }
+
+    /// At a re-base to `base`, once memory is on disk ([`Node::write_out`]): the chains that this node linked through another
+    /// entry than the base's head at its place, each with the seq of that head. Their author signed two branches, and the
+    /// base's world follows the other one, so this node goes over to it for good: what it linked of them leaves memory, and
+    /// what the log has of them so far isn't read any more. Without that, a later re-base below the fork would link the old
+    /// branch again before the other one is here, or feed it to a re-run from disk. The part before the fork goes with it, as
+    /// nothing here says where the two part, and is asked of the others where it is needed again. Not of this member's own
+    /// chains, which it goes on signing on.
+    ///
+    /// A branch that ends below the base's head shows no difference there, and stays. `on_path`: the chains known to go
+    /// through their heads.
+    pub(super) fn leave_branches(
+        &mut self,
+        base: &Cut,
+        on_path: impl Fn(&ChainKey) -> bool,
+    ) -> BTreeMap<ChainKey, u64> {
+        let mut left = BTreeMap::new();
+        if self.awaiting {
+            return left;
+        }
+        let mut read = BTreeMap::new();
+        for h in base.heads.iter().filter(|h| h.author != self.me) {
+            let key = ChainKey { author: h.author, chain: h.chain };
+            if !on_path(&key) && self.linked_seq(&key) >= h.seq && self.off_path(&key, h.seq, h.entry, &mut read) {
+                left.insert(key, h.seq);
+            }
+        }
+        for key in left.keys() {
+            let linked = self.linked_ids(key);
+            for (at, id) in linked {
+                self.drop_held(key, at, &id);
+            }
+            // By place alone, so the other branch's sound entry there would count as void.
+            self.void_seqs.remove(&key.chain);
+            if let Some(spill) = &self.spill {
+                self.log_keep.left.insert(*key, spill.borrow().end());
+            }
+            let from = base.at.frame.max(self.kept_from);
+            let whole = self.log_keep.whole_from.entry(*key).or_insert(from);
+            *whole = (*whole).max(from);
+        }
+        left
+    }
+
+    /// Whether chain `key`, linked at least through `seq`, goes through another entry there than `head`. No where neither
+    /// memory nor the log on disk can say.
+    fn off_path(&self, key: &ChainKey, seq: u64, head: EntryRef, read: &mut BTreeMap<Frame, Vec<SignedEntry>>) -> bool {
+        let floor = self.log.floor(key);
+        if seq > floor {
+            return self.linked_at(key, seq).is_some_and(|(id, _)| id != head);
+        }
+        if seq == floor {
+            return self.log.floor_id(key).is_some_and(|id| id != head);
+        }
+        let Some(low) = self.log.low_stamp(key, seq).filter(|low| self.log_covers(*low)) else { return false };
+        // The first frame with an entry of the chain there has the one it was linked through.
+        for f in (low.0..=low.0.saturating_add(CHECKPOINT_SPAN)).map(Frame).take_while(|f| *f < self.kept_from) {
+            let es = read.entry(f).or_insert_with(|| self.spilled_final(f).unwrap_or_default());
+            let mut at = es.iter().filter(|e| e.entry.seq == seq && ChainKey::of(e) == *key).peekable();
+            if at.peek().is_some() {
+                return at.all(|e| e.id() != head);
+            }
+        }
+        false
+    }
+
+    /// What this node holds of chain `key`'s linked path, each with its seq.
+    fn linked_ids(&self, key: &ChainKey) -> Vec<(u64, EntryRef)> {
+        let slots = self.path_high.get(key).into_iter().flatten().map(|(seq, (id, _))| (*seq, *id));
+        let kept = self.kept_places.get(key).into_iter().flatten().map(|(seq, id)| (*seq, *id));
+        let mut out: Vec<(u64, EntryRef)> = slots.chain(kept).chain(self.pred_head.get(key).copied()).collect();
+        // The path from its head back, for what has no slot.
+        let mut at = self.pred_head.get(key).map(|(_, id)| *id);
+        while let Some(e) = at.and_then(|id| self.log.get(key, &id)) {
+            out.push((e.entry.seq, e.id()));
+            at = e.entry.prev;
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether what the log on disk holds of `key` at `place` counts: not what this node linked before it went over to a
+    /// fork's other branch.
+    pub(super) fn counts_on_disk(&self, key: &ChainKey, place: LogPlace) -> bool {
+        self.log_keep.left.get(key).is_none_or(|from| place >= *from)
     }
 
     fn whole_from(&self, key: &ChainKey) -> Frame {

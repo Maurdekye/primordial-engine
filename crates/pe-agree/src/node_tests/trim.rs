@@ -1097,3 +1097,87 @@ fn a_real_fork_at_a_kept_govop_s_seq_is_raised_once_and_dropped() {
     assert!(!s.nodes[1].holds_entry(&key, &y.id()), "the branch is still held beside G");
     assert!(s.nodes[1].is_on_linked_path(&g), "the kept GovOp left its linked path");
 }
+
+/// (@neon-reviewer) A range job reads one frame for each entry of a chain that speaks every two seconds, whatever it is asked
+/// for first: from the chain's start; from seq 0, which no entry has; and with the first entries gone from the log on disk.
+/// Red with the first missing seq kept until it is found: every frame in between is read, 48 a tick.
+#[test]
+fn a_range_job_doesn_t_look_for_what_can_t_come() {
+    let ticks = |from_seq: u64, gone: bool| {
+        let mut s = Sim::with(3, 9176, |c| c.keep_s = 1.0);
+        s.clock = Clock(60);
+        s.per_frame = vec![None; 3];
+        s.every_ms = vec![2_000; 3];
+        let nodes = std::mem::take(&mut s.nodes);
+        s.nodes = nodes.into_iter().map(own_chain::with_log).collect();
+        s.run(120_000);
+        let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+        assert!(s.nodes[0].chain_floor(&key) > 50, "member 2's chain isn't pruned past seq 50 at member 0");
+        if gone {
+            // Whole segments, up to the first that has none below 30 s.
+            s.nodes[0].let_go_for_test(Frame(30 * 60));
+            assert!(pe_seams::EntrySource::entries_spilled(&s.nodes[0], Frame(5 * 60)).is_none(), "nothing went");
+        }
+        let (k1, clock, ask) = (s.keys.key(1), s.clock, range_ask(&s, 2, from_seq, 16));
+        s.nodes[0].receive(k1, Lane::Protocol, &ask, HostTime(s.now)).unwrap();
+        for t in 1..200i64 {
+            let out = s.nodes[0].tick(HostTime(s.now + t * MS), &clock);
+            let got: Vec<u64> = answered(&s, &out, 1, 2).iter().map(|e| e.entry.seq).collect();
+            if !got.is_empty() {
+                return (t, got);
+            }
+        }
+        panic!("no answer from seq {from_seq}, gone {gone}");
+    };
+    let (whole, seqs) = ticks(1, false);
+    assert_eq!(seqs, (1..=16).collect::<Vec<_>>());
+    let (zero, from_zero) = ticks(0, false);
+    assert_eq!(from_zero, seqs);
+    let (late, rest) = ticks(1, true);
+    assert!(rest.len() == 16 && rest[0] > 1 && rest.windows(2).all(|w| w[1] == w[0] + 1), "{rest:?}");
+    assert!([whole, zero, late].iter().all(|t| *t <= 3), "ticks: whole {whole}, from 0 {zero}, partly gone {late}");
+}
+
+/// (@design-reviewer) A joiner's base names an entry of member 1's as its chain's head, which it doesn't hold yet. Two others
+/// that member 1 signed at that seq come first. They are a fork past the cut-off, so neither is kept; the head itself is
+/// still taken in when it comes, and the chain goes on from it. Red with every entry at that seq dropped from then on: the
+/// head is never held.
+#[test]
+fn a_base_s_head_is_taken_in_after_a_fork_at_its_place() {
+    let (keys, mut node, _) = lone_node(9177);
+    let mut b = EntryBuilder::new(&keys, 1);
+    let made: Vec<SignedEntry> =
+        (1..=4u64).map(|i| b.next(Class::Input, Frame(i * 10), Bytes::from_static(b"made"))).collect();
+    let mut twins = [b.clone(), b.clone()];
+    let head = b.next(Class::Input, Frame(50), Bytes::from_static(b"the head"));
+    let after = b.next(Class::Input, Frame(130), Bytes::from_static(b"after it"));
+    let key = pe_log::ChainKey { author: keys.key(1), chain: b.chain() };
+    let named = pe_seams::ChainHead { chain: key.chain, author: key.author, seq: 5, entry: head.id() };
+    let table = keys.sorted_keys().into_iter().map(|k| (k, pe_seams::ROLE_ADMIN));
+    let table = pe_seams::GovTable::of_rights(Frame(0), table);
+    let clock = Clock(60);
+    let at = |ms: i64| HostTime(ms * MS);
+    let _ = node.tick(at(2_500), &clock);
+    node.rebase(crate::JoinBase { frame: Frame(100), table, heads: vec![named] });
+    let give = |node: &mut Node, es: Vec<SignedEntry>, ms: i64| {
+        let bytes = crate::codec::encode(&crate::codec::Wire::Entries(es));
+        node.receive(keys.key(1), Lane::Action, &bytes, at(ms)).expect("taken in");
+        let _ = node.tick(at(ms + 10), &clock);
+    };
+    give(&mut node, vec![made[3].clone()], 2_520);
+    let odd: Vec<SignedEntry> = (twins.iter_mut().zip([b"one", b"two"]))
+        .map(|(t, what)| t.next(Class::Input, Frame(50), Bytes::from_static(what)))
+        .collect();
+    give(&mut node, odd.clone(), 2_540);
+    assert!(odd.iter().all(|e| !node.holds_entry(&key, &e.id())), "past the cut-off neither is kept");
+    let told = Agreement::events(&mut node);
+    assert!(
+        told.iter().any(|e| matches!(e, AgreeEvent::Equivocation { seq: 5, .. })),
+        "the row needs the fork: {told:?}"
+    );
+    give(&mut node, vec![head.clone(), after.clone()], 2_560);
+    assert!(node.holds_entry(&key, &head.id()), "the base's head is held");
+    assert_eq!(node.linked_seq(&key), 6);
+    give(&mut node, vec![odd[0].clone()], 2_580);
+    assert!(!node.holds_entry(&key, &odd[0].id()), "and the others stay out");
+}

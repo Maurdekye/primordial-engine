@@ -68,6 +68,9 @@ struct Run {
     count: u32,
 }
 
+/// Where a record sits in the log: its segment, and the offset of its run there. What is appended later is higher.
+pub type LogPlace = (u32, u32);
+
 /// What the node needs of a spill (object-safe, so one node type serves `StdFs` and tests' `SimFs`).
 pub trait SpillLog: Send {
     /// Frames from `from` on are spilled as they are trimmed. The first call (or the first append) sets where the
@@ -82,7 +85,13 @@ pub trait SpillLog: Send {
     fn append(&mut self, frame: Frame, entries: &[SignedEntry]);
     /// Every entry spilled at `frame`, in the order appended. `None` if the frame isn't covered (below `low`, before
     /// `start`) or the spill is broken.
-    fn read(&mut self, frame: Frame) -> Option<Vec<SignedEntry>>;
+    fn read(&mut self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        Some(self.read_placed(frame)?.into_iter().map(|(_, e)| e).collect())
+    }
+    /// [`SpillLog::read`], with where each entry sits.
+    fn read_placed(&mut self, frame: Frame) -> Option<Vec<(LogPlace, SignedEntry)>>;
+    /// Where the next record goes, or a later place: everything appended so far sits below it.
+    fn end(&self) -> LogPlace;
     /// Bytes in the spill: on disk, and for a threaded spill those appended and not yet written.
     fn bytes(&self) -> u64;
     /// The index's bytes in memory (its runs, as allocated; diagnostics).
@@ -124,7 +133,7 @@ pub trait SpillLog: Send {
     fn writer_io(&self) -> StoreIo {
         StoreIo::default()
     }
-    /// (S3 v1.30; a diagnostic.) A threaded spill's bytes appended and not yet written (as last retired) and its
+    /// (S3 v1.30; a diagnostic.) A threaded spill's bytes appended and not yet written, and its
     /// appends refused past the pending cap; zero for a spill without a writer.
     fn writer_state(&self) -> (u64, u64) {
         (0, 0)
@@ -245,6 +254,17 @@ impl Writer {
         }
     }
 
+    /// The pending bytes that aren't written yet. What was written since the last [`Writer::retire`] is still in
+    /// `pending_bytes`, through a quiet stretch for good (@neon-reviewer).
+    fn unwritten(&self) -> u64 {
+        let written = self.shared.written.load(std::sync::atomic::Ordering::Acquire);
+        let done = self.retire.iter().take_while(|(job, ..)| *job <= written);
+        let bytes = |(job, seg, at): &(u64, u32, u32)| {
+            self.pending.get(&(*seg, *at)).filter(|(j, _)| j == job).map_or(0, |(_, b)| b.len() as u64)
+        };
+        self.pending_bytes - done.map(bytes).sum::<u64>()
+    }
+
     /// Forget segment `n`'s pending runs (it is shed).
     fn drop_segment(&mut self, n: u32) {
         let gone: Vec<(u32, u32)> = self.pending.keys().filter(|(s, _)| *s == n).copied().collect();
@@ -284,6 +304,8 @@ fn run_writer<F: Fs>(
     };
     while let Ok(job) = rx.recv() {
         match job {
+            // Nothing is written any more: no file for it either (@neon-reviewer).
+            Job::Create(_) if shared.closing.load(Acquire) || shared.failed.load(Acquire) => {}
             Job::Create(n) => {
                 read_free(&mut fs);
                 cur = None;
@@ -663,7 +685,11 @@ where
         }
     }
 
-    fn read(&mut self, frame: Frame) -> Option<Vec<SignedEntry>> {
+    fn end(&self) -> LogPlace {
+        self.segments.back().map_or((0, 0), |s| (s.n, s.bytes as u32))
+    }
+
+    fn read_placed(&mut self, frame: Frame) -> Option<Vec<(LogPlace, SignedEntry)>> {
         let low = self.low?;
         if self.broken() || frame < low {
             return None;
@@ -674,7 +700,7 @@ where
         let mut out = Vec::new();
         for run in runs {
             match self.read_run(frame, run) {
-                Some(v) => out.extend(v),
+                Some(v) => out.extend(v.into_iter().map(|e| ((run.seg, run.at), e))),
                 None => {
                     self.broken = true;
                     return None;
@@ -747,7 +773,7 @@ where
     }
 
     fn writer_state(&self) -> (u64, u64) {
-        self.writer.as_ref().map_or((0, 0), |w| (w.pending_bytes, w.overflows))
+        self.writer.as_ref().map_or((0, 0), |w| (w.unwritten(), w.overflows))
     }
 }
 
@@ -1212,6 +1238,56 @@ mod tests {
         assert!(took < DRAIN_WAIT + std::time::Duration::from_secs(1), "the drop waited {took:?}");
         assert!(took + std::time::Duration::from_millis(100) >= DRAIN_WAIT, "the writer wasn't stuck: {took:?}");
         fs.hold(false);
+    }
+
+    /// (@neon-reviewer) What isn't written yet goes to nothing by itself once the writer is done, with nothing appended or
+    /// read since. Red with the bytes as the last append left them.
+    #[test]
+    fn the_unwritten_bytes_are_right_through_a_quiet_stretch() {
+        let fs = GatedFs::new();
+        let es = entries(6, 100);
+        let mut s = Spill::create_threaded(fs.clone(), Path::new("spill"), DEFAULT_CAP_BYTES).unwrap();
+        fs.hold(true);
+        for f in 0..6u64 {
+            s.append(Frame(f), &es[f as usize..f as usize + 1]);
+        }
+        let all: u64 = es.iter().map(|e| (HEAD + e.encode().len()) as u64).sum();
+        assert_eq!(s.writer_state(), (all, 0));
+        fs.hold(false);
+        let t = std::time::Instant::now();
+        while s.writer_state().0 > 0 && t.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(s.writer_state(), (0, 0));
+    }
+
+    /// (@neon-reviewer) Once a write has failed, the segments still asked for aren't created: nothing would be written to
+    /// them. Red with each of them created, and the one after it.
+    #[test]
+    fn a_broken_spill_s_writer_creates_no_more_files() {
+        let fs = GatedFs::new();
+        let e = entries(1, 900).remove(0);
+        // A record to a segment.
+        let seg = HEAD as u64 + e.encode().len() as u64;
+        let mut s =
+            Spill::create_threaded_with(fs.clone(), Path::new("spill"), DEFAULT_CAP_BYTES, seg, PENDING_CAP_BYTES)
+                .unwrap();
+        s.append(Frame(0), std::slice::from_ref(&e));
+        drained(&mut s);
+        fs.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        fs.hold(true);
+        for f in 1..9u64 {
+            s.append(Frame(f), std::slice::from_ref(&e));
+        }
+        fs.hold(false);
+        let t = std::time::Instant::now();
+        // All asked for has been gone through: its last job is an append.
+        while s.pending().0 > 0 && t.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(s.broken() && s.pending().0 == 0);
+        // The first, the second and the one made ahead of that.
+        assert_eq!((fs.files(), SpillLog::writer_io(&s).create.count), (3, 3));
     }
 
     /// (@design-reviewer's Low) A call that fails on the writer thread breaks the spill, as a failed call here did: a

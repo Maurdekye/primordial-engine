@@ -1,0 +1,14 @@
+diff --git a/crates/pe-agree/src/node/log_keep.rs b/crates/pe-agree/src/node/log_keep.rs
+index 82643da2926bd819155da177036e4e8a14ed2b35..0699767bda229a0966b51b78d0546cb922951655 100644
+--- a/crates/pe-agree/src/node/log_keep.rs
++++ b/crates/pe-agree/src/node/log_keep.rs
+@@ -357,7 +357,8 @@ impl Node {
+     /// Whether what the log on disk holds of `key` at `place` counts: not what this node linked before it went over to a
+     /// fork's other branch.
+     pub(super) fn counts_on_disk(&self, key: &ChainKey, place: LogPlace) -> bool {
+-        self.log_keep.left.get(key).is_none_or(|from| place >= *from)
++        // RED: what is on disk still counts.
++        self.log_keep.left.get(key).is_none_or(|from| place >= *from) || self.me != key.author
+     }
+ 
+     fn whole_from(&self, key: &ChainKey) -> Frame {

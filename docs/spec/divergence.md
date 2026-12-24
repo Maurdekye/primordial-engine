@@ -714,7 +714,10 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   For a shorter one the asker waits, as before: the wait costs less than the fetch. Whoever took such an image serves
   none above what it lacks until it has it. A joiner that took one waits for the merged world (4.5d). Without that it would fetch everything
   since the late entry, every author's, at the ordinary rate, and be in step only about as long after it joins as the
-  span it lacks; so `SERVE_OVER_LATE` is off in any release without 4.5d [@engine-architect]. At most 16 states are looked at. A state held this way and not yet named by a serve is released by the next `hold_at` or `set_served`,
+  span it lacks; so `SERVE_OVER_LATE` is off in any release without 4.5d [@engine-architect].
+  Only a state at a cut frame is served, at most a cut interval older than the newest: between two cuts everyone's scripts
+  read the bodies' speeds of the last cut, and a root taken there would write newer ones into the rows [V
+  `a_joiner_s_script_reads_the_speeds_everyone_else_s_does`]. At most 16 states are looked at. A state held this way and not yet named by a serve is released by the next `hold_at` or `set_served`,
   so the driver serves each ask (`serve_image`, which names it) before it takes the next one; otherwise the earlier
   ask's root is no longer held and `serve_image` refuses it `NotHeld`, which fails safe [@fable-reviewer]. pe-app adds each head's
   chain nonce, signs the frame (pe-agree's `sign_on_demand`) and calls `Diverge::serve_image`, or `refuse_image`

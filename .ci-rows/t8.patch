@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 2746b16fa814414a7a97fd87bdbf2a9f3148a079..af745aa893b4c3cdddd4846d3e3a57833fb9a83b 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7625,7 +7625,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         while let Some(f) = at
+             && let Some((k, key)) = self.ring.at_or_before(f).filter(|(k, _)| *k >= base)
+         {
+-            if self.is_cut_frame(k) && !self.replaced_at(k) {
++            if !self.replaced_at(k) {
+                 candidates.push((k, None, key.vector.clone()));
+             }
+             at = k.0.checked_sub(1).map(Frame);

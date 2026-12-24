@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 2746b16fa814414a7a97fd87bdbf2a9f3148a079..ba238d018ff3428187b190921582e9aa55134891 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7087,7 +7087,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         }
+         let floor = self.rollback_floor();
+         let newest = self.ring.newest_at_or_before(self.frame).take_while(|(k, _)| *k >= floor);
+-        let own = newest.into_iter().find(|(k, key)| self.is_cut_frame(*k) && !key.set && !self.replaced_at(*k));
++        let own = newest.into_iter().find(|(k, key)| !key.set && !self.replaced_at(*k));
+         let Some((c, key)) = own else {
+             return Err(later("no state of its own to start from yet"));
+         };
