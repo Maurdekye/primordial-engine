@@ -1,0 +1,57 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1e48c7d6fdc19dcb8872f2517b061cfe507f879d",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--test",
+    "core",
+    "--",
+    "a_link_lost_with_the_connection_that_took_its_place_is_told_down"
+   ],
+   "fails": [
+    "a_link_lost_with_the_connection_that_took_its_place_is_told_down"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9e5b041dae0181bbf7270ee41a848a5e0d8e32ef",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--locked",
+    "--test",
+    "core",
+    "--",
+    "a_link_lost_with_the_connection_that_took_its_place_is_told_down"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "9e5b041dae0181bbf7270ee41a848a5e0d8e32ef",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--locked",
+    "--test",
+    "core",
+    "--",
+    "a_link_lost_with_the_connection_that_took_its_place_is_told_down"
+   ],
+   "patch": null
+  }
+ ]
+}

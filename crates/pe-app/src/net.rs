@@ -1195,7 +1195,7 @@ impl Endpoint {
                             }
                         }
                     }
-                    other => self.met.note(&other),
+                    other => self.met.note(&other, (self.host)()),
                 }
             }
             if let Some(w) = got {
@@ -1276,7 +1276,7 @@ impl Endpoint {
                     Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
                         return self.fail(closed_refusing(&refusal));
                     }
-                    other => self.met.note(&other),
+                    other => self.met.note(&other, (self.host)()),
                 }
             }
             // The inviter's link down with no refusal read (a close under load can arrive bare): the join is over, and
@@ -1313,7 +1313,8 @@ impl Endpoint {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        if let Err(e) = self.build_scripts(opener, &scripts, prebuild, cancel) {
+        let mut built = BTreeSet::new();
+        if let Err(e) = self.build_scripts(opener, &scripts, &mut built, prebuild, cancel) {
             return self.fail(e);
         }
         if !ready() {
@@ -1338,7 +1339,7 @@ impl Endpoint {
                     Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
                         return self.fail(closed_refusing(&refusal));
                     }
-                    other => self.met.note(&other),
+                    other => self.met.note(&other, (self.host)()),
                 }
             }
             if self.handle.events().iter().any(|e| matches!(e, NetEvent::LinkDown { peer } if *peer == opener)) {
@@ -1361,7 +1362,8 @@ impl Endpoint {
                             self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: m.encode().into() })?;
                         }
                     }
-                    // A script newer than the first batch (app.md 4): built, then ready again.
+                    // A script newer than the first batch, or that batch again, for a dial before this link was up
+                    // (app.md 4): what isn't built yet is, then ready again.
                     Some(Some(AppMsg::JoinScript(s))) if r.lane == Lane::Protocol && r.from == opener => batch.push(s),
                     Some(Some(AppMsg::JoinScripts(_))) if r.lane == Lane::Protocol && r.from == opener => {
                         later = Some(std::mem::take(&mut batch));
@@ -1374,7 +1376,7 @@ impl Endpoint {
                 }
             }
             if let Some(scripts) = later {
-                if let Err(e) = self.build_scripts(opener, &scripts, prebuild, cancel) {
+                if let Err(e) = self.build_scripts(opener, &scripts, &mut built, prebuild, cancel) {
                     return self.fail(e);
                 }
                 let ready = AppMsg::JoinReady.encode().into();
@@ -1572,7 +1574,7 @@ impl Endpoint {
                 Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
                     return Err(closed_refusing(&refusal));
                 }
-                other => self.met.note(&other),
+                other => self.met.note(&other, (self.host)()),
             }
         }
         if self.handle.events().iter().any(|e| matches!(e, NetEvent::LinkDown { peer } if *peer == opener)) {
@@ -1584,23 +1586,29 @@ impl Endpoint {
     /// B: builds `scripts` one at a time (app.md 4), telling the inviter it is building every [`BUILDING_EVERY`] so the
     /// join waits however long they take. One whose archive isn't its version, or that doesn't build here, ends the
     /// join: the inviter is told which (`JoinCantBuild`), and this machine says which and why. Agreement's messages
-    /// meanwhile stay in pe-net's queue, in order.
+    /// meanwhile stay in pe-net's queue, in order. What is in `built`, by version and module, was built earlier in this
+    /// join and isn't again: an inviter that stood still answers each dial it finds waiting, with the scripts each time.
     fn build_scripts(
         &mut self,
         opener: MemberKey,
         scripts: &[JoinScript],
+        built: &mut BTreeSet<(pe_seams::Hash, pe_seams::Hash)>,
         prebuild: &dyn Prebuild,
         cancel: &AtomicBool,
     ) -> Result<(), NetError> {
         let total = u32::try_from(scripts.len()).unwrap_or(u32::MAX);
-        if total > 0 {
-            crate::out!("Building this world's {total} script(s) before joining…");
+        let new = scripts.iter().filter(|s| !built.contains(&(s.v, s.module))).count();
+        if new > 0 {
+            crate::out!("Building this world's {new} script(s) before joining…");
         }
         let say = |me: &mut Self, done: u32| -> Result<(), NetError> {
             let msg = AppMsg::JoinBuilding { done, total }.encode().into();
             me.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: msg })
         };
         for (done, s) in (0u32..).zip(scripts) {
+            if built.contains(&(s.v, s.module)) {
+                continue;
+            }
             say(self, done)?;
             let mut told = Instant::now();
             let outcome = if pe_seams::Hash(pe_world::BlobRef::of(&s.archive).hash) != s.v {
@@ -1638,6 +1646,7 @@ impl Endpoint {
                     s.label, f.reason, f.detail
                 )));
             }
+            built.insert((s.v, s.module));
             crate::out!("Built script {} ({} of {total}).", s.label, done + 1);
         }
         if total > 0 {
@@ -1860,6 +1869,7 @@ fn log_lifecycle_after(l: &Lifecycle, left: bool) {
         Lifecycle::ClockReady
         | Lifecycle::Welcomed { .. }
         | Lifecycle::Introduced { .. }
+        | Lifecycle::Whereabouts { .. }
         | Lifecycle::Reached { .. }
         | Lifecycle::Note { .. }
         | Lifecycle::Browse(_) => {}
@@ -1945,8 +1955,8 @@ pub struct MemberHook {
     unjudged: Vec<(MemberKey, MemberKey, HostTime)>,
     /// A new member's dials to the members it has no link to ([`MESH_FOR`]), if this machine has just joined.
     mesh: Option<Mesh>,
-    /// Where the peers introduced to this machine while it joined are ([`Met`]), kept while its mesh runs, and after it for
-    /// those that are members by then.
+    /// Where the peers introduced to this machine are ([`Met`]): all of them while its mesh runs, and after it the members
+    /// and whoever was just let in.
     met: Met,
     /// The peers whose link came up since this hook started. A link that drops stays here: pe-net redials an
     /// established link itself (transport.md 6.5), so the mesh's dials are only for links that never came up.
@@ -2094,11 +2104,14 @@ fn apart_line(keys: &[MemberKey], here: bool) -> String {
 /// The peers a joining machine was introduced to, and at which addresses (transport.md 6.7, "Joiners let in together"):
 /// another joiner let in beside it is in no welcome it ever got, so this is the only place its address comes from. An
 /// address is dialled only once this machine's own fold has its key among the members, and the dial is pinned to that
-/// key: an introduction makes nobody a member. At most [`MAX_HELD`] keys, each with at most [`MAX_MET`] addresses, and
-/// gone when the mesh ends (@engine-architect), but for the present members': [`MemberHook::tick_unlinked`] dials them on.
+/// key: an introduction makes nobody a member. At most [`MAX_HELD`] keys, each with at most [`MAX_MET`] addresses. Once
+/// the mesh has ended, only those of present members ([`MemberHook::tick_unlinked`] dials them on) and of whoever was named
+/// less than [`PENDING`] ago are kept.
 #[derive(Debug, Default)]
 struct Met {
     addrs: BTreeMap<MemberKey, Vec<SocketAddr>>,
+    /// When each of them was last named.
+    at: BTreeMap<MemberKey, HostTime>,
     /// Who introduced whom, for the hook to judge once it has a fold: `(by, peer)`.
     by: Vec<(MemberKey, MemberKey)>,
 }
@@ -2107,11 +2120,11 @@ struct Met {
 const MAX_MET: usize = 16;
 
 impl Met {
-    /// Keep `l` if it is an introduction, and log it otherwise: the join thread's, before there is a hook.
-    fn note(&mut self, l: &Lifecycle) {
+    /// Keep `l`, heard at `now`, if it is an introduction, and log it otherwise: the join thread's, before there is a hook.
+    fn note(&mut self, l: &Lifecycle, now: HostTime) {
         match l {
             Lifecycle::Introduced { by, peer, addrs } => {
-                self.keep(*peer, addrs);
+                self.keep(*peer, addrs, now);
                 if self.by.len() < MAX_HELD && !self.by.contains(&(*by, *peer)) {
                     self.by.push((*by, *peer));
                 }
@@ -2123,7 +2136,7 @@ impl Met {
     /// Keep `peer`'s addresses, for at most [`MAX_HELD`] keys: the ones just named first, then those named before, the
     /// newest [`MAX_MET`] in all. Each member names a peer where it sees it, so one on the peer's own network names an
     /// address that works for nobody else: it must not push out the one that does (@shader-lang's Medium).
-    fn keep(&mut self, peer: MemberKey, addrs: &[SocketAddr]) {
+    fn keep(&mut self, peer: MemberKey, addrs: &[SocketAddr], now: HostTime) {
         if !addrs.is_empty() && peer != DEV_MEMBER && (self.addrs.len() < MAX_HELD || self.addrs.contains_key(&peer)) {
             let met = self.addrs.entry(peer).or_default();
             let mut kept: Vec<SocketAddr> = Vec::new();
@@ -2133,16 +2146,26 @@ impl Met {
                 }
             }
             *met = kept;
+            self.at.insert(peer, now);
         }
+    }
+
+    /// Forget where whoever is no member is, once it was last named [`PENDING`] ago. Until then it is kept though its key is
+    /// no member: whoever left and is let in again may be introduced first, seen to have left next, and be a member last.
+    fn forget(&mut self, members: &[MemberKey], now: HostTime) {
+        let at = &self.at;
+        let recent = |k: &MemberKey| at.get(k).is_some_and(|t| now < t.plus(PENDING));
+        self.addrs.retain(|k, _| members.contains(k) || recent(k));
+        self.at.retain(|k, _| self.addrs.contains_key(k));
     }
 }
 
-/// Where to dial `k`: what it lists (`book`), and where it was introduced too, as what it lists may be only its addresses
-/// at home.
+/// Where to dial `k`: where it was introduced, the latest first, as it may have come back from elsewhere, and what it lists
+/// (`book`). Both, since what it lists may be only its addresses at home, and a member on its own network introduces it at
+/// one that works for nobody else.
 fn where_is(book: &BTreeMap<MemberKey, Vec<SocketAddr>>, met: &Met, k: &MemberKey) -> Vec<SocketAddr> {
-    let mut addrs = book.get(k).cloned().unwrap_or_default();
-    let more: Vec<SocketAddr> =
-        met.addrs.get(k).into_iter().flatten().filter(|a| !addrs.contains(a)).copied().collect();
+    let mut addrs = met.addrs.get(k).cloned().unwrap_or_default();
+    let more: Vec<SocketAddr> = book.get(k).into_iter().flatten().filter(|a| !addrs.contains(a)).copied().collect();
     addrs.extend(more);
     addrs
 }
@@ -2581,6 +2604,10 @@ impl MemberHook {
         self.tell_apart(&members);
         self.pending.retain(|k, _| !members.contains(k));
         self.introduced.retain(|k, at| !members.contains(k) && now < at.plus(PENDING));
+        // Before this machine has its base it can't tell who is a member, and keeps them all.
+        if self.mesh.is_none() && !members.is_empty() {
+            self.met.forget(&members, now);
+        }
         let stale: Vec<MemberKey> =
             self.pending.iter().filter(|(_, at)| now >= at.plus(PENDING)).map(|(k, _)| *k).collect();
         for peer in stale {
@@ -2592,7 +2619,7 @@ impl MemberHook {
 
     /// `peer`'s game and this one don't link: one of the two turns the other down now, this one if `here`.
     fn note_apart(&mut self, peer: MemberKey, here: bool, members: &[MemberKey]) {
-        // Whoever leaves or quits is no member any more, and pe-net closes their link here without a `LinkDown`.
+        // Whoever leaves or quits is no member any more, though their link stands until pe-net has closed it.
         let linked = self.up.iter().chain(&self.joined_through).any(|k| members.contains(k));
         if !linked && !self.left {
             let now = self.now;
@@ -2633,7 +2660,7 @@ impl MemberHook {
     /// once this machine's own fold can.
     fn take_met(&mut self, met: Met, now: HostTime) {
         self.unjudged.extend(met.by.iter().map(|(by, peer)| (*by, *peer, now)));
-        self.met = Met { addrs: met.addrs, by: Vec::new() };
+        self.met = Met { by: Vec::new(), ..met };
     }
 
     /// The new member's dials, a round each [`MESH_GAP`], to each member whose link hasn't come up here.
@@ -2641,9 +2668,9 @@ impl MemberHook {
         let now = self.now;
         let Some(m) = self.mesh.as_mut() else { return };
         if !members.is_empty() && now >= *m.until.get_or_insert(now.plus(mesh_for(self.me))) {
+            // Whose addresses stay from here on, [`Self::tick_joiners`] says.
             self.mesh = None;
             self.met.by.clear();
-            self.met.addrs.retain(|k, _| members.contains(k));
             return;
         }
         // A player let in beside this one, now a member in its fold: its address goes in the book, for the dials below
@@ -3013,12 +3040,13 @@ impl NetHook for MemberHook {
                 {
                     self.left_confirmed.push(peer);
                 }
+                // Its address is kept whether it is a member yet or not, mesh or none: one who left and comes back is
+                // introduced as a stranger first, and may be somewhere else now.
                 Lifecycle::Introduced { by, peer, ref addrs } => {
-                    if self.mesh.is_some() {
-                        self.met.keep(peer, addrs);
-                    }
+                    self.met.keep(peer, addrs, now);
                     introduced.push((by, peer));
                 }
+                Lifecycle::Whereabouts { peer, ref addrs } => self.met.keep(peer, addrs, now),
                 Lifecycle::Reached { peer, addr } => self.note_reached(peer, addr),
                 Lifecycle::Note { peer, ref bytes } => crate::friends::told(self.me, peer, bytes),
                 Lifecycle::Browse(ref e) => self.on_browse(e),
@@ -3983,7 +4011,7 @@ mod tests {
     fn the_mesh_dials_a_listed_member_where_it_was_introduced_too() {
         let (d, mut b, mut hook, _node) = awaiting_donor(false);
         hook.book.insert(b.me, vec!["192.0.2.8:24642".parse().unwrap()]);
-        hook.met.keep(b.me, &b.addrs);
+        hook.met.keep(b.me, &b.addrs, hook.now);
         hook.tick_mesh(&[d.me, b.me]);
         let until = Instant::now() + Duration::from_secs(10);
         while !b.handle.events().iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == d.me)) {
@@ -4000,9 +4028,9 @@ mod tests {
     fn a_second_introduction_keeps_the_address_the_first_one_named() {
         let (d, mut b, mut hook, _node) = awaiting_donor(false);
         let home: SocketAddr = "192.0.2.8:24642".parse().unwrap();
-        hook.met.keep(b.me, &b.addrs);
-        hook.met.keep(b.me, &[home]);
-        hook.met.keep(b.me, &[home]);
+        hook.met.keep(b.me, &b.addrs, hook.now);
+        hook.met.keep(b.me, &[home], hook.now);
+        hook.met.keep(b.me, &[home], hook.now);
         assert_eq!(hook.met.addrs[&b.me][..2], [home, b.addrs[0]], "the newest first, each once");
         hook.tick_mesh(&[d.me, b.me]);
         let until = Instant::now() + Duration::from_secs(10);
@@ -4011,7 +4039,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         let many: Vec<SocketAddr> = (0..20u16).map(|p| SocketAddr::new(home.ip(), 30_000 + p)).collect();
-        hook.met.keep(b.me, &many);
+        hook.met.keep(b.me, &many, hook.now);
         assert_eq!(hook.met.addrs[&b.me], many[..MAX_MET]);
     }
 
@@ -4021,7 +4049,7 @@ mod tests {
     #[test]
     fn the_mesh_outlasts_a_long_import_and_dials_a_joiner_let_in_beside_it() {
         let (d, mut b, mut hook, _node) = awaiting_donor(false);
-        hook.met.keep(b.me, &b.addrs);
+        hook.met.keep(b.me, &b.addrs, hook.now);
         hook.tick_mesh(&[]);
         hook.now = hook.now.plus(MESH_FOR + Duration::from_secs(30));
         hook.tick_mesh(&[]);
@@ -4140,6 +4168,115 @@ mod tests {
             hook.left = true;
             tick(&mut hook, &mut node, UNLINKED_GAP * 2);
             assert!(!asked(&mut b, me, short), "joined {joined}: dialled after this member left");
+        }
+    }
+
+    /// B leaves and comes back somewhere else, with D's mesh long over. A, who let B in again, introduces B there: once D has
+    /// heard that B left (`false, false`), while B is a member for D still or again (`true, false`), or while it is one still
+    /// and D hears of the leaving alone before it hears that B is back (`true, true`). D's next dials go there too, not only
+    /// to where B listed itself before. Red before: with no mesh the introduction's address was dropped, and of a member's
+    /// pe-net said nothing, so D dialled the old address for as long as the session ran. The last case red with the address
+    /// kept for members and whoever was just let in alone (@design-reviewer).
+    #[test]
+    fn a_player_who_came_back_from_elsewhere_is_dialled_where_it_is_now() {
+        struct Empty;
+        impl WorldFacts for Empty {
+            fn holds_scripts(&self) -> bool {
+                false
+            }
+            fn join_scripts(&self) -> Vec<JoinScript> {
+                Vec::new()
+            }
+        }
+        for (listed, leaves) in [(false, false), (true, false), (true, true)] {
+            let case = format!("listed {listed}, leaves {leaves}");
+            let (mut d, mut b, mut hook, mut node) = awaiting_donor(false);
+            let (long, short) = (Duration::from_secs(10), Duration::from_millis(400));
+            hook.mesh = None;
+            hook.book.insert(b.me, vec!["192.0.2.8:24642".parse().unwrap()]);
+            let mut a = Endpoint::bind([73; 32], loopback(), Vec::new(), true, crate::clock::shared(), None).unwrap();
+            let (them_a, them_b, me, at_a) = (a.me, b.me, d.me, a.addrs.clone());
+            let (tag_a, tag_b, tag_d) = (a.tag(), b.tag(), d.tag());
+            d.command(Command::SetTag { peer: them_a, tag: tag_a }).unwrap();
+            b.command(Command::SetTag { peer: them_a, tag: tag_a }).unwrap();
+            a.command(Command::SetTag { peer: me, tag: tag_d }).unwrap();
+            a.command(Command::SetTag { peer: them_b, tag: tag_b }).unwrap();
+            let mut members = vec![(me, pe_seams::ROLE_ADMIN | 1), (them_a, pe_seams::ROLE_ADMIN | 1)];
+            if listed {
+                members.push((them_b, 1));
+            }
+            members.sort();
+            Agreement::rebase(&mut node, pe_seams::Frame(600), &rights(&members), &[]).expect("a base");
+            let list: Vec<MemberKey> = members.iter().map(|m| m.0).filter(|k| *k != me).collect();
+            d.command(Command::SetClockMembers(list)).unwrap();
+            let welcome = hook.welcome.clone();
+            // D's and B's links to A come up, and A introduces the two.
+            d.command(Command::Connect { peer: them_a, addrs: at_a.clone() }).unwrap();
+            let until = Instant::now() + long;
+            let (mut linked, mut asked) = (false, false);
+            while !(asked && hook.met.addrs.contains_key(&them_b)) {
+                assert!(Instant::now() < until, "{case}: linked {linked}, asked {asked}, {:?}", hook.met);
+                let mut up = false;
+                for (one, who) in [(&mut a, None), (&mut d, Some(them_a)), (&mut b, Some(them_a))] {
+                    for e in one.handle.events() {
+                        match e {
+                            // B turns D's dial on the introduction down, as before it has heard of D.
+                            NetEvent::JoinRequest { peer, .. } if who.is_some_and(|w| w != peer) => {
+                                asked |= one.me == them_b;
+                                one.command(Command::Refuse { peer, refusal: not_admitted(peer) }).unwrap();
+                            }
+                            NetEvent::JoinRequest { peer, .. } => {
+                                one.command(Command::Admit { peer, welcome: welcome.clone() }).unwrap();
+                            }
+                            NetEvent::LinkUp { peer } => up |= one.me == them_a && peer == me,
+                            _ => {}
+                        }
+                    }
+                }
+                if up && !std::mem::replace(&mut linked, true) {
+                    b.command(Command::Connect { peer: them_a, addrs: at_a.clone() }).unwrap();
+                }
+                hook.on_tick(hook.now, &mut node, &Empty);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(short);
+            let _ = b.handle.events();
+            let gone: Vec<(MemberKey, u32)> = members.iter().filter(|m| m.0 != them_b).copied().collect();
+            if leaves {
+                for (at, members) in [(650, &gone), (675, &members)] {
+                    Agreement::rebase(&mut node, pe_seams::Frame(at), &rights(members), &[]).expect("a base");
+                    hook.on_tick(hook.now, &mut node, &Empty);
+                }
+                // With B back on the list D's pe-net may dial it by itself, once. B turns that down too: the case is about
+                // the dials after it (@design-reviewer).
+                let until = Instant::now() + 2 * short;
+                while Instant::now() < until {
+                    for e in b.handle.events() {
+                        if let NetEvent::JoinRequest { peer, .. } = e {
+                            b.command(Command::Refuse { peer, refusal: not_admitted(peer) }).unwrap();
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                std::thread::sleep(short);
+                let _ = b.handle.events();
+            }
+            // B is a member (again), and has no link to D.
+            let present = [me, them_a, them_b];
+            hook.tick_unlinked(&present);
+            hook.now = hook.now.plus(UNLINKED_GAP);
+            hook.tick_unlinked(&present);
+            let until = Instant::now() + long;
+            while !b.handle.events().iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == me)) {
+                assert!(Instant::now() < until, "{case}: D never dialled B where it is now");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // B is no member and nobody names it any more: some time after that D forgets where it was.
+            hook.mesh = None;
+            Agreement::rebase(&mut node, pe_seams::Frame(700), &rights(&gone), &[]).expect("a base");
+            hook.on_tick(hook.now.plus(PENDING), &mut node, &Empty);
+            assert!(!hook.met.addrs.contains_key(&them_b), "{case}: kept for a stranger");
+            assert!(!hook.met.at.contains_key(&them_b), "{case}: its time is kept");
         }
     }
 
@@ -4510,8 +4647,8 @@ mod tests {
 
     /// (@harness-eng) Everybody stays, D comes back from a dropout, and turns B's new game down until it has heard of B's
     /// return. B is linked to A all along, so B reads nothing: that settles by itself. Only once A is gone as well does B
-    /// read to stay, 45 s after the next refusal: A crashes, and B's link to them goes down, or A leaves or quits, and pe-net
-    /// closes it without a word. The link is the one B joined through, which came up before B's hook started, or a later one.
+    /// read to stay, 45 s after the next refusal: A crashes, or A leaves or quits and this side's pe-net closes the link, and
+    /// either way B's hook hears that it is down. The link is the one B joined through, which came up before B's hook started, or a later one.
     /// Red before: B read it with A there, and then never once A had left.
     #[test]
     fn a_player_linked_to_whoever_let_them_in_reads_nothing_until_that_one_is_gone() {
@@ -4584,16 +4721,13 @@ mod tests {
             }
             // Until B's own pe-net says that the link is closed, one way or the other.
             let until = Instant::now() + Duration::from_secs(30);
-            let (mut gone, mut down) = (false, false);
-            while !gone {
+            let mut down = false;
+            while !down {
                 for e in cj.handle.events() {
                     down |= matches!(e, NetEvent::LinkDown { peer } if peer == me_a);
                     cj.hook.on_event(&e, &mut cj.node, &Empty);
                 }
-                gone |= down;
-                while let Some(l) = cj.hook.control.poll_lifecycle() {
-                    gone |= matches!(l, Lifecycle::Refused { peer, by_me: true, .. } if peer == me_a);
-                }
+                while cj.hook.control.poll_lifecycle().is_some() {}
                 assert!(Instant::now() < until, "{case}: B's link to A never closed");
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -4603,9 +4737,10 @@ mod tests {
             let said = turned_down(&mut cj);
             assert_eq!(said, [apart_line(&[d], false)], "{case}");
             assert!(said[0].contains("Stay here"), "{said:?}");
-            // That a crash was heard of as a `LinkDown` and a leave wasn't: the hook still has the link then.
-            let kept = cj.hook.joined_through == Some(me_a) || cj.hook.up.contains(&me_a);
-            assert_eq!((down, kept), (!leaves, leaves), "{case}");
+            assert!(
+                cj.hook.joined_through.is_none() && !cj.hook.up.contains(&me_a),
+                "{case}: the hook has the link still"
+            );
         }
     }
 
