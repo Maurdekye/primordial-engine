@@ -138,6 +138,17 @@ class Judging(unittest.TestCase):
         self.assertFalse(self.ok({"kind": "one"}, 101, self.FAIL[:1] + ["test result: FAILED. 0 passed; 1 failed; 0"]))
 
 
+class Status(unittest.TestCase):
+    def test_rows_that_shared_a_job_are_told_by_name_and_in_order(self):
+        said = [{"title": f"check {k} on linux-x64", "message": m} for k, m in ((10, "compiles\ncargo c"), (9, "doesn't compile\ncargo b\nerror: x"))]
+        self.assertEqual(R.told("check 9 10, linux-x64", [{"title": None, "message": "Process completed"}, *said]),
+                         ["check 9: doesn't compile", "  cargo b", "  error: x", "check 10: compiles", "  cargo c"])
+
+    def test_a_row_alone_in_its_job_is_told_as_before(self):
+        self.assertEqual(R.told("pass 1 tip, linux-x64", [{"title": "pass 1 tip on linux-x64", "message": "3 tests passed\ncargo t"}]),
+                         ["3 tests passed", "  cargo t"])
+
+
 class RoundTrip(unittest.TestCase):
     """pack, then the hosted side, on Windows' line-ending settings too."""
 

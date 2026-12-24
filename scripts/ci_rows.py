@@ -591,6 +591,18 @@ def api(path, token):
         return json.load(r)
 
 
+def told(job, annotations):
+    """What a job's rows said, as lines, in the rows' order; with each row's name when they shared the job."""
+    rows = []
+    for a in annotations:
+        name = (a.get("title") or "").rsplit(" on ", 1)[0]
+        m = re.match(r"(?:red|pass|one|check) (\d+)\b", name)
+        if m:
+            say = (a.get("message") or "").splitlines() or [""]
+            rows.append((int(m.group(1)), ("" if job.startswith(name + ",") else name + ": ") + say[0], say[1:]))
+    return [line for _, first, rest in sorted(rows) for line in [first, *("  " + s for s in rest)]]
+
+
 def status(branch, token_file=None):
     kind_of(branch)
     token = open(token_file, encoding="utf-8").read().strip() if token_file else None
@@ -604,9 +616,8 @@ def status(branch, token_file=None):
     for j in api(f"actions/runs/{r['id']}/jobs?per_page=50", token)["jobs"]:
         print(f"  {j['name']}: {j['conclusion'] or j['status']}")
         if j["conclusion"]:
-            for a in api(f"check-runs/{j['id']}/annotations?per_page=20", token):
-                if (a.get("title") or "").startswith(("red ", "pass ", "one ", "check ")):
-                    print("    " + "\n      ".join((a.get("message") or "").splitlines()))
+            for line in told(j["name"], api(f"check-runs/{j['id']}/annotations?per_page=20", token)):
+                print("    " + line)
     return {"RUNNING": 3, "GREEN": 0, "RED": 1}[state]
 
 
