@@ -1124,11 +1124,64 @@ impl Reach {
     }
 }
 
+/// Who may join or browse a domain (the user, 2026-12-22: "visibility (3 options)"), within its reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Who {
+    #[default]
+    Anyone,
+    /// The keys on the [`Invited`] list.
+    Invited,
+    /// Those, and whoever a player here who may admit friends has added. The lists are the players' own and never world
+    /// state, so each member's machine judges by its own player's (pe-app's `address::WorldAccess`).
+    Friends,
+}
+
+impl Who {
+    pub const ALL: [Who; 3] = [Who::Invited, Who::Friends, Who::Anyone];
+
+    /// The row's value, [`Access::private`]'s: a world saved before friends were a choice reads as it did.
+    pub fn code(self) -> u32 {
+        match self {
+            Who::Anyone => 0,
+            Who::Invited => 1,
+            Who::Friends => 2,
+        }
+    }
+
+    /// What a row's value names; `None` for any other.
+    pub fn of_code(c: u32) -> Option<Self> {
+        Who::ALL.into_iter().find(|w| w.code() == c)
+    }
+
+    /// The text form (the console): `anyone`, `invited`, `friends`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Who::Anyone => "anyone",
+            Who::Invited => "invited",
+            Who::Friends => "friends",
+        }
+    }
+
+    /// What a text form names (case-insensitive); `None` for any other text.
+    pub fn parse(s: &str) -> Option<Self> {
+        Who::ALL.into_iter().find(|w| w.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// What a player reads.
+    pub fn label(self) -> &'static str {
+        match self {
+            Who::Anyone => "Anyone",
+            Who::Invited => "Invite only",
+            Who::Friends => "Friends",
+        }
+    }
+}
+
 /// The world's access row: world state, so an admin's edit changes it and every member takes it at that edit's frame,
 /// as [`Limits`]. On the `World settings` root. Only an admin changes it, and only to values its fields name. The first
 /// row in id order counts; without one, the world takes no join and isn't browsable.
 ///
-/// Three settings, independent (the user's 12-16 ruling, "two separate toggles, "joinable" and "browsable", and then
+/// Four settings, independent (the user's 12-16 ruling, "two separate toggles, "joinable" and "browsable", and then
 /// a separate network access level"):
 /// - `reach` ([`Reach::code`]): how far joins and browsing reach, LAN and VPN or anyone; it bounds both (the user:
 ///   "if the session is lan/vpn only, browsable is also lan/vpn only").
@@ -1137,10 +1190,10 @@ impl Reach {
 /// - `browsable` (0 or 1; M2's domain browser Q6, the user's 11-27 ruling): whether a player who isn't a member may
 ///   list this domain's objects and copy them out, within the reach. Each member's machine reads it from its own
 ///   replica and decides alone whether it answers a browse ([`World::browsable`](crate::World::browsable)).
-/// - `private` (0 or 1; the user's 12-16 ruling, "a new setting for domains, to be "private" / "invite only""): not
-///   listed or announced; a player who isn't a member joins or browses it only if its key is on the [`Invited`] list
-///   (each member's machine decides alone, from its own replica: [`World::admits_key`](crate::World::admits_key)).
-///   When an edit turns it on, its apply puts every member of that frame on the list.
+/// - `private` ([`Who::code`]; the user's 12-16 ruling, "a new setting for domains, to be "private" / "invite only"",
+///   and 2026-12-22's third choice, friends): who may join or browse it. Unless that is anyone, it isn't listed or
+///   announced, and each member's machine decides alone, from its own replica, and for friends its own player's list.
+///   When an edit makes it invite only, its apply puts every member of that frame on the [`Invited`] list.
 ///
 /// Every preset starts at LAN and VPN, joinable, not browsable, not private (C10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -1152,7 +1205,7 @@ pub struct Access {
     pub joinable: u32,
     /// 1 if the domain may be browsed without joining, else 0.
     pub browsable: u32,
-    /// 1 if the domain is private (invite only), else 0.
+    /// [`Who::code`].
     pub private: u32,
 }
 
@@ -1166,7 +1219,10 @@ impl Default for Access {
 impl Access {
     /// Whether every field holds a value it names (an edit can't write any other).
     pub fn valid(&self) -> bool {
-        Reach::of_code(self.reach).is_some() && self.joinable <= 1 && self.browsable <= 1 && self.private <= 1
+        Reach::of_code(self.reach).is_some()
+            && self.joinable <= 1
+            && self.browsable <= 1
+            && Who::of_code(self.private).is_some()
     }
 }
 
@@ -1216,9 +1272,9 @@ impl crate::World {
         self.access().is_some_and(|a| a.browsable == 1)
     }
 
-    /// Whether the domain is Private, invite only (the user's 12-16 ruling); not without an Access row.
-    pub fn private(&self) -> bool {
-        self.access().is_some_and(|a| a.private == 1)
+    /// Who may join or browse the domain; without an Access row nobody can, whoever this says.
+    pub fn who(&self) -> Who {
+        self.access().and_then(|a| Who::of_code(a.private)).unwrap_or_default()
     }
 
     /// The object carrying the world's [`Access`] row (the `World settings` root), which carries [`Invited`] too.
@@ -1239,12 +1295,13 @@ impl crate::World {
         self.invited_row().map_or_else(Vec::new, |(_, row)| row.keys().to_vec())
     }
 
-    /// The invited list's own test at this frame: true when the domain isn't Private, else whether `key` is on
+    /// The invited list's own test at this frame: true when the domain is open to anyone, else whether `key` is on
     /// [`Invited`]. It isn't the whole admission rule: pe-app's (`address::WorldAccess::admits_key`) also admits the
-    /// domain's admins (@coordinator-opus, 2026-12-17), and never judges a current member by the list (taking a key off
-    /// stops its next rejoin, and removes nobody). Joinable, Browsable and the reach are separate tests.
+    /// domain's admins (@coordinator-opus, 2026-12-17) and friends, and never judges a current member by the list
+    /// (taking a key off stops its next rejoin, and removes nobody). Joinable, Browsable and the reach are separate
+    /// tests.
     pub fn admits_key(&self, key: MemberKey) -> bool {
-        !self.private() || self.invited().contains(&key)
+        self.who() == Who::Anyone || self.invited().contains(&key)
     }
 
     /// Adds each of `keys` not on the invited list yet, in order, while there is room; whether any was added. The row
@@ -1278,18 +1335,19 @@ impl crate::World {
         self.invited_row().map(|(id, _)| (id, ids::INVITED))
     }
 
-    /// (The Private item) A home's Private and invited list as its `domain.toml` keeps them, set by world logic at
-    /// genesis after its members are admitted (pe-app's genesis): `private` on the Access row, then on the list, when
-    /// Private, every member (the owner) first, as turning it on would, then `invited`. Not an edit: no window opens
-    /// between the home's start and its settings (@design-reviewer's M1), and the list lasts from one opening to the
-    /// next (H1). Keys past [`MAX_INVITED`] are left off, never a failed opening (@design-reviewer's M1 on 53d06cdfe):
-    /// members first, so the owner is always on.
-    pub fn set_home_access(&mut self, private: bool, invited: &[MemberKey]) -> Result<(), pe_seams::Reason> {
+    /// (The Private item) Who may join a home, and its invited list, as its `domain.toml` keeps them, set by world
+    /// logic at genesis after its members are admitted (pe-app's genesis): `who` on the Access row, then on the list,
+    /// unless it is open to anyone, every member (the owner) first, as an edit to it would, then `invited`. Not an edit: no
+    /// window opens between the home's start and its settings (@design-reviewer's M1), and the list lasts from one
+    /// opening to the next (H1). Keys past [`MAX_INVITED`] are left off, never a failed opening (@design-reviewer's M1
+    /// on 53d06cdfe): members first, so the owner is always on.
+    pub fn set_home_access(&mut self, who: Who, invited: &[MemberKey]) -> Result<(), pe_seams::Reason> {
         let id = self.settings_object().ok_or(pe_seams::Reason::Invalid { field: None })?;
         let mut access = self.access().ok_or(pe_seams::Reason::Invalid { field: None })?;
-        access.private = u32::from(private);
+        access.private = who.code();
         self.store.insert(id, access).map_err(|_| pe_seams::Reason::Invalid { field: None })?;
-        let members: Vec<MemberKey> = if private { self.members.keys().copied().collect() } else { Vec::new() };
+        let members: Vec<MemberKey> =
+            if who != Who::Anyone { self.members.keys().copied().collect() } else { Vec::new() };
         let keys = members.into_iter().chain(invited.iter().copied()).filter(|k| *k != MemberKey::LOGIC);
         let list: Vec<MemberKey> = keys.collect();
         match self.add_invited(list) {
@@ -1316,7 +1374,8 @@ pub const MAX_INVITED: usize = 64;
 /// several admins act at once, and a whole-row write would lose a crossing invite or bring back a key just removed):
 /// - an admin's `Invite` and `Uninvite` inputs ([`crate::input::Input`]), each applied to the row as it stands at its
 ///   frame;
-/// - an edit that turns [`Access::private`] on: its apply adds every member of that frame (@engine-architect's 1);
+/// - an edit that makes the domain invite only ([`Who::Invited`]): its apply adds every member of that frame
+///   (@engine-architect's 1);
 /// - a removal for cause (an admin's kick, or the game's split): pe-replica takes the key off at the removal's apply.
 ///
 /// `keys[..count]` are the invited keys, in the order they were added, no key twice; the rest are zero.

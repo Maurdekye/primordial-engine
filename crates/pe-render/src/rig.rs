@@ -12,8 +12,10 @@
 //!   view's rotation, then turned (below).
 //! - **A correction snaps** (the user's 1a): the rig of a view a rollback corrected is simply the new
 //!   one, reached when the drawn time does, with no glide. A change of velocity between view pairs larger than
-//!   anything a player does in one view ([`SNAP_DV`]) is such a snap, and so is any speed past [`RIG_SPEED_CAP`]:
-//!   never carried on. A long fall is (@design-reviewer's L1).
+//!   anything a player does in one view ([`SNAP_DV`]) is such a snap: never carried on. A steady motion is, however
+//!   fast: a long fall (@design-reviewer's L1), a ride. Past [`UNPROVEN_SPEED`] it takes three views to see that it
+//!   is steady. Between two views a snap of more than [`CUT`] has no picture halfway either: the player would see a
+//!   place they never were in.
 //! - **A new history starts over:** a view of another domain, or of a frame below the newest kept (a rejoin, a line
 //!   switch), and a gap in the batches, clear what the track kept (@design-reviewer's L2).
 //! - **Between two views the point under the head is interpolated too,** and the rig rebuilt from it with the
@@ -32,13 +34,16 @@ use std::time::Duration;
 
 use pe_seams::{DomainId, Frame, FrameView, HostTime, MoveInput, Offset, Pos, RigTransform};
 
-/// The fastest a rig is carried on past the newest view, m/s [I]: past a player's fall (pe-physics PLAYER's
-/// max_fall, 30 m/s) plus its walk (5 m/s).
-pub const RIG_SPEED_CAP: f64 = 40.0;
+/// The fastest a rig is carried on from the first two views alone, m/s [I]: past a player's fall (pe-physics PLAYER's
+/// max_fall, 30 m/s) plus its walk (5 m/s). What is faster may be a correction, until a third view shows it steady.
+pub const UNPROVEN_SPEED: f64 = 40.0;
 /// The largest change of the rig's velocity between two pairs of views that is still a player's own motion, m/s [I]:
 /// a jump's take-off (about 5 m/s) or a stop from a walk (5 m/s) stays below it; a correction's jump between two
 /// views (0.3 m in 1/60 s is 18 m/s) is above it, and snaps.
 pub const SNAP_DV: f64 = 8.0;
+/// How far from where its motion would have taken it a rig may come in one view and still be drawn on its way there, m
+/// [I]. Beyond that it is cut to.
+pub const CUT: f64 = 1.0;
 /// How many views the track keeps: enough to span a Shown delay.
 const KEPT: usize = 16;
 
@@ -94,45 +99,50 @@ impl RigTrack {
     /// The rig at drawn time `t`: between the two kept views around it; the oldest's before them; past the newest,
     /// moved on for at most `l_max` by the motion of the point under the own head over the last two views, the
     /// newest's rotation kept, unless that is a correction's snap (a velocity change past [`SNAP_DV`] from the pair
-    /// before, or a speed past [`RIG_SPEED_CAP`]). `None` before any view.
+    /// before, or, with no pair before, a speed past [`UNPROVEN_SPEED`]). `None` before any view.
     pub fn resolve(&self, t: HostTime, l_max: Duration) -> Option<RigTransform> {
         let newest = *self.views.back()?;
         if t >= newest.time {
             let n = self.views.len();
             let Some(prev) = n.checked_sub(2).map(|i| self.views[i]) else { return Some(newest.rig) };
             let Some(v) = velocity(&prev, &newest) else { return Some(newest.rig) };
-            let speed = v.iter().map(|c| c * c).sum::<f64>().sqrt();
-            let jumped = n
-                .checked_sub(3)
-                .and_then(|i| velocity(&self.views[i], &prev))
-                .is_some_and(|u| (0..3).map(|i| (v[i] - u[i]).powi(2)).sum::<f64>().sqrt() > SNAP_DV);
-            if speed > RIG_SPEED_CAP || jumped {
+            let snaps = match self.change(n - 1) {
+                Some(dv) => dv > SNAP_DV,
+                None => length(v) > UNPROVEN_SPEED,
+            };
+            if snaps {
                 return Some(newest.rig);
             }
             let ahead = t.secs_since(newest.time).min(l_max.as_secs_f64());
             let pos = newest.rig.pos.checked_add(Offset(v.map(|c| c * ahead))).ok()?;
             return Some(RigTransform { pos, ..newest.rig });
         }
-        let (mut before, mut after) = (None, None);
-        for v in &self.views {
-            if v.time <= t {
-                before = Some(*v);
-            } else {
-                after = Some(*v);
-                break;
-            }
+        // The first view after `t`.
+        let k = self.views.iter().position(|v| v.time > t)?;
+        let b = self.views[k];
+        let Some(a) = k.checked_sub(1).map(|i| self.views[i]) else { return Some(b.rig) };
+        let dt = b.time.secs_since(a.time);
+        if self.change(k).is_some_and(|dv| dv * dt > CUT) {
+            return Some(a.rig);
         }
-        match (before, after) {
-            (Some(a), Some(b)) => {
-                let k = (t.secs_since(a.time) / b.time.secs_since(a.time)).clamp(0.0, 1.0);
-                match (a.head, b.head) {
-                    (Some(ha), Some(hb)) => Some(about_heads(&a.rig, ha, &b.rig, hb, k)),
-                    _ => Some(lerp(&a.rig, &b.rig, k)),
-                }
-            }
-            (None, Some(b)) => Some(b.rig),
-            (Some(a), None) => Some(a.rig),
-            (None, None) => None,
+        let k = (t.secs_since(a.time) / dt).clamp(0.0, 1.0);
+        match (a.head, b.head) {
+            (Some(ha), Some(hb)) => Some(about_heads(&a.rig, ha, &b.rig, hb, k)),
+            _ => Some(lerp(&a.rig, &b.rig, k)),
+        }
+    }
+
+    /// How much the velocity changed at view `i` from what it was up to the one before, m/s; if that was a cut, from
+    /// what it was up to the cut, if that is less: a ride may go on behind it. `None` without two views before `i`.
+    fn change(&self, i: usize) -> Option<f64> {
+        let up_to = |i: usize| velocity(&self.views[i.checked_sub(1)?], &self.views[i]);
+        let differ = |a: [f64; 3], b: [f64; 3]| length(std::array::from_fn(|k| a[k] - b[k]));
+        let (v, before) = (up_to(i)?, up_to(i.checked_sub(1)?)?);
+        let dv = differ(v, before);
+        let dt = self.views[i - 1].time.secs_since(self.views[i - 2].time);
+        match up_to(i - 2) {
+            Some(earlier) if differ(before, earlier) * dt > CUT => Some(dv.min(differ(v, earlier))),
+            _ => Some(dv),
         }
     }
 
@@ -146,6 +156,10 @@ impl RigTrack {
 fn velocity(a: &Kept, b: &Kept) -> Option<[f64; 3]> {
     let dt = b.time.secs_since(a.time);
     (dt > 0.0).then(|| (b.point() - a.point()).0.map(|c| c / dt))
+}
+
+fn length(v: [f64; 3]) -> f64 {
+    v.iter().map(|c| c * c).sum::<f64>().sqrt()
 }
 
 /// `a` to `b` by `k` in 0..=1: the position along the line between them, the rotation by normalized lerp (both are
@@ -330,6 +344,50 @@ mod tests {
         let r = t.resolve(HostTime::from_millis(75), Duration::from_millis(33)).unwrap();
         let y = (r.pos - Pos::ORIGIN).0[1];
         assert!((y - (-1.0 - 20.0 * 0.025)).abs() < 0.02, "carried on at the fall: {y}");
+    }
+
+    /// A ride at 100 m/s is carried on as a walk is, once three views show that it is steady. The first two alone could
+    /// be a correction.
+    #[test]
+    fn a_fast_ride_is_carried_on() {
+        let mut t = RigTrack::default();
+        let at = |t: &RigTrack, ms: i64| x(&t.resolve(HostTime::from_millis(ms), Duration::from_millis(33)).unwrap());
+        for f in 0..2u64 {
+            t.push(&view(f, 20 * f as i64, 2.0 * f as f64, 0.0));
+        }
+        assert_eq!(at(&t, 30), 2.0, "two views don't show it");
+        t.push(&view(2, 40, 4.0, 0.0));
+        assert!((at(&t, 50) - 5.0).abs() < 1e-9, "{}", at(&t, 50));
+        assert!((at(&t, 30) - 3.0).abs() < 1e-9, "between two views: {}", at(&t, 30));
+        // Stopped by a wall that wasn't there before: held there, not carried through it.
+        t.push(&view(3, 60, 4.0, 0.0));
+        assert_eq!(at(&t, 70), 4.0);
+    }
+
+    /// Set back by 300 m, a player sees where they were and then where they are, and no place between.
+    #[test]
+    fn a_long_way_back_has_no_picture_halfway() {
+        let mut t = RigTrack::default();
+        for f in 0..3u64 {
+            t.push(&view(f, 20 * f as i64, 2.0 * f as f64, 0.0));
+        }
+        t.push(&view(3, 60, -296.0, 0.0));
+        t.push(&view(4, 80, -296.0, 0.0));
+        let at = |ms: i64| x(&t.resolve(HostTime::from_millis(ms), Duration::from_millis(33)).unwrap());
+        assert_eq!([at(40), at(50), at(59), at(60), at(80)], [4.0, 4.0, 4.0, -296.0, -296.0]);
+        assert_eq!([at(70), at(90)], [-296.0; 2], "and is there from then on");
+    }
+
+    /// Set back on a ride that goes on there, the view moves on at once, and doesn't stand still for another step.
+    #[test]
+    fn a_ride_goes_on_right_after_a_cut() {
+        let mut t = RigTrack::default();
+        for (f, at) in [0.0, 2.0, 4.0, -294.0, -292.0].into_iter().enumerate() {
+            t.push(&view(f as u64, 20 * f as i64, at, 0.0));
+        }
+        let at = |ms: i64| x(&t.resolve(HostTime::from_millis(ms), Duration::from_millis(33)).unwrap());
+        assert_eq!(at(50), 4.0, "the cut");
+        assert!((at(70) + 293.0).abs() < 1e-9 && (at(90) + 291.0).abs() < 1e-9, "{}, {}", at(70), at(90));
     }
 
     /// @design-reviewer's L2: a view of another domain, or of a frame below the newest, starts over from it.

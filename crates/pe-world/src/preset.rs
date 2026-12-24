@@ -213,11 +213,11 @@ pub fn m1_session_with(
     m1_session_home(s, blobs, home, None)
 }
 
-/// (The Private item) A home's Private and invited list, as its `domain.toml` keeps them: world logic sets them at
-/// genesis ([`World::set_home_access`]).
+/// (The Private item) Who may join a home, and its invited list, as its `domain.toml` keeps them: world logic sets them
+/// at genesis ([`World::set_home_access`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HomeAccess {
-    pub private: bool,
+    pub who: crate::components::Who,
     pub invited: Vec<MemberKey>,
 }
 
@@ -253,7 +253,7 @@ pub fn m1_session_home(
         w.admit(s.line, m, perms, Frame(0), feet).map_err(SessionError::World)?;
     }
     if let (Preset::Home, Some(a)) = (s.preset, access) {
-        w.set_home_access(a.private, &a.invited)
+        w.set_home_access(a.who, &a.invited)
             .map_err(|e| SessionError::Home(home::HomeError::Refused(format!("its access: {e:?}"))))?;
     }
     Ok(w)

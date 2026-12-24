@@ -1,0 +1,292 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "552424a886f27233fd72eba084af47510763162a",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "a_second_game_under_the_same_key_waits_for_the_first_one_s_link_to_end"
+   ],
+   "fails": [
+    "a_second_game_under_the_same_key_waits_for_the_first_one_s_link_to_end"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "049d4b62c58ff2424cee9dfaae087107a711234c",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "the_link_dialled_by_the_one_nobody_can_reach_is_kept"
+   ],
+   "fails": [
+    "the_link_dialled_by_the_one_nobody_can_reach_is_kept"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bce8e5c182a00ffc94ffe48c45afc70f489b295a",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "someone_who_isnt_there_is_looked_for_ever_less_often"
+   ],
+   "fails": [
+    "someone_who_isnt_there_is_looked_for_ever_less_often"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5941ddfd0f95d9abdd8a229448601e7e1e207092",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "a_forgotten_secret_is_followed_by_the_other_one"
+   ],
+   "fails": [
+    "a_forgotten_secret_is_followed_by_the_other_one"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "efc0c06a6f480bd623cee43294864411e8668362",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_friend_sees_who_added_them_online_with_their_open_domains_and_not_the_other_way_round"
+   ],
+   "fails": [
+    "a_friend_sees_who_added_them_online_with_their_open_domains_and_not_the_other_way_round"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3e8e656ced4b0681dc5d2863e2b02a4df4edcfa1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "only_a_friend_is_told_what_is_open_here"
+   ],
+   "fails": [
+    "only_a_friend_is_told_what_is_open_here"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "da7b6b75b3d8eafa3bf6adddd1082dda0f303e08",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_friend_sees_who_added_them_online_with_their_open_domains_and_not_the_other_way_round"
+   ],
+   "fails": [
+    "a_friend_sees_who_added_them_online_with_their_open_domains_and_not_the_other_way_round"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c11c3f7f5d0c2e6714106537b2ee35a9a2ff044c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "who_gets_a_connection_and_who_is_looked_for"
+   ],
+   "fails": [
+    "who_gets_a_connection_and_who_is_looked_for"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6fa776e8642799d4fea1af42e99322d23dd81fbf",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_friend_sees_who_added_them_online_with_their_open_domains_and_not_the_other_way_round"
+   ],
+   "fails": [
+    "a_friend_sees_who_added_them_online_with_their_open_domains_and_not_the_other_way_round"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "94e093f93689b8e879370508079718fc3d24d9af",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "a_socket_that_is_given_up_is_let_go_of"
+   ],
+   "fails": [
+    "a_socket_that_is_given_up_is_let_go_of"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f3860740631294d7b5ef78319845220359c1deeb",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "what_is_said_for_an_address_goes_nowhere_else"
+   ],
+   "fails": [
+    "what_is_said_for_an_address_goes_nowhere_else"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f07d97b96b23e90205cd6a97d941f56d6919a7f1",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "only_failures_with_no_wait_between_them_mean_a_bad_socket"
+   ],
+   "fails": [
+    "only_failures_with_no_wait_between_them_mean_a_bad_socket"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2bcc836acbf170958f3e70a0b4e3a71adf618b6f",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "a_query_from_the_one_port_gets_its_own_reply"
+   ],
+   "fails": [
+    "a_query_from_the_one_port_gets_its_own_reply"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "183e6cd6ecf1dc0644872b50009204e1d4420716",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "a_guest_leaves_with_the_socket"
+   ],
+   "fails": [
+    "a_guest_leaves_with_the_socket"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3fb5b1fa49ce7db5753530a8f711e9665cdc40a8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_friend_nobody_can_reach_is_asked_browsed_and_joined_over_the_way_back"
+   ],
+   "fails": [
+    "a_friend_nobody_can_reach_is_asked_browsed_and_joined_over_the_way_back"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "605beccf6179e4363816098f64ec7667c5b63bc5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_friend_nobody_can_reach_is_asked_browsed_and_joined_over_the_way_back"
+   ],
+   "fails": [
+    "a_friend_nobody_can_reach_is_asked_browsed_and_joined_over_the_way_back"
+   ],
+   "patch": "t16.patch"
+  }
+ ]
+}

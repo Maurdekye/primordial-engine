@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/standing.rs b/crates/pe-net/src/standing.rs
+index f1086eca72578a7c3058936ca539322da3cfea2d..90ec7f978cb92bdfc433a1276b5a736a4352d276 100644
+--- a/crates/pe-net/src/standing.rs
++++ b/crates/pe-net/src/standing.rs
+@@ -805,7 +805,7 @@ fn prefers(a: &Conn, b: &Conn, me: PeerId) -> bool {
+     // A machine may say something else on each: what both said on the one with the lower mark counts.
+     let said = if crate::core::dup_tag(&a.q) <= crate::core::dup_tag(&b.q) { a } else { b };
+     let (mine, theirs) = (said.hello.unreached, said.theirs.is_some_and(|h| h.unreached));
+-    let my_dial = if mine != theirs { mine } else { me < a.peer };
++    let my_dial = if mine != theirs && mine != mine { mine } else { me < a.peer };
+     a.mine == my_dial
+ }
+ 

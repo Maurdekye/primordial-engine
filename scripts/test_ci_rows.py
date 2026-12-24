@@ -116,6 +116,16 @@ class Judging(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("also failed: m::t::extra", say)
 
+    def test_a_red_with_nocapture_is_named_by_the_list_at_the_end(self):
+        """--nocapture puts the test's output between its name and FAILED: the list before the result line names it."""
+        lines = ["test m::t::guard ... settled after 36 s", "FAILED", "", "failures:", "", "failures:", "    m::t::guard", "",
+                 "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1.00s"]
+        ok, say = R.judge(self.RED, 101, lines)
+        self.assertTrue(ok, say)
+        # Not the list right before the result line, or not as long as the result says: it names nothing.
+        self.assertFalse(R.judge(self.RED, 101, [*lines[:7], "something else", *lines[7:]])[0])
+        self.assertFalse(R.judge(self.RED, 101, [*lines[:-1], lines[-1].replace("1 failed", "2 failed")])[0])
+
     def test_a_pass_row_ran_something(self):
         self.assertTrue(self.ok({"kind": "pass"}, 0, ["test result: ok. 2 passed; 0 failed; 0"]))
         self.assertFalse(self.ok({"kind": "pass"}, 0, ["test result: ok. 0 passed; 0 failed; 5"]))

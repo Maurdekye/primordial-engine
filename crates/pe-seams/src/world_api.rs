@@ -1180,6 +1180,10 @@ pub enum SessionEvent {
         to: Frame,
         repaired_at: Frame,
     },
+    /// `SessionInfo::scripts_not_running` changed: `count` scripts are on it now (S6 v1.22). It says which, and why.
+    ScriptsNotRunning {
+        count: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1539,6 +1543,8 @@ mod tests {
         let want = json!({"event": "health_changed", "health": {"repairing": {"since": 120}}});
         assert_eq!(serde_json::to_value(&e).unwrap(), want);
         assert_eq!(serde_json::from_value::<SessionEvent>(want).unwrap(), e);
+        let e = SessionEvent::ScriptsNotRunning { count: 2 };
+        assert_eq!(serde_json::to_value(e).unwrap(), json!({"event": "scripts_not_running", "count": 2}));
         assert_eq!(serde_json::to_value(Status::Unknown).unwrap(), json!("unknown"));
     }
 

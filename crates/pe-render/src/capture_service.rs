@@ -221,6 +221,13 @@ impl CaptureServer {
         self.in_flight.is_some()
     }
 
+    /// The loop's graphics card reset: the capture in flight was on it.
+    pub fn card_reset(&mut self) {
+        if let Some(f) = self.in_flight.take() {
+            f.job.reply.send(Err(ShotError::Failed("the graphics card reset; try again".into())));
+        }
+    }
+
     /// Once a frame, after the loop's present: collects a finished readback, then starts the next order, drawn from
     /// `view`. `player`: the loop's own camera, for `Aim::Player` (none on a headless loop). Returns what happened to
     /// orders this call, for the loop's [`crate::present::Presenter::capture_event`] (render.md 13): each order taken
@@ -230,12 +237,11 @@ impl CaptureServer {
     pub fn serve(&mut self, renderer: &mut Renderer, view: &FrameView, player: Option<&Camera>) -> Vec<CaptureEvent> {
         let mut events = Vec::new();
         if let Some(f) = &self.in_flight {
-            let device = renderer.context().device.clone();
             // A readback that finished is kept even when it is collected after the deadline; only one still pending
             // then times out.
             let done = f
                 .pending
-                .poll(&device)
+                .poll(renderer.context())
                 .map(|r| r.map_err(|e| ShotError::Failed(format!("{e:?}"))))
                 .or_else(|| (Instant::now() >= f.job.deadline).then_some(Err(ShotError::TimedOut)));
             match done {

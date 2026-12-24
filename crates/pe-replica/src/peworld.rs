@@ -70,7 +70,7 @@ use pe_world::components::{
 };
 use pe_world::edit::{AssetTarget, Op};
 use pe_world::script::AssetId;
-use pe_world::{Footprint, FrameEnd, RekeyReport, VoidKind, World, input_phase, perm};
+use pe_world::{Footprint, FrameEnd, RekeyReport, RowsOf, VoidKind, World, input_phase, perm};
 
 use crate::blobs::{BlobShapes, Built, Read};
 use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
@@ -1259,6 +1259,28 @@ impl WorldModel for PeWorld {
 
     fn motion_at(&self) -> Option<Frame> {
         self.world.motion_at()
+    }
+
+    fn rows_of(&self) -> Option<&RowsOf> {
+        self.world.rows_of()
+    }
+
+    fn note_rows(&mut self, of: Option<RowsOf>) {
+        self.world.note_rows(of);
+    }
+
+    fn brought_back(&self) -> Arc<BTreeSet<ObjectId>> {
+        self.world.brought_back().clone()
+    }
+
+    fn note_brought_back(&mut self, ids: Arc<BTreeSet<ObjectId>>) {
+        self.world.note_brought_back(ids);
+    }
+
+    fn forget_rows_of(saved: &mut World, keep: &dyn Fn(&RowsOf) -> bool) {
+        if !saved.rows_of().is_some_and(keep) {
+            saved.note_rows(None);
+        }
     }
 
     fn take_cut_leaves(&mut self) -> Option<Arc<CutLeaves>> {

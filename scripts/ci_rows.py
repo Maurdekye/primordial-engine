@@ -326,6 +326,7 @@ ANSI = re.compile(rb"\x1b\[[0-9;]*m")
 FAILED = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. FAILED")
 SECTION = re.compile(r"^---- (\S+) stdout ----$")
 RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed;")
+LISTED = re.compile(r"^    ([A-Za-z0-9_:]+)$")
 NO_RENDERER = "but PE_RENDER_EXPECT lists"  # what pe_render::testing's skip says when it refuses
 
 
@@ -334,7 +335,9 @@ def judge(row, rc, lines):
     because the machine lacks the renderer (pe_render::testing), didn't."""
     if row["kind"] == "check":
         return rc == 0, "compiles" if rc == 0 else f"doesn't compile (exit {rc})"
-    failed, ran = [], 0
+    # With --nocapture a test's own output stands between its name and `FAILED`: then only the list after the last
+    # `failures:`, right before the result line, names it.
+    failed, ran, listed = [], 0, None
     for line in lines:
         m = FAILED.match(line) or SECTION.match(line)
         if m and m.group(1) not in failed:
@@ -342,6 +345,14 @@ def judge(row, rc, lines):
         m = RESULT.match(line)
         if m:
             ran += int(m.group(1)) + int(m.group(2))
+            if int(m.group(2)) == len(listed or []):
+                failed += [f for f in listed or [] if f not in failed]
+            listed = None
+        elif line == "failures:":
+            listed = []
+        elif listed is not None and line:
+            m = LISTED.match(line)
+            listed = [*listed, m.group(1)] if m else None
     if row["kind"] != "red":
         if rc != 0:
             return False, f"failed (exit {rc}): " + (", ".join(failed) or "no failing test named; see the errors")

@@ -4,7 +4,7 @@
 //! This first slice has the trusted construction calls (genesis and tests) and the published snapshot (`read`).
 //! Entries reach the state through `apply` (section 7), which comes next and uses these same calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId, Pos};
@@ -142,6 +142,29 @@ impl BlobStore {
     }
 }
 
+/// A note of whoever writes the `BodyState` rows, on what they were written from, for finding later what changed since. Only
+/// its writer can read it. Every write of the rows takes the note away ([`World::note_rows`] puts one there), so a writer
+/// that leaves none costs a full write later, and never a wrong row.
+#[derive(Clone)]
+pub struct RowsOf(Arc<dyn std::any::Any + Send + Sync>);
+
+impl RowsOf {
+    pub fn new<T: std::any::Any + Send + Sync>(of: T) -> RowsOf {
+        RowsOf(Arc::new(of))
+    }
+
+    /// What was noted, if it is a `T`.
+    pub fn get<T: std::any::Any + Send + Sync>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for RowsOf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowsOf")
+    }
+}
+
 /// One world.
 #[derive(Clone, Debug)]
 pub struct World {
@@ -166,6 +189,11 @@ pub struct World {
     /// The cut whose bodies' speeds the `BodyState` rows hold without that cut's digests ([`World::write_motion`]). Not
     /// state: no root, save or import takes it. A clone carries it, so a save restored later knows what its rows hold.
     pub(crate) motion_at: Option<Frame>,
+    /// Whose bodies the `BodyState` rows are ([`RowsOf`]). Not state, and carried by a clone, as `motion_at` is.
+    pub(crate) rows_of: Option<RowsOf>,
+    /// The objects an undelete brought back since the last write of the `BodyState` rows ([`World::brought_back`]). Not state,
+    /// and carried by a clone, as `motion_at` is.
+    pub(crate) brought_back: Arc<BTreeSet<ObjectId>>,
     /// The input tables (8.1): cooldowns, pending hand packs, push windows.
     pub(crate) inputs: Arc<InputTables>,
     pub(crate) input_settings: InputSettings,
@@ -255,6 +283,8 @@ impl World {
             player_kind: crate::player::PlayerKind::Walked,
             physics_global: Hash::ZERO,
             motion_at: None,
+            rows_of: None,
+            brought_back: Arc::default(),
             inputs: Arc::new(InputTables::default()),
             input_settings: InputSettings::default(),
             m1_marker: None,
@@ -533,12 +563,14 @@ impl World {
     /// column and table, and its state never changes while held (only a blob arriving in the shared [`BlobStore`] can
     /// turn a `None` name or blob into `Some`). `final_frame` is the newest final frame the caller knows.
     pub fn snapshot(&self, final_frame: Frame) -> Arc<WorldSnapshot> {
+        // Whoever keeps it writes no rows, and shall not keep what they are from as well.
+        let world = World { rows_of: None, ..self.clone() };
         Arc::new(WorldSnapshot {
             store: self.store.clone(),
             claims: self.claims.clone(),
             blobs: self.blobs.clone(),
             final_frame,
-            world: self.clone(),
+            world,
         })
     }
 }

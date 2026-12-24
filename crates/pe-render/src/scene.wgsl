@@ -5,7 +5,7 @@
 // Every position here is relative to the frame's anchor (the first view's camera), along world axes: the CPU took
 // `object Pos - anchor Pos` in f64 before casting (render.md 5). No absolute coordinate reaches this shader.
 //
-// Two variants are compiled from this one source (scene.rs, `shader_source`): single-view, where `VIEW_INDEX` is 0
+// Two variants are compiled from this one source (shaders.rs, `Sources`): single-view, where `VIEW_INDEX` is 0
 // and each view has its own uniform slot, and multiview, where `/*VIEW*/` becomes the `view_index` builtin and one
 // slot holds both eyes.
 

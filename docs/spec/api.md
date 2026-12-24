@@ -560,10 +560,10 @@ new objects: how My Domain's "Take out" brings an object into the domain you are
   `invalid` with the op's index.
 - Every blob a row references travels in the edit (3.4); content with a blob too large for that isn't wired yet. The
   empty blob, like none, travels with nothing.
-- A domain's settings (its `World settings` root's `Limits` or `Access` row) never come in with content: content
-  carrying either is refused `invalid`, in words ("These are a domain's World settings: they stay with it and can't be
-  added here."), before the component check below (@coordinator-opus's ruling 12-17). The engine also refuses a second
-  row of either (world-model.md 7.1).
+- A domain's settings (its `World settings` root's `Limits`, `Access` or `Invited` row) never come in with content:
+  content carrying one is refused `invalid`, in words ("These are a domain's World settings: they stay with it and
+  can't be added here."), before the component check below (@coordinator-opus's ruling 12-17). The engine also refuses a second
+  row of the first two, and any edit's write of the third (world-model.md 7.1).
 - A row of a component the domain doesn't have refuses the insert `invalid`, naming it (a folder can't go into a
   domain without folders), except a starter object's `Starter` provenance row, which is left out there.
 - **Its size.** An insert can't be split, since it takes exactly one top, so a subtree over a change's caps is refused
@@ -666,9 +666,14 @@ A change feed with a cursor. `Filter`:
   (5.1), each affected change of the caller's resolves once, explicitly, as `unknown` with `repaired_at` (the cut
   it was repaired to), never left pending: whether it happened is not known, so the agent re-reads the state by
   query. A client matching on status must handle `unknown`.
-- `session`: members joining and leaving, this machine catching up, the newest settled frame when it moves (the
-  `settled` event), the
-  replica's health when it changes (`health_changed`, 5.1), and `corrections_unlisted` `{from, to, repaired_at}`
+- `session`: tells changes only, so read `session` first for how things stand. Other members joining and leaving
+  (`joined`, `left`, once that is settled; whoever is there when this machine first catches up isn't reported as joined,
+  and this machine's own member never is, nor as left), this machine having been behind the present for a second
+  (`catching_up`, whatever `sync` says of a pair) and being back (`caught_up`, which also comes the first time it catches
+  up, however soon), the newest settled frame when it moves (the `settled` event), the
+  replica's health when it changes (`health_changed`, 5.1), `scripts_not_running` `{count}` when `session`'s list of that
+  name changes in a script or a reason (5.1; the list says which and why; `count` 0: every script runs here again), and
+  `corrections_unlisted` `{from, to, repaired_at}`
   when a repair re-stepped frames below the window whose verdicts are compared (5.1): verdicts in `[from, to)` may
   have changed and aren't itemised. Each change still tracked with a step there comes once in `mine` as `unknown`
   with `repaired_at` (an edit no longer known to have happened is `retracted` in `changes`); re-read the state by
@@ -823,8 +828,6 @@ Tool names use underscores: the Anthropic API accepts only `[a-zA-Z0-9_-]` in to
 
 ## 7. The logic edit in M1 (U1)
 
-*(Vote-era wording: where this section speaks of cuts, 5.1's definition of "settled" governs until the F6 pass.)*
-
 The user added a small logic edit to M1; the coordinator brought Cranelift into M1 for it (19:52Z).
 WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`docs/spec/logic.md`, branch
 `ws/logic`, 75ac956, sections 4 and 6). This section gives the API's slots, as agreed with @iter-bench.
@@ -889,7 +892,7 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
 - **Compiling is checked once, at submission.** The author's machine compiles and validates before it submits; a
   failure refuses the `code` op as `compile`, with the diagnostics (a margin, 7.1, is named as such), and no entry
   is made. Once the entry exists, its
-  outcome is the same everywhere: `accepted`, then `settled` at the cut, or `stale_version` by its precondition. An
+  outcome is the same everywhere: `accepted`, then `settled` (5.1), or `stale_version` by its precondition. An
   outcome is world state, so it cannot depend on one machine's compiler.
 - **Activation is by attestation** (logic.md 6.2a): every voting machine builds the same source itself, no machine
   runs another's build (Q3c), and the version activates at the frame its quorum of attestations reaches, or the
@@ -950,8 +953,8 @@ pub enum BuildRefused {
 
 - **Given at `Api::new`** as `Option<Arc<dyn Builds>>`; with none, `code_check` and the `code` op answer
   `unavailable`. pe-app starts the build service before it creates the ports.
-- **While a player joins** (app.md 4, "A world with scripts: an M1 limit"): from the joiner's ready until the new
-  epoch's first final cut, or the join's end if it fails, a live script commit (a `code` op's, or a revert's) is
+- **While a player joins** (app.md 4, "A world with scripts: an M1 limit"): from the joiner's ready until the
+  join is over, however it ends, a live script commit (a `code` op's, or a revert's) is
   `unavailable` ("a player is joining") before anything is built or submitted. pe-app says so in
   `SessionFacts::joining`, and its drain settles a script commit queued before the window as
   `Receipt::Unavailable`, which the caller gets as `unavailable` too. `code_check` and dry runs still answer, and
@@ -1056,8 +1059,6 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
 
 ### 9.1 Snapshots and retention
 
-*(Vote-era wording: where this section speaks of cuts, 5.1's definition of "settled" governs until the F6 pass.)*
-
 - After each frame, the simulation thread publishes one value through the snapshot port: the world snapshot
   (pe-world's, cheap by structural sharing, plan 2.1), the frame, the newest settled frame, and the frame's change
   record: the edit entries stepped, with their outcomes (including re-stepped frames, whose newest verdict wins) and
@@ -1069,17 +1070,21 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
   publishes a new view (`Arc::ptr_eq` on `view()` says it is new), and S2 publishes a view only at the newest frame
   the replica has completed, never during a re-simulation or a replay, so every kept snapshot is of the tip. While the
   replica trails the present, the tip is behind it (S2 v1.10; F3's S5). The frame view stays render-only.
-- `settled` is S2's `Replica::agreed_snapshot()`: pe-world's snapshot of the state at the replica's last agreed cut,
-  exactly at the settled frame, never lagging it, and never a state a repair replaced (S2 v1.7; @coordinator-opus, replacing the 2026-11-13 decision D2 (a)). Before the first agreed cut it is the frame-0 snapshot.
-  Its frame is in the result, as for every read.
+- `settled` is S2's `Replica::agreed_snapshot()`: pe-world's snapshot of the **settled state**, the newest state the
+  replica keeps at or below the settled frame (replica.md 14.1). The replica keeps one at
+  each of its last few keyframes and cuts, so this one is normally a few frames older than the settled frame. Its frame is
+  in the result, as for every read, and never goes back. Until there is one it is the frame-0 snapshot.
 - A kept snapshot belongs to the timeline it was taken on (a snapshot at frame f is the state before f is stepped).
   pe-app drops the kept snapshots above each advance's `rolled_back_to` (S2's `Advance`: the frame of the state the
   replica restored, which also covers a late hand or input entry that leaves no change record), and all of them on
-  a `Diverged` or `Damaged` finalize or a repair (rung 1's replay or rung 2's import) (app.md 3.1). Otherwise `at`
+  a repair (rung 1's replay or rung 2's import) (app.md 3.1). Otherwise `at`
   could answer a state the replica replaced. Until a fresh snapshot is kept, `at` for the dropped frames answers
   `snapshot_gone`.
-- `settled` and the statuses agree: a change reads `settled` only once a cut includes it *and* the settled frame (Cv's,
-  the same cut `settled` answers from) is past it (5.3.2), so a change told settled is always in `settled`'s state.
+- **A status can be ahead of `settled`'s state.** A change reads `settled` once the settled frame is past its stamp
+  (5.3.2), and the settled state may be a few frames older. Whoever reads `at: "settled"` for a change just told settled
+  compares the frames: the change is in it once the result's `frame` is above the change's. One exception: an action that
+  arrived below the settled frame (5.1), or came with a world taken from somebody else, may be missing until `settled` has
+  moved on.
 - **The outcome floor:** the replica keeps the verdicts it told only down to its outcome floor (the settled frame
   or the window of 5.1, whichever is lower, never moving down except at an import, which starts it at the import's
   frame), so its memory doesn't grow with the session. A
@@ -1149,17 +1154,18 @@ thin link's entry lane for seconds (world-model.md 3.4).
 
 ### 9.4 The re-send backstop
 
-*(Vote-era wording: where this section speaks of cuts, 5.1's definition of "settled" governs until the F6 pass.)*
-
 "Delayed, never lost" holds for edits whatever the cause (coordinator, rule 3; agreement.md 3, "An
-outage's entries are delayed, never void as late"). Agreement's outage rule keeps an outage's entries from being void
-as late, but a few can still be: a member at n >= 4 cut off while the others finalize past its stamps, or entries
-from a member whose link is slower than the lag cap (agreement.md 3 measured 2-5 of 397 edits on a 1.2 s link).
-pe-api re-sends those edits. It is the one place every edit source passes through, an agent's MCP calls and a
-person's inspector or editor alike; pe-app's step 2 drains the queue as before, and hand entries never pass through
-pe-api, so they are never re-sent (placed with @engine-architect).
+outage's entries are delayed, never void as late"). **Since M2 F6 agreement keeps that promise by itself, so the
+backstop never starts in a game:** pe-agree voids nothing as late, and an action stamped below the settled frame is
+applied at its stamp (5.1). No source in this repository voids an entry as late any more, outside tests; taking the
+backstop out is a follow-up (@logic-eng, agreed). It was made for the vote before F6, where a member cut off or on a slow link
+lost a few edits.
 
-- **What starts it**: a change submitted through this machine's API voided with `VoidReason::Late`, by a final cut
+What follows is how it works where it does start. It is the one place every edit source passes through, an agent's MCP
+calls and a person's inspector or editor alike; pe-app's step 2 drains the queue as before, and hand entries never pass
+through pe-api, so they are never re-sent (placed with @engine-architect).
+
+- **What starts it**: a change submitted through this machine's API voided with `VoidReason::Late`, by agreement
   (`confirm_cut`'s voids, which carry their reason) or by the replica's `Dropped { reason: Late }` record, whichever
   says it first. Never a world refusal: pe-world's verdict stands and the author is told why. Never `BackStamped`:
   once pe-agree refuses an own entry stamped below its chain's last stamp before signing it (@world-chunks,
@@ -1169,9 +1175,6 @@ pe-api, so they are never re-sent (placed with @engine-architect).
   `Unserved`: a source's void that names no reason, a fault to fix in that source, not to paper over by re-sending.
   Never a change of another machine, and never a `code` change in M1 [I]: a script commit's `activate_at` must be
   its own stamp, and an attestation belongs to its build, so the author commits again.
-- **On M2 it never starts** (M2 F6, the coordinator's ruling on void reasons): pe-agree voids nothing as late, as an
-  action stamped below the settled frame is applied at its stamp. The backstop stays for records made before and for
-  sources that still void late entries (the lockstep harness); taking it out is a follow-up (@logic-eng, agreed).
 - **What it re-sends, in order**: the voided change, then this machine's later API changes that depend on it, in
   their original order (by seq on the member's chain). A later change depends on it by content, not by its refusal
   (@design-reviewer's M2): it names an object the voided change created, or a version `{entry, op}` it wrote, in a
@@ -1229,10 +1232,10 @@ pe-api, so they are never re-sent (placed with @engine-architect).
   every 16 s [I]. Re-sends keep the original order: one that waits holds back the dependents after it. It stops at
   the one-minute bound (refound-plan, "The one-minute bound": unconfirmed play never lasts longer than a minute),
   counted from the change's first submission (coordinator, (a)). A re-send already in agreement is
-  left to its cut.
+  left to settle there.
 - **Held, never discarded** (coordinator, (c), after @fable-reviewer). A change still
-  unapplied when automatic re-sending stops, at the bound or because its void was learned past it (a member at
-  n >= 4 cut off for more than a minute learns its voids on reconnecting; @design-reviewer's L2), goes with its
+  unapplied when automatic re-sending stops, at the bound or because its void was learned past it (after more than a
+  minute without a link; @design-reviewer's L2), goes with its
   dependents into a **held batch**, in original order, kept as 9.4 would re-send them.
   - **One batch per outage**: a batch stays open while the backstop has re-sends waiting; changes that reach the
     bound meanwhile join it. Its handle is `"h:"` and 16 hex digits.
@@ -1264,23 +1267,21 @@ pe-api, so they are never re-sent (placed with @engine-architect).
   through the re-sends, within its own timeout; `history` lists the change once, under its original id, with
   the status of its newest re-send. `changes` is the world's record and reports every entry as it is: the void retracts the
   original's item, and the re-sent entry appears as its own change.
-  - **Voids first** (@design-reviewer's L3): pe-api takes a publication's voids (and the cut's, which come before
+  - **Voids first** (@design-reviewer's L3): pe-api takes a publication's voids (and agreement's, which come before
     it) before the same publication's refusals and steps, so a dependent refused in the record that reports the
     void joins before `mine` could report it.
 - **Its created objects get new ids.** A re-sent entry derives new ids for the objects it creates; the last notice
   maps the caller's `$names` to them. Until a re-send applies, the objects the voided change made are absent, so a
   new `apply` naming one is refused as `not_found` at once (step 3), before anything is queued.
-- **Kept, and bounded.** pe-api keeps each of its own submissions' transactions (shared, not copied) until a final
-  cut settles it, within 64 MiB [I]; past that the oldest let go, and a late void of one of those is `dropped` as
+- **Kept, and bounded.** pe-api keeps each of its own submissions' transactions (shared, not copied) until it is
+  settled, within 64 MiB [I]; past that the oldest let go, and a late void of one of those is `dropped` as
   before. A re-send counts against the member's entry rate in agreement, not against the principal's bucket again
   (9.3): the change was charged once.
-- **The slow-link residual.** A re-send is stamped fresh and crosses the same link, so on a link slower than the lag
-  cap it can be void again; recovery is by chance until pe-app stamps a slow member's entries ahead
-  (@item:primordial-engine/pe-app-stamps-a-slow-member-s-entries-ahead-by-i, @engine-architect). The back-off and the
-  bound keep it from churning meanwhile.
-- **It should rarely fire** once agreement's outage rule is in. The frame a re-sent change applies at differs from
-  the one the author saw, and it applies over other members' writes made since, within its preconditions: the
-  accepted price of never losing work in the rare case (@design-reviewer's worry, accepted in the ruling).
+- **The slow-link residual.** A re-send is stamped fresh and crosses the same link, so on a slow one it can be void again.
+  The back-off and the bound keep it from churning.
+- **Its price.** The frame a re-sent change applies at differs from the one the author saw, and it applies over other
+  members' writes made since, within its preconditions: accepted, so that no work is lost (@design-reviewer's worry,
+  accepted in the ruling).
 
 ## 10. Principals, scopes and safety
 
@@ -1434,11 +1435,12 @@ advice):
     (`wait: "settled"`); `Outcome`, `ChangeItem` and `HistoryEntry` carry `settled` (was `final`);
     `Filter.settled_only`; the `settled` session event. The old names are refused as `invalid_argument` with the
     new one named (pe-mcp reads the call's top-level keys), never ignored. What "settled" promises, and that an
-    action can still arrive below it and be applied, is 5.1's. Sections 7, 9.1 and 9.4 still describe the
-    vote-era final cuts behind some statuses; their F6 pass is a follow-up.
+    action can still arrive below it and be applied, is 5.1's.
   - **S6 v1.20** (local scripts, @step4-scripts; reviewer @api-eng): `Op::Code.confirm_local: bool`, default false
     and left out when false, and out of the tool schema (its budget; the refusal that asks for it names it);
     `DiagnosticKind::Local` (7).
+  - **S6 v1.22** (@api-eng): `SessionEvent::ScriptsNotRunning { count }` (5.4). pe-app also sends `Joined`, `Left`,
+    `CatchingUp` and `CaughtUp` now, which S6 had from the start and nothing ever sent.
 
 ## 12. Open points, and whose they are
 

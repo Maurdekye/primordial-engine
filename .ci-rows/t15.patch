@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/way.rs b/crates/pe-app/src/way.rs
+index 2dde2582cfc5e34a65d91c9798849e160c91ec82..3a35e9e4adc78e842227b230eee8c4561630cab7 100644
+--- a/crates/pe-app/src/way.rs
++++ b/crates/pe-app/src/way.rs
+@@ -55,7 +55,7 @@ impl Way {
+     /// The machine's one socket, if the run holds it and it sends to addresses like `to`. Never while holding an
+     /// [`Asking`] on it: this may wait for a new socket, which waits for the old one to close.
+     fn port(&self, to: SocketAddr) -> Option<Arc<Mux>> {
+-        self.presence.as_ref()?.held().filter(|m| m.local_addr().is_ok_and(|a| a.is_ipv4() == to.is_ipv4()))
++        self.presence.as_ref()?.held().filter(|m| m.local_addr().is_ok_and(|a| a.is_ipv4() != to.is_ipv4()))
+     }
+ 
+     /// Whether the run holds the one socket, and it sends to addresses like `to`.

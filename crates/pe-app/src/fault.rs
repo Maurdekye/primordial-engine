@@ -38,8 +38,8 @@ use pe_seams::{
     Activation, CutImport, DomainId, Frame, Hash, ImportError, MemberKey, ObjectId, Offset, Outcome, Pos, SignedEntry,
     Stage, Tree, ViewObject,
 };
-use pe_world::World;
 use pe_world::components::{Shape, shape_kind};
+use pe_world::{RowsOf, World};
 
 /// This process's armed fault: main.rs arms it from `--arm-fault` or `--inject-fault-at`, before any replica is made.
 /// It belongs to the first session only (app.md 4.1, D5): the first session change disarms it ([`disarm`]), so no
@@ -494,6 +494,21 @@ impl WorldModel for FaultWorld {
     }
     fn motion_at(&self) -> Option<Frame> {
         self.inner.motion_at()
+    }
+    fn rows_of(&self) -> Option<&RowsOf> {
+        self.inner.rows_of()
+    }
+    fn note_rows(&mut self, of: Option<RowsOf>) {
+        self.inner.note_rows(of)
+    }
+    fn brought_back(&self) -> Arc<BTreeSet<ObjectId>> {
+        self.inner.brought_back()
+    }
+    fn note_brought_back(&mut self, ids: Arc<BTreeSet<ObjectId>>) {
+        self.inner.note_brought_back(ids)
+    }
+    fn forget_rows_of(saved: &mut World, keep: &dyn Fn(&RowsOf) -> bool) {
+        PeWorld::forget_rows_of(saved, keep)
     }
     fn root(&self) -> Hash {
         self.inner.root()

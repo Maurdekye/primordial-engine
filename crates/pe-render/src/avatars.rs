@@ -49,11 +49,6 @@ pub fn hand_marker(member: &MemberKey) -> (pe_seams::Shape, pe_seams::Appearance
     (pe_seams::Shape::Sphere { radius: HAND_MARKER_RADIUS }, look)
 }
 
-/// The own fox (in a headset) draws nothing nearer than this to the eye, metres, but its forearms and hands: the
-/// camera is in its head, and looking down puts the eye in its collar (12-21 point 1c) [I, tuning]. A hand brought to
-/// the eyes stays whole. Shadows keep all of it.
-pub const OWN_NEAR_CLIP: f32 = 0.25;
-
 /// The palette for a member: a deterministic choice from their key, until a chooser exists (the same on every
 /// machine, so everyone sees a player in the same colours).
 pub fn palette_of(member: &MemberKey, palettes: u32) -> u32 {
@@ -303,7 +298,6 @@ impl Avatars {
                 velocity,
                 head: Some(placed(feet.pos, &posed_head)),
                 hands,
-                hide_head: h.own,
                 // The own paw from the local hands; another player's by their recorded finger bends (S5's
                 // `ViewObject::fingers`), or else by the grip their hand entries carry (`ViewObject::grip`): a curl
                 // from open to fist, the same for every finger.
@@ -324,7 +318,7 @@ impl Avatars {
                 origin: feet.pos,
                 pose,
                 palette: palette_of(&h.member, fox.palettes.len() as u32),
-                near_clip: if h.own { OWN_NEAR_CLIP } else { 0.0 },
+                own: h.own,
             });
             self.seen.push(h.member);
             replaced.push(h.member);
@@ -877,7 +871,10 @@ mod tests {
         assert_eq!(scene.avatars.len(), 2);
         let own_fox = scene.avatars.iter().find(|f| near(f.origin, Pos::ORIGIN)).expect("the own fox");
         let rig = FoxRig::of(AvatarAsset::fox()).unwrap();
-        assert_eq!(own_fox.pose.model[rig.head].s, [0.0; 3]);
+        // The skin pass leaves the head out of the own fox's mesh (skin.rs); its pose keeps the head, for the shadow.
+        assert_eq!(scene.avatars.iter().filter(|f| f.own).count(), 1);
+        assert!(own_fox.own);
+        assert!(own_fox.pose.model[rig.head].s.iter().all(|s| (s - 1.0).abs() < 1e-4));
         assert_eq!(a.drivers.len(), 2);
         view.heads.retain(|h| h.own);
         let mut scene = Scene::displayed(&view, &frame);

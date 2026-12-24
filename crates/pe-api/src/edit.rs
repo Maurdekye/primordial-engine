@@ -1243,7 +1243,9 @@ pub fn to_world_built(
                         // A domain's settings (its `World settings` root's rows) are its own and no object a player
                         // carries: none comes in with content, said before the component check, which a domain
                         // without them would answer in component numbers (the coordinator's ruling 12-17).
-                        if pe_world::components::ids::SETTINGS.contains(c) {
+                        // The invited list is on that root too. It isn't one of `SETTINGS`, since it is never there alone.
+                        use pe_world::components::ids::{INVITED, SETTINGS};
+                        if SETTINGS.contains(c) || *c == INVITED {
                             return Err(refused_at(
                                 prev,
                                 RefusalCode::Invalid,
@@ -2267,12 +2269,14 @@ mod tests {
         assert_eq!(code, RefusalCode::Invalid);
         assert!(msg.contains("lower-case hex") && !msg.contains("Malformed"), "words, not Debug: {msg}");
 
-        // (12-17, the coordinator's ruling) A domain's settings (`World settings`: its Limits or Access row) never come
-        // in with content, said in words rather than as a component this domain lacks.
-        use pe_world::components::{Access, Limits, ids};
+        // (12-17, the coordinator's ruling) A domain's settings (`World settings`: its Limits, Access or Invited row)
+        // never come in with content, said in words rather than as a component this domain lacks. Red for Invited without
+        // its own check: "no component #12".
+        use pe_world::components::{Access, Invited, Limits, ids};
         for (c, bytes) in [
             (ids::LIMITS, bytemuck::bytes_of(&Limits { max_shapes: 900 }).to_vec()),
             (ids::ACCESS, bytemuck::bytes_of(&Access::default()).to_vec()),
+            (ids::INVITED, bytemuck::bytes_of(&<Invited as bytemuck::Zeroable>::zeroed()).to_vec()),
         ] {
             let mut b = Builder::default();
             b.top(

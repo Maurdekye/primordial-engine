@@ -339,7 +339,7 @@ mod tests {
              disconnected."
         );
         // The world plays on for whoever stays, so no line sends a player off to another session, names a host or an
-        // invite, or tells them to remove anyone (players have no Kick; People's "Remove" only uninvites).
+        // invite, or tells them to remove anyone (players have no Kick; People's "Take back invite" only uninvites).
         for line in [gone(m), dropped(m), back(m), left(m), left_unconfirmed(&[m]), leave_not_sent(&[m])] {
             for stale in
                 ["can't go on", "New session", "Leave this domain", "shared", "confirm", "invite", "host", "emove"]

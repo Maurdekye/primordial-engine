@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/standing.rs b/crates/pe-net/src/standing.rs
+index f1086eca72578a7c3058936ca539322da3cfea2d..76235ca97f1f848eb1cf50bb5de9b89a67485050 100644
+--- a/crates/pe-net/src/standing.rs
++++ b/crates/pe-net/src/standing.rs
+@@ -979,7 +979,7 @@ fn run(
+         }
+     };
+     let mut last = BTreeMap::new();
+-    while !place.retired() {
++    while !place.retired() || place.retired() {
+         let now = clock();
+         loop {
+             match cmds.try_recv() {

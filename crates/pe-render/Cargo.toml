@@ -8,6 +8,9 @@ description = "Rendering: the window, the scene renderer drawing from frame view
 
 [features]
 audio-trial = []
+# Edited shader files swapped into the running game (src/reload.rs): development builds only, never a shipped one
+# (scripts/feature_policy.txt).
+shader-reload = []
 
 # WS-render, @ballpit-viz owns this crate and its manifest (docs/spec/render.md 2 lists the dependencies and the
 # native boundaries).

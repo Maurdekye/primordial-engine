@@ -22,7 +22,7 @@ use glam::{DMat3, DQuat, DVec3, Mat4, Vec3, Vec4};
 use pe_seams::idmap::IdMap;
 use pe_seams::{Appearance, FrameView, ObjectId, Pos, Shape, ViewFlags, ViewObject};
 
-use crate::backdrop::{Backdrop, BackdropGpu, BackdropPipelines};
+use crate::backdrop::{Backdrop, BackdropGpu};
 use crate::camera::{Camera, ViewVolume};
 use crate::display::{DisplayFrame, DrawnObject};
 use crate::gpu::GpuContext;
@@ -34,11 +34,12 @@ use crate::lights::{FEW_LIGHTS, FrameLights, GpuLight, MAX_LIGHTS, ViewLights};
 use crate::own_looks::{OwnLook, OwnLooks};
 use crate::placements::{Drawn, Placements};
 use crate::pose::{WorldPose, offset_vec};
+use crate::shaders::{DepthLayout, Layouts, ScenePipelines, Shaders, Target};
 use crate::simpler::Triangle;
 use crate::skin::Foxes;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(crate) const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// One view's uniform slot, a multiple of every adapter's uniform offset alignment (256).
 const SLOT: u64 = 1536;
 
@@ -510,10 +511,10 @@ impl GpuTimer {
     }
 
     /// Collect every reading that has arrived; never waits. Returns the newest of them.
-    fn harvest(&mut self, device: &wgpu::Device) -> Option<f64> {
+    fn harvest(&mut self, queue: &wgpu::Queue) -> Option<f64> {
         let before = self.latest;
         use std::sync::atomic::Ordering;
-        let _ = device.poll(wgpu::PollType::Poll);
+        crate::gpu::tend(queue);
         for s in &mut self.slots {
             if s.state.load(Ordering::Acquire) != 2 {
                 continue;
@@ -694,19 +695,6 @@ impl Mesh {
     }
 }
 
-struct Pipelines {
-    /// Its key in `Renderer::pipelines`: the skinned pipeline for the same target has it too.
-    key: (u32, u32, bool),
-    main: wgpu::RenderPipeline,
-    far: wgpu::RenderPipeline,
-    ghost: wgpu::RenderPipeline,
-    outline: wgpu::RenderPipeline,
-    face: wgpu::RenderPipeline,
-    overlay: wgpu::RenderPipeline,
-    /// The blurred world behind an overlay, and what makes the blur (backdrop.rs): none without MSAA.
-    backdrop: Option<(wgpu::RenderPipeline, BackdropPipelines)>,
-}
-
 /// The overlay's uniform: its anchored model matrix, size included.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -777,14 +765,12 @@ struct Targets {
 pub struct Renderer {
     ctx: GpuContext,
     settings: RenderSettings,
-    module: wgpu::ShaderModule,
-    /// The multiview variant, made when a stereo frame first needs it.
-    module_mv: Option<wgpu::ShaderModule>,
-    depth_copy_module: Option<wgpu::ShaderModule>,
-    depth_copy: BTreeMap<(u32, bool), wgpu::RenderPipeline>,
-    main_layout: wgpu::PipelineLayout,
-    shadow_pipeline: wgpu::RenderPipeline,
-    pipelines: BTreeMap<(u32, u32, bool), Pipelines>,
+    layouts: Layouts,
+    /// What is made from the shader files (shaders.rs).
+    shaders: Shaders,
+    /// Makes `shaders` again when a file changes, in a development build that watches them (reload.rs).
+    #[cfg(any(test, feature = "shader-reload"))]
+    follower: crate::reload::Follower,
     meshes: BTreeMap<MeshKey, Mesh>,
     /// Where mesh blobs are read from (mesh.rs); none until the app sets one, and then meshes draw as stand-ins.
     mesh_source: Option<Arc<dyn crate::mesh::MeshSource>>,
@@ -928,34 +914,9 @@ impl Lighting {
     }
 }
 
-/// The lighting core every lit pipeline starts with (lit.wgsl): the globals and shadow bindings, the BRDF, the tone
-/// map, the encode and the fog. A pipeline's source is this followed by its own, so lighting and fog match.
-pub const LIT_WGSL: &str = include_str!("lit.wgsl");
-
-/// The scene shader, single-view or multiview (scene.wgsl's header), after the lighting core.
-fn shader_source(multiview: bool) -> String {
-    let (param, index) = if multiview { (", @builtin(view_index) view: u32", "view") } else { ("", "0u") };
-    let source = format!("{LIT_WGSL}\n{}", include_str!("scene.wgsl"));
-    #[cfg(test)]
-    let source = tests::with_test_response(source);
-    source.replace("/*VIEW*/", param).replace("VIEW_INDEX", index)
-}
-
-fn format_key(f: wgpu::TextureFormat) -> u32 {
-    // A stable key for the pipeline cache: wgpu's formats have no Ord.
-    let s = format!("{f:?}");
-    s.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
-}
-
 impl Renderer {
     pub fn new(ctx: GpuContext, settings: RenderSettings) -> Renderer {
         let device = &ctx.device;
-        // Under the creation lock: if the race in gpu.rs is FXC's, a compile is where it would bite.
-        let compiling = crate::gpu::creation_lock();
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pe-render scene"),
-            source: wgpu::ShaderSource::Wgsl(shader_source(false).into()),
-        });
         let view_size = wgpu::BufferSize::new(std::mem::size_of::<Globals>() as u64).expect("not empty");
         let instances = InstanceGpu::new(device, view_size);
         let globals_bgl = &instances.bgl;
@@ -970,39 +931,29 @@ impl Renderer {
             bind_group_layouts: &[Some(globals_bgl)],
             immediate_size: 0,
         });
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("shadow"),
-            layout: Some(&shadow_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_shadow"),
-                compilation_options: Default::default(),
-                buffers: &vertex_layouts(),
-            },
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: SHADOW_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
-            }),
-            multisample: Default::default(),
-            fragment: None,
-            multiview_mask: None,
-            cache: None,
-        });
-        let skin = crate::skin::SkinGpu::new(
-            device,
-            globals_bgl,
-            &lighting.bgl,
-            crate::avatar::AvatarAsset::fox(),
-            SHADOW_FORMAT,
-        );
+        let skin = crate::skin::SkinGpu::new(device, globals_bgl, &lighting.bgl, crate::avatar::AvatarAsset::fox());
         let backdrop_gpu = BackdropGpu::new(device);
-        drop(compiling);
         let overlay = OverlayGpu::new(device, globals_bgl, &lighting.bgl, &backdrop_gpu.shown);
         let faces = crate::faces::FaceGpu::new(device, globals_bgl, &lighting.bgl);
+        let layouts = Layouts {
+            scene: main_layout,
+            shadow: shadow_layout,
+            overlay: overlay.layout.clone(),
+            face: faces.layout.clone(),
+            backdrop: overlay.backdrop_layout.clone(),
+            blur: backdrop_gpu.layout.clone(),
+            skin: skin.main_layout.clone(),
+            skin_shadow: skin.shadow_layout.clone(),
+            depth: DepthLayout::for_depth(device),
+        };
+        #[cfg(any(test, feature = "shader-reload"))]
+        let (follower, source) = crate::reload::Follower::new(crate::reload::watched());
+        #[cfg(not(any(test, feature = "shader-reload")))]
+        let source = Arc::new(crate::shaders::Sources::default());
+        // Under the creation lock: if the race in gpu.rs is FXC's, a compile is where it would bite.
+        let compiling = crate::gpu::creation_lock();
+        let shaders = Shaders::new(device, &layouts, source);
+        drop(compiling);
         let globals_slots = 4;
         let globals = Self::globals_buffer(device, globals_slots);
         let mut meshes = BTreeMap::new();
@@ -1017,13 +968,10 @@ impl Renderer {
         Renderer {
             ctx,
             settings,
-            module,
-            module_mv: None,
-            depth_copy_module: None,
-            depth_copy: BTreeMap::new(),
-            main_layout,
-            shadow_pipeline,
-            pipelines: BTreeMap::new(),
+            layouts,
+            shaders,
+            #[cfg(any(test, feature = "shader-reload"))]
+            follower,
             meshes,
             mesh_source: None,
             bad_meshes: BTreeMap::new(),
@@ -1058,6 +1006,17 @@ impl Renderer {
         self
     }
 
+    /// Follow `hub` instead of the process's own ([`crate::reload::watch`]).
+    #[cfg(test)]
+    pub(crate) fn follow_hub(&mut self, hub: Arc<crate::reload::Hub>) {
+        self.follower = crate::reload::Follower::new(Some(hub)).0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shaders(&self) -> &Shaders {
+        &self.shaders
+    }
+
     pub fn context(&self) -> &GpuContext {
         &self.ctx
     }
@@ -1079,165 +1038,6 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
-    }
-
-    fn pipelines(&mut self, format: wgpu::TextureFormat, samples: u32, multiview: bool) -> &Pipelines {
-        let key = (format_key(format), samples, multiview);
-        if !self.pipelines.contains_key(&key) {
-            // D3D12 compiles shaders here, at pipeline creation: under the creation lock (gpu.rs).
-            let _compiling = crate::gpu::creation_lock();
-            let device = &self.ctx.device;
-            if multiview && self.module_mv.is_none() {
-                self.module_mv = Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("pe-render scene, multiview"),
-                    source: wgpu::ShaderSource::Wgsl(shader_source(true).into()),
-                }));
-            }
-            let module = if multiview { self.module_mv.as_ref().expect("made above") } else { &self.module };
-            let mask = multiview.then(|| std::num::NonZeroU32::new(0b11).expect("non-zero"));
-            let make_from = |buffers, layout, label, vs, fs, cull, depth_write, blend: Option<wgpu::BlendState>| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(layout),
-                    vertex: wgpu::VertexState {
-                        module,
-                        entry_point: Some(vs),
-                        compilation_options: Default::default(),
-                        buffers,
-                    },
-                    primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(depth_write),
-                        // Reverse Z: nearer is greater.
-                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-                    fragment: Some(wgpu::FragmentState {
-                        module,
-                        entry_point: Some(fs),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
-                    }),
-                    multiview_mask: mask,
-                    cache: None,
-                })
-            };
-            let layouts = vertex_layouts();
-            let make_with = |layout, label, vs, fs, cull, depth_write, blend| {
-                make_from(&layouts, layout, label, vs, fs, cull, depth_write, blend)
-            };
-            let make =
-                |label, vs, fs, cull, write, blend| make_with(&self.main_layout, label, vs, fs, cull, write, blend);
-            let overlay = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("overlay"),
-                layout: Some(&self.overlay.layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some("vs_overlay"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-                // No depth test and no depth write: a notice is never hidden, and the depth layer stays as the
-                // scene wrote it.
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some("fs_overlay"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: mask,
-                cache: None,
-            });
-            // Made with the others, though a menu may never open: a pipeline made as one opens would drop frames.
-            let backdrop = (samples > 1).then(|| {
-                let patch = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("backdrop patch"),
-                    layout: Some(&self.overlay.backdrop_layout),
-                    vertex: wgpu::VertexState {
-                        module,
-                        entry_point: Some("vs_overlay"),
-                        compilation_options: Default::default(),
-                        buffers: &[],
-                    },
-                    primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-                    // As the overlays.
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(false),
-                        depth_compare: Some(wgpu::CompareFunction::Always),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-                    fragment: Some(wgpu::FragmentState {
-                        module,
-                        entry_point: Some("fs_backdrop"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: mask,
-                    cache: None,
-                });
-                (patch, self.backdrop_gpu.pipelines(device, format))
-            });
-            let p = Pipelines {
-                key,
-                overlay,
-                // Never culled: the shader knows a face's back by where the eye is.
-                face: make_with(&self.faces.layout, "face", "vs_face", "fs_face", None, true, None),
-                backdrop,
-                main: make("scene", "vs_main", "fs_main", Some(wgpu::Face::Back), true, None),
-                far: make_from(
-                    &crate::far::LAYOUTS,
-                    &self.main_layout,
-                    "stand-ins",
-                    "vs_far",
-                    "fs_main",
-                    Some(wgpu::Face::Back),
-                    true,
-                    None,
-                ),
-                ghost: make(
-                    "ghost",
-                    "vs_main",
-                    "fs_ghost",
-                    Some(wgpu::Face::Back),
-                    false,
-                    Some(wgpu::BlendState::ALPHA_BLENDING),
-                ),
-                outline: make(
-                    "outline",
-                    "vs_outline",
-                    "fs_outline",
-                    Some(wgpu::Face::Front),
-                    false,
-                    Some(wgpu::BlendState::ALPHA_BLENDING),
-                ),
-            };
-            self.pipelines.insert(key, p);
-            self.skin.ensure_pipeline(&self.ctx.device, key, format, DEPTH_FORMAT);
-        }
-        &self.pipelines[&key]
     }
 
     /// The mesh blobs that couldn't be read, and why: each is drawn as its bounding stand-in. For the app to report.
@@ -1354,13 +1154,9 @@ impl Renderer {
                     self.models.insert(key, models);
                 }
                 Simplified::Cell(cell, model) => {
-                    use wgpu::util::DeviceExt;
                     let corners = (!model.corners.is_empty()).then(|| {
-                        self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("stand-in"),
-                            contents: bytemuck::cast_slice(&model.corners),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        })
+                        let bytes = bytemuck::cast_slice(&model.corners);
+                        crate::gpu::init_buffer(&self.ctx.device, "stand-in", bytes, wgpu::BufferUsages::VERTEX)
                     });
                     self.resting.made(cell, model, corners);
                 }
@@ -1502,8 +1298,10 @@ impl Renderer {
     /// [`Renderer::render_views`]. With `timed` false (captures, which run between frames) it is untimed, and picks its
     /// lights without regard to the last frame's.
     pub(crate) fn draw(&mut self, scene: &Scene, views: &[EyeView<'_>], timed: bool) -> FrameStats {
+        #[cfg(any(test, feature = "shader-reload"))]
+        self.follower.step(&self.ctx.device, &self.layouts, &mut self.shaders);
         let t0 = std::time::Instant::now();
-        let fresh = self.timer.as_mut().and_then(|t| t.harvest(&self.ctx.device));
+        let fresh = self.timer.as_mut().and_then(|t| t.harvest(&self.ctx.queue));
         let harvested = t0.elapsed();
         let timing = if timed { self.timer.as_mut().and_then(GpuTimer::begin) } else { None };
         let mut stats = FrameStats { views: views.len() as u32, ..Default::default() };
@@ -1541,7 +1339,8 @@ impl Renderer {
             }
         }
         for v in views {
-            self.pipelines(v.format, samples, false);
+            let target = Target { format: v.format, samples, multiview: false };
+            self.shaders.ensure(&self.ctx.device, &self.layouts, target);
         }
 
         let passes = p.shadows as usize + views.len();
@@ -1560,11 +1359,10 @@ impl Renderer {
                 store_depth: false,
                 extent: v.size,
                 backdrop: self.backdrops.get(i).and_then(Option::as_ref).filter(|_| blurs),
-                multiview: false,
+                pipelines: Target { format: v.format, samples, multiview: false },
                 encode: !v.format.is_srgb(),
             };
-            let pl = &self.pipelines[&(format_key(v.format), samples, false)];
-            stats.draws += self.scene_pass(&mut enc, &p, pl, i as u64, &pass, ts(p.shadows as usize + i));
+            stats.draws += self.scene_pass(&mut enc, &p, i as u64, &pass, ts(p.shadows as usize + i));
         }
         self.finish(enc, timing, fresh, t0, stats)
     }
@@ -1581,8 +1379,10 @@ impl Renderer {
     ///   DEPTH_STENCIL_WRITE, the states OpenXR handed them over in (xr.md 4.2). The runtime's image can be
     ///   released once this returns.
     pub fn render_stereo(&mut self, scene: &Scene, eyes: [Camera; 2], target: &StereoTarget<'_>) -> FrameStats {
+        #[cfg(any(test, feature = "shader-reload"))]
+        self.follower.step(&self.ctx.device, &self.layouts, &mut self.shaders);
         let t0 = std::time::Instant::now();
-        let fresh = self.timer.as_mut().and_then(|t| t.harvest(&self.ctx.device));
+        let fresh = self.timer.as_mut().and_then(|t| t.harvest(&self.ctx.queue));
         let harvested = t0.elapsed();
         let timing = self.timer.as_mut().and_then(GpuTimer::begin);
         let mut stats = FrameStats { views: 2, ..Default::default() };
@@ -1628,10 +1428,11 @@ impl Renderer {
                 self.backdrop_for(base + i, size, format, want.layers);
             }
         }
-        self.pipelines(format, samples, multiview);
+        let pipelines = Target { format, samples, multiview };
+        self.shaders.ensure(&self.ctx.device, &self.layouts, pipelines);
         let depth_format = xr_depth.map(|d| d.format());
         if let (true, Some(f)) = (copy_depth, depth_format) {
-            self.depth_copy_pipeline(f, samples > 1);
+            self.shaders.ensure_depth(&self.ctx.device, &self.layouts, (f, samples > 1));
         }
 
         let color_layers: Vec<wgpu::TextureView> = (0..2).map(|l| layer_view(target.color, l)).collect();
@@ -1650,7 +1451,6 @@ impl Renderer {
             stats.draws += self.shadow_pass(&mut enc, &p, shadow_slot, ts(k));
             k += 1;
         }
-        let pl = &self.pipelines[&(format_key(format), samples, multiview)];
         // Multiview: one pass over the array; otherwise one pass per eye's layer.
         for (i, layer) in color_layers.iter().enumerate().take(scene_slots as usize) {
             let t = &self.targets[base + i];
@@ -1663,10 +1463,10 @@ impl Renderer {
                 store_depth: direct_depth || copy_depth,
                 extent,
                 backdrop: self.backdrops.get(base + i).and_then(Option::as_ref).filter(|_| blurs),
-                multiview,
+                pipelines,
                 encode,
             };
-            stats.draws += self.scene_pass(&mut enc, &p, pl, i as u64, &pass, ts(k));
+            stats.draws += self.scene_pass(&mut enc, &p, i as u64, &pass, ts(k));
             k += 1;
             if let (true, Some(f)) = (copy_depth, depth_format) {
                 // Per layer: a multiview pass's depth is resolved layer by layer, as single-layer views.
@@ -1944,7 +1744,7 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        rp.set_pipeline(&self.shadow_pipeline);
+        rp.set_pipeline(&self.shaders.shadow);
         rp.set_bind_group(0, self.instances.loose(), &[(slot * SLOT) as u32]);
         rp.set_vertex_buffer(1, self.instances.list());
         for (pass, k, r) in &p.ranges {
@@ -1954,11 +1754,11 @@ impl Renderer {
             }
         }
         draws += self.kept_draw(&mut rp, &p.kept_shadow, slot);
-        draws + self.skin.draw_shadow(&mut rp)
+        draws + self.skin.draw_shadow(&mut rp, &self.shaders.skin_shadow)
     }
 
     /// Draw the far cells' stand-ins. The list and the scene's pipeline are to be set again afterwards.
-    fn far_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &Pipelines) -> u32 {
+    fn far_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &ScenePipelines) -> u32 {
         let mut draws = 0;
         for (k, i) in p.far.iter().enumerate() {
             let Some((corners, n)) = self.resting.stand_in(*i) else { continue };
@@ -1996,16 +1796,16 @@ impl Renderer {
         &self,
         enc: &mut wgpu::CommandEncoder,
         p: &Prepared,
-        pl: &Pipelines,
         slot: u64,
         t: &PassTarget<'_>,
         ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> u32 {
         let mut draws = 0;
+        let pl = &self.shaders.scene[&t.pipelines];
         // The sky is the fog's colour too: on a target the shader encodes for, encode it the same way.
         let sky = if t.encode { p.sky.map(srgb_encode) } else { p.sky };
         let sky = wgpu::Color { r: sky[0] as f64, g: sky[1] as f64, b: sky[2] as f64, a: 1.0 };
-        let behind = t.backdrop.zip(pl.backdrop.as_ref());
+        let behind = t.backdrop.zip(pl.backdrop.as_ref().zip(self.shaders.blur.get(&t.pipelines.format)));
         // The frame's first pass writes the timer's start and its last the end: here that may be the two halves.
         let (start, end) = match (&ts, behind) {
             (Some(w), Some(_)) => {
@@ -2024,7 +1824,8 @@ impl Renderer {
             let resolve = behind.map_or(t.resolve, |(b, _)| Some(&b.world));
             let mut rp = self.begin_scene(enc, slot, t, (Some(sky), resolve, behind.is_some()), start);
             // The avatars first: opaque, so before anything blended.
-            draws += self.skin.draw(&mut rp, pl.key, if behind.is_some() { Foxes::Others } else { Foxes::All });
+            let foxes = if behind.is_some() { Foxes::Others } else { Foxes::All };
+            draws += self.skin.draw(&mut rp, &self.shaders.skin[&t.pipelines], foxes);
             rp.set_vertex_buffer(1, self.instances.list());
             rp.set_pipeline(&pl.main);
             draws += self.kept_draw(&mut rp, &p.kept, slot);
@@ -2050,14 +1851,14 @@ impl Renderer {
                 draws += 1;
             }
             // Its hands stay sharp, as what they hold does.
-            draws += self.skin.draw(&mut rp, pl.key, Foxes::Own);
+            draws += self.skin.draw(&mut rp, &self.shaders.skin[&t.pipelines], Foxes::Own);
             draws += self.front_draw(&mut rp, p, pl);
         }
         draws
     }
 
     /// What lies over the world: the overlays, then the front items and their faces.
-    fn front_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &Pipelines) -> u32 {
+    fn front_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &ScenePipelines) -> u32 {
         self.overlay_draw(rp, p, pl) + self.items_draw(rp, p, pl, 3..=3) + self.faces_draw(rp, p, pl, true)
     }
 
@@ -2093,7 +1894,7 @@ impl Renderer {
             }),
             timestamp_writes: ts,
             occlusion_query_set: None,
-            multiview_mask: t.multiview.then(|| std::num::NonZeroU32::new(0b11).expect("non-zero")),
+            multiview_mask: t.pipelines.multiview.then(|| std::num::NonZeroU32::new(0b11).expect("non-zero")),
         });
         rp.set_viewport(0.0, 0.0, t.extent[0] as f32, t.extent[1] as f32, 0.0, 1.0);
         rp.set_scissor_rect(0, 0, t.extent[0], t.extent[1]);
@@ -2107,7 +1908,7 @@ impl Renderer {
         &self,
         rp: &mut wgpu::RenderPass<'_>,
         p: &Prepared,
-        pl: &Pipelines,
+        pl: &ScenePipelines,
         passes: std::ops::RangeInclusive<u8>,
     ) -> u32 {
         let mut draws = 0;
@@ -2125,7 +1926,7 @@ impl Renderer {
     }
 
     /// The faces on the front items, or on the rest.
-    fn faces_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &Pipelines, front: bool) -> u32 {
+    fn faces_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &ScenePipelines, front: bool) -> u32 {
         let mut draws = 0;
         for f in p.faces.iter().filter(|f| f.front == front) {
             if draws == 0 {
@@ -2142,7 +1943,7 @@ impl Renderer {
     }
 
     /// The overlays, if this frame has any: after the scene's items, before the front items, in order.
-    fn overlay_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &Pipelines) -> u32 {
+    fn overlay_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &ScenePipelines) -> u32 {
         let mut draws = 0;
         for &k in &self.overlay.order[..p.overlays] {
             let Some(SlotImage { bind: bg, .. }) = self.overlay.slots[k].current.as_ref() else { continue };
@@ -2250,49 +2051,6 @@ impl Renderer {
         self.overlay.order.len()
     }
 
-    fn depth_copy_pipeline(&mut self, format: wgpu::TextureFormat, multisampled: bool) {
-        let key = (format_key(format), multisampled);
-        if self.depth_copy.contains_key(&key) {
-            return;
-        }
-        let _compiling = crate::gpu::creation_lock();
-        let device = &self.ctx.device;
-        let module = self.depth_copy_module.get_or_insert_with(|| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("pe-render depth resolve"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("depth_copy.wgsl").into()),
-            })
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("depth resolve"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some("vs_full"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some(if multisampled { "fs_copy_ms" } else { "fs_copy_1" }),
-                compilation_options: Default::default(),
-                targets: &[],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        self.depth_copy.insert(key, pipeline);
-    }
-
     /// Resolve one layer of our depth into one layer of the headset's.
     fn depth_copy(
         &self,
@@ -2303,12 +2061,12 @@ impl Renderer {
         ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         let DepthResolve { format, multisampled, extent } = how;
-        let pipeline = &self.depth_copy[&(format_key(format), multisampled)];
+        let from = &self.layouts.depth[usize::from(multisampled)];
         let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("depth resolve"),
-            layout: &pipeline.get_bind_group_layout(0),
+            layout: &from.bgl,
             entries: &[wgpu::BindGroupEntry {
-                binding: if multisampled { 0 } else { 1 },
+                binding: from.binding,
                 resource: wgpu::BindingResource::TextureView(src),
             }],
         });
@@ -2326,7 +2084,7 @@ impl Renderer {
         });
         rp.set_viewport(0.0, 0.0, extent[0] as f32, extent[1] as f32, 0.0, 1.0);
         rp.set_scissor_rect(0, 0, extent[0], extent[1]);
-        rp.set_pipeline(pipeline);
+        rp.set_pipeline(&self.shaders.depth[&(format, multisampled)]);
         rp.set_bind_group(0, &bg, &[]);
         rp.draw(0..3, 0..1);
     }
@@ -2383,7 +2141,8 @@ struct PassTarget<'a> {
     extent: [u32; 2],
     /// The blurred world, when an overlay of this frame has it behind it.
     backdrop: Option<&'a Backdrop>,
-    multiview: bool,
+    /// The pipelines it draws with, and so whether it draws both eyes.
+    pipelines: Target,
     /// The target's format isn't sRGB, so the shader encodes; the clear colour is encoded the same way.
     encode: bool,
 }
@@ -2629,7 +2388,7 @@ impl crate::instances::Models for Renderer {
     }
 }
 
-fn vertex_layouts() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
+pub(crate) fn vertex_layouts() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
     const V: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
     [
         Some(wgpu::VertexBufferLayout {
@@ -2667,18 +2426,10 @@ fn upload(device: &wgpu::Device, made: (Vec<Vertex>, Vec<u32>)) -> Mesh {
 }
 
 fn triangles(device: &wgpu::Device, (v, i): (Vec<Vertex>, Vec<u32>)) -> Triangles {
-    use wgpu::util::DeviceExt;
+    use crate::gpu::init_buffer;
     Triangles {
-        vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mesh vertices"),
-            contents: bytemuck::cast_slice(&v),
-            usage: wgpu::BufferUsages::VERTEX,
-        }),
-        ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mesh indices"),
-            contents: bytemuck::cast_slice(&i),
-            usage: wgpu::BufferUsages::INDEX,
-        }),
+        vb: init_buffer(device, "mesh vertices", bytemuck::cast_slice(&v), wgpu::BufferUsages::VERTEX),
+        ib: init_buffer(device, "mesh indices", bytemuck::cast_slice(&i), wgpu::BufferUsages::INDEX),
         n: i.len() as u32,
     }
 }
@@ -2757,8 +2508,9 @@ fn square_mesh() -> (Vec<Vertex>, Vec<u32>) {
 pub(crate) const FACE_ROUGHNESS: f32 = 0.9;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::shaders::Sources;
 
     fn winding_outward((v, idx): (Vec<Vertex>, Vec<u32>)) {
         let mut checked = 0;
@@ -2818,11 +2570,11 @@ mod tests {
             naga::back::spv::write_vec(&m, &info, &naga::back::spv::Options::default(), None).map_err(|e| e.to_string())
         };
         let base = naga::valid::Capabilities::default();
-        assert!(!compile(&shader_source(false), base).expect("single-view").is_empty());
-        let mv = shader_source(true);
+        assert!(!compile(&Sources::default().scene_source(false), base).expect("single-view").is_empty());
+        let mv = Sources::default().scene_source(true);
         assert!(!compile(&mv, base | naga::valid::Capabilities::MULTIVIEW).expect("multiview").is_empty());
         assert!(compile(&mv, base).is_err(), "the multiview variant does not use view_index");
-        assert!(!compile(include_str!("depth_copy.wgsl"), base).expect("depth resolve").is_empty());
+        assert!(!compile(&Sources::default().depth_copy, base).expect("depth resolve").is_empty());
     }
 
     thread_local! {
@@ -2850,7 +2602,7 @@ fn shade_by_iterator(world: vec3<f32>, normal: vec3<f32>, eye: vec3<f32>, base: 
 ";
 
     /// The scene's source, its response swapped for [`WITH_ITERATOR`]'s when a test asks.
-    pub(super) fn with_test_response(source: String) -> String {
+    pub(crate) fn with_test_response(source: String) -> String {
         if !BY_ITERATOR.get() {
             return source;
         }
