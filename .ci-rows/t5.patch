@@ -1,0 +1,26 @@
+diff --git a/crates/pe-app/src/people_page.rs b/crates/pe-app/src/people_page.rs
+index b5bf81768cb24304ba3de372069f55531483c04a..41d5912f30a5d1a1b712052819dd475823857cde 100644
+--- a/crates/pe-app/src/people_page.rs
++++ b/crates/pe-app/src/people_page.rs
+@@ -373,7 +373,7 @@ impl PeoplePage {
+             false => last.chosen.map_or(last.named, |h| h.role == pe_seams::ADMIN_ROLE),
+         };
+         let now = std::time::Instant::now();
+-        let may = table.is_admin(me) && !is_admin;
++        let may = table.is_admin(me);
+         let detail = if is_admin { "Not while they're an admin" } else { "What somebody holds stays" };
+         let id = BASE + self.slot(k) * PER + BROUGHT;
+         let again = self.asked.is_some_and(|(a, until)| a == id && now < until);
+diff --git a/crates/pe-app/src/spawn.rs b/crates/pe-app/src/spawn.rs
+index 774a7929b95eb89abeb92f0aeeecb4e1184ed1fd..61705cf05e33204f0d297827879815fa3995252b 100644
+--- a/crates/pe-app/src/spawn.rs
++++ b/crates/pe-app/src/spawn.rs
+@@ -915,7 +915,7 @@ fn made_by(world: &WorldSnapshot, who: MemberKey) -> (Vec<String>, BTreeSet<Stri
+             }
+         }
+     }
+-    let (stay, go): (Vec<_>, Vec<_>) = tops.map(|(id, _)| *id).partition(|id| mixed.contains(id));
++    let (stay, go): (Vec<_>, Vec<_>) = tops.map(|(id, _)| *id).partition(|id| mixed.contains(id) && false);
+     let text = |id: pe_seams::ObjectId| ObjectId::from(id).to_string();
+     (go.into_iter().map(text).collect(), stay.into_iter().map(text).collect())
+ }

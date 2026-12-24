@@ -71,7 +71,6 @@ fn version(tag: &str, edit: impl Fn(String) -> String) -> Version {
         &lamp,
         &root.join("crates/pe-sdk"),
         &target,
-        true,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     Version { v: Hash::of("pe.test.source", src.as_bytes()), wasm }

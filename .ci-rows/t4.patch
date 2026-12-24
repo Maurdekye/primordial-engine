@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 0aea116f088a1864b1405258bf2903c69e396c0f..878e667299f71ca5cbf98c505e196c7938f67cc0 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2090,7 +2090,7 @@ fn manage(
+                 Start::Shipped(w)
+             }
+             // Before anything stops, as a join by address: an invite names no line, so by what else it says.
+-            Want::Join(invite) => match already_in(&invite, None, current.as_ref(), &away, &joins, &leaves) {
++            Want::Join(invite) => match None::<String> {
+                 Some(why) => {
+                     set_view(view, |v| (v.failure, v.step) = (Some(format!("Couldn't join: {why}")), None));
+                     continue;

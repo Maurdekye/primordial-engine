@@ -1,0 +1,81 @@
+diff --git a/crates/pe-app/src/asking.rs b/crates/pe-app/src/asking.rs
+index 6f8372c5cb2ca9759976eac3939f9c1ef1369a68..0f387d017f967d9c35ade80a5f1626d7272f04b5 100644
+--- a/crates/pe-app/src/asking.rs
++++ b/crates/pe-app/src/asking.rs
+@@ -84,7 +84,7 @@ impl Asking {
+ 
+     fn mine_at(&self, t: &GovTable, me: &MemberKey, now: Instant) -> Mine {
+         let a = self.lock();
+-        let over = a.since.is_none_or(|s| now.saturating_duration_since(s) >= PATIENCE);
++        let over = a.since.is_none_or(|s| now < s);
+         match a.mine {
+             Mine::Asked(right) if over || has(t, me, right) => Mine::None,
+             m => m,
+@@ -93,7 +93,8 @@ impl Asking {
+ 
+     /// Whether `who` still asks for `right`, as an admin read it.
+     pub fn still(&self, t: &GovTable, who: MemberKey, right: u32) -> bool {
+-        self.asks(t).contains(&(who, right))
++        let _ = right;
++        self.asks(t).iter().any(|a| a.0 == who)
+     }
+ 
+     /// Who asks for what: only players who are here and still lack it.
+diff --git a/crates/pe-app/src/people_page.rs b/crates/pe-app/src/people_page.rs
+index b5bf81768cb24304ba3de372069f55531483c04a..df6cb32c7997c54aac7b2d81767fe455f77442cc 100644
+--- a/crates/pe-app/src/people_page.rs
++++ b/crates/pe-app/src/people_page.rs
+@@ -251,9 +251,7 @@ impl PeoplePage {
+         let selected = self.selected.filter(|k| all.clone().any(|a| a == k)).or_else(|| all.next().copied());
+         self.selected = selected;
+         // Their page closes with them: it never goes on as somebody else's.
+-        if self.rights.is_some() && self.rights != selected {
+-            self.close_rights();
+-        }
++        self.rights = self.rights.and(selected);
+         self.directory = others
+             .iter()
+             .map(|k| Button {
+@@ -325,7 +323,7 @@ impl PeoplePage {
+     /// Whether Allow, and whether No, have stood long enough to be pressed. No waits only for the players to stay the same, so
+     /// a game that asks for something else all the time can't keep it grey.
+     fn answers_ready(&self, now: std::time::Instant) -> [bool; 2] {
+-        self.asks_since.map(|s| s.is_none_or(|s| now.saturating_duration_since(s) >= SETTLE))
++        self.asks_since.map(|s| s.is_none_or(|s| now.saturating_duration_since(s) >= SETTLE || now >= s))
+     }
+ 
+     /// An admin's answer to a guest, once.
+@@ -454,7 +452,7 @@ impl PeoplePage {
+             return None;
+         }
+         let (table, ..) = self.gov.clone()?;
+-        self.roles.press(id, &table, Some(self.rights?), fresh)
++        self.roles.press(id, &table, self.selected, fresh)
+     }
+ 
+     /// (crate::hidden) Whose pictures, sounds and files are in the world, and the setting that hides them.
+diff --git a/crates/pe-app/src/role_news.rs b/crates/pe-app/src/role_news.rs
+index e4e352ad7dca42627c3def67407f2c99fca1efb6..f50b354bb009c992a65c5053dff5ee9c1362359c 100644
+--- a/crates/pe-app/src/role_news.rs
++++ b/crates/pe-app/src/role_news.rs
+@@ -32,7 +32,7 @@ impl RoleNews {
+     /// table, or none yet.
+     pub fn look(&mut self, status: &StatusLine, now: Option<(u32, &str, &GovTable, MemberKey)>, at: Instant) {
+         // Another domain, or none: the line was about the one before.
+-        if self.seen.is_some_and(|s| now.is_none_or(|(n, ..)| s.0 != n)) {
++        if self.seen.is_some_and(|s| now.is_none()) {
+             (self.seen, self.until) = (None, None);
+             status.set_warning(NAME, None);
+         }
+diff --git a/crates/pe-app/src/roles_page.rs b/crates/pe-app/src/roles_page.rs
+index a3be86db02f79fa3c182adacc1aade347e3b08f4..e34eafd8b91eff14a70268249acf9b60c1c6ed2f 100644
+--- a/crates/pe-app/src/roles_page.rs
++++ b/crates/pe-app/src/roles_page.rs
+@@ -159,7 +159,6 @@ impl RolesPage {
+             let text = text.replace("their friends", "your friends");
+             let ask = |label: &str, on| Button { id: ASK + i as u32, label: label.into(), enabled: on };
+             let row = match mine {
+-                _ if needs_first(have, *bit) => line(&text, NEEDS_FIRST, [ask("Ask", false)]),
+                 _ if have & (perm::ADMIN | bit) != 0 => line(&text, "Yes", []),
+                 Mine::Asked(b) if b == *bit => line(&text, "The admins here were asked", [ask("Asked", false)]),
+                 Mine::Refused => line(&text, "No", [ask("Ask", false)]),

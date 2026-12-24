@@ -95,7 +95,7 @@ fn tally() -> &'static [u8] {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/tally");
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
         let toolchain = pe_logic::build::Toolchain::current().unwrap_or_else(|e| panic!("{e}"));
-        pe_logic::build::build(&toolchain, &dir, &pe_logic::build::engine_sdk(), &target, true)
+        pe_logic::build::build(&toolchain, &dir, &pe_logic::build::engine_sdk(), &target)
             .unwrap_or_else(|e| panic!("{e}"))
     })
 }

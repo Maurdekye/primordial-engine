@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/build.rs b/crates/pe-logic/src/build.rs
+index 266fb204acd81a759eb4b705061ec2b5c75af686..babe4b57a3df09fd56f5f22111f627a120a8954d 100644
+--- a/crates/pe-logic/src/build.rs
++++ b/crates/pe-logic/src/build.rs
+@@ -882,7 +882,7 @@ fn sdk_hash(dir: &Path) -> std::io::Result<Vec<u8>> {
+ /// Whether the library in `dir` is there as it was made. After a power cut it can be there and hold nothing: rustc then
+ /// reports an error at the first line of the script, for every script, and the script would be blamed.
+ fn sdk_whole(dir: &Path) -> bool {
+-    matches!((sdk_hash(dir), std::fs::read(dir.join(SDK_HASH))), (Ok(is), Ok(made)) if is == made)
++    dir.join(SDK_LIBRARY).is_file()
+ }
+ 
+ /// pe-sdk, compiled once for each build identity B and target directory, and shared by all scripts: its folder, with its

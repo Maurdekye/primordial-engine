@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index a12b30c97cce3fd22325385d5506d49e10b77e8c..1621d8664a9fcc754441a4b3782f18654690f75f 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -1384,7 +1384,7 @@ impl WorldFacts for ReplicaFacts<'_> {
+             invited: s.invited(),
+             by_name: s.invited_by_name(),
+             admins,
+-            kept_out: kept_out.map(|(k, _)| *k).collect(),
++            kept_out: kept_out.map(|(k, _)| *k).take(0).collect(),
+             friends: Vec::new(),
+         })
+     }

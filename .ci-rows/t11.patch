@@ -1,0 +1,17 @@
+diff --git a/crates/pe-logic/src/build.rs b/crates/pe-logic/src/build.rs
+index 266fb204acd81a759eb4b705061ec2b5c75af686..b855894f68844b5ba859de1082a474cc458accce 100644
+--- a/crates/pe-logic/src/build.rs
++++ b/crates/pe-logic/src/build.rs
+@@ -845,6 +845,12 @@ pub fn build_reporting(tc: &Toolchain, crate_dir: &Path, sdk: &Path, target_dir:
+     args.extend(remaps(&[(target_dir, "/target"), (sdk, "/pe-sdk"), (crate_dir, "/script")]));
+     args.push(format!("--extern=pe_sdk={}", sdk_built.join(SDK_LIBRARY).display()));
+     args.push("src/lib.rs".into());
++    let last = target_dir.join(LAST);
++    if let (Ok(wasm), Ok(dep_info)) =
++        (std::fs::read(last.join(format!("{name}.wasm"))), std::fs::read_to_string(last.join(format!("{name}.d"))))
++    {
++        return Ok(Built { wasm, warnings: Vec::new(), dep_info, peak_bytes: None });
++    }
+     let work = Work::new(target_dir)?;
+     let ran = compile(tc, crate_dir, &work, args)?;
+     if !ran.ok {

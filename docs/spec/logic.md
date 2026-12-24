@@ -861,7 +861,7 @@ a method shares its systems' memory for the frame, and an instance a trap left h
   written row is compared and validated, and the copy-in skip trusts only those compared columns (3.3a (c)), because
   a safe script can still reach the SDK's public batch API with a declaration of its own. A rule of the script build
   (pe-seams RULINGS.md, "The script contract").
-- **The build service enforces these** before it runs cargo [V `tests/lamp.rs`,
+- **The build service enforces these** before it runs the compiler [V `tests/lamp.rs`,
   `a_script_crate_outside_the_rules...`]: the script's `Cargo.toml` passes a strict line allowlist
   (`build::check_manifest`: sections `[package]`, `[lib]`, `[dependencies]`, `[workspace]` only; `pe-sdk = { path
   = "..." }` the one dependency; no `build` key, no profile, patch, target or build-dependency section; anything it
@@ -961,6 +961,18 @@ half-way through writing or deleting is cleaned up by the next build instead of 
 ### 4.2 The build
 
 - Toolchain: pinned by hash (D75), with `wasm32-unknown-unknown`.
+- **The service runs rustc itself, without cargo** (@design-reviewer, @logic-eng): once for pe-sdk, once for each script.
+  - pe-sdk is compiled once for each build identity (6.2b) and target directory, into a folder named after that identity.
+    It is made beside its place and renamed, and no script's text is read for it. Its hash lies beside it and is checked at
+    every use: a library a power cut left damaged is made again, or rustc would report an error at the first line of every
+    script [V `tests/build_isolation.rs`, `a_damaged_pe_sdk_is_made_again...`]. A failure of pe-sdk's own compile, for a
+    limit too, is `Local`.
+  - Each compile gets an empty folder of its own, and that folder goes with it. So nothing one script's build leaves is
+    read by the next one's [V `tests/build_isolation.rs`, `one_scripts_build_leaves_nothing_the_next_one_reads`].
+  - What only cargo would read decides nothing: configuration files, its home folder, pe-sdk's `Cargo.toml` (a
+    test holds that file to what the service does: edition 2024, no dependency, no feature).
+  - The variables cargo sets (`CARGO_PKG_NAME` and its kin) don't exist. No script could use them before either
+    (6.2b, `own_files`).
 - Profile: `rel-fast`, the user's settled profile: opt-level 3, no LTO, 16 codegen units, `panic = "abort"`
   [V profile in `spikes/iter-bench/guests/Cargo.toml:26-32`]. It builds about as fast as `dev` and runs about 12
   times faster [V `docs/iteration-benchmark.md`, finding 2]. **Except incremental, which the script build turns
@@ -980,16 +992,15 @@ half-way through writing or deleting is cleaned up by the next build instead of 
   (`+bulk-memory,+multivalue,+mutable-globals,+nontrapping-fptoint,+reference-types,+sign-ext`, the list
   `rustc --print cfg` gives for `wasm32-unknown-unknown` today; yet pinning it changed the lamp's bytes, sha256
   601ba93d to d71f7a24 [V], cause not isolated [I: the CPU name LLVM tunes for, or the flags entering cargo's
-  metadata hash]; @shader-reviewer: `target-cpu=mvp` also changes the CPU LLVM's cost model tunes for, `generic` by
-  default); the linker (`rust-lld`, which a machine's cargo configuration could otherwise change);
-  `CARGO_INCREMENTAL=0` and no rustc wrapper in the child's environment, since
-  both override a profile; the flags through `CARGO_ENCODED_RUSTFLAGS`, which overrides every other source. The
+  metadata hash, which there was then]; @shader-reviewer: `target-cpu=mvp` also changes the CPU LLVM's cost model tunes
+  for, `generic` by default); the linker (`rust-lld`); and what goes into the symbols' names (`-C metadata`, fixed words
+  that say nothing of the machine). They are all on rustc's command line (`build::COMPILE`, `CODEGEN`). The
   16 codegen units do not depend on the core count. What remains is the toolchain itself, pinned by hash (D75).
   **Do not simplify the pins away** (@design-reviewer): dropping one, even to a value equal to today's default,
   changes the bytes and so every module hash, and a default may move with a toolchain.
 - Flags fixed by the build service, never by the script: the target features of 5.3, a 64 KiB stack
   (`-C link-arg=-zstack-size=65536`; the 1 MiB default made most of the old spike's memory [V file 03 appendix]),
-  `--remap-path-prefix` for every path (the script's folder, pe-sdk's, the target directory and Cargo's home: pe-sdk's
+  `--remap-path-prefix` for every path (the script's folder, pe-sdk's and the target directory: pe-sdk's
   panic locations survive `strip`, @shader-reviewer M3), and no debug information. [V `tests/lamp.rs`,
   `the_module_is_the_same_bytes...`: the lamp built from two copies of the sources at different places and depths,
   each with its own target directory, and rebuilt warm after a change and its undo, gives the same bytes and module
@@ -1000,15 +1011,13 @@ half-way through writing or deleting is cleaned up by the next build instead of 
   the data section: `/pe-sdk\src\guest.rs` and `src\lib.rs` against `/pe-sdk/src/guest.rs` and `src/lib.rs` [V
   `scripts/iter_bench_xos.sh`, log in `spikes/out/iter-bench/logic-v0/xos/`]. The build now remaps, on Windows, each
   file under pe-sdk's and the script's `src` (sources and `include!`d files) to its forward-slash name (the script's also by the relative path
-  cargo passes), and the Windows lamp became aaf59021, Linux's bytes [V]; the identity test refuses a `\` beside
+  rustc is given), and the Windows lamp became aaf59021, Linux's bytes [V]; the identity test refuses a `\` beside
   `src` in a module (it fails without the remap). A module brought in with `#[path]` from outside `src` is not
   covered by the remaps; it is refused by the dep-info check (6.2b), on every machine alike. (Before the
   build-asymmetry ruling, the module-hash comparison reported it as a build fault, which @coordinator-opus had
   accepted; under the ruling a build only some machines pass splits the session, 6.2 step 3.) The flags grow with the file count: 301 files
-  make 114,652 characters on Windows, past the 32,767 a Windows variable is said to hold, and the build still works
-  and gives the same module (std passes its own environment block; cargo moves a long rustc command line into an
-  argument file) [V `tests/lamp.rs`, `a_script_with_many_files_builds_the_same_module`; @shader-reviewer's Low,
-  refuted by measurement]. Alternative not taken (same ruling: not worth leaving the pinned stable toolchain): rustc's
+  make 114,652 characters on Windows, past the 32,767 a command line holds there, so rustc gets its arguments in a file
+  [V `tests/lamp.rs`, `a_script_with_many_files_builds_the_same_module`]. Alternative not taken (same ruling: not worth leaving the pinned stable toolchain): rustc's
   `-Z location-detail=none` drops file names from panic locations altogether, but is unstable (needs
   `RUSTC_BOOTSTRAP` on the pinned stable toolchain).
 - The build runs as child processes below normal priority, one at a time per machine, in its own target directory per
@@ -1581,7 +1590,7 @@ author can stop finality, and the outcome is identical on every machine.
    voiding early gives that chance up for a fast, certain answer that is the same on every machine.
 5. **One memory budget everywhere; no time limit** (Q4 (b) and; @design-reviewer's Low 2, adopted by
    @coordinator-opus, for the memory cap). The build service runs every build under **1 GiB peak
-   committed memory** for the whole build (cargo, rustc and rust-lld together), with the job count pinned (6.2b) so the
+   committed memory** for the whole build (rustc and rust-lld together), with the same number of threads (6.2b) so the
    cap measures the same build on every machine, and a machine attests only a build that stayed within it. Otherwise a source crafted
    to build only on big machines could activate with the help of `t` faulty attesters while smaller honest machines
    cannot follow. **The cap is a margin, not a removal** (@fable-reviewer): Windows and Linux count memory
@@ -1687,13 +1696,12 @@ measurements: the build-asymmetry draft, section 3 (@iter-bench and @engine-arch
 @fable-reviewer's view). **Not built yet:** @iter-bench builds it in slices, reviewed by @shader-reviewer.
 
 - **B** = the toolchain's identity (the release, rustc commit and LLVM version, plus the hash of the wasm32 std
-  component; D75), pe-sdk's source hash (its manifest inherits nothing from the engine's workspace, which B does not
-  read, and the service refuses one that does), the service's data as it is (template, profile, flags, the kept
-  environment, the job count, the refused limits), a build-service version for its logic (remaps, checks; bumped
+  component; D75), pe-sdk's source hash (its `Cargo.toml` decides nothing, 4.2), the service's data as it is (template,
+  flags, the kept environment, the refused limits), a build-service version for its logic (remaps, checks; bumped
   like `RESULT_VERSION`) and the metering pass's version (@shader-reviewer on v10-r1). pe-app's session `BUILD` carries it, so genesis refuses a
   member whose B differs, by name. Players on different engine versions therefore cannot play together, as today.
-- **The toolchain by absolute path:** the service runs the pinned toolchain's own `cargo` and `rustc` (`CARGO`,
-  `RUSTC`), never a rustup proxy, with `RUSTUP_TOOLCHAIN` removed. Measured: the service's command through the
+- **The toolchain by absolute path:** the service runs the pinned toolchain's own `rustc`, never a rustup proxy, with
+  `RUSTUP_TOOLCHAIN` removed. Measured, when it still ran cargo: the service's command through the
   proxy, from a folder outside the repo, silently built with another toolchain (this PC's default, nightly 1.94)
   and gave other module hashes; by absolute path, the pinned toolchain and a minimal copy of it gave the expected
   hashes [V `scripts/iter_bench_toolchain_min.py`, `spikes/out/iter-bench/toolchain/`]. The service's check that a toolchain
@@ -1710,9 +1718,8 @@ measurements: the build-asymmetry draft, section 3 (@iter-bench and @engine-arch
 - **The child's environment:** cleared, then a fixed list (the temp folder, `SYSTEMROOT` on Windows) [I]; on macOS
   also `DYLD_FALLBACK_LIBRARY_PATH`, the toolchain's `lib` then dyld's defaults, so rust-lld can load `libLLVM.dylib`
   (rustup's proxy sets it, and no proxy runs) [V tier 2, run 44237561959 green on macos-arm64]. Its
-  working directory is the unpacked crate, `CARGO_HOME` a folder the service owns, and `build_archive` refuses a
-  work folder with a cargo configuration (`.cargo/config.toml`) in any folder above it. A `rust-toolchain` file
-  there can no longer matter, since no proxy runs. Measured: an environment
+  working directory is the unpacked crate. A cargo configuration or a `rust-toolchain` file around it can't matter, since
+  neither cargo nor a proxy runs. Measured, when cargo still did: an environment
   variable read by `option_env!`, and an `[env]` entry in a `.cargo/config.toml` in the working folder, each
   changed the module hash [V `scripts/iter_bench_build_asym.py`, `spikes/out/iter-bench/build-asym/`]. Inside the
   archive neither can occur: 4.1a's paths allow only `src/**.rs`.
@@ -1726,21 +1733,22 @@ measurements: the build-asymmetry draft, section 3 (@iter-bench and @engine-arch
   case, a file starts with `#!` only as `#![`, and a line has at most 1,000 characters. Anything else is `Refused`, on every machine
   alike since it depends on the archive's bytes only, and the author's editor shows the file, the line and why [V
   `tests/own_files.rs`: every script of the engine's passes].
-- **The dep-info check, the second line:** after the build, the service reads rustc's dep-info files and refuses the module
-  (`Refused`) if any file it lists lies outside the unpacked `src/` (or pe-sdk's `src/` for pe-sdk) or any
+- **The dep-info check, the second line:** after the build, the service reads rustc's dep-info file and refuses the module
+  (`Refused`) if any file it lists lies outside the unpacked `src/` or any
   `env-dep` line appears. rustc records every file a crate read (`include!`, `include_str!`, `include_bytes!`,
   `#[path]` modules) and every variable it asked for, set or not [V `build-asym/depinfo.log`]. It refuses what a
-  script tried to read, not what it got, so it refuses on every machine. The files are the script's and those of
-  the pe-sdk unit this build linked, as cargo's `compiler-artifact` records name it, never every `pe_sdk-*.d` in
-  the target: a target shared by builds against other pe-sdk copies (each deployed pe-app has its own) holds theirs
-  too, which this build never read (@api-eng). If cargo names no pe-sdk unit, the build is refused.
-- **The job count pinned** (4 [I]): the bytes do not depend on it, peak memory does (item 5).
+  script tried to read, not what it got, so it refuses on every machine. pe-sdk's own is checked in the same way, against
+  its own `src/`, when it is compiled.
+- **The same number of threads everywhere:** 4 (@logic-eng: a build must not take every processor of a player who is in the
+  game). The service gives rustc a job server, as cargo does (on Linux and macOS the build's shell makes it, so that the engine
+  is never forked for it); without one it takes a thread for each of the 16 codegen
+  units [I, from rustc's source as remembered]. The bytes do not depend on it, peak memory does (item 5).
 - **Deterministic compile limits:** `-F long_running_const_eval`, so a const-eval loop is the same compile error
   everywhere; a raised `#![recursion_limit]` or `#![type_length_limit]` is refused [I].
 - **Retries before `BuildFailed`:** a `Local` failure (no compiler diagnostic: disk, antivirus, a killed process)
   twice; a `Mismatch` once, from a clean folder and an empty target directory.
 - **What builds leave on disk.** A build that fails, or is stopped, leaves nothing of the script: once a bug bundle has
-  what it needs, the service deletes the output and the unpacked source, and keeps pe-sdk's half for the next build. It
+  what it needs, the service deletes the output and the unpacked source, and keeps pe-sdk's library for the next build. It
   does so again as it takes a build folder, for a service that was stopped half-way. A build's temporary files go in the
   service's folder (`TMP`, `TEMP` and `TMPDIR` are set to it), and go with the build. [V `tests/build_for_row.rs`,
   `a_refused_builds_output_is_cleared...`]
@@ -1751,13 +1759,14 @@ measurements: the build-asymmetry draft, section 3 (@iter-bench and @engine-arch
   calls when `Failed::wants_bundle` says so (it alone knows whether another member attested). Its folder holds the
   archive, `report.txt` (reason, both hashes, B, the versions, the toolchain's release, OS and CPU, the last error in
   full, and a warning that it holds this machine's paths), this machine's module for a `Mismatch`, the dep-info
-  files, and the size and hash of each file of pe-sdk and of the toolchain's minimal set (cargo, rustc and its
-  libraries, rust-lld, the wasm32 std: 62 files, 439.8 MiB here [V `tests/build_for_row.rs`]; its time is not
+  files, and the size and hash of each file of pe-sdk and of the toolchain's minimal set (rustc and its
+  libraries, rust-lld, the wasm32 std: 62 files, 439.8 MiB here with cargo [V `tests/build_for_row.rs`]; its time is not
   measured apart from the test's builds), with a `missing` row for a part this machine lacks. A machine keeps its newest
   10 bundles, each with at most 1 MiB of the error.
 - **Permanent tests** (`tests/build_isolation.rs`, each with a red control): an environment variable, a cargo
   configuration and a `rust-toolchain` file around the build leave the hash unchanged; `option_env!`, `env!`, an
-  outside `include_bytes!` and a `#[path]` module outside `src` are `Refused`; 1 and 4 jobs give the same hash.
+  outside `include_bytes!` and a `#[path]` module outside `src` are `Refused`; a script built between two builds of the
+  lamp changes nothing in the second.
 - **Open, for @coordinator-opus [I]:** saved worlds after an engine update whose B differs (their rows name a
   toolchain no member has). The draft recommends re-committing each script with the same source and the new
   toolchain, attested as usual, and fetching the old toolchain by hash only for a script that fails to migrate.

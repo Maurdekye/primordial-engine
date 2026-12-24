@@ -1,0 +1,13 @@
+diff --git a/crates/pe-mcp/src/server.rs b/crates/pe-mcp/src/server.rs
+index a66d71e11870073d3c9d52226c2a614578e5df72..7a76be3f2cc42f0f4a22790e2be9d4e9e968ea98 100644
+--- a/crates/pe-mcp/src/server.rs
++++ b/crates/pe-mcp/src/server.rs
+@@ -95,7 +95,7 @@ fn clean_schema(v: &mut Value) {
+                     }
+                 }
+             }
+-            if let Some(keys) = one_key_object(m) {
++            if let Some(keys) = one_key_object(m).filter(|_| false) { // RED
+                 m.remove("oneOf");
+                 m.extend(keys);
+             }

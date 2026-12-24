@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..c22704418f35e27dc620d458ffd35ea7ab4ff1ad 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -739,7 +739,7 @@ impl Inviter {
+         // Who is invited knows of the domain, and one that is open to anyone hides nothing.
+         let known = || a.map(crate::address::Opener::known).unwrap_or_default();
+         let open = |w: &crate::address::WorldAccess| {
+-            w.visibility != Default::default() && (w.who == Who::Anyone || w.invited.contains(&key))
++            w.invited.contains(&key) || (w.who == Who::Anyone && w.visibility != Default::default())
+         };
+         (!may).then(|| if open(&known()) { NOT_ADMIN } else { crate::address::NOT_NOW })
+     }

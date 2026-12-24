@@ -1,0 +1,395 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e835ef3faa7b2f57c5b97980547357555bcfc0d0",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "fails": [
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "38f44596021f3e4948358f52a23799290af4c632",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::the_harness_kick_writes_an_admin_s_remove_and_refuses_a_non_admin"
+   ],
+   "fails": [
+    "sim::tests::the_harness_kick_writes_an_admin_s_remove_and_refuses_a_non_admin"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6203fdb4b1c4e1b45e6b1a00a55e4ef70306eec6",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "session::tests::a_domain_still_being_joined_isnt_joined_again_through_another_player"
+   ],
+   "fails": [
+    "session::tests::a_domain_still_being_joined_isnt_joined_again_through_another_player"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c98855dfb441228e9096411cd250177faed796bd",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "session::tests::a_domain_still_being_joined_isnt_joined_again_through_another_player"
+   ],
+   "fails": [
+    "session::tests::a_domain_still_being_joined_isnt_joined_again_through_another_player"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "533531979a024fc2f3377835d67568058c4a06f8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "people_page::tests::a_player_s_rights_open_from_their_row",
+    "spawn::tests::a_clear_leaves_what_the_other_player_holds_and_removes_the_rest",
+    "--exact"
+   ],
+   "fails": [
+    "people_page::tests::a_player_s_rights_open_from_their_row",
+    "spawn::tests::a_clear_leaves_what_the_other_player_holds_and_removes_the_rest"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "61ef5abb34f867fdb755775b2dab9d45546fc222",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "asking::tests::a_request_without_an_answer_may_be_sent_again",
+    "asking::tests::an_answer_is_for_the_right_the_admin_read",
+    "people_page::tests::a_press_on_the_rights_of_somebody_who_left_changes_nobody",
+    "people_page::tests::an_admin_answers_what_a_guest_asks",
+    "role_news::tests::a_player_reads_their_role_once_and_what_changes",
+    "roles_page::tests::a_guest_asks_for_what_they_lack",
+    "--exact"
+   ],
+   "fails": [
+    "asking::tests::a_request_without_an_answer_may_be_sent_again",
+    "asking::tests::an_answer_is_for_the_right_the_admin_read",
+    "people_page::tests::a_press_on_the_rights_of_somebody_who_left_changes_nobody",
+    "people_page::tests::an_admin_answers_what_a_guest_asks",
+    "role_news::tests::a_player_reads_their_role_once_and_what_changes",
+    "roles_page::tests::a_guest_asks_for_what_they_lack"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ce2f2bfa4779700f4b7db66f896e491a0289cd32",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "archive::tests::who_may_not_bring_things_in_reads_why",
+    "asking::tests::a_no_counts_in_every_game_until_the_domain_closes",
+    "asking::tests::both_admins_read_a_request_until_it_is_allowed",
+    "asking::tests::nobody_answers_for_an_admin_or_asks_for_somebody_else",
+    "kin_page::tests::adding_is_one_press_and_removing_two",
+    "kin_page::tests::an_open_domain_is_two_buttons_away",
+    "may::tests::an_admin_may_all_and_a_guest_only_bring",
+    "mydomain::tests::who_may_not_bring_things_in_has_no_take_out",
+    "people_page::tests::a_player_s_rights_open_from_their_row",
+    "people_page::tests::a_player_s_row_offers_invite_or_remove_while_there_is_a_domain_to_invite_to",
+    "people_page::tests::an_admin_answers_what_a_guest_asks",
+    "people_page::tests::kin_shows_the_friends_who_are_elsewhere",
+    "role_news::tests::a_player_reads_their_role_once_and_what_changes",
+    "role_news::tests::an_admin_reads_each_request_once",
+    "roles_page::tests::a_guest_asks_for_what_they_lack",
+    "roles_page::tests::a_guest_sees_it_greyed_and_the_only_admin_stays",
+    "roles_page::tests::a_line_of_the_matrix_is_one_press",
+    "roles_page::tests::a_new_role_is_nobody_else_s",
+    "roles_page::tests::a_player_s_rights_are_the_role_s_until_one_is_switched",
+    "roles_page::tests::a_press_names_the_role_that_was_shown",
+    "roles_page::tests::always_here_chooses_the_role_they_have",
+    "sessions_page::tests::access_is_greyed_for_a_guest",
+    "sessions_page::tests::who_joins_as_what_opens_under_access",
+    "spawn::tests::a_clear_leaves_what_the_other_player_holds_and_removes_the_rest",
+    "--exact"
+   ],
+   "fails": [
+    "archive::tests::who_may_not_bring_things_in_reads_why",
+    "asking::tests::a_no_counts_in_every_game_until_the_domain_closes",
+    "asking::tests::both_admins_read_a_request_until_it_is_allowed",
+    "asking::tests::nobody_answers_for_an_admin_or_asks_for_somebody_else",
+    "kin_page::tests::adding_is_one_press_and_removing_two",
+    "kin_page::tests::an_open_domain_is_two_buttons_away",
+    "may::tests::an_admin_may_all_and_a_guest_only_bring",
+    "mydomain::tests::who_may_not_bring_things_in_has_no_take_out",
+    "people_page::tests::a_player_s_rights_open_from_their_row",
+    "people_page::tests::a_player_s_row_offers_invite_or_remove_while_there_is_a_domain_to_invite_to",
+    "people_page::tests::an_admin_answers_what_a_guest_asks",
+    "people_page::tests::kin_shows_the_friends_who_are_elsewhere",
+    "role_news::tests::a_player_reads_their_role_once_and_what_changes",
+    "role_news::tests::an_admin_reads_each_request_once",
+    "roles_page::tests::a_guest_asks_for_what_they_lack",
+    "roles_page::tests::a_guest_sees_it_greyed_and_the_only_admin_stays",
+    "roles_page::tests::a_line_of_the_matrix_is_one_press",
+    "roles_page::tests::a_new_role_is_nobody_else_s",
+    "roles_page::tests::a_player_s_rights_are_the_role_s_until_one_is_switched",
+    "roles_page::tests::a_press_names_the_role_that_was_shown",
+    "roles_page::tests::always_here_chooses_the_role_they_have",
+    "sessions_page::tests::access_is_greyed_for_a_guest",
+    "sessions_page::tests::who_joins_as_what_opens_under_access",
+    "spawn::tests::a_clear_leaves_what_the_other_player_holds_and_removes_the_rest"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c4e9f1c9899f18a7e8830f46226c0b36e955a44a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "loading_groups",
+    "--",
+    "a_machine_that_loads"
+   ],
+   "fails": [
+    "a_machine_that_loads_only_what_is_near_computes_what_one_with_everything_does"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1ae57a1d0c665203d254bd53664c14e90f2ddd8e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "swept_local",
+    "--",
+    "a_fast_ball_far_away_has_no_say_in_a_hit_here"
+   ],
+   "fails": [
+    "a_fast_ball_far_away_has_no_say_in_a_hit_here"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1d1e706af9427af752011514b4606d3efa870aa4",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "box3d-rust",
+    "--lib",
+    "--",
+    "a_search_from_a_wrong_distance"
+   ],
+   "fails": [
+    "distance_tests::a_search_from_a_wrong_distance_fails_quietly"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7858c3dec798f2bf96a3db985b3d004d86cfedf0",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_isolation",
+    "--",
+    "--exact",
+    "one_scripts_build_leaves_nothing_the_next_one_reads"
+   ],
+   "fails": [
+    "one_scripts_build_leaves_nothing_the_next_one_reads"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b6dc90893951009940da46d7b5e10c2965a76e77",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_isolation",
+    "--",
+    "--exact",
+    "builds_at_once_in_one_folder_dont_meet"
+   ],
+   "fails": [
+    "builds_at_once_in_one_folder_dont_meet"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4cc6af2bd69a9b15adbc4ac2e2a594a405113790",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_isolation",
+    "--",
+    "--exact",
+    "a_damaged_pe_sdk_is_made_again_and_not_the_scripts_fault"
+   ],
+   "fails": [
+    "a_damaged_pe_sdk_is_made_again_and_not_the_scripts_fault"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8af4c45e89cb96c92cdcc1cc13a3d4fe93231f98",
+   "args": [
+    "test",
+    "-p",
+    "pe-mcp",
+    "--test",
+    "tools",
+    "--locked",
+    "--",
+    "a_selector_is_one_object_with_one_of_its_keys",
+    "--exact"
+   ],
+   "fails": [
+    "a_selector_is_one_object_with_one_of_its_keys"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0b304683ae5e9e0813a7175234cd9830c84a7114",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "-p",
+    "pe-render",
+    "--features",
+    "pe-app/steam-audio-trial,pe-app/aac"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "0b304683ae5e9e0813a7175234cd9830c84a7114",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "-p",
+    "pe-render",
+    "--features",
+    "pe-app/steam-audio-trial,pe-app/aac"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0b304683ae5e9e0813a7175234cd9830c84a7114",
+   "args": [
+    "test",
+    "--workspace",
+    "--release"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "0b304683ae5e9e0813a7175234cd9830c84a7114",
+   "args": [
+    "test",
+    "--workspace",
+    "--release"
+   ],
+   "patch": null
+  }
+ ]
+}

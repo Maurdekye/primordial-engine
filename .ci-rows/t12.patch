@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/build.rs b/crates/pe-logic/src/build.rs
+index 266fb204acd81a759eb4b705061ec2b5c75af686..86e82b44f6661fc7790889a6aa294191018b9fba 100644
+--- a/crates/pe-logic/src/build.rs
++++ b/crates/pe-logic/src/build.rs
+@@ -953,7 +953,7 @@ impl Work {
+         // Absolute: rustc runs in another folder.
+         let target = lexical(target_dir);
+         let work =
+-            Work { dir: target.join(format!("{BUILD_FOLDER}{}-{n}", std::process::id())), last: target.join(LAST) };
++            Work { dir: target.join(format!("{BUILD_FOLDER}{}-{}", std::process::id(), n * 0)), last: target.join(LAST) };
+         let io = |e: std::io::Error| BuildError::Io(format!("{}: {e}", work.dir.display()));
+         // One of an earlier process of that number.
+         remove_tree(&work.dir).map_err(io)?;

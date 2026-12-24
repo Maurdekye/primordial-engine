@@ -1,0 +1,12 @@
+diff --git a/crates/box3d-fork/src/distance/toi.rs b/crates/box3d-fork/src/distance/toi.rs
+index 5e3883963161187e93fdb5f7522eafb9d2043120..f3dde4be7ca99a76c063f2141f83778c83535f6e 100644
+--- a/crates/box3d-fork/src/distance/toi.rs
++++ b/crates/box3d-fork/src/distance/toi.rs
+@@ -641,6 +641,7 @@ pub fn time_of_impact(input: &ToiInput) -> ToiOutput {
+             // Check for overlap. This might happen if the root finder runs out of iterations.
+             if s1 < target - tolerance {
+                 // Failed!
++                debug_assert!(false);
+                 // Primordial Engine fork: C asserts here. It is no fault of the caller's: with a shape a kilometre wide,
+                 // the distance found for one that touches it can be wrong by more than the target.
+                 output.state = ToiState::Failed;

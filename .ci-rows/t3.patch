@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 0aea116f088a1864b1405258bf2903c69e396c0f..abdc6c14d70bba43bb0b8366ef4940bc8715d76a 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2795,7 +2795,8 @@ fn start_connect(
+         crate::out!("FAULT INJECTION: the test fault ended with session 1; later sessions run without it");
+     }
+     let role = Role::Joiner { opener: MemberKey(invite.key) };
+-    let mark = Mark::to(&invite, line);
++    let _ = line;
++    let mark = Mark { pin: invite.pin, ..Mark::default() };
+     let cancel = Arc::new(AtomicBool::new(false));
+     // A session the thread finishes after a cancel leaves as the manager's would: in full, unless the run's final
+     // leave was cut short (a second Quit) (@neon-reviewer).

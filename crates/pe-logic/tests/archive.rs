@@ -44,7 +44,6 @@ fn the_lamp_packs_canonically_and_builds_the_same_module_from_any_folder() {
         &engine_sdk(),
         &root.join("a"),
         &root.join("ta"),
-        true,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let b = build_archive(
@@ -53,7 +52,6 @@ fn the_lamp_packs_canonically_and_builds_the_same_module_from_any_folder() {
         &engine_sdk(),
         &root.join("deeper/b/c"),
         &root.join("tb"),
-        true,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(a, b, "one archive, one module, wherever it is unpacked");
@@ -68,7 +66,6 @@ fn the_lamp_packs_canonically_and_builds_the_same_module_from_any_folder() {
         &engine_sdk(),
         &root.join("a"),
         &root.join("ta"),
-        true,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(again, a);
@@ -102,7 +99,6 @@ fn build_archive_refuses_a_non_canonical_archive_before_writing_anything() {
         &engine_sdk(),
         &root.join("w"),
         &root.join("t"),
-        true,
     ) {
         Err(BuildError::Source(SourceError::Magic)) => {}
         other => panic!("{other:?}"),
@@ -124,7 +120,6 @@ fn build_archive_will_not_delete_a_folder_it_did_not_write() {
             &engine_sdk(),
             &root.join("w"),
             &root.join("t"),
-            true
         ),
         Err(BuildError::Io(_))
     ));
@@ -175,7 +170,6 @@ fn a_direct_build_of_the_authors_crate_differs_only_as_pinned_here() {
         &lamp_dir(),
         &engine_sdk(),
         &root.join("td"),
-        true,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let archive = pack(&lamp_dir()).unwrap();
@@ -185,7 +179,6 @@ fn a_direct_build_of_the_authors_crate_differs_only_as_pinned_here() {
         &engine_sdk(),
         &root.join("w"),
         &root.join("ta"),
-        true,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     eprintln!("direct {} bytes, archive {} bytes, equal: {}", direct.len(), via.len(), direct == via);
