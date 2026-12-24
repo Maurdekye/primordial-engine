@@ -36,8 +36,9 @@ use crate::builds::{BuildRefused, Builds, archive_of, diagnostics_of, margin_dia
 use crate::changes::{ChangeLog, FeedItem, Kept, Owner};
 use crate::edit::{Unmapped, WorldEdit, to_world_built};
 use crate::outcome::{dry_run, map_refusal};
+use crate::pages::Pages;
 use crate::ports::{Snapshot, SnapshotSource};
-use crate::query::{Budget, EXAMINE_MAX, pick, run, select_named};
+use crate::query::{Budget, EXAMINE_MAX, cursor_of, list_of, pick, run, select_named};
 use crate::queue::{EditQueue, Receipt, Submission};
 use crate::rate::{Bucket, Rate};
 use crate::resolve::{Resolved, resolve_tx};
@@ -448,21 +449,27 @@ fn sets_driven(
     })
 }
 
-/// The source's frames as one caller sees them, for the query pieces.
-struct Views<'a> {
+/// The source's frames, for the query pieces.
+struct Worlds<'a> {
     src: &'a dyn WorldSource,
-    me: Option<ObjectId>,
+    /// For a later page of a list: the world the list is being read from ([`crate::pages`]), if it's still kept. A page
+    /// is of that one only: a rollback may have put another in its frame's place.
+    list: Option<Option<Arc<WorldSnapshot>>>,
 }
 
-impl SnapshotSource for Views<'_> {
-    fn latest(&self) -> Arc<dyn Snapshot> {
-        Arc::new(WorldView::new(self.src.latest(), self.me))
+impl SnapshotSource for Worlds<'_> {
+    type World = Arc<WorldSnapshot>;
+    fn latest(&self) -> Arc<WorldSnapshot> {
+        self.src.latest()
     }
-    fn final_(&self) -> Arc<dyn Snapshot> {
-        Arc::new(WorldView::new(self.src.final_(), self.me))
+    fn final_(&self) -> Arc<WorldSnapshot> {
+        self.src.final_()
     }
-    fn at(&self, frame: Frame) -> Option<Arc<dyn Snapshot>> {
-        Some(Arc::new(WorldView::new(self.src.at(frame)?, self.me)))
+    fn at(&self, frame: Frame) -> Option<Arc<WorldSnapshot>> {
+        match &self.list {
+            Some(world) => world.clone(),
+            None => self.src.at(frame),
+        }
     }
 }
 
@@ -474,6 +481,8 @@ pub struct Api<S: WorldSource> {
     /// Each connection's table of versions seen, behind its own lock, so one connection's apply never waits on
     /// another's query.
     versions: Mutex<HashMap<ConnectionId, Arc<Mutex<VersionTable>>>>,
+    /// The worlds that lists are being read from.
+    pages: Pages,
     rates: Mutex<HashMap<String, Bucket>>,
     rate: Rate,
     /// The machine's build service (api.md 7.1); `None` answers `unavailable`.
@@ -528,6 +537,7 @@ impl<S: WorldSource + 'static> Api<S> {
             queue,
             log,
             versions: Mutex::new(HashMap::new()),
+            pages: Pages::default(),
             rates: Mutex::new(HashMap::new()),
             rate: Rate::TX_DEFAULT,
             builds: None,
@@ -632,17 +642,23 @@ impl<S: WorldSource + 'static> Api<S> {
         if let Some((arg, now)) = self.old_name(q.select.as_ref(), q.fields.iter().flatten()) {
             return Err(ApiError::arg(arg, now));
         }
-        let views = Views { src: &*self.src, me: self.src.head_of(c.member) };
-        let (snap, offset) = pick(&views, q.at, q.cursor.as_ref())?;
-        let (mut res, seen) = run(snap.as_ref(), q, offset)?;
+        let now = Instant::now();
+        let list = q.cursor.as_ref().and_then(list_of);
+        let (page, list) = (list.as_ref().map(|(page, _)| page), list.as_ref().map(|(_, list)| *list));
+        let worlds = Worlds { src: &*self.src, list: list.map(|l| self.pages.world(l, c.connection, now)) };
+        let (world, offset) = pick(&worlds, q.at, page.or(q.cursor.as_ref()))?;
+        let snap = WorldView::new(world.clone(), self.src.head_of(c.member));
+        let (mut res, seen) = run(&snap, q, offset)?;
+        if list.is_some() || res.more.is_some() {
+            let list = self.pages.keep(c.connection, list, &world, res.more.is_some(), now);
+            res.more = res.more.map(|more| cursor_of(&more, list));
+        }
         let not_running = self.src.session().scripts_not_running;
         if !not_running.is_empty() {
-            mark_not_running(snap.as_ref(), &not_running, &mut res.objects);
+            mark_not_running(&snap, &not_running, &mut res.objects);
         }
         let inputs = self.src.order_inputs();
-        if !inputs.drives.is_empty()
-            && let Some(world) = self.src.at(res.frame)
-        {
+        if !inputs.drives.is_empty() {
             let names = crate::names::Names::new(&world);
             mark_driven(&world, &names, &running_links(&world, &inputs), &mut res.objects);
         }
@@ -1140,7 +1156,7 @@ impl<S: WorldSource + 'static> Api<S> {
             Some(s) => {
                 let view = WorldView::new(latest.clone(), self.src.head_of(c.member));
                 let b = Budget::new(EXAMINE_MAX);
-                let ids = select_named(&view, s, &b);
+                let ids = select_named(&view, s, q.include_disabled, &b);
                 if b.over() {
                     return Err(ApiError::arg("where", "This selector examines too many objects; narrow it."));
                 }
@@ -1311,7 +1327,7 @@ impl<S: WorldSource + 'static> Api<S> {
             Some(s) => {
                 let view = WorldView::new(self.src.latest(), me);
                 let b = Budget::new(EXAMINE_MAX);
-                let ids = select_named(&view, s, &b);
+                let ids = select_named(&view, s, f.include_disabled, &b);
                 if b.over() {
                     return Err(ApiError::arg("where", "This selector examines too many objects; narrow it."));
                 }
@@ -2026,6 +2042,61 @@ mod tests {
         static NOT_RUNNING: std::cell::RefCell<Vec<NotRunning>> = Default::default();
     }
 
+    /// (api.md 5.2) A list goes on in the world it began in, though a rollback has put another in its frame's place: with
+    /// several players that happens within a few frames. Red with pages read from the source's frames: they end in
+    /// `snapshot_gone`, or go on in the other world.
+    #[test]
+    fn a_list_is_read_to_its_end_though_its_frame_was_corrected() {
+        let world = |names: &[&str]| {
+            let mut w = table_and_lamp(None);
+            for (n, name) in names.iter().enumerate() {
+                let (at, text) = (id(50 + n as u128), w.blobs().put(name.as_bytes()));
+                let v = pe_seams::Version { entry: EntryRef(Hash([50 + n as u8; 32])), op: 0 };
+                w.create(at, None, ALICE, v).unwrap();
+                w.insert(at, Transform::local([0.0, 1.0, 0.0])).unwrap();
+                w.insert(at, Name { text }).unwrap();
+            }
+            w
+        };
+        let shown = |names: &[&str], f: u64| {
+            let mut w = world(names);
+            w.set_frame(CoreFrame(f));
+            w.snapshot(CoreFrame(f))
+        };
+        let a = Api::new(
+            Src(Mutex::new(shown(&["Box 0", "Box 1", "Box 2"], 4))),
+            Arc::new(EditQueue::new(2, || {})),
+            Arc::new(ChangeLog::new()),
+        );
+        let c = caller(&[Scope::Read]);
+        let boxes = |cursor: Option<Cursor>| {
+            let select = Some(pe_seams::world_api::Selector::NameLike("box".into()));
+            a.query(&c, &Query { select, limit: Some(1), cursor, ..Default::default() })
+        };
+        let mut page = boxes(None).unwrap();
+        let mut read = vec![page.objects[0].name.clone()];
+        // The frame is corrected, then the world goes on.
+        for (names, f) in [(&["Box 0", "Crate"][..], 4), (&["Box 0"][..], 9)] {
+            a.src.publish(shown(names, f));
+            page = boxes(page.more).expect("the list goes on");
+            assert_eq!(page.frame, 4, "and says which frame it is of");
+            read.push(page.objects[0].name.clone());
+        }
+        assert_eq!((read.join(", "), page.more), ("Box 0, Box 1, Box 2".to_string(), None));
+
+        // One more list than a connection may read at once: the one it asked for longest ago is given up.
+        a.src.publish(shown(&["Box 0", "Box 1", "Box 2"], 12));
+        let lists: Vec<_> = (0..=crate::pages::LISTS).map(|_| boxes(None).unwrap().more).collect();
+        let gone = boxes(lists[0].clone()).unwrap_err();
+        assert_eq!((gone.code, gone.field.as_deref()), (ErrorCode::SnapshotGone, Some("cursor")));
+        assert_eq!(boxes(lists[1].clone()).unwrap().objects[0].name, "Box 1");
+        // Nobody goes on with another connection's list, nor takes it away by trying.
+        let other = Caller { connection: ConnectionId(c.connection.0 + 1), ..c.clone() };
+        let theirs = Query { cursor: lists[2].clone(), ..Default::default() };
+        assert_eq!(a.query(&other, &theirs).unwrap_err().code, ErrorCode::SnapshotGone);
+        assert_eq!(boxes(lists[2].clone()).unwrap().objects[0].name, "Box 1");
+    }
+
     #[test]
     fn an_agent_does_not_move_its_user_unless_the_user_allows_it() {
         // The Lamp is the caller's head and the Hand its hand; the Table, their avatar root, holds them and a Cup.
@@ -2327,6 +2398,104 @@ mod tests {
             w.insert(id(n), Name { text }).unwrap();
         }
         w
+    }
+
+    /// (api.md 5.2, "What is switched off"; the user, 2026-12-24) Lists and searches leave out what is off, objects, what is
+    /// under them, and components, unless `include_disabled` asks for them. What is named by its id or a plain path is
+    /// there as ever. Red with the lists of before the switch: the cup, its spoon and the light are in every one.
+    #[test]
+    fn what_is_switched_off_is_listed_only_on_request() {
+        use pe_seams::world_api::Selector as S;
+        use pe_world::components::{Active, Light, ids};
+        let mut w = table_and_lamp(None);
+        for (n, name, parent) in [(30u128, "Cup", 10u128), (31, "Spoon", 30)] {
+            let text = w.blobs().put(name.as_bytes());
+            let v = pe_seams::Version { entry: EntryRef(Hash([n as u8; 32])), op: 0 };
+            w.create(id(n), Some(id(parent)), ALICE, v).unwrap();
+            w.insert(id(n), Transform::local([0.0, 0.5, 0.0])).unwrap();
+            w.insert(id(n), Name { text }).unwrap();
+        }
+        w.insert(id(30), Active { on: 0, ..Active::default() }).unwrap();
+        w.insert(id(20), Light::default()).unwrap();
+        w.insert(id(20), Active::default().listing([ids::LIGHT]).unwrap()).unwrap();
+        w.set_frame(CoreFrame(4));
+        let queue = Arc::new(EditQueue::new(2, || {}));
+        let a = Api::new(Src(Mutex::new(w.snapshot(CoreFrame(4)))), queue, Arc::new(ChangeLog::new()));
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let r = |s: &str| pe_seams::world_api::ObjRef(s.into());
+        let names =
+            |v: &[pe_seams::world_api::ObjectView]| v.iter().map(|o| o.name.clone()).collect::<Vec<_>>().join(" ");
+        let near = pe_seams::world_api::Near { of: r("/Table"), within_m: 9.0 };
+        let cup = r(&pe_seams::world_api::ObjectId::from(id(30)).to_string());
+        for (select, on, all) in [
+            (None, "Table", "Table"),
+            (Some(S::ChildOf(r("/Table"))), "Lamp", "Lamp Cup"),
+            (Some(S::Under(r("/Table"))), "Lamp", "Lamp Cup Spoon"),
+            (Some(S::Path("/Table/*".into())), "Lamp", "Lamp Cup"),
+            (Some(S::Ids(vec![r("/Table/**")])), "Table Lamp", "Table Lamp Cup Spoon"),
+            (Some(S::Name("Cup".into())), "", "Cup"),
+            (Some(S::NameLike("spoon".into())), "", "Spoon"),
+            (Some(S::Has("Transform".into())), "Table Lamp", "Table Lamp Cup Spoon"),
+            (Some(S::Has("Light".into())), "", "Lamp"),
+            (Some(S::Near(near)), "Table Lamp", "Table Lamp Cup Spoon"),
+            (Some(S::ChildOf(cup.clone())), "", "Spoon"),
+            // Named directly.
+            (Some(S::Id(cup.clone())), "Cup", "Cup"),
+            (Some(S::Ids(vec![cup.clone(), r("/Table/Cup/Spoon")])), "Cup Spoon", "Cup Spoon"),
+            (Some(S::Path("/Table/Cup/Spoon".into())), "Spoon", "Spoon"),
+            (Some(S::All(vec![S::Has("Transform".into()), S::Id(cup.clone())])), "Cup", "Cup"),
+        ] {
+            for (include_disabled, expected) in [(false, on), (true, all)] {
+                let q = Query { select: select.clone(), include_disabled, ..Default::default() };
+                let found = a.query(&c, &q).unwrap().objects;
+                assert_eq!(names(&found), expected, "{select:?} {include_disabled}");
+                for o in &found {
+                    assert_eq!(o.off, ["Cup", "Spoon"].contains(&o.name.as_str()), "{}", o.name);
+                }
+                let counted = a.query(&c, &Query { count_only: true, ..q }).unwrap().count;
+                assert_eq!(counted, Some(found.len() as u64), "{select:?} {include_disabled}");
+            }
+        }
+        // An object's own lists: what is under it, and its components.
+        let of = |select: S, include_disabled, fields: Option<&str>| {
+            let fields = fields.map(|f| vec![f.to_string()]);
+            let q = Query { select: Some(select), include_disabled, fields, children: 1, ..Default::default() };
+            a.query(&c, &q).unwrap().objects.remove(0)
+        };
+        assert_eq!(names(&of(S::Id(r("/Table")), false, None).children), "Lamp");
+        assert_eq!(names(&of(S::Id(r("/Table")), true, None).children), "Lamp Cup");
+        let has_light = |o: &pe_seams::world_api::ObjectView| {
+            let light = "Light".to_string();
+            (o.types.contains(&light), o.components.contains_key(&light), o.off_components.contains(&light))
+        };
+        let lamp = || S::Id(r("/Table/Lamp"));
+        assert_eq!(has_light(&of(lamp(), false, None)), (false, false, true), "off_components always says so");
+        assert_eq!(has_light(&of(lamp(), true, None)), (true, false, true));
+        assert_eq!(has_light(&of(lamp(), false, Some("*"))), (false, false, true));
+        assert_eq!(has_light(&of(lamp(), true, Some("*"))), (false, true, true));
+        assert_eq!(has_light(&of(lamp(), false, Some("Light"))), (false, true, true), "named directly");
+        let types = |include_disabled| {
+            let q = Query { select: Some(lamp()), summary: true, include_disabled, ..Default::default() };
+            a.query(&c, &q).unwrap().summary.unwrap().types.contains_key("Light")
+        };
+        assert_eq!((types(false), types(true)), (false, true));
+        // A change: a `where` as a query's, and a direct name whatever is off.
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let renamed = |target: serde_json::Value| {
+            let mut op = json!({"op": "set", "field": "Name.text", "value": "Mug"});
+            op.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+            let o = a.apply(&c, tx(json!([op])), &dry).unwrap();
+            assert_eq!(o.refusal, None, "{target}");
+            o.count
+        };
+        assert_eq!(renamed(json!({"where": {"name": "Cup"}, "max": 5})), 0);
+        assert_eq!(renamed(json!({"where": {"name": "Cup"}, "max": 5, "include_disabled": true})), 1);
+        assert_eq!(renamed(json!({"id": cup})), 1);
+        // Whoever adds the light it didn't see listed hears that it is there.
+        let add = json!([{"op": "add", "id": "/Table/Lamp", "component": "Light", "fields": {"range": 3.0}}]);
+        let f = a.apply(&c, tx(add), &dry).unwrap().refusal.unwrap();
+        assert!(f.message.contains("already has a \"Light\" component, switched off"), "{}", f.message);
+        assert_eq!(f.details.unwrap()["objects"][0]["off"], json!(true));
     }
 
     /// A renderer that records each order and answers a fixed shot.
@@ -4681,6 +4850,9 @@ mod tests {
         );
         a.log.record(&[stepped(del, ALICE, 4, applied(vec![]))], None);
         a.log.record(&[stepped(mk, bob, 5, applied(vec![id(20)]))], None);
+        // A moving hand makes 60 inputs a second: none is a change.
+        let hand = stepped(EntryRef(Hash([13; 32])), bob, 6, applied(vec![]));
+        a.log.record(&[pe_seams::StepRecord { class: pe_seams::Class::Input, ..hand }], None);
         let h = a.history(&c, &Default::default()).unwrap();
         let order: Vec<_> = h.entries.iter().map(|e| e.change).collect();
         assert_eq!(order, vec![TxId::from(mk), TxId::from(del)], "newest first");

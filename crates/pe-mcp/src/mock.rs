@@ -40,6 +40,8 @@ fn obj(n: u8, name: &str, parent: Option<u8>, types: &[&str]) -> ObjectView {
         creator: MemberId([1; 32]),
         held_by: None,
         protected_by: None,
+        off: false,
+        off_components: vec![],
         types: types.iter().map(|s| s.to_string()).collect(),
         components: BTreeMap::new(),
         children: vec![],

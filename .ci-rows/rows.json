@@ -1,0 +1,24 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "b47de458181576e1919571365c231199f91fb533",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_joined_again_during_a_dropout_is_never_out_of_sync",
+    "--exact",
+    "--include-ignored",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

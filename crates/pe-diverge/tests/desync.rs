@@ -331,7 +331,7 @@ fn a_failed_self_check_takes_the_other_s_world_a_rung_2_cure() {
     m.tick(&pairs);
     m.d.self_test_done(true, m.now());
     assert_eq!(Me::takes(&m.d.actions()), vec![(vec![b], Some(Frame(240)))]);
-    m.d.world_taken(true, m.now());
+    m.d.world_taken(Some(b), m.now());
     // A take re-bases nothing in pe-diverge, but a pair that starts again (`Unknown`) keeps the episode.
     m.tick(&[pair(a, b, PairState::Unknown)]);
     assert_eq!(m.d.counters().episodes_ended, 0, "not ended by a pair starting again");
@@ -358,7 +358,7 @@ fn a_failed_take_stands() {
     m.rep.recheck_ends(false);
     m.tick(&pairs);
     m.d.self_test_done(true, m.now());
-    m.d.world_taken(false, m.now());
+    m.d.world_taken(None, m.now());
     assert_eq!(m.d.standing(), Some(&Standing::TakeFailed));
     assert_eq!(m.d.counters().takes_failed, 1);
 }
@@ -608,12 +608,12 @@ fn a_history_given_up_takes_the_other_s_world_with_two_players() {
     assert_eq!(Me::takes(&acts), vec![(vec![b], Some(Frame(240)))], "{acts:?}");
     assert_eq!((Me::self_tests(&acts), m.d.counters().self_checks_failed), (0, 1), "{acts:?}");
     // The take fails: it is tried again by itself, for the same reason.
-    m.d.world_taken(false, m.now());
+    m.d.world_taken(None, m.now());
     assert_eq!(m.d.standing(), Some(&Standing::TakeFailed));
     let again = (0..40 * 60).any(|_| !Me::takes(&m.tick(&pairs)).is_empty());
     assert!(again, "the failed take wasn't tried again");
     // The world goes in and the pair compares: a later desync is judged anew, by its own self-check.
-    m.d.world_taken(true, m.now());
+    m.d.world_taken(Some(b), m.now());
     m.tick(&[in_step(a, b, 900)]);
     assert!(m.d.standing().is_none() && !m.d.taking(), "the episode ended");
     m.tick(&pairs);
@@ -654,7 +654,7 @@ fn a_failed_automatic_take_is_retried_and_cures() {
     m.tick(&pairs);
     m.d.self_test_done(true, m.now());
     assert_eq!(Me::takes(&m.d.actions()).len(), 1);
-    m.d.world_taken(false, m.now());
+    m.d.world_taken(None, m.now());
     assert_eq!(m.d.standing(), Some(&Standing::TakeFailed));
     let failed_at = m.frame;
     let mut retried = None;
@@ -666,7 +666,7 @@ fn a_failed_automatic_take_is_retried_and_cures() {
     }
     let after = retried.expect("the take is retried");
     assert!((600..=660).contains(&after), "after t_settle plus a jitter: {after} frames");
-    m.d.world_taken(true, m.now());
+    m.d.world_taken(Some(b), m.now());
     m.tick(&[in_step(a, b, 900)]);
     let c = m.d.counters();
     assert_eq!((c.take_retries, c.takes, c.takes_failed, c.cured_by_rung[1]), (1, 2, 1, 1), "{c:?}");
@@ -836,7 +836,7 @@ fn a_member_taking_a_world_tells_a_joining_player_not_yet() {
     assert!(retry_after_us > 5_000_000, "{retry_after_us}");
     assert_eq!(m.asked(b, 300, 240), (false, vec![pe_diverge::ImageRefusal::NotHeld]), "b would swap worlds with me");
     assert_eq!(m.waits, vec![], "b isn't joining");
-    m.d.world_taken(false, m.now());
+    m.d.world_taken(None, m.now());
     assert!(!m.d.taking() && m.asked(c, 300, 240).0, "nobody gave one: the driver answers for mine");
 }
 
@@ -886,7 +886,7 @@ fn both_pressing_at_once_is_reported_apart_and_a_retry_can_be_pressed() {
     assert_eq!(m.d.refused_while_taking(), vec![b]);
     assert!(m.d.takers().is_empty(), "b isn't taking anything");
     assert_eq!(m.d.took_from(), vec![b]);
-    m.d.world_taken(false, m.now());
+    m.d.world_taken(None, m.now());
     assert_eq!(m.d.standing(), Some(&Standing::TakeFailed));
     assert_eq!(m.d.refused_while_taking(), vec![b], "kept until the episode decides again");
     assert!(m.d.take_world(b, m.now()), "a retry can be pressed");
@@ -908,7 +908,7 @@ fn a_take_that_went_in_amid_a_three_way_split_decides_again_not_failed() {
     m.d.self_test_done(false, m.now());
     assert_eq!(m.d.standing(), Some(&Standing::Choice));
     assert!(m.d.take_world(a, m.now()));
-    m.d.world_taken(true, m.now());
+    m.d.world_taken(Some(a), m.now());
     let after = [in_step(me, a, 900), desynced(me, b), desynced(a, b)];
     for _ in 0..700 {
         m.tick(&after);
@@ -948,6 +948,30 @@ fn a_late_action_this_machine_couldn_t_apply_takes_a_world_and_serves_none() {
     assert_eq!(m.sent(), vec![pe_diverge::ImageRefusal::NotHeld]);
     assert_eq!(m.d.refused_while_taking(), vec![a], "the driver's NotHeld counts as one at the ask");
     assert_eq!(m.d.counters().images_offered, 0);
+}
+
+/// Two members lost the same late action, and their worlds differ from each other too. The third, who did it, is whole, but
+/// its pairs with them only read catching up. Each asks the other first, who has no world to give, and then the third.
+/// Whoever is only joining isn't asked. Red with only the desynced asked: the two asked each other for good (v0.3.0's full
+/// run, on a loaded machine).
+#[test]
+fn two_that_lack_the_same_action_ask_whoever_is_whole() {
+    let (a, b, c, d) = (key(0), key(1), key(2), key(3));
+    let mut rep = Rep::keeping();
+    rep.status.unapplied_from = Some(Frame(200));
+    let mut m = Me::new(b, &[a, b, c, d], rep);
+    m.d.set_joining([d].into());
+    let behind = |k| pair(b, k, PairState::CatchingUp { last_in_step: Some(Frame(120)) });
+    let pairs = [desynced(a, b), behind(c), behind(d)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    let acts = m.tick(&pairs);
+    assert_eq!(Me::takes(&acts), vec![(vec![a, c], Some(Frame(240)))], "{acts:?}");
+    // It names both while it asks, and then whose world it got.
+    assert_eq!(m.d.took_from(), vec![a, c]);
+    m.d.world_taken(Some(c), m.now());
+    assert_eq!(m.d.took_from(), vec![c]);
 }
 
 /// (S1, @fable-reviewer's no-keeper case, ruled by @coordinator-opus; @engine-architect's shape) Entries a machine

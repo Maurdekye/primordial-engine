@@ -1692,7 +1692,9 @@ World
     search's grid at each search. The roots, the places, the ways to a deleted object and to an object's per-player rows,
     and the spheres in the grid are compared with what the rows say. A wrong one is put right and counts as a fault
     (`ResimRouting::kept_wrong`). The same call makes the grid whole in a game's first frame, so that no
-    later frame and no grab goes over a whole world at rest.
+    later frame and no grab goes over a whole world at rest. And twice a second, if something moved, it has a thread bring a
+    second grid to the state of that moment, so that a grab after much building looks only at what moved since. Nothing waits
+    for that thread, and the grab compares the grid with its own state as ever.
 - A **root** is a snapshot plus its root hash (6.2). S2's `save` returns one; `restore` puts it back.
 
 ### 5.3 Determinism

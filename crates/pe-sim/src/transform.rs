@@ -461,13 +461,8 @@ impl SimStore {
         Ok(())
     }
 
-    /// Writes the `Transform`s of many roots in one pass: of each of `ids` (rising, none twice) that is a root with a
-    /// `Transform`, `place` gets its place in `ids` and its row, and gives the new one, or `None` to leave it. As
-    /// [`SimStore::insert`] for each, but nothing is noted as read: for trusted code that writes many (the physics
-    /// write-back). Returns, as places in `ids`, those that aren't roots or don't exist, with nothing done for them, and
-    /// those not written: no `Transform`, `None` given, or a value outside the limits.
-    ///
-    /// A row written here needs no maintenance pass, so [`SimStore::maintain_transforms`] doesn't look at it again.
+    /// [`SimStore::place_many`] for those of `ids` (rising, none twice) that are roots. Returns, as places in `ids`, those that
+    /// aren't roots or don't exist, with nothing done for them, and those not written.
     pub fn place_roots(
         &mut self,
         ids: &[ObjectId],
@@ -476,31 +471,51 @@ impl SimStore {
         let mut roots = self.roots.iter();
         let (here, others): (Vec<usize>, Vec<usize>) = (0..ids.len()).partition(|&k| roots.seek(ids[k]).is_some());
         let at: Vec<ObjectId> = here.iter().map(|&k| ids[k]).collect();
+        let not = self.place_many(&at, |_| false, |n, row| place(here[n], row));
+        (others, not.into_iter().map(|n| here[n]).collect())
+    }
+
+    /// Writes many `Transform`s in one pass: for each of `ids` (rising, none twice) that has one, `place` gets its place in
+    /// `ids` and its row, and gives the new one, or `None` to leave it. `has_frame` says of each whether it has a frame, by
+    /// its place. As [`SimStore::insert`] for each, but nothing is noted as read: for trusted code that writes many (the
+    /// physics write-back). Returns, as places in `ids`, those not written: no such object or `Transform`, `None` given, or a
+    /// value outside the limits.
+    ///
+    /// A row written here needs no maintenance pass, so [`SimStore::maintain_transforms`] doesn't look at it again.
+    pub fn place_many(
+        &mut self,
+        ids: &[ObjectId],
+        has_frame: impl Fn(usize) -> bool,
+        mut place: impl FnMut(usize, &Transform) -> Option<Transform>,
+    ) -> Vec<usize> {
+        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]), "rising, none twice");
+        debug_assert!(self.unrecorded(|| (0..ids.len()).all(|k| self.frame_of(ids[k]).is_some() == has_frame(k))));
         // What a pass would look at so far. Then it holds no copy of the rows, which a write would have to spare.
         self.owe_maintenance();
         let seen = self.maintenance.seen.take();
-        let (mut written, mut again) = (vec![false; at.len()], Vec::new());
-        if let Some(col) = self.columns.get_mut(&ComponentId::TRANSFORM).filter(|_| !at.is_empty()) {
+        let (mut written, mut again) = (vec![false; ids.len()], Vec::new());
+        if let Some(col) = self.columns.get_mut(&ComponentId::TRANSFORM).filter(|_| !ids.is_empty()) {
             let nodes = seen.map(|(nodes, places)| {
                 drop(places);
                 nodes
             });
-            col.rows_mut(&at, |n, row| {
+            col.rows_mut(ids, |k, row| {
                 let row = bytemuck::from_bytes_mut::<Transform>(row);
-                let Some(t) = place(here[n], row).filter(|t| t.validate(false).is_ok()) else { return };
-                if maintained(&t, false) != t {
-                    again.push(at[n]);
+                let framed = has_frame(k);
+                let Some(t) = place(k, row).filter(|t| t.validate(framed).is_ok()) else { return };
+                if maintained(&t, framed) != t {
+                    again.push(ids[k]);
                 }
-                (*row, written[n]) = (t, true);
+                (*row, written[k]) = (t, true);
             });
             self.maintenance.seen = nodes.map(|nodes| (nodes, col.rows.clone()));
         } else {
             self.maintenance.seen = seen;
         }
         self.maintenance.owed.extend(again);
-        let done: Vec<ObjectId> = at.iter().zip(&written).filter(|(_, w)| **w).map(|(id, _)| *id).collect();
+        let done: Vec<ObjectId> = ids.iter().zip(&written).filter(|(_, w)| **w).map(|(id, _)| *id).collect();
         self.touch_rising(&done);
-        (others, here.into_iter().zip(written).filter(|(_, w)| !w).map(|(k, _)| k).collect())
+        (0..ids.len()).filter(|&k| !written[k]).collect()
     }
 
     /// Removes a `Transform` (a data edit: objects below keep their local values in the frame above).
