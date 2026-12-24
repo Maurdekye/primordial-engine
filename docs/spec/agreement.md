@@ -1,27 +1,33 @@
 # Agreement: pe-log and pe-agree (WS-agree)
 
 Draft v0, 2026-11-11, @world-chunks. Implements seam S3 (`pe_seams::agree`) and the chains of S1
-(`pe_seams::entry`). The cut rules follow the checked model in `models/cuts` (model v0, branch model/cuts-v0, in
-review); a rule here that the model checks names its property or control. Every time limit is a duration in seconds,
-never a count of frames (user ruling).
+(`pe_seams::entry`). Every time limit is a duration in seconds, never a count of frames (user ruling).
+
+**There is no vote any more** (M2 F6, 2026-12). Entries count at their stamps, membership is folded by stamp, and frame
+signatures show where two members' worlds part (divergence.md 3). Who is a member is a pure fold of the `Admit`, `Leave`,
+`Remove` and `Return` entries by stamp (`pe_seams::membership`). What this file says of cuts, votes, views, proposals,
+certificates, timeouts, finality and epochs describes v0.1.4 and is kept as its record: most of section 3, section 7, and
+what sections 4, 5 and 8 say of them. Section 3 begins with what of it is still in force. The cut rules followed the
+checked model in `models/cuts` (model v0); a rule there that the model checks names its property or control.
 
 **No entry is late** (S3 v1.20, v0.1.3 part 2; section 5, "No entry is late"). Since then pe-agree voids nothing as
 `Late` and never refuses `TooLate`: an entry is applied at its stamp however late it arrives. Text below that says an
 entry is or was void as late describes pe-agree before v1.20 (the rules it motivated, and their measurements).
 
-Decided (coordinator, @fable-reviewer concurring): the two-chain rule with a lock (chained HotStuff /
+Decided for the vote (v0.1.4; coordinator, @fable-reviewer concurring): the two-chain rule with a lock (chained HotStuff /
 Jolteon), as modelled. Stay on the published rules: any departure from Jolteon gets its own control in the model, and
 @design-reviewer's review of the model finishes before pe-agree builds on it.
 
 ## 1. What each crate owns
 
 - **pe-log:** the authors' chains. Storing entries, checking them (shape, line, signature), linking them in chain
-  order, fork proofs, cut segments and the verdicts at a cut (`judge`).
-- **pe-agree's node** owns the rest of the entry side: the per-author rate budget, pending entries, the final log in
-  agreed order and its retention window (`kept_from`), and each chain's highest final stamp for back-stamp verdicts.
-- **pe-agree:** cuts. Proposals, votes over the voter's root, certificates, timeouts, finality, verdicts at cuts,
-  dissemination (direct sends and fetch by name), holds on votes, and `EntrySource` for the replica. It decodes only
-  `Class::Protocol` payloads.
+  order and finding forks. (Its cut segments and `judge`, the verdicts at a cut, served the vote.)
+- **pe-agree's node** owns the rest of the entry side: the per-author rate budget, waiting entries, what is linked and
+  served in agreed order and how long it stays in memory (`kept_from`) and on disk, and each chain's highest stamp for
+  back-stamp verdicts.
+- **pe-agree also** has the settled frame (h), membership by stamp, frame signatures and the pairs'
+  states (divergence.md 3), dissemination (direct sends, fetch by name and by range, section 4), and `EntrySource` for the
+  replica. It decodes only `Class::Protocol` payloads.
 - Both are sans-IO: time comes in through `tick(now, clock)`, messages through `receive`, keys and the seed through
   the configuration. No wall clock, no unseeded randomness, no iteration order that reaches an output. Neither ever
   panics on peer input: bad bytes are `Err(Fault)` and an event.
@@ -156,9 +162,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     other present member holds: it can still be read, and the chain holds together, so the log has to reach back to the
     base wherever part of that work has left memory. If not, nobody can fill the gap in its chain, and it has to come back
     as a new member.
-    *Known limit:* an author that signs two branches, of which this member held the losing one when it re-based forward
-    onto a world with the other, and which then goes back below the fork. Its own branch is still in its memory and on
-    its disk there, and it links that one again.
+    *A fork's other branch* (`Node::leave_branches`). An author signed two branches, this member linked one, and it
+    re-bases onto a world with the other: its own entry at the base head's place isn't that head. It goes over to the
+    base's branch for good: what it linked of the chain leaves memory, what the log on disk has of it so far no longer
+    counts (`LogKeep::left` keeps the place in the log), and the chain counts as holed there. So a later re-base below the
+    fork links neither, but asks the others for the chain from there. The part before the fork goes with it, since
+    nothing here says where the two part. Never for this member's own chains, whose heads it still signs on.
+    *Known limit:* a branch that ends below the base's head shows no difference there, and stays. It takes an author who
+    signs two branches and goes on with one of them alone.
     (Rows in `node_tests/own_chain.rs`.)
   - **A re-base in place** (M3 A8, 1c-4; S3 v1.34; `Node::rebase_in_place`). Where every chain held here goes through the
     base's head on it, and is whole from there on, nothing that is linked changes: all of it stays linked, served and in
@@ -581,9 +592,31 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   member, the membership rules), kept as long as the entry's frame is kept; `None` for an entry no final cut voided,
   and never `Late` (S2 v1.15).
 
-## 3. Cuts (pe-agree)
+## 3. Cuts (pe-agree): the v0.1.4 record, and what of it is still in force
 
-- **Quorum.** `t = floor((n-1)/3)`, `q = floor((n+t)/2) + 1` (`pe_seams::agree::quorum`). Safety against one
+**The vote went with M2 F6.** This section describes it as it was in v0.1.4, in the present tense of then: quorum, views,
+proposals, voting, the lock, certificates, timeouts, two-chain finality, verdicts at a cut, and everything a leader or a
+voter does. What took its place: frame signatures (divergence.md 3), the settled frame, and membership by stamp. Apart from
+the rules below, nothing in the code follows this section any more, and nothing new may be built on it.
+
+**Still in force,** each marked *(in force)* below:
+
+| Rule | What it does now |
+|---|---|
+| The quorum's formula, `q` (`pe_seams::agree::quorum`) | How many must attest a script's new version before it runs (logic.md 6.2a). In `Node::backlog`, how many others have to name an own entry before it no longer counts as backlog, which paces hand entries. Nothing else is decided by `q` |
+| The frame tolerance (`frame_tolerance_s`) | How far past the present a frame named in an announcement or in `Progress` counts |
+| How far ahead an entry may be stamped (`stamp_ahead_s`, section 2) | `submit` refuses an own one past it, and another's takes effect only once the present comes near |
+| The grid (`cut_interval_s`, `NodeConfig::cut_every`) | Where the replica takes roots and keeps states, and what the signature interval is rounded to |
+| How late each author's entries arrive (`Lateness`, `cut_lag_frames`) | Reports to the author, in `Progress`, for stamping ahead; how long a silent link's gap may last before others are asked. No cut lags any more. The cap (`cut_lag_cap_s`) also says how far past the present a claimed head counts |
+| The outage mark and the outage allowance (`outage_silence_s`) | What of an author's backlog is taken in at once after a silence, and kept out of the lateness samples (sections 2 and 5) |
+| Implausible chains, and the flag for `halving_keep_s` after the last one | Shown to admins only (`Agreement::implausible_now`). Nobody is waited for or skipped because of it |
+| The order within a frame | As it was |
+| `Progress`, once a cadence | The stepped frame, the sender's receipts of each chain (`Leave`, the disk log and `not_heard` read them), and the lateness reports |
+| The settings record and `consensus_hash` | As it was. Fields only the vote read stay in the record, so its format holds |
+
+The per-author rate budget is in section 2, and what counts as a fault in sections 2 and 5.
+
+- **Quorum.** *(the formula: in force)* `t = floor((n-1)/3)`, `q = floor((n+t)/2) + 1` (`pe_seams::agree::quorum`). Safety against one
   Byzantine member needs n >= 4 (model: bound-n3-byz); at n = 3 the rules tolerate crashes and author faults.
   - At n <= 3, t = 0, so a single member's timeout for a later view moves the others on (the catch-up rule,
     section 4). That's right for M1: n = 3 tolerates crashes and author faults only, and a crashed member sends
@@ -654,7 +687,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   cadence that is a duration in the world's settings. A cut includes, for each author, its chain up to the head it
   names, all stamped below its frame; it extends its parent's heads. An entry a cut covers that is stamped below the
   parent's frame takes effect at its stamp (S3 v1.20; it was void as late before).
-- **The cut grid** (@engine-architect). Every cut's frame is a multiple of the world's cut interval
+- **The cut grid** (@engine-architect). *(in force)* Every cut's frame is a multiple of the world's cut interval
   (`cut_interval_s`, 0.1 s) in frames at the world's rate (`NodeConfig::cut_every`: 6 frames at 60 Hz, 9 at 90, 12 at
   120; at least 1), counted from frame 0. The leader names the latest grid frame at or below its present less the lag,
   and proposes only when that is above the parent's; a voter refuses a cut off the grid (`Reject::OffGrid`), and its
@@ -735,7 +768,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       lag from a quorum of authors would close that; it is a design item after v0.1.3. With cuts no longer stalling,
       the parent moves on sooner, so a slow chain falls "far below the parent" (the backlog cap's short wait,
       section 3) sooner too, as that rule intends.
-  - **The measured delay comes from the receivers** (@engine-architect's plan, option (a) of
+  - **The measured delay comes from the receivers** *(in force)* (@engine-architect's plan, option (a) of
     @item:primordial-engine/pe-app-stamps-a-slow-member-s-entries-ahead-by-i). The author can't see a one-way delay:
     its round trips halve an asymmetric one, and the clock offset folds the rest in. Each member keeps the lag's
     samples per chain as well (the last 128 of each other member's chain, with each entry's seq), signed: negative
@@ -755,8 +788,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     epoch) on its current chain, and S3's `own_lateness()` (S3 v1.8) returns them raw. The driver knows the lead it stamped each seq with and corrects each report by it; at n = 2 it
     takes the one report, and at n >= 4 a quorum-rank figure, not the largest, so one faulty member can't push the
     lead up alone. A report is a hint from an authenticated link: a wrong one moves only the author's own lead, which
-    the driver clamps (a world setting of a few seconds). The samples leave out what the lag leaves out: fetched and
-    hinted arrivals, a backlog a vote or timeout claimed first, and an outage's backlog: after silence from a peer
+    the driver clamps (a world setting of a few seconds). The samples leave out what the lag leaves out: fetched
+    arrivals, a backlog a vote or timeout claimed first, and an outage's backlog: after silence from a peer
     longer than 0.3 s (a local setting, `outage_silence_s`; coordinator), its entries stamped below the frame of the first arrival after it (the outage
     mark) waited out the outage, however they come, since a transport that queues through a dark path flushes them
     before any fresh claim (@design-reviewer: unmarked, the first report after a 10 s blackout read 22 s
@@ -784,7 +817,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   - *Residual:* a faulty leader can name its present (or a frame just behind it) and void entries in flight. That is
     visible as voids per leader.
   - *Residual:* a member with no hand stream (an agent) can stamp up to the lag in the past and win same-frame races.
-  - *Residual (the outage mark's threshold, 0.3 s; @engine-architect; coordinator):* 0.3 s is three cut intervals with nothing at all from the peer on any lane, which a single lost
+  - *Residual (the outage mark's threshold, 0.3 s; @engine-architect; coordinator):* *(in force)* 0.3 s is three cut intervals with nothing at all from the peer on any lane, which a single lost
     datagram doesn't cause, since the other lanes keep arriving. Measured at 1 s [V, pe-app, two machines on loopback,
     one run each]: a 0.3 s blackout left leads of 20 and 23 frames, a 0.7 s one 49 and 1, held for the 3 s window and
     then drained. Measured in pe-agree's sim [V, n = 2, 60 Hz, 30 s, 4 seeds, stalls held and flushed,
@@ -1092,7 +1125,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       stamps since its held head). The halving count is per author, applied to all its chains: an honest member that
       restarted, whose old chain can never fill, has its new chain's waits halved until the old halving lapses. That is
       the trade-off `halving_keep_s` tunes (@chunks-reviewer).
-    - *Implausible chains.* Two entries of one chain whose seq gap exceeds the budget for their stamp gap (a gap below
+    - *Implausible chains.* *(in force)* Two entries of one chain whose seq gap exceeds the budget for their stamp gap (a gap below
       0 counts as 0) are implausible. The rule reads signed data only, so every member that holds the pair reaches the
       same verdict, given the same budget inputs (consensus-hashed, so session constants) and the same world rate.
       It is checked once per entry, when it is first stored, against the nearest held entries of its chain below and
@@ -1124,7 +1157,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       (S3 v1.18; retryable a frame or so on; pe-api answers `not_ready`). So an agent's burst of edits in one frame,
       or edits re-sent after an outage, are refused and retried, never signed into an implausible chain (trap 3).
       The doubled burst also covers a pair signed at one `SimRate` and judged at another, up to about twice the rate.
-    - *Requirement on stamping ahead* (trap 4; pe-app's lead, `stamp.rs`, and its unbuilt successor): the lead
+    - *Requirement on stamping ahead* *(in force)* (trap 4; pe-app's lead, `stamp.rs`, and its unbuilt successor): the lead
       shrinks no faster than the budget's slack, so the entries of frames whose stamps the clamp holds still fit the
       bucket. Faster, `submit` refuses hand entries with `OverRate` (counted as refused, never a fault).
   - **Which side does the work** (measured, sim): at n = 2 (seeds 61-64) the cap alone voids nothing and the voter
@@ -1147,7 +1180,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   steps behind the present can root, and so vote, a cut only once it has stepped to the cut's frame. At n = 2 a leader
   naming cuts near the present then got no votes from a member stepping 8 s or more behind, and finality stopped (the
   M1 recording, 2026-11-20).
-  - **`Progress`.** Once a cadence, each member sends every other member of its epoch `Wire::Progress`: its stepped
+  - **`Progress`.** *(in force)* Once a cadence, each member sends every other member of its epoch `Wire::Progress`: its stepped
     frame and its linked chain heads beyond its final cut. It is unsigned; the link authenticates the sender, and a
     member that misreports can only slow cuts it could already stall by not voting. The stepped frame comes from the
     driver through S3's `Agreement::stepped(frame)` each tick (pe-app's Sim passes its replica's next frame); a driver
@@ -1214,11 +1247,11 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   differ only in whether they hold that cut's entries yet (`EntrySource::final_cut` lags `CutFinal` while fetching),
   so pe-diverge picks its reference only once `final_cut()` names the cut of the newest `CutFinal` it has seen.
   (`final_cut` went in F6's cut retirement, 2026-12-17; the split and its pick went with the vote in F6.)
-- **The order within a frame** (D37, coordinator, choice (a)): stamp, then the tie rank
+- **The order within a frame** (D37, coordinator, choice (a)): *(in force)* stamp, then the tie rank
   `H(line id, frame, author key)`, then author, chain and seq. *Residual:* keys are chosen before joining and the
   origin line's id is public, so a member can grind a key: about N frames of advantage against one chosen victim
   costs about 2^N keys, and the rank is predictable anyway. Not seeded from admission (choice (b) not built).
-- **Settings** (with @engine-architect): pe-agree owns its settings record's format and version (the
+- **Settings** (with @engine-architect): *(in force)* pe-agree owns its settings record's format and version (the
   cadence, the cut interval, the lag's floor, cap and margin, the frame tolerance, the timeouts' floor and ceiling,
   the rate budget's fields, the retention caps); `NodeConfig::consensus_hash` covers the ones every member must
   share (v3: the cadence and timeouts, the frame tolerance, the rate budget's fields, `defer_bytes` and the cut
@@ -1837,6 +1870,8 @@ that fails under it. (M2 F6) The vote's defects went with the vote: `VoteWithout
 
 ## 7. Where pe-agree differs from the model
 
+**The v0.1.4 record too** (section 3): the model is of the vote, which went with M2 F6.
+
 - Votes go to every member as signed messages on the Protocol lane, so each member forms certificates itself (n is
   small; this is n^2 votes per view). Riding them in acks is a later wire saving.
 - **The leader from the proposal's own chain, with a bounded history.** As the model does (committed_in), a
@@ -1875,6 +1910,19 @@ that fails under it. (M2 F6) The vote's defects went with the vote: `VoteWithout
   `models/cuts/README.md`.
 
 ## 8. Membership change: epochs (model v1)
+
+**Epochs went with the vote** (M2 F6). A membership entry takes effect at its own stamp, and a member's table is the fold
+of those entries (`pe_seams::membership`). What this section says of epochs, the reconfiguring cut E, suffix cuts, quorums
+and epoch certificates is the v0.1.4 record.
+
+**Still in force:**
+
+| Rule | What it does now |
+|---|---|
+| A `Leave` is its author's last entry | `submit` refuses anything after it (`SubmitError::AfterLeave`). It names the ends of the chains its author closed (`leave_ends`), and is linked only once those are here |
+| Whoever is no member acts on nothing | An entry counts only if its author is a member at its place in the frame's order (`Membership::is_member_at_place`). What was signed before the membership's opening (the last `Admit` or `Return`) belongs to an earlier one |
+| Only an admin lets in or takes out | An `Admit`, a kick, a `Return` or another's departure by somebody else is a forged claim, and takes its author out |
+| When the leaver may quit (`leave_settled`) | Once every other member's `Progress` names the `Leave`, or after 5 s (app.md 4) |
 
 Ruled by the coordinator (epochs, as DiemBFT v4 reconfigures), with @design-reviewer's gaps and wording. Built in pe-agree for `Leave`, `Admit`, an admin's `Remove` and the
 automatic removal of a silent member (below); `Rechain` is not built yet.
