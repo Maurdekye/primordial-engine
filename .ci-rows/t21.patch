@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index cad63c87bbd710ca22713df7dddde4dc9e8ec9d0..5eebd3303f3055875d572f94277624e125f19f10 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1196,7 +1196,7 @@ impl Inviter {
+             if by.is_some_and(admitter_alive) {
+                 return true;
+             }
+-            let from = [heard(*key), deaf].into_iter().flatten().fold(*held, HostTime::max);
++            let from = [heard(*key), deaf.filter(|_| false)].into_iter().flatten().fold(*held, HostTime::max);
+             let waited = u64::try_from(now.0.saturating_sub(from.0)).unwrap_or(0) >= wait;
+             if waited && present.0 >= at.0.saturating_add(wait_frames) && !joins.contains_key(key) {
+                 due.push((*key, *back));

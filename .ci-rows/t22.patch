@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index cad63c87bbd710ca22713df7dddde4dc9e8ec9d0..beda4d3dead7148943704b6f66eacfc3924a7973 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1173,7 +1173,7 @@ impl Inviter {
+         let wait_frames = (u128::from(wait) * u128::from(rate_hz)).div_ceil(1_000_000_000) as u64;
+         let mut others = members.iter().filter(|m| **m != self.me);
+         let just = |h: HostTime| u128::try_from(now.0.saturating_sub(h.0)).unwrap_or(0) < BACKUP_MARGIN.as_nanos();
+-        if others.clone().count() > 1 && !others.any(|m| heard(*m).is_some_and(just)) {
++        if others.clone().count() > 1 || !others.any(|m| heard(*m).is_some_and(just)) {
+             self.deaf = Some(now);
+         }
+         let (joins, deaf) = (&self.joins, self.deaf);

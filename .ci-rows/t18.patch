@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 8352b64a4599b6efed8d7fe28ab95ee883c6943b..6fcb4b89b43cf4544b8f5391dad6f7064f519620 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -4015,7 +4015,7 @@ impl Sim {
+     /// frame: a member asked serves one, and is asked again for the same bounds, so a bound just past `at_least` with no
+     /// grid frame between the two would be answered "not yet" until the ask is given up.
+     fn merged_bound(&self, at_least: Option<Frame>) -> Option<Frame> {
+-        let settled = self.agree.horizon_but_held(&self.taken_out())?;
++        let settled = self.agree.horizon_but_held(&Default::default())?;
+         let bound = settled.0.saturating_sub(u64::from(self.clock.rate_hz())).min(self.replica.frame().0);
+         grid_bound(Frame(bound), self.cut_every, at_least)
+     }

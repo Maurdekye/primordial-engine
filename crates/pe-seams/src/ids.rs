@@ -9,7 +9,7 @@
 
 pub use pe_core::Frame;
 pub use pe_core::commit::{Hash, Hasher};
-pub use pe_core::coords::{Offset, OutOfRange, Pos};
+pub use pe_core::coords::{CellKey, Offset, OutOfRange, Pos};
 pub use pe_core::ids::{ChainId, EntryRef, LineId, MemberKey, ORIGIN_ENTRY, ObjectId};
 
 #[cfg(test)]

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index e8c43d4a67530337207ee4e7acd3b53eca5f337f..1aacb335f4efd1cbcf5a33b6f7e50683592026e3 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -1606,7 +1606,7 @@ impl Endpoint {
+             me.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: msg })
+         };
+         for (done, s) in (0u32..).zip(scripts) {
+-            if built.contains(&(s.v, s.module)) {
++            if false && built.contains(&(s.v, s.module)) {
+                 continue;
+             }
+             say(self, done)?;

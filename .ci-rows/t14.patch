@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 7be6ba5003f07a7bab41c313de4b30da18482ae1..8e64a2ccdcdbe5d9c029c0dac8e0c75035017367 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2163,7 +2163,7 @@ fn manage(
+             Want::JoinAddress(target, pinned) => {
+                 let mine = current.as_ref().and_then(|r| r.me);
+                 // A redial that ends here still showed the join: without a step cleared, the menu stayed at "joining".
+-                let ended = |why| set_view(view, |v| (v.failure, v.step) = (Some(why), None));
++                let ended = |why| set_view(view, |v| v.failure = Some(why));
+                 match resolve_target(&target, pinned, mine) {
+                     // Before anything stops: a domain this machine is in already isn't joined again (it would stop
+                     // the present one, and the inviter then refuses a member it has).

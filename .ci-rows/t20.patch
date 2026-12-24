@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index f14a88939c2d95eb6f19931095afe4cd73c154e1..0636696cb66e2a38a0a94f559cea860bb5de46f2 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -2881,7 +2881,7 @@ impl Node {
+         let mut reads = self.served_reads;
+         while let Some((key, at)) = self.served_unsure.pop_first() {
+             match self.served_end(&key, at, &mut reads) {
+-                Served::Through(seq) => self.log.set_served_floor(&key, seq),
++                Served::Through(_seq) => {}
+                 // All of it goes on counting.
+                 Served::Unknown => {}
+                 Served::GoOnAt(f) => {

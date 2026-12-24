@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 7be6ba5003f07a7bab41c313de4b30da18482ae1..015c1aea685cc5c658867bc6f76a05da91e86044 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2398,7 +2398,7 @@ fn manage(
+         // The present domain changes otherwise: an Enter under way is called off, and its domain stays connected. A travel goes on
+         // from this machine's own session, if the domain it was leaving anyway is lost.
+         let own = match lost {
+-            true => lost_here(kept, view, &mut entering),
++            true => call_off(kept, view, &mut entering),
+             false => call_off(kept, view, &mut entering),
+         };
+         let_go(own, &mut joins, &mut away, &mut leaves);

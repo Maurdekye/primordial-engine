@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index f14a88939c2d95eb6f19931095afe4cd73c154e1..ea4f0627b5282f0e306d6e30cf4ce14f2edb0420 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -5360,7 +5360,7 @@ impl Node {
+             // Nor does a world lack one that is void, stamped below its chain's highest.
+             let void = self.path_high.get(&key).and_then(|m| m.get(&e.entry.seq));
+             let served = self.is_served(e) && void.is_none_or(|(_, high)| *high <= e.entry.stamp);
+-            if !self.log.prune_as(&key, &id, served) {
++            if !self.log.prune_as(&key, &id, served || true) {
+                 continue;
+             }
+             if served {

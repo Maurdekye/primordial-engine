@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 7be6ba5003f07a7bab41c313de4b30da18482ae1..539d922896fdc546dd3c647bb75e2994cc6f8987 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2191,7 +2191,7 @@ fn manage(
+                     && away.iter().any(|(n, _)| *n == from) =>
+             {
+                 came_from.retain(|c| c.to != id);
+-                let own = lost_here(kept, view, &mut entering);
++                let own = call_off(kept, view, &mut entering);
+                 let_go(own, &mut joins, &mut away, &mut leaves);
+                 let i = away.iter().position(|(n, _)| *n == from).expect("the one it came from is nobody's own");
+                 let (from, mut back) = away.remove(i);

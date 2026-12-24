@@ -49,6 +49,10 @@ fn each_chain_below_the_base_is_told_of() {
     assert_eq!(told, vec![(Frame(100), one, x.chain()), (Frame(150), one, y.chain())]);
 }
 
+fn none() -> std::collections::BTreeSet<MemberKey> {
+    Default::default()
+}
+
 /// Member 1's chain X has a hole; its chain Y is whole. While X is held, nobody is asked for the hole, and the settled frame
 /// with X left out is where Y reaches, though h itself waits at the hole. Let go, X is asked for.
 #[test]
@@ -76,10 +80,10 @@ fn a_held_chain_is_not_asked_for_and_does_not_limit_the_bound() {
     assert_eq!(asks(&mut node, 17_020, 20_000), 0, "asked for a held chain");
     assert_eq!(node.linked_seq(&ChainKey { author: one, chain: xs[0].entry.chain }), 1, "the hole is still there");
     assert_eq!(EntrySource::horizon(&node), Some(Frame(260)), "h waits at the hole");
-    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(900)));
+    assert_eq!(Agreement::horizon_but_held(&node, &none()), Some(Frame(900)));
     Agreement::hold_fetch(&mut node, Default::default());
     assert!(asks(&mut node, 20_000, 23_000) > 0, "nobody was asked once it was let go");
-    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(260)));
+    assert_eq!(Agreement::horizon_but_held(&node, &none()), Some(Frame(260)));
 }
 
 /// (pe-app's rows of a joiner who takes a merged world) Member 1 has done nothing since before the base, whose heads name the
@@ -119,6 +123,27 @@ fn an_idle_member_whose_head_only_the_base_names_does_not_hold_h() {
     assert!(h >= Some(Frame(1_000)), "h stands at {h:?}");
 }
 
+/// Somebody who was kicked by an action this member lacks signs nothing more, but is heard all the same. The frame a merged world is
+/// asked at goes on without them. Red with them counted: it stays where they stopped, and whoever joined before the kick was known
+/// asks for a world that nobody has any more.
+#[test]
+fn whoever_a_reported_kick_takes_out_does_not_limit_the_bound() {
+    let (keys, mut node) = joiner(9606);
+    let clock = Clock(60);
+    let one = keys.key(1);
+    let last = EntryBuilder::new(&keys, 1).next(Class::Input, Frame(260), Bytes::from_static(b"x"));
+    for held in [vec![ChainId(Hash([7; 32]))], Vec::new()] {
+        Agreement::hold_fetch(&mut node, held.into_iter().collect());
+        Agreement::stepped(&mut node, Frame(1_000));
+        give(&mut node, one, std::slice::from_ref(&last), 17_000);
+        let _ = Agreement::tick(&mut node, HostTime(17_100 * MS), &clock);
+        assert_eq!(Agreement::horizon_but_held(&node, &none()), Some(Frame(260)));
+        let without = Agreement::horizon_but_held(&node, &[one].into());
+        assert!(without > Some(Frame(900)), "{without:?}");
+    }
+    assert_eq!(EntrySource::horizon(&node), Some(Frame(260)), "h itself waits for the kick");
+}
+
 /// While chains are held back, a member nothing has come from for more than 3 s doesn't limit the frame a merged world is asked
 /// at, though h itself waits for them; heard again, they do, and what they bring from below the base is told of. Red with every
 /// member counted: a second player still away keeps this one from the world that has the first one's work.
@@ -132,14 +157,14 @@ fn a_silent_member_does_not_limit_the_bound_while_chains_are_held() {
     Agreement::stepped(&mut node, Frame(1_000));
     give(&mut node, keys.key(1), &[one], 17_000);
     let _ = Agreement::tick(&mut node, HostTime(19_900 * MS), &clock);
-    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(260)), "heard 2.9 s ago");
+    assert_eq!(Agreement::horizon_but_held(&node, &none()), Some(Frame(260)), "heard 2.9 s ago");
     let _ = Agreement::tick(&mut node, HostTime(20_100 * MS), &clock);
-    let alone = Agreement::horizon_but_held(&node);
+    let alone = Agreement::horizon_but_held(&node, &none());
     assert!(alone > Some(Frame(900)), "silent for 3.1 s: {alone:?}");
     assert_eq!(EntrySource::horizon(&node), Some(Frame(260)), "h waits for them");
     let again = x.next(Class::Input, Frame(400), Bytes::from_static(b"x"));
     give(&mut node, keys.key(1), &[again], 20_200);
-    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(400)), "heard again");
+    assert_eq!(Agreement::horizon_but_held(&node, &none()), Some(Frame(400)), "heard again");
     let old = EntryBuilder::restarted(&keys, 1, 1).next(Class::Input, Frame(150), Bytes::from_static(b"y"));
     give(&mut node, keys.key(1), &[old], 20_300);
     let _ = Agreement::tick(&mut node, HostTime(20_320 * MS), &clock);

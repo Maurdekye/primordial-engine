@@ -123,7 +123,7 @@ fn a_tick_at_rest_asks_for_no_more_in_a_larger_world() {
 #[test]
 fn a_shared_list_of_leaves_is_let_go_without_a_copy() {
     let mut world = PeWorld::new(boxes(1_600), DomainId(0));
-    world.write_physics(&[], Hash([0; 32]));
+    world.write_physics(&[], &Hash([0; 32]).into());
     let other = world.clone();
     let before = ASKED.get();
     let leaves = world.take_cut_leaves().expect("written");

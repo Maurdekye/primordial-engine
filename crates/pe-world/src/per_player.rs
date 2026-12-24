@@ -227,6 +227,25 @@ impl Modes {
         Some(old)
     }
 
+    /// Takes out `object`'s rows; with `None`, the component-wide ones.
+    pub(crate) fn drop_of(&mut self, object: Option<ObjectId>) {
+        let Some(o) = object else { return self.wide.clear() };
+        for (c, _) in self.objects.drop_object(o).keys() {
+            self.named.remove(*c, o);
+        }
+    }
+
+    /// Puts in all of `rows`.
+    pub(crate) fn add(&mut self, rows: Modes) {
+        if self.is_empty() {
+            *self = rows;
+            return;
+        }
+        for (k, r) in rows.iter() {
+            self.insert(k, *r);
+        }
+    }
+
     /// Every row: the component-wide ones, then each object's.
     pub fn iter(&self) -> impl Iterator<Item = (ModeKey, &ModeRow)> + '_ {
         let wide = self.wide.iter().map(|(&(component, field), r)| (ModeKey { component, field, object: None }, r));
@@ -315,8 +334,19 @@ impl Feed {
         Some(old)
     }
 
+    /// Puts in all of `rows`.
+    pub(crate) fn add(&mut self, rows: Feed) {
+        if self.is_empty() {
+            *self = rows;
+            return;
+        }
+        for (k, v) in rows.iter() {
+            self.insert(k, v.clone());
+        }
+    }
+
     /// Takes out every value on `object`.
-    fn drop_object(&mut self, object: ObjectId) {
+    pub(crate) fn drop_object(&mut self, object: ObjectId) {
         for (c, ..) in self.objects.drop_object(object).keys() {
             self.named.remove(*c, object);
         }

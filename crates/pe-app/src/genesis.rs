@@ -90,6 +90,9 @@ pub const TOWER_VERSION: u32 = 3;
 /// physics-based. Its record carries no balls.
 pub const GYM: &str = "gym";
 pub const GYM_VERSION: u32 = 1;
+/// The city at twilight (pe-world `preset::mercaz`). Its record carries no balls.
+pub const MERCAZ: &str = "mercaz";
+pub const MERCAZ_VERSION: u32 = 1;
 /// Bounds a record keeps: `decode` refuses bytes past them, and `ball_pit` refuses values past them, so a record A
 /// sends is one B can read.
 const MAX_BUILD: usize = 256;
@@ -368,6 +371,13 @@ impl Genesis {
                     balls: 0,
                     origin: params.origin,
                 },
+                preset::Preset::Mercaz => Preset {
+                    name: MERCAZ.into(),
+                    version: MERCAZ_VERSION,
+                    seed: params.seed,
+                    balls: 0,
+                    origin: params.origin,
+                },
             },
             epoch_ns: params.epoch_ns,
             root: Hash([0; 32]),
@@ -442,6 +452,7 @@ impl Genesis {
             (HOME, HOME_VERSION) if p.balls == 0 => Ok(preset::Preset::Home),
             (TOWER, TOWER_VERSION) if p.balls == 0 => Ok(preset::Preset::Tower),
             (GYM, GYM_VERSION) if p.balls == 0 => Ok(preset::Preset::Gym),
+            (MERCAZ, MERCAZ_VERSION) if p.balls == 0 => Ok(preset::Preset::Mercaz),
             _ => Err(GenesisError::Preset { name: p.name.clone(), version: p.version }),
         }
     }

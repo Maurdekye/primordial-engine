@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index f14a88939c2d95eb6f19931095afe4cd73c154e1..4edaca1e7c282e97e42cdbd8e74ebd8fc537ed1a 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -7103,7 +7103,7 @@ impl Agreement for Node {
+         // world that is there until they're back. What they did is told of then, like any absence's work.
+         let since = |m: &MemberKey| self.last_heard.get(m).map(|t| t.0).or(self.started).unwrap_or(self.now.0);
+         let heard = |m: &&MemberKey| **m == self.me || self.now.0.saturating_sub(since(m)) <= AWAY_NS;
+-        let counts = |m: &&MemberKey| heard(m) && !gone.contains(*m);
++        let counts = |m: &&MemberKey| heard(m) && !(false && gone.contains(*m));
+         let low = self.cfg.members.iter().filter(counts).map(|m| self.member_horizon_but(m, &self.unasked)).min()?;
+         Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))))
+     }

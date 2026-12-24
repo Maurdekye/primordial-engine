@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use pe_core::{Frame, LineId, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{Class, Cut, CutImport, CutRef, DomainId, LeafKey, Outcome, PhysicsImage, Reason, SignedEntry, Tree};
+use pe_seams::{Class, Cut, CutImport, CutRef, DomainId, Outcome, PhysicsImage, Reason, SignedEntry, Tree};
 use pe_sim::Transform;
 use pe_world::components::Hand;
 use pe_world::fingers::{FINGERS_END, FingerSet};
@@ -204,9 +204,7 @@ fn a_world_without_fingers_keeps_its_hash_and_fingers_change_it() {
 /// Every object and table of `target`, and its config, as records.
 fn full_import(target: &World) -> CutImport {
     let t = target.tree(D);
-    let mut keys: Vec<LeafKey> = target.store().objects().map(LeafKey::Object).collect();
-    keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
+    let keys = pe_seams::all_keys(&t).expect("whole");
     let physics =
         PhysicsImage { domain: D, frame: target.frame(), global: pe_core::Hash::ZERO, bytes: Default::default() };
     CutImport {

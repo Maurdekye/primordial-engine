@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index f14a88939c2d95eb6f19931095afe4cd73c154e1..e2527e08977522bc7aa13d768fc96e9700d6c2b7 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -2866,7 +2866,7 @@ impl Node {
+         let past = |k: &ChainKey| self.log.pruned_high(k).is_some_and(|high| high >= f);
+         let unsure: Vec<ChainKey> = self.log.keys().into_iter().filter(past).collect();
+         for key in unsure {
+-            self.log.set_served_floor(&key, self.log.floor(&key));
++
+             self.served_unsure.insert(key, None);
+         }
+     }
