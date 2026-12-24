@@ -1,0 +1,111 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "db5d56997a61de337b2543b3b412e2ed2f3c0b6d",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "db5d56997a61de337b2543b3b412e2ed2f3c0b6d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_has_a_body_at_the_start",
+    "what_two_did_apart",
+    "after_a_short_time_apart",
+    "one_who_comes_back_to_two_others",
+    "one_who_is_away_longer",
+    "an_old_game_goes_in_once",
+    "whoever_comes_back_is_with_the_others",
+    "whoever_fetched_a_place_hears"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "db5d56997a61de337b2543b3b412e2ed2f3c0b6d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_stays_in_their_world",
+    "two_slow_players",
+    "somebody_ahead_who_gives_nothing",
+    "after_a_last",
+    "a_last_edit",
+    "whoever_walks_far",
+    "two_who_are_far_apart",
+    "what_everybody_needs",
+    "of_two_who_choose",
+    "nobody_gets_a_word",
+    "whoever_stands_alone",
+    "what_somebody_does_while_they_go_over"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "db5d56997a61de337b2543b3b412e2ed2f3c0b6d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_player_joins_a_domain_of_cells_with_what_lies_around_them",
+    "nobody_passes_over_a_difference",
+    "a_world_in_parts_settles",
+    "two_go_on_settling"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
