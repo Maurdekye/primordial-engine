@@ -841,6 +841,9 @@ pub fn start_with(
         let arrival = wake.arrival();
         sim.ports(&label, move || arrival())
     };
+    if let Some(p) = ports.as_ref().filter(|_| !matches!(role, Role::Joiner { .. })) {
+        p.shared.opened_here();
+    }
     let sim = match &ports {
         Some(p) => sim.with_api(p.clone()),
         None => sim,
@@ -2291,6 +2294,10 @@ fn manage(
                 wait.as_secs_f64(),
                 redials.changed + redials.busy + 2
             );
+            #[cfg(test)]
+            if let Some(gate) = redial_gate::take(spec.listen.port()) {
+                gate();
+            }
             // A connect's or a session's end meanwhile is no player's want: it is kept for after the redial.
             let until = Instant::now() + wait;
             let got = loop {
@@ -3224,6 +3231,33 @@ pub(crate) mod ready_gate {
     }
 }
 
+/// Tests' holds of a player just before the wait for its next dial of a join by address, back in its own session with the
+/// join still shown: by the player's listen port, each used once.
+#[cfg(test)]
+mod redial_gate {
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    type Gate = Box<dyn FnOnce() + Send>;
+    static GATES: Mutex<Vec<(u16, Gate)>> = Mutex::new(Vec::new());
+
+    /// Holds the player at `port` there: a message says that it waits, and it goes on once the sender is used or dropped.
+    pub fn hold(port: u16) -> (Receiver<()>, Sender<()>) {
+        let ((at, waits), (go, goes)) = (channel(), channel());
+        let gate = Box::new(move || {
+            let _ = at.send(());
+            let _ = goes.recv();
+        });
+        GATES.lock().unwrap_or_else(|e| e.into_inner()).push((port, gate));
+        (waits, go)
+    }
+
+    pub fn take(port: u16) -> Option<Gate> {
+        let mut g = GATES.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().position(|(p, _)| *p == port).map(|i| g.remove(i).1)
+    }
+}
+
 /// Tests' holds of a leave before it starts, by the machine's key and whether it is its home: one at a time, each used
 /// once. The hold gets the leave's `cut_short`.
 #[cfg(test)]
@@ -3548,7 +3582,7 @@ mod tests {
             .expect("the home's arrival marker");
         let tx = crate::mydomain::move_tx(marker, to, crate::mydomain::ground_of(&snap));
         let mut last = None;
-        let moved = until(Duration::from_secs(30), || {
+        let moved = until(LIVENESS, || {
             let o = world.apply(&crate::spawn::person(me), tx.clone(), &ApplyOpts::default());
             let done = o.as_ref().is_ok_and(|o| o.refusal.is_none());
             last = Some(o);
@@ -4074,14 +4108,10 @@ mod tests {
         let ask = m.asker();
         let mut invites = vec![first_invite];
         for n in 2..=3u64 {
-            assert!(
-                until(Duration::from_secs(5), || kept.slot.newest_current().is_some()),
-                "world {} publishes",
-                n - 1
-            );
+            assert!(until(LIVENESS, || kept.slot.newest_current().is_some()), "world {} publishes", n - 1);
             assert!(ask.ask(Want::New));
             assert!(
-                until(Duration::from_secs(30), || {
+                until(LIVENESS, || {
                     let v = ask.view();
                     v.step.is_none() && invite_of(&v).is_some_and(|i| !invites.contains(&i))
                 }),
@@ -4096,7 +4126,7 @@ mod tests {
             assert!(decoded.addrs.iter().all(|a| a.port() == port), "{:?}", decoded.addrs);
             invites.push(invite);
             assert_eq!(kept.slot.world(), n, "world {n} in the same slot");
-            assert!(until(Duration::from_secs(5), || kept.slot.newest_current().is_some()), "world {n} publishes");
+            assert!(until(LIVENESS, || kept.slot.newest_current().is_some()), "world {n} publishes");
         }
         m.quit();
         assert!(crate::spawn::installed().is_none(), "no spawner once the run ended");
@@ -4177,7 +4207,7 @@ mod tests {
         let ask = m.asker();
         assert!(crate::address::query(at_a, Duration::from_millis(500)).is_err(), "Closed answers nothing");
         assert!(ask.ask(Want::JoinAddress(at_a.into(), None)));
-        assert!(until(Duration::from_secs(10), || ask.view().failure.is_some()), "{:?}", ask.view());
+        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
         let v = ask.view();
         assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("No domain you can join")), "{:?}", v.failure);
         assert!(matches!(v.role, Some(Role::Opener { .. })), "B is still in its own session");
@@ -4213,7 +4243,7 @@ mod tests {
         assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: a_key }), None), "B joined A by its address");
         assert_eq!(kept_b.slot.world(), 2, "A's world is B's world 2");
         // Two players now, and the card still takes joins (n >= 3; full only at MAX_PLAYERS, B5).
-        assert!(until(Duration::from_secs(5), || {
+        assert!(until(LIVENESS, || {
             crate::address::query(at_a, Duration::from_millis(300))
                 .is_ok_and(|f| f.card.players == 2 && f.card.not_joinable.is_none())
         }));
@@ -4267,7 +4297,7 @@ mod tests {
         let (a, a_key, at_a) = visible_opener(230, free_port());
         let listed = |on: bool| {
             assert!(
-                paced(Duration::from_secs(30), || crate::address::query(at_a, WAIT_CARD).is_ok() == on),
+                paced(LIVENESS, || crate::address::query(at_a, WAIT_CARD).is_ok() == on),
                 "A's card answers a status query: {}",
                 !on
             )
@@ -4337,7 +4367,7 @@ mod tests {
         }
         assert!(of_a.lock().unwrap().friends().is_added_by(&b_key), "and A's game knows it");
         set_who(&a, Who::Friends);
-        let quiet = paced(Duration::from_secs(30), || crate::address::query(at_a, WAIT_CARD).is_err());
+        let quiet = paced(LIVENESS, || crate::address::query(at_a, WAIT_CARD).is_err());
         assert!(quiet, "a status query gets no card");
         let (spec_b, kept_b) = (spec(95, free_port()), kept());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
@@ -4702,7 +4732,7 @@ mod tests {
         // Browsable: once A's hook offers it (once a second), a browse opens.
         access.set_browsable(true);
         let mut conn = 2;
-        let opened = until(Duration::from_secs(30), || {
+        let opened = until(LIVENESS, || {
             conn += 1;
             matches!(dial(&mut ctl, conn), Some(BrowseEvent::Open { .. }))
         });
@@ -4749,12 +4779,12 @@ mod tests {
         let state = |id| b.tabs().into_iter().find(|t| t.id == id).map(|t| t.state);
         // Not browsable (the default): its card says so, and the browse ends.
         let id = b.open(crate::address::Target::At(at_a), Some(a_key), "A".into());
-        assert!(until(Duration::from_secs(20), || matches!(state(id), Some(State::Ended(_)))), "{:?}", state(id));
+        assert!(until(LIVENESS, || matches!(state(id), Some(State::Ended(_)))), "{:?}", state(id));
         b.close(id);
         access.set_browsable(true);
         // Browsable: once A's card says so, the list comes.
         let mut id = 0;
-        let listed = until(Duration::from_secs(40), || {
+        let listed = until(LIVENESS, || {
             if id == 0 || matches!(state(id), Some(State::Ended(_))) {
                 b.close(id);
                 id = b.open(crate::address::Target::At(at_a), Some(a_key), "A".into());
@@ -4770,7 +4800,7 @@ mod tests {
         assert!(!free.protected && free.placeable, "anyone may copy the plane's root: {free:?}");
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(b.take_out(id, free.id, free.name.clone(), Box::new(move |r| drop(tx.send(r)))));
-        let (name, piece) = rx.recv_timeout(Duration::from_secs(20)).expect("an answer").expect("a copy");
+        let (name, piece) = rx.recv_timeout(LIVENESS).expect("an answer").expect("a copy");
         assert_eq!(name, free.name);
         assert_eq!(piece.tops().count(), 1);
         // It inserts elsewhere, through the take-out's own change.
@@ -4823,7 +4853,7 @@ mod tests {
         assert_eq!(kept_b.slot.world(), 1, "no other world went into B's frame slot");
         let shown = kept_b.slot.newest_current().map(|f| f.frame);
         assert!(
-            until(Duration::from_secs(10), || kept_b.slot.newest_current().map(|f| f.frame) > shown),
+            until(LIVENESS, || kept_b.slot.newest_current().map(|f| f.frame) > shown),
             "B's own domain still draws"
         );
         assert!(until(LIVENESS, || players_at(at_a) == Some(2)), "A's card counts B: {:?}", players_at(at_a));
@@ -4883,7 +4913,7 @@ mod tests {
         };
         let mut tag = None;
         assert!(
-            paced(Duration::from_secs(20), || {
+            paced(LIVENESS, || {
                 tag = connected();
                 tag.is_some()
             }),
@@ -4974,7 +5004,7 @@ mod tests {
         );
         let mut got = None;
         assert!(
-            paced(Duration::from_secs(30), || {
+            paced(LIVENESS, || {
                 got = crate::address::resolve_in(at_a, Some(a_key), None).ok();
                 got.is_some()
             }),
@@ -5004,14 +5034,14 @@ mod tests {
         // The view says disconnected before the home's session has left the socket: until it has, a tagless query may
         // still be answered by it. So wait for the present one alone (no other on its also-here list).
         assert!(
-            paced(Duration::from_secs(20), || crate::address::query(at_b, WAIT_CARD)
+            paced(LIVENESS, || crate::address::query(at_b, WAIT_CARD)
                 .is_ok_and(|f| f.card.tag == present && f.also.is_empty())),
             "B's present session answers at the set port, alone: {:?}",
             crate::address::query(at_b, WAIT_CARD).map(|f| (f.card.label, f.card.tag, f.also))
         );
         let mut got = None;
         assert!(
-            paced(Duration::from_secs(10), || {
+            paced(LIVENESS, || {
                 got = crate::address::resolve(at_b, None).ok();
                 got.as_ref().is_some_and(|(i, _)| i.tag == present)
             }),
@@ -5056,7 +5086,7 @@ mod tests {
         let present = ask.view().role.clone();
         let nobody = SocketAddr::from(([127, 0, 0, 1], free_port()));
         assert!(ask.ask(Want::Connect(nobody.into(), None)));
-        assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{:?}", ask.view());
+        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
         let v = ask.view();
         assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("No domain you can join")), "{:?}", v.failure);
         assert_eq!((v.role, v.connected.len()), (present, 0), "B is where it was, connected to nothing");
@@ -5141,7 +5171,7 @@ mod tests {
         assert_eq!(*voice.lock().unwrap(), [true], "B's own domain holds voice");
         let drawing = |kept: &Kept| {
             let shown = kept.slot.newest_current().map(|f| f.frame);
-            until(Duration::from_secs(10), || kept.slot.newest_current().map(|f| f.frame) > shown)
+            until(LIVENESS, || kept.slot.newest_current().map(|f| f.frame) > shown)
         };
 
         assert!(ask.ask(Want::Enter(there.id)));
@@ -5233,7 +5263,7 @@ mod tests {
         );
         assert!(fog_closes(&ask, &kept_b));
         assert!(ask.ask(Want::Cancel));
-        assert!(until(Duration::from_secs(5), || ask.view().step.is_none()), "called off: {:?}", ask.view());
+        assert!(until(LIVENESS, || ask.view().step.is_none()), "called off: {:?}", ask.view());
         assert!(!kept_b.fog.closing(1), "the fog recedes");
         let v = ask.view();
         assert_eq!((v.role, v.failure, v.connected.len()), (home, None, 1), "B stays, connected to A's domain");
@@ -5273,7 +5303,7 @@ mod tests {
         assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
         let t = Instant::now();
         assert!(ask.ask(Want::Enter(ask.view().connected[0].id)));
-        assert!(until(Duration::from_secs(5), || ask.view().connected[0].entering), "{:?}", ask.view());
+        assert!(until(LIVENESS, || ask.view().connected[0].entering), "{:?}", ask.view());
         let in_a = Some(Role::Joiner { opener: a_key });
         assert!(until(CATCH_UP_WAIT + LIVENESS, || ask.view().role == in_a), "never let in: {:?}", ask.view());
         assert!(t.elapsed() >= CATCH_UP_WAIT, "let in after {:?}, behind its present", t.elapsed());
@@ -5391,7 +5421,7 @@ mod tests {
         ] {
             ask.dismiss();
             assert!(ask.ask(want));
-            assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{:?}", ask.view());
+            assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
             let v = ask.view();
             let line = v.failure.clone().unwrap_or_default();
             assert!(line.starts_with(verb) && line.contains("connected to") && line.contains("already"), "{line}");
@@ -5452,7 +5482,7 @@ mod tests {
         ] {
             ask.dismiss();
             assert!(ask.ask(want));
-            assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{verb}{:?}", ask.view());
+            assert!(until(LIVENESS, || ask.view().failure.is_some()), "{verb}{:?}", ask.view());
             let v = ask.view();
             let line = v.failure.clone().unwrap_or_default();
             assert!(line.starts_with(verb) && line.contains("you're connecting to"), "{line}");
@@ -5590,7 +5620,7 @@ mod tests {
         let (go, goes) = std::sync::mpsc::channel::<()>();
         let hold = move |cut: &AtomicBool| {
             let _ = began.send(());
-            let until = Instant::now() + Duration::from_secs(90);
+            let until = Instant::now() + 3 * LIVENESS;
             while !cut.load(Ordering::Acquire) && Instant::now() < until {
                 if goes.recv_timeout(Duration::from_millis(5)).is_ok() {
                     return;
@@ -5622,7 +5652,7 @@ mod tests {
             assert!(ask.ask(Want::Disconnect(ask.view().connected[0].id)));
             begins.recv_timeout(LIVENESS).expect("the leave began");
             assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
-            let told = until(Duration::from_secs(20), || ask.view().failure.is_some());
+            let told = until(LIVENESS, || ask.view().failure.is_some());
             let why = ask.view().failure.unwrap_or_default();
             assert!(told && why.contains("still leaving"), "the manager answers while the leave waits: {why:?}");
             let quit = std::thread::spawn(move || m.quit());
@@ -5689,7 +5719,7 @@ mod tests {
         let ask = m.asker();
         let present = ask.view().role.clone();
         assert!(ask.ask(Want::Enter(999)));
-        assert!(until(Duration::from_secs(10), || ask.view().failure.is_some()), "{:?}", ask.view());
+        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
         let v = ask.view();
         assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("Couldn't enter")), "{:?}", v.failure);
         assert_eq!((v.role, kept_b.slot.world()), (present, 1), "nothing changed");
@@ -5742,7 +5772,7 @@ mod tests {
         ready_gate::set(
             at_a.port(),
             Box::new(move || {
-                let _ = release.recv_timeout(Duration::from_secs(60));
+                let _ = release.recv_timeout(3 * LIVENESS);
             }),
         );
         assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
@@ -5753,7 +5783,7 @@ mod tests {
         );
         let id = ask.view().connected[0].id;
         assert!(ask.ask(Want::Disconnect(id)));
-        assert!(until(Duration::from_secs(5), || ask.view().connected.is_empty()), "cancelled: {:?}", ask.view());
+        assert!(until(LIVENESS, || ask.view().connected.is_empty()), "cancelled: {:?}", ask.view());
         let _ = go.send(());
         assert_eq!(ask.view().role, present, "B is where it was");
         assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "A doesn't count B: {:?}", players_at(at_a));
@@ -5801,20 +5831,16 @@ mod tests {
         let label = ask.view().connected[0].label.clone();
         let in_a = Role::Joiner { opener: a_key };
         let _forced = force_behind::set(in_a, sim::Behind { shown_s: Some(4.7), slow: true, cant_catch_up: false });
-        assert!(
-            until(Duration::from_secs(10), || ask.view().connected[0].behind_s == Some(4)),
-            "the row: {:?}",
-            ask.view().connected
-        );
+        assert!(until(LIVENESS, || ask.view().connected[0].behind_s == Some(4)), "the row: {:?}", ask.view().connected);
         let line = format!("Behind by 4 s in {label}");
         assert!(
-            until(Duration::from_secs(10), || kept_b.status.get().is_some_and(|l| l.ends_with(&line))),
+            until(LIVENESS, || kept_b.status.get().is_some_and(|l| l.ends_with(&line))),
             "the present line: {:?}",
             kept_b.status.get()
         );
         drop(_forced);
         assert!(
-            until(Duration::from_secs(10), || ask.view().connected[0].behind_s.is_none()
+            until(LIVENESS, || ask.view().connected[0].behind_s.is_none()
                 && !kept_b.status.get().is_some_and(|l| l.contains(&line))),
             "both go as it catches up: {:?} {:?}",
             ask.view().connected,
@@ -5937,7 +5963,7 @@ mod tests {
                 let snap = shared.wait_newer(0, Duration::ZERO).1;
                 snap.modules().get(&asset).map(|m| (m.born, m.changed, m.source))
             };
-            let started = until(Duration::from_secs(120), || runs().is_some());
+            let started = until(2 * LIVENESS, || runs().is_some());
             let why = || {
                 let (snap, facts) = (shared.newest(), crate::api::ApiWorld(shared.clone()).session());
                 let (now, once, not) = (facts.caught_up, facts.caught_up_once, facts.scripts_not_running);
@@ -6087,7 +6113,7 @@ pe_sdk::script!(components: [], systems: []);
             .expect("the home's arrival marker");
         let tx = crate::mydomain::move_tx(marker, [2.0, 3.0], crate::mydomain::ground_of(&snap));
         let mut last = None;
-        let applied = until(Duration::from_secs(30), || {
+        let applied = until(LIVENESS, || {
             let o = world.apply(&crate::spawn::person(me), tx.clone(), &ApplyOpts::default());
             let ok = o.as_ref().is_ok_and(|o| o.refusal.is_none());
             last = Some(o);
@@ -6194,7 +6220,7 @@ pe_sdk::script!(components: [], systems: []);
             let to = [2.0 + i as f64, 3.0];
             let tx = crate::mydomain::move_tx(marker, to, ground);
             let mut last = None;
-            let applied = until(Duration::from_secs(30), || {
+            let applied = until(LIVENESS, || {
                 let o = world.apply(&crate::spawn::person(me), tx.clone(), &ApplyOpts::default());
                 let ok = o.as_ref().is_ok_and(|o| o.refusal.is_none());
                 last = Some(o);
@@ -6292,11 +6318,14 @@ pe_sdk::script!(components: [], systems: []);
         let room = Undo(a_key);
         // No room for anyone: every dial is answered busy.
         crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).push((a_key, 0));
+        let (waits, go) = redial_gate::hold(port_b);
         assert!(ask.ask(Want::JoinAddress(at_a.into(), Some(a_key))));
         // B is home, its join still shown: it waits for its next dial.
-        let waits = |v: View| matches!(v.step, Some(Step::Joining { .. })) && v.line == Some(home);
-        assert!(until(Duration::from_secs(60), || waits(ask.view())), "home while it waits: {:?}", ask.view());
+        waits.recv_timeout(LIVENESS).expect("B waits for its next dial");
+        let v = ask.view();
+        assert!(matches!(v.step, Some(Step::Joining { .. })) && v.line == Some(home), "home while it waits: {v:?}");
         drop(room);
+        drop(go);
         joined_through(&ask, a_key, "B");
         assert!(kept_b.slot.world() >= visit + 2, "the home between, then A's domain");
         assert!(
@@ -6852,7 +6881,8 @@ pe_sdk::script!(components: [], systems: []);
     }
 
     /// The session closes while a player waits to dial it again: the join ends, with its reason, and the menu is free. The
-    /// next dial's lookup failed with the join still shown, so the menu stayed at "joining", its buttons off.
+    /// next dial's lookup failed with the join still shown, so the menu stayed at "joining", its buttons off. B is held there
+    /// until A has closed: on a slow PC closing took longer than B's wait, and B dialled a session that was just ending.
     #[test]
     fn a_join_by_address_whose_session_closes_between_dials_ends_on_the_menu() {
         let _slot = crate::spawn::test_slot::opens_sessions();
@@ -6867,14 +6897,16 @@ pe_sdk::script!(components: [], systems: []);
         let _undo = Undo(a_key);
         // No room for anyone: every dial is answered busy.
         crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).push((a_key, 0));
-        let (mb, _kept_b, _) = member(164);
+        let (mb, _kept_b, port_b) = member(164);
+        let (waits, go) = redial_gate::hold(port_b);
         assert!(mb.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
-        // B's own session is open again and the join still shown: B waits for its next dial.
-        let waits = |v: View| matches!(v.step, Some(Step::Joining { .. })) && v.role.is_some();
-        assert!(until(Duration::from_secs(60), || waits(mb.asker().view())), "{:?}", mb.asker().view());
+        waits.recv_timeout(LIVENESS).expect("B waits for its next dial");
+        let v = mb.asker().view();
+        assert!(matches!(v.step, Some(Step::Joining { .. })) && v.role.is_some(), "in its own session: {v:?}");
         let _ = a.stop(&AtomicBool::new(false));
+        drop(go);
         assert!(
-            until(Duration::from_secs(60), || {
+            until(LIVENESS, || {
                 let v = mb.asker().view();
                 v.step.is_none() && v.failure.is_some_and(|f| f.starts_with("You can't join player "))
             }),
@@ -6901,7 +6933,7 @@ pe_sdk::script!(components: [], systems: []);
         }
         let _undo = Undo(a_key);
         crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).push((a_key, 1));
-        let ((mc, _kept_c, port_c), (md, _kept_d, _)) = (member(148), member(149));
+        let ((mc, _kept_c, port_c), (md, _kept_d, port_d)) = (member(148), member(149));
         let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         ready_gate::set(
@@ -6918,7 +6950,7 @@ pe_sdk::script!(components: [], systems: []);
         // Past the card's once-a-second tick and D's first dials, all with no room.
         // D's menu says all along that it is joining, and never why a dial failed. (Another line may stand there: under
         // load, that its last session left work running.)
-        assert!(until(Duration::from_secs(20), || md.asker().view().step.is_some()), "D started its join");
+        assert!(until(LIVENESS, || md.asker().view().step.is_some()), "D started its join");
         let watched = Instant::now();
         while watched.elapsed() < Duration::from_millis(2_500) {
             let v = md.asker().view();
@@ -6926,8 +6958,12 @@ pe_sdk::script!(components: [], systems: []);
             assert!(v.step.is_some() && quiet, "D still joins by itself: {:?} {:?}", v.step, v.failure);
             std::thread::sleep(Duration::from_millis(2));
         }
+        // D's tries end after 15 s, which C's own way in can outlast on a slow PC: D's next wait holds until C is in.
+        let (waits, go) = redial_gate::hold(port_d);
+        waits.recv_timeout(LIVENESS).expect("D waits for its next dial");
         let _ = go_tx.send(());
         joined_through(&mc.asker(), a_key, "C");
+        drop(go);
         joined_through(&md.asker(), a_key, "D");
         assert!(world_holds(&kept_a.slot, 3, "A", asked), "A's world: {}", hands_in(&kept_a.slot));
         md.quit();
@@ -7180,7 +7216,7 @@ pe_sdk::script!(components: [], systems: []);
         let ask = m.asker();
         assert!(ask.ask(Want::Join(invite)));
         assert!(
-            until(Duration::from_secs(20), || matches!(ask.view().step, Some(Step::Joining { ready: false, .. }))),
+            until(LIVENESS, || matches!(ask.view().step, Some(Step::Joining { ready: false, .. }))),
             "B is joining: {:?}",
             ask.view()
         );
@@ -7245,7 +7281,7 @@ pe_sdk::script!(components: [], systems: []);
             ask.view()
         );
         assert!(ask.ask(Want::Join(invite.clone())));
-        assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{:?}", ask.view());
+        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
         let v = ask.view();
         assert!(v.failure.is_some_and(|f| f.starts_with("Couldn't join: you're in ")), "in it already");
         assert!(matches!(v.role, Some(Role::Joiner { .. })) && kept_b.slot.world() == 2, "nothing stopped");
@@ -7259,7 +7295,7 @@ pe_sdk::script!(components: [], systems: []);
             let asked = Instant::now();
             assert!(ask.ask(Want::Join(invite.clone())));
             assert!(
-                until(Duration::from_secs(40), || {
+                until(LIVENESS, || {
                     let v = ask.view();
                     let refused = v.failure.is_some() && matches!(v.role, Some(Role::Opener { .. }));
                     v.step.is_none() && (refused || matches!(v.role, Some(Role::Joiner { .. })))

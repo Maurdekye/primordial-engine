@@ -1809,7 +1809,7 @@ with the source, and any member may build it. Nothing runs it. [V pe-world `test
 - **The commit has no `Register`,** since the domain knows the components. So a commit on its way when someone removes the
   script is refused, and never brings it back.
 - **No time limit** beyond the one every machine's builds have (6.2a): the author's 15 s are for people who wait.
-- **A machine too slow to keep up starts them too.** Once its world is complete, a lag delays it by 5 s at most. While it
+- **A machine too slow to keep up starts them too.** Once its world is complete (from the start on the machine that opened the domain), a lag delays it by 5 s at most. While it
   lags it sends a script again only once it has seen a commit for it voided, or after a minute, since one shows only when
   its world reaches that step.
 - **Tries end:** after three commits that were voided or never showed, or about ten minutes in which this machine couldn't
