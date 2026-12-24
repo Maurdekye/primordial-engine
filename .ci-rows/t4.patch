@@ -1,0 +1,478 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index 660cdd7b469413d334bc6882c53d03b962ee7ec0..a48c9f2092b3fea42b9edb036bb73a0e0fbd679d 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1439,12 +1439,6 @@ impl Inviter {
+                     if let Some(j) = self.find_mut(peer) {
+                         j.named = members.to_vec();
+                     }
+-                    // It dials anew, maybe from a new try after one that was called off before its link was up. The
+-                    // scripts went with the link they were sent on, so they go again: a joiner still building sends
+-                    // no `JoinReady` without them, and the join would stand until `T_join`.
+-                    if let Some(j) = self.builders.get_mut(&peer) {
+-                        (j.sent, j.batch) = (None, 0);
+-                    }
+                     self.welcome(peer, now);
+                 }
+                 true
+@@ -3573,32 +3567,6 @@ mod tests {
+         assert_eq!(inv.join_of(B), None);
+     }
+ 
+-    /// B calls its join off before its link is up, and joins again at once: the close it left says nothing, so the new dial
+-    /// finds the old join. It is welcomed, and gets the scripts, which went with the first link. Red before: nothing was
+-    /// sent, and B waited the 90 s of `T_join` (batch run 51587683576, one of four).
+-    #[test]
+-    fn a_joiner_that_dials_again_before_its_link_was_up_gets_the_scripts_again() {
+-        let (mut inv, ticket, me) = by_address();
+-        let sent = |inv: &mut Inviter| {
+-            assert!(inv.on_join_request(B, &ticket, lan(20), &[me], T0));
+-            assert!(inv.wants_scripts());
+-            inv.offer_scripts(vec![script(1), script(3)], T0);
+-            assert!(!inv.wants_scripts());
+-            inv.take_acts()
+-        };
+-        let first = sent(&mut inv);
+-        assert_eq!(first.len(), 4, "the welcome, two scripts and their count: {first:?}");
+-        inv.on_link_down(B, &[me]);
+-        assert_eq!(inv.join_of(B), Some((Step::Welcomed, false)));
+-        assert_eq!(sent(&mut inv), first);
+-        inv.on_link_up(B);
+-        inv.on_message(B, AppMsg::JoinReady, &[me], T0);
+-        assert_eq!(inv.join_of(B), Some((Step::Ready, false)));
+-        // Ready, it isn't sent anything again.
+-        assert!(inv.on_join_request(B, &ticket, lan(20), &[me], T0));
+-        assert!(!inv.wants_scripts());
+-    }
+-
+     /// The join slot on J and session-full: a builder by invite holds the invite as J's join did, and its failure
+     /// before its `Admit` (here its link closing) renews the invite. An `Admit` waiting for its key's departure holds the join at most DEPARTURE_WAIT x `T_join`;
+     /// past it, `T_join` fails the join and the invite is renewed (@engine-architect's Low on J).
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 286a456237cbb98d0990a76e3fb3ca25252bc20a..0eff0f369132ec66bd83b715331de78d0cfabd1c 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2178,7 +2178,7 @@ fn manage(
+                     && away.iter().any(|(n, _)| *n == from) =>
+             {
+                 came_from.retain(|c| c.to != id);
+-                let own = lost_here(kept, view, &mut entering);
++                let own = call_off(kept, view, &mut entering);
+                 let_go(own, &mut joins, &mut away, &mut leaves);
+                 let i = away.iter().position(|(n, _)| *n == from).expect("the one it came from is nobody's own");
+                 let (from, mut back) = away.remove(i);
+@@ -2274,14 +2274,8 @@ fn manage(
+                                     let own = call_off(kept, view, &mut entering);
+                                     let_go(own, &mut joins, &mut away, &mut leaves);
+                                     let own = Some(Own { to: target, pinned, redials: dials });
+-                                    entering = Some(Entering {
+-                                        id: ordinal,
+-                                        seen_in: None,
+-                                        fog: None,
+-                                        leaving: true,
+-                                        own,
+-                                        stays: None,
+-                                    });
++                                    entering =
++                                        Some(Entering { id: ordinal, seen_in: None, fog: None, leaving: true, own });
+                                 } else if enters {
+                                     pending = Some(Want::Enter(ordinal));
+                                 }
+@@ -2330,7 +2324,7 @@ fn manage(
+                 let own = call_off(kept, view, &mut entering).filter(|o| *o != id);
+                 let_go(own, &mut joins, &mut away, &mut leaves);
+                 if joins.iter().any(|p| p.id == id) || away.iter().any(|(n, _)| *n == id) {
+-                    entering = Some(Entering { id, seen_in: None, fog: None, leaving: goes, own: None, stays: None });
++                    entering = Some(Entering { id, seen_in: None, fog: None, leaving: goes, own: None });
+                 } else {
+                     let why = format!("{}: that domain isn't connected", couldnt(goes));
+                     set_view(view, |v| v.failure = Some(why));
+@@ -2375,12 +2369,8 @@ fn manage(
+                 continue;
+             }
+         };
+-        // The present domain changes otherwise: an Enter under way is called off, and its domain stays connected. A travel goes on
+-        // from this machine's own session, if the domain it was leaving anyway is lost.
+-        let own = match lost {
+-            true => lost_here(kept, view, &mut entering),
+-            false => call_off(kept, view, &mut entering),
+-        };
++        // The present domain changes otherwise: an Enter under way is called off, and its domain stays connected.
++        let own = call_off(kept, view, &mut entering);
+         let_go(own, &mut joins, &mut away, &mut leaves);
+         // (T1) Who leaves the domain they have just come to, and doesn't lose it, had wanted to leave the one before it too. Their
+         // home may stay.
+@@ -2421,10 +2411,6 @@ fn manage(
+         let (now, retry) =
+             swap_in(spec, kept, &next, by, view, cancel, quitting, tx, &mut ordinal, &mut away, &mut leaves);
+         current = now;
+-        // A home that already ran keeps its number.
+-        if let Some(e) = entering.as_mut().filter(|_| lost) {
+-            e.stays = current.as_ref().filter(|r| r.is_home && r.ordinal != ordinal).map(|r| r.ordinal);
+-        }
+         if let Some(r) = current.as_mut().filter(|r| matches!(r.role, Role::Joiner { .. })) {
+             r.asked = last_join.clone();
+         }
+@@ -2558,9 +2544,6 @@ struct Entering {
+     leaving: bool,
+     /// (T1) The domain was joined for this alone: called off, it is left again.
+     own: Option<Own>,
+-    /// (T1, @design-reviewer) This machine's home, which had run on in the background and is present only since the domain it was to
+-    /// leave is lost ([`lost_here`]): it goes to the background again.
+-    stays: Option<u32>,
+ }
+ 
+ /// (T1) The join a travel by address made ([`Want::TravelAddress`]), to dial again if it fails for a passing reason.
+@@ -2673,7 +2656,7 @@ fn enter_on(
+         return None;
+     };
+     let there = &away[i].1;
+-    let (leaving, stays) = (e.leaving, e.stays);
++    let leaving = e.leaving;
+     let failed = |why: &str| set_view(view, |v| v.failure = Some(format!("{}: {why}", couldnt(leaving))));
+     let Some(world) = e.fog else {
+         if there.importing() {
+@@ -2715,7 +2698,7 @@ fn enter_on(
+     match enter(kept, &mut here, &mut there) {
+         Ok(()) => {
+             set_view(view, |v| show_present(v, &there));
+-            if leaving && stays != Some(here.ordinal) {
++            if leaving {
+                 came_from.push(CameFrom { from: here.ordinal, to: there.ordinal, since: Instant::now() });
+             }
+             away.push((here.ordinal, here));
+@@ -2742,31 +2725,13 @@ fn enter_on(
+ /// (E2) Ends the Enter under way, if any, where it is: the fog recedes, and the domain it went to stays connected. Unless a
+ /// travel joined it for itself alone: then its id comes back, for [`let_go`].
+ fn call_off(kept: &Kept, view: &Mutex<View>, entering: &mut Option<Entering>) -> Option<u32> {
+-    let mut e = entering.take()?;
+-    open_fog(kept, view, &mut e);
+-    e.own.map(|_| e.id)
+-}
+-
+-/// The fog of `e`, if it was closing, recedes over where this machine is.
+-fn open_fog(kept: &Kept, view: &Mutex<View>, e: &mut Entering) {
+-    if e.fog.take().is_some() {
++    let e = entering.take()?;
++    if e.fog.is_some() {
+         kept.fog.open();
+         kept.status.set_override(None);
+         set_view(view, |v| v.step = None);
+     }
+-}
+-
+-/// (T1, @design-reviewer) The domain this machine is in is gone while it was going to another. Whoever travels was leaving it anyway: that
+-/// goes on, from wherever this machine is next, and only the fog has to close anew. That one is left then too, but for a home that
+-/// had run on in the background ([`Entering::stays`]). An Enter is called off, as by [`call_off`].
+-fn lost_here(kept: &Kept, view: &Mutex<View>, entering: &mut Option<Entering>) -> Option<u32> {
+-    match entering {
+-        Some(e) if e.leaving => {
+-            open_fog(kept, view, e);
+-            None
+-        }
+-        _ => call_off(kept, view, entering),
+-    }
++    e.own.map(|_| e.id).filter(|_| false)
+ }
+ 
+ /// (E2) The connected domain, or the connect still joining, that `invite`'s card names, as [`already_in`] tells it.
+@@ -5629,20 +5594,6 @@ mod tests {
+         let _ = a.stop(&AtomicBool::new(false));
+     }
+ 
+-    /// B asks to travel to a domain it has just left, until it `is` so. A counts it out as soon as its leave comes, and B may
+-    /// still be busy leaving: then it is told so, and asks again.
+-    fn travel_back(ask: &Asker, travel: impl Fn() -> Want, is: impl Fn(&View) -> bool) {
+-        let asked = Instant::now();
+-        loop {
+-            assert!(ask.ask(travel()));
+-            assert!(until(LIVENESS, || is(&ask.view()) || ask.view().failure.is_some()), "{:?}", ask.view());
+-            let Some(why) = ask.view().failure else { return };
+-            assert!(why.contains("you're still leaving ") && asked.elapsed() < LIVENESS, "{why}");
+-            ask.dismiss();
+-            std::thread::sleep(Duration::from_millis(20));
+-        }
+-    }
+-
+     /// (T1) Nothing settles in A's domain, as while a player there is silent. B has its home as long as [`SETTLE_WAIT`] and no
+     /// longer. And if A's domain is lost within that time, B is back at home, in the session it never left. Red with the
+     /// home left at once: B would open it anew; and with no limit: B stands in both for good.
+@@ -5668,8 +5619,8 @@ mod tests {
+         assert!(v.failure.as_ref().is_some_and(|f| f.starts_with("Couldn't travel to ")), "{:?}", v.failure);
+ 
+         assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B left A's domain: {:?}", players_at(at_a));
+-        ask.dismiss();
+-        travel_back(&ask, travel, |v| v.role == in_a);
++        assert!(ask.ask(travel()));
++        assert!(until(LIVENESS, || ask.view().role == in_a), "{:?}", ask.view());
+         let there = Instant::now();
+         assert!(until(SETTLE_WAIT + LIVENESS, || ask.view().connected.is_empty()), "{:?}", ask.view());
+         assert!(there.elapsed() + Duration::from_secs(2) >= SETTLE_WAIT, "left after {:?}", there.elapsed());
+@@ -5740,124 +5691,6 @@ mod tests {
+         let _ = a.stop(&AtomicBool::new(false));
+     }
+ 
+-    /// Asks for a travel there and holds it just before it is in: its id, and what lets it go on.
+-    fn held_travel(ask: &Asker, at: SocketAddr, key: MemberKey) -> (u32, Sender<()>) {
+-        let (go, release) = std::sync::mpsc::channel::<()>();
+-        ready_gate::set(
+-            at.port(),
+-            Box::new(move || {
+-                let _ = release.recv_timeout(Duration::from_secs(60));
+-            }),
+-        );
+-        assert!(ask.ask(Want::TravelAddress(at.into(), Some(key))));
+-        assert!(until(LIVENESS, || ask.view().connected.iter().any(|c| c.joining)), "{:?}", ask.view());
+-        (ask.view().connected.iter().find(|c| c.joining).expect("just seen").id, go)
+-    }
+-
+-    /// (T1, @design-reviewer) B travels from A's domain to C's and at once on to D's. Before C's has taken it in for good, it is
+-    /// removed from there: it is back in A's, and the travel goes on from there. In the end B is in D's alone. Red with the
+-    /// travel called off with C's domain.
+-    #[test]
+-    fn whoever_is_sent_back_while_a_travel_joins_goes_on_from_there() {
+-        let _slot = crate::spawn::test_slot::opens_sessions();
+-        let [a, c, d] = [54, 55, 56].map(|seed| visible_opener(seed, free_port()));
+-        let (m, _) = traveller(53, free_port(), &kept());
+-        let ask = m.asker();
+-        let in_domain = |o: &(Running, MemberKey, SocketAddr)| Some(Role::Joiner { opener: o.1 });
+-        let alone_in =
+-            |o| until(SETTLE_WAIT + LIVENESS, || ask.view().role == in_domain(o) && ask.view().connected.is_empty());
+-        assert!(ask.ask(Want::TravelAddress(a.2.into(), Some(a.1))));
+-        assert!(alone_in(&a), "{:?}", ask.view());
+-
+-        unsettled_gate::hold(c.1);
+-        let (c_id, go) = held_travel(&ask, c.2, c.1);
+-        let _ = go.send(());
+-        assert!(until(LIVENESS, || ask.view().role == in_domain(&c) && ask.view().step.is_none()), "{:?}", ask.view());
+-        let (d_id, go) = held_travel(&ask, d.2, d.1);
+-        let end = End::Removed(crate::join::OwnEnd::Kicked);
+-        assert!(ask.ask(Want::Ended(c_id, end, "you were removed".into())));
+-        assert!(until(LIVENESS, || ask.view().role == in_domain(&a) && ask.view().step.is_none()), "{:?}", ask.view());
+-        let v = ask.view();
+-        assert!(v.connected.iter().any(|c| c.id == d_id && c.joining), "the join was called off: {v:?}");
+-        let _ = go.send(());
+-        assert!(alone_in(&d), "{:?}", ask.view());
+-        assert!(until(LIVENESS, || players_at(a.2) == Some(1)), "A still counts B: {:?}", players_at(a.2));
+-        assert_eq!(players_at(d.2), Some(2));
+-        m.quit();
+-        for (r, ..) in [a, c, d] {
+-            let _ = r.stop(&AtomicBool::new(false));
+-        }
+-    }
+-
+-    /// (T1, @design-reviewer) B entered A's domain from its home, which runs on in the background, and travels from there to C's. While that
+-    /// join runs, A removes B, so B is at home until it is in C's. B was leaving A's domain, not its home: that is in the
+-    /// background again afterwards, and stays. Red with whatever B came from left.
+-    #[test]
+-    fn a_home_that_ran_on_is_not_left_by_a_travel_from_elsewhere() {
+-        let _slot = crate::spawn::test_slot::opens_sessions();
+-        let (a, a_key, at_a) = visible_opener(51, free_port());
+-        let (c, c_key, at_c) = visible_opener(52, free_port());
+-        let mut spec_b = spec(50, free_port());
+-        spec_b.preset = pe_world::preset::Preset::Home;
+-        let store = crate::home::Store::beside(&spec_b.identity);
+-        let _ = std::fs::remove_dir_all(store.dir());
+-        let kept_b = kept();
+-        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's home");
+-        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+-        let ask = m.asker();
+-        let home = ask.view().line.expect("the home's line");
+-        let there = travel_to(&ask, at_a, a_key);
+-        let connected = || ask.view().connected.iter().map(|c| c.line).collect::<Vec<_>>();
+-        assert_eq!(connected(), [Some(home)], "the home runs on");
+-
+-        let (_, go) = held_travel(&ask, at_c, c_key);
+-        let end = End::Removed(crate::join::OwnEnd::Kicked);
+-        assert!(ask.ask(Want::Ended(there, end, "you were removed".into())));
+-        assert!(until(LIVENESS, || ask.view().line == Some(home) && ask.view().step.is_none()), "{:?}", ask.view());
+-        let _ = go.send(());
+-        let in_c = Some(Role::Joiner { opener: c_key });
+-        assert!(until(LIVENESS, || ask.view().role == in_c && ask.view().step.is_none()), "{:?}", ask.view());
+-        // Longer than whatever is to be left stays.
+-        std::thread::sleep(SETTLE_WAIT + Duration::from_secs(2));
+-        assert_eq!((ask.view().role, connected()), (in_c, vec![Some(home)]), "{:?}", ask.view());
+-        m.quit();
+-        let _ = a.stop(&AtomicBool::new(false));
+-        let _ = c.stop(&AtomicBool::new(false));
+-        let _ = std::fs::remove_dir_all(store.dir());
+-    }
+-
+-    /// (T1, @design-reviewer) B is in A's domain and travels to C's. While that join runs, A removes B. B is told so and is at home for
+-    /// a moment, the join goes on, and B gets to C's domain, where nobody but C had to let it in. Red with the travel called off
+-    /// with the domain it was leaving: B stays at home, and is never in C's.
+-    #[test]
+-    fn whoever_is_removed_while_a_travel_joins_gets_there_all_the_same() {
+-        let _slot = crate::spawn::test_slot::opens_sessions();
+-        let (a, a_key, at_a) = visible_opener(57, free_port());
+-        let (c, c_key, at_c) = visible_opener(58, free_port());
+-        let (m, _) = traveller(59, free_port(), &kept());
+-        let ask = m.asker();
+-        let [in_a, in_c] = [a_key, c_key].map(|k| Some(Role::Joiner { opener: k }));
+-        let (a_id, go) = held_travel(&ask, at_a, a_key);
+-        let _ = go.send(());
+-        assert!(until(LIVENESS, || ask.view().role == in_a && ask.view().connected.is_empty()), "{:?}", ask.view());
+-
+-        let (c_id, go) = held_travel(&ask, at_c, c_key);
+-        let end = End::Removed(crate::join::OwnEnd::Kicked);
+-        assert!(ask.ask(Want::Ended(a_id, end, "you were removed".into())));
+-        let at_home = |v: &View| matches!(v.role, Some(Role::Opener { .. } | Role::Alone)) && v.step.is_none();
+-        assert!(until(LIVENESS, || at_home(&ask.view())), "{:?}", ask.view());
+-        let v = ask.view();
+-        assert_eq!(v.failure.as_deref(), Some("you were removed"));
+-        assert!(v.connected.iter().any(|c| c.id == c_id && c.joining), "the join was called off: {v:?}");
+-        let _ = go.send(());
+-        assert!(until(LIVENESS, || ask.view().role == in_c), "{:?}", ask.view());
+-        assert!(until(SETTLE_WAIT + LIVENESS, || ask.view().connected.is_empty()), "{:?}", ask.view());
+-        assert_eq!((ask.view().role, players_at(at_c)), (in_c, Some(2)));
+-        m.quit();
+-        let _ = a.stop(&AtomicBool::new(false));
+-        let _ = c.stop(&AtomicBool::new(false));
+-    }
+-
+     /// (T1, @engine-architect) B travels to A's domain, and falls too far behind there to be let in. It is still at home, is told
+     /// to try again, and is in A's domain no more. Red with that domain left connected, B's body standing there.
+     #[test]
+@@ -5916,7 +5749,8 @@ mod tests {
+                 let _ = release.recv_timeout(Duration::from_secs(60));
+             }),
+         );
+-        travel_back(&ask, travel, |v| v.connected.first().is_some_and(|c| c.joining));
++        assert!(ask.ask(travel()));
++        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.joining)), "{:?}", ask.view());
+         let joining = ask.view().connected[0].id;
+         assert!(ask.ask(Want::Ended(joining, End::JoinFailed, LINK_CLOSED.into())));
+         assert!(until(LIVENESS, || matches!(ask.view().step, Some(Step::Joining { .. }))), "{:?}", ask.view());
+diff --git a/crates/pe-net/src/core.rs b/crates/pe-net/src/core.rs
+index e34085fc046c9c8bcec54dac447d1df07b367ebb..cffa79bb134dd347e82537dcbd92b41cb33d3d2a 100644
+--- a/crates/pe-net/src/core.rs
++++ b/crates/pe-net/src/core.rs
+@@ -3053,8 +3053,9 @@ impl Core {
+     }
+ 
+     /// Every link the app was told is up and that no longer stands is down, whoever ended it: quinn reports no loss for a
+-    /// connection closed here: a member that left or was removed, a refusal, a fault, or one that took the place of a link that
+-    /// was up and wasn't admitted in time. One that is still coming up in its place says nothing yet.
++    /// connection closed here (a member that left or was removed, a refusal, a fault), nor does a connection say so that
++    /// took the place of one that was up and was lost before it came up itself. One that is still coming up in its place
++    /// says nothing yet.
+     fn tell_ended(&mut self) {
+         let ended: Vec<PeerId> = self.told_up.iter().filter(|k| !self.live(k)).copied().collect();
+         for peer in ended {
+diff --git a/crates/pe-net/tests/core.rs b/crates/pe-net/tests/core.rs
+index acda8e29c4fd2ed9f0137c95614b5b38123a18d2..0c2101173d872da40a172ab99717094504dc124f 100644
+--- a/crates/pe-net/tests/core.rs
++++ b/crates/pe-net/tests/core.rs
+@@ -2785,19 +2785,14 @@ fn a_link_this_side_closes_is_told_down_here_too() {
+ }
+ 
+ /// X hears nothing any more, closes and dials again, while Y still holds the old link. X's new connection takes that one's
+-/// place at Y (6.2) and says nothing of it. Y's app doesn't admit it in time, so Y closes it, for which quinn reports no loss.
+-/// Y is told that the link is down, once. Red before: Y's app took X's link for up for good, so it never dialled X again.
+-/// (One that is lost to silence first says so by itself.) Which connection wins the contest varies from run to run, so rounds go
+-/// on until the new one has.
++/// place at Y (6.2), says nothing of it, and is lost before Y's app has admitted it. Y is told that the link is down, once.
++/// Red before: Y's app took X's link for up for good, so it never dialled X again. Which connection wins the contest varies
++/// from run to run, so rounds go on until the new one has.
+ #[test]
+ fn a_link_lost_with_the_connection_that_took_its_place_is_told_down() {
+     let mut replaced = 0;
+-    let in_time = |c: &mut Config| {
+-        redialling(60_000)(c);
+-        c.t_welcome = std::time::Duration::from_secs(1); // before `T_idle`
+-    };
+     for round in 0..60 {
+-        let (mut net, a, b) = members_with(in_time);
++        let (mut net, a, b) = members_with(redialling(60_000));
+         let (x, y) = if round % 2 == 0 { (a, b) } else { (b, a) };
+         let kx = net.nodes[x].key;
+         net.dead = vec![net.nodes[x].addr];
+diff --git a/docs/spec/app.md b/docs/spec/app.md
+index 086823b5597012e7b7acb304c435398befe5beba..dd69bc8ca17ac060806959492d54813b990d1e26 100644
+--- a/docs/spec/app.md
++++ b/docs/spec/app.md
+@@ -657,7 +657,7 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
+   every member must build every script, and a slow build takes "however long that takes"). Once B is welcomed, A
+   sends it every script version its world holds, active or a pending commit not voided, each as a `JoinScript` (its
+   V, the session's module, a label and the source archive, at most 256 KiB, inside one Protocol message), then
+-  `JoinScripts(n)`. If B dials again before its `JoinReady`, they go again: what was sent went with its old link. B builds each with its own build service (D11) before it says `JoinReady`: an archive that isn't
++  `JoinScripts(n)`. B builds each with its own build service (D11) before it says `JoinReady`: an archive that isn't
+   its V, a build that fails, or a module that isn't the session's ends the join there. B sends `JoinCantBuild` with
+   the script's label and the failure's kind, A refuses it before any `Admit` and its console says "<player> couldn't
+   join: their machine couldn't build script <label>.", and B's says which script and the whole error. While B builds it
+@@ -2410,9 +2410,6 @@ list. References to the Sessions page below refer to this atlas.
+     to where they were, in the session they never left (`session::leave_behind`). Who travels on at once leaves both behind;
+     who turns back before that keeps the one they go back to; who leaves the new one themselves leaves the old one too, but
+     for their home.
+-  - **If the domain the player is in is lost while the join runs,** the travel goes on: they are in a session of their own until it is in,
+-    or back in the domain they had come from, and leave that one then (`session::lost_here`). Only a home that had run on in
+-    the background goes there again and stays connected. An Enter is called off, and the domain it joined stays connected.
+   - **Called off** (Cancel, Stay here, or another travel) before they are there, or failed at the last step, the domain
+     joined for it is left again.
+   - **With `session::MAX_DOMAINS` domains already,** there is no room for one more at once. If one of them is about to be
+diff --git a/scripts/ci_rows.py b/scripts/ci_rows.py
+index 6969f97389e4e21c4bc72a5b6c72cc2db7c0185f..6b486564f10df54143dd7b6efc7a15a99d9384fd 100644
+--- a/scripts/ci_rows.py
++++ b/scripts/ci_rows.py
+@@ -58,7 +58,7 @@ OSES = {"linux-x64": "ubuntu-latest", "windows-x64": "windows-latest"}
+ ZERO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+ TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*")
+ ARG = re.compile(r"[\x21-\x7e]{1,200}")
+-MAX_PATCH = 16_000_000  # bytes; a branch may stand far from the published main, and every scan reads all of it
++MAX_PATCH = 4_000_000
+ REPO = "Maurdekye/primordial-engine"
+ 
+ 
+@@ -591,18 +591,6 @@ def api(path, token):
+         return json.load(r)
+ 
+ 
+-def told(job, annotations):
+-    """What a job's rows said, as lines, in the rows' order; with each row's name when they shared the job."""
+-    rows = []
+-    for a in annotations:
+-        name = (a.get("title") or "").rsplit(" on ", 1)[0]
+-        m = re.match(r"(?:red|pass|one|check) (\d+)\b", name)
+-        if m:
+-            say = (a.get("message") or "").splitlines() or [""]
+-            rows.append((int(m.group(1)), ("" if job.startswith(name + ",") else name + ": ") + say[0], say[1:]))
+-    return [line for _, first, rest in sorted(rows) for line in [first, *("  " + s for s in rest)]]
+-
+-
+ def status(branch, token_file=None):
+     kind_of(branch)
+     token = open(token_file, encoding="utf-8").read().strip() if token_file else None
+@@ -616,8 +604,9 @@ def status(branch, token_file=None):
+     for j in api(f"actions/runs/{r['id']}/jobs?per_page=50", token)["jobs"]:
+         print(f"  {j['name']}: {j['conclusion'] or j['status']}")
+         if j["conclusion"]:
+-            for line in told(j["name"], api(f"check-runs/{j['id']}/annotations?per_page=20", token)):
+-                print("    " + line)
++            for a in api(f"check-runs/{j['id']}/annotations?per_page=20", token):
++                if (a.get("title") or "").startswith(("red ", "pass ", "one ", "check ")):
++                    print("    " + "\n      ".join((a.get("message") or "").splitlines()))
+     return {"RUNNING": 3, "GREEN": 0, "RED": 1}[state]
+ 
+ 
+diff --git a/scripts/test_ci_rows.py b/scripts/test_ci_rows.py
+index 709e4a5f5a161de32a39fe1968c96c882fc1859b..81482dd2578b241d8f7a0894b163e4bdbb74a088 100644
+--- a/scripts/test_ci_rows.py
++++ b/scripts/test_ci_rows.py
+@@ -138,17 +138,6 @@ class Judging(unittest.TestCase):
+         self.assertFalse(self.ok({"kind": "one"}, 101, self.FAIL[:1] + ["test result: FAILED. 0 passed; 1 failed; 0"]))
+ 
+ 
+-class Status(unittest.TestCase):
+-    def test_rows_that_shared_a_job_are_told_by_name_and_in_order(self):
+-        said = [{"title": f"check {k} on linux-x64", "message": m} for k, m in ((10, "compiles\ncargo c"), (9, "doesn't compile\ncargo b\nerror: x"))]
+-        self.assertEqual(R.told("check 9 10, linux-x64", [{"title": None, "message": "Process completed"}, *said]),
+-                         ["check 9: doesn't compile", "  cargo b", "  error: x", "check 10: compiles", "  cargo c"])
+-
+-    def test_a_row_alone_in_its_job_is_told_as_before(self):
+-        self.assertEqual(R.told("pass 1 tip, linux-x64", [{"title": "pass 1 tip on linux-x64", "message": "3 tests passed\ncargo t"}]),
+-                         ["3 tests passed", "  cargo t"])
+-
+-
+ class RoundTrip(unittest.TestCase):
+     """pack, then the hosted side, on Windows' line-ending settings too."""
+ 
