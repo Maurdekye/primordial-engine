@@ -193,6 +193,22 @@ impl Trie {
         trie.map_or_else(|| *EMPTY, |t| t.hash)
     }
 
+    /// What `id` has here, if anything.
+    pub fn get(trie: Option<&Arc<Trie>>, id: ObjectId) -> Option<Hash> {
+        let (mut t, id) = (trie?, id.to_u128());
+        loop {
+            match &t.kind {
+                Kind::Leaf(hash) => return (t.low == id).then_some(*hash),
+                Kind::Inner { depth, children } => {
+                    if head(id, *depth) != t.low {
+                        return None;
+                    }
+                    t = &children.iter().find(|(n, _)| *n == nibble(id, *depth))?.1;
+                }
+            }
+        }
+    }
+
     /// This node as the tree gives it out.
     pub fn node(&self) -> Node {
         match &self.kind {
@@ -352,6 +368,19 @@ mod tests {
 
     fn trie(of: &BTreeMap<ObjectId, Hash>) -> Option<Arc<Trie>> {
         Trie::new(of.iter().map(|(&id, &h)| (id, h)))
+    }
+
+    /// Every id has what it was given, and one that wasn't has nothing, however close.
+    #[test]
+    fn an_id_has_what_it_was_given() {
+        let mut next = numbers(3);
+        let of: BTreeMap<ObjectId, Hash> =
+            close_ids(&mut next).into_iter().map(|id| (id, Hash([next() as u8; 32]))).collect();
+        let t = trie(&of);
+        for id in of.keys().copied().chain(close_ids(&mut next)) {
+            assert_eq!(Trie::get(t.as_ref(), id), of.get(&id).copied(), "{id:?}");
+        }
+        assert_eq!(Trie::get(None, ObjectId::from_u128(1)), None);
     }
 
     /// A trie's hashes are those of the nodes it gives out, which another player hashes ([`Node::hash`]): in random tries of

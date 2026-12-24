@@ -38,6 +38,13 @@ use crate::simpler::Triangle;
 /// The kept records in one buffer: 6 MB, far below what one binding may hold (128 MB). A larger world has more
 /// buffers, so growing never copies.
 pub(crate) const PAGE: u32 = 1 << 16;
+/// Up to so many runs of changed records are handed to the card one by one; more go in one buffer, from which the card
+/// puts each in its place. The graphics layer makes a buffer for every write: when 500 of 4,000 things move, scattered
+/// over the records, a picture on a small laptop takes 2.2 ms in one write and 6 one by one (`kept_timing -- moving`).
+const WRITTEN_SINGLY: usize = 8;
+/// The box for a mesh file that isn't here yet is drawn only if every eye is so many times its sphere's radius from its
+/// middle: from there a side of it is at most 64° wide. Nearer, or inside, it would be a wall that isn't there.
+const LOOMS: f64 = 1.5;
 /// The missing mesh files asked for in one picture.
 const ASKED: usize = 16;
 /// The kept objects each picture looks at though nothing says they changed ([`Resting::look_round`]).
@@ -112,6 +119,12 @@ impl Instance {
         let [x, y, z] = self.model.map(|[a, b, c, _]| Vec3::new(a, b, c));
         x * p.x + y * p.y + z * p.z
     }
+}
+
+/// Whether the box for `it`'s missing mesh file is too near one of `views` to be drawn ([`LOOMS`]). Then none of them shows
+/// it: a wall for one eye alone is worse than one for both.
+pub(crate) fn looms(it: &DrawItem, views: &[ViewVolume]) -> bool {
+    views.iter().any(|v| v.distance_to_cube(it.pose.pos, 0.0) < LOOMS * f64::from(it.radius))
 }
 
 /// How an item is drawn: its mesh, the size the mesh is drawn at, and how far it then reaches from the item's place.
@@ -876,12 +889,18 @@ impl Resting {
                 let (page, entry) = (Some((k / PAGE) as usize), [k % PAGE, at]);
                 picked.panes.push(Pane { at: from + place.middle, id, look, mesh, version, page, entry, front: false });
             };
+            // The box for a missing mesh file, with an eye too near it: it isn't drawn, and casts no shadow.
+            let hidden = |id: &ObjectId, mesh: MeshKey| {
+                mesh == MeshKey::Bounds
+                    && self.places.get(id).is_some_and(|p| p.missing.is_some())
+                    && self.last.get(id).and_then(|o| o.item.as_ref()).is_some_and(|it| looms(it, views))
+            };
             for alike in &things.items {
                 // Its shadow is the same version's: none falls on itself from a surface that isn't drawn.
                 let (look, mesh, casts) = alike.kind;
                 let version = version(&mesh, look, alike.width / away);
                 if blends(look) {
-                    for (id, k) in alike.ids.iter().filter(|_| f.seen && !f.held) {
+                    for (id, k) in alike.ids.iter().filter(|(id, _)| f.seen && !f.held && !hidden(id, mesh)) {
                         pane(*id, alike.kind, version, *k);
                     }
                     continue;
@@ -892,13 +911,13 @@ impl Resting {
                     // Neighbours are mostly in one page.
                     for run in alike.ids.chunk_by(|a, b| a.1 / PAGE == b.1 / PAGE) {
                         let list = list.entry((look, mesh, version, run[0].1 / PAGE)).or_default();
-                        list.extend(run.iter().map(|(_, k)| [k % PAGE, at]));
+                        list.extend(run.iter().filter(|(id, _)| !hidden(id, mesh)).map(|(_, k)| [k % PAGE, at]));
                     }
                 }
             }
             for id in things.restless.keys().filter(|_| some) {
                 let Some((region, kind, k)) = self.places.get(id).and_then(|p| p.item) else { continue };
-                if region == f.i {
+                if region == f.i && !hidden(id, kind.1) {
                     let k0 = things.find(kind).expect("the item's kind");
                     let (look, mesh, _) = kind;
                     let version = version(&mesh, look, things.items[k0].width / away);
@@ -912,7 +931,7 @@ impl Resting {
         }
         let [view, shadow] = lists;
         for (lists, draws) in [(view, &mut picked.view), (shadow, &mut picked.shadow)] {
-            for ((look, mesh, version, page), list) in lists {
+            for ((look, mesh, version, page), list) in lists.into_iter().filter(|(_, l)| !l.is_empty()) {
                 let from = picked.list.len() as u32;
                 picked.list.extend(list);
                 let list = from..picked.list.len() as u32;
@@ -1286,15 +1305,16 @@ impl InstanceGpu {
     }
 
     /// Write a picture's loose records and its list: those records in order, then `picked`'s entries. Then the kept
-    /// records that changed, and return how many, without those the rolling check writes again. `picked`'s draws count
-    /// from the end of the loose ones: they are moved to where they are in the whole list.
+    /// records that changed, and return how many, without those the rolling check writes again, and in how many writes
+    /// all went to the card. `picked`'s draws count from the end of the loose ones: they are moved to where they are in
+    /// the whole list.
     pub fn write(
         &mut self,
         ctx: &crate::gpu::GpuContext,
         loose: &[Instance],
         picked: &mut Picked,
         resting: &mut Resting,
-    ) -> u32 {
+    ) -> (u32, u32) {
         let n = loose.len() as u32;
         let list: Vec<Listed> = (0..n).map(|k| [k, 0]).chain(picked.list.iter().copied()).collect();
         for d in picked.view.iter_mut().chain(&mut picked.shadow).chain(picked.blended.iter_mut().flatten()) {
@@ -1320,13 +1340,32 @@ impl InstanceGpu {
         let written = resting.written();
         // What the rolling check writes again is as it is now, so it may come after the changes.
         let again = std::mem::take(&mut resting.again);
-        let runs = written.chunk_by(|a, b| a.0 + 1 == b.0 && b.0 % PAGE != 0);
-        for run in runs.chain(again.chunks(1)) {
-            let records: Vec<Instance> = run.iter().map(|(_, i)| *i).collect();
-            let page = &self.pages[(run[0].0 / PAGE) as usize];
-            ctx.queue.write_buffer(page, u64::from(run[0].0 % PAGE) * RECORD, bytemuck::cast_slice(&records));
+        let runs: Vec<&[(u32, Instance)]> =
+            written.chunk_by(|a, b| a.0 + 1 == b.0 && b.0 % PAGE != 0).chain(again.chunks(1)).collect();
+        let place = |run: &[(u32, Instance)]| {
+            (&self.pages[(run[0].0 / PAGE) as usize], u64::from(run[0].0 % PAGE) * RECORD, run.len() as u64 * RECORD)
+        };
+        let records: Vec<Instance> = runs.iter().copied().flatten().map(|(_, i)| *i).collect();
+        let bytes: &[u8] = bytemuck::cast_slice(&records);
+        let mut from = 0;
+        if runs.len() <= WRITTEN_SINGLY {
+            for run in &runs {
+                let (page, at, size) = place(run);
+                ctx.queue.write_buffer(page, at, &bytes[from as usize..(from + size) as usize]);
+                from += size;
+            }
+            return (written.len() as u32, runs.len() as u32);
         }
-        written.len() as u32
+        let all = crate::gpu::init_buffer(&ctx.device, "changed instances", bytes, wgpu::BufferUsages::COPY_SRC);
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        for run in &runs {
+            let (page, at, size) = place(run);
+            enc.copy_buffer_to_buffer(&all, from, page, at, size);
+            from += size;
+        }
+        // Before the picture's own commands, whatever becomes of those.
+        ctx.queue.submit([enc.finish()]);
+        (written.len() as u32, 1)
     }
 
     /// Make the bind groups that are missing, with this buffer of the views' uniforms. Before anything is drawn.

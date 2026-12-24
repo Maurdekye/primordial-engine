@@ -51,6 +51,13 @@ fn the_trie_depends_on_the_id_set_only() {
     assert_ne!(roots[0], world_with(&set[1..]).root_hash(D));
 }
 
+/// [`world_with`], its root by id.
+fn by_id(order: &[ObjectId]) -> World {
+    let mut w = world_with(order);
+    w.go_by_cell(false);
+    w
+}
+
 /// Walks the objects trie from the domain root, checking each node against the hash its parent named, as a peer does.
 fn walk(t: &dyn Tree, prefix: Nibbles, expect: Hash, leaves: &mut Vec<ObjectId>) {
     let node = t.node(&TreePath::Objects { domain: D, prefix: prefix.clone() }).unwrap();
@@ -75,7 +82,7 @@ fn walk(t: &dyn Tree, prefix: Nibbles, expect: Hash, leaves: &mut Vec<ObjectId>)
 #[test]
 fn every_node_checks_against_its_parent_from_the_root() {
     let set = ids(500, 3);
-    let w = world_with(&set);
+    let w = by_id(&set);
     let t = w.tree(D);
     let world = t.node(&TreePath::World).unwrap();
     assert_eq!(world.hash(), Some(t.root()));
@@ -105,11 +112,9 @@ fn a_tree_that_owns_its_state_answers_as_the_state_s_own() {
     let own: std::sync::Arc<dyn Tree + Send + Sync> = std::sync::Arc::new(w.clone().into_tree(D));
     let t = w.tree(D);
     assert_eq!((own.root(), own.frame()), (t.root(), t.frame()));
-    let Some(Node::Domain { objects, .. }) = own.node(&TreePath::Domain(D)) else { panic!("a domain") };
-    let mut leaves = Vec::new();
-    walk(&own, Nibbles::new(Vec::new()).unwrap(), objects, &mut leaves);
-    assert_eq!(leaves.len(), set.len());
-    let keys: Vec<LeafKey> = set.iter().map(|&id| LeafKey::Object(id)).chain([LeafKey::Config]).collect();
+    let keys = pe_seams::all_keys(&*own).expect("whole");
+    assert!(set.iter().all(|&id| keys.contains(&LeafKey::Placed(id))));
+    assert_eq!(Some(&keys), pe_seams::all_keys(&t).as_ref());
     assert_eq!(own.export(&keys), t.export(&keys));
     assert_eq!(own.export_blobs(&keys), t.export_blobs(&keys));
     assert_eq!(own.object_hashes(&set), t.object_hashes(&set));
@@ -118,7 +123,7 @@ fn a_tree_that_owns_its_state_answers_as_the_state_s_own() {
 
 #[test]
 fn an_empty_world_has_the_empty_trie() {
-    let w = World::new(1, BlobStore::default());
+    let w = by_id(&[]);
     let t = w.tree(D);
     let Some(Node::Domain { objects, .. }) = t.node(&TreePath::Domain(D)) else { panic!() };
     assert_eq!(Some(objects), Node::Empty.hash());
@@ -128,7 +133,8 @@ fn an_empty_world_has_the_empty_trie() {
 
 #[test]
 fn an_exported_record_proves_itself_against_the_root() {
-    let w = ball_pit(5, BlobStore::default(), Pos::ORIGIN);
+    let mut w = ball_pit(5, BlobStore::default(), Pos::ORIGIN);
+    w.go_by_cell(false);
     let t = w.tree(D);
     let ball = find(&w, "Ball 7").unwrap();
     let recs = t.export(&[LeafKey::Object(ball), LeafKey::Table(table::REGISTRY), LeafKey::Physics(D)]);
@@ -241,8 +247,9 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 /// the engine's links to files said what they take (3.6a), which moves every root, and when the root gained the table of
 /// what guests made (table 13), and world logic two of the new rights (7.8a), which moves every root, and when the table of
 /// roles came (5.4, table 12), which moves every root, and when renderers, materials and colliders became components of
-/// their own (3.2b), which moves every root, and when the registry gained `Active` (3.2c), which moves every root; the
-/// root, and the root with nothing given (no leaves, no rows), are still the same bytes.
+/// their own (3.2b), which moves every root, and when the registry gained `Active` (3.2c), which moves every root, and when
+/// the objects went by cell (6.2a), which moves every root; the root, and the root with nothing given (no leaves, no rows),
+/// are still the same bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     let mut pit = ball_pit(9, BlobStore::default(), Pos::ORIGIN);
@@ -255,9 +262,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     // All of them at once, so a change that moves them shows every new value.
     let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "0a80ebf1cd6570d8419522aeae7d731a8cf3fc18ff33e9f40e00ba3f1582203d"),
-        ("five kinds", &five, "917d911388cc52977ebb7c9a53ae279b179ea35fce3b18f197b55f41049c0c08"),
-        ("plane", &plane, "90404524172b5bc5a53a86189789b36cb0d43ec8cc2c6267addcdc0fc6d95438"),
+        ("ball pit", &pit, "68749423468c9e6748222ce34cb9ca16cb71968d9a8fc774e4d866f9da077e3f"),
+        ("five kinds", &five, "0b51151e38e4b861a2c73da5b13713cec98563f117f9fbbb4e574ad575c0c0cb"),
+        ("plane", &plane, "3ddd11ccd47954b47c6795a0ddd6713c96c70902b07ac6ca3f39311828301b72"),
     ] {
         let root = w.root_hash(D).to_string();
         if root != pinned {
@@ -392,9 +399,9 @@ fn the_cached_root_equals_the_root_from_scratch() {
                 other.insert(id, Transform::at(at(next(30) as f64 * 0.1))).unwrap();
                 let t = other.tree(D);
                 let (records, absent) = if next(2) == 0 {
-                    (t.export(&[LeafKey::Object(id)]), Vec::new())
+                    (t.export(&[LeafKey::Placed(id)]), Vec::new())
                 } else {
-                    (Vec::new(), vec![LeafKey::Object(id)])
+                    (Vec::new(), vec![LeafKey::Placed(id)])
                 };
                 let imp = CutImport {
                     blobs: vec![],
@@ -468,7 +475,7 @@ fn the_cached_root_equals_the_root_from_scratch() {
 #[test]
 fn leaf_listing_root_with_given_leaves_and_copied_objects() {
     let objs = ids(40, 11);
-    let mut a = world_with(&objs);
+    let mut a = by_id(&objs);
     let first = a.refresh_tree_cache();
     assert_eq!(first.len(), objs.len(), "the first refresh lists every object");
     assert!(first.windows(2).all(|w| w[0].0 < w[1].0), "in id order");
@@ -498,9 +505,74 @@ fn leaf_listing_root_with_given_leaves_and_copied_objects() {
 
     // An object one world lacks: given as None, or copied from the world without it.
     let gone = objs[8];
-    let without = world_with(&objs.iter().copied().filter(|&o| o != gone).collect::<Vec<_>>());
+    let without = by_id(&objs.iter().copied().filter(|&o| o != gone).collect::<Vec<_>>());
     assert_eq!(a.root_hash_with(D, &[(gone, None)]), without.root_hash(D), "a leaf given as absent");
     let mut d = a.clone();
     d.copy_objects_from(&without, &[gone]).unwrap();
     assert_eq!(d.root_hash(D), without.root_hash(D), "an object copied from a world without it is gone");
+}
+
+/// What a signed frame's root costs by cell against by id (6.2a), for some of the objects moving, each a cell further now
+/// and then. Run with `cargo test --release -p pe-world --test tree -- --ignored --nocapture root_by_cell_cost`.
+#[test]
+#[ignore]
+fn root_by_cell_cost() {
+    use std::time::Instant;
+    let ball = Collider { kind: shape_kind::SPHERE, size: [0.25, 0.0, 0.0], ..Collider::default() };
+    let made = |n: usize, by_cell: bool| {
+        let mut w = World::new(1, BlobStore::default());
+        w.go_by_cell(by_cell);
+        for (i, &id) in ids(n, 5).iter().enumerate() {
+            w.create(id, None, MemberKey::LOGIC, GENESIS).unwrap();
+            let x = Offset([(i % 100) as f64, 0.5, (i / 100) as f64]);
+            w.insert(id, Transform::at(Pos::ORIGIN.checked_add(x).unwrap())).unwrap();
+            w.insert(id, ball).unwrap();
+            w.insert(id, RigidBody::default()).unwrap();
+        }
+        w
+    };
+    let median = |mut t: Vec<u128>| {
+        t.sort_unstable();
+        t[t.len() / 2] as f64 / 1000.0
+    };
+    for n in [250, 1_000, 4_000, 20_000] {
+        for moving in [0, 2, 250.min(n), n] {
+            let cost = [false, true].map(|by_cell| {
+                let (mut w, all) = (made(n, by_cell), ids(n, 5));
+                let _ = w.root_hash(D);
+                let mut took = Vec::new();
+                for round in 0..40 {
+                    for (i, &id) in all.iter().take(moving).enumerate() {
+                        let x = Offset([(i % 100) as f64 + f64::from(round) * 0.9, 0.5, (i / 100) as f64]);
+                        w.insert(id, Transform::at(Pos::ORIGIN.checked_add(x).unwrap())).unwrap();
+                    }
+                    w.refresh_tree_cache();
+                    let t = Instant::now();
+                    std::hint::black_box(w.root_hash(D));
+                    took.push(t.elapsed().as_nanos());
+                }
+                median(took)
+            });
+            println!("MEASURED objects={n} moving={moving} by_id={:.1}us by_cell={:.1}us", cost[0], cost[1]);
+        }
+    }
+    // One thing with 10,000 parts that crosses a border at every root.
+    let cost = [false, true].map(|by_cell| {
+        let mut w = made(250, by_cell);
+        let all = ids(10_251, 5);
+        for &part in &all[250..10_250] {
+            w.create(part, Some(all[0]), MemberKey::LOGIC, GENESIS).unwrap();
+        }
+        let _ = w.root_hash(D);
+        let mut took = Vec::new();
+        for round in 0..40 {
+            w.insert(all[0], Transform::at(at(f64::from(round) * 40.0))).unwrap();
+            w.refresh_tree_cache();
+            let t = Instant::now();
+            std::hint::black_box(w.root_hash(D));
+            took.push(t.elapsed().as_nanos());
+        }
+        median(took)
+    });
+    println!("MEASURED a thing with 10,000 parts crosses a border by_id={:.1}us by_cell={:.1}us", cost[0], cost[1]);
 }

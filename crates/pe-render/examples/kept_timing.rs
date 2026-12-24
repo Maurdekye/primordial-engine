@@ -11,6 +11,8 @@
 //!
 //! "Far" is as the game draws them, with simpler models and stand-ins for far cells, once those are made; "kept" draws
 //! each in full, and "listed" writes each anew too.
+//!
+//! `-- moving` instead: some of 4,000 things in view move in every picture, scattered over the records.
 
 use glam::DQuat;
 use pe_render::camera::{Camera, DepthRange, Fov};
@@ -95,6 +97,9 @@ fn main() {
     let color = color.create_view(&Default::default());
     let mut r = Renderer::new(ctx, RenderSettings::default());
     let (frames, warm) = if software { (12, 4) } else { (400, 100) };
+    if args.iter().any(|a| a == "moving") {
+        return moving(&mut r, &color, size, frames);
+    }
     println!("ms, median / 95th percentile");
     for lie in [Lie::Elsewhere, Lie::InView, Lie::Hall] {
         for n in [100, 1_000, 4_000, 20_000, 100_000, 1_000_000].into_iter().filter(|n| *n <= most) {
@@ -161,5 +166,45 @@ fn main() {
                 );
             }
         }
+    }
+}
+
+/// What a picture costs in which some of 4,000 things move, none beside another in the records.
+fn moving(r: &mut Renderer, color: &wgpu::TextureView, size: [u32; 2], frames: usize) {
+    println!("4,000 things in view, some move in every picture; ms, median / 95th percentile / longest");
+    let mut objects: Vec<KeptObject> = (0..4_000).map(|i| thing(i, Lie::InView)).collect();
+    objects.sort_by_key(|o| o.item.as_ref().map(|it| it.id));
+    let kept = objects.iter().map(|o| (o.item.as_ref().unwrap().id, o.clone().into())).collect();
+    let mut s = Scene { kept, ..Default::default() };
+    let rot = DQuat::from_rotation_x(-0.15);
+    let aspect = size[0] as f32 / size[1] as f32;
+    let camera =
+        Camera::placed(WorldPose { pos: at([0.0, 6.0, 113.0]), rot }, Fov::symmetric(1.2, aspect), DepthRange::DESKTOP);
+    for some in [0, 5, 10, 30, 100, 500, 2_000] {
+        let (mut cpu, mut listing, mut submit) = (Vec::new(), Vec::new(), Vec::new());
+        for k in 0..frames {
+            for o in objects.iter_mut().step_by(4_000 / some.max(1)).take(some) {
+                let it = o.item.as_mut().expect("a thing");
+                it.pose.rot *= DQuat::from_rotation_y(0.01);
+                s.kept.insert(it.id, o.clone().into());
+            }
+            let st = r.render_views(&s, &[EyeView { camera, color, format: FORMAT, size }]);
+            let _ = r.context().device.poll(wgpu::PollType::wait_indefinitely());
+            if k >= frames / 4 {
+                assert_eq!(st.kept_written as usize, some);
+                cpu.push(st.cpu_record_ms);
+                listing.push(st.prepare_ms);
+                submit.push(st.submit_ms);
+            }
+        }
+        let show = |v: &mut Vec<f64>| {
+            format!("{:>7.3} / {:>7.3} / {:>7.3}", quantile(v, 0.5), quantile(v, 0.95), quantile(v, 1.0))
+        };
+        println!(
+            "{some:>5} move  processor {}  of it listing {}  handing over {}",
+            show(&mut cpu),
+            show(&mut listing),
+            show(&mut submit)
+        );
     }
 }
