@@ -17,7 +17,7 @@ use pe_seams::{
     SignedEntry, ViewFlags,
 };
 use pe_sim::Transform;
-use pe_world::components::{Body, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::{BlobStore, BodyHandPose, GENESIS, Input, MoveSample, PlayerKind, World, perm};
@@ -144,9 +144,13 @@ fn add_box(w: &mut World, id: u128, at: [f64; 3], half: [f32; 3], kind: u32, den
     let id = ObjectId::from_u128(id);
     w.create(id, None, MemberKey::LOGIC, GENESIS).expect("a box");
     w.insert(id, Transform::at(Pos::ORIGIN.checked_add(Offset(at)).unwrap())).expect("its place");
-    w.insert(id, Body { kind, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, grabbable: 1, ..Body::default() })
-        .expect("its body");
-    w.insert(id, Shape { kind: shape_kind::BOX, density, size: half, ..Shape::default() }).expect("its shape");
+    w.insert(
+        id,
+        RigidBody { kind, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, grabbable: 1, ..RigidBody::STATIC_DEFAULT },
+    )
+    .expect("its body");
+    w.insert(id, Collider { kind: shape_kind::BOX, density, own_density: 1, size: half, ..Collider::default() })
+        .expect("its shape");
     id
 }
 
@@ -478,15 +482,21 @@ fn row<T: pe_sim::Component>(v: T) -> Row {
 fn crate_edit(b: &mut EntryBuilder, f: u64, at: [f64; 3]) -> SignedEntry {
     let rows = vec![
         row(Transform::at(Pos::ORIGIN.checked_add(Offset(at)).unwrap())),
-        row(Body {
+        row(RigidBody {
             kind: body_kind::DYNAMIC,
             friction: 0.6,
             gravity_scale: 1.0,
             may_sleep: 1,
             grabbable: 1,
-            ..Body::default()
+            ..RigidBody::STATIC_DEFAULT
         }),
-        row(Shape { kind: shape_kind::BOX, density: 500.0, size: [0.5, 0.5, 0.5], ..Shape::default() }),
+        row(Collider {
+            kind: shape_kind::BOX,
+            density: 500.0,
+            own_density: 1,
+            size: [0.5, 0.5, 0.5],
+            ..Collider::default()
+        }),
     ];
     let t = Transaction {
         inline: vec![],
@@ -967,12 +977,12 @@ fn off_loop_copy_while_holding(mut world: World) {
     assert_eq!((copy.faults(), live.faults()), (0, 0));
 }
 
-/// Invisible by default (render.md 6): pe-render draws a shape only with an appearance, so a shipped world's drawn
-/// shapes must each carry one, or the world ships an invisible wall with no test failing (@fable-reviewer). Every
-/// preset, with its players admitted: each object of the view with a shape has an appearance, or is a hand (whose
-/// sphere is the view's own, drawn by its own rule).
+/// Invisible by default (render.md 6): a collider is drawn only by a renderer beside it, so a shipped world's solid
+/// objects must each have one, or the world ships an invisible wall with no test failing (@fable-reviewer). Every
+/// preset, with its players admitted: each object of the view with a shape is drawn with a material of its own, or is a
+/// hand (whose sphere is the view's own, drawn by its own rule).
 #[test]
-fn every_shipped_preset_s_shapes_carry_an_appearance() {
+fn every_shipped_preset_s_solid_objects_are_drawn() {
     let homes =
         [("starter", pe_world::preset::home::starter()), ("courtyard", pe_world::preset::courtyard::courtyard())];
     let mut worlds: Vec<(String, World)> = Vec::new();
@@ -995,7 +1005,8 @@ fn every_shipped_preset_s_shapes_carry_an_appearance() {
         let shaped: Vec<_> = view.objects.iter().filter(|o| o.shape.is_some()).collect();
         assert!(shaped.len() > 1, "{name}: a world with shapes");
         for o in shaped {
-            assert!(o.appearance.is_some() || o.hand_of.is_some(), "{name}: {:?} has a shape and no appearance", o.id);
+            let own = o.drawn.as_ref().is_some_and(|d| d.material.source == Some(o.id));
+            assert!(own || o.hand_of.is_some(), "{name}: {:?} is solid and not drawn", o.id);
         }
     }
 }

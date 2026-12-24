@@ -16,7 +16,8 @@ use pe_sim::{Component, Transform};
 
 use crate::apply::Draft;
 use crate::components::{
-    Appearance, BlobRef, Body, Hand, Light, Name, Player, Shape, SimSize, body_kind, light_kind, shape_kind,
+    BlobRef, BuiltinMesh, Collider, Hand, Light, Material, Name, Player, Renderer, RigidBody, SimSize, Standard,
+    light_kind, shape_kind,
 };
 use crate::edit::{Actor, Op, Row, Target, Transaction};
 use crate::world::{BlobStore, World, perm};
@@ -325,7 +326,7 @@ pub const BODY_SHAPE_HALF: f32 = 0.6;
 pub const BODY_SHAPE_UP: f64 = 0.85;
 pub const BODY_SHAPE_COLOR: [f32; 4] = [0.35, 0.55, 0.85, 1.0];
 /// The templates' density, kg/m³: a 0.2 m box is 2.4 kg, light enough to throw and heavy enough to stack.
-pub const TEMPLATE_DENSITY: f32 = Shape::DEFAULT_DENSITY;
+pub const TEMPLATE_DENSITY: f32 = RigidBody::DEFAULT_DENSITY;
 /// The template box's half extent, in metres.
 pub const BOX_HALF: f32 = 0.1;
 /// The template sphere's radius, in metres.
@@ -445,16 +446,14 @@ pub fn tower_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, standing
     w
 }
 
-fn dynamic_body() -> Row {
-    dynamic_body_with(0.6)
+/// A body that moves, of this friction and density.
+fn moving(friction: f32, density: f32) -> RigidBody {
+    RigidBody { friction, density, ..RigidBody::DYNAMIC_DEFAULT }
 }
 
-fn dynamic_body_with(friction: f32) -> Row {
-    row(Body { friction, ..Body::DYNAMIC_DEFAULT })
-}
-
-fn template_shape(kind: u32, size: [f32; 3]) -> Row {
-    row(Shape { kind, density: TEMPLATE_DENSITY, size, ..Shape::default() })
+/// The templates' body.
+fn template_body() -> RigidBody {
+    moving(0.6, TEMPLATE_DENSITY)
 }
 
 /// The plane's one transaction: `Plane`, its floor, lamp and course; `Spawned`; `Templates` and its templates. New index 0
@@ -473,8 +472,7 @@ fn plane_transaction(blobs: &BlobStore, origin: Pos) -> Transaction {
     let plane = create(&mut ops, Target::Root, vec![row(Transform::at(origin)), name(blobs, &mut used, n::ROOT)]);
     let half = (PLANE_SIDE / 2.0) as f32;
     let mut rows = vec![row(Transform::local([0.0, -0.5, 0.0])), name(blobs, &mut used, n::FLOOR)];
-    rows.push(colour([0.42, 0.44, 0.46]));
-    rows.extend(static_box([half, 0.5, half]));
+    rows.extend(static_box([half, 0.5, half], [0.42, 0.44, 0.46]));
     create(&mut ops, Target::New(plane), rows);
     let lamp =
         Light { kind: light_kind::POINT, intensity: 80.0, range: 16.0, color: [1.0, 0.95, 0.85], ..Light::default() };
@@ -495,14 +493,8 @@ fn plane_transaction(blobs: &BlobStore, origin: Pos) -> Transaction {
         (n::CAPSULE, [0.5, c, 0.0], [0.2, 0.7, 0.3], shape_kind::CAPSULE, [CAPSULE_R, CAPSULE_HALF, 0.0]),
     ];
     for (label, at, rgb, kind, size) in singles {
-        let rows = vec![
-            row(Transform::local(at)),
-            name(blobs, &mut used, label),
-            colour(rgb),
-            dynamic_body(),
-            template_shape(kind, size),
-        ];
-        create(&mut ops, under, rows);
+        let rows = vec![row(Transform::local(at)), name(blobs, &mut used, label)];
+        create(&mut ops, under, with(rows, thing(kind, size, rgb, template_body())));
     }
     let stack = create(&mut ops, under, vec![row(Transform::local([1.5, 0.0, 0.0])), name(blobs, &mut used, n::STACK)]);
     let side = 2.0 * f64::from(STACK_HALF) + STACK_GAP;
@@ -510,24 +502,16 @@ fn plane_transaction(blobs: &BlobStore, origin: Pos) -> Transaction {
         let rows = vec![
             row(Transform::local([0.0, f64::from(STACK_HALF) + STACK_GAP + k as f64 * side, 0.0])),
             name(blobs, &mut used, &format!("{}{}", n::STACK_BOX_PREFIX, k + 1)),
-            colour([0.95, 0.6, 0.15]),
-            dynamic_body(),
-            template_shape(shape_kind::BOX, [STACK_HALF; 3]),
         ];
-        create(&mut ops, Target::New(stack), rows);
+        let stacked = thing(shape_kind::BOX, [STACK_HALF; 3], [0.95, 0.6, 0.15], template_body());
+        create(&mut ops, Target::New(stack), with(rows, stacked));
     }
     // The heavy templates, after the stack so that every earlier object keeps its id, spaced along +x in the folder.
     let mut x = 3.0;
     for (label, half, density, rgb) in HEAVY {
         x += f64::from(half[0]);
-        let rows = vec![
-            row(Transform::local([x, f64::from(half[1]), 0.0])),
-            name(blobs, &mut used, label),
-            colour(rgb),
-            dynamic_body_with(HEAVY_FRICTION),
-            row(Shape { kind: shape_kind::BOX, density, size: half, ..Shape::default() }),
-        ];
-        create(&mut ops, under, rows);
+        let rows = vec![row(Transform::local([x, f64::from(half[1]), 0.0])), name(blobs, &mut used, label)];
+        create(&mut ops, under, with(rows, thing(shape_kind::BOX, half, rgb, moving(HEAVY_FRICTION, density))));
         x += f64::from(half[0]) + 1.0;
     }
     // The mid-weight templates, after the heavy ones so that every earlier object keeps its id; each stands on its
@@ -535,14 +519,8 @@ fn plane_transaction(blobs: &BlobStore, origin: Pos) -> Transaction {
     for (label, kind, size, density, rgb) in MID {
         x += f64::from(size[0]);
         let up = if kind == shape_kind::CAPSULE { size[0] + size[1] } else { size[1] };
-        let rows = vec![
-            row(Transform::local([x, f64::from(up), 0.0])),
-            name(blobs, &mut used, label),
-            colour(rgb),
-            dynamic_body_with(MID_FRICTION),
-            row(Shape { kind, density, size, ..Shape::default() }),
-        ];
-        create(&mut ops, under, rows);
+        let rows = vec![row(Transform::local([x, f64::from(up), 0.0])), name(blobs, &mut used, label)];
+        create(&mut ops, under, with(rows, thing(kind, size, rgb, moving(MID_FRICTION, density))));
         x += f64::from(size[0]) + 1.0;
     }
     // The world's limits, on a root of their own and as the last op, so the course's and the templates' objects
@@ -576,12 +554,37 @@ fn name(blobs: &BlobStore, used: &mut Vec<BlobRef>, text: &str) -> Row {
     row(Name { text: r })
 }
 
-fn static_box(half: [f32; 3]) -> [Row; 2] {
-    [row(Body::STATIC_DEFAULT), row(Shape { kind: shape_kind::BOX, density: 1.0, size: half, ..Shape::default() })]
+/// `rows` and then `more`.
+fn with(mut rows: Vec<Row>, more: impl IntoIterator<Item = Row>) -> Vec<Row> {
+    rows.extend(more);
+    rows
 }
 
-fn colour(base: [f32; 3]) -> Row {
-    row(Appearance { base: [base[0], base[1], base[2], 1.0], roughness: 0.6, ..Appearance::default() })
+/// A solid part of a body above it, drawn as it is shaped, in a colour of its own.
+fn part(kind: u32, size: [f32; 3], rgb: [f32; 3]) -> [Row; 4] {
+    let mesh = BuiltinMesh::of_shape(kind).expect("a primitive").blob();
+    let [material, standard] = colour(rgb);
+    [
+        row(Collider { kind, size, ..Collider::default() }),
+        row(Renderer { mesh, size, ..Renderer::default() }),
+        material,
+        standard,
+    ]
+}
+
+/// [`part`] with a body of its own.
+fn thing(kind: u32, size: [f32; 3], rgb: [f32; 3], body: RigidBody) -> [Row; 5] {
+    let [collider, renderer, material, standard] = part(kind, size, rgb);
+    [collider, renderer, material, standard, row(body)]
+}
+
+fn static_box(half: [f32; 3], rgb: [f32; 3]) -> [Row; 5] {
+    thing(shape_kind::BOX, half, rgb, RigidBody::STATIC_DEFAULT)
+}
+
+/// A plain material, on the object that uses it.
+fn colour([r, g, b]: [f32; 3]) -> [Row; 2] {
+    [row(Material::default()), row(Standard { color: [r, g, b, 1.0], roughness: 0.6, ..Standard::default() })]
 }
 
 /// The ball colours, cycled.
@@ -603,9 +606,8 @@ fn transaction(seed: u64, blobs: &BlobStore, origin: Pos, balls: usize) -> Trans
     let root = create(&mut ops, Target::Root, vec![row(Transform::at(origin)), name(blobs, &mut used, names::ROOT)]);
     let under = Target::New(root);
     let (w, h) = (PIT_W, WALL_H);
-    let floor = colour([0.35, 0.35, 0.38]);
-    let mut rows = vec![row(Transform::local([0.0, -0.5, 0.0])), name(blobs, &mut used, names::FLOOR), floor];
-    rows.extend(static_box([2.0, 0.5, 2.0]));
+    let mut rows = vec![row(Transform::local([0.0, -0.5, 0.0])), name(blobs, &mut used, names::FLOOR)];
+    rows.extend(static_box([2.0, 0.5, 2.0], [0.35, 0.35, 0.38]));
     create(&mut ops, under, rows);
     let walls: [([f64; 3], [f32; 3]); 4] = [
         ([w + 0.1, h, 0.0], [0.1, h as f32, (w + 0.2) as f32]),
@@ -615,8 +617,7 @@ fn transaction(seed: u64, blobs: &BlobStore, origin: Pos, balls: usize) -> Trans
     ];
     for (k, (p, half)) in walls.into_iter().enumerate() {
         let mut rows = vec![row(Transform::local(p)), name(blobs, &mut used, names::WALLS[k])];
-        rows.push(colour([0.55, 0.5, 0.45]));
-        rows.extend(static_box(half));
+        rows.extend(static_box(half, [0.55, 0.5, 0.45]));
         create(&mut ops, under, rows);
     }
     let lamp =
@@ -639,30 +640,9 @@ fn transaction(seed: u64, blobs: &BlobStore, origin: Pos, balls: usize) -> Trans
             BALL_R + 0.01 + iy as f64 * (2.0 * BALL_R + 0.01),
             -w + spacing * (iz as f64 + 0.5) - jitter,
         ];
-        let body = Body {
-            kind: body_kind::DYNAMIC,
-            friction: 0.6,
-            linear_damping: 0.1,
-            angular_damping: 0.3,
-            rolling_resistance: 0.2,
-            gravity_scale: 1.0,
-            may_sleep: 1,
-            grabbable: 1,
-            ..Body::default()
-        };
-        let shape = Shape {
-            kind: shape_kind::SPHERE,
-            density: BALL_DENSITY,
-            size: [BALL_R as f32, 0.0, 0.0],
-            ..Shape::default()
-        };
-        let rows = vec![
-            row(Transform::local(p)),
-            name(blobs, &mut used, &format!("{}{i}", names::BALL_PREFIX)),
-            colour(PALETTE[i % PALETTE.len()]),
-            row(body),
-            row(shape),
-        ];
+        let body = RigidBody { rolling_resistance: 0.2, density: BALL_DENSITY, ..RigidBody::DYNAMIC_DEFAULT };
+        let mut rows = vec![row(Transform::local(p)), name(blobs, &mut used, &format!("{}{i}", names::BALL_PREFIX))];
+        rows.extend(thing(shape_kind::SPHERE, [BALL_R as f32, 0.0, 0.0], PALETTE[i % PALETTE.len()], body));
         create(&mut ops, under, rows);
     }
     // Who may join by address, on a root of its own and as the last op, so the pit's objects keep their ids.
@@ -805,6 +785,24 @@ impl World {
         Ok(admitted)
     }
 
+    /// [`World::admission`] of a player a membership entry lets in: the table as that entry left it, with their row, and
+    /// then their body and hands.
+    pub fn admission_by(
+        &mut self,
+        gov: pe_seams::GovTable,
+        line: LineId,
+        member: MemberKey,
+        frame: Frame,
+        spawn: Pos,
+    ) -> Result<Admitted, crate::WorldError> {
+        let before = (!self.members.contains_key(&member)).then(|| self.members.clone());
+        self.set_gov(gov);
+        if let Some(before) = before {
+            self.members_changed_from(before);
+        }
+        self.admission_of(line, member, 0, frame, spawn)
+    }
+
     /// [`World::admission`]'s work.
     fn admission_of(
         &mut self,
@@ -825,7 +823,7 @@ impl World {
             Err(e) => {
                 // A returning key keeps its own row (and the map isn't copied for it).
                 if !self.members.contains_key(&member) {
-                    self.set_member(member, perms);
+                    self.set_member_since(member, perms, frame);
                 }
                 Ok(Admitted { hands: None, spawn_failed: Some(e) })
             }
@@ -906,8 +904,10 @@ impl World {
             w.create(shape, Some(b), MemberKey::LOGIC, crate::GENESIS)?;
             w.insert(shape, Transform { pos: [0.0, BODY_SHAPE_UP, 0.0], ..Transform::IDENTITY })?;
             let size = [BODY_SHAPE_R, BODY_SHAPE_HALF, 0.0];
-            w.insert(shape, Shape { kind: shape_kind::CAPSULE, size, ..Shape::default() })?;
-            w.insert(shape, Appearance { base: BODY_SHAPE_COLOR, roughness: 0.8, ..Appearance::default() })?;
+            w.insert(shape, Collider { kind: shape_kind::CAPSULE, size, ..Collider::default() })?;
+            w.insert(shape, Renderer { mesh: BuiltinMesh::Capsule.blob(), size, ..Renderer::default() })?;
+            w.insert(shape, Material::default())?;
+            w.insert(shape, Standard { color: BODY_SHAPE_COLOR, roughness: 0.8, ..Standard::default() })?;
         }
         for (side, (id, at)) in ids.into_iter().zip(places).enumerate() {
             if had[side].is_some() {
@@ -924,7 +924,9 @@ impl World {
             w.insert(id, Hand { owner: member, side: side as u32, strength, ..Hand::default() })?;
             w.insert(id, SimSize { metres: 1.0 })?;
         }
-        w.set_member(member, returning.unwrap_or(perms));
+        if returning.is_none() {
+            w.set_member_since(member, perms, frame);
+        }
         Ok((Some(w), ids))
     }
 }

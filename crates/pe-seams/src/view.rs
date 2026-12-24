@@ -155,16 +155,131 @@ pub enum ObjectClass {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlobRef(pub Hash);
 
-/// What to draw (world-model.md 3.2, `Shape`), in the object's own space before its scale.
+/// A solid's or a drawn mesh's shape (world-model.md 3.2), in the object's own space before its scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shape {
-    Sphere { radius: f32 },
-    Box { half_extents: [f32; 3] },
-    Capsule { radius: f32, half_height: f32 },
+    Sphere {
+        radius: f32,
+    },
+    Box {
+        half_extents: [f32; 3],
+    },
+    Capsule {
+        radius: f32,
+        half_height: f32,
+    },
     Mesh(BlobRef),
+    /// Drawn only: a rectangle in the XY plane, its front toward +Z.
+    Flat {
+        half_extents: [f32; 2],
+    },
 }
 
-/// world-model.md 3.2, `Appearance`. Colours are linear RGB(A).
+/// How an object is drawn (S5 v1.18; world-model.md 3.2b, `Renderer`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drawn {
+    pub mesh: Shape,
+    /// The mesh's bounding radius in metres, world scale applied.
+    pub radius: f32,
+    /// Whether it casts a shadow.
+    pub shadows: bool,
+    /// One for each material in a view, shared by every object that uses it.
+    pub material: Arc<Material>,
+}
+
+impl Drawn {
+    /// `mesh` in plain grey ([`Material::PLAIN`]), casting a shadow.
+    pub fn plain(mesh: Shape, radius: f32) -> Drawn {
+        Drawn { mesh, radius, shadows: true, material: Arc::new(Material::PLAIN) }
+    }
+}
+
+/// Whether what is behind a surface shows through it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Blend {
+    /// Alpha counts for nothing.
+    #[default]
+    Solid,
+    /// Nothing is drawn where alpha is under [`Material::cutoff`].
+    Cutout,
+    Blended,
+}
+
+/// The pictures a material's values are multiplied by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Maps {
+    pub color: Option<BlobRef>,
+    pub normal: Option<BlobRef>,
+    /// Its green.
+    pub roughness: Option<BlobRef>,
+    /// Its blue.
+    pub metalness: Option<BlobRef>,
+    /// Its red.
+    pub occlusion: Option<BlobRef>,
+    pub emissive: Option<BlobRef>,
+}
+
+/// What a surface looks like (world-model.md 3.2b, `Material` and `Standard`). Colours are linear.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material {
+    /// The object it is on, the same from view to view; `None` for [`Material::PLAIN`].
+    pub source: Option<ObjectId>,
+    /// Who made that object. A player who hides them sees none of its `maps` (render.md 6, "Display meshes").
+    pub by: Option<MemberKey>,
+    pub blend: Blend,
+    pub both_sides: bool,
+    pub color: [f32; 4],
+    pub emissive: [f32; 3],
+    pub roughness: f32,
+    pub metalness: f32,
+    pub maps: Maps,
+    pub normal_strength: f32,
+    pub occlusion_strength: f32,
+    pub cutoff: f32,
+    /// How often the maps repeat across the mesh's texture coordinates, and how far they are moved.
+    pub tile: [f32; 2],
+    pub offset: [f32; 2],
+    /// The normal map's green points down.
+    pub green_down: bool,
+    /// Pixels stay sharp up close.
+    pub sharp: bool,
+    /// Past its edges a map repeats its last pixel.
+    pub clamp: bool,
+    /// Shows the colour as it is, whatever light falls on it.
+    pub unlit: bool,
+}
+
+impl Material {
+    /// What an object without a material is drawn with: plain grey.
+    pub const PLAIN: Material = Material {
+        source: None,
+        by: None,
+        blend: Blend::Solid,
+        both_sides: false,
+        color: [0.7, 0.7, 0.7, 1.0],
+        emissive: [0.0; 3],
+        roughness: 0.6,
+        metalness: 0.0,
+        maps: Maps { color: None, normal: None, roughness: None, metalness: None, occlusion: None, emissive: None },
+        normal_strength: 1.0,
+        occlusion_strength: 1.0,
+        cutoff: 0.5,
+        tile: [1.0; 2],
+        offset: [0.0; 2],
+        green_down: false,
+        sharp: false,
+        clamp: false,
+        unlit: false,
+    };
+
+    /// Whether it shows anything of its maker's besides values: what a player who hides them doesn't see.
+    pub fn has_images(&self) -> bool {
+        let m = &self.maps;
+        [m.color, m.normal, m.roughness, m.metalness, m.occlusion, m.emissive].iter().any(Option::is_some)
+    }
+}
+
+/// A surface's colours and how it shines, as pe-render draws one. Colours are linear RGB(A).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Appearance {
     pub base_color: [f32; 4],
@@ -279,8 +394,6 @@ pub struct Face {
     /// How far along local +Z from the object's origin it lies, metres, before the object's scale: the front of a box,
     /// or 0.
     pub lift: f32,
-    /// The name of the file it shows, when the object is that file, to take a copy of (world-model.md 3.2, `File`).
-    pub take: Option<Arc<str>>,
     /// Who made the object: who brought it in, or copied it.
     pub by: MemberKey,
 }
@@ -301,6 +414,18 @@ impl Shows {
             Shows::Picture { file, .. } | Shows::Card { file, .. } => file,
         }
     }
+}
+
+/// The file an object is, to take a copy of (world-model.md 3.2, `File`), whether or not anything shows it: its card is
+/// a [`Face`], and a picture is drawn by a material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedFile {
+    /// Its manifest. Its parts may not all be here yet.
+    pub content: BlobRef,
+    /// The object's name, which is the file's.
+    pub name: Arc<str>,
+    /// Who made the object: who brought it in, or copied it.
+    pub by: MemberKey,
 }
 
 /// What a file says it is, for its card.
@@ -383,15 +508,18 @@ pub struct ViewObject {
     /// Live velocities, so the display layer can extrapolate between simulation frames.
     pub linear_velocity: [f32; 3],
     pub angular_velocity: [f32; 3],
-    /// `None` for an object with nothing to draw.
+    /// What is solid of it, its `Collider`: never drawn. What touches, grabs and finds a player's body goes by this.
     pub shape: Option<Shape>,
-    pub appearance: Option<Appearance>,
     pub light: Option<Light>,
     /// A sounding source on it, heard locally and never drawn (invisible by default).
     pub sound: Option<Sound>,
     /// What it shows on its front (S5 v1.17), drawn with the object and never touched. Shared: few objects have one.
     pub face: Option<Arc<Face>>,
-    /// The bounding radius in metres, world scale applied, for culling (render.md 12).
+    /// The file it is, if it is one. Shared, as `face` is.
+    pub file: Option<Arc<CarriedFile>>,
+    /// Its look (S5 v1.18). `None` for an object without a `Renderer`, one switched off, or one with an empty mesh.
+    pub drawn: Option<Drawn>,
+    /// `shape`'s bounding radius in metres, world scale applied (render.md 12); [`Self::seen_radius`] is the look's.
     pub radius: f32,
     /// For a hand: its member, and which hand.
     pub hand_of: Option<(MemberKey, Hand)>,
@@ -414,6 +542,18 @@ pub struct ViewObject {
     /// The object's edit version, so a UI can show "changed by the agent"; `None` for an object no edit has written
     /// (genesis, or trusted engine code).
     pub version: Option<Version>,
+}
+
+impl ViewObject {
+    /// Whether anything of its own is drawn: invisible by default (render.md 6).
+    pub fn is_drawn(&self) -> bool {
+        self.drawn.is_some()
+    }
+
+    /// The bounding radius of what is drawn, or of what is solid when nothing is.
+    pub fn seen_radius(&self) -> f32 {
+        self.drawn.as_ref().map_or(self.radius, |d| d.radius)
+    }
 }
 
 /// What caused an effect.
@@ -487,8 +627,8 @@ pub struct Hit {
     /// The two bodies' objects, in the physics' order for the contact.
     pub a: ObjectId,
     pub b: ObjectId,
-    /// The objects whose shapes touched: the body itself, or the compound child whose `Shape` it was. Its appearance
-    /// in the same view is the hit's material on that side.
+    /// The objects whose shapes touched: the body itself, or the compound child whose `Collider` it was. Its material
+    /// in the same view is the hit's on that side.
     pub part_a: ObjectId,
     pub part_b: ObjectId,
     /// Where they met, in world coordinates.

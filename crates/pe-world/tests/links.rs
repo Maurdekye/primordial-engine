@@ -97,8 +97,8 @@ fn a_link_that_fits_nothing_is_refused_whole() {
     assert_eq!(f.refused(vec![set(o, 0, 1, o)]), (Some(0), at(c, 0)), "one element");
     assert_eq!(f.refused(vec![set(o, 1, 2, o)]), (Some(0), at(c, 1)), "two elements");
     assert_eq!(f.refused(vec![set(o, 2, 0, o)]), (Some(0), at(c, 2)), "no such field");
-    let place = Op::SetLink { id: o, component: ids::BODY, instance: 0, field: 0, element: 0, to: o };
-    assert_eq!(f.refused(vec![place]), (Some(0), at(ids::BODY, 0)), "a number, not a link");
+    let place = Op::SetLink { id: o, component: ids::RIGID_BODY, instance: 0, field: 0, element: 0, to: o };
+    assert_eq!(f.refused(vec![place]), (Some(0), at(ids::RIGID_BODY, 0)), "a number, not a link");
 }
 
 /// Each element is set on its own; an undo puts back what was there; `Root` empties it.

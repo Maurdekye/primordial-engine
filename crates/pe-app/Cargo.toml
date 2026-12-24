@@ -50,6 +50,8 @@ pe-blobs = { path = "../pe-blobs" }
 pe-mcp = { path = "../pe-mcp" }
 # The .obj importer and the file browser's folder listing (src/archive.rs; M3 A3).
 pe-import = { path = "../pe-import" }
+# An import's drawn meshes, given corners when they are tiny (src/archive.rs).
+pe-mesh = { path = "../pe-mesh" }
 # An imported object's rows (src/archive.rs), written as pe-world lays them out.
 bytemuck = "1.25"
 pe-render = { path = "../pe-render" }

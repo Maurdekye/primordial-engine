@@ -366,7 +366,7 @@ fn aim(aim: &Aim, view: &FrameView, player: Option<&Camera>, aspect: f64) -> Res
         Aim::Orbit { id, yaw_deg, pitch_deg, distance_m } => {
             let o = object(*id)?;
             let target = WorldPose::of(o).pos;
-            let d = distance_m.unwrap_or((o.radius as f64 * ORBIT_RADII).max(MIN_ORBIT_M));
+            let d = distance_m.unwrap_or((f64::from(o.seen_radius()) * ORBIT_RADII).max(MIN_ORBIT_M));
             let (yaw, pitch) = (yaw_deg.to_radians(), pitch_deg.to_radians());
             let back = DVec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos()) * d;
             let eye = target.checked_add(Offset(back.to_array())).map_err(|_| out_of_range())?;

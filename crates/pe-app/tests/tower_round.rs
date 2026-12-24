@@ -24,7 +24,7 @@ use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
     Class, DomainId, EntrySource, Frame, Hash, HostTime, LineId, MemberKey, ObjectId, Pos, Replica, SignedEntry,
 };
-use pe_world::components::{Shape, shape_kind};
+use pe_world::components::{Collider, shape_kind};
 use pe_world::edit::{Actor, AssetTarget, Op, Transaction};
 use pe_world::preset::tower::names;
 use pe_world::preset::{Preset, Session, find, m1_session};
@@ -245,11 +245,11 @@ impl Game {
     fn copies(&self) -> usize {
         let w = self.w();
         w.store()
-            .iter::<Shape>()
+            .iter::<Collider>()
             .filter(|(id, s)| {
                 (s.kind == shape_kind::BOX || s.kind == shape_kind::SPHERE)
                     && w.store()
-                        .get::<pe_world::components::Body>(*id)
+                        .get::<pe_world::components::RigidBody>(*id)
                         .is_some_and(|b| b.kind == pe_world::components::body_kind::DYNAMIC)
                     && !w.inert(*id)
             })
@@ -261,11 +261,11 @@ impl Game {
         let w = self.w();
         let piece = w
             .store()
-            .iter::<Shape>()
+            .iter::<Collider>()
             .map(|(id, _)| id)
             .find(|&id| {
                 w.store()
-                    .get::<pe_world::components::Body>(id)
+                    .get::<pe_world::components::RigidBody>(id)
                     .is_some_and(|b| b.kind == pe_world::components::body_kind::DYNAMIC)
                     && !w.inert(id)
             })

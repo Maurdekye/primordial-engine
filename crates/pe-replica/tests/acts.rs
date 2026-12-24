@@ -20,7 +20,7 @@ use pe_seams::{
 };
 use pe_sim::{Component, SimStore, Transform};
 use pe_world::acts::{ActError, Launch};
-use pe_world::components::Shape;
+use pe_world::components::Collider;
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::preset::{Preset, Session, find, m1_session, plane_names as n};
 use pe_world::script::{ScriptTouch, tag_desc};
@@ -330,9 +330,11 @@ fn a_velocity_in_the_frame_an_entry_rebuilds_the_body_survives_and_replays() {
         w
     };
     let grow = {
-        let s = *world.store().get::<Shape>(the_box).expect("a shape");
-        let ops =
-            vec![Op::SetRow { id: Target::Existing(the_box), row: row(Shape { size: s.size.map(|x| x * 1.2), ..s }) }];
+        let s = *world.store().get::<Collider>(the_box).expect("a shape");
+        let ops = vec![Op::SetRow {
+            id: Target::Existing(the_box),
+            row: row(Collider { size: s.size.map(|x| x * 1.2), ..s }),
+        }];
         a0.b.next(Class::Edit, Frame(24), Bytes::from(tx(ops).encode()))
     };
     let acts = BTreeMap::from([(24, vec![Act::Velocity { object: the_box, linear: [0.0, 6.0, 0.0] }])]);

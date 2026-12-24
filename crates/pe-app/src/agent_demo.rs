@@ -234,14 +234,16 @@ fn the_agent_demo_script_runs_against_two_machines() {
                 json!({"label": "Put a red cube in the pit", "wait": "settled", "ops": [
                     {"op": "create", "as": "$cube", "parent": pit, "name": "Red cube", "components": {
                         "Transform": {"position": {"relative_to": "parent", "offset": [0, 0.5, 0]}},
-                        "Shape": {"kind": 1, "density": 500, "size": [0.1, 0.1, 0.1]},
-                        "Appearance": {"base": "#d22b2b"}}}
+                        "Collider": {"kind": 1, "size": [0.1, 0.1, 0.1]},
+                        "Body": {"density": 500},
+                        "Renderer": {"mesh": "box", "size": [0.1, 0.1, 0.1]},
+                        "Standard": {"color": "#d22b2b"}}}
                 ]}),
             )
             .await;
             assert_eq!(o["status"], "settled", "{o}");
             let cube = o["created"]["$cube"]["id"].as_str().expect("the cube's id").to_string();
-            seen("the red cube", &|api, c| is(field(api, c, &cube, "Appearance", "base"), json!("#d22b2b")));
+            seen("the red cube", &|api, c| is(field(api, c, &cube, "Standard", "color"), json!("#d22b2b")));
 
             hub_frame.step("2: the blue balls");
             // 2. "Make the balls blue."
@@ -250,15 +252,15 @@ fn the_agent_demo_script_runs_against_two_machines() {
                 &agent,
                 "world_apply",
                 json!({"label": "Make the balls blue", "wait": "settled", "ops": [
-                    {"op": "set", "where": balls, "max": 100, "field": "Appearance.base", "value": "#2b5bd2"}
+                    {"op": "set", "where": balls, "max": 100, "field": "Standard.color", "value": "#2b5bd2"}
                 ]}),
             )
             .await;
             assert_eq!((o["status"].clone(), o["count"].clone()), (json!("settled"), json!(8)), "{o}");
             seen("eight blue balls", &|api, c| {
-                let r = query(api, c, json!({"where": balls, "fields": ["Appearance.base"]}));
+                let r = query(api, c, json!({"where": balls, "fields": ["Standard.color"]}));
                 let objs = r["objects"].as_array().expect("objects");
-                let blue = objs.iter().filter(|o| o["components"]["Appearance"]["base"] == json!("#2b5bd2"));
+                let blue = objs.iter().filter(|o| o["components"]["Standard"]["color"] == json!("#2b5bd2"));
                 is(json!(blue.count()), json!(8)).map_err(|_| r.to_string())
             });
 
@@ -276,7 +278,7 @@ fn the_agent_demo_script_runs_against_two_machines() {
             .await;
             assert_eq!(o["status"], "settled", "{o}");
             let copy = o["created"]["$copy"]["id"].as_str().expect("the copy's id").to_string();
-            seen("the copy, red", &|api, c| is(field(api, c, &copy, "Appearance", "base"), json!("#d22b2b")));
+            seen("the copy, red", &|api, c| is(field(api, c, &copy, "Standard", "color"), json!("#d22b2b")));
             // By name on both machines: a created object's name rides inside its entry (world-model.md 3.4).
             seen("two red cubes, by name", &|api, c| {
                 is(json!(names(api, c, json!({"name": "Red cube"})).len()), json!(2))

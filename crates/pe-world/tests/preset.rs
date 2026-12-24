@@ -5,7 +5,7 @@ use bytes::Bytes;
 use pe_core::{Frame, MemberKey, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Outcome};
-use pe_world::components::{Body, Hand, Shape, SimSize, body_kind, shape_kind};
+use pe_world::components::{Collider, Hand, RigidBody, SimSize, body_kind, shape_kind};
 use pe_world::preset::{
     Admitted, BALLS, MAX_BALLS, Preset, Session, ball_pit, ball_pit_on, ball_pit_with, find, genesis_line, m1_line,
     m1_session, names,
@@ -43,19 +43,21 @@ fn the_pit_has_its_named_objects_and_no_hands() {
     assert_eq!(snap.children(root).len(), 6 + BALLS);
     for i in [0, BALLS - 1] {
         let ball = find(&w, &format!("{}{i}", names::BALL_PREFIX)).unwrap();
-        let body = w.store().get::<Body>(ball).unwrap();
+        let body = w.store().get::<RigidBody>(ball).unwrap();
         assert_eq!(body.kind, body_kind::DYNAMIC);
         assert_eq!(body.gravity_scale, 1.0);
-        let shape = w.store().get::<Shape>(ball).unwrap();
+        let shape = w.store().get::<Collider>(ball).unwrap();
         assert_eq!(shape.kind, shape_kind::SPHERE);
         // About 18 g, a real ball-pit ball.
-        let kg = f64::from(shape.density) * 4.0 / 3.0 * std::f64::consts::PI * f64::from(shape.size[0]).powi(3);
+        let kg = f64::from(shape.density_on(body.density)) * 4.0 / 3.0
+            * std::f64::consts::PI
+            * f64::from(shape.size[0]).powi(3);
         assert!((0.015..0.02).contains(&kg), "{kg} kg");
     }
     assert!(find(&w, &format!("{}{BALLS}", names::BALL_PREFIX)).is_none());
     assert_eq!(w.store().iter::<Hand>().count(), 0, "content only: hands come from admission");
     let floor = find(&w, names::FLOOR).unwrap();
-    assert_eq!(w.store().get::<Body>(floor).unwrap().kind, body_kind::STATIC);
+    assert_eq!(w.store().get::<RigidBody>(floor).unwrap().kind, body_kind::STATIC);
     assert_eq!(ball_pit_with(1, BlobStore::default(), origin(), 3).snapshot(Frame(0)).children(root).len(), 9);
     // Who may join by address, on a root of its own: LAN and VPN (the user's 2a), so a pit can be joined.
     let settings = find(&w, names::SETTINGS).expect("the pit's settings root");
@@ -201,9 +203,11 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
     // and again when the engine registry gained `File`, `Playback`, `Picture` and `Playlist` (3.2, ids 19, 20, 21, 24);
     // and again when the config gained item 9, the player kind (6.6); and again when the deleted objects, field modes and
     // published values got a leaf for each object (6.2); and again when the engine's links to files said what they take
-    // (3.6a), which is in the registry's hashed descriptions; and again when the root gained the table of what guests made,
-    // and world logic two of the new rights (7.8a).
-    assert_eq!(r.to_string(), "2e7cd0b3848c41c17959859bde6d4c875a310d13b4249a32b547127f3efb7e93");
+    // (3.6a), which is in the registry's hashed descriptions; and again when the root gained the table of what guests made
+    // (table 13), and world logic two of the new rights (7.8a); and again when it gained the table of roles (5.4, table 12),
+    // in which both members have a row; and again when renderers, materials and colliders became components of their own
+    // (3.2b); and again when the engine registry gained `Active` (3.2c).
+    assert_eq!(r.to_string(), "3d65ac8563cd6687a2984c2179c273715e8dcd67f51784a7743011c5bdb18f3f");
     let w = m1_session(&session, BlobStore::default()).expect("a session");
     assert_eq!((w.line(), w.m1_marker()), (session.line, Some(m1_line())));
     assert_eq!(

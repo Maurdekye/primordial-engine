@@ -34,7 +34,7 @@ Numbers marked [I] are starting values, tuned at the M1 headset test.
 
 **In M1** (plan M1, demo steps 1-5 and 7; acceptance tests "Rendering", "The display layer", "The agent"):
 - the desktop window, and B's desktop-only view;
-- the scene: the world's primitives and meshes with their `Appearance` and `Light`, at 500 balls in VR within budget;
+- the scene: the world's primitives and meshes with their materials and `Light`, at 500 balls in VR within budget;
 - the display layer, D1-D8;
 - the desktop hand (a mouse ray), producing the same `HandInput` as pe-xr's tracked hands;
 - the offscreen capture for `view_capture`;
@@ -282,19 +282,20 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
 
 | From | Drawn as |
 |---|---|
-| `Shape`: box, sphere, capsule (a plane is a thin box) | Built-in unit meshes, scaled and instanced. Capsules are a cylinder and two half-spheres, generated per radius-to-length ratio and cached |
-| `Shape`: mesh `SimBlobRef` (static bodies) | The blob's own triangles (mesh v1, `PEM1`, the same bytes as the collider), flat-shaded: each triangle gets its face normal, so a low-poly model draws faceted as modelled. `PEM1` carries no colour: a multi-material model is one child object per material (world-model's converter), each drawn in its own `Appearance` colour. pe-render reads the bytes through a `MeshSource` the app gives it (pe-app: the published world's blob store), uploads each blob once and frees it ~10 s after it was last drawn. Until the bytes are here, or if they can't be read, a box inscribed in the bounding sphere stands in |
-| A display mesh `BlobRef` | The mesh when its bytes are here; its bounding box until then (world-model 3.4) |
-| `Appearance` | Base colour, emissive, roughness, metalness: a small PBR-ish forward shader (Lambert plus GGX specular), one material uniform per instance |
+| A box, sphere or capsule (a plane is a thin box) | Built-in unit meshes, scaled and instanced. Capsules are a cylinder and two half-spheres, generated per radius-to-length ratio and cached |
+| A collider mesh's blob | The blob's own triangles (mesh v1, `PEM1`, the same bytes as the collider), flat-shaded: each triangle gets its face normal, so a low-poly model draws faceted as modelled. `PEM1` carries no colour: a multi-material model is one child object per material (world-model's converter), each drawn in its own material's colours. pe-render reads the bytes through a `MeshSource` the app gives it (pe-app: the published world's blob store), uploads each blob once and frees it ~10 s after it was last drawn. Until the bytes are here, or if they can't be read, a box inscribed in the bounding sphere stands in |
+| A display mesh `BlobRef` (`PED1`) | Its triangles with the normals it holds, when its bytes are here; the same stand-in until then. Below ("Display meshes") |
+| `drawn`: a `Renderer` with its material (S5 v1.18) | Its mesh with its material's colours, whatever the object's solid shape; nothing else is drawn of an object but its `face`. A built-in mesh is a box, sphere, capsule or flat rectangle of the renderer's `size`; a stored one is drawn as above. `shadows` off: it casts none. The rest of the material, its images, holes, see-through parts and sides: 6.2 |
+| A material's colours | Base colour, emissive, roughness, metalness: a small PBR-ish forward shader (Lambert plus GGX specular), one material uniform per instance |
 | `Light` | Forward-lit: up to 256 point and spot lights per view, picked by distance and intensity from those whose reach touches the view (`lights.rs`; a headset's two eyes are one view), so lamps behind the camera never put out one in front. An average pixel is shaded with at most 16 of them (`light_limit.rs`): where more overlap, the weakest fade out. A light grid gives each pixel only the lights that may reach it (`light_grid.rs`: 16 × 16 columns and 32 depth slices round the view, built on the CPU, looked up by position, one grid for both eyes); plus one directional key light from the world's environment. Only the key light casts a shadow in M1 (R3) |
 | `face`: a picture or a file's card (S5 v1.17) | A textured quad on the object, below ("Faces") |
 | Hands (`hand_of`) and the own hands | Section 8 |
 
 - **Invisible by default** (the user: "all things that do not directly render should be invisible by default, as in
-  resonite"): a `Shape` draws only with an `Appearance`. A shape without one is a collider only (a trigger, a shape a
-  script or the API made without a look) and draws nothing, in the window, in VR and in captures; it still collides,
-  and the desktop hand's hover and the Index's ray still hit it. A `Light` lights without drawing anything. A hand's
-  push sphere (pe-replica's 9 cm `Shape` for a hand with none) is such a collider: a hand with no look of its own
+  resonite"): only a `Renderer` draws. An object with a `Collider` and no `Renderer` (a trigger, a shape a script or the API
+  made without a look) draws nothing, in the window, in VR and in captures; it still collides,
+  and the desktop hand's hover still hits it; the Index's ray does while the debug markers are shown. A `Light` lights without drawing anything. A hand's
+  push sphere (pe-replica's 9 cm shape for a hand with none) is such a collider: a hand with no look of its own
   draws instead as its avatar's **hand marker** (`avatars::hand_marker`), an avatar fallback as the head sphere is: a
   sphere of the hand's 9 cm reach in the mantle colour of the player's palette, wherever no fox covers the hand (8.5:
   a player with no body, as in the ball pit, a fox that failed to load, and the desktop's own hand in every world, its
@@ -303,7 +304,7 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   that have no rendered component to them, to see where they are, toggleable on or of"; `markers.rs`): a local view
   switch, off by default, from the console's `markers on|off` and the Debug views page's "Debug markers" button. While on,
   each object of the view that draws nothing gets an 8 cm glowing cube at its drawn pose, coloured by kind: a collider
-  (a shape without an appearance) magenta, a light yellow, anything else placed (a group, a spawn point, a script's
+  (without a renderer) magenta, a light yellow, anything else placed (a group, a spawn point, a script's
   holder, a sound: replica.md's marker-only entries) cyan. Hands and players' bodies get none: their avatar stands for
   them. While on, pe-app's Index picks such an object by its marker too, so the inspector reaches lights, groups and
   spawn points. Display only: no machine sets it for another.
@@ -398,10 +399,43 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     the world says so; a card is on the front and the back.
   - Images come from a `FaceSource` the app gives the renderer (pe-app `picture`), asked each frame and never blocking. A
     file still arriving shows its progress; one that isn't a picture this build reads says so.
-  - An image has all its smaller levels, averaged in linear light. At most 4 MB are uploaded a frame, smallest level first,
-    and the face is drawn once its texture is whole. A texture is freed ~10 s after it was last drawn, like a mesh's.
+  - A picture whose file isn't all here has a notice in its place until it is whole on the graphics card, and a card keeps its
+    last look until the next one is there.
   - A face casts no shadow of its own: the object it is on does.
+- **Images** (`images.rs`): one store holds the images of all faces on the card, each once, by what it shows.
+  - An image has all its smaller levels, averaged in linear light. At most 4 MB are uploaded a frame, what looks largest
+    first and of each image the smallest level first. It is used once it is whole, and freed ~10 s after it was last drawn,
+    like a mesh.
+  - Only what is in view, or within 16 m, is asked for. Pictures farther off are a colour (`far.rs`). An image that is there
+    as it should be is asked for every 16th frame, so at rest a face costs one lookup a frame.
+  - **Together they take at most 1 GB** on a card with memory of its own, else 256 MB [I]. When that is full, the image with
+    the most pixels for how large it looks is halved, down to 64 pixels a side: nothing disappears. So many images that they
+    don't fit even at that size go past the limit. At most 16 are halved a frame; a new image that needs more room waits.
+    How large one looks goes by its distance and not by where the player looks, so turning round changes no size. The limit
+    is each renderer's own: a window beside the headset has a store too.
+  - Halving copies the smaller levels on the card. With room again, or once an image looks much larger than others, it is
+    read from its file again at twice the size, one at a time. The app keeps no second copy: it lets an image go 1 s after
+    the renderer has it.
 
+- **Display meshes** (crate `pe-mesh`): the drawn mesh of an object, which physics never reads.
+  - **The file**, little-endian: the magic `PED1`, `u32` flags, a `u32` vertex count, a `u32` triangle count, then each
+    list whole: positions (`f32 x3`, metres), normals (`f32 x3`, unit), and if their flag is set, texture coordinates
+    (bit 0, `f32 x2`, `v` down), tangents (bit 2, `f32 x4`: MikkTSpace's, the sign last, `cross(normal, tangent) * sign` pointing up the picture) and vertex
+    colours (bit 3, `u8 x4`, linear, multiplied into the material's colour); then the triangles (`u32 x3`, front
+    counter-clockwise). Exactly as long as the counts say, at most 16 MiB, every number finite, no coordinate past
+    1,000 km. Bit 1 is kept for a second set of texture coordinates. A file with a flag this build doesn't know is
+    refused, and its object draws the stand-in.
+  - **What goes by what:** pointing at something to edit goes by what is seen (`ViewObject::seen_radius`), and touching,
+    grabbing and finding a player's body go by what is solid (`ViewObject::shape`).
+  - **Hidden players:** a material says who made its object (`Material::by`). Where the maps are drawn, a player who hides
+    that maker sees none of them, on any object that uses the material; its colours stay.
+  - **A player's own values** of a material are found under the material's object, so they show on everything that uses it.
+    The kept picture knows which objects use which material, so such a change costs those objects and no others.
+  - **Texture coordinates, tangents and colours** are drawn by materials (6.2). A mesh without coordinates shows a
+    material's values alone.
+  - **Loading never holds a frame up:** a frame reads and uploads at most 128 KiB of mesh files itself, so a small mesh is
+    there at once. The rest load on a thread of the renderer's own, and their objects are stand-ins until then
+    (`Renderer::meshes_loading`).
 - **Batching:** one instanced draw per (mesh, pipeline). Instances are rewritten each frame from the display layer's
   drawn poses: 500 balls is 500 × 80 bytes, trivial to upload.
 - **Shadows:** one shadow map for the key light (2048², 3×3 PCF), as in the video renderer. Contact matters in VR
@@ -410,10 +444,10 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   by the render scale controller (section 10).
 - **Colour:** linear lighting into an sRGB target, with a filmic tone map (Narkowicz's ACES fit). A target whose format
   isn't sRGB gets the transfer in the shader (review L1). No HDR display output in M1.
-- **Scale and mirroring:** a mesh draws at its object's signed scale, as physics collides with it; a scale with an odd
-  number of negative axes mirrors it, so it draws from a copy with its triangles' winding reversed, keeping its
-  outside out. The built-in shapes are symmetric and draw at the scale's size alone. A stand-in takes the scale once
-  (the view's `radius` already holds it).
+- **Scale and mirroring:** a mesh or built-in shape draws at its object's signed scale, as physics collides with a mesh;
+  a scale with an odd number of negative axes mirrors it, so it draws from a copy with its triangles' winding reversed,
+  keeping its outside out. What a material draws on it is mirrored with it, and a flat shape's front is where its own Z
+  axis points. A stand-in takes the scale once (the view's `radius` already holds it) and without its sign.
 - **Sky and fog:** the environment's `sky` is the clear colour and the fog's. Fog is exponential squared in each
   fragment's distance from the eye (`fog_density` per metre), toward the sky, so distant ground ends in the sky
   rather than at an edge; overlays are never fogged. One lighting core (`lit.wgsl`: the globals, the key shadow,
@@ -453,15 +487,60 @@ shows within about a second [I].
   text twice. It checks every variant of the text (naga). Each renderer then makes the new pipelines on a thread of
   its own, so no frame waits for them, and swaps them in between two frames. Only what an edited file is part of is
   made again.
-- **A mistake leaves the shaders that were drawing.** The status line shows the file, the line and what is wrong until
-  the file is right; the console also shows the line itself. What only the graphics driver finds is caught the same
-  way.
+- **A mistake leaves the shaders that were drawing.** A warning, in the headset too, says the file, the line and what is
+  wrong until the file is right; the console also shows the line itself. What only the graphics driver finds is caught the
+  same way.
 - **What needs a rebuild:** anything Rust shares with a shader. A binding whose type or layout changed, or a new one,
   is refused by name. A number written in both (`GRID_SLICES`) can't be told from any other, so changing one side
   alone draws wrongly.
 - **What can't be caught:** a shader that never ends. The driver then resets the graphics card.
 - **shaders.rs holds everything made from the shader files,** apart from the buffers and textures, and its `caught`
   turns wgpu's errors into a message. Custom shaders will need both.
+
+### 6.2 Materials beyond plain colours
+
+An object's `Material` and `Standard` (world-model.md 3.2b) as they are drawn (`materials.rs`, `mapped.wgsl`). Display only.
+
+- **A plain material costs nothing new.** Solid, one-sided and lit, without images, it is drawn as before, by the same
+  shader and from the same 112 bytes. Only the others use a second shader and a second vertex buffer (texture
+  coordinates, tangents and colours, 28 bytes a vertex).
+- **Drawn together** is what has the same mesh and the same *look*: images, blending, sides, sampling and maker. The
+  numbers of a material (tile, offset, strengths, cutoff, unlit) are a row of 32 bytes in one table, so a script that
+  changes them regroups nothing. A row or a look that nothing has any more is forgotten, a few looked at in each frame.
+- **What rests costs what is seen of it.** Each see-through thing in view is looked up and sorted in every picture, which
+  takes about 0.4 µs of processor time, or 7 µs for one that is a draw of its own, with another image than its neighbours
+  in the order [both eyes on a fast desktop PC, `materials_timing`]. A far cell with a thing with holes in it is drawn thing
+  by thing.
+- **The images** come from the one store (above). Colour and glow are read as sRGB, the rest as plain numbers: roughness
+  from green, metalness from blue, occlusion from red, as glTF packs them. The alpha counts in the colour of a cut-out or
+  see-through surface alone: in a solid one, and in a glow, a file's colours show whatever its alpha. Until an image is
+  there, or for a player who hides the material's maker, the values are drawn alone. **They say nothing of what is wrong:**
+  a picture whose file can't be read is its material's colour, without a notice.
+- **Another image in a material:** the one it had stays until the new one or its preview is here, two seconds at most.
+- **A script can't flood the reader:** an image is read once it has been asked for 0.1 s without a gap. One that was read
+  before waits twice as long each time, up to 10 s. Once it was left alone for twice its wait it starts anew, so a
+  slideshow never slows down. Those are read one at a time, take at most half of the reader's time and 64 million pixels a
+  second together, so an image that is new isn't held up by them [pe-app, picture.rs]. One that waits for its larger size
+  stays as it is meanwhile, and others get theirs before it.
+- **Normal maps:** green up, as in glTF, unless the material says down. Their axes are the mesh's tangents, or without them
+  worked out per pixel from how the picture lies on the surface. A smaller level keeps in its alpha how much the
+  directions under it differed, and the surface is rougher by that, so a distant shiny thing doesn't sparkle.
+- **Occlusion** dims the ambient light alone.
+- **The built-in shapes have coordinates:** a box shows the picture whole on each side, upright on the four round it, its
+  upper edge at -Z on the top and at +Z on the bottom. A ball or capsule shows it once round and once along, its middle
+  toward +Z.
+- **Unlit** shows the colour as it is, past the tone map. Fog still covers it.
+- **Cut-out:** the edge covers as many of a pixel's samples as it takes, or without MSAA is a sharp one at the cutoff.
+  Smaller levels count for a little more alpha, or leaves would thin out far away. The shadow has the holes.
+- **See-through:** drawn after everything solid, without writing depth, far to near by the middle of each thing from between
+  the eyes, those equally far by id. Its colour is weighted by its alpha and its shine isn't, so clear glass shines. With
+  both sides, the back is drawn first. It casts no shadow. **Limits:** large panes and panes that cross can be in the
+  wrong order, and each run of different ones is a draw of its own. Several cameras in one picture share one order, from
+  the middle between them: right for two eyes, wrong for views from different places, which need a picture each.
+- **Far away** a stand-in (above) has the average of each image, of a mesh's own colours, and an unlit colour as a glow.
+  Things with holes and see-through things are never in one: they are drawn on their own at any distance.
+- **The first one costs no frame:** the pipelines are made on a thread when the first such surface comes into a picture.
+  Until then its colours are drawn by the plain ones.
 
 ## 7. Time: interpolation, the drawn time (X8) and rates
 
@@ -945,8 +1024,10 @@ the buttons do and where the panels sit (app.md 4.1).
   - A frame with no blurred overlay is drawn in one pass, as before, so a closed menu costs nothing. The pipelines are
     made with the others; the pictures (about 40 MB for two eyes of 2016 x 2240) are made at the first opening and
     kept.
-  - It costs 0.15 ms for both eyes of 2016 x 2240 and 0.18 ms at 2688 x 2880, on an RTX 3080 Ti
-    (`examples/backdrop_timing.rs`).
+  - It costs 0.14 ms for both eyes of 2016 x 2240 and 0.21 ms at 2688 x 2880, on an RTX 3080 Ti
+    (`examples/backdrop_timing.rs`, two pages open).
+  - While a page is open, the own fox is drawn over see-through things (6.2) that are nearer than its hands, as it is
+    drawn after the world.
   - The blur is a fixed number of pixels: in a lower render scale it is wider to the eye, and on a sharper headset
     narrower.
   - Without MSAA there is no blur: the scene pass draws straight into the swapchain's image, which can't be read back.
@@ -1318,7 +1399,7 @@ pace. The last few frames, still being read back at close, are not written. Cost
 
 ## 12. What pe-render needs from S5 (to @engine-architect, @world-model, @vdw-physics)
 
-Beyond world-model.md 9.3's object fields (id, class, simulated `Pos`, rotation and scale, shape, appearance, light,
+Beyond world-model.md 9.3's object fields (id, class, simulated `Pos`, rotation and scale, solid shape, look, light,
 `hand_of`, `held_by`, edit version) and xr.md 8.1's `sim_time` and `local_rig`:
 - **linear and angular velocity** per moving object, for extrapolation (X8 (a)) and for a released object's starting
   velocity;

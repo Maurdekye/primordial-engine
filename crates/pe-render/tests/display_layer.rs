@@ -18,15 +18,21 @@ use pe_render::present::Presenter;
 use pe_render::scene::{DrawItem, Environment, Scene};
 use pe_render::{DisplayHand, HandJoint, HandJoints, LocalPresentation};
 use pe_seams::{
-    BlobRef, DomainId, Effect, EffectCause, EffectKey, EffectKind, Face, Frame, FrameView, Hand, Hash, Holder,
-    HostTime, Light, LightKind, MemberKey, ObjectClass, ObjectId, Offset, Pos, RigPose, RigTransform, Shape, Shows,
-    ViewCounters, ViewFlags, ViewObject,
+    BlobRef, DomainId, Drawn, Effect, EffectCause, EffectKey, EffectKind, Face, Frame, FrameView, Hand, Hash, Holder,
+    HostTime, Light, LightKind, Material, MemberKey, ObjectClass, ObjectId, Offset, Pos, RigPose, RigTransform, Shape,
+    Shows, ViewCounters, ViewFlags, ViewObject,
 };
 
 const NS: i64 = 1_000_000_000;
 
 fn at(x: f64, y: f64, z: f64) -> Pos {
     Pos::ORIGIN.checked_add(Offset([x, y, z])).unwrap()
+}
+
+/// A small grey ball with a material of its own.
+fn own_look(id: u128) -> Drawn {
+    let material = Material { source: Some(ObjectId::from_u128(id)), ..Material::PLAIN };
+    Drawn { material: Arc::new(material), ..Drawn::plain(Shape::Sphere { radius: 0.05 }, 0.05) }
 }
 
 fn ball(id: u128, p: Pos, v: [f32; 3]) -> ViewObject {
@@ -39,10 +45,11 @@ fn ball(id: u128, p: Pos, v: [f32; 3]) -> ViewObject {
         linear_velocity: v,
         angular_velocity: [0.0; 3],
         shape: Some(Shape::Sphere { radius: 0.05 }),
-        appearance: Some(pe_render::scene::DEFAULT_APPEARANCE),
         light: None,
         sound: None,
+        drawn: Some(own_look(id)),
         face: None,
+        file: None,
         radius: 0.05,
         hand_of: None,
         body_of: None,
@@ -1384,6 +1391,40 @@ fn a_player_s_own_look_is_drawn_and_a_capture_keeps_the_shared_one() {
     assert_eq!((look(&capture, 1), capture.lights[0].light), (look(&plain, 1), shared));
 }
 
+/// A renderer draws its mesh and material, whatever is solid; and a player's own values of a material show on
+/// everything that uses it, and in no capture.
+#[test]
+fn a_renderer_draws_its_mesh_and_a_material_s_own_values_show_on_all_that_use_it() {
+    use pe_render::own_looks::{OwnLook, OwnLooks};
+    use pe_render::scene::Scene;
+    let color = Material::PLAIN.color;
+    let material = own_look(9).material;
+    let shared = || Some(Drawn { material: material.clone(), ..own_look(9) });
+    let alone = |id| ball(id, at(id as f64, 1.0, -1.0), [0.0; 3]);
+    // 1 is solid as something else, 2 isn't solid at all, 3 has a material of its own.
+    let solid = Some(Shape::Box { half_extents: [1.0; 3] });
+    let objects = vec![
+        ViewObject { drawn: shared(), shape: solid, radius: 1.8, ..alone(1) },
+        ViewObject { drawn: shared(), shape: None, radius: 0.0, ..alone(2) },
+        ViewObject { shape: None, radius: 0.0, ..alone(3) },
+    ];
+    let v = view(1, frame_time(1, 60), objects);
+    let looks: Vec<_> = Scene::simulated(&v).items.iter().map(|i| (i.shape, i.radius, i.appearance)).collect();
+    let grey = (Shape::Sphere { radius: 0.05 }, 0.05, pe_render::scene::DEFAULT_APPEARANCE);
+    assert_eq!(looks, [grey; 3], "drawn the same, whatever is solid");
+
+    let local = LocalPresentation { display_time: frame_time(1, 60), hands: [None, None] };
+    let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
+    p.set_own_looks(|| {
+        let red = OwnLook { base_color: Some([1.0, 0.0, 0.0, 1.0]), ..OwnLook::default() };
+        Arc::new(OwnLooks::from([(ObjectId::from_u128(9), red)]))
+    });
+    let colors: Vec<_> = p.frame(&v, &local, &[]).scene.flat().items.iter().map(|i| i.appearance.base_color).collect();
+    let red = [1.0, 0.0, 0.0, 1.0];
+    assert_eq!(colors, [red, red, color]);
+    assert!(Scene::simulated(&v).items.iter().all(|i| i.appearance.base_color == color), "a capture is everyone's");
+}
+
 /// What a local script places is drawn there, what is under it with it, its light too, and nothing else learns of it:
 /// the display layer's frame, which pointing reads, and a capture keep every object where it is (render.md 7.1, DR3,
 /// DR11). A held object takes only its own offset, a blocked one none (DR4); a cycle draws at the default.
@@ -1401,7 +1442,7 @@ fn placements_move_the_picture_only() {
     objects[0].rotation = turned;
     objects[1].light = Some(Light { kind: LightKind::Point, color: [1.0; 3], intensity: 2.0, range: 5.0 });
     let shows = Shows::Picture { file: BlobRef(Hash([5; 32])), both_sides: false };
-    objects[1].face = Some(Arc::new(Face { shows, size: [1.0, 0.5], lift: 0.0, take: None, by: me }));
+    objects[1].face = Some(Arc::new(Face { shows, size: [1.0, 0.5], lift: 0.0, by: me }));
     for (i, flags) in [(6, ViewFlags::default()), (7, ViewFlags::default().with(ViewFlags::HELD_BLOCKED))] {
         objects[i].held_by = Some(Holder { member: MemberKey([9; 32]), hand: ObjectId::NONE });
         objects[i].flags = flags;
@@ -1611,8 +1652,9 @@ fn a_first_contact_in_a_batch_of_two_views_is_measured_once() {
 /// Locomotion L4b: a player's body capsule, owned by `member`; the local player's own carries `OWN_BODY`.
 fn body(id: u128, member: MemberKey, x: f64, vx: f32, own: bool) -> ViewObject {
     let mut o = ball(id, at(x, 0.85, -2.0), [vx, 0.0, 0.0]);
-    o.shape = Some(Shape::Capsule { radius: 0.25, half_height: 0.6 });
-    o.radius = 0.85;
+    let capsule = Shape::Capsule { radius: 0.25, half_height: 0.6 };
+    (o.shape, o.radius) = (Some(capsule), 0.85);
+    o.drawn = Some(Drawn { mesh: capsule, radius: 0.85, ..own_look(id) });
     o.body_of = Some(member);
     if own {
         o.flags = o.flags.with(ViewFlags::OWN_BODY);
@@ -1709,7 +1751,7 @@ fn other_players_heads_are_drawn_at_the_drawn_time_and_the_own_body_never() {
 /// objects fall and lie, are corrected (also while they lie), are held, let go and lost, touched by a hand, come and go,
 /// and views are lost.
 ///
-/// The same of the picture that keeps what it drew before ([`SceneKeeper`]) against one built from nothing, while an object
+/// The same of the picture that keeps what it drew before ([`SceneKeeper`]) against one built from nothing, while a material
 /// gets a colour of the player's own, another is placed by a script, and others have a light or a picture on them.
 #[test]
 fn what_rests_is_drawn_as_if_it_were_gone_over() {
@@ -1718,16 +1760,18 @@ fn what_rests_is_drawn_as_if_it_were_gone_over() {
     let hand_at = |f: u64| at((f as f64 * 0.05).sin() * 2.0, 0.1, -3.0);
     // Eleven balls that never do anything, and one of each kind.
     let shows = Shows::Picture { file: BlobRef(Hash([5; 32])), both_sides: false };
-    let card = Arc::new(Face { shows, size: [1.0, 0.5], lift: 0.0, take: None, by: me });
+    let card = Arc::new(Face { shows, size: [1.0, 0.5], lift: 0.0, by: me });
     let world = |f: u64| {
         let mut all: Vec<ViewObject> =
             (20..31).map(|n| ball(n, at(n as f64 * 0.3 - 7.5, 0.0, -3.0), [0.0; 3])).collect();
         let light = Light { kind: LightKind::Point, color: [1.0; 3], intensity: 1.0, range: 5.0 };
         all[1].light = Some(light);
         all[2].face = Some(card.clone());
+        // Drawn with 23's material at first, then with its own.
+        all[5].drawn = Some(own_look(if f < 60 { 23 } else { 25 }));
         // The faller's twin, never seen: a light only, that goes out at 130.
         let mut lamp = ball(5, at(0.0, 3.0, -3.0), [0.0; 3]);
-        (lamp.shape, lamp.light) = (None, (f < 130).then_some(light));
+        (lamp.shape, lamp.drawn, lamp.light) = (None, None, (f < 130).then_some(light));
         all.push(lamp);
         let mut hand = ball(10, hand_at(f), [0.0; 3]);
         (hand.radius, hand.hand_of, hand.flags) = (0.09, Some((me, Hand::Right)), ViewFlags::OWN_HAND);
@@ -1877,6 +1921,8 @@ fn what_rests_is_drawn_as_if_it_were_gone_over() {
             );
         }
         assert!(kept_most >= 12, "what rests is kept: {kept_most}");
+        // Or it may have put right what the comparison would have shown.
+        assert_eq!(keeper.missed, 0, "{rule:?}: the rolling check found something wrong");
         // What is seen is sampled only where something isn't at rest.
         let seen = |c: DisplayCounters| DisplayCounters { visible_samples: 0, ..c };
         assert_eq!(seen(resting.counters()), seen(whole.counters()), "{rule:?}");

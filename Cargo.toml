@@ -23,6 +23,7 @@ members = [
     "crates/pe-api",        # WS-api
     "crates/pe-mcp",        # WS-api
     "crates/pe-blobs",      # WS-api (W7, blob transport)
+    "crates/pe-mesh",       # M3: the drawn mesh's bytes (xr-eng)
     "crates/pe-render",     # WS-render
     "crates/pe-xr",         # WS-xr
     "crates/pe-import",     # M3 A3: .obj import, the file browser's listing (xr-eng)

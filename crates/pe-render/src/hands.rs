@@ -110,9 +110,11 @@ pub fn markers(hands: &[Option<DisplayHand>; 2], rig: &RigTransform) -> Vec<Draw
                 scale: [s; 3],
                 shape: Shape::Box { half_extents: half },
                 appearance: appearance(hand),
+                material: None,
                 radius: half_diagonal(half) * s,
                 outline: None,
                 ghost: None,
+                shadows: true,
             });
         }
     }
@@ -134,9 +136,11 @@ pub fn joint_items(hand: Hand, joints: &HandJoints, rig: &RigTransform) -> Vec<D
         scale: [s; 3],
         shape,
         appearance: appearance(hand),
+        material: None,
         radius: bound * s,
         outline: None,
         ghost: None,
+        shadows: true,
     };
     let radius = |j: &HandJoint| j.radius.max(MIN_JOINT_RADIUS);
     let mut items = Vec::with_capacity(HandJoints::COUNT + BONES.len());

@@ -39,7 +39,7 @@ use pe_seams::Reason;
 use pe_sim::{ComponentDesc, ComponentId, LinkType, SimStore, Transform};
 
 use crate::apply::Draft;
-use crate::components::{BlobRef, Hand, Material, Name, Playback, Player, Protection, ids};
+use crate::components::{BlobRef, Collider, Hand, Material, Name, Playback, Player, Protection, RigidBody, ids};
 use crate::edit::{Actor, MAX_ROW_BYTES, Op, Row, Target, Transaction};
 use crate::file::Manifest;
 use crate::guests::Maker;
@@ -117,6 +117,9 @@ pub struct Content {
     /// Materials a copy left behind because someone else protects them, for the caller to report: what used them draws
     /// grey. Not encoded.
     pub kept_back: Vec<KeptBack>,
+    /// Objects of an older save whose rows held something no row may now, put right as they were read, for the caller to
+    /// report. Not encoded.
+    pub corrected: usize,
 }
 
 /// A material outside what was copied, whose owner is not who copies.
@@ -280,7 +283,8 @@ impl Content {
                 c.take_blobs(world, desc, row)?;
             }
         }
-        c.skipped_rows -= scripts.rows.len();
+        // (A material that came along from a hand can have a script's row, which wasn't counted.)
+        c.skipped_rows = c.skipped_rows.saturating_sub(scripts.rows.len());
         c.steps = if scripts.scripts.is_empty() { 0 } else { world.steps() };
         c.scripts = scripts;
         let mut ids = vec![ObjectId::NONE; c.items.len()];
@@ -327,13 +331,17 @@ impl Content {
                 }
                 over = store.parent(p);
             }
+            let weighed = RigidBody::weighed_from_above(store, root);
             for (j, &x) in store.subtree(root).iter().enumerate() {
                 if store.has::<Hand>(x) || store.has::<Player>(x) {
                     return Err(ContentError::MemberObject(x));
                 }
                 let parent = if j == 0 { None } else { store.parent(x).and_then(|p| index.get(&p).copied()) };
                 // The top one's place is its world pose, also when it isn't a root (`object_from_world`).
-                let rows = c.rows_from(world, x, (j == 0).then_some(origin), |_| true)?;
+                let mut rows = c.rows_from(world, x, (j == 0).then_some(origin), |_| true)?;
+                if let Some(&d) = weighed.get(&x) {
+                    weigh(&mut rows, d);
+                }
                 index.insert(x, c.items.len() as u32);
                 c.items.push(Item { parent, rows });
             }
@@ -675,8 +683,12 @@ impl Content {
         let placed = if nested { Some(self.placement(item)?) } else { None };
         let mut out = Content::default();
         let inside = self.subtree_items(item);
+        let (weighed, density) = self.weighed_from_above(item, &inside);
         for &i in &inside {
             let mut it = self.items[i as usize].clone();
+            if weighed.contains(&i) {
+                weigh(&mut it.rows, density);
+            }
             // Its parent's place in the copy; the item itself has none there.
             it.parent = it.parent.and_then(|p| inside.binary_search(&p).ok()).map(|p| p as u32);
             if let Some(placed) = placed.filter(|_| i == item) {
@@ -944,7 +956,8 @@ impl Content {
         if !r.0.is_empty() {
             return Err(M("trailing bytes"));
         }
-        Ok(c)
+        // An older save's objects become what they are now.
+        Ok(crate::convert::convert(c))
     }
 }
 
@@ -998,7 +1011,7 @@ fn material_rows(row: &[u8]) -> Option<Vec<ComponentId>> {
 }
 
 /// Calls `f` on each row content has a description of.
-fn each_row(rows: &mut [(ComponentId, Vec<u8>)], mut f: impl FnMut(&pe_sim::ComponentDesc, &mut [u8])) {
+pub(crate) fn each_row(rows: &mut [(ComponentId, Vec<u8>)], mut f: impl FnMut(&pe_sim::ComponentDesc, &mut [u8])) {
     for (c, row) in rows {
         if let Some(desc) = content_desc(*c) {
             f(desc, row);
@@ -1058,7 +1071,7 @@ pub struct TopView {
     pub name: String,
     /// Its position from the content's origin, in metres.
     pub pos: [f64; 3],
-    /// Its `Shape.kind`, if it has a shape.
+    /// The kind of its [`crate::components::outline`], if it has one.
     pub shape: Option<u32>,
     /// Whether it is a folder (its contents are stored, not played).
     pub folder: bool,
@@ -1073,13 +1086,34 @@ pub struct ItemView {
     pub parent: Option<u32>,
     /// Its transform in its parent's frame (a top-level item's: from the content's origin); identity without one.
     pub transform: Transform,
-    /// Its `Shape.kind` and `Shape.size`, if it has a shape.
+    /// Its [`crate::components::outline`], if it has one.
     pub shape: Option<(u32, [f32; 3])>,
     /// Whether it is a folder (its contents are stored, not played).
     pub folder: bool,
 }
 
 impl Content {
+    /// Those of `inside`, item `top` and what is under it, whose colliders weigh what a body above `top` says, and that
+    /// body's density: [`RigidBody::weighed_from_above`], of content.
+    fn weighed_from_above(&self, top: u32, inside: &[u32]) -> (BTreeSet<u32>, f32) {
+        let body = |i: u32| {
+            let b: RigidBody = bytemuck::pod_read_unaligned(self.row_of(i, ids::RIGID_BODY)?);
+            (b.active != 0).then_some(b.density)
+        };
+        let above = |i: u32| self.items[i as usize].parent;
+        let over = std::iter::successors(above(top), |&i| above(i)).find_map(body);
+        let Some(density) = over.filter(|_| body(top).is_none()) else { return (BTreeSet::new(), 0.0) };
+        // Parents come first.
+        let mut parts = BTreeSet::from([top]);
+        for &i in inside.iter().filter(|&&i| i != top) {
+            if above(i).is_some_and(|p| parts.contains(&p)) && body(i).is_none() {
+                parts.insert(i);
+            }
+        }
+        parts.retain(|&i| self.row_of(i, ids::COLLIDER).is_some());
+        (parts, density)
+    }
+
     fn row_of(&self, item: u32, c: ComponentId) -> Option<&[u8]> {
         self.items.get(item as usize)?.rows.iter().find(|r| r.0 == c).map(|r| r.1.as_slice())
     }
@@ -1091,10 +1125,12 @@ impl Content {
             .row_of(item, ComponentId::TRANSFORM)
             .and_then(|b| bytemuck::try_pod_read_unaligned::<Transform>(b).ok())
             .unwrap_or(Transform::IDENTITY);
-        let shape = self
-            .row_of(item, ids::SHAPE)
-            .and_then(|b| bytemuck::try_pod_read_unaligned::<crate::components::Shape>(b).ok())
-            .map(|s| (s.kind, s.size));
+        fn row<T: bytemuck::AnyBitPattern>(b: Option<&[u8]>) -> Option<T> {
+            bytemuck::try_pod_read_unaligned(b?).ok()
+        }
+        let drawn = row::<crate::components::Renderer>(self.row_of(item, ids::RENDERER));
+        let solid = row::<crate::components::Collider>(self.row_of(item, ids::COLLIDER));
+        let shape = crate::components::outline(drawn.as_ref(), solid.as_ref());
         let name = self
             .row_of(item, ids::NAME)
             .and_then(|b| bytemuck::try_pod_read_unaligned::<Name>(b).ok())
@@ -1229,6 +1265,15 @@ impl World {
 
 /// One object's rows ([`Item::rows`]).
 pub(crate) type Rows = Vec<(ComponentId, Vec<u8>)>;
+
+/// Gives the collider among `rows` the density `d` for its own, if it has none.
+fn weigh(rows: &mut Rows, d: f32) {
+    for (_, row) in rows.iter_mut().filter(|r| r.0 == ids::COLLIDER) {
+        if bytemuck::pod_read_unaligned::<Collider>(row).own_density == 0 {
+            *row = Collider::weighing(row, d);
+        }
+    }
+}
 
 /// The rows of one object as content has them, in ascending component order, and how many a script's component has, which
 /// content doesn't keep yet. What the runner keeps for a script ([`is_kept_for_it`]) is no loss and isn't counted. `top`:

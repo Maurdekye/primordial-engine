@@ -648,8 +648,10 @@ pub fn resolve_tx(
                 let size = u32::try_from(content.items.len()).unwrap_or(u32::MAX);
                 // Each object is one pe-world create, and its placement a few more edits: refused here, naming the op,
                 // before the dry run. One insert can't be split (it takes exactly one top), so the message says so.
+                let links: usize = (0..content.items.len() as u32).map(|k| content.links_of(k).len()).sum();
                 let edits = c.ops.len()
                     + content.items.len()
+                    + links
                     + components.values().map(|f| f.as_ref().map_or(0, BTreeMap::len)).sum::<usize>()
                     + 2;
                 if edits > OPS_MAX {
@@ -657,8 +659,7 @@ pub fn resolve_tx(
                         RefusalCode::TooLarge,
                         i,
                         format!(
-                            "This object's subtree has {} objects; with the rest of the change that is more than \
-                             {OPS_MAX} edits, so it can't be inserted in one change yet.",
+                            "This object has too many parts to move at once ({} objects). Move it in smaller parts.",
                             content.items.len()
                         ),
                     );

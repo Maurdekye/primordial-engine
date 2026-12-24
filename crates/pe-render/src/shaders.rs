@@ -20,6 +20,8 @@ pub struct Sources {
     /// map, the encode and the fog. A lit pipeline's source is this followed by its own, so lighting and fog match.
     pub lit: Cow<'static, str>,
     pub scene: Cow<'static, str>,
+    /// Surfaces with a material beyond plain colours, after the scene's.
+    pub mapped: Cow<'static, str>,
     pub skin: Cow<'static, str>,
     pub backdrop: Cow<'static, str>,
     pub depth_copy: Cow<'static, str>,
@@ -30,6 +32,7 @@ impl Default for Sources {
         Sources {
             lit: include_str!("lit.wgsl").into(),
             scene: include_str!("scene.wgsl").into(),
+            mapped: include_str!("mapped.wgsl").into(),
             skin: include_str!("skin.wgsl").into(),
             backdrop: include_str!("backdrop.wgsl").into(),
             depth_copy: include_str!("depth_copy.wgsl").into(),
@@ -46,6 +49,11 @@ impl Sources {
         for_views(&source, multiview)
     }
 
+    /// The materials' shader, single-view or multiview: the scene's text goes before it.
+    pub(crate) fn mapped_source(&self, multiview: bool) -> String {
+        for_views(&format!("{}\n{}\n{}", self.lit, self.scene, self.mapped), multiview)
+    }
+
     /// The skinned pipelines' shader, single-view or multiview, after the lighting core.
     pub(crate) fn skin_source(&self, multiview: bool) -> String {
         for_views(&format!("{}\n{}", self.lit, self.skin), multiview)
@@ -54,6 +62,11 @@ impl Sources {
     #[cfg(any(test, feature = "shader-reload"))]
     fn same_scene(&self, other: &Sources) -> bool {
         self.lit == other.lit && self.scene == other.scene
+    }
+
+    #[cfg(any(test, feature = "shader-reload"))]
+    fn same_mapped(&self, other: &Sources) -> bool {
+        self.same_scene(other) && self.mapped == other.mapped
     }
 
     #[cfg(any(test, feature = "shader-reload"))]
@@ -90,6 +103,69 @@ pub(crate) struct ScenePipelines {
     pub backdrop: Option<wgpu::RenderPipeline>,
 }
 
+/// What draws the surfaces with a material beyond plain colours into one [`Target`] (materials.rs).
+#[derive(Clone)]
+pub(crate) struct MappedPipelines {
+    /// One-sided, then both-sided.
+    pub solid: [wgpu::RenderPipeline; 2],
+    pub cutout: [wgpu::RenderPipeline; 2],
+    /// The front sides, then the back sides, which are drawn first where both are.
+    pub blended: [wgpu::RenderPipeline; 2],
+    /// The key light's shadow map: a cut-out surface with its holes.
+    pub shadow: wgpu::RenderPipeline,
+}
+
+/// Makes [`MappedPipelines`] on a thread of its own, so the first such surface to appear holds no frame up.
+#[derive(Default)]
+pub(crate) struct Mapping {
+    making: Option<std::thread::JoinHandle<(Arc<Sources>, Target, MappedPipelines)>>,
+    /// It couldn't be done: never tried again.
+    failed: bool,
+}
+
+impl Mapping {
+    /// Between two frames: take what is done, and go on with the first of `wanted` that isn't there.
+    pub fn step(&mut self, device: &wgpu::Device, layouts: &Layouts, shaders: &mut Shaders, wanted: &[Target]) {
+        if let Some(done) = self.making.take_if(|m| m.is_finished()) {
+            match done.join() {
+                // Of text replaced since, it is made again.
+                Ok((source, t, made)) if Arc::ptr_eq(&source, &shaders.source) => {
+                    shaders.mapped.insert(t, made);
+                }
+                Ok(_) => {}
+                Err(_) => self.failed = true,
+            }
+        }
+        if self.failed || self.making.is_some() {
+            return;
+        }
+        let Some(&t) = wanted.iter().find(|t| !shaders.mapped.contains_key(*t)) else { return };
+        let (device, layouts, source) = (device.clone(), layouts.clone(), shaders.source.clone());
+        let make = move || {
+            let _compiling = crate::gpu::creation_lock();
+            let made = mapped_pipelines(&device, &layouts, &source, t);
+            (source, t, made)
+        };
+        match std::thread::Builder::new().name("pe-render materials".into()).spawn(make) {
+            Ok(thread) => self.making = Some(thread),
+            Err(_) => self.failed = true,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.making.is_some()
+    }
+}
+
+impl Drop for Mapping {
+    /// The thread holds the device, which must not outlive the renderer (in VR the device is the headset's).
+    fn drop(&mut self) {
+        if let Some(m) = self.making.take() {
+            let _ = m.join();
+        }
+    }
+}
+
 /// The pipeline layouts, shared by every set of shaders.
 #[derive(Clone)]
 pub(crate) struct Layouts {
@@ -97,6 +173,9 @@ pub(crate) struct Layouts {
     pub shadow: wgpu::PipelineLayout,
     pub overlay: wgpu::PipelineLayout,
     pub face: wgpu::PipelineLayout,
+    /// The surfaces with a material, and their shadows.
+    pub mapped: wgpu::PipelineLayout,
+    pub mapped_shadow: wgpu::PipelineLayout,
     /// The blurred world behind an overlay, and the steps that blur it.
     pub backdrop: wgpu::PipelineLayout,
     pub blur: wgpu::PipelineLayout,
@@ -170,6 +249,8 @@ pub(crate) struct Shaders {
     pub skin_shadow: wgpu::RenderPipeline,
     /// Made when a frame first draws into such a target ([`Shaders::ensure`]).
     pub scene: HashMap<Target, ScenePipelines>,
+    /// Made by [`Mapping`].
+    pub mapped: HashMap<Target, MappedPipelines>,
     pub skin: HashMap<Target, wgpu::RenderPipeline>,
     /// What blurs the world behind the menu, for each colour format drawn with MSAA.
     pub blur: HashMap<wgpu::TextureFormat, BackdropPipelines>,
@@ -187,14 +268,14 @@ impl Shaders {
             Modules { one: module(device, "pe-render skin", source.skin_source(false)), multiview: None };
         let shadow = shadow_pipeline(
             device,
-            ("shadow", "vs_shadow"),
+            ("shadow", "vs_shadow", None),
             &layouts.shadow,
             &scene_modules.one,
             &crate::scene::vertex_layouts(),
         );
         let skin_shadow = shadow_pipeline(
             device,
-            ("skin shadow", "vs_skin_shadow"),
+            ("skin shadow", "vs_skin_shadow", None),
             &layouts.skin_shadow,
             &skin_modules.one,
             &crate::skin::vertex_layout(),
@@ -208,6 +289,7 @@ impl Shaders {
             shadow,
             skin_shadow,
             scene: HashMap::new(),
+            mapped: HashMap::new(),
             skin: HashMap::new(),
             blur: HashMap::new(),
             depth: HashMap::new(),
@@ -277,6 +359,7 @@ impl Shaders {
     #[cfg(any(test, feature = "shader-reload"))]
     pub fn rebuilt(&self, device: &wgpu::Device, layouts: &Layouts, source: Arc<Sources>) -> Shaders {
         let (same_scene, same_skin) = (source.same_scene(&self.source), source.same_skin(&self.source));
+        let same_mapped = source.same_mapped(&self.source);
         let same_blur = source.backdrop == self.source.backdrop;
         let same_depth = source.depth_copy == self.source.depth_copy;
         let mut new = if same_scene && same_skin {
@@ -298,6 +381,11 @@ impl Shaders {
         for t in self.scene.keys() {
             new.make(device, layouts, *t);
         }
+        new.mapped = if same_mapped {
+            self.mapped.clone()
+        } else {
+            self.mapped.keys().map(|t| (*t, mapped_pipelines(device, layouts, &new.source, *t))).collect()
+        };
         if same_depth {
             (new.depth_module, new.depth) = (self.depth_module.clone(), self.depth.clone());
         } else {
@@ -335,7 +423,7 @@ pub(crate) fn caught<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> Result<
 
 fn shadow_pipeline(
     device: &wgpu::Device,
-    (label, entry): (&str, &str),
+    (label, entry, fragment): (&str, &str, Option<&str>),
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
     buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
@@ -358,7 +446,12 @@ fn shadow_pipeline(
             bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
         }),
         multisample: Default::default(),
-        fragment: None,
+        fragment: fragment.map(|entry| wgpu::FragmentState {
+            module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets: &[],
+        }),
         multiview_mask: None,
         cache: None,
     })
@@ -376,6 +469,8 @@ struct Look<'a> {
     depth_write: bool,
     depth_compare: wgpu::CompareFunction,
     blend: Option<wgpu::BlendState>,
+    /// The alpha drawn is how many of a pixel's samples are, and isn't written.
+    alpha_covers: bool,
 }
 
 fn target_pipeline(
@@ -401,7 +496,11 @@ fn target_pipeline(
             stencil: Default::default(),
             bias: Default::default(),
         }),
-        multisample: wgpu::MultisampleState { count: t.samples, ..Default::default() },
+        multisample: wgpu::MultisampleState {
+            count: t.samples,
+            alpha_to_coverage_enabled: look.alpha_covers,
+            ..Default::default()
+        },
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some(look.fs),
@@ -409,7 +508,7 @@ fn target_pipeline(
             targets: &[Some(wgpu::ColorTargetState {
                 format: t.format,
                 blend: look.blend,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: if look.alpha_covers { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL },
             })],
         }),
         multiview_mask: t.multiview.then(|| std::num::NonZeroU32::new(0b11).expect("non-zero")),
@@ -430,6 +529,7 @@ fn scene_pipelines(device: &wgpu::Device, layouts: &Layouts, module: &wgpu::Shad
         // Reverse Z: nearer is greater.
         depth_compare: wgpu::CompareFunction::GreaterEqual,
         blend: None,
+        alpha_covers: false,
     };
     let blended = Look { depth_write: false, blend: Some(wgpu::BlendState::ALPHA_BLENDING), ..opaque };
     let far = Look { label: "stand-ins", buffers: &crate::far::LAYOUTS, vs: "vs_far", ..opaque };
@@ -473,8 +573,53 @@ fn skin_pipeline(
         // Reverse Z, as the scene.
         depth_compare: wgpu::CompareFunction::GreaterEqual,
         blend: None,
+        alpha_covers: false,
     };
     target_pipeline(device, module, t, look)
+}
+
+/// Call under the creation lock.
+fn mapped_pipelines(device: &wgpu::Device, layouts: &Layouts, source: &Sources, t: Target) -> MappedPipelines {
+    let module = module(device, "pe-render materials", source.mapped_source(t.multiview));
+    let [vertices, list] = crate::scene::vertex_layouts();
+    let buffers = [vertices, list, Some(crate::scene::EXTRA_LAYOUT)];
+    let one = Look {
+        label: "material",
+        layout: &layouts.mapped,
+        buffers: &buffers,
+        vs: "vs_mapped",
+        fs: "fs_mapped",
+        cull: Some(wgpu::Face::Back),
+        depth_write: true,
+        // Reverse Z, as the scene.
+        depth_compare: wgpu::CompareFunction::GreaterEqual,
+        blend: None,
+        alpha_covers: false,
+    };
+    let covers = t.samples > 1;
+    let fs = if covers { "fs_cutout" } else { "fs_cutout_one" };
+    let cut = Look { label: "cut-out material", fs, alpha_covers: covers, ..one };
+    let glass = Look {
+        label: "see-through material",
+        fs: "fs_blended",
+        depth_write: false,
+        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        ..one
+    };
+    let make = |look| target_pipeline(device, &module, t, look);
+    let sides = |look| [make(look), make(Look { cull: None, ..look })];
+    MappedPipelines {
+        solid: sides(one),
+        cutout: sides(cut),
+        blended: [make(glass), make(Look { cull: Some(wgpu::Face::Front), ..glass })],
+        shadow: shadow_pipeline(
+            device,
+            ("cut-out shadow", "vs_cutout_shadow", Some("fs_cutout_shadow")),
+            &layouts.mapped_shadow,
+            &module,
+            &buffers,
+        ),
+    }
 }
 
 fn depth_pipeline(
