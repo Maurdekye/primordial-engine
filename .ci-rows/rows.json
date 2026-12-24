@@ -1,0 +1,61 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "05643df0b79b490a1aa0e3d1d024ffc166049ddb",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--lib"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9f112c5f861800a36bf8859c585a96b752909db2",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "cells::tests::what_a_joiner_asked_for_is_taken_before_anybody_is_known"
+   ],
+   "fails": [
+    "cells::tests::what_a_joiner_asked_for_is_taken_before_anybody_is_known"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "05643df0b79b490a1aa0e3d1d024ffc166049ddb",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_player_joins_a_domain_of_cells_with_what_lies_around_them"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
