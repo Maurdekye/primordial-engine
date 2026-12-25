@@ -1,0 +1,67 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e82db5b04edfa33a36379ca4b2e651abf294298b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::nobody_waits_for_good_for_a_slow_player"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e82db5b04edfa33a36379ca4b2e651abf294298b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::nobody_waits_for_good_for_a_slow_player"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e82db5b04edfa33a36379ca4b2e651abf294298b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::nobody_waits_for_good_for_a_slow_player"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
