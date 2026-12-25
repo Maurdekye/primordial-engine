@@ -8,7 +8,7 @@
 
 use bytes::Bytes;
 
-use crate::entry::{Class, DomainId, Entry, Signature, SignedEntry, Signer, Verifier};
+use crate::entry::{Before, Class, DomainId, Entry, Signature, SignedEntry, Signer, Verifier};
 use crate::ids::{ChainId, EntryRef, Frame, Hash, Hasher, LineId, MemberKey, ObjectId};
 
 /// `n` deterministic members from `seed`.
@@ -153,9 +153,22 @@ impl EntryBuilder {
             stamp,
             class,
             payload,
+            places: Vec::new(),
         };
         self.prev = Some(e.id());
         e
+    }
+
+    /// [`Self::next_unsigned`] with the places where it acts. They are part of its id, which the next one names.
+    pub fn next_at(&mut self, class: Class, stamp: Frame, payload: Bytes, places: Vec<Before>) -> Entry {
+        let e = Entry { places, ..self.next_unsigned(class, stamp, payload) };
+        self.altered(&e);
+        e
+    }
+
+    /// `e`, the last one from [`EntryBuilder::next_unsigned`], was altered: the next one names it as it is now.
+    pub fn altered(&mut self, e: &Entry) {
+        self.prev = Some(e.id());
     }
 
     /// The next entry, signed by this member.
