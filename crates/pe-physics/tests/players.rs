@@ -351,6 +351,66 @@ fn a_held_ball_is_not_shoved() {
     assert!((held[0] - 0.3).abs() < 0.01 && held[2].abs() < 0.01, "the held ball was shoved: {held:?}");
 }
 
+/// A player can stand where nothing solid is: not in a wall or a heavy crate, but beside one, among light boxes, and in the
+/// air. The first such place counts, and none is an answer too.
+#[test]
+fn a_place_is_free_where_nothing_solid_stands() {
+    let mut pw = world_at([20.0, 0.0, 20.0]);
+    static_box(&mut pw, 101, [0.0, 1.0, 0.0], [0.5, 1.0, 0.5]);
+    dynamic_box(&mut pw, 102, [3.0, 0.5, 0.0], [0.5; 3], 200.0);
+    dynamic_box(&mut pw, 103, [6.0, 0.2, 0.0], [0.2; 3], 2.0);
+    let first = |places: &[[f64; 3]]| pw.first_place(None, places, &[], &PLAYER).unwrap();
+    let beside = 0.5 + f64::from(PLAYER.radius);
+    assert_eq!(first(&[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]]), None, "in the wall, in the crate");
+    assert_eq!(first(&[[0.4, 0.0, 0.0], [beside, 0.0, 0.0], [10.0, 0.0, 0.0]]), Some(1), "beside the wall");
+    assert_eq!(first(&[[0.0, 0.0, 0.0], [6.0, 0.0, 0.0]]), Some(1), "a light box is shoved aside");
+    assert_eq!(first(&[[0.0, 5.0, 0.0]]), Some(0), "above the wall");
+    assert_eq!(first(&[]), None);
+    assert_eq!(pw.first_place(None, &[[3.0, 0.0, 0.0]], &[id(102)], &PLAYER).unwrap(), Some(0), "what it holds");
+    assert!(pw.first_place(None, &[[f64::NAN, 0.0, 0.0]], &[], &PLAYER).is_err());
+}
+
+/// Nobody is put where another player stands, walked or physics-based: beside them, or over their head. Red with only what
+/// a query finds asked: none finds a player.
+#[test]
+fn a_place_where_another_player_stands_is_taken() {
+    for legged in [false, true] {
+        let mut pw = world_at([0.0, 0.0, 0.0]);
+        if legged {
+            pw.remove_body(id(ME)).unwrap();
+            pw.add_legged_player(id(ME), [0.0; 3], &PLAYER).unwrap();
+        }
+        let first = |places: &[[f64; 3]], ignore: &[ObjectId]| pw.first_place(None, places, ignore, &PLAYER).unwrap();
+        let near = 2.0 * f64::from(PLAYER.radius);
+        assert_eq!(first(&[[0.0; 3], [near - 0.02, 0.0, 0.0], [near, 0.0, 0.0]], &[]), Some(2), "{legged}");
+        assert_eq!(first(&[[0.0; 3], [0.0, 2.0, 0.0]], &[]), Some(1), "{legged}: over their head");
+        assert_eq!(first(&[[0.0; 3]], &[id(ME)]), Some(0), "{legged}: it is the one that goes");
+    }
+}
+
+/// Nobody gets through a wall 0.1 m thick by being put on its other side, from a step away or leaning on it, and nobody
+/// gets out of something they stand inside. Along the wall, and away from it, they do. Red for the one leaning on it with
+/// the cast alone: it passes over what it touches at its start.
+#[test]
+fn a_place_behind_a_thin_wall_is_not_got_to() {
+    let mut pw = world_at([20.0, 0.0, 20.0]);
+    // From x = 0 to 0.1.
+    static_box(&mut pw, 101, [0.05, 1.5, 0.0], [0.05, 1.5, 5.0]);
+    let to = |from: [f64; 3], place: [f64; 3]| pw.first_place(Some(from), &[place], &[], &PLAYER).unwrap();
+    let behind = [0.7, 0.0, 0.0];
+    assert_eq!(pw.first_place(None, &[behind], &[], &PLAYER).unwrap(), Some(0), "it is free");
+    let r = f64::from(PLAYER.radius);
+    for (how, x) in [("a step away", -1.0), ("touching", -r), ("a slop inside", -r + 0.004), ("a hair off", -r - 0.001)]
+    {
+        let from = [x, 0.0, 0.0];
+        assert_eq!(to(from, behind), None, "through the wall from {how}");
+        assert_eq!(to(from, [x, 0.0, 1.0]), Some(0), "along the wall from {how}");
+        assert_eq!(to(from, [x - 0.8, 0.0, 0.3]), Some(0), "away from it from {how}");
+        assert_eq!(to(from, from), Some(0), "where it stands, {how}");
+    }
+    assert_eq!(to([0.05, 0.0, 0.0], behind), None, "from inside the wall");
+}
+
 #[test]
 fn a_player_spawned_inside_a_box_is_pushed_out() {
     let mut pw = world_at([0.0, 0.0, 0.0]);
