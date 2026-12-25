@@ -1,0 +1,64 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "080ba28225400c69c8a2d5db20bffa99d21286a5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "linked_to"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "afe7f70df06d1742f6f758bfc2f7d4886fc07861",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "whoever_is_linked_to_a_place"
+   ],
+   "fails": [
+    "sim::tests::whoever_is_linked_to_a_place_has_what_moves_there_as_whoever_is_there"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "080ba28225400c69c8a2d5db20bffa99d21286a5",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
