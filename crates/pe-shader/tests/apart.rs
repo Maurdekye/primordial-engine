@@ -1,7 +1,9 @@
 //! `pe-shader-read` in its real sandbox, with texts that would take the game down with them.
 //!
-//! It can open no file there, a library neither, so it has to be linked statically: on Linux altogether, on Windows with the C
-//! library, which isn't among those Windows always has loaded. The tests build it so.
+//! It can open no file there, a library neither, so it has to be linked statically: on Linux altogether, with musl, on
+//! Windows with the C library, which isn't among those Windows always has loaded. The tests build it as the kits do
+//! (scripts/friend-kit). Linux needs `rustup target add x86_64-unknown-linux-musl` for it. Elsewhere there is no sandbox yet.
+#![cfg(any(windows, target_os = "linux"))]
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,7 +22,7 @@ fn program() -> &'static PathBuf {
 
 /// A build with the C library within it, which cargo's own build of it for the tests hasn't.
 fn built() -> PathBuf {
-    let system = if cfg!(windows) { "pc-windows-msvc" } else { "unknown-linux-gnu" };
+    let system = if cfg!(windows) { "pc-windows-msvc" } else { "unknown-linux-musl" };
     let target = format!("{}-{system}", std::env::consts::ARCH);
     let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("static");
     let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
@@ -35,7 +37,7 @@ fn built() -> PathBuf {
     }
     let done = cargo.output().expect("cargo");
     let said = String::from_utf8_lossy(&done.stderr);
-    assert!(done.status.success(), "no static build (Linux needs libc.a: Fedora's glibc-static): {said}");
+    assert!(done.status.success(), "no static build (Linux needs `rustup target add {target}`): {said}");
     folder.join(target).join(kind).join(format!("pe-shader-read{}", std::env::consts::EXE_SUFFIX))
 }
 
