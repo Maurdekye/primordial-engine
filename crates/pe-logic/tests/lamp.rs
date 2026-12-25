@@ -102,9 +102,9 @@ fn the_lamp_builds_loads_and_runs() {
     });
 }
 
-#[test]
-fn a_script_with_unsafe_code_is_refused_by_the_build() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unsafe-script");
+/// Builds a script whose `src/lib.rs` is `lib`.
+fn built(name: &str, lib: &str) -> Result<Vec<u8>, pe_logic::build::BuildError> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("pe-sdk");
     std::fs::write(
@@ -115,17 +115,115 @@ fn a_script_with_unsafe_code_is_refused_by_the_build() {
         ),
     )
     .unwrap();
-    std::fs::write(dir.join("src/lib.rs"), "#![no_std]\npub fn f(p: *const u8) -> u8 { unsafe { *p } }\n").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), lib).unwrap();
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-    match pe_logic::build::build(
+    pe_logic::build::build(
         &pe_logic::build::Toolchain::current().unwrap(),
         &dir,
         &pe_logic::build::engine_sdk(),
         &target,
-    ) {
-        Err(pe_logic::build::BuildError::Rustc { text, .. }) => assert!(text.contains("unsafe"), "{text}"),
-        other => panic!("expected a refusal, got {:?}", other.map(|b| b.len())),
+    )
+}
+
+/// What the compiler says of a script whose `src/lib.rs` is `lib`, which it must refuse.
+fn refused(name: &str, lib: &str) -> String {
+    match built(name, lib) {
+        Err(pe_logic::build::BuildError::Rustc { text, .. }) => text,
+        other => panic!("{name}: expected a refusal, got {:?}", other.map(|b| b.len())),
     }
+}
+
+#[test]
+fn a_script_with_unsafe_code_is_refused_by_the_build() {
+    let text = refused("unsafe-script", "#![no_std]\npub fn f(p: *const u8) -> u8 { unsafe { *p } }\n");
+    assert!(text.contains("unsafe"), "{text}");
+}
+
+/// One system may both set fields of others and create or delete. Red with `||` in place of `|` in `__pe_system`'s descriptions.
+#[test]
+fn a_system_that_sets_and_creates_builds() {
+    let lib = "#![no_std]
+use pe_sdk::prelude::*;
+pe_sdk::component! { pub struct N { other: ObjectId, n: u32 } }
+               pe_sdk::system! { fn s(stage: PrePhysics, read: [n: N], write: [], sets: [N { mut n }], creates: true) |ctx, me| {
+               let _ = ctx.set::<N>(me.n.other, |o| o.n += 1);
+ctx.destroy(me.n.other)?;
+} }
+               pe_sdk::script!(components: [N], systems: [s]);
+";
+    built("sets-and-creates", lib).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// (logic.md 4.1b) With `atomic` refused by its source (`tests/own_files.rs`), nothing is left in which safe code could
+/// keep something from one object to the next: the standard library's cells and locks don't link, a heap finds no
+/// allocator, `core`'s cells may not stand in a `static`, and a component can't be written by hand.
+#[test]
+fn a_script_finds_no_place_to_keep_anything() {
+    let script = |body: &str| {
+        format!(
+            "#![no_std]\nuse pe_sdk::prelude::*;\n{body}\npe_sdk::component! {{ pub struct N {{ n: u32 }} }}\n\
+             pe_sdk::system! {{ fn s(stage: PrePhysics, read: [], write: [n: N]) |_ctx, me| {{ me.n.n = keep(me.n.n); }} }}\n\
+             pe_sdk::script!(components: [N], systems: [s]);\n"
+        )
+    };
+    let cases = [
+        (
+            "keeps-in-std",
+            "extern crate std;\nstatic K: std::sync::Mutex<u32> = std::sync::Mutex::new(0);\n\
+             fn keep(n: u32) -> u32 { let mut k = K.lock().unwrap(); *k += n; *k }",
+            "panic_impl",
+        ),
+        (
+            "keeps-on-a-heap",
+            "extern crate alloc;\nfn keep(n: u32) -> u32 { &*alloc::boxed::Box::new(n) as *const u32 as u32 }",
+            "allocator",
+        ),
+        (
+            "keeps-in-a-cell",
+            "static K: core::cell::Cell<u32> = core::cell::Cell::new(0);\n\
+             fn keep(n: u32) -> u32 { K.set(K.get() + n); K.get() }",
+            "E0277",
+        ),
+        (
+            "keeps-in-a-const",
+            "const K: &core::cell::Cell<u32> = &core::cell::Cell::new(0);\n\
+             fn keep(n: u32) -> u32 { K.set(K.get() + n); K.get() }",
+            "E0492",
+        ),
+        (
+            "aims-a-reference",
+            "#[derive(Clone, Copy)] pub struct Aim { at: &'static u32 }\n\
+             impl Component for Aim {\n    const NAME: &'static str = \"N\";\n\
+             const FIELDS: &'static [pe_sdk::component::FieldDesc] = N::FIELDS;\n}\n\
+             fn keep(n: u32) -> u32 { n }",
+            "E0046",
+        ),
+        ("names-the-batch", "use pe_sdk::guest::Batch;\nfn keep(n: u32) -> u32 { n }", "E0432"),
+    ];
+    for (name, body, why) in cases {
+        let text = refused(name, &script(body));
+        assert!(text.contains(why), "{name}: {text}");
+    }
+}
+
+/// (logic.md 4.1b) Whatever its source says, a module that changes or asks for the size of its memory is refused, and an
+/// ordinary one has nothing of the kind.
+#[test]
+fn a_module_that_grows_is_refused() {
+    use pe_logic::build::{BuildError, check_module};
+    // A header, a function type, the function, a memory of one page, and the function's code.
+    const HEAD: &[u8] = &[0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 10];
+    let module = |ops: &[u8]| {
+        let body = [&[0], ops, &[0x0b]].concat();
+        [HEAD, &[body.len() as u8 + 2, 1, body.len() as u8], &body].concat()
+    };
+    // `i32.const 1; drop`, then with `memory.grow` between them, then `memory.size; drop`.
+    check_module(&module(&[0x41, 1, 0x1a])).unwrap_or_else(|e| panic!("{e}"));
+    for ops in [&[0x41, 1, 0x40, 0, 0x1a][..], &[0x3f, 0, 0x1a]] {
+        let e = check_module(&module(ops)).expect_err("grows, or asks");
+        assert!(matches!(&e, BuildError::TooBig(why) if why.contains("more memory")), "{e}");
+    }
+    check_module(&lamp()).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// Copy a folder's files (not its `target`), recursively.
