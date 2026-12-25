@@ -373,6 +373,8 @@ $(printf '%s\n' "$stray" | head -5)"
     failed=$((failed + 1)); echo "tier1: ${names[i]}: FAIL (exit $rc)"
   elif [ -n "${expects[i]}" ] && ! grep -qE -- "${expects[i]}" "$out"; then
     failed=$((failed + 1)); echo "tier1: ${names[i]}: FAIL (exit 0, but no line of its output matches: ${expects[i]})"
+  elif ! bash scripts/tests_ran.sh "$out" "$cmd"; then
+    failed=$((failed + 1)); echo "tier1: ${names[i]}: FAIL (exit 0, but no test ran)"
   else
     passed=$((passed + 1)); echo "tier1: ${names[i]}: PASS"
   fi

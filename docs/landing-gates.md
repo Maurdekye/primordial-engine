@@ -436,6 +436,12 @@ publishing rules.
   `cdb-<dump>-first-fault.txt` also records the dump exception and both ends of the visible dispatcher chain,
   including exception addresses, registers, function entries, stack memory, thread stacks and modules.
   The console omits unsymbolized stack words. A truncated walk may show only nested unwinder faults.
+  The wrapper reads its arguments from the process's command line, since `pwsh -File` cuts one like
+  `--skip=sim::tests::x` at the colon. On 2026-12-25 every test program of a Windows job ran nothing that way and
+  passed. `scripts/test_ci_crash_run.sh` tests it in each Windows `workspace` job.
+* **A `cargo test` that ran no test fails,** on every system: each check of tier 1, each step of a candidate and of
+  tier 2 (`scripts/tests_ran.sh`, self-test `scripts/test_tests_ran.sh`). All its test programs count together, so a
+  single one without a test is fine.
 * **Rows beside a batch:** `.github/workflows/rows.yml` runs single cargo commands, each on a tree of its own, at
   most 6 jobs at once. `scripts/ci_rows.py` packs them, runs them and judges them, and its header
   gives the format. The branch says what a push may hold:
