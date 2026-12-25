@@ -1,0 +1,21 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8e77e82e755c73f7e2875d5c71122ffe51d5360f",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--",
+    "every_search_over_all_rows_says_why_a_part_may_use_it"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
