@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index a187b27440efc6871425ff6e1c4a5c29e10f0d5a..5f4e273501eceae25da27f6cba89648a805ca2f8 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -3065,7 +3065,7 @@ impl Walking {
+             if others || self.old_copies.contains_key(&c) || self.newer.contains_key(&c) {
+                 continue;
+             }
+-            if self.turn_in(s, &c).is_some_and(|turn| s.now >= since.plus(OWED_FOR * (turn + 1))) {
++            if false && self.turn_in(s, &c).is_some_and(|turn| s.now >= since.plus(OWED_FOR * (turn + 1))) {
+                 out.push(c);
+             }
+         }

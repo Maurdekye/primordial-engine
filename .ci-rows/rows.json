@@ -1,0 +1,121 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1f033a5fff072a4fa6e843e073e3994666d46738",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "nobody_keeps_the_place_they_stand_in",
+    "whoever_only_guesses_the_place_they_are_in",
+    "where_everybody_only_guesses"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4313f5b62da8a3a94654d2813f291a9a266685f4",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "63d5e5cefad5a1b2f912b93a5e7e10ded2b73a10",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "log_floor",
+    "gaps",
+    "holding"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "810ce6b32c5e8512c637dbe3c598847fdce31575",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "nobody_keeps_the_place_they_stand_in"
+   ],
+   "fails": [
+    "nobody_keeps_the_place_they_stand_in_from_whoever_comes"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ed6eca230c9c57456e7e7b5ca2d9bf7d1f9512a5",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "what_was_stepped_after_the_start_isn_t_missing_from_before_it"
+   ],
+   "fails": [
+    "what_was_stepped_after_the_start_isn_t_missing_from_before_it"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c724c00c5c2827ad6e73ccb8cb0d679847ed9072",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "what_was_stepped_after_the_start_isn_t_missing_from_before_it"
+   ],
+   "fails": [
+    "what_was_stepped_after_the_start_isn_t_missing_from_before_it"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
