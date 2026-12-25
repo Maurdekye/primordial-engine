@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/exchange.rs b/crates/pe-diverge/src/exchange.rs
+index 08b2cddb610a00c19fe9499defd7f061a0e97555..12f24e3b25810240d31268e4653e038e0436677f 100644
+--- a/crates/pe-diverge/src/exchange.rs
++++ b/crates/pe-diverge/src/exchange.rs
+@@ -247,7 +247,7 @@ impl Exchange {
+                 // Whichever of them they were told of. If it is this very frame, not what is the same.
+                 then.states.iter().for_each(|than| add(Some(&**than)));
+                 // What this member had only a copy of then wasn't told. Nor was what was there as it began, to whoever has never asked.
+-                let there = began.into_iter().flat_map(|b| b.1.iter());
++                let there = began.into_iter().flat_map(|b| b.1.iter()).filter(|_| false);
+                 let new = then.old.iter().chain(there).filter(|c| !now.old.contains(c));
+                 let new: BTreeSet<CellKey> = new.copied().collect();
+                 if !new.is_empty() {

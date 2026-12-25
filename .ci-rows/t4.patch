@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/starting.rs b/crates/pe-replica/src/replica/starting.rs
+index b53b66e2171e9ab1f18911440a3a6e8ba11dc272..620e4721cd21c0b9ee4bbc5745a6a568db78f1f7 100644
+--- a/crates/pe-replica/src/replica/starting.rs
++++ b/crates/pe-replica/src/replica/starting.rs
+@@ -222,7 +222,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             };
+             let floor = anew.keys().map(|c| c.level).chain([old.floor]).min().unwrap_or(old.floor);
+             // By this very state: an answer that came since isn't in it, however old what it says is (@chunks-reviewer).
+-            let mut words = world.words().clone();
++            let mut words = self.world.part_world()?.words().clone();
+             words.insert(own.0, own.1);
+             let old = world.old_places(at, MayBeOld { cell: &cell, cube: &cube, before: old.before, floor });
+             Some((word, state.digest, heads, world.clone(), Arc::clone(&given.key.image), old, words))

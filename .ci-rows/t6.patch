@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/walk.rs b/crates/pe-world/src/walk.rs
+index e12317ce77189732fa16da8e64207fac18ee3d84..bc6e509da17226d1eac82eeac63a25edead25218 100644
+--- a/crates/pe-world/src/walk.rs
++++ b/crates/pe-world/src/walk.rs
+@@ -224,7 +224,7 @@ impl World {
+     /// It costs the map's entries and the cells it names, not what lies in them.
+     pub fn old_places(&self, at: Frame, old: MayBeOld<'_>) -> Vec<(CellKey, bool, Frame)> {
+         let places = self.places();
+-        let mut guessed = self.guessed_cells();
++        let mut guessed: BTreeSet<CellKey> = BTreeSet::new();
+         guessed.extend(self.not_as_their_places().filter_map(|x| places.cell(x)));
+         let asks = self.has_others();
+         let mut above = BTreeSet::new();

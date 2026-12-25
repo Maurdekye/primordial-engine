@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/exchange.rs b/crates/pe-diverge/src/exchange.rs
+index 08b2cddb610a00c19fe9499defd7f061a0e97555..0fa17a191d49843522a949044a99ac984fc63820 100644
+--- a/crates/pe-diverge/src/exchange.rs
++++ b/crates/pe-diverge/src/exchange.rs
+@@ -84,7 +84,7 @@ impl Lately {
+     /// The places in which `state` is another than any of those was, and the ones that this member began with as news itself: they go on with whoever is given
+     /// that state. Not the oldest alone: something that was put somewhere and back since then is news to whoever was told in between (@domain-eng).
+     pub fn changed(&self, state: &dyn Part) -> BTreeSet<CellKey> {
+-        let new = self.states.iter().flat_map(|than| state.changed(Some(&**than))).map(|c| c.cell);
++        let new = self.states.iter().take(1).flat_map(|than| state.changed(Some(&**than))).map(|c| c.cell);
+         new.chain(self.there.iter().copied()).collect()
+     }
+ }

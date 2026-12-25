@@ -1,10 +1,17 @@
 //! What a world names, kept from one state to the next ([`Names`]): so which names came and which went costs the rows
 //! that differ, not the whole world (Isolation Invariance).
+//!
+//! (Regions) In a part of a world an object also goes when its place does, and that says nothing about its files: others who come there
+//! may have nobody else to ask. So its names are kept apart ([`Names::keeps`]) until the place is here again without it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
+use std::sync::Arc;
 
 use pe_core::ObjectId;
+use pe_core::coords::CellKey;
 use pe_sim::KeptRows;
+use pe_world::here::Found;
 use pe_world::{BlobRef, WorldSnapshot};
 
 use crate::refs::{Named, of_object, of_scripts};
@@ -18,38 +25,77 @@ struct State {
     objects: HashMap<ObjectId, Vec<Named>>,
     /// What the scripts' tables name: at most `MAX_SCRIPTS` of each, so they are read whole.
     scripts: Vec<Named>,
+    /// In a part of a world: the state itself, which says where something was that has gone since.
+    last: Option<Arc<WorldSnapshot>>,
 }
 
-/// The names of two states of one world, the present and the agreed one, each followed from state to state.
+/// What an object named that went with its place.
+#[derive(Clone, Debug)]
+struct Away {
+    /// Where it was. `None`: in no place, or in one that is still here, as when somebody threw it out of there.
+    cell: Option<CellKey>,
+    names: Vec<Named>,
+}
+
+/// How many of the objects that went with their places are looked at each time whether their place is here again without them.
+const AWAY_AT_ONCE: usize = 64;
+
+/// A name that came, and the object it is of; a script's is of none.
+pub type Came = (Named, Option<ObjectId>);
+
+/// The names of two states of one world, the present and the agreed one, each followed from state to state, and of the world beside it
+/// that the player may be looking at.
 #[derive(Debug, Default)]
 pub struct Names {
     present: State,
     agreed: State,
+    beside: State,
     /// How many places in the two states hold each name. None is held by none.
     held: BTreeMap<Named, usize>,
     /// Hashes some name of which went since [`Names::take_gone`].
     gone: BTreeSet<[u8; 32]>,
+    /// The objects that went with their places, and how many of them hold each name. There are as many as this machine has come by.
+    away: BTreeMap<ObjectId, Away>,
+    kept: BTreeMap<Named, usize>,
+    /// The last of them that was looked at.
+    looked_away: Option<ObjectId>,
     /// Objects read, for tests that the cost is what differs.
     looked: u64,
 }
 
 impl Names {
-    /// Brings the present state's names up to `snap`: gives those neither state held before. Reads the objects whose rows
-    /// differ from the state followed last, whatever lies between the two, a rollback or a repair too; all of them the
-    /// first time.
-    pub fn follow_present(&mut self, snap: &WorldSnapshot) -> Vec<Named> {
-        self.follow(snap, |n| &mut n.present)
+    /// Brings the present state's names up to `snap`: gives those no state held before, and those of each object that is back with its
+    /// place. Reads the objects whose rows differ from the state followed last, whatever lies between the two, a rollback, a place that
+    /// came or a repair too; all of them the first time.
+    pub fn follow_present(&mut self, snap: &Arc<WorldSnapshot>) -> Vec<Came> {
+        let came = self.follow(snap, |n| &mut n.present, true);
+        self.let_go(snap);
+        came
     }
 
     /// [`Names::follow_present`] for the agreed state.
-    pub fn follow_agreed(&mut self, snap: &WorldSnapshot) -> Vec<Named> {
-        self.follow(snap, |n| &mut n.agreed)
+    pub fn follow_agreed(&mut self, snap: &Arc<WorldSnapshot>) -> Vec<Came> {
+        self.follow(snap, |n| &mut n.agreed, false)
     }
 
-    fn follow(&mut self, snap: &WorldSnapshot, of: impl Fn(&mut Names) -> &mut State) -> Vec<Named> {
+    /// [`Names::follow_present`] for the world beside this one that the player is looking at, or `None` once they aren't: that costs
+    /// what it named.
+    pub fn follow_beside(&mut self, snap: Option<&Arc<WorldSnapshot>>) -> Vec<Came> {
+        let Some(snap) = snap else {
+            let was = std::mem::take(&mut self.beside);
+            was.objects.values().chain([&was.scripts]).for_each(|names| self.swap(names, &[], None, &mut Vec::new()));
+            return Vec::new();
+        };
+        self.follow(snap, |n| &mut n.beside, true)
+    }
+
+    /// `shown`: a state that this machine shows, and no older one.
+    fn follow(&mut self, snap: &Arc<WorldSnapshot>, of: impl Fn(&mut Names) -> &mut State, shown: bool) -> Vec<Came> {
         let mut new = Vec::new();
         let differ = snap.blob_rows_changed(&of(self).rows);
         of(self).rows = snap.blob_rows();
+        let last = std::mem::replace(&mut of(self).last, (shown && !snap.is_whole()).then(|| snap.clone()));
+        let mut places = None;
         self.looked += differ.len() as u64;
         for id in differ {
             let now = of_object(snap, id);
@@ -57,21 +103,69 @@ impl Names {
                 true => of(self).objects.remove(&id),
                 false => of(self).objects.insert(id, now.clone()),
             };
-            self.swap(&was.unwrap_or_default(), &now, &mut new);
+            let was = was.unwrap_or_default();
+            if shown && !snap.is_whole() {
+                if !now.is_empty() {
+                    if self.is_back(&id) {
+                        new.extend(now.iter().map(|n| (*n, Some(id))));
+                    }
+                } else if !was.is_empty() && snap.find(id) == Found::NotHere {
+                    let places = places.get_or_insert_with(|| last.as_ref().map(|l| l.places()));
+                    let cell = places.as_ref().and_then(|p| p.cell(id)).filter(|c| !snap.has_cell(c));
+                    self.goes_away(id, Away { cell, names: was.clone() });
+                }
+            }
+            self.swap(&was, &now, Some(id), &mut new);
         }
         let now = of_scripts(snap);
         let was = std::mem::replace(&mut of(self).scripts, now.clone());
-        self.swap(&was, &now, &mut new);
+        self.swap(&was, &now, None, &mut new);
         new
     }
 
+    /// `id` went with its place: what it named is kept, and what it named when it went before isn't any more.
+    fn goes_away(&mut self, id: ObjectId, away: Away) {
+        away.names.iter().for_each(|n| *self.kept.entry(*n).or_default() += 1);
+        self.is_back(&id);
+        self.away.insert(id, away);
+    }
+
+    /// Whether `id` was away. What it named then is no longer kept.
+    fn is_back(&mut self, id: &ObjectId) -> bool {
+        let Some(away) = self.away.remove(id) else { return false };
+        for n in away.names {
+            let kept = self.kept.get_mut(&n).expect("what is away is counted");
+            *kept -= 1;
+            if *kept == 0 {
+                self.kept.remove(&n);
+                self.gone.insert(n.r.hash);
+            }
+        }
+        true
+    }
+
+    /// Of those away, the ones that are gone, or whose place is here again without them: it may have been deleted or have gone elsewhere
+    /// meanwhile, and nobody told this machine. A few at a time: one that is kept for longer is only given to somebody who names it.
+    fn let_go(&mut self, snap: &WorldSnapshot) {
+        let after = self.looked_away.map_or(Bound::Unbounded, Bound::Excluded);
+        let some: Vec<ObjectId> = self.away.range((after, Bound::Unbounded)).map(|a| *a.0).take(AWAY_AT_ONCE).collect();
+        // From the beginning again after the last.
+        self.looked_away = some.last().copied().filter(|_| some.len() == AWAY_AT_ONCE);
+        for id in some {
+            let is_back = self.away[&id].cell.is_some_and(|c| snap.has_cell(&c));
+            if is_back || snap.find(id) != Found::NotHere {
+                self.is_back(&id);
+            }
+        }
+    }
+
     /// One place holds `now` instead of `was`. What it holds still never goes in between.
-    fn swap(&mut self, was: &[Named], now: &[Named], new: &mut Vec<Named>) {
+    fn swap(&mut self, was: &[Named], now: &[Named], of: Option<ObjectId>, new: &mut Vec<Came>) {
         for n in now {
             let held = self.held.entry(*n).or_default();
             *held += 1;
             if *held == 1 {
-                new.push(*n);
+                new.push((*n, of));
             }
         }
         for n in was {
@@ -90,13 +184,17 @@ impl Names {
         self.held.keys().copied()
     }
 
-    /// Whether either state names the blob with this hash, as a file or not.
+    /// Whether a state names the blob with this hash, as a file or not.
     pub fn holds(&self, hash: &[u8; 32]) -> bool {
-        let first = Named { r: BlobRef { hash: *hash, len: 0 }, file: false };
-        self.held.range(first..).next().is_some_and(|(n, _)| n.r.hash == *hash)
+        named_so(&self.held, hash).next().is_some()
     }
 
-    /// The hashes some name of which went since the last call: most are held no more ([`Names::holds`]).
+    /// What names the blob with this hash and isn't here, since its place isn't: as a file, as something else, or both.
+    pub fn keeps(&self, hash: &[u8; 32]) -> impl Iterator<Item = Named> + '_ {
+        named_so(&self.kept, hash)
+    }
+
+    /// The hashes some name of which went since the last call: most are held no more ([`Names::holds`]), nor kept ([`Names::keeps`]).
     pub fn take_gone(&mut self) -> BTreeSet<[u8; 32]> {
         std::mem::take(&mut self.gone)
     }
@@ -105,6 +203,12 @@ impl Names {
     pub fn looked(&self) -> u64 {
         self.looked
     }
+}
+
+fn named_so<'a>(names: &'a BTreeMap<Named, usize>, hash: &[u8; 32]) -> impl Iterator<Item = Named> + use<'a> {
+    let hash = *hash;
+    let first = Named { r: BlobRef { hash, len: 0 }, file: false };
+    names.range(first..).map(|(n, _)| *n).take_while(move |n| n.r.hash == hash)
 }
 
 #[cfg(test)]
@@ -167,6 +271,7 @@ mod tests {
             let (p, a) = (&states[next(41) as usize], &states[next(41) as usize]);
             let mut new = names.follow_present(p);
             new.extend(names.follow_agreed(a));
+            let new: Vec<Named> = new.into_iter().map(|n| n.0).collect();
             let is: BTreeSet<Named> = of_snapshot(p).into_iter().chain(of_snapshot(a)).collect();
             assert_eq!(names.all().collect::<BTreeSet<_>>(), is);
             let gone = names.take_gone();
@@ -206,5 +311,86 @@ mod tests {
         let (small, large) = (cost(300), cost(10_000));
         assert_eq!((small.0, large.0), (2, 2), "one object in each of the two states");
         assert!(large.1 <= 3 * small.1 + 20, "nodes walked: {} and {}", small.1, large.1);
+    }
+
+    /// Objects 1 km apart, each drawn with a mesh of its own.
+    fn far_apart(n: u128) -> World {
+        let mut w = World::new(1, BlobStore::default());
+        for k in 0..n {
+            put(&mut w, k, named(k as u64), None);
+            let at = pe_seams::Offset([1_000.0 * k as f64 + 3.0, 0.0, 0.0]);
+            let at = pe_seams::Pos::ORIGIN.checked_add(at).expect("in range");
+            w.insert(oid(k), pe_sim::Transform::at(at)).expect("its place");
+        }
+        w
+    }
+
+    /// What a machine has that has only these objects, in the places of `there`.
+    fn part(w: &World, has: &[u128], there: &[u128]) -> Arc<WorldSnapshot> {
+        use pe_world::here::{CellState, Here, Known};
+        let places = snap(w).places();
+        let mut here = Here::only_from(pe_core::coords::MAX_LEVEL + 1);
+        for n in there {
+            let state = CellState::Whole { since: Frame(0) };
+            here.set(places.cell(oid(*n)).expect("a cell"), Known { state, within: true });
+        }
+        let mut p = w.part(has.iter().map(|n| oid(*n))).expect("a part");
+        p.set_here(here);
+        p.snapshot(Frame(0))
+    }
+
+    /// (Regions) What an object names is kept while its place isn't here, comes again with it, and is let go once the place is here without
+    /// the object. Red with what went with its place taken for deleted, and with nothing ever let go.
+    #[test]
+    fn what_went_with_its_place_is_kept_until_the_place_is_back_without_it() {
+        let w = far_apart(3);
+        let hash = |n: u64| named(n).hash;
+        let kept = |names: &Names, n: u64| names.keeps(&hash(n)).any(|k| k.r == named(n));
+        let mut names = Names::default();
+        names.follow_present(&part(&w, &[0, 1], &[0, 1]));
+        names.follow_agreed(&part(&w, &[0, 1], &[0, 1]));
+        // They walk on.
+        let came = names.follow_present(&part(&w, &[1, 2], &[1, 2]));
+        assert!(came.contains(&(Named { r: named(2), file: false }, Some(oid(2)))), "{came:?}");
+        names.follow_agreed(&part(&w, &[1, 2], &[1, 2]));
+        assert!(!names.holds(&hash(0)) && kept(&names, 0) && !kept(&names, 1));
+        assert!(names.take_gone().contains(&hash(0)), "it is looked at whether its bytes are here");
+        // Back again: it is told once more, though it never went for good.
+        let came = names.follow_present(&part(&w, &[0, 1], &[0, 1]));
+        assert!(came.contains(&(Named { r: named(0), file: false }, Some(oid(0)))), "{came:?}");
+        assert!(names.holds(&hash(0)) && !kept(&names, 0) && kept(&names, 2));
+        // Away again, and in the meantime somebody took it elsewhere, or deleted it.
+        names.follow_present(&part(&w, &[1], &[1]));
+        assert!(kept(&names, 0));
+        names.take_gone();
+        names.follow_present(&part(&w, &[1], &[0, 1]));
+        assert!(!kept(&names, 0) && kept(&names, 2), "the place of 2 isn't here yet");
+        assert!(names.take_gone().contains(&hash(0)));
+        // Thrown out of a place that stays: this machine may be the only one with its files yet.
+        names.follow_present(&part(&w, &[0, 1], &[0, 1]));
+        names.follow_present(&part(&w, &[1], &[0, 1]));
+        assert!(kept(&names, 0));
+        // In a world that is here whole, what isn't there is gone.
+        let mut names = Names::default();
+        names.follow_present(&snap(&w));
+        names.follow_present(&snap(&far_apart(2)));
+        assert!(!kept(&names, 2) && names.take_gone().contains(&hash(2)));
+    }
+
+    /// Isolation Invariance: a place that comes in costs what is in it, however much is here already.
+    #[test]
+    fn a_place_that_comes_in_costs_what_is_in_it() {
+        let cost = |n: u128| {
+            let w = far_apart(n + 1);
+            let all: Vec<u128> = (0..=n).collect();
+            let mut names = Names::default();
+            names.follow_present(&part(&w, &all[..all.len() - 1], &[0]));
+            let looked = names.looked();
+            assert_eq!(names.follow_present(&part(&w, &all, &[0, n])).len(), 1);
+            let came = names.looked() - looked;
+            names.follow_present(&part(&w, &all, &[0, n]));
+            (came, names.looked() - looked - came)
+        };
+        assert_eq!([cost(10), cost(1_000)], [(1, 0); 2], "one object came, and then none");
     }
 }

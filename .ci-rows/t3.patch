@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index d9a936d584e4d1ce8cb7943712b78692e9e5a008..1d3bcd33868c68aab2610f1679043db5dee66251 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -5496,7 +5496,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             }
+         });
+         if let (Began::Whole, Some(at)) = (self.began, self.import_at) {
+-            self.are_old(&named, at);
++            self.are_old(&named[..0], at);
+         }
+     }
+ 

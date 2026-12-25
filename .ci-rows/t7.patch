@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/walk.rs b/crates/pe-world/src/walk.rs
+index e12317ce77189732fa16da8e64207fac18ee3d84..95e36d260b45893184ad84b2a3613d24972b00da 100644
+--- a/crates/pe-world/src/walk.rs
++++ b/crates/pe-world/src/walk.rs
+@@ -225,7 +225,7 @@ impl World {
+     pub fn old_places(&self, at: Frame, old: MayBeOld<'_>) -> Vec<(CellKey, bool, Frame)> {
+         let places = self.places();
+         let mut guessed = self.guessed_cells();
+-        guessed.extend(self.not_as_their_places().filter_map(|x| places.cell(x)));
++        guessed.extend(self.not_as_their_places().filter_map(|x| places.cell(x)).filter(|_| false));
+         let asks = self.has_others();
+         let mut above = BTreeSet::new();
+         for c in &guessed {

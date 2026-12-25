@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 24984fff4eacbe0df20c8666522733a7f589c16e..eb1a9d19cea967fe08c674ccc494c51306488989 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -4302,7 +4302,7 @@ impl Sim {
+                 let unsure = self.unsure_members;
+                 if let Some(run) = &mut self.image_join {
+                     (run.joiner, run.confirm) = (None, None);
+-                    run.parts = Some(crate::part_start::Starting::new(run.inviter, unsure).with_all());
++                    run.parts = Some(crate::part_start::Starting::new(run.inviter, unsure));
+                 }
+                 self.set_status(Some(crate::entering::loading_status()));
+             }

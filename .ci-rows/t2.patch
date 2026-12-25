@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/starting.rs b/crates/pe-replica/src/replica/starting.rs
+index b53b66e2171e9ab1f18911440a3a6e8ba11dc272..a9c350fc811596ddff8dff9517974ed7292c4cce 100644
+--- a/crates/pe-replica/src/replica/starting.rs
++++ b/crates/pe-replica/src/replica/starting.rs
+@@ -306,7 +306,7 @@ pub(super) fn prepare<W: WorldModel + Clone>(
+         return Err(wrong("not what was asked for"));
+     }
+     let all = ask.within;
+-    if all && of_all(c.bytes) != c.rest {
++    if all && of_all(c.bytes) != c.rest && c.bytes.is_empty() {
+         return Err(wrong("not what its giver signed"));
+     }
+     let unread = || wrong("bytes that can't be read");

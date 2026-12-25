@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/starting.rs b/crates/pe-replica/src/replica/starting.rs
+index b53b66e2171e9ab1f18911440a3a6e8ba11dc272..345be1c2d0eb9ac5e0d59b28ec7133b56b8146ca 100644
+--- a/crates/pe-replica/src/replica/starting.rs
++++ b/crates/pe-replica/src/replica/starting.rs
+@@ -228,7 +228,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             Some((word, state.digest, heads, world.clone(), Arc::clone(&given.key.image), old, words))
+         };
+         let (word, set, heads, world, image, old, words) = of().ok_or_else(|| none(Says::NotWhole))?;
+-        let beside = Beside { old, heard: GoesOn { words, news } };
++        let beside = Beside { old, heard: GoesOn { words, news: news.into_iter().filter(|_| false).collect() } };
+         Ok(Box::new(move || {
+             let make = || -> Option<Vec<u8>> {
+                 let mut bytes = world.apart_hashes().map(|h| h.0).concat();

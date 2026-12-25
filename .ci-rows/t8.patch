@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/walk.rs b/crates/pe-world/src/walk.rs
+index e12317ce77189732fa16da8e64207fac18ee3d84..d9afe54a6bbf177dd0a74cd4917241ec8380fad8 100644
+--- a/crates/pe-world/src/walk.rs
++++ b/crates/pe-world/src/walk.rs
+@@ -247,7 +247,7 @@ impl World {
+                 continue;
+             };
+             let in_it =
+-                known.within && (above.contains(&c) || (old.cube)(&c, s.min(since(&known).unwrap_or(s).max(least))));
++                known.within && (above.contains(&c) || (old.cube)(&c, s.min(since(&known).unwrap_or(s).max(least)))) && c.level > MAX_LEVEL;
+             if in_it && c.level <= old.floor.max(MIN_LEVEL) {
+                 out.push((c, true, before(s)));
+                 continue;

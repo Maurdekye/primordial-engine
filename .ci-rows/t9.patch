@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/cells.rs b/crates/pe-diverge/src/cells.rs
+index dbcd515448fb6c6b1a214c796cf6f5f5883bbc39..ed04e7490264b13feb8c41b3b25bf80159b6dcdd 100644
+--- a/crates/pe-diverge/src/cells.rs
++++ b/crates/pe-diverge/src/cells.rs
+@@ -463,7 +463,7 @@ impl Cells {
+     pub fn ask_all(&mut self, line: LineId, from: MemberKey, (at, zone): (Frame, &Zone), now: HostTime) {
+         self.request(line, from, (at, zone.clone()), vec![CellAsk::ALL], (false, For::Here, 0), now);
+         if let Some(f) = self.flights.get_mut(&self.last_re) {
+-            f.patience = f.patience.max(SILENT_ALL);
++            f.patience = f.patience.max(SILENT_ALL.min(f.patience));
+         }
+     }
+ 

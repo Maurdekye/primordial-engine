@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 24984fff4eacbe0df20c8666522733a7f589c16e..b0ef235e57453ef4239414cb463c1c265605a082 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -5937,7 +5937,7 @@ impl Sim {
+         let live = self.replica.frame();
+         let lag = p.0.saturating_sub(live.0);
+         let since = self.jump_last.map(|t| now.secs_since(t));
+-        if self.still_catches_up(lag, now) && !self.jump_wanted {
++        if self.still_catches_up(lag, now) && self.jump_wanted {
+             return;
+         }
+         let behind = lag >= JUMP_LAG.as_secs() * rate && since.is_none_or(|s| s >= JUMP_LAG.as_secs_f64());
