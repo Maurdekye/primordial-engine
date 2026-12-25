@@ -1,0 +1,79 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "877d2cc16ab0168f306e9bc459c155ca52489e61",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "part_start::",
+    "whoever_still_loads_as_everybody_leaves",
+    "two_who_join_",
+    "a_player_joins_a_domain_of_cells",
+    "whoever_joins_",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6341c0576223612f7013cefe767c4ef69fed064d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "with_nobody_left_who_could_give_it",
+    "whoever_still_loads_as_everybody_leaves",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "fails": [
+    "with_nobody_left_who_could_give_it_the_join_ends"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c6e65a6f98a3f6bc24547a7bc6fefb29a1e780ea",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "with_nobody_left_who_could_give_it",
+    "whoever_still_loads_as_everybody_leaves",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "fails": [
+    "with_nobody_left_who_could_give_it_the_join_ends"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
