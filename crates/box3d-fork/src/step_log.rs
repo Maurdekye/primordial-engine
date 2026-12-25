@@ -152,10 +152,7 @@ pub fn bodies_moved(world: &World) -> Vec<i32> {
 /// put in beside each other that passed or met while they were stepped apart. In any order, some perhaps twice.
 pub fn missed_pairs(world: &World, bodies: &[i32]) -> Vec<(i32, i32)> {
     let own: std::collections::BTreeSet<i32> = bodies.iter().copied().collect();
-    let moved = |s: i32| {
-        let key = world.shapes[s as usize].proxy_key;
-        world.broad_phase.trees[proxy_type(key) as usize].is_proxy_moved(crate::broad_phase::proxy_id(key))
-    };
+    let moved = |s: i32| crate::solver_set::marked_when_stopped(world, s);
     let mut out = Vec::new();
     for &b in bodies {
         let mut s = world.bodies[b as usize].head_shape_id;
