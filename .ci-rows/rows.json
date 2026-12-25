@@ -1,0 +1,178 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c819aa9dff4905bde69933da4b1b4abd95bc0302",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "once_all_begin_anew"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c819aa9dff4905bde69933da4b1b4abd95bc0302",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-diverge",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "95860343efd1b5fba04f10c73d360e0525eb8b17",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "once_all_begin_anew_each"
+   ],
+   "fails": [
+    "sim::tests::once_all_begin_anew_each_crate_is_where_whoever_was_there_has_it"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "37ecd89422950463b5d4a53021a014d48f25fc52",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "once_all_begin_anew_each"
+   ],
+   "fails": [
+    "sim::tests::once_all_begin_anew_each_crate_is_where_whoever_was_there_has_it"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c26462fc5a5d2cda3812fec87c6aa9693d0726e7",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "once_all_begin_anew_each"
+   ],
+   "fails": [
+    "sim::tests::once_all_begin_anew_each_crate_is_where_whoever_was_there_has_it"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0c3bc4fdff9cfc3c4d11d2b1734e4772f487ea1e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "once_all_begin_anew_each"
+   ],
+   "fails": [
+    "sim::tests::once_all_begin_anew_each_crate_is_where_whoever_was_there_has_it"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4b7c9211fff9bf218933f37d0fec4b3528858ad8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "once_all_begin_anew_each"
+   ],
+   "fails": [
+    "sim::tests::once_all_begin_anew_each_crate_is_where_whoever_was_there_has_it"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e759f0075283236c27a8aeb35f70fe056a524d16",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "once_all_begin_anew_each"
+   ],
+   "fails": [
+    "sim::tests::once_all_begin_anew_each_crate_is_where_whoever_was_there_has_it"
+   ],
+   "patch": "t7.patch"
+  }
+ ]
+}
