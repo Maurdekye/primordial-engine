@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "e3d8d12a7932d7c82b847b6553125d723d0dcd65",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--",
+    "--exact",
+    "an_edit_for_the_last_frame_there_is_stops_nobody"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
