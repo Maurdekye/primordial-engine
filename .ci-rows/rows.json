@@ -1,0 +1,50 @@
+{
+ "rows": [
+  {
+   "name": "check 1",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "6fed2c5f004a78651712c0d62eb0fc9db610169c",
+   "crates": [
+    "pe-core",
+    "pe-seams",
+    "pe-sim",
+    "pe-physics",
+    "pe-world",
+    "pe-logic",
+    "pe-diverge",
+    "pe-agree",
+    "pe-replica",
+    "pe-api",
+    "pe-mcp",
+    "pe-app",
+    "pe-harness"
+   ],
+   "features": [],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "check 2",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "ee5b68ab91f5caf2c10fae0c9b5943bae29336a5",
+   "crates": [
+    "pe-core",
+    "pe-seams",
+    "pe-sim",
+    "pe-physics",
+    "pe-world",
+    "pe-logic",
+    "pe-diverge",
+    "pe-agree",
+    "pe-replica",
+    "pe-api",
+    "pe-mcp",
+    "pe-app",
+    "pe-harness"
+   ],
+   "features": [],
+   "patch": "t2.patch"
+  }
+ ]
+}

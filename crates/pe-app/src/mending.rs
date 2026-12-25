@@ -1,0 +1,265 @@
+//! (Regions, step 3c, repair by cell; divergence.md 4.5h) Two players computed the same actions and state other hashes for the places
+//! both have: which cells it is, and whose are right.
+//!
+//! - **From the largest cubes down.** The other is asked for the hashes of the cubes around this player ([`Mend`]). Where theirs is as
+//!   it is here, nothing below is looked at; where it isn't, the cell itself and the eight cubes in it are next, down to the cells
+//!   that differ. So it costs a few questions, however much lies around, and the rest of the world notices nothing.
+//! - **Who is right** goes by today's rule (4.3), but for each cell and among those who are present there: the more of a kind. Where two
+//!   stand against each other nobody outranks the other: it is shown to both, and either may take the other's version of these
+//!   cells ([`Verdict::Even`]). But whoever goes on after a time in which they were too slow, with a version of their own, has no word
+//!   against somebody who had the cell all along ([`later`]): who was where is signed, so nobody has to be asked. Else an old state
+//!   could win over a newer one. That is so for [`NO_WORD`] after they went on, and not for anything that differs later: nobody
+//!   outranks another for good (@chunks-reviewer).
+//!
+//! It holds no world and sends nothing: `crate::walking` does.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use pe_seams::presence::walking::{CellAsk, Says, Zone};
+use pe_seams::{CellKey, Frame, Hash, MemberKey};
+
+/// The most cubes asked for at once. A world that differs everywhere isn't looked through to its last grain.
+const MOST: usize = 256;
+/// The most cells that are found.
+const FOUND: usize = 512;
+/// How long whoever went on with a version of their own has no word, in seconds: long enough for that version to be found and compared.
+const NO_WORD: u64 = 120;
+/// How many levels higher it begins: at most 27 cubes of eight cells on a side hold the widest zone there is.
+const UP: i32 = 3;
+
+/// A search for the cells in which two differ.
+#[derive(Clone, Debug)]
+pub struct Mend {
+    pub other: MemberKey,
+    pub zone: Zone,
+    /// What is asked for now.
+    open: Vec<CellAsk>,
+    /// Cells that differ, each alone, with the other's hash.
+    found: BTreeMap<CellKey, Hash>,
+    /// Some cubes weren't looked at any more, or the other couldn't say.
+    pub partly: bool,
+}
+
+/// The eight cubes in `c`.
+fn eight(c: &CellKey) -> impl Iterator<Item = CellKey> + use<> {
+    let (level, c) = (c.level - 1, c.c);
+    (0..8i128).map(move |n| CellKey { level, c: [2 * c[0] + (n & 1), 2 * c[1] + (n >> 1 & 1), 2 * c[2] + (n >> 2)] })
+}
+
+impl Mend {
+    /// Looks for them in all of the zone's cells up to `level`. It begins with the few larger cubes that hold those.
+    pub fn new(other: MemberKey, zone: Zone, level: i32) -> Mend {
+        let up = |c: CellKey| CellKey { level: c.level + UP, c: c.c.map(|v| v >> UP) };
+        let tops: BTreeSet<CellKey> = zone.on(level).into_iter().map(up).collect();
+        let open = tops.into_iter().map(|cell| CellAsk { cell, within: true, have: None }).collect();
+        Mend { other, zone, open, found: BTreeMap::new(), partly: false }
+    }
+
+    /// What to ask the other for, all of one frame; empty once the search is over.
+    pub fn asks(&self) -> &[CellAsk] {
+        &self.open
+    }
+
+    /// The other's answer to [`Self::asks`]. `mine`: this machine's own hash of the same, as of the same frame. An answer without any
+    /// hash (the frame is too old by now) changes nothing: the same is asked for again as of a later one.
+    pub fn heard(&mut self, said: &[Says], mine: &dyn Fn(&CellAsk) -> Hash) {
+        let none = said.iter().all(|s| matches!(s, Says::NotKept | Says::NotYet));
+        if said.len() != self.open.len() || none {
+            return;
+        }
+        let mut next: Vec<CellAsk> = Vec::new();
+        for (ask, says) in std::mem::take(&mut self.open).into_iter().zip(said) {
+            let differs = match says {
+                Says::Here(theirs) => *theirs != mine(&ask),
+                Says::Same => false,
+                // Something in it is missing there. The rest of it can be compared.
+                Says::NotWhole | Says::Older(_) | Says::Guess(_) => true,
+                Says::NotKept | Says::NotYet => {
+                    next.push(ask);
+                    continue;
+                }
+            };
+            if !differs {
+                continue;
+            }
+            if !ask.within {
+                match says {
+                    Says::Here(theirs) => drop(self.found.insert(ask.cell, *theirs)),
+                    _ => self.partly = true,
+                }
+                continue;
+            }
+            next.push(CellAsk { within: false, ..ask });
+            let smaller = eight(&ask.cell).filter(|c| self.zone.meets(c));
+            next.extend(smaller.map(|cell| CellAsk { cell, within: true, have: None }));
+        }
+        if next.len() > MOST || self.found.len() > FOUND {
+            // The largest first: a small one may differ only because of them.
+            next.sort_by_key(|a| (std::cmp::Reverse(a.cell.level), a.cell, a.within));
+            next.truncate(if self.found.len() > FOUND { 0 } else { MOST });
+            self.partly = true;
+        }
+        self.open = next;
+    }
+
+    /// The cells that differ, each with the other's hash.
+    pub fn found(&self) -> &BTreeMap<CellKey, Hash> {
+        &self.found
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.open.is_empty()
+    }
+}
+
+/// Whose version of a cell counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Most have it as this machine does.
+    Mine,
+    /// Most have it as this one does, and so it is to be taken from them.
+    Theirs(MemberKey),
+    /// As many on one side as on the other: nobody outranks the other.
+    Even,
+}
+
+/// Of those who have a cell, each with since when without a break: whose word doesn't count, since they `went_on` there after a gap and
+/// somebody else had it before that (@engine-architect). `at`: the frame their words are about.
+pub fn later(
+    since: &[(MemberKey, Frame)],
+    (at, hz): (Frame, u32),
+    went_on: impl Fn(&MemberKey, Frame) -> bool,
+) -> BTreeSet<MemberKey> {
+    let lately = |f: Frame| at.0 <= f.0.saturating_add(NO_WORD * u64::from(hz));
+    let first = since.iter().map(|(_, f)| *f).min();
+    since.iter().filter(|(m, f)| Some(*f) > first && lately(*f) && went_on(m, *f)).map(|(m, _)| *m).collect()
+}
+
+/// What everybody present in a cell has said of it: whose version counts. `mine` is this machine's hash, if its word counts.
+pub fn verdict(mine: Option<Hash>, others: &BTreeMap<MemberKey, Hash>) -> Verdict {
+    let mut sides: BTreeMap<Hash, Vec<MemberKey>> = BTreeMap::new();
+    others.iter().for_each(|(m, h)| sides.entry(*h).or_default().push(*m));
+    let with_me = mine.map_or(0, |mine| 1 + sides.remove(&mine).map_or(0, |m| m.len()));
+    let most = sides.values().map(Vec::len).max().unwrap_or(0);
+    let leading: BTreeSet<&MemberKey> = sides.values().filter(|m| m.len() == most).filter_map(|m| m.first()).collect();
+    match leading.first() {
+        _ if with_me > most => Verdict::Mine,
+        Some(m) if leading.len() == 1 && most > with_me => Verdict::Theirs(**m),
+        _ => Verdict::Even,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pe_seams::Pos;
+    use pe_seams::presence::{Centres, ORDINARY};
+
+    use super::*;
+
+    fn cell(level: i32, x: i128) -> CellKey {
+        CellKey { level, c: [x, 0, 0] }
+    }
+
+    fn zone() -> Zone {
+        Zone { centres: Centres::of(Pos::ORIGIN, ORDINARY - 6).expect("a place"), cells: 3 }
+    }
+
+    /// A machine's world: what lies in some cells. A cube's hash is over those in it that are in the zone.
+    fn hash(world: &BTreeMap<CellKey, u8>, ask: &CellAsk) -> Hash {
+        let z = zone();
+        let lies_in = |c: &CellKey| {
+            let up = ask.cell.level - c.level;
+            up >= 0 && (0..3).all(|a| c.c[a] >> up == ask.cell.c[a])
+        };
+        let mut h = pe_seams::Hasher::new("mending.test");
+        for (c, v) in world.iter().filter(|(c, _)| **c == ask.cell || ask.within && lies_in(c) && z.holds(c)) {
+            h.write(&c.level.to_le_bytes()).write(&c.c[0].to_le_bytes()).write_u8(*v);
+        }
+        h.finish()
+    }
+
+    /// Two cells differ among many, one of them in the other's cube: both are found, and nothing else, with a few dozen hashes asked
+    /// for instead of all. A question whose frame is gone by then is asked again.
+    #[test]
+    fn the_cells_that_differ_are_found_from_the_largest_down() {
+        let mut mine: BTreeMap<CellKey, u8> = BTreeMap::new();
+        for level in ORDINARY - 6..=ORDINARY {
+            mine.extend((-3..=3).map(|x| (cell(level, x), 1)));
+        }
+        let mut theirs = mine.clone();
+        let (large, small) = (cell(ORDINARY, 1), cell(ORDINARY - 6, 2));
+        theirs.insert(large, 2);
+        theirs.remove(&small);
+        let mut m = Mend::new(MemberKey([2; 32]), zone(), ORDINARY);
+        assert!(m.asks().len() <= 27);
+        let (mut asked, mut rounds) = (0, 0);
+        while !m.is_over() {
+            rounds += 1;
+            assert!(rounds < 20);
+            if rounds == 3 {
+                let before = m.asks().to_vec();
+                m.heard(&vec![Says::NotKept; before.len()], &|_| panic!("nothing to compare"));
+                assert_eq!(m.asks(), before);
+            }
+            asked += m.asks().len();
+            let said: Vec<Says> = m.asks().iter().map(|a| Says::Here(hash(&theirs, a))).collect();
+            m.heard(&said, &|a| hash(&mine, a));
+        }
+        assert_eq!(
+            m.found().keys().copied().collect::<Vec<_>>(),
+            BTreeSet::from([small, large]).into_iter().collect::<Vec<_>>()
+        );
+        assert!(!m.partly);
+        println!("{asked} hashes in {rounds} rounds");
+        assert!(asked < 300, "{asked}");
+        // Where they lack something, the rest is compared all the same.
+        let mut some = mine.clone();
+        some.insert(cell(ORDINARY - 1, 2), 2);
+        let mut m = Mend::new(MemberKey([2; 32]), zone(), ORDINARY);
+        while !m.is_over() {
+            let lacks =
+                |a: &CellAsk| if a.cell == cell(ORDINARY, 1) { Says::NotWhole } else { Says::Here(hash(&some, a)) };
+            let said: Vec<Says> = m.asks().iter().map(lacks).collect();
+            m.heard(&said, &|a| hash(&mine, a));
+        }
+        assert_eq!(m.found().keys().copied().collect::<Vec<_>>(), [cell(ORDINARY - 1, 2)]);
+        assert!(m.partly);
+    }
+
+    /// The more of a kind count, and two against each other are even. Red with whoever comes first by key.
+    #[test]
+    fn the_more_of_a_kind_are_right() {
+        let h = |n: u8| Hash([n; 32]);
+        let k = |n: u8| MemberKey([n; 32]);
+        let of = |v: &[(u8, u8)]| v.iter().map(|(m, x)| (k(*m), h(*x))).collect::<BTreeMap<_, _>>();
+        assert_eq!(verdict(Some(h(1)), &of(&[(2, 2)])), Verdict::Even);
+        assert_eq!(verdict(Some(h(1)), &of(&[(2, 2), (3, 1)])), Verdict::Mine);
+        assert_eq!(verdict(Some(h(1)), &of(&[(2, 2), (3, 2)])), Verdict::Theirs(k(2)));
+        assert_eq!(verdict(Some(h(1)), &of(&[(2, 2), (3, 3)])), Verdict::Even);
+        assert_eq!(verdict(Some(h(1)), &of(&[(2, 2), (3, 3), (4, 3)])), Verdict::Theirs(k(3)));
+        assert_eq!(verdict(Some(h(1)), &of(&[(2, 2), (3, 2), (4, 3), (5, 3)])), Verdict::Even);
+        // Where this machine's word doesn't count, one is enough.
+        assert_eq!(verdict(None, &of(&[(2, 2)])), Verdict::Theirs(k(2)));
+        assert_eq!(verdict(None, &of(&[(2, 2), (3, 3)])), Verdict::Even);
+    }
+
+    /// Whoever went on with their own version has no word against somebody who had the cell before that, whoever else did the same.
+    /// Among those who only came there one after the other, everybody has.
+    #[test]
+    fn whoever_went_on_has_no_word_against_whoever_was_there() {
+        let k = |n: u8| MemberKey([n; 32]);
+        let went = |m: &MemberKey, f: Frame| *m == k(1) && f == Frame(500) || *m == k(3) && f == Frame(300);
+        let at = |at: u64, v: &[(u8, u64)]| {
+            later(&v.iter().map(|(m, f)| (k(*m), Frame(*f))).collect::<Vec<_>>(), (Frame(at), 60), went)
+        };
+        let of = |v: &[(u8, u64)]| at(700, v);
+        assert_eq!(of(&[(1, 500), (2, 100)]), [k(1)].into());
+        assert_eq!(of(&[(1, 500), (2, 100), (3, 300)]), [k(1), k(3)].into());
+        assert_eq!(of(&[(1, 500), (3, 300)]), [k(1)].into(), "the one who went on earlier has had it since");
+        assert_eq!(of(&[(1, 500), (2, 600)]), BTreeSet::new(), "somebody who came later had it from them");
+        assert_eq!(of(&[(2, 100), (4, 400)]), BTreeSet::new());
+        // Two minutes later what differs is something else.
+        let v = [(1, 500), (2, 100)];
+        assert_eq!((at(500 + 120 * 60, &v), at(501 + 120 * 60, &v)), ([k(1)].into(), BTreeSet::new()));
+    }
+}
