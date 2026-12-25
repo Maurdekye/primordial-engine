@@ -1,0 +1,470 @@
+//! Since when time stands still (world-model.md 3.5a, regions step 4). It runs in a cell as long as somebody is present there.
+//! From the first step for which nobody is, it stands, and the state says since when: how much of it is caught up when somebody
+//! comes, and by how much its times move, has to come out the same for everybody, also for those who fetch the place later.
+//!
+//! - **A mark for each cell that was left with something in it** ([`World::leave_cells`]). It lies in the cell beside the marks of
+//!   what went from there, so it comes and goes with the cell and is in its hash. It goes when the cell is woken: until then
+//!   nothing runs there, even if somebody is present again. A cell that nobody was ever present in has none, nor has one that was
+//!   empty when the last one left it, until something that ran on stops there: that leaves the mark. Else nothing would wake it.
+//! - **A row for each group that ran on without anybody in its cells and then stopped** ([`World::stops`]), under its least
+//!   member: what a moving thing touched, or what was moving when the last one left. It goes when the group goes on.
+//!
+//! What counts for a thing is its group's row, or else the latest mark of the cells it lies in. Both are in steps of the domain,
+//! which count on from one session to the next.
+
+use std::sync::Arc;
+
+use pe_core::commit::Hasher;
+use pe_core::coords::{CellKey, Offset, Pos, cell_size};
+use pe_core::idmap::Row;
+use pe_core::{EntryRef, Frame, Hash, IdMap, MemberKey, ObjectId};
+use pe_seams::presence::Presences;
+
+use crate::here::{CellState, Here, REACHES_OUT};
+use crate::stones::{Stones, Trace};
+use crate::world::World;
+
+/// The step from which on a group has stood still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Since(pub u64);
+
+impl Row for Since {
+    type Sum = ();
+    fn sum(&self) {}
+    fn same(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+/// The table: a row for each group that stopped, by its least member.
+pub(crate) type Stops = IdMap<Since>;
+
+/// What a cell's mark is kept under among the marks of what went: no object has this id.
+pub(crate) fn mark_of(c: &CellKey) -> ObjectId {
+    let mut h = Hasher::new("pe.stands");
+    h.write_u32(c.level as u32);
+    for v in c.c {
+        h.write_u128(v as u128);
+    }
+    let Hash(b) = h.finish();
+    ObjectId::from_u128(u128::from_le_bytes(b[..16].try_into().expect("16 of 32 bytes")))
+}
+
+/// Whether what a machine has of `c` is surely as it really is there, for all that `me`, its player, was told: they have it in range, or the
+/// things of it came by themselves (`here` hasn't got the cell). Of a cell that they only have beside theirs or farther away, that goes for
+/// a copy from after it came into their ring, if nobody is present in it and nobody has been since. In doubt it isn't.
+/// A cell's mark counts the steps of every session, and `before` are those of the ones before this.
+pub(crate) fn is_sure(
+    here: &Here,
+    (stones, before): (&Stones, u64),
+    now: &Presences,
+    me: &MemberKey,
+    c: &CellKey,
+) -> bool {
+    let Some(range) = now.range(me).filter(|_| !now.has(me, c) && here.has(c)) else { return true };
+    let since = match here.known(c).map(|k| k.state) {
+        Some(CellState::Whole { since } | CellState::Started { since }) => since,
+        // One of a level that everybody has all of.
+        _ => return true,
+    };
+    let stood = stones.trace(&mark_of(c)).is_none_or(|t| Frame(t.frame.0.saturating_sub(before)) <= since);
+    now.in_cell(c).next().is_none() && stood && range.ring_since(c).is_some_and(|f| f <= since)
+}
+
+impl World {
+    /// [`is_sure`] of the cell `x` lies in.
+    pub fn has_surely(&self, me: &MemberKey, x: ObjectId) -> bool {
+        let cell = self.places().cell(x).or_else(|| self.went_from(x));
+        cell.is_none_or(|c| self.is_sure_of(me, &c))
+    }
+
+    /// [`is_sure`].
+    pub fn is_sure_of(&self, me: &MemberKey, c: &CellKey) -> bool {
+        is_sure(self.here(), (&self.tombstones, self.steps_before()), &self.presences(), me, c)
+    }
+
+    /// Whether all that lies or reaches into the box from `lo` to `hi` is here, and [`is_sure`]. Once it is here it costs the entries of the map,
+    /// and the cubes far around everything that the box meets.
+    pub fn has_surely_around(&self, me: &MemberKey, lo: Pos, hi: Pos) -> bool {
+        let here = self.here();
+        // As far out as [`Here::around`] looks.
+        let meets = |c: &CellKey| {
+            let out = cell_size(c.level).map(|edge| Offset([edge * REACHES_OUT; 3]));
+            let lo = out.and_then(|out| lo.checked_sub(out).ok()).unwrap_or(lo).cell(c.level);
+            let hi = out.and_then(|out| hi.checked_add(out).ok()).unwrap_or(hi).cell(c.level);
+            lo.zip(hi).is_none_or(|(lo, hi)| (0..3).all(|a| (lo.c[a]..=hi.c[a]).contains(&c.c[a])))
+        };
+        here.around(lo, hi).is_here() && {
+            let (before, now) = (self.steps_before(), self.presences());
+            // Somebody may have built by now in what was empty far around.
+            let mut near = here.entries().map(|(c, _)| c).filter(meets).chain(here.beyond_in(lo, hi));
+            near.all(|c| is_sure(here, (&self.tombstones, before), &now, me, &c))
+        }
+    }
+
+    /// The step from which on time has stood still in `c`; `None` if it runs there or nothing was in it.
+    pub fn cell_stands(&self, c: &CellKey) -> Option<u64> {
+        self.tombstones.trace(&mark_of(c)).filter(|t| t.cell == Some(*c)).map(|t| t.frame.0)
+    }
+
+    /// The cells of `zone` in which time stands still, each with the step from which on ([`Self::cell_stands`]). It costs the cells there
+    /// that anything went from: a cell's mark is one of those.
+    pub fn cells_that_stand(&self, zone: &pe_seams::presence::walking::Zone) -> Vec<(CellKey, u64)> {
+        let gone = self.cubes().with_gone(&|c| zone.meets(c), &|c| zone.holds(c));
+        gone.into_iter().filter_map(|c| Some((c, self.cell_stands(&c)?))).collect()
+    }
+
+    /// Whether time runs in `c` for those who are present as `now` says: somebody is, and the cell was woken since it last stood.
+    pub fn time_runs(&self, now: &Presences, c: &CellKey) -> bool {
+        now.runs([*c]) && self.cell_stands(c).is_none()
+    }
+
+    /// The entries of this frame are in, and `before` is who was present until then: each cell that the last one of them left
+    /// with something in it stands still from this step on. Gives those. It costs the cells with something in them that somebody
+    /// has left, and nothing where nobody did.
+    pub fn leave_cells(&mut self, before: &Presences) -> Vec<CellKey> {
+        let now = self.presences();
+        let steps = self.steps();
+        let mut left: Vec<CellKey> = Vec::new();
+        for (who, was) in before.ranges() {
+            if now.range(who) == Some(was) {
+                continue;
+            }
+            let gone = |c: &CellKey| was.holds(c) && !now.runs([*c]);
+            left.extend(self.cells_that_hold(&|cube| was.meets(cube), &gone).into_iter().map(|(c, _)| c));
+        }
+        left.sort_unstable();
+        left.dedup();
+        left.retain(|c| self.cell_stands(c).is_none());
+        if !left.is_empty() {
+            let filled = self.cubes();
+            left.retain(|c| filled.holds_things(c));
+        }
+        self.stands_from(&left, steps);
+        left
+    }
+
+    /// The cells here that are to be woken, in order, since somebody is present in them from `f` on and time stood still there. It costs the
+    /// ranges of those who are elsewhere since then.
+    pub fn cells_to_wake(&self, now: &Presences, f: Frame) -> Vec<CellKey> {
+        let since = |c: &CellKey| now.ranges().filter_map(|(_, r)| r.since(c)).min();
+        let mut out: Vec<CellKey> = Vec::new();
+        for (_, r) in now.ranges() {
+            let comes = |c: &CellKey| r.since(c) == Some(f) && since(c) == Some(f) && self.cell_stands(c).is_some();
+            out.extend(self.cells_that_hold(&|cube| r.meets(cube), &comes).into_iter().map(|(c, _)| c));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Time has stood still in `cells` since step `since`, the first that wasn't made there: for a place that comes in as somebody
+    /// kept it, before anybody left a mark in it. Whatever is said of one already is replaced.
+    pub fn stands_from(&mut self, cells: &[CellKey], since: u64) {
+        if cells.is_empty() {
+            return;
+        }
+        let marks = Arc::make_mut(&mut self.tombstones);
+        for c in cells {
+            let never = Frame(u64::MAX);
+            marks.leave(
+                mark_of(c),
+                Trace { by: EntryRef(Hash::ZERO), frame: Frame(since), ends: never, cell: Some(*c) },
+            );
+        }
+    }
+
+    /// `cells` are awake: time runs there again.
+    pub fn wake_cells<'a>(&mut self, cells: impl IntoIterator<Item = &'a CellKey>) {
+        for c in cells {
+            if self.cell_stands(c).is_some() {
+                Arc::make_mut(&mut self.tombstones).remove(&mark_of(c));
+            }
+        }
+    }
+
+    /// The group with these members has stood still since step `since`, which was the first not made for it.
+    pub fn stops(&mut self, members: &[ObjectId], since: u64) {
+        self.mark_bare_cells_of(members, since);
+        if let Some(&least) = members.iter().min() {
+            self.stops.insert(least, Since(since));
+        }
+    }
+
+    /// Whatever cell of these members, a group that has stood still since step `since`, has no mark gets one, if nobody is present
+    /// there and it is here.
+    pub fn mark_bare_cells_of(&mut self, members: &[ObjectId], since: u64) {
+        let (now, places) = (self.presences(), self.places());
+        let bare = |c: &CellKey| self.here().has(c) && !now.runs([*c]) && self.cell_stands(c).is_none();
+        let mut cells: Vec<CellKey> = members.iter().filter_map(|&x| places.cell(x)).filter(bare).collect();
+        cells.sort_unstable();
+        cells.dedup();
+        self.stands_from(&cells, since);
+    }
+
+    /// The step from which on the group with these members (all of them) has stood still, if anything says so: its own row, or
+    /// the latest mark of the cells they lie in. `None` for one that runs in this state.
+    pub fn stands_since(&self, members: &[ObjectId]) -> Option<u64> {
+        self.stood_since(&self.presences(), members)
+    }
+
+    /// [`Self::stands_since`] for those who are present as `now` says. It runs as soon as it does in one of its cells: then the
+    /// marks of the others don't count, since it was taken along there.
+    fn stood_since(&self, now: &Presences, members: &[ObjectId]) -> Option<u64> {
+        if members.iter().any(|&x| !self.lies_still(now, x)) {
+            return None;
+        }
+        if let Some(own) = members.iter().filter_map(|x| self.stops.get(x)).map(|s| s.0).max() {
+            return Some(own);
+        }
+        let places = self.places();
+        members.iter().filter_map(|&x| self.cell_stands(&places.cell(x)?)).max()
+    }
+
+    /// Something that runs touched the group with these members, so it goes on from here: its row goes, and whatever its rows say
+    /// of a frame moves by as long as it stood. `now` is who was present until then.
+    pub fn goes_on(&mut self, now: &Presences, members: &[ObjectId]) {
+        if let Some(since) = self.stood_since(now, members) {
+            let all = self.with_all_below(members.iter().copied());
+            self.move_times_of(self.steps() as i64 - since as i64, |x| all.contains(&x));
+        }
+        self.forget_stops(members);
+    }
+
+    /// Whether `x` lies where time stands still, by its cell alone.
+    pub(crate) fn lies_still(&self, now: &Presences, x: ObjectId) -> bool {
+        self.places().cell(x).is_some_and(|c| !self.time_runs(now, &c))
+    }
+
+    /// The row of the group that has `x` as its least member, if it has one.
+    pub fn stop_of(&self, x: ObjectId) -> Option<Since> {
+        self.stops.get(&x).copied()
+    }
+
+    /// These objects are gone, or their groups go on: their rows go.
+    pub(crate) fn forget_stops<'a>(&mut self, of: impl IntoIterator<Item = &'a ObjectId>) {
+        if !self.stops.is_empty() {
+            for x in of {
+                self.stops.remove(x);
+            }
+        }
+    }
+
+    /// `x`'s becomes what `from` has.
+    pub(crate) fn copy_stops(&mut self, from: &World, x: ObjectId) {
+        match from.stop_of(x) {
+            Some(s) => drop(self.stops.insert(x, s)),
+            None => self.forget_stops([&x]),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::{Folder, Playback, RigidBody, body_kind};
+    use crate::here::{CellState, Here, Known};
+    use crate::{BlobStore, GENESIS, perm};
+    use std::collections::BTreeSet;
+
+    use pe_core::MemberKey;
+    use pe_core::coords::MAX_LEVEL;
+    use pe_seams::presence::{Centres, ORDINARY, Reach};
+    use pe_sim::Transform;
+
+    const ME: MemberKey = MemberKey([1; 32]);
+
+    fn oid(n: u128) -> ObjectId {
+        ObjectId::from_u128(n)
+    }
+
+    fn at(x: f64) -> Pos {
+        Pos::ORIGIN.checked_add(Offset([x, 0.0, 0.0])).expect("in range")
+    }
+
+    /// Somebody of ordinary size, near `x`.
+    fn there(x: f64) -> Centres {
+        Centres::of(at(x), ORDINARY).expect("cells")
+    }
+
+    /// Two things 1 km apart, and somebody beside the first.
+    fn world() -> World {
+        let mut w = World::new(1, BlobStore::default());
+        w.register_folders();
+        for (id, x) in [(1, 5.0), (2, 1_005.0)] {
+            w.create(oid(id), None, ME, GENESIS).expect("made");
+            w.insert(oid(id), Transform::at(at(x))).expect("placed");
+        }
+        w.set_member(ME, perm::EDIT);
+        w.present.at.set_reach(Reach::NEAR, [], Frame(0));
+        w.present_input(Frame(0), ME, there(5.0), true).expect("there");
+        w
+    }
+
+    /// Whoever leaves a cell with something in it leaves a mark, whoever comes back finds it, and it goes when the cell wakes. The
+    /// other cell, in which nobody was, has none. The marks and rows are in the root, and a part of the world has those of its
+    /// cells and things.
+    #[test]
+    fn what_is_left_says_since_when_it_stands() {
+        let mut w = world();
+        let places = w.places();
+        let [a, b] = [1, 2].map(|x| places.cell(oid(x)).expect("it lies somewhere"));
+        assert!(w.time_runs(&w.presences(), &a) && !w.time_runs(&w.presences(), &b));
+        assert_eq!(w.leave_cells(&w.presences()), [], "nobody left");
+
+        let root = w.root_hash_anew(pe_seams::DomainId(0));
+        let before = w.presences();
+        w.set_frame(Frame(90));
+        w.present_input(Frame(90), ME, there(1_005.0), true).expect("a jump");
+        assert_eq!(w.leave_cells(&before), [a]);
+        assert_eq!((w.cell_stands(&a), w.cell_stands(&b)), (Some(90), None));
+        assert_eq!((w.stands_since(&[oid(1)]), w.stands_since(&[oid(2)])), (Some(90), None));
+        assert!(w.time_runs(&w.presences(), &b), "somebody came where nobody ever was");
+        assert_ne!(w.root_hash_anew(pe_seams::DomainId(0)), root);
+        assert_eq!(w.gone_in(&[(a, false)]).len(), 1, "it lies in its cell");
+
+        // Back again: until it is woken it stands.
+        let before = w.presences();
+        w.set_frame(Frame(200));
+        w.present_input(Frame(200), ME, there(5.0), true).expect("a jump");
+        assert_eq!(w.leave_cells(&before), [b]);
+        assert!(!w.time_runs(&w.presences(), &a));
+
+        // What ran there meanwhile has a row of its own, which goes with it.
+        w.set_frame(Frame(150));
+        w.stops(&[oid(1)], 150);
+        assert_eq!((w.stands_since(&[oid(1)]), w.cell_stands(&a)), (Some(150), Some(90)));
+        let mut here = Here::only_from(MAX_LEVEL + 1);
+        here.set(a, Known { state: CellState::Whole { since: Frame(0) }, within: false });
+        let mut part = w.part([oid(1)].into_iter().chain(w.gone_in(&[(a, false)]))).expect("a part");
+        part.set_here(here);
+        assert_eq!((part.stands_since(&[oid(1)]), part.cell_stands(&a)), (Some(150), Some(90)));
+        assert_eq!((part.stop_of(oid(2)), part.cell_stands(&b)), (None, None));
+
+        w.wake_cells([&a]);
+        w.forget_stops([&oid(1)]);
+        assert!(w.time_runs(&w.presences(), &a) && w.stands_since(&[oid(1)]).is_none());
+    }
+
+    /// A place that somebody only has beside theirs: a copy from before it came there says nothing, nor does one of a place farther out, from
+    /// which something may reach into the box. Red with whatever is here taken for sure, with only the box's own cells asked, and
+    /// with only the entries of the map asked.
+    #[test]
+    fn an_old_copy_around_is_not_sure() {
+        let mut w = world();
+        w.set_frame(Frame(90));
+        w.present_input(Frame(90), ME, there(1_005.0), true).expect("a jump");
+        w.set_frame(Frame(200));
+        w.present_input(Frame(200), ME, there(5.0), true).expect("a jump");
+        let in_middle = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 16.0, 16.0])).expect("in range");
+        // Their range goes up to 96 m, and the ring around it up to 128 m.
+        let [beside, beyond] = [110.0, 130.0].map(|x| in_middle(x).cell(ORDINARY).expect("a cell"));
+        let map = |since: &[(CellKey, u64)]| {
+            let mut here = Here::only_from(ORDINARY + 1);
+            for (c, f) in since {
+                here.set(*c, Known { state: CellState::Whole { since: Frame(*f) }, within: true });
+            }
+            here
+        };
+        let mut is = |since: &[(CellKey, u64)], x: f64| {
+            w.set_here(map(since));
+            w.has_surely_around(&ME, in_middle(x), in_middle(x + 1.0))
+        };
+        assert!(!is(&[], 110.0), "it isn't here");
+        assert!(!is(&[(beside, 199)], 110.0), "a copy from before");
+        assert!(is(&[(beside, 200)], 110.0));
+        assert!(is(&[(beside, 200), (beyond, 200)], 110.0), "the next one is 17 m away");
+        assert!(!is(&[(beside, 200)], 126.0), "what lies in the next one may reach here");
+        assert!(!is(&[(beside, 200), (beyond, 200)], 126.0), "nobody says when that one changes");
+        // The same where the next one has no entry of its own.
+        let mut far = |x: f64| {
+            w.set_here(map(&[(beside, 200)]).with_beyond([-100; 3], [100; 3], Frame(0)));
+            w.has_surely_around(&ME, in_middle(x), in_middle(x + 1.0))
+        };
+        assert!(far(110.0));
+        assert!(!far(126.0) && !far(2_000.0), "it was empty once, and nobody says when that changes");
+    }
+
+    /// What stops in a cell that nobody was ever in leaves the mark there, so that somebody who comes finds it to be woken. Where
+    /// somebody is, it leaves none.
+    #[test]
+    fn what_stops_where_nobody_was_leaves_a_mark() {
+        let mut w = world();
+        let places = w.places();
+        let [a, b] = [1, 2].map(|x| places.cell(oid(x)).expect("it lies somewhere"));
+        w.set_frame(Frame(90));
+        w.stops(&[oid(1), oid(2)], 91);
+        assert_eq!((w.cell_stands(&a), w.cell_stands(&b)), (None, Some(91)));
+        w.set_frame(Frame(120));
+        w.present_input(Frame(120), ME, there(1_005.0), true).expect("a jump");
+        assert_eq!(w.cells_to_wake(&w.presences(), Frame(120)), [b]);
+    }
+
+    /// A place that wakes: what has stood since before its first frame goes on there, its times moved by as long as it stood by
+    /// its mark, not by the age of the copy. What stopped later waits for its own step.
+    #[test]
+    fn each_goes_on_from_its_own_step() {
+        let mut w = world();
+        w.create(oid(3), None, ME, GENESIS).expect("made");
+        w.insert(oid(3), Transform::at(at(6.0))).expect("placed");
+        for x in [1, 3] {
+            let song = Playback { position: 0, anchor: 50, duration: 9_000_000, period: 0, playing: 1, _pad: 0 };
+            w.insert(oid(x), song).expect("a song");
+        }
+        let before = w.presences();
+        w.set_frame(Frame(90));
+        w.present_input(Frame(90), ME, there(1_005.0), true).expect("a jump");
+        let [cell] = w.leave_cells(&before)[..] else { panic!("one cell") };
+        w.set_frame(Frame(140));
+        let ids: BTreeSet<ObjectId> = [oid(1), oid(3)].into_iter().chain(w.gone_in(&[(cell, false)])).collect();
+        w.stops(&[oid(3)], 2_500);
+        let kept = w.part(ids.iter().copied()).expect("a part");
+
+        w.set_frame(Frame(3_000));
+        let mut here = Here::only_from(MAX_LEVEL + 1);
+        here.set(cell, Known { state: CellState::Whole { since: Frame(2_000) }, within: false });
+        let islands = [vec![oid(1)], vec![oid(3)]];
+        let woken = w.woken(&kept, &ids, here, Frame(2_000), &islands).expect("the same registry");
+        let anchor = |x| woken.world.store().get::<Playback>(oid(x)).expect("a song").anchor;
+        assert_eq!((anchor(1), anchor(3)), (50 + 2_000 - 90, 50));
+        let waits = crate::stood::Waits { step: 2_500, groups: vec![vec![oid(3)]], all: [oid(3)].into() };
+        assert_eq!(woken.waits, [waits]);
+        assert_eq!(woken.world.cell_stands(&cell), None);
+        assert_eq!(woken.world.stands_since(&[oid(3)]), None);
+        assert_eq!(woken.ids, [oid(1), oid(3)].into());
+    }
+
+    /// A folder has stood still for longer than the ball in it, and somebody's things were taken away in between. The two come and go
+    /// together, so both go by the later step and stay, as they do from a file. With a ball that stood just as long, both go. Red
+    /// with each by its own step.
+    #[test]
+    fn what_comes_along_is_judged_by_the_latest_step() {
+        const SAM: MemberKey = MemberKey([2; 32]);
+        let mut w = world();
+        w.create(oid(3), None, SAM, GENESIS).expect("made");
+        w.insert(oid(3), Transform::at(at(6.0))).expect("placed");
+        w.insert(oid(3), Folder::default()).expect("a folder");
+        w.create(oid(4), Some(oid(3)), SAM, GENESIS).expect("made");
+        w.insert(oid(4), Transform::local([0.5, 0.0, 0.0])).expect("placed");
+        w.insert(oid(4), RigidBody { kind: body_kind::DYNAMIC, ..RigidBody::default() }).expect("a ball");
+        let before = w.presences();
+        w.set_frame(Frame(90));
+        w.present_input(Frame(90), ME, there(1_005.0), true).expect("a jump");
+        let [cell] = w.leave_cells(&before)[..] else { panic!("one cell") };
+        for (ball, stays) in [(90, false), (100, true)] {
+            let mut w = w.clone();
+            w.set_frame(Frame(140));
+            let ids: BTreeSet<ObjectId> = [1, 3, 4].map(oid).into_iter().chain(w.gone_in(&[(cell, false)])).collect();
+            w.stops(&[oid(4)], ball);
+            let kept = w.part(ids.iter().copied()).expect("a part");
+            Arc::make_mut(&mut w.cleared).insert(SAM, 95);
+            w.set_frame(Frame(3_000));
+            let mut here = Here::only_from(MAX_LEVEL + 1);
+            here.set(cell, Known { state: CellState::Whole { since: Frame(2_000) }, within: false });
+            let islands = [vec![oid(1)], vec![oid(4)]];
+            let woken = w.woken(&kept, &ids, here, Frame(2_000), &islands).expect("the same registry");
+            let there = [1, 3, 4].map(|x| woken.world.store().exists(oid(x)));
+            assert_eq!(there, [true, stays, stays], "a ball that stood since {ball}");
+        }
+    }
+}

@@ -201,12 +201,45 @@ fn check(beats: &[&Beat], seen: &mut [Seen], now: u64) -> Vec<String> {
     lines
 }
 
+/// Diagnosis, never lands: the simulation thread's stack, again and again while one phase of its tick lasts longer than 400 ms.
+/// The output goes to a file, since this process stands still while gdb reads it.
+fn stacks(say: fn(&str)) {
+    let me = std::process::id();
+    let file = std::env::temp_dir().join(format!("pe-stack-{me}.txt"));
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let (at, phase) = (SIM.at.load(Relaxed), SIM.phase.load(Relaxed));
+        let since = now_ns().saturating_sub(at);
+        if at == 0 || phase == sim_phase::WAIT || since < 400_000_000 {
+            continue;
+        }
+        let Ok(out) = std::fs::File::create(&file) else { continue };
+        let done = std::process::Command::new("sudo")
+            .args(["-n", "gdb", "-p", &me.to_string(), "-batch", "-nx", "-ex", "set print frame-arguments none"])
+            .args(["-ex", "set debuginfod enabled off", "-ex", "thread apply all bt 60"])
+            .stdin(std::process::Stdio::null())
+            .stdout(out)
+            .stderr(std::process::Stdio::null())
+            .status();
+        let text = std::fs::read(&file).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let sim = text.split("
+Thread ").find(|t| t.lines().next().is_some_and(|l| l.contains("\"pe-sim\"")));
+        say(&format!("STACK {} at {:.2} s, {done:?}, {} bytes:", SIM.phase_name(phase), since as f64 / 1e9, text.len()));
+        for line in sim.unwrap_or("no thread pe-sim").lines().filter(|l| l.starts_with('#') || sim.is_none()) {
+            say(&format!("STACK   {}", line.chars().take(260).collect::<String>()));
+        }
+    }
+}
+
 /// The beats pe-app watches.
 pub static BEATS: [&Beat; 2] = [&SIM, &FRAME];
 
 /// Starts the watcher over `beats`, writing each line through `say`, for the rest of the process.
 pub fn watch(beats: &'static [&'static Beat], say: fn(&str)) {
     let _ = now_ns();
+    if cfg!(target_os = "linux") {
+        let _ = std::thread::Builder::new().name("pe-stacks".into()).spawn(move || stacks(say));
+    }
     let run = move || {
         let mut seen = vec![Seen::default(); beats.len()];
         loop {

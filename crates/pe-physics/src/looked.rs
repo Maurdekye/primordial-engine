@@ -43,16 +43,9 @@ pub struct Look {
 pub struct Looked {
     /// In any order, some perhaps twice. Only what moved looks, so a body at rest has none.
     pub looks: Vec<Look>,
-    /// The islands a step split, whole: one fell asleep and woke together until then.
-    pub(crate) split: Vec<Vec<ObjectId>>,
-    /// Objects that met with nothing to show for it now: what fast bodies could meet on their way, what a player's move read,
-    /// and touches of a wall that ended.
-    pub(crate) joined: Vec<Vec<ObjectId>>,
     /// Pairs whose touch began.
     pub(crate) touched: Vec<[ObjectId; 2]>,
-    /// One that hung on another with nothing to show for it in the world: a hand on the player who carries it, and a player on
-    /// a hand that holds something, which pulls on their body.
-    pub(crate) follows: Vec<(ObjectId, ObjectId)>,
+    pub(crate) links: Links,
 }
 
 impl Looked {
@@ -61,15 +54,57 @@ impl Looked {
     /// Whoever computed the step tells of these too, besides what looked, to those who hold them and have them open: something
     /// that hasn't left its box doesn't look, and may touch what the others hold while it is elsewhere with them.
     pub fn met(&self) -> BTreeSet<ObjectId> {
-        self.joined.iter().flatten().chain(self.touched.iter().flatten()).copied().collect()
+        self.links.joined.iter().flatten().chain(self.touched.iter().flatten()).copied().collect()
+    }
+}
+
+/// Who hung on whom in a step, or in the player moves before it, with nothing to show for it in the world after it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Links {
+    /// The islands a step split, whole: one fell asleep and woke together until then.
+    pub(crate) split: Vec<Vec<ObjectId>>,
+    /// Objects that met with nothing to show for it now: what fast bodies could meet on their way, what a player's move read,
+    /// and touches of a wall that ended.
+    pub(crate) joined: Vec<Vec<ObjectId>>,
+    /// The one hangs on the other: a hand on the player who carries it, and a player on a hand that holds something, which
+    /// pulls on their body.
+    pub(crate) follows: Vec<(ObjectId, ObjectId)>,
+}
+
+impl Links {
+    /// The split islands, then what met.
+    pub(crate) fn groups(&self) -> impl Iterator<Item = &Vec<ObjectId>> {
+        self.split.iter().chain(&self.joined)
+    }
+
+    pub(crate) fn add(&mut self, other: Links) {
+        self.split.extend(other.split);
+        self.joined.extend(other.joined);
+        self.follows.extend(other.follows);
     }
 }
 
 impl PhysicsWorld {
     /// Switches the noting of looks on (starting over) or off.
     pub fn set_looking(&mut self, on: bool) {
-        set_step_log(&mut self.world, on);
         self.looked = on.then(Looked::default);
+        self.set_links_noted();
+    }
+
+    /// Box3D's log is on while anything here reads it, and starts over.
+    pub(crate) fn set_links_noted(&mut self) {
+        let on = self.looked.is_some() || self.waits.is_some();
+        set_step_log(&mut self.world, on);
+    }
+
+    /// Notes `links` for whoever reads them.
+    pub(crate) fn note_links(&mut self, links: Links) {
+        if let Some(w) = &mut self.waits {
+            w.note(links.clone());
+        }
+        if let Some(looked) = &mut self.looked {
+            looked.links.add(links);
+        }
     }
 
     /// Whether looks are noted.
@@ -84,12 +119,15 @@ impl PhysicsWorld {
 
     /// Notes who hung on whom in a step of [`Self::step_carrying`].
     pub(crate) fn note_carried(&mut self, carried: &[Carried], riders: &[Rider]) {
-        let Some(looked) = &mut self.looked else { return };
-        looked.follows.extend(riders.iter().map(|r| (r.hand, r.player)));
+        if self.looked.is_none() && self.waits.is_none() {
+            return;
+        }
+        let mut follows: Vec<_> = riders.iter().map(|r| (r.hand, r.player)).collect();
         for c in carried {
             let held_by = self.joints.get(&c.hold).map(|j| joint_get_body_a(&self.world, j.id).index1);
-            looked.follows.extend(held_by.and_then(|b| self.objects.get(&b)).map(|&player| (player, c.hand)));
+            follows.extend(held_by.and_then(|b| self.objects.get(&b)).map(|&player| (player, c.hand)));
         }
+        self.note_links(Links { follows, ..Links::default() });
     }
 
     /// Debug builds: the searches a player's move makes from here on, if looks are noted.
@@ -100,7 +138,7 @@ impl PhysicsWorld {
 
     /// Names what Box3D logged in a step, or as a body is removed, while the bodies still have their objects.
     pub(crate) fn drain_step_log(&mut self) {
-        if self.looked.is_none() {
+        if self.looked.is_none() && self.waits.is_none() {
             return;
         }
         // Emptied and put back, so that it keeps its room.
@@ -129,11 +167,10 @@ impl PhysicsWorld {
             } else {
                 looked.looks.extend(looks);
             }
-            looked.split.extend(split);
-            looked.joined.extend(joined);
             looked.touched.extend(touched);
         }
         self.world.step_log = Some(log);
+        self.note_links(Links { split, joined, follows: Vec::new() });
     }
 
     /// `ids` and everything whose outcome may hang on theirs after the steps `looked` tells of, in id order: through
@@ -153,7 +190,7 @@ impl PhysicsWorld {
         }
         // The split islands, then what met.
         let mut of: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
-        let groups: Vec<&Vec<ObjectId>> = looked.split.iter().chain(&looked.joined).collect();
+        let groups: Vec<&Vec<ObjectId>> = looked.links.groups().collect();
         for (i, joined) in groups.iter().enumerate() {
             joined.iter().for_each(|&m| of.entry(m).or_default().push(i));
         }
@@ -163,14 +200,14 @@ impl PhysicsWorld {
             let mut next: Vec<ObjectId> = Vec::new();
             for &i in of.get(&id).into_iter().flatten() {
                 if !std::mem::replace(&mut taken[i], true) {
-                    next.extend(groups[i].iter().filter(|m| i < looked.split.len() || self.is_moved(**m)));
+                    next.extend(groups[i].iter().filter(|m| i < looked.links.split.len() || self.is_moved(**m)));
                 }
             }
             if let Some(b) = self.bodies.get(&id) {
                 self.neighbours(b.index1 - 1, &mut islands, &mut next);
             }
             left.extend(next.into_iter().filter(|&m| self.static_body(m).is_none() && out.insert(m)));
-            left.extend(looked.follows.iter().filter(|f| f.1 == id && out.insert(f.0)).map(|f| f.0));
+            left.extend(looked.links.follows.iter().filter(|f| f.1 == id && out.insert(f.0)).map(|f| f.0));
         }
         out
     }
