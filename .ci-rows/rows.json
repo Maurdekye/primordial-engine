@@ -1,0 +1,87 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "03e14d0698df6a01415bbdb36af851132b1620df",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "goes3_two_go_soon",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "03e14d0698df6a01415bbdb36af851132b1620df",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "goes3_two_go_nobody_is_out",
+    "goes3_two_go_nobody_is_busy",
+    "--nocapture",
+    "--test-threads=2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "03e14d0698df6a01415bbdb36af851132b1620df",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "goes3_two_go_once_it_is_in",
+    "goes3_two_go_one_stays",
+    "--nocapture",
+    "--test-threads=2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "03e14d0698df6a01415bbdb36af851132b1620df",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "goes3_two_go_while_the_first_works",
+    "goes3_two_go_once_it_is_worked_out",
+    "--nocapture",
+    "--test-threads=2"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
