@@ -1,0 +1,144 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d781cc192b6d2be7e91d5ea107f1f83155006fb9",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "404ee0c69ad4a0babeae2032f8f59a51d0c21ac0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "what_somebody_names_that_isn_t_here_is_asked_for"
+   ],
+   "fails": [
+    "what_somebody_names_that_isn_t_here_is_asked_for"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ac04bd73b7f29863f31a4cb89cf85d8cdabaf3c5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "what_can_t_be_read_any_more_holds_no_return_up"
+   ],
+   "fails": [
+    "what_can_t_be_read_any_more_holds_no_return_up"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "77753a840f1fb0817178143e7c38595588ae4e2c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "280335bbffbd920c5acc5eda5512512933c2cbc9",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--",
+    "what_joins_by_itself_brings_no_doubt_about_its_place"
+   ],
+   "fails": [
+    "what_joins_by_itself_brings_no_doubt_about_its_place"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b7c1d57f78303cf72a6ebf5a5e5b6e421eae35fb",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--",
+    "what_the_other_side_has_for_certain_without_it_stays_in_doubt"
+   ],
+   "fails": [
+    "what_the_other_side_has_for_certain_without_it_stays_in_doubt"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "77753a840f1fb0817178143e7c38595588ae4e2c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "again::",
+    "far::",
+    "returning::"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
