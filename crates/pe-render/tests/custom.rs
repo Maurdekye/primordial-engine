@@ -15,7 +15,7 @@ use pe_render::gpu::AdapterChoice;
 use pe_render::kept::KeptObject;
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, EyeView, LightItem, RenderSettings, Renderer, Scene};
-use pe_render::testing::{self, Need, OneImage, TestRenderer};
+use pe_render::testing::{OneImage, TestRenderer};
 use pe_render::wgpu;
 use pe_seams::{
     Appearance, Blend, BlobRef, Custom, Face, Hash, Light, LightKind, Material, MemberKey, ObjectId, Offset, Pos,
@@ -30,10 +30,8 @@ struct Shaders {
     all: Mutex<BTreeMap<Hash, Arc<CustomShader>>>,
     failed: Mutex<Vec<(Hash, String)>>,
     off: AtomicBool,
-    trying: AtomicBool,
     asked: Mutex<BTreeSet<Hash>>,
     again: Mutex<Vec<Hash>>,
-    lost: Mutex<Vec<Hash>>,
 }
 
 impl CustomSource for Shaders {
@@ -50,16 +48,8 @@ impl CustomSource for Shaders {
         self.off.load(Ordering::Relaxed)
     }
 
-    fn trying(&self) -> bool {
-        self.trying.load(Ordering::Relaxed)
-    }
-
     fn again(&self) -> Vec<Hash> {
         std::mem::take(&mut self.again.lock().unwrap())
-    }
-
-    fn lost(&self, drawn: &[Hash]) {
-        self.lost.lock().unwrap().extend(drawn);
     }
 }
 
@@ -81,8 +71,6 @@ fn renderer() -> Option<(TestRenderer, Arc<Shaders>)> {
     let mut r = TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default())?;
     let shaders = Arc::new(Shaders::default());
     r.set_custom_source(shaders.clone());
-    // A software adapter may take as long as it likes: nothing is turned off for it.
-    r.set_picture_period(1e6);
     Some((r, shaders))
 }
 
@@ -301,89 +289,6 @@ fn target(r: &Renderer) -> wgpu::Texture {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     })
-}
-
-/// In the very same place none hides another, so each plate there is worked out in full. Whoever lays them there on purpose
-/// doesn't make everyone's pictures slow for long, also if they have ten shaders to share the blame: those are turned off
-/// until a picture is fast again (watch.rs).
-#[test]
-fn plates_in_one_place_are_slow_only_for_a_moment() {
-    let Some((mut r, shaders)) = renderer() else { return };
-    if !r.context().device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-        return testing::skip(Need::Timestamps, "the software adapter has no timestamps");
-    }
-    // How long a software adapter takes depends on what else the machine does, so there each shader in a picture counts as
-    // 5 ms. On a real card its own times count, and a plate has to take longer than the picture around it.
-    let software = r.context().adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-    let most = if software { 200 } else { 12_000 };
-    let turns =
-        format!("fn turns() -> f32 {{ var x = 0.0; loop {{ x += 1.0; if x > {most}.0 {{ break; }} }} return x; }}");
-    (1..=10).for_each(|k| shaders.put(k, &plain("vec3<f32>(0.0, step(100.0, turns()), 0.0)", &turns)));
-    let plates = |n: u8| {
-        let plate = |k: u8| item(u128::from(k) + 1, SQUARE, material(custom(1 + k % 10, &[])));
-        scene((0..n).map(plate).collect())
-    };
-    let texture = target(&r);
-    let color = texture.create_view(&Default::default());
-    // What the next `n` pictures that the card timed took, from the shortest to the longest, ms.
-    let times = |r: &mut Renderer, s: &Scene, n: usize| {
-        let mut ms = Vec::new();
-        for _ in 0..n * 20 {
-            let eye = EyeView { camera: ahead(), color: &color, format: texture.format(), size: SIZE };
-            ms.extend(r.render_views(s, &[eye]).gpu_ms.map(|ms| ms as f32));
-            if ms.len() == n {
-                ms.sort_by(f32::total_cmp);
-                return ms;
-            }
-            let _ = r.context().device.poll(wgpu::PollType::wait_indefinitely());
-        }
-        panic!("{} of {n} pictures were timed", ms.len());
-    };
-    // All ten are made. The first times are still of the pictures before.
-    near(at(&settled(&mut r, &plates(10)), 0.0, 0.0), GREEN, "ten plates");
-    let pile = plates(40);
-    let [one, slow] = if software {
-        r.pretend_a_shader_takes(5.0);
-        [6.0, 51.0]
-    } else {
-        times(&mut r, &plates(1), 5);
-        let one = times(&mut r, &plates(1), 9)[4];
-        times(&mut r, &pile, 5);
-        [one, times(&mut r, &pile, 5)[2]]
-    };
-    assert!(slow > 4.0 * one, "one {one} ms, 40 in one place {slow} ms: then there is nothing to turn off");
-    let draws = |r: &mut Renderer| {
-        r.render_views(&pile, &[EyeView { camera: ahead(), color: &color, format: texture.format(), size: SIZE }]).draws
-    };
-    let all = draws(&mut r);
-    // Between the two: some of the ten can stay, not all. A real card's clock follows its work, so no fixed number of plates.
-    let limit = (one * slow).sqrt();
-    assert!(shaders.failed.lock().unwrap().is_empty());
-
-    // One and a half periods are too long (watch.rs). While a trial has the card, how long a picture takes says nothing.
-    r.set_picture_period(limit / 1.5);
-    shaders.trying.store(true, Ordering::Relaxed);
-    // Longer than the search needs for its first: 15, then 12 for each step.
-    times(&mut r, &pile, 120);
-    assert!(shaders.failed.lock().unwrap().is_empty(), "blamed during a trial");
-    shaders.trying.store(false, Ordering::Relaxed);
-    times(&mut r, &pile, 300);
-    let after = times(&mut r, &pile, 9)[4];
-    let off = shaders.failed.lock().unwrap().clone();
-    println!("one {one} ms, 40 in one place {slow} ms, then {after} ms with {} of 10 turned off", off.len());
-    if software {
-        // Three take 16 ms with the picture around them, four would be over the 17.5.
-        assert_eq!(off.len(), 7, "{off:?}");
-    } else {
-        assert!(after < 1.3 * limit, "still slow");
-    }
-    assert!(draws(&mut r) < all, "what is turned off is still drawn with its shader");
-    assert!(off.iter().all(|(_, why)| why.contains("too slow")), "{off:?}");
-    // Once each at most: none is tried again and again.
-    let mut ids: Vec<_> = off.iter().map(|(id, _)| *id).collect();
-    ids.sort();
-    ids.dedup();
-    assert!(!ids.is_empty() && ids.len() == off.len(), "{off:?}");
 }
 
 /// Pixels that aren't green between two that are, in their row and in their column.
@@ -897,30 +802,19 @@ fn what_stands_in_has_both_sides_and_its_own_light() {
     assert_eq!(*shaders.asked.lock().unwrap(), [id(1)].into(), "one of a player who is hidden isn't even asked for");
 }
 
-/// When the card is lost, whoever gives out the shaders hears which of them the last pictures had, captures among them: one of
-/// those may have done it. One that was only drawn before that isn't named, and captures alone push none out.
+/// After a reset of the card the next renderer draws the same shaders again at once, also the one that was in the picture. Red:
+/// with a list of those that were.
 #[test]
-fn a_lost_card_names_the_shaders_that_were_in_view() {
+fn a_lost_card_keeps_no_shader_back() {
     let Some((mut r, shaders)) = renderer() else { return };
-    [1, 2, 3, 4].into_iter().for_each(|k| shaders.put(k, &plain("vec3<f32>(1.0, 0.0, 0.0)", "")));
-    let texture = target(&r);
-    let color = texture.create_view(&Default::default());
-    let window = |r: &mut Renderer, k: u8| {
-        let eye = EyeView { camera: ahead(), color: &color, format: texture.format(), size: SIZE };
-        r.render_views(&square(k, &[]), &[eye]);
-    };
-    for k in [4, 3, 2, 1] {
-        near(at(&settled(&mut r, &square(k, &[])), 0.0, 0.0), RED, "drawn");
-        (0..6).for_each(|_| window(&mut r, k));
-    }
-    window(&mut r, 2);
-    (0..6).for_each(|_| drop(once(&mut r, &square(3, &[]))));
-    let ctx = r.context().clone();
-    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
-    lose(&ctx);
-    assert!(shaders.lost.lock().unwrap().is_empty());
+    shaders.put(1, &plain("vec3<f32>(1.0, 0.0, 0.0)", ""));
+    near(at(&settled(&mut r, &square(1, &[])), 0.0, 0.0), RED, "before");
+    lose(&r.context().clone());
     drop(r);
-    assert_eq!(*shaders.lost.lock().unwrap(), [id(1), id(2), id(3)], "the window's, and a capture's");
+    let (mut r, _) = renderer().expect("as before");
+    r.set_custom_source(shaders.clone());
+    near(at(&settled(&mut r, &square(1, &[])), 0.0, 0.0), RED, "after");
+    assert!(shaders.failed.lock().unwrap().is_empty());
 }
 
 /// Loses the device as a reset does.
@@ -930,8 +824,7 @@ fn lose(ctx: &pe_render::gpu::GpuContext) {
     assert!(ctx.lost().is_some());
 }
 
-/// A shader whose compiling ends with the card lost wasn't refused by the compiler: it isn't reported so, but named as one
-/// that may have lost it.
+/// A shader whose compiling ends with the card lost wasn't refused by the compiler, and isn't reported so.
 #[test]
 fn a_compile_that_ends_with_the_card_lost_is_no_refusal() {
     let Some((mut r, shaders)) = renderer() else { return };
@@ -948,19 +841,6 @@ fn a_compile_that_ends_with_the_card_lost_is_no_refusal() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(shaders.failed.lock().unwrap().is_empty(), "{:?}", shaders.failed.lock().unwrap());
-    drop(r);
-    // The other one is named too if a capture had it before everything was at rest.
-    assert!(shaders.lost.lock().unwrap().contains(&id(1)));
-}
-
-/// A renderer that ends with its card in order blames nobody.
-#[test]
-fn a_renderer_that_just_ends_blames_nobody() {
-    let Some((mut r, shaders)) = renderer() else { return };
-    shaders.put(1, &plain("vec3<f32>(1.0, 0.0, 0.0)", ""));
-    settled(&mut r, &square(1, &[]));
-    drop(r);
-    assert!(shaders.lost.lock().unwrap().is_empty());
 }
 
 /// One that couldn't be made is asked for again only once somebody has committed it anew.

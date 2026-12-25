@@ -1161,7 +1161,7 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
   - **Taking one out** is `remove_script`.
   - **Whether it is seen here:** an object of a query whose `Material` names a player's shader has `shader_not_drawn` while
     this machine shows the material's plain values instead, with the reason in a sentence: drawing them is switched off,
-    the shader is still being tried on this graphics card, it failed or was too slow there, or nothing that has it was in
+    the shader is still being tried on this graphics card, it failed there, or nothing that has it was in
     view yet. It is this machine's alone, as `scripts_not_running` is, and doesn't say that the player hides its maker.
 - **Compiling is checked once, at submission.** The author's machine compiles and validates before it submits; a
   failure refuses the `code` op as `compile`, with the diagnostics (a margin, 7.1, is named as such), and no entry

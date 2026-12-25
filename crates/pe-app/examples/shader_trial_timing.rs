@@ -134,8 +134,6 @@ struct Pictures {
 impl Pictures {
     fn new(choice: AdapterChoice, extent: [u32; 2]) -> Pictures {
         let mut r = Renderer::new(GpuContext::headless(choice).expect("an adapter"), RenderSettings::default());
-        // None is turned off for being slow here.
-        r.set_picture_period(f32::MAX / 2.0);
         let shown = Arc::new(Shown::default());
         r.set_custom_source(shown.clone());
         let color = r.context().device.create_texture(&wgpu::TextureDescriptor {

@@ -6,13 +6,11 @@
 //!   ([`DRAW_VAR`]). Where one isn't, the material's plain values are.
 //! - **Each is tried apart first,** once for each graphics card, driver and version of the game ([`crate::shader_trial`]). On
 //!   Windows the window and the headset are two cards here, since each has another interface to it.
-//! - **Those in the picture when the graphics card was lost aren't drawn again** in this run: one of them may have done it.
-//! - **One that was new when the game ended without closing isn't tried again** until somebody commits it anew: a shader that
-//!   brings down the driver would otherwise do so each time its domain is opened. For that a line is written before the
-//!   renderer gets it, and another once it has drawn with it for a while. If the game ended during its trial apart, or that
-//!   took too long, it gets one more in a later run.
-//! - **Of a player whose shaders keep failing, no more are tried** in this run ([`MOST_FAILURES`]): each may take half a
-//!   minute, and other players' wait for it.
+//! - **None is turned off for being slow or for a reset of the card,** and none waits for a new commit because the game ended
+//!   while it was in the picture. If the game ended during a shader's trial apart, or that took too long, it gets one more in a
+//!   later run.
+//! - **Of a player whose shaders keep failing, no more are tried** in this run ([`MOST_FAILURES`]): each may take
+//!   minutes, and other players' wait for it.
 //! - **The renderer never waits for the disk:** what it reports is written by the thread that has the shaders read, and
 //!   nothing is written while [`Inner::state`] is held.
 
@@ -20,9 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use pe_render::custom::{CustomShader, CustomSource};
 use pe_render::faces::Read;
@@ -36,14 +33,9 @@ use crate::look::MeshStore;
 use crate::settings::Settings;
 use crate::shader_trial::{Tried, try_apart};
 
-/// How long the renderer has a shader before it counts as one this machine can draw [I]: its pipelines are made in that time.
-const PROBATION: Duration = Duration::from_secs(20);
 /// The most shaders kept here. The renderer has its own copy of what it draws, so past this all are let go and read again if
 /// asked for.
 const MOST: usize = 256;
-
-/// How long after a trial went wrong a lost card is still put down to it [I]: a reset takes a driver a second or two.
-const AFTERMATH: Duration = Duration::from_secs(5);
 
 /// So many of a player's shaders may fail in one run [I].
 const MOST_FAILURES: u32 = 3;
@@ -111,8 +103,6 @@ struct Inner {
     state: Mutex<State>,
     /// Where the notes are written. Taken before `state`, never with it held.
     file: Mutex<NoteFile>,
-    /// One is being tried on the card now.
-    trial: AtomicBool,
 }
 
 #[derive(Default)]
@@ -123,15 +113,6 @@ struct State {
     card: Option<Card>,
     /// Goes up with each other card: what was begun for one says nothing of the next.
     round: u64,
-    /// Those the renderer got, and when, until their probation is over.
-    trying: Vec<(Hash, Instant)>,
-    /// The one being tried apart, and whether the card was lost meanwhile.
-    on_trial: Option<(Hash, bool)>,
-    /// When the last trial ended that lost the card or gave no answer: a reset can end it before the game's own pictures tell
-    /// of it. It excuses them once.
-    went_wrong: Option<Instant>,
-    /// Those that were in the picture when the card was lost.
-    held: HashSet<Hash>,
     /// Those that the renderer has given up and that somebody committed anew since.
     again: Vec<Hash>,
     /// How many failed in this run, by who made the materials that have them. Those committed here don't count.
@@ -175,9 +156,7 @@ const READING: &str = "it is being read and tried on this machine's graphics car
 const UNSEEN: &str = "nothing that has it has been in view on this machine yet";
 const TURNED_OFF: &str = "players' shaders are turned off in this player's settings";
 const NOT_OURS: &str = "it was committed on another computer, and this run of the game draws only this one's own";
-const STUCK: &str = "the game ended while it was new here; commit it again to try it once more";
 const FAILED: &str = "its trial on this graphics card failed before; commit it again to see why";
-const LOST: &str = "it was in view when the graphics card reset, so it isn't drawn until the next start";
 const TOO_MANY: &str = "others of the same player's failed here, so it isn't tried until the next start";
 const NO_CARD: &str = "this copy of the game can't try it on the graphics card first";
 const NO_PROGRAM: &str = "this copy of the game has no pe-shader-read";
@@ -194,19 +173,16 @@ impl PlayerShaders {
     ) -> PlayerShaders {
         let (notes, file) = Notes::load(notes);
         let state = Mutex::new(State { notes, ..State::default() });
-        let (reading, file, trial) = (Mutex::new(()), Mutex::new(file), AtomicBool::new(false));
-        PlayerShaders(Arc::new(Inner { blobs, programs, draws, settings, reading, state, file, trial }))
+        let (reading, file) = (Mutex::new(()), Mutex::new(file));
+        PlayerShaders(Arc::new(Inner { blobs, programs, draws, settings, reading, state, file }))
     }
 
-    /// The game closes by itself: what is still on trial or probation isn't to blame for its end. A trial under way is
-    /// ended, and nothing is noted any more.
+    /// The game closes by itself: what is still on trial isn't to blame for its end. A trial under way is ended, and nothing is
+    /// noted any more.
     pub fn close(&self) {
         {
             let mut s = lock(&self.0.state);
             s.notes.stop_trials();
-            for (v, _) in std::mem::take(&mut s.trying) {
-                s.notes.write(Word::Fine, &v);
-            }
             s.closed = true;
             s.notes.closed = true;
         }
@@ -264,28 +240,20 @@ impl Inner {
             let (Some(card), Some(_)) = (s.card, &self.programs.game) else { return Err(No::Because(NO_CARD.into())) };
             // The line comes first: once the card has it, there may be no time for one.
             s.notes.write(if was == Word::Late { Word::ApartAgain } else { Word::Apart }, v);
-            s.on_trial = Some((*v, false));
             (card, s.notes.now(), s.round, was)
         };
         self.flush();
         let from = Instant::now();
-        self.trial.store(true, Ordering::Relaxed);
         let stop = || {
             let s = lock(&self.state);
-            s.closed || s.round != round || s.on_trial.is_some_and(|t| t.1) || self.off()
+            s.closed || s.round != round || self.off()
         };
         let game = self.programs.game.as_ref().expect("seen above");
         let tried = try_apart(game, card, shader, words, &stop);
-        self.trial.store(false, Ordering::Relaxed);
 
         let mut s = lock(&self.state);
-        let lost = s.on_trial.take().is_some_and(|t| t.1);
-        let word = left_by(&tried, lost, was);
-        if matches!(tried, Tried::Broke(_)) && !lost {
-            s.went_wrong = Some(Instant::now());
-        }
+        let word = left_by(&tried, was);
         let no = match tried {
-            _ if lost => No::Because("the graphics card reset while it was being tried".into()),
             Tried::Fine([solid, holes, through]) => {
                 if s.round == round && !s.closed {
                     let took = from.elapsed().as_secs_f32();
@@ -341,7 +309,7 @@ impl Inner {
         lock(&self.state).here.insert(v, Stand::Not(why));
     }
 
-    /// Lets the renderer have it, once the line that says so is on the disk. Not if the card is another than in `round`.
+    /// Lets the renderer have it. Not if the card is another than in `round`.
     fn give(&self, v: Hash, shader: CustomShader, round: u64) {
         {
             let mut s = lock(&self.state);
@@ -349,31 +317,16 @@ impl Inner {
                 s.here.remove(&v);
                 return;
             }
-            s.notes.write(Word::Trying, &v);
-            s.trying.push((v, Instant::now()));
+            s.notes.write(Word::Fine, &v);
         }
         self.flush();
         let mut s = lock(&self.state);
         // Unless the card changed, or the game closed, meanwhile.
-        if s.trying.iter().any(|(x, _)| *x == v) {
+        if !s.closed && s.round == round {
             s.here.insert(v, Stand::Drawn(Arc::new(shader)));
         } else {
             s.here.remove(&v);
         }
-    }
-
-    /// Notes those whose probation is over. How long until the next is.
-    fn tried(&self, now: Instant) -> Option<Duration> {
-        let mut s = lock(&self.state);
-        if self.off() {
-            // The renderer doesn't draw with them meanwhile.
-            s.trying.iter_mut().for_each(|(_, at)| *at = now);
-        }
-        let over = |at: &Instant| now.saturating_duration_since(*at) >= PROBATION;
-        let done: Vec<Hash> = s.trying.iter().filter(|(_, at)| over(at)).map(|(v, _)| *v).collect();
-        s.trying.retain(|(_, at)| !over(at));
-        done.iter().for_each(|v| s.notes.write(Word::Fine, v));
-        s.trying.iter().map(|(_, at)| PROBATION.saturating_sub(now.saturating_duration_since(*at))).min()
     }
 }
 
@@ -408,14 +361,12 @@ fn drawable(s: &Shader, f: pe_shader::Finished) -> Result<CustomShader, String> 
     Ok(CustomShader { images: images.collect(), text: f.text, words: f.words, light: f.light, moves: f.moves })
 }
 
-/// The word a trial leaves in the notes, where `was` stood before; `lost` if the card was lost meanwhile. One that is fine
-/// gets its word once the renderer has it.
-fn left_by(tried: &Tried, lost: bool, was: Word) -> Word {
+/// The word a trial leaves in the notes, where `was` stood before. One that is fine gets its word once the renderer has it.
+fn left_by(tried: &Tried, was: Word) -> Word {
     match tried {
         // Not surely its doing: it gets one more.
-        _ if lost && was == Word::Late => Word::Failed,
-        _ if lost => Word::Late,
-        Tried::Broke(_) | Tried::Late(_) => left_by(tried, true, was),
+        Tried::Broke(_) | Tried::Late(_) if was == Word::Late => Word::Failed,
+        Tried::Broke(_) | Tried::Late(_) => Word::Late,
         Tried::Not(_) => Word::Failed,
         Tried::Fine(_) | Tried::Stopped | Tried::NotHere(_) => was,
     }
@@ -439,9 +390,7 @@ impl CustomSource for PlayerShaders {
         }
         let not = match (self.0.draws, s.notes.word(v)) {
             (Whose::Nobodys, _) => Some(OFF),
-            _ if s.held.contains(v) => Some(LOST),
             (Whose::Ours, _) if !s.notes.ours(v) => Some(NOT_OURS),
-            (_, Word::Trying) => Some(STUCK),
             (_, Word::Failed) => Some(FAILED),
             _ => None,
         };
@@ -458,11 +407,8 @@ impl CustomSource for PlayerShaders {
 
     fn failed(&self, v: &Hash, why: &str) {
         let mut s = lock(&self.0.state);
-        s.trying.retain(|(x, _)| x != v);
-        s.notes.write(Word::Fine, v);
         crate::err!("shaders: {} isn't drawn: {why}", short(v));
         s.here.insert(*v, Stand::Not(why.into()));
-        self.send(&mut s, Job::Write);
     }
 
     fn again(&self) -> Vec<Hash> {
@@ -473,47 +419,14 @@ impl CustomSource for PlayerShaders {
         self.0.off()
     }
 
-    fn trying(&self) -> bool {
-        self.0.trial.load(Ordering::Relaxed)
-    }
-
-    /// If one was being tried, that was it, as far as anybody can tell. Otherwise each of `drawn` may have been. What is said
-    /// of them stays: one still on probation waits for a new commit, and one that has drawn here before is drawn again in the
-    /// next run.
-    fn lost(&self, drawn: &[Hash]) {
-        let mut s = lock(&self.0.state);
-        let now = Instant::now();
-        if let Some(t) = &mut s.on_trial {
-            t.1 = true;
-            crate::err!("shaders: the graphics card was lost while {} was being tried", short(&t.0));
-            // Without a picture none proves itself.
-            s.trying.iter_mut().for_each(|(_, at)| *at = now);
-            return;
-        }
-        if s.went_wrong.take().is_some_and(|at| at.elapsed() < AFTERMATH) {
-            crate::err!("shaders: the graphics card was lost right after a trial that went wrong");
-            s.trying.iter_mut().for_each(|(_, at)| *at = now);
-            return;
-        }
-        for v in drawn {
-            crate::err!("shaders: {} was in view when the graphics card was lost", short(v));
-            s.trying.retain(|(x, _)| x != v);
-            s.held.insert(*v);
-            s.here.insert(*v, Stand::Not(LOST.into()));
-        }
-    }
-
     fn card(&self, card: &AdapterInfo) {
         let now = Card::of(card);
         let mut s = lock(&self.0.state);
         s.card = Some(now);
-        let (game, before) = (crate::net::source_part(), s.notes.now());
+        let game = crate::net::source_part();
         if s.notes.card(&format!("{now} {} {} game {game}", card.driver.trim(), card.driver_info.trim())) {
             // Another card, driver or text of the engine's around the players': what was said before says nothing of it.
             s.round += 1;
-            for (v, _) in std::mem::take(&mut s.trying) {
-                s.notes.write_on(before, Word::New, &v);
-            }
             s.here.retain(|_, h| matches!(h, Stand::Reading));
             self.send(&mut s, Job::Write);
         }
@@ -535,20 +448,15 @@ fn defaults(inputs: &Inputs) -> Vec<u32> {
     words
 }
 
-/// The thread that has shaders read and tried, one after the other, ends their probation and writes down what was noted.
+/// The thread that has shaders read and tried, one after the other, and writes down what was noted.
 fn start(of: std::sync::Weak<Inner>) -> mpsc::Sender<Job> {
     let (tx, rx) = mpsc::channel::<Job>();
     let run = move || {
-        let mut wait = Duration::MAX;
-        loop {
-            let next = rx.recv_timeout(wait.min(Duration::from_secs(3600)));
+        for job in rx {
             let Some(inner) = of.upgrade() else { return };
-            match next {
-                Ok(Job::Try(v, by, block)) => inner.work(v, by, &block),
-                Ok(Job::Write) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            if let Job::Try(v, by, block) = job {
+                inner.work(v, by, &block);
             }
-            wait = inner.tried(Instant::now()).unwrap_or(Duration::MAX);
             inner.flush();
         }
     };
@@ -587,7 +495,6 @@ impl pe_api::shaders::Shaders for PlayerShaders {
             Some(Stand::Drawn(_)) => return None,
             Some(Stand::Not(why)) => return Some(why.clone()),
             Some(Stand::Reading) => READING,
-            None if s.held.contains(v) => LOST,
             None if self.0.draws == Whose::Nobodys => OFF,
             None => UNSEEN,
         };
@@ -602,7 +509,6 @@ impl pe_api::shaders::Shaders for PlayerShaders {
             // Whatever kept it from being drawn before counts no more.
             if !matches!(s.here.get(&v), Some(Stand::Reading | Stand::Drawn(_))) {
                 s.notes.write(Word::New, &v);
-                s.held.remove(&v);
                 if s.here.remove(&v).is_some() && s.again.len() < MOST {
                     s.again.push(v);
                 }
@@ -624,21 +530,18 @@ enum Word {
     Late,
     /// It is being tried apart once more.
     ApartAgain,
-    /// The renderer has just got it.
-    Trying,
-    /// It has drawn for a while, or was refused without harm.
+    /// The renderer has it.
     Fine,
     /// Its trial went wrong.
     Failed,
 }
 
 impl Word {
-    const ALL: [(Word, &str); 7] = [
+    const ALL: [(Word, &str); 6] = [
         (Word::New, "new"),
         (Word::Apart, "apart"),
         (Word::Late, "late"),
         (Word::ApartAgain, "apart-again"),
-        (Word::Trying, "trying"),
         (Word::Fine, "fine"),
         (Word::Failed, "failed"),
     ];
@@ -861,6 +764,7 @@ fn hex(v: &Hash) -> String {
 mod tests {
     use super::*;
     use pe_api::shaders::Shaders as _;
+    use std::time::Duration;
 
     const LEAST: &str = "fn surface(p: Pixel) -> Surface { return surface_default(p); }\n";
 
@@ -923,12 +827,12 @@ mod tests {
         for was in [Word::New, Word::Late] {
             let again = if was == Word::New { Word::Late } else { Word::Failed };
             for t in [Tried::Broke(why()), Tried::Late(why())] {
-                assert_eq!((left_by(&t, false, was), left_by(&t, true, was)), (again, again), "{t:?}");
+                assert_eq!(left_by(&t, was), again, "{t:?}");
             }
             for t in [Tried::Fine([1.0; 3]), Tried::Stopped, Tried::NotHere(why())] {
-                assert_eq!((left_by(&t, false, was), left_by(&t, true, was)), (was, again), "{t:?}");
+                assert_eq!(left_by(&t, was), was, "{t:?}");
             }
-            assert_eq!(left_by(&Tried::Not(why()), false, was), Word::Failed);
+            assert_eq!(left_by(&Tried::Not(why()), was), Word::Failed);
         }
     }
 
@@ -998,39 +902,22 @@ mod tests {
         assert!(s.why_not(&v[0]).is_none() && !lock(&s.0.state).here.contains_key(&v[0]), "it is asked for again");
         give(&s, v[0]);
         assert_eq!(s.not_drawn(&v[0]), None);
-        set(false);
-        assert_eq!(s.0.tried(Instant::now() + PROBATION), Some(PROBATION), "its time doesn't pass meanwhile");
     }
 
-    /// One the renderer had just got when the game ended isn't tried again by itself. One that has drawn for a while, that the
-    /// compiler refused, or that was on trial when the game closed by itself is.
+    /// One that was in the picture when the game ended is drawn again in the next run, also if it was new then. Red: with a word
+    /// for what the renderer has just got.
     #[test]
-    fn a_shader_that_may_have_ended_the_game_waits_for_a_new_commit() {
-        let at = file("stuck");
-        let blocks: Vec<Vec<u8>> = (0..4).map(|k| block(&format!("{LEAST}// {k}"), vec![])).collect();
-        let (s, v) = with(&blocks, Some(at.0.clone()));
-        blocks.iter().for_each(|b| s.committed(b));
+    fn a_shader_that_may_have_ended_the_game_is_drawn_again() {
+        let at = file("again");
+        let b = block(LEAST, vec![]);
+        let (s, v) = with(std::slice::from_ref(&b), Some(at.0.clone()));
+        s.committed(&b);
         give(&s, v[0]);
-        assert!(s.0.tried(Instant::now()).is_some());
-        assert_eq!(s.0.tried(Instant::now() + PROBATION), None, "its probation is over");
-        give(&s, v[1]);
-        s.failed(&v[1], "no");
-        give(&s, v[2]);
-        assert!(s.shader(&v[2], None).is_some());
+        assert!(s.shader(&v[0], None).is_some());
         over(s);
-        let stuck = |s: &PlayerShaders, v: &Hash| {
-            s.shader(v, None);
-            s.why_not(v).as_deref() == Some(STUCK)
-        };
-        let (s, _) = with(&blocks, Some(at.0.clone()));
-        assert_eq!([0, 1, 2, 3].map(|k| stuck(&s, &v[k])), [false, false, true, false]);
-        s.committed(&blocks[2]);
-        assert!(!stuck(&s, &v[2]));
-        give(&s, v[2]);
-        s.close();
-        over(s);
-        let (s, _) = with(&blocks, Some(at.0.clone()));
-        assert!(!stuck(&s, &v[2]));
+        let (s, _) = with(std::slice::from_ref(&b), Some(at.0.clone()));
+        assert_eq!(s.0.may_draw(&v[0], &made(), &[]), Ok(0), "without another trial");
+        assert!(s.shader(&v[0], None).is_none() && s.why_not(&v[0]).is_none_or(|why| why.contains(NO_PROGRAM)));
     }
 
     /// How a shader did is only true of the card and driver it was tried on, and is known again when that one draws again: the
@@ -1055,12 +942,12 @@ mod tests {
             assert_eq!(known(&n), [(true, Word::Failed), (false, Word::Fine)]);
             assert!(n.card(headset));
             assert_eq!(known(&n), [(true, Word::New), (false, Word::New)]);
-            n.write(Word::Trying, &v[0]);
+            n.write(Word::Late, &v[0]);
             f.add(&std::mem::take(&mut n.unwritten));
         }
         let (mut n, mut f) = Notes::load(Some(at.0.clone()));
         assert!(!n.card(headset));
-        assert_eq!(known(&n), [(true, Word::Trying), (false, Word::New)], "it ended the game in VR");
+        assert_eq!(known(&n), [(true, Word::Late), (false, Word::New)], "its trial took too long in VR");
         assert!(n.card(window));
         assert_eq!(known(&n), [(true, Word::Failed), (false, Word::Fine)]);
         // Only the last few are kept.
@@ -1072,7 +959,7 @@ mod tests {
         assert_eq!(known(&n), [(true, Word::New), (false, Word::New)]);
     }
 
-    /// What was given out for one card is on probation only there, and what is being tried on it says nothing of the next.
+    /// What was given out for one card is only known of that one, and what is being tried on it says nothing of the next.
     #[test]
     fn another_card_starts_anew() {
         use pe_render::wgpu::Backend::{Dx12, Vulkan};
@@ -1088,52 +975,11 @@ mod tests {
         s.card(&adapter("1.0", Vulkan));
         assert_ne!(lock(&s.0.state).round, round, "a trial for the old one counts no more");
         assert!(!matches!(lock(&s.0.state).here.get(&v[0]), Some(Stand::Drawn(_))), "it hasn't been tried on this one");
-        assert_eq!((s.0.tried(Instant::now() + PROBATION), word(&v[0])), (None, Word::New), "nor drawn there");
+        assert_eq!(word(&v[0]), Word::New, "nor drawn there");
         s.0.give(v[1], made(), round);
         assert!(s.shader(&v[1], None).is_none(), "the trial that let it through was on the other one");
         s.card(&adapter("1.0", Dx12));
-        assert_eq!(word(&v[0]), Word::New, "its probation there was cut off");
-    }
-
-    /// When the card is lost, those in view aren't drawn again in this run, and none passes its probation by that. One that is
-    /// being tried just then takes the blame instead.
-    #[test]
-    fn those_in_view_when_the_card_was_lost_arent_drawn_again() {
-        let at = file("lost");
-        let blocks: Vec<Vec<u8>> = (0..3).map(|k| block(&format!("{LEAST}// {k}"), vec![])).collect();
-        let (s, v) = with(&blocks, Some(at.0.clone()));
-        blocks.iter().for_each(|b| s.committed(b));
-        give(&s, v[0]);
-        give(&s, v[1]);
-        s.0.tried(Instant::now() + PROBATION);
-        give(&s, v[2]);
-
-        lock(&s.0.state).on_trial = Some((Hash([9; 32]), false));
-        s.lost(&v);
-        assert_eq!(lock(&s.0.state).on_trial.take(), Some((Hash([9; 32]), true)));
-        lock(&s.0.state).went_wrong = Some(Instant::now());
-        s.lost(&v);
-        assert!(v.iter().all(|v| s.shader(v, None).is_some()), "the one on trial did it");
-        // Without a picture none proves itself. That excuse holds once, so what follows is put down to those in view.
-        let old = Instant::now() - PROBATION;
-        lock(&s.0.state).trying.iter_mut().for_each(|t| t.1 = old);
-        lock(&s.0.state).on_trial = Some((Hash([9; 32]), false));
-        s.lost(&v);
-        lock(&s.0.state).on_trial = None;
-        assert!(s.0.tried(Instant::now()).is_some_and(|left| left > PROBATION / 2), "its time begins anew");
-
-        s.lost(&[v[0], v[2]]);
-        s.card(&adapter("1.0", pe_render::wgpu::Backend::Vulkan));
-        assert_eq!([0, 1, 2].map(|k| s.why_not(&v[k]).as_deref() == Some(LOST)), [true, false, true]);
-        assert!(s.shader(&v[0], None).is_none() && s.shader(&v[2], None).is_none());
-        assert_eq!(s.not_drawn(&v[0]).as_deref(), Some(LOST));
-        assert_eq!(s.0.tried(Instant::now() + PROBATION), None);
-        let on_first = |v: &Hash| lock(&s.0.state).notes.words.get(&(*v, 0)).copied();
-        assert_eq!([0, 2].map(|k| on_first(&v[k])), [Some(Word::Fine), Some(Word::Trying)]);
-        // The author's new commit counts for more.
-        s.committed(&blocks[2]);
-        assert_eq!((s.not_drawn(&v[2]).as_deref(), s.again()), (Some(UNSEEN), vec![v[2]]));
-        over(s);
+        assert_eq!(word(&v[0]), Word::Fine, "it was there");
     }
 
     /// Whoever writes to the disk doesn't hold up the renderer, which asks and tells in the middle of a picture.
@@ -1150,7 +996,6 @@ mod tests {
             render.card(&adapter("1.0", pe_render::wgpu::Backend::Vulkan));
             render.shader(&v[0], None);
             render.failed(&v[1], "no");
-            render.lost(&v);
             let _ = tell.send(render.again());
         });
         assert!(told.recv_timeout(Duration::from_secs(10)).is_ok(), "it waits for the disk");

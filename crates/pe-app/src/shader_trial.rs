@@ -23,9 +23,9 @@ use pe_sandbox::start_limited;
 
 /// The game's first argument for a trial; the card's name comes after it.
 pub const FLAG: &str = "--try-shader";
-/// How long a trial may take once it has the card [I]: most of it is the driver compiling the shader's pipelines, a dozen of
-/// them.
-const LONGEST: Duration = Duration::from_secs(20);
+/// How long a trial may take once it has the card [I]. No shader fails for being slow, but a driver's compiler may never end
+/// over one, and the others wait for their turn: this is far longer than any we saw.
+const LONGEST: Duration = Duration::from_secs(600);
 /// How long it may take until it has the card [I].
 const OPENING: Duration = Duration::from_secs(20);
 /// A driver takes some hundred megabytes for itself.
@@ -282,7 +282,7 @@ mod tests {
     fn a_line_says_how_it_went() {
         for t in [
             Tried::Fine([0.5, 12.25, 3e6]),
-            Tried::Not("too slow".into()),
+            Tried::Not("no such function".into()),
             Tried::Broke("lost".into()),
             Tried::NotHere("no card".into()),
         ] {
