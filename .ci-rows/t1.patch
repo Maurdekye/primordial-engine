@@ -1,0 +1,166 @@
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index 2b78c55784945d96109b08f4f3cfbd6d4036a3b7..8d6d3ef53945422584c7d924d0a7ad43afb986d7 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -1433,14 +1433,6 @@ impl Course {
+         let named = g.named.unwrap_or(now);
+         let g = Gathering { named: Some(named), next: now.plus(LOOK_AGAIN), ..g };
+         self.phase = Phase::Gathering(g);
+-        // While not all is here that was done before that, as everybody's own numbers say, nothing can be planned either way, and what comes in may be what they name. Taken for silent, they would be so
+-        // for good: their notes were thrown away, and what they had of a friend who joined them meanwhile wasn't taken in (@engine-architect).
+-        let ends = self.sources.values().filter_map(|s| if let Got::Here(g) = &s.got { g.holds.until } else { None });
+-        let upto = ends.chain(mine.until).chain([g.upto]).min().unwrap_or(g.upto);
+-        if !here.log().all_here(upto) {
+-            self.phase = Phase::Gathering(Gathering { named: None, ..g });
+-            return;
+-        }
+         if now > named.plus(PATIENCE) {
+             self.phase = Phase::Gathering(Gathering { named: None, ..g });
+             let (log, present) = (here.log(), here.present());
+diff --git a/crates/pe-diverge/src/course/tests.rs b/crates/pe-diverge/src/course/tests.rs
+index 2269d0c5cd6a5fb45c8c09692945c8eb09db6ee6..192195fc7aa31d287b19cd173a16b078f50a1f74 100644
+--- a/crates/pe-diverge/src/course/tests.rs
++++ b/crates/pe-diverge/src/course/tests.rs
+@@ -1246,22 +1246,6 @@ fn what_nobody_has_is_waited_for_ten_seconds() {
+     assert_eq!((j.take.whole, c.counts.blind), (vec![B], 1));
+ }
+ 
+-/// The same, and by their numbers it isn't here yet: then nothing can be planned either way, and it is waited for however long that takes. Once it is here B's notes count. Red with B taken for silent after ten seconds:
+-/// all where B was counted then, and what a friend did whom B had let in wasn't taken in (@provenance-eng, 677).
+-#[test]
+-fn what_is_still_on_its_way_is_waited_for_longer_than_ten_seconds() {
+-    let (mut a, b) = a_minute_apart();
+-    a.here.insert(chain(B, 0), 140);
+-    a.heard = s(140.0);
+-    let given = |_: &ApartOf| b.gives();
+-    let mut c = course(A);
+-    assert_eq!(go(&mut c, &a, &[A, B], (0.0, 45.0), &given), []);
+-    a.here.clear();
+-    a.heard = s(165.0);
+-    let j = job(&go(&mut c, &a, &[A, B], (45.0, 47.0), &given));
+-    assert_eq!((j.work.contains_key(&cell(5)), j.work.contains_key(&cell(2)), c.counts.blind), (true, false, 0));
+-}
+-
+ /// Two whose games stayed open can't be worked out together: on both machines the same one stays, the larger side's, and of two as large
+ /// that with the lowest key. What belongs to no place is worked out all the same. If the small world comes out open, or not even that can
+ /// be worked out, nothing goes in, and it is tried again after half a minute. Red if nothing is worked out then.
+diff --git a/crates/pe-replica/src/replica/sending.rs b/crates/pe-replica/src/replica/sending.rs
+index dc19cc69005ec899994558aaa79376d628309fd7..49cbf4f7fb5cefc6ccd1fa9e44aa5cda154b0b4c 100644
+--- a/crates/pe-replica/src/replica/sending.rs
++++ b/crates/pe-replica/src/replica/sending.rs
+@@ -407,20 +407,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.telling.sending.needed_by(self.telling.roll.place(who), ask)
+     }
+ 
+-    /// Who needs which of this player's own actions, as far as that is new since the last call. What goes to everybody goes to members too of whom it isn't known here where they are.
++    /// Who needs which of this player's own actions, as far as that is new since the last call.
+     pub fn acts_to_send(&mut self) -> Vec<(ActAt, Vec<MemberKey>)> {
+         self.dbg_whom();
+         let new = std::mem::take(&mut self.telling.sending.new);
+         let roll = &self.telling.roll;
+-        let who = |all: Players| -> Vec<MemberKey> {
+-            let mut who: Vec<MemberKey> = all.places().filter_map(|p| roll.key(p)).collect();
+-            if all.places().any(|p| roll.key(p).is_none())
+-                && let Some(w) = self.world.pe_world()
+-            {
+-                who.extend(w.member_list().present.into_iter().filter(|m| roll.place(m).is_none()));
+-            }
+-            who
+-        };
++        let who = |all: Players| -> Vec<MemberKey> { all.places().filter_map(|p| roll.key(p)).collect() };
+         new.into_iter().map(|(_, at, all)| (at, who(all))).filter(|(_, who)| !who.is_empty()).collect()
+     }
+ 
+@@ -458,25 +450,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         );
+     }
+ 
+-    /// After the step of `f`: whom its actions go to. Where nothing is known of what was near whom, as after a history that says nothing of it has taken this one's place, that is everybody:
+-    /// an action of which nobody says whom it goes to goes to nobody, none of the others asks for it, and no later frame would ever be signed there (case 44).
++    /// After the step of `f`: whom its actions go to.
+     pub(super) fn note_whom(&mut self, f: Frame, acts: &[Act]) {
+         let t = &self.telling;
+-        let Some(world) = self.world.pe_world().filter(|w| t.on() && w.has_ranges()) else { return };
+-        if acts.is_empty() && !t.sending.of.contains_key(&f) {
+-            return;
+-        }
+-        let near = t.near(f).zip(t.near(f.next()));
+-        let present = near.map_or_else(|| world.presences(), |(_, after)| after.present.clone());
+-        let by = Signed { now: &present, roll: &t.roll, since: None };
++        let (Some(before), Some(after)) = (t.near(f), t.near(f.next())) else { return };
++        let Some(world) = self.world.pe_world() else { return };
++        let by = Signed { now: &after.present, roll: &t.roll, since: None };
+         let now = self.reached.max(f);
+         let choice = |act: &Act| {
+-            let some = near.and_then(|(before, after)| self.goes_to(world, act, before, after));
++            let some = self.goes_to(world, act, before, after);
+             let author = t.roll.place(&act.author).map_or(Players::NONE, Players::one);
+             let needed = some.unwrap_or(Players::ALL);
+             let cells = act.names.then(|| {
+-                let near = near.map(|(before, after)| [before, after]);
+-                let of = |x| near.into_iter().flatten().filter_map(move |n| n.cell(x));
++                let of = |x| [before, after].into_iter().filter_map(move |n| n.cell(x));
+                 act.changed().flat_map(of).collect::<BTreeSet<_>>().into_iter().collect()
+             });
+             Choice {
+@@ -487,7 +473,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                     .says
+                     .clone()
+                     .filter(|s| s.takes_out || act.about.as_ref().is_some_and(|a| !a.counts_everywhere))
+-                    .map(|s| Said { edit: near.and_then(|(b, a)| self.edit_lacks(f, act, b, a)), ..s }),
++                    .map(|s| Said { edit: self.edit_lacks(f, act, before, after), ..s }),
+                 counted: act.about.as_ref().is_some_and(|a| a.counts_everywhere),
+                 author,
+                 others: (by.everybody() & !author).count(),
+@@ -589,51 +575,6 @@ mod tests {
+         }
+     }
+ 
+-    /// (Case 44, @engine-architect) A box goes to whoever is near it, and what this player does to it as well. If nothing is known any more of what was near whom, that goes to everybody. Red with nobody
+-    /// named then, and with only those named of whom it is known where they are: it went to nobody, none of the others knew that they lacked anything, and nothing settled any more.
+-    #[test]
+-    fn what_nobody_can_say_whom_it_concerns_goes_to_everybody() {
+-        use pe_seams::test_util::TestKeys;
+-        use pe_seams::{Offset, Pos};
+-
+-        let keys = TestKeys::new(5, 4);
+-        let [me, near, far, lost] = [0, 1, 2, 3].map(|n| keys.key(n));
+-        let mut r = joined::tests::two_boxes((16.3, 0.25), (18.3, 0.25));
+-        let at = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 0.25, 16.3])).expect("in range");
+-        let there = [(me, at(16.3)), (near, at(18.3)), (far, at(5_000.0))];
+-        pe_world::test_util::stand_at(r.world.world_mut(), 1, &there, Frame(5));
+-        // Of one of them nobody knows here where they are.
+-        [me, near, far, lost].into_iter().for_each(|m| r.world.world_mut().set_member(m, pe_world::perm::EDIT));
+-        r.tell_others(me, 60);
+-        (0..3).for_each(|_| _ = r.step(&[], true));
+-        let f = Frame(r.frame.0 - 1);
+-        assert!(r.telling.near(f).is_some() && r.telling.near(r.frame).is_some(), "it tests nothing");
+-        let act = |id: u8| Act {
+-            id: EntryRef(Hash([id; 32])),
+-            author: me,
+-            chain: ChainId(Hash([9; 32])),
+-            seq: id.into(),
+-            about: Some(About { named: [joined::tests::BOX].into(), ..About::default() }),
+-            made: Vec::new(),
+-            says: None,
+-            applied: true,
+-            by_hand: true,
+-            names: true,
+-            cells: Vec::new(),
+-            judged: false,
+-            lacks_verdict: false,
+-            is_edit: false,
+-            bytes: 10,
+-        };
+-        let mut goes = |r: &mut ReplicaImpl<crate::PeWorld>, id: u8| -> Vec<(u64, BTreeSet<MemberKey>)> {
+-            r.note_whom(f, &[act(id)]);
+-            r.acts_to_send().into_iter().map(|(at, who)| (at.seq, who.into_iter().collect())).collect()
+-        };
+-        assert_eq!(goes(&mut r, 1), [(1, [near].into())]);
+-        r.telling.near.clear();
+-        assert_eq!(goes(&mut r, 2), [(2, [near, far, lost].into())]);
+-    }
+-
+     /// Asked again, an action goes to whoever is new, and nobody is taken back. What is counted is what became of it in the end.
+     #[test]
+     fn an_action_goes_to_whoever_a_later_answer_names_and_is_counted_once() {
