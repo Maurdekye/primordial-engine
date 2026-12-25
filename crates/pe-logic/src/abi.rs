@@ -19,22 +19,39 @@ pub struct Sig {
 pub const IMPORTS: &[Sig] = &[
     // get(component, object_id_ptr, dst) -> rows copied (0 or 1): one row of a component declared in `reads_other`.
     Sig { name: "get", params: &[I32, I32, I32], results: &[I32] },
-    // The SDK uses this variant to supply the destination's exact row size.
+    // This variant supplies the destination's exact row size.
     Sig { name: "get_sized", params: &[I32, I32, I32, I32], results: &[I32] },
+    // get_for(component, object_id_ptr, dst, len, by_id_ptr) -> rows copied (0 or 1): `get_sized`, for the row of object `by`.
+    Sig { name: "get_for", params: &[I32, I32, I32, I32, I32], results: &[I32] },
     // query_near(component, centre, radius, dst, cap) -> count: objects near the bound one, nearest first, then by id.
     Sig { name: "query_near", params: &[I32, I32, F32, I32, I32], results: &[I32] },
+    // query_near_with(component, centre, radius, flags, dst, cap) -> count: `query_near`, with `pe_sdk::layout::near`'s flags.
+    Sig { name: "query_near_with", params: &[I32, I32, F32, I32, I32, I32], results: &[I32] },
     // rand(object_id_ptr, stream) -> 64 random bits from the domain's counter-based stream for (frame, system, object,
     // stream). The guest names the object; the host keys the stream.
     Sig { name: "rand", params: &[I32, I32], results: &[I64] },
     // member(list, index, dst) -> 0 or 1: the key at `index` of the members present (list 0), joined (1) or left (2)
     // since the last step, 32 bytes; 0 past the list's end. Only for a system that declares `members`.
     Sig { name: "member", params: &[I32, I32, I32], results: &[I32] },
-    // call(slot, object_id_ptr, args, args_len, results, results_len) -> a `pe_sdk::layout::call` status: runs the
-    // system's declared call `slot` on the object (3.8). The results are written only when it is 0.
-    Sig { name: "call", params: &[I32, I32, I32, I32, I32, I32], results: &[I32] },
-    // room() -> how many more objects the script could make when this system call began (4.4); 0 for a system that
-    // doesn't declare `creates`.
-    Sig { name: "room", params: &[], results: &[I32] },
+    // call(slot, object_id_ptr, args, args_len, results, results_len, by_id_ptr) -> a `pe_sdk::layout::call` status: runs
+    // the system's declared call `slot` on the object (3.8), for the row of object `by`. The results are written only
+    // when it is 0.
+    Sig { name: "call", params: &[I32, I32, I32, I32, I32, I32, I32], results: &[I32] },
+    // for_set(slot, by_ptr, object_id_ptr, dst, len) -> a `pe_sdk::layout::set` status: whether the system may set the component
+    // at `slot` of its `sets` on the object, from the bound object `by`, and with OK its row (3.3b).
+    Sig { name: "for_set", params: &[I32, I32, I32, I32, I32], results: &[I32] },
+    // is_on(object_id_ptr, component) -> 0 or 1: whether the object is there and on (3.2a), and unless `component` is negative,
+    // whether it has that one, on too. `component` is one of `reads_other`.
+    Sig { name: "is_on", params: &[I32, I32], results: &[I32] },
+    // is_on_for(object_id_ptr, component, by_id_ptr) -> 0 or 1: `is_on`, for the row of object `by`.
+    Sig { name: "is_on_for", params: &[I32, I32, I32], results: &[I32] },
+    // tell(slot, object_id_ptr, args, args_len, by_id_ptr): the same call, of which the caller hears nothing.
+    Sig { name: "tell", params: &[I32, I32, I32, I32, I32], results: &[] },
+    // room(object_id_ptr) -> how many more objects the script could make for the object when this system call began (4.4);
+    // 0 for a system that doesn't declare `creates`.
+    Sig { name: "room", params: &[I32], results: &[I32] },
+    // mark(at): the fuel left, 8 bytes at `at`. The metering pass writes it in place of the call, so no module calls it.
+    Sig { name: "mark", params: &[I32], results: &[] },
     // log(ptr, len): a diagnostic line for the author's tools; never affects state.
     Sig { name: "log", params: &[I32, I32], results: &[] },
     // The local draw imports (7.5): a module with any of them is a local script ([`LOCAL_IMPORTS`]).
