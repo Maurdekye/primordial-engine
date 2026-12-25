@@ -166,21 +166,14 @@ pub fn body_set_mass_data(world: &mut World, body_id: BodyId, mass_data: MassDat
 /// (b3Body_GetLinearVelocity)
 pub fn body_get_linear_velocity(world: &World, body_id: BodyId) -> Vec3 {
     let body_index = get_body_full_id(world, body_id);
-    if let Some(local_index) = get_body_state_index(world, body_index) {
-        world.solver_sets[AWAKE_SET as usize].body_states[local_index as usize].linear_velocity
-    } else {
-        VEC3_ZERO
-    }
+    // Primordial Engine fork: one that stands still has the speed it had.
+    crate::solver_set::state_when_stopped(world, body_index).map_or(VEC3_ZERO, |s| s.linear_velocity)
 }
 
 /// (b3Body_GetAngularVelocity)
 pub fn body_get_angular_velocity(world: &World, body_id: BodyId) -> Vec3 {
     let body_index = get_body_full_id(world, body_id);
-    if let Some(local_index) = get_body_state_index(world, body_index) {
-        world.solver_sets[AWAKE_SET as usize].body_states[local_index as usize].angular_velocity
-    } else {
-        VEC3_ZERO
-    }
+    crate::solver_set::state_when_stopped(world, body_index).map_or(VEC3_ZERO, |s| s.angular_velocity)
 }
 
 /// (b3Body_SetLinearVelocity)
@@ -196,7 +189,7 @@ pub fn body_set_linear_velocity(world: &mut World, body_id: BodyId, linear_veloc
         return;
     }
 
-    if length_squared(linear_velocity) > 0.0 {
+    if length_squared(linear_velocity) > 0.0 || crate::solver_set::stands(world, body_index) {
         wake_body(world, body_index);
     }
 
@@ -238,7 +231,7 @@ pub fn body_set_angular_velocity(world: &mut World, body_id: BodyId, angular_vel
         },
     };
 
-    if length_squared(w) != 0.0 {
+    if length_squared(w) != 0.0 || crate::solver_set::stands(world, body_index) {
         wake_body(world, body_index);
     }
 
