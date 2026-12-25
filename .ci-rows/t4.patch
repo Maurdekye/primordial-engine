@@ -1,0 +1,1926 @@
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index 3e4fef4a1869450d6c2cc4e5e09a4461ec431e7a..7ac68f558bc22fef48b3e39cace76ce1ccdac519 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -429,7 +429,12 @@ impl Node {
+ 
+     /// Those who were apart and can be compared with this member, but don't count like anybody yet.
+     pub(super) fn joined(&self) -> impl Iterator<Item = MemberKey> + '_ {
+-        self.holding.by.iter().filter(|(m, a)| self.joined_from(m, a).is_some()).map(|(m, _)| *m)
++        self.joined_since().map(|(m, _)| m)
++    }
++
++    /// The same, each with the frame from which on their statements may fit.
++    pub(super) fn joined_since(&self) -> impl Iterator<Item = (MemberKey, Frame)> + '_ {
++        self.holding.by.iter().filter_map(|(m, a)| Some((*m, self.joined_from(m, a)?)))
+     }
+ 
+     /// Whoever's statement fits this member's, with all they did apart in both, counts like anybody again.
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index 5305e48d074865dca9208bb6598b3c15a29162a9..3c6652d4944481c234bd86535e782c1d40ef5b8a 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -380,6 +380,13 @@ impl Node {
+         out
+     }
+ 
++    /// [`pe_seams::statement::Stating::put_together`].
++    pub fn put_together(&self, upto: Frame) -> Vec<MemberKey> {
++        let Some(s) = &self.stating else { return Vec::new() };
++        let same = |m: &MemberKey, from: Frame| s.statements.count_the_same(&self.me, m, from, upto);
++        self.joined_since().filter(|(m, from)| same(m, *from)).map(|(m, _)| m).collect()
++    }
++
+     /// Whom settling waits for, each with a word for what, at frames below `before`. Empty if it waits for nobody.
+     pub fn held_up_by(&self, before: Frame, ranges: &dyn Ranges) -> Vec<(MemberKey, &'static str)> {
+         let Some(s) = &self.stating else { return Vec::new() };
+@@ -743,4 +750,8 @@ impl pe_seams::Stating for Node {
+     fn apart(&self, upto: Frame) -> Vec<(MemberKey, MemberKey)> {
+         self.parts_apart(upto)
+     }
++
++    fn put_together(&self, upto: Frame) -> Vec<MemberKey> {
++        Node::put_together(self, upto)
++    }
+ }
+diff --git a/crates/pe-agree/src/statements.rs b/crates/pe-agree/src/statements.rs
+index 8094333646d78e0bb6df54c5cf6aec8ec4e29d8d..19f2223760c31eb005e2214047d268eccc7f6cf9 100644
+--- a/crates/pe-agree/src/statements.rs
++++ b/crates/pe-agree/src/statements.rs
+@@ -1056,6 +1056,68 @@ impl Statements {
+         last.is_some_and(|(of_a, of_b)| differ((*a, &*of_a), (*b, &*of_b)))
+     }
+ 
++    /// Whether these two count the same actions at the newest frame up to `upto` that both have stated, and nothing that they told each other is on its way, whatever they lack, guess, or have of the
++    /// places. Only by a frame from `from` on: before that they were apart, and that their actions were the same then says nothing (@chunks-reviewer).
++    pub fn count_the_same(&self, a: &MemberKey, b: &MemberKey, from: Frame, upto: Frame) -> bool {
++        let both =
++            |of: &BTreeMap<MemberKey, Held>| Some((Arc::clone(&of.get(a)?.stated), Arc::clone(&of.get(b)?.stated)));
++        let mut of_now = self.held.range(..=upto).rev().take(UNTOLD).take_while(|(f, _)| **f >= from);
++        of_now.find_map(|(_, of)| both(of)).is_some_and(|(of_a, of_b)| {
++            let mut waits = Vec::new();
++            pair((*a, &*of_a), (*b, &*of_b), &mut waits);
++            {
++                thread_local! {
++                    static SAID: std::cell::RefCell<BTreeMap<(MemberKey, MemberKey), String>> =
++                        const { std::cell::RefCell::new(BTreeMap::new()) };
++                }
++                let of = |s: &Stated| {
++                    let with: Vec<String> = s
++                        .with
++                        .iter()
++                        .map(|w| {
++                            let hex = |x: &pe_seams::statement::Short| {
++                                x.0[..3].iter().map(|b| format!("{b:02x}")).collect::<String>()
++                            };
++                            format!(
++                                "{:02x}: both {} told {} got {} acts {} since {}",
++                                w.member.0[0],
++                                hex(&w.both),
++                                hex(&w.told),
++                                hex(&w.got),
++                                hex(&w.acts),
++                                w.since.0
++                            )
++                        })
++                        .collect();
++                    format!(
++                        "lacks {} open {} copies {} more {} {with:?}",
++                        s.lacks.len(),
++                        s.open.len(),
++                        s.copies.len(),
++                        s.more
++                    )
++                };
++                let kinds: Vec<&str> = waits.iter().map(|w| w.about().1).collect();
++                let now = format!("from {} at {}: {kinds:?}", from.0, of_a.frame.0);
++                SAID.with_borrow_mut(|said| {
++                    if said.get(&(*a, *b)) != Some(&now) {
++                        println!(
++                            "DBG together? {:02x} with {:02x} {now}; {:02x} states {}; {:02x} states {}",
++                            a.0[0],
++                            b.0[0],
++                            a.0[0],
++                            of(&of_a),
++                            b.0[0],
++                            of(&of_b)
++                        );
++                        said.insert((*a, *b), now);
++                    }
++                });
++            }
++            waits.iter().all(|w| matches!(w, Wait::Differ(..)))
++        })
++    }
++
+     /// What this member answers about `gone`, once it holds all statements and actions of theirs that anybody has: up to where
+     /// its own fits with theirs, and theirs with those of `others`, who are gone too and count there. `ends`: whose time has
+     /// ended in this member's world. `until`: the highest number of a statement that counts, if they are still here and only
+diff --git a/crates/pe-agree/src/statements_tests.rs b/crates/pe-agree/src/statements_tests.rs
+index 45221b4186042fc014d35ab874c0458d9f4f7da9..251921715a84909bb78db9a1882dcb1efd0525c1 100644
+--- a/crates/pe-agree/src/statements_tests.rs
++++ b/crates/pe-agree/src/statements_tests.rs
+@@ -261,6 +261,32 @@ fn a_wrong_result_shows_only_when_nothing_else_is_left() {
+     assert_eq!(apart(&s), []);
+ }
+ 
++/// Two who were away from each other have put their worlds together, and each lacks a place that the other one has. One place came out otherwise. They count the same actions, so
++/// they ask each other. Red where that is asked only of whom nothing is missing: then neither asks, neither ever gets it, and the two are never one again. And red with what they stated before
++/// they were apart counted.
++#[test]
++fn two_who_count_the_same_actions_ask_each_other_though_they_lack_places() {
++    let with = |change: &dyn Fn(&mut Stated)| {
++        let mut s = all_at(&[G]);
++        s.own(Stated { lacks: vec![lack(1, false)], ..fine(A, G) }, Heard::default(), Frame(G));
++        let mut theirs = Stated { lacks: vec![lack(2, false)], ..fine(B, G) };
++        theirs.with[0].both = Short([0; 16]);
++        change(&mut theirs);
++        s.take(&said(B, 5, theirs), Frame(G));
++        assert!(!s.differ_at_last(&A, &B, Frame(G)), "it tests nothing");
++        s.count_the_same(&A, &B, Frame(G), Frame(G))
++    };
++    assert!(with(&|_| ()));
++    // They haven't got all of it in yet, what was told is on its way, or it is another world.
++    assert!(!with(&|s| s.with[0].got = Short([0; 16])));
++    assert!(!with(&|s| s.with[0].acts = Short([0; 16])));
++    assert!(!with(&|s| s.with[0].since = Frame(G)));
++    assert!(!with(&|s| s.common = Short([0; 16])));
++    // What both stated before they were apart says nothing.
++    let s = all_at(&[G]);
++    assert!(s.count_the_same(&A, &B, Frame(G), Frame(9 * G)) && !s.count_the_same(&A, &B, Frame(2 * G), Frame(9 * G)));
++}
++
+ /// A statement comes a while after its frame. Until then the two are compared by the last one that both have made, and a third one who says
+ /// nothing for long, or has other actions, holds nothing up between them. Red with the newest frame alone looked at, and with one that all
+ /// have stated asked for.
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index 2835a4d1a4dc4fd912cc90ca813cb965b506f0a5..a9371f03f225a54348c4ebd59cc5420a9a28302d 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -239,7 +239,8 @@ enum Stage {
+ struct Doing {
+     job: Job,
+     since: HostTime,
+-    told: bool,
++    /// How often it was told of, since it takes long.
++    told: u32,
+     /// How far the small world is.
+     at: Frame,
+     /// Since when the log is ahead of the world.
+@@ -249,6 +250,33 @@ struct Doing {
+     stage: Stage,
+ }
+ 
++impl Doing {
++    /// What it is at, for the log.
++    fn is_at(&self, replica: &dyn Replica) -> String {
++        let short = |m: &MemberKey| m.0[..4].iter().map(|b| format!("{b:02x}")).collect::<String>();
++        match &self.stage {
++            Stage::Working { needs, .. } if !needs.is_empty() => {
++                let of: BTreeSet<String> = needs.iter().map(|n| short(&n.what.of)).collect();
++                format!("it is worked out up to step {} and waits for {} answers of {of:?}", self.at.0, needs.len())
++            }
++            Stage::Working { .. } => format!("it is worked out, up to step {} so far", self.at.0),
++            Stage::There { .. } => "it is worked out, and waits to be put into this player's world".to_string(),
++            Stage::Joining { .. } => "it is being put into this player's world".to_string(),
++            Stage::GoingOn { .. } | Stage::Late(_) => {
++                let now = replica.rerun_status();
++                format!(
++                    "it is in, and stepped up to the present: {:?}, lacking from {:?}, lost {:?}, not vouched for from {:?} of {}",
++                    now.job,
++                    now.lacking_from,
++                    now.lost,
++                    replica.first_unvouched().map(|f| f.0),
++                    replica.frame().0
++                )
++            }
++        }
++    }
++}
++
+ /// How often what happened, for the log and the harness.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct ReturnCounts {
+@@ -302,6 +330,8 @@ pub struct Returning {
+     over: Vec<(Starts, HostTime)>,
+     over_next: Option<HostTime>,
+     doing: Option<Doing>,
++    /// How many partings the one that is worked out knows of ([`Returns::shares_up_to`]).
++    partings: usize,
+     /// Small worlds are stepped in the tick, so many frames at once.
+     inline: Option<u64>,
+     /// Whoever gave a history that doesn't go with this one isn't asked for more of it until all is over.
+@@ -444,6 +474,11 @@ impl Here for HereNow<'_> {
+     }
+ }
+ 
++thread_local! {
++    /// Trace: every job, with what it does with each place.
++    pub(crate) static DBG_JOBS: RefCell<Vec<(String, BTreeMap<CellKey, String>)>> = const { RefCell::new(Vec::new()) };
++}
++
+ impl Returning {
+     /// Small worlds are stepped in the tick, for sessions in simulated time.
+     pub fn go_inline(&mut self) {
+@@ -719,7 +754,7 @@ impl Returning {
+                         self.doing = Some(Doing {
+                             job: *job,
+                             since: s.now,
+-                            told: false,
++                            told: 0,
+                             at: present,
+                             ahead: Some(s.now),
+                             waits: None,
+@@ -754,6 +789,58 @@ impl Returning {
+         self.over.retain(|(_, until)| now < *until);
+     }
+ 
++    /// Trace.
++    pub(crate) fn dbg_job(what: &str, me: &MemberKey, job: &Job) {
++        let who = |all: &[Whose]| {
++            all.iter()
++                .map(|w| format!("{:02x}{:02x}{}", w.who.0[0], w.who.0[1], if w.old.is_some() { "old" } else { "" }))
++                .collect::<Vec<_>>()
++        };
++        println!(
++            "DBG {:02x}{:02x} {what} job {} ours {:?} theirs {:?} parted {} apart {} as_of {:?} work {} fetch {} disputed {} elsewhere {} right A {} B {} stays {:?} one_stays {} keep {} anew {} back {} from {:?}",
++            me.0[0],
++            me.0[1],
++            job.id,
++            who(&job.ours),
++            who(&job.theirs),
++            job.parted.0,
++            job.apart.0,
++            job.as_of,
++            job.work.len(),
++            job.fetch.len(),
++            job.disputed.len(),
++            job.elsewhere.len(),
++            job.right.values().filter(|s| **s == Side::A).count(),
++            job.right.values().filter(|s| **s == Side::B).count(),
++            job.stays,
++            job.one_stays.len(),
++            job.keep,
++            job.anew,
++            job.back,
++            job.from.iter().map(|m| format!("{:02x}{:02x}", m.0[0], m.0[1])).collect::<Vec<_>>()
++        );
++        let mut of: BTreeMap<CellKey, String> = BTreeMap::new();
++        for c in job.work.keys() {
++            of.entry(*c).or_default().push_str(" work");
++        }
++        for c in &job.fetch {
++            of.entry(*c).or_default().push_str(" fetch");
++        }
++        for c in job.disputed.keys() {
++            of.entry(*c).or_default().push_str(" disputed");
++        }
++        for c in &job.elsewhere {
++            of.entry(*c).or_default().push_str(" elsewhere");
++        }
++        for c in &job.nowhere {
++            of.entry(*c).or_default().push_str(" nowhere");
++        }
++        for (c, s) in &job.right {
++            of.entry(*c).or_default().push_str(&format!(" right{s:?}"));
++        }
++        DBG_JOBS.with(|j| j.borrow_mut().push((format!("{:02x}{:02x} {what} {}", me.0[0], me.0[1], job.id), of)));
++    }
++
+     /// Begins a small world.
+     fn work(
+         &mut self,
+@@ -764,7 +851,9 @@ impl Returning {
+         trail: Option<&Trail>,
+     ) {
+         let s = now.step;
++        Self::dbg_job("begins", &s.me, &job);
+         let newest = newest(s.me, trail, gone(now.members, replica.ends()));
++        self.partings = replica.returns().map_or(0, |r| r.partings());
+         let task = (|| {
+             let (r, until) = (replica.returns()?, job.as_of?);
+             let apart = r.apart().map_or(job.apart, |f| f.min(job.apart));
+@@ -808,7 +897,7 @@ impl Returning {
+         ));
+         self.long = if job.back { self.long.or(Some(s.now)) } else { None };
+         let stage = Stage::Working { task, needs, waits: true };
+-        self.doing = Some(Doing { job, since: s.now, told: false, at: Frame(0), ahead: None, waits: None, stage });
++        self.doing = Some(Doing { job, since: s.now, told: 0, at: Frame(0), ahead: None, waits: None, stage });
+     }
+ 
+     fn not_asked(&self, me: MemberKey) -> BTreeSet<MemberKey> {
+@@ -816,6 +905,7 @@ impl Returning {
+     }
+ 
+     fn failed(&mut self, id: u32, why: Failed, now: HostTime) {
++        println!("DBG job {id} failed {why:?}");
+         self.counts.failed += 1;
+         self.said.push(format!("regions: a return came to nothing for now: {why:?}"));
+         self.doing = None;
+@@ -840,9 +930,10 @@ impl Returning {
+     ) {
+         let s = now.step;
+         let Some(mut d) = self.doing.take() else { return };
+-        if !d.told && s.now > d.since.plus(LONG) {
+-            d.told = true;
+-            self.said.push(format!("regions: a return has been under way for {} s", LONG.as_secs()));
++        if s.now > d.since.plus(LONG * (d.told + 1)) {
++            d.told += 1;
++            let (secs, at) = (LONG.as_secs() * u64::from(d.told), d.is_at(&*replica));
++            self.said.push(format!("regions: a return has been under way for {secs} s: {at}"));
+         }
+         let id = d.job.id;
+         let theirs: BTreeSet<MemberKey> = d.job.theirs.iter().map(|w| w.who).collect();
+@@ -938,6 +1029,7 @@ impl Returning {
+             Stage::GoingOn { together, root, old, came } => {
+                 match root.and_then(|root| replica.returns()?.is_in(root)) {
+                     Some(true) => {
++                        Self::dbg_job("is in", &s.me, &d.job);
+                         let kept = agree.kept_from();
+                         let mut entries = agree
+                             .holds_back()
+@@ -1076,6 +1168,9 @@ impl Returning {
+             ));
+         }
+         if let Some(r) = replica.returns() {
++            if let Some(at) = job.as_of.filter(|_| !job.keep && !job.anew && !job.is_for_places()) {
++                r.shares_up_to(at, self.partings);
++            }
+             job.take.whole.iter().for_each(|m| r.is_together(m));
+         }
+         if let Some(c) = &mut self.course {
+@@ -1284,7 +1379,7 @@ fn once_more(job: &Job, s: &Step<'_>) -> Option<OnceMore> {
+ fn start(t: &Together, job: &Job, s: &Step<'_>, replica: &mut dyn Replica, agree: &mut dyn Agreement) -> Option<Hash> {
+     let heads = agree.holds_back()?.holds_below(job.as_of?).heads;
+     // Without an edit nothing goes into the hash over the actions: whoever hadn't settled its frame works nothing out and has the same.
+-    let reached = if job.without.is_empty() { &job.reached[..] } else { &[] };
++    let reached = if job.without.is_empty() { job.counts() } else { &[] };
+     let stays = once_more(job, s).map(|o| o.stays);
+     replica.returns()?.go_on(t, reached, stays.as_ref(), heads, &*agree)
+ }
+@@ -1517,8 +1612,7 @@ mod tests {
+         w.steps = false;
+         let job = Job { id: 1, ..Job::of(Frame(65), None) };
+         let stage = Stage::Late(Frame(100));
+-        r.doing =
+-            Some(Doing { job, since: at(0.0), told: false, at: Frame(0), ahead: Some(at(0.0)), waits: None, stage });
++        r.doing = Some(Doing { job, since: at(0.0), told: 0, at: Frame(0), ahead: Some(at(0.0)), waits: None, stage });
+         for ask in [ApartAsk::Noted, past()] {
+             let what = of(A, None, ask);
+             assert_eq!(say(&r, &w, Some(holds.clone()), what), (Word::NotYet, Bytes::new()), "its log is ahead");
+@@ -1758,7 +1852,7 @@ mod tests {
+             let needs = needs_of(&job, places, &r.not_asked(A), at(0.0));
+             let task = Task::new(Box::new(small), (!on_a_thread).then_some(CHUNK_INLINE)).expect("a thread");
+             let stage = Stage::Working { task, needs, waits: true };
+-            r.doing = Some(Doing { job, since: at(0.0), told: false, at: Frame(0), ahead: None, waits: None, stage });
++            r.doing = Some(Doing { job, since: at(0.0), told: 0, at: Frame(0), ahead: None, waits: None, stage });
+             let tick = |r: &mut Returning, now: f64, apart: &mut ApartPlayers, linked: &[MemberKey]| {
+                 let mut d = r.doing.take().expect("it is under way");
+                 let there = r.work_on(&mut d, &step(at(now), linked, &all), apart);
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index a2b80d7fc8815b17c0ff1d80eb55a0550da6f4f0..b351b07fae52b08ae6240fe9eccdc2ddf67aa528 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3286,12 +3286,12 @@ impl Sim {
+             None => Vec::new(),
+         };
+         // Whoever has all that both sides did, and differs only in some places, is asked for them like anybody: that is how those are
+-        // put right (divergence.md 4.5h), and until they are, the two aren't one again.
++        // put right (divergence.md 4.5h), and until they are, the two aren't one again. Also if one of them lacks places still: each may have what the other one is to fetch, and nobody else does.
+         if !apart.is_empty()
+             && let Some((newest, _)) = self.replica.parts_held().last()
+         {
+-            let pairs = self.agree.stating().map(|t| t.apart(*newest)).unwrap_or_default();
+-            apart.retain(|m| !pairs.contains(&(*m.min(&me), *m.max(&me))));
++            let together = self.agree.stating().map(|t| t.put_together(*newest)).unwrap_or_default();
++            apart.retain(|m| !together.contains(m));
+         }
+         // Whoever comes to a place that only this player had is given it as it was then.
+         let ended = self.leap.is_some() && self.arrives_since.is_none();
+@@ -18363,6 +18363,59 @@ pub(crate) mod tests {
+         assert!(late.0 < soon.0 + 2.0, "{} s after a minute, {} s after four", soon.0, late.0);
+     }
+ 
++    /// Trace: what is on its way at whom, and what the others have of it.
++    fn dbg_ways(sims: &mut [Sim], f: u64) {
++        let short = |m: &MemberKey| format!("{:02x}{:02x}", m.0[0], m.0[1]);
++        let mut some: BTreeSet<pe_seams::CellKey> = BTreeSet::new();
++        for s in sims.iter_mut() {
++            let me = s.local_member().expect("a player");
++            let Some(w) = crate::api::snapshot_of(&*s.replica) else { continue };
++            let coming = w.here().coming();
++            some.extend(coming.iter().take(2).chain(coming.iter().rev().take(2)));
++            let held: Vec<u64> = s.replica.parts_held().into_iter().map(|(f, _)| f.0).collect();
++            let settled = s.agree.stating().and_then(|x| x.settled());
++            let apart: Vec<String> = s
++                .agree
++                .holds_back()
++                .map(|h| h.held_back().iter().map(|h| format!("{}:{:?}", short(&h.who), h.again)).collect())
++                .unwrap_or_default();
++            println!(
++                "DBG at {f} {}: coming {} wanted {} settled {settled:?} horizon {:?} unvouched {:?} held {:?}..{:?} holds back {apart:?} exchange {:?} returned {:?}",
++                short(&me),
++                coming.len(),
++                w.wants_newest().len(),
++                s.agree.horizon(),
++                s.replica.first_unvouched(),
++                held.first(),
++                held.last(),
++                s.exchange.counts(),
++                s.returned()
++            );
++        }
++        for c in some {
++            for s in sims.iter() {
++                let Some(w) = crate::api::snapshot_of(&*s.replica) else { continue };
++                let there: Vec<String> = w
++                    .ranges()
++                    .map(|r| r.ranges().filter(|(m, _)| r.present(m, &c).is_some()).map(|(m, _)| short(m)).collect())
++                    .unwrap_or_default();
++                println!(
++                    "DBG   {c:?} at {}: {:?} old {} right to {:?} wanted {:?} there {there:?}",
++                    s.local.as_ref().map(|l| short(&l.chain.me())).unwrap_or_default(),
++                    w.here().cell(&c),
++                    w.is_old(&c),
++                    w.right_up_to(&c),
++                    w.wants_newest().get(&c)
++                );
++            }
++            crate::returning::DBG_JOBS.with(|j| {
++                for (what, of) in j.borrow().iter() {
++                    println!("DBG     {what}: {}", of.get(&c).map_or(" -", |s| s.as_str()));
++                }
++            });
++        }
++    }
++
+     /// (Case 26, 522 part 2) Somebody joins, does nothing, and a second later hears nobody any more for twenty seconds. Meanwhile one of the others walks away and pushes crates. The newcomer has nothing
+     /// of their own to add, and is put together with the others all the same: soon, once, with a body, and all three settle. Red with a return refused that one of the largest places is among.
+     #[test]
+@@ -18429,6 +18482,9 @@ pub(crate) mod tests {
+                 sims[1].came_up.insert(c);
+                 sims.push(third);
+             }
++            if f > 2_800 && f.is_multiple_of(600) || f == end {
++                dbg_ways(&mut sims, f);
++            }
+             if works(&sims) {
+                 pace_while_open();
+             }
+@@ -18452,6 +18508,13 @@ pub(crate) mod tests {
+         }
+         let failed: Vec<_> = sims.iter().map(|s| s.returned().failed).collect();
+         assert_eq!(failed, [0, 0, 0], "it came to nothing, and was tried again");
++        // Whoever got an action in time and whoever got it seconds later have the same.
++        let lies: Vec<_> =
++            sims.iter().map(|s| s.replica.view().objects.get(crate_at(1)).map(|o| (o.pos, o.rotation))).collect();
++        assert!(
++            lies[0].is_some() && lies.iter().all(|l| *l == lies[0]),
++            "the crate that was pushed all along: {lies:?}"
++        );
+         nothing_is_lost(&sims);
+     }
+ 
+@@ -18534,6 +18597,9 @@ pub(crate) mod tests {
+                 sims[0].came_up.insert(c);
+                 sims.push(third);
+             }
++            if f > 2_800 && f.is_multiple_of(600) || f == end {
++                dbg_ways(&mut sims, f);
++            }
+             if works(&sims) {
+                 pace_while_open();
+             }
+@@ -23123,6 +23189,12 @@ pub(crate) mod tests {
+                 before = sims.iter().map(moved).collect();
+             }
+             each(f, &mut sims);
++            if f >= first && f % (2 * hz) == 0 {
++                dbg_stand(f, &mut sims);
++                if f % (10 * hz) == 0 {
++                    dbg_ways(&mut sims, f);
++                }
++            }
+         }
+         let after: Vec<_> = sims.iter().map(moved).collect();
+         for (i, s) in sims.iter_mut().enumerate() {
+@@ -26304,6 +26376,33 @@ pub(crate) mod tests {
+             let now = clock.host_time_of(Frame(f));
+             hub.now.store(now.0, Ordering::SeqCst);
+             sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
++            if f % (5 * hz) == 0 {
++                dbg_stand(f, sims);
++            }
++        }
++    }
++
++    /// Trace: where each of them stands.
++    fn dbg_stand(f: u64, sims: &mut [Sim]) {
++        for (i, s) in sims.iter_mut().enumerate() {
++            let settled = s.agree.stating().and_then(|x| x.settled()).map_or(0, |f| f.0);
++            let held = s.agree.holds_back().map(|h| format!("{:?}", h.held_back()));
++            let leap: String = format!("{:?}", s.leap).chars().take(900).collect();
++            let now = s.replica.rerun_status();
++            println!(
++                "DBG {f} {i}: settled {settled}, at {}, not vouched for from {:?}, job {:?}, lacking {:?}, lost {:?}, from before {}, ahead {}, {:?}, held {held:?}, set back {:?}, guesses {:?}, {:?}, leap {leap}",
++                s.replica.frame().0,
++                s.replica.first_unvouched().map(|f| f.0),
++                now.job,
++                now.lacking_from,
++                now.lost,
++                s.replica.lacks_from_before(),
++                s.returning.is_ahead(),
++                s.returned(),
++                s.set_back,
++                s.replica.walks().map(|w| w.large_guesses().len()),
++                s.walk_counts(),
++            );
+         }
+     }
+ 
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index e5823a90ba67903e6c7d7bf357351392b4742a98..342482fdeb8fc4bbd6b6164b3087b44bee1d235d 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -2467,6 +2467,30 @@ impl Walking {
+                 }
+             }
+         }
++        if present.0 > 3_300 {
++            thread_local! {
++                static SAID: std::cell::RefCell<BTreeMap<(MemberKey, MemberKey, bool), String>> =
++                    const { std::cell::RefCell::new(BTreeMap::new()) };
++            }
++            let mut tally: BTreeMap<String, usize> = BTreeMap::new();
++            for says in &gave.says {
++                let what: String = format!("{says:?}").chars().take_while(|c| c.is_alphanumeric()).collect();
++                *tally.entry(what).or_default() += 1;
++            }
++            let is_apart = s.apart.contains(&wanted.asker);
++            let first = wanted.cells.first().map(|a| a.cell);
++            let now = format!("as of {}: {tally:?}, apart {is_apart}, whole {whole}, first {first:?}", wanted.at.0);
++            let key = (s.me, wanted.asker, wanted.only_hashes);
++            SAID.with_borrow_mut(|said| {
++                if said.get(&key) != Some(&now) {
++                    println!(
++                        "DBG at {} {:02x} is asked by {:02x} (hashes {}) {now}",
++                        present.0, s.me.0[0], wanted.asker.0[0], wanted.only_hashes
++                    );
++                    said.insert(key, now);
++                }
++            });
++        }
+         self.begin_old(&begin, s.steps_before);
+         // For a few places what an answer takes by itself would count as theirs.
+         if n >= LEAST_AT_ONCE {
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index b053e8b44805c357eaef94a73592e3e6b0963935..f4139a2c2619de868af17d903f38e0816432dd46 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -212,6 +212,9 @@ pub struct Job {
+     pub anew: bool,
+     /// Where things went in it ([`went`]).
+     pub reached: Vec<Reached>,
++    /// The same by whoever had joined the two already, and gives what is fetched. That is what counts for the two then, and not what this machine finds in what little it works out itself: nobody would add that
++    /// to a joining that is in, and the two would count as unlike for two minutes.
++    pub given: Option<Vec<Reached>>,
+ }
+ 
+ /// What goes along with a job for a place. Two are the same only if they are one.
+@@ -276,6 +279,7 @@ impl Job {
+             follows: BTreeMap::new(),
+             anew: false,
+             reached: Vec::new(),
++            given: None,
+         }
+     }
+ 
+@@ -341,6 +345,11 @@ impl Job {
+         self.apart > self.parted
+     }
+ 
++    /// Where things went in it, as the two sides are to count it.
++    pub fn counts(&self) -> &[Reached] {
++        self.given.as_deref().unwrap_or(&self.reached)
++    }
++
+     /// Those of the disputed `cells` that can't begin here are for somebody else.
+     fn leave_what_cant_begin(&mut self, cells: BTreeSet<CellKey>, here: &dyn Here) {
+         if !self.begins_alone() {
+@@ -1250,6 +1259,7 @@ impl Course {
+         [&mut job.fetch, &mut job.one_stays, &mut job.elsewhere].into_iter().for_each(BTreeSet::clear);
+         job.right.clear();
+         job.reached.clear();
++        job.given = None;
+         job.nowhere.clear();
+         job.took.clear();
+         let both = self.share_out(&mut job, [ours, theirs], None, here);
+@@ -1776,6 +1786,7 @@ impl Course {
+             let gives = |c: &&CellKey| here.has(c) && done.noted.gives(c);
+             job.fetch.extend(given.iter().flat_map(|g| &g.reached).filter(gives));
+             Self::add_named(&mut job, r, given.iter(), here);
++            job.given = Some(given.clone());
+             job.reached = given;
+         }
+         let answer = answer.unwrap_or(Answer::Join);
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index d2a8a9a4d6caaa0f5268c0c44793fcee86723fb7..362bb1b29879141f768fff0e2aa9128149109ddf 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -2251,6 +2251,8 @@ pub struct ReplicaImpl<W: WorldModel> {
+     apart: Option<Frame>,
+     /// Each frame from which on somebody fell silent since then ([`notes::Close`]).
+     partings: BTreeSet<Frame>,
++    /// The frame of each parting since the first one, in the order in which they were noticed.
++    parted_at: Vec<Frame>,
+     /// Since when places here are used without their real state ([`ReplicaImpl::used_since`]).
+     /// The frame that was named, and the one from which on it is written down.
+     used: Option<(Frame, Frame)>,
+@@ -3094,6 +3096,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             diary: None,
+             apart: None,
+             partings: BTreeSet::new(),
++            parted_at: Vec::new(),
+             used: None,
+             may_leave: None,
+             before: None,
+@@ -3470,6 +3473,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let open = self.open_since.filter(|_| self.world.in_parts()).map(|f| Frame(f.0.saturating_sub(1)));
+         // And what is on its way here goes in at the frame it was asked for as of.
+         let comes = self.on_its_way_since();
++        // And the frame from which on somebody who had been away is heard again, until the two are one again.
++        let heard = self.heard_again_from().map(|f| Frame(f.0.saturating_sub(1)));
+         // And the frame from which the next advance is to step again: what it begins with mustn't go before that.
+         let back = self.steps_again_from();
+         let waiting = [
+@@ -3482,6 +3487,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             self.part_from,
+             open,
+             comes,
++            heard,
+             back,
+         ];
+         let waiting = waiting.into_iter().flatten().min();
+diff --git a/crates/pe-replica/src/replica/again.rs b/crates/pe-replica/src/replica/again.rs
+index cc19ee08dd8701d139fe417db973839ab641c32d..6ce37e5108fa6df984b71ac748ddb9876fa4bb34 100644
+--- a/crates/pe-replica/src/replica/again.rs
++++ b/crates/pe-replica/src/replica/again.rs
+@@ -440,6 +440,12 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+     }
+ }
+ 
++/// Trace.
++fn dbg_no_state(line: u32) -> Failed {
++    println!("DBG no state: line {line}");
++    Failed::NoState
++}
++
+ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+     /// A small world for `cells`, each with the frame from which it has to be worked out ([`Again`]). `right` names the cells that
+     /// only one of `past` has right, by its place there; `entries` are the actions of both sides, by frame and in the agreed order.
+@@ -498,16 +504,35 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+         }
+         let of_copies: BTreeSet<CellKey> =
+             comes_at.values().flatten().flat_map(|a| &a.cells).map(|(c, _)| *c).collect();
+-        let past = histories.as_ref().ok_or(Failed::NoState)?;
++        let past = histories.as_ref().ok_or_else(|| dbg_no_state(line!()))?;
+         // A part of a history that was given from later on lacks the states before that, and says so once they are needed.
+         // With no cell to work out nothing of it is needed: what belongs to no place follows from the actions.
+         let none = cells.is_empty().then_some(Frame(u64::MAX));
+-        let first = past[1].states.keys().next().copied().or(none).ok_or(Failed::NoState)?;
++        let first = past[1].states.keys().next().copied().or(none).ok_or_else(|| dbg_no_state(line!()))?;
+         let both = |f: &Frame| *f < first || past[1].states.contains_key(f);
+         let kept: BTreeSet<Frame> = past[0].states.keys().copied().filter(both).collect();
+         // Notes that began later, or lack what a re-run changed, may name less than there was.
+         let noted = past.iter().map(|p| p.notes.whole_from()).max().unwrap_or_default();
+-        let before = |f: Frame| kept.range(noted..).take_while(|k| **k <= f).last().copied().ok_or(Failed::NoState);
++        let before = |f: Frame| {
++            kept.range(noted..).take_while(|k| **k <= f).last().copied().ok_or_else(|| dbg_no_state(line!()))
++        };
++        println!(
++            "DBG make: apart {}, own states {:?}..{:?}, theirs {:?}..{:?} ({}), noted {:?} and {:?}, both {:?}..{:?}, cells {} from {:?} to {:?}, begun {}",
++            apart.0,
++            past[0].states.keys().next().map(|f| f.0),
++            past[0].states.keys().last().map(|f| f.0),
++            past[1].states.keys().next().map(|f| f.0),
++            past[1].states.keys().last().map(|f| f.0),
++            past[1].states.len(),
++            past[0].notes.whole_from().0,
++            past[1].notes.whole_from().0,
++            kept.first().map(|f| f.0),
++            kept.last().map(|f| f.0),
++            cells.len(),
++            cells.values().min().map(|f| f.0),
++            cells.values().max().map(|f| f.0),
++            begun.len()
++        );
+         // Whoever only threw something into a place that they never had takes the other side for having it. That one never heard of it, and so says nothing
+         // even if it hasn't got it either: then what went there waits.
+         let somebody_had = |c: &CellKey| past.iter().any(|p| p.states.values().any(|(w, _)| w.here().has(c)));
+@@ -524,7 +549,9 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+             let had = |of: &[Past]| kept.range(k..).find(|k| of.iter().any(|p| p.has_cell(**k, &c))).copied();
+             match begun.get(&c) {
+                 None | Some(Begun::Empty) => Ok(k),
+-                Some(Begun::Of(side)) => had(&past[*side..=*side]).or_else(|| had(past)).ok_or(Failed::NoState),
++                Some(Begun::Of(side)) => {
++                    had(&past[*side..=*side]).or_else(|| had(past)).ok_or_else(|| dbg_no_state(line!()))
++                }
+                 Some(Begun::Any) => Ok(had(past).unwrap_or(k)),
+             }
+         };
+@@ -544,12 +571,12 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+         // (@chunks-reviewer). A history that begins only later than that would leave something out here.
+         // So the other side needn't have a state there either.
+         let of_none = past[0].states.keys().copied().filter(|k| past[0].notes.whole_from() <= *k && *k <= apart);
+-        let of_none = of_none.last().ok_or(Failed::NoState)?;
+-        let start = first.into_iter().chain([of_none]).min().ok_or(Failed::NoState)?;
++        let of_none = of_none.last().ok_or_else(|| dbg_no_state(line!()))?;
++        let start = first.into_iter().chain([of_none]).min().ok_or_else(|| dbg_no_state(line!()))?;
+         let (world, key) = &past[0].states[&start];
+         let mut saved = world.part([]).map_err(|_| Failed::Refused)?;
+         saved.set_here(Here::only_from(pe_core::coords::MAX_LEVEL + 1));
+-        let image = groups_of(key).ok_or(Failed::NoState)?.only(&[]).map_err(|_| Failed::Refused)?.0;
++        let image = groups_of(key).ok_or_else(|| dbg_no_state(line!()))?.only(&[]).map_err(|_| Failed::Refused)?.0;
+         let copy = CopyFrom {
+             arrivals: Default::default(),
+             telling: Default::default(),
+@@ -590,7 +617,7 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+                 comes.push(Arrival { cells: vec![(c, known)], ..nothing.ok_or(Failed::Refused)? });
+                 continue;
+             }
+-            let side = side.ok_or(Failed::NoState)?;
++            let side = side.ok_or_else(|| dbg_no_state(line!()))?;
+             let (w, key) = &past[side].states[&k];
+             let named = now.entry((side, k)).or_insert_with(|| w.cells_now()).named_in(&c);
+             let known = Known { state: CellState::Whole { since: k }, within: false };
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 3b3f29d6273cc352ae6d15a8def8cf4e9453ed73..5ce8b6a18b2a1adda019d1e6089e4afd6df26b4e 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -169,6 +169,14 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+         let Joined { base, at, acted, before, was, own } = j;
+         let folds = self.telling.me.map(|me| folds(&me, &base.world.presences(), reached)).unwrap_or_default();
+         let cut = CutRef { line: LineId::origin(), height: u64::MAX, frame: at };
++        println!(
++            "DBG folds as of {} at {:?}: {} groups, {} of them went, {:?}",
++            at.0,
++            self.telling.me.map(|m| format!("{:02x}", m.0[0])),
++            reached.len(),
++            reached.iter().filter(|g| !g.reached.is_empty()).count(),
++            folds.iter().map(|(m, h)| format!("{:02x}: {:02x}{:02x}", m.0[0], h.0[0], h.0[1])).collect::<Vec<_>>()
++        );
+         let root = self.run_history(at, base.root, (cut, heads), HistoryBase::Portion(base), source)?;
+         // What is stated of the actions goes by what the running world was stepped with, and that is still the old one.
+         self.telling.joins = Some((root, at, acted, folds));
+@@ -330,7 +338,9 @@ fn folds(me: &MemberKey, all: &Presences, reached: &[Reached]) -> BTreeMap<Membe
+     let others = all.ranges().map(|(m, _)| *m).filter(|m| m != me);
+     let of = |m: MemberKey| {
+         let both = |g: &&Reached| g.disputed.iter().chain(&g.reached).any(|c| all.has(me, c) && all.has(&m, c));
+-        let cells: BTreeSet<CellKey> = reached.iter().filter(both).flat_map(|g| &g.disputed).copied().collect();
++        // Where nothing went anywhere else nobody can learn of more to work out, and nobody is told of it.
++        let went = reached.iter().filter(|g| !g.reached.is_empty());
++        let cells: BTreeSet<CellKey> = went.filter(both).flat_map(|g| &g.disputed).copied().collect();
+         let mut h = pe_core::commit::Hasher::new("pe.joined.reached.v1");
+         for c in &cells {
+             h.write(&c.level.to_le_bytes());
+@@ -1187,6 +1197,9 @@ pub(super) mod tests {
+         let both = [over.clone(), own.clone()];
+         assert!(of(0, &both)[1].is_some() && of(0, &both)[2].is_none());
+         assert_eq!(of(0, &both)[1], of(1, std::slice::from_ref(&over))[0]);
++        // What stayed where it was is named to nobody, so it doesn't count.
++        let stayed = Reached { disputed: [cell(1)].into(), reached: BTreeSet::new() };
++        assert_eq!(of(0, &both)[1], of(1, &[over.clone(), stayed])[0]);
+         assert_ne!(of(0, &both)[1], of(1, &[over, group(2, 1)])[0], "one more reached it there");
+     }
+ }
+diff --git a/crates/pe-replica/src/replica/notes.rs b/crates/pe-replica/src/replica/notes.rs
+index dbd37618f9815c1851bd2cbbf897d197fb7d6a2b..94fc2ddfeb7b46e02c894230054f81ba54206dd8 100644
+--- a/crates/pe-replica/src/replica/notes.rs
++++ b/crates/pe-replica/src/replica/notes.rs
+@@ -587,17 +587,36 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         if self.apart.is_none() {
+             self.forget_before();
+             self.partings.clear();
++            self.parted_at.clear();
+         }
+         let from = self.close_every().map_or(back, |every| Frame(back.0 / every * every));
+         // From further back than it can step it stays as it is.
+         let from = if from >= self.tail() && self.import_at.is_none_or(|at| from >= at) { from } else { back };
+         self.partings.insert(from);
++        self.parted_at.push(back);
+         self.apart = Some(self.apart.map_or(back, |a| a.min(back)));
+         self.telling.parted_at(back, &self.cells.arrivals.ends());
+         self.write_down_from(from);
+         from
+     }
+ 
++    /// [`pe_seams::returning::Returns::shares_up_to`]. This machine's states from before `at` went as that joining came in. As long as it went by the first parting all the same, what came of a second one was
++    /// to begin from a state that nobody kept any more, and never could.
++    pub(super) fn shares_up_to(&mut self, at: Frame, partings: usize) {
++        let others = self.parted_at.iter().skip(partings).any(|f| *f <= at);
++        // Nor may anybody be silent since before that. Who is silent is known here and in agreement each by itself, so that one may have known of them a moment later (@chunks-reviewer).
++        let silent = self.cells.arrivals.4.now().is_any_since(at);
++        if others || silent || self.before.is_some() || self.apart.is_none_or(|a| a >= at) {
++            return;
++        }
++        if !self.telling.goes_on_from(at) {
++            return;
++        }
++        self.partings = self.partings.split_off(&at.next());
++        self.partings.insert(at);
++        self.apart = Some(at);
++    }
++
+     /// How many frames lie between two that are kept close to each other: at such as this machine keeps with all its rows anyway, and the same ones on every
+     /// machine. `None` where the policy names none.
+     fn close_every(&self) -> Option<u64> {
+@@ -646,6 +665,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// All that happened apart is worked out and in: nothing of it is needed any more.
+     pub fn together(&mut self) {
+         self.partings.clear();
++        self.parted_at.clear();
+         if self.apart.take().is_some() {
+             self.together_at = Some(self.frame);
+         }
+diff --git a/crates/pe-replica/src/replica/returning.rs b/crates/pe-replica/src/replica/returning.rs
+index 4234f8a1c95ab77f307f92649c8bb5ef1f1e1331..d9441fbc2ec8ed04b7e5eb1a510ed51f6571a5c6 100644
+--- a/crates/pe-replica/src/replica/returning.rs
++++ b/crates/pe-replica/src/replica/returning.rs
+@@ -412,6 +412,14 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Returns for ReplicaImpl<W>
+         ReplicaImpl::is_together(self, who);
+     }
+ 
++    fn partings(&self) -> usize {
++        self.parted_at.len()
++    }
++
++    fn shares_up_to(&mut self, at: Frame, partings: usize) {
++        ReplicaImpl::shares_up_to(self, at, partings);
++    }
++
+     fn together(&mut self) {
+         ReplicaImpl::together(self);
+     }
+diff --git a/crates/pe-replica/src/replica/silent.rs b/crates/pe-replica/src/replica/silent.rs
+index 3641a1ba36bdb73338fd101b330c54f5b24e45aa..517f3c34447b8f6b688382cc36208e7b3a74046e 100644
+--- a/crates/pe-replica/src/replica/silent.rs
++++ b/crates/pe-replica/src/replica/silent.rs
+@@ -67,6 +67,11 @@ impl Silence {
+         self.now.iter().any(|s| s.who == *who)
+     }
+ 
++    /// Whether anybody who is silent now has been since `at` or earlier.
++    pub(super) fn is_any_since(&self, at: Frame) -> bool {
++        self.now.iter().any(|s| s.from() <= at)
++    }
++
+     pub(super) fn is_nobody(&self) -> bool {
+         self.now.is_empty()
+     }
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index d18e510602651e440efc90dbe270beb9f11cb5d8..ba073df1a035ed03cf95ecfda03e66634ca7f669 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -519,6 +519,9 @@ pub(crate) struct Telling {
+     /// they were at the frame from which on somebody can't be heard ([`Self::parted_at`]).
+     #[allow(clippy::type_complexity)]
+     pub(super) parted: Option<(Frame, BTreeMap<MemberKey, (Frame, Short)>)>,
++    /// The same as of the last joining, as it worked them out ([`Self::acts_were`]).
++    #[allow(clippy::type_complexity)]
++    joined: Option<(Frame, BTreeMap<MemberKey, (Frame, Short)>)>,
+     /// The joinings whose time isn't over yet, by their frame.
+     folded: Vec<Folded>,
+     /// What [`Self::acts_were`] gets once the world with this root at its base is the running one ([`super::joined`]).
+@@ -577,6 +580,14 @@ impl Telling {
+         self.parted = Some((back, who.into_iter().map(sum).collect()));
+     }
+ 
++    /// All that was done up to `at` is in, as of which the last joining went in: the next one's hash over the actions goes on from what that one worked out, and not from the running one. That may have taken
++    /// in later actions by now, and they would count twice, for good (@chunks-reviewer). Whether it does: not if the last one was another.
++    pub(super) fn goes_on_from(&mut self, at: Frame) -> bool {
++        let Some(joined) = self.joined.take_if(|(f, _)| *f == at) else { return !self.on() };
++        self.parted = Some(joined);
++        true
++    }
++
+     /// Two sides are put together as of `at`, and in the frames from the parting on up to there this is what the actions were that each of
+     /// the others was to have as well as this machine's player. `folds`: what goes into it from `at` to `until` of the joining itself
+     /// ([`super::joined`]).
+@@ -592,6 +603,7 @@ impl Telling {
+         let since = acted.range(parted.next()..at.max(*parted).next());
+         let all = was.keys().chain(since.clone().flat_map(|(_, of)| of.keys()));
+         let who: BTreeSet<MemberKey> = all.copied().collect();
++        let mut joined = BTreeMap::new();
+         for m in who {
+             let (mut begun, mut sum) = was.get(&m).copied().unwrap_or_default();
+             // Whoever came back with a new game counts from there.
+@@ -608,10 +620,12 @@ impl Telling {
+             from(at, &mut sum);
+             let sums = self.sums.entry(m).or_default();
+             (sums.acts_since, sums.acts) = (begun, sum);
++            joined.insert(m, (begun, sum));
+         }
+         // Of one that is put in once more, or as of an earlier frame than another since the parting, only this one counts.
+         let parted = *parted;
+-        self.folded.retain(|f| f.at <= parted);
++        self.joined = Some((at, joined));
++        self.folded.retain(|f| f.at < parted);
+         if !folds.is_empty() {
+             self.folded.push(Folded { at, until, of: folds });
+         }
+@@ -1813,6 +1827,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         }
+     }
+ 
++    /// From which frame on what somebody who had been away does goes in at once, while they aren't one with this side again. The others settle without them until then, so an action of theirs may come after
++    /// its frame has settled: they send only what concerns this player, and learn only by and by what does. From before the oldest state it would count as lost, and this player would go over to the
++    /// others' world, though nothing is wrong in theirs. No more than ten seconds back, as what is taken over from others ([`pe_seams::holding::TAKE_OVER_S`]): two may stay apart for long.
++    pub(super) fn heard_again_from(&self) -> Option<Frame> {
++        self.apart?;
++        let from = self.telling.apart_from.values().map(|(from, _)| *from).min()?;
++        let back = (pe_seams::holding::TAKE_OVER_S * f64::from(self.rate.hz())).ceil() as u64;
++        Some(from.max(Frame(self.frame.0.saturating_sub(back))))
++    }
++
+     /// This world and `who`'s are put together, and all from the frame on that was given then has been stepped again.
+     pub fn is_together(&mut self, who: &MemberKey) {
+         if let Some(heard) = self.telling.apart_from.get_mut(who) {
+@@ -4019,6 +4043,41 @@ mod tests {
+         assert_eq!(of(&a, 2, 5_000), of(&b, 1, 5_000));
+     }
+ 
++    /// Two have put a time apart together, and one of them has let go of actions from after it already. Then a third one's return goes in on top. The hash over the actions is as if all of it had gone in at once.
++    /// Red with the next one going on from the running hash: it has the later actions twice.
++    #[test]
++    fn a_second_joining_counts_no_action_twice() {
++        let ends = Ends::default();
++        let acted = |from: u64, to: u64| -> BTreeMap<Frame, Shared> {
++            (from..=to).step_by(7).map(|f| (Frame(f), [(k(2), Hash([f as u8; 32]))].into())).collect()
++        };
++        let joins = |t: &mut Telling, from: u64, r: u64| {
++            let folds = [(k(2), Hash([r as u8; 32]))].into();
++            t.acts_were((Frame(r), Frame(r + 7_200)), &acted(from, r), folds, &ends);
++        };
++        let new = || {
++            let mut t = Telling { me: Some(k(1)), every: 1, ..Telling::default() };
++            t.parted = Some((Frame(100), [(k(2), (Frame(0), Short([9; 16])))].into()));
++            t.acted = acted(101, 800);
++            t
++        };
++        let (mut a, mut b, mut once) = (new(), new(), new());
++        for (t, trims) in [(&mut a, true), (&mut b, false)] {
++            joins(t, 101, 500);
++            if trims {
++                t.trim(Frame(650), Frame(0), &ends, |_| true);
++            }
++            assert!(t.goes_on_from(Frame(500)) && !t.goes_on_from(Frame(500)));
++            // The small world begins there.
++            joins(t, 500, 700);
++        }
++        joins(&mut once, 101, 700);
++        let of = |t: &Telling, f: u64| t.acts_sum(&k(2), Frame(f), &ends);
++        for f in [750, 800, 5_000, 20_000] {
++            assert_eq!([of(&a, f), of(&b, f)], [of(&once, f); 2], "at {f}");
++        }
++    }
++
+     /// (Case 12, batch 460) Of frames far back only a few are kept. What was near then goes by the last one before, and if it finds nothing there by an earlier one, else by the first after. Red with
+     /// just that frame asked for.
+     #[test]
+diff --git a/crates/pe-replica/tests/silent.rs b/crates/pe-replica/tests/silent.rs
+index 358b06961ed0ae1e6eb001fc972376eede236ae7..584b64c8e9269f1b046abd0a48d00830056424ce 100644
+--- a/crates/pe-replica/tests/silent.rs
++++ b/crates/pe-replica/tests/silent.rs
+@@ -13,7 +13,7 @@ use pe_seams::returning::Returns;
+ use pe_seams::statement::{OpenParts, Silent};
+ use pe_seams::test_util::{EntryBuilder, TestKeys};
+ use pe_seams::{
+-    Class, DomainId, EntryRef, EntrySource, Frame, Hash, HostTime, MemberKey, ObjectId, Offset, Pos, Replica,
++    Class, DomainId, EntryRef, EntrySource, Frame, Hash, HostTime, MemberKey, ObjectId, Offset, Outcome, Pos, Replica,
+     SignedEntry, SimRate,
+ };
+ use pe_sim::{Component, Transform};
+@@ -367,6 +367,35 @@ fn who_is_known_further_after_a_long_silence_loses_nobody_their_world() {
+     }
+ }
+ 
++/// (The first game about returns with three players, @provenance-eng) Somebody who had been away is heard again. What they do from then on goes in at once, but the two aren't one yet, so all goes on settling
++/// without them. Six seconds later one of their actions from that time comes. It goes in, and nothing is lost for it. Red with nothing kept for it: it was from before the oldest state by then, and this
++/// player went over to the others' world, with nothing wrong in theirs.
++#[test]
++fn what_somebody_heard_again_did_since_then_loses_nobody_their_world() {
++    const AGAIN: u64 = 501;
++    let mut g = Game::on();
++    for f in FALLS_SILENT + 1..=900 {
++        let silent = g.silent(380, 380);
++        g.r.go_on_without(&[silent]);
++        if f >= AGAIN {
++            let who = g.away;
++            Returns::is_heard_again(&mut g.r, who, Frame(AGAIN));
++        }
++        g.settles(f, (f / 60 * 60 - 60).max(SETTLED));
++    }
++    g.lost_nothing("before it comes");
++    let push = Input::Push { object: oid(INSIDE), impulse: [5.0 * MASS, 0.0, 0.0], at: None };
++    let late = g.other.next(Class::Input, Frame(540), Bytes::from(push.encode()));
++    let id = late.id();
++    g.source.add(late);
++    let silent = g.silent(380, 380);
++    g.r.go_on_without(&[silent]);
++    g.settles(901, 840);
++    g.lost_nothing("it came six seconds late");
++    let came = g.r.outcome(&id);
++    assert!(matches!(came, Some((Frame(540), Outcome::Applied { .. }))), "it counts, at its own frame: {came:?}");
++}
++
+ /// Somebody was let in and loads. They have never said where they are, and say nothing for a while, again and again. Nothing is stepped once more for that, nor written down:
+ /// in a large world whoever has it would come to nothing else, and never give them any of it. Red with everybody silent taken alike.
+ #[test]
+diff --git a/crates/pe-seams/src/presence.rs b/crates/pe-seams/src/presence.rs
+index f711dadcf9a6f3dccc577f85b7327e0f9b9308a4..a0f4c707b8e98f2b65ec8246c274c0db85c5cb31 100644
+--- a/crates/pe-seams/src/presence.rs
++++ b/crates/pe-seams/src/presence.rs
+@@ -424,6 +424,23 @@ impl Range {
+         }
+     }
+ 
++    /// The frames since which any coordinate in range on `level` has been there, each once.
++    fn turns(&self, level: i32) -> Vec<Frame> {
++        let mut out = match &self.0 {
++            Kind::Everywhere(from) => vec![*from],
++            Kind::Cells { centres, since, .. } => {
++                match level.checked_sub(centres.floor()).and_then(|l| since.get(usize::try_from(l).ok()?)) {
++                    Some(Since::All(f)) => vec![*f],
++                    Some(Since::Each(all)) => all.to_vec(),
++                    None => Vec::new(),
++                }
++            }
++        };
++        out.sort_unstable();
++        out.dedup();
++        out
++    }
++
+     /// The same for the range with its [`RING`]: a cell came into that with the last of its three coordinates.
+     pub fn along_ring(&self, level: i32, axis: usize, x: i128) -> Option<Frame> {
+         match &self.0 {
+diff --git a/crates/pe-seams/src/presence/untold.rs b/crates/pe-seams/src/presence/untold.rs
+index 2350ab7f72bd80178b31d5895e995a651ecc13ee..402160c759bbe7afc928f83f4e690ca1f0bb6123 100644
+--- a/crates/pe-seams/src/presence/untold.rs
++++ b/crates/pe-seams/src/presence/untold.rs
+@@ -1,48 +1,49 @@
+ //! Where the others were without one player having been told of it ([`Untold`]): found once, for as many places as are asked about.
+ 
+-use std::cell::RefCell;
++use std::cell::{OnceCell, RefCell};
+ use std::collections::BTreeMap;
+ 
+-use pe_core::coords::{CellKey, MAX_LEVEL};
++use pe_core::coords::{CellKey, MAX_LEVEL, MIN_LEVEL};
+ 
+-use super::way::{Spot, Way};
+-use super::{Had, Kind, Presences, Range, Trail};
++use super::way::Way;
++use super::{Had, Kind, Presences, Range, Trail, Zone};
+ use crate::ids::{Frame, MemberKey};
+ use crate::quick::QuickMap;
+ 
+ /// What is no longer right as of an earlier frame in the copies that one player has, for a look that asks it of thousands of cubes.
+ ///
+ /// While two walk near each other, hundreds of places that the other one signed lie between a copy and now, and each has cells on every level.
+-/// To go through all of them again for each cube took a third of a second, four times a second. Here each centre they had goes in once, with its cells, however
+-/// often they came back to it: whoever walks to and fro in one room signs some ten places a second, and after ten minutes it took a third of a second again to put
+-/// in one after the other (case 32). A cube is then looked up. Of somebody who was nowhere near nothing goes in.
++/// To go through all of them again for each cube took a third of a second, four times a second. Here each goes in once, and only the cells
++/// that they came to with it. A cube is then looked up. Of somebody who was nowhere near nothing goes in.
+ pub struct Untold<'a> {
+     trail: &'a Trail,
+     me: MemberKey,
+     told: Option<&'a Range>,
+     now: Frame,
++    /// By level, the frames since which any of the coordinates there has been told of.
++    turns: OnceCell<Vec<Vec<Frame>>>,
+     by: RefCell<BTreeMap<MemberKey, Seen>>,
+ }
+ 
+ /// The same of one of the others, as far back as was asked for.
+ #[derive(Default)]
+ struct Seen {
+-    /// Whatever they had at this frame or later is in.
+-    from: Option<Frame>,
+-    /// Which of [`Way::centres`] are.
+-    has: Vec<bool>,
++    /// The first of their stays that is in; all after it are.
++    first: Option<usize>,
+     /// Up to when a copy of each cell they had can be from and still lack what they did there, and the same of each cube around one.
+     cells: QuickMap<CellKey, Frame>,
+     /// The same of all there are, from when everybody was everywhere.
+     all: Option<Frame>,
+     /// The highest of `cells`.
+     any: Option<Frame>,
++    /// On each level, the stay that went in last: its middle cell, how many are on every side of that, and since when.
++    last: BTreeMap<i32, ([i128; 3], i128, Frame)>,
+ }
+ 
+ impl Trail {
+     /// What the others did up to `now` without `me` having been told. `all`: who is where now.
+     pub fn untold<'a>(&'a self, me: &MemberKey, all: &'a Presences, now: Frame) -> Untold<'a> {
+-        Untold { trail: self, me: *me, told: all.range(me), now, by: RefCell::default() }
++        Untold { trail: self, me: *me, told: all.range(me), now, turns: OnceCell::new(), by: RefCell::default() }
+     }
+ 
+     /// The last frame from `from` to `to` at which it counts that `who` was somewhere ([`Self::counts`]).
+@@ -82,14 +83,16 @@ impl Untold<'_> {
+         }
+         let mut by = self.by.borrow_mut();
+         self.trail.stays.iter().filter(|(m, _)| **m != self.me).any(|(m, way)| {
+-            if by.get(m).and_then(|s| s.from).is_none_or(|f| f > from) {
++            // The stay that was on at `from`.
++            let first = way.partition_point(|s| s.from <= from).saturating_sub(1);
++            if by.get(m).and_then(|s| s.first).is_none_or(|f| f > first) {
+                 // Mostly nobody was anywhere near, and that is found at once.
+                 let was_near =
+                     cube.level > MAX_LEVEL || way.latest(cube, 1 + beside, false, (from, self.now)).is_some();
+                 if !was_near {
+                     return false;
+                 }
+-                by.entry(*m).or_default().go_back(self, m, way, from);
++                by.entry(*m).or_default().go_back(self, m, way, first);
+             }
+             by.get(m).is_some_and(|s| s.has(cube, beside, from))
+         })
+@@ -112,73 +115,69 @@ impl Seen {
+             }
+     }
+ 
+-    /// All that they had at `from` or later goes in, what they had last first.
+-    fn go_back(&mut self, of: &Untold<'_>, who: &MemberKey, way: &Way, from: Frame) {
+-        if self.from.is_none() {
+-            // As a domain gets a range, everybody is everywhere until they sign where they are. Until then they count as where they sign to be then
+-            // ([`Trail::others_near`]).
+-            for i in way.everywhere(of.now) {
+-                self.put_everywhere(of, who, way, i);
+-            }
+-        }
+-        let mut new: Vec<_> = (way.centres().filter(|(i, ..)| !self.has.get(*i).is_some_and(|has| *has)))
+-            .filter_map(|(i, spot, c, n)| {
+-                Some((way.last_at(spot, of.now).filter(|last| *last >= from)?, i, spot, c, n))
+-            })
+-            .collect();
+-        // With the latest first, most of what is around the cells of the others is in already.
+-        new.sort_unstable_by_key(|(last, i, ..)| (std::cmp::Reverse(*last), *i));
+-        for (_, i, spot, c, n) in new {
+-            if self.has.len() <= i {
+-                self.has.resize(i + 1, false);
++    /// Their stays from `first` on go in, the newest first.
++    fn go_back(&mut self, of: &Untold<'_>, who: &MemberKey, way: &Way, first: usize) {
++        let after = self.first.unwrap_or_else(|| way.partition_point(|s| s.from <= of.now));
++        let turns = || (MIN_LEVEL..=MAX_LEVEL).map(|l| of.told.map_or_else(Vec::new, |t| t.turns(l))).collect();
++        let turns: &Vec<Vec<Frame>> = of.turns.get_or_init(turns);
++        for i in (first..after).rev() {
++            let (s, next) = (&way[i], way.get(i + 1));
++            let last = next.map_or(of.now, |next| Frame(next.from.0.saturating_sub(1)).min(of.now));
++            let Some(until) = of.trail.last_counted(who, s.from, last) else { continue };
++            // Until somebody signs where they are, they count as where they sign to be then ([`Trail::others_near`]).
++            let had = match &s.range {
++                Some(Had::All) => next.and_then(|next| next.range.as_ref()).or(s.range.as_ref()),
++                r => r.as_ref(),
++            };
++            match had {
++                Some(Had::Zone(z)) => self.put(z, (s.from, until), of.told, turns),
++                Some(Had::All) => {
++                    let since = match of.told {
++                        Some(Range(Kind::Everywhere(since))) => Some(*since),
++                        _ => None,
++                    };
++                    self.all = self.all.max(untold_until(since, (s.from, until)));
++                }
++                None => {}
+             }
+-            self.has[i] = true;
+-            self.put(of, who, way, (spot, c, n));
+         }
+-        self.from = Some(from);
++        self.first = Some(first.min(after));
+     }
+ 
+-    /// The stay `i`, in which they were everywhere.
+-    fn put_everywhere(&mut self, of: &Untold<'_>, who: &MemberKey, way: &Way, i: usize) {
+-        let from = way[i].from;
+-        let Some(until) = of.trail.last_counted(who, from, way.last_frame(i, of.now)) else { return };
+-        match way.get(i + 1).and_then(|next| next.range.as_ref()) {
+-            Some(Had::Zone(z)) => {
+-                for level in z.floor()..=MAX_LEVEL {
+-                    let Some(c) = z.centres.at(level) else { continue };
+-                    each_cell(of.told, c, z.cells.into(), |cell, since| {
++    /// The cells of `z`, which they had from `from` on, `until` a frame. All that they had later is in.
++    fn put(&mut self, z: &Zone, (from, until): (Frame, Frame), told: Option<&Range>, turns: &[Vec<Frame>]) {
++        let n = i128::from(z.cells);
++        for level in z.floor()..=MAX_LEVEL {
++            let Some(c) = z.centres.at(level).map(|c| c.c) else { continue };
++            let last = self.last.insert(level, (c, n, from));
++            // Of a cell that was in the later one too, this says no more, unless it has been told of since a frame between the two.
++            let turned = |later: Frame| turns[(level - MIN_LEVEL) as usize].iter().any(|t| from < *t && *t <= later);
++            let last = last.filter(|(.., later)| !turned(*later));
++            if last.is_some_and(|(at, m, _)| at == c && m >= n) {
++                continue;
++            }
++            let is_in = |[x, y, z]: [i128; 3]| {
++                last.is_some_and(|(at, m, _)| {
++                    (at[0] - x).abs() <= m && (at[1] - y).abs() <= m && (at[2] - z).abs() <= m
++                })
++            };
++            // A cell is told of since the last of its coordinates is.
++            let since = |a: usize, x| told.and_then(|t| t.along(level, a, x)).map_or(u64::MAX, |f| f.0);
++            for x in c[0] - n..=c[0] + n {
++                let of_x = since(0, x);
++                for y in c[1] - n..=c[1] + n {
++                    let of_y = since(1, y).max(of_x);
++                    for z in (c[2] - n..=c[2] + n).filter(|z| !is_in([x, y, *z])) {
++                        let since = Some(since(2, z).max(of_y)).filter(|f| *f != u64::MAX).map(Frame);
+                         if let Some(f) = untold_until(since, (from, until)) {
+-                            self.add(cell, f);
++                            self.add(CellKey { level, c: [x, y, z] }, f);
+                         }
+-                    });
++                    }
+                 }
+             }
+-            _ => {
+-                let since = match of.told {
+-                    Some(Range(Kind::Everywhere(since))) => Some(*since),
+-                    _ => None,
+-                };
+-                self.all = self.all.max(untold_until(since, (from, until)));
+-            }
+         }
+     }
+ 
+-    /// The cells around `c`, at most `n` from it, for all the times they were at that `spot`.
+-    fn put(&mut self, of: &Untold<'_>, who: &MemberKey, way: &Way, (spot, c, n): (&Spot, CellKey, i128)) {
+-        // Most cells have been told of since the same frame, or never.
+-        let mut last: Option<(Option<Frame>, Option<Frame>)> = None;
+-        each_cell(of.told, c, n, |cell, since| {
+-            let until = match last {
+-                Some((as_of, until)) if as_of == since => until,
+-                _ => untold_there(of, who, way, spot, since),
+-            };
+-            last = Some((since, until));
+-            if let Some(f) = until {
+-                self.add(cell, f);
+-            }
+-        });
+-    }
+-
+     /// `cell`, and all around it. What is around one that is in has a frame no lower than that one's.
+     fn add(&mut self, mut cell: CellKey, f: Frame) {
+         while self.cells.get(&cell).is_none_or(|has| *has < f) {
+@@ -192,35 +191,6 @@ impl Seen {
+     }
+ }
+ 
+-/// Every cell on the level of `c` at most `n` from it, and since when it has been told of, if it is: since the last of its coordinates.
+-fn each_cell(told: Option<&Range>, c: CellKey, n: i128, mut each: impl FnMut(CellKey, Option<Frame>)) {
+-    let since = |a: usize, x| told.and_then(|t| t.along(c.level, a, x)).map_or(u64::MAX, |f| f.0);
+-    for x in c.c[0] - n..=c.c[0] + n {
+-        let of_x = since(0, x);
+-        for y in c.c[1] - n..=c.c[1] + n {
+-            let of_y = since(1, y).max(of_x);
+-            for z in c.c[2] - n..=c.c[2] + n {
+-                let since = Some(since(2, z).max(of_y)).filter(|f| *f != u64::MAX).map(Frame);
+-                each(CellKey { level: c.level, c: [x, y, z] }, since);
+-            }
+-        }
+-    }
+-}
+-
+-/// [`untold_until`] over all the times somebody was at `spot`: the last of them that began before it was told of says most.
+-fn untold_there(of: &Untold<'_>, who: &MemberKey, way: &Way, spot: &Spot, since: Option<Frame>) -> Option<Frame> {
+-    let before = match since {
+-        Some(f) => Frame(f.0.checked_sub(1)?).min(of.now),
+-        None => of.now,
+-    };
+-    let stays = way.times(spot, before).flat_map(|time| time.rev()).filter(|i| way[*i].from <= before);
+-    // Mostly the first: only what was joined since doesn't count, and what had no frame at all.
+-    stays
+-        .filter_map(|i| of.trail.last_counted(who, way[i].from, way.last_frame(i, of.now)))
+-        .next()
+-        .map(|f| f.min(before))
+-}
+-
+ /// Up to when a copy can be from and lack what somebody did in a cell they had `from` a frame `until` another, if it has been told of `since`
+ /// then: whoever is told as of the copy's frame, or the one they came at if that is later, lacks nothing.
+ fn untold_until(since: Option<Frame>, (from, until): (Frame, Frame)) -> Option<Frame> {
+@@ -236,7 +206,7 @@ mod tests {
+     use pe_core::Offset;
+     use pe_core::coords::Pos;
+ 
+-    use super::super::{Centres, Event, ORDINARY, Reach, Zone};
++    use super::super::{Centres, Event, ORDINARY, Reach};
+     use super::*;
+     use crate::cubes::EVERYTHING;
+     use crate::statement::Gap;
+@@ -262,12 +232,12 @@ mod tests {
+     /// out to have been gone, or to have been somewhere that was joined since. For any cube, copy and frame it is the same as going through
+     /// all that they signed for that one cube, in whatever order it is asked. Red
+     /// - with only the cells themselves and no cube around them;
+-    /// - with only the last time counted that they were at a place, though it has been told of since before that;
++    /// - with a cell of the later stay left out, though it has been told of since between the two;
+     /// - with the frames counted that were joined; and
+     /// - with the first answer kept for a copy that is older than the one asked for first.
+     #[test]
+     fn it_says_of_every_cube_what_going_through_everything_does() {
+-        let (mut found, mut alone) = ([0u64; 2], [0u64; 4]);
++        let mut found = [0u64; 2];
+         for seed in 1..=150u64 {
+             let mut dice = dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+             let mut t = Trail::new(60, Frame(0), Presences::default());
+@@ -310,29 +280,11 @@ mod tests {
+                     let is = t.is_old_in(&cube, &ME, &all, (since, Frame(to)));
+                     assert_eq!(untold.is_old_in(&cube, since), is, "seed {seed}, {cube:?} since {since:?} at {to}");
+                     found[usize::from(is)] += 1;
+-                    if cube.level > MAX_LEVEL {
+-                        continue;
+-                    }
+-                    // Of a cell alone, also between any two frames, and with what this player had left out or not.
+-                    let (told, had) = (all.range(&ME).filter(|_| dice(3) > 0), 2 * dice(2) as u8);
+-                    let time = (since, Frame(since.0 + dice(to + 1)));
+-                    let (of, beside) = ((&cube, false), dice(2) as u8);
+-                    let is = t.others_near(of, beside, &[ME], (told, had), time);
+-                    let one_by_one = t.others_near_one_by_one(of, beside, &[ME], (told, had), time);
+-                    assert_eq!(is, one_by_one, "seed {seed}, {cube:?}, {time:?}, {beside} beside, had {had}");
+-                    let along = t.had_all_along(&ME, &cube, had, time);
+-                    assert_eq!(
+-                        along,
+-                        t.had_all_along_one_by_one(&ME, &cube, had, time),
+-                        "seed {seed}, {cube:?}, {time:?}"
+-                    );
+-                    alone[usize::from(is)] += 1;
+-                    alone[2 + usize::from(along)] += 1;
+                 }
+             }
+         }
+-        println!("{found:?}, {alone:?}");
+-        assert!(found.iter().chain(&alone).all(|n| *n > 1_000), "it tests nothing: {found:?}, {alone:?}");
++        println!("{found:?}");
++        assert!(found.iter().all(|n| *n > 1_000), "it tests nothing: {found:?}");
+     }
+ 
+     /// One look of a player beside whom somebody walks: every cube of their zone from four cells a side up, by copies of all ages.
+@@ -340,19 +292,9 @@ mod tests {
+     #[test]
+     #[ignore = "it measures"]
+     fn what_a_look_costs_while_two_walk_together() {
+-        // The last ones as in case 32: ten places a second, for one, ten and sixty minutes.
+-        for (reach, places, apart) in [
+-            (2, 240, 3.0),
+-            (2, 240, 40.0),
+-            (2, 2_400, 3.0),
+-            (2, 2_400, 40.0),
+-            (8, 2_400, 40.0),
+-            (2, 600, 140.0),
+-            (2, 6_000, 140.0),
+-            (2, 36_000, 140.0),
+-            (2, 6_000, 3.0),
+-            (2, 36_000, 3.0),
+-        ] {
++        for (reach, places, apart) in
++            [(2, 240, 3.0), (2, 240, 40.0), (2, 2_400, 3.0), (2, 2_400, 40.0), (8, 240, 40.0), (8, 2_400, 40.0)]
++        {
+             let (mut t, floor) = (Trail::new(60, Frame(0), Presences::default()), ORDINARY - 9);
+             t.add(Frame(0), 0, Event::Reach { reach: Reach::Cells(reach), members: vec![] });
+             for i in 0..places {
+@@ -386,20 +328,6 @@ mod tests {
+                 "reach {reach}, {places} places, {apart} m apart, {} cubes: {new:?}, {cells} cells; before: {few:?}",
+                 cubes.len()
+             );
+-            // And of 500 small places alone, as answers about them are looked through.
+-            let small: Vec<CellKey> = (floor + 6..=floor + 8).flat_map(|l| zone.on(l)).cycle().take(500).collect();
+-            let alone = |f: &dyn Fn(&CellKey, Frame) -> bool| {
+-                let begun = std::time::Instant::now();
+-                let old = small.iter().enumerate().filter(|(i, c)| f(c, since(*i))).count();
+-                (old, begun.elapsed())
+-            };
+-            let is_old = alone(&|c, f| t.is_old(c, &ME, &all, (f, now)));
+-            let newest = alone(&|c, f| t.is_newest((c, false), &YOU, (f, now), |_| false));
+-            let last = alone(&|c, _| t.last_by(&YOU, c, now).is_some());
+-            let one = alone(&|c, f| t.others_near_one_by_one((c, false), 1, &[ME], (None, 0), (f, now)));
+-            println!(
+-                "   500 places: old {is_old:?}, newest {newest:?}, last by {last:?}, others near one by one {one:?}"
+-            );
+         }
+     }
+ }
+diff --git a/crates/pe-seams/src/presence/walking.rs b/crates/pe-seams/src/presence/walking.rs
+index e0dae81096e43817d4cd048e72c6abef72c7a31e..6b2fb453569c132bbe60819071b788df9134b68d 100644
+--- a/crates/pe-seams/src/presence/walking.rs
++++ b/crates/pe-seams/src/presence/walking.rs
+@@ -537,9 +537,7 @@ impl Trail {
+         let from = self.last_by(me, cube, at).map_or(since, |f| since.max(f.next()));
+         // Of somebody who was heard again since, and whose time apart is in, it isn't that time that makes it old.
+         let others = self.stays.iter().filter(|(m, _)| *m != me && !gone(m));
+-        // Mostly nobody was near it, and that is found at once, however long ago that was.
+-        let near = |way: &Way| within || way.latest(cube, 0, true, (from, to)).is_some();
+-        !others.into_iter().filter(|(_, way)| near(way)).any(|(m, stays)| {
++        !others.into_iter().any(|(m, stays)| {
+             let first = stays.partition_point(|s| s.from <= from).saturating_sub(1);
+             let these = stays[first..].iter().take_while(|s| s.from <= to).enumerate();
+             these.filter(|(_, s)| s.has_any(cube, within)).any(|(i, s)| {
+@@ -656,8 +654,6 @@ impl Trail {
+     ///
+     /// As a domain gets a range, everybody is everywhere until they sign where they are, one a moment later than the other. Until then all that they
+     /// do goes to everybody, so here they count as where they sign to be then. Else all that there is would have to be asked for anew.
+-    ///
+-    /// Of a cell alone it costs the places they had near it, not how often they went from one to another: a copy may be as old as the session.
+     pub(super) fn others_near(
+         &self,
+         of: (&CellKey, bool),
+@@ -665,63 +661,6 @@ impl Trail {
+         these: &[MemberKey],
+         (told, had): (Option<&Range>, u8),
+         (from, to): (Frame, Frame),
+-    ) -> bool {
+-        let (cell, within) = of;
+-        if within || cell.level > MAX_LEVEL {
+-            return self.others_near_one_by_one(of, beside, these, (told, had), (from, to));
+-        }
+-        let all_along = |time| these.first().is_some_and(|me| self.had_all_along(me, cell, had, time));
+-        if from > to || all_along((from, to)) {
+-            return false;
+-        }
+-        self.stays.iter().filter(|(m, _)| !these.contains(m)).any(|(m, way)| {
+-            // The stay that was on at `from`, and the first one after `to`.
+-            let on = way.partition_point(|s| s.from <= from).saturating_sub(1);
+-            let end = way.partition_point(|s| s.from <= to);
+-            let joined = self.joined.iter().any(|j| j.who.contains(m));
+-            let counts = |i: usize| {
+-                let time = (way[i].from.max(from), way.last_frame(i, to));
+-                !all_along(time) && self.counts(m, time.0, time.1)
+-            };
+-            let everywhere = |i: usize| {
+-                let next = way.get(i + 1).and_then(|next| next.range.as_ref());
+-                next.or(way[i].range.as_ref())
+-                    .is_some_and(|r| r.is_near(of, beside.into(), told, way[i].from.max(from)))
+-            };
+-            if way.everywhere(to).take_while(|i| *i >= on).any(|i| everywhere(i) && counts(i)) {
+-                return true;
+-            }
+-            way.any_near(cell, beside.into(), (from, to), |c, n, stays| {
+-                // Since when all of these cells have been told of: whatever they did from then on doesn't count.
+-                let near =
+-                    |a: usize| (c.c[a] - n..=c.c[a] + n).filter(move |x| x.abs_diff(cell.c[a]) <= u128::from(beside));
+-                let since = |a: usize, x| told.and_then(|t| t.along(cell.level, a, x)).map_or(u64::MAX, |f| f.0);
+-                let told = (0..3).flat_map(|a| near(a).map(move |x| since(a, x))).max().unwrap_or(u64::MAX);
+-                if from.0 >= told {
+-                    return false;
+-                }
+-                let (first, after) =
+-                    (stays.start.max(on), stays.end.min(end).min(way.partition_point(|s| s.from.0 < told)));
+-                if first >= after {
+-                    return false;
+-                }
+-                if joined {
+-                    return (first..after).any(counts);
+-                }
+-                let time = (way[first].from.max(from), way.last_frame(after - 1, to));
+-                time.0 <= time.1 && !all_along(time)
+-            })
+-        })
+-    }
+-
+-    /// The same with all their stays gone through one after the other.
+-    pub(super) fn others_near_one_by_one(
+-        &self,
+-        of: (&CellKey, bool),
+-        beside: u8,
+-        these: &[MemberKey],
+-        (told, had): (Option<&Range>, u8),
+-        (from, to): (Frame, Frame),
+     ) -> bool {
+         let cube = of.0;
+         let all_along = |time| !of.1 && these.first().is_some_and(|me| self.had_all_along(me, cube, had, time));
+@@ -753,19 +692,7 @@ impl Trail {
+     }
+ 
+     /// Whether `who` had `cell` from `from` to `to` without a break, or had it at most `beside` cells from theirs.
+-    pub(super) fn had_all_along(&self, who: &MemberKey, cell: &CellKey, beside: u8, time: (Frame, Frame)) -> bool {
+-        let all = self.stays.get(who).and_then(|way| way.all_along(cell, beside.into(), time));
+-        all.unwrap_or_else(|| self.had_all_along_one_by_one(who, cell, beside, time))
+-    }
+-
+-    /// The same with all their stays gone through one after the other.
+-    pub(super) fn had_all_along_one_by_one(
+-        &self,
+-        who: &MemberKey,
+-        cell: &CellKey,
+-        beside: u8,
+-        (from, to): (Frame, Frame),
+-    ) -> bool {
++    fn had_all_along(&self, who: &MemberKey, cell: &CellKey, beside: u8, (from, to): (Frame, Frame)) -> bool {
+         let stays = self.stays.get(who).map_or(&[][..], |way| way);
+         // The one that was on at `from`, if there was any yet, and those that began until `to`.
+         let Some(first) = stays.partition_point(|s| s.from <= from).checked_sub(1) else { return false };
+@@ -777,10 +704,7 @@ impl Trail {
+             Some(Had::All) => true,
+             None => false,
+         };
+-        // Of two from the same frame on only the later one was there.
+-        let on = |i: usize| i == first || stays.get(i + 1).is_none_or(|next| next.from > stays[i].from);
+-        let these = (first..stays.len()).take_while(|i| stays[*i].from <= to).filter(|i| on(*i));
+-        these.map(|i| &stays[i]).all(|s| s.has(cell) || near(s))
++        stays[first..].iter().take_while(|s| s.from <= to).all(|s| s.has(cell) || near(s))
+     }
+ }
+ 
+diff --git a/crates/pe-seams/src/presence/way.rs b/crates/pe-seams/src/presence/way.rs
+index 83858c3f110d1c07414f1fe02181e9eccda091bc..0bb82b7f87ade8ca4e7d6941d5e5b8ea7c41a321 100644
+--- a/crates/pe-seams/src/presence/way.rs
++++ b/crates/pe-seams/src/presence/way.rs
+@@ -2,12 +2,10 @@
+ //! signed near it, however long the session has lasted.
+ //!
+ //! While a player walks, most of the cells they are in stay the same: on a larger level for minutes or hours. So for each level
+-//! there is one [`Run`] for as long as its centre stays. **All runs about the same centre are kept together** ([`Spot`]): whoever walks to and fro
+-//! in one room for an hour has thousands of runs there, but only as many centres as there is room for. The centres are found by pieces of
+-//! space of [`PIECE`] cells a side.
++//! there is one [`Run`] for as long as its centre stays, and they are kept by pieces of space of [`PIECE`] cells a side.
+ 
+ use std::collections::BTreeMap;
+-use std::ops::{Deref, Range as Span, RangeInclusive};
++use std::ops::{Deref, RangeInclusive};
+ 
+ use pe_core::coords::{CellKey, MAX_LEVEL};
+ 
+@@ -39,32 +37,22 @@ enum Slot {
+     Link(CellKey),
+ }
+ 
+-/// What all runs of one [`Spot`] are about.
++/// Where a run is found.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+-pub(super) enum About {
++enum Piece {
+     /// Everywhere.
+     All,
+-    /// This cell in the middle, and so many on every side of it.
+-    Centre(CellKey, i128),
++    /// Their cell on this level lies in this piece of space.
++    Space(i32, [i128; 3]),
+     Link(CellKey),
+ }
+ 
+-/// Every time they were in the same place.
+-#[derive(Clone, Debug)]
+-pub(super) struct Spot {
+-    pub(super) about: About,
+-    /// In order, none of them at the same time as another. With each, how many frames all those before it had together.
+-    runs: Vec<(u32, u64)>,
+-}
+-
+ #[derive(Clone, Copy, Debug)]
+ struct Run {
+     what: What,
+     /// The stay it begins with, and the first one after it, or [`OPEN`].
+     first: u32,
+     after: u32,
+-    /// In [`Way::spots`].
+-    spot: u32,
+ }
+ 
+ /// All stays of one player, by frame.
+@@ -73,11 +61,8 @@ pub(super) struct Way {
+     stays: Vec<Stay>,
+     /// By their first stay.
+     runs: Vec<Run>,
+-    /// One that was emptied again stays: they mostly come back.
+-    spots: Vec<Spot>,
+-    found: QuickMap<About, u32>,
+-    /// By level, which centres lie in each piece of space.
+-    pieces: QuickMap<(i32, [i128; 3]), Vec<u32>>,
++    /// Which runs there are in each, in order.
++    pieces: QuickMap<Piece, Vec<u32>>,
+     open: BTreeMap<Slot, u32>,
+     /// Which stay began a run (true) or ended one: what comes late is worked out again, and then it is undone from the back.
+     done: Vec<(u32, u32, bool)>,
+@@ -143,9 +128,14 @@ impl Way {
+         while let Some((_, run, begun)) = self.done.pop_if(|(stay, ..)| *stay as usize >= n) {
+             let slot = self.slot(run);
+             if begun {
++                let piece = self.piece_of(slot, run);
++                let runs = self.pieces.get_mut(&piece).expect("it was put in one");
++                runs.pop();
++                if runs.is_empty() {
++                    self.pieces.remove(&piece);
++                }
+                 self.open.remove(&slot);
+-                let run = self.runs.pop().expect("it was put in");
+-                self.spots[run.spot as usize].runs.pop();
++                self.runs.pop();
+             } else {
+                 self.runs[run as usize].after = OPEN;
+                 self.open.insert(slot, run);
+@@ -156,24 +146,10 @@ impl Way {
+ 
+     fn begin(&mut self, what: What, stay: u32) {
+         let run = self.runs.len() as u32;
+-        self.runs.push(Run { what, first: stay, after: OPEN, spot: 0 });
++        self.runs.push(Run { what, first: stay, after: OPEN });
+         let slot = self.slot(run);
+-        let about = self.about(slot, stay);
+-        let new = self.spots.len() as u32;
+-        let spot = *self.found.entry(about).or_insert(new);
+-        if spot == new {
+-            self.spots.push(Spot { about, runs: Vec::new() });
+-            if let About::Centre(c, _) = about {
+-                self.pieces.entry((c.level, c.c.map(|x| x >> PIECE))).or_default().push(new);
+-            }
+-        }
+-        // The one before has ended by now.
+-        let before = self.spots[spot as usize].runs.last().map_or(0, |&(last, before)| {
+-            let r = &self.runs[last as usize];
+-            before + (self.stays[r.after as usize].from.0 - self.stays[r.first as usize].from.0)
+-        });
+-        self.spots[spot as usize].runs.push((run, before));
+-        self.runs[run as usize].spot = spot;
++        let piece = self.piece_of(slot, run);
++        self.pieces.entry(piece).or_default().push(run);
+         self.open.insert(slot, run);
+         self.done.push((stay, run, true));
+     }
+@@ -197,22 +173,27 @@ impl Way {
+         }
+     }
+ 
+-    /// What a run is about that begins with `stay`.
+-    fn about(&self, slot: Slot, stay: u32) -> About {
++    fn piece_of(&self, slot: Slot, run: u32) -> Piece {
+         match slot {
+-            Slot::All => About::All,
+-            Slot::Link(c) => About::Link(c),
+-            Slot::Level(level) => match &self.stays[stay as usize].range {
+-                Some(Had::Zone(z)) => {
+-                    About::Centre(z.centres.at(level).expect("a run of a level has one"), z.cells.into())
+-                }
+-                _ => unreachable!("a run of a level begins with a zone"),
+-            },
++            Slot::All => Piece::All,
++            Slot::Link(c) => Piece::Link(c),
++            Slot::Level(level) => {
++                let (centre, _) = self.centre(&self.runs[run as usize], level).expect("a run of a level has one");
++                Piece::Space(level, centre.c.map(|x| x >> PIECE))
++            }
++        }
++    }
++
++    /// The cell they were in on `level` through that run, and how many they had on a side.
++    fn centre(&self, r: &Run, level: i32) -> Option<(CellKey, i128)> {
++        match &self.stays[r.first as usize].range {
++            Some(Had::Zone(z)) => Some((z.centres.at(level)?, z.cells.into())),
++            _ => None,
+         }
+     }
+ 
+     /// The last frame from `from` to `to` in which they were present in a cell at most `wider` from `cell`, or `linked` to that one
+-    /// itself. It costs the centres they ever had near it, however often they were there.
++    /// itself.
+     pub(super) fn latest(
+         &self,
+         cell: &CellKey,
+@@ -220,124 +201,46 @@ impl Way {
+         linked: bool,
+         (from, to): (Frame, Frame),
+     ) -> Option<Frame> {
+-        let near = self.near(cell, wider).filter_map(|spot| self.latest_of(spot, (from, to))).max();
+-        let of = |about: About| self.spot(&about).and_then(|spot| self.latest_of(spot, (from, to)));
+-        let link = if linked { of(About::Link(*cell)) } else { None };
+-        near.max(of(About::All)).max(link)
+-    }
+-
+-    fn spot(&self, about: &About) -> Option<&Spot> {
+-        self.found.get(about).map(|i| &self.spots[*i as usize])
+-    }
+-
+-    /// The centres on `cell`'s level from which they had a cell at most `wider` from it.
+-    fn near<'a>(&'a self, cell: &CellKey, wider: i128) -> impl Iterator<Item = &'a Spot> + use<'a> {
+-        let (cell, far) = (*cell, self.widest + wider);
+-        let along = move |a: usize| -> RangeInclusive<i128> { (cell.c[a] - far) >> PIECE..=(cell.c[a] + far) >> PIECE };
+-        let pieces = along(0).flat_map(move |x| along(1).flat_map(move |y| along(2).map(move |z| [x, y, z])));
+-        let spots = pieces.filter_map(move |at| self.pieces.get(&(cell.level, at))).flatten();
+-        spots.map(|i| &self.spots[*i as usize]).filter(move |s| match s.about {
+-            About::Centre(at, n) => (0..3).all(|a| (at.c[a] - cell.c[a]).abs() <= n + wider),
+-            _ => false,
+-        })
+-    }
+-
+-    /// Of those that this one's runs were at, the last frame from `from` to `to`.
+-    fn latest_of(&self, spot: &Spot, (from, to): (Frame, Frame)) -> Option<Frame> {
+-        for r in self.back_from(spot, to) {
++        let is_near = |r: &Run| match r.what {
++            What::Level(level) => {
++                i32::from(level) == cell.level
++                    && self
++                        .centre(r, cell.level)
++                        .is_some_and(|(at, n)| (0..3).all(|a| (at.c[a] - cell.c[a]).abs() <= n + wider))
++            }
++            What::All => true,
++            What::Link(_) => self.stays[r.first as usize].links.as_ref().is_some_and(|l| l.since(cell).is_some()),
++        };
++        let of = |piece: Piece| self.latest_of(&piece, is_near, (from, to));
++        let far = self.widest + wider;
++        let along = |a: usize| -> RangeInclusive<i128> { (cell.c[a] - far) >> PIECE..=(cell.c[a] + far) >> PIECE };
++        let pieces = along(0).flat_map(|x| along(1).flat_map(move |y| along(2).map(move |z| [x, y, z])));
++        let near = pieces.filter_map(|at| of(Piece::Space(cell.level, at))).max();
++        let link = if linked { of(Piece::Link(*cell)) } else { None };
++        near.max(of(Piece::All)).max(link)
++    }
++
++    /// The same of one piece. Its runs of one level follow one another, so from the back the first that counts is the last.
++    fn latest_of(&self, piece: &Piece, counts: impl Fn(&Run) -> bool, (from, to): (Frame, Frame)) -> Option<Frame> {
++        let runs = self.pieces.get(piece)?;
++        let first = |run: &u32| self.stays[self.runs[*run as usize].first as usize].from;
++        let runs = &runs[..runs.partition_point(|r| first(r) <= to)];
++        for run in runs.iter().rev() {
++            let r = &self.runs[*run as usize];
+             // Of two stays from the same frame on the later one counts, so a run may have no frame at all.
+-            let last = self.last_of(r, to);
+-            let Some(last) = last.filter(|last| *last >= self.stays[r.first as usize].from) else { continue };
+-            // Whatever began before it had ended by then, too.
+-            return (last >= from).then_some(last);
++            let last = match r.after {
++                OPEN => Some(to),
++                after => self.stays[after as usize].from.0.checked_sub(1).map(|f| Frame(f).min(to)),
++            };
++            let Some(last) = last.filter(|last| *last >= first(run)) else { continue };
++            if last < from {
++                // Whatever began before it had ended by then, too.
++                return None;
++            }
++            if counts(r) {
++                return Some(last);
++            }
+         }
+         None
+     }
+-
+-    /// The runs that began by `to`, the last one first.
+-    fn back_from(&self, spot: &Spot, to: Frame) -> impl Iterator<Item = &Run> {
+-        let began = |r: &(u32, u64)| self.stays[self.runs[r.0 as usize].first as usize].from <= to;
+-        spot.runs[..spot.runs.partition_point(began)].iter().rev().map(|r| &self.runs[r.0 as usize])
+-    }
+-
+-    /// The last frame of a run that began by `to`, up to there. `None` before the first frame there is.
+-    fn last_of(&self, r: &Run, to: Frame) -> Option<Frame> {
+-        match r.after {
+-            OPEN => Some(to),
+-            after => self.stays[after as usize].from.0.checked_sub(1).map(|f| Frame(f).min(to)),
+-        }
+-    }
+-
+-    /// The stays of a run.
+-    fn stays_of(&self, r: &Run) -> Span<usize> {
+-        r.first as usize..if r.after == OPEN { self.stays.len() } else { r.after as usize }
+-    }
+-
+-    /// The last frame of the stay `i`, up to `to`. It may lie before its first one: then it has none.
+-    pub(super) fn last_frame(&self, i: usize, to: Frame) -> Frame {
+-        self.stays.get(i + 1).map_or(to, |next| Frame(next.from.0.saturating_sub(1)).min(to))
+-    }
+-
+-    /// Every centre they ever had on any level, with a number of its own that stays the same while nothing is worked out again.
+-    pub(super) fn centres(&self) -> impl Iterator<Item = (usize, &Spot, CellKey, i128)> {
+-        self.spots.iter().enumerate().filter_map(|(i, s)| match s.about {
+-            About::Centre(c, n) => Some((i, s, c, n)),
+-            _ => None,
+-        })
+-    }
+-
+-    /// The last frame up to `to` at which they were at `spot`.
+-    pub(super) fn last_at(&self, spot: &Spot, to: Frame) -> Option<Frame> {
+-        self.latest_of(spot, (Frame(0), to))
+-    }
+-
+-    /// The times they were at `spot`, each as its stays, the last one first: those that began before `to`.
+-    pub(super) fn times(&self, spot: &Spot, to: Frame) -> impl Iterator<Item = Span<usize>> {
+-        self.back_from(spot, to).map(|r| self.stays_of(r))
+-    }
+-
+-    /// The stays that began by `to` in which they were everywhere, the last one first.
+-    pub(super) fn everywhere(&self, to: Frame) -> impl Iterator<Item = usize> {
+-        let runs = self.spot(&About::All).into_iter().flat_map(move |s| self.times(s, to));
+-        runs.flat_map(move |r| r.rev().filter(move |i| self.stays[*i].from <= to))
+-    }
+-
+-    /// Whether `is` holds of any time from `from` to `to` in which they had a cell at most `wider` from `cell`: with its centre, how many
+-    /// cells there are on every side of that, and its stays, of which some may lie outside.
+-    pub(super) fn any_near(
+-        &self,
+-        cell: &CellKey,
+-        wider: i128,
+-        (from, to): (Frame, Frame),
+-        mut is: impl FnMut(CellKey, i128, Span<usize>) -> bool,
+-    ) -> bool {
+-        self.near(cell, wider).any(|spot| {
+-            let About::Centre(c, n) = spot.about else { return false };
+-            let ends = |r: &&Run| self.last_of(r, to).is_some_and(|last| last >= from);
+-            self.back_from(spot, to).take_while(ends).any(|r| is(c, n, self.stays_of(r)))
+-        })
+-    }
+-
+-    /// Whether they had `cell`, or had it at most `wider` from theirs, at every frame from `from` to `to`. `None` if they were ever linked to it: then that has to
+-    /// be gone through. It costs the centres they had near it, not how often they went from one to another.
+-    pub(super) fn all_along(&self, cell: &CellKey, wider: i128, (from, to): (Frame, Frame)) -> Option<bool> {
+-        if from > to || to.0 == u64::MAX || cell.level > MAX_LEVEL || self.found.contains_key(&About::Link(*cell)) {
+-            return None;
+-        }
+-        // On one level they are at one place at a time, so the frames add up.
+-        let there = |spot: &Spot| self.frames(spot, to.0 + 1) - self.frames(spot, from.0);
+-        let near: u64 = self.near(cell, wider).chain(self.spot(&About::All)).map(there).sum();
+-        Some(near == to.0 + 1 - from.0)
+-    }
+-
+-    /// At how many frames before `to` they were at `spot`.
+-    fn frames(&self, spot: &Spot, to: u64) -> u64 {
+-        let first = |r: &(u32, u64)| self.stays[self.runs[r.0 as usize].first as usize].from.0;
+-        let n = spot.runs.partition_point(|r| first(r) < to);
+-        spot.runs[..n].last().map_or(0, |r| {
+-            let after = self.runs[r.0 as usize].after;
+-            let end = if after == OPEN { to } else { self.stays[after as usize].from.0.min(to) };
+-            r.1 + (end - first(r))
+-        })
+-    }
+ }
+diff --git a/crates/pe-seams/src/returning.rs b/crates/pe-seams/src/returning.rs
+index 13651fab6e13d1c57c5d497db24831262e194589..148efe46d7f8e46e3d6603b61454b7eb37e264ae 100644
+--- a/crates/pe-seams/src/returning.rs
++++ b/crates/pe-seams/src/returning.rs
+@@ -265,6 +265,15 @@ pub trait Returns {
+     fn is_heard_again(&mut self, who: MemberKey, from: Frame);
+     /// This world and `who`'s are put together, and all of it has been stepped again.
+     fn is_together(&mut self, who: &MemberKey);
++    /// How often somebody fell silent since the first one ([`Self::shares_up_to`]).
++    fn partings(&self) -> usize {
++        0
++    }
++    /// Everybody's actions up to `at` are in this world now, and nothing of its history from before that is left. So whatever is put together from here on begins no earlier, also if somebody else fell
++    /// silent before all here were one again. Not if anybody did so before `at` whom that joining didn't count: `partings` is how many it knew of.
++    fn shares_up_to(&mut self, at: Frame, partings: usize) {
++        let _ = (at, partings);
++    }
+     /// Nobody is apart from here any more: nothing is written down, and no more states are kept for it, unless [`Self::used_since`] wants it.
+     fn together(&mut self);
+     /// The histories from before the last joining went in aren't needed any more: until then others may ask for this side's, and it may have to
+diff --git a/crates/pe-seams/src/statement.rs b/crates/pe-seams/src/statement.rs
+index 0085e3390c16eba2553f9e7f85eb7b604473186e..cfd13feb2e4c1fcb53b2260a4c6ce552da09ec9c 100644
+--- a/crates/pe-seams/src/statement.rs
++++ b/crates/pe-seams/src/statement.rs
+@@ -727,6 +727,12 @@ pub trait Stating {
+     /// The pairs of members who differ though nothing else is left between them, each by the newest frame up to `upto` that both have stated: one of
+     /// the two computes wrongly. With them whoever was apart from this member and has the same actions by now.
+     fn apart(&self, upto: Frame) -> Vec<(MemberKey, MemberKey)>;
++    /// Those who were apart from this member, aren't one with it again, and count the same actions as it does by the newest frame up to `upto` that both have stated since: they and this member have put the two
++    /// worlds together. What one of them lacks since, the other one may have, and nobody else.
++    fn put_together(&self, upto: Frame) -> Vec<MemberKey> {
++        let _ = upto;
++        Vec::new()
++    }
+ }
+ 
+ /// A running hash over what happens frame by frame: `next = H(last ‖ frame ‖ what)`. A frame at which nothing happens leaves
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 3c7afb47f07a8ceccbe14642d227e6ba2b3b1787..3b10663d8ee5ce5694917763deb1b13f35fcd5ec 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1098,7 +1098,8 @@ With regions nobody signs a root, so the ladder's steps 2 and 3 (4.2, 4.3) go by
+ 
+ - **When:** the statements say that two members differ at a frame though nothing is left to wait for there (`Stating::apart`): each two
+   by the newest frame that both have stated, whatever a third one has yet to say. With somebody who was apart it is so as soon as all of theirs is in here and their actions count as the same,
+-  though settling still goes on without them: else they never would count again. They have to have said so for 5 s, counted from when neither an answer
++  though settling still goes on without them: else they never would count again. From then on each of the two asks the other one for the places that it lacks since, too, whatever else one of them still lacks
++  or guesses (`Stating::put_together`): the other one may be the only one who has them, and as long as places are missing the two can't be compared. They have to have said so for 5 s, counted from when neither an answer
+   about missing actions nor one of these is waited for any more (agreement.md 4.0).
+ - **Which cells:** one asks the other for the hashes of a few large cubes that hold all cells in its range, by tag 24. Where they are as
+   its own, nothing below is looked at. Where not, the cell itself and the eight cubes in it are next, down to single cells. A cube the
+@@ -1522,6 +1523,9 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
+   - **Whose notes came too late** (more than ten seconds): whoever lacks them takes all places where that player was for disputed, more than the
+     others do. If they name one the others don't know of, those work it out too, but only if one of those the return is about was there
+     between the parting and R, by what they signed.
++- **If somebody else falls silent before all here are one again,** their return begins at the R of the one before (`Returns::shares_up_to`): up to there this world
++  has what everybody here did, and its states from before that are gone. It doesn't if they fell silent before that R and the return didn't count them. As long as it went by the first
++  parting in any case, there was no state to begin from, and the return came to nothing every time (`NoState`).
+ - **What was thrown into a place that isn't here** [@engine-architect, @chunks-reviewer]. A thing stops there, since nobody is there, and is a
+   guess on the machine that knows of it. It stays until some place holds it for certain:
+   - **Each side says which places it only knows of** (`Noted::lacks`). Such a place is worked out from the other side's version. Nobody fetches it
+diff --git a/docs/spec/replica.md b/docs/spec/replica.md
+index aea7af860143d88c90b2ce6eb63c910de05091f8..d3a296e3206f7e3936822e1b7a11d8f01092733b 100644
+--- a/docs/spec/replica.md
++++ b/docs/spec/replica.md
+@@ -1261,6 +1261,9 @@ additions (`crate::replica::cells`). With the whole world here none of them runs
+ - **The tail stays at the last settled frame** while the world goes by places (`Replica::states_as`): that all actions of a frame are
+   here says nothing of what others tell of it, which may still come or change until it has settled. The state one frame before counts,
+   since what is taken back begins there [V: `what_is_told_too_late_never_counts_as_got`].
++- **And at the frame from which on somebody who had been away is heard again,** until the two are one again, but no more than ten seconds back (`heard_again_from`). Everybody settles without them
++  until then, and what they do goes in at once. An action of theirs may come seconds after its frame has settled, since they learn only by and by what concerns this player. From before the tail it
++  was lost, and this player went over to the others' world, with nothing wrong in theirs.
+ - **What can't be stepped all the same** is lost, as a late entry is: the word doesn't count as got, this machine states nothing from
+   there on, and whoever joined starts anew (`Replica::lacks_from_before`). A word about a frame before this machine's world began,
+   or one that has settled, is no loss. A word about an edit that nobody here knows any more, since its frame is that old, doesn't
