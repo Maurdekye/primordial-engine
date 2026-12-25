@@ -91,19 +91,37 @@ feat=()
 # without it.
 CARGO_TARGET_DIR=$base/target RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
   nice -n 19 cargo build --release --locked -p pe-app -j "$jobs" "${feat[@]}"
+# The program that reads players' shaders (render.md 6.3), which pe-app looks for beside itself. A build of its own, so
+# that it has none of pe-app's features. It has to be static: in its sandbox it can open no file, a library neither.
+programs=("$base/target/release/pe-app")
+if [ -e crates/pe-shader/src/bin/pe-shader-read.rs ]; then
+  reader=$base/target/x86_64-unknown-linux-gnu/release/pe-shader-read
+  CARGO_TARGET_DIR=$base/target \
+    RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo -C target-feature=+crt-static" \
+    nice -n 19 cargo build --release --locked -p pe-shader --bin pe-shader-read --target x86_64-unknown-linux-gnu -j "$jobs"
+  # `ldd` names the libraries of a program that has any, and says so of one that has none.
+  libraries=$(LC_ALL=C ldd "$reader" 2>&1 || true)
+  case $libraries in
+    *"statically linked"* | *"not a dynamic executable"*) ;;
+    *) echo "build-linux: pe-shader-read needs libraries, which it can't open in its sandbox: $libraries" >&2; exit 2 ;;
+  esac
+  programs+=("$reader")
+fi
 # The home folder, and the bare user name for any other spelling (@design-reviewer's L1): a false positive only fails
 # the build.
-named=$(grep -a -c -F -e "$HOME/" -e "$USER" "$base/target/release/pe-app" || true)
-if [ "${named:-0}" != 0 ]; then
-  echo "build-linux: pe-app still names $HOME/ or $USER (on $named lines)" >&2
-  exit 2
-fi
+for p in "${programs[@]}"; do
+  named=$(grep -a -c -F -e "$HOME/" -e "$USER" "$p" || true)
+  if [ "${named:-0}" != 0 ]; then
+    echo "build-linux: $(basename "$p") still names $HOME/ or $USER (on $named lines)" >&2
+    exit 2
+  fi
+done
 
 short=${sha:0:12}${features:+-${features//[ ,\/]/-}}
 out=$base/out/pe-friend-kit-$short
 rm -rf "$out"
 mkdir -p "$out"
-cp "$base/target/release/pe-app" "$out/"
+cp "${programs[@]}" "$out/"
 kit=scripts/friend-kit
 [ -e "$kit/run.sh" ] || { kit=$here; echo "build-linux: $sha has no scripts/friend-kit; using $kit's"; }
 cp "$kit/run.sh" "$kit/collect-logs.sh" "$kit/README.md" "$out/"
@@ -111,7 +129,8 @@ cp "$kit/run.sh" "$kit/collect-logs.sh" "$kit/README.md" "$out/"
 # (kit_toolchain.py, run in the checkout at $sha; pe-app's builds::toolchain and builds::sdk find them there).
 [ -e "$kit/kit_toolchain.py" ] || { echo "build-linux: $kit has no kit_toolchain.py" >&2; exit 2; }
 python3 -B -I "$kit/kit_toolchain.py" "$out"
-chmod +x "$out/pe-app" "$out/run.sh" "$out/collect-logs.sh"
+for p in "${programs[@]}"; do chmod +x "$out/$(basename "$p")"; done
+chmod +x "$out/run.sh" "$out/collect-logs.sh"
 extra=()
 for f in ${PE_KIT_EXTRA:-}; do cp "$f" "$out/"; extra+=("$(basename "$f")"); done
 echo "$sha${features:+ features: $features}" > "$out/COMMIT"
@@ -120,5 +139,5 @@ echo "$sha${features:+ features: $features}" > "$out/COMMIT"
 mkdir -p "$drop"
 cp "$base/out/pe-friend-kit-$short.tar.gz" "$drop/"
 echo "build-linux: kit $drop/pe-friend-kit-$short.tar.gz"
-(cd "$out" && sha256sum pe-app "${extra[@]}")
+(cd "$out" && sha256sum "${programs[@]##*/}" "${extra[@]}")
 sha256sum "$drop/pe-friend-kit-$short.tar.gz"
