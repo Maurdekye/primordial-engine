@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "99a253559e66b8a1a064564373c19dcc65086940",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::what_was_done_where_another_one_came_while_apart_is_there_for_all"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
