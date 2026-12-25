@@ -2583,7 +2583,9 @@ dependencies = [
  "pe-physics",
  "pe-render",
  "pe-replica",
+ "pe-sandbox",
  "pe-seams",
+ "pe-shader",
  "pe-sim",
  "pe-voice",
  "pe-world",
@@ -2619,6 +2621,7 @@ name = "pe-diverge"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "pe-core",
  "pe-seams",
 ]
 
@@ -2755,6 +2758,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pe-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "pe-sdk"
 version = "0.1.0"
 
@@ -2768,6 +2779,15 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "pe-shader"
+version = "0.0.0"
+dependencies = [
+ "naga",
+ "pe-sandbox",
+ "pe-world",
 ]
 
 [[package]]
