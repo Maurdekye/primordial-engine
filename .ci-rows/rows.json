@@ -1,0 +1,41 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "80d32136508e4093b084ffe42fc95d8ea454e61e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "nobody_stands_still_for_a_return_after_five_minutes"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f14d03859d5e219a546d696db8657416bc2180f7",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "what_is_drawn_far_away_is_in_the_domain_s_file"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

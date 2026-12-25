@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use pe_seams::world_api::{
-    ChangeItem, Filter, Frame, IdVersion, Json, MemberBrief, ObjRef, ObjectId, Outcome, Producer, ProducerKind,
-    SetItem, Status, TxId, Version,
+    ChangeItem, Filter, Frame, IdVersion, Json, MemberBrief, MemberId, ObjRef, ObjectId, Outcome, Producer,
+    ProducerKind, SetItem, Status, TxId, Version,
 };
 use pe_seams::{Note, Outcome as WorldOutcome, ScriptTook, StepRecord};
 use pe_sim::ComponentId;
@@ -78,6 +78,18 @@ pub(crate) fn took(outcome: &WorldOutcome) -> Option<&ScriptTook> {
     notes.iter().find_map(|n| if let Note::ScriptRemoved(t) = n { Some(&**t) } else { None })
 }
 
+/// Every object whose version an entry moved without naming it, with the one it had just before: those a script's removal
+/// took something from, or a commit's re-key.
+pub(crate) fn moved(outcome: &WorldOutcome) -> &[(pe_core::ObjectId, pe_seams::Version)] {
+    let WorldOutcome::Applied { notes, .. } = outcome else { return &[] };
+    let of = notes.iter().find_map(|n| match n {
+        Note::ScriptRemoved(t) => Some(&t.was),
+        Note::Rekeyed(was) => Some(&**was),
+        _ => None,
+    });
+    of.map_or(&[], |w| &w[..])
+}
+
 /// What one entry did, by object.
 #[derive(Default)]
 struct Touched {
@@ -98,7 +110,10 @@ fn touched(
 ) -> Touched {
     let made: &[pe_core::ObjectId] = match outcome {
         WorldOutcome::Applied { created, .. } => created,
-        WorldOutcome::Refused { .. } | WorldOutcome::Unknown { .. } | WorldOutcome::Dropped { .. } => &[],
+        WorldOutcome::Refused { .. }
+        | WorldOutcome::Unknown { .. }
+        | WorldOutcome::NotHere { .. }
+        | WorldOutcome::Dropped { .. } => &[],
     };
     let mut t = Touched { created: made.iter().map(|id| ObjectId::from(*id)).collect(), ..Default::default() };
     let names = Names::new(snap);
@@ -110,11 +125,12 @@ fn touched(
     for op in tx.map_or(&[][..], |tx| &tx.ops[..]) {
         match op {
             Op::Create { .. } | Op::Copy { .. } => {}
-            Op::Undelete { id } => t.created.push((*id).into()),
+            Op::Undelete { id } | Op::Bring { id, .. } => t.created.push((*id).into()),
             Op::Delete { id } => t.deleted.extend(at(id)),
             Op::Reparent { id, .. } => t.reparented.extend(at(id)),
             Op::SetField { id, component, field, .. }
             | Op::SetLink { id, component, field, .. }
+            | Op::SetAsset { id, component, field, .. }
             | Op::SetFieldIn { id, component, field, .. }
             | Op::SetFieldMode { id, component, field, .. } => {
                 t.set.extend(at(id).map(|o| (o, field_name(snap, &names, o, *component, Some(*field)))))
@@ -145,6 +161,7 @@ fn touched(
             // `FrameView.activations`, not an entry (@coordinator-opus).
             Op::Register { .. }
             | Op::CommitScript { .. }
+            | Op::CommitShader { .. }
             | Op::AttestBuild { .. }
             | Op::BuildFailed { .. }
             | Op::SetCycleBreak { .. } => {}
@@ -157,7 +174,10 @@ fn touched(
 pub fn touched_ids(tx: Option<&Transaction>, outcome: &WorldOutcome) -> Vec<ObjectId> {
     let made: &[pe_core::ObjectId] = match outcome {
         WorldOutcome::Applied { created, .. } => created,
-        WorldOutcome::Refused { .. } | WorldOutcome::Unknown { .. } | WorldOutcome::Dropped { .. } => &[],
+        WorldOutcome::Refused { .. }
+        | WorldOutcome::Unknown { .. }
+        | WorldOutcome::NotHere { .. }
+        | WorldOutcome::Dropped { .. } => &[],
     };
     let mut ids: Vec<ObjectId> = made.iter().map(|i| ObjectId::from(*i)).collect();
     let at = |x: &Target| match x {
@@ -168,11 +188,12 @@ pub fn touched_ids(tx: Option<&Transaction>, outcome: &WorldOutcome) -> Vec<Obje
     for op in tx.map_or(&[][..], |tx| &tx.ops[..]) {
         ids.extend(match op {
             Op::Create { parent, .. } | Op::Copy { parent, .. } => at(parent),
-            Op::Undelete { id } => Some((*id).into()),
+            Op::Undelete { id } | Op::Bring { id, .. } => Some((*id).into()),
             Op::Delete { id }
             | Op::Reparent { id, .. }
             | Op::SetField { id, .. }
             | Op::SetLink { id, .. }
+            | Op::SetAsset { id, .. }
             | Op::SetRow { id, .. }
             | Op::RemoveRow { id, .. }
             | Op::SetFieldIn { id, .. }
@@ -180,6 +201,7 @@ pub fn touched_ids(tx: Option<&Transaction>, outcome: &WorldOutcome) -> Vec<Obje
             Op::RestoreFeed { id, .. } => Some((*id).into()),
             Op::Register { .. }
             | Op::CommitScript { .. }
+            | Op::CommitShader { .. }
             | Op::RemoveScript { .. }
             | Op::AttestBuild { .. }
             | Op::BuildFailed { .. }
@@ -205,13 +227,11 @@ pub struct Describe<'a> {
     /// The snapshot of the item's frame, if retained, else the newest.
     pub snap: Arc<WorldSnapshot>,
     pub me: Option<ObjectId>,
+    /// Whoever watches: what is outside their range isn't told. `None` for a reader of all that this machine has.
+    pub who: Option<MemberId>,
 }
 
 impl Describe<'_> {
-    fn keep(&self, id: &ObjectId) -> bool {
-        self.select.is_none_or(|s| s.contains(id))
-    }
-
     /// The change a step made, for `changes`; `None` if it changed nothing this caller is watching.
     pub fn change(
         &self,
@@ -223,24 +243,37 @@ impl Describe<'_> {
         if !retracted && !matches!(step.outcome, WorldOutcome::Applied { .. }) {
             return None;
         }
-        let t = touched(tx, &step.outcome, &self.snap, &|i| self.keep(i));
-        let view = WorldView::new(self.snap.clone(), self.me);
+        let view = match self.who {
+            Some(who) => WorldView::of(self.snap.clone(), self.me, who),
+            None => WorldView::new(self.snap.clone(), self.me),
+        };
+        let part = view.reach();
+        // What a machine has besides, for others or for its store, changes too. What it no longer has says no place: it is told.
+        let near = |i: &ObjectId| {
+            part.is_none_or(|p| !self.snap.exists((*i).into()) || p.object(*i) == crate::reach::Is::Here)
+        };
+        let keep = |i: &ObjectId| self.select.is_none_or(|s| s.contains(i)) && near(i);
+        let t = touched(tx, &step.outcome, &self.snap, &keep);
         let created: Vec<IdVersion> =
-            t.created.iter().filter(|i| self.keep(i)).map(|i| id_version(&self.snap, *i)).collect();
-        let deleted: Vec<ObjectId> = t.deleted.into_iter().filter(|i| self.keep(i)).collect();
+            t.created.iter().filter(|i| keep(i)).map(|i| id_version(&self.snap, *i)).collect();
+        let deleted: Vec<ObjectId> = t.deleted.into_iter().filter(keep).collect();
         let reparented: Vec<IdVersion> =
-            t.reparented.iter().filter(|i| self.keep(i)).map(|i| id_version(&self.snap, *i)).collect();
+            t.reparented.iter().filter(|i| keep(i)).map(|i| id_version(&self.snap, *i)).collect();
         let set: Vec<SetItem> = t
             .set
             .into_iter()
-            .filter(|(i, _)| self.keep(i))
+            .filter(|(i, _)| keep(i))
             .map(|(id, field)| {
                 let value =
                     (!retracted && self.filter.fields.contains(&field)).then(|| value(&view, id, &field)).flatten();
                 SetItem { id, field, value }
             })
             .collect();
-        if self.select.is_some() && created.is_empty() && deleted.is_empty() && reparented.is_empty() && set.is_empty()
+        if (self.select.is_some() || part.is_some())
+            && created.is_empty()
+            && deleted.is_empty()
+            && reparented.is_empty()
+            && set.is_empty()
         {
             return None;
         }
@@ -334,7 +367,9 @@ pub fn mine(
         removal: None,
         activation: None,
         scripts: Default::default(),
+        partial: None,
         corrected: step.is_some_and(|s| s.corrected),
+        left: None,
     };
     match step.map(|s| &s.outcome) {
         Some(WorldOutcome::Applied { created, .. }) if status != Status::Dropped => {
