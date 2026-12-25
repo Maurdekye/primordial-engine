@@ -986,3 +986,21 @@ fn only_a_file_s_field_makes_a_manifest() {
     ms[0].f.note_file(junk, None, &store);
     assert_eq!((ms[0].f.wanted(), ms[0].f.stats().bad_files), ((0, 0), 1));
 }
+
+/// (Regions) Whoever gave a place is asked first for what is named there, also for what was wanted already and what they lacked before; and
+/// it isn't charged to them, who only handed it on.
+#[test]
+fn whoever_gave_a_place_is_asked_first_and_not_charged() {
+    let p = Params { max_wanted_per_author: 1, ..Params::default() };
+    let mut ms = machines(4, &p);
+    let bytes: Vec<Vec<u8>> = (0..3).map(|k| blob(3_000, k)).collect();
+    let refs: Vec<BlobRef> = bytes.iter().map(|b| ms[3].store.put(b)).collect();
+    refs.iter().for_each(|r| ms[3].f.know(*r));
+    let store = ms[0].store.clone();
+    // Asked of somebody who lacks it at first.
+    ms[0].f.note(refs[0], None, &store);
+    refs.iter().for_each(|r| ms[0].f.note_given(*r, false, key(4), &store));
+    let asked: Vec<PeerId> = ms[0].f.poll(t(0)).into_iter().map(|(to, _)| to).collect();
+    assert_eq!(asked, [key(4)], "all three of whoever gave them");
+    assert_eq!(ms[0].f.stats().over, 0, "nobody named them, so nobody's share is used up");
+}
