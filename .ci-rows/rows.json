@@ -1,0 +1,61 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3ee4ebe748de5711b7431dfcd774eae355b49c1b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "two_slow_players_with_nobody_ahead"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3ee4ebe748de5711b7431dfcd774eae355b49c1b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whoever_stays_in_their_world_has_what_others_did"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3ee4ebe748de5711b7431dfcd774eae355b49c1b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whoever_stays_in_their_world_keeps_what_they_did"
+   ],
+   "fails": [
+    "whoever_stays_in_their_world_keeps_what_they_did_after_both_parts_ended"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
