@@ -107,9 +107,9 @@ pub fn shown(path: &Path) -> String {
     }
 }
 
-/// Where a resolved `path` stands, given the resolved data folder and allowed folders.
-fn judged(path: &Path, data: &Path, allowed: &[PathBuf]) -> Standing {
-    if path.starts_with(data) {
+/// Where a resolved `path` stands, given the resolved data folders and allowed folders.
+fn judged(path: &Path, data: &[PathBuf], allowed: &[PathBuf]) -> Standing {
+    if data.iter().any(|d| path.starts_with(d)) {
         Standing::Never
     } else if allowed.iter().any(|a| a == path) {
         Standing::Allowed
@@ -195,7 +195,10 @@ impl Folders {
 
     /// Judges resolved paths, the list itself resolved once.
     fn judge(&self) -> impl Fn(&Path) -> Standing {
-        let data = real(&self.data);
+        // A trial build's own folder is a copy of the player's real one, which has the same identity key.
+        let mut data = crate::trial::theirs(&self.data);
+        data.push(self.data.clone());
+        let data: Vec<PathBuf> = data.iter().map(|d| real(d)).collect();
         let allowed: Vec<PathBuf> = self.list().iter().map(|p| real(p)).collect();
         move |path| judged(path, &data, &allowed)
     }
@@ -468,6 +471,25 @@ mod tests {
         f.hide(&mut l);
         let names: Vec<_> = l.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Documents", "other"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A trial build has a copy of the player's data: the folder it came from has the same key, and stays as closed as its own.
+    #[test]
+    fn a_trial_build_never_opens_the_real_data_folder_either() {
+        let (d, _) = pc("trial");
+        let theirs = d.join("data");
+        let own = crate::trial::folder(&theirs);
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("identity.seed"), b"secret").unwrap();
+        let mut f = Folders::load_with(&own, Some(&d.join("Documents")));
+        // The folder that both lie in, as `AppData` would be.
+        f.allowed.push(d.clone());
+        assert_eq!(f.standing(&d.join("other/deep/cat.png")), Standing::Inside);
+        for secret in [&theirs, &own] {
+            assert_eq!(f.standing(secret), Standing::Never, "{}", secret.display());
+            assert!(f.open(&secret.join("identity.seed")).is_err(), "{}", secret.display());
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
