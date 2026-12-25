@@ -1,0 +1,414 @@
+diff --git a/crates/pe-agree/src/codec.rs b/crates/pe-agree/src/codec.rs
+index a2d953936727b59b1f031951184b59ef2fefcc29..34d184debc42fe33b15b93224f693460add05757 100644
+--- a/crates/pe-agree/src/codec.rs
++++ b/crates/pe-agree/src/codec.rs
+@@ -137,6 +137,17 @@ pub struct Named {
+     pub seq: u64,
+ }
+ 
++/// Which part of all that is told anew a message has ([`Wire::Told`]): the `nr`th from 0 on, of `of`. `id` is the same in all of them, and another one each time.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Part {
++    pub id: u32,
++    pub nr: u32,
++    pub of: u32,
++}
++
++/// The most parts of one: with about 64 KB each, more than anybody may send at once.
++pub const MAX_PARTS: u32 = 1 << 12;
++
+ /// Everything pe-agree sends.
+ #[allow(clippy::large_enum_variant)] // decoded one at a time, never stored in bulk
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -193,11 +204,13 @@ pub enum Wire {
+     Statement(Statement),
+     /// (Regions, step 3) What `teller` tells `to` of things that come near them ([`crate::node`]'s `telling`). Unsigned: it is
+     /// taken from its teller, or from whom the receiver asked to pass on what is theirs, and what was told is in the
+-    /// teller's signed statements. `anew`: all of it from that frame on, in place of what was told before.
++    /// teller's signed statements. `anew`: all of it from that frame on, in place of what was told before; `part`: this is
++    /// one part of that, and it counts once all of them are here.
+     Told {
+         teller: MemberKey,
+         to: MemberKey,
+         anew: Option<Frame>,
++        part: Option<Part>,
+         told: Vec<Told>,
+     },
+     /// (Regions, step 3) Ask for states by their hashes ([`pe_seams::told::state_hash`]), at most [`MAX_ASKED`].
+@@ -697,14 +710,18 @@ pub fn encode(m: &Wire) -> Vec<u8> {
+             w.statement(s);
+             w.sig(&s.sig);
+         }
+-        Wire::Told { teller, to, anew, told } => {
++        Wire::Told { teller, to, anew, part, told } => {
+             w.u8(T_TOLD);
+             w.b32(&teller.0);
+             w.b32(&to.0);
+-            w.u8(u8::from(anew.is_some()));
++            let part = part.filter(|_| anew.is_some());
++            w.u8(u8::from(anew.is_some()) + u8::from(part.is_some()));
+             if let Some(f) = anew {
+                 w.u64(f.0);
+             }
++            if let Some(p) = part {
++                [p.id, p.nr, p.of].iter().for_each(|n| w.u32(*n));
++            }
+             w.told(told);
+         }
+         Wire::FetchStates(hashes) => {
+@@ -1039,8 +1056,17 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
+         T_STATEMENT => Wire::Statement(r.statement()?),
+         T_TOLD => {
+             let (teller, to) = (MemberKey(r.b32()?), MemberKey(r.b32()?));
+-            let anew = if r.flag()? { Some(Frame(r.u64()?)) } else { None };
+-            Wire::Told { teller, to, anew, told: r.told()? }
++            let kind = r.u8()?;
++            let anew = match kind {
++                0 => None,
++                1 | 2 => Some(Frame(r.u64()?)),
++                _ => return Err(DecodeError),
++            };
++            let part = if kind == 2 { Some(Part { id: r.u32()?, nr: r.u32()?, of: r.u32()? }) } else { None };
++            if part.is_some_and(|p| p.nr >= p.of || !(2..=MAX_PARTS).contains(&p.of)) {
++                return Err(DecodeError);
++            }
++            Wire::Told { teller, to, anew, part, told: r.told()? }
+         }
+         T_FETCH_STATES => {
+             let n = r.count(MAX_ASKED)?;
+@@ -1227,7 +1253,13 @@ mod tests {
+             let leap = Some(Leap { from: CellKey { level, c: [x, 0, 0] }, cause: Cause::Script });
+             let said = Some(Said { hash: Hash([1; 32]), open: false, large: false });
+             let one = Told { at: Frame(1), what: ObjectId::from_u128(1), said, state: None, leap, apart: false };
+-            encode(&Wire::Told { teller: MemberKey([1; 32]), to: MemberKey([2; 32]), anew: None, told: vec![one] })
++            encode(&Wire::Told {
++                teller: MemberKey([1; 32]),
++                to: MemberKey([2; 32]),
++                anew: None,
++                part: None,
++                told: vec![one],
++            })
+         };
+         assert!(decode(&told(5, -7)).is_ok());
+         for (level, x) in [(5, i128::MAX), (5, i128::MIN), (i32::MAX, 0), (i32::MIN, 0)] {
+@@ -1241,7 +1273,7 @@ mod tests {
+         let one =
+             Told { at: Frame(1), what: ObjectId::from_u128(1), said: None, state: None, leap: None, apart: false };
+         let (a, b) = (MemberKey([1; 32]), MemberKey([2; 32]));
+-        let mut bytes = encode(&Wire::Told { teller: a, to: b, anew: None, told: vec![one] });
++        let mut bytes = encode(&Wire::Told { teller: a, to: b, anew: None, part: None, told: vec![one] });
+         assert_eq!(bytes.pop(), Some(0));
+         for kind in [2, 4, 6, 8, 16, 21, 34, 40, 64] {
+             let bad = [&bytes[..], &[kind], &[0; 40]].concat();
+@@ -1251,7 +1283,7 @@ mod tests {
+             let said = Some(Said { hash: Hash([1; 32]), open: false, large });
+             let state = Some([7; 9][..].into());
+             let one = Told { at: Frame(1), what: ObjectId::from_u128(1), said, state, leap: None, apart: false };
+-            let got = decode(&encode(&Wire::Told { teller: a, to: b, anew: None, told: vec![one] }));
++            let got = decode(&encode(&Wire::Told { teller: a, to: b, anew: None, part: None, told: vec![one] }));
+             assert_eq!(got.is_err(), large, "a state of something that is said to be too large: {large}");
+         }
+     }
+@@ -1331,8 +1363,21 @@ mod tests {
+             Wire::RelayFor { author: MemberKey([4; 32]), on: false },
+             Wire::RelayRefused { author: MemberKey([5; 32]) },
+             Wire::Statement(statement()),
+-            Wire::Told { teller: MemberKey([1; 32]), to: MemberKey([2; 32]), anew: Some(Frame(3)), told: told() },
+-            Wire::Told { teller: MemberKey([1; 32]), to: MemberKey([2; 32]), anew: None, told: Vec::new() },
++            Wire::Told {
++                teller: MemberKey([1; 32]),
++                to: MemberKey([2; 32]),
++                anew: Some(Frame(3)),
++                part: None,
++                told: told(),
++            },
++            Wire::Told {
++                teller: MemberKey([1; 32]),
++                to: MemberKey([2; 32]),
++                anew: Some(Frame(3)),
++                part: Some(Part { id: u32::MAX, nr: 2, of: 3 }),
++                told: told(),
++            },
++            Wire::Told { teller: MemberKey([1; 32]), to: MemberKey([2; 32]), anew: None, part: None, told: Vec::new() },
+             Wire::FetchStates(vec![h(b"3"), h(b"4")]),
+             Wire::Sought(vec![ObjectId::from_u128(5), ObjectId::from_u128(3)]),
+             Wire::Seen(vec![
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index cb811c0c4f1bad838e7ae27b75e678ddfb0bbdc4..e77b165c6d1626970b0a8ef11d64516b98a9c2a5 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -7628,7 +7628,7 @@ impl Agreement for Node {
+             Wire::Heads(h) => self.take_heads(from, h, at),
+             Wire::FrameSig(f) => self.take_frame_sig(from, f, at),
+             Wire::Statement(s) => self.take_statement(from, s, at),
+-            Wire::Told { teller, to, anew, told } => self.take_told(from, (teller, to), anew, told, at),
++            Wire::Told { teller, to, anew, part, told } => self.take_told(from, (teller, to), (anew, part), told, at),
+             Wire::States(all) => self.take_states(from, all, at),
+             Wire::FetchStates(hashes) => self.take_ask(from, hashes, at),
+             Wire::Sought(ids) => self.take_sought(from, ids, at),
+diff --git a/crates/pe-agree/src/node/telling.rs b/crates/pe-agree/src/node/telling.rs
+index cb86ae07644b0144c56b7fd74e97724aebaf63e9..6ccc780577f22840d47e902c1c3fd1253c4b3e56 100644
+--- a/crates/pe-agree/src/node/telling.rs
++++ b/crates/pe-agree/src/node/telling.rs
+@@ -5,6 +5,9 @@
+ //! **Somebody it can't reach directly** hears it through whoever passes this member's messages on to them
+ //! ([`Wire::RelayFor`]): it goes to everybody then, and each hands on what is for somebody they do that for.
+ //!
++//! **What is told anew counts only once all of it is here** ([`Pieces`]). It takes the place of all that was told before, so whatever a part that is still on its way names would be taken back for a moment,
++//! and be put in again: all since then was stepped twice more for each time, without end (case 44, `l44-753c`). And messages may overtake each other.
++//!
+ //! Off without statements ([`super::NodeConfig::state_every`]): they are what shows that nothing told got lost.
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+@@ -15,7 +18,7 @@ use pe_seams::told::{AboutActs, Carries, Heard, MAX_ASKED, MAX_SOUGHT, MAX_STATE
+ use pe_seams::{FaultKind, Frame, Hash, HostTime, Lane, MemberKey, ObjectId, Outgoing, PeerId};
+ 
+ use super::{ChainKey, Fault, Node};
+-use crate::codec::{self, MAX_FETCH, Wire};
++use crate::codec::{self, MAX_FETCH, MAX_PARTS, Part, Wire};
+ 
+ /// About as much goes into one message, in bytes, unless one state is larger by itself.
+ const ABOUT: usize = 64 << 10;
+@@ -35,6 +38,81 @@ pub(super) struct Telling {
+     budget: BTreeMap<MemberKey, (u64, i64)>,
+     /// Messages past the budget, dropped.
+     pub(super) dropped: u64,
++    /// What each teller tells this member anew, as long as parts of it are missing.
++    pieces: BTreeMap<MemberKey, Pieces>,
++    /// The number of what this member told anew last.
++    anew: Option<u32>,
++}
++
++/// Of so many that a teller tells anew at the same time parts are kept, and so many that are done are remembered.
++const AT_ONCE: usize = 4;
++
++#[derive(Default)]
++struct Pieces {
++    /// Those with parts missing, the one that began first in front.
++    open: Vec<Pieced>,
++    /// The numbers of those that went in last: what of them comes a second time is nothing new.
++    done: Vec<u32>,
++}
++
++struct Pieced {
++    id: u32,
++    parts: BTreeMap<u32, Vec<Told>>,
++    /// What they told by itself since the first part came. It may be newer than what all of it says, or not be in it at all.
++    since: Vec<Told>,
++}
++
++impl Pieces {
++    /// One part more. All of it if that was the last one: then those that began before it are out of date.
++    fn take(&mut self, p: Part, told: Vec<Told>) -> Option<Vec<Told>> {
++        if self.done.contains(&p.id) {
++            return None;
++        }
++        let at = self.open.iter().position(|o| o.id == p.id).unwrap_or_else(|| {
++            if self.open.len() == AT_ONCE {
++                self.open.remove(0);
++            }
++            self.open.push(Pieced { id: p.id, parts: BTreeMap::new(), since: Vec::new() });
++            self.open.len() - 1
++        });
++        self.open[at].parts.entry(p.nr).or_insert(told);
++        if self.open[at].parts.len() < p.of as usize {
++            self.stay_small();
++            return None;
++        }
++        let all = self.open.drain(..=at).next_back()?;
++        self.is_done(p.id);
++        let mut out = BTreeMap::new();
++        for t in all.parts.into_values().flatten().chain(all.since) {
++            if !t.apart {
++                out.remove(&(t.at, t.what, true));
++            }
++            out.insert((t.at, t.what, t.apart), t);
++        }
++        Some(out.into_values().collect())
++    }
++
++    /// What they told by itself counts at once, and once more after all of it: that may have been put together before.
++    fn told_since(&mut self, told: &[Told]) {
++        self.open.iter_mut().for_each(|o| o.since.extend(told.iter().cloned()));
++        self.stay_small();
++    }
++
++    /// Nobody makes this member keep more than they may send at once. What is thrown away is told once more as something lost.
++    fn stay_small(&mut self) {
++        let of = |o: &Pieced| o.parts.values().map(|t| weight(t)).sum::<u64>() + weight(&o.since);
++        let mut all: u64 = self.open.iter().map(of).sum();
++        while all > BURST {
++            all -= of(&self.open.remove(0));
++        }
++    }
++
++    fn is_done(&mut self, id: u32) {
++        if self.done.len() == AT_ONCE {
++            self.done.remove(0);
++        }
++        self.done.push(id);
++    }
+ }
+ 
+ impl Telling {
+@@ -95,9 +173,17 @@ impl Node {
+         if parts.is_empty() && anew.is_some() {
+             parts.push(Vec::new());
+         }
+-        // Only the first part replaces what was told before.
+-        for (told, anew) in parts.into_iter().zip(std::iter::once(anew).chain(std::iter::repeat(None))) {
+-            let w = Wire::Told { teller: self.me, to, anew, told };
++        let of = parts.len() as u32;
++        // With more parts than anybody takes only the first one takes the place of what was told before.
++        let id = (anew.is_some() && (2..=MAX_PARTS).contains(&of)).then(|| {
++            // Another one in the next game too.
++            let id = self.telling.anew.map_or(self.now.0 as u32, |last| last.wrapping_add(1));
++            self.telling.anew = Some(id);
++            id
++        });
++        for (nr, told) in (0..).zip(parts) {
++            let part = id.map(|id| Part { id, nr, of });
++            let w = Wire::Told { teller: self.me, to, anew: anew.filter(|_| id.is_some() || nr == 0), part, told };
+             if self.link_silent(&to) {
+                 self.send_all(Lane::Protocol, &w, &[]);
+             } else {
+@@ -153,7 +239,7 @@ impl Node {
+         &mut self,
+         from: PeerId,
+         (teller, to): (MemberKey, MemberKey),
+-        anew: Option<Frame>,
++        (anew, part): (Option<Frame>, Option<Part>),
+         told: Vec<Told>,
+         at: HostTime,
+     ) -> Result<(), Fault> {
+@@ -162,7 +248,7 @@ impl Node {
+             // For somebody who hears its teller only through this member.
+             let passes = from == teller && self.relay_subs.get(&teller).is_some_and(|s| s.contains(&to));
+             if passes && self.telling.may_send(from, weight(&told), at.0) {
+-                let bytes = Bytes::from(codec::encode(&Wire::Told { teller, to, anew, told }));
++                let bytes = Bytes::from(codec::encode(&Wire::Told { teller, to, anew, part, told }));
+                 self.out.push(Outgoing { to, lane: Lane::Protocol, bytes });
+             }
+             return Ok(());
+@@ -170,7 +256,17 @@ impl Node {
+         // From itself, or from whom this member asked to pass its messages on: nobody else speaks for it.
+         let may = from == teller || self.relay_asks.get(&teller).is_some_and(|r| r.peer == from);
+         if may && teller != self.me && self.telling.may_send(from, weight(&told), at.0) {
+-            self.telling.heard.push(Heard::Told { teller, anew, told });
++            let told = match part {
++                Some(_) => Some(told),
++                None => {
++                    self.telling.pieces.entry(teller).or_default().told_since(&told);
++                    Some(told)
++                }
++            };
++            if let Some(told) = told {
++                let anew = anew.filter(|_| part.is_none_or(|p| p.nr == 0));
++                self.telling.heard.push(Heard::Told { teller, anew, told });
++            }
+         }
+         Ok(())
+     }
+diff --git a/crates/pe-agree/src/node_tests/telling.rs b/crates/pe-agree/src/node_tests/telling.rs
+index 42f082f73797e0a34d26cdcbe760e458ef25ff21..7f84f89ea0d765f5fb1355bda2a517f4e5d90c44 100644
+--- a/crates/pe-agree/src/node_tests/telling.rs
++++ b/crates/pe-agree/src/node_tests/telling.rs
+@@ -3,7 +3,7 @@
+ use std::sync::Arc;
+ 
+ use super::*;
+-use crate::codec::{Pair, Wire, encode};
++use crate::codec::{Pair, Part, Wire, encode};
+ use pe_seams::acting::{ActAt, ActPlaces, ActsOf, ActsThere, AskActs};
+ use pe_seams::statement::Lack;
+ use pe_seams::told::{AboutActs, Carries, Heard, MAX_SOUGHT, MAX_STATE, Said, Seen, State, Told, state_hash};
+@@ -66,13 +66,13 @@ fn what_is_told_arrives_and_a_state_that_was_only_named_is_asked_for() {
+     s.run(2_500);
+     assert_eq!(s.nodes[1].take_heard(), [Heard::States(vec![found])]);
+ 
+-    // Four hundred groups of 1 KB, all of what is told from there on: the first piece alone says so.
++    // Four hundred groups of 1 KB, all of what is told from there on: they count together, once all pieces are there.
+     let many: Vec<Told> = (0..400u32).map(|n| Told { at: Frame(n.into()), ..thing(n as u8, 1_000, true) }).collect();
+     s.nodes[0].tell(two, Some(Frame(7)), many.clone());
+     s.nodes[0].tell(two, Some(Frame(9)), vec![]);
+     s.run(3_500);
+     let heard = s.nodes[2].take_heard();
+-    assert!(heard.len() > 5, "{}", heard.len());
++    assert_eq!(heard.len(), 2);
+     let anew: Vec<Frame> =
+         heard.iter().filter_map(|h| if let Heard::Told { anew, .. } = h { *anew } else { None }).collect();
+     assert!(anew.len() == 2 && anew.contains(&Frame(7)) && anew.contains(&Frame(9)), "{anew:?}");
+@@ -82,6 +82,39 @@ fn what_is_told_arrives_and_a_state_that_was_only_named_is_asked_for() {
+     assert_eq!(all, many);
+ }
+ 
++/// What is told anew takes the place of all from that frame on, so it counts only once all parts are there, whatever comes first: else what the later parts name would be taken back, and put in again (case 44,
++/// `l44-753c`: all since then was stepped again for that, without end). What was told by itself meanwhile is newer and stays. No part counts twice. Red with each part counted as it comes, and with what came meanwhile
++/// left out.
++#[test]
++fn what_is_told_anew_counts_once_all_parts_are_there() {
++    let mut s = sim(2, 47);
++    let (zero, one) = (s.keys.key(0), s.keys.key(1));
++    let part = |id, nr, told: &[Told]| {
++        let part = Some(Part { id, nr, of: 3 });
++        encode(&Wire::Told { teller: zero, to: one, anew: Some(Frame(101)), part, told: told.to_vec() })
++    };
++    let word = |n: u8, state: u8| Told { at: Frame(100 + u64::from(n)), ..thing(state, 10, false) };
++    let word = |n: u8, state: u8| Told { what: ObjectId::from_u128(n.into()), ..word(n, state) };
++    let come = |s: &mut Sim, bytes: &[u8]| {
++        let at = HostTime(s.now);
++        assert_eq!(s.nodes[1].receive(zero, Lane::Protocol, bytes, at), Ok(()));
++        told(s, 1)
++    };
++    // One of an earlier time never gets whole.
++    assert_eq!(come(&mut s, &part(8, 1, &[word(4, 40)])), []);
++    assert_eq!(come(&mut s, &part(9, 2, &[word(5, 50)])), []);
++    let new = [word(2, 21), word(6, 60)];
++    let by_itself = Wire::Told { teller: zero, to: one, anew: None, part: None, told: new.to_vec() };
++    assert_eq!(come(&mut s, &encode(&by_itself)), [(0, None, new.to_vec())], "that counts at once");
++    assert_eq!(come(&mut s, &part(9, 0, &[word(1, 10), word(2, 20)])), []);
++    assert_eq!(come(&mut s, &part(9, 0, &[word(1, 10), word(2, 20)])), [], "a second time");
++    let all = vec![word(1, 10), word(2, 21), word(3, 30), word(5, 50), word(6, 60)];
++    assert_eq!(come(&mut s, &part(9, 1, &[word(3, 30)])), [(0, Some(Frame(101)), all)]);
++    for (id, nr) in [(9, 1), (9, 2), (8, 0), (8, 2)] {
++        assert_eq!(come(&mut s, &part(id, nr, &[word(7, 70)])), [], "{id} {nr}");
++    }
++}
++
+ /// A question where things are goes to one member and comes back with their name, in pieces if it is long. Whoever can't be
+ /// reached isn't among those to ask.
+ #[test]
+@@ -131,7 +164,8 @@ fn a_third_one_passes_on_what_is_told_over_a_dead_link() {
+     assert!(told(&mut s, 2).is_empty(), "it only passed it on");
+     // The third says something in the name of somebody whose link is fine.
+     let at = HostTime(s.now);
+-    let false_one = encode(&Wire::Told { teller: one, to: two, anew: None, told: vec![thing(5, 10, true)] });
++    let false_one =
++        encode(&Wire::Told { teller: one, to: two, anew: None, part: None, told: vec![thing(5, 10, true)] });
+     assert_eq!(s.nodes[2].receive(zero, Lane::Protocol, &false_one, at), Ok(()));
+     assert!(told(&mut s, 2).is_empty());
+ }
+@@ -143,7 +177,7 @@ fn telling_is_a_fault_where_nobody_has_a_part() {
+     s.run(1_000);
+     let (zero, one, at) = (s.keys.key(0), s.keys.key(1), HostTime(s.now));
+     let all = [
+-        Wire::Told { teller: zero, to: one, anew: None, told: vec![thing(1, 10, true)] },
++        Wire::Told { teller: zero, to: one, anew: None, part: None, told: vec![thing(1, 10, true)] },
+         Wire::States(vec![]),
+         Wire::FetchStates(vec![]),
+         Wire::Sought(vec![]),
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index 3951a9a09c9465151de67877a88df6950ea46896..a67c69d9f3208da99c67154512629af5b845b980 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -1413,7 +1413,9 @@ each part).
+   without statements, since they are what shows that nothing told got lost:
+   - `Wire::Told` (kind 28): the teller, whom it is for, and for each frame and group the hash of its state, whether it is a guess,
+     and perhaps the state itself (at most 1.5 MiB; a larger one is only named). Or that something told before isn't so. With
+-    `anew` it is all they tell from that frame on, in place of what they told before. About 64 KB a message.
++    `anew` it is all they tell from that frame on, in place of what they told before. About 64 KB a message. If that takes several, each says
++    which part it is (`Part`), and they count together once all are there: messages may overtake each other, and what a missing part names would
++    be taken back and put in again, for which all since then is stepped twice (case 44, `l44-753c`: without end). What was told by itself meanwhile stays.
+   - `Wire::FetchStates` (kind 30) asks for states by their hashes, at most 64, and `Wire::States` (kind 29) is the answer.
+   - **Unsigned:** it is taken from its teller, or from whom the receiver asked to pass on what is theirs (`RelayFor`). A teller who
+     can't reach somebody sends it to everybody, and whoever passes their messages on hands it over. What was told is in both
