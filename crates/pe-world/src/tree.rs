@@ -22,8 +22,10 @@ use crate::components::ids;
 use crate::putback::Read;
 use crate::world::World;
 
-mod cells;
+pub(crate) mod cells;
+pub(crate) mod stated;
 pub(crate) use cells::WITH_OBJECT;
+const _: () = assert!(table::TOMBSTONES == pe_seams::placed::GONE);
 
 /// The largest record an edit may leave (6.6, R_max; @coordinator-opus): an object's record or a
 /// table's, in bytes. pe-diverge refuses a claimed record longer than this, since a record pulled in pieces can only
@@ -69,7 +71,32 @@ pub mod table {
     pub const ROLES: u8 = 12;
     /// How much guests have made (7.8a).
     pub const GUESTS: u8 = 13;
-    pub const COUNT: usize = 14;
+    /// Whose things went, and up to which step (7.8b).
+    pub const CLEARED: u8 = 14;
+    /// Who is in range of what, and what is known of the end of whoever is gone (3.5b).
+    pub const PRESENCE: u8 = 15;
+    /// The cells that began without their real state (3.5b).
+    pub const STARTED: u8 = 16;
+    /// What happened to each object that an action has named (agreement.md 3b).
+    pub const HAPPENED: u8 = 17;
+    /// Numbers that no table has yet.
+    pub const UNUSED: [u8; 0] = [];
+    /// What each object looked for and nobody had (3.5c).
+    pub const SOUGHT: u8 = 18;
+    /// The newest arrival of each member (8.2a).
+    pub const ARRIVED: u8 = 19;
+    /// Since which step each group has stood still ([`crate::still`]).
+    pub const STOPS: u8 = 20;
+    /// What admins said of joining histories (3.5d).
+    pub const AGREED: u8 = 21;
+    /// What was called back from wherever it was, and at which step (7.8c).
+    pub const CALLED: u8 = 22;
+    /// What was deleted while more might hang on it than anybody could tell, and at which step (7.5a).
+    pub const FREED: u8 = 23;
+    pub const COUNT: usize = 24;
+    /// The tables that count in every root. A later one counts from the first row in it or in one after it, so a world without
+    /// any has the root it always had.
+    pub const ALWAYS: usize = 15;
 }
 
 /// One table: its entries as (key bytes, value bytes), in key order.
@@ -118,6 +145,26 @@ pub const TABLE_SIDES: [TableSide; table::COUNT] = [
     // ROLES: a player, or the roles and the matrix.
     TableSide::NoObject,
     // GUESTS: a maker, or a cube. Whatever takes over objects settles it (`World::settle_guests`).
+    TableSide::NoObject,
+    // CLEARED: a maker.
+    TableSide::NoObject,
+    // PRESENCE: nothing (the setting), a member, or two (who is gone, and who says so).
+    TableSide::NoObject,
+    // STARTED: when it was signed.
+    TableSide::NoObject,
+    // HAPPENED: the object.
+    TableSide::Object(key_object),
+    // SOUGHT: who looks ‖ for what.
+    TableSide::Object(key_object),
+    // ARRIVED: a member. The body is in the value.
+    TableSide::NoObject,
+    // STOPS: the group's least member.
+    TableSide::Object(key_object),
+    // AGREED: whose history, or a cell.
+    TableSide::NoObject,
+    // CALLED: an object, wherever it is by now. The row is no part of it: it says so everywhere.
+    TableSide::NoObject,
+    // FREED: one that is gone, as above.
     TableSide::NoObject,
 ];
 
@@ -213,6 +260,9 @@ pub(crate) struct CutBase {
 #[derive(Clone, Debug)]
 struct KeptTables {
     claims: Arc<BTreeMap<ObjectId, crate::world::Claim>>,
+    happened: crate::happened::Traces,
+    stops: crate::still::Stops,
+    sought: crate::sought::Sought,
     tombstones: Arc<crate::stones::Stones>,
     inputs: Arc<crate::input::InputTables>,
     per_player: Arc<crate::per_player::Tables>,
@@ -225,6 +275,9 @@ impl KeptTables {
     fn of(w: &World) -> KeptTables {
         KeptTables {
             claims: w.claims.clone(),
+            happened: w.happened.clone(),
+            stops: w.stops.clone(),
+            sought: w.sought.clone(),
             tombstones: w.tombstones.clone(),
             inputs: w.inputs.clone(),
             per_player: w.per_player.clone(),
@@ -236,6 +289,9 @@ impl KeptTables {
     fn view(&self) -> ObjectTables<'_> {
         ObjectTables {
             claims: &self.claims,
+            happened: &self.happened,
+            stops: &self.stops,
+            sought: &self.sought,
             tombstones: &self.tombstones,
             inputs: &self.inputs,
             per_player: &self.per_player,
@@ -277,6 +333,9 @@ impl Bodies {
 #[derive(Clone, Copy)]
 struct ObjectTables<'a> {
     claims: &'a Arc<BTreeMap<ObjectId, crate::world::Claim>>,
+    happened: &'a crate::happened::Traces,
+    stops: &'a crate::still::Stops,
+    sought: &'a crate::sought::Sought,
     tombstones: &'a Arc<crate::stones::Stones>,
     inputs: &'a Arc<crate::input::InputTables>,
     per_player: &'a Arc<crate::per_player::Tables>,
@@ -298,6 +357,12 @@ fn differing<K: Ord + Copy, V: PartialEq>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>
 }
 
 impl ObjectTables<'_> {
+    /// `id`'s row of the tombstones table: its tombstone, or the trace that is left of it.
+    fn stone_row(&self, id: ObjectId) -> Option<(Vec<u8>, Vec<u8>)> {
+        let stone = self.tombstones.get(&id).map(|s| stone_entry(id, s, self.registry));
+        stone.or_else(|| self.tombstones.trace(&id).map(|t| (id_be(id).to_vec(), went_bytes(t))))
+    }
+
     /// The rows of table `t` that name `id` by their key, in key order.
     fn rows_of(&self, t: u8, id: ObjectId) -> Entries {
         let mut e: Entries = Vec::new();
@@ -307,7 +372,7 @@ impl ObjectTables<'_> {
                 let of = self.inputs.cooldowns.iter().filter(|((_, o), _)| *o == id);
                 e.extend(of.map(|((m, o), u)| cooldown_entry(m, *o, *u)));
             }
-            table::TOMBSTONES => e.extend(self.tombstones.get(&id).map(|s| stone_entry(id, s, self.registry))),
+            table::TOMBSTONES => e.extend(self.stone_row(id)),
             table::HAND_PACKS => {
                 let i = self.inputs;
                 e.extend(i.packs.get(&id).map(|p| pack_entry(id, p)));
@@ -318,6 +383,9 @@ impl ObjectTables<'_> {
             }
             table::FIELD_MODES => e = self.per_player.mode_entries_of(id),
             table::FEED => e = self.per_player.feed_entries_of(id),
+            table::HAPPENED => e.extend(self.happened.get(&id).map(|t| trace_entry(id, t))),
+            table::STOPS => e.extend(self.stops.get(&id).map(|s| stop_entry(id, s))),
+            table::SOUGHT => e.extend(self.sought.get(&id).into_iter().flat_map(|r| sought_entries(id, r))),
             STATICS | GROUPS => e.extend(self.bodies.entry(t, id)),
             _ => {}
         }
@@ -345,7 +413,7 @@ impl ObjectTables<'_> {
                 .collect(),
             table::TOMBSTONES => {
                 let mut out = Vec::new();
-                before.tombstones.diff(self.tombstones, |id, _, _| out.push(id));
+                before.tombstones.differ(self.tombstones, |id| out.push(id));
                 if !Arc::ptr_eq(self.registry, before.registry) {
                     // Their rows are written through it: those of a component it has otherwise may read otherwise.
                     out.extend(self.tombstones.with_any(&self.registry.differ(before.registry)));
@@ -354,6 +422,21 @@ impl ObjectTables<'_> {
             }
             table::FIELD_MODES => self.per_player.modes_changed_since(before.per_player),
             table::FEED => self.per_player.feed.changed_since(&before.per_player.feed),
+            table::HAPPENED => {
+                let mut out = Vec::new();
+                before.happened.diff(self.happened, |id, _, _| out.push(id));
+                out
+            }
+            table::STOPS => {
+                let mut out = Vec::new();
+                before.stops.diff(self.stops, |id, _, _| out.push(id));
+                out
+            }
+            table::SOUGHT => {
+                let mut out = Vec::new();
+                before.sought.diff(self.sought, |id, _, _| out.push(id));
+                out
+            }
             STATICS | GROUPS => {
                 let mut out = BTreeSet::new();
                 Trie::diff(before.bodies.of(t), self.bodies.of(t), &mut out);
@@ -392,12 +475,21 @@ impl ObjectTables<'_> {
                 let moves = next(&i.moves, after, most).chain(next(&i.grounds, after, most));
                 first(packs.chain(moves).chain(next(&i.fingers, after, most)).collect())
             }
-            table::TOMBSTONES => {
-                let from = after.map_or_else(|| self.tombstones.iter(), |id| self.tombstones.iter_after(id));
-                from.map(|(&id, _)| id).take(most).collect()
-            }
+            table::TOMBSTONES => self.tombstones.ids_after(after).take(most).collect(),
             table::FIELD_MODES => self.per_player.mode_leaves_after(after).take(most).collect(),
             table::FEED => self.per_player.feed_objects_after(after).take(most).collect(),
+            table::HAPPENED => {
+                let from = after.map_or_else(|| self.happened.iter(), |id| self.happened.iter_after(id));
+                from.map(|(&id, _)| id).take(most).collect()
+            }
+            table::STOPS => {
+                let from = after.map_or_else(|| self.stops.iter(), |id| self.stops.iter_after(id));
+                from.map(|(&id, _)| id).take(most).collect()
+            }
+            table::SOUGHT => {
+                let from = after.map_or_else(|| self.sought.iter(), |id| self.sought.iter_after(id));
+                from.map(|(&id, _)| id).take(most).collect()
+            }
             STATICS | GROUPS => Trie::ids_after(self.bodies.of(t), after, most),
             _ => Vec::new(),
         }
@@ -431,7 +523,7 @@ impl ObjectTables<'_> {
         let mut e: Entries = match t {
             table::CLAIMS => self.claims.iter().map(|(o, c)| claim_entry(*o, c)).collect(),
             table::COOLDOWNS => self.inputs.cooldowns.iter().map(|((m, o), u)| cooldown_entry(m, *o, *u)).collect(),
-            table::TOMBSTONES => self.tombstones.iter().map(|(id, s)| stone_entry(*id, s, self.registry)).collect(),
+            table::TOMBSTONES => self.tombstones.ids_after(None).filter_map(|id| self.stone_row(id)).collect(),
             table::HAND_PACKS => {
                 // Player bodies' packs (8.2) have 17-byte keys: none in a world without bodies, so its table is the one
                 // it always had.
@@ -447,6 +539,9 @@ impl ObjectTables<'_> {
                 self.per_player.mode_entries().into_iter().filter(|(k, _)| mode_object(k).is_some()).collect()
             }
             table::FEED => self.per_player.feed_entries(),
+            table::HAPPENED => self.happened.iter().map(|(id, t)| trace_entry(*id, t)).collect(),
+            table::STOPS => self.stops.iter().map(|(id, s)| stop_entry(*id, s)).collect(),
+            table::SOUGHT => self.sought.iter().flat_map(|(id, r)| sought_entries(*id, r)).collect(),
             STATICS | GROUPS => {
                 let ids = Trie::ids_after(self.bodies.of(t), None, usize::MAX);
                 ids.into_iter().filter_map(|id| self.bodies.entry(t, id)).collect()
@@ -479,11 +574,38 @@ fn cooldown_entry(m: &MemberKey, o: ObjectId, until: Frame) -> (Vec<u8>, Vec<u8>
     (k, until.0.to_le_bytes().to_vec())
 }
 
-/// Keep [`stone_len`] in step with this encoding (6.6, R_max).
-fn stone_entry(id: ObjectId, t: &crate::world::Tombstone, reg: &pe_sim::Registry) -> (Vec<u8>, Vec<u8>) {
+/// A cell's bytes: its level, and its place on each axis.
+fn cell_bytes(out: &mut Vec<u8>, c: &pe_core::coords::CellKey) {
+    out.extend_from_slice(&c.level.to_le_bytes());
+    c.c.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+}
+
+const CELL_LEN: usize = 4 + 3 * 16;
+
+/// All of a trace's value, and the start of a tombstone's, which goes on after it.
+fn went_bytes(t: &crate::stones::Trace) -> Vec<u8> {
     let mut v = t.by.0.0.to_vec();
     v.extend_from_slice(&t.frame.0.to_le_bytes());
-    v.extend_from_slice(&t.expires.0.to_le_bytes());
+    v.extend_from_slice(&t.ends.0.to_le_bytes());
+    v.push(u8::from(t.cell.is_some()));
+    t.cell.iter().for_each(|c| cell_bytes(&mut v, c));
+    v
+}
+
+/// The length of a trace's entry in the table's record, as [`stone_len`].
+pub(crate) fn trace_len(t: &crate::stones::Trace) -> usize {
+    8 + 16 + 8 + went_len(t.cell.as_ref())
+}
+
+fn went_len(cell: Option<&pe_core::coords::CellKey>) -> usize {
+    32 + 8 + 8 + 1 + if cell.is_some() { CELL_LEN } else { 0 }
+}
+
+/// Keep [`stone_len`] in step with this encoding (6.6, R_max).
+fn stone_entry(id: ObjectId, t: &crate::world::Tombstone, reg: &pe_sim::Registry) -> (Vec<u8>, Vec<u8>) {
+    let mut v = went_bytes(&crate::stones::Trace { by: t.by, frame: t.frame, ends: t.expires, cell: t.cell });
+    v.extend_from_slice(&(t.elsewhere.len() as u32).to_le_bytes());
+    t.elsewhere.iter().for_each(|c| cell_bytes(&mut v, c));
     match t.parent {
         None => v.push(0),
         Some(p) => {
@@ -491,7 +613,13 @@ fn stone_entry(id: ObjectId, t: &crate::world::Tombstone, reg: &pe_sim::Registry
             v.extend_from_slice(&p.to_u128().to_le_bytes());
         }
     }
-    v.extend_from_slice(&t.place.to_le_bytes());
+    match t.owner {
+        None => v.push(0),
+        Some(o) => {
+            v.push(1);
+            v.extend_from_slice(&o.0);
+        }
+    }
     world_pose_bytes(&mut v, &t.world);
     node_bytes(&mut v, &t.node);
     let mut rows: Vec<_> = t.rows.iter().collect();
@@ -586,6 +714,21 @@ fn lp(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
+/// The row of [`table::HAPPENED`] of `id`: its running hash.
+fn trace_entry(id: ObjectId, t: &crate::happened::Trace) -> (Vec<u8>, Vec<u8>) {
+    (id_be(id).to_vec(), t.0.0.to_vec())
+}
+
+/// The row of [`table::STOPS`] of `id`: the step.
+fn stop_entry(id: ObjectId, s: &crate::still::Since) -> (Vec<u8>, Vec<u8>) {
+    (id_be(id).to_vec(), s.0.to_le_bytes().to_vec())
+}
+
+/// The rows of [`table::SOUGHT`] of `id`: `it ‖ what it looked for`, and the frame since which that isn't found, u64.
+fn sought_entries(id: ObjectId, r: &BTreeMap<ObjectId, Frame>) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + '_ {
+    r.iter().map(move |(what, since)| ([id_be(id), id_be(*what)].concat(), since.0.to_le_bytes().to_vec()))
+}
+
 fn id_be(id: ObjectId) -> [u8; 16] {
     id.to_u128().to_be_bytes()
 }
@@ -664,12 +807,17 @@ pub(crate) fn desc_bytes(d: &ComponentDesc) -> Vec<u8> {
         b.extend_from_slice(&f.count.to_le_bytes());
         lp(&mut b, f.note().as_bytes());
     }
+    // Only a description with a default says one, so every other one's bytes and hash are what they were.
+    b.extend_from_slice(d.default_row().unwrap_or(&[]));
     b
 }
 
-/// The schema hash of a component description (6.6): `H("pe.schema" ‖ description bytes)`.
+/// The schema hash of a component description (6.6), made once for each: `H("pe.schema" ‖ description bytes)`.
 pub fn schema_hash(d: &ComponentDesc) -> Hash {
-    Hash::of("pe.schema", &desc_bytes(d))
+    let make = || Hash::of("pe.schema", &desc_bytes(d)).0;
+    let hash = d.hash_once(make);
+    debug_assert_eq!(hash, make(), "a description says what it said when it was hashed: {}", d.name());
+    Hash(hash)
 }
 
 /// A row's canonical bytes (6.3): the stored bytes, each `Pos` field replaced by its canonical encoding (4.5).
@@ -706,7 +854,7 @@ fn canonical_len(d: &ComponentDesc, row: &[u8]) -> usize {
 }
 
 /// The bytes of [`node_bytes`]: five links, creator, two entries, four `u32`s.
-const NODE_LEN: usize = 5 * 16 + 3 * 32 + 4 * 4;
+const NODE_LEN: usize = 2 * 16 + 2 * 32 + 3 * 4;
 /// The bytes of [`version_bytes`].
 const VERSION_LEN: usize = 52;
 
@@ -738,11 +886,18 @@ pub fn tombstones_record_len(w: &World) -> usize {
     8 + w.tombstones.entries_len(w.store.registry())
 }
 
+/// The same with those of one cell alone, or of none.
+pub(crate) fn tombstones_record_len_in(w: &World, cell: Option<&pe_core::coords::CellKey>) -> usize {
+    8 + w.tombstones.entries_len_in(w.store.registry(), cell)
+}
+
 /// The length of one tombstone's entry in the table's record, its key and both lengths among it.
 pub(crate) fn stone_len(reg: &pe_sim::Registry, t: &crate::world::Tombstone) -> usize {
     let mut pose = Vec::new();
     world_pose_bytes(&mut pose, &t.world);
-    let mut v = 32 + 8 + 8 + if t.parent.is_some() { 17 } else { 1 } + 4 + pose.len() + NODE_LEN + 4;
+    let mut v = went_len(t.cell.as_ref()) + 4 + t.elsewhere.len() * CELL_LEN;
+    v += if t.parent.is_some() { 17 } else { 1 } + pose.len() + NODE_LEN + 4;
+    v += if t.owner.is_some() { 33 } else { 1 };
     for (c, bytes, _) in &t.rows {
         v += 16 + VERSION_LEN + 8 + reg.get(*c).map_or(bytes.len(), |d| canonical_len(d, bytes));
     }
@@ -750,16 +905,14 @@ pub(crate) fn stone_len(reg: &pe_sim::Registry, t: &crate::world::Tombstone) -> 
     8 + 16 + 8 + v
 }
 
-/// A `Node` record's bytes (6.6); keep [`NODE_LEN`] in step: the five links, creator, the two version entries, the two ops, `born_on`, then 4
-/// zero bytes.
+/// A `Node` record's bytes (6.6); keep [`NODE_LEN`] in step: the parent, the place, the creator, the version's entry and op,
+/// when it was made, and `apart`. Nothing in it says what the object's siblings or children are.
 fn node_bytes(out: &mut Vec<u8>, n: &pe_sim::Node) {
-    for l in [n.parent, n.first_child, n.last_child, n.prev_sibling, n.next_sibling] {
-        out.extend_from_slice(&l.to_u128().to_le_bytes());
-    }
+    out.extend_from_slice(&n.parent.to_u128().to_le_bytes());
+    out.extend_from_slice(&n.place.to_u128().to_le_bytes());
     out.extend_from_slice(&n.creator.0);
     out.extend_from_slice(&n.version_entry);
-    out.extend_from_slice(&n.structural_entry);
-    for v in [n.version_op, n.structural_op, n.born_on, 0] {
+    for v in [n.version_op, n.made, n.apart] {
         out.extend_from_slice(&v.to_le_bytes());
     }
 }
@@ -905,6 +1058,9 @@ impl World {
     fn object_tables(&self) -> ObjectTables<'_> {
         ObjectTables {
             claims: &self.claims,
+            happened: &self.happened,
+            stops: &self.stops,
+            sought: &self.sought,
             tombstones: &self.tombstones,
             inputs: &self.inputs,
             per_player: &self.per_player,
@@ -1025,6 +1181,27 @@ impl World {
         &self.agree_settings
     }
 
+    /// Whether table `index` has no entries. It doesn't go over those tables that have a row for each of many objects, whom nobody
+    /// may have touched for long.
+    fn table_is_empty(&self, index: u8) -> bool {
+        match index {
+            table::HAPPENED | table::STOPS => self.object_tables().leaves_after(index, None, 1).is_empty(),
+            table::CALLED => self.called.is_empty(),
+            table::FREED => self.freed.is_empty(),
+            _ => self.table_entries(index).is_empty(),
+        }
+    }
+
+    /// The hash of one of the two tables that may be long though nothing changes in them ([`crate::dated`]): made once. `None` for any other.
+    fn dated_hash(&self, index: u8) -> Option<Hash> {
+        let make = || flat_hash("pe.table", index, &table_record(&self.table_entries(index)));
+        match index {
+            table::CALLED => Some(self.called.hash_by(make)),
+            table::FREED => Some(self.freed.hash_by(make)),
+            _ => None,
+        }
+    }
+
     /// The entries of world table `index` (6.6), in key order. An unknown index has none.
     pub fn table_entries(&self, index: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut e: Entries = Vec::new();
@@ -1058,7 +1235,14 @@ impl World {
                 }
             }
             table::ROLES => e = self.gov.rows(),
-            table::CLAIMS | table::COOLDOWNS | table::TOMBSTONES | table::HAND_PACKS | table::FEED => {
+            table::CLAIMS
+            | table::COOLDOWNS
+            | table::TOMBSTONES
+            | table::HAND_PACKS
+            | table::FEED
+            | table::HAPPENED
+            | table::SOUGHT
+            | table::STOPS => {
                 e = self.object_tables().rows(index);
             }
             table::PUSH_WINDOWS => {
@@ -1076,6 +1260,13 @@ impl World {
             table::FIELD_MODES => e = self.per_player.mode_entries(),
             table::CYCLE_PINS => e = crate::cycle_pins::entries(&self.cycle_pins),
             table::GUESTS => e = self.guests.entries(),
+            table::CLEARED => e = crate::cleared::entries(&self.cleared),
+            table::ARRIVED => e = crate::arrive::entries(&self.arrivals),
+            table::AGREED => e = crate::agreed::entries(&self.agreed),
+            table::CALLED => e = crate::called::entries(&self.called),
+            table::FREED => e = crate::freed::entries(&self.freed),
+            table::PRESENCE => e = self.present.entries(),
+            table::STARTED => e = self.present.started_entries(),
             _ => {}
         }
         e.sort();
@@ -1103,7 +1294,9 @@ impl World {
     /// same.
     #[doc(hidden)]
     pub fn go_by_cell(&mut self, on: bool) {
-        self.by_cell = on;
+        if std::mem::replace(&mut self.by_cell, on) != on {
+            self.settle_apart_anew();
+        }
     }
 
     /// Whether it does ([`Self::go_by_cell`]).
@@ -1116,6 +1309,53 @@ impl World {
     #[doc(hidden)]
     pub fn root_by_cell(&self) -> Option<Hash> {
         tries_of(self).cells.map(|c| c.root())
+    }
+
+    /// The things in these cells, and with `true` in every smaller one in them.
+    pub(crate) fn in_cells(&self, cells: &[(pe_core::coords::CellKey, bool)]) -> BTreeSet<ObjectId> {
+        self.cubes().things_in(cells)
+    }
+
+    /// The cells that hold anything and for which `holds`, each with what it holds, hashed, in order. It costs the cubes that
+    /// `meets` lets through ([`pe_seams::Cubes::each_in`]).
+    pub(crate) fn cells_that_hold(
+        &self,
+        meets: &dyn Fn(&pe_core::coords::CellKey) -> bool,
+        holds: &dyn Fn(&pe_core::coords::CellKey) -> bool,
+    ) -> Vec<(pe_core::coords::CellKey, Hash)> {
+        self.cubes().that_hold(meets, holds)
+    }
+
+    /// What lies in each of `cells`, hashed; zeros where nothing does. It costs these cells and what they lie in, whatever else there is.
+    pub fn hash_of_each(&self, cells: &BTreeSet<pe_core::coords::CellKey>) -> BTreeMap<pe_core::coords::CellKey, Hash> {
+        use pe_core::coords::{CellKey, MAX_LEVEL};
+        let mut around = BTreeSet::new();
+        for c in cells {
+            let mut c = *c;
+            while around.insert(c) && c.level < MAX_LEVEL {
+                c = CellKey { level: c.level + 1, c: c.c.map(|v| v >> 1) };
+            }
+        }
+        let found = self.cells_that_hold(&|c| c.level > MAX_LEVEL || around.contains(c), &|c| cells.contains(c));
+        let mut out: BTreeMap<CellKey, Hash> = cells.iter().map(|c| (*c, Hash::ZERO)).collect();
+        out.extend(found);
+        out
+    }
+
+    /// The cells there are now, for whoever asks many things of them.
+    pub(crate) fn cubes(&self) -> Filled {
+        Filled(tries_of(self).cells)
+    }
+
+    /// The objects that went in these cells, and with `true` in every smaller one in them, as far as their marks last.
+    pub(crate) fn gone_from(&self, cells: &[(pe_core::coords::CellKey, bool)]) -> BTreeSet<ObjectId> {
+        let tries = tries_of(self);
+        tries.cells.iter().flat_map(|c| cells.iter().flat_map(|(cell, within)| c.gone_of(cell, *within))).collect()
+    }
+
+    /// The objects that went from no place, as far as their marks last.
+    pub(crate) fn gone_from_nowhere(&self) -> Vec<ObjectId> {
+        tries_of(self).cells.map(|c| c.gone_from_nowhere()).unwrap_or_default()
     }
 
     /// [`Self::root_hash`] with every leaf and node of every trie made anew: the same root, for a check on the kept ones.
@@ -1152,6 +1392,12 @@ impl World {
         let after = |at| self.store.rows_after(BodyState::ID, at).map(|(id, _)| id).take(ROUND).collect();
         found.go(rows, after, |id| held(id).is_some());
         !self.last_tree.checked(|r| r.bodies = round.bodies, found)
+    }
+
+    /// The places in the last tree by cell, with the frame of its state.
+    pub(crate) fn places_of_tree(&self) -> Option<(Frame, crate::places::Places)> {
+        let last = self.last_tree.get().last?;
+        Some((last.store.frame(), last.tries.cells.as_ref()?.places().clone()))
     }
 
     /// Whether rows and tries may be taken from an earlier state's: no check has found a wrong one.
@@ -1348,11 +1594,106 @@ impl LastTree {
     }
 }
 
+/// The cells of a world that hold anything ([`World::cubes`]). Each question to the world itself first looks for what changed since
+/// the last one, and checks a few entries of the kept trees.
+#[derive(Clone)]
+pub(crate) struct Filled(Option<cells::Cells>);
+
+impl Filled {
+    fn cubes(&self) -> Option<&Arc<pe_seams::Cubes<cells::Within>>> {
+        self.0.as_ref()?.cells.as_ref()
+    }
+
+    /// As [`World::cells_that_hold`].
+    pub(crate) fn that_hold(
+        &self,
+        meets: &dyn Fn(&pe_core::coords::CellKey) -> bool,
+        holds: &dyn Fn(&pe_core::coords::CellKey) -> bool,
+    ) -> Vec<(pe_core::coords::CellKey, Hash)> {
+        let mut found = Vec::new();
+        pe_seams::Cubes::each_in(self.cubes(), meets, holds, &mut found);
+        let mut out: Vec<_> = found.into_iter().map(|(cell, w)| (cell, w.hash)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Of the cells that [`Self::that_hold`] would name, those with the mark of something that went from them.
+    pub(crate) fn with_gone(
+        &self,
+        meets: &dyn Fn(&pe_core::coords::CellKey) -> bool,
+        holds: &dyn Fn(&pe_core::coords::CellKey) -> bool,
+    ) -> Vec<pe_core::coords::CellKey> {
+        let mut found = Vec::new();
+        pe_seams::Cubes::each_in(self.cubes(), meets, holds, &mut found);
+        found.into_iter().filter(|(_, w)| w.has_gone()).map(|(cell, _)| cell).collect()
+    }
+
+    /// How many cells in `cube`, or itself, hold anything, counted up to `most`.
+    pub(crate) fn count_in(&self, cube: &pe_core::coords::CellKey, most: usize) -> usize {
+        pe_seams::Cubes::cells_in(self.cubes(), cube, most).len()
+    }
+
+    /// Whether nothing lies in `cell` on any smaller level.
+    pub(crate) fn nothing_smaller(&self, cell: &pe_core::coords::CellKey) -> bool {
+        pe_seams::Cubes::nothing_smaller(self.cubes(), cell)
+    }
+
+    /// As [`World::in_cells`].
+    pub(crate) fn things_in(&self, cells: &[(pe_core::coords::CellKey, bool)]) -> BTreeSet<ObjectId> {
+        self.0.iter().flat_map(|c| cells.iter().flat_map(|(cell, within)| c.things_of(cell, *within))).collect()
+    }
+
+    /// What lies in this very cell, and what went from it.
+    pub(crate) fn named_in(&self, cell: &pe_core::coords::CellKey) -> BTreeSet<ObjectId> {
+        let of = |c: &cells::Cells| c.things_of(cell, false).into_iter().chain(c.gone_of(cell, false)).collect();
+        self.0.as_ref().map(of).unwrap_or_default()
+    }
+
+    /// What `cell` holds, hashed (6.2a); `None` if there is nothing in it.
+    pub(crate) fn hash_of(&self, cell: &pe_core::coords::CellKey) -> Option<Hash> {
+        self.0.as_ref()?.hash_of(cell)
+    }
+
+    /// Whether anything lies in this very cell, not only marks of what went.
+    pub(crate) fn holds_things(&self, cell: &pe_core::coords::CellKey) -> bool {
+        self.0.as_ref().is_some_and(|c| c.holds_things(cell))
+    }
+
+    /// As [`World::gone_in`].
+    pub(crate) fn gone_in(&self, cells: &[(pe_core::coords::CellKey, bool)]) -> BTreeSet<ObjectId> {
+        self.0.iter().flat_map(|c| cells.iter().flat_map(|(cell, within)| c.gone_of(cell, *within))).collect()
+    }
+
+    /// Whether this very cell has the mark of something that went from it.
+    pub(crate) fn has_gone(&self, cell: &pe_core::coords::CellKey) -> bool {
+        self.0.as_ref().is_some_and(|c| c.has_gone(cell))
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread has brought the tries of any world up to date. For tests.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn taken() -> u64 {
+    TAKEN.with(std::cell::Cell::get)
+}
+
 /// A world's canonical tries (6.2, 6.6), from the last ones built ([`LastTree`]): only objects and rows written since are
 /// looked at.
 fn tries_of(world: &World) -> Tries {
+    #[cfg(any(test, feature = "test-util"))]
+    TAKEN.with(|n| n.set(n.get() + 1));
     let Kept { last, mut round, off, .. } = world.last_tree.get();
-    let last = last.filter(|l| l.tries.cells.is_some() == world.by_cell);
+    // Nor from tries whose hashes say something else of a component than this world does.
+    let described = |l: &KeptTrie| {
+        let (had, has) = (l.store.registry(), world.store.registry());
+        Arc::ptr_eq(had, has) || had.iter().all(|d| has.get(d.id()).is_none_or(|now| now == d))
+    };
+    let last = last.filter(|l| l.tries.cells.is_some() == world.by_cell && described(l));
     let tries = match last {
         None if off => tries_from_rows(world),
         None => tries_anew(world, |id| world.object_hash(id)),
@@ -1465,7 +1806,9 @@ impl<'a> WorldTree<'a> {
             };
             *trie = Trie::with(trie.as_ref(), &ids.into_iter().map(with).collect::<Vec<_>>());
         }
-        let tables: Vec<Hash> = (0..table::COUNT as u8)
+        let mut late = (table::ALWAYS as u8..table::COUNT as u8).rev();
+        let count = late.find(|&i| !world.table_is_empty(i)).map_or(table::ALWAYS as u8, |i| i + 1);
+        let tables: Vec<Hash> = (0..count)
             .map(|i| {
                 if world.table_with_objects(i) {
                     return Hash::ZERO;
@@ -1473,8 +1816,12 @@ impl<'a> WorldTree<'a> {
                 if let Some(at) = BY_OBJECT.iter().position(|&t| t == i) {
                     return table_tree_hash(i, tries.tables[at].as_ref());
                 }
+                let more = rows.iter().any(|r| r.table == i);
+                if let Some(hash) = (!more).then(|| world.dated_hash(i)).flatten() {
+                    return hash;
+                }
                 let entries = world.table_entries(i);
-                let entries = if rows.iter().any(|r| r.table == i) { with_rows(entries, i, rows) } else { entries };
+                let entries = if more { with_rows(entries, i, rows) } else { entries };
                 flat_hash("pe.table", i, &table_record(&entries))
             })
             .collect();
@@ -1563,7 +1910,9 @@ impl Tree for WorldTree<'_> {
                     out.push(Record { key, bytes: self.world.config_bytes().into(), proof: vec![world.clone()] });
                 }
                 LeafKey::Placed(_) | LeafKey::Rows { .. } => {
-                    let Some(below) = self.tries.cells.as_ref().and_then(|c| c.proof(&key)) else { continue };
+                    let Some(below) = self.tries.cells.as_ref().and_then(|c| c.proof(&key, &self.world)) else {
+                        continue;
+                    };
                     let bytes = match key {
                         LeafKey::Rows { table, id } => cells::rows_record(&self.world, table, id),
                         LeafKey::Placed(id) => cells::record(&self.world, id),
@@ -1615,7 +1964,7 @@ impl Tree for WorldTree<'_> {
     /// joiner can build the world's scripts.
     fn export_blobs(&self, keys: &[LeafKey]) -> Vec<bytes::Bytes> {
         let id = |k: &LeafKey| match k {
-            LeafKey::Object(id) | LeafKey::Placed(id) => Some(*id),
+            LeafKey::Object(id) | LeafKey::Placed(id) | LeafKey::Rows { table: table::TOMBSTONES, id } => Some(*id),
             _ => None,
         };
         let ids: Vec<ObjectId> = keys.iter().filter_map(id).collect();
@@ -1635,7 +1984,7 @@ impl Tree for WorldTree<'_> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateDiff {
     /// The objects that differ, in id order, live in either state: a leaf only one state has or whose record differs
-    /// (rows, versions, `Node` links: a move changes the old and new parents' and siblings' records too), and every
+    /// (rows, versions, its parent and place), and every
     /// object an object-keyed table entry differs for (a claim, a cooldown, a tombstone, a hand or body pack or move,
     /// a field-mode row or a feed value).
     pub objects: Vec<ObjectId>,
@@ -1783,7 +2132,8 @@ fn table_read(index: u8, key: &[u8]) -> Option<Read> {
         table::ROLES => Read::Member(member(key)?),
         table::PUSH_WINDOWS => Read::Push(member(key)?),
         table::CLAIMS => Read::Claim(id(key)?),
-        table::TOMBSTONES => Read::Exists(id(key)?),
+        table::TOMBSTONES | table::HAPPENED | table::STOPS => Read::Exists(id(key)?),
+        table::SOUGHT if key.len() == 32 => Read::Exists(id(&key[..16])?),
         table::COOLDOWNS if key.len() == 48 => Read::Cooldown(member(&key[..32])?, id(&key[32..])?),
         table::HAND_PACKS => match key.len() {
             16 => Read::Pack(id(key)?, 0),
@@ -1868,9 +2218,11 @@ mod table_row_tests {
         t.body_packs.insert(o, Pending { stamp: Frame(n), items: vec![hand], hold: 1 });
         let sample = MoveSample { head_rot: [0.0, 0.0, 0.0, 1.0], tracked: true, ..MoveSample::default() };
         t.moves.insert(o, Pending { stamp: Frame(n), items: vec![sample], hold: 1 });
-        let stone =
-            crate::apply::tombstone_of(&w.store, o, EntryRef(Hash([n as u8; 32])), Frame(n), Frame(n + 99), None, 0);
+        let stone = crate::apply::tombstone_of(&w.store, o, EntryRef(Hash([n as u8; 32])), Frame(n), Frame(n + 99));
         Arc::make_mut(&mut w.tombstones).insert(o, stone);
+        w.happened.insert(o, crate::happened::Trace(pe_seams::Short([n as u8; 16])));
+        w.stops.insert(o, crate::still::Since(n));
+        w.sought.insert(o, Arc::new(BTreeMap::from([(on, Frame(n))])));
         let pp = Arc::make_mut(&mut w.per_player);
         let c = crate::components::ids::STANDARD;
         pp.modes.insert(
@@ -2036,6 +2388,51 @@ mod table_row_tests {
         assert_eq!(t.rows, vec![now]);
     }
 
+    /// The hash of a component's description is kept with it. A world that gets another registry, with another description of the
+    /// same component, has the records and the root of one that never had the first; so has one that goes back to the first, and a copy
+    /// with the first is left as it was. Red where a description keeps the hash of the one it was made from, where objects keep theirs
+    /// as the registry changes, and where the next tree is made from the last one all the same.
+    #[test]
+    fn another_description_has_another_hash() {
+        let (comp, x) = (ComponentId(0x5907_7E57), ObjectId::from_u128(0xD35C));
+        let plain =
+            || ComponentDesc::new(comp, "Spot", vec![pe_sim::FieldDesc::new("n", FieldKind::U32, 0, 1)]).unwrap();
+        let named =
+            || ComponentDesc::new(comp, "Spot", vec![pe_sim::FieldDesc::new("m", FieldKind::U32, 0, 1)]).unwrap();
+        let row = 7u32.to_le_bytes();
+        // As one that nobody asked yet.
+        let world = |d: ComponentDesc| {
+            let (mut w, _) = pit();
+            w.store.register(d).unwrap();
+            w.store.create(x).unwrap();
+            w.store.insert_raw(comp, x, &row).unwrap();
+            w
+        };
+        let says = |w: &World| (w.object_record(x).unwrap(), w.object_hash(x), w.root_hash(D));
+        let mut w = world(plain());
+        let first = says(&w);
+        assert_eq!(first, says(&world(plain())));
+        let had = w.clone();
+        let asked = w.store.registry().get(comp).unwrap().clone();
+        for d in [asked.with_default(&row).unwrap(), named(), named().with_default(&row).unwrap()] {
+            let anew = world(
+                ComponentDesc::new(comp, d.name(), d.fields().to_vec()).unwrap().with_default(&d.new_row()).unwrap(),
+            );
+            let others = anew.store.registry().iter().filter(|e| e.id() != comp).cloned();
+            let other = crate::import::registry_of(others.chain([d])).unwrap();
+            w.refresh_tree_cache();
+            w.store.set_registry(Arc::new(other)).unwrap();
+            assert_eq!(says(&w), says(&anew));
+            // In a world this small the check that goes round mends a wrong entry before it shows in the root.
+            assert_eq!(w.take_kept_check().wrong, 0, "a kept entry was wrong");
+            assert_ne!(says(&w).0, first.0);
+            assert_eq!(says(&had), first, "a copy with the first one");
+        }
+        w.refresh_tree_cache();
+        w.store.set_registry(had.store.registry().clone()).unwrap();
+        assert_eq!(says(&w), first, "back to the first one");
+    }
+
     /// Every table declares a side, and an object-keyed table's real keys name the object the read sets say.
     #[test]
     fn every_object_keyed_row_names_its_object() {
@@ -2058,9 +2455,19 @@ mod table_row_tests {
         assert_eq!(seen, object_keyed, "every object-keyed table has a row naming the object");
         assert_eq!(
             object_keyed,
-            [table::CLAIMS, table::COOLDOWNS, table::TOMBSTONES, table::HAND_PACKS, table::FIELD_MODES, table::FEED]
-                .into_iter()
-                .collect()
+            [
+                table::CLAIMS,
+                table::COOLDOWNS,
+                table::TOMBSTONES,
+                table::HAND_PACKS,
+                table::FIELD_MODES,
+                table::FEED,
+                table::HAPPENED,
+                table::SOUGHT,
+                table::STOPS
+            ]
+            .into_iter()
+            .collect()
         );
         // The whole component's mode names nothing.
         let whole = w
@@ -2083,8 +2490,8 @@ mod table_row_tests {
         let own = w.table_rows_of(&[a, c].into_iter().collect());
         assert_eq!(
             own.len(),
-            2 * 9,
-            "a row in each of five object-keyed tables and four in the hand packs (a hand pack, a body-hand pack, a move, a ground), each object"
+            2 * 12,
+            "a row in each of eight object-keyed tables and four in the hand packs (a hand pack, a body-hand pack, a move, a ground), each object"
         );
         assert_eq!(w.root_hash_with_rows(D, &[], &own), r, "its own rows: the same root");
 
@@ -2287,7 +2694,10 @@ mod table_row_tests {
         let tables = w.tree(D).tables;
         for t in 0..table::COUNT as u8 {
             let entries = w.table_entries(t);
-            assert_eq!(table_hash(t, &table_record(&entries)), Some(tables[usize::from(t)]), "table {t}");
+            match tables.get(usize::from(t)) {
+                Some(h) => assert_eq!(table_hash(t, &table_record(&entries)), Some(*h), "table {t}"),
+                None => assert!(entries.is_empty() && usize::from(t) >= table::ALWAYS, "table {t}"),
+            }
         }
         for t in BY_OBJECT {
             let good = w.table_entries(t);
