@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index 739af874b72c9ba68e7d51b7bb822ee698a86c12..aa4f1ed33283f1e8350748b29478ab699fd04fdf 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -908,7 +908,7 @@ impl Telling {
+         // state that it has: else it would be in this hash as it was, and in theirs as it is (@engine-architect, @chunks-reviewer).
+         let open = |at: Frame, m: &MemberKey| self.settled_by.get(m).is_some_and(|f| at > *f) && counts(m, at);
+         let mut old = self.heard.range(..from);
+-        let heard_to = old.find(|((at, _), by)| by.keys().any(|m| open(*at, m))).map_or(oldest, |((at, _), _)| *at);
++        let heard_to = old.find(|((at, _), by)| false && by.keys().any(|m| open(*at, m))).map_or(oldest, |((at, _), _)| *at);
+         let heard_from = (heard_to, ObjectId::from_u128(0));
+         self.heard_from = self.heard_from.max(heard_to);
+         self.summed = self.summed.max(oldest);

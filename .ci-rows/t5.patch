@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/drive.rs b/crates/pe-replica/src/drive.rs
+index 671536470022b12b009f3c92a1769b51863001c8..cfd2a05491c1f4fe597cbcb6f9d8d78824f03991 100644
+--- a/crates/pe-replica/src/drive.rs
++++ b/crates/pe-replica/src/drive.rs
+@@ -310,7 +310,7 @@ const STATE_AGAIN_MS: u64 = 500;
+ /// How long what was told may take before it counts as lost, if the other states that they lack some of it.
+ const LOST_MS: u64 = 1_000;
+ /// How long two may have something else of what they told each other until it counts anew ([`Tells::begin_anew`]). What was lost on the way is told again long before.
+-const TOLD_UNLIKE_MS: u64 = 15_000;
++const TOLD_UNLIKE_MS: u64 = 15_000_000;
+ /// How far back it is looked for where they have the same, and for somebody who is behind with stating. What is on its way for longer is as good as lost.
+ const TOLD_BACK_MS: u64 = 30_000;
+ /// How often at most the log says that something was thrown away instead of told.

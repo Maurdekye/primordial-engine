@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index 739af874b72c9ba68e7d51b7bb822ee698a86c12..f294c57d744047e3ea63a88ad55dc5aa26fee14f 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -1008,7 +1008,7 @@ impl Telling {
+         self.count_since(who, from, named);
+         // Nothing is put together for it, and all that is kept until then would be kept for good.
+         if let Some(a) = self.anew.get_mut(&who).filter(|a| lost && a.from == from) {
+-            (a.together, a.lost) = (true, true);
++            (a.together, a.lost) = (false, true);
+         }
+     }
+ 

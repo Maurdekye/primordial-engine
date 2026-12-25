@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index 739af874b72c9ba68e7d51b7bb822ee698a86c12..f0710a1b217fd9dad5539f504cf4225783f19df8 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -1536,7 +1536,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // Not what may still count: none of what this one told after that is in the hash yet.
+         let is_kept = self.telling.settled_by.get(&teller).is_some_and(|f| at > *f);
+         if at < self.telling.heard_from
+-            && !is_kept
++            && !(is_kept && false)
+             && let Err(e @ cells::ArriveError::TooOld { .. }) = self.may_begin_at(from)
+         {
+             if self.is_past(at) {

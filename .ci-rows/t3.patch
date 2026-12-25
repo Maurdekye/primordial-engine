@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index 739af874b72c9ba68e7d51b7bb822ee698a86c12..15c9171b0e6268875003ca5809fc12fcb5f07df0 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -3364,7 +3364,7 @@ impl<W: WorldModel> Tells for ReplicaImpl<W> {
+         match self.telling.anew.get(&who) {
+             Some(a) if from == a.from && !a.named => self.telling.count_since(who, from, true),
+             // Either they were away and it isn't known here yet, or what the two told each other parted.
+-            _ if from > self.told_since(&who) => self.telling.count_lost_since(who, from, true),
++            _ if from > self.told_since(&who) && self.telling.anew.contains_key(&who) => self.telling.count_lost_since(who, from, true),
+             _ => {}
+         }
+     }

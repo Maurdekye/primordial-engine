@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/drive.rs b/crates/pe-replica/src/drive.rs
+index 671536470022b12b009f3c92a1769b51863001c8..80e0f9d5de5d20baaad267d7cdff39cd72e9532e 100644
+--- a/crates/pe-replica/src/drive.rs
++++ b/crates/pe-replica/src/drive.rs
+@@ -473,7 +473,7 @@ impl Tidings {
+         for (who, u) in now {
+             let (since, first) = self.unlike.entry(who).or_insert((present, u));
+             // A re-run takes statements back, so the newest one that fits may be an older one for a while.
+-            if u.fits > first.fits {
++            if first.fits.is_none() && u.fits > first.fits {
+                 (*since, *first) = (present, u);
+             }
+             let (since, first) = (*since, *first);

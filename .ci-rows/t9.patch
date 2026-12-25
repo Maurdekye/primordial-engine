@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/statements.rs b/crates/pe-agree/src/statements.rs
+index dd1e3a30b09060726dbe0021157354e7b145fd8d..39e5091e660a1b989561f8a027d00dc60311ee0d 100644
+--- a/crates/pe-agree/src/statements.rs
++++ b/crates/pe-agree/src/statements.rs
+@@ -296,7 +296,7 @@ impl Statements {
+         let newest = self.held.iter().rev().find(|(_, of)| of.contains_key(&self.me)).map_or(0, |(f, _)| f.0);
+         let (mut out, mut done) = (BTreeMap::<MemberKey, ToldUnlike>::new(), BTreeSet::new());
+         let mut all: Option<usize> = None;
+-        for (f, of) in self.held.range(Frame(newest.saturating_sub(back))..).rev() {
++        for (f, of) in self.held.range(Frame(newest.saturating_sub(back.min(8 * self.every)))..).rev() {
+             let Some(mine) = of.get(&self.me) else { continue };
+             // Mostly that is so at the first frame or two.
+             if done.len() >= *all.get_or_insert(mine.stated.with.len()) {

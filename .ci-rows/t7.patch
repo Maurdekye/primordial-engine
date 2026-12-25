@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index 739af874b72c9ba68e7d51b7bb822ee698a86c12..ffa3c56bd43b86a31db380861467e45a4c7d01bc 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -1732,7 +1732,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// count from a later frame by now ([`Tells::begin_anew`]).
+     pub fn is_heard_again(&mut self, who: MemberKey, from: Frame) {
+         let heard = self.telling.apart_from.entry(who).or_insert((from, false));
+-        if heard.1 && from <= heard.0 {
++        if heard.1 && from < heard.0 {
+             return;
+         }
+         *heard = (from, false);

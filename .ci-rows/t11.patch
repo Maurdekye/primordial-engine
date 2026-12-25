@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/drive.rs b/crates/pe-replica/src/drive.rs
+index 671536470022b12b009f3c92a1769b51863001c8..ad6170298d9c8c04535d65583c8d1e084527ae62 100644
+--- a/crates/pe-replica/src/drive.rs
++++ b/crates/pe-replica/src/drive.rs
+@@ -465,7 +465,7 @@ impl Tidings {
+         present: Frame,
+         hz: u32,
+     ) -> Vec<BegunAnew> {
+-        let counts = |u: &&ToldUnlike| u.at >= replica.told_since(&u.who);
++        let counts = |u: &&ToldUnlike| u.at.max(replica.told_since(&u.who)) >= u.at;
+         let now: BTreeMap<MemberKey, ToldUnlike> = unlike.iter().filter(counts).map(|u| (u.who, *u)).collect();
+         self.unlike.retain(|who, _| now.contains_key(who));
+         let long = ms_to_frames(TOLD_UNLIKE_MS, hz);
