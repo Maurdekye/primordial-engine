@@ -1,0 +1,255 @@
+diff --git a/crates/pe-harness/tests/regions_cases.rs b/crates/pe-harness/tests/regions_cases.rs
+index 4660409429e6815e03d977ed4a5ea6d1d9ab3653..0851675ec139ef209e08522e5a4df2a5c9f62a60 100644
+--- a/crates/pe-harness/tests/regions_cases.rs
++++ b/crates/pe-harness/tests/regions_cases.rs
+@@ -84,57 +84,8 @@ fn the_first_cases_with_a_range() {
+ /// Diagnosis, never lands.
+ #[test]
+ #[ignore = "diagnosis"]
+-fn one_26_2() {
+-    assert!(run(&["26", "--range", "2"], Some("2")), "case 26 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_27_2() {
+-    assert!(run(&["27", "--range", "2"], Some("2")), "case 27 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_28_2() {
+-    assert!(run(&["28", "--range", "2"], Some("2")), "case 28 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_29_2() {
+-    assert!(run(&["29", "--range", "2"], Some("2")), "case 29 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_30_2() {
+-    assert!(run(&["30", "--range", "2"], Some("2")), "case 30 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_31_2() {
+-    assert!(run(&["31", "--range", "2"], Some("2")), "case 31 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_32_2() {
+-    assert!(run(&["32", "--range", "2"], Some("2")), "case 32 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_33_2() {
+-    assert!(run(&["33", "--range", "2"], Some("2")), "case 33 is red");
++fn one_12_2() {
++    assert!(run(&["12", "--range", "2"], Some("2")), "case 12 is red");
+ }
+ 
+ macro_rules! cases {
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index a7387fc4de4a4303e42763e2416f5ed9323c1e1e..c37629427062326f8f2ff7cd35e307ac161797c0 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -3645,6 +3645,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         if let Some(r) = self.recheck.as_mut().filter(|r| !r.status.done) {
+             r.late = Some(r.late.map_or(f, |l| l.min(f)));
+         }
++        if f.0 + 120 < self.frame.0 && self.late_low().is_none_or(|l| f < l) {
++            let kind = match brings {
++                Brings::Action => "an action",
++                Brings::Place => "a place",
++                Brings::Shown => "shown",
++            };
++            eprintln!(
++                "regions: a re-run is due from {} at {}, for {kind}, before that from {:?}; {:?}",
++                f.0,
++                self.frame.0,
++                self.late_low(),
++                self.whys.range(f..).next()
++            );
++        }
+         self.rerun_queue(f, brings, source);
+     }
+ 
+@@ -4027,6 +4041,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             }
+             match installed {
+                 Installed::Done => {
++                    let (low, next) = (self.rerun_low.0, self.rerun_followup);
++                    eprintln!("regions: a re-run from {low} is in at {}, next from {next:?}", self.frame.0);
+                     self.resims.swapped(installing.elapsed(), self.reached.0.saturating_sub(self.frame.0));
+                     self.reruns.swaps += 1;
+                     // (M3 A8, 1c-1) The copy may lack a change of who is a member that came behind its feed, though the
+@@ -4326,6 +4342,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 self.cut_vectors.clear();
+                 self.rerun_wanted.clear();
+                 self.reruns.started += 1;
++                if f.0 + 120 < self.frame.0 {
++                    eprintln!("regions: a re-run starts from {} for {} at {}", k.0, f.0, self.frame.0);
++                }
+                 // The job's seed came from `rerun_seed`, which takes the base `base_kind` names: a started job has one.
+                 let kind = self.base_kind(k);
+                 debug_assert!(kind.is_some(), "a job started at {k:?} with no base");
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index c5bc5ed8777978810813d7b34f8fa29b8ef4df94..4b8676f13b010aaee19aece25ffb47ee173793c8 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -457,6 +457,8 @@ pub(crate) struct Telling {
+     settled_by: BTreeMap<MemberKey, Frame>,
+     /// What was told since the last time that was asked for ([`ReplicaImpl::told_apart`]).
+     apart: ToldApart,
++    /// Diagnosis: whose word is being taken in, what they said before and what now, and whether apart.
++    just_said: Option<(MemberKey, Option<Said>, Option<Said>, bool)>,
+     /// What others had otherwise before an edit that was judged here, and the lines on it that nobody took yet ([`ReplicaImpl::had_it_otherwise`]).
+     otherwise: (BTreeSet<(Frame, ObjectId, Hash)>, Vec<String>),
+     /// (For tests) Everybody counts something as told of this frame that never went out.
+@@ -769,6 +771,8 @@ impl Telling {
+     fn news(&mut self) -> Vec<TellNews> {
+         let Some(from) = self.changed.take() else { return Vec::new() };
+         let (mut out, mut n) = (Vec::new(), std::mem::take(&mut self.apart));
++        let newest = self.near.last_key_value().map_or(0, |(f, _)| f.0);
++        let mut old: (u32, Vec<String>) = Default::default();
+         let mut before = self.given.split_off(&(from, ObjectId::from_u128(0)));
+         let told: Vec<&Tell> = self.tells.range(from..).flat_map(|(_, v)| v).collect();
+         let named: BTreeSet<(Frame, ObjectId)> = told.iter().map(|t| (t.at, t.what)).collect();
+@@ -785,6 +789,13 @@ impl Telling {
+                 let apart = at < self.fixed_below(m);
+                 let tell = tell.filter(|t| t.who.contains(m));
+                 let is = tell.map(|t| (t.said(), t.leap));
++                if g.is != is && at.0 + GOES_BACK < newest {
++                    old.0 += 1;
++                    if old.1.len() < 3 {
++                        let (was, now) = (g.is.map(|(s, _)| s), is.map(|(s, _)| s));
++                        old.1.push(format!("{} {what:?} to {}: {} becomes {}", at.0, short(m), word(was), word(now)));
++                    }
++                }
+                 if g.is != is || g.apart && !apart {
+                     if apart {
+                         *match (&is, &g.counts) {
+@@ -816,6 +827,9 @@ impl Telling {
+             }
+         }
+         self.apart = n;
++        if old.0 > 0 {
++            eprintln!("regions: tells old frames otherwise, at {newest}: {} words, first {}", old.0, old.1.join(" | "));
++        }
+         out
+     }
+ 
+@@ -1204,6 +1218,24 @@ fn name_of(act: &ActAt, part: Option<ObjectId>) -> ObjectId {
+     ObjectId::from_u128(u128::from_le_bytes(*h.finish().0.first_chunk().expect("a hash has 32 bytes")))
+ }
+ 
++/// Diagnosis: how many frames back is far.
++const GOES_BACK: u64 = 120;
++
++/// Diagnosis: how many lines came of words that changed nothing about how far it goes back.
++static OTHERS_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++fn two(h: &Hash) -> String {
++    format!("{:02x}{:02x}", h.0[0], h.0[1])
++}
++
++fn short(m: &MemberKey) -> String {
++    m.0[..4].iter().map(|b| format!("{b:02x}")).collect()
++}
++
++fn word(s: Option<Said>) -> String {
++    s.map_or("nothing".into(), |s| format!("{}{}", two(&s.hash), if s.open { " a guess" } else { "" }))
++}
++
+ /// Whose word is tried first, where several say different things of one thing. Whoever only guesses it comes after all who don't. Then whoever has been there longest, by `since`, and of
+ /// two the one with the lower key, as in [`pe_seams::who_needs::speaker`].
+ ///
+@@ -1631,7 +1663,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             let (words, first) = self.telling.late.entry(teller).or_insert((0, at));
+             (*words, *first) = (*words + 1, at.min(*first));
+         }
+-        self.take_heard(at, what)
++        self.telling.just_said = Some((teller, was, said, apart));
++        let taken = self.take_heard(at, what);
++        self.telling.just_said = None;
++        taken
+     }
+ 
+     /// Whether this machine's player and `who` both count at `at`, as far as the world knows.
+@@ -2031,6 +2066,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             // On its way, or nothing to be had of it.
+             return bad.map_or(Ok(()), Err);
+         }
++        self.trace_going_back(at, what, now.as_ref().map(|(hash, _)| *hash));
+         if self.telling.from_afar.remove(&(at, what)) {
+             // It is in as of its frame, and what is told of a later one, or in the next round, takes its place.
+             self.telling.taken.remove(&(at, what));
+@@ -2083,6 +2119,41 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         Ok(())
+     }
+ 
++    /// Diagnosis: a word of a frame more than two seconds back takes another's place, or goes out.
++    fn trace_going_back(&self, at: Frame, what: ObjectId, new: Option<Hash>) {
++        let t = &self.telling;
++        let was = t.taken.get(&(at, what)).copied();
++        if at.0 + GOES_BACK >= self.frame.0 || was.is_none() && new.is_none() {
++            return;
++        }
++        let low = self.steps_from();
++        let lowers = low.is_none_or(|l| at <= l);
++        if !lowers && OTHERS_SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 400 {
++            return;
++        }
++        let there = t.there.get(&(at, what));
++        let each = |(m, s): (&MemberKey, &Said)| {
++            let since = there.and_then(|(_, of)| of.get(m)).map(|f| f.map(|f| f.0));
++            let kind = t.states.get(&s.hash).and_then(|(_, b)| b.first().copied());
++            format!("{} {} there since {since:?} kind {kind:?}", short(m), word(Some(*s)))
++        };
++        let there_of = |m: &MemberKey| there.and_then(|(_, of)| *of.get(m)?);
++        let all: Vec<String> = in_order(t.says_of((at, what)), there_of).into_iter().map(each).collect();
++        let by = t.just_said.map_or("nobody just now".to_string(), |(m, was, now, apart)| {
++            format!("{} said {} and says {}{}", short(&m), word(was), word(now), if apart { " apart" } else { "" })
++        });
++        eprintln!(
++            "regions: goes back: frame {} from {}, {} {low:?}; {what:?}: out {} in {}; {by}; order as of {:?}: {}",
++            at.0,
++            self.frame.0,
++            if lowers { "farther than" } else { "within" },
++            was.map_or("-".into(), |h| two(&h)),
++            new.map_or("-".into(), |h| two(&h)),
++            there.map(|(f, _)| f.0),
++            all.join(" | ")
++        );
++    }
++
+     /// Whether nothing of `a` that can move is near this machine's player, neither where it was here nor where it is now, on a machine that has the whole domain. Then
+     /// nothing that runs here has to do with it, and it goes in as what others say of their places does.
+     fn lies_far(&self, a: &Arrival) -> bool {
+@@ -3498,7 +3569,12 @@ impl<W: WorldModel> Tells for ReplicaImpl<W> {
+         match self.telling.anew.get(&who) {
+             Some(a) if from == a.from && !a.named => self.telling.count_since(who, from, true),
+             // Either they were away and it isn't known here yet, or what the two told each other parted.
+-            _ if from > self.told_since(&who) => self.telling.count_lost_since(who, from, true),
++            _ if from > self.told_since(&who) => {
++                for w in self.words_between(&who, Frame(from.0.saturating_sub(1_300)), from).into_iter().take(150) {
++                    eprintln!("regions: {} counts anew from {}; here: {w}", short(&who), from.0);
++                }
++                self.telling.count_lost_since(who, from, true);
++            }
+             _ => {}
+         }
+     }

@@ -64,6 +64,7 @@ impl World {
         let mut ticks = step_ticks;
 
         update_broad_phase_pairs(self);
+        self.marks_due = Some(Vec::new());
         self.profile.pairs = ticks.lap();
 
         let sub_steps = max_int(1, sub_step_count);
@@ -132,6 +133,9 @@ impl World {
         if tree_task_pending {
             self.broad_phase.validate_no_moved();
         }
+        // Primordial Engine fork (regions): of what stood still and went on in this step.
+        let due = self.marks_due.take().unwrap_or_default();
+        crate::solver_set::put_marks(self, due);
 
         // Update sensors (after solve; C physics_world.c runs b3OverlapSensors here)
         #[cfg(debug_assertions)]
