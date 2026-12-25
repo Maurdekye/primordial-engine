@@ -1,0 +1,65 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0ddfef8fbdc369270159943ca6b8bf59990fbcc0",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--test",
+    "walking"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2e10251a1acb55eaa73064e4b0b553562414ff31",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--",
+    "--nocapture",
+    "somebody_starts_with_the_whole_domain"
+   ],
+   "fails": [
+    "somebody_starts_with_the_whole_domain"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5e873111cafdc2aef19e706b44817e1b27ad19d9",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "--nocapture",
+    "where_somebody_acted_is_known_after_their_end"
+   ],
+   "fails": [
+    "where_somebody_acted_is_known_after_their_end"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
