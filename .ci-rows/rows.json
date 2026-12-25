@@ -1,0 +1,45 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d57c23a3d6f4e26bb37814bc49dfa156929ac3db",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c3d88c9d8e9b529f407eb069e1ca4923ae214947",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "fails": [
+    "replica::joined::tests::a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
