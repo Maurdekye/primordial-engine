@@ -1,0 +1,12 @@
+diff --git a/crates/pe-physics/src/waits.rs b/crates/pe-physics/src/waits.rs
+index f0f75710fd3cae93d9fcfc02d96bfc5accc667bd..6f7180753b36e008929b20fad99cc675bc823e13 100644
+--- a/crates/pe-physics/src/waits.rs
++++ b/crates/pe-physics/src/waits.rs
+@@ -375,6 +375,7 @@ impl PhysicsWorld {
+                     later.push(id);
+                 }
+             }
++            later.clear();
+             starts = self.around(later.into_iter());
+         }
+         w.now.fresh.clear();

@@ -69,6 +69,8 @@ pub struct StageActs {
     pub guest_limits: crate::guests::Limits,
     /// The scripts guests committed, each with the guest: such a script places nobody else.
     pub guest_scripts: BTreeMap<crate::script::AssetId, pe_core::MemberKey>,
+    /// The steps of the sessions before this one ([`crate::World::steps_before`]).
+    pub steps_before: u64,
 }
 
 fn refused<T>(why: &str) -> Result<T, ActError> {
@@ -198,6 +200,14 @@ impl StageActs {
         Giver::of(before, object)
     }
 
+    /// Whose a copy of the objects `source` is that a script makes for a thing of `by`'s (7.8a): theirs, but a guest's if one
+    /// made any part of it, the first in the order of the subtree. It carries what that part does, other scripts with their
+    /// data, and as somebody else's it would reach what the guest can't.
+    pub fn giver_of_copy(&self, by: Giver, store: &SimStore, source: &[ObjectId]) -> Giver {
+        let mut guests = source.iter().map(|&o| Giver::of(store, o)).filter(|g| g.is_guest());
+        if by.is_guest() { by } else { guests.next().unwrap_or(by) }
+    }
+
     /// Why a script can't make `what` for `by` now, if it is past a guest's limits, `made` being what scripts made for
     /// guests in this stage so far. And whether that comes near a limit, so that what others make may decide the next.
     pub fn room(&self, made: &Guests, by: Giver, what: Making) -> (Option<String>, bool) {
@@ -210,19 +220,31 @@ impl StageActs {
         (full.map(|l| why(l).to_string()), near)
     }
 
-    /// Gives `new`, which a script just made for `by`, to them, counted in `made`.
+    /// Gives `new`, which a script just made for `by`, to them, counted in `made`. They were made now (3.3).
     pub fn give(&self, store: &mut SimStore, by: Giver, new: &[ObjectId], made: &mut Guests) {
+        let now = pe_sim::Node::made_at(self.steps_before.saturating_add(store.frame().0));
+        for &id in new {
+            let n = store.node(id);
+            store.set_node_record(id, &pe_sim::Node { made: now, ..n });
+        }
         crate::guests::give(store, by, new, made);
     }
 
     /// The world's checks for a `set_velocity` on `object` (the runner has checked the tag and the values): refused
-    /// if it is gone or held; faults unless it has a dynamic `Body` and is live (not inert).
+    /// if it is gone, off or held, or only its `Body` is off; faults unless it has a dynamic `Body` and is live (not inert).
     pub fn velocity(&self, store: &SimStore, object: ObjectId) -> Result<(), ActError> {
         if !store.exists(object) {
             return refused("set_velocity: the object is gone");
         }
         if self.held.contains(&object) {
             return refused("set_velocity: held");
+        }
+        // Off, it has no body to give a velocity to (world-model.md 3.2c).
+        if crate::switch::off_in(store, object) {
+            return refused("set_velocity: the object is switched off");
+        }
+        if store.has::<RigidBody>(object) && RigidBody::on(store, object).is_none() {
+            return refused("set_velocity: its Body is switched off");
         }
         match RigidBody::on(store, object) {
             Some(b) if b.kind == body_kind::DYNAMIC && !inert_in(store, object) => Ok(()),
@@ -233,12 +255,14 @@ impl StageActs {
 
     /// Put player body `body`'s feet at `feet` (world-model.md 8.2): its root `Transform`'s position, rotation and
     /// scale kept, written as world logic, and `Player.prev_feet` with it, so the jump adds nothing to a grab's reach
-    /// slack (`Player.moved`). pe-replica then puts the player there at rest. Refused if the body is gone, and if a guest
-    /// committed `script` and the body isn't theirs (7.8a); faults if it is not a player body.
+    /// slack (`Player.moved`). pe-replica then puts the player there at rest. Refused if the body is gone, and if it isn't
+    /// theirs (7.8a) if a guest committed `script`, or made the thing its call ran on (`by`); faults if it is not a player
+    /// body.
     pub fn place(
         &self,
         store: &mut SimStore,
         script: &crate::script::AssetId,
+        by: Giver,
         body: ObjectId,
         feet: Pos,
     ) -> Result<(), ActError> {
@@ -250,6 +274,9 @@ impl StageActs {
         let Some(player) = player else { return fault("place_player: not a player body") };
         if self.guest_scripts.get(script).is_some_and(|guest| *guest != player.owner) {
             return refused("place_player: a guest's script moves only the guest who added it");
+        }
+        if !by.may_move(player.owner) {
+            return refused("place_player: on a guest's thing a script moves only that guest");
         }
         // A player body is a root (8.2), so its local `Transform` is its world pose.
         debug_assert!(store.parent(body).is_none(), "a player body is a root");
@@ -367,6 +394,47 @@ mod tests {
         assert!(s.exists(oid(BALL)), "the source stays");
     }
 
+    /// What a script makes or copies says when, as what an edit makes does, for a player and for world logic alike.
+    #[test]
+    fn what_a_script_makes_was_made_now() {
+        let mut w = world();
+        let player = MemberKey([5; 32]);
+        w.create(oid(40), None, player, GENESIS).unwrap();
+        w.set_steps_before(6_390);
+        w.set_frame(pe_core::Frame(10));
+        let made = w.logic_stage(|store, _, _, _, acts| {
+            let mut all = Vec::new();
+            for (spawner, new) in [(40, 200), (LIVE, 300)] {
+                let by = acts.giver(store, oid(spawner));
+                store.create(oid(new)).unwrap();
+                let copy = acts.copy(store, oid(BALL), pos(3.0, 2.0, 1.0), UNIT, &mut ids(new)).expect("copied");
+                for new in [vec![oid(new)], copy] {
+                    acts.give(store, by, &new, &mut Guests::default());
+                    all.extend(new.iter().map(|&x| (store.node(x).creator, store.node(x).made)));
+                }
+            }
+            all
+        });
+        assert_eq!(made, [[(player, 100); 3], [(MemberKey::LOGIC, 100); 3]].concat());
+    }
+
+    /// A template that is off is copied as any other (logic.md 3.2a). The copy has the source's own switch, so it is on if only
+    /// what is above the source is off.
+    #[test]
+    fn what_is_off_is_copied_with_its_own_switch() {
+        use crate::components::Active;
+        use crate::switch::off_in;
+        let off = Active { on: 0, ..Active::default() };
+        for (itself, what) in [(false, "its folder is off"), (true, "it is off itself")] {
+            let mut w = world();
+            let folder = w.store.parent(oid(BALL)).expect("a template lies in a folder");
+            w.store.insert(if itself { oid(BALL) } else { folder }, off).unwrap();
+            assert!(off_in(&w.store, oid(BALL)), "{what}");
+            let made = copy(&mut w, &acts(), BALL).expect("copied");
+            assert!(made.iter().all(|&o| off_in(&w.store, o) == itself), "{what}");
+        }
+    }
+
     /// A machine's own parts are the copy's in the copy; what it shares with the world stays shared (3.2).
     #[test]
     fn a_copy_s_links_point_at_its_own_parts() {
@@ -481,7 +549,7 @@ mod tests {
             frame: pe_core::Frame(0),
             expires: pe_core::Frame(9),
             parent: None,
-            place: 0,
+            owner: None,
             world: None,
             node: pe_sim::Node::default(),
             rows: vec![],
@@ -510,11 +578,12 @@ mod tests {
     fn a_place_moves_only_a_player_body_and_its_prev_feet_with_it() {
         let mut w = world();
         let feet = pos(4.0, 1.0, -2.0);
-        assert_eq!(acts().place(&mut w.store, &[1; 32], oid(BODY), feet), Ok(()));
+        let by = Giver::of(&w.store, oid(BODY));
+        assert_eq!(acts().place(&mut w.store, &[1; 32], by, oid(BODY), feet), Ok(()));
         assert_eq!((w.store.world_transform(oid(BODY)).unwrap().pos - feet).0, [0.0; 3]);
         assert_eq!(w.store.get::<Player>(oid(BODY)).unwrap().prev_feet, (feet - Pos::ORIGIN).0, "no reach slack");
-        assert!(is_refused(acts().place(&mut w.store, &[1; 32], oid(999), feet)), "gone");
-        assert!(is_fault(acts().place(&mut w.store, &[1; 32], oid(LIVE), feet)), "not a player body");
+        assert!(is_refused(acts().place(&mut w.store, &[1; 32], by, oid(999), feet)), "gone");
+        assert!(is_fault(acts().place(&mut w.store, &[1; 32], by, oid(LIVE), feet)), "not a player body");
     }
 
     #[test]

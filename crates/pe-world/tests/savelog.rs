@@ -318,6 +318,20 @@ fn a_new_base_keeps_the_numbers_and_leaves_out_what_nothing_uses() {
     assert_eq!((&r.state.objects, r.state.next, r.base_time), (&l.state.objects, next, 9));
 }
 
+/// What is added to a closed home was made then, by either way of adding it; what is there stays as old as it was.
+#[test]
+fn what_is_added_to_a_closed_home_was_made_then() {
+    let mut c = shelves();
+    c.steps = 6_400;
+    let mut l = Log::new(&c);
+    let (there, piece) = (c.items.len(), big_home(1, 0, 0));
+    let to = l.state.add(&piece);
+    l.state.apply(to.change, to.next);
+    c.append(&piece);
+    let want = [vec![0; there], vec![100; piece.items.len()]].concat();
+    assert_eq!((&c.made, &l.state.content().0.made), (&want, &want));
+}
+
 /// A moved object keeps its number, so it keeps its place in the list and only its own row is written, also when it
 /// stands on top of others.
 #[test]

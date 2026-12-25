@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/waits.rs b/crates/pe-physics/src/waits.rs
+index f0f75710fd3cae93d9fcfc02d96bfc5accc667bd..f222ab7ef29af2399c674298c1641da5fd2d6314 100644
+--- a/crates/pe-physics/src/waits.rs
++++ b/crates/pe-physics/src/waits.rs
+@@ -473,7 +473,7 @@ impl PhysicsWorld {
+                     let one = i < links.split.len();
+                     groups[i].iter().filter_map(|&m| self.index_of(m)).for_each(|o| meet(o, one));
+                 }
+-                links.follows.iter().filter(|f| f.0 == id).for_each(|f| found.note(lists.get(&f.1)));
++                links.follows.iter().filter(|f| f.0 == id).filter_map(|f| self.index_of(f.1)).for_each(|o| meet(o, false));
+             }
+             let Some(list) = found.all() else { continue };
+             for id in members {

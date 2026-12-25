@@ -69,7 +69,9 @@ pub mod table {
     pub const ROLES: u8 = 12;
     /// How much guests have made (7.8a).
     pub const GUESTS: u8 = 13;
-    pub const COUNT: usize = 14;
+    /// Whose things went, and up to which step (7.8b).
+    pub const CLEARED: u8 = 14;
+    pub const COUNT: usize = 15;
 }
 
 /// One table: its entries as (key bytes, value bytes), in key order.
@@ -118,6 +120,8 @@ pub const TABLE_SIDES: [TableSide; table::COUNT] = [
     // ROLES: a player, or the roles and the matrix.
     TableSide::NoObject,
     // GUESTS: a maker, or a cube. Whatever takes over objects settles it (`World::settle_guests`).
+    TableSide::NoObject,
+    // CLEARED: a maker.
     TableSide::NoObject,
 ];
 
@@ -491,7 +495,13 @@ fn stone_entry(id: ObjectId, t: &crate::world::Tombstone, reg: &pe_sim::Registry
             v.extend_from_slice(&p.to_u128().to_le_bytes());
         }
     }
-    v.extend_from_slice(&t.place.to_le_bytes());
+    match t.owner {
+        None => v.push(0),
+        Some(o) => {
+            v.push(1);
+            v.extend_from_slice(&o.0);
+        }
+    }
     world_pose_bytes(&mut v, &t.world);
     node_bytes(&mut v, &t.node);
     let mut rows: Vec<_> = t.rows.iter().collect();
@@ -664,6 +674,8 @@ pub(crate) fn desc_bytes(d: &ComponentDesc) -> Vec<u8> {
         b.extend_from_slice(&f.count.to_le_bytes());
         lp(&mut b, f.note().as_bytes());
     }
+    // Only a description with a default says one, so every other one's bytes and hash are what they were.
+    b.extend_from_slice(d.default_row().unwrap_or(&[]));
     b
 }
 
@@ -706,7 +718,7 @@ fn canonical_len(d: &ComponentDesc, row: &[u8]) -> usize {
 }
 
 /// The bytes of [`node_bytes`]: five links, creator, two entries, four `u32`s.
-const NODE_LEN: usize = 5 * 16 + 3 * 32 + 4 * 4;
+const NODE_LEN: usize = 2 * 16 + 2 * 32 + 2 * 4;
 /// The bytes of [`version_bytes`].
 const VERSION_LEN: usize = 52;
 
@@ -742,7 +754,8 @@ pub fn tombstones_record_len(w: &World) -> usize {
 pub(crate) fn stone_len(reg: &pe_sim::Registry, t: &crate::world::Tombstone) -> usize {
     let mut pose = Vec::new();
     world_pose_bytes(&mut pose, &t.world);
-    let mut v = 32 + 8 + 8 + if t.parent.is_some() { 17 } else { 1 } + 4 + pose.len() + NODE_LEN + 4;
+    let mut v = 32 + 8 + 8 + if t.parent.is_some() { 17 } else { 1 } + pose.len() + NODE_LEN + 4;
+    v += if t.owner.is_some() { 33 } else { 1 };
     for (c, bytes, _) in &t.rows {
         v += 16 + VERSION_LEN + 8 + reg.get(*c).map_or(bytes.len(), |d| canonical_len(d, bytes));
     }
@@ -750,16 +763,14 @@ pub(crate) fn stone_len(reg: &pe_sim::Registry, t: &crate::world::Tombstone) -> 
     8 + 16 + 8 + v
 }
 
-/// A `Node` record's bytes (6.6); keep [`NODE_LEN`] in step: the five links, creator, the two version entries, the two ops, `born_on`, then 4
-/// zero bytes.
+/// A `Node` record's bytes (6.6); keep [`NODE_LEN`] in step: the parent, the place, the creator, the version's entry and op,
+/// and when it was made. Nothing in it says what the object's siblings or children are.
 fn node_bytes(out: &mut Vec<u8>, n: &pe_sim::Node) {
-    for l in [n.parent, n.first_child, n.last_child, n.prev_sibling, n.next_sibling] {
-        out.extend_from_slice(&l.to_u128().to_le_bytes());
-    }
+    out.extend_from_slice(&n.parent.to_u128().to_le_bytes());
+    out.extend_from_slice(&n.place.to_u128().to_le_bytes());
     out.extend_from_slice(&n.creator.0);
     out.extend_from_slice(&n.version_entry);
-    out.extend_from_slice(&n.structural_entry);
-    for v in [n.version_op, n.structural_op, n.born_on, 0] {
+    for v in [n.version_op, n.made] {
         out.extend_from_slice(&v.to_le_bytes());
     }
 }
@@ -1076,6 +1087,7 @@ impl World {
             table::FIELD_MODES => e = self.per_player.mode_entries(),
             table::CYCLE_PINS => e = crate::cycle_pins::entries(&self.cycle_pins),
             table::GUESTS => e = self.guests.entries(),
+            table::CLEARED => e = crate::cleared::entries(&self.cleared),
             _ => {}
         }
         e.sort();
@@ -1635,7 +1647,7 @@ impl Tree for WorldTree<'_> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateDiff {
     /// The objects that differ, in id order, live in either state: a leaf only one state has or whose record differs
-    /// (rows, versions, `Node` links: a move changes the old and new parents' and siblings' records too), and every
+    /// (rows, versions, its parent and place), and every
     /// object an object-keyed table entry differs for (a claim, a cooldown, a tombstone, a hand or body pack or move,
     /// a field-mode row or a feed value).
     pub objects: Vec<ObjectId>,
@@ -1868,8 +1880,7 @@ mod table_row_tests {
         t.body_packs.insert(o, Pending { stamp: Frame(n), items: vec![hand], hold: 1 });
         let sample = MoveSample { head_rot: [0.0, 0.0, 0.0, 1.0], tracked: true, ..MoveSample::default() };
         t.moves.insert(o, Pending { stamp: Frame(n), items: vec![sample], hold: 1 });
-        let stone =
-            crate::apply::tombstone_of(&w.store, o, EntryRef(Hash([n as u8; 32])), Frame(n), Frame(n + 99), None, 0);
+        let stone = crate::apply::tombstone_of(&w.store, o, EntryRef(Hash([n as u8; 32])), Frame(n), Frame(n + 99));
         Arc::make_mut(&mut w.tombstones).insert(o, stone);
         let pp = Arc::make_mut(&mut w.per_player);
         let c = crate::components::ids::STANDARD;

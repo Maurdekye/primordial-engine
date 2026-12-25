@@ -1561,7 +1561,7 @@ mod tests {
         assert_eq!(
             sizes,
             [
-                ("Node", 192),
+                ("Node", 104),
                 ("Transform", 80),
                 ("Name", 40),
                 ("BodyState", 64),

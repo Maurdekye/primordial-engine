@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/waits.rs b/crates/pe-physics/src/waits.rs
+index f0f75710fd3cae93d9fcfc02d96bfc5accc667bd..9f46f9c4b29cb80d51bb3a5299abf9eecc8f3eb5 100644
+--- a/crates/pe-physics/src/waits.rs
++++ b/crates/pe-physics/src/waits.rs
+@@ -466,7 +466,7 @@ impl PhysicsWorld {
+                 };
+                 self.each_beside(b, |o| meet(o, true));
+                 let island = self.world.bodies[b as usize].island_id;
+-                if island != NULL_INDEX && islands.insert(island) {
++                if false && islands.insert(island) {
+                     self.world.islands[island as usize].bodies.iter().for_each(|&o| meet(o, true));
+                 }
+                 for &i in linked.get(&b).into_iter().flatten() {

@@ -44,6 +44,8 @@ pub struct Batch<'a> {
     sizes: [u32; MAX_BOUND],
     /// The written columns already handed out, one bit each: each goes out once.
     taken: u32,
+    /// A command didn't fit whose giver isn't told so ([`Ctx::set`]).
+    full: bool,
     _area: core::marker::PhantomData<&'a mut [u8]>,
 }
 
@@ -96,6 +98,7 @@ impl<'a> Batch<'a> {
             info,
             sizes: sz,
             taken: 0,
+            full: false,
             _area: core::marker::PhantomData,
         })
     }
@@ -189,12 +192,14 @@ impl<'a> Batch<'a> {
         true
     }
 
-    /// Write the command length back into the header, for the host.
-    pub fn finish(&mut self) {
+    /// Write the command length back into the header, for the host. Its status: a command that didn't fit and said so to
+    /// nobody faults the call.
+    pub fn finish(&mut self) -> i32 {
         let off = crate::layout::CMD_LEN_AT;
         // SAFETY: the header is the first HEADER_BYTES of the area.
         let dst = unsafe { core::slice::from_raw_parts_mut(self.area.add(off), 4) };
         dst.copy_from_slice(&self.header.cmd_len.to_le_bytes());
+        if self.full { status::COMMANDS_FULL } else { status::OK }
     }
 }
 
@@ -216,6 +221,14 @@ pub struct Near {
 }
 
 const _: () = assert!(core::mem::size_of::<Near>() == crate::layout::NEAR_BYTES);
+
+/// How a search goes ([`Ctx::near_with`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Search {
+    /// Whether it also finds what is switched off: objects that are, themselves or by what is above them, and objects on
+    /// which only the component that is searched for is off.
+    pub include_disabled: bool,
+}
 
 /// The status a command that did not fit leaves; the call faults with it (3.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,11 +364,50 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// Find nearby objects with a declared component, excluding this row's object.
+    /// Find nearby objects with a declared component, excluding this row's object, and what is switched off.
     /// Offsets are in this object's space. The host writes at most 256 results.
     pub fn near<'r, C: Component>(&self, radius: f32, out: &'r mut [Near]) -> &'r [Near] {
-        let n = host::near(self.other_index::<C>(), self.me, radius, out);
+        self.near_with::<C>(radius, Search::default(), out)
+    }
+
+    /// [`Ctx::near`] with a choice: `Search { include_disabled: true }` finds what is switched off, too.
+    pub fn near_with<'r, C: Component>(&self, radius: f32, how: Search, out: &'r mut [Near]) -> &'r [Near] {
+        let n = host::near(self.other_index::<C>(), self.me, radius, how, out);
         &out[..n]
+    }
+
+    /// Sets fields of component `C` on `object`, another one or this one: `f` gets the row and changes it. The system lists `C`
+    /// with the fields it sets: `sets: [Door { mut angle }]`. Those alone are taken from the row, and one without `mut` is only
+    /// read; any other reads as zero.
+    ///
+    /// The object must carry this script's tag. That it is switched off, or in a folder, doesn't matter. `f` sees the row as it
+    /// was when this system's call began, and the fields are set right after the call. If two set the same field, the later
+    /// one counts: so two rows of one system that both turn a lamp on or off turn it once.
+    ///
+    /// A wrong object is no fault: the answer says why nothing happened. A value the world doesn't allow is one.
+    pub fn set<C: Component>(&mut self, object: ObjectId, f: impl FnOnce(&mut C)) -> Result<(), SetError> {
+        let sets = self.batch.info.sets;
+        let slot = sets.iter().position(|(n, _)| *n == C::NAME).expect("component must be declared in sets") as u32;
+        let mut row = host::for_set::<C>(slot, self.me, object)?;
+        f(&mut row);
+        // SAFETY: as in `create`: a repr(C) component of plain field types, without padding.
+        let bytes = unsafe { core::slice::from_raw_parts((&raw const row).cast::<u8>(), C::SIZE as usize) };
+        let me = self.row.to_le_bytes();
+        if !self.batch.push_command(Command::Set, &[&me, &slot.to_le_bytes(), &object.0, bytes]) {
+            self.batch.full = true;
+        }
+        Ok(())
+    }
+
+    /// Whether `object` is there and switched on, by itself and by all above it. What is off is read and changed by its id as
+    /// ever, but does nothing in the world.
+    pub fn is_on(&self, object: ObjectId) -> bool {
+        host::is_on(object, -1)
+    }
+
+    /// Whether `object` is on and has component `C`, which is on, too. `C` is one of the system's `reads`.
+    pub fn has_on<C: Component>(&self, object: ObjectId) -> bool {
+        host::is_on(object, self.other_index::<C>() as i32)
     }
 
     /// How many more objects this script could make in this step, as this system began to run (4.4): what it may make in a
@@ -379,7 +431,8 @@ impl Ctx<'_, '_> {
     }
 
     pub fn destroy(&mut self, id: ObjectId) -> Result<(), Full> {
-        if self.batch.push_command(Command::Destroy, &[&id.0]) { Ok(()) } else { Err(Full) }
+        let row = self.row.to_le_bytes();
+        if self.batch.push_command(Command::Destroy, &[&id.0, &row, &[0; 4]]) { Ok(()) } else { Err(Full) }
     }
 
     /// Emit event `index` of the system's `emits` list with its bytes.
@@ -415,7 +468,8 @@ impl Ctx<'_, '_> {
 
     /// Set dynamic body `object`'s velocity: `linear` in m/s and `angular` in rad/s, world frame, at its centre of
     /// mass (the `physics` command). Its speed must stay within 400 m/s and its spin within an eighth of a turn per
-    /// frame. An object that is gone or held is refused without a fault.
+    /// frame. An object that is gone or held is refused without a fault. So is one that is switched off, or whose `Body` is: it
+    /// has no body then, and gets none of this when it is on again. Ask [`Ctx::is_on`] first.
     pub fn set_velocity(&mut self, object: ObjectId, linear: [f32; 3], angular: [f32; 3]) -> Result<(), Full> {
         let mut p = [0u8; crate::layout::VELOCITY_LEN];
         p[..16].copy_from_slice(&object.0);
@@ -425,13 +479,43 @@ impl Ctx<'_, '_> {
     }
 
     /// Put player body `body`'s feet at `feet`, at rest, its hands with it and its heading unchanged (the `physics`
-    /// command; world-model.md 8.2). A body that is gone is refused without a fault.
+    /// command; world-model.md 8.2). A body that is gone is refused without a fault. So is any body but the guest's own on an
+    /// object a guest made, and in a script a guest added.
     pub fn place_player(&mut self, body: ObjectId, feet: Pos) -> Result<(), Full> {
         let (chunk, local) = feet.to_root_row();
         let mut p = [0u8; crate::layout::PLACE_LEN];
         p[..16].copy_from_slice(&body.0);
         put_pos(&mut p[16..64], chunk, local);
+        p[64..68].copy_from_slice(&self.row.to_le_bytes());
         if self.batch.push_command(Command::PlacePlayer, &[&p]) { Ok(()) } else { Err(Full) }
+    }
+}
+
+/// Why [`Ctx::set`] did nothing. It is the same on every machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SetError {
+    /// The object is gone, or was made only in this call.
+    Gone,
+    /// It has no such component.
+    Missing,
+    /// This script isn't on it: only an object that carries its tag can be set.
+    NotMarked,
+    /// A guest made the object this script runs on, and somebody else that one.
+    NotYours,
+}
+
+impl SetError {
+    #[cfg(target_arch = "wasm32")]
+    fn of(status: i32) -> Option<SetError> {
+        use crate::layout::set;
+        Some(match status {
+            set::OK => return None,
+            set::MISSING => SetError::Missing,
+            set::NOT_MARKED => SetError::NotMarked,
+            set::NOT_YOURS => SetError::NotYours,
+            _ => SetError::Gone,
+        })
     }
 }
 
@@ -450,6 +534,9 @@ pub enum CallError {
     Circle,
     /// Too many scripts call each other, one inside the other.
     TooDeep,
+    /// The object is switched off or lies in a folder, where no script runs; or only the method's script is off there, or a
+    /// component of its own that the method uses. Reading and changing the object otherwise works.
+    Off,
 }
 
 impl CallError {
@@ -462,6 +549,7 @@ impl CallError {
             call::BUSY => CallError::Busy,
             call::CIRCLE => CallError::Circle,
             call::TOO_DEEP => CallError::TooDeep,
+            call::OFF => CallError::Off,
             _ => CallError::NoMethod,
         })
     }
@@ -647,7 +735,7 @@ fn put_f32s(dst: &mut [u8], v: &[f32]) {
 
 /// The host functions (ABI v0, pe-logic `abi`). Off wasm32 they are stand-ins, for the SDK's own tests.
 mod host {
-    use super::{Component, Near, ObjectId};
+    use super::{Component, Near, ObjectId, Search};
 
     #[cfg(target_arch = "wasm32")]
     pub fn get<C: Component>(component: u32, object: ObjectId) -> Option<C> {
@@ -703,6 +791,36 @@ mod host {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub fn for_set<C: Component>(slot: u32, by: ObjectId, object: ObjectId) -> Result<C, super::SetError> {
+        let mut status = 0;
+        let row = read_with::<C>(|dst, len| {
+            // SAFETY: the host reads the 16 bytes at `by` and at `object`, and writes at most the row.
+            status = unsafe { pe_for_set(slot, &by, &object, dst, len) };
+            (status == crate::layout::set::OK) as i32
+        });
+        match super::SetError::of(status) {
+            Some(e) => Err(e),
+            None => Ok(row.expect("the host gives a whole row")),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn for_set<C: Component>(_: u32, _: ObjectId, _: ObjectId) -> Result<C, super::SetError> {
+        Err(super::SetError::Gone)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn is_on(object: ObjectId, component: i32) -> bool {
+        // SAFETY: a host function with this exact signature; it reads the 16 bytes at `object`.
+        unsafe { pe_is_on(&object, component) != 0 }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_on(_: ObjectId, _: i32) -> bool {
+        false
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub fn room() -> u32 {
         // SAFETY: a host function with this exact signature.
         unsafe { pe_room() as u32 }
@@ -744,14 +862,15 @@ mod host {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn near(component: u32, centre: ObjectId, radius: f32, out: &mut [Near]) -> usize {
+    pub fn near(component: u32, centre: ObjectId, radius: f32, how: Search, out: &mut [Near]) -> usize {
         let cap = out.len().min(crate::layout::MAX_NEAR);
+        let flags = if how.include_disabled { crate::layout::near::INCLUDE_DISABLED } else { 0 };
         // SAFETY: the host checks the capacity and writes at most that many plain-data Near records.
-        unsafe { pe_query_near(component, &centre, radius, out.as_mut_ptr(), cap) as usize }
+        unsafe { pe_query_near(component, &centre, radius, flags, out.as_mut_ptr(), cap) as usize }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn near(_: u32, _: ObjectId, _: f32, _: &mut [Near]) -> usize {
+    pub fn near(_: u32, _: ObjectId, _: f32, _: Search, _: &mut [Near]) -> usize {
         0
     }
 
@@ -766,6 +885,10 @@ mod host {
         fn pe_local_user(dst: *mut u8);
         #[link_name = "elapsed"]
         fn pe_elapsed() -> f32;
+        #[link_name = "for_set"]
+        fn pe_for_set(slot: u32, by: *const ObjectId, object: *const ObjectId, dst: *mut u8, len: usize) -> i32;
+        #[link_name = "is_on"]
+        fn pe_is_on(object: *const ObjectId, component: i32) -> i32;
         #[link_name = "room"]
         fn pe_room() -> i32;
         #[link_name = "member"]
@@ -779,8 +902,15 @@ mod host {
             results: *mut u8,
             results_len: usize,
         ) -> i32;
-        #[link_name = "query_near"]
-        fn pe_query_near(component: u32, centre: *const ObjectId, radius: f32, dst: *mut Near, cap: usize) -> i32;
+        #[link_name = "query_near_with"]
+        fn pe_query_near(
+            component: u32,
+            centre: *const ObjectId,
+            radius: f32,
+            flags: u32,
+            dst: *mut Near,
+            cap: usize,
+        ) -> i32;
         #[link_name = "rand"]
         fn pe_rand(object: i32, stream: i32) -> i64;
     }
@@ -902,7 +1032,8 @@ impl ValuesArea<'_> {
 /// written field of the script's own components must be `#[decoupled]` or `#[desynchronized]`.
 ///
 /// The optional reads list declares cross-object reads (`reads: [Door, prev Health]`). Place it after `write`.
-/// Optional, in this order after `write`: `creates: true` lets the body create, destroy and copy objects; `physics:
+/// Then `sets: [Door { mut angle, locked }]` lists what it sets on other objects ([`Ctx::set`](crate::guest::Ctx::set)):
+/// `mut` marks a field it sets, and a bare one is only read. Optional, in this order after them: `creates: true` lets the body create, destroy and copy objects; `physics:
 /// true` lets it set velocities and place players; `emits: ["name", ...]` lists the event types it may emit (once for
 /// the world), which `ctx.emit` names by index; `members: true` lets it read who is in the session (`ctx.members()`,
 /// `ctx.joined()`, `ctx.left()`); `draws: true` lets a per-frame system place its objects in the picture (`ctx.draw`);
@@ -917,12 +1048,12 @@ impl ValuesArea<'_> {
 /// ```
 #[macro_export]
 macro_rules! system {
-    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, $(when: [$($wt:ty $({ $($wf:ident),+ $(,)? })?),+ $(,)?],)? read: [$($r:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, draws: $draws:literal)? $(, calls: [$($call:ty),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, $(when: [$($wt:ty $({ $($wf:ident),+ $(,)? })?),+ $(,)?],)? read: [$($r:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, sets: [$($st:ty { $($sf:tt)* }),+ $(,)?])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, draws: $draws:literal)? $(, calls: [$($call:ty),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
         $crate::__pe_system! {
             @read [] [$($r)*]
             @write [] [$($w)*]
             @other [] [$($($o)*)?]
-            @rest { $(#[$m])* fn $name ($stage) when [$($(($wt [$($($wf)+)?]))+)?] creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] draws [$($draws)?] calls [$($($call),*)?] |$ctx, $me| $body }
+            @rest { $(#[$m])* fn $name ($stage) when [$($(($wt [$($($wf)+)?]))+)?] sets [$($(($st [$($sf)*]))+)?] creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] draws [$($draws)?] calls [$($($call),*)?] |$ctx, $me| $body }
         }
     };
 }
@@ -965,7 +1096,7 @@ macro_rules! link {
 /// and writes that object's components with this script's own rights, whoever calls it.
 ///
 /// The arguments and the result are component field types, at most 64 bytes each way. The lists are
-/// [`system!`](crate::system)'s, and `reads: [...]`, `creates: true`, `physics: true`, `emits: [...]`, `members: true` and
+/// [`system!`](crate::system)'s, and `reads: [...]`, `sets: [...]`, `creates: true`, `physics: true`, `emits: [...]`, `members: true` and
 /// `calls: [...]` may follow `write:` in that order. List the method among `script!`'s `systems`.
 ///
 /// The objects it creates, the ones it destroys and the bodies it moves are this script's, as for its own systems, and
@@ -990,12 +1121,12 @@ macro_rules! link {
 /// ```
 #[macro_export]
 macro_rules! method {
-    ($(#[$m:meta])* fn $name:ident ($($a:ident : $at:ty),* $(,)?) $(-> $r:ty)?, read: [$($rd:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, calls: [$($call:ty),* $(,)?])? |$ctx:ident, $me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident ($($a:ident : $at:ty),* $(,)?) $(-> $r:ty)?, read: [$($rd:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, sets: [$($st:ty { $($sf:tt)* }),+ $(,)?])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, calls: [$($call:ty),* $(,)?])? |$ctx:ident, $me:ident| $body:block) => {
         $crate::__pe_system! {
             @read [] [$($rd)*]
             @write [] [$($w)*]
             @other [] [$($($o)*)?]
-            @method { $(#[$m])* fn $name [$(($a : $at))*] [$($r)?] creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] calls [$($($call),*)?] |$ctx, $me| $body }
+            @method { $(#[$m])* fn $name [$(($a : $at))*] [$($r)?] sets [$($(($st [$($sf)*]))+)?] creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] calls [$($($call),*)?] |$ctx, $me| $body }
         }
     };
 }
@@ -1184,7 +1315,7 @@ macro_rules! __pe_system {
     (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
      @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
      @other [$(($op:ident $ot:ty))*] []
-     @method { $(#[$m:meta])* fn $name:ident [$(($a:ident : $at:ty))*] [$($r:ty)?] creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
+     @method { $(#[$m:meta])* fn $name:ident [$(($a:ident : $at:ty))*] [$($r:ty)?] sets [$(($st:ty [$($sf:tt)*]))*] creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
         $(#[$m])*
         #[allow(non_snake_case)]
         pub mod $name {
@@ -1222,6 +1353,7 @@ macro_rules! __pe_system {
                     physics: false $(|| $physics)?,
                     members: false $(|| $members)?,
                     calls: &[$(<$call as $crate::guest::Method>::CALL),*],
+                    sets: &[$((<$st as $crate::component::Component>::NAME, $crate::__pe_grain!(@write $st; [] [] []; $($sf)*))),*],
                     args: $crate::guest::fitting(<Args as $crate::guest::Values>::KINDS),
                     results: $crate::guest::fitting(<Results as $crate::guest::Values>::KINDS),
                     ..$crate::manifest::SystemInfo::EMPTY
@@ -1254,8 +1386,7 @@ macro_rules! __pe_system {
                 let body = |$ctx: &mut $crate::guest::Ctx<'_, '_>, $me: Row<'_>, ($($a,)*): Args| -> $crate::__pe_out!($($r)?) { $body };
                 let out = body(&mut batch.ctx(0), row, args);
                 values.give::<Results>($crate::__pe_out!(@tuple out $($r)?));
-                batch.finish();
-                $crate::layout::status::OK
+                batch.finish()
             }
         }
     };
@@ -1263,7 +1394,7 @@ macro_rules! __pe_system {
     (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
      @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
      @other [$(($op:ident $ot:ty))*] []
-     @rest { $(#[$m:meta])* fn $name:ident ($stage:ident) when [$(($ht:ty [$($hf:ident)*]))*] creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] draws [$($draws:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
+     @rest { $(#[$m:meta])* fn $name:ident ($stage:ident) when [$(($ht:ty [$($hf:ident)*]))*] sets [$(($st:ty [$($sf:tt)*]))*] creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] draws [$($draws:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
         $(#[$m])*
         #[allow(non_snake_case)]
         pub mod $name {
@@ -1298,6 +1429,7 @@ macro_rules! __pe_system {
                     members: false $(|| $members)?,
                     draws: false $(|| $draws)?,
                     calls: &[$(<$call as $crate::guest::Method>::CALL),*],
+                    sets: &[$((<$st as $crate::component::Component>::NAME, $crate::__pe_grain!(@write $st; [] [] []; $($sf)*))),*],
                     when: &[$((<$ht as $crate::component::Component>::NAME, $crate::__pe_grain!(@when $ht; $($hf)*))),*],
                     ..$crate::manifest::SystemInfo::EMPTY
                 },
@@ -1346,8 +1478,8 @@ macro_rules! __pe_system {
                         break;
                     }
                 }
-                batch.finish();
-                status
+                let done = batch.finish();
+                if status == $crate::layout::status::OK { done } else { status }
             }
         }
     };

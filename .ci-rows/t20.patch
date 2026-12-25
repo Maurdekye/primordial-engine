@@ -1,0 +1,102 @@
+diff --git a/crates/pe-app/src/own_values.rs b/crates/pe-app/src/own_values.rs
+index 6f9e3b16022a4dc7f2b3011814aaf2f7d924fdd3..4af9a27f54b8e3640364703b086c3394a4260305 100644
+--- a/crates/pe-app/src/own_values.rs
++++ b/crates/pe-app/src/own_values.rs
+@@ -47,7 +47,7 @@ fn read_by(m: &Manifest, ids: &[u128]) -> BTreeSet<ComponentId> {
+     for y in &m.systems {
+         named.extend(y.bound.iter().map(|(n, _)| n.as_str()));
+         named.extend(y.reads_other.iter().map(String::as_str));
+-        named.extend(y.sets.iter().map(|(n, _)| n.as_str()));
++        named.extend(y.sets.iter().filter(|_| !pe_world::red("own-unsent")).map(|(n, _)| n.as_str()));
+     }
+     let ids = m.components.iter().zip(ids);
+     ids.filter(|(c, _)| named.contains(c.name.as_str())).map(|(_, &id)| ComponentId(id)).collect()
+diff --git a/crates/pe-logic/src/run.rs b/crates/pe-logic/src/run.rs
+index 8fb19a015cb1cade37750f1d055b8ca7e4047224..f9e4d1f0bbc44581162b59139bf4cd0cdf9ad4fe 100644
+--- a/crates/pe-logic/src/run.rs
++++ b/crates/pe-logic/src/run.rs
+@@ -621,7 +621,7 @@ pub fn nodes_of(
+             }
+             // What it sets on other objects counts as a write: whoever reads it runs afterwards.
+             for (name, g) in &p.sets {
+-                let Some(id) = id_of(name) else { continue };
++                let Some(id) = id_of(name).filter(|_| !pe_world::red("unordered")) else { continue };
+                 n.reads.extend(fields(id, &g.reads));
+                 n.writes.extend(fields(id, &g.writes));
+             }
+@@ -3336,7 +3336,9 @@ fn parse_commands(
+                 };
+                 let object = id_at(p, 8);
+                 // Named, so touched, whatever comes of it.
+-                gather.touched.insert(object);
++                if !pe_world::red("untouched") {
++                    gather.touched.insert(object);
++                }
+                 // The script was told, so only one that doesn't listen gets here.
+                 if sets.status(store, script.tag, by, object) != pe_sdk::layout::set::OK {
+                     return bad("set: the script may not set it there".into());
+diff --git a/crates/pe-logic/src/run/set.rs b/crates/pe-logic/src/run/set.rs
+index 2a26c3a9bf9697d5d50a4d4bae4712d4c9fc2935..ca77f0615840ccc72f2ed851324e92b924ce3874 100644
+--- a/crates/pe-logic/src/run/set.rs
++++ b/crates/pe-logic/src/run/set.rs
+@@ -47,8 +47,8 @@ impl Sets {
+     pub(super) fn status(&self, store: &SimStore, tag: ComponentId, by: ObjectId, object: ObjectId) -> i32 {
+         match () {
+             _ if !store.exists(object) => status::GONE,
+-            _ if store.get_raw(tag, object).is_none() => status::NOT_MARKED,
+-            _ if !Giver::of(store, by).may_change(store, object) => status::NOT_YOURS,
++            _ if store.get_raw(tag, object).is_none() && !pe_world::red("set-unmarked") => status::NOT_MARKED,
++            _ if !Giver::of(store, by).may_change(store, object) && !pe_world::red("set-others") => status::NOT_YOURS,
+             _ if store.get_raw(self.id, object).is_none() => status::MISSING,
+             _ => status::OK,
+         }
+@@ -61,6 +61,9 @@ impl Sets {
+         let read = read_row(store, per_player, self.id, object, &mut row, &mut 0);
+         debug_assert_eq!(read, Ok(true));
+         let mut out = vec![0; self.size];
++        if pe_world::red("shows-all") {
++            return row;
++        }
+         self.set.iter().chain(&self.read).for_each(|at| out[at.clone()].copy_from_slice(&row[at.clone()]));
+         out
+     }
+@@ -93,6 +96,9 @@ impl Sets {
+         row: &[u8],
+     ) -> Set {
+         let mut at = self.set.clone();
++        if pe_world::red("sets-all") {
++            at = vec![0..self.size];
++        }
+         // A per-player field left as it was read keeps its base value, as a bound one does (7.4).
+         if per_player.is_some_and(|w| w.any(self.id)) {
+             let (shown, base) = (self.shown(store, per_player, object), store.get_raw(self.id, object).expect("asked"));
+@@ -130,13 +136,14 @@ impl Apply<'_> {
+         self.purse.command(1, 0)?;
+         let Some(new) = s.into(store) else { return Ok(()) };
+         let (c, object) = (s.component, s.object);
+-        if c == ComponentId::TRANSFORM && ctx.guard.as_ref().is_some_and(|g| g(object)) {
++        if !pe_world::red("moves-held") && c == ComponentId::TRANSFORM && ctx.guard.as_ref().is_some_and(|g| g(object))
++        {
+             self.report.refused.push((object, Refused::Guarded(object)));
+             return Ok(());
+         }
+         let desc = store.registry().get(c).expect("bound at bind").clone();
+         let bad = |field: String| Fault::InvalidRow { component: desc.name().into(), field };
+-        if let Some(field) = desc.invalid_field(&new) {
++        if let Some(field) = desc.invalid_field(&new).filter(|_| !pe_world::red("unchecked")) {
+             return Err(bad(field.into()));
+         }
+         if s.engine {
+diff --git a/crates/pe-world/src/lib.rs b/crates/pe-world/src/lib.rs
+index 2b3c394d7d6cd6efe0dac773f3cedfb7644c4fa1..f5bc0baa1c7d5d6917ef5f9d0290e7cf3824cee1 100644
+--- a/crates/pe-world/src/lib.rs
++++ b/crates/pe-world/src/lib.rs
+@@ -78,3 +78,8 @@ pub use world::{
+     BlobStore, Claim, DEPTH_LIMIT, DEPTH_LIMIT_MAX, GENESIS, MemberList, RowsOf, TOMBSTONE_SECONDS, Tombstone, World,
+     WorldError, perm,
+ };
++
++/// RED, never lands: whether this rule is switched off.
++pub fn red(rule: &str) -> bool {
++    rule == "untouched"
++}

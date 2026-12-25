@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/step_log.rs b/crates/box3d-fork/src/step_log.rs
+index 66d5d438abf0a2c1493fa0b38219abeb6d311485..ab31a1542e9713096bf09cb4a993b3c7ff836abd 100644
+--- a/crates/box3d-fork/src/step_log.rs
++++ b/crates/box3d-fork/src/step_log.rs
+@@ -78,7 +78,7 @@ pub(crate) fn note_look(world: &mut World, body: i32, looked: Aabb) {
+ pub(crate) fn note_swept(world: &mut World, looks: &[(i32, Aabb)], pairs: &[(i32, i32)]) {
+     if let Some(log) = &mut world.step_log {
+         log.looks.extend_from_slice(looks);
+-        log.met.extend_from_slice(pairs);
++        let _ = pairs;
+     }
+ }
+ 

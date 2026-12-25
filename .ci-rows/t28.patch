@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/waits.rs b/crates/pe-physics/src/waits.rs
+index f0f75710fd3cae93d9fcfc02d96bfc5accc667bd..9519126de737173735cd7b4503934d6097648a8f 100644
+--- a/crates/pe-physics/src/waits.rs
++++ b/crates/pe-physics/src/waits.rs
+@@ -323,7 +323,7 @@ impl PhysicsWorld {
+     /// Before `id`'s body goes: those it touches or is joined to take over its list, as they would have at the next spread.
+     pub(crate) fn hand_on_waits(&mut self, id: ObjectId) {
+         // One that was given a list just now may have it from beyond `id`, and the other way round.
+-        if let Some(spread) = self.waits.as_ref().filter(|w| !w.now.fresh.is_empty()).map(|w| w.spread) {
++        if let Some(spread) = self.waits.as_ref().filter(|_| false).map(|w| w.spread) {
+             self.spread_waits();
+             // What the next step has noted so far (a player's move) stays for its end.
+             self.waits.as_mut().expect("on").spread = spread;

@@ -77,6 +77,10 @@ pub enum Input {
     /// bytes, empty for no name. The name it already has changes nothing and notes `NoEffect`; one the row can't hold
     /// is refused (`Invalid`), and so is any body but the author's (`NotYourHand`).
     SetName { body: ObjectId, name: Vec<u8> },
+    /// Everything player `maker` made here goes ([`crate::cleared`], 7.8b), but what has something of somebody else's in it
+    /// and what somebody holds. Only an admin's applies (`NoPermission` otherwise); nobody made what world logic did
+    /// (`Invalid`).
+    Clear { maker: MemberKey },
 }
 
 const TAG_HAND: u8 = 0;
@@ -95,6 +99,8 @@ const TAG_AWAY: u8 = 11;
 const TAG_INVITE: u8 = 12;
 const TAG_UNINVITE: u8 = 13;
 const TAG_SET_NAME: u8 = 14;
+// 15 to 17 are presence's.
+const TAG_CLEAR: u8 = 20;
 
 /// The fewest bytes one encoded pose takes: a `Pos` (three one-byte varints and three `f64`), a rotation, a grip and
 /// a flag.
@@ -237,6 +243,7 @@ impl R<'_> {
             TAG_AWAY => Input::Away { body: self.id()? },
             TAG_INVITE => Input::Invite { key: self.key()? },
             TAG_UNINVITE => Input::Uninvite { key: self.key()? },
+            TAG_CLEAR => Input::Clear { maker: self.key()? },
             TAG_SET_NAME => {
                 let body = self.id()?;
                 let n = self.u8()? as usize;
@@ -264,7 +271,7 @@ impl Input {
             | Input::Publish { object, .. } => vec![*object],
             Input::Grab { object, hand } => [Some(*object), *hand].into_iter().flatten().collect(),
             Input::Move { body, .. } | Input::Away { body } | Input::SetName { body, .. } => vec![*body],
-            Input::Invite { .. } | Input::Uninvite { .. } => Vec::new(),
+            Input::Invite { .. } | Input::Uninvite { .. } | Input::Clear { .. } => Vec::new(),
         }
     }
 
@@ -381,6 +388,10 @@ impl Input {
                 w.u8(if matches!(self, Input::Invite { .. }) { TAG_INVITE } else { TAG_UNINVITE });
                 w.raw(&key.0);
             }
+            Input::Clear { maker } => {
+                w.u8(TAG_CLEAR);
+                w.raw(&maker.0);
+            }
             Input::SetName { body, name } => {
                 w.u8(TAG_SET_NAME);
                 w.id(*body);
@@ -414,6 +425,12 @@ pub fn input_phase(entry: &SignedEntry) -> u8 {
         Some(&(TAG_HAND | TAG_MOVE | TAG_BODY_HAND | TAG_HAND_FINGERS | TAG_BODY_HAND_FINGERS))
     );
     u8::from(!(e.class == Class::Input && first))
+}
+
+/// Whether applying `entry` looks at every object, whatever it changes: an admin's `Clear`. What it read is then no list of
+/// objects, so whoever steps only part of a world (replica.md, L4) has to step all of it for this one.
+pub fn reads_all(entry: &SignedEntry) -> bool {
+    entry.entry.class == Class::Input && entry.entry.payload.first() == Some(&TAG_CLEAR)
 }
 
 // ---- settings -----------------------------------------------------------------------------------------------------
@@ -645,6 +662,7 @@ impl World {
             Input::Invite { key } => self.invite_input(e.author, key, true, &mut notes, &mut fp),
             Input::Uninvite { key } => self.invite_input(e.author, key, false, &mut notes, &mut fp),
             Input::SetName { body, name } => self.name_input(e.author, body, &name, &mut notes, &mut fp),
+            Input::Clear { maker } => self.clear_input(frame, e.author, entry.id(), maker, &mut fp),
         };
         match r {
             Ok(()) => (Outcome::Applied { created: Vec::new(), overwrote: Vec::new(), notes, inverse: None }, fp),

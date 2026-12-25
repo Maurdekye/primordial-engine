@@ -208,20 +208,20 @@ fn the_record_layouts_are_the_formats() {
     let root = find(&w, names::ROOT).unwrap();
     let rec = w.object_record(root).unwrap();
     assert_eq!(&rec[..16], &root.to_u128().to_le_bytes());
-    // 6.6's Node record, field by field: five ids as u128 LE (pe-sim stores an id high half first, so this is not
-    // its memory layout), creator, the two version entries, three u32, then 4 zero bytes: 192 bytes.
-    let node = w.store().node(root);
-    let n = &rec[16..208];
-    let first_child = node.first_child.to_u128().to_le_bytes();
-    assert_eq!(&n[16..32], &first_child);
-    assert_eq!(&n[0..16], &node.parent.to_u128().to_le_bytes());
-    assert_eq!(&n[80..112], &node.creator.0);
-    assert_eq!(&n[112..144], &node.version_entry);
-    assert_eq!(&n[144..176], &node.structural_entry);
-    assert_eq!(&n[176..180], &node.version_op.to_le_bytes());
-    assert_eq!(&n[184..188], &node.born_on.to_le_bytes());
-    assert_eq!(&n[188..192], &[0; 4]);
-    let rows = u32::from_le_bytes(rec[208..212].try_into().unwrap());
+    // 6.6's Node record, field by field: the parent and the place as u128 LE (pe-sim stores an id high half first, so this
+    // is not its memory layout), the creator, the version's entry, two u32: 104 bytes.
+    let child = w.store().children(root).nth(1).unwrap();
+    let node = w.store().node(child);
+    let rec = w.object_record(child).unwrap();
+    let n = &rec[16..120];
+    assert_eq!(&n[0..16], &root.to_u128().to_le_bytes());
+    assert_eq!(&n[16..32], &node.place.to_u128().to_le_bytes());
+    assert_ne!(node.place, pe_sim::Place::NONE);
+    assert_eq!(&n[32..64], &node.creator.0);
+    assert_eq!(&n[64..96], &node.version_entry);
+    assert_eq!(&n[96..100], &node.version_op.to_le_bytes());
+    assert_eq!(&n[100..104], &node.made.to_le_bytes());
+    let rows = u32::from_le_bytes(rec[120..124].try_into().unwrap());
     assert!(rows >= 2, "Transform and Name at least");
 }
 
@@ -247,9 +247,10 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 /// the engine's links to files said what they take (3.6a), which moves every root, and when the root gained the table of
 /// what guests made (table 13), and world logic two of the new rights (7.8a), which moves every root, and when the table of
 /// roles came (5.4, table 12), which moves every root, and when renderers, materials and colliders became components of
-/// their own (3.2b), which moves every root, and when the registry gained `Active` (3.2c), which moves every root, and when
-/// the objects went by cell (6.2a), which moves every root; the root, and the root with nothing given (no leaves, no rows),
-/// are still the same bytes.
+/// their own (3.2b), which moves every root, and when the registry gained `Active` (3.2c), which moves every root, and when an
+/// object's record lost its siblings and children, and got its own place and when it was made (3.3), which moves every root,
+/// and when the objects went by cell (6.2a), which moves every root; the root, and the root with nothing given (no leaves, no
+/// rows), are still the same bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     let mut pit = ball_pit(9, BlobStore::default(), Pos::ORIGIN);
@@ -262,9 +263,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     // All of them at once, so a change that moves them shows every new value.
     let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "68749423468c9e6748222ce34cb9ca16cb71968d9a8fc774e4d866f9da077e3f"),
-        ("five kinds", &five, "0b51151e38e4b861a2c73da5b13713cec98563f117f9fbbb4e574ad575c0c0cb"),
-        ("plane", &plane, "3ddd11ccd47954b47c6795a0ddd6713c96c70902b07ac6ca3f39311828301b72"),
+        ("ball pit", &pit, "b0103e265f15c1d55660b3d58e52e6dd319905f9552390ca682917f34db3c339"),
+        ("five kinds", &five, "c10cc8a9bf39af28a5b6fd94152b81d8ef8d5b05c0065a7a4f315b9aa50572bf"),
+        ("plane", &plane, "760479864e7a72a510040145670cc1cb7493b312b0ea89bf2dee196e4a2cbc45"),
     ] {
         let root = w.root_hash(D).to_string();
         if root != pinned {
@@ -376,7 +377,7 @@ fn the_cached_root_equals_the_root_from_scratch() {
                 }
             }
             8 => {
-                // A reparent by edit: the old and new parent and the siblings change.
+                // A reparent by edit: only the moved object changes.
                 let id = balls[next(balls.len() as u64) as usize];
                 let parent = balls[next(balls.len() as u64) as usize];
                 let e = edit(vec![Op::Reparent {
@@ -428,7 +429,7 @@ fn the_cached_root_equals_the_root_from_scratch() {
                 }
             }
             1 => {
-                // A new object under a random ball: the parent's and the last sibling's `Node` change too.
+                // A new object under a random ball.
                 let id = fresh[next(fresh.len() as u64) as usize];
                 let parent = balls[next(balls.len() as u64) as usize];
                 for w in [&mut cached, &mut scratch] {

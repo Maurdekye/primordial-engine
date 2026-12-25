@@ -8,10 +8,11 @@ use bytes::Bytes;
 use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Hash, Outcome, Reason, SignedEntry};
-use pe_sim::{Component, ComponentId, Transform};
-use pe_world::components::Name;
+use pe_sim::{Component, ComponentDesc, ComponentId, FieldDesc, FieldKind, Transform};
+use pe_world::components::{Name, Protection};
 use pe_world::edit::{Actor, AssetTarget, Op, Precondition, Row, Target, Transaction};
-use pe_world::script::{MAX_SCRIPTS, pack_source, tag_desc};
+use pe_world::script::{MAX_SCRIPTS, pack_source, script_component_id, tag_desc};
+use pe_world::shader::{Input, Inputs, Shader, What};
 use pe_world::{BlobRef, BlobStore, Caps, Claim, Footprint, GENESIS, PutBack, Read, World, WorldError, perm};
 
 fn oid(k: u128) -> ObjectId {
@@ -84,8 +85,7 @@ fn rows_and_a_deleted_object_come_back_exactly() {
     edit(&mut w, &mut b, vec![Op::Delete { id: Target::Existing(oid(3)) }]);
     assert!(w.tombstone(oid(3)).is_some());
     assert_ne!(w.root(), o.root());
-    // 1's record is read because the delete moved its structural version: the parent chain of 3.
-    let put = w.put_back(&o, &all(&o, &w, &[3, 2, 1]), &[]).expect("put back");
+    let put = w.put_back(&o, &all(&o, &w, &[3, 2]), &[]).expect("put back");
     let fp = put.footprint;
     assert_eq!(w.root(), o.root(), "W is O again");
     assert!(w.tombstone(oid(3)).is_none());
@@ -241,13 +241,13 @@ fn merge_any(o: &mut World, w: &mut World, e: &SignedEntry) -> (Vec<Read>, Optio
     let first = trial.apply_edit_with(Frame(1), e, caps.clone()).0;
     let w_reads = trial.take_reads();
     trial.record_reads(false);
-    if first == theirs {
+    if first.agrees(&theirs) {
         *w = trial;
         return (reads, None, theirs);
     }
     let put = w.put_back(&before, &reads, &w_reads).expect("put back");
     let (again, _) = w.apply_edit_with(Frame(1), e, caps);
-    assert_eq!(again, theirs, "after the put-back W gives O's verdict");
+    assert!(again.agrees(&theirs), "after the put-back W gives O's verdict: {again:?}, {theirs:?}");
     (reads, Some(put), theirs)
 }
 
@@ -455,8 +455,7 @@ fn an_object_two_deletes_removed_is_no_merge_fault_and_b_s_delete_stands() {
     assert!(!w.store().exists(oid(3)) && w.tombstone(oid(3)).is_some(), "B's delete of 3 stands in W");
 }
 
-/// @design-reviewer's H1 on 2450370ac: a delete's tombstone place is a lookup of the object's index, not a walk of
-/// its parent's child list, so B's W-only object beside a deleted, held one stays where B put it. And the put-back
+/// @design-reviewer's H1 on 2450370ac: a delete reads nothing of the object's siblings, so B's W-only object beside a deleted, held one stays where B put it. And the put-back
 /// touches nothing else of B's: the held object's own paint survives in W's tombstone, and an unrelated object B
 /// holds, renamed and moved keeps its claim, rows and pose.
 #[test]
@@ -478,7 +477,7 @@ fn a_delete_put_back_leaves_b_s_sibling_paint_and_unrelated_holds_alone() {
     let e = signed(&mut them, vec![], vec![plain(Op::Delete { id: Target::Existing(oid(3)) })]);
     let (reads, put) = merge(&mut o, &mut w, &e);
     let put = put.expect("B's hold refused the delete in W");
-    assert!(!reads.contains(&Read::Children(oid(1))), "the place is a lookup: {reads:?}");
+    assert!(!reads.contains(&Read::Children(oid(1))), "{reads:?}");
     assert!(put.detached.is_empty(), "{put:?}");
     assert_eq!(w.store().parent(oid(7)), Some(oid(1)), "B's plate stays on 1");
     assert_eq!(put.released, [(oid(3), held.member)]);
@@ -502,8 +501,9 @@ fn a_w_only_object_read_directly_and_under_a_walked_list_is_removed_not_detached
     let mut o = base();
     let mut w = o.clone();
     let mut them = EntryBuilder::new(&keys(), 1);
-    let create = Op::Create { new: 0, parent: Target::Existing(oid(1)), index: Some(0), rows: vec![] };
-    let e = signed(&mut them, vec![], vec![plain(create)]);
+    let create = Op::Create { new: 0, parent: Target::Existing(oid(1)), index: None, rows: vec![] };
+    let seen = Precondition::Children { id: oid(1), is: o.store().children_mark(oid(1)) };
+    let e = signed(&mut them, vec![seen], vec![plain(create)]);
     let c = ObjectId::created(e.entry.line, keys().key(1), e.entry.chain, e.entry.seq, 0);
     w.create(c, Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("C in W");
     w.insert(c, Transform::local([0.0, 3.0, 0.0])).expect("transform");
@@ -718,11 +718,10 @@ fn a_merge_refuses_the_same_scripts_on_every_machine() {
     assert!(refused(&w.apply_edit(Frame(1), &script(&mut b, 3_000)).0), "over the limit, nothing new fits");
 }
 
-/// A place given by its number reads the child list, not the children before it: the one B moved away stays away, so the
-/// entry's object lies elsewhere among its siblings than in O. Both ways round W is the same for everyone, and the verdict
-/// is O's.
+/// The others' object comes to the place it has in O, though B moved one sibling away and put another there: nobody's list
+/// is read for it, so B's stay where B put them.
 #[test]
-fn a_place_by_number_brings_back_no_sibling_before_it() {
+fn an_object_put_between_two_reads_no_sibling_and_lies_where_it_does_in_o() {
     let mut o = base();
     o.create(oid(4), Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("a third child");
     let mut w = o.clone();
@@ -734,16 +733,136 @@ fn a_place_by_number_brings_back_no_sibling_before_it() {
         index,
         keep_world: true,
     };
-    // B moves 2 away, and renames 5, which makes the others' entry stale in W.
+    // B moves 2 away and adds 7, and renames 5, which makes the others' entry stale in W.
     edit(&mut w, &mut b, vec![to(2, 5, None)]);
+    w.create(oid(7), Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("B's");
     let mine = signed(&mut b, vec![], vec![rename_op(&w, 5, "B's")]);
     assert!(matches!(w.apply_edit(Frame(1), &mine).0, Outcome::Applied { .. }));
     let guard = Precondition::Version { id: oid(5), component: Name::ID, instance: 0, is: GENESIS };
-    let e = signed(&mut them, vec![guard], vec![plain(to(6, 1, Some(2)))]);
+    let between = Some(o.store().place_at(oid(1), oid(6), 2).0);
+    let e = signed(&mut them, vec![guard], vec![plain(to(6, 1, between))]);
     let (reads, put) = merge(&mut o, &mut w, &e);
-    assert!(put.is_some() && reads.contains(&Read::Children(oid(1))));
+    assert!(put.is_some_and(|p| p.detached.is_empty()) && !reads.contains(&Read::Children(oid(1))));
     let children = |w: &World, p| w.store().children(oid(p)).collect::<Vec<_>>();
     assert_eq!(children(&o, 1), [oid(2), oid(3), oid(6), oid(4)]);
-    assert_eq!(children(&w, 1), [oid(3), oid(4), oid(6)], "2 stays where B moved it");
-    assert_eq!(w.store().parent(oid(2)), Some(oid(5)));
+    assert_eq!(children(&w, 1), [oid(3), oid(6), oid(4), oid(7)]);
+    assert_eq!(w.store().parent(oid(2)), Some(oid(5)), "2 stays where B moved it");
+}
+
+/// A delete that names the children its author saw comes out as in O, though B took one of them away and put another there.
+#[test]
+fn a_delete_that_names_its_children_gets_o_s_verdict() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let away =
+        Op::Reparent { id: Target::Existing(oid(2)), parent: Target::Existing(oid(5)), index: None, keep_world: true };
+    edit(&mut w, &mut b, vec![away]);
+    w.create(oid(7), Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("B's");
+    w.insert(oid(7), Transform::local([0.0, 1.0, 0.0])).expect("transform");
+    let seen = Precondition::Children { id: oid(1), is: o.store().children_mark(oid(1)) };
+    let e = signed(&mut them, vec![seen], vec![plain(Op::Delete { id: Target::Existing(oid(1)) })]);
+    let (_, put) = merge(&mut o, &mut w, &e);
+    assert_eq!(put.expect("stale in W").detached, [oid(7)], "B keeps what the author never saw");
+    assert!([1, 2, 3].iter().all(|&k| !o.store().exists(oid(k)) && !w.store().exists(oid(k))));
+    assert!(w.store().parent(oid(7)).is_none() && w.store().exists(oid(7)));
+}
+
+/// One of the others commits a script's next version, which drops a component. What B did meanwhile with that component's
+/// data on an object that B protects decides nothing: applied in O, it applies in W, and refused in O, it's refused with
+/// the same objects named. B's other work stays.
+#[test]
+fn a_script_s_new_version_gets_o_s_verdict_whatever_b_protects() {
+    let key = |k| keys().key(k);
+    let source = |n: u8| -> Bytes { pack_source(&[("src/lib.rs", &[b'/', b'/', n][..])]).expect("packs").into() };
+    let v = |s: &Bytes| Hash(BlobRef::of(s).hash);
+    let lamp = |v: &Hash| {
+        let on = vec![FieldDesc::new("on", FieldKind::U32, 0, 1)];
+        ComponentDesc::new(script_component_id(v, "Lamp", on.clone()).unwrap(), "Lamp", on).unwrap()
+    };
+    let commit = |b: &mut EntryBuilder, to, base, s: &Bytes, components| {
+        let h = Hash([1; 32]);
+        let op = Op::commit_script(to, base, s.clone(), h, h, h, 1).as_local();
+        signed(b, vec![], vec![plain(Op::Register { components, modes: vec![] }), plain(op)])
+    };
+    let mut start = base();
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let (one, two) = (source(b'1'), source(b'2'));
+    let had = lamp(&v(&one));
+    let first = commit(&mut them, AssetTarget::New(0), None, &one, vec![tag_desc(&v(&one)), had.clone()]);
+    assert!(matches!(start.apply_edit(Frame(1), &first).0, Outcome::Applied { .. }));
+    let (asset, version) = start.modules().iter().next().map(|(a, m)| (*a, m.version)).unwrap();
+    let next = commit(&mut them, AssetTarget::Existing(asset), Some(version), &two, vec![tag_desc(&v(&two))]);
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut light = |w: &mut World, id: u128, on: u32| {
+        let row = Row { component: had.id(), instance: 0, bytes: on.to_le_bytes().to_vec() };
+        edit(w, &mut b, vec![Op::SetRow { id: Target::Existing(oid(id)), row }]);
+    };
+    let protect = |w: &mut World, id: u128| w.insert(oid(id), Protection { owner: key(0) }).expect("protected");
+
+    // B lights a lamp on 5 and protects it, and makes 7, which O doesn't have, the same way.
+    let (mut o, mut w) = (start.clone(), start.clone());
+    w.create(oid(7), None, key(0), GENESIS).expect("B's");
+    for id in [5, 7] {
+        light(&mut w, id, 1);
+        protect(&mut w, id);
+    }
+    assert!(matches!(
+        w.clone().apply_edit(Frame(1), &next).0,
+        Outcome::Refused { reason: Reason::RekeyBlocked { .. }, .. }
+    ));
+    let (_, put) = merge(&mut o, &mut w, &next);
+    assert_eq!(put, None, "nothing of B's goes back");
+    assert_eq!(w.modules(), o.modules());
+    assert!(w.store().get_raw(had.id(), oid(7)).is_none() && w.store().get::<Protection>(oid(7)).is_some());
+
+    // Refused in O for 5; B has put its lamp out and protects 6 instead.
+    light(&mut start, 5, 1);
+    protect(&mut start, 5);
+    let (mut o, mut w) = (start.clone(), start);
+    light(&mut w, 5, 0);
+    light(&mut w, 6, 1);
+    protect(&mut w, 6);
+    let (_, put, theirs) = merge_any(&mut o, &mut w, &next);
+    let blocked = Reason::RekeyBlocked { objects: vec![oid(5)], more: 0 };
+    assert_eq!((put, theirs), (None, Outcome::Refused { op: Some(1), reason: blocked }));
+}
+
+/// A shader's new version moves its inputs with the commit itself, and it goes the same way: what B set and protects
+/// meanwhile, on an object O doesn't have, decides nothing.
+#[test]
+fn a_shader_s_new_version_gets_o_s_verdict_whatever_b_protects() {
+    let shader = |names: &[&str]| {
+        let what = What::F32 { default: vec![0.5], color: false, range: None };
+        let inputs =
+            names.iter().map(|n| Input { name: (*n).into(), what: what.clone(), about: String::new() }).collect();
+        Shader { helpers: 1, inputs: Inputs::new("Water", "", inputs).unwrap(), text: "// water".into() }
+    };
+    let (one, two) = (shader(&["deep", "speed"]), shader(&["deep"]));
+    let mut start = base();
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let mut commit =
+        |to, base, s: &Shader| signed(&mut them, vec![], vec![plain(Op::commit_shader(to, base, s.pack().into()))]);
+    let first = commit(AssetTarget::New(0), None, &one);
+    assert!(matches!(start.apply_edit(Frame(1), &first).0, Outcome::Applied { .. }));
+    let (asset, version) = start.idle_scripts().iter().next().map(|(a, s)| (*a, s.version)).unwrap();
+    let next = commit(AssetTarget::Existing(asset), Some(version), &two);
+    let of = |s: &Shader| s.component(&asset, &Hash(BlobRef::of(&s.pack()).hash)).id();
+
+    let (mut o, mut w) = (start.clone(), start);
+    w.create(oid(7), None, keys().key(0), GENESIS).expect("B's");
+    let bytes = [0.25f32, 2.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let row = Row { component: of(&one), instance: 0, bytes };
+    edit(&mut w, &mut EntryBuilder::new(&keys(), 0), vec![Op::SetRow { id: Target::Existing(oid(7)), row }]);
+    w.insert(oid(7), Protection { owner: keys().key(0) }).expect("protected");
+    assert!(matches!(
+        w.clone().apply_edit(Frame(1), &next).0,
+        Outcome::Refused { reason: Reason::RekeyBlocked { .. }, .. }
+    ));
+    let (_, put) = merge(&mut o, &mut w, &next);
+    assert_eq!(put, None, "nothing of B's goes back");
+    assert_eq!(w.idle_scripts(), o.idle_scripts());
+    assert_eq!(w.store().get_raw(of(&two), oid(7)), Some(&0.25f32.to_le_bytes()[..]), "and its value moved along");
+    assert!(w.store().get::<Protection>(oid(7)).is_some());
 }

@@ -1,0 +1,92 @@
+diff --git a/crates/pe-world/src/acts.rs b/crates/pe-world/src/acts.rs
+index 34b793bb8afacdf1657a75007da3c576326141b0..4e07e0f4a0d8fe3047f014fe6b18d8fa5962c499 100644
+--- a/crates/pe-world/src/acts.rs
++++ b/crates/pe-world/src/acts.rs
+@@ -114,6 +114,9 @@ impl StageActs {
+         if !store.exists(source) {
+             return refused("copy: the source is gone");
+         }
++        if crate::red("uncopied") && crate::switch::off_in(store, source) {
++            return refused("copy: the source is switched off");
++        }
+         if !inert_in(store, source) {
+             return refused("copy: the source is live (for now a copy's source is inert, under a template folder)");
+         }
+@@ -240,10 +243,10 @@ impl StageActs {
+             return refused("set_velocity: held");
+         }
+         // Off, it has no body to give a velocity to (world-model.md 3.2c).
+-        if crate::switch::off_in(store, object) {
++        if !crate::red("throws-off") && crate::switch::off_in(store, object) {
+             return refused("set_velocity: the object is switched off");
+         }
+-        if store.has::<RigidBody>(object) && RigidBody::on(store, object).is_none() {
++        if !crate::red("throws-off") && store.has::<RigidBody>(object) && RigidBody::on(store, object).is_none() {
+             return refused("set_velocity: its Body is switched off");
+         }
+         match RigidBody::on(store, object) {
+diff --git a/crates/pe-world/src/lib.rs b/crates/pe-world/src/lib.rs
+index 2b3c394d7d6cd6efe0dac773f3cedfb7644c4fa1..a0ba2d3e72ef485477fb228e5e2b9ffff6cc8c28 100644
+--- a/crates/pe-world/src/lib.rs
++++ b/crates/pe-world/src/lib.rs
+@@ -78,3 +78,8 @@ pub use world::{
+     BlobStore, Claim, DEPTH_LIMIT, DEPTH_LIMIT_MAX, GENESIS, MemberList, RowsOf, TOMBSTONE_SECONDS, Tombstone, World,
+     WorldError, perm,
+ };
++
++/// RED, never lands: whether this rule is switched off.
++pub fn red(rule: &str) -> bool {
++    rule == "new-marks-go"
++}
+diff --git a/crates/pe-world/src/script.rs b/crates/pe-world/src/script.rs
+index 985095b835b84e554564081a2743c001c2478efa..475cb836de44dc0dc899b6d527d9824503fbfd63 100644
+--- a/crates/pe-world/src/script.rs
++++ b/crates/pe-world/src/script.rs
+@@ -1443,7 +1443,7 @@ impl World {
+             None => Some(c),
+         };
+         let relisted = |a: &Active| {
+-            let changes = a.listed().any(|c| next(c) != Some(c));
++            let changes = a.listed().any(|c| next(c) != Some(c)) && !crate::red("list-old");
+             changes.then(|| a.listing(a.listed().filter_map(next)).expect("no more than there were"))
+         };
+         let live: Vec<_> = self.store.iter::<Active>().filter_map(|(o, a)| Some((o, relisted(a)?))).collect();
+@@ -1635,7 +1635,9 @@ impl World {
+             fp.reparented.push((o, true));
+         }
+         // What a destroy left behind may have come out of a folder, or from under something that is off, and so into play.
+-        if !report.orphaned.is_empty() {
++        if crate::red("song-jumps") {
++            fp.rows.extend(self.forget_seen(&start));
++        } else if !report.orphaned.is_empty() && !crate::red("left-marks") {
+             fp.rows.extend(self.settle_switched(&start, frame));
+         }
+         // A set, since scripts can write thousands of rows in a step, some more than once.
+diff --git a/crates/pe-world/src/switch.rs b/crates/pe-world/src/switch.rs
+index b12c0922e569565a98d81ea75ee9f1efb961a077..5c17fc2adfa95062b9eb4c054d0111b03386cbb7 100644
+--- a/crates/pe-world/src/switch.rs
++++ b/crates/pe-world/src/switch.rs
+@@ -163,9 +163,9 @@ impl World {
+     /// there starts again (logic.md 3.5b, 3.6). On the way back too: an object restored where it is off brings old ones.
+     /// A row that isn't as in `before` stays: the script wrote it since, on an object that came into play in this same step.
+     /// It walks only what is under the objects that were switched, moved, or made a folder or none.
+-    fn forget_seen(&mut self, before: &SimStore) -> Vec<(ObjectId, ComponentId)> {
++    pub(crate) fn forget_seen(&mut self, before: &SimStore) -> Vec<(ObjectId, ComponentId)> {
+         let marks = self.marks();
+-        if marks.is_empty() {
++        if marks.is_empty() || crate::red("marks-stay") {
+             return Vec::new();
+         }
+         let mut stack: Vec<ObjectId> = play_changed(&self.store, &before.keep_columns(&IN_PLAY)).into_iter().collect();
+@@ -191,7 +191,10 @@ impl World {
+                         self.is_tag(c) && self.script_asset(c) == of && listed(before, c) != listed(&self.store, c)
+                     })
+                 };
+-                let old = self.store.get_raw(m, x).is_some_and(|row| before.get_raw(m, x) == Some(row));
++                let old = self
++                    .store
++                    .get_raw(m, x)
++                    .is_some_and(|row| crate::red("new-marks-go") || before.get_raw(m, x) == Some(row));
+                 if old && (moved || tag()) {
+                     rows.push((x, m));
+                 }
