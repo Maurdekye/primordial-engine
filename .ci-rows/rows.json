@@ -1,0 +1,86 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2529f613aa242b5807744305920de5335ee769f6",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_loads_on_a_slow_line",
+    "whoever_still_loads_holds_nobody_up",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "fails": [
+    "whoever_loads_on_a_slow_line_has_all_that_was_done_meanwhile"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bc34299f371e3ade876f670ffb4f647efb16a16a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "59453f86cdf95c89bcfe210d50f2740a79ab9c90",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "nobody_waits_for_whoever_still_loads"
+   ],
+   "fails": [
+    "nobody_waits_for_whoever_still_loads_and_everybody_does_from_then_on"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c2481bbe66519c3783c84edb2c7232a3d0d4f558",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "nobody_waits_for_whoever_still_loads"
+   ],
+   "fails": [
+    "nobody_waits_for_whoever_still_loads_and_everybody_does_from_then_on"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
