@@ -6,6 +6,8 @@
 //! - **Grab:** the left button closes the hand; while closed the ray's depth is locked at the grab distance, so the
 //!   held object moves in the plane facing the camera. The wheel changes the depth. Releasing opens the hand; its
 //!   velocity at release throws.
+//! - **What has a panel with buttons stays in the hand** without the button ([`MouseGrip`]), since the same button presses
+//!   them. A click that no panel took puts it down.
 //! - **Push** (deliberate, review L3): holding Shift drives the hand along the ray to 10 cm past the surface it
 //!   hovers over, at about 1 m/s.
 //! - **Strike** (a device mapping, like mouse look; @coordinator-opus, the pool table's desktop C3):
@@ -339,6 +341,31 @@ pub fn long_axis(t: &Target, dir: DVec3) -> DVec3 {
     };
     let a = (t.pose.rot * local).normalize_or(dir);
     if a.dot(dir) < 0.0 { -a } else { a }
+}
+
+/// Whether the left button holds the window's hand closed.
+#[derive(Debug, Default)]
+pub struct MouseGrip {
+    /// What is held was put down by a click, and the view may still show it held.
+    put_down: bool,
+    /// The press that put it down is still on: it takes nothing else.
+    spent: bool,
+}
+
+impl MouseGrip {
+    /// For one frame: `left` is down, there were `clicks` since the last one, and `ui` is what the menus and panels gave.
+    pub fn closed(&mut self, left: bool, clicks: u32, ui: Option<&crate::menu::UiOutput>) -> bool {
+        let (took, stays) = ui.map_or((false, false), |ui| (ui.took[2], ui.stays));
+        self.spent &= left;
+        if !stays {
+            self.put_down = false;
+            return left && !took && !self.spent;
+        }
+        if clicks > 0 && !took {
+            (self.put_down, self.spent) = (true, left);
+        }
+        !self.put_down
+    }
 }
 
 /// A strike in progress (module doc).

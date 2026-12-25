@@ -201,6 +201,7 @@ struct Pointer {
     turns: u32,
     /// Left presses since the last frame.
     clicks: u32,
+    grip: crate::desktop_hand::MouseGrip,
     /// The look's drag since the last frame, pixels: the walker's turn and pitch.
     look: [f64; 2],
     /// Ctrl is down (Ctrl+V pastes into a text field).
@@ -210,6 +211,19 @@ struct Pointer {
     typing: bool,
     /// The keys typed since the last frame, while `typing`.
     typed: Vec<crate::menu::Typed>,
+}
+
+impl Pointer {
+    fn left_button(&mut self, down: bool) {
+        self.clicks += u32::from(down && !self.left);
+        self.left = down;
+    }
+
+    /// Whether the mouse holds the hand closed in this frame, whose menus gave `ui`. The clicks are used up.
+    fn closes_hand(&mut self, ui: Option<&crate::menu::UiOutput>) -> bool {
+        let clicks = std::mem::take(&mut self.clicks);
+        self.grip.closed(self.left, clicks, ui)
+    }
 }
 
 /// A movement key's place in [`Pointer::keys`].
@@ -752,8 +766,7 @@ impl DesktopView {
                 keyboard: true,
             })
         });
-        self.pointer.clicks = 0;
-        let ui_took = ui_out.as_ref().is_some_and(|o| o.took[2]);
+        let left = self.pointer.closes_hand(ui_out.as_ref());
         // A text field took the keyboard: the controls held then let go, so the player stops where they are.
         let typing = ui_out.as_ref().is_some_and(|o| o.text);
         if typing && !self.pointer.typing {
@@ -765,7 +778,7 @@ impl DesktopView {
             at: now,
             origin: camera.pose.pos,
             dir,
-            left: self.pointer.left && !ui_took,
+            left,
             shift: self.pointer.shift,
             wheel: std::mem::take(&mut self.pointer.wheel),
             roll,
@@ -972,12 +985,7 @@ impl DesktopView {
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
                 match button {
-                    MouseButton::Left => {
-                        if down && !self.pointer.left {
-                            self.pointer.clicks += 1;
-                        }
-                        self.pointer.left = down;
-                    }
+                    MouseButton::Left => self.pointer.left_button(down),
                     MouseButton::Right => {
                         self.pointer.right = down;
                         self.pointer.last_drag = if down { self.pointer.pos } else { None };
@@ -1115,6 +1123,30 @@ pub fn run_desktop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What has a panel stays in the hand as the button goes up, also while the pointer crosses the panel with it still down;
+    /// a click on the panel or a menu is theirs, and one beside them puts it down, once, and takes nothing. All else is held
+    /// for as long as the button is.
+    #[test]
+    fn what_has_a_panel_stays_in_the_hand_until_a_click_beside_it() {
+        use crate::menu::UiOutput;
+        let ui = |stays, took| UiOutput { stays, took: [false, false, took], ..Default::default() };
+        let mut p = Pointer::default();
+        let mut hand = |button: Option<bool>, stays: bool, took: bool| {
+            button.into_iter().for_each(|down| p.left_button(down));
+            p.closes_hand(Some(&ui(stays, took)))
+        };
+        // A plain thing, and a press that a menu takes.
+        assert!(!hand(None, false, false) && hand(Some(true), false, false) && hand(None, false, false));
+        assert!(!hand(Some(false), false, false) && !hand(Some(true), false, true) && !hand(Some(false), false, false));
+        // One with a panel: the view says so only after a while.
+        assert!(hand(Some(true), false, false) && hand(None, true, false) && hand(None, true, true));
+        assert!(hand(Some(false), true, false) && hand(None, true, false), "without the button");
+        assert!(hand(Some(true), true, true) && hand(Some(false), true, false), "its button is pressed");
+        assert!(!hand(Some(true), true, false), "a click beside it");
+        assert!(!hand(None, true, false) && !hand(None, false, false), "and that press takes nothing");
+        assert!(!hand(Some(false), false, false) && hand(Some(true), false, false), "the next one does");
+    }
 
     /// Keys typed into a text field: the layout's characters, Backspace that repeats, one Enter or Escape per press,
     /// Ctrl+V as paste and nothing else with Ctrl.

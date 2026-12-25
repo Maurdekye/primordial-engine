@@ -561,7 +561,7 @@ impl Ui for IndexUi {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use glam::DQuat;
     use pe_render::pose::WorldPose;
@@ -764,7 +764,7 @@ mod tests {
         }
     }
 
-    fn view(objects: Vec<pe_seams::ViewObject>) -> FrameView {
+    pub(crate) fn view(objects: Vec<pe_seams::ViewObject>) -> FrameView {
         FrameView {
             frame: pe_seams::Frame(1),
             domain: pe_seams::DomainId(0),

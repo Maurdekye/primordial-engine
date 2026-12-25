@@ -6,7 +6,8 @@
 //!   taken out or added to My Domain like any of them. Any object of its name is an Archive, as any named `Index` is an
 //!   Index ([`crate::index`]).
 //! - **While a local hand holds it** ([`crate::artifact::held`]), its panel floats beside that hand, facing the head,
-//!   and the OTHER hand's pointer clicks it (in the window, the mouse). It lists the places to start, then folders and
+//!   and the OTHER hand's pointer clicks it. In the window the mouse does, so there it stays in the hand without the button,
+//!   and a click beside the panel puts it down ([`UiOutput::stays`]). It lists the places to start, then folders and
 //!   the files something in the game can use, a page at a time ([`pe_import::browse`]).
 //! - **Files only in folders the player allowed** ([`crate::folders`]). Anywhere else it shows folder names alone, with
 //!   "Allow this folder"; an allowed folder has "Stop allowing".
@@ -1196,6 +1197,9 @@ impl Worker {
     }
 }
 
+/// The panel's last line in the window, where the button that took the Archive presses its panel too.
+const PUT_DOWN: &str = "To put it down, click beside this panel";
+
 /// The menu (or nothing) with the Archive: its panel, clicked by the other hand, while a local hand holds one.
 pub struct ArchiveUi {
     inner: Option<Box<dyn Ui>>,
@@ -1216,13 +1220,29 @@ impl Ui for ArchiveUi {
             self.panel = None;
             return out;
         };
-        let Some((held, hand)) = crate::artifact::held(view, &archive.archives(view)) else {
+        let Some(held) = crate::artifact::held(view, &archive.archives(view)) else {
             self.panel = None;
             return out;
         };
+        self.held(&archive, held, view, input, &mut out);
+        out
+    }
+}
+
+impl ArchiveUi {
+    /// The panel of the Archive `held` by the hand with the pointer `hand`.
+    fn held(
+        &mut self,
+        archive: &Archive,
+        (held, hand): (ObjectId, usize),
+        view: &FrameView,
+        input: &UiInput,
+        out: &mut UiOutput,
+    ) {
         // The holding hand's place: its own pointer's origin, or (in the window) the mouse's.
         let of = |p: usize| input.rays.iter().find(|r| r.pointer == p);
-        let Some(own) = of(hand).or_else(|| of(2)) else { return out };
+        let Some(own) = of(hand).or_else(|| of(2)) else { return };
+        out.stays |= !input.draw_rays;
         let aside = if hand == 0 { -ASIDE } else { ASIDE };
         let pose = crate::artifact::beside_hand(own.origin, &input.head, ABOVE_HAND, aside, input.scale);
         // Just taken, or held as the player arrived in this domain.
@@ -1232,6 +1252,9 @@ impl Ui for ArchiveUi {
         let mut shown = archive.shown();
         if !shown.brings.is_empty() && !May::here(crate::mydomain::installed().and_then(|s| s.me())).bring {
             shown.not_here();
+        }
+        if !input.draw_rays {
+            shown.spec.lines.push(PUT_DOWN.into());
         }
         let scale = PANEL_SCALE * input.scale;
         let p = self.panel.get_or_insert_with(|| MenuPanel::new(shown.spec.clone(), pose, scale));
@@ -1274,7 +1297,6 @@ impl Ui for ArchiveUi {
             }
         }
         out.overlays.push(p.overlay(hover, None));
-        out
     }
 }
 
@@ -1656,9 +1678,8 @@ f 5 6 12 11\nf 6 1 7 12\n";
         assert_eq!(object_name(Path::new("/x/.obj")), ".obj");
     }
 
-    /// A click made on a panel that has changed since does nothing: its button may stand for another file by now.
-    #[test]
-    fn a_click_on_an_older_panel_is_dropped() {
+    /// The worker over the plane's world, and that world's ports.
+    fn started(tag: &str) -> (Arc<Archive>, crate::api::Ports) {
         let snap = crate::serve::tests::plane();
         let me = MemberKey([1; 32]);
         let facts = crate::api::Facts {
@@ -1667,11 +1688,80 @@ f 5 6 12 11\nf 6 1 7 12\n";
             rate: pe_seams::SimRate::DEFAULT,
             me: Some(me),
         };
-        let d = scratch("stale");
+        let d = scratch(tag);
         let ports = crate::api::Ports::new(snap, facts, || {});
         let domain = Service::new(false, crate::home::Store::at(d.clone()), ports.shared.clone(), Vec::new(), Some(me));
         let folders = Arc::new(Mutex::new(Folders::load(&d)));
-        let a = Archive::start(ports.api(), me, Arc::new(domain), folders, Vec::new()).expect("started");
+        (Archive::start(ports.api(), me, Arc::new(domain), folders, Vec::new()).expect("started"), ports)
+    }
+
+    /// In the window the Archive is taken with the button that presses its panel: it stays in the hand as the button goes up
+    /// and as the pointer crosses the panel, a click on a button presses it, and one beside the panel puts it down.
+    #[test]
+    fn in_the_window_the_panel_is_pressed_while_the_archive_is_held() {
+        let (a, _ports) = started("window");
+        let until = Instant::now() + Duration::from_secs(20);
+        let version = |past: u64| {
+            while a.shown().version <= past {
+                assert!(Instant::now() < until, "{:?}", a.shown());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            a.shown().version
+        };
+        let unopened = version(0);
+        let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
+        let view = crate::index::tests::view(Vec::new());
+        let (mut ui, mut grip) = (ArchiveUi::new(None), pe_render::desktop_hand::MouseGrip::default());
+        // One frame with the button `left`, `clicks` times pressed since the last one: whether the hand is closed.
+        let mut frame = |ui: &mut ArchiveUi, dir: glam::DVec3, left: bool, clicks: u32| {
+            let ray = pe_render::menu::UiRay { pointer: 2, origin: head.pos, dir, pressed: left, clicks };
+            let input = UiInput {
+                parent: head,
+                camera_parent: true,
+                now: pe_seams::HostTime(0),
+                head,
+                scale: 1.0,
+                rays: vec![ray],
+                toggled: false,
+                wrist: None,
+                draw_rays: false,
+                view: None,
+                turns: 0,
+                typed: Vec::new(),
+                keyboard: true,
+            };
+            let mut out = UiOutput::default();
+            ui.held(&a, (ObjectId::from_u128(5), 1), &view, &input, &mut out);
+            grip.closed(left, clicks, Some(&out))
+        };
+        let ahead = glam::DVec3::NEG_Z;
+        // Just taken, which opens it.
+        assert!(frame(&mut ui, ahead, true, 0));
+        let first = version(unopened);
+        assert!(frame(&mut ui, ahead, true, 0));
+        let panel = ui.panel.as_ref().expect("its panel");
+        assert_eq!(panel.spec.lines.last().map(String::as_str), Some(PUT_DOWN));
+        let at = |k: i32| f64::from(k) * 0.01;
+        let mut rays =
+            (-150..150).flat_map(|x| (-150..150).map(move |y| glam::DVec3::new(at(x), at(y), -1.0).normalize()));
+        let aimed = |d: &glam::DVec3| panel.aimed(head.pos, *d).map(|(id, _)| id);
+        let save = rays.clone().find(|d| aimed(d) == Some(SAVE)).expect("the button can be aimed at");
+        let beside = rays.find(|d| aimed(d).is_none()).expect("somewhere beside it");
+        assert!(frame(&mut ui, save, true, 0), "the pointer crosses the panel");
+        assert!(frame(&mut ui, save, false, 0), "the button goes up");
+        assert!(!a.shown().picking, "nothing was pressed yet");
+        assert!(frame(&mut ui, save, true, 1), "a click on the panel");
+        version(first);
+        assert!(a.shown().picking, "\"Save an object\" was pressed: {:?}", a.shown());
+        assert!(frame(&mut ui, beside, false, 0));
+        assert!(!frame(&mut ui, beside, true, 1), "a click beside it puts it down");
+        assert!(a.stop(Duration::from_secs(5)));
+    }
+
+    /// A click made on a panel that has changed since does nothing: its button may stand for another file by now.
+    #[test]
+    fn a_click_on_an_older_panel_is_dropped() {
+        let (a, _ports) = started("stale");
         let until = Instant::now() + Duration::from_secs(20);
         let wait = |want: &dyn Fn(&Shown) -> bool| {
             while !want(&a.shown()) {
