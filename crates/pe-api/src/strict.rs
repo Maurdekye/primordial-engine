@@ -99,6 +99,7 @@ mod tests {
             {"op": "duplicate", "id": "$c", "as": "$d", "parent": "/Table"},
             {"op": "delete", "id": "/Cup"},
             {"op": "code", "id": "$s", "source": "", "attach": []},
+            {"op": "shader", "id": "$w", "name": "Water", "source": "", "if_version": "any"},
         ]);
         assert_eq!(unknown_op_field(ok.as_array().unwrap()), None);
         let bad =
