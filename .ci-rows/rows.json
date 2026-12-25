@@ -1,0 +1,124 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0a6ca4adac1a887e46bf6729e9206c2a30971de3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "two_slow_players_in_one_place_go_over_with_the_newer_state",
+    "nobody_at_a_standstill_waits_for_somebody_who_goes_over"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0a6ca4adac1a887e46bf6729e9206c2a30971de3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "two_slow_players_in_one_place_go_over_with_the_newer_state",
+    "nobody_at_a_standstill_waits_for_somebody_who_goes_over"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0a6ca4adac1a887e46bf6729e9206c2a30971de3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "two_slow_players_in_one_place_go_over_with_the_newer_state",
+    "nobody_at_a_standstill_waits_for_somebody_who_goes_over"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "83dcb180f5ac9790e420dbd3d2860bc1c78e7c59",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "two_slow_players_in_one_place_go_over_with_the_newer_state",
+    "nobody_at_a_standstill_waits_for_somebody_who_goes_over"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "83dcb180f5ac9790e420dbd3d2860bc1c78e7c59",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "two_slow_players_in_one_place_go_over_with_the_newer_state",
+    "nobody_at_a_standstill_waits_for_somebody_who_goes_over"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "83dcb180f5ac9790e420dbd3d2860bc1c78e7c59",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "two_slow_players_in_one_place_go_over_with_the_newer_state",
+    "nobody_at_a_standstill_waits_for_somebody_who_goes_over"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

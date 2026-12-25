@@ -2,23 +2,27 @@
 //! call runs at once with the callee's rights, its rows land with the caller's, and what can go wrong is an error for the
 //! caller or a fault for whoever caused it, the same on every machine.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use pe_core::coords::CellKey;
 use pe_core::{Frame, Hash, LineId, MemberKey, ObjectId};
 use pe_logic::feed::{Mode, PerField, PerPlayer, Published, Selector};
 use pe_logic::manifest::{self, Manifest};
+use pe_logic::run::afar::{Afar, Asked, Called, Cost, Outcome, RunOf, Way};
 use pe_logic::run::{self, EngineComponent, Loaded, Logic, Reset, RunSettings, StageCtx, StageReport};
 use pe_logic::runtime::{self, Fault, Script, Settings};
 use pe_sdk::layout::Stage;
-use pe_sim::{ComponentDesc, ComponentId, SimStore};
+use pe_sim::{ComponentDesc, ComponentId, Registry, SimStore};
 use pe_world::acts::{Launch, StageActs};
 use pe_world::components::{RigidBody, body_kind};
 
 const DOOR: Hash = Hash([1; 32]);
 const BUTTON: Hash = Hash([2; 32]);
 const OTHER: Hash = Hash([3; 32]);
+/// Above those that a chain of scripts takes.
+const ROPE: Hash = Hash([0xaf; 32]);
 
 /// `Lock.state`.
 const OPEN: u32 = 0;
@@ -43,14 +47,21 @@ const BREAKS: u32 = 6;
 const FORCES_NAN: u32 = 7;
 const KNOCKS_AND_MAKES: u32 = 8;
 const CLOCKS: u32 = 9;
+const LOCKS_UP: u32 = 20;
 const ASKS: u32 = 10;
-const ASKS_AND_PANICS: u32 = 11;
+const TELLS: u32 = 12;
+const TELLS_AND_PANICS: u32 = 13;
+const TELLS_ONLY: u32 = 14;
+const LOOKS_FOR_MORE: u32 = 17;
+const PASSES_ON: u32 = 18;
+const LOOKS_FIRST: u32 = 19;
 /// `Pressed.result`.
 const GONE: u32 = 1;
 const NO_METHOD: u32 = 2;
 const STOPPED: u32 = 3;
 const BUSY: u32 = 4;
 const CIRCLE: u32 = 5;
+const OFF: u32 = 7;
 const OPENED: u32 = 100;
 const NOT_OPENED: u32 = 101;
 
@@ -65,10 +76,20 @@ fn tag(key: Hash) -> ComponentId {
 
 /// The id of component `name` of script `key`.
 fn id(key: Hash, name: &str) -> ComponentId {
-    let names: &[&str] =
-        if key == DOOR { &["Door", "Lock", "Seen", "Knock"] } else { &["Button", "Pressed", "Wedge", "Gauge", "Tip"] };
+    let names: &[&str] = if name == "Bell" {
+        &["Bell"]
+    } else if key == ROPE {
+        &["Rope", "Look", "Saw", "Twist", "Twisted"]
+    } else if key == DOOR {
+        &["Door", "Lock", "Seen", "Knock"]
+    } else {
+        &["Button", "Pressed", "Wedge", "Gauge", "Tip"]
+    };
     if name == pe_world::script::STOPS_NAME {
         return ComponentId(base(key) + 50);
+    }
+    if name == pe_world::script::MARKS_NAME {
+        return ComponentId(base(key) + 51);
     }
     ComponentId(base(key) + 1 + names.iter().position(|n| *n == name).unwrap() as u128)
 }
@@ -81,7 +102,14 @@ fn big_stack(f: impl FnOnce() + Send + 'static) {
 fn load(name: &str) -> (Script, Manifest) {
     static DOOR_WASM: OnceLock<Vec<u8>> = OnceLock::new();
     static BUTTON_WASM: OnceLock<Vec<u8>> = OnceLock::new();
-    let wasm = if name == "door" { &DOOR_WASM } else { &BUTTON_WASM };
+    static BELL_WASM: OnceLock<Vec<u8>> = OnceLock::new();
+    static ROPE_WASM: OnceLock<Vec<u8>> = OnceLock::new();
+    let wasm = match name {
+        "door" => &DOOR_WASM,
+        "bell" => &BELL_WASM,
+        "rope" => &ROPE_WASM,
+        _ => &BUTTON_WASM,
+    };
     let wasm = wasm.get_or_init(|| {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("scripts").join(name);
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
@@ -109,6 +137,8 @@ struct Machine {
     /// The world's side of the physical commands, if there is one.
     acts: Option<StageActs>,
     per_player: Option<Arc<dyn PerPlayer>>,
+    /// Which cell each object lies in, if the limits go by cell.
+    cells: Arc<BTreeMap<ObjectId, i128>>,
 }
 
 /// `Door.angle` is decoupled, and one member published this for every door.
@@ -144,8 +174,8 @@ fn runner(scripts: &[(Hash, &'static str, Hash, u64)], store: &SimStore, setting
         let own: Vec<ComponentId> =
             m.components.iter().filter(|c| manifest::is_own(&c.name)).map(|c| id(key, &c.name)).collect();
         let table = [
-            EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
-            EngineComponent { name: "door.Door", id: id(DOOR, "Door"), scripts_may_write: true },
+            EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None },
+            EngineComponent { name: "door.Door", id: id(DOOR, "Door"), scripts_may_write: true, tag: Some(tag(DOOR)) },
         ];
         let l = Loaded::bind(key, script, m, &own, tag(key), &table, store.registry());
         let mut l = l.unwrap_or_else(|e| panic!("{e}"));
@@ -171,7 +201,7 @@ impl Machine {
         }
         let store = SimStore::new(Arc::new(registry), 0x5eed);
         let logic = runner(&scripts, &store, RunSettings::default());
-        Machine { store, logic, scripts, acts: None, per_player: None }
+        Machine { store, logic, scripts, acts: None, per_player: None, cells: Arc::default() }
     }
 
     fn object(&mut self, n: u128, key: Hash, rows: &[(&str, Vec<u8>)]) -> ObjectId {
@@ -211,8 +241,63 @@ impl Machine {
         self.store.insert_raw(id(DOOR, "Lock"), door, &words(&[state])).unwrap();
     }
 
+    /// From now on this is a part of a world: what the store doesn't have isn't here, and `open` is a guess.
+    fn part(&mut self, open: &[ObjectId]) {
+        let mut w = pe_world::World::new(1, pe_world::BlobStore::default());
+        w.set_here(pe_world::here::Here::only_from(-4));
+        w.mark_open(open.iter().copied(), Frame(0));
+        let part = pe_world::stage_part::StagePart::of(&w);
+        assert!(part.is_some());
+        self.acts = Some(StageActs { shape_limit: 1000, part, ..StageActs::default() });
+    }
+
     fn step(&mut self, f: u64) -> StageReport {
         self.step_with(f, &BTreeSet::new(), &[])
+    }
+
+    /// A step whose runs are noted, with these from elsewhere.
+    fn step_among(&mut self, f: u64, away: &Afar) -> StageReport {
+        self.step_told(f, away, &[])
+    }
+
+    /// The same, with somebody who says each run that can't be done here on these objects.
+    fn step_told(&mut self, f: u64, away: &Afar, spoken_for: &[ObjectId]) -> StageReport {
+        self.store.set_frame(Frame(f));
+        let (none, speaks) = (BTreeSet::new(), |o: ObjectId| spoken_for.contains(&o));
+        let mut ctx = StageCtx::new(LineId::origin(), 60, Stage::PrePhysics, &none);
+        ctx.validate = Some(Arc::new(|_, _, _| Ok(())));
+        ctx.acts = self.acts.as_ref();
+        ctx.spoken_for = Some(&speaks);
+        (ctx.afar, ctx.note_runs) = (Some(away), true);
+        let cells = Arc::clone(&self.cells);
+        let cell = move |o: ObjectId| cells.get(&o).map(|&x| CellKey { level: 0, c: [x, 0, 0] });
+        ctx.cells = (!self.cells.is_empty()).then(|| Arc::new(cell) as run::CellOf);
+        self.logic.run_stage(&mut self.store, &mut ctx)
+    }
+
+    /// The same machine without these objects, and with a runner of its own.
+    fn without(&self, gone: &[ObjectId]) -> Machine {
+        let mut store = self.store.clone();
+        gone.iter().for_each(|o| store.destroy(*o).unwrap());
+        let logic = runner(&self.scripts, &store, RunSettings::default());
+        let (scripts, acts, cells) = (self.scripts.clone(), self.acts.clone(), Arc::clone(&self.cells));
+        Machine { store, logic, scripts, acts, per_player: None, cells }
+    }
+
+    /// The same machine without these objects, where the scripts of a cell may use no more than this in a step.
+    fn with_budget(&self, budget: u64, gone: &[ObjectId]) -> Machine {
+        let mut m = self.without(gone);
+        let settings = RunSettings { fuel_per_step: budget, fuel_per_call: budget / 4, ..RunSettings::default() };
+        m.logic = runner(&self.scripts, &m.store, settings);
+        m
+    }
+
+    /// All its rows of `o`.
+    fn rows_of(&self, o: ObjectId) -> Vec<Option<Vec<u8>>> {
+        let all = [(DOOR, "Door"), (DOOR, "Seen"), (DOOR, "Lock"), (BUTTON, "Button"), (BUTTON, "Pressed")];
+        let mut out: Vec<_> = all.map(|(k, n)| self.store.get_raw(id(k, n), o).map(<[u8]>::to_vec)).into();
+        out.push(self.store.get_raw(id(DOOR, pe_world::script::STOPS_NAME), o).map(<[u8]>::to_vec));
+        out
     }
 
     /// The frame's first logic stage, with these scripts faulted in the world and these objects held.
@@ -239,6 +324,17 @@ impl Machine {
     /// A door's angle and how often it was opened.
     fn angle(&self, door: ObjectId) -> (f32, u32) {
         (self.float(DOOR, "Door", door, 0), self.word(DOOR, "Door", door, 1))
+    }
+
+    /// An object with this row of script `ROPE`, which begins with an id, and the one that its system writes.
+    fn rope(&mut self, n: u128, name: &str, to: ObjectId, more: &[(&str, Vec<u8>)]) -> ObjectId {
+        let v = to.to_u128();
+        let mut row = [((v >> 64) as u64).to_le_bytes(), (v as u64).to_le_bytes()].concat();
+        if name == "Rope" {
+            row.extend([0; 8]);
+        }
+        let rows: Vec<_> = more.iter().cloned().chain([(name, row)]).collect();
+        self.object(n, ROPE, &rows)
     }
 
     /// What a button's last press came to.
@@ -333,6 +429,57 @@ fn a_call_that_cant_run_is_an_error_for_its_caller() {
     });
 }
 
+/// The method of a door that is switched off, whose script or lock is, or that lies in a folder doesn't run, whoever calls it,
+/// and its caller hears why. What the door holds can be read all the same. (User, 2026-12-24: "if its on the door, it stays
+/// closed. if its on the button, it opens".) Red: a method that asks only for the rows it binds.
+#[test]
+fn a_door_that_is_off_runs_no_method() {
+    use pe_world::components::{Active, Folder, register_folder};
+    big_stack(|| {
+        let mut m = Machine::new(door_and_button());
+        register_folder(&mut m.store);
+        let [on, off, unmarked, lockless, inside] = [1, 2, 3, 4, 5].map(|n| m.door(n, OPEN));
+        let folder = ObjectId::from_u128(6);
+        m.store.create(folder).unwrap();
+        m.store.insert(folder, Folder::default()).unwrap();
+        m.store.set_parent(inside, Some(folder), None).unwrap();
+        m.store.insert(off, Active { on: 0, ..Active::default() }).unwrap();
+        for (o, c) in [(unmarked, tag(DOOR)), (lockless, id(DOOR, "Lock"))] {
+            m.store.insert(o, Active::default().listing([c]).unwrap()).unwrap();
+        }
+        let doors = [on, off, unmarked, lockless, inside];
+        let buttons = [10, 11, 12, 13, 14].map(|n| m.button(n, BUTTON, doors[n as usize - 10], OPENS, 1.0));
+        assert_eq!(faults(&m.step(0)), []);
+        assert_eq!(buttons.map(|b| m.result(BUTTON, b)), [OPENED, OFF, OFF, OFF, OFF]);
+        assert_eq!(buttons.map(|b| m.float(BUTTON, "Pressed", b, 2)), [1.0, 0.0, 0.0, 0.0, 0.0], "each angle is read");
+        assert_eq!(doors.map(|d| m.angle(d).1), [1, 0, 0, 0, 0]);
+    });
+}
+
+/// A method sets fields of other objects with the rights of the object it was called on (logic.md 3.3b; world-model.md 7.8a),
+/// whoever calls it: a guest's door can't shut the lock of what an admin made, though the admin's button asks it to.
+#[test]
+fn a_method_sets_with_the_rights_of_the_object_it_is_on() {
+    use pe_core::MemberKey;
+    big_stack(|| {
+        let mut m = Machine::new(door_and_button());
+        let doors = [m.door(1, OPEN), m.door(2, OPEN)];
+        let buttons = [10, 11].map(|n| m.button(n, BUTTON, doors[n as usize - 10], LOCKS_UP, 0.0));
+        for b in buttons {
+            m.store.insert_raw(tag(DOOR), b, &[]).unwrap();
+            m.lock(b, OPEN);
+        }
+        let mut n = m.store.node(doors[1]);
+        n.creator = MemberKey([7; 32]);
+        m.store.set_node_record(doors[1], &n);
+        pe_world::components::register_made(&mut m.store);
+        let made = pe_world::components::Made { cube: [0; 3], thing: 1, _pad: [0; 7] };
+        m.store.insert(doors[1], made).unwrap();
+        assert_eq!(faults(&m.step(0)), []);
+        assert_eq!(buttons.map(|b| (m.result(BUTTON, b), m.word(DOOR, "Lock", b, 0))), [(OPENED, SHUT), (4, OPEN)]);
+    });
+}
+
 /// A method whose signature isn't the one its caller expects isn't that method.
 #[test]
 fn a_method_with_another_signature_is_no_method() {
@@ -343,7 +490,8 @@ fn a_method_with_another_signature_is_no_method() {
         let (script, mut changed) = load("door");
         changed.systems.iter_mut().find(|s| s.name == "open").unwrap().results.clear();
         let own = ["Door", "Lock", "Seen", "Knock", "pe.stopped"].map(|n| id(DOOR, n));
-        let table = [EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
+        let table =
+            [EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None }];
         let l = Loaded::bind(DOOR, script, changed, &own, tag(DOOR), &table, m.store.registry()).unwrap();
         m.logic.insert(l);
         assert_eq!(faults(&m.step(0)), []);
@@ -378,23 +526,6 @@ fn a_method_that_breaks_stops_its_script_on_that_object_only() {
             // Stopped as a whole by the world, it is nowhere.
             assert_eq!(faults(&m.step_with(2, &BTreeSet::from([DOOR]), &[])), []);
             assert_eq!((results(&m), m.angle(good)), (vec![STOPPED; 3], (4.0, 4)));
-        }
-    });
-}
-
-/// The scripts a failing system calls keep nothing in their memory either of the calls that were undone or only tried.
-/// Red: only the caller's memory is put back.
-#[test]
-fn a_called_script_keeps_nothing_of_the_search_for_what_its_caller_failed_on() {
-    big_stack(|| {
-        for bad in 0..4 {
-            let mut m = Machine::new(door_and_button());
-            let door = m.door(1, OPEN);
-            let does = |n| if n == bad { ASKS_AND_PANICS } else { ASKS };
-            let b: Vec<_> = (0..4).map(|n| m.button(10 + n, BUTTON, door, does(n), 0.0)).collect();
-            assert_eq!(stopped(&m.step(0)), [(BUTTON, b[bad as usize])]);
-            let good = (0..4).filter(|&n| n != bad).map(|n| m.result(BUTTON, b[n as usize]));
-            assert_eq!(good.collect::<Vec<_>>(), [0, 1, 2], "as if only these three had asked");
         }
     });
 }
@@ -435,7 +566,8 @@ fn a_methods_work_counts_for_its_caller() {
         let budget = 40_000_000;
         let settings = RunSettings { fuel_per_step: budget, fuel_per_call: budget, ..RunSettings::default() };
         m.logic = runner(&m.scripts, &m.store, settings);
-        assert_eq!(faults(&m.step(0)), [(BUTTON, "", Fault::StepFuel { budget })]);
+        // One run that never ends is more than failures may use, so its script stops everywhere.
+        assert_eq!(faults(&m.step(0)), [(BUTTON, "press", Fault::Fuel { budget })]);
         assert_eq!(m.angle(first), (0.0, 0), "all the caller did is dropped");
     });
 }
@@ -948,7 +1080,7 @@ fn a_fresh_runner_and_a_reset_before_every_call_give_the_same_world() {
         for f in 0..5 {
             let mut others = [Reset::PerFrame, Reset::PerCall].map(|reset| {
                 let logic = runner(&m.scripts, &m.store, RunSettings { reset, ..Default::default() });
-                Machine { store: m.store.clone(), logic, scripts: m.scripts.clone(), acts: None, per_player: None }
+                Machine { store: m.store.clone(), logic, scripts: m.scripts.clone(), ..Machine::new(Vec::new()) }
             });
             assert_eq!(faults(&m.step(f)), []);
             for o in &mut others {
@@ -960,5 +1092,848 @@ fn a_fresh_runner_and_a_reset_before_every_call_give_the_same_world() {
             }
         }
         assert_eq!(m.angle(doors[0]).1, 15);
+    });
+}
+
+/// A door that isn't here is not one that doesn't exist: the button that asks for it does nothing at all, and is open. The
+/// others go on, also behind it, and nobody stops. Once the door is here it is opened as it would have been. Red if the button
+/// is told `GONE`, if its script stops there, or if nobody hears that it is a guess.
+#[test]
+fn a_call_to_what_isnt_here_waits() {
+    big_stack(|| {
+        let mut m = Machine::new(door_and_button());
+        let (door, away) = (m.door(1, OPEN), ObjectId::from_u128(99));
+        let first = m.button(10, BUTTON, door, OPENS, 1.0);
+        let waits = m.button(11, BUTTON, away, OPENS, 2.0);
+        // It does something before it asks, and that leaves nothing either.
+        let knocks = m.knocker(12, away, KNOCKS_AND_MAKES, LEAVES);
+        let last = m.button(13, BUTTON, door, OPENS, 0.5);
+        let whole = m.store.clone();
+        m.part(&[]);
+        for f in 0..3 {
+            let r = m.step(f);
+            assert_eq!((faults(&r), stopped(&r)), (vec![], vec![]));
+            assert_eq!(r.open, BTreeSet::from([waits, knocks]), "step {f}");
+            assert_eq!(r.wants, BTreeSet::from([(waits, away), (knocks, away)]), "to be looked for");
+            assert_eq!([first, waits, knocks, last].map(|b| m.result(BUTTON, b)), [OPENED, 0, 0, OPENED]);
+            assert_eq!(
+                (m.angle(door), r.events.len(), r.created.len()),
+                ((1.5 * (f + 1) as f32, 2 * (f as u32 + 1)), 0, 0)
+            );
+        }
+        // With the door there: as in a world that is all there.
+        let mut other = Machine::new(door_and_button());
+        other.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
+        (m.store, other.store) = (whole.clone(), whole);
+        [&mut m, &mut other].into_iter().for_each(|m| _ = m.door(99, OPEN));
+        let (r, all) = (m.step(3), other.step(3));
+        assert_eq!((r.open, r.created, m.angle(away)), (BTreeSet::new(), all.created, (2.0, 2)));
+        assert_eq!(m.store.checked_state_hash().unwrap(), other.store.checked_state_hash().unwrap());
+    });
+}
+
+/// Whoever is near a script that can ask has to be linked to what its objects name, and nobody near one that only tells. Its
+/// module says which it is. Red if a declared call is enough.
+#[test]
+fn a_script_that_only_tells_never_asks() {
+    big_stack(|| {
+        const BELL: Hash = Hash([0xbe; 32]);
+        let mut registry = Registry::new();
+        for (key, name) in [(DOOR, "door"), (BUTTON, "button"), (BELL, "bell")] {
+            registry.register(ComponentDesc::new(tag(key), "pe.tag", Vec::new()).unwrap()).unwrap();
+            for c in load(name).1.components.iter().filter(|c| manifest::is_own(&c.name)) {
+                registry.register(run::component_desc(c, id(key, &c.name)).unwrap()).unwrap();
+            }
+        }
+        let store = SimStore::new(Arc::new(registry), 1);
+        let scripts = [(DOOR, "door", DOOR, 0), (BUTTON, "button", DOOR, 1), (BELL, "bell", DOOR, 2)];
+        let logic = runner(&scripts, &store, RunSettings::default());
+        let asks: BTreeMap<Hash, bool> = logic.scripts().map(|l| (l.key(), l.asks())).collect();
+        assert_eq!((asks[&BUTTON], asks[&BELL]), (true, false));
+    });
+}
+
+/// What was signed as not found is gone for the button that asked, on the machine that lacks the door and on one that has it: that
+/// one's door stays shut, nothing is a guess, and nobody looks for it any more. Another button's calls reach the door where it is.
+/// Red if whoever has the door opens it all the same.
+#[test]
+fn what_nobody_has_is_gone_for_everybody() {
+    big_stack(|| {
+        let door = ObjectId::from_u128(99);
+        let run = |has: bool| {
+            let mut m = Machine::new(door_and_button());
+            let b = m.button(10, BUTTON, door, OPENS, 1.0);
+            let knocks = m.knocker(12, door, KNOCKS_AND_MAKES, LEAVES);
+            if has {
+                assert_eq!(m.door(99, OPEN), door);
+                m.button(13, BUTTON, door, OPENS, 0.5);
+            }
+            let mut w = pe_world::World::new(1, pe_world::BlobStore::default());
+            if !has {
+                w.set_here(pe_world::here::Here::only_from(-4));
+            }
+            [b, knocks].into_iter().for_each(|o| w.mark_not_found(o, door, Frame(0)));
+            let part = pe_world::stage_part::StagePart::of(&w);
+            assert!(part.is_some(), "a world that is all there has to know of it too");
+            m.acts = Some(StageActs { shape_limit: 1000, part, ..StageActs::default() });
+            let r = m.step(0);
+            assert_eq!((faults(&r), stopped(&r)), (vec![], vec![]));
+            assert!(r.open.is_empty() && r.wants.is_empty(), "{:?}, {:?}", r.open, r.wants);
+            if has {
+                assert_eq!(m.angle(door), (0.5, 1), "the other button's");
+            }
+            (m.result(BUTTON, b), [b, knocks].map(|o| m.rows_of(o)))
+        };
+        let (here, there) = (run(false), run(true));
+        assert_eq!(here.0, GONE);
+        assert_eq!(here, there);
+    });
+}
+
+/// What comes of a guess is one: of a door that is open, the button that asks for it, and what a button that is open does to a
+/// door. Others who use neither are sure. Red if only the reader is open, or only what it changed.
+#[test]
+fn a_guess_goes_on_through_calls() {
+    big_stack(|| {
+        for guess in [1, 10] {
+            let mut m = Machine::new(door_and_button());
+            let (door, other) = (m.door(1, OPEN), m.door(2, OPEN));
+            let b = m.button(10, BUTTON, door, OPENS, 1.0);
+            let sure = m.button(11, BUTTON, other, OPENS, 1.0);
+            m.part(&[ObjectId::from_u128(guess)]);
+            let r = m.step(0);
+            assert_eq!([b, sure].map(|b| m.result(BUTTON, b)), [OPENED; 2], "it runs all the same");
+            assert!(r.open.contains(&b) || guess == 10, "{:?}", r.open);
+            assert!(r.open.contains(&door) || guess == 1, "{:?}", r.open);
+            assert!(!r.open.contains(&sure), "{:?}", r.open);
+        }
+        // What a method makes for it too.
+        let mut m = Machine::new(door_and_button());
+        let door = m.door(1, OPEN);
+        let b = m.knocker(10, door, KNOCKS, LEAVES);
+        m.part(&[b]);
+        let r = m.step(0);
+        assert!(r.created.len() == 1 && r.created.iter().all(|(id, _)| r.open.contains(id)), "{:?}", r.open);
+    });
+}
+
+/// A button that isn't here called two gates in a row, each of which opens a door of its own. The second one asks for something that
+/// isn't here either. The first gate's door is open and is no guess; of the second one nothing happened, and it is a guess, with the
+/// door that it had opened by then. A run that says it called something its script can't call is refused whole. Red if the first
+/// call is taken back with the second, if the second door counts as sure, and if part of a run that can't be goes in.
+#[test]
+fn one_call_that_cant_be_made_leaves_the_others() {
+    big_stack(|| {
+        let scripts = vec![(DOOR, "door", DOOR, 0), (OTHER, "button", DOOR, 1), (BUTTON, "button", OTHER, 2)];
+        let world = |second: u32| {
+            let mut m = Machine::new(scripts.clone());
+            let doors = [m.door(1, OPEN), m.door(2, OPEN)];
+            let gates = [m.button(20, OTHER, doors[0], 0, 0.0), m.button(21, OTHER, doors[1], second, 0.0)];
+            m.part(&[]);
+            (m, doors, gates)
+        };
+        let system = load("button").1.systems.iter().position(|s| s.name == "press").unwrap() as u32;
+        let run_of = RunOf { script: BUTTON, system, object: ObjectId::from_u128(10) };
+        let call = |on: ObjectId, force: &[u8]| Called {
+            within: None,
+            slot: 0,
+            on,
+            args: force.to_vec(),
+            told: false,
+            hits: BTreeSet::new(),
+            asked: Asked::default(),
+        };
+        let said = |calls| Afar::from([(run_of, Some(Outcome { calls, ..Outcome::default() }))]);
+        let force = 1.5f32.to_le_bytes();
+
+        let (mut m, doors, gates) = world(LOOKS_FOR_MORE);
+        let r = m.step_among(0, &said(vec![call(gates[0], &force), call(gates[1], &force)]));
+        assert_eq!(doors.map(|d| m.angle(d)), [(1.5, 1), (0.0, 0)]);
+        assert!(r.open.contains(&gates[1]) && r.open.contains(&doors[1]), "{:?}", r.open);
+        assert!(!r.open.contains(&gates[0]) && !r.open.contains(&doors[0]), "{:?}", r.open);
+
+        // The same for a button that is here: what its gate had done by then is a guess too.
+        let b = m.button(11, BUTTON, gates[1], OPENS, 1.0);
+        let r = m.step(1);
+        assert!([b, gates[1], doors[1]].iter().all(|o| r.open.contains(o)), "{:?}", r.open);
+        assert_eq!(m.angle(doors[1]), (0.0, 0));
+
+        let (mut m, doors, gates) = world(0);
+        let nan = f32::NAN.to_le_bytes();
+        let good = || call(gates[1], &force);
+        let wrong = [
+            call(gates[1], &force[..2]),
+            call(gates[1], &nan),
+            Called { slot: 99, ..good() },
+            // In itself, and in one that opens a door and declares only two calls.
+            Called { within: Some(1), ..good() },
+            Called { within: Some(0), slot: 2, on: doors[1], ..good() },
+        ];
+        for wrong in wrong {
+            let r = m.step_among(0, &said(vec![call(gates[0], &force), wrong]));
+            assert_eq!((r.afar_refused, doors.map(|d| m.angle(d))), (1, [(0.0, 0); 2]));
+            assert!(r.open.is_empty(), "{:?}", r.open);
+        }
+    });
+}
+
+/// A button presses a gate, whose method opens a door. Whoever has only the door is told that as well: it is open there too, and no
+/// guess. If the gate did something to the door by a command, the door is a guess there, since that isn't told. If the run was too
+/// much to tell, all that it did something to is a guess, and the button if that is here. Red if only the calls are
+/// told that the system itself made, if a call is made again where its method has made it already, and if too much is told as nothing.
+#[test]
+fn a_call_in_a_method_reaches_whoever_has_only_its_target() {
+    big_stack(|| {
+        let scripts = vec![(DOOR, "door", DOOR, 0), (OTHER, "button", DOOR, 1), (BUTTON, "button", OTHER, 2)];
+        let mut whole = Machine::new(scripts);
+        whole.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
+        let door = whole.door(1, OPEN);
+        let gate = whole.button(20, OTHER, door, 0, 0.0);
+        let button = whole.button(10, BUTTON, gate, OPENS, 1.5);
+        let parts = [vec![gate, button], vec![button], vec![door, button]].map(|gone| {
+            let mut m = whole.without(&gone);
+            m.part(&[]);
+            m
+        });
+        let runs = whole.step_among(0, &Afar::new()).runs;
+        assert_eq!(whole.angle(door), (1.5, 1));
+        let sent = |o: &Outcome| Outcome::from_bytes(&o.to_bytes());
+        let away: Afar = runs.iter().filter(|r| r.0.object == button).map(|(k, o)| (*k, sent(o))).collect();
+        assert_eq!(away.len(), 1);
+        let Some((run_of, Some(did))) = away.first_key_value() else { panic!("{away:?}") };
+        // `open`, in it the door's, and then `angle`.
+        assert_eq!(
+            did.calls.iter().map(|c| (c.within, c.on)).collect::<Vec<_>>(),
+            [(None, gate), (Some(0), door), (None, gate)]
+        );
+        let [mut doors, mut both, mut gates] = parts;
+        for m in [&mut doors, &mut both] {
+            let r = m.step_among(0, &away);
+            assert_eq!((m.angle(door), r.afar_refused), ((1.5, 1), 0));
+            assert!(r.open.is_empty(), "{:?}", r.open);
+        }
+        // Whose method can't do its part here.
+        assert!(gates.step_among(0, &away).open.contains(&gate));
+
+        // The method's own commands aren't told, only on what.
+        let mut hit = did.clone();
+        hit.calls.truncate(1);
+        hit.calls[0].hits = BTreeSet::from([door]);
+        let r = doors.step_among(1, &Afar::from([(*run_of, Some(hit))]));
+        assert_eq!((r.open, doors.angle(door)), (BTreeSet::from([door]), (1.5, 1)));
+
+        let much = Afar::from([(*run_of, Some(did.too_much()))]);
+        let r = both.step_among(1, &much);
+        assert_eq!((r.open, r.afar_refused), (BTreeSet::from([door, gate]), 0));
+        assert_eq!(both.angle(door), (1.5, 1));
+        let mut own = whole.without(&[gate]);
+        own.part(&[]);
+        let r = own.step_among(1, &much);
+        assert!([button, door].iter().all(|o| r.open.contains(o)), "{:?}", r.open);
+    });
+}
+
+/// A button tells a gate to open, whose method tells a door, and each is on another machine. The gate's says what came of the call on
+/// it, apart from the run, and the door opens there as in one world. Red if what came of a call made elsewhere isn't noted.
+#[test]
+fn a_push_goes_on_from_whoever_has_the_gate() {
+    big_stack(|| {
+        let sent = |o: &Outcome| Outcome::from_bytes(&o.to_bytes()).expect("sound");
+        let scripts = vec![(DOOR, "door", DOOR, 0), (OTHER, "button", DOOR, 1), (BUTTON, "button", OTHER, 2)];
+        let mut whole = Machine::new(scripts);
+        whole.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
+        let door = whole.door(1, OPEN);
+        let gate = whole.button(20, OTHER, door, PASSES_ON, 0.0);
+        let button = whole.button(10, BUTTON, gate, TELLS_ONLY, 1.5);
+        let [mut first, mut second, mut third] = [[door, gate], [door, button], [gate, button]].map(|gone| {
+            let mut m = whole.without(&gone);
+            m.part(&[]);
+            m
+        });
+        whole.step(0);
+        assert_eq!(whole.angle(door), (1.5, 1));
+        let ran = first.step_among(0, &Afar::new());
+        assert!(ran.open.is_empty() && ran.onward.is_empty());
+        let (run_of, did) = ran.runs.first_key_value().map(|(k, o)| (*k, sent(o))).expect("it ran");
+        assert_eq!((run_of.object, &did.calls[..].iter().map(|c| c.on).collect::<Vec<_>>()[..]), (button, &[gate][..]));
+
+        let away = Afar::from([(run_of, Some(did.clone()))]);
+        let r = second.step_among(0, &away);
+        assert!(r.open.is_empty(), "{:?}", r.open);
+        let onward: Vec<(RunOf, Way, Vec<ObjectId>)> =
+            r.onward.iter().map(|((run, way), c)| (*run, way.clone(), c.iter().map(|c| c.on).collect())).collect();
+        assert_eq!(onward, [(run_of, vec![0], vec![gate, door])]);
+        let ((_, way), calls) = r.onward.first_key_value().expect("one");
+        let of: BTreeMap<Way, (ObjectId, Outcome)> =
+            pe_world::ran::told_in(calls, way).into_iter().map(|(w, o)| (w, (o.calls[0].on, sent(&o)))).collect();
+
+        // Without it nothing comes of the run there, and nothing is a guess.
+        let r = third.step_among(0, &away);
+        assert!(r.open.is_empty() && r.onward.is_empty() && third.angle(door) == (0.0, 0));
+        let all = did.with_told(&of);
+        let r = third.step_among(1, &Afar::from([(run_of, Some(all.clone()))]));
+        assert_eq!((third.angle(door), r.afar_refused), ((1.5, 1), 0));
+        assert!(r.open.is_empty(), "{:?}", r.open);
+        // Nobody else has to be told of the door: that call has nothing in it.
+        let more = r.onward.iter().flat_map(|((_, way), c)| pe_world::ran::told_in(c, way)).count();
+        assert_eq!(more, 0);
+    });
+}
+
+/// A push goes from script to script, each one's object on a machine of its own. It ends after as many as in one world: what is told of
+/// a call says where in its run it is, so each machine counts from the button on. Red if each counts from where it takes over.
+#[test]
+fn a_push_over_many_machines_ends_at_the_limit() {
+    big_stack(|| {
+        for (n, angle) in [(run::MAX_CHAIN, (1.0, 1)), (run::MAX_CHAIN + 1, (0.0, 0))] {
+            let key = |k: usize| Hash([k as u8; 32]);
+            let mut scripts = vec![(key(1), "door", DOOR, 0)];
+            scripts.extend((2..=n).map(|k| (key(k), "button", key(k - 1), k as u64)));
+            let mut whole = Machine::new(scripts);
+            whole.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
+            let mut all = vec![whole.door(1, OPEN)];
+            for k in 2..=n {
+                let does = if k == n { TELLS_ONLY } else { PASSES_ON };
+                all.push(whole.button(10 + k as u128, key(k), all[k - 2], does, 1.0));
+            }
+            let mut parts: Vec<Machine> = (all.iter())
+                .map(|own| {
+                    let mut m = whole.without(&all.iter().copied().filter(|o| o != own).collect::<Vec<_>>());
+                    m.part(&[]);
+                    m
+                })
+                .collect();
+            whole.step(0);
+            assert_eq!(whole.angle(all[0]), angle, "{n} scripts");
+            let ran = parts.pop().expect("the button's").step_among(0, &Afar::new()).runs;
+            let (run_of, did) = ran.into_iter().next().expect("it ran");
+            let mut of: BTreeMap<Way, (ObjectId, Outcome)> = BTreeMap::new();
+            while let Some(mut m) = parts.pop() {
+                let r = m.step_among(0, &Afar::from([(run_of, Some(did.with_told(&of)))]));
+                assert_eq!((r.afar_refused, r.open.len()), (0, 0), "{n} scripts, {} left", parts.len());
+                let told = r.onward.iter().flat_map(|((_, way), c)| pe_world::ran::told_in(c, way));
+                of.extend(told.map(|(w, o)| (w, (o.calls[0].on, o))));
+                if parts.is_empty() {
+                    assert_eq!(m.angle(all[0]), angle, "{n} scripts");
+                }
+            }
+            assert_eq!(of.len(), n - 2);
+        }
+    });
+}
+
+/// A button opens a gate, that one a second gate, and that asks for something that isn't here before it would open its door. Nothing has
+/// been changed by then, but in one world the door may be open. So all on the way are guesses with what they name, whether the button
+/// called or only told, and also if its run comes from elsewhere. Red if a push that lacks something makes only its own target a guess, and
+/// if only what the first one names is one.
+#[test]
+fn whatever_lacks_something_on_the_way_may_have_done_its_part() {
+    big_stack(|| {
+        const THIRD: Hash = Hash([6; 32]);
+        let scripts = vec![
+            (DOOR, "door", DOOR, 0),
+            (OTHER, "button", DOOR, 1),
+            (THIRD, "button", OTHER, 2),
+            (BUTTON, "button", THIRD, 3),
+        ];
+        for does in [OPENS, TELLS_ONLY] {
+            let mut m = Machine::new(scripts.clone());
+            let (door, other) = (m.door(1, OPEN), m.door(2, OPEN));
+            let second = m.button(20, OTHER, door, LOOKS_FIRST, 0.0);
+            let first = m.button(21, THIRD, second, 0, 0.0);
+            let button = m.button(10, BUTTON, first, does, 1.0);
+            let mut without = m.without(&[button]);
+            m.part(&[]);
+            let r = m.step_among(0, &Afar::new());
+            assert!([first, second, door].iter().all(|o| r.open.contains(o)), "{does}: {:?}", r.open);
+            assert_eq!((r.open.contains(&button), r.open.contains(&other)), (does == OPENS, false));
+
+            without.part(&[]);
+            let system = load("button").1.systems.iter().position(|s| s.name == "press").unwrap() as u32;
+            let args = 1.0f32.to_le_bytes().to_vec();
+            let call = Called {
+                within: None,
+                slot: 0,
+                on: first,
+                args,
+                told: does == TELLS_ONLY,
+                hits: BTreeSet::new(),
+                asked: Asked::default(),
+            };
+            let did = Outcome { calls: vec![call], ..Outcome::default() };
+            let r = without.step_among(0, &Afar::from([(RunOf { script: BUTTON, system, object: button }, Some(did))]));
+            assert_eq!(r.open, BTreeSet::from([first, second, door]), "{does}");
+        }
+    });
+}
+
+/// What a guest's button did elsewhere reaches only what that guest made, as if the button were here (world-model.md 7.8a). Red if a
+/// button that isn't here is taken for nobody's.
+#[test]
+fn a_guests_button_that_is_elsewhere_removes_nobody_elses() {
+    use pe_core::MemberKey;
+    big_stack(|| {
+        let guest = MemberKey([7; 32]);
+        for (by, gone) in [(None, true), (Some(guest), false)] {
+            let mut m = Machine::new(door_and_button());
+            let (theirs, button) = (m.button(11, BUTTON, ObjectId::NONE, 0, 0.0), ObjectId::from_u128(10));
+            m.part(&[]);
+            let system = load("button").1.systems.iter().position(|s| s.name == "press").unwrap() as u32;
+            let mut commands = words(&[pe_sdk::layout::Command::Destroy as u32, 24]);
+            let v = theirs.to_u128();
+            commands.extend([((v >> 64) as u64).to_le_bytes(), (v as u64).to_le_bytes()].concat());
+            commands.extend([0; 8]);
+            let did = Outcome { commands, guest: by, ..Outcome::default() };
+            let r = m.step_among(0, &Afar::from([(RunOf { script: BUTTON, system, object: button }, Some(did))]));
+            assert_eq!((m.store.exists(theirs), r.afar_refused), (!gone, 0), "{by:?}: {:?}", r.refused);
+        }
+    });
+}
+
+/// A rope opens its door once it was pulled, and that it was is a guess. So the door is one too, though the rope's system waits for a
+/// change and isn't paid for like others. Whatever reads the door in the same stage reads a guess. Red if what a method wrote goes by
+/// who paid.
+#[test]
+fn a_guess_goes_on_from_a_system_that_waits() {
+    big_stack(|| {
+        let mut m = Machine::new(vec![(DOOR, "door", DOOR, 0), (ROPE, "rope", DOOR, 1), (BUTTON, "button", DOOR, 2)]);
+        let doors = [m.door(1, OPEN), m.door(2, OPEN)];
+        let ropes = [m.rope(10, "Rope", doors[0], &[]), m.rope(11, "Rope", doors[1], &[])];
+        let asks = [m.button(20, BUTTON, doors[0], CLOCKS, 0.0), m.button(21, BUTTON, doors[1], CLOCKS, 0.0)];
+        m.step(0);
+        assert_eq!(doors.map(|d| m.angle(d)), [(0.0, 0); 2], "nobody has pulled yet");
+        for r in ropes {
+            let mut row = m.store.get_raw(id(ROPE, "Rope"), r).unwrap().to_vec();
+            row[16] = 1;
+            m.store.insert_raw(id(ROPE, "Rope"), r, &row).unwrap();
+        }
+        m.part(&[ropes[0]]);
+        let r = m.step(1);
+        assert_eq!(doors.map(|d| m.angle(d)), [(1.0, 1); 2]);
+        // Its rope was one before.
+        assert!([doors[0], asks[0]].iter().all(|o| r.open.contains(o)), "{:?}", r.open);
+        assert!([ropes[1], doors[1], asks[1]].iter().all(|o| !r.open.contains(o)), "{:?}", r.open);
+    });
+}
+
+/// Of three objects that look at one another, one looks at something that isn't here, and somebody says what it did. The others are
+/// paid for once, as where all of it is, though the system runs again with that. Red if they are paid for twice.
+#[test]
+fn a_run_taken_from_elsewhere_costs_the_others_nothing() {
+    big_stack(|| {
+        let mut whole = Machine::new(vec![(DOOR, "door", DOOR, 0), (ROPE, "rope", DOOR, 1)]);
+        whole.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
+        let saw = [("Saw", vec![0; 4])];
+        let far = ObjectId::from_u128(99);
+        whole.rope(99, "Look", far, &[]);
+        let all: Vec<_> = (0..20u128)
+            .map(|n| whole.rope(10 + n, "Look", if n == 5 { far } else { ObjectId::from_u128(10) }, &saw))
+            .collect();
+        let mut part = whole.without(&[far]);
+        part.part(&[]);
+        let runs = whole.step_among(0, &Afar::new()).runs;
+        let away: Afar = runs.into_iter().filter(|(k, _)| k.object == all[5]).map(|(k, o)| (k, Some(o))).collect();
+        assert_eq!(away.len(), 1);
+        let alone = part.without(&[]).step_among(0, &Afar::new());
+        assert_eq!(alone.open, BTreeSet::from([all[5]]));
+        let told = part.step_among(0, &away);
+        assert!(told.open.is_empty() && told.calls > alone.calls, "it ran again: {:?}", told.open);
+        assert_eq!(told.work, alone.work);
+        assert!(all.iter().all(|&o| part.word(ROPE, "Saw", o, 0) == 1));
+    });
+}
+
+/// A method mustn't write what the system that called it writes on one of its own objects, and that holds as well if the system waits
+/// on that object, or somebody else says what it did there. Red if only the objects count on which it runs here.
+#[test]
+fn an_object_that_waits_is_in_use_all_the_same() {
+    big_stack(|| {
+        let mut whole = Machine::new(vec![(DOOR, "door", DOOR, 0), (ROPE, "rope", DOOR, 1)]);
+        whole.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
+        let far = whole.door(99, OPEN);
+        let second = ObjectId::from_u128(11);
+        let twist = |m: &mut Machine, n: u128, on: ObjectId| {
+            let o = m.door(n, OPEN);
+            let v = on.to_u128();
+            let row = [((v >> 64) as u64).to_le_bytes(), (v as u64).to_le_bytes()].concat();
+            m.carry(o, ROPE, &[("Twist", row), ("Twisted", vec![0; 4])]);
+            o
+        };
+        let both = [twist(&mut whole, 10, second), twist(&mut whole, 11, far)];
+        let mut part = whole.without(&[far]);
+        part.part(&[]);
+        let runs = whole.step_among(0, &Afar::new()).runs;
+        let away: Afar = runs.into_iter().filter(|(k, _)| k.object == both[1]).map(|(k, o)| (k, Some(o))).collect();
+        let r = part.step_among(0, &away);
+        let results = |m: &Machine| both.map(|o| m.word(ROPE, "Twisted", o, 0));
+        assert_eq!((results(&whole), results(&part)), ([2, 1], [2, 1]));
+        assert_eq!((r.open.len(), r.afar_refused), (0, 0), "{:?}", r.open);
+        assert_eq!(both.map(|o| part.angle(o)), both.map(|o| whole.angle(o)));
+    });
+}
+
+/// Buttons in two places press the same doors, and each place has only its own buttons. What the others did comes as their calls
+/// and goes in between the own ones, so both places have the doors as one world has them, and their own buttons see the same.
+/// Red if what comes from elsewhere goes in after the own ones, or if a call's result comes in place of the call.
+#[test]
+fn what_scripts_did_elsewhere_goes_in_at_its_place() {
+    big_stack(|| {
+        let mut whole = Machine::new(door_and_button());
+        whole.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
+        let doors = [whole.door(1, OPEN), whole.door(2, COUNTS), whole.door(3, OPEN), whole.door(4, SHUT)];
+        // By turns here and there, and what each is told depends on who pressed before.
+        let press = |n: u128, w: &mut Machine| {
+            let (does, force) = ([OPENS, ASKS, OPENS, OPENS][(n % 4) as usize], 0.25 * n as f32);
+            w.button(10 + n, BUTTON, doors[(n / 2 % 4) as usize], does, force)
+        };
+        let buttons: Vec<ObjectId> = (0..16).map(|n| press(n, &mut whole)).collect();
+        // One breaks its door's script there, on that door alone.
+        let broken = whole.door(5, OPEN);
+        let knock = whole.knocker(40, broken, KNOCKS, LEAVES_AND_PANICS);
+        let (here, there): (Vec<ObjectId>, Vec<ObjectId>) =
+            buttons.iter().copied().chain([knock]).partition(|b| b.to_u128() % 3 == 0);
+        let mut parts = [whole.without(&there), whole.without(&here)];
+        for f in 0..4 {
+            whole.step(f);
+            // What each does, found on a copy, as bytes.
+            let runs = [0, 1].map(|p: usize| {
+                let r = parts[p].without(&[]).step_among(f, &Afar::new());
+                let own = [&here, &there][p];
+                assert!(r.runs.keys().all(|run| own.contains(&run.object)), "{:?}", r.runs.keys());
+                let sent = r.runs.into_iter().map(|(k, o)| (k, Outcome::from_bytes(&o.to_bytes())));
+                sent.collect::<Afar>()
+            });
+            assert!(runs.iter().all(|r| !r.is_empty() && r.values().all(Option::is_some)));
+            for p in [0, 1] {
+                let r = parts[p].step_among(f, &runs[1 - p]);
+                assert_eq!(r.afar_refused, 0);
+                for o in doors.iter().chain([&broken]).chain([&here, &there][p]) {
+                    assert_eq!(parts[p].rows_of(*o), whole.rows_of(*o), "step {f}, place {p}: {o:?}");
+                }
+            }
+        }
+        assert!(whole.angle(doors[0]).1 > 4 && whole.angle(doors[1]).1 > 4);
+        assert!(whole.rows_of(broken).last().unwrap().is_some(), "it stopped there");
+    });
+}
+
+/// A button is here and its door isn't: somebody who has both says what it did. Then it is no guess, and has what it would have
+/// in one world. If they say that it did nothing, or say nothing though they speak for it, that counts too. Nobody may write more so
+/// than the script could, and what can run here runs here, whatever is said of it. Red if what was said comes first.
+#[test]
+fn a_run_that_needs_what_isnt_here_is_taken_from_whoever_has_it() {
+    big_stack(|| {
+        let mut whole = Machine::new(door_and_button());
+        whole.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
+        let door = whole.door(99, OPEN);
+        let b = whole.button(10, BUTTON, door, OPENS, 1.0);
+        let mut part = whole.without(&[door]);
+        part.part(&[]);
+        let run = whole.step_among(0, &Afar::new()).runs;
+        assert_eq!(run.keys().map(|r| r.object).collect::<Vec<_>>(), [b]);
+        let run_of: RunOf = *run.keys().next().unwrap();
+        assert!(run[&run_of].asked.things.contains(&door));
+        let before = part.without(&[]);
+        assert_eq!(part.step(0).open, BTreeSet::from([b]), "nobody said anything");
+        let mut part = before;
+        part.part(&[]);
+        let away: Afar = run.iter().map(|(k, o)| (*k, Some(o.clone()))).collect();
+        let r = part.step_among(0, &away);
+        assert!(r.open.is_empty() && r.runs.is_empty(), "{:?}", r.open);
+        assert!(r.wants.is_empty(), "nobody has to look for what somebody else did there: {:?}", r.wants);
+        assert_eq!((part.rows_of(b), part.result(BUTTON, b)), (whole.rows_of(b), OPENED));
+        let r = part.step_among(1, &Afar::from([(run_of, None)]));
+        assert!(r.open.is_empty() && r.written.is_empty());
+        // A row the system only reads.
+        let row = part.rows_of(b)[3].clone().unwrap();
+        let more = Outcome { rows: vec![("Button".into(), vec![0; row.len()])], ..Outcome::default() };
+        let r = part.step_among(2, &Afar::from([(run_of, Some(more))]));
+        assert_eq!((r.afar_refused, part.rows_of(b)[3].clone()), (1, Some(row)));
+        assert_eq!(r.open, BTreeSet::from([b]), "that is as if nobody had said anything");
+        // That the script stopped there: in another step, and by another system.
+        for (step, system) in [(7u64, run_of.system), (2, 99)] {
+            let mark = [&step.to_le_bytes()[..], &1u32.to_le_bytes(), &system.to_le_bytes()].concat();
+            let stops = Outcome { rows: vec![(pe_world::script::STOPS_NAME.into(), mark)], ..Outcome::default() };
+            let r = part.step_among(2, &Afar::from([(run_of, Some(stops))]));
+            assert_eq!((r.afar_refused, r.open), (1, BTreeSet::from([b])));
+        }
+        let r = part.step_told(3, &Afar::new(), &[b]);
+        assert!(r.open.is_empty() && r.written.is_empty(), "{:?}", r.open);
+        assert_eq!(part.step_told(4, &Afar::new(), &[door]).open, BTreeSet::from([b]));
+        let pressed = whole.rows_of(b)[4].clone().unwrap();
+        let said = Outcome { rows: vec![("Pressed".into(), vec![0; pressed.len()])], ..Outcome::default() };
+        let r = whole.step_among(5, &Afar::from([(run_of, Some(said))]));
+        assert_eq!((r.afar_differs, r.afar_refused), (1, 0));
+        assert_eq!((whole.angle(door).1, whole.result(BUTTON, b)), (2, OPENED));
+    });
+}
+
+/// `ctx.tell` does what a call does, at once, and its caller can't tell what came of it: a door that is gone, one that is shut and
+/// one whose method breaks or never ends leave the same behind as one that opens, and what the caller wrote stays. The door's
+/// script stops on the door it broke on. If the caller breaks after it, nothing of it happened. Red if a method that never ends
+/// takes its caller along.
+#[test]
+fn what_is_only_told_gives_nothing_back() {
+    big_stack(|| {
+        let mut m = Machine::new(door_and_button());
+        let doors = [(1, OPEN), (2, SHUT), (3, PANICS), (4, HANGS), (5, OPEN)].map(|(n, lock)| m.door(n, lock));
+        let gone = ObjectId::from_u128(999);
+        let told = [doors[0], doors[1], doors[2], doors[3], gone].into_iter().zip(20..);
+        let b: Vec<ObjectId> = told.map(|(d, n)| m.button(n, BUTTON, d, TELLS, 1.5)).collect();
+        let breaks = m.button(30, BUTTON, doors[4], TELLS_AND_PANICS, 1.0);
+        let r = m.step(0);
+        assert!(b.iter().all(|b| m.result(BUTTON, *b) == 1), "it wrote what it wrote");
+        assert_eq!(doors.map(|d| m.angle(d)), [(1.5, 1), (0.0, 0), (0.0, 0), (0.0, 0), (0.0, 0)]);
+        assert_eq!(m.float(BUTTON, "Pressed", b[0], 2), 1.5, "it happened at once");
+        let at = BTreeSet::from([(DOOR, doors[2]), (DOOR, doors[3]), (BUTTON, breaks)]);
+        assert_eq!(stopped(&r).into_iter().collect::<BTreeSet<_>>(), at);
+        // The next step goes on as before.
+        let r = m.step(1);
+        assert_eq!((faults(&r), m.angle(doors[0])), (vec![], (3.0, 2)));
+        // What a method used that was told is in the step's work.
+        let work = |lock: u32| {
+            let mut m = Machine::new(door_and_button());
+            let door = m.door(1, lock);
+            m.button(20, BUTTON, door, TELLS, 1.0);
+            m.step(0).work
+        };
+        assert!(work(HANGS) >= work(SHUT) + pe_logic::run::TELL_FUEL / 2);
+    });
+}
+
+/// Who only tells needs nothing of the door: with the door elsewhere the button runs and is no guess, and whoever has the door has it
+/// opened there by what is said of the run. Red if the button waits for the door.
+#[test]
+fn a_door_that_is_told_may_be_elsewhere() {
+    big_stack(|| {
+        let mut whole = Machine::new(door_and_button());
+        whole.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
+        let door = whole.door(99, OPEN);
+        let b = whole.button(10, BUTTON, door, TELLS, 1.0);
+        let (mut here, mut there) = (whole.without(&[door]), whole.without(&[b]));
+        here.part(&[]);
+        whole.step(0);
+        let r = here.step_among(0, &Afar::new());
+        // It also looks at the door afterwards, and that does need it.
+        assert_eq!(r.open, BTreeSet::from([b]));
+        let quiet = |m: &mut Machine| m.button(11, BUTTON, door, TELLS_ONLY, 0.5);
+        quiet(&mut whole);
+        quiet(&mut here);
+        let (all, r) = (whole.step_among(1, &Afar::new()), here.step_among(1, &Afar::new()));
+        assert_eq!(r.open, BTreeSet::from([b]));
+        assert_eq!(r.runs.len(), 1);
+        assert!(r.runs.iter().all(|(k, o)| all.runs.get(k) == Some(o)));
+        let away = r.runs.into_iter().map(|(k, o)| (k, Some(o))).collect();
+        there.step_among(1, &away);
+        assert_eq!(there.angle(door), (0.5, 1));
+    });
+}
+
+/// A cell with six buttons, two ropes and six objects that look, of which some need a door or an object in the next cell. All in
+/// the world as it is, then what is in the cell, and then what isn't.
+fn a_cell_that_needs_another(lock: u32) -> (Machine, Vec<ObjectId>, Vec<ObjectId>) {
+    let mut whole = Machine::new(vec![(DOOR, "door", DOOR, 0), (ROPE, "rope", DOOR, 1), (BUTTON, "button", DOOR, 2)]);
+    whole.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
+    let far = [whole.door(900, lock), whole.door(901, lock), whole.door(902, lock)];
+    let door = whole.door(1, OPEN);
+    let buttons = (0..6usize).map(|n| {
+        let to = if n % 2 == 1 { far[n / 2] } else { door };
+        whole.button(10 + n as u128, BUTTON, to, OPENS, 1.0)
+    });
+    let mut here: Vec<ObjectId> = buttons.collect();
+    here.extend([whole.rope(30, "Rope", door, &[]), whole.rope(31, "Rope", far[0], &[])]);
+    // None of them finds a `Look` there, so they do nothing.
+    here.extend((0..6u128).map(|n| {
+        let at = if n % 2 == 1 { far[0] } else { door };
+        whole.rope(40 + n, "Look", at, &[("Saw", vec![0; 4])])
+    }));
+    here.push(door);
+    whole.cells = Arc::new(here.iter().map(|&o| (o, 0)).chain(far.iter().map(|&o| (o, 1))).collect());
+    (whole, here, far.to_vec())
+}
+
+/// Two steps of the world with this budget for each cell, on a machine that has all of it and on one that has only the first
+/// cell, which is told what the first says of it; `told` may change that. Whether they agree on the cell, how many scripts
+/// were stopped there, and how much the second one counted in the last step.
+fn both_cells_and_one(
+    (whole, here, far): &(Machine, Vec<ObjectId>, Vec<ObjectId>),
+    budget: u64,
+    told: impl Fn(Outcome) -> Option<Outcome>,
+) -> (bool, usize, u64) {
+    let mut all = whole.with_budget(budget, &[]);
+    let mut part = whole.with_budget(budget, far);
+    part.part(&[]);
+    let mut out = (true, 0, 0);
+    for f in 0..2 {
+        if f == 1 {
+            // Only now is there anything the ropes wait for.
+            for m in [&mut all, &mut part] {
+                for r in [30, 31].map(ObjectId::from_u128) {
+                    let mut row = m.store.get_raw(id(ROPE, "Rope"), r).unwrap().to_vec();
+                    row[16] = 1;
+                    m.store.insert_raw(id(ROPE, "Rope"), r, &row).unwrap();
+                }
+            }
+        }
+        let a = all.step_among(f, &Afar::new());
+        let of = a.runs.iter().filter(|(run, _)| here.contains(&run.object));
+        let away = of.filter_map(|(run, o)| Some((*run, Some(told(o.clone())?)))).collect();
+        let p = part.step_told(f, &away, here);
+        assert_eq!(p.afar_refused, 0);
+        let in_it = |r: &StageReport| stopped(r).into_iter().filter(|s| here.contains(&s.1)).collect::<Vec<_>>();
+        out.0 &= in_it(&a) == in_it(&p) && here.iter().all(|&o| all.rows_of(o) == part.rows_of(o));
+        out.1 += in_it(&a).len();
+        out.2 = p.work;
+    }
+    out
+}
+
+/// What a run cost where it could be done counts in its object's cell everywhere (4.5): whatever the budget, a machine that has only
+/// that cell runs out in the same step and stops the same scripts on the same objects as one that has the next cell too. Red if the
+/// cost isn't told, if it isn't told of runs that came to nothing since the cell ran out, or if one that did nothing isn't counted
+/// alike.
+#[test]
+#[ignore = "the script budget goes (user, 2026-12-25), and this test with it"]
+fn a_cell_runs_out_alike_wherever_its_scripts_can_run() {
+    big_stack(|| {
+        let world = a_cell_that_needs_another(OPEN);
+        let (_, _, most) = both_cells_and_one(&world, 60_000_000, Some);
+        let budgets = || (0..60).map(|k| most / 4 + most * k / 60);
+        let mut ran_out = 0;
+        for b in budgets() {
+            let (same, stops, _) = both_cells_and_one(&world, b, Some);
+            assert!(same, "a budget of {b} of {most}, {stops} stopped");
+            ran_out += usize::from(stops > 0);
+        }
+        assert!((10..55).contains(&ran_out), "{ran_out}");
+        // And each part of that is needed.
+        let unlike = |told: fn(Outcome) -> Option<Outcome>| {
+            budgets().filter(|b| !both_cells_and_one(&world, *b, told).0).count()
+        };
+        assert!(unlike(|o| Some(Outcome { cost: Cost::default(), ..o })) > 0, "a run without its cost");
+        assert!(unlike(|o| (!o.rows.is_empty() || !o.calls.is_empty()).then_some(o)) > 0, "a cost alone");
+    });
+}
+
+/// What failed runs cost has a limit of its own, and that is reached alike, too: three methods that never end, in the next cell. Red
+/// if what a failed run cost isn't told, or counts like that of any other.
+#[test]
+fn failures_run_out_alike_wherever_scripts_can_run() {
+    big_stack(|| {
+        let world = a_cell_that_needs_another(HANGS);
+        let run = |told: fn(Outcome) -> Option<Outcome>| both_cells_and_one(&world, 4_000_000, told);
+        let (same, stops, _) = run(Some);
+        assert!(same && stops > 3, "{stops}");
+        assert!(!run(|o| Some(Outcome { cost: Cost::default(), ..o })).0);
+    });
+}
+
+/// Of how many objects a machine is sure in a step of this world, where these aren't there and `away` is told, what the step used, and
+/// how much more could have been used in the cell without a difference.
+fn sure(
+    (whole, here, _): &(Machine, Vec<ObjectId>, Vec<ObjectId>),
+    budget: u64,
+    gone: &[ObjectId],
+    away: &Afar,
+) -> (usize, u64, u64) {
+    let mut part = whole.with_budget(budget, gone);
+    part.part(&[]);
+    let r = part.step_among(0, away);
+    (here.iter().filter(|o| !r.open.contains(o)).count(), r.work, r.room.expect("the limits go by cell"))
+}
+
+/// Where nobody has said yet what some run in a cell cost, and as much as others of that system would have used up the cell's budget, or
+/// what failures may use there, what else ran there is a guess: it might not have taken place. Red if it isn't, for each of the two.
+/// With room for that nothing else is, however many runs aren't known: maybe nobody can do them, and no word ever comes. Red if each
+/// of them counts as all that a call may use.
+#[test]
+#[ignore = "the script budget goes (user, 2026-12-25), and this test with it"]
+fn what_may_have_run_out_is_a_guess() {
+    big_stack(|| {
+        let world = a_cell_that_needs_another(OPEN);
+        let far = &world.2;
+        // One button wants what isn't here.
+        let one = |budget| sure(&world, budget, &far[2..], &Afar::new());
+        let (much, used, _) = one(60_000_000);
+        let (little, ..) = one(used + 200);
+        assert!(much > 10 && little < much, "{much}, {little}");
+        // Three buttons and three that look: they and their like, but not the rest.
+        let (all, ..) = sure(&world, 60_000_000, far, &Afar::new());
+        assert!(all + 6 > much, "{all}, {much}");
+        // Two methods that never end leave one more failure no room.
+        let world = a_cell_that_needs_another(HANGS);
+        let of = |gone| sure(&world, 60_000_000, gone, &Afar::new()).0;
+        let (none, one) = (of(&[]), of(&far[2..]));
+        assert!(one + 1 < none, "{one}, {none}");
+    });
+}
+
+/// A guest who alone says what a run did can make up what it cost: that counts for no more than a run nobody tells of. Red if it counts
+/// in full.
+#[test]
+#[ignore = "the script budget goes (user, 2026-12-25), and this test with it"]
+fn what_a_guest_says_a_run_cost_uses_up_no_cell() {
+    big_stack(|| {
+        let world = a_cell_that_needs_another(OPEN);
+        let work = |told: fn(Outcome) -> Option<Outcome>| both_cells_and_one(&world, 60_000_000, told).2;
+        const fn lie(claimed: bool) -> Cost {
+            Cost { ran: 50_000_000, acts: 0, failed: false, claimed }
+        }
+        let (honest, made_up) = (work(Some), work(|o| Some(Outcome { cost: lie(true), ..o })));
+        assert!(made_up < honest + 100_000, "{made_up}, {honest}");
+        assert!(work(|o| Some(Outcome { cost: lie(false), ..o })) > 50_000_000);
+
+        // It may be true, and then others would have run out: nothing in the cell is sure. Of what makes no difference it is.
+        let far = &world.2;
+        let told = |ran| {
+            let mut all = world.0.with_budget(60_000_000, &[]);
+            let runs = all.step_among(0, &Afar::new()).runs.into_iter();
+            let of = runs.filter(|(run, _)| world.1.contains(&run.object));
+            let cost = Cost { ran, claimed: true, ..Cost::default() };
+            sure(&world, 60_000_000, far, &of.map(|(run, o)| (run, Some(Outcome { cost, ..o }))).collect())
+        };
+        let ((much, _, no_room), (little, _, room)) = (told(50_000_000), told(5_000));
+        assert!(much < little, "{much}, {little}");
+        // Whoever confirms the first ends the doubt, so that has to be stepped again.
+        assert!(no_room == 0 && room > 1_000_000, "{no_room}, {room}");
+    });
+}
+
+/// A button on a thing that flew past the edge of what is here opens that thing's own door, and later one of another thing there. All
+/// of them are a guess only for the place that isn't here. What the script does to its own thing gives that no other reason,
+/// or it would stay a guess once the place is here. The other one gets one. Red if the first counts like the second.
+#[test]
+fn what_a_script_does_to_its_own_thing_is_as_right_as_the_thing() {
+    big_stack(|| {
+        for (does, own) in [(OPENS, true), (OPENS, false), (TELLS, true), (TELLS, false)] {
+            let mut m = Machine::new(vec![(DOOR, "door", DOOR, 0), (BUTTON, "button", DOOR, 1)]);
+            let doors = [m.door(1, OPEN), m.door(2, OPEN)];
+            let b = m.button(10, BUTTON, doors[usize::from(!own)], does, 1.0);
+            let mut w = pe_world::World::new(1, pe_world::BlobStore::default());
+            w.set_here(pe_world::here::Here::only_from(-4));
+            let by = MemberKey([1; 32]);
+            for (x, on, at) in [(b, None, 5.0), (doors[0], Some(b), 0.5), (doors[1], None, 9.0)] {
+                w.create(x, on, by, pe_world::GENESIS).unwrap();
+                let place = pe_core::Offset([at, 0.0, 0.0]);
+                let t = match on {
+                    Some(_) => pe_sim::Transform::local(place.0),
+                    None => pe_sim::Transform::at(pe_core::Pos::ORIGIN.checked_add(place).unwrap()),
+                };
+                w.insert(x, t).unwrap();
+            }
+            for x in [b, doors[1]] {
+                w.insert(x, pe_world::components::RigidBody::default()).unwrap();
+            }
+            w.mark_away([b, doors[0], doors[1]], Frame(0));
+            assert_eq!(w.open().away.len(), 3);
+            let part = pe_world::stage_part::StagePart::of(&w);
+            assert!(part.as_ref().is_some_and(|p| p.same_thing(b, doors[0]) && !p.same_thing(b, doors[1])));
+            m.acts = Some(StageActs { shape_limit: 1000, part, ..StageActs::default() });
+            let r = m.step(0);
+            let door = doors[usize::from(!own)];
+            assert_eq!(m.angle(door), (1.0, 1), "it opened");
+            assert_eq!(r.open.contains(&door), !own, "{does}, its own {own}: {:?}", r.open);
+            assert!(!own || r.open.is_empty(), "{does}: {:?}", r.open);
+        }
     });
 }

@@ -212,10 +212,11 @@ fn takes_more(shown: &ScriptRemoval, now: &ScriptRemoval) -> bool {
         || came(|r| r.loses_data.count + r.deleted.count)
 }
 
-/// The scripts of `snap`, `why` telling why one doesn't run here.
+/// The scripts of `snap`, `why` telling why one doesn't run here. A shader isn't one of them: nothing of it runs.
 fn lines(snap: &WorldSnapshot, me: MemberKey, why: impl Fn(&AssetId) -> Option<String>) -> Vec<Line> {
     let running = snap.modules().iter().map(|(a, m)| (*a, Some(m.changed), false));
-    let idle = snap.idle_scripts().iter().map(|(a, i)| (*a, i.ran.map(|r| r.changed), true));
+    let idle = snap.idle_scripts().iter().filter(|(_, i)| i.kind != pe_world::script::Kind::Shader);
+    let idle = idle.map(|(a, i)| (*a, i.ran.map(|r| r.changed), true));
     let all: Vec<_> = running.chain(idle).collect();
     let newest = all.iter().filter_map(|(a, at, _)| Some((at.as_ref()?, a))).max().map(|(_, a)| *a);
     let mut out: Vec<Line> = all
