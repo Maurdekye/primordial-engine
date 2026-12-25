@@ -18,7 +18,8 @@
 //!   `u32` emits, each: event name, `u8 once_per_player`; (SDK 4) `u32` calls, each: the callee's alias, the method's
 //!   name, its arguments and its results; and for a method, its own arguments and results. A list of values is a
 //!   `u32` count, each value `u8 kind` and `u32 count`; (SDK 5) `u32` components whose change it waits for, each: name
-//!   and a field list as above;
+//!   and a field list as above; (SDK 6) `u32` components it sets on other objects, each: name, then three field lists as
+//!   for a bound one: the fields it reads, sets, and none;
 //! - only when some field has a per-player mode (logic.md 7.4), so a script without any keeps its bytes: `u32`
 //!   modes (at least 1), each: `u32 component` and `u32 field` (indices into the lists above, ascending), `u8 mode`
 //!   (1 decoupled, 2 desynchronized), `u8 selector` ([`crate::component::Selector`]'s code; 0 when
@@ -103,6 +104,8 @@ pub struct SystemInfo {
     /// The fields of its bound components a step system waits for (SDK 5): it runs only on objects where one has changed.
     /// Empty: it runs in every step.
     pub when: &'static [(&'static str, Fields)],
+    /// The components it sets on other objects (SDK 6), each with the fields it sets and those it only reads there.
+    pub sets: &'static [(&'static str, Grain)],
 }
 
 impl SystemInfo {
@@ -125,6 +128,7 @@ impl SystemInfo {
         args: &[],
         results: &[],
         when: &[],
+        sets: &[],
     };
 }
 
@@ -451,6 +455,13 @@ pub fn encode(
         for (name, fields) in s.when {
             w.str(name);
             w.fields(fields);
+        }
+        w.u32(s.sets.len() as u32);
+        for (name, g) in s.sets {
+            w.str(name);
+            for f in [g.reads, g.writes, g.prev] {
+                w.fields(&f);
+            }
         }
     }
     let modes = || {

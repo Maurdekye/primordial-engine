@@ -1,0 +1,115 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2d8d9001dadde393a24d7233aa7c2a6bcbfa4548",
+   "args": [
+    "test",
+    "-p",
+    "pe-net-crypto",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "sealed"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2d8d9001dadde393a24d7233aa7c2a6bcbfa4548",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "through::",
+    "two_without_a_link_see",
+    "whoever_joins_without_a_link",
+    "if_whoever_passes_it_on_leaves",
+    "who_passes_two_players"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b292ca6b06f673ef1dd69fbfbac1378ede5ad62e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "two_without_a_link_see_each_other_all_along"
+   ],
+   "fails": [
+    "two_without_a_link_see_each_other_all_along",
+    "two_without_a_link_see_each_other_all_along",
+    "two_without_a_link_see_each_other_all_along"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b292ca6b06f673ef1dd69fbfbac1378ede5ad62e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "whoever_joins_without_a_link_to_one_of_them_is_in_as_soon"
+   ],
+   "fails": [
+    "whoever_joins_without_a_link_to_one_of_them_is_in_as_soon",
+    "whoever_joins_without_a_link_to_one_of_them_is_in_as_soon",
+    "whoever_joins_without_a_link_to_one_of_them_is_in_as_soon"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b292ca6b06f673ef1dd69fbfbac1378ede5ad62e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "if_whoever_passes_it_on_leaves_another_one_takes_over_and_is_asked"
+   ],
+   "fails": [
+    "if_whoever_passes_it_on_leaves_another_one_takes_over_and_is_asked",
+    "if_whoever_passes_it_on_leaves_another_one_takes_over_and_is_asked",
+    "if_whoever_passes_it_on_leaves_another_one_takes_over_and_is_asked"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
