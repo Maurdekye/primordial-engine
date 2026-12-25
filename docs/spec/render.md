@@ -466,7 +466,7 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
 - **Shadows:** one shadow map for the key light (2048², 3×3 PCF), as in the video renderer. Contact matters in VR
   (balls on a floor), and it costs one depth pass [I: under 0.5 ms for 500 instanced spheres, to be measured].
 - **Anti-aliasing:** 4× MSAA on the desktop. In VR, 4× MSAA if the per-period budget allows, else 2× or none, chosen
-  by the render scale controller (section 10).
+  by the render scale controller (section 10; not yet: it's 4 everywhere).
 - **Colour:** linear lighting into an sRGB target, with a filmic tone map (Narkowicz's ACES fit). A target whose format
   isn't sRGB gets the transfer in the shader (review L1). No HDR display output in M1.
 - **Scale and mirroring:** a mesh or built-in shape draws at its object's signed scale, as physics collides with a mesh;
@@ -1465,10 +1465,12 @@ B has no headset (plan M1, demo step 4: "B's desktop hand, a mouse ray, does the
     165 Hz [V render/m1 b06783b4].
   - **GPU time:** a timestamp pair around the frame's passes, in a three-slot ring read back without blocking. The
     ladder uses each reading once, on the frame it arrives (one or two frames late). A frame whose slot is still
-    mapping goes untimed, and captures are never timed. Over budget in more than a quarter of the frames of the last 0.25 s: the render scale drops a
-  step (0.1, down to 0.7), and MSAA in VR drops before it. Within 70% of budget for 2 s: back up a step. Every limit
-  here is a duration, never a frame count [R]. A single miss is the compositor's (VR) or
-  vsync's (desktop) to absorb.
+    mapping goes untimed, and captures are never timed. A single miss is the compositor's (VR) or vsync's (desktop) to absorb.
+- **Nothing is lowered yet when pictures take too long.** `pacing.rs` has the steps for it: over budget in more than a
+  quarter of the frames of the last 0.25 s, the render scale drops a step (0.1, down to 0.7), and within 70% of budget
+  for 2 s it goes back up. Every limit there is a duration, never a frame count [R]. But the window takes only MSAA from
+  it, which is 4 on every step, and the headset doesn't use it. So the render scale in the counters (13) isn't what was
+  drawn. It comes with the lighting after v0.4.0.
 - **Passes per frame in VR:** the Vulkan path, one multiview pass plus the key light's shadow pass. The D3D12 fallback,
   two eye passes plus the shadow pass, so its CPU recording and vertex cost about double. The 120 Hz budget
   (xr.md 7.3: about 6 ms of GPU) is checked on both paths at the headset test, with 500 balls [I until measured].
