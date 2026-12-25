@@ -1,0 +1,20 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index a2b80d7fc8815b17c0ff1d80eb55a0550da6f4f0..455c946f0902be74ab6fb31a1a2d17a294eb7484 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -27813,6 +27813,15 @@ pub(crate) mod tests {
+         let mut sims = [game(0), game(1).with_moves(Arc::new(SetsOff(-1.0, [65.0, 90.0])))];
+         let hz = u64::from(RATE.hz());
+         let of = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world");
++        // Diagnosis, never lands: this process's memory every five seconds.
++        std::thread::spawn(|| {
++            for n in 0.. {
++                let all = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
++                let of = |k: &str| all.lines().find(|l| l.starts_with(k)).unwrap_or_default().to_owned();
++                println!("MEM after {} s: {} {} {}", n * 5, of("VmRSS"), of("RssAnon"), of("VmSize"));
++                std::thread::sleep(Duration::from_secs(5));
++            }
++        });
+         // Whether it is open, how often it has been opened, and for how many steps in all.
+         let door = |s: &Sim| -> [u32; 3] {
+             let w = of(s);
