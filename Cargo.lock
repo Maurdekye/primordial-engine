@@ -2747,7 +2747,9 @@ dependencies = [
  "pe-physics",
  "pe-render",
  "pe-replica",
+ "pe-sandbox",
  "pe-seams",
+ "pe-shader",
  "pe-sim",
  "pe-voice",
  "pe-world",
@@ -2942,6 +2944,7 @@ dependencies = [
  "pe-harness",
  "pe-mesh",
  "pe-seams",
+ "pe-shader",
  "pe-world",
  "png 0.17.16",
  "pollster",
@@ -2989,6 +2992,15 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "pe-shader"
+version = "0.0.0"
+dependencies = [
+ "naga",
+ "pe-sandbox",
+ "pe-world",
 ]
 
 [[package]]

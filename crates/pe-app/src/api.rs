@@ -72,6 +72,8 @@ pub struct Ports {
     pub builds: Option<Arc<dyn Builds>>,
     /// The capture port (api.md 8): pe-app's renderer, without which `view_capture` answers `capture_unavailable`.
     pub captures: Option<Arc<dyn pe_api::capture::Captures>>,
+    /// The reader of players' shaders (api.md 7.2), without which the `shader` op answers `unavailable`.
+    pub shaders: Option<Arc<dyn pe_api::shaders::Shaders>>,
     /// The menu's side of the agreed table of roles.
     pub gov: Arc<crate::gov_desk::GovDesk>,
 }
@@ -84,7 +86,7 @@ impl Ports {
         let log = Arc::new(ChangeLog::new());
         queue.track_into(log.clone());
         let shared = Arc::new(ApiShared::new(genesis, facts));
-        Ports { shared, queue, log, builds: None, captures: None, gov: Arc::default() }
+        Ports { shared, queue, log, builds: None, captures: None, shaders: None, gov: Arc::default() }
     }
 
     /// The words pe-api answers with once the session's ports are closed.
@@ -110,6 +112,12 @@ impl Ports {
         self
     }
 
+    /// These ports with the machine's reader of shaders (api.md 7.2).
+    pub fn with_shaders(mut self, shaders: Arc<dyn pe_api::shaders::Shaders>) -> Ports {
+        self.shaders = Some(shaders);
+        self
+    }
+
     /// The WorldApi over these ports, which pe-mcp serves (api.md 6.1).
     pub fn api(&self) -> Arc<dyn WorldApi> {
         let mut api = Api::new(ApiWorld(self.shared.clone()), self.queue.clone(), self.log.clone());
@@ -118,6 +126,9 @@ impl Ports {
         }
         if let Some(c) = &self.captures {
             api = api.with_captures(c.clone());
+        }
+        if let Some(s) = &self.shaders {
+            api = api.with_shaders(s.clone());
         }
         Arc::new(api)
     }

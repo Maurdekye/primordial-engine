@@ -42,7 +42,9 @@ pub fn of_transaction(snap: &WorldSnapshot, tx: &Transaction) -> Vec<Named> {
                     out.extend(refs.map(|r| Named { r, file }));
                 }
             }
-            Op::CommitScript { source, .. } => out.push(Named { r: *source, file: false }),
+            Op::CommitScript { source, .. } | Op::CommitShader { source, .. } => {
+                out.push(Named { r: *source, file: false })
+            }
             Op::Undelete { id } => out.extend(of_object(snap, *id)),
             _ => {}
         }
