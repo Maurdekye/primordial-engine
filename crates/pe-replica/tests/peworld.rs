@@ -5540,6 +5540,57 @@ fn resting_boxes_fall_asleep_alone_and_under_steady_rollbacks() {
     }
 }
 
+/// An admin takes away everything one player made (world-model.md 7.8b): somebody else's box that lay asleep on it wakes and
+/// falls, and it is the same whether the press comes in time or late.
+#[test]
+fn a_box_falls_when_what_it_lay_on_is_cleared() {
+    let sam = MemberKey([7; 32]);
+    let clear = input(&mut EntryBuilder::new(&keys(), 0), 400, &Input::Clear { maker: sam });
+    let run = |arrives: u64| {
+        let mut w = genesis();
+        w.create(oid(2), None, sam, GENESIS).expect("create");
+        w.insert(oid(2), Transform::at(pos(0.0, 1.0, 0.0))).expect("transform");
+        w.insert(oid(2), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("body");
+        w.insert(oid(2), cuboid([0.5, 0.1, 0.5])).expect("shape");
+        object(&mut w, 3, Transform::at(pos(0.0, 1.21, 0.0)), dynamic(), cuboid([0.1; 3]));
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        (config.on_loop_cap, config.cut_every) = (u64::MAX, K);
+        let mut r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica");
+        let mut s = Source::default();
+        for f in 1..=700 {
+            if f == 399 {
+                assert!(!r.physics().is_awake(oid(3)).expect("a body"), "it lay asleep");
+            }
+            if f == arrives {
+                s.add(clear.clone());
+            }
+            r.advance(Frame(f), &mut s);
+        }
+        assert_eq!(r.faults(), 0);
+        let world = r.world().world();
+        assert!(!world.store().exists(oid(2)));
+        let up = (world.store().world_transform(oid(3)).expect("the box").pos - Pos::ORIGIN).0[1];
+        assert!((up - 0.1).abs() < 0.02, "it lies on the floor: {up}");
+        roots(&mut r, 700)
+    };
+    assert_eq!(run(400), run(420));
+}
+
+/// A masked chase can't leave anything out where such a press is applied again: no list says what it read.
+#[test]
+fn a_clear_says_no_list_of_what_it_read() {
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let entries = [Input::Clear { maker: MemberKey([7; 32]) }, Input::Uninvite { key: MemberKey([7; 32]) }]
+        .map(|i| input(&mut b, 1, &i));
+    let mut w = PeWorld::new(genesis(), DomainId(0));
+    let listed = entries.map(|e| {
+        assert!(w.begin_reads());
+        w.apply(Frame(1), &e);
+        w.end_reads().is_some()
+    });
+    assert_eq!(listed, [false, true]);
+}
+
 // ---- a view keeps what didn't change (replica.md 7) ----------------------------------------------------------------
 
 /// `world` stepped a frame at a time to `to` by a replica that keeps its views' lists and by one that builds every object
@@ -5894,10 +5945,16 @@ fn a_view_is_not_built_whole_for_one_that_comes_or_goes_beside_many() {
     let mut b = EntryBuilder::new(&keys, 0);
     let on = |id: u128| Target::Existing(oid(id));
     let rows = vec![row(Transform::local([0.0, 1.0, 0.0])), row(cuboid([0.1; 3]))];
+    let among = {
+        let w = world();
+        let place = |id: u128| Some(w.store().node(oid(id)).place);
+        pe_sim::Place::between(place(1099), place(1100))
+    };
+    assert!(among.is_some(), "room among them");
     let mut entries = Vec::new();
     for (f, op) in [
         (20, Op::Create { new: 0, parent: on(GROUP), index: None, rows: rows.clone() }),
-        (40, Op::Create { new: 0, parent: on(GROUP), index: Some(100), rows }),
+        (40, Op::Create { new: 0, parent: on(GROUP), index: among, rows }),
         (60, Op::Reparent { id: on(1200), parent: on(1100), index: None, keep_world: false }),
         (80, Op::Delete { id: on(1299) }),
         (100, Op::Delete { id: on(1000) }),
