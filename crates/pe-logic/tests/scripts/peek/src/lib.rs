@@ -17,6 +17,7 @@ pub struct Raw {
 }
 
 impl Component for Raw {
+    fn __pe_made() {}
     const NAME: &'static str = BodyState::NAME;
     const FIELDS: &'static [FieldDesc] = BodyState::FIELDS;
     fn decode_row(b: &[u8]) -> Option<Raw> {
