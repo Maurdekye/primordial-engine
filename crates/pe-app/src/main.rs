@@ -102,6 +102,8 @@ struct MenuSeed {
     dash_poses: pe_app::dash_pose::DashPoses,
     /// A standing desync: the dash's People page shows it and takes the player's choice.
     desync_choice: pe_app::desync_choice::DesyncChoice,
+    /// The admins' question before two histories are joined, on the dash's Domains page.
+    joining: pe_app::joining::Question,
     /// The server browser (M2 F1): favourites.toml in the data folder; this machine's key, whose own domain isn't
     /// listed on the LAN.
     data_dir: std::path::PathBuf,
@@ -120,6 +122,7 @@ impl MenuSeed {
             .with_hidden(hidden())
             .with_dash_poses(self.dash_poses)
             .with_desync_choice(self.desync_choice)
+            .with_joining(self.joining)
             .with_launch(self.launch);
         let host = match self.settings {
             Some(s) => host.with_settings(s),
@@ -266,6 +269,9 @@ struct Options {
     /// `--input-delay N`: the world's input delay an opened session records, in frames (app.md 3.2), 0 to
     /// `genesis::MAX_INPUT_DELAY_FRAMES`, 0 by default. A joiner takes the record's.
     input_delay: u8,
+    /// `--range <cells>` (regions, for tests): how far things are there in a preset world this machine opens; 0 for all of
+    /// it, and without it as in any new domain. A home has it in its settings. Whoever joins such a world needs `PE_REGIONS=1`.
+    range: Option<u32>,
     /// `--preset home|ball-pit|plane|tower|gym|mercaz`, for headless runs and the gym only ([`preset_refusal`]): the world an
     /// `--open` session starts (genesis.rs `HOME`, `PRESET`, `PLANE`, `TOWER`, `GYM`). When not given: My Domain in VR or in
     /// a window (C1, @coordinator-opus), the ball pit with 500
@@ -316,6 +322,7 @@ fn options() -> Options {
         drawn_time: None,
         display_delay: Duration::ZERO,
         input_delay: 0,
+        range: None,
         preset: None,
         safe_mode: false,
         inject_fault_at: None,
@@ -381,6 +388,7 @@ fn options() -> Options {
                     _ => usage(),
                 })
             }
+            "--range" => o.range = Some(args.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage())),
             "--safe-mode" => o.safe_mode = true,
             "--arm-fault" => o.arm_fault = true,
             "--arm-kick" => o.arm_kick = true,
@@ -423,6 +431,17 @@ fn meshes() -> &'static pe_app::look::MeshStore {
     MESHES.get_or_init(Default::default)
 }
 
+/// Players' shaders, one per process as its renderer is: from the blobs of the world being drawn, by the program beside this
+/// one, with notes beside the settings.
+fn player_shaders() -> &'static pe_app::player_shaders::PlayerShaders {
+    use pe_app::player_shaders::{PlayerShaders, Programs, Whose};
+    static SHADERS: OnceLock<PlayerShaders> = OnceLock::new();
+    SHADERS.get_or_init(|| {
+        let notes = pe_app::settings::default_settings_path().ok().map(|p| p.with_file_name("shaders.txt"));
+        PlayerShaders::new(meshes().clone(), Programs::here(), notes, Whose::from_env(), settings().clone())
+    })
+}
+
 /// A presenter drawing by `drawn_time`, showing the simulation's status line (a join's catch-up), in the home's
 /// misty light, entering each world from the white void, drawing mesh shapes from the world's blobs and players as
 /// the fox.
@@ -446,6 +465,7 @@ fn presenter(
     // Where this machine's local scripts place objects in the picture.
     p.set_placements(pe_app::local_scripts::placements);
     p.set_face_source(Arc::new(pe_app::picture::Faces::new(meshes().clone(), hidden())));
+    p.set_custom_source(Arc::new(player_shaders().clone()));
     // Every player as the fox (render.md 8.5); in a headset you see your own, headless.
     p.set_avatars(true);
     // PE_HAND_SPHERES=1 keeps the hand spheres on the foxes' hands (a debug view).
@@ -800,6 +820,11 @@ fn load_settings() -> pe_app::settings::Settings {
 }
 
 fn main() {
+    // Not a game at all: the trial of a player's shader, which the game starts (pe_app::shader_trial).
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some(pe_app::shader_trial::FLAG) {
+        std::process::exit(pe_app::shader_trial::serve(args.next().as_deref()));
+    }
     let mut options = options();
     if options.safe_mode
         && (options.alone || options.preset.is_some() || matches!(options.shared, Some(Shared::Join(_))))
@@ -904,6 +929,21 @@ fn main() {
             }
             pe_app::world::arm_cost_probe(probe);
         }
+    }
+    // (Regions) `PE_REGIONS=1`: this game states its parts of a domain with a range (pe_app::genesis::set_states_parts). With `--range` it's on
+    // by itself. `PE_REGIONS=2`: members then also send each other only what concerns the other, and whoever comes back does so by place
+    // (set_parts_only). Everybody in a domain needs the same, or is refused as another build.
+    let regions = std::env::var("PE_REGIONS").ok();
+    match regions.as_deref().map(str::trim) {
+        Some("2") => {
+            pe_app::genesis::set_parts_only();
+            pe_app::out!("regions: parts are stated, and actions go only to whom they concern (PE_REGIONS=2)");
+        }
+        at if at == Some("1") || options.range.is_some_and(|n| n > 0) => {
+            pe_app::genesis::set_states_parts(true);
+            pe_app::out!("regions: parts of a domain with a range are stated (PE_REGIONS=1 or --range)");
+        }
+        _ => {}
     }
     // `PE_PHYSICS_WORKERS=<n>`: physics worker threads for every replica (pe_app::genesis::set_physics_workers; the
     // re-solve ladder's E2 trial), set before any replica is made. 1 by default; it changes no result.
@@ -1010,6 +1050,7 @@ fn main() {
         agents: options.mcp_pipe || options.mcp_http,
         access: agents.clone(),
         sound,
+        shaders: pe_app::player_shaders::Whose::from_env() != pe_app::player_shaders::Whose::Nobodys,
         settings: settings().clone(),
     });
     // The local player's hands (app.md 3, step 2): VR's ring while an XR session runs, the desktop hand otherwise.
@@ -1132,6 +1173,7 @@ fn main() {
         safe: options.safe_mode,
         display_delay: options.display_delay,
         input_delay: options.input_delay,
+        range: options.range,
         check_replay: options.check_replay,
         mcp,
         agents: agents.clone(),
@@ -1143,6 +1185,7 @@ fn main() {
     let dash_poses = pe_app::dash_pose::DashPoses::default();
     // A standing desync's notice and choice (pe_app::desync_choice), read by the dash's People page.
     let desync_choice = pe_app::desync_choice::DesyncChoice::default();
+    let joining = pe_app::joining::Question::default();
     let kept = session::Kept {
         host: host.clone(),
         slot: slot.clone(),
@@ -1157,9 +1200,11 @@ fn main() {
         link_notes: link_notes.clone(),
         dash_poses: dash_poses.clone(),
         desync_choice: desync_choice.clone(),
+        joining: joining.clone(),
         voice: voice_attach,
         invite: Default::default(),
         meshes: meshes().clone(),
+        shaders: Some(player_shaders().clone()),
         away_notes: Default::default(),
         present: true,
         presence: Default::default(),
@@ -1233,6 +1278,7 @@ fn main() {
         link_notes: link_notes.clone(),
         dash_poses: dash_poses.clone(),
         desync_choice: desync_choice.clone(),
+        joining: joining.clone(),
         data_dir: data_dir.clone(),
         me: pe_seams::MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public()),
         launch: launch.clone(),
@@ -1249,6 +1295,7 @@ fn main() {
         #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
         drop(audio_trial);
         close_captures(&quit_captures);
+        player_shaders().close();
         // (Q6) Browses end, and their endpoint with them, before the sessions stop.
         if let Some(b) = pe_app::browsing::installed() {
             b.stop();
@@ -1668,7 +1715,7 @@ fn watch_shaders(status: &Arc<StatusLine>) {
 fn usage() -> ! {
     fail(
         "usage: pe-app [--vr | --window | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
-         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--safe-mode] [--mcp-pipe] \
+         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--range <cells>] [--safe-mode] [--mcp-pipe] \
          [--mcp-http] [--arm-fault | --inject-fault-at <frame>] [--slow-frame <ms>] [--check-replay] [--hands <routine|file>] [--log <file>] \
          [--agent-name <name>] [--agent <command> <args>...]",
     )
