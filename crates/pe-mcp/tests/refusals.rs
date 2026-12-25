@@ -26,6 +26,8 @@ fn refusal_codes() -> Vec<RefusalCode> {
         C::NotReady,
         C::Compile,
         C::Dropped,
+        C::NotHere,
+        C::OutOfRange,
     ];
     for c in &all {
         match c {
@@ -42,7 +44,9 @@ fn refusal_codes() -> Vec<RefusalCode> {
             | C::RateLimited
             | C::NotReady
             | C::Compile
-            | C::Dropped => {}
+            | C::Dropped
+            | C::NotHere
+            | C::OutOfRange => {}
         }
     }
     all
@@ -99,6 +103,7 @@ fn outcome(status: Status, refusal: Option<Refusal>) -> Outcome {
         changed: vec![],
         count: 0,
         refusal,
+        partial: None,
         diff: None,
         resent_as: None,
         held: None,
@@ -106,6 +111,7 @@ fn outcome(status: Status, refusal: Option<Refusal>) -> Outcome {
         activation: None,
         scripts: Default::default(),
         corrected: false,
+        left: None,
     }
 }
 
