@@ -398,9 +398,18 @@ impl WorldServer {
         name = "session_info",
         description = "Who is in this session, who you are, what you may do, and how current the world is."
     )]
-    async fn session_info(&self, ctx: RequestContext<RoleServer>) -> Result<Json<s6::SessionInfo>, CallToolResult> {
+    async fn session_info(
+        &self,
+        Parameters(ask): Parameters<s6::SessionAsk>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<s6::SessionInfo>, CallToolResult> {
         let c = self.require(&ctx, "session_info")?.caller();
-        self.run(move |a| Ok(a.session(&c))).await.map(Json)
+        let session = move |a: &dyn WorldApi| {
+            let mut s = a.session(&c);
+            s.parts = if ask.cells { a.parts(&c) } else { None };
+            Ok(s)
+        };
+        self.run(session).await.map(Json)
     }
 
     #[tool(
