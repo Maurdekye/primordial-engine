@@ -1,0 +1,221 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e7cffedf6bdb6f9ede3b0d2b98461055e2c7dcad",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "who_needs::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e7cffedf6bdb6f9ede3b0d2b98461055e2c7dcad",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e7cffedf6bdb6f9ede3b0d2b98461055e2c7dcad",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::a_door_with_something_small_at_somebody_else_s_feet_ends_up_the_same_for_both",
+    "sim::tests::a_door_between_two_who_stand_together_is_no_guess",
+    "sim::tests::a_door_opens_the_same_for_both_for_what_comes_fast_from_outside"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e7cffedf6bdb6f9ede3b0d2b98461055e2c7dcad",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--ignored",
+    "--test-threads=1",
+    "sim::tests::what_a_door_beside_many_small_things_sends"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "088c4486e01931052a7f570264ec955eaf1a2500",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "who_needs::"
+   ],
+   "fails": [
+    "who_needs::tests::what_a_script_looks_at_is_compared_by_those_who_both_work_it_out"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d39c72c2a74063e5972e9053fde48d6bb7b71274",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "looking::"
+   ],
+   "fails": [
+    "replica::looking::tests::what_a_script_looks_at_comes_along_with_nothing_else"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "751246d346d2aa36832a8a875d49e6da1af696de",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "looking::"
+   ],
+   "fails": [
+    "replica::looking::tests::whoever_has_what_it_looks_at_has_the_script_too"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6b6adede0fbc9d93a98fefc325ff0f1d518cbd79",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "looking::"
+   ],
+   "fails": [
+    "replica::looking::tests::what_a_script_looks_at_is_found_wherever_it_is_now"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "36c4ff7a7e39969e61ab45935391e2b24e23b710",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "looking::"
+   ],
+   "fails": [
+    "replica::looking::tests::what_a_script_looks_at_is_found_wherever_it_is_now"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "450e56b830c8f83ba67b75e677f7898c5d159cfd",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::a_door_with_something_small_at_somebody_else_s_feet_ends_up_the_same_for_both"
+   ],
+   "fails": [
+    "sim::tests::a_door_with_something_small_at_somebody_else_s_feet_ends_up_the_same_for_both"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2d391cde497293ba6b79b6337bce736750bcd4dc",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_script_far_away",
+    "--nocapture"
+   ],
+   "patch": "t8.patch"
+  }
+ ]
+}
