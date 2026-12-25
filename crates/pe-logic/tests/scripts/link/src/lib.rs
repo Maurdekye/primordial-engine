@@ -122,7 +122,7 @@ pe_sdk::link! {
 #[allow(non_snake_case)]
 pub mod snoops {
     use super::*;
-    use pe_sdk::guest::{Batch, BatchArea, System};
+    use pe_sdk::__pe_own::{Batch, BatchArea, System};
     use pe_sdk::layout::{Access, Context, status};
     use pe_sdk::manifest::{Fields, Grain, SystemInfo};
 
@@ -163,7 +163,7 @@ pe_sdk::component! { pub struct Empty {} }
 #[allow(non_snake_case)]
 pub mod sneaks {
     use super::*;
-    use pe_sdk::guest::{Batch, BatchArea, System, run as enter};
+    use pe_sdk::__pe_own::{Batch, BatchArea, System, run as enter};
     use pe_sdk::layout::{Access, Context, status};
     use pe_sdk::manifest::{Fields, Grain, SystemInfo};
 

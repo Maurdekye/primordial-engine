@@ -1,0 +1,92 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a1913cabb1827caceda7bd368eb1e6f1cdde0c39",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "two_go_on_while_a_third"
+   ],
+   "fails": [
+    "two_go_on_while_a_third_s_return_never_gets_in_and_it_ends_all_the_same"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6374e6cffa18f744a7673c1c7e04c0ef1c32a187",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "two_go_on_while_a_third"
+   ],
+   "fails": [
+    "two_go_on_while_a_third_s_return_never_gets_in_and_it_ends_all_the_same"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b68e610f49c34ab902698bafb26a3ea11726c199",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "two_go_on_while_a_third"
+   ],
+   "fails": [
+    "two_go_on_while_a_third_s_return_never_gets_in_and_it_ends_all_the_same"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "36dff3fe46375b215fa3ea1beaa505ecaf4c5a65",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "two_go_on_while_a_third"
+   ],
+   "fails": [
+    "two_go_on_while_a_third_s_return_never_gets_in_and_it_ends_all_the_same"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
