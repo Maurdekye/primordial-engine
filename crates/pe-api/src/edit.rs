@@ -26,6 +26,7 @@ use pe_world::{BlobRef, WorldSnapshot};
 
 use crate::links;
 use crate::names::Names;
+use crate::ports::LinkOn;
 use crate::resolve::{Obj, ROp, Resolved, Script, asset_text};
 use crate::world::{WorldView, parse_version};
 
@@ -419,6 +420,32 @@ fn set_field(
         let value = c.iter().flat_map(|x| x.to_le_bytes()).collect();
         return Ok(vec![Op::SetField { id, component: desc.id(), instance: 0, field: index as u16, value }]);
     }
+    // A shader, by its id or by the $name of the one this change commits, whose id nobody knows yet.
+    if f.link == Some(LinkType::Shader) {
+        let forms =
+            || bad(format!("{key} takes a shader's id (a:...), the $name of one this change commits, or null."));
+        let (component, field) = (desc.id(), index as u16);
+        let asset = match v {
+            Json::Null => [0; 32],
+            Json::String(name) if name.starts_with('$') => {
+                let of = |k: &u32| {
+                    let it = |o: &ROp| matches!(o, ROp::Shader { script: Script::New(n), .. } if n == k);
+                    on.change.ops.iter().any(it).then_some(AssetTarget::New(*k))
+                };
+                let Some(to) = on.change.script_refs.get(name).and_then(of) else {
+                    let mut e = bad(format!("{key}: it names {name}, a shader this change doesn't commit."));
+                    if let Unmapped::Refused(r) = &mut e {
+                        r.code = RefusalCode::InChange;
+                    }
+                    return Err(e);
+                };
+                return Ok(vec![Op::SetAsset { id, component, instance: 0, field, to }]);
+            }
+            Json::String(a) => crate::resolve::parse_asset(a).ok_or_else(forms)?,
+            _ => return Err(forms()),
+        };
+        return Ok(vec![Op::SetField { id, component, instance: 0, field, value: asset.to_vec() }]);
+    }
     let items: Vec<&Json> = match (f.count, v) {
         (1, v) => vec![v],
         (n, Json::Array(a)) if a.len() == n as usize => a.iter().collect(),
@@ -777,7 +804,7 @@ fn whole_row(
         ids::COLLIDER if given("density") && !given("own_density") => {
             bytemuck::bytes_of(&Collider { own_density: 1, ..Collider::default() }).to_vec()
         }
-        c => pe_world::components::default_row(c, given).unwrap_or_else(|| vec![0u8; desc.size()]),
+        c => pe_world::components::default_row(c, given).unwrap_or_else(|| desc.new_row()),
     };
     let bytes = put(start);
     Ok((Row { component: desc.id(), instance: 0, bytes }, links))
@@ -1013,7 +1040,7 @@ pub fn to_world(
     snap: &Arc<WorldSnapshot>,
     me: Option<ObjectId>,
 ) -> Result<WorldEdit, Unmapped> {
-    to_world_built(r, actor, snap, me, None)
+    to_world_built(r, actor, snap, (me, None), FromSource::default())
 }
 
 fn refused_at(op: u32, code: RefusalCode, message: String) -> Unmapped {
@@ -1054,6 +1081,10 @@ fn tag_of(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim::Com
             None => refused_at(op, RefusalCode::NotFound, format!("There's no script {}.", asset_text(a))),
         });
     };
+    if is_shader(snap, a) {
+        let why = "This is a shader. An object uses it through its Material, not by having it attached.";
+        return Err(refused_at(op, RefusalCode::Invalid, why.into()));
+    }
     let tag = pe_world::script::script_component_id(&v, pe_world::script::TAG_NAME, vec![])
         .filter(|c| components.contains(c))
         .ok_or_else(|| {
@@ -1062,9 +1093,23 @@ fn tag_of(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim::Com
     Ok((tag, *a))
 }
 
+/// Said where nothing can read a shader.
+pub const NO_SHADERS: &str = "This machine can't read shaders, so it can't commit one.";
+
 /// Whether the world holds `a`'s data for some version: a running one, or an idle entry's.
 fn has_data(snap: &WorldSnapshot, a: &pe_world::script::AssetId) -> bool {
     snap.modules().contains_key(a) || snap.idle_scripts().contains_key(a)
+}
+
+/// Whether `a` is a player's shader (world-model.md 7.9c).
+fn is_shader(snap: &WorldSnapshot, a: &pe_world::script::AssetId) -> bool {
+    snap.idle_scripts().get(a).is_some_and(|i| i.kind == pe_world::script::Kind::Shader)
+}
+
+/// The name the next version of shader `a` has unless its author gives another: its component's.
+pub fn shader_name(snap: &WorldSnapshot, a: &pe_world::script::AssetId) -> Option<String> {
+    let i = snap.idle_scripts().get(a)?;
+    Some(snap.component_desc(*i.components.first()?)?.name().to_string())
 }
 
 /// The refusals of a change's script ops that need no build, run before `apply` builds (a build can take up to the
@@ -1076,14 +1121,25 @@ pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot, by: pe_core::MemberK
     for (i, op) in r.ops.iter().enumerate() {
         let at = r.op_of.get(i).copied().unwrap_or(i as u32);
         match op {
-            ROp::Code { .. } if snap.scripts_held().is_some() => {
+            ROp::Code { .. } | ROp::Shader { .. } if snap.scripts_held().is_some() => {
                 let admin = snap.perms(by).is_some_and(|p| p & pe_world::perm::ADMIN != 0);
                 return Err(Unmapped::Refused(Box::new(crate::outcome::scripts_held(Some(at), Some(admin)))));
             }
             ROp::Code { script: Script::Existing(a), .. } if !snap.knows_script(a) => {
                 return Err(refused_at(at, RefusalCode::NotFound, format!("There's no script {}.", asset_text(a))));
             }
-            ROp::Code { script, .. } => {
+            ROp::Shader { script: Script::Existing(a), .. } if !snap.knows_script(a) => {
+                return Err(refused_at(at, RefusalCode::NotFound, format!("There's no shader {}.", asset_text(a))));
+            }
+            ROp::Shader { script: Script::Existing(a), .. } if has_data(snap, a) && !is_shader(snap, a) => {
+                let why = "This is a script, not a shader: commit it with `code`.";
+                return Err(refused_at(at, RefusalCode::Invalid, why.into()));
+            }
+            ROp::Code { script: Script::Existing(a), .. } if is_shader(snap, a) => {
+                let why = "This is a shader, not a script: commit it with `shader`.";
+                return Err(refused_at(at, RefusalCode::Invalid, why.into()));
+            }
+            ROp::Code { script, .. } | ROp::Shader { script, .. } => {
                 let known = match script {
                     Script::Existing(a) => Some(a),
                     Script::New(_) => None,
@@ -1092,7 +1148,7 @@ pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot, by: pe_core::MemberK
                     let limit = pe_world::script::MAX_SCRIPTS as u32;
                     return Err(Unmapped::Refused(Box::new(crate::outcome::too_many_scripts(Some(at), limit))));
                 }
-                if known.is_none_or(|a| !has_data(snap, a)) {
+                if matches!(op, ROp::Code { .. }) && known.is_none_or(|a| !has_data(snap, a)) {
                     first = Some(*script);
                 }
             }
@@ -1106,23 +1162,72 @@ pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot, by: pe_core::MemberK
     Ok(())
 }
 
-/// [`to_world`], with the author's build of the change's `code` op (api.md 7: compiled once, at submission).
+/// The children of the objects that are there, as this change has moved them so far: where an `index` counts, and where the
+/// place between two of them is taken ([`pe_sim::SimStore::place_at`]). What the change makes stands at the end.
+struct Order(pe_sim::SimStore);
+
+/// Siblings that have to make room, with their new places.
+type Moved = Vec<(pe_core::ObjectId, pe_sim::Place)>;
+
+impl Order {
+    /// Where `child` goes to stand at `index` under `parent` (`None`: at the end), and who has to move for it. `None` for a
+    /// parent that isn't there yet.
+    fn place(&self, child: &Obj, parent: Target, index: usize) -> Option<(Option<pe_sim::Place>, Moved)> {
+        let parent = match parent {
+            Target::Existing(p) => p,
+            Target::Root => return Some((None, Vec::new())),
+            Target::New(_) => return None,
+        };
+        let child = match child {
+            Obj::Existing(o) => (*o).into(),
+            Obj::New(_) => pe_core::ObjectId::NONE,
+        };
+        if index >= self.0.children(parent).filter(|&c| c != child).count() {
+            return Some((None, Vec::new()));
+        }
+        let (place, moved) = self.0.place_at(parent, child, index);
+        Some((Some(place), moved))
+    }
+
+    fn moved(&mut self, id: Target, parent: Target, place: Option<pe_sim::Place>) {
+        if let Target::Existing(id) = id {
+            let to = if let Target::Existing(p) = parent { Some(p) } else { None };
+            // One the world refuses, such as a circle, is refused with the edit.
+            let _ = self.0.set_parent(id, to, place);
+        }
+    }
+}
+
+/// What this machine made of a change's source before there is an entry: the build of its `code` op, or the block of its
+/// `shader` op.
+#[derive(Clone, Copy, Default)]
+pub struct FromSource<'a> {
+    pub built: Option<&'a crate::builds::Built>,
+    pub block: Option<&'a [u8]>,
+}
+
+/// [`to_world`], with what was made of the change's source (api.md 7: compiled once, at submission).
 pub fn to_world_built(
     r: &Resolved,
     actor: Actor,
     snap: &Arc<WorldSnapshot>,
-    me: Option<ObjectId>,
-    built: Option<&crate::builds::Built>,
+    (me, who): (Option<ObjectId>, Option<MemberId>),
+    made: FromSource,
 ) -> Result<WorldEdit, Unmapped> {
+    let FromSource { built, block } = made;
     let refused = |op: u32, code: RefusalCode, message: String| {
         let mut f = refusal(code, message);
         f.op = Some(op);
         Unmapped::Refused(f)
     };
-    let view = WorldView::new(snap.clone(), me);
+    let view = match who {
+        Some(who) => WorldView::of(snap.clone(), me, who),
+        None => WorldView::new(snap.clone(), me),
+    };
     // Each new object's frame, for a position set in the same change: its create's parent (or that parent's own
     // frame). A copy's inner objects, or a parent created in this change, have no known frame yet.
     let mut new_place: std::collections::HashMap<u32, Place> = Default::default();
+    let mut order = Order(snap.store().clone());
     let has_transform = |o: pe_core::ObjectId| snap.components_on(o).contains(&pe_sim::ComponentId::TRANSFORM);
     let place_for = |t: Target, new_place: &std::collections::HashMap<u32, Place>| match t {
         Target::Existing(o) => Some(Place { frame: frame_of(snap, o), parent: snap.parent(o) }),
@@ -1142,6 +1247,7 @@ pub fn to_world_built(
         preconditions
             .push(Precondition::ObjectVersion { id: (*id).into(), is: version(v).map_err(Unmapped::Refused)? });
     }
+    preconditions.extend(r.deletes.iter().map(|(id, is)| Precondition::Children { id: (*id).into(), is: *is }));
     let mut ops = Vec::with_capacity(r.ops.len());
     // The script this change commits, with its version's tag, when what the change attaches later carries that one: a
     // local version is current at once (logic.md 7.5), and a first version's components take tags while it waits (6.2c).
@@ -1208,10 +1314,22 @@ pub fn to_world_built(
                     ops.extend(crate::notes::keep_density(snap, (*o).into(), target(*parent)));
                 }
                 let (id, parent) = (target(*t), target(*parent));
-                ops.push(Op::Reparent { id, parent, index: *index, keep_world: *keep_world });
+                let (place, moved) = match index {
+                    Some(k) => order.place(t, parent, *k as usize).ok_or_else(|| {
+                        let m = "An `index` counts the children the parent already has. This parent is new in this change, so leave `index` out: its children stand in the order the change puts them there.";
+                        refused(prev, RefusalCode::InChange, m.into())
+                    })?,
+                    None => (None, Vec::new()),
+                };
+                ops.push(Op::Reparent { id, parent, index: place, keep_world: *keep_world });
+                order.moved(id, parent, place);
+                for (c, p) in moved {
+                    ops.push(Op::Reparent { id: Target::Existing(c), parent, index: Some(p), keep_world: false });
+                    order.moved(Target::Existing(c), parent, Some(p));
+                }
                 continue;
             }
-            ROp::Copy { source, new, parent, size } => {
+            ROp::Copy { source, new, parent, size, of } => {
                 if let Some(p) = place_under(target(*parent)) {
                     new_place.insert(*new, p);
                 }
@@ -1222,8 +1340,16 @@ pub fn to_world_built(
                 let said = if body { Said::Given } else { Said::Kept };
                 let name = format!("copy ${new}");
                 made.push(MadeObj { new: *new, parent: target(*parent), name, op: prev, shape: None, said });
-                Op::Copy { source: target(*source), new: *new, parent: target(*parent), index: None, size: *size }
+                Op::Copy { source: target(*source), new: *new, parent: target(*parent), index: None, size: *size, of: *of }
             }
+            ROp::Link { target: t, link: LinkOn { component, field, element }, to } => Op::SetLink {
+                id: target(*t),
+                component: *component,
+                instance: 0,
+                field: *field,
+                element: *element,
+                to: target(*to),
+            },
             ROp::Set { target: t, fields } => {
                 // One SetField per field, in field-name order (the map's), all on the same object; a position is
                 // converted to the object's frame first.
@@ -1353,7 +1479,9 @@ pub fn to_world_built(
                         let (name, op) = (name.clone(), prev);
                         made.push(MadeObj { new: *new, parent: target(*parent), name, op, shape: None, said });
                         let source = Target::Existing((*tpl).into());
-                        ops.push(Op::Copy { source, new: *new, parent: target(*parent), index: None, size: *size });
+                        // A template is no group, so what it counts for is what is in it.
+                        let of = pe_world::edit::copied_mark(&snap.copied_with((*tpl).into(), *size as usize + 1));
+                        ops.push(Op::Copy { source, new: *new, parent: target(*parent), index: None, size: *size, of });
                         ops.push(Op::SetRow { id: me, row: name_row });
                         components.iter().collect()
                     }
@@ -1646,7 +1774,7 @@ pub fn to_world_built(
                         for (k, b) in &before {
                             // A field with a link to an object this change makes shows as it was given.
                             let given = links.iter().any(|l| match l {
-                                Op::SetLink { field, .. } => {
+                                Op::SetLink { field, .. } | Op::SetAsset { field, .. } => {
                                     snap.component_desc(c).is_some_and(|d| d.fields()[usize::from(*field)].name == *k)
                                 }
                                 _ => false,
@@ -1746,6 +1874,23 @@ pub fn to_world_built(
                 }
                 ops.push(if b.local { commit.as_local() } else { commit });
                 continue;
+            }
+            ROp::Shader { script, if_version, .. } => {
+                let Some(block) = block else {
+                    return Err(Unmapped::Failed(ApiError::new(ErrorCode::Unavailable, NO_SHADERS)));
+                };
+                let (target, base) = match script {
+                    Script::New(k) => (AssetTarget::New(*k), None),
+                    // The caller's base, else the current version, as for a script.
+                    Script::Existing(a) => {
+                        let base = match if_version {
+                            Some(v) => Some(version(v).map_err(Unmapped::Refused)?),
+                            None => snap.idle_scripts().get(a).map(|i| i.version),
+                        };
+                        (AssetTarget::Existing(*a), base)
+                    }
+                };
+                Op::commit_shader(target, base, block.to_vec().into())
             }
             ROp::RemoveScript { script, if_version } => {
                 if !snap.has_script(script) {
@@ -2071,22 +2216,24 @@ mod tests {
         let w = to_world(&r, Actor::Person, &s, None).map_err(|e| format!("{e:?}")).unwrap().tx;
         assert_eq!(w.label.as_deref(), Some("edit things"));
         let e = |n: u128| Target::Existing(id(n));
+        let of = pe_world::edit::copied_mark(&s.copied_with(id(10), 4));
         assert_eq!(
             w.ops,
             [
-                Op::Copy { source: e(10), new: 0, parent: e(40), index: None, size: 3 },
+                Op::Copy { source: e(10), new: 0, parent: e(40), index: None, size: 3, of },
                 Op::Reparent { id: e(40), parent: e(20), index: None, keep_world: true },
                 Op::Delete { id: e(30) },
             ]
         );
         // The Table (duplicated), the Shelf (reparented) and the Ball (deleted), each at its base version, exactly
-        // as pe-world has it; a parent gets none.
+        // as pe-world has it; a parent gets none. And the Ball with nothing put under it since.
         assert_eq!(
             w.preconditions,
             [
                 Precondition::ObjectVersion { id: id(10), is: ver(10, 0) },
                 Precondition::ObjectVersion { id: id(40), is: ver(40, 0) },
                 Precondition::ObjectVersion { id: id(30), is: ver(30, 0) },
+                Precondition::Children { id: id(30), is: 0 },
             ]
         );
         let _ = version_text(&ver(1, 0));
@@ -2198,10 +2345,10 @@ mod tests {
             json!([{"op": "create", "parent": "/Floor", "name": "Red box", "template": "box", "components": {"Body": {"friction": 0.9}}}]),
         );
         let e = to_world(&r, Actor::Person, &s2, None).map_err(|e| format!("{e:?}")).unwrap();
-        let src = Target::Existing(id(2));
+        let (src, of) = (Target::Existing(id(2)), pe_world::edit::copied_mark(&[id(2)]));
         assert_eq!(
             e.tx.ops[0],
-            Op::Copy { source: src, new: 0, parent: Target::Existing(id(3)), index: None, size: 1 }
+            Op::Copy { source: src, new: 0, parent: Target::Existing(id(3)), index: None, size: 1, of }
         );
         let name_id = s2.component("Name").unwrap().id();
         assert!(matches!(&e.tx.ops[1], Op::SetRow { id: Target::New(0), row } if row.component == name_id));
@@ -3093,6 +3240,30 @@ mod tests {
             assert_eq!(f.message, format!("Renderer.material names {who}, which has no Material."));
             assert_eq!((f.op, f.field.as_deref()), (Some(last), Some("Renderer.material")));
         }
+    }
+
+    /// How far things are there can be set in a domain that never had a range, once the game has such domains; before that nobody
+    /// could join it, and there is no such component.
+    #[test]
+    fn a_range_is_set_where_there_was_none() {
+        use pe_world::components::{Access, SimRange};
+        let ops = || json!([{"op": "add", "id": "/Shelf", "component": "SimRange", "fields": {"cells": 2}}]);
+        let settings = |w: &mut World| w.set_access(id(40), Access::default()).unwrap();
+        let (s, v) = world_with(settings);
+        let f = refused_by(&s, &v, ops());
+        assert!(f.message.contains("no component"), "{}", f.message);
+        crate::names::HERE.set(true);
+        let (s, v) = world_with(settings);
+        let e = to_world(&resolved(&v, ops()), Actor::Person, &s, None).unwrap();
+        let Op::SetRow { row, .. } = &e.tx.ops[0] else { panic!("{:?}", e.tx.ops[0]) };
+        assert_eq!(
+            (row.component, &row.bytes[..]),
+            (ids::SIM_RANGE, bytemuck::bytes_of(&SimRange { cells: 2, largest: 0 }))
+        );
+        // Where the domain has no settings there is nothing to set.
+        let (s, v) = world_with(|_| {});
+        assert!(refused_by(&s, &v, ops()).message.contains("no component"));
+        crate::names::HERE.set(false);
     }
 
     /// What probably isn't meant is said and never refused.
