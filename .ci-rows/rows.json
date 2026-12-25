@@ -1,0 +1,110 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a3b40e77df85dc96e063be120cef6bcbbf3b1b9e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "912e3223b6219ae36de5353f9f678bd639146cb2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "whoever_is_gone_before_they_were_anywhere_has_an_end_at_once"
+   ],
+   "fails": [
+    "whoever_is_gone_before_they_were_anywhere_has_an_end_at_once"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c309a4c9877341494ba987a48036ee287a2dbcc1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_was_never_anywhere_ends_as_they_leave",
+    "whoever_is_gone_before_they_stated_anything_holds_nobody_up"
+   ],
+   "fails": [
+    "whoever_was_never_anywhere_ends_as_they_leave",
+    "whoever_is_gone_before_they_stated_anything_holds_nobody_up"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0c1a6d4329b67d67c4f196ace0f04d2597ab721e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "whoever_is_gone_before_they_were_anywhere_has_an_end_at_once"
+   ],
+   "fails": [
+    "whoever_is_gone_before_they_were_anywhere_has_an_end_at_once"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "86bb929949d88a91856ce2f2e8d71dad184c1d68",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "leave_loading_",
+    "--nocapture",
+    "--test-threads=4"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
