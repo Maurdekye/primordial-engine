@@ -1,0 +1,43 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f71d9a1cae2468d6d69cf69ab0c01ccc6eb16ef4",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "walking",
+    "--",
+    "somebody_starts_with_the_whole_domain",
+    "nobody_starts_with_a_state_that_an_action_may_still_change",
+    "whoever_waits_for_a_world_does_not_keep_it_from_themselves"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f71d9a1cae2468d6d69cf69ab0c01ccc6eb16ef4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_player_joins_with_the_whole_domain"
+   ],
+   "patch": null
+  }
+ ]
+}
