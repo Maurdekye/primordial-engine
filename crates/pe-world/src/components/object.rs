@@ -431,7 +431,8 @@ pub mod blend {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct Material {
-    /// The shader's asset id; zero is the built-in one, whose inputs are [`Standard`]. Nothing else is accepted yet.
+    /// The shader's asset id (7.9c), whose inputs are its component on the same object; zero is the built-in one, whose
+    /// inputs are [`Standard`]. An id the world has no shader for draws as the built-in one, like a link to nothing.
     pub shader: [u8; 32],
     /// [`blend`].
     pub blend: u32,
@@ -441,12 +442,8 @@ pub struct Material {
 }
 
 impl Material {
-    /// The field index of the first field an edit may not write, if any: 0 a shader other than the built-in one, 1 an
-    /// unknown blend.
+    /// The field index of the first field an edit may not write, if any: 1 an unknown blend.
     pub fn invalid_field(&self) -> Option<u32> {
-        if self.shader != [0; 32] {
-            return Some(0);
-        }
         (self.blend > blend::BLENDED).then_some(1)
     }
 }
@@ -455,12 +452,13 @@ impl Component for Material {
     const ID: ComponentId = ids::MATERIAL;
     const NAME: &'static str = "Material";
     fn fields() -> Vec<FieldDesc> {
-        fields![Material;
+        let f = fields![Material;
             "shader": shader, Hash, 1;
             "blend": blend, U32, 1;
             "both_sides": both_sides, Bool, 1;
             "_pad": _pad, U8, 3;
-        ]
+        ];
+        takes(f, &[("shader", LinkType::Shader)])
     }
 }
 
@@ -642,7 +640,7 @@ mod tests {
             [0, 2, 3].map(|blend| Material { blend, ..Material::default() }.invalid_field()),
             [None, None, Some(1)]
         );
-        assert_eq!(Material { shader: [1; 32], ..Material::default() }.invalid_field(), Some(0));
+        assert_eq!(Material { shader: [1; 32], ..Material::default() }.invalid_field(), None);
         assert_eq!(Standard { flags: 7, ..Standard::default() }.invalid_field(), None);
         assert_eq!(Standard { flags: 8, ..Standard::default() }.invalid_field(), Some(Standard::FLAGS));
     }
