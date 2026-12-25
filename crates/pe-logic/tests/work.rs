@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use pe_core::coords::CellKey;
 use pe_core::{Frame, Hash, LineId, ObjectId};
 use pe_logic::run::{self, Loaded, Logic, RunSettings, SMALL_SHARE, StageCtx, StageReport};
 use pe_logic::runtime::{self, Fault, Script, Settings};
@@ -60,8 +61,10 @@ const DEEP: usize = 8;
 const WATCH: usize = 9;
 const CRIER: usize = 10;
 const STAMP: usize = 11;
+const MURMUR: usize = 12;
+const PLACE: usize = 13;
 /// Where the marks of its one link are.
-const MARKS: usize = 12;
+const MARKS: usize = 14;
 
 /// A world with the script bound as scripts 0, 1 ..., each with the frame its version activated.
 #[derive(Clone)]
@@ -73,6 +76,10 @@ struct World {
     faulted: BTreeSet<Hash>,
     /// Those that a guest committed.
     guests: BTreeSet<usize>,
+    /// Which cell each object lies in, if the limits go by cell.
+    cells: Option<Cells>,
+    /// Whether what the runs did is noted, for whoever can't do them.
+    notes: bool,
     next: u128,
 }
 
@@ -92,7 +99,16 @@ impl World {
         }
         let store = SimStore::new(Arc::new(registry), 0x5eed);
         let scripts = activated.iter().map(|&f| Frame(f)).collect();
-        World { store, scripts, settings, faulted: BTreeSet::new(), guests: BTreeSet::new(), next: 1 }
+        World {
+            store,
+            scripts,
+            settings,
+            faulted: BTreeSet::new(),
+            guests: BTreeSet::new(),
+            cells: None,
+            notes: false,
+            next: 1,
+        }
     }
 
     /// A budget of `per_step`, of which one call may have three quarters.
@@ -149,8 +165,19 @@ impl World {
     fn frame(&mut self, logic: &mut Logic, f: u64) -> [StageReport; 2] {
         self.store.set_frame(Frame(f));
         [Stage::PrePhysics, Stage::PostPhysics].map(|stage| {
-            let r = logic.run_stage(&mut self.store, &mut StageCtx::new(LineId::origin(), 60, stage, &self.faulted));
+            let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &self.faulted);
+            ctx.cells = self.cells.clone().map(|cells| -> pe_logic::run::CellOf {
+                Arc::new(move |o| cells.get(&o).map(|&c| CellKey { level: 5, c: [c, 0, 0] }))
+            });
+            ctx.note_runs = self.notes;
+            let r = logic.run_stage(&mut self.store, &mut ctx);
             self.faulted.extend(r.faults.iter().map(|f| f.script));
+            // What was made lies where its maker does.
+            if let Some(cells) = &mut self.cells {
+                let made = r.created.iter().filter_map(|(new, by)| Some((*new, *cells.get(by)?)));
+                let made: Vec<_> = made.collect();
+                cells.extend(made);
+            }
             r
         })
     }
@@ -313,25 +340,52 @@ fn a_failure_takes_nothing_from_the_others() {
     });
 }
 
-/// A script with many objects fails on the last, and looking for it takes more than failures may: that script stops
-/// everywhere, though it is the older one, and the other runs on in the same step. If it takes less, it stops on that
-/// object only. Red: the newest with a real share stops, as when the budget runs out.
+/// A script that never ends on one or two objects stops on those. On more, failures would take too long: it stops
+/// everywhere, though it is the older one, and the other runs on in the same step.
 #[test]
-fn a_search_that_takes_too_long_stops_the_script_that_failed() {
+fn a_script_that_never_ends_on_too_many_objects_stops_everywhere() {
     big_stack(|| {
-        for (part, everywhere) in [(0.01, false), (0.05, true)] {
-            let mut w = World::small(&[1, 2], BUDGET);
-            let its: Vec<_> =
-                (0..8).map(|k| w.object(0, &[(BUSY, &[spins(BUDGET, part), 0, u32::from(k == 7)])])).collect();
-            let other = w.busy(1, spins(BUDGET, 0.22));
+        for endless in [1, 2, 3, 40] {
+            let settings = RunSettings { fuel_per_step: BUDGET, fuel_per_call: BUDGET / 4, ..Default::default() };
+            let mut w = World::new(&[1, 2], settings);
+            let good = w.busy(0, 10);
+            for _ in 0..endless {
+                w.busy(0, u32::MAX);
+            }
+            // Less than a call may use.
+            let other = w.busy(1, spins(BUDGET, 0.2));
             let mut logic = w.machine();
             let r = w.frame(&mut logic, 1);
-            assert_eq!(stopped(&r), [(key(0), Some(3), false)], "{part}");
-            assert_eq!(r[0].faults.len(), usize::from(everywhere), "{part}");
-            assert_eq!(its.iter().filter(|&&o| w.sum(0, o) != 0).count(), if everywhere { 0 } else { 7 }, "{part}");
-            assert!(w.sum(1, other) != 0 && r[1].calls == 2 - u32::from(everywhere), "{part}: {}", r[1].calls);
+            let everywhere = endless > 2;
+            assert_eq!(stopped(&r).len(), if everywhere { 1 } else { endless }, "{endless}");
+            assert!(stopped(&r).iter().all(|s| *s == (key(0), Some(1), false)), "{endless}: {:?}", stopped(&r));
+            assert_eq!((r[0].faults.len(), w.sum(0, good) != 0), (usize::from(everywhere), !everywhere), "{endless}");
+            assert!(w.sum(1, other) != 0 && r[0].work <= BUDGET / 4 * 7, "{endless}: {}", r[0].work);
             assert_eq!(stopped(&w.frame(&mut logic, 2)), []);
         }
+    });
+}
+
+/// One script is stopped once failures have used up their allowance. What those of a second one use beyond it comes out of the
+/// budget, so a step has an end however many never end. Red: nothing limits the second one's.
+#[test]
+fn the_failures_of_a_second_script_have_an_end_too() {
+    big_stack(|| {
+        let settings = RunSettings { fuel_per_step: BUDGET, fuel_per_call: BUDGET / 4, ..Default::default() };
+        let mut w = World::new(&[1, 2], settings);
+        for script in [0, 1] {
+            for _ in 0..40 {
+                w.busy(script, u32::MAX);
+            }
+        }
+        let mut logic = w.machine();
+        for script in [0, 1] {
+            let r = w.frame(&mut logic, script as u64 + 1);
+            let everywhere: Vec<Hash> = r.iter().flat_map(|r| &r.faults).map(|f| f.script).collect();
+            assert_eq!(everywhere, [key(script)]);
+            assert!(r.iter().all(|r| r.work <= BUDGET / 4 * 7), "{} {}", r[0].work, r[1].work);
+        }
+        assert_eq!(stopped(&w.frame(&mut logic, 3)), []);
     });
 }
 
@@ -351,18 +405,235 @@ fn a_failure_doesnt_excuse_a_step_that_is_too_full() {
     });
 }
 
-/// A call that is too long for all its objects together and for none alone: no one object is to blame, so the script stops
-/// everywhere.
+/// A call that is too long for all its objects together is made in parts: each object may use what one call may. Red: the
+/// object that a call ends on has failed, wherever it stood in it.
 #[test]
-fn a_script_too_slow_for_its_many_objects_stops_everywhere() {
+fn a_call_too_long_for_all_its_objects_is_made_in_parts() {
     big_stack(|| {
-        let settings = RunSettings { fuel_per_step: BUDGET, fuel_per_call: BUDGET / 4, ..Default::default() };
+        let settings = RunSettings { fuel_per_step: BUDGET, fuel_per_call: BUDGET / 10, ..Default::default() };
         let mut w = World::new(&[1], settings);
-        for _ in 0..8 {
-            w.busy(0, spins(BUDGET, 0.04));
-        }
+        let all: Vec<_> = (0..8).map(|_| w.busy(0, spins(BUDGET, 0.04))).collect();
+        let mut alone = w.clone();
+        all[1..].iter().for_each(|&o| alone.store.destroy(o).unwrap());
         let r = w.frame(&mut w.machine(), 1);
-        assert_eq!((stopped(&r), r[0].stops.len()), (vec![(key(0), Some(1), false)], 0));
+        assert_eq!((stopped(&r), r[0].calls), (vec![], 4), "two at a time");
+        alone.frame(&mut alone.machine(), 1);
+        assert!(all.iter().all(|&o| w.sum(0, o) == alone.sum(0, all[0])), "each as if it were alone");
+    });
+}
+
+/// What a script asks for on an object fits or doesn't whoever is there with it: only its own commands count. And where its
+/// rows lie in memory tells it nothing. Red: a command that didn't fit behind those of others is lost; the rows as they lie
+/// in the batch.
+#[test]
+fn neighbours_take_no_room_and_leave_no_trace() {
+    big_stack(|| {
+        // One object's events fill more than half of the room.
+        let most = 2_000;
+        let mut w = World::new(&[1], RunSettings::default());
+        let quiet: Vec<_> = (0..3).map(|_| w.object(0, &[(MURMUR, &[most, 0])])).collect();
+        let criers = 2;
+        for _ in 0..criers {
+            w.object(0, &[(CRIER, &[most])]);
+        }
+        let places: Vec<_> = (0..3).map(|_| w.object(0, &[(PLACE, &[0])])).collect();
+        let r = w.frame(&mut w.machine(), 1);
+        assert_eq!((stopped(&r), r[0].events.len()), (vec![], (3 + criers) * most as usize));
+        for &o in &quiet {
+            let row = w.store.get_raw(id(0, MURMUR), o).unwrap();
+            assert_eq!(row[4..], [0; 4], "nothing missed");
+        }
+        let at: Vec<u32> = places.iter().map(|&o| w.word(0, PLACE, o)).collect();
+        assert!(at[0] != 0 && at.iter().all(|a| *a == at[0]), "{at:?}");
+
+        // Too much for one object alone is still too much.
+        let mut w = World::new(&[1], RunSettings::default());
+        let (good, bad) = (w.object(0, &[(CRIER, &[10])]), w.object(0, &[(CRIER, &[20_000])]));
+        let r = w.frame(&mut w.machine(), 1);
+        let on: Vec<_> = r[0].stops.iter().map(|s| (s.object, s.fault.clone())).collect();
+        assert_eq!(on, [(bad, Fault::Status(pe_sdk::layout::status::COMMANDS_FULL))]);
+        assert!(r[0].events.len() == 10 && r[0].events.iter().all(|e| e.object == good));
+    });
+}
+
+/// The cells of a world, for [`World::cells`]: which one each object lies in, those without a place left out.
+type Cells = std::collections::BTreeMap<ObjectId, i128>;
+
+/// A step's report without what a machine may see otherwise.
+fn told(r: &[StageReport; 2], cells: &Cells, of: &BTreeSet<Option<i128>>) -> Vec<(Hash, String, ObjectId, Fault)> {
+    let stops = r.iter().flat_map(|r| &r.stops).filter(|s| of.contains(&cells.get(&s.object).copied()));
+    let mut all: Vec<_> = stops.map(|s| (s.script, s.system.clone(), s.object, s.fault.clone())).collect();
+    all.sort_by_key(|s| (s.0, s.2));
+    all
+}
+
+/// (4.5) With limits by cell, everything in a cell goes as if there were nothing else in the world: what each object does,
+/// which scripts stop there and where links wait, however much is done elsewhere, in cells that run out of their budget in
+/// some steps, fail too much in others, and stay well below in most. Red: an object counts for
+/// the cell it is in now; what is made counts for no cell; a cell pays for finding the objects of all.
+#[test]
+fn a_cell_goes_as_if_there_were_nothing_else() {
+    big_stack(|| {
+        const CELLS: i128 = 5;
+        let (mut well, mut over, mut waited, mut failed) = (0, 0, 0, 0);
+        for seed in 0..12u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut dice = move |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 11) % n
+            };
+            // What two scripts need for being there, and as much again for what they do.
+            let budget = 3_000_000;
+            let settings = RunSettings { fuel_per_step: budget, fuel_per_call: budget / 4, ..Default::default() };
+            let mut w = World::new(&[3, 1, 2], settings);
+            let mut cells = Cells::new();
+            for _ in 0..150 {
+                let script = dice(3) as usize;
+                let rows: Vec<(usize, Vec<u32>)> = match dice(12) {
+                    0..=3 => vec![(BUSY, vec![spins(budget, dice(8) as f64 / 100.0), 0, u32::from(dice(20) == 0)])],
+                    4 if dice(3) == 0 => vec![(BUSY, vec![u32::MAX, 0, 0])],
+                    4 | 5 => vec![(MAKER, vec![dice(20) as u32])],
+                    // Mostly little, or no cell would stay below its budget.
+                    k @ (6 | 7) => {
+                        let most = if dice(8) == 0 { 3_000 } else { 100 };
+                        let n = dice(most) as u32;
+                        vec![if k == 6 { (CRIER, vec![n]) } else { (MURMUR, vec![n, 0]) }]
+                    }
+                    8 => vec![(WIDE, vec![0; 32]), (PLACE, vec![0])],
+                    _ => {
+                        let by = if dice(3) == 0 { 0.0f32 } else { 1.0 };
+                        vec![(DIAL, vec![1.0f32.to_bits(), by.to_bits()]), (LAMP, vec![0]), (WATCH, vec![0, 0])]
+                    }
+                };
+                let rows: Vec<(usize, &[u32])> = rows.iter().map(|(k, r)| (*k, &r[..])).collect();
+                let o = w.object(script, &rows);
+                // One cell has most of it, and a few things have no place.
+                let cell = if dice(2) == 0 { 0 } else { dice(CELLS as u64 + 1) as i128 };
+                if cell < CELLS {
+                    cells.insert(o, cell);
+                }
+            }
+            // And a cell in which more links are due in every step than may run.
+            if seed % 3 == 0 {
+                for _ in 0..budget / 2 / one_link() {
+                    let o = w.object(1, &[(DIAL, &[1.0f32.to_bits(), 1.0f32.to_bits()]), (LAMP, &[0])]);
+                    cells.insert(o, CELLS);
+                }
+            }
+            w.cells = Some(cells.clone());
+            // Each cell, what has no place, and some of the cells together.
+            let parts: Vec<BTreeSet<Option<i128>>> = (0..=CELLS)
+                .map(|c| BTreeSet::from([Some(c)]))
+                .chain([BTreeSet::from([None]), (0..CELLS).filter(|_| dice(2) == 0).map(Some).collect()])
+                .collect();
+            let mut alone: Vec<(World, Logic)> = parts
+                .iter()
+                .map(|part| {
+                    let mut p = w.clone();
+                    let gone: Vec<_> = p.store.objects().filter(|o| !part.contains(&cells.get(o).copied())).collect();
+                    gone.into_iter().for_each(|o| p.store.destroy(o).unwrap());
+                    let logic = p.machine();
+                    (p, logic)
+                })
+                .collect();
+            let mut logic = w.machine();
+            for f in 1..=8 {
+                let whole = w.frame(&mut logic, f);
+                assert!(whole.iter().all(|r| r.faults.is_empty()), "{:?}", whole.map(|r| r.faults));
+                let stops = || whole.iter().flat_map(|r| &r.stops);
+                over += stops().filter(|s| matches!(s.fault, Fault::StepFuel { .. })).count();
+                failed += stops().filter(|s| matches!(s.fault, Fault::Fuel { .. })).count();
+                waited += whole.iter().map(|r| r.waiting).sum::<u32>();
+                for (part, (p, logic)) in parts.iter().zip(&mut alone) {
+                    let r = p.frame(logic, f);
+                    let at = format!("seed {seed}, frame {f}, cells {part:?}");
+                    well += u32::from(stopped(&r).is_empty());
+                    // What was made since lies where its maker does.
+                    let (now, own) = [&w, &*p].map(|w| w.cells.as_ref().expect("by cell")).into();
+                    assert_eq!(told(&r, own, part), told(&whole, now, part), "{at}");
+                    let events = |r: &[StageReport; 2]| -> Vec<_> {
+                        let here = |e: &&run::Event| part.contains(&now.get(&e.object).copied());
+                        r.iter().flat_map(|r| &r.events).filter(here).cloned().collect()
+                    };
+                    assert_eq!(events(&r), events(&whole), "{at}");
+                    for o in p.store.objects().collect::<Vec<_>>() {
+                        for c in w.store.registry().iter().map(|d| d.id()) {
+                            assert_eq!(p.store.get_raw(c, o), w.store.get_raw(c, o), "{at}: {o:?}, {c:?}");
+                        }
+                    }
+                    let here = |o: &ObjectId| part.contains(&now.get(o).copied());
+                    assert_eq!(p.store.objects().count(), w.store.objects().filter(here).count(), "{at}");
+                }
+            }
+        }
+        assert!(well > 100 && over > 20 && waited > 200 && failed > 5, "{well}, {over}, {waited}, {failed}");
+    });
+}
+
+/// A thousand doors in one cell that look for players in every step and find none: each counts at the fixed price of a search, since
+/// nobody is told of it, and together that leaves the cell most of its budget. Nor are they told. Red if each counts at what it cost, also
+/// where nobody would be told anyway.
+#[test]
+fn a_thousand_searches_that_find_nothing_stop_nobody() {
+    big_stack(|| {
+        let mut w = World::new(&[1], RunSettings::default());
+        let doors: Vec<ObjectId> = (0..1_000).map(|_| w.object(0, &[(SEEK, &[0, 1, 1f32.to_bits(), 0])])).collect();
+        for (n, &o) in doors.iter().enumerate() {
+            let at = pe_core::Pos::ORIGIN.checked_add(pe_core::Offset([10.0 * n as f64, 0.0, 0.0])).unwrap();
+            w.store.insert(o, Transform::at(at)).unwrap();
+        }
+        w.cells = Some(doors.iter().map(|&o| (o, 0)).collect());
+        let before = w.clone().frame(&mut w.machine(), 1);
+        w.notes = true;
+        let r = w.frame(&mut w.machine(), 1);
+        assert!(
+            stopped(&r).is_empty() && r[0].runs.values().all(|o| o.is_nothing()),
+            "{:?}",
+            r[0].runs.values().next()
+        );
+        assert_eq!(r[0].runs.len(), 1_000);
+        assert_eq!(before[0].work, r[0].work, "the price goes by the world, not by whether anybody is to be told");
+        println!("{} of {}", r[0].work, w.settings.fuel_per_step);
+        assert!((16_000_000..w.settings.fuel_per_step / 2).contains(&r[0].work), "{}", r[0].work);
+    });
+}
+
+/// (4.5) Limits by cell change nothing where none is reached, and nothing at all in a world whose objects all lie in one
+/// cell. Where a cell runs out, the others go on, also with the script that was stopped there.
+#[test]
+fn only_the_cell_that_ran_out_is_stopped() {
+    big_stack(|| {
+        let build = |old: f64, new: f64| {
+            let mut w = World::small(&[1, 2], BUDGET);
+            let o = [(0, old), (1, new), (1, 0.1), (0, 0.1)].map(|(s, part)| w.busy(s, spins(BUDGET, part)));
+            (w, o)
+        };
+        // The old one alone fits, in both stages.
+        for (old, new) in [(0.05, 0.05), (0.4, 0.7)] {
+            let (mut w, o) = build(old, new);
+            let (mut one, mut two) = (w.clone(), w.clone());
+            one.cells = Some(o.iter().map(|&o| (o, 7)).collect());
+            two.cells = Some(o.iter().zip([1, 1, 2, 2]).map(|(&o, c)| (o, c)).collect());
+            let r = [&mut w, &mut one, &mut two].map(|w| w.frame(&mut w.machine(), 3));
+            let ran = |w: &World| [0, 1, 1, 0].iter().zip(&o).map(|(&s, &o)| w.sum(s, o) != 0).collect::<Vec<_>>();
+            if new < 0.1 {
+                assert!(r.iter().all(|r| stopped(r).is_empty()));
+                assert!(w.hash() == one.hash() && w.hash() == two.hash());
+                continue;
+            }
+            // Together, all is too much, and the newer script stops: everywhere, or on all it has in the only cell.
+            assert_eq!(stopped(&r[0]), [(key(1), Some(1), true)]);
+            assert_eq!((stopped(&r[1]), r[1][0].faults.len()), (vec![(key(1), Some(1), true); 2], 0));
+            assert_eq!(ran(&w), ran(&one));
+            // In two cells, it stops where the work is, and goes on in the other.
+            assert_eq!((stopped(&r[2]), r[2][0].stops[0].object), (vec![(key(1), Some(1), true)], o[1]));
+            assert_eq!(ran(&two)[2..], [true; 2]);
+            let before = two.sum(1, o[2]);
+            assert_eq!(stopped(&two.frame(&mut two.machine(), 4)), []);
+            assert!(two.sum(1, o[2]) != before && two.sum(1, o[1]) == 0);
+        }
     });
 }
 
@@ -433,6 +704,30 @@ fn cost_of_finding_the_object_a_script_fails_on() {
                     if everywhere { ", stopped everywhere" } else { "" }
                 );
             }
+        }
+    });
+}
+
+/// What a step costs with many small scripts. It prints; run it alone, in release.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn cost_of_100_small_scripts() {
+    big_stack(|| {
+        for each in [1, 20] {
+            let mut w = World::new(&[1; 100], RunSettings::default());
+            for n in 0..100 * each {
+                w.busy(n % 100, 10);
+            }
+            let mut logic = w.machine();
+            let mut ms = Vec::new();
+            for f in 1..=240 {
+                let t = Instant::now();
+                let r = w.frame(&mut logic, f);
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(stopped(&r), []);
+            }
+            ms.sort_by(f64::total_cmp);
+            println!("100 scripts, {each} objects each: median {:.3} ms, p95 {:.3} ms a step", ms[120], ms[228]);
         }
     });
 }

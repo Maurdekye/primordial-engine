@@ -37,6 +37,14 @@ pub(crate) fn unpark_solver_set(world: &mut World, set_index: i32, colors: &Save
 
 fn wake_set(world: &mut World, set_index: i32, colors: Option<&SavedColors>) {
     use crate::body::IDENTITY_BODY_STATE;
+    // Primordial Engine fork (regions): one that stood still goes on as it was (`stand.rs`).
+    let stood = super::stand::take_stood(world, set_index);
+    let colors = colors.or(stood.as_ref().map(|s| &s.0));
+    let states = stood.as_ref().map(|s| &s.1[..]);
+    if stood.is_some() || (world.notes_wakes && world.park.is_none()) {
+        let woke = world.solver_sets[set_index as usize].body_sims.iter().map(|s| s.body_id).collect();
+        world.went_on.push(woke);
+    }
     // The saved colours by contact id and by joint id (NULL_INDEX: none saved).
     let table = |pairs: &[(i32, i32)], len: usize| {
         let mut t = vec![NULL_INDEX; len];
@@ -64,7 +72,9 @@ fn wake_set(world: &mut World, set_index: i32, colors: Option<&SavedColors>) {
             body.set_index = AWAKE_SET;
             body.local_index = awake_body_count;
             // Reset sleep timer
-            body.sleep_time = 0.0;
+            if states.is_none() {
+                body.sleep_time = 0.0;
+            }
             body.flags
         };
 
@@ -74,6 +84,9 @@ fn wake_set(world: &mut World, set_index: i32, colors: Option<&SavedColors>) {
 
         let mut state = IDENTITY_BODY_STATE;
         state.flags = flags;
+        if let Some(states) = states {
+            state = states[i];
+        }
         world.solver_sets[AWAKE_SET as usize]
             .body_states
             .push(state);
