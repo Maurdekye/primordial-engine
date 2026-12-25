@@ -531,6 +531,7 @@ impl FrameSink for VrSink {
         let Some(target) = self.targets.stereo(frame.image, frame.depth_image, self.extent) else {
             return false;
         };
+        self.renderer.set_picture_period(frame.timing.predicted_display_period_ns as f32 / 1e6);
         let stats = self.renderer.render_stereo(&presented.scene, cameras, &target);
         let total = batch.views.last().map(|v| v.counters.frames_resimulated);
         let display = self.presenter.display().counters();
@@ -878,6 +879,9 @@ pub fn start(
     }
     if let Some(source) = presenter.face_source() {
         renderer.set_face_source(source);
+    }
+    if let Some(source) = presenter.custom_source() {
+        renderer.set_custom_source(source);
     }
     // The whole image until the render scale comes (@xr-eng's L2, with the 90 Hz pacing work).
     let mut sink = VrSink::new(slot, presenter, renderer, targets, effects, None, report);
@@ -1427,6 +1431,7 @@ mod tests {
             safe: false,
             display_delay: Duration::ZERO,
             input_delay: 0,
+            range: 0,
             check_replay: false,
             mcp: None,
             agents: Default::default(),
@@ -1448,9 +1453,11 @@ mod tests {
             link_notes: Default::default(),
             dash_poses: Default::default(),
             desync_choice: Default::default(),
+            joining: Default::default(),
             voice: None,
             invite: Default::default(),
             meshes: Default::default(),
+            shaders: None,
             away_notes: Default::default(),
             present: true,
             presence: Default::default(),
