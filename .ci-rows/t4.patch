@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index be96a2412180afa8f10bb7be234a92e96b6601fa..81a17a713524c2ea9dd7eb5c95c57058c74fab1e 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -407,7 +407,7 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+     let on_its_way = |c: &CellKey| (*c, Known { state: CellState::Coming, within: false });
+     let coming: Vec<(CellKey, Known)> = fetch.iter().map(on_its_way).collect();
+     // Also what a body in a place on its way lies against: that came along with it, and whoever gives the place has it as it is.
+-    let missing = |x: &ObjectId| places.cell(*x).is_some_and(|c| away(&c) || fetch.contains(&c));
++    let missing = |x: &ObjectId| places.cell(*x).is_some_and(|c| away(&c)) || waits_there(x);
+     let mut guesses: BTreeSet<ObjectId> = a.ids.iter().copied().filter(missing).collect();
+ 
+     let nothing = {

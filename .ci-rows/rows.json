@@ -1,0 +1,103 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4d169fcce3fd4fb0833bb609230c5a6680ee1853",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "on_its_way"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d7c53ae637b01eaf2bca943fcb7755ecf7160380",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6a1e07cb9497ece4c8f5901f8322445dcbd0d9a7",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_walk_over_places_that_nobody_has",
+    "what_is_thrown_to_where_nobody_has_been_settles",
+    "whoever_comes_to_a_place_whose_player_left",
+    "what_is_thrown_right_before_somebody_comes",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c1a56348a9e1b44ef2d9059c06de51b2af76d4f4",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "a_body_in_a_place_on_its_way"
+   ],
+   "fails": [
+    "a_body_in_a_place_on_its_way_stays_and_what_was_worked_out_is_no_guess"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5e2d5318b87d6ba14f3e86aec19da0e61abc2412",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "what_a_body_lies_against"
+   ],
+   "fails": [
+    "what_a_body_lies_against_in_a_place_on_its_way_waits_for_it_too"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}

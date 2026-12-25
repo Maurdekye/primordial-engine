@@ -23,13 +23,15 @@ use std::sync::{Arc, Mutex};
 use pe_core::rng::{Rng, mix64};
 use pe_core::{Frame, Hash, LineId, ObjectId};
 use pe_sdk::layout::{
-    Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, DRAW_LEN, FieldKind,
-    HEADER_BYTES, NEAR_BYTES, PLACE_LEN, Stage, VALUES_BYTES, VELOCITY_LEN,
+    Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, DESTROY_LEN, DRAW_LEN,
+    FieldKind, HEADER_BYTES, MARK_BYTES, Mark, NEAR_BYTES, PLACE_LEN, SET_ROW_AT, Stage, VALUES_BYTES, VELOCITY_LEN,
+    status,
 };
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 use pe_world::MemberList;
 use pe_world::acts::{ActError, Giver, Guests, Launch, Making, StageActs, pos_from_row};
 use pe_world::script::{MAX_MADE_PER_STEP, MAX_SCRIPT_OBJECTS};
+use pe_world::shapes::StageCells;
 
 use crate::feed::{self, PerPlayer};
 /// Local scripts (7.5), run apart from the shared ones over the same calls.
@@ -38,25 +40,30 @@ pub mod local;
 
 use crate::manifest::{self, Manifest};
 use crate::pose;
-use crate::runtime::{Fault, Instance, NoServices, Script, Services, charge};
+use crate::runtime::{Fault, Instance, Missing, NoServices, Script, Services, charge};
 
+pub mod afar;
+mod away;
 mod call;
 mod link;
 mod look;
 mod mark;
 mod near;
+mod part;
+mod set;
 mod when;
 mod work;
 
 use near::Near;
 
-pub use call::{CALL_FUEL, CallScript, MAX_CHAIN, circle, join_calls};
+pub use call::{CALL_FUEL, CallScript, MAX_CHAIN, TELL_FUEL, circle, join_calls};
 pub use link::LINK_FUEL;
 pub(crate) use work::PRICES;
-pub use work::{SMALL_SHARE, STEP_FUEL};
+pub use work::{CellOf, SMALL_SHARE, STEP_FUEL};
 
+use away::{Away, Here, Out, View, listed_off};
 use look::Look;
-use work::{Purse, Turns, Work};
+use work::{Turns, Work};
 
 /// A script asset's key: its stable asset id, the same for every version (the `modules` table's row, 6.1), never a
 /// version's hash. Ties in the order within a frame go by it (3.5), a fault names the script by it, and the spawn mark
@@ -355,6 +362,8 @@ pub struct EngineComponent<'a> {
     pub name: &'a str,
     pub id: ComponentId,
     pub scripts_may_write: bool,
+    /// Of another script's component: that script's tag. With it switched off on an object, nobody reads the component there.
+    pub tag: Option<ComponentId>,
 }
 
 /// The world's edit checks for one engine row a script wrote (logic.md 3.3; world-model.md 7.9): the component, the
@@ -377,7 +386,7 @@ pub fn undeclared(manifest: &Manifest) -> Option<String> {
     let mut missing: Vec<(&str, &str)> = Vec::new();
     for s in &manifest.systems {
         let uses = s.bound.iter().map(|(n, _)| n.as_str()).chain(s.reads_other.iter().map(String::as_str));
-        for n in uses {
+        for n in uses.chain(s.sets.iter().map(|(n, _)| n.as_str())) {
             if !listed(n) && !missing.iter().any(|&(_, m)| m == n) {
                 missing.push((&s.name, n));
             }
@@ -429,6 +438,7 @@ fn not_for_local(manifest: &Manifest) -> Option<String> {
             _ if s.context == manifest::Context::Method => "have methods",
             _ if s.creates => "create or destroy objects",
             _ if s.physics => "set velocities or place players",
+            _ if !s.sets.is_empty() => "set other objects' fields",
             _ if !s.emits.is_empty() => "emit events",
             _ if !s.calls.is_empty() => "call another script's methods",
             _ => return None,
@@ -456,7 +466,10 @@ fn unbuilt(manifest: &Manifest, local: bool) -> Option<String> {
 /// Same size and fields (name, kind, offset, count, colour space) as the engine's description: the SDK's copy of an
 /// engine component must be byte-for-byte the engine's, and mean its floats the same way.
 fn same_layout(engine: &ComponentDesc, declared: &ComponentDesc) -> bool {
-    let key = |f: &FieldDesc| (f.name.clone(), f.kind, f.offset, f.count, f.color);
+    use pe_sim::FieldKind as S;
+    // A script has no kind for a stored file's reference. It declares its bytes, which say nothing to it.
+    let plain = |k: S, n: u32| if matches!(k, S::BlobRef | S::SimBlobRef) { (S::U64, n * 5) } else { (k, n) };
+    let key = |f: &FieldDesc| (f.name.clone(), plain(f.kind, f.count), f.offset, f.color);
     engine.size() == declared.size() && engine.fields().iter().map(key).eq(declared.fields().iter().map(key))
 }
 
@@ -549,13 +562,22 @@ struct Plan {
     physics: bool,
     emits: usize,
     bound: Vec<Bound>,
+    /// What an object needs for it to run there.
+    here: Here,
     reads_other: Vec<(ComponentId, usize)>,
+    /// What it may set on other objects (3.3b).
+    sets: Arc<[set::Sets]>,
     /// It may ask how many more objects it could make, which every object in the world decides (4.4).
     asks_room: bool,
+    /// It may ask whether an object is on, which the objects above that one decide (3.2a).
+    asks_on: bool,
+    /// What a run of it that did nothing costs its cell, if it asked for something outside ([`work::QUIET`]).
+    quiet: u64,
     members: bool,
     draws: bool,
     rows: usize,
     ids_at: u32,
+    marks_at: u32,
     columns: Vec<u32>,
     cmd_at: u32,
     cmd_cap: u32,
@@ -565,6 +587,11 @@ impl Plan {
     /// Whether it runs only where something changed: a pure link (3.7) or a system that waits for a change (3.5b).
     fn on_change(&self) -> bool {
         self.link.is_some() || self.when.is_some()
+    }
+
+    /// Where its mark is in the script's row of marks, if it has one.
+    fn mark_at(&self) -> Option<usize> {
+        self.link.as_ref().map(|l| l.mark_at()).or(self.when.as_ref().map(|w| w.mark_at()))
     }
 }
 
@@ -603,6 +630,12 @@ pub fn nodes_of(
                 n.reads.extend(fields(id, &g.reads));
                 n.writes.extend(fields(id, &g.writes));
                 n.prev.extend(fields(id, &g.prev));
+            }
+            // What it sets on other objects counts as a write: whoever reads it runs afterwards.
+            for (name, g) in &p.sets {
+                let Some(id) = id_of(name) else { continue };
+                n.reads.extend(fields(id, &g.reads));
+                n.writes.extend(fields(id, &g.writes));
             }
             for (name, &prev) in p.reads_other.iter().zip(&p.prev_other) {
                 let Some(id) = id_of(name) else { continue };
@@ -745,7 +778,7 @@ fn align(x: usize) -> usize {
 }
 
 /// The largest batch that fits the area with a command buffer of a quarter of it, and its offsets.
-fn layout(cap: usize, sizes: &[usize]) -> Option<(usize, u32, Vec<u32>, u32, u32)> {
+fn layout(cap: usize, sizes: &[usize]) -> Option<(usize, u32, Vec<u32>, u32, u32, u32)> {
     let cmd_cap = (cap / 4) / 8 * 8;
     let at = |rows: usize| {
         let ids = align(HEADER_BYTES);
@@ -756,11 +789,12 @@ fn layout(cap: usize, sizes: &[usize]) -> Option<(usize, u32, Vec<u32>, u32, u32
             cols.push(c as u32);
             end = c + s * rows;
         }
-        let cmd = align(end);
-        (cmd + cmd_cap <= cap).then_some((rows, ids as u32, cols, cmd as u32, cmd_cap as u32))
+        let marks = align(end);
+        let cmd = align(marks + MARK_BYTES * rows);
+        (cmd + cmd_cap <= cap).then_some((rows, ids as u32, cols, marks as u32, cmd as u32, cmd_cap as u32))
     };
-    let per_row = 16 + sizes.iter().sum::<usize>();
-    let room = cap.saturating_sub(cmd_cap + align(HEADER_BYTES) + BATCH_ALIGN * (sizes.len() + 1));
+    let per_row = 16 + MARK_BYTES + sizes.iter().sum::<usize>();
+    let room = cap.saturating_sub(cmd_cap + align(HEADER_BYTES) + BATCH_ALIGN * (sizes.len() + 2));
     let mut rows = room / per_row;
     while rows > 0 {
         if let Some(l) = at(rows) {
@@ -802,6 +836,8 @@ pub struct Loaded {
     script: Script,
     manifest: Manifest,
     components: Vec<ComponentId>,
+    /// The tag that each script's component among them goes with.
+    tags: Arc<BTreeMap<ComponentId, ComponentId>>,
     plans: Vec<Plan>,
     inst: Instance,
     /// The engine components the script binds (3.2): never created by a command; their written rows go through the
@@ -882,6 +918,7 @@ impl Loaded {
         let mut next_own = own_ids.iter();
         let mut ids = Vec::with_capacity(manifest.components.len());
         let (mut engine_ids, mut theirs) = (Vec::new(), Vec::new());
+        let mut tags: BTreeMap<ComponentId, ComponentId> = own_ids.iter().map(|&c| (c, tag)).collect();
         for c in &manifest.components {
             if manifest::is_own(&c.name) {
                 ids.push(*next_own.next().expect("counted above"));
@@ -916,6 +953,7 @@ impl Loaded {
                 return Err(BindError(format!("{}: listed already, under another name", c.name)));
             }
             ids.push(e.id);
+            tags.extend(e.tag.map(|t| (e.id, t)));
             if other { &mut theirs } else { &mut engine_ids }.push(e.id);
         }
         let ids = ids.as_slice();
@@ -940,6 +978,25 @@ impl Loaded {
             k.map(|k| (ids[k], manifest.components[k].size as usize))
                 .ok_or_else(|| BindError(format!("system {system}: component {name} is not one the script declares")))
         };
+        // Checked here and not only where it is built: a module can come from anywhere.
+        let writable = |system: &str, name: &str, id: ComponentId, writes: &manifest::Fields, how: &str| {
+            if id == pose::ID || engine.iter().find(|e| e.id == id).is_some_and(|e| !e.scripts_may_write) {
+                return Err(BindError(format!("system {system}: scripts may not write {name}")));
+            }
+            let part = pe_world::script::writable_fields(id).filter(|_| engine_ids.contains(&id));
+            let Some(part) = part else { return Ok(()) };
+            let c = manifest.components.iter().find(|c| c.name == name).expect("resolved above");
+            let may = |i: u32| c.fields.get(i as usize).is_some_and(|f| part.contains(&f.name.as_str()));
+            if matches!(writes, manifest::Fields::List(l) if l.iter().all(|&i| may(i))) {
+                return Ok(());
+            }
+            let may = part.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+            Err(BindError(format!(
+                "system {system}: scripts may write only {may} of {name}. Name it: `{how}{} {{ mut {} }}]`",
+                name.trim_start_matches(manifest::ENGINE_PREFIX),
+                part.join(", "),
+            )))
+        };
         let cap = manifest.batch_cap as usize;
         // The script's columns: every component a step system binds, in the manifest's order. A link has its own layout.
         let is_link = |s: &manifest::System| s.context == manifest::Context::Link;
@@ -953,7 +1010,7 @@ impl Loaded {
         // A method's values are at the area's end (`VALUES_BYTES`), past what every batch uses.
         let has_method = manifest.systems.iter().any(|s| s.context == manifest::Context::Method);
         let rows_cap = cap.saturating_sub(if has_method { VALUES_BYTES } else { 0 });
-        let (rows, ids_at, at, cmd_at, cmd_cap) = layout(rows_cap, &sizes)
+        let (rows, ids_at, at, marks_at, cmd_at, cmd_cap) = layout(rows_cap, &sizes)
             .ok_or_else(|| BindError("one row of every bound component does not fit the batch area".into()))?;
         let column_of =
             |id: ComponentId| at[used.iter().position(|&k| ids[k] == id).expect("bound components are used")];
@@ -986,10 +1043,8 @@ impl Loaded {
                 if bound.iter().any(|b: &Bound| b.id == id && b.through == through) {
                     return Err(BindError(format!("system {}: {name} is bound twice", s.name)));
                 }
-                if *access == Access::Write
-                    && (id == pose::ID || engine.iter().find(|e| e.id == id).is_some_and(|e| !e.scripts_may_write))
-                {
-                    return Err(BindError(format!("system {}: scripts may not write {name}", s.name)));
+                if *access == Access::Write {
+                    writable(&s.name, name, id, &grain.writes, "write: [r: ")?;
                 }
                 // The fields a write binding doesn't mark `mut`: their bytes must come back as they went in.
                 let kept = match (&grain.writes, manifest.components.iter().find(|c| c.name == *name)) {
@@ -1006,6 +1061,13 @@ impl Loaded {
                 return Err(BindError(format!("system {} binds no component", s.name)));
             }
             let reads_other = s.reads_other.iter().map(|n| resolve(&s.name, n)).collect::<Result<Vec<_>, _>>()?;
+            let mut sets = Vec::with_capacity(s.sets.len());
+            for (name, g) in &s.sets {
+                let (id, size) = resolve(&s.name, name)?;
+                writable(&s.name, name, id, &g.writes, "sets: [")?;
+                let c = manifest.components.iter().find(|c| c.name == *name).expect("resolved above");
+                sets.push(set::Sets::new(c, (id, size), g, engine_ids.contains(&id)));
+            }
             let (columns, link) = if is_link(s) {
                 let of = |(n, _): &(String, Access)| {
                     manifest.components.iter().find(|c| c.name == *n).expect("resolved above")
@@ -1020,7 +1082,12 @@ impl Loaded {
                 Some((ids[k], &manifest.components[k]))
             };
             let when = when::When::new(s, mark(index), find).map_err(BindError)?;
+            let join = join_of(&bound, tag);
+            // Without its own data a system has nothing to do. An engine component that is off only does nothing itself, and
+            // another script's data is read as it is.
+            let on = join.iter().copied().filter(|c| *c == tag || own_ids.contains(c)).collect();
             plans.push(Plan {
+                here: Here { join, on },
                 when,
                 index: index as u32,
                 name: s.name.clone(),
@@ -1033,12 +1100,19 @@ impl Loaded {
                 emits: s.emits.len(),
                 bound,
                 reads_other,
-                asks_room: s.creates && script.asks_room(),
+                sets: sets.into(),
+                asks_room: s.creates && script.asks("room"),
+                asks_on: script.asks("is_on") || script.asks("is_on_for"),
+                quiet: match script.asks("query_near") || script.asks("query_near_with") {
+                    true => work::QUIET_NEAR,
+                    false => work::QUIET,
+                },
                 members: s.members,
                 draws: s.draws,
                 rows,
                 ids_at,
                 columns,
+                marks_at,
                 cmd_at,
                 cmd_cap,
             });
@@ -1063,6 +1137,7 @@ impl Loaded {
             script,
             manifest,
             components: ids.to_vec(),
+            tags: Arc::new(tags),
             plans,
             inst,
             resident: Vec::new(),
@@ -1093,17 +1168,9 @@ impl Loaded {
         self.stops.map(|at| Stops { at, since: self.activated.0 })
     }
 
-    /// The components a system's bound objects carry: the tag is bound implicitly, so only objects carrying it run
-    /// the script (3.2); it is joined, never copied in. `pe.Pose` is computed, not stored: an object has one when it
-    /// has a `Transform`. A row read through a reference is another object's.
-    fn join(&self, plan: &Plan) -> Vec<ComponentId> {
-        let own = plan.bound.iter().filter(|b| b.through.is_none());
-        let mut join: Vec<ComponentId> =
-            own.map(|b| if b.id == pose::ID { ComponentId::TRANSFORM } else { b.id }).collect();
-        join.push(self.tag);
-        join.sort();
-        join.dedup();
-        join
+    /// What its searches leave out where `out` are out of play.
+    fn view(&self, out: &Arc<Out>) -> View {
+        View { out: Arc::clone(out), tags: Arc::clone(&self.tags) }
     }
 
     /// Brings where system `pi`, which runs only where something changed, has to look to `store`'s state, reports what it
@@ -1115,30 +1182,32 @@ impl Loaded {
         pi: usize,
         plan: &Plan,
         store: &SimStore,
+        out: &Arc<Out>,
         per_player: Option<&Arc<dyn PerPlayer>>,
+        part: Option<&part::Partly>,
         gather: &mut Gather,
         steps: &mut u64,
         report: &mut StageReport,
     ) -> bool {
-        let (join, marks, stops) = (self.join(plan), self.marks.expect("bound with marks"), self.stops());
+        let (marks, stops) = (self.marks.expect("bound with marks"), self.stops());
         let mut look = self.looks.remove(&pi).unwrap_or_default();
-        *steps += look.follow(plan, &join, marks, self.stops, store, per_player);
+        *steps += look.follow(plan, marks, self.stops, store, out, per_player, part);
         let rests = |o| match &plan.when {
             _ if is_stopped(stops, store, o) => true,
             Some(w) => w.rests(marks, o, store, per_player),
-            None => link::rests(self, plan, o, store, per_player),
+            None => link::rests(self, plan, o, store, per_player, part),
         };
-        let (compared, missed) = look.compare(&join, store, rests);
+        let (compared, missed) = look.compare(&plan.here, store, rests);
         report.looks_compared += compared;
         if missed {
             report.looks_missed += 1;
-            *steps += look.follow(plan, &join, marks, self.stops, store, per_player);
+            *steps += look.follow(plan, marks, self.stops, store, out, per_player, part);
         }
         if !gather.off {
             *steps += look.report(plan, store, gather);
         }
         if cfg!(debug_assertions) {
-            look.check(&join, store, rests);
+            look.check(&plan.here, store, out, rests);
         }
         let rests = look.unsure.is_empty();
         self.looks.insert(pi, look);
@@ -1155,7 +1224,7 @@ impl Loaded {
                         manifest::Fields::All => None,
                         manifest::Fields::List(l) => Some(l.clone()),
                     };
-                    Drive { link: p.name.as_str(), needs: self.join(p), component: b.id, fields }
+                    Drive { link: p.name.as_str(), needs: p.here.join.clone(), component: b.id, fields }
                 })
             })
             .collect()
@@ -1188,6 +1257,16 @@ impl Loaded {
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Its tag.
+    pub fn tag(&self) -> ComponentId {
+        self.tag
+    }
+
+    /// Whether it can ask for anything of an object that it names: it reads or calls, and not only tells.
+    pub fn asks(&self) -> bool {
+        self.script.asks_others() || self.plans.iter().any(|p| p.bound.iter().any(|b| b.through.is_some()))
     }
 
     /// Its components' ids, one per manifest component, as bound (`pe.Pose` as [`pose::ID`]).
@@ -1292,6 +1371,9 @@ pub struct StageReport {
     pub fuel: u64,
     /// What the frame's scripts have used of its budget so far, in fuel (4.5).
     pub work: u64,
+    /// How much more a run of which others only heard may have cost without anything going otherwise in its cell; `None` if the
+    /// limits don't go by cell.
+    pub room: Option<u64>,
     /// What their links have used of theirs so far (3.7), and on how many objects one was due in this stage and has to
     /// wait for a later frame.
     pub turns: u64,
@@ -1311,10 +1393,28 @@ pub struct StageReport {
     /// Local, not world state. Any `looks_missed` is a fault of the engine: this machine may have been out of step.
     pub looks_compared: u64,
     pub looks_missed: u32,
-    /// The objects compared, going round, with where the searches have them (3.4), and the differences found. Local, not
-    /// world state. Any `near_missed` is a fault of the engine: this machine may have been out of step.
+    /// The objects compared, going round, with where the searches have them (3.4) and with the list of what is out of play
+    /// (3.2), and the differences found. Local, not world state. Any `near_missed` is a fault of the engine: this machine may have been out of step.
     pub near_compared: u64,
     pub near_missed: u32,
+    /// What is a guess since this stage, in a part of a world (3.6a): where a script couldn't run for want of something, and
+    /// all that came of it or of something that was a guess already.
+    pub open: BTreeSet<ObjectId>,
+    /// What each run did that asked for more than its own rows, or did something to more than those, if
+    /// [`StageCtx::note_runs`]. None of what is a guess.
+    pub runs: BTreeMap<afar::RunOf, afar::Outcome>,
+    /// What came here of calls that a run elsewhere made on objects that are here ([`StageCtx::afar`]): each with all that it
+    /// called in turn, by its run and where it is in that.
+    pub onward: BTreeMap<(afar::RunOf, afar::Way), Vec<afar::Called>>,
+    /// Which object's script asked for what that isn't here, in a part of a world, and is a guess for want of it: nobody said
+    /// what it did ([`StageCtx::afar`]).
+    pub wants: BTreeSet<(ObjectId, ObjectId)>,
+    /// On which object a run asked for what that isn't here, also where somebody said what it did.
+    pub lacks: BTreeSet<(ObjectId, ObjectId)>,
+    /// How many of the runs from elsewhere did something they may not, and didn't go in for that.
+    pub afar_refused: u32,
+    /// How many of them say something else than the same run did here. What ran here counts.
+    pub afar_differs: u32,
     /// Times the floating-point environment had changed at a guest entry and was restored (5.2b; N11). Local,
     /// not world state.
     pub fp_resets: u32,
@@ -1360,7 +1460,8 @@ impl Gather {
         if objects.is_empty() || self.off {
             return;
         }
-        self.reads_other |= !plan.reads_other.is_empty() || plan.members || !plan.calls.is_empty() || plan.asks_room;
+        let asks = plan.members || plan.asks_room || plan.asks_on || !plan.sets.is_empty();
+        self.reads_other |= !plan.reads_other.is_empty() || !plan.calls.is_empty() || asks;
         self.touched.extend(objects.iter().copied());
         if plan.bound.iter().any(|b| b.id == pose::ID && b.through.is_none()) {
             for &o in objects {
@@ -1429,6 +1530,8 @@ pub enum Refused {
     /// The world's guard said no for this object of the subtree: held, or locked. For a `Transform` write, the
     /// object itself is held.
     Guarded(ObjectId),
+    /// Somebody else made this object, and a guest the one the call ran on (world-model.md 7.8a).
+    NotYours(ObjectId),
     /// An object to keep could not be made a root in place (the store's transform limits).
     Orphan(ObjectId, String),
     /// The world's own destroy refused it.
@@ -1447,6 +1550,8 @@ pub enum NoRoom {
     Step,
     /// The world holds all that scripts may bring it to ([`MAX_SCRIPT_OBJECTS`]).
     World,
+    /// Its maker's cell does, in a domain where the limits go by cell.
+    Cell,
 }
 
 impl std::fmt::Display for NoRoom {
@@ -1462,13 +1567,19 @@ impl std::fmt::Display for NoRoom {
                 "scripts may bring the world to {MAX_SCRIPT_OBJECTS} objects and it is full, so what it tried to make \
                  wasn't made. Destroy some first (ctx.room() says how many more fit)"
             ),
+            NoRoom::Cell => write!(
+                f,
+                "scripts may bring each part of the world to {MAX_SCRIPT_OBJECTS} objects and one is full, so what it \
+                 tried to make there wasn't made. Destroy some there first (ctx.room() says how many more fit)"
+            ),
         }
     }
 }
 
 /// What scripts made in the frame under way, against the limits (4.4). Counted from the store and the frame's commands
-/// alone, so it is the same on every machine, whichever scripts' modules it holds.
-#[derive(Clone, Debug, Default)]
+/// alone, so it is the same on every machine, whichever scripts' modules it holds. With cells, each limit is for one, and
+/// what is made counts for its maker's until the next frame.
+#[derive(Clone, Default)]
 struct Made {
     /// The objects with a script's tag as the frame began, one for each tag. A stopped script's count, and so do those of
     /// one whose module this machine lacks.
@@ -1479,39 +1590,125 @@ struct Made {
     by_script: BTreeMap<ScriptKey, u32>,
     /// What this stage made for guests (world-model.md 7.8a): the world's own counts have it from the next stage.
     guests: Guests,
+    cells: Option<MadeInCells>,
+}
+
+type Cell = Option<pe_core::coords::CellKey>;
+
+/// [`Made`] by cell. What a cell holds is counted only once everything together is more than one may.
+#[derive(Clone)]
+struct MadeInCells {
+    of: CellOf,
+    start: SimStore,
+    /// The cells of what was made in this frame.
+    new: BTreeMap<ObjectId, Cell>,
+    all: BTreeMap<Cell, u32>,
+    by_script: BTreeMap<(ScriptKey, Cell), u32>,
+    /// [`Made::held`] of each.
+    held: Arc<std::sync::OnceLock<BTreeMap<Cell, u32>>>,
+    /// The world's own count of the shapes in each as the frame began, and those made since.
+    shapes: Option<StageCells>,
+    new_shapes: BTreeMap<Cell, usize>,
+}
+
+impl MadeInCells {
+    fn cell(&self, object: ObjectId) -> Cell {
+        self.new.get(&object).copied().unwrap_or_else(|| (self.of)(object))
+    }
+
+    fn total(&self, cell: Cell) -> u32 {
+        let held = self.held.get_or_init(|| {
+            let mut held = BTreeMap::new();
+            for (o, _) in Made::tags(&self.start).flat_map(|tag| self.start.rows(tag)) {
+                *held.entry((self.of)(o)).or_insert(0) += 1;
+            }
+            held
+        });
+        held.get(&cell).copied().unwrap_or(0).saturating_add(self.all.get(&cell).copied().unwrap_or(0))
+    }
 }
 
 impl Made {
-    fn at_start(store: &SimStore) -> Made {
-        let tags = store.registry().iter().filter(|d| d.name() == pe_world::script::TAG_NAME);
-        let held = tags.map(|d| store.count(d.id())).sum::<usize>();
-        Made { held: u32::try_from(held).unwrap_or(u32::MAX), ..Made::default() }
+    /// At the start of a frame of `store`; by `cells`, if the limits go by cell, and `shapes` as the world counts them.
+    fn at_start(store: &SimStore, cells: Option<CellOf>, shapes: Option<StageCells>) -> Made {
+        let held = Made::tags(store).map(|tag| store.count(tag)).sum::<usize>();
+        let cells = cells.map(|of| MadeInCells {
+            of,
+            start: store.clone(),
+            new: BTreeMap::new(),
+            all: BTreeMap::new(),
+            by_script: BTreeMap::new(),
+            held: Arc::default(),
+            shapes,
+            new_shapes: BTreeMap::new(),
+        });
+        Made { held: u32::try_from(held).unwrap_or(u32::MAX), cells, ..Made::default() }
+    }
+
+    /// Every script's tag.
+    fn tags(store: &SimStore) -> impl Iterator<Item = ComponentId> + '_ {
+        store.registry().iter().filter(|d| d.name() == pe_world::script::TAG_NAME).map(|d| d.id())
     }
 
     fn total(&self) -> u32 {
         self.held.saturating_add(self.all)
     }
 
-    /// Whether script `key` may make `n` more.
-    fn check(&self, key: ScriptKey, n: u32) -> Result<(), NoRoom> {
-        let mine = self.by_script.get(&key).copied().unwrap_or(0);
-        if mine.saturating_add(n) > MAX_MADE_PER_STEP {
-            Err(NoRoom::Step)
-        } else if self.total().saturating_add(n) > MAX_SCRIPT_OBJECTS {
-            Err(NoRoom::World)
-        } else {
-            Ok(())
+    /// What script `key` made in this frame, where `maker`'s counts.
+    fn mine(&self, key: ScriptKey, maker: ObjectId) -> u32 {
+        let mine = match &self.cells {
+            None => self.by_script.get(&key),
+            Some(c) => c.by_script.get(&(key, c.cell(maker))),
+        };
+        mine.copied().unwrap_or(0)
+    }
+
+    /// Whether script `key` may make `n` more for `maker`.
+    fn check(&self, key: ScriptKey, maker: ObjectId, n: u32) -> Result<(), NoRoom> {
+        let fits = |total: u32| total.saturating_add(n) <= MAX_SCRIPT_OBJECTS;
+        if self.mine(key, maker).saturating_add(n) > MAX_MADE_PER_STEP {
+            return Err(NoRoom::Step);
+        }
+        match &self.cells {
+            _ if fits(self.total()) => Ok(()),
+            None => Err(NoRoom::World),
+            Some(c) if fits(c.total(c.cell(maker))) => Ok(()),
+            Some(_) => Err(NoRoom::Cell),
         }
     }
 
-    fn room(&self, key: ScriptKey) -> u32 {
-        let mine = self.by_script.get(&key).copied().unwrap_or(0);
-        MAX_MADE_PER_STEP.saturating_sub(mine).min(MAX_SCRIPT_OBJECTS.saturating_sub(self.total()))
+    /// How many more script `key` may make for `maker`.
+    fn room(&self, key: ScriptKey, maker: ObjectId) -> u32 {
+        let total = self.cells.as_ref().map_or(self.total(), |c| c.total(c.cell(maker)));
+        MAX_MADE_PER_STEP.saturating_sub(self.mine(key, maker)).min(MAX_SCRIPT_OBJECTS.saturating_sub(total))
     }
 
-    fn add(&mut self, key: ScriptKey, n: u32) {
+    /// How many shapes `maker`'s cell has, if they are counted by cell.
+    fn shapes(&self, maker: ObjectId) -> Option<usize> {
+        let c = self.cells.as_ref()?;
+        let cell = c.cell(maker);
+        Some(c.shapes.as_ref()?.shapes(cell) + c.new_shapes.get(&cell).copied().unwrap_or(0))
+    }
+
+    /// `n` shapes were made for `maker`.
+    fn add_shapes(&mut self, maker: ObjectId, n: usize) {
+        if let Some(c) = &mut self.cells {
+            let cell = c.cell(maker);
+            *c.new_shapes.entry(cell).or_insert(0) += n;
+        }
+    }
+
+    /// Script `key` made `ids` for `maker`.
+    fn add(&mut self, key: ScriptKey, maker: ObjectId, ids: &[ObjectId]) {
+        let n = ids.len() as u32;
         *self.by_script.entry(key).or_insert(0) += n;
         self.all += n;
+        if let Some(c) = &mut self.cells {
+            let cell = c.cell(maker);
+            c.new.extend(ids.iter().map(|&id| (id, cell)));
+            *c.all.entry(cell).or_insert(0) += n;
+            *c.by_script.entry((key, cell)).or_insert(0) += n;
+        }
     }
 }
 
@@ -1550,9 +1747,21 @@ pub struct StageCtx<'a> {
     pub physics: Option<&'a crate::order::Physics<Field>>,
     /// The world's pinned cycle breaks (3.5), in its order. Empty: the default rule breaks every cycle.
     pub pins: &'a [CyclePin],
+    /// Which cell each object lies in as the step begins, in a domain whose machines hold only parts of it: then what scripts
+    /// may use is counted by cell (4.5). None: the whole world counts together. Read at a frame's first stage.
+    pub cells: Option<CellOf>,
     /// Whether the report names what each script touched and read (3.5a). Only a re-solve of what a change reaches asks
     /// for it, and it costs a step for each of a script's objects. On unless turned off.
     pub touches: bool,
+    /// What scripts did elsewhere in this stage, on objects they can't run on here ([`afar`]).
+    pub afar: Option<&'a afar::Afar>,
+    /// The objects of which somebody tells this machine every run that it can't do itself: one that nothing is said of did
+    /// nothing.
+    pub spoken_for: Option<&'a dyn Fn(ObjectId) -> bool>,
+    /// What is here only as it was.
+    pub others: Option<Arc<dyn pe_world::stage_part::Others>>,
+    /// Whether the report has what each run did that asked for more than its own rows ([`StageReport::runs`]).
+    pub note_runs: bool,
 }
 
 impl<'a> StageCtx<'a> {
@@ -1571,7 +1780,12 @@ impl<'a> StageCtx<'a> {
             members: None,
             physics: None,
             pins: &[],
+            cells: None,
             touches: true,
+            afar: None,
+            spoken_for: None,
+            others: None,
+            note_runs: false,
         }
     }
 }
@@ -1581,6 +1795,11 @@ struct StoreServices {
     store: SimStore,
     per_player: Option<Arc<dyn PerPlayer>>,
     reads: Vec<(ComponentId, usize)>,
+    /// What it may set on other objects, and the tag they need for it.
+    sets: Arc<[set::Sets]>,
+    tag: ComponentId,
+    /// What its searches leave out.
+    view: View,
     bound: Vec<ObjectId>,
     near: Arc<Mutex<Near>>,
     seed: u64,
@@ -1593,8 +1812,11 @@ struct StoreServices {
     local: Option<Arc<local::Call>>,
     /// For a system that calls methods, or a method (3.8): its `get` reads what the methods wrote, too.
     caller: Option<call::Caller>,
-    /// How many more objects the script could make as the call began; 0 if the system makes none (4.4).
-    room: u32,
+    /// What was made as the call began, and whose call it is, for how many more it could make (4.4). None: it can't ask, or
+    /// makes none.
+    room: Option<(Arc<Made>, ScriptKey)>,
+    /// What isn't here, in a part of a world.
+    part: Option<Arc<part::Partly>>,
 }
 
 /// Where a row of `c` holds what scripts aren't given (3.2): the hash of a body's physics state. It depends on what this
@@ -1610,7 +1832,8 @@ fn unseen(registry: &Registry, c: ComponentId) -> Option<std::ops::Range<usize>>
     Some(at..at + f.kind.size() as usize * f.count as usize)
 }
 
-/// One row of `c` on `object` into `dst`, which is exactly its size, a per-player field as its plain read (7.4).
+/// One row of `c` on `object` into `dst`, which is exactly its size, a per-player field as its plain read (7.4). What is off
+/// is read as what is on is (3.2a).
 fn read_row(
     store: &SimStore,
     per_player: Option<&dyn PerPlayer>,
@@ -1670,10 +1893,22 @@ impl Services for StoreServices {
         self.reads.get(component as usize).map(|&(_, size)| size)
     }
 
-    fn get(&mut self, component: u32, object: [u8; 16], dst: &mut [u8], fuel: &mut i64) -> Result<bool, Fault> {
+    fn get(
+        &mut self,
+        component: u32,
+        object: [u8; 16],
+        dst: &mut [u8],
+        fuel: &mut i64,
+        by: Option<[u8; 16]>,
+    ) -> Result<bool, Fault> {
         let Some(&(c, size)) = self.reads.get(component as usize) else { return Ok(false) };
         let object = object_of(object);
         if dst.len() != size {
+            return Ok(false);
+        }
+        if let Some(part) = &self.part
+            && !asks_for(part, &self.bound, by, object, &self.store)?
+        {
             return Ok(false);
         }
         match &self.caller {
@@ -1690,10 +1925,26 @@ impl Services for StoreServices {
         results: &mut [u8],
         fuel: &mut i64,
         depth: u32,
+        by: [u8; 16],
     ) -> Result<i32, Fault> {
         match &self.caller {
-            Some(m) => m.call(slot, object_of(object), args, results, fuel, depth),
+            Some(m) => m.call(slot, object_of(object), args, results, fuel, depth, object_of(by)),
             None => Err(Fault::Other("call: the system declares no calls".into())),
+        }
+    }
+
+    fn tell(
+        &mut self,
+        slot: u32,
+        object: [u8; 16],
+        args: &[u8],
+        fuel: &mut i64,
+        depth: u32,
+        by: [u8; 16],
+    ) -> Result<(), Fault> {
+        match &self.caller {
+            Some(m) => m.tell(slot, object_of(object), args, fuel, depth, object_of(by)),
+            None => Err(Fault::Other("tell: the system declares no calls".into())),
         }
     }
 
@@ -1702,6 +1953,7 @@ impl Services for StoreServices {
         component: u32,
         centre: [u8; 16],
         radius: f32,
+        flags: u32,
         dst: &mut [u8],
         fuel: &mut i64,
     ) -> Result<u32, Fault> {
@@ -1716,14 +1968,23 @@ impl Services for StoreServices {
         if !(0.0..=near::RADIUS).contains(&radius) {
             return Err(Fault::Other("query_near: radius must be in 0..=64 m".into()));
         }
+        let disabled = flags & pe_sdk::layout::near::INCLUDE_DISABLED != 0;
+        if flags & !pe_sdk::layout::near::INCLUDE_DISABLED != 0 {
+            return Err(Fault::Other("query_near: unknown flags".into()));
+        }
         let cap = dst.len() / NEAR_BYTES;
         if cap == 0 {
             return Ok(0);
         }
         charge_ancestors(&self.store, centre, fuel)?;
         let Some(origin) = self.store.world_transform(centre) else { return Ok(0) };
+        if let Some(part) = &self.part {
+            part.looks(centre, origin.pos, radius)?;
+        }
         let mut near = self.near.lock().expect("script stage runs on one thread");
-        let mut hits = near.search(&self.store, id, (origin.pos, centre), radius, fuel)?;
+        let store = self.local.as_ref().map_or(&self.store, |l| &l.shared);
+        let what = near::Sought { component: id, disabled };
+        let mut hits = near.search(store, &self.view, what, (origin.pos, centre), radius, fuel)?;
         drop(near);
         let order = |a: &(f64, ObjectId, [f64; 3]), b: &(f64, ObjectId, [f64; 3])| {
             a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
@@ -1764,8 +2025,44 @@ impl Services for StoreServices {
         self.local.as_ref().map(|l| l.me.0)
     }
 
-    fn room(&self) -> u32 {
-        self.room
+    fn for_set(&mut self, slot: u32, by: [u8; 16], object: [u8; 16], dst: &mut [u8]) -> Result<i32, Fault> {
+        let Some(sets) = self.sets.get(slot as usize) else {
+            return Err(Fault::Other("set: undeclared component".into()));
+        };
+        let by = object_of(by);
+        if self.bound.binary_search(&by).is_err() {
+            return Err(Fault::Other("set: from an object outside the batch".into()));
+        }
+        if let Some(part) = &self.part
+            && !part.asks(by, object_of(object), &self.store)?
+        {
+            return Ok(pe_sdk::layout::set::GONE);
+        }
+        sets.ask(&self.store, self.per_player.as_deref(), self.tag, (by, object_of(object)), dst)
+    }
+
+    fn is_on(&mut self, object: [u8; 16], component: Option<u32>, by: Option<[u8; 16]>) -> Result<bool, Fault> {
+        let object = object_of(object);
+        if let Some(part) = &self.part
+            && !asks_for(part, &self.bound, by, object, &self.store)?
+        {
+            return Ok(false);
+        }
+        // What is off is so for every player alike, whatever this one's own value of a switch says.
+        let store = self.local.as_ref().map_or(&self.store, |l| &l.shared);
+        if !store.exists(object) || self.view.out.get(&object).is_some_and(|s| s.off) {
+            return Ok(false);
+        }
+        let Some(c) = component else { return Ok(true) };
+        let Some(&(c, _)) = self.reads.get(c as usize) else {
+            return Err(Fault::Other("is_on: undeclared component".into()));
+        };
+        let c = if c == pose::ID { ComponentId::TRANSFORM } else { c };
+        Ok(store.get_raw(c, object).is_some() && !listed_off(store, object, c, self.view.tags.get(&c).copied()))
+    }
+
+    fn room(&self, object: [u8; 16]) -> u32 {
+        self.room.as_ref().map_or(0, |(made, key)| made.room(*key, object_of(object)))
     }
 
     fn elapsed(&self) -> Option<f32> {
@@ -1785,10 +2082,25 @@ impl Services for StoreServices {
         // The same read over the state as handed over, before the player's own values were put in.
         let own = std::mem::replace(&mut self.store, l.shared.clone());
         self.per_player = l.per_player.clone();
-        let r = self.get(component, object, dst, fuel);
+        let r = self.get(component, object, dst, fuel, None);
         self.per_player = None;
         self.store = own;
         r
+    }
+}
+
+/// Whether there is an `object` for `by`, one of `bound` ([`part::Partly::asks`]). An old module doesn't say for which it asks: then it is
+/// a guess for all of them.
+fn asks_for(
+    part: &part::Partly,
+    bound: &[ObjectId],
+    by: Option<[u8; 16]>,
+    object: ObjectId,
+    store: &SimStore,
+) -> Result<bool, Fault> {
+    match by.map(object_of).filter(|by| bound.binary_search(by).is_ok()) {
+        Some(by) => part.asks(by, object, store),
+        None => bound.iter().try_fold(true, |all, &by| Ok(part.asks(by, object, store)? && all)),
     }
 }
 
@@ -1807,7 +2119,12 @@ enum Cmd {
         component: ComponentId,
         row: Vec<u8>,
     },
-    Destroy(ObjectId),
+    Destroy {
+        id: ObjectId,
+        /// The object its call ran on.
+        by: ObjectId,
+    },
+    Set(set::Set),
     Emit {
         index: u32,
         object: ObjectId,
@@ -1829,6 +2146,8 @@ enum Cmd {
     Place {
         body: ObjectId,
         feet: pe_core::Pos,
+        /// The object its call ran on.
+        by: ObjectId,
     },
     /// A per-frame system's: a pass keeps it, and no stage ever sees one.
     Draw {
@@ -1846,12 +2165,12 @@ pub struct Logic {
     spawns: BTreeMap<ObjectId, u32>,
     /// What the scripts made this frame, against the limits.
     made: Made,
-    /// What they used of the frame's budget (4.5).
+    /// How often a script was stopped on an object: whoever knows the number has seen those marks.
+    marked: u64,
+    /// What they used of the frame's budget (4.5), and their links of theirs (3.7).
     work: Work,
-    /// What their links used of theirs (3.7).
-    turns: Turns,
-    /// The components a link drives that has objects waiting in this frame.
-    late: Arc<BTreeSet<ComponentId>>,
+    /// Where a script was stopped in this frame because something ran out: nowhere more than one.
+    stopped_in: BTreeSet<usize>,
     /// Scripts that faulted this frame: they run no more systems until the next frame's check of `faulted`.
     faulted_now: BTreeSet<ScriptKey>,
     /// The order in force ([`Rule::FieldGraph`]): computed at a frame's `pre_physics`, when the bound scripts changed.
@@ -1860,6 +2179,18 @@ pub struct Logic {
     generation: u64,
     /// Where the objects are, for `pe.query_near`. No state: it follows whatever store asks.
     near: Arc<Mutex<Near>>,
+    /// What is out of play, and the list for the state the call under way began with. No state either.
+    away: Away,
+    out: Arc<Out>,
+    /// What isn't here in the stage under way, in a part of a world.
+    part: Option<Arc<part::Partly>>,
+    /// What the stage's runs asked for, if that is to be noted.
+    noted: BTreeMap<afar::RunOf, afar::Asked>,
+    /// And what those that failed cost.
+    fell: BTreeMap<afar::RunOf, afar::Cost>,
+    /// The most that a run of each system cost on an object here lately, and since when that is counted. Only how sure this machine
+    /// is of something goes by it, never the state.
+    lately: BTreeMap<(ScriptKey, u32), (Frame, u64)>,
 }
 
 impl Logic {
@@ -1871,13 +2202,19 @@ impl Logic {
             frame: None,
             spawns: BTreeMap::new(),
             made: Made::default(),
+            marked: 0,
             work: Work::default(),
-            turns: Turns::default(),
-            late: Arc::default(),
+            stopped_in: BTreeSet::new(),
             faulted_now: BTreeSet::new(),
             order: None,
             generation: 0,
             near: Arc::default(),
+            away: Away::default(),
+            out: Arc::default(),
+            part: None,
+            noted: BTreeMap::new(),
+            fell: BTreeMap::new(),
+            lately: BTreeMap::new(),
         }
     }
 
@@ -1908,6 +2245,12 @@ impl Logic {
     pub fn recall_gone(&mut self, gone: ObjectId, due: bool) -> u32 {
         let looks = self.scripts.iter_mut().flat_map(|s| s.looks.values_mut());
         looks.map(|look| look.recall(gone, due) as u32).sum()
+    }
+
+    /// Test hook: it remembers wrongly whether `id` is out of play.
+    #[doc(hidden)]
+    pub fn spoil_away(&mut self, id: ObjectId) {
+        self.away.spoil(id);
     }
 
     pub fn scripts(&self) -> impl Iterator<Item = &Loaded> {
@@ -1957,12 +2300,13 @@ impl Logic {
     }
 
     /// Lends a call of `plan`, a system of script `key`, the scripts it can reach (3.8): they are out of the runner
-    /// until [`Logic::insert`] puts each back. None when it calls nothing.
+    /// until [`Logic::insert`] puts each back. None when it calls nothing. `objects`: all that the system runs on in this call, here or
+    /// elsewhere, since what a method may write depends on them.
     fn lend(
         &mut self,
         key: ScriptKey,
         plan: &Plan,
-        objects: &[ObjectId],
+        objects: &BTreeSet<ObjectId>,
         store: &SimStore,
         ctx: &StageCtx<'_>,
     ) -> Option<call::Calls> {
@@ -1979,21 +2323,20 @@ impl Logic {
             }
         }
         let stopped = ctx.faulted.union(&self.faulted_now).copied().collect();
-        let woken = self.work.woken.clone();
-        let (made, late) = (self.made.clone(), Arc::clone(&self.late));
+        let made = self.made.clone();
         Some(call::Calls::new(
             key,
             plan,
-            objects,
+            &Vec::from_iter(objects.iter().copied()),
             store,
             lent,
             stopped,
             ctx,
             self.settings,
             made,
-            woken,
-            late,
             &self.near,
+            &self.out,
+            self.part.clone(),
         ))
     }
 
@@ -2035,21 +2378,28 @@ impl Logic {
                 s.begin();
             }
             self.spawns.clear();
-            self.made = Made::at_start(store);
-            self.work = Work::at_start(self.settings.fuel_per_step);
+            self.made = Made::at_start(store, ctx.cells.clone(), ctx.acts.and_then(|a| a.cells.clone()));
             let run = self.scripts.iter().filter(|l| !ctx.faulted.contains(&l.key));
             let links = run.flat_map(|l| &l.plans).filter(|p| p.on_change()).count();
-            self.turns = Turns::at_start(self.settings.fuel_per_step, links);
-            self.late = Arc::default();
+            let cells = ctx.cells.clone().map(|of| (of, store.clone()));
+            self.work = Work::at_start(self.settings.fuel_per_step, links, cells);
+            self.stopped_in.clear();
             self.faulted_now.clear();
             self.frame = Some(frame);
             self.near.lock().expect("script stage runs on one thread").frame();
+            self.away.frame();
             if self.settings.order == Rule::FieldGraph {
                 let none = crate::order::Physics::default();
                 self.plan_order(ctx.physics.unwrap_or(&none), ctx.pins, ctx.faulted);
             }
         }
         self.made.guests = Guests::default();
+        self.part = part::Partly::new(
+            ctx.acts.and_then(|a| a.part.as_ref()),
+            ctx.others.as_ref(),
+            ctx.note_runs,
+            self.work.cells(),
+        );
         let mut report = StageReport::default();
         // The area's columns are trusted only within a stage (the engine's own systems run between stages), and only
         // between consecutive calls of one script (another script's call may have written the rows since).
@@ -2062,6 +2412,7 @@ impl Logic {
         // A script the world has stopped has no place in the order, but still reports its bound objects: whether it is
         // stopped can differ between two histories (re-solve step 4). A system with no stage of its own could have run at
         // either, so it does at both. These joins are not a call's host work.
+        self.out = self.away.follow(store);
         let stopped = self.scripts.iter_mut().enumerate();
         let stopped = stopped.filter(|(_, l)| ctx.touches && ctx.faulted.contains(&l.key));
         for (si, script) in stopped {
@@ -2072,9 +2423,19 @@ impl Logic {
                     continue;
                 }
                 if plan.on_change() {
-                    script.look(pi, &plan, store, ctx.per_player.as_ref(), gather, &mut 0, &mut report);
+                    script.look(
+                        pi,
+                        &plan,
+                        store,
+                        &self.out,
+                        ctx.per_player.as_ref(),
+                        self.part.as_deref(),
+                        gather,
+                        &mut 0,
+                        &mut report,
+                    );
                 } else {
-                    gather.bind(&plan, &bound_objects(store, &script.join(&plan), &mut 0), store);
+                    gather.bind(&plan, &plan.here.objects(store, &self.out, &mut 0), store);
                 }
             }
         }
@@ -2093,18 +2454,29 @@ impl Logic {
                 let plan = script.plans[pi].clone();
                 // So does one that faulted earlier this frame.
                 // Every script does once the budget has run out.
-                let skipped = ctx.faulted.contains(&key) || self.faulted_now.contains(&key) || self.work.over;
+                let skipped = ctx.faulted.contains(&key) || self.faulted_now.contains(&key) || self.work.over();
                 if skipped && !ctx.touches {
                     continue;
                 }
                 let mut steps = 0;
-                let join = script.join(&plan);
+                // A call before this one can have made objects, and taken some out of a folder.
+                self.out = self.away.follow(store);
                 let stops = script.stops();
                 let mut objects = Vec::new();
                 let rests = if plan.on_change() {
-                    script.look(pi, &plan, store, ctx.per_player.as_ref(), gather, &mut steps, &mut report)
+                    script.look(
+                        pi,
+                        &plan,
+                        store,
+                        &self.out,
+                        ctx.per_player.as_ref(),
+                        self.part.as_deref(),
+                        gather,
+                        &mut steps,
+                        &mut report,
+                    )
                 } else {
-                    objects = bound_objects(store, &join, &mut steps);
+                    objects = plan.here.objects(store, &self.out, &mut steps);
                     gather.bind(&plan, &objects, store);
                     // Touched all the same: whether it is stopped there can differ between two histories.
                     leave_out_stopped(stops, store, &mut objects);
@@ -2114,7 +2486,11 @@ impl Logic {
                     continue;
                 }
                 report.join_steps += steps;
-                if rests {
+                // What ran elsewhere on objects that aren't here.
+                let tag = script.tag;
+                let away = plan.link.is_none()
+                    && afar::of(ctx.afar, key, plan.index).any(|a| store.get_raw(tag, a.0).is_none());
+                if rests && !away {
                     continue;
                 }
                 if plan.link.is_some() {
@@ -2130,17 +2506,18 @@ impl Logic {
                     look.unsure.retain(|&o| !is_stopped(stops, store, o));
                     let due = w.due(marks, &look.unsure, store, ctx.per_player.as_ref());
                     look.unsure = due.runs.iter().copied().chain(due.quiet.iter().map(|r| r.1)).collect();
-                    if due.runs.is_empty() && due.quiet.is_empty() {
+                    (objects, quiet) = (due.runs, due.quiet);
+                    if objects.is_empty() && quiet.is_empty() && !away {
                         continue;
                     }
-                    (objects, quiet) = (due.runs, due.quiet);
                 }
-                self.run_system(si, &plan, &join, objects, quiet, store, ctx, &mut report, gather);
+                self.run_system(si, &plan, objects, quiet, store, ctx, &mut report, gather);
             }
         }
         report.work = self.work.total();
-        report.turns = self.turns.spent();
-        let shared = self.work.past_half() || self.turns.crowded();
+        report.room = self.work.room();
+        report.turns = self.work.turns_spent();
+        let shared = self.work.shared();
         for (si, script) in self.scripts.iter().enumerate() {
             let mut gather = gathers.remove(&si).unwrap_or_default();
             // Any script could now have decided what this one got to do (3.5a).
@@ -2148,230 +2525,266 @@ impl Logic {
             report.touches.extend(gather.finish(script.key));
         }
         let mut near = self.near.lock().expect("script stage runs on one thread");
-        (report.near_compared, report.near_missed) = near.counts();
+        let (places, away) = (near.counts(), self.away.counts());
+        (report.near_compared, report.near_missed) = (places.0 + away.0, places.1 + away.1);
         drop(near);
+        self.note_stops(&mut report, store);
+        report.afar_differs = afar::differ(ctx.afar, &report.runs);
+        report.lacks = self.part.as_ref().map(|p| p.lacked()).unwrap_or_default();
+        report.wants = self.part.as_ref().map(|p| p.wanted()).unwrap_or_default();
+        report.open = self.part.take().map(|p| p.guesses()).unwrap_or_default();
         report
     }
 
     /// One system's call on `objects` (3.3), with the marks `quiet` of those it saw for the first time if it waits for a
-    /// change. Where it fails, the script stops on that object alone (3.6): the call is undone and runs again without it,
-    /// so what it does on the others is as if that object weren't there.
+    /// change. Where it fails, or where a cell has used up its budget, what it did there is undone, and what it does on the
+    /// others is as if those objects weren't there (3.6, 4.5).
     #[allow(clippy::too_many_arguments)]
     fn run_system(
         &mut self,
         si: usize,
         plan: &Plan,
-        join: &[ComponentId],
-        mut objects: Vec<ObjectId>,
+        objects: Vec<ObjectId>,
         quiet: Rows,
         store: &mut SimStore,
         ctx: &mut StageCtx<'_>,
         report: &mut StageReport,
         gather: &mut Gather,
     ) {
-        let (key, stops) = (self.scripts[si].key, self.scripts[si].stops());
-        for round in 0.. {
-            let before = self.work.spent();
-            let all = Try { objects: &objects, quiet: &quiet, join: Some(join), from: None, land: Land::All };
-            let mut failed = match self.attempt(si, plan, all, store, ctx, report, gather) {
-                Ok((trapped, _)) => {
-                    trapped.into_iter().for_each(|f| self.stop(f, store, ctx, report));
+        let key = self.scripts[si].key;
+        // What a cell pays doesn't depend on how often another one's trouble makes everything run or land again.
+        let mut paid = Paid::default();
+        self.run_until_it_lands(si, plan, objects, quiet, &mut paid, store, ctx, report, gather);
+        self.may_cost(key, plan, paid.most.values(), store.frame());
+        self.tell_costs(key, plan.index, &paid, report);
+    }
+
+    /// [`Logic::run_system`], paid from `paid`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_until_it_lands(
+        &mut self,
+        si: usize,
+        plan: &Plan,
+        mut objects: Vec<ObjectId>,
+        mut quiet: Rows,
+        paid: &mut Paid,
+        store: &mut SimStore,
+        ctx: &mut StageCtx<'_>,
+        report: &mut StageReport,
+        gather: &mut Gather,
+    ) {
+        let (key, tag, stops) = (self.scripts[si].key, self.scripts[si].tag, self.scripts[si].stops());
+        let wakes = self.wakes(si, plan);
+        if plan.when.is_none() {
+            let (script, batch, each) = (key, plan.rows, work::each(plan));
+            let call = work::Call {
+                script,
+                tag,
+                join: plan.here.join.len(),
+                batch,
+                each,
+                wakes: Arc::clone(&wakes),
+                objects: (&objects[..]).into(),
+            };
+            self.work.begin(call, store);
+        }
+        let mut rounds: BTreeMap<usize, u32> = BTreeMap::new();
+        // Whoever called this has left out those it was stopped on before.
+        let mut had = self.marked;
+        // Where it needs what isn't here, and what.
+        let mut waits: BTreeMap<ObjectId, Missing> = BTreeMap::new();
+        // Where what somebody else says it did goes in: on objects that aren't here, and on those that it waits on.
+        let mut told: BTreeSet<ObjectId> = afar::of(ctx.afar, key, plan.index).map(|a| a.0).collect();
+        told.retain(|o| store.get_raw(tag, *o).is_none());
+        loop {
+            self.settle(store, ctx, report);
+            if self.faulted_now.contains(&key) {
+                return;
+            }
+            drop(self.leave_out(key, stops, &mut had, store, &mut objects));
+            if !waits.is_empty() {
+                objects.retain(|o| !waits.contains_key(o));
+            }
+            // Only its calls ask for them.
+            let all = match plan.calls.is_empty() {
+                true => BTreeSet::new(),
+                false => objects.iter().chain(waits.keys()).chain(&told).copied().collect(),
+            };
+            let mut done =
+                match self.execute(key, plan, &wakes, paid, &objects, &told, &all, store, ctx, report, gather) {
+                    Ok(done) => done,
+                    // This machine's own trouble, no object's.
+                    Err(fault) => {
+                        let system = plan.name.clone();
+                        return self.stop(Failed { script: key, system, object: None, fault }, store, ctx, report);
+                    }
+                };
+            // First whoever stops for all: then there is nothing more to say of single objects.
+            self.settle(store, ctx, report);
+            if self.faulted_now.contains(&key) {
+                return;
+            }
+            let failed: BTreeSet<ObjectId> = done.failed.iter().filter_map(|f| f.0.object).collect();
+            let mut more = false;
+            let mut unknown = 0;
+            if !done.failed.is_empty() || !done.refused.is_empty() {
+                let fell = done.failed.iter().filter(|f| !matches!(f.0.fault, Fault::NotHere(_))).map(|f| &f.1);
+                unknown = self.may_cost(key, plan, paid.most.values().chain(fell), store.frame());
+            }
+            for (f, n) in std::mem::take(&mut done.failed) {
+                match (&f.fault, f.object, &self.part) {
+                    (Fault::NotHere(missing), Some(object), Some(part)) => {
+                        waits.insert(object, missing.clone());
+                        part.lacks(object, missing);
+                        match afar::word(ctx, key, plan.index, object) {
+                            afar::Word::Did => more |= told.insert(object),
+                            // In a turn of its own it would have left a mark.
+                            afar::Word::Nothing if plan.when.is_some() || !self.work.by_cell() => {}
+                            afar::Word::Nothing => {
+                                let more = paid.pay(object, plan.quiet);
+                                self.work.ran(key, vec![object], vec![more]);
+                            }
+                            afar::Word::None => {
+                                self.work.unknown(key, plan, object, unknown);
+                                part.not_run(plan, object, missing, store);
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(object) = f.object {
+                            // For one in turns, with all that its turn took.
+                            let ran = paid.told.remove(&object).unwrap_or(n);
+                            self.note_fell(
+                                key,
+                                plan,
+                                object,
+                                afar::Cost { ran, failed: true, ..afar::Cost::default() },
+                            );
+                        }
+                        self.stop(f, store, ctx, report);
+                    }
+                }
+            }
+            // Once more, with what came from elsewhere in its place among the others.
+            if more {
+                continue;
+            }
+            // Whoever says what can't be has said nothing.
+            if let Some(part) = &self.part {
+                for o in &done.refused {
+                    if let Some(missing) = waits.get(o) {
+                        self.work.unknown(key, plan, *o, unknown);
+                        part.not_run(plan, *o, missing, store);
+                    }
+                }
+            }
+            // Until everything that is left has landed.
+            let again = loop {
+                self.settle(store, ctx, report);
+                if self.faulted_now.contains(&key) {
                     return;
                 }
-                Err(failed) => failed,
-            };
-            self.forget(key, plan);
-            if let [one] = objects[..] {
-                let its = failed.iter_mut().filter(|f| f.script == key && f.out_of_work().is_none());
-                its.for_each(|f| f.object = Some(one));
-            }
-            if let Some(budget) = failed.iter().find_map(Failed::out_of_work) {
-                failed.retain(|f| f.object.is_some() && f.out_of_work().is_none());
-                failed.into_iter().for_each(|f| self.stop(f, store, ctx, report));
-                report.faults.extend(self.run_out(store.frame(), budget));
-                return;
-            }
-            let whole = Failed { object: None, ..failed[0].clone() };
-            self.work.blame(&whole, key, before);
-            let one_by_one = stops.is_some() && round < ROUNDS && failed.iter().all(|f| f.fault.code().is_some());
-            let mut found_all = true;
-            if one_by_one && failed.iter().any(|f| f.object.is_none()) {
-                self.work.search(&whole);
-                let more;
-                (more, found_all) = if whole.applying || !plan.calls.is_empty() {
-                    self.scan(si, plan, &objects, store, ctx, report, gather)
-                } else {
-                    self.halve(si, plan, &objects, &whole, store, ctx, report, gather)
-                };
-                self.work.end_search();
-                self.forget(key, plan);
-                failed.extend(more);
-            }
-            failed.retain(|f| f.object.is_some() && f.out_of_work().is_none() && (one_by_one || f.script != key));
-            let known = !failed.is_empty();
-            failed.into_iter().for_each(|f| self.stop(f, store, ctx, report));
-            if !found_all {
-                // Failures have used up what they may in this step. The next one starts without whoever used the most.
-                if let Some(worst) = self.work.worst() {
-                    self.stop(Failed { object: None, ..worst }, store, ctx, report);
+                let mut gone = self.leave_out(key, stops, &mut had, store, &mut objects);
+                if !waits.is_empty() {
+                    gone.extend(objects.extract_if(.., |o| waits.contains_key(o)));
                 }
-                return;
-            }
-            // It fails on all of them together and on none alone, or too often: no one object is to blame.
-            if !known || !one_by_one {
-                self.stop(whole, store, ctx, report);
-                return;
-            }
-            objects.retain(|&o| !is_stopped(stops, store, o));
-            if objects.is_empty() && quiet.is_empty() {
+                quiet.retain(|r| !self.work.out(key, r.1));
+                // What methods did for one that is gone, later objects have seen. Only of one that failed while it ran it is
+                // taken back already.
+                if plan.calls.is_empty() {
+                    done.leave_out(&gone);
+                } else if done.mixed || gone.iter().any(|o| !failed.contains(o)) {
+                    break true;
+                }
+                self.guess_where_in_doubt(&objects);
+                let bad = match self.land(key, plan, &done, &quiet, &mut paid.acts, store, ctx, report, gather) {
+                    Ok(()) => break false,
+                    Err(bad) => bad,
+                };
+                if bad.is_empty() {
+                    continue;
+                }
+                let cells: BTreeSet<usize> = bad.iter().map(|(_, by, _)| self.work.at_its_cell(*by)).collect();
+                cells.into_iter().for_each(|at| *rounds.entry(at).or_insert(0) += 1);
+                let theirs = bad.iter().any(|(f, ..)| f.script != key);
+                for (f, by, n) in &bad {
+                    // What it ran takes no room from anyone either.
+                    let ran = if f.script == key { done.used_by(*by) } else { 0 };
+                    self.work.fail(key, *by, f, ran, ran + n);
+                    if f.script == key {
+                        let ran = paid.told.remove(by).unwrap_or(ran);
+                        self.note_fell(
+                            key,
+                            plan,
+                            *by,
+                            afar::Cost { ran, acts: *n, failed: true, ..afar::Cost::default() },
+                        );
+                    }
+                }
+                self.settle(store, ctx, report);
+                if self.faulted_now.contains(&key) {
+                    return;
+                }
+                for (f, by, _) in bad {
+                    // Leaving some out makes others fail, again and again.
+                    let at = self.work.at_its_cell(by);
+                    if rounds.get(&at).is_some_and(|&n| n > ROUNDS) {
+                        self.stop_all(at, Failed { script: key, object: None, ..f }, store, ctx, report);
+                    } else {
+                        self.stop(f, store, ctx, report);
+                    }
+                }
+                // The caller of a method that failed is told so.
+                if theirs {
+                    break true;
+                }
+            };
+            if !again {
+                done.trapped.into_iter().for_each(|f| self.stop(f, store, ctx, report));
+                report.waiting += done.waiting;
                 return;
             }
         }
     }
 
-    /// Puts the memory of script `key` back to how a step starts with it, and that of every script a call of its system
-    /// `plan` can reach (3.8), so that nothing it does from now on depends on what a call kept there that is undone.
-    fn forget(&mut self, key: ScriptKey, plan: &Plan) {
-        let (mut done, mut todo) = (BTreeSet::from([key]), Vec::new());
-        todo.extend(plan.calls.iter().map(|t| t.script));
-        if let Ok(at) = self.scripts.binary_search_by_key(&key, |l| l.key) {
-            self.scripts[at].reset();
-        }
+    /// The scripts that a call of system `plan` of script `si` can reach, itself first, with what making the memory of each
+    /// ready costs.
+    fn wakes(&self, si: usize, plan: &Plan) -> Arc<[(ScriptKey, u64)]> {
+        let mut out = vec![(self.scripts[si].key, work::wake(self.scripts[si].inst.initial_memory()))];
+        let mut todo: Vec<ScriptKey> = plan.calls.iter().map(|t| t.script).collect();
         while let Some(k) = todo.pop() {
             let Ok(at) = self.scripts.binary_search_by_key(&k, |l| l.key) else { continue };
-            if done.insert(k) {
-                let l = &mut self.scripts[at];
-                l.reset();
+            if out.iter().all(|w| w.0 != k) {
+                let l = &self.scripts[at];
+                out.push((k, work::wake(l.inst.initial_memory())));
                 todo.extend(l.plans.iter().filter(|p| p.method).flat_map(|p| p.calls.iter().map(|t| t.script)));
             }
         }
+        out.into()
     }
 
-    /// The objects a system fails on while it runs, known to fail on `objects` with `why`: the half it fails on is halved
-    /// again, down to single objects. In one call every object sees the same state and nothing of the others, so these are
-    /// just those it would fail on alone. One that never ends uses all it may each time, so there every object runs alone.
-    /// Also whether the search came to its end (4.5).
+    /// Runs `plan` on `objects` as `store` has them, with what it did elsewhere on the `told` ones, and pays for it. Nothing is written yet. A fault is this machine's own.
     #[allow(clippy::too_many_arguments)]
-    fn halve(
+    fn execute(
         &mut self,
-        si: usize,
+        key: ScriptKey,
         plan: &Plan,
+        wakes: &Arc<[(ScriptKey, u64)]>,
+        paid: &mut Paid,
         objects: &[ObjectId],
-        why: &Failed,
-        store: &mut SimStore,
-        ctx: &mut StageCtx<'_>,
-        report: &mut StageReport,
-        gather: &mut Gather,
-    ) -> (Vec<Failed>, bool) {
-        let mut found = Vec::new();
-        let mut todo = vec![(objects, why.clone())];
-        while let Some((some, why)) = todo.pop() {
-            if let [one] = *some {
-                found.push(Failed { object: Some(one), ..why });
-                continue;
-            }
-            let endless = matches!(why.fault, Fault::Fuel { .. } | Fault::HostFuel { .. });
-            for part in some.chunks(if endless { 1 } else { some.len().div_ceil(2) }) {
-                let half = Try { objects: part, quiet: &[], join: None, from: None, land: Land::Nothing };
-                let ran = self.attempt(si, plan, half, store, ctx, report, gather);
-                self.scripts[si].reset();
-                let Err(mut failed) = ran else { continue };
-                if failed.iter().any(|f| f.out_of_work().is_some()) {
-                    return (found, false);
-                }
-                todo.push((part, failed.swap_remove(0)));
-            }
-        }
-        found.sort_by_key(|f| f.object);
-        (found, true)
-    }
-
-    /// The objects a system fails on, each run alone from the state its call began with; if there is none, each after what
-    /// those before it did, since a command can fail because of another object's. Nothing of it stays but what the
-    /// scripts keep in their memory ([`Logic::forget`]). Also whether the search came to its end (4.5).
-    #[allow(clippy::too_many_arguments)]
-    fn scan(
-        &mut self,
-        si: usize,
-        plan: &Plan,
-        objects: &[ObjectId],
+        told: &BTreeSet<ObjectId>,
+        all: &BTreeSet<ObjectId>,
         store: &SimStore,
-        ctx: &mut StageCtx<'_>,
+        ctx: &StageCtx<'_>,
         report: &mut StageReport,
         gather: &mut Gather,
-    ) -> (Vec<Failed>, bool) {
-        let key = self.scripts[si].key;
-        let before = (self.spawns.clone(), self.made.clone());
-        let (mut found, mut tried, mut done) = (Vec::new(), StageReport::default(), true);
-        'found: for together in [false, true] {
-            self.forget(key, plan);
-            let (mut trial, mut wrote) = (store.clone(), false);
-            for &o in objects {
-                // A copy only if there is something to undo: what fails to land has undone it by itself.
-                if wrote && !together {
-                    trial = store.clone();
-                }
-                // Alone, only a command can fail there. The second pass finds it if a row does.
-                let land = if together { Land::All } else { Land::Commands };
-                let one = Try { objects: &[o], quiet: &[], join: None, from: Some(store), land };
-                let ran = self.attempt(si, plan, one, &mut trial, ctx, &mut tried, gather);
-                if !together {
-                    // Only a method can have made something for another object.
-                    if plan.calls.is_empty() {
-                        put_back(&mut self.spawns, vec![(o, before.0.get(&o).copied())]);
-                    } else {
-                        self.spawns.clone_from(&before.0);
-                    }
-                    self.made.clone_from(&before.1);
-                }
-                wrote = matches!(ran, Ok((_, true)));
-                let Err(failed) = ran else { continue };
-                self.scripts[si].reset();
-                done = failed.iter().all(|f| f.out_of_work().is_none());
-                found.extend(failed.into_iter().map(|f| match f.object {
-                    None if f.script == key => Failed { object: Some(o), ..f },
-                    _ => f,
-                }));
-                if !done {
-                    break 'found;
-                }
-            }
-            if !found.is_empty() {
-                break;
-            }
-        }
-        (self.spawns, self.made) = before;
-        report.calls += tried.calls;
-        report.fuel += tried.fuel;
-        report.batches += tried.batches;
-        report.join_steps += tried.join_steps;
-        report.fp_resets += tried.fp_resets;
-        (found, done)
-    }
-
-    /// Runs `plan` as `t` says and writes what it did to `store`. If anything failed, `store` is as it was, and what failed
-    /// is returned, with its object where that is known. Otherwise the methods that broke while their callers went on
-    /// (3.8), and whether `store` changed at all.
-    #[allow(clippy::too_many_arguments)]
-    fn attempt(
-        &mut self,
-        si: usize,
-        plan: &Plan,
-        t: Try<'_>,
-        store: &mut SimStore,
-        ctx: &mut StageCtx<'_>,
-        report: &mut StageReport,
-        gather: &mut Gather,
-    ) -> Result<(Vec<Failed>, bool), Vec<Failed>> {
-        let (settings, rate_hz, key) = (self.settings, ctx.rate_hz, self.scripts[si].key);
-        let objects = t.objects;
-        let from: &SimStore = t.from.unwrap_or(store);
-        let mut sorted = objects.to_vec();
-        sorted.sort_unstable();
+    ) -> Result<Done, Fault> {
+        let (settings, rate_hz) = (self.settings, ctx.rate_hz);
         // Lending takes the scripts it can reach out of the list, so this one is found again by its key.
-        let calls = self.lend(key, plan, &sorted, from, ctx);
+        let calls = self.lend(key, plan, all, store, ctx);
         let at = self.scripts.binary_search_by_key(&key, |l| l.key).expect("a script isn't lent to itself");
-        let script = &mut self.scripts[at];
+        let (script, work) = (&mut self.scripts[at], &mut self.work);
+        let made = plan.asks_room.then(|| Arc::new(self.made.clone()));
         let checks = Checks {
             steps_before: ctx.steps_before,
             validate: ctx.validate.as_deref().map(|v| v as RowCheck<'_>),
@@ -2380,186 +2793,313 @@ impl Logic {
             members: ctx.members.as_ref(),
             local: None,
             calls: calls.as_ref(),
-            room: if plan.creates { self.made.room(key) } else { 0 },
-            late: is_late(&self.late, plan),
+            part: self.part.as_ref(),
+            room: made.as_ref(),
+            late: false,
             near: &self.near,
+            out: &self.out,
         };
-        let own = |object, fault| Failed { script: key, system: plan.name.clone(), object, fault, applying: false };
-        let (mut failed, mut waiting) = (Vec::new(), 0);
-        let (mut rows, mut given, mut held) = (Rows::new(), Vec::new(), Vec::new());
+        let mut done = Done::default();
+        let mut trouble = None;
+        let mut away: std::collections::VecDeque<_> =
+            afar::of(ctx.afar, key, plan.index).filter(|a| told.contains(&a.0)).collect();
+        away.make_contiguous().sort_by_key(|a| (a.1.map_or(0, |r| r.turn), a.0));
+        if let Some(part) = &self.part {
+            drop(part.take_asked());
+        }
+        done.away = away.iter().map(|a| a.0).collect();
         if let Some(when) = &plan.when {
             let marks = script.marks.expect("bound with marks");
-            let fuel_per_call = settings.fuel_per_call.min(Turns::one(settings.fuel_per_step));
-            let settings = RunSettings { fuel_per_call, ..settings };
-            rows.extend_from_slice(t.quiet);
-            let (mut used, mut ran) = (0, 0);
-            for &object in objects {
-                if !self.turns.another(used) {
-                    break;
-                }
-                ran += 1;
-                let mut purse = Purse { work: &mut self.work, payer: key, turn: Some(&mut used) };
-                let (one, purse) = ([object], &mut purse);
-                match call_system(script, plan, &one, from, rate_hz, settings, checks, report, gather, purse) {
-                    Ok((mut r, cmds, h)) => {
-                        r.push(when.after(marks, object, from, ctx.per_player.as_ref(), &r));
-                        used += work::written(&r);
-                        rows.append(&mut r);
-                        if !cmds.is_empty() {
-                            given.push(Given { object: Some(object), cmds });
+            let settings = RunSettings {
+                fuel_per_call: settings.fuel_per_call.min(Turns::one(settings.fuel_per_step)),
+                ..settings
+            };
+            for (k, &object) in objects.iter().enumerate() {
+                let turn = (mark::Mark::read(store.get_raw(marks, object), when.mark_at()).ran, object);
+                while let Some((o, run)) = away.pop_front_if(|a| (a.1.map_or(0, |r| r.turn), a.0) < turn) {
+                    if let Some(run) = run {
+                        let fuel = settings.fuel_per_call;
+                        let (done, report) = (&mut done, &mut *report);
+                        let good =
+                            afar::put_in(script, plan, o, run, store, rate_hz, fuel, checks, done, report, gather);
+                        if !good {
+                            done.refused.push(o);
                         }
-                        held.extend(h);
+                        if (good || run.too_much) && store.get_raw(script.tag, o).is_some() {
+                            afar::pay(work, paid, key, plan, wakes, o, run);
+                        }
                     }
+                }
+                if !paid.most.contains_key(&object) && !work.turn(object) {
+                    // Others may still have room, in their cells.
+                    done.waiting += 1;
+                    continue;
+                }
+                let late = work.by_late(&[object]).pop_first().expect("one object").0;
+                if let Some(calls) = checks.calls {
+                    calls.set_late(&late);
+                }
+                let checks = Checks { late: is_late(&late, plan), ..checks };
+                let mut ran = match call_system(
+                    script,
+                    plan,
+                    &objects[k..=k],
+                    store,
+                    rate_hz,
+                    settings,
+                    checks,
+                    report,
+                    gather,
+                    None,
+                ) {
+                    Ok(ran) => ran,
                     Err(f) => {
-                        script.reset();
-                        failed.push(own(Some(object), f));
+                        trouble = Some(f);
+                        break;
+                    }
+                };
+                // All of it goes to the turns, a failure too: it runs on each object by itself, so the others lose nothing.
+                let mut used = work::one_call(plan) + ran.used.iter().map(|u| u.1).sum::<u64>();
+                used += ran.failed.iter().map(|f| f.1).sum::<u64>();
+                if !ran.used.is_empty() {
+                    let mark = when.after(marks, object, store, ctx.per_player.as_ref(), &ran.rows);
+                    used += work::row(mark.2.len());
+                    ran.rows.push(mark);
+                }
+                if checks.part.is_some_and(|p| p.notes()) {
+                    let waits = ran.failed.iter().any(|f| matches!(f.0.fault, Fault::NotHere(_)));
+                    let run = afar::RunOf { script: key, system: plan.index, object };
+                    match ctx.afar.and_then(|a| a.get(&run)) {
+                        // Now, since what it cost where it ran decides who gets the next turn.
+                        Some(Some(run)) if waits => used = used.max(run.cost.of_turn(plan.quiet)),
+                        _ if waits => drop(paid.told.remove(&object)),
+                        _ => drop(paid.told.insert(object, used)),
                     }
                 }
+                work.turned(object, paid.pay(object, used), wakes);
+                ran.used.clear();
+                done.add(ran);
             }
-            self.turns.end(used);
-            waiting = (objects.len() - ran) as u32;
         } else {
-            let mut purse = Purse { work: &mut self.work, payer: key, turn: None };
-            let paid = t.join.map_or(Ok(()), |join| purse.system(plan, join, objects, from));
-            let purse = &mut purse;
-            let ran = paid.and_then(|()| {
-                call_system(script, plan, objects, from, rate_hz, settings, checks, report, gather, purse)
-            });
-            match ran {
-                Ok((r, cmds, h)) => {
-                    (rows, held) = (r, h);
-                    if !cmds.is_empty() {
-                        given.push(Given { object: None, cmds });
+            'all: for (late, mut todo) in work.by_late(objects) {
+                if let Some(calls) = checks.calls {
+                    calls.set_late(&late);
+                }
+                let checks = Checks { late: is_late(&late, plan), ..checks };
+                while !todo.is_empty() {
+                    while let Some((o, run)) = away.pop_front_if(|a| a.0 < todo[0]) {
+                        if let Some(run) = run {
+                            let fuel = settings.fuel_per_call;
+                            let (done, report) = (&mut done, &mut *report);
+                            let good =
+                                afar::put_in(script, plan, o, run, store, rate_hz, fuel, checks, done, report, gather);
+                            if !good {
+                                done.refused.push(o);
+                            }
+                            if (good || run.too_much) && store.get_raw(script.tag, o).is_some() {
+                                afar::pay(work, paid, key, plan, wakes, o, run);
+                            }
+                        }
+                    }
+                    let until = away.front().map_or(todo.len(), |a| todo.partition_point(|o| *o < a.0));
+                    // It may run again: for what its methods did, or since one of its runs is taken from elsewhere.
+                    let most = (!plan.calls.is_empty() || checks.part.is_some()).then_some(&mut paid.most);
+                    let purse = Some(Purse { work: &mut *work, paid: most });
+                    let mut ran = match call_system(
+                        script,
+                        plan,
+                        &todo[..until],
+                        store,
+                        rate_hz,
+                        settings,
+                        checks,
+                        report,
+                        gather,
+                        purse,
+                    ) {
+                        Ok(ran) => ran,
+                        Err(f) => {
+                            trouble = Some(f);
+                            break 'all;
+                        }
+                    };
+                    todo.drain(..ran.to);
+                    if !paid.told.is_empty() {
+                        ran.used.iter().for_each(|u| _ = paid.told.remove(&u.0));
+                    }
+                    paid.told.extend(std::mem::take(&mut ran.costs));
+                    done.add(ran);
+                    // It may have stopped early because something ran out.
+                    if work.any_out() {
+                        todo.retain(|&o| !work.out(key, o));
                     }
                 }
-                Err(f) => failed.push(own(None, f)),
             }
         }
-        if let Err(f) = self.turns.settle(&mut self.work, key) {
-            failed.push(own(None, f));
+        for (o, run) in away {
+            if let Some(run) = run {
+                let (fuel, done) = (settings.fuel_per_call, &mut done);
+                let good = afar::put_in(script, plan, o, run, store, rate_hz, fuel, checks, done, report, gather);
+                if !good {
+                    done.refused.push(o);
+                }
+                if (good || run.too_much) && store.get_raw(script.tag, o).is_some() {
+                    afar::pay(work, paid, key, plan, wakes, o, run);
+                }
+            }
         }
-        let (mut gave, mut trapped) = (Vec::new(), Vec::new());
-        if let Some(calls) = calls {
-            let s = calls.settle();
-            self.work.woken.extend(s.woken);
+        if plan.when.is_some() {
+            work.pass_over(key);
+        }
+        let mut settled = calls.map(call::Calls::settle);
+        if let Some(part) = self.part.as_deref().filter(|p| p.notes()) {
+            let (called, onward) = settled
+                .as_mut()
+                .map(|s| (std::mem::take(&mut s.called), std::mem::take(&mut s.onward)))
+                .unwrap_or_default();
+            let failed: BTreeSet<ObjectId> =
+                done.failed.iter().filter_map(|f| f.0.object).chain(done.away.iter().copied()).collect();
+            afar::note(
+                &mut done,
+                &self.scripts[at],
+                plan,
+                Some(objects),
+                &failed,
+                part,
+                store,
+                called,
+                onward,
+                &mut self.noted,
+            );
+            for (run, o) in &mut done.runs {
+                o.cost.ran = paid.told.get(&run.object).copied().unwrap_or(0);
+            }
+        }
+        if let Some(s) = settled {
             for l in s.scripts {
                 self.insert(l);
             }
             report.calls += s.ran;
             report.fp_resets += s.fp_resets;
             gather.absorb(s.gather);
-            gave = s.gave;
-            trapped = s.faults;
+            done.gave = s.gave;
+            done.told = s.told;
+            done.trapped = s.faults;
             // Its methods' rows, then its own: no row is in both (a call that would write one is `BUSY`).
-            rows.splice(0..0, s.rows);
-            held.extend(s.held);
+            done.theirs = s.wrote;
+            done.rows.splice(0..0, s.rows);
+            done.held.extend(s.held);
         }
-        if !failed.is_empty() {
-            return Err(failed);
-        }
-        let mut wrote = false;
-        let mut cmds = gave.iter().flat_map(|g| &g.cmds).chain(given.iter().flat_map(|g| &g.cmds));
-        let lands = match t.land {
-            Land::All => true,
-            Land::Commands => cmds.any(|c| !matches!(c, Cmd::Emit { .. })),
-            Land::Nothing => false,
-        };
-        if lands {
-            wrote = self.land(si, plan, store, ctx, (rows, given, held), gave, report, gather)?;
-            report.waiting += waiting;
-        } else {
-            // The area holds rows the store never got.
-            self.scripts[si].resident.clear();
-            self.scripts[si].resident_ids.clear();
-        }
-        Ok((trapped, wrote))
+        trouble.map_or(Ok(done), Err)
     }
 
-    /// Writes what a call did, and its methods, to `store`, or nothing of it. Then all that failed is returned, as far as
-    /// it is known whose it was. Whether there was anything to write.
+    /// Writes what a call did, and its methods, to `store`, and charges the commands to the objects that gave them. If
+    /// anything fails, `store` is as it was and all that failed is returned, with what each used. Nothing is returned if
+    /// only a budget ran out: then whoever is there no longer has to be left out.
     #[allow(clippy::too_many_arguments)]
     fn land(
         &mut self,
-        si: usize,
+        key: ScriptKey,
         plan: &Plan,
+        done: &Done,
+        quiet: &Rows,
+        paid: &mut BTreeMap<ObjectId, u64>,
         store: &mut SimStore,
         ctx: &mut StageCtx<'_>,
-        (rows, given, held): (Rows, Vec<Given>, Vec<ObjectId>),
-        gave: Vec<call::Gave>,
         report: &mut StageReport,
         gather: &mut Gather,
-    ) -> Result<bool, Vec<Failed>> {
-        let held = held.into_iter().map(|o| (o, Refused::Guarded(o)));
-        if rows.is_empty() && given.is_empty() && gave.is_empty() {
-            report.refused.extend(held);
-            return Ok(false);
-        }
+    ) -> Result<(), Vec<(Failed, ObjectId, u64)>> {
+        // What a run did, with what it cost, if that is told.
+        let with_cost = |run: &afar::RunOf, o: &afar::Outcome, paid: &BTreeMap<ObjectId, u64>| {
+            let mut o = o.clone();
+            if !o.cost.is_none() {
+                o.cost.acts = paid.get(&run.object).copied().unwrap_or(0);
+                o.cost = o.cost.capped();
+            }
+            (*run, o)
+        };
+        let held = || done.held.iter().map(|&o| (o, Refused::Guarded(o)));
+        let at = self.scripts.binary_search_by_key(&key, |l| l.key).expect("it ran");
+        let script = &mut self.scripts[at];
+        let acts = done.commands().any(|c| !matches!(c, Cmd::Emit { .. }));
         // A command, its methods' too, can rewrite a row this call bound: a destroy moves what it orphans, `place_player`
         // the body. The area holds the row from before that, so the next system copies it in again.
-        let mut cmds = gave.iter().flat_map(|g| &g.cmds).chain(given.iter().flat_map(|g| &g.cmds));
-        if cmds.any(|c| !matches!(c, Cmd::Emit { .. })) {
-            let script = &mut self.scripts[si];
+        if acts {
             script.resident.clear();
             script.resident_ids.clear();
         }
-        let failed = match self.write(si, plan, store, ctx, &rows, &gave, &given, false, gather) {
-            Ok(part) => {
-                report.refused.extend(held);
-                report.absorb(part);
-                return Ok(true);
+        if done.rows.is_empty() && quiet.is_empty() && done.commands().next().is_none() && done.told.is_empty() {
+            report.refused.extend(held());
+            if let Some(part) = &self.part {
+                let sure = done.runs.iter().filter(|(run, _)| !part.is_guess(run.object));
+                report.runs.extend(sure.map(|(run, o)| with_cost(run, o, &*paid)));
+                report.onward.extend(done.onward.clone());
             }
-            Err(failed) => failed,
-        };
-        // The first is known. Once more, to find all the others too.
-        if gave.len() + given.len() < 2 || failed[0].out_of_work().is_some() {
-            return Err(failed);
+            return Ok(());
         }
-        let alone = !self.work.searching();
-        if alone {
-            self.work.search(&failed[0]);
-        }
-        let all = self.write(si, plan, store, ctx, &rows, &gave, &given, true, gather);
-        if alone {
-            self.work.end_search();
-        }
-        let mut all = all.err().unwrap_or_default();
-        all.retain(|f| f.out_of_work().is_none());
-        Err(if all.is_empty() { failed } else { all })
-    }
-
-    /// [`Apply::apply`] of one call. A fault while applying discards the whole call too (3.6): the store and the spawn
-    /// counts go back to the copy-on-write snapshot, and nothing it did is reported.
-    #[allow(clippy::too_many_arguments)]
-    fn write(
-        &mut self,
-        si: usize,
-        plan: &Plan,
-        store: &mut SimStore,
-        ctx: &mut StageCtx<'_>,
-        rows: &Rows,
-        gave: &[call::Gave],
-        given: &[Given],
-        each: bool,
-        gather: &mut Gather,
-    ) -> Result<StageReport, Vec<Failed>> {
+        let own = Issuer { script: key, system: &plan.name, tag: (script.tag, script.tag_size) };
         let snapshot = store.clone();
-        let mut cmds = gave.iter().flat_map(|g| &g.cmds).chain(given.iter().flat_map(|g| &g.cmds));
-        let creates = cmds.any(|c| matches!(c, Cmd::Create { .. } | Cmd::Copy { .. }));
+        let creates = done.commands().any(|c| matches!(c, Cmd::Create { .. } | Cmd::Copy { .. }));
         let before = creates.then(|| (self.spawns.clone(), self.made.clone()));
-        let mut part = StageReport::default();
-        let (key, tag) = (self.scripts[si].key, (self.scripts[si].tag, self.scripts[si].tag_size));
-        let (spawns, made) = (&mut self.spawns, &mut self.made);
-        let purse = Purse { work: &mut self.work, payer: key, turn: None };
-        let mut a = Apply { spawns, made, purse, tag, before_call: &snapshot, report: &mut part, gather };
-        match a.apply(key, plan, store, ctx, rows, gave, given, each) {
-            Ok(()) => Ok(part),
-            Err(failed) => {
-                *store = snapshot;
-                if let Some(b) = before {
-                    (self.spawns, self.made) = b;
+        // Once it is known that something fails, once more, to find all that does.
+        let mut each = false;
+        loop {
+            let mut part = StageReport::default();
+            let mut a = Apply {
+                spawns: &mut self.spawns,
+                made: &mut self.made,
+                cost: 0,
+                tag: own.tag,
+                before_call: &snapshot,
+                report: &mut part,
+                gather,
+                made_by: Vec::new(),
+                givers: &done.givers,
+            };
+            let landed = match a.apply(&own, store, ctx, done, quiet, &mut self.work, paid, each) {
+                Ok(landed) => landed,
+                Err(fault) => {
+                    let system = plan.name.clone();
+                    self.stop(Failed { script: key, system, object: None, fault }, store, ctx, report);
+                    return Ok(());
                 }
-                Err(failed)
+            };
+            let made_by = a.made_by;
+            // Too much for one cell, so each looks at what it has left itself.
+            let split = landed.too_much && self.work.split_now();
+            if landed.failed.is_empty() && !split {
+                paid.extend(&landed.used);
+                if !landed.used.is_empty() {
+                    let (objects, used) = landed.used.into_iter().unzip();
+                    self.work.ran(key, objects, used);
+                }
+                if !landed.too_much && !self.work.has_run_out() {
+                    if let Some(part) = &self.part {
+                        part.follow(plan, done, &made_by);
+                        let sure = done.runs.iter().filter(|(run, _)| !part.is_guess(run.object));
+                        report.runs.extend(sure.map(|(run, o)| with_cost(run, o, &*paid)));
+                        report.onward.extend(done.onward.clone());
+                    }
+                    made_by.into_iter().for_each(|(id, by)| self.work.made(id, by));
+                    for &(script, object, n) in &done.told {
+                        self.work.ran(script, vec![object], vec![n]);
+                    }
+                    report.refused.extend(held());
+                    report.absorb(part);
+                    return Ok(());
+                }
             }
+            *store = snapshot.clone();
+            if let Some((spawns, made)) = &before {
+                (self.spawns, self.made) = (spawns.clone(), made.clone());
+            }
+            if split {
+                continue;
+            }
+            if each || landed.failed.is_empty() {
+                return Err(landed.failed);
+            }
+            each = true;
         }
     }
 
@@ -2586,41 +3126,148 @@ impl Logic {
             members: ctx.members.as_ref(),
             local: None,
             calls: None,
-            room: 0,
+            part: self.part.as_ref(),
+            room: None,
             late: false,
             near: &self.near,
+            out: &self.out,
         };
-        let before = report.waiting;
         let mut look = script.looks.remove(&pi).expect("brought up to date above");
+        if let Some(part) = &self.part {
+            drop(part.take_asked());
+        }
         let mut bad = Vec::new();
-        let ran = link::call(script, plan, &mut look, store, checks, report, &mut self.turns, &mut bad);
-        script.looks.insert(pi, look);
-        if report.waiting > before {
-            let drives = plan.bound.iter().filter(|b| b.access == Access::Write).map(|b| b.id);
-            Arc::make_mut(&mut self.late).extend(drives);
-        }
-        let own = |object, fault| Failed { script: key, system: plan.name.clone(), object, fault, applying: false };
-        let paid = self.turns.settle(&mut self.work, key);
-        let landed = match (ran, paid) {
-            // A link gives no commands.
-            (Ok((rows, _, held)), Ok(())) => {
-                self.land(si, plan, store, ctx, (rows, Vec::new(), held), Vec::new(), report, gather)
-            }
-            (Err(f), _) | (_, Err(f)) => Err(vec![own(None, f)]),
+        let elsewhere = |object| {
+            let run = afar::RunOf { script: key, system: plan.index, object };
+            let run = ctx.afar.and_then(|a| a.get(&run))?.as_ref()?;
+            Some((run.turn, run.cost.of_turn(plan.quiet)))
         };
-        bad.into_iter().for_each(|(o, f)| self.stop(own(Some(o), f), store, ctx, report));
-        for f in landed.err().into_iter().flatten() {
-            match f.out_of_work() {
-                Some(budget) => report.faults.extend(self.run_out(store.frame(), budget)),
-                None => self.stop(f, store, ctx, report),
+        let mut costs = Paid::default();
+        let work = &mut self.work;
+        let ran =
+            link::call(script, plan, &mut look, store, checks, report, work, &mut bad, &elsewhere, &mut costs.told);
+        script.looks.insert(pi, look);
+        // What it did elsewhere, on objects where something it reads isn't here.
+        let waits = |o: ObjectId| bad.iter().any(|b| b.0 == o && matches!(b.1, Fault::NotHere(_)));
+        let mut away: BTreeMap<ObjectId, Option<&afar::Outcome>> = afar::of(ctx.afar, key, plan.index).collect();
+        away.retain(|o, _| waits(*o));
+        let mut put = Done::default();
+        for (&o, run) in &away {
+            if let Some(run) = run
+                && !afar::put_in(script, plan, o, run, store, ctx.rate_hz, 0, checks, &mut put, report, gather)
+            {
+                put.refused.push(o);
             }
         }
+        let failed: BTreeSet<ObjectId> = bad.iter().map(|b| b.0).chain(away.keys().copied()).collect();
+        let own = |object, fault| Failed { script: key, system: plan.name.clone(), object, fault };
+        self.work.pass_over(key);
+        let unknown = self.may_cost(key, plan, costs.told.values(), store.frame());
+        for (o, f) in bad {
+            match (&f, &self.part) {
+                (Fault::NotHere(missing), Some(part)) => {
+                    part.lacks(o, missing);
+                    if put.refused.contains(&o) || matches!(afar::word(ctx, key, plan.index, o), afar::Word::None) {
+                        self.work.unknown(key, plan, o, unknown);
+                        part.not_run(plan, o, missing, store);
+                    }
+                }
+                _ => {
+                    let ran = costs.told.remove(&o).unwrap_or(0);
+                    self.note_fell(key, plan, o, afar::Cost { ran, failed: true, ..afar::Cost::default() });
+                    self.stop(own(Some(o), f), store, ctx, report);
+                }
+            }
+        }
+        self.settle(store, ctx, report);
+        let (rows, held) = match ran {
+            Ok(ran) => ran,
+            Err(f) => return self.stop(own(None, f), store, ctx, report),
+        };
+        if self.faulted_now.contains(&key) {
+            return;
+        }
+        let mut done = Done { rows, held, ..Done::default() };
+        done.rows.extend(put.rows);
+        done.held.extend(put.held);
+        if let Some(part) = self.part.as_deref().filter(|p| p.notes()) {
+            let at = self.scripts.binary_search_by_key(&key, |l| l.key).expect("it ran");
+            let (called, onward) = (Vec::new(), Vec::new());
+            let l = &self.scripts[at];
+            afar::note(&mut done, l, plan, None, &failed, part, store, called, onward, &mut self.noted);
+            for (run, o) in &mut done.runs {
+                o.cost.ran = costs.told.get(&run.object).copied().unwrap_or(0);
+            }
+        }
+        let touched: BTreeSet<ObjectId> = done.rows.iter().map(|r| r.1).chain(done.held.iter().copied()).collect();
+        done.leave_out(&touched.into_iter().filter(|&o| self.work.out(key, o)).collect());
+        // A link gives no commands.
+        self.guess_where_in_doubt(&done.rows.iter().map(|r| r.1).collect::<Vec<_>>());
+        let landed = self.land(key, plan, &done, &Rows::new(), &mut costs.acts, store, ctx, report, gather);
+        landed.err().into_iter().flatten().for_each(|(f, ..)| self.stop(f, store, ctx, report));
+        self.tell_costs(key, plan.index, &costs, report);
+    }
+
+    /// What a run of `plan` that can't be done here may have cost: the most that one cost here lately, these too. More is possible, but the
+    /// most that a call may use would leave no cell with three such runs anything that is sure, for as long as nobody can do them.
+    /// If somebody can, their word comes and the step is done again.
+    fn may_cost<'a>(
+        &mut self,
+        script: ScriptKey,
+        plan: &Plan,
+        costs: impl Iterator<Item = &'a u64>,
+        now: Frame,
+    ) -> u64 {
+        const LATELY: u64 = 60;
+        if !self.work.by_cell() {
+            return 0;
+        }
+        let most = costs.copied().max().unwrap_or(0);
+        let (since, had) = self.lately.entry((script, plan.index)).or_insert((now, 0));
+        // Stepped again from before that it counts on.
+        if now.0 > since.0 + LATELY {
+            (*since, *had) = (now, 0);
+        }
+        *had = most.max(*had);
+        (*had).max(plan.quiet)
+    }
+
+    /// What a run that failed on `object` cost, for whoever can't do it.
+    fn note_fell(&mut self, script: ScriptKey, plan: &Plan, object: ObjectId, cost: afar::Cost) {
+        if self.part.as_ref().is_some_and(|p| p.notes()) {
+            self.fell.insert(afar::RunOf { script, system: plan.index, object }, cost);
+        }
+    }
+
+    /// Of a run in a cell that may have run out before it, somewhere where what another run there cost is known, nothing is sure.
+    fn guess_where_in_doubt(&mut self, objects: &[ObjectId]) {
+        if let Some(part) = &self.part {
+            objects.iter().filter(|o| self.work.in_doubt(**o)).for_each(|o| part.guess(*o));
+        }
+    }
+
+    /// Takes out of `objects` those on which script `key` may no longer run in this step: too much was done there, or it was
+    /// stopped there since `had` marks had been made. It costs nothing for each object if neither has happened.
+    fn leave_out(
+        &mut self,
+        key: ScriptKey,
+        stops: Option<Stops>,
+        had: &mut u64,
+        store: &SimStore,
+        objects: &mut Vec<ObjectId>,
+    ) -> BTreeSet<ObjectId> {
+        let stopped = std::mem::replace(had, self.marked) != self.marked;
+        if !stopped && !self.work.any_out() {
+            return BTreeSet::new();
+        }
+        let gone = |o: &mut ObjectId| self.work.out(key, *o) || stopped && is_stopped(stops, store, *o);
+        objects.extract_if(.., gone).collect()
     }
 
     /// Stops a script where it failed (3.6): on that object, by a mark in the object's rows ([`Stopped`]), until a new
     /// version of the script comes. Everywhere if no one object is to blame, or it has nowhere for the mark.
     fn stop(&mut self, f: Failed, store: &mut SimStore, ctx: &StageCtx<'_>, report: &mut StageReport) {
-        let Failed { script, system, object, fault, applying: _ } = f;
+        let Failed { script, system, object, fault } = f;
         let frame = store.frame();
         let mut stops = None;
         let mut index = 0;
@@ -2637,6 +3284,7 @@ impl Logic {
                 let step = step_of(store, ctx.steps_before);
                 let mark = Stopped { step, code, system: index };
                 store.insert_raw(stops.at, object, &mark.row()).expect("a mark is a row of its component");
+                self.marked += 1;
                 report.written.push((stops.at, object));
                 report.stops.push(StopReport { script, system, object, frame, step, fault });
             }
@@ -2645,28 +3293,52 @@ impl Logic {
         }
     }
 
-    /// The budget of the step ran out (4.5): the call under way is undone, no script runs until the next frame, and one
-    /// is stopped, unless one already was in this frame: the next has the room that one took. Failures count towards it
-    /// only beyond their own allowance, and then whoever's used the most is the one.
-    fn run_out(&mut self, frame: Frame, budget: u64) -> Option<FaultReport> {
-        self.work.over = true;
-        if !self.faulted_now.is_empty() {
-            return None;
+    /// Stops a script for all that the account at `at` counts: on each of its objects in that cell, or everywhere if the
+    /// whole world counts together or it has nowhere for the marks.
+    fn stop_all(&mut self, at: usize, f: Failed, store: &mut SimStore, ctx: &StageCtx<'_>, report: &mut StageReport) {
+        let script = self.scripts.binary_search_by_key(&f.script, |l| l.key).ok().map(|i| &self.scripts[i]);
+        let Some(tag) = script.filter(|l| at != 0 && l.stops.is_some()).map(|l| l.tag) else {
+            return self.stop(Failed { object: None, ..f }, store, ctx, report);
+        };
+        let all: Vec<ObjectId> = store.rows(tag).map(|r| r.0).collect();
+        // Another one might be the one that is stopped.
+        let part = self.part.clone().filter(|_| self.work.at_in_doubt(at));
+        for o in all {
+            if self.work.at(o) == at {
+                if let Some(part) = &part {
+                    part.guess(o);
+                }
+                self.stop(Failed { object: Some(o), ..f.clone() }, store, ctx, report);
+            }
         }
-        if let Some(Failed { script, system, fault, .. }) = self.work.worst() {
-            self.faulted_now.insert(script);
-            return Some(FaultReport { script, system, frame, fault });
+    }
+
+    /// Stops whom it has to where something ran out (4.5). Of the budget, no script runs there until the next frame, and one
+    /// is stopped, unless one already was in this frame: the next has the room that one took.
+    fn settle(&mut self, store: &mut SimStore, ctx: &StageCtx<'_>, report: &mut StageReport) {
+        while let Some(what) = self.work.next_ran_out() {
+            let (at, f) = match what {
+                work::RanOut::Failures(at) => (at, self.work.worst(at)),
+                work::RanOut::Budget(at) => {
+                    let of = |key: &ScriptKey| {
+                        self.scripts.binary_search_by_key(key, |l| l.key).ok().map(|i| &self.scripts[i])
+                    };
+                    let newest = self.work.heaviest_newcomer(at, |key| of(key).map(Loaded::stops_by));
+                    let fault = Fault::StepFuel { budget: self.settings.fuel_per_step };
+                    (at, newest.map(|script| Failed { script, system: String::new(), object: None, fault }))
+                }
+            };
+            let first = self.stopped_in.insert(at) && (at != 0 || self.faulted_now.is_empty());
+            if let Some(f) = f.filter(|_| first || matches!(what, work::RanOut::Failures(_))) {
+                self.stop_all(at, f, store, ctx, report);
+            }
         }
-        let of = |key: &ScriptKey| self.scripts.binary_search_by_key(key, |l| l.key).ok().map(|i| &self.scripts[i]);
-        let script = self.work.heaviest_newcomer(|key| of(key).map(Loaded::stops_by))?;
-        self.faulted_now.insert(script);
-        Some(FaultReport { script, system: String::new(), frame, fault: Fault::StepFuel { budget } })
     }
 }
 
 type Rows = Vec<(ComponentId, ObjectId, Vec<u8>)>;
 
-/// How often a system's call runs again in one step without the objects it failed on, before the script stops everywhere.
+/// How often what a call did lands again in one step without the objects it failed on, before the script stops for all.
 /// Once is enough unless leaving some out makes others fail.
 const ROUNDS: u32 = 8;
 
@@ -2677,43 +3349,110 @@ struct Failed {
     system: String,
     object: Option<ObjectId>,
     fault: Fault,
-    /// Whether it ran to its end, but what it asked for couldn't be done.
-    applying: bool,
 }
 
-/// The commands a system gave: all of a call's together, or those of one object if it runs on each by itself.
+/// The commands a system gave for one object.
 struct Given {
-    object: Option<ObjectId>,
+    object: ObjectId,
     cmds: Vec<Cmd>,
+    /// As the script gave them, if they are to be noted.
+    raw: Vec<u8>,
 }
 
-/// One try of a system's call ([`Logic::attempt`]).
-#[derive(Clone, Copy)]
-struct Try<'a> {
-    objects: &'a [ObjectId],
-    /// The marks of those a waiting system saw for the first time.
-    quiet: &'a [(ComponentId, ObjectId, Vec<u8>)],
-    /// What finding the system's objects goes over, if that is paid for too ([`Loaded::join`]).
-    join: Option<&'a [ComponentId]>,
-    /// The state it reads, if that isn't the one it writes to.
-    from: Option<&'a SimStore>,
-    land: Land,
+/// What one run of a system's call did ([`call_system`]), nothing of it written.
+#[derive(Default)]
+struct Ran {
+    /// The changed rows, checked.
+    rows: Rows,
+    given: Vec<Given>,
+    /// The held objects whose `Transform` write was dropped.
+    held: Vec<ObjectId>,
+    /// The objects it ran on to the end, and what each used.
+    used: Vec<(ObjectId, u64)>,
+    /// Those it failed on, and what that used. Nothing they did is in here.
+    failed: Vec<(Failed, u64)>,
+    /// One failed only after others had run, which may have seen what its methods did.
+    mixed: bool,
+    /// What those cost that others may not be able to do, if they are to be told ([`Paid::told`]).
+    costs: Vec<(ObjectId, u64)>,
+    /// How many of the objects it went over: not all if something ran out ([`Work::has_run_out`]), or failures used much.
+    to: usize,
 }
 
-/// What of a try is written ([`Try::land`]). Unless it is all of it, only whether it fails is of interest.
-#[derive(Clone, Copy)]
-enum Land {
-    All,
-    /// All of it, but only if it gave a command that can fail.
-    Commands,
-    Nothing,
+/// What a system's call and its methods did, nothing of it written.
+#[derive(Default)]
+struct Done {
+    rows: Rows,
+    given: Vec<Given>,
+    held: Vec<ObjectId>,
+    /// The objects its methods wrote, each with the one it was done for.
+    theirs: BTreeSet<(ObjectId, ObjectId)>,
+    used: Vec<(ObjectId, u64)>,
+    failed: Vec<(Failed, u64)>,
+    mixed: bool,
+    /// What its methods gave, and those that broke while their callers went on (3.8).
+    gave: Vec<call::Gave>,
+    /// What methods used that were only told.
+    told: Vec<(ScriptKey, ObjectId, u64)>,
+    trapped: Vec<Failed>,
+    /// On how many objects it is due and has to wait.
+    waiting: u32,
+    /// What it did on each object, for whoever can't run it there.
+    runs: BTreeMap<afar::RunOf, afar::Outcome>,
+    /// What came of calls that it made elsewhere ([`StageReport::onward`]).
+    onward: BTreeMap<(afar::RunOf, afar::Way), Vec<afar::Called>>,
+    /// The objects it ran on elsewhere: what they did is paid for.
+    away: BTreeSet<ObjectId>,
+    /// Whose the objects are that aren't here and for which it gave commands.
+    givers: BTreeMap<ObjectId, Giver>,
+    /// Those of which somebody said what the script can't have done.
+    refused: Vec<ObjectId>,
 }
 
-impl Failed {
-    /// The step's budget, if that is what ran out (4.5): then no object is to blame.
-    fn out_of_work(&self) -> Option<u64> {
-        if let Fault::StepFuel { budget } = self.fault { Some(budget) } else { None }
+impl Done {
+    fn add(&mut self, ran: Ran) {
+        // Most calls are one run, whose lists are taken as they are.
+        fn add<T>(all: &mut Vec<T>, more: Vec<T>) {
+            match all.is_empty() {
+                true => *all = more,
+                false => all.extend(more),
+            }
+        }
+        add(&mut self.rows, ran.rows);
+        add(&mut self.given, ran.given);
+        add(&mut self.held, ran.held);
+        add(&mut self.used, ran.used);
+        add(&mut self.failed, ran.failed);
+        self.mixed |= ran.mixed;
     }
+
+    fn commands(&self) -> impl Iterator<Item = &Cmd> {
+        self.gave.iter().flat_map(|g| &g.cmds).chain(self.given.iter().flat_map(|g| &g.cmds))
+    }
+
+    fn used_by(&self, object: ObjectId) -> u64 {
+        self.used.iter().find(|u| u.0 == object).map_or(0, |u| u.1)
+    }
+
+    /// Without what the system did on `gone`.
+    fn leave_out(&mut self, gone: &BTreeSet<ObjectId>) {
+        if gone.is_empty() {
+            return;
+        }
+        self.rows.retain(|r| !gone.contains(&r.1));
+        self.given.retain(|g| !gone.contains(&g.object));
+        self.held.retain(|o| !gone.contains(o));
+        self.used.retain(|u| !gone.contains(&u.0));
+        self.runs.retain(|r, _| !gone.contains(&r.object));
+    }
+}
+
+/// Whose commands they are: a script's, with its tag and the tag's row size, from one of its systems or methods.
+#[derive(Clone, Copy)]
+struct Issuer<'a> {
+    script: ScriptKey,
+    system: &'a str,
+    tag: (ComponentId, usize),
 }
 
 /// A script's mark on an object where it failed (3.6), a row of its [`pe_world::script::STOPS_NAME`]: the domain's step, the
@@ -2799,11 +3538,15 @@ struct Checks<'a> {
     local: Option<&'a Arc<local::Call>>,
     /// The scripts whose methods a system that calls any can reach (3.8).
     calls: Option<&'a call::Calls>,
-    /// How many more objects the script could make as the call began (4.4).
-    room: u32,
+    /// What isn't here, in a part of a world.
+    part: Option<&'a Arc<part::Partly>>,
+    /// What scripts had made as the call began, if the system asks for its room (4.4).
+    room: Option<&'a Arc<Made>>,
     /// A link that drives something it reads has objects waiting (3.7, [`is_late`]).
     late: bool,
     near: &'a Arc<Mutex<Near>>,
+    /// The objects that are out of play as the call begins.
+    out: &'a Arc<Out>,
 }
 
 /// Whether a link that drives a component `plan` reads, on its own objects or others, is behind: one of `late`.
@@ -2860,9 +3603,89 @@ fn check_row(
     Ok(Written::New)
 }
 
-/// Run every batch of one system call over its bound objects (from [`Loaded::join`]). Returns the changed rows,
-/// validated, the commands, checked, and the held objects whose `Transform` writes were dropped; nothing is applied
-/// yet. The objects its commands name or read go into `gather`, even if the call faults.
+/// What one system's runs have paid in a step. They may have to run or land again.
+#[derive(Default)]
+struct Paid {
+    /// The most that each object has paid.
+    most: BTreeMap<ObjectId, u64>,
+    /// And for what its commands did.
+    acts: BTreeMap<ObjectId, u64>,
+    /// What the runs here cost, the last time, that somebody who can't do them may have to know of.
+    told: BTreeMap<ObjectId, u64>,
+    /// The objects here for which what the run cost elsewhere is counted.
+    elsewhere: BTreeSet<ObjectId>,
+}
+
+impl Paid {
+    /// How much more `n` is than `object` has paid, which from now on is `n` if that is more.
+    fn pay(&mut self, object: ObjectId, n: u64) -> u64 {
+        more_than_paid(&mut self.most, object, n)
+    }
+}
+
+/// Who pays for a call's runs, as they are made.
+struct Purse<'a> {
+    work: &'a mut Work,
+    /// For a call that may have to run again: what each object has paid already. It pays only what is more than that, so a
+    /// cell pays nothing for another one's trouble.
+    paid: Option<&'a mut BTreeMap<ObjectId, u64>>,
+}
+
+impl Purse<'_> {
+    /// Charges `good`, the runs that went well, and then `runs` for script `by`, in their order, and gives `out` those that
+    /// failed. One that comes behind the end of its cell's budget doesn't count: had the cell been alone, it might not have run.
+    fn charge(&mut self, by: ScriptKey, good: Vec<(ObjectId, u64)>, runs: Vec<Run>, out: &mut Ran) {
+        if runs.is_empty() && self.paid.is_none() && !self.work.by_cell() {
+            return self.work.ran_all(by, good.iter().map(|g| g.1).sum());
+        }
+        let mut paid = |object, n| self.paid.as_deref_mut().map_or(n, |paid| more_than_paid(paid, object, n));
+        let (mut objects, mut used): (Vec<_>, Vec<_>) = good.into_iter().map(|(o, n)| (o, paid(o, n))).unzip();
+        for Run { object, used: n, failed } in runs {
+            let Some(f) = failed else {
+                objects.push(object);
+                used.push(paid(object, n));
+                continue;
+            };
+            self.work.ran(by, std::mem::take(&mut objects), std::mem::take(&mut used));
+            if self.work.out(by, object) {
+                continue;
+            }
+            // Not the script's fault: it costs what it used, and leaves the others their room for failures.
+            if matches!(f.fault, Fault::NotHere(_)) {
+                self.work.ran(by, vec![object], vec![paid(object, n)]);
+            } else {
+                self.work.fail(by, object, &f, 0, n);
+            }
+            out.failed.push((f, n));
+        }
+        self.work.ran(by, objects, used);
+    }
+}
+
+/// One run of a system on one object.
+struct Run {
+    object: ObjectId,
+    used: u64,
+    failed: Option<Failed>,
+}
+
+/// How much more `n` is than `object` has paid, which from now on is `n` if that is more.
+fn more_than_paid(paid: &mut BTreeMap<ObjectId, u64>, object: ObjectId, n: u64) -> u64 {
+    let had = paid.entry(object).or_insert(0);
+    let more = n.saturating_sub(*had);
+    *had += more;
+    more
+}
+
+/// Runs a system on its bound objects (from [`Here::objects`]), in batches. Returns what it did on each: the changed rows,
+/// validated, the commands, checked, and the held objects whose `Transform` writes were dropped; nothing is applied yet.
+///
+/// The marks the script's own side leaves for each row (`pe_sdk::layout::Mark`) say what each used and gave, and which one
+/// ran when a call ended early. What it did on the rows before that one stands. That one has failed if it was the first of
+/// its call, or if it wasn't for want of what those before it took: fuel, or room for commands. Else it runs again as the
+/// first of the next call. So neither what it costs nor whether it fails depends on who is there with it (4.1b).
+///
+/// The objects its commands name or read go into `gather`, even for one it fails on. A fault is this machine's own.
 #[allow(clippy::too_many_arguments)]
 fn call_system(
     script: &mut Loaded,
@@ -2874,14 +3697,13 @@ fn call_system(
     checks: Checks<'_>,
     report: &mut StageReport,
     gather: &mut Gather,
-    purse: &mut Purse<'_>,
-) -> Result<(Rows, Vec<Cmd>, Vec<ObjectId>), Fault> {
+    mut purse: Option<Purse<'_>>,
+) -> Result<Ran, Fault> {
     let per_player = checks.per_player;
-    let mut held = Vec::new();
+    let mut out = Ran::default();
     if objects.is_empty() {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
+        return Ok(out);
     }
-    purse.wake(script.key, script.inst.initial_memory())?;
     script.enter();
     // Each bound object's row in each bound column, by one walk per column per call that jumps from object to object; each
     // batch takes its slice (the store does not change during the call).
@@ -2897,15 +3719,21 @@ fn call_system(
         .collect();
     let registry = store.registry().clone();
     let base = script.manifest.batch_addr as usize;
+    let whole = base..base + script.manifest.batch_cap as usize;
     let step = step_of(store, checks.steps_before);
-    let system_key = fold_key(&script.key, plan.index);
+    let (script_key, system_key) = (script.key, fold_key(&script.key, plan.index));
+    let posed = plan.bound.iter().any(|b| b.id == pose::ID && b.through.is_none());
     // The bound components with per-player fields somewhere: their columns are never skipped on copy-in, since the
     // area holds plain reads there, not the store's bytes (7.4).
     let per_column: Vec<bool> = plan.bound.iter().map(|b| per_player.is_some_and(|w| w.any(b.id))).collect();
+    let (view, tag) = (script.view(checks.out), script.tag);
     let services = |chunk: &[ObjectId]| StoreServices {
+        view: view.clone(),
         store: store.clone(),
         per_player: per_player.cloned(),
         reads: plan.reads_other.clone(),
+        sets: Arc::clone(&plan.sets),
+        tag,
         bound: chunk.to_vec(),
         near: Arc::clone(checks.near),
         seed: store.seed(),
@@ -2914,13 +3742,49 @@ fn call_system(
         members: checks.members.filter(|_| plan.members).cloned(),
         local: checks.local.cloned(),
         caller: checks.calls.map(|calls| call::Caller { calls: calls.clone(), targets: Arc::clone(&plan.calls) }),
-        room: checks.room,
+        room: checks.room.map(|made| (Arc::clone(made), script_key)),
+        part: checks.part.cloned(),
     };
-    let mut rows: Rows = Vec::new();
-    let mut cmds = Vec::new();
     // Run C (10.4.2) calls once per row, so state carried from row to row shows even where every row fits one batch.
     let per_batch = if settings.reset == Reset::PerCall { 1 } else { plan.rows };
-    for (batch_no, chunk) in objects.chunks(per_batch).enumerate() {
+    let run = |object, used, fault: Option<Fault>| {
+        let failed = |fault| Failed { script: script_key, system: plan.name.clone(), object: Some(object), fault };
+        Run { object, used, failed: fault.map(failed) }
+    };
+    // Without a purse the caller pays, whatever became of it.
+    let mut book = |good: Vec<(ObjectId, u64)>, runs: Vec<Run>, out: &mut Ran| match &mut purse {
+        Some(purse) => {
+            purse.charge(script_key, good, runs, out);
+            purse.work.has_run_out()
+        }
+        None => {
+            out.failed.extend(runs.into_iter().filter_map(|r| Some((r.failed?, r.used))));
+            false
+        }
+    };
+    let mut lost = 0u64;
+    while out.to < objects.len() {
+        let from = out.to;
+        let mut chunk = &objects[from..objects.len().min(from + per_batch)];
+        // An object past the end of the space has no pose to give: it fails by itself, before anything runs.
+        let mut poses = Vec::new();
+        if posed {
+            for (k, &o) in chunk.iter().enumerate() {
+                match pose::row(store, o) {
+                    Ok(row) => poses.push(row),
+                    Err(f) if k == 0 => drop(book(Vec::new(), vec![run(o, 0, Some(f))], &mut out)),
+                    Err(_) => {}
+                }
+                if poses.len() <= k {
+                    chunk = &chunk[..k];
+                    break;
+                }
+            }
+            if chunk.is_empty() {
+                out.to += 1;
+                continue;
+            }
+        }
         // Copy in: the header, the ids, then each column unless the area holds it unchanged.
         let mut header = BatchHeader {
             frame: step,
@@ -2932,6 +3796,7 @@ fn call_system(
             cmd_cap: plan.cmd_cap,
             cmd_len: 0,
             late: checks.late as u32,
+            marks: plan.marks_at,
             ..BatchHeader::default()
         };
         header.columns[..plan.columns.len()].copy_from_slice(&plan.columns);
@@ -2941,19 +3806,16 @@ fn call_system(
             script.reset();
             script.enter();
         }
-        // Run C pays for the batches an ordinary run would make, not for one of its own per row, so that the budget
-        // (4.5) runs out in both or in neither.
-        let from = batch_no * per_batch;
-        if from.is_multiple_of(plan.rows) {
-            purse.batch(&plan.bound, plan.rows.min(objects.len() - from))?;
-        }
         let same_ids = settings.skip_unchanged && script.resident_ids == chunk;
-        let mem = script.inst.memory_mut();
-        let area = &mut mem[base..base + script.manifest.batch_cap as usize];
+        let area = &mut script.inst.memory_mut()[whole.clone()];
         area[..HEADER_BYTES].copy_from_slice(&header.to_bytes());
         for (k, &id) in chunk.iter().enumerate() {
             let at = plan.ids_at as usize + 16 * k;
             area[at..at + 16].copy_from_slice(&bytes_of(id));
+        }
+        for mark in area[plan.marks_at as usize..][..MARK_BYTES * chunk.len()].as_chunks_mut::<MARK_BYTES>().0 {
+            mark[..8].copy_from_slice(&Mark::NOT_YET.to_le_bytes());
+            mark[8..16].copy_from_slice(&Mark::NOT_YET.to_le_bytes());
         }
         // Where this batch's rows sit in each bound column: batches are consecutive slices of `objects`.
         let batch: Vec<&[&[u8]]> =
@@ -2970,8 +3832,8 @@ fn call_system(
             }
             let at = at as usize;
             if b.id == pose::ID {
-                for (k, &o) in chunk.iter().enumerate() {
-                    area[at + pose::SIZE * k..][..pose::SIZE].copy_from_slice(&pose::row(store, o)?);
+                for (k, row) in poses.iter().enumerate() {
+                    area[at + pose::SIZE * k..][..pose::SIZE].copy_from_slice(&row[..]);
                 }
                 report.copied_in += bytes as u64;
                 continue;
@@ -3000,78 +3862,201 @@ fn call_system(
             report.fp_resets += 1;
         }
         script.inst.set_services(Box::new(services(chunk)));
-        let given = settings.fuel_per_call.min(purse.left());
-        let ran = script.inst.run_system(plan.index, batch_no as u32, given);
+        let given = settings.fuel_per_call;
+        let ran = script.inst.run_system(plan.index, 0, given);
         script.inst.set_services(Box::new(NoServices));
         report.calls += 1;
-        let used = ran.as_ref().map_or_else(|f| script.inst.used(f, given), |&used| used);
-        let paid = purse.pay(used);
         report.fuel += match ran {
             Ok(used) => used,
             Err(Fault::Fuel { budget } | Fault::HostFuel { budget, .. }) => budget,
             Err(_) => 0,
         };
-        // Out of what the step had left, not of what one call may have.
-        if given < settings.fuel_per_call && matches!(ran, Err(Fault::Fuel { .. } | Fault::HostFuel { .. })) {
-            return Err(Fault::StepFuel { budget: settings.fuel_per_step });
+        if let Err(f) = &ran
+            && f.code().is_none()
+            && !matches!(f, Fault::NotHere(_))
+        {
+            script.reset();
+            return Err(f.clone());
         }
-        ran?;
-        paid?;
 
+        let marks_at = plan.marks_at as usize;
+        let mark = |area: &[u8], k: usize| {
+            let at = marks_at + MARK_BYTES * k;
+            Mark::from_bytes(area[at..at + MARK_BYTES].try_into().expect("in the area"))
+        };
+        let area = &mut script.inst.memory_mut()[whole.clone()];
+        let done = (0..chunk.len()).find(|&k| mark(area, k).fuel[1] == Mark::NOT_YET).unwrap_or(chunk.len());
         // A written per-player field the script left as it read it keeps its base value: put the base back before the
         // comparison, so only a real write sets it (7.4, Q-A3 (a)).
-        if substituted.iter().any(|s| !s.is_empty()) {
-            let area = &mut script.inst.memory_mut()[base..base + script.manifest.batch_cap as usize];
-            for ((b, &at), subs) in plan.bound.iter().zip(&plan.columns).zip(&substituted) {
-                for (k, s) in subs {
-                    feed::restore(&mut area[at as usize + b.size * k..][..b.size], s);
-                }
+        for ((b, &at), subs) in plan.bound.iter().zip(&plan.columns).zip(&substituted) {
+            for (k, s) in subs.iter().filter(|s| s.0 < done) {
+                feed::restore(&mut area[at as usize + b.size * k..][..b.size], s);
             }
         }
         // Read back: the changed rows of the write columns, each validated, and the commands.
-        let area = &script.inst.memory()[base..base + script.manifest.batch_cap as usize];
+        let area = &script.inst.memory()[whole.clone()];
+        let (first_row, first_given) = (out.rows.len(), out.given.len());
+        let mut used: Vec<(ObjectId, u64)> = Vec::with_capacity(done);
+        for (k, &object) in chunk[..done].iter().enumerate() {
+            let [began, ended] = mark(area, k).fuel;
+            let above = if posed { work::ancestors(store, object) * work::ANCESTOR } else { 0 };
+            used.push((object, began.saturating_sub(ended).max(0) as u64 + above));
+        }
+        // What is wrong with what it did on a row, though it ran to the end.
+        let mut bad: BTreeMap<usize, Fault> = BTreeMap::new();
         let mut skipped = false;
         for ((b, &at), olds) in plan.bound.iter().zip(&plan.columns).zip(&batch) {
             if b.access != Access::Write {
                 continue;
             }
             let desc = registry.get(b.id).expect("bound at bind");
-            for (k, (&old, &object)) in olds.iter().zip(chunk).enumerate() {
+            for (k, (&old, &object)) in olds.iter().zip(&chunk[..done]).enumerate() {
                 let new = &area[at as usize + b.size * k..][..b.size];
                 if new == old {
                     continue;
                 }
-                match check_row(&script.engine, b, desc, object, old, new, checks)? {
-                    Written::Same => {}
+                match check_row(&script.engine, b, desc, object, old, new, checks) {
+                    Ok(Written::Same) => {}
                     // The area no longer equals the store there, so this batch leaves nothing resident.
-                    Written::Held => {
-                        held.push(object);
+                    Ok(Written::Held) => {
+                        out.held.push(object);
                         skipped = true;
                     }
-                    Written::New => rows.push((b.id, object, new.to_vec())),
+                    Ok(Written::New) => {
+                        used[k].1 += work::row(new.len());
+                        out.rows.push((b.id, object, new.to_vec()));
+                    }
+                    Err(f) => drop(bad.entry(k).or_insert(f)),
                 }
             }
         }
-        let given = given_commands(plan, area)?;
-        purse.records(given.len())?;
-        parse_commands(script, plan, store, chunk, given, rate_hz, &mut cmds, gather)?;
+        let mut before = 0;
+        let read = Read { store, per_player: per_player.map(|w| &**w), from: None };
+        for (k, &object) in chunk[..done].iter().enumerate() {
+            let end = mark(area, k).cmd_end;
+            if end == before {
+                continue;
+            }
+            if end < before || end > plan.cmd_cap || !end.is_multiple_of(8) {
+                let why = format!("commands up to {end} after {before} of {}", plan.cmd_cap);
+                bad.entry(k).or_insert(Fault::BadCommand(why));
+                continue;
+            }
+            let (records, mut cmds) =
+                (&area[(plan.cmd_at + before) as usize..(plan.cmd_at + end) as usize], Vec::new());
+            before = end;
+            used[k].1 += work::records(records.len());
+            let given = (k as u32, object);
+            match parse_commands(script, plan, read, given, records, rate_hz, checks.part, &mut cmds, gather) {
+                Ok(()) => {
+                    let raw = if checks.part.is_some_and(|p| p.notes()) { afar::of_row_0(records) } else { Vec::new() };
+                    out.given.push(Given { object, cmds, raw });
+                }
+                Err(f) => drop(bad.entry(k).or_insert(f)),
+            }
+        }
+        if !bad.is_empty() {
+            let of_bad = |o: &ObjectId| bad.keys().any(|&k| chunk[k] == *o);
+            let rows = out.rows.split_off(first_row);
+            out.rows.extend(rows.into_iter().filter(|r| !of_bad(&r.1)));
+            let given = out.given.split_off(first_given);
+            out.given.extend(given.into_iter().filter(|g| !of_bad(&g.object)));
+            out.held.retain(|o| !of_bad(o));
+            out.mixed = true;
+        }
+        out.to = from + done;
+        // Most often all went well, and then there is no more to say of each than what it used.
+        let (mut good, mut runs) = if bad.is_empty() {
+            (used, Vec::new())
+        } else {
+            let of = |(k, &(object, n)): (usize, &(ObjectId, u64))| run(object, n, bad.get(&k).cloned());
+            (Vec::new(), used.iter().enumerate().map(of).collect())
+        };
+        if let Err(f) = &ran
+            && let Some(&object) = chunk.get(done)
+        {
+            if let Some(calls) = checks.calls {
+                calls.forget(object);
+            }
+            let short = matches!(f, Fault::Fuel { .. } | Fault::HostFuel { .. } | Fault::Status(status::AGAIN));
+            if done == 0 || !short {
+                // All of what a call may use if nobody knows, wherever it stood in its call.
+                let began = mark(area, done).fuel[0];
+                let left = script.inst.left(f).filter(|_| began != Mark::NOT_YET);
+                let n = left.map_or(given, |left| began.saturating_sub(left as i64).max(0) as u64);
+                runs.push(run(object, n, Some(f.clone())));
+                out.to += 1;
+            }
+        } else if ran.is_ok() && done < chunk.len() {
+            // Only the SDK writes the marks.
+            let fault = Fault::Other("the module doesn't say what each row used".into());
+            runs.push(run(chunk[done], given, Some(fault)));
+            out.to += 1;
+        }
+        let whole_batch = ran.is_ok() && done == chunk.len() && bad.is_empty() && !skipped;
+        // A trap leaves the instance as it was in the middle of it.
+        if matches!(&ran, Err(f) if !matches!(f, Fault::Status(_))) {
+            script.reset();
+            script.enter();
+        }
+        out.used.extend(&good);
+        out.used.extend(runs.iter().filter(|r| r.failed.is_none()).map(|r| (r.object, r.used)));
+        lost = runs.iter().filter(|r| r.failed.is_some()).fold(lost, |n, r| n.saturating_add(r.used));
+        if let Some(part) = checks.part.filter(|p| p.follows() && plan.when.is_none()) {
+            let mut did: Option<BTreeSet<ObjectId>> = None;
+            let went_well = runs.iter_mut().filter(|r| r.failed.is_none()).map(|r| (r.object, &mut r.used));
+            for (o, n) in good.iter_mut().map(|g| (g.0, &mut g.1)).chain(went_well) {
+                if !part.asked_outside(o) {
+                    continue;
+                }
+                let did = did.get_or_insert_with(|| {
+                    let rows = out.rows[first_row..].iter().map(|r| r.1);
+                    let given = out.given[first_given..].iter().map(|g| g.object);
+                    let calls = checks.calls.map(|c| c.callers()).unwrap_or_default();
+                    rows.chain(given).chain(calls).collect()
+                });
+                // Nobody is told of one that did nothing, so it counts the same for all, unless it cost more.
+                match did.contains(&o) || *n > plan.quiet {
+                    true if part.notes() => out.costs.push((o, *n)),
+                    true => {}
+                    false => *n = plan.quiet,
+                }
+            }
+        }
+        let ran_out = book(good, runs, &mut out);
 
         // The write columns, compared row by row above, now equal the store for these ids once the call's rows are
         // written (all or none of them). The read columns are not trusted: nothing stops a script from writing
         // there in safe code (shader-reviewer, logic.md 3.3a (c)), so they are copied in again.
-        if skipped {
-            continue;
+        if whole_batch {
+            script.resident_ids = chunk.to_vec();
+            script.resident = plan
+                .bound
+                .iter()
+                .zip(&plan.columns)
+                .filter(|(b, _)| b.access == Access::Write)
+                .map(|(b, &at)| Resident { at, id: b.id, bytes: b.size * chunk.len() })
+                .collect();
         }
-        script.resident_ids = chunk.to_vec();
-        script.resident = plan
-            .bound
-            .iter()
-            .zip(&plan.columns)
-            .filter(|(b, _)| b.access == Access::Write)
-            .map(|(b, &at)| Resident { at, id: b.id, bytes: b.size * chunk.len() })
-            .collect();
+        // Nor may failures go on uncounted: many objects may each use all a call may.
+        if lost >= given || ran_out {
+            break;
+        }
     }
-    Ok((rows, cmds, held))
+    Ok(out)
+}
+
+/// The components a system's bound objects carry: the script's `tag` is bound implicitly, so only objects carrying it run the
+/// script (3.2); it is joined, never copied in. `pe.Pose` is computed, not stored: an object has one when it has a
+/// `Transform`. A row read through a reference is another object's.
+fn join_of(bound: &[Bound], tag: ComponentId) -> Vec<ComponentId> {
+    let own = bound.iter().filter(|b| b.through.is_none());
+    let mut join: Vec<ComponentId> =
+        own.map(|b| if b.id == pose::ID { ComponentId::TRANSFORM } else { b.id }).collect();
+    join.push(tag);
+    join.sort();
+    join.dedup();
+    join
 }
 
 /// The store's objects with every bound component, in id order: the smallest bound column's, of which each other column is
@@ -3097,18 +4082,34 @@ fn given_commands<'a>(plan: &Plan, area: &'a [u8]) -> Result<&'a [u8], Fault> {
     Ok(&area[plan.cmd_at as usize..][..len as usize])
 }
 
+/// The state that commands are read by.
+#[derive(Clone, Copy)]
+struct Read<'a> {
+    store: &'a SimStore,
+    per_player: Option<&'a dyn PerPlayer>,
+    /// The run was done elsewhere: whose its object is.
+    from: Option<Giver>,
+}
+
+/// The commands in `buf`, which the system gave for its row `row`, on `bound`.
 #[allow(clippy::too_many_arguments)]
 fn parse_commands(
     script: &Loaded,
     plan: &Plan,
-    store: &SimStore,
-    chunk: &[ObjectId],
+    read: Read<'_>,
+    (row, bound): (u32, ObjectId),
     mut buf: &[u8],
     rate_hz: u32,
+    part: Option<&Arc<part::Partly>>,
     out: &mut Vec<Cmd>,
     gather: &mut Gather,
 ) -> Result<(), Fault> {
+    let Read { store, per_player, from } = read;
+    let asks = |id: ObjectId| part.map_or(Ok(true), |p| p.asks(bound, id, store));
+    let asks_whole = |id: ObjectId| part.map_or(Ok(true), |p| p.asks_whole(bound, id, store));
+    // One that wasn't found is left alone, as one that is gone is by the apply step.
     let bad = |m: String| Err(Fault::BadCommand(m));
+    let mine = |index: u32| (index == row).then_some(bound);
     // The velocity limits (world-model.md 7.9): Box3D's top linear speed and an eighth of a turn a frame, as a throw's
     // (pe-replica `hands::throw`). Past them the call faults; nothing is clamped.
     let top_spin = 0.25 * std::f32::consts::PI * rate_hz.max(1) as f32;
@@ -3146,7 +4147,7 @@ fn parse_commands(
                 let (Some(row_index), Some(name_len)) = (u32_at(p, 0), u32_at(p, 4)) else {
                     return bad("create: truncated".into());
                 };
-                let Some(&spawner) = chunk.get(row_index as usize) else { return bad("create: no such row".into()) };
+                let Some(spawner) = mine(row_index) else { return bad("create: no such row".into()) };
                 let name = p.get(8..8 + name_len as usize).ok_or(Fault::BadCommand("create: name".into()))?;
                 let k = script.manifest.components.iter().position(|c| c.name.as_bytes() == name);
                 let Some(k) = k else { return bad("create: not a component the script declares".into()) };
@@ -3171,22 +4172,53 @@ fn parse_commands(
                 if !plan.creates {
                     return bad(format!("system {} does not declare creates", plan.name));
                 }
-                let Ok(id) = <[u8; 16]>::try_from(p) else { return bad("destroy: payload".into()) };
-                let id = object_of(id);
+                // The last four are reserved, so zero, as in a copy: a later layout may give them a meaning.
+                if p.len() != DESTROY_LEN || p[20..] != [0; 4] {
+                    return bad("destroy: payload".into());
+                }
+                let id = id_at(p, 0);
+                let row = u32_at(p, 16).expect("its length was checked");
+                let Some(by) = mine(row) else { return bad("destroy: no such row".into()) };
                 // Named, so touched, before its tag is checked: a refusal here faults the call by its state.
                 gather.touched.insert(id);
+                let found = asks_whole(id)?;
                 // A script destroys only objects carrying its tag (3.3; coordinator-opus): what it created,
                 // and what an editor attached it to. An object already gone is left to the apply step.
-                if store.exists(id) && store.get_raw(script.tag, id).is_none() {
+                if found && store.exists(id) && store.get_raw(script.tag, id).is_none() {
                     return bad("destroy: the object does not carry the script's tag".into());
                 }
-                out.push(Cmd::Destroy(id));
+                out.extend(found.then_some(Cmd::Destroy { id, by }));
+            }
+            k if k == Command::Set as u32 => {
+                let Some(by) = u32_at(p, 0).and_then(mine) else {
+                    return bad("set: no such row".into());
+                };
+                let Some(sets) = u32_at(p, 4).and_then(|slot| plan.sets.get(slot as usize)) else {
+                    return bad(format!("set: system {} declares no such component", plan.name));
+                };
+                let Some(row) = p.get(SET_ROW_AT..).filter(|r| r.len() == sets.size()) else {
+                    return bad("set: payload".into());
+                };
+                let object = id_at(p, 8);
+                // Named, so touched, whatever comes of it.
+                gather.touched.insert(object);
+                // Of a run from elsewhere only what it sets here matters.
+                if from.is_some() && !store.exists(object) {
+                    buf = &buf[rec..];
+                    continue;
+                }
+                let giver = from.unwrap_or_else(|| Giver::of(store, by, None));
+                // The script was told, so only one that doesn't listen gets here.
+                if !asks(object)? || sets.status(store, script.tag, giver, object) != pe_sdk::layout::set::OK {
+                    return bad("set: the script may not set it there".into());
+                }
+                out.push(Cmd::Set(sets.command(store, per_player, object, row)));
             }
             k if k == Command::Emit as u32 => {
                 let (Some(row_index), Some(index)) = (u32_at(p, 0), u32_at(p, 4)) else {
                     return bad("emit: truncated".into());
                 };
-                let Some(&object) = chunk.get(row_index as usize) else { return bad("emit: no such row".into()) };
+                let Some(object) = mine(row_index) else { return bad("emit: no such row".into()) };
                 if index as usize >= plan.emits {
                     return bad(format!("emit: event {index} is not declared"));
                 }
@@ -3204,19 +4236,20 @@ fn parse_commands(
                     return bad("copy: the reserved bytes are not zero".into());
                 }
                 let row_index = u32_at(p, 0).expect("length checked");
-                let Some(&spawner) = chunk.get(row_index as usize) else { return bad("copy: no such row".into()) };
+                let Some(spawner) = mine(row_index) else { return bad("copy: no such row".into()) };
                 let source = id_at(p, 8);
                 // The copy reads its source (its subtree and ancestors, at apply), and a source with shapes reads the
                 // whole world's shape count (the shape limit), which no object set bounds: as `reads_other` (3.5a).
                 gather.reads.insert(source);
                 gather.reads_other = true;
+                let found = asks_whole(source)?;
                 let Some(at) = pos_from_row(&p[24..72]) else {
                     return bad("copy: the position is out of range".into());
                 };
                 let rot: [f32; 4] =
                     std::array::from_fn(|k| f32::from_le_bytes(p[72 + 4 * k..76 + 4 * k].try_into().unwrap()));
                 let (linear, angular) = velocity(&p[88..112], "copy")?;
-                out.push(Cmd::Copy { spawner, source, at, rot, linear, angular });
+                out.extend(found.then_some(Cmd::Copy { spawner, source, at, rot, linear, angular }));
             }
             k if k == Command::SetVelocity as u32 => {
                 if !plan.physics {
@@ -3230,28 +4263,33 @@ fn parse_commands(
                 // inert (a template's, 7.9).
                 gather.touched.insert(object);
                 gather.ancestors(store, object);
+                let found = asks(object)?;
                 // As a destroy: only an object carrying the script's tag; one already gone is left to the apply step.
-                if store.exists(object) && store.get_raw(script.tag, object).is_none() {
+                if found && store.exists(object) && store.get_raw(script.tag, object).is_none() {
                     return bad("set_velocity: the object does not carry the script's tag".into());
                 }
                 let (linear, angular) = velocity(&p[16..40], "set_velocity")?;
-                out.push(Cmd::Velocity { object, linear, angular });
+                out.extend(found.then_some(Cmd::Velocity { object, linear, angular }));
             }
             k if k == Command::PlacePlayer as u32 => {
                 if !plan.physics {
                     return bad(format!("system {} does not declare physics", plan.name));
                 }
-                if p.len() != PLACE_LEN {
+                // The last four are reserved, so zero, as in a copy.
+                if p.len() != PLACE_LEN || p[68..] != [0; 4] {
                     return bad("place_player: payload".into());
                 }
                 let body = id_at(p, 0);
                 // Named, so touched, before it is checked; its ancestors decide whether it is a root.
                 gather.touched.insert(body);
                 gather.ancestors(store, body);
+                let found = asks(body)?;
                 let Some(feet) = pos_from_row(&p[16..64]) else {
                     return bad("place_player: the position is out of range".into());
                 };
-                out.push(Cmd::Place { body, feet });
+                let row = u32_at(p, 64).expect("its length was checked");
+                let Some(by) = mine(row) else { return bad("place_player: no such row".into()) };
+                out.extend(found.then_some(Cmd::Place { body, feet, by }));
             }
             k if k == Command::Draw as u32 => {
                 if !plan.draws {
@@ -3261,7 +4299,7 @@ fn parse_commands(
                     return bad("draw: payload".into());
                 }
                 let row_index = u32_at(p, 0).expect("length checked");
-                let Some(&object) = chunk.get(row_index as usize) else { return bad("draw: no such row".into()) };
+                let Some(object) = mine(row_index) else { return bad("draw: no such row".into()) };
                 match local::Placed::from_payload(&p[4..]) {
                     Ok(placed) => out.push(Cmd::Draw { object, placed }),
                     Err(why) => return bad(format!("draw: {why}")),
@@ -3305,8 +4343,8 @@ fn put_back(spawns: &mut BTreeMap<ObjectId, u32>, counts: Vec<(ObjectId, Option<
 struct Apply<'r> {
     spawns: &'r mut BTreeMap<ObjectId, u32>,
     made: &'r mut Made,
-    /// What the commands cost goes to the script whose call it was, a method's too.
-    purse: Purse<'r>,
+    /// What the commands of the object under way have cost.
+    cost: u64,
     /// The tag of the script whose commands these are, and its row size.
     tag: (ComponentId, usize),
     /// The store before the call, which has the objects it ran on: a command may destroy one before the next makes
@@ -3315,72 +4353,102 @@ struct Apply<'r> {
     report: &'r mut StageReport,
     /// What the commands touched and read: kept if the call faults (the report part is not).
     gather: &'r mut Gather,
+    /// Each object that was made, with the one it was made for.
+    made_by: Vec<(ObjectId, ObjectId)>,
+    /// Whose the objects are that aren't here ([`Done::givers`]).
+    givers: &'r BTreeMap<ObjectId, Giver>,
+}
+
+/// How applying a call went.
+#[derive(Default)]
+struct Landed {
+    /// What the commands of each object that hasn't paid for that yet cost.
+    used: BTreeMap<ObjectId, u64>,
+    /// What failed, with the object of the call it was done for, and what it had cost.
+    failed: Vec<(Failed, ObjectId, u64)>,
+    /// Some objects' commands weren't tried any more, since those before them cost more than there is left.
+    too_much: bool,
 }
 
 impl Apply<'_> {
-    /// Write a call's rows, then apply the commands of the methods it called and its own, in order. The first failure ends
-    /// it; with `each`, only the commands given together with the failing one are undone and the rest goes on, to find all
-    /// that fail.
+    /// Write a call's rows, and the marks `quiet`, then apply the commands of the methods it called and its own, in order.
+    /// The first failure ends it; with `each`, only the commands given together with the failing one are undone and the rest
+    /// goes on, to find all that fail. An error is no object's.
     #[allow(clippy::too_many_arguments)]
     fn apply(
         &mut self,
-        key: ScriptKey,
-        plan: &Plan,
+        own: &Issuer<'_>,
         store: &mut SimStore,
         ctx: &mut StageCtx<'_>,
-        rows: &Rows,
-        gave: &[call::Gave],
-        given: &[Given],
+        done: &Done,
+        quiet: &Rows,
+        work: &mut Work,
+        paid: &BTreeMap<ObjectId, u64>,
         each: bool,
-    ) -> Result<(), Vec<Failed>> {
-        let own = |fault| vec![Failed { script: key, system: plan.name.clone(), object: None, fault, applying: true }];
-        // Those of one that takes turns are paid for already (`work::Turns`).
-        if !plan.on_change() {
-            self.purse.rows(rows).map_err(own)?;
-        }
+    ) -> Result<Landed, Fault> {
         // A batch's rows of one component go in together.
-        for run in rows.chunk_by(|a, b| a.0 == b.0 && a.1 < b.1) {
-            let together: Vec<(ObjectId, &[u8])> = run.iter().map(|(_, id, row)| (*id, &row[..])).collect();
-            store.insert_rows(run[0].0, &together).map_err(|e| own(Fault::Other(format!("write-back: {e}"))))?;
+        for rows in [quiet, &done.rows] {
+            for run in rows.chunk_by(|a, b| a.0 == b.0 && a.1 < b.1) {
+                let together: Vec<(ObjectId, &[u8])> = run.iter().map(|(_, id, row)| (*id, &row[..])).collect();
+                store.insert_rows(run[0].0, &together).map_err(|e| Fault::Other(format!("write-back: {e}")))?;
+            }
+            self.report.written.extend(rows.iter().map(|(c, id, _)| (*c, *id)));
         }
-        self.report.written.extend(rows.iter().map(|(c, id, _)| (*c, *id)));
-        let tag = self.tag;
-        let theirs = gave.iter().map(|g| (g.script, &g.method, g.tag, Some(g.object), &g.cmds));
-        let its = given.iter().map(|g| (key, &plan.name, tag, g.object, &g.cmds));
-        let mut failed = Vec::new();
-        for (script, system, tag, object, cmds) in theirs.chain(its) {
-            self.tag = tag;
+        let theirs = done
+            .gave
+            .iter()
+            .map(|g| (Issuer { script: g.script, system: &g.method, tag: g.tag }, g.object, g.by, &g.cmds));
+        let its = done.given.iter().map(|g| (*own, g.object, g.object, &g.cmds));
+        let mut landed = Landed::default();
+        // What the commands cost so far at each account.
+        let mut here: BTreeMap<usize, u64> = BTreeMap::new();
+        for (from, object, by, cmds) in theirs.chain(its) {
+            let at = work.at(by);
+            if here.get(&at).is_some_and(|&n| n > work.left(at)) {
+                landed.too_much = true;
+                continue;
+            }
+            (self.tag, self.cost) = (from.tag, 0);
             let before = each.then(|| (store.clone(), self.made.clone(), counts(self.spawns, cmds)));
-            let Err(fault) = self.commands(script, system, store, ctx, cmds) else { continue };
-            let f = Failed { script, system: system.clone(), object, fault, applying: true };
-            let out = f.out_of_work().is_some();
-            failed.push(f);
-            let Some((was, made, spawns)) = before.filter(|_| !out) else { break };
+            let applied = self.commands(&from, store, ctx, cmds);
+            if !paid.contains_key(&by) && !done.away.contains(&by) {
+                *landed.used.entry(by).or_insert(0) += self.cost;
+                *here.entry(at).or_insert(0) += self.cost;
+            }
+            let Err(fault) = applied else { continue };
+            let f = Failed { script: from.script, system: from.system.into(), object: Some(object), fault };
+            landed.failed.push((f, by, self.cost));
+            let Some((was, made, spawns)) = before else { break };
             (*store, *self.made) = (was, made);
             put_back(self.spawns, spawns);
         }
-        if failed.is_empty() { Ok(()) } else { Err(failed) }
+        Ok(landed)
     }
 
-    /// Apply the commands that `system` of script `key` gave.
+    /// Apply the commands of `from`.
     fn commands(
         &mut self,
-        key: ScriptKey,
-        system: &str,
+        from: &Issuer<'_>,
         store: &mut SimStore,
         ctx: &mut StageCtx<'_>,
         cmds: &[Cmd],
     ) -> Result<(), Fault> {
+        let (key, system) = (from.script, from.system);
         let frame = store.frame();
         for cmd in cmds {
             match *cmd {
                 Cmd::Create { spawner, component, ref row } => {
-                    self.purse.command(0, 1)?;
+                    self.cost += work::command(0);
                     if !self.has_room(key, spawner, 1) {
                         continue;
                     }
                     let at = (component == ComponentId::TRANSFORM).then(|| Making::place(row)).flatten();
-                    let Some(by) = self.guest_room(ctx, spawner, Making { at, parts: 1 }) else { continue };
+                    let by = ctx.acts.map(|a| a.giver(self.before_call, spawner));
+                    if !self.guest_room(ctx, spawner, by, Making { at, parts: 1 }) {
+                        continue;
+                    }
+                    // One that is refused costs only its command, or a full world would stop whoever asks.
+                    self.cost += work::makes(1);
                     let n = self.spawns.entry(spawner).or_insert(0);
                     let id = ObjectId::spawned(ctx.line, spawner, frame, *n);
                     *n += 1;
@@ -3391,21 +4459,23 @@ impl Apply<'_> {
                     store.insert_raw(self.tag.0, id, &vec![0; self.tag.1]).map_err(other)?;
                     store.insert_raw(component, id, row).map_err(other)?;
                     self.report.created.push((id, spawner));
-                    self.made.add(key, 1);
+                    self.made_by.push((id, spawner));
+                    self.made.add(key, spawner, &[id]);
                     if let (Some(acts), Some(by)) = (ctx.acts, by) {
                         acts.give(store, by, &[id], &mut self.made.guests);
                     }
                 }
-                Cmd::Destroy(id) => self.destroy(store, ctx, id)?,
+                Cmd::Destroy { id, by } => self.destroy(store, ctx, id, by)?,
+                Cmd::Set(ref s) => self.set(store, ctx, s)?,
                 Cmd::Emit { index, object, ref bytes } => {
-                    self.purse.command(0, 0)?;
+                    self.cost += work::command(0);
                     let e = Event { script: key, system: system.into(), index, object, bytes: bytes.clone() };
                     self.report.events.push(e);
                 }
                 Cmd::Copy { spawner, source, at, rot, linear, angular } => {
                     let acts = ctx.acts.ok_or_else(no_world)?;
-                    let by = acts.giver(self.before_call, spawner);
-                    self.purse.command(0, 0)?;
+                    let mut by = acts.giver(self.before_call, spawner);
+                    self.cost += work::command(0);
                     // The ids come from the same per-spawner count as a create's, so a system that creates and copies
                     // in one frame never derives one twice (@world-model).
                     // It reads the source's subtree (its rows, what it may not carry) and ancestors (its world pose and
@@ -3414,7 +4484,8 @@ impl Apply<'_> {
                         let subtree = store.subtree(source);
                         let size = subtree.len();
                         // Paid whether or not it goes ahead: the walk is done.
-                        self.purse.command(size, 0)?;
+                        self.cost += work::command(size);
+                        by = acts.giver_of_copy(by, store, &subtree);
                         self.gather.reads.extend(subtree);
                         self.gather.ancestors(store, source);
                         // Refused before it draws its ids.
@@ -3422,12 +4493,14 @@ impl Apply<'_> {
                         if !self.has_room(key, spawner, parts) {
                             continue;
                         }
-                        if self.guest_room(ctx, spawner, Making { at: Some(at), parts }).is_none() {
+                        if !self.guest_room(ctx, spawner, Some(by), Making { at: Some(at), parts }) {
                             continue;
                         }
-                        self.purse.command(0, size)?;
+                        self.cost += work::makes(size);
                     }
                     let (spawns, gather, line) = (&mut *self.spawns, &mut *self.gather, ctx.line);
+                    let made = &*self.made;
+                    let fits = |store: &SimStore, n: usize| acts.shapes_fit(store, n, || made.shapes(spawner));
                     // Each id is touched as it is drawn: a copy refused for a taken id was so by its state.
                     let mut next = || {
                         let n = spawns.entry(spawner).or_insert(0);
@@ -3436,14 +4509,18 @@ impl Apply<'_> {
                         gather.touched.insert(drawn);
                         drawn
                     };
-                    match acts.copy(store, source, at, rot, &mut next) {
+                    match acts.copy(store, source, at, rot, fits, &mut next) {
                         Ok(ids) => {
-                            self.made.add(key, ids.len() as u32);
+                            self.made.add(key, spawner, &ids);
+                            let shaped =
+                                |id: &&ObjectId| store.get_raw(pe_world::components::ids::COLLIDER, **id).is_some();
+                            self.made.add_shapes(spawner, ids.iter().filter(shaped).count());
                             acts.give(store, by, &ids, &mut self.made.guests);
                             for id in ids {
                                 let other = |e: pe_core::Error| Fault::Other(format!("copy: {e}"));
                                 store.insert_raw(self.tag.0, id, &vec![0; self.tag.1]).map_err(other)?;
                                 self.report.copied.push(id);
+                                self.made_by.push((id, spawner));
                                 self.report.launched.push(Launch { object: id, linear, angular });
                             }
                         }
@@ -3451,7 +4528,7 @@ impl Apply<'_> {
                     }
                 }
                 Cmd::Velocity { object, linear, angular } => {
-                    self.purse.command(1, 0)?;
+                    self.cost += work::command(1);
                     let acts = ctx.acts.ok_or_else(no_world)?;
                     match acts.velocity(store, object) {
                         Ok(()) => self.report.launched.push(Launch { object, linear, angular }),
@@ -3459,10 +4536,10 @@ impl Apply<'_> {
                     }
                 }
                 Cmd::Draw { .. } => return Err(Fault::BadCommand("draw: not a local pass".into())),
-                Cmd::Place { body, feet } => {
-                    self.purse.command(1, 0)?;
+                Cmd::Place { body, feet, by } => {
+                    self.cost += work::command(1);
                     let acts = ctx.acts.ok_or_else(no_world)?;
-                    match acts.place(store, &key.0, body, feet) {
+                    match acts.place(store, &key.0, self.giver(acts, by), body, feet) {
                         Ok(()) => self.report.placed.push(body),
                         Err(e) => self.act_failed(body, e)?,
                     }
@@ -3472,33 +4549,32 @@ impl Apply<'_> {
         Ok(())
     }
 
+    /// Whose what the call does for `object` is.
+    fn giver(&self, acts: &StageActs, object: ObjectId) -> Giver {
+        self.givers.get(&object).copied().unwrap_or_else(|| acts.giver(self.before_call, object))
+    }
+
     /// Whether script `key` may make `n` more objects (4.4). If not, the command does nothing, which is reported, and the
     /// call goes on.
     fn has_room(&mut self, key: ScriptKey, spawner: ObjectId, n: u32) -> bool {
         // Near the world's limit, what other scripts made decides this one's outcome, so a re-solve may not leave it out
         // (3.5a). Far below it, nothing they do in the frames of one re-solve is taken to reach it.
         self.gather.reads_other |= self.made.total().saturating_add(n) > MAX_SCRIPT_OBJECTS / 2;
-        let Err(why) = self.made.check(key, n) else { return true };
+        let Err(why) = self.made.check(key, spawner, n) else { return true };
         self.report.refused.push((spawner, Refused::NoRoom(why)));
         self.report.no_room.entry(key).or_insert(why);
         false
     }
 
-    /// Whose `what` is that a call makes for `spawner`: the maker's of `spawner` (world-model.md 7.8a), if a world is there
-    /// to say so. `None` if that is a guest who has no room for it: then the command does nothing, which is reported, and
-    /// the call goes on.
-    fn guest_room(&mut self, ctx: &StageCtx<'_>, spawner: ObjectId, what: Making) -> Option<Option<Giver>> {
-        let Some(acts) = ctx.acts else { return Some(None) };
-        let by = acts.giver(self.before_call, spawner);
+    /// Whether there is room for `what`, which a call makes for `spawner` and which is `by`'s (world-model.md 7.8a). If that
+    /// is a guest who has none left, the command does nothing, which is reported, and the call goes on.
+    fn guest_room(&mut self, ctx: &StageCtx<'_>, spawner: ObjectId, by: Option<Giver>, what: Making) -> bool {
+        let Some((acts, by)) = ctx.acts.zip(by) else { return true };
         let (why, near) = acts.room(&self.made.guests, by, what);
         self.gather.reads_other |= near;
-        match why {
-            None => Some(Some(by)),
-            Some(why) => {
-                self.report.refused.push((spawner, Refused::Command(why)));
-                None
-            }
-        }
+        let room = why.is_none();
+        self.report.refused.extend(why.map(|why| (spawner, Refused::Command(why))));
+        room
     }
 
     /// A physical command the world did not take: a refusal is reported and the call goes on; a fault ends it.
@@ -3512,16 +4588,24 @@ impl Apply<'_> {
         }
     }
 
-    /// Destroy what carries the script's tag at and beneath `id` (3.3). Refused whole if the guard holds any object
-    /// of the subtree. Objects beneath it without the tag are not taken: each topmost one becomes a root in place
+    /// Destroy what carries the script's tag at and beneath `id` (3.3), for `by`, the object the call ran on. Refused whole
+    /// if the guard holds any object of the subtree, or if a guest made `by` and somebody else a part of what it takes or
+    /// leaves behind (world-model.md 7.8a): by hand the guest couldn't delete it either. Objects beneath it without the tag are not taken: each topmost one becomes a root in place
     /// (the orphan rule, world-model.md 7.5), with what is beneath it.
-    fn destroy(&mut self, store: &mut SimStore, ctx: &mut StageCtx<'_>, id: ObjectId) -> Result<(), Fault> {
+    fn destroy(
+        &mut self,
+        store: &mut SimStore,
+        ctx: &mut StageCtx<'_>,
+        id: ObjectId,
+        by: ObjectId,
+    ) -> Result<(), Fault> {
         // Already gone (an earlier command this frame) is not an error: the same on every machine.
         if !store.exists(id) {
-            return self.purse.command(0, 0);
+            self.cost += work::command(0);
+            return Ok(());
         }
         let subtree = store.subtree(id);
-        self.purse.command(subtree.len(), 0)?;
+        self.cost += work::command(subtree.len());
         // The destroy reads the whole subtree (the tag, the guard) and the target's ancestors (an orphan keeps its
         // world pose), whether or not it goes ahead; what it removes or orphans is touched below.
         self.gather.reads.extend(subtree.iter().copied());
@@ -3545,7 +4629,17 @@ impl Apply<'_> {
             self.report.refused.push((id, Refused::Guarded(g)));
             return Ok(());
         }
-        self.purse.removed(subtree.len())?;
+        // An orphan survives and its parent does not.
+        let left = |x: ObjectId| kept.contains(&x) && store.parent(x).is_some_and(|p| !kept.contains(&p));
+        if let Some(acts) = ctx.acts {
+            let by = self.giver(acts, by);
+            let mut all = subtree.iter().copied().filter(|&x| !kept.contains(&x) || left(x));
+            if let Some(theirs) = all.find(|&x| !by.may_change(store, x)) {
+                self.report.refused.push((id, Refused::NotYours(theirs)));
+                return Ok(());
+            }
+        }
+        self.cost += work::removed(subtree.len());
         // The orphaning and the destroy are one step: a refusal of either undoes both (design-reviewer).
         let snapshot = store.clone();
         let mut orphaned = Vec::new();
