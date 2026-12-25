@@ -98,6 +98,17 @@ async fn ten_tools_with_underscore_names_and_clean_schemas() {
     }
 }
 
+/// (api.md 5.1, "What tests read") `cells` is taken and gives `parts`, and the list says nothing of it.
+#[tokio::test]
+async fn session_info_gives_its_parts_to_who_asks_and_doesnt_list_them() {
+    let (_w, c) = client().await;
+    assert!(ok(&c, "session_info", json!({})).await.get("parts").is_none());
+    assert!(ok(&c, "session_info", json!({"cells": true})).await["parts"]["traffic"].is_array());
+    let tools = c.list_all_tools().await.unwrap();
+    let listed = serde_json::to_string(tools.iter().find(|t| t.name == "session_info").unwrap()).unwrap();
+    assert!(!listed.contains("cells"), "{listed}");
+}
+
 /// (api.md 6.2) A selector is one of ten keys. The list has it as one object with exactly one of them, on each tool that
 /// takes one: every selector the engine reads fits, nothing else does, and each key says what the engine's own doc says.
 /// Red with the ten objects of schemars, which take a quarter of the whole list.
