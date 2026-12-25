@@ -4,6 +4,8 @@ use pe_core::Offset;
 use pe_core::rng::{Rng, mix64};
 use pe_sim::{ComponentDesc, FieldDesc, FieldKind, Registry, Transform};
 
+use pe_world::components::Active;
+
 use super::*;
 
 const MARK: ComponentId = ComponentId(ComponentId::FIRST_USER + 7);
@@ -14,6 +16,7 @@ fn oid(n: u128) -> ObjectId {
 
 fn store() -> SimStore {
     let mut r = Registry::new();
+    r.register_type::<Active>().unwrap();
     r.register(ComponentDesc::new(MARK, "Mark", vec![FieldDesc::new("n", FieldKind::U32, 0, 1)]).unwrap()).unwrap();
     SimStore::new(Arc::new(r), 1)
 }
@@ -30,23 +33,41 @@ fn object(s: &mut SimStore, n: u128, p: [f64; 3], marked: bool) {
     }
 }
 
+/// What is out of play, by going over the world.
+fn view(s: &SimStore) -> View {
+    let out = s.rows(ComponentId::NODE).map(|r| (r.0, super::super::away::State::of(s, r.0)));
+    View { out: Arc::new(out.filter(|(_, s)| s.off || s.inert).collect()), tags: Arc::default() }
+}
+
+impl From<ComponentId> for Sought {
+    fn from(component: ComponentId) -> Sought {
+        Sought { component, disabled: false }
+    }
+}
+
 type Hits = Vec<(f64, ObjectId, [f64; 3])>;
 
 /// The search, its hits in order, and what it charged.
-fn search(near: &mut Near, s: &SimStore, c: ComponentId, centre: u128, radius: f32) -> (Hits, i64) {
+fn search(near: &mut Near, s: &SimStore, what: impl Into<Sought>, centre: u128, radius: f32) -> (Hits, i64) {
     let mut fuel = 1_000_000_000;
     let from = s.world_transform(oid(centre)).expect("placed").pos;
-    let mut hits = near.search(s, c, (from, oid(centre)), radius, &mut fuel).unwrap();
+    let mut hits = near.search(s, &view(s), what.into(), (from, oid(centre)), radius, &mut fuel).unwrap();
     hits.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     (hits, 1_000_000_000 - fuel)
 }
 
 /// By going over the world.
-fn plainly(s: &SimStore, c: ComponentId, centre: u128, radius: f32) -> Hits {
+fn plainly(s: &SimStore, what: Sought, centre: u128, radius: f32) -> Hits {
+    let c = what.component;
     let from = s.world_transform(oid(centre)).expect("placed").pos;
     let mut out: Hits = (s.rows(table(c)).filter(|(id, _)| *id != oid(centre)))
         .filter_map(|(id, _)| {
-            let d = (s.world_transform(id)?.pos - from).0;
+            let d = (s
+                .world_transform(id)
+                .filter(|_| what.disabled || !off_in(s, id) && !listed_off(s, id, table(c), None))?
+                .pos
+                - from)
+                .0;
             let far = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
             (far <= f64::from(radius) * f64::from(radius)).then_some((far, id, d))
         })
@@ -73,7 +94,7 @@ fn a_kept_grid_finds_what_a_look_at_every_object_does() {
         for step in 0..300 {
             let k = 1 + u128::from(n(60));
             let there = s.exists(oid(k));
-            match n(9) {
+            match n(11) {
                 // Below another object a place is measured from that one, and has no chunk.
                 0..=3 if there && s.parent(oid(k)).is_some() => {
                     s.insert(oid(k), Transform::local(place(&mut n))).unwrap();
@@ -96,11 +117,20 @@ fn a_kept_grid_finds_what_a_look_at_every_object_does() {
                 }
                 6 => object(&mut s, k, place(&mut n), true),
                 7 => old.push(s.clone()),
+                // Off or on, or its mark alone.
+                9 | 10 if there => {
+                    let a = s.get::<Active>(oid(k)).copied().unwrap_or_default();
+                    let a = match n(2) {
+                        0 => Active { on: 1 - a.on, ..a },
+                        _ => a.listing((!a.lists(MARK)).then_some(MARK)).unwrap(),
+                    };
+                    s.insert(oid(k), a).unwrap();
+                }
                 8 if !old.is_empty() => s = old[n(old.len() as u64) as usize].clone(),
                 _ => {}
             }
             near.frame();
-            let c = [MARK, pose::ID][n(2) as usize];
+            let c = Sought { component: [MARK, pose::ID][n(2) as usize], disabled: n(3) == 0 };
             let radius = [0.0, 0.1, 0.25, 1.0, 1.5, 7.0, 64.0][n(7) as usize];
             let Some((centre, _)) = s.rows(ComponentId::TRANSFORM).nth(n(5) as usize) else { continue };
             let centre = centre.to_u128();
@@ -176,7 +206,7 @@ fn a_wrong_grid_is_found_within_a_round_and_given_up() {
         }
         let (compared, missed) = near.counts();
         assert_eq!((compared, missed), (4 * 11, 0), "4 a step, from the second on");
-        spoil(near.of.get_mut(&MARK).unwrap());
+        spoil(near.of.values_mut().next().unwrap());
         let mut steps = 0;
         while near.counts.1 == 0 {
             near.frame();
