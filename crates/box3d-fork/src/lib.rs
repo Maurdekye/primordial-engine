@@ -118,6 +118,7 @@ pub mod math_functions;
 pub mod mesh;
 pub mod mover;
 pub mod park;
+pub mod pile_rows;
 pub mod name_cache;
 mod parallel_for;
 mod stage_timer;

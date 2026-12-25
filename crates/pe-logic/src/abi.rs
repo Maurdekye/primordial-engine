@@ -23,6 +23,8 @@ pub const IMPORTS: &[Sig] = &[
     Sig { name: "get_sized", params: &[I32, I32, I32, I32], results: &[I32] },
     // query_near(component, centre, radius, dst, cap) -> count: objects near the bound one, nearest first, then by id.
     Sig { name: "query_near", params: &[I32, I32, F32, I32, I32], results: &[I32] },
+    // query_near_with(component, centre, radius, flags, dst, cap) -> count: `query_near`, with `pe_sdk::layout::near`'s flags.
+    Sig { name: "query_near_with", params: &[I32, I32, F32, I32, I32, I32], results: &[I32] },
     // rand(object_id_ptr, stream) -> 64 random bits from the domain's counter-based stream for (frame, system, object,
     // stream). The guest names the object; the host keys the stream.
     Sig { name: "rand", params: &[I32, I32], results: &[I64] },
@@ -32,6 +34,12 @@ pub const IMPORTS: &[Sig] = &[
     // call(slot, object_id_ptr, args, args_len, results, results_len) -> a `pe_sdk::layout::call` status: runs the
     // system's declared call `slot` on the object (3.8). The results are written only when it is 0.
     Sig { name: "call", params: &[I32, I32, I32, I32, I32, I32], results: &[I32] },
+    // for_set(slot, by_ptr, object_id_ptr, dst, len) -> a `pe_sdk::layout::set` status: whether the system may set the component
+    // at `slot` of its `sets` on the object, from the bound object `by`, and with OK its row (3.3b).
+    Sig { name: "for_set", params: &[I32, I32, I32, I32, I32], results: &[I32] },
+    // is_on(object_id_ptr, component) -> 0 or 1: whether the object is there and on (3.2a), and unless `component` is negative,
+    // whether it has that one, on too. `component` is one of `reads_other`.
+    Sig { name: "is_on", params: &[I32, I32], results: &[I32] },
     // room() -> how many more objects the script could make when this system call began (4.4); 0 for a system that
     // doesn't declare `creates`.
     Sig { name: "room", params: &[], results: &[I32] },
