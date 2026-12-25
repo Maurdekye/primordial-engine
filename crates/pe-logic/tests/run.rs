@@ -25,8 +25,8 @@ const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 99);
 const LIGHT: ComponentId = pe_world::components::ids::LIGHT;
 /// The engine components tally binds: `pe.Light` (`brighten`) and `pe.Transform` (`follow`).
 const ENGINE: &[EngineComponent<'static>] = &[
-    EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: true },
-    EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
+    EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: true, tag: None },
+    EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None },
 ];
 
 /// A `Light` row: kind, intensity, range, colour, inner and outer angle.
@@ -923,8 +923,8 @@ fn binding_checks_the_engine_table_and_the_layout() {
     let none = try_bind(&[], real.clone()).unwrap();
     assert!(none.contains("not an engine component"), "{none}");
     let ro = [
-        EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: false },
-        EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
+        EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: false, tag: None },
+        EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None },
     ];
     let ro = try_bind(&ro, real).unwrap();
     assert!(ro.contains("may not write pe.Light"), "{ro}");
@@ -950,14 +950,17 @@ fn the_sdk_engine_components_are_the_engine_layouts() {
     }
     fn engine(d: &ComponentDesc) -> Vec<(String, u8, u32, u32)> {
         // pe-sim's field kinds by name, mapped to the SDK's codes through the runner's own description of each.
-        d.fields().iter().map(|f| (f.name.clone(), sdk_code(f.kind), f.offset, f.count)).collect()
+        // A stored file's reference is its bytes to a script.
+        let words = |k| if k == FieldKind::BlobRef { 5 } else { 1 };
+        d.fields().iter().map(|f| (f.name.clone(), sdk_code(f.kind), f.offset, f.count * words(f.kind))).collect()
     }
     fn sdk_code(k: FieldKind) -> u8 {
         use pe_sdk::layout::FieldKind as S;
         (match k {
             FieldKind::U8 => S::U8,
             FieldKind::I8 => S::I8,
-            FieldKind::U64 => S::U64,
+            FieldKind::U64 | FieldKind::BlobRef => S::U64,
+            FieldKind::ObjectRef => S::ObjectId,
             FieldKind::Bool => S::Bool,
             FieldKind::MemberKey => S::MemberKey,
             FieldKind::Hash => S::Hash,
@@ -980,6 +983,7 @@ fn the_sdk_engine_components_are_the_engine_layouts() {
     check::<sdk::Hand, world::Hand>();
     check::<sdk::Player, world::Player>();
     check::<sdk::BodyState, world::BodyState>();
+    check::<sdk::Renderer, world::Renderer>();
 }
 
 #[test]

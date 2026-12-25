@@ -247,6 +247,21 @@ pub struct Material {
     pub clamp: bool,
     /// Shows the colour as it is, whatever light falls on it.
     pub unlit: bool,
+    /// A player's shader, which draws the surface instead of the colours, numbers and maps above.
+    pub custom: Option<Custom>,
+}
+
+/// A player's shader on a surface, with what it reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Custom {
+    pub shader: Hash,
+    /// The numbers of its inputs, a 32-bit word each, in the shader's order.
+    pub words: Arc<[u32]>,
+    /// Its images, in the shader's order.
+    pub images: Arc<[Option<BlobRef>]>,
+    /// The material's own values were chosen to stand for it, so it may be drawn with them far away. They are what shows
+    /// until the shader is there, and where it can't be drawn, either way.
+    pub has_values: bool,
 }
 
 impl Material {
@@ -270,12 +285,14 @@ impl Material {
         sharp: false,
         clamp: false,
         unlit: false,
+        custom: None,
     };
 
     /// Whether it shows anything of its maker's besides values: what a player who hides them doesn't see.
-    pub fn has_images(&self) -> bool {
+    pub fn has_media(&self) -> bool {
         let m = &self.maps;
-        [m.color, m.normal, m.roughness, m.metalness, m.occlusion, m.emissive].iter().any(Option::is_some)
+        let maps = [m.color, m.normal, m.roughness, m.metalness, m.occlusion, m.emissive];
+        self.custom.is_some() || maps.iter().any(Option::is_some)
     }
 }
 

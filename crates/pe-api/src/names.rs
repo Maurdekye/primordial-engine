@@ -86,7 +86,8 @@ impl NameError {
                 format!("{name:?} names more than one component here; name one: {}.", all.join(", "))
             }
             NameError::NotAttached(all) => format!(
-                "No script attached to the object declares {name:?}; attach the script first ({}).",
+                "No script attached to the object declares {name:?}; attach the script first, or for a shader's inputs set \
+                 Material.shader ({}).",
                 all.join(", ")
             ),
             NameError::Prefix(all) if all.is_empty() => {
@@ -125,6 +126,8 @@ pub struct Names {
     script_of: BTreeMap<ComponentId, AssetId>,
     /// Each active version's or idle entry's tag, by script.
     tags: BTreeMap<AssetId, ComponentId>,
+    /// Each player's shader's component: a shader has no tag (world-model.md 7.9c).
+    shaders: BTreeMap<AssetId, ComponentId>,
 }
 
 impl Names {
@@ -138,6 +141,8 @@ impl Names {
                 active.insert(*c, *a);
             }
         }
+        let shaders = snap.idle_scripts().iter().filter(|(_, i)| i.kind == pe_world::script::Kind::Shader);
+        n.shaders = shaders.filter_map(|(a, i)| Some((*a, *i.components.first()?))).collect();
         for d in snap.schema() {
             let id = d.id();
             let visible = if id.0 < SCRIPT_ID_FLOOR {
@@ -199,9 +204,17 @@ impl Names {
         self.tags.iter()
     }
 
-    /// The scripts attached to `obj`: those whose active version's tag it carries.
+    /// The scripts attached to `obj`: those whose active version's tag it carries, and the shaders its `Material` names or
+    /// whose inputs it has.
     pub fn attached(&self, snap: &WorldSnapshot, obj: pe_core::ObjectId) -> Vec<AssetId> {
-        self.tags.iter().filter(|(_, t)| snap.row_tag_of(obj, **t).is_some()).map(|(a, _)| *a).collect()
+        let named = || {
+            let m = snap.raw_row(obj, pe_world::components::ids::MATERIAL)?;
+            m.first_chunk::<32>().copied()
+        };
+        let named = if self.shaders.is_empty() { None } else { named() };
+        let on = |c: &ComponentId| snap.row_tag_of(obj, *c).is_some();
+        let shaders = self.shaders.iter().filter(|(a, c)| named == Some(**a) || on(c)).map(|(a, _)| *a);
+        self.tags.iter().filter(|(_, t)| on(t)).map(|(a, _)| *a).chain(shaders).collect()
     }
 
     /// The visible components `obj` has a row of, in registry order.
@@ -217,7 +230,7 @@ impl Names {
         }
         let hex = hex.to_ascii_lowercase();
         let hex = hex.as_str();
-        let mut found = self.tags.keys().filter(|a| asset_text(a)[2..].starts_with(hex));
+        let mut found = self.tags.keys().chain(self.shaders.keys()).filter(|a| asset_text(a)[2..].starts_with(hex));
         match (found.next(), found.next()) {
             (Some(a), None) => Ok(*a),
             (None, _) => Err(NameError::Unknown),
