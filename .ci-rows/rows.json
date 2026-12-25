@@ -1,0 +1,49 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a3fe5ca72afa5ac11f53ae98d80ce99f1864848e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "settling_catches_up_once_a_newcomer_has_all",
+    "a_walk_over_places_that_nobody_has",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a3fe5ca72afa5ac11f53ae98d80ce99f1864848e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_player_joins_a_domain_of_cells_with_what",
+    "whoever_comes_while_two_are_in_doubt",
+    "whoever_comes_to_a_place_whose_player_left",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  }
+ ]
+}

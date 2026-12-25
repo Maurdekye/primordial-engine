@@ -15,29 +15,42 @@
 //! - `strict`: unknown fields in ops are refused, not ignored.
 //! - `resolve`: a transaction to explicit edits against its base snapshot (spec 5.3, 9.2 step 2).
 //! - `builds`: the build port pe-app gives pe-api over the machine's build service (spec 7.1).
+//! - `children`: which children of an object a caller knows of, for its deletes (spec 4.2).
+//! - `left`: a change whose place the player left before it settled there (spec 5.3.2a).
 //! - `pages`: the worlds that lists are being read from, page by page (spec 5.2).
+//! - `part`: what one player has of the world, by the map of cells and the signed presences (spec 5.2.1).
+//! - `reach`: a world of which only a part is here, and what an answer says of the rest (spec 5.2).
+//! - `shaders`: the port to the program that reads players' shaders (spec 7.2).
 //! - `resend`: the re-send backstop's work on one transaction (spec 9.4); its state is in `changes`.
 
 pub mod api;
 pub mod builds;
 pub mod capture;
 pub mod changes;
+pub mod children;
 pub mod colour;
 pub mod edit;
+pub mod follow;
 pub mod history;
+pub mod left;
 mod links;
 pub mod names;
 mod notes;
 pub mod outcome;
 pub mod pages;
+pub mod part;
 pub mod ports;
 pub mod query;
 pub mod queue;
 pub mod rate;
+pub mod reach;
 pub mod removal;
 pub mod resend;
 pub mod resolve;
 pub mod schema;
+pub mod seen;
+pub mod settling;
+pub mod shaders;
 pub mod stream;
 pub mod strict;
 pub mod versions;

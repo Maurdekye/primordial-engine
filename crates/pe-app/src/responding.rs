@@ -117,6 +117,8 @@ impl Responding {
 pub struct Joining {
     /// Each joiner, when its `Joined` was first seen here, and the frame it was let in at.
     keys: BTreeMap<MemberKey, (Instant, pe_seams::Frame)>,
+    /// Those of them who haven't signed anything since, as far as this machine knows, by the frame each was let in at.
+    unsigned: BTreeMap<MemberKey, pe_seams::Frame>,
 }
 
 /// How long a joiner is shown as joining at most: the join's own bound, `T_join`, plus the backup admins' margin
@@ -135,16 +137,19 @@ impl Joining {
             match *e {
                 AgreeEvent::Joined { member, at, undone: false, .. } if Some(member) != me => {
                     self.keys.entry(member).or_insert((now, at)).1 = at;
+                    self.unsigned.insert(member, at);
                 }
                 // (M3 A8, 1i) Its new game takes the world as a joiner's does.
                 AgreeEvent::Returned { member, at, undone: false, .. } if Some(member) != me => {
                     self.keys.insert(member, (now, at));
+                    self.unsigned.insert(member, at);
                 }
                 AgreeEvent::Joined { member, undone: true, .. }
                 | AgreeEvent::Returned { member, undone: true, .. }
                 | AgreeEvent::Left { member, undone: false, .. }
                 | AgreeEvent::Kicked { member, undone: false, .. } => {
                     self.keys.remove(&member);
+                    self.unsigned.remove(&member);
                 }
                 _ => {}
             }
@@ -171,10 +176,17 @@ impl Joining {
         }
     }
 
-    /// Those who haven't signed anything since they were let in, however long that is: part of the world may still be on its way
-    /// to them.
+    /// (Regions, step 2) `newest`: the newest frame each has signed, as far as this machine knows. Only whoever has a whole world
+    /// signs, so whoever did since they were let in has one. Not only where it was compared with `me`'s: a player to whom the rest
+    /// still comes signs nothing, and would take nobody who came after them for whole.
+    pub fn signed(&mut self, newest: impl Fn(MemberKey) -> Option<pe_seams::Frame>) {
+        self.unsigned.retain(|k, let_in| newest(*k).is_none_or(|f| f < *let_in));
+    }
+
+    /// (Regions, step 2) Those who haven't signed anything since they were let in, however long that is: part of the world may still
+    /// be on its way to them ([`crate::entering`]).
     pub fn unsigned(&self) -> BTreeSet<MemberKey> {
-        self.keys.keys().copied().collect()
+        self.unsigned.keys().copied().collect()
     }
 
     /// The joiners still shown as joining at `now`.
@@ -300,6 +312,23 @@ mod tests {
         // In step: from now on A is a member like any other, judged by the usual bound.
         let s = read(&mut r, &NotHeard { members: vec![(A, 10)], bound_frames: 300, joining: vec![] }, &up);
         assert_eq!(s.status, None);
+    }
+
+    /// (Regions, step 2) Who has a whole world is told by what they signed since they were let in, with nothing of this machine's
+    /// to compare it with, and however long it takes. Red with only the pairs of this machine asked.
+    #[test]
+    fn whoever_signed_since_they_were_let_in_has_a_whole_world() {
+        const C: MemberKey = MemberKey([0x5e; 32]);
+        let t = Instant::now();
+        let joined = |m| AgreeEvent::Joined { member: m, at: pe_seams::Frame(30), undone: false, by: C, full: false };
+        let mut j = Joining::default();
+        j.events(&[joined(A), joined(B)], Some(A), t);
+        // One their game before signed says nothing.
+        j.signed(|_| Some(pe_seams::Frame(29)));
+        assert_eq!(j.unsigned(), BTreeSet::from([B]));
+        j.signed(|_| Some(pe_seams::Frame(30)));
+        assert!(j.unsigned().is_empty());
+        assert_eq!(j.keys(t), BTreeSet::from([B]), "still shown as joining until it is compared here");
     }
 
     #[test]
