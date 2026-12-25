@@ -447,6 +447,9 @@ impl Gfx {
         if let Some(source) = cfg.presenter.face_source() {
             renderer.set_face_source(source);
         }
+        if let Some(source) = cfg.presenter.custom_source() {
+            renderer.set_custom_source(source);
+        }
         Ok(Gfx { surface, config, format, renderer })
     }
 }
