@@ -1,0 +1,82 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e82ad88430386bc0fd42d02d0d549f88984bc661",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9873240d0f5a44fd2354e0327f7a0af36862d319",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_was_for_others_right_before_a_return_is_said_however_late_it_is_known"
+   ],
+   "fails": [
+    "what_was_for_others_right_before_a_return_is_said_however_late_it_is_known"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4c2d5b38ef3b49fcfe478b677071ae673841ae8d",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "how_far_a_chain_goes_is_waited_for_before_it_is_said_and_said_later_if_need_be"
+   ],
+   "fails": [
+    "how_far_a_chain_goes_is_waited_for_before_it_is_said_and_said_later_if_need_be"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e739534cc7e8a2926ed63c529d6b6129f3d7b751",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "how_far_a_chain_goes_is_waited_for_before_it_is_said_and_said_later_if_need_be"
+   ],
+   "fails": [
+    "how_far_a_chain_goes_is_waited_for_before_it_is_said_and_said_later_if_need_be"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
