@@ -1,0 +1,12 @@
+diff --git a/crates/pe-replica/src/replica/again.rs b/crates/pe-replica/src/replica/again.rs
+index 672af3fc4353cd64f7ab4d8d37942d8ef7cbbb8e..aecc9fcee5a90f841aa41b25f734f5627acc861a 100644
+--- a/crates/pe-replica/src/replica/again.rs
++++ b/crates/pe-replica/src/replica/again.rs
+@@ -1145,7 +1145,6 @@ impl<W: WorldModel<Saved = World> + Clone> Again<W> {
+             let mut here = w.here().clone();
+             here.rule_out(&self.never, &self.closed);
+             // Nor does an action that names one of these need it from elsewhere.
+-            here.rule_out(&self.gone.keys().copied().collect(), &BTreeSet::new());
+             w.set_here(here);
+         }
+         let faults = self.r.faults;
