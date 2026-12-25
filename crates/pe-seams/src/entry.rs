@@ -25,6 +25,10 @@ pub const MAX_PAYLOAD: usize = (1 << 20) + 4096;
 
 /// The format version of [`Entry::signing_bytes`] and [`SignedEntry::encode`].
 pub const ENTRY_FORMAT: u8 = 1;
+/// The format of an entry that names places ([`Entry::places`]).
+pub const PLACES_FORMAT: u8 = 2;
+/// The most places an entry names. Whoever acts in more says none, and everybody gets it.
+pub const MAX_PLACES: usize = 64;
 
 /// The context of the entry id's hash.
 const ID_CONTEXT: &str = "pe.entry.v1";
@@ -76,6 +80,17 @@ impl core::fmt::Debug for Signature {
     }
 }
 
+/// (Regions, D2; agreement.md 4.0) A place an action acts in, and its author's previous action there. So whoever gets only what
+/// concerns that place sees whether one is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Before {
+    /// The cell's number around the author ([`crate::presence::Centres::number`]), by their last presence before this entry in
+    /// their chain.
+    pub place: u32,
+    /// The chain's last entry before this one that names the cell; 0 if there is none.
+    pub last: u64,
+}
+
 /// The envelope, before signing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -94,6 +109,8 @@ pub struct Entry {
     pub stamp: Frame,
     pub class: Class,
     pub payload: Bytes,
+    /// (Regions, D2) Where it acts, by place, each once; none if everybody gets it. Only in a world with ranges.
+    pub places: Vec<Before>,
 }
 
 /// Why bytes are not a well-formed entry. Decoding never panics.
@@ -113,15 +130,20 @@ pub enum EntryError {
     ChainShape,
     /// At seq 1, the chain id is not derived from (line, author, nonce).
     ChainId,
+    /// Places out of order, twice, too many or none in the format that has them, or a previous entry that isn't one.
+    Places,
 }
 
 impl Entry {
     /// The canonical bytes the author signs and the id hashes (format 1, little-endian):
     /// `ENTRY_FORMAT u8 ‖ line 32 ‖ author 32 ‖ chain 32 ‖ seq u64 ‖ prev flag u8 [‖ prev 32] ‖ nonce flag u8
     /// [‖ nonce 32] ‖ domain u64 ‖ stamp u64 ‖ class u8 ‖ payload length u32 ‖ payload`.
+    ///
+    /// One that names places has [`PLACES_FORMAT`] instead, and after the payload `how many u8`, then for each, as LEB128: how
+    /// far its number lies above the one before, and how many entries back the previous one is, 0 for none.
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(200 + self.payload.len());
-        out.push(ENTRY_FORMAT);
+        out.push(if self.places.is_empty() { ENTRY_FORMAT } else { PLACES_FORMAT });
         out.extend_from_slice(&self.line.0.0);
         out.extend_from_slice(&self.author.0);
         out.extend_from_slice(&self.chain.0.0);
@@ -145,6 +167,15 @@ impl Entry {
         out.push(self.class as u8);
         out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.payload);
+        if !self.places.is_empty() {
+            out.push(self.places.len() as u8);
+            let mut from = 0;
+            for Before { place, last } in &self.places {
+                put_var(&mut out, u64::from(place.wrapping_sub(from)));
+                put_var(&mut out, if *last == 0 { 0 } else { self.seq.wrapping_sub(*last) });
+                from = *place;
+            }
+        }
         out
     }
 
@@ -161,6 +192,10 @@ impl Entry {
     pub fn check_shape(&self) -> Result<(), EntryError> {
         if self.payload.len() > MAX_PAYLOAD {
             return Err(EntryError::PayloadTooLarge(self.payload.len()));
+        }
+        let rising = self.places.windows(2).all(|w| w[0].place < w[1].place);
+        if !rising || self.places.len() > MAX_PLACES || self.places.iter().any(|b| b.last >= self.seq) {
+            return Err(EntryError::Places);
         }
         match (self.seq, &self.prev, &self.nonce) {
             (0, _, _) => Err(EntryError::ChainShape),
@@ -230,12 +265,22 @@ impl SignedEntry {
         out
     }
 
+    /// The class of an encoded entry, read where it stands: nothing else of the entry is looked at.
+    pub fn class_of(bytes: &[u8]) -> Option<Class> {
+        // The version, line, author, chain and seq; then `prev` and the nonce, each with its flag; domain and stamp.
+        let mut at = 1 + 3 * 32 + 8;
+        for _ in 0..2 {
+            at += if *bytes.get(at)? == 0 { 1 } else { 33 };
+        }
+        Class::from_u8(*bytes.get(at + 16)?)
+    }
+
     /// The inverse of [`SignedEntry::encode`]. Total: any bytes give an entry or an error, never a panic. It checks
     /// the envelope's shape ([`Entry::check_shape`]); it does not verify the signature.
     pub fn decode(bytes: &[u8]) -> Result<SignedEntry, EntryError> {
         let mut r = Reader(bytes);
         let version = r.u8()?;
-        if version != ENTRY_FORMAT {
+        if version != ENTRY_FORMAT && version != PLACES_FORMAT {
             return Err(EntryError::Version(version));
         }
         let line = LineId(Hash(r.array()?));
@@ -253,11 +298,12 @@ impl SignedEntry {
             return Err(EntryError::PayloadTooLarge(len));
         }
         let payload = Bytes::copy_from_slice(r.take(len)?);
+        let places = if version == PLACES_FORMAT { r.places(seq)? } else { Vec::new() };
         let sig = Signature(r.array()?);
         if !r.0.is_empty() {
             return Err(EntryError::Trailing);
         }
-        let entry = Entry { line, author, chain, seq, prev, nonce, domain, stamp, class, payload };
+        let entry = Entry { line, author, chain, seq, prev, nonce, domain, stamp, class, payload, places };
         entry.check_shape()?;
         Ok(SignedEntry { entry, sig })
     }
@@ -272,6 +318,14 @@ pub trait Signer: Send + Sync {
 /// Checks a signature by any member key: Ed25519, strict (pe-net-crypto).
 pub trait Verifier: Send + Sync {
     fn verify(&self, key: &MemberKey, msg: &[u8], sig: &Signature) -> bool;
+}
+
+fn put_var(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -302,6 +356,40 @@ impl<'a> Reader<'a> {
             1 => Ok(true),
             _ => Err(EntryError::BadFlag),
         }
+    }
+
+    /// Each number in its shortest form alone, or one entry would have two ids.
+    fn var(&mut self) -> Result<u64, EntryError> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.u8()?;
+            let part = u64::from(b & 0x7f);
+            if (part << shift) >> shift != part || b == 0 && shift > 0 {
+                return Err(EntryError::Places);
+            }
+            v |= part << shift;
+            if b < 0x80 {
+                return Ok(v);
+            }
+        }
+        Err(EntryError::Places)
+    }
+
+    fn places(&mut self, seq: u64) -> Result<Vec<Before>, EntryError> {
+        let n = usize::from(self.u8()?);
+        if n == 0 || n > MAX_PLACES {
+            return Err(EntryError::Places);
+        }
+        let mut from = 0u64;
+        let mut one = |r: &mut Self| {
+            from = from.checked_add(r.var()?).ok_or(EntryError::Places)?;
+            let back = r.var()?;
+            // As many back as there are is none, which has a form of its own.
+            let last =
+                if back == 0 { 0 } else { seq.checked_sub(back).filter(|l| *l > 0).ok_or(EntryError::Places)? };
+            Ok(Before { place: u32::try_from(from).map_err(|_| EntryError::Places)?, last })
+        };
+        (0..n).map(|_| one(self)).collect()
     }
 
     fn u32(&mut self) -> Result<u32, EntryError> {
@@ -366,8 +454,48 @@ mod tests {
         bad_class[class_at] = 9;
         assert_eq!(SignedEntry::decode(&bad_class), Err(EntryError::UnknownClass(9)));
         let mut version = bytes;
-        version[0] = 2;
-        assert_eq!(SignedEntry::decode(&version), Err(EntryError::Version(2)));
+        version[0] = 3;
+        assert_eq!(SignedEntry::decode(&version), Err(EntryError::Version(3)));
+    }
+
+    /// An entry that names places keeps them, each in one form only. One without any has the bytes it always had.
+    #[test]
+    fn places_round_trip_and_have_one_form() {
+        let keys = TestKeys::new(2, 1);
+        let mut b = EntryBuilder::new(&keys, 0);
+        let first = b.next(Class::Input, Frame(1), Bytes::from_static(b"abc"));
+        assert_eq!(first.encode()[0], ENTRY_FORMAT);
+        let sign = |mut e: Entry, places: &[(u32, u64)]| {
+            e.places = places.iter().map(|&(place, last)| Before { place, last }).collect();
+            e.sign(&keys.signer(0))
+        };
+        let mut e = first.entry.clone();
+        (e.seq, e.prev, e.nonce) = (300, Some(first.id()), None);
+        let plain = sign(e.clone(), &[]).encode().len();
+        for (places, bytes) in [(&[(7, 299)][..], 3), (&[(0, 0), (1, 299), (4_000, 1)][..], 9), (&[(u32::MAX, 0)], 7)] {
+            let s = sign(e.clone(), places);
+            assert_eq!((s.encode()[0], s.encode().len()), (PLACES_FORMAT, plain + bytes), "{places:?}");
+            assert_eq!(SignedEntry::decode(&s.encode()), Ok(s.clone()));
+            assert!(s.verify(&keys) && s.id() != sign(e.clone(), &[]).id());
+            for cut in 0..s.encode().len() {
+                assert!(SignedEntry::decode(&s.encode()[..cut]).is_err());
+            }
+        }
+        for bad in [&[(7, 300)][..], &[(7, 1), (7, 2)], &[(8, 1), (7, 2)]] {
+            assert_eq!(sign(e.clone(), bad).entry.check_shape(), Err(EntryError::Places), "{bad:?}");
+        }
+        // The list by hand, before the signature: none at all, a number in two bytes that takes one, and one as far back as
+        // the chain is long.
+        let list = |bytes: &[u8]| {
+            let mut all = sign(e.clone(), &[(7, 299)]).encode();
+            let at = all.len() - 64 - 3;
+            all.splice(at..at + 3, bytes.iter().copied());
+            SignedEntry::decode(&all)
+        };
+        assert!(list(&[1, 7, 1]).is_ok());
+        for bad in [&[0][..], &[1, 0x87, 0, 1], &[1, 7, 0xac, 2], &[65, 7, 1], &[2, 7, 1, 0, 1]] {
+            assert_eq!(list(bad), Err(EntryError::Places), "{bad:?}");
+        }
     }
 
     #[test]
