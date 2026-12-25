@@ -63,6 +63,22 @@ impl DynamicTree {
         }
     }
 
+    /// Primordial Engine fork (regions): clear the moved flag of the proxy, and of those above it that have no other marked
+    /// one below them: a rebuild counts on a marked node having one.
+    pub fn unmark_proxy(&mut self, proxy_id: i32) {
+        let mut index = self.proxies[proxy_id as usize].node;
+        self.nodes[index as usize].flag_index &= !MOVED_NODE;
+        index = self.parents[index as usize];
+        while index != NULL_INDEX {
+            let pair = self.nodes[index as usize].left_child() as usize;
+            if self.nodes[pair].is_moved() || self.nodes[pair + 1].is_moved() {
+                break;
+            }
+            self.nodes[index as usize].flag_index &= !MOVED_NODE;
+            index = self.parents[index as usize];
+        }
+    }
+
     /// Update a proxy AABB and flag the ancestors as moved.
     /// (b3DynamicTree_MarkProxyMoved)
     ///
