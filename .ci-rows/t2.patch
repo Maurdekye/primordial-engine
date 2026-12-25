@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 05b88f9c74f553a6e7da1819fc7941d979f2c514..6f8cd01a9fd2ad9fe1df98e159f3163bbbd3983a 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -488,7 +488,7 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+     };
+     let stay = w.with_all_below(stays.iter().map(|x| w.unit_of(*x)));
+     let elsewhere = old.ids.iter().filter(|x| is_sure(x)).chain(&worked.absent).copied();
+-    ids.extend(elsewhere.filter(|x| w.store().exists(*x) && !stay.contains(x) && !fixed.contains(x)));
++    ids.extend(elsewhere.filter(|x| w.store().exists(*x) && !stay.contains(x)));
+     // A place is as old as what it began with, whosever that was. Somebody else may have been there last, whom neither side knew of: else it
+     // would count as right from now on, and nobody would look for the newer one any more (@world-chunks, @engine-architect).
+     let as_old = |(c, k): (CellKey, Known)| match worked.since.get(&c) {
