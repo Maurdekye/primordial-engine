@@ -1,0 +1,76 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "37e76b7dd0c0f392d2471e7b12251f9ef431da1c",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::what_only_they_had_comes_to_those_who_were_told_later_things_meanwhile"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "46872ce8d3acd5a670bb07af00753407b5e7a9a8",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::what_only_they_had_comes_to_those_who_were_told_later_things_meanwhile"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "63b4457fc213909a58542ad0652ecd5b0f671b47",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::what_only_they_had_comes_to_those_who_were_told_later_things_meanwhile"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2d93627345e1f0145bb85f0f98ee0565ff7a3907",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::what_only_they_had_comes_to_those_who_were_told_later_things_meanwhile"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
