@@ -1,0 +1,154 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "548e638e648af0b3ea06a981484b409dc1d9e4da",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5321fa64125e87025cadb701033606a567ce3b86",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "an_older_copy_that_stands_in_takes_nobody_s_body_away"
+   ],
+   "fails": [
+    "an_older_copy_that_stands_in_takes_nobody_s_body_away"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2b6fb13a69968360953900638ddb4aad35cfc5b0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::far_uncut_somebody_stands_there_and_walks_home_3",
+    "--nocapture"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2b6fb13a69968360953900638ddb4aad35cfc5b0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::far_uncut_somebody_stands_there_and_walks_home_3",
+    "--nocapture"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2b6fb13a69968360953900638ddb4aad35cfc5b0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::far_uncut_somebody_stands_there_and_walks_home_3",
+    "--nocapture"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2b6fb13a69968360953900638ddb4aad35cfc5b0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::far_uncut_somebody_stands_there_and_walks_home_3",
+    "--nocapture"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2b6fb13a69968360953900638ddb4aad35cfc5b0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::far_uncut_somebody_stands_there_and_walks_home_3",
+    "--nocapture"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2b6fb13a69968360953900638ddb4aad35cfc5b0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::far_uncut_somebody_stands_there_and_walks_home_3",
+    "--nocapture"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
