@@ -313,6 +313,37 @@ fn a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports() {
     assert_eq!((c.desyncs, c.takes, c.rung_failures), (0, 0, 0), "{c:?}");
 }
 
+/// (@chunks-reviewer) A member that has been there from the start gives somebody its state of a frame, and meanwhile another history with
+/// its base at that very frame comes in, with the same actions and another state. Whoever asks for that frame next gets the new one,
+/// though the old one is still held for the other. Red with what is held of the line before given to anybody.
+#[test]
+fn a_state_of_the_line_before_is_given_to_nobody_else() {
+    let (world, ..) = one_box_differs(40);
+    let mut other = world.clone();
+    let away = Pos::ORIGIN.checked_add(Offset([30.0, 0.1, 30.0])).expect("in range");
+    other.insert(ObjectId::from_u128(7), Transform::at(away)).expect("a box lies elsewhere");
+    let (mut donor, mut member) = donor_and_lacking(world, other, Source::default(), false);
+    let hold = |p: &mut Peer, at: Frame, least: Option<Frame>| match Replica::hold_at(&mut p.r, at, least, &p.s) {
+        HoldAt::Held(frame, root, _) => (frame, root),
+        held => panic!("{held:?}"),
+    };
+    let (at, old) = hold(&mut member, Frame(ASK), None);
+    Replica::set_served(&mut member.r, &[old]);
+    let (frame, root) = fetch_history(&mut donor, &mut member);
+    assert_eq!(frame, at, "the base is at that very frame");
+    assert_ne!(root, old);
+    let (mut now, mut since) = (PRESENT, 0);
+    // A little longer than until the swap: which actions a state has is worked out anew then, from tick to tick.
+    while since < 16 {
+        now += 1;
+        assert!(now < END + 600, "{:?}", pe_seams::Replica::rerun_status(&member.r));
+        member.r.advance(Frame(now), &mut member.s);
+        since += pe_seams::Replica::rerun_status(&member.r).history_swaps.min(1);
+    }
+    assert!(Replica::tree(&member.r, &old).is_some(), "still held for whoever is being served");
+    assert_eq!(hold(&mut member, frame, Some(frame)), (frame, root));
+}
+
 /// A small box, set down on the floor at `x`, `z`.
 fn set_down(w: &mut World, id: ObjectId, x: f64, z: f64) {
     w.create(id, None, keys().key(0), GENESIS).expect("a box");
@@ -870,21 +901,24 @@ fn a_pull_waits_while_more_of_the_reply_arrives() {
 /// first asked it: an honest donor has closed the serve by then, and its last reply has had time to land.
 #[test]
 fn a_pull_ends_at_its_outer_limit_however_many_bytes_arrive() {
-    let (mut donor, mut joiner, now) = waiting_on_the_donor();
     let cfg = Config::default();
-    let most = now.plus(cfg.t_serve + cfg.t_join);
-    let (mut t, mut bytes) = (now, 0);
-    while t < most {
-        t = t.plus(SECOND);
-        bytes += 1_000;
-        joiner.d.link_progress(donor.key, &arrived(bytes), t);
+    // (Regions, step 2) Later at 32 KB a second, and never without an end.
+    for (a_second, serve) in [(1_000, cfg.t_serve), (40_000, cfg.t_serve * 12)] {
+        let (mut donor, mut joiner, now) = waiting_on_the_donor();
+        let most = now.plus(serve + cfg.t_join);
+        let (mut t, mut bytes) = (now, 0);
+        while t < most {
+            t = t.plus(SECOND);
+            bytes += a_second;
+            joiner.d.link_progress(donor.key, &arrived(bytes), t);
+            deliver(&mut donor, &mut joiner, t);
+            assert!(joiner.events.is_empty(), "waiting at {t:?}: {:?}", joiner.events);
+        }
+        let t = t.plus(SECOND);
+        joiner.d.link_progress(donor.key, &arrived(bytes + a_second), t);
         deliver(&mut donor, &mut joiner, t);
-        assert!(joiner.events.is_empty(), "waiting at {t:?}: {:?}", joiner.events);
+        assert!(matches!(joiner.events.as_slice(), [ImageEvent::Lost { .. }]), "{:?}", joiner.events);
     }
-    let t = t.plus(SECOND);
-    joiner.d.link_progress(donor.key, &arrived(bytes + 1_000), t);
-    deliver(&mut donor, &mut joiner, t);
-    assert!(matches!(joiner.events.as_slice(), [ImageEvent::Lost { .. }]), "{:?}", joiner.events);
 }
 
 /// (Point 7, the donor's half; @engine-architect and @diverge-eng) A pull over a slow link, each reply 22 s on its way
@@ -963,11 +997,14 @@ fn an_image_offered_late_is_kept_for_a_joiner_that_asks_late() {
 }
 
 /// (Point 7, a serve's bounds) A reply owed that stands still ends the serve `t_join` after it last moved; and a serve
-/// that never stops moving, a peer that asks for ever, ends `t_serve` after its first request.
+/// that never stops moving, a peer that asks for ever, ends `t_serve` after its first request. (Regions, step 2) Where the line
+/// brings 32 KB or more a second it goes on, as for a large world on a slow line, but for an hour at most; on one that brings
+/// less it doesn't.
 #[test]
 fn a_serve_ends_when_its_reply_stands_still_and_at_t_serve_in_all() {
     let cfg = Config::default();
-    for (moves, bound) in [(false, cfg.t_join), (true, cfg.t_serve)] {
+    let long = cfg.t_serve * 12;
+    for (moves, bound) in [(0, cfg.t_join), (1, cfg.t_serve), (32_000, cfg.t_serve), (33_000, long)] {
         let (mut donor, mut joiner) = pair();
         let now = now_at(PRESENT);
         joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
@@ -977,16 +1014,49 @@ fn a_serve_ends_when_its_reply_stands_still_and_at_t_serve_in_all() {
         joiner.d.accept_offer(donor.key, &mut joiner.r, now);
         deliver_once(&mut donor, &mut joiner, now);
         let (mut t, mut n, mut last) = (now, 0u64, now);
-        while !donor.d.link_peers().is_empty() && n < 1_000 {
+        while !donor.d.link_peers().is_empty() && n < 5_000 {
             last = t;
-            let out = if moves { n } else { 0 };
+            let out = moves * n;
             let link = LinkStats { repair_out: out, repair_owed: 9_000, ..LinkStats::default() };
             donor.d.link_progress(joiner.key, &link, t);
             t = t.plus(SECOND);
             n += 1;
             let _ = donor.d.tick(t, &CLOCK, &mut donor.r, &mut donor.s);
         }
-        assert_eq!(last, now.plus(bound), "moves {moves}: open to the bound and no longer");
+        assert_eq!(last, now.plus(bound), "{moves} bytes a second: open to the bound and no longer");
+    }
+}
+
+/// (Regions, step 2) The asker works on what it has for a while, and asks for nothing but a sign of life now and then: that says
+/// nothing of the line, so a serve that would go on past `t_serve` does, for a minute of it in a row. Red with every second
+/// counted: the serve ends in the first pause past `t_serve`.
+#[test]
+fn a_pause_of_the_asker_s_says_nothing_of_the_line() {
+    let cfg = Config::default();
+    for (pause, goes_on) in [(50, true), (90, false)] {
+        let (mut donor, mut joiner) = pair();
+        let now = now_at(PRESENT);
+        joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+        deliver(&mut donor, &mut joiner, now);
+        serve(&mut donor).expect("held");
+        deliver(&mut donor, &mut joiner, now);
+        joiner.d.accept_offer(donor.key, &mut joiner.r, now);
+        deliver_once(&mut donor, &mut joiner, now);
+        let (mut t, mut out, mut open_for) = (now, 0u64, 0u64);
+        for s in 0..1_200u64 {
+            let busy = s % (12 + pause) < 12;
+            out += if busy { 40_000 } else { 100 * u64::from(s % 8 == 0) };
+            let link = LinkStats { repair_out: out, repair_owed: if busy { 9_000 } else { 0 }, ..LinkStats::default() };
+            donor.d.link_progress(joiner.key, &link, t);
+            t = t.plus(SECOND);
+            let _ = donor.d.tick(t, &CLOCK, &mut donor.r, &mut donor.s);
+            if donor.d.link_peers().is_empty() {
+                break;
+            }
+            open_for = s;
+        }
+        let long = cfg.t_serve.as_secs();
+        assert!(open_for >= long - 1 && (open_for == 1_199) == goes_on, "pauses of {pause} s: open for {open_for} s");
     }
 }
 
