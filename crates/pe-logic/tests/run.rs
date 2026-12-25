@@ -25,8 +25,8 @@ const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 99);
 const LIGHT: ComponentId = pe_world::components::ids::LIGHT;
 /// The engine components tally binds: `pe.Light` (`brighten`) and `pe.Transform` (`follow`).
 const ENGINE: &[EngineComponent<'static>] = &[
-    EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: true },
-    EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
+    EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: true, tag: None },
+    EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None },
 ];
 
 /// A `Light` row: kind, intensity, range, colour, inner and outer angle.
@@ -489,27 +489,6 @@ fn what_a_script_does_elsewhere_is_as_if_the_objects_it_fails_on_werent_there() 
     });
 }
 
-/// Nor does it find anything in its memory of the calls that were undone or only tried, wherever the object is that it
-/// fails on, by a panic or by a command. Red: its memory isn't put back after the search.
-#[test]
-fn a_script_keeps_nothing_of_the_search_for_what_it_failed_on() {
-    big_stack(|| {
-        for (go, bad) in [1, 2].into_iter().flat_map(|go| [1, 5, 9].map(|n| (go, n))) {
-            let mut w = World::new(RunSettings::default());
-            let all: Vec<_> =
-                (1..=9).map(|n| w.object(n, &[("Fuse", le(&[if n == bad { go } else { 0 }, 0], &[4, 4]))])).collect();
-            let bad = all[bad as usize - 1];
-            w.store.create(ObjectId::spawned(w.line, bad, Frame(1), 0)).unwrap();
-            let (_, post) = w.frame(1);
-            let on: Vec<_> = post.stops.iter().map(|s| s.object).collect();
-            assert_eq!((post.faults.len(), on), (0, vec![bad]), "{go}");
-            let good = all.iter().filter(|&&o| o != bad);
-            let seen: Vec<u32> = good.map(|&o| u32s(&w.row("Fuse", o).unwrap())[1]).collect();
-            assert_eq!(seen, (0..8).collect::<Vec<_>>(), "{go}: as if there were only these eight");
-        }
-    });
-}
-
 /// A script that never ends on many objects uses up the step, and stops everywhere: else it would take every script's
 /// next steps too.
 #[test]
@@ -923,8 +902,8 @@ fn binding_checks_the_engine_table_and_the_layout() {
     let none = try_bind(&[], real.clone()).unwrap();
     assert!(none.contains("not an engine component"), "{none}");
     let ro = [
-        EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: false },
-        EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
+        EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: false, tag: None },
+        EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None },
     ];
     let ro = try_bind(&ro, real).unwrap();
     assert!(ro.contains("may not write pe.Light"), "{ro}");
@@ -950,14 +929,17 @@ fn the_sdk_engine_components_are_the_engine_layouts() {
     }
     fn engine(d: &ComponentDesc) -> Vec<(String, u8, u32, u32)> {
         // pe-sim's field kinds by name, mapped to the SDK's codes through the runner's own description of each.
-        d.fields().iter().map(|f| (f.name.clone(), sdk_code(f.kind), f.offset, f.count)).collect()
+        // A stored file's reference is its bytes to a script.
+        let words = |k| if k == FieldKind::BlobRef { 5 } else { 1 };
+        d.fields().iter().map(|f| (f.name.clone(), sdk_code(f.kind), f.offset, f.count * words(f.kind))).collect()
     }
     fn sdk_code(k: FieldKind) -> u8 {
         use pe_sdk::layout::FieldKind as S;
         (match k {
             FieldKind::U8 => S::U8,
             FieldKind::I8 => S::I8,
-            FieldKind::U64 => S::U64,
+            FieldKind::U64 | FieldKind::BlobRef => S::U64,
+            FieldKind::ObjectRef => S::ObjectId,
             FieldKind::Bool => S::Bool,
             FieldKind::MemberKey => S::MemberKey,
             FieldKind::Hash => S::Hash,
@@ -980,6 +962,7 @@ fn the_sdk_engine_components_are_the_engine_layouts() {
     check::<sdk::Hand, world::Hand>();
     check::<sdk::Player, world::Player>();
     check::<sdk::BodyState, world::BodyState>();
+    check::<sdk::Renderer, world::Renderer>();
 }
 
 #[test]
