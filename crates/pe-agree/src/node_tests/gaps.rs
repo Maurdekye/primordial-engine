@@ -1,0 +1,387 @@
+//! Chains of which a member gets only what concerns it (regions, step 5; `node/gaps.rs`).
+
+use super::*;
+use crate::codec::{Wire, encode};
+use pe_log::ChainKey;
+use pe_seams::Before;
+use pe_seams::acting::ActAt;
+use std::cell::Cell;
+use std::rc::Rc;
+
+/// Three members with an entry each every 40 ms. Of member 0's, member 2 gets the first and each `each`th; all else goes to
+/// everybody.
+fn sim(seed: u64, each: u64) -> Sim {
+    sim_with(seed, each, |_| {})
+}
+
+fn parts(c: &mut NodeConfig) {
+    (c.state_every, c.parts_only) = (18, true);
+}
+
+fn sim_with(seed: u64, each: u64, f: impl Fn(&mut NodeConfig)) -> Sim {
+    let mut s = Sim::with(3, seed, |c| {
+        parts(c);
+        f(c);
+    });
+    s.every_ms = vec![40; 3];
+    let two = s.keys.key(2);
+    send_each(&mut s, two, each);
+    s
+}
+
+/// Of member 0's inputs only each `each`th goes to `to`.
+fn send_each(s: &mut Sim, to: MemberKey, each: u64) {
+    s.nodes[0].goes_for_test =
+        Some(Box::new(move |e, m| *m != to || e.entry.class != Class::Input || e.entry.seq.is_multiple_of(each)));
+}
+
+fn chain_of(s: &Sim, i: usize) -> ChainKey {
+    ChainKey { author: s.keys.key(i), chain: s.builders[i].chain() }
+}
+
+fn present(s: &Sim) -> Frame {
+    s.clock.frame_at(HostTime(s.now)).unwrap()
+}
+
+/// The frame of `author`'s entry `seq` on its first chain.
+fn stamp_of(s: &Sim, author: usize, seq: u64) -> Frame {
+    s.submitted_at[author][seq as usize - 1]
+}
+
+/// What `i` serves of `author`'s up to its settled frame, or up to `below`: the seqs, by frame.
+fn served(s: &Sim, i: usize, author: usize, below: Frame) -> Vec<u64> {
+    let (n, who) = (&s.nodes[i], s.keys.key(author));
+    let at = |f: u64| n.entries_at(Frame(f)).map(|v| v.to_vec()).or_else(|| n.entries_spilled(Frame(f)));
+    let all = (0..below.0).flat_map(|f| at(f).unwrap_or_default());
+    all.filter(|e| e.entry.author == who).map(|e| e.entry.seq).collect()
+}
+
+/// The seqs of member 0's that member 2 is to have, up to the last stamped below `below`.
+fn meant(s: &Sim, each: u64, below: Frame) -> Vec<u64> {
+    let made = s.submitted_at[0].iter().take_while(|f| **f < below).count() as u64;
+    (1..=made).filter(|q| *q == 1 || q.is_multiple_of(each)).collect()
+}
+
+/// The message with member 0's entry `seq` for member 2 is lost, however often it goes and whoever sends it.
+fn lose(s: &mut Sim, seq: u64) {
+    let zero = s.keys.key(0);
+    s.drop_if = Some(Box::new(move |_, to, w| {
+        let has = |e: &SignedEntry| e.entry.author == zero && e.entry.seq == seq;
+        to == 2
+            && match w {
+                Wire::Numbered { entries, .. } => entries.iter().any(|(_, e)| has(e)),
+                Wire::Entries(es) => es.iter().any(has),
+                _ => false,
+            }
+    }));
+}
+
+fn run_on(s: &mut Sim, ms: i64) {
+    let t = s.now / MS;
+    s.run(t + ms);
+}
+
+fn settled_near_the_present(s: &Sim, i: usize) {
+    let (h, now) = (s.final_frame(i), present(s));
+    assert!(h.0 + 40 > now.0, "member {i}'s settled frame is {h:?} at {now:?}");
+}
+
+/// Member 2 gets a third of what member 0 does. It serves exactly that, settles as far as member 1, who gets everything, and
+/// asks nobody for anything. Red without going past gaps: it stops at member 0's second entry.
+#[test]
+fn a_member_with_a_third_of_somebody_s_actions_settles_as_far_as_one_with_all() {
+    let mut s = sim(9601, 3);
+    let asked = Rc::new(Cell::new(0));
+    let count = asked.clone();
+    s.drop_if = Some(Box::new(move |from, _, w| {
+        let ask = matches!(w, Wire::FetchRange { .. } | Wire::FetchEntries(_) | Wire::FetchNumbers { .. });
+        count.set(count.get() + u32::from(from == 2 && ask));
+        false
+    }));
+    s.run(10_000);
+    for i in 0..3 {
+        settled_near_the_present(&s, i);
+    }
+    let h = s.final_frame(2);
+    assert_eq!(served(&s, 2, 0, h), meant(&s, 3, h));
+    assert_eq!(served(&s, 2, 1, h), served(&s, 0, 1, h), "member 1's go to everybody");
+    let all = served(&s, 1, 0, h);
+    assert_eq!(all, (1..=all.len() as u64).collect::<Vec<_>>());
+    assert_eq!(asked.get(), 0, "it asked for what is none of its business");
+    let chain = chain_of(&s, 0).chain;
+    assert_eq!(s.nodes[2].voided_on(&chain, 3, 6), 2, "places passed over are no holes");
+    assert_eq!(s.nodes[1].voided_on(&chain, 3, 6), 0);
+}
+
+/// One of those that are for member 2 is lost for a while. It says which one, serves what comes after at its frame, and
+/// doesn't settle past it. Once the entry gets there it takes effect at its frame, and all is settled again. Red with the
+/// horizon by the chain's end alone: it settles without the entry.
+#[test]
+fn it_settles_up_to_what_is_missing_and_says_what_that_is() {
+    let mut s = sim(9602, 3);
+    lose(&mut s, 30);
+    s.run(4_000);
+    let (zero, at) = (s.keys.key(0), stamp_of(&s, 0, 30));
+    // The 1st, then 3, 6, ... 30.
+    assert_eq!(s.nodes[2].missing_from(&zero), vec![11..=11]);
+    assert!(s.final_frame(2) <= at, "settled up to {:?} without the one at {at:?}", s.final_frame(2));
+    assert!(s.final_frame(1).0 > at.0 + 60);
+    let now = present(&s);
+    let has = served(&s, 2, 0, Frame(now.0 - 6));
+    assert!(has.contains(&27) && has.contains(&33) && !has.contains(&30), "{has:?}");
+    let _ = s.nodes[2].take_changed_from();
+    s.drop_if = None;
+    run_on(&mut s, 7_000);
+    assert_eq!(s.nodes[2].take_changed_from(), Some(at), "it goes back to where the late one belongs");
+    settled_near_the_present(&s, 2);
+    let h = s.final_frame(2);
+    assert_eq!(served(&s, 2, 0, h), meant(&s, 3, h));
+}
+
+/// Something turns out later to be member 2's business. It is taken in between two that are passed over, at its frame, and
+/// the others around it are still passed over until they come too.
+#[test]
+fn what_comes_late_is_taken_in_where_it_was_passed_over() {
+    let mut s = sim(9603, 5);
+    s.run(4_000);
+    let (key, two) = (chain_of(&s, 0), s.keys.key(2));
+    let (runs, _) = s.nodes[2].passed_over();
+    let settled = s.final_frame(2);
+    let _ = s.nodes[2].take_changed_from();
+    s.every_ms = vec![0; 3];
+    s.nodes[0].send_late(&key, 33, two);
+    run_on(&mut s, 1_000);
+    let at = stamp_of(&s, 0, 33);
+    assert_eq!(s.nodes[2].take_changed_from(), Some(at));
+    let has = served(&s, 2, 0, present(&s));
+    assert!(has.contains(&33) && !has.contains(&32) && !has.contains(&34), "{has:?}");
+    assert!(s.nodes[2].has_at(&key, 33) && !s.nodes[2].has_at(&key, 32));
+    // One more by the entry in the middle of a run, and one maybe by the last ones before the pause.
+    assert!(s.nodes[2].passed_over().0 > runs, "{:?} after {runs}", s.nodes[2].passed_over());
+    assert!(s.final_frame(2) >= settled, "settled frames don't go back");
+    for seq in [34, 31, 32] {
+        s.nodes[0].send_late(&key, seq, two);
+        run_on(&mut s, 100);
+    }
+    let has = served(&s, 2, 0, present(&s));
+    assert!((30..=35).all(|q| has.contains(&q)), "{has:?}");
+    assert_eq!(s.nodes[2].voided_on(&key.chain, 30, 35), 0);
+}
+
+/// The same once the entries around it have left memory.
+#[test]
+fn a_late_one_is_taken_in_below_what_is_kept_in_memory() {
+    let mut s = sim_with(9604, 5, |c| c.keep_s = 1.0);
+    let nodes = std::mem::take(&mut s.nodes);
+    let log = || {
+        let dir = std::path::Path::new("spill");
+        crate::spill::Spill::create(crate::store::SimFs::new(), dir, crate::spill::DEFAULT_CAP_BYTES).unwrap()
+    };
+    s.nodes = nodes.into_iter().map(|n| n.with_spill(Box::new(log()))).collect();
+    s.run(8_000);
+    let (key, at) = (chain_of(&s, 0), stamp_of(&s, 0, 143));
+    assert!(s.nodes[2].chain_floor(&key) > 145 && s.nodes[2].kept_from() > at, "the row doesn't bite");
+    assert!(!s.nodes[2].has_at(&key, 143));
+    // As its author answers an ask for it: from its disk.
+    let id = s.submitted[0][142];
+    let e = s.nodes[0].entries_spilled(at).unwrap().into_iter().find(|e| e.id() == id).expect("on its disk");
+    let bytes = Bytes::from(encode(&Wire::Entries(vec![e])));
+    s.nodes[2].receive(s.keys.key(0), Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    for ms in [20, 2_000] {
+        run_on(&mut s, ms);
+        let v = s.nodes[2].entries_spilled(at).expect("on disk");
+        assert!(v.iter().any(|e| e.id() == id), "{ms} ms later it isn't served");
+    }
+    settled_near_the_present(&s, 2);
+}
+
+/// Member 0 signs another entry for a place that member 2 went past, right before one it has. That one names the real one,
+/// so member 2 knows of the fork without either entry before it, tells the others, and all serve the branch with the lower
+/// id. Red without the check at a gap's end: the entry waits there unseen.
+#[test]
+fn another_entry_at_a_gap_s_end_is_a_fork() {
+    let mut won = [false; 2];
+    for seed in 9610..9622u64 {
+        let mut s = sim(seed, 3);
+        s.run(1_000);
+        while s.submitted[0].len() % 3 != 1 {
+            run_on(&mut s, 1);
+        }
+        let seq = s.submitted[0].len() as u64 + 1;
+        let mut twin = s.builders[0].clone();
+        while (s.submitted[0].len() as u64) < seq + 1 {
+            run_on(&mut s, 1);
+        }
+        run_on(&mut s, 60);
+        let (key, at, real) = (chain_of(&s, 0), stamp_of(&s, 0, seq), s.submitted[0][seq as usize - 1]);
+        assert!(s.nodes[2].has_at(&key, seq + 1) && !s.nodes[2].has_at(&key, seq), "seed {seed}");
+        let fork = twin.next(Class::Input, at, Bytes::from(vec![9u8; 8]));
+        let bytes = Bytes::from(encode(&Wire::Entries(vec![fork.clone()])));
+        s.nodes[2].receive(s.keys.key(0), Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+        run_on(&mut s, 1_500);
+        for i in [1, 2] {
+            let told = |e: &&AgreeEvent| matches!(e, AgreeEvent::Equivocation { seq: q, .. } if *q == seq);
+            assert!(s.events[i].iter().any(|e| told(&e)), "seed {seed}: member {i} doesn't know of the fork");
+            let ids: Vec<EntryRef> = s.nodes[i].entries_at(at).unwrap().iter().map(|e| e.id()).collect();
+            let (win, lose) = (real.min(fork.id()), real.max(fork.id()));
+            assert!(ids.contains(&win) && !ids.contains(&lose), "seed {seed}: member {i} serves {ids:?}");
+        }
+        won[usize::from(real < fork.id())] = true;
+    }
+    assert_eq!(won, [true, true], "each branch wins in some of them");
+}
+
+/// Member 0 leaves, and one of its entries for member 2 is still missing there. It stays a member for member 2 until that
+/// entry is here, though its `Leave` came long before. Red with the `Leave` linked like any entry.
+#[test]
+fn a_leave_waits_for_what_is_missing_before_it() {
+    let mut s = sim(9630, 3);
+    lose(&mut s, 60);
+    s.run(3_000);
+    let _ = leave(&mut s, 0);
+    run_on(&mut s, 2_000);
+    let zero = s.keys.key(0);
+    assert!(!Agreement::present(&s.nodes[1]).contains(&zero), "member 1 has all of it");
+    assert!(Agreement::present(&s.nodes[2]).contains(&zero), "it left with an action still to come");
+    assert!(s.final_frame(2) <= stamp_of(&s, 0, 60));
+    s.drop_if = None;
+    run_on(&mut s, 7_000);
+    assert!(!Agreement::present(&s.nodes[2]).contains(&zero));
+    let left = Frame(4 * 60);
+    assert_eq!(served(&s, 2, 0, left)[..21], meant(&s, 3, left)[..21]);
+    settled_near_the_present(&s, 2);
+}
+
+/// Where everybody gets everything, going past gaps changes nothing in the end: what is lost on the way comes, nothing stays
+/// passed over, and all serve the same as without it.
+#[test]
+fn with_everything_sent_it_is_as_without() {
+    let run = |on: bool| {
+        let mut s = Sim::with(3, 9640, |c| (c.state_every, c.parts_only) = (18, on));
+        s.every_ms = vec![40; 3];
+        s.run(1_000);
+        s.loss = Some((2, 330));
+        for t in 11..60 {
+            s.run(100 * t);
+            assert!(on || s.nodes[2].passed_over() == (0, 0), "switched off, and it passes something over");
+        }
+        s.loss = None;
+        s.every_ms = vec![0; 3];
+        s.run(16_000);
+        assert_eq!(s.nodes[2].passed_over(), (0, 0));
+        settled_near_the_present(&s, 2);
+        let made: usize = s.submitted.iter().map(Vec::len).sum();
+        assert_eq!(s.assert_same_final_log(), made);
+        (0..present(&s).0).flat_map(|f| s.nodes[2].entries_at(Frame(f)).unwrap().to_vec()).collect::<Vec<_>>()
+    };
+    let (on, off) = (run(true), run(false));
+    assert!(on == off, "{} entries against {}", on.len(), off.len());
+}
+
+/// What came and found no room isn't taken for passed over: it is asked for by its place, and nothing settles until it is
+/// here.
+#[test]
+fn what_found_no_room_is_asked_for_again() {
+    let mut s = sim(9650, 5);
+    s.run(3_000);
+    let key = chain_of(&s, 0);
+    lose(&mut s, 33);
+    s.nodes[2].lose_for_test(key, 33);
+    s.nodes[2].lose_for_test(key, 35);
+    assert_eq!(s.nodes[2].passed_over().1, 1, "35 is here");
+    let h = s.final_frame(2);
+    run_on(&mut s, 1_000);
+    assert!(s.final_frame(2).0 <= h.0 + 30, "it settles with something of the author's still to come");
+    s.drop_if = None;
+    run_on(&mut s, 5_000);
+    assert_eq!(s.nodes[2].passed_over().1, 0);
+    assert!(served(&s, 2, 0, present(&s)).contains(&33));
+    settled_near_the_present(&s, 2);
+}
+
+/// (@provenance-eng, @engine-architect) Somebody comes in with a world whose giver never got what another player did elsewhere before that: they weren't there. The newcomer asks for all from
+/// before their admission by its place, and gets that too. If it names where it acts, nothing is missing for that: it comes with the place. Red with it
+/// told of like any from below the base: then the whole world of before is asked for, nobody has it, and whoever comes begins anew each time. One that
+/// names no place is told of as ever.
+#[test]
+fn whoever_comes_in_misses_nothing_that_was_done_elsewhere_before() {
+    for places in [vec![Before { place: 3, last: 0 }], vec![]] {
+        let mut s = Sim::build(4, 3, 9661, |_, c| parts(c));
+        s.every_ms = vec![0; 4];
+        s.run(2_000);
+        let act = |s: &mut Sim, places: &[Before]| {
+            let e = s.builders[0].next_at(Class::Input, present(s), Bytes::from_static(b"act"), places.to_vec());
+            let e = s.nodes[0].submit(e).expect("its own");
+            (e.id(), e.entry.stamp, ActAt { author: e.entry.author, chain: e.entry.chain, seq: e.entry.seq })
+        };
+        // The first of a chain goes to everybody. It is in the world that the newcomer is given.
+        let (id, _, first) = act(&mut s, &[]);
+        run_on(&mut s, 200);
+        let head = pe_seams::ChainHead { chain: first.chain, author: first.author, seq: first.seq, entry: id };
+        let (_, stamp, elsewhere) = act(&mut s, &places);
+        run_on(&mut s, 400);
+        let table = Agreement::present_table(&s.nodes[1]);
+        let _ = admit(&mut s, 1, 3, 1);
+        let admitted = present(&s);
+        run_on(&mut s, 400);
+        let base = Frame(admitted.0 - 5);
+        assert!(stamp < base);
+        let mut heads = super::admission::heads_below(&s, &[1, 2], base);
+        heads.push(head);
+        heads.sort_unstable_by_key(|h| h.chain);
+        let mut cfg = s.base.clone();
+        parts(&mut cfg);
+        s.nodes[3] = Node::awaiting_base(cfg, Box::new(s.keys.signer(3)), Box::new(s.keys.clone()), HostTime(s.now));
+        s.nodes[3].let_in(admitted);
+        s.absent[3] = false;
+        s.nodes[3].rebase(crate::JoinBase { frame: base, table, heads });
+        run_on(&mut s, 400);
+        // One from after the admission shows that something is missing before it.
+        let (.., after) = act(&mut s, &[]);
+        run_on(&mut s, 3_000);
+        assert!(s.nodes[3].has_act(&after) && s.nodes[3].has_act(&elsewhere), "it tests nothing");
+        let told = s.events[3].iter().any(|e| matches!(e, AgreeEvent::BelowBase { .. }));
+        assert_eq!(told, places.is_empty(), "{places:?}");
+    }
+}
+
+/// Somebody comes in with a world from before their admission. What was done between the two has no number for them, and
+/// they ask for it by its place; from their admission on they get only what concerns them. Red with every gap passed over:
+/// they settle without what was done in between.
+#[test]
+fn whoever_comes_in_gets_all_from_their_world_to_their_admission() {
+    let mut s = Sim::build(4, 3, 9660, |_, c| parts(c));
+    s.every_ms = vec![40, 40, 40, 0];
+    s.run(2_000);
+    let three = s.keys.key(3);
+    let table = Agreement::present_table(&s.nodes[1]);
+    let _ = admit(&mut s, 1, 3, 1);
+    let admitted = present(&s);
+    send_each(&mut s, three, 5);
+    run_on(&mut s, 400);
+    let base = Frame(admitted.0 - 40);
+    let heads = super::admission::heads_below(&s, &[0, 1, 2], base);
+    let mut cfg = s.base.clone();
+    parts(&mut cfg);
+    s.nodes[3] = Node::awaiting_base(cfg, Box::new(s.keys.signer(3)), Box::new(s.keys.clone()), HostTime(s.now));
+    s.nodes[3].let_in(admitted);
+    s.absent[3] = false;
+    s.nodes[3].rebase(crate::JoinBase { frame: base, table, heads });
+    run_on(&mut s, 6_000);
+    settled_near_the_present(&s, 3);
+    let h = s.final_frame(3);
+    let has = served(&s, 3, 0, h);
+    let made = s.submitted_at[0].iter().take_while(|f| **f < h).count() as u64;
+    for seq in 1..=made {
+        let at = stamp_of(&s, 0, seq);
+        if at >= base && (at < admitted || seq.is_multiple_of(5)) {
+            assert!(has.contains(&seq), "lacks {seq}, stamped {at:?}; base {base:?}, admitted {admitted:?}");
+        }
+    }
+    let late = has.iter().filter(|q| !q.is_multiple_of(5) && stamp_of(&s, 0, **q).0 > admitted.0 + 90).count();
+    assert_eq!(late, 0, "from there on it is given only its own");
+    assert_eq!(
+        served(&s, 3, 1, h),
+        served(&s, 0, 1, h).into_iter().filter(|q| stamp_of(&s, 1, *q) >= base).collect::<Vec<_>>()
+    );
+}

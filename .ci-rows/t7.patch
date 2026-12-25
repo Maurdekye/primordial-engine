@@ -1,0 +1,3305 @@
+diff --git a/crates/pe-harness/regions/bridge.py b/crates/pe-harness/regions/bridge.py
+deleted file mode 100644
+index 3d78f19ec6734c1e99fed82e4a97845b2257b4eb..0000000000000000000000000000000000000000
+--- a/crates/pe-harness/regions/bridge.py
++++ /dev/null
+@@ -1,24 +0,0 @@
+-"""Started by a player's game as its --agent: hands the game's address and token for agents to the driver, in a file only this
+-run uses, and stays until the game ends it, or until the file is gone or another's: a case may end a game at once, and nobody would end
+-this then. bridge.py <file>. The game starts it anew for every session it is in."""
+-import json
+-import os
+-import sys
+-import time
+-
+-to, mine = sys.argv[1], json.dumps({"url": os.environ["PE_MCP_URL"], "token": os.environ["PE_MCP_TOKEN"]})
+-# So that the folder can be deleted while this still runs.
+-os.chdir(os.path.dirname(os.path.abspath(__file__)))
+-with open(to + ".new", "w", encoding="utf-8") as f:
+-    f.write(mine)
+-os.replace(to + ".new", to)
+-while True:
+-    time.sleep(5)
+-    try:
+-        with open(to, encoding="utf-8") as f:
+-            if f.read() != mine:
+-                break
+-    except FileNotFoundError:
+-        break
+-    except OSError:
+-        pass  # Somebody has it open just now.
+diff --git a/crates/pe-harness/regions/build.py b/crates/pe-harness/regions/build.py
+deleted file mode 100644
+index fa70e49430f02f3a09fd4d47e0c78bf24fb86beb..0000000000000000000000000000000000000000
+--- a/crates/pe-harness/regions/build.py
++++ /dev/null
+@@ -1,242 +0,0 @@
+-"""What the cases build, do and look at in a world, in terms of `session.Player`. Everything that's built goes under /Plane, the
+-root of the world's own things."""
+-import math
+-import time
+-
+-from session import Failed, cell_at, each, offset, position, until
+-
+-GROUND = {"kind": 0}
+-BOX, SPHERE = 1, 2  # pe-world's shape_kind
+-STEP = 0.2  # A box of a tower is this wide and high.
+-WALK = 5.0  # A player at full stick, in m/s.
+-
+-
+-def solid(kind, size, body):
+-    """The components of a thing that's solid and drawn in the same shape: a box by its half extents, or a sphere by its radius."""
+-    return {"Body": body, "Collider": {"kind": kind, "size": size}, "Renderer": {"mesh": {BOX: "box", SPHERE: "sphere"}[kind], "size": size}}
+-
+-
+-def ground(p, name, at, half, **body):
+-    """Fixed ground whose top is at `at`."""
+-    return p.make({"op": "create", "as": "$g", "name": name, "parent": "/Plane", "components": {
+-        "Transform": {"position": offset((at[0], at[1] - half[1], at[2]))},
+-        **solid(BOX, list(half), {**GROUND, **body})}}, label=name)["$g"]
+-
+-
+-def box(ref, name, at, half=STEP / 2, parent="/Plane", density=300.0, **body):
+-    """The operation that creates a loose box."""
+-    return {"op": "create", "as": ref, "name": name, "parent": parent, "components": {
+-        "Transform": {"position": offset(at)},
+-        **solid(BOX, [half] * 3 if isinstance(half, float) else list(half),
+-                {"kind": 2, "grabbable": True, "friction": 0.6, "density": density, **body})}}
+-
+-
+-def tower(p, name, at, boxes=10):
+-    """A stack that stands by itself; its boxes from the bottom up."""
+-    got = p.make(*[box(f"$b{i}", f"{name} {i}", (at[0], at[1] + STEP / 2 + i * STEP, at[2])) for i in range(boxes)], label=name)
+-    return [got[f"$b{i}"] for i in range(boxes)]
+-
+-
+-def takes_out(p, name, places):
+-    """Loose boxes in a world without /Plane; their ids. They hang on what `Session.hanger` chose, and each is still a thing of its own."""
+-    got = p.make(*[box(f"$b{i}", f"{name} {i}", at, parent=hangs(p)) for i, at in enumerate(places)], label=name)
+-    return [got[f"$b{i}"] for i in range(len(places))]
+-
+-
+-def hangs(p):
+-    """What things can hang on in a world without /Plane, once this player has it."""
+-    it = p.session.hanger()
+-    until(f"{p.name} has what things hang on", 10, lambda: p.object(it))
+-    return it
+-
+-
+-def topple(p, boxes):
+-    """Takes the lowest box away and moves the next one half out from under the rest. That leaves 2 cm between the middle of the
+-    rest and the edge it would have to stand on, and in a lively world something may have pushed the rest by more than that
+-    before. So it goes by where the boxes above are now, not by where the box itself is. Gives back by how many metres their
+-    middle was off to the side, and infinity if one of them no longer stood above; more than 1 cm is printed, too."""
+-    at = {o["id"]: position(o) for o in p.query({"ids": boxes[1:]})}
+-    x, y, z = at[boxes[1]]
+-    above = [q for i, q in at.items() if i != boxes[1] and q[1] > y and math.dist((q[0], q[2]), (x, z)) < STEP]
+-    middle = [sum(q[k] for q in above) / len(above) for k in (0, 2)] if above else [x, z]
+-    off = max(abs(middle[0] - x), abs(middle[1] - z))
+-    if off > 0.01 or len(above) < len(boxes) - 2:
+-        p.session.say(f"a tower wasn't straight before {p.name} toppled it: {len(above)} of {len(boxes) - 2} boxes above the "
+-                      f"lowest, their middle {off:.3f} m off")
+-    x = middle[0]
+-    p.make({"op": "delete", "id": boxes[0]},
+-           {"op": "set", "id": boxes[1], "field": "Transform.position", "value": offset((x + 0.6 * STEP, y, z))}, label="topple")
+-    return off if len(above) == len(boxes) - 2 else math.inf
+-
+-
+-def lying(p, boxes):
+-    """How many of a tower's boxes lie on the ground, whose top is at height 0, or on one that lies there. What fell through
+-    the ground doesn't count. In a standing tower that's the second box, so a fallen one needs more than that."""
+-    places = [p.place_of(b) for b in boxes]
+-    return sum(1 for at in places if at and 0 < at[1] < 1.6 * STEP)
+-
+-
+-def mark(p, number, at):
+-    """A small fixed box that nobody touches: a trace of what somebody did, to look for afterwards."""
+-    name = f"Mark {p.name} {number}"
+-    p.make({"op": "create", "as": "$m", "name": name, "parent": "/Plane", "components": {
+-        "Transform": {"position": offset(at)}, **solid(BOX, [0.05] * 3, GROUND)}}, label=name)
+-    p.session.marked[name] = at
+-
+-
+-def marks(p):
+-    return sorted(o["name"] for o in p.query({"name_like": "mark "}, fields=("Name",)))
+-
+-
+-def each_alone(s, check, sides):
+-    """That a cut really cuts: just before it's mended, each side has marks of its own and none of the other's. `sides`: the
+-    names on each side, of whom all that make marks made them since the cut."""
+-    for side in sides:
+-        for n in side:
+-            whose = {m.split()[1] for m in marks(s[n])}
+-            # With a range, whoever is far away has none at all.
+-            check(f"while they're apart, {n} has only the marks of its own side", (whose or s.range) and whose <= {*side}, sorted(whose))
+-
+-
+-def all_marks(made):
+-    """The names of all marks, from how many each player made."""
+-    return sorted(f"Mark {n} {i + 1}" for n, many in made.items() for i in range(many))
+-
+-
+-def grab(p):
+-    """Closes the right hand on the nearest thing it can reach and lifts it."""
+-    p.play("right reach first 0.8", "right wait 0.2", "right close", "right wait 0.4", "right lift 0.3 0.6")
+-
+-
+-def held_after(s, p, thing, names, within=10):
+-    """How long after `p`'s hand closed on a thing the world of each of `names` says that `p` holds it, in seconds. In a world
+-    that doesn't say so in time it's `within`."""
+-    me, since = member(p), len(p.lines)
+-    grab(p)
+-    closed = until(f"{p.name}'s hand closes", 10, lambda: p.said("right Close", since), every=0.02)
+-    took = {}
+-
+-    def watch(n):
+-        took[n] = within
+-        while s.now() - closed < within:
+-            if holder(s[n], thing) == me:
+-                took[n] = round(s.now() - closed, 2)
+-                return
+-            time.sleep(0.05)
+-
+-    each(names, watch)
+-    return took
+-
+-
+-def member(p):
+-    return p.info()["me"]["member"]
+-
+-
+-def holder(p, object_id):
+-    """The member who holds it, by this player's world."""
+-    by = (p.object(object_id) or {}).get("held_by")
+-    return by.get("member") if isinstance(by, dict) else by
+-
+-
+-def walk(p, metres):
+-    """Walks straight on; how long that takes."""
+-    p.play("right rest 0.5", f"body walk 0 1 {metres / WALK:.2f}", "body wait 1")
+-    return metres / WALK
+-
+-
+-def soon(seconds, ask):
+-    """Whether it's true within that time."""
+-    try:
+-        until("it", seconds, ask)
+-        return True
+-    except Failed:
+-        return False
+-
+-
+-def rest(s):
+-    """Everybody stands still with empty hands."""
+-    for n in s.names:
+-        if s[n].running():
+-            s[n].play("right open", "left open", "right rest 0.5", "left rest 0.5", "body wait 1")
+-
+-
+-def arrive(s, name, at, within=120):
+-    """The player starts its game and joins at this place."""
+-    s.arrive_at(at)
+-    s.join(name, within=within)
+-    s.places.append(at)
+-
+-
+-def again(s, name, at):
+-    """The player leaves and joins again at another place."""
+-    s[name].quit()
+-    arrive(s, name, at)
+-
+-
+-def look(s, check, at, do):
+-    """Does `do` with the name of every player who has the place at `at`. With a range, whoever goes there at the end looks, too."""
+-    there = s.who_has(at)
+-    if s.range:
+-        check(f"somebody has the place at {at}", there)
+-    for n in there:
+-        do(n)
+-    s.looks.append((at, do, False))
+-
+-
+-def look_at_end(s, at, do):
+-    """The same, but only once everybody has the same world."""
+-    s.looks.append((at, do, True))
+-
+-
+-def marks_there(p):
+-    """The names of the marks that this player has to have: with a range, those in the cells it has whole."""
+-    has = p.has()
+-    return {name for name, at in p.session.marked.items() if has is None or cell_at(at) in has}
+-
+-
+-def slide(p, name, foot, length, angle):
+-    """A straight slide that comes down to `foot` against the walking direction; where its upper end is."""
+-    y, z = length * math.sin(angle), length * math.cos(angle)
+-    p.make({"op": "create", "as": "$s", "name": name, "parent": "/Plane", "components": {
+-        "Transform": {"position": offset((foot[0], foot[1] + y / 2, foot[2] + z / 2)),
+-                      "rotation_quat": [math.sin(-angle / 2), 0, 0, math.cos(angle / 2)]},
+-        **solid(BOX, [3, 0.2, length / 2], GROUND)}}, label=name)
+-    return foot[0], foot[1] + y, foot[2] + z
+-
+-
+-def heap(p, at, things, wide=5, high=4, long_box=STEP, group=200, before=None):
+-    """Boxes that touch in all directions, `wide` across and `high` up, along -z from `at`; how long the heap is. Each box is
+-    `long_box` long. In groups of at most 200, since only so many things fit on a page of a query. `before` is called with each
+-    group's middle first."""
+-    long, per = things // (wide * high), group // (wide * high)
+-    for k in range(0, long, per):
+-        if before:
+-            before(at[2] - (k + per / 2) * long_box)
+-        part = p.make({"op": "create", "as": "$p", "name": f"Heap {k // per}", "parent": "/Plane", "components": {
+-            "Transform": {"position": offset((at[0], at[1], at[2] - k * long_box))}}}, label="heap")["$p"]
+-        p.make(*[box(f"$b{i}-{j}-{h}", "Box", (at[0] + (i - (wide - 1) / 2) * STEP, at[1] + STEP / 2 + h * STEP, at[2] - (k + j) * long_box),
+-                     half=(STEP / 2, STEP / 2, long_box / 2), parent=part) for j in range(min(per, long - k)) for i in range(wide) for h in range(high)], label="heap")
+-    return long * long_box
+-
+-
+-def fastest_fall(p, body, floor, look):
+-    """Watches a player fall until `floor`, with `look` asked each time; the highest speed, and what it said. A change that comes late
+-    moves the body down at once: that's no speed, and nothing here falls at 300 m/s."""
+-    best, before, said = 0.0, None, []
+-    for _ in range(400):
+-        now, y = time.monotonic(), p.place_of(body)[1]
+-        if before is None:
+-            before = (now, y)
+-        elif now - before[0] >= 0.25:
+-            speed = (before[1] - y) / (now - before[0])
+-            best = max(best, speed) if speed < 300 else best
+-            said.append(look())
+-            before = (now, y)
+-        if y < floor:
+-            break
+-        time.sleep(0.05)
+-    return best, said
+-
+-
+-def place(o):
+-    return position(o) if o else None
+diff --git a/crates/pe-harness/regions/cases.py b/crates/pe-harness/regions/cases.py
+deleted file mode 100644
+index 0944652de0f9cb595262b00c9c7460f9ddcb4455..0000000000000000000000000000000000000000
+--- a/crates/pe-harness/regions/cases.py
++++ /dev/null
+@@ -1,1456 +0,0 @@
+-"""The cases that regions have to answer, as sessions of the real game without a window.
+-
+-    python cases.py <pe-app> [--range 1] [--out <folder>] [1 2 4 ...]
+-
+-Each case says what happens and what's checked at the end. The first player, W, opens the world and stands far from the others;
+-21 has only the two that the user's own test has.
+-
+-Without a range everybody has everything. With `--range 1` each player has only what's near: one cell more on every side of
+-their own, and larger things from farther away, since those lie in wider cells. So whoever stands at a place builds the small
+-things there and looks at them. At the end one more player, V, comes to each place in turn, looks at the same things, and
+-their cells are compared with everybody's who has them.
+-
+-Every case also checks that all players end with the same world, cell by cell, that they're in step by the frames they signed,
+-that everybody's changes have settled, and that no game reports a fault, on its console or in what it counted.
+-
+-3, 15, 17 and 18 are about places that aren't there yet. Without a range they always are, and then it's only the late line that
+-is tried.
+-"""
+-import argparse
+-import base64
+-import gzip
+-import json
+-import math
+-import os
+-import re
+-import struct
+-import sys
+-import time
+-import traceback
+-from collections import Counter
+-
+-from build import (BOX, GROUND, SPHERE, STEP, WALK, again, all_marks, arrive, box, each_alone, fastest_fall, grab, ground, hangs, heap,
+-                   held_after, holder, look, look_at_end, lying, mark, marks, marks_there, member, place, rest, slide, solid, soon, takes_out, topple, tower, walk)
+-from session import HOST, Failed, Refused, Session, cell_at, each, offset, position, regions, until
+-
+-HERE = os.path.dirname(os.path.abspath(__file__))
+-with open(os.path.join(HERE, "faults.txt"), encoding="utf-8") as f:
+-    # A test in `tests/regions_cases.rs` finds each of these lines in the game's code.
+-    LINES = [".*".join(map(re.escape, l.strip().split(" ... "))) for l in f if not l.startswith("#")]
+-# Not faults here: that another player's clock runs fast or slow, and that the game's own had to be steered at the full rate for
+-# ten seconds. All games of a case read one clock, and while they catch up after a cut, or on a busy PC, messages come late and
+-# the estimates are off for a while. What has to be right is where they end (`clocks`).
+-FAULT = re.compile("panicked at|" + "|".join(LINES))
+-HARMLESS = re.compile("net: clock fault (PeerRate|Pinned)")
+-# A joining game asks for a card or two before it joins; a game's own traffic is more than this in a second or two.
+-QUESTION = 20_000
+-# How far two players' present may lie apart at the end, in seconds: a frame is 1/60, and asking a game takes a few of them.
+-APART = 0.1
+-# How much of a fault bundle or a console a red case prints, in characters.
+-BUNDLE_TEXT = 4_000_000
+-# What a game counts itself and says when it ends: checks of its own that failed. All of them must be there, and 0.
+-COUNTS = ("resting_wrong", "leaves_wrong", "kept_wrong", "sig_check_failed", "self_tests_failed", "sig_late_mismatches",
+-          "swapped_hold_mismatches", "desync_episodes", "view_missed")
+-# The same for those that don't stand by themselves: how each is said when nothing was wrong.
+-SOUND = {"mask_check_failed": r"\bmask_check_failed: None\b",
+-         "look_check": r"\blook_check: LookCheck \{ compared: \d+, missed: 0, near_compared: \d+, near_missed: 0 \}"}
+-ALL = {}
+-# Cases in which somebody is gone for more than 3 s. With a range they say something only with PE_REGIONS=2 (`regions`).
+-DROPOUT = {4, 6, 11, 13, 14, 16, 18, 21}
+-
+-
+-def case(number, title, players, **how):
+-    def keep(play):
+-        ALL[number] = (title, players, how, play)
+-        return play
+-    return keep
+-
+-
+-class Checks:
+-    def __init__(self, session):
+-        self.session, self.list = session, []
+-        # What the games said of themselves and each other when a check first failed, and what the lines had passed.
+-        self.then = None
+-
+-    def __call__(self, what, ok, detail=""):
+-        if not ok and self.then is None:
+-            self.then = state(self.session)
+-        self.list.append({"what": what, "ok": bool(ok), "detail": str(detail)})
+-        self.session.say(f"{'ok ' if ok else 'BAD'} {what}{': ' + str(detail) if detail != '' else ''}")
+-        return bool(ok)
+-
+-
+-def clocks(s, names, asks=10):
+-    """How far each player's present is ahead of the first one's, in seconds. All ask one clock here, so it should be nothing.
+-    Of several answers the one that shows the latest present counts: an answer can only be late."""
+-    ahead = {}
+-    for n in names:
+-        for _ in range(asks):
+-            info = s[n].info()
+-            ahead[n] = max(ahead.get(n, -math.inf), info["frame"] / info["tick_hz"] - s.now())
+-    return {n: round(a - ahead[names[0]], 3) for n, a in ahead.items()}
+-
+-
+-def ends_well(s, check, within=60):
+-    """What every case has to end with."""
+-    rest(s)
+-    time.sleep(3)
+-    names = [n for n in s.names if s[n].running()]
+-    asked, frame = s.now(), max(s[n].info()["frame"] for n in names)
+-
+-    def behind():
+-        by = {n: frame - s[n].info().get("settled_frame", 0) for n in names}
+-        return {n: f"{b} frames to go" for n, b in by.items() if b > 0}
+-
+-    left = until_none(within, behind)
+-    check("everybody's changes have settled", not left, left or f"{s.now() - asked:.1f} s after they were made")
+-    got = s.same_world(within=within)
+-    check("everybody has the same world", got["same"],
+-          f"{got['things']} things in {got['cells']} cells" if got["same"] else got["differ"])
+-    apart = until_none(within, lambda: s.out_of_step(frame))
+-    check("everybody is in step by the signed frames", not apart, apart or "")
+-    faults = [f"{n} at {t:.1f} s: {l[:200]}" for n in s.names for t, l in s[n].lines
+-              if FAULT.search(l) and not HARMLESS.search(l)]
+-    check("no console reports a fault", not faults, faults[:3] or "")
+-    ahead = until_none(20, lambda: a if max((a := clocks(s, names)).values()) - min(a.values()) > APART else None)
+-    check("everybody's present is the same moment", not ahead, ahead or "")
+-    for at, do, last in s.looks:
+-        for n in s.who_has(at) if last else ():
+-            do(n)
+-    if s.range:
+-        have = tour(s, check, got, within)
+-    else:
+-        have = got["have"]
+-        twice(check, have)
+-    nothing_lost(s, check, have)
+-    unknown = s.strangers()
+-    check("the lines knew every sender, but for the question before a join", max(unknown.values(), default=0) <= QUESTION, unknown or "")
+-
+-
+-def twice(check, have):
+-    """That whoever has a thing for certain has it in the same place as the others."""
+-    apart = {i: at for i, at in have.items() if len({c for c, _ in at.values()}) > 1 or any(
+-        a and b and math.dist(a, b) > 0.01 for _, a in at.values() for _, b in at.values())}
+-    check("nothing is in two places", not apart, [f"{i}: {at}" for i, at in apart.items()][:6] or "")
+-
+-
+-def nothing_lost(s, check, have):
+-    """That all that was made and not deleted is in somebody's world, and nothing else."""
+-    made = s.made
+-    lost = {i for i in made.things if i not in have and i not in made.perhaps and not made.gone(i)}
+-    check("nothing is lost", not lost, [made.about(i) for i in sorted(lost)][:8] or f"{len(made.things)} things made")
+-    back = {i for i in have if made.gone(i)}
+-    check("nothing that was deleted is there", not back, [f"{made.about(i)}, now {have[i]}" for i in sorted(back)][:8] or f"{len(made.deleted)} deleted")
+-    if not s.scripts:
+-        others = {i: at for i, at in have.items() if i not in made.things}
+-        check("nothing is there that nobody made", not others, [f"{i}: {at}" for i, at in others.items()][:8] or "")
+-
+-
+-def tour(s, check, before, within):
+-    """V comes to every place where something happened, one after the other, and looks at what the others looked at. In the end
+-    no cell with something in it may be left that only one player ever had, and no mark that V hasn't seen. What nobody has until then
+-    V looks for where it was seen last. Gives back what was found, and who had it: {id: {player: (cell, place)}}."""
+-    stops, compared, alone, seen = [], set(before["compared"]), set(before["alone"]), set()
+-    have = dict(before["have"])
+-    twice(check, before["have"])
+-    bodies = [position(s[n].body()) for n in s.names if s[n].running()]
+-    for at in [*s.places, *bodies, *(at for at, _, _ in s.looks), *s.marked.values()]:
+-        if all(math.dist(at, t) > 20 for t in stops):
+-            stops.append(tuple(at))
+-
+-    def missing():
+-        """Where to look for what nobody had yet, one place for all that lie together."""
+-        for i, (_, _, at) in s.made.seen.items():
+-            if i not in have and i not in s.made.perhaps and not s.made.gone(i) and all(math.dist(at, t) > 20 for t in stops):
+-                return tuple(at)
+-
+-    todo = list(stops)
+-    while todo or (len(stops) < 20 and (more := missing())):
+-        if not todo:
+-            stops.append(more)
+-            todo.append(more)
+-        at = todo.pop(0)
+-        arrive(s, "V", at, within=within + 60)
+-        there = soon(within, lambda: cell_at(at) in s["V"].has())
+-        if check(f"V has the place at {[round(x) for x in at]}", there):
+-            got = s.same_world(within=within)
+-            check("and its cells are the others'", got["same"], f"{len(got['compared'])} compared" if got["same"] else got["differ"])
+-            compared, alone = compared | got["compared"], alone | got["alone"]
+-            twice(check, got["have"])
+-            have.update(got["have"])
+-            for where, do, _ in s.looks:
+-                if math.dist(where, at) <= 20:
+-                    do("V")
+-            lacks = marks_there(s["V"]) - (now := {*marks(s["V"])})
+-            check("and it has every mark there", not lacks, sorted(lacks)[:8] or "")
+-            seen |= now
+-        s["V"].quit()
+-    check("every cell with something in it was compared", not alone - compared, sorted(alone - compared)[:8] or f"{len(compared)} cells")
+-    check("V has seen every mark", {*s.marked} <= seen, sorted({*s.marked} - seen)[:8] or f"{len(seen)}")
+-    return have
+-
+-
+-def state(s):
+-    """What each game says of itself and of the others now, and the bytes that passed on each line."""
+-    def ask(n):
+-        try:
+-            return s[n].info() if s[n].running() else "isn't running"
+-        except Exception as e:
+-            return f"doesn't answer: {e}"
+-
+-    now = {"at_s": round(s.now(), 1), **{n: ask(n) for n in s.names}}
+-    try:
+-        now["passed"] = {">".join(way): much for way, much in s.passed().items()}
+-    except Exception as e:
+-        now["passed"] = f"the lines don't answer: {e}"
+-    return now
+-
+-
+-def as_text(what, path):
+-    """Prints a file as text; `base64 -d | gunzip` makes the file of it again."""
+-    with open(path, "rb") as f:
+-        raw = f.read()
+-    text = base64.b64encode(gzip.compress(raw)).decode()
+-    print(f"{what}: {len(raw)} bytes, {len(text)} as text{'' if len(text) <= BUNDLE_TEXT else ', too much to print'}")
+-    if len(text) <= BUNDLE_TEXT:
+-        print(*(text[i:i + 2000] for i in range(0, len(text), 2000)), sep="\n")
+-
+-
+-def evidence(s, then, last):
+-    """After a red case, for whoever has only the test's output: how the games saw each other when a check first failed and at
+-    the end; what each said around its first fault, or after a line was last joined again if it reports none; and every
+-    game's whole console and its fault bundles, as text."""
+-    for n in s.names:
+-        marks = os.path.join(s[n].home, "ticks.txt")
+-        if os.path.exists(marks):
+-            as_text(f"ticks of {n}", marks)
+-    print("when a check first failed:", json.dumps(then))
+-    print("at the end:", json.dumps(last))
+-    joined = max((t for t, l in s.log if l.endswith("is connected again")), default=None)
+-    for n in s.names:
+-        first = next((t for t, l in s[n].lines if FAULT.search(l) and not HARMLESS.search(l)), None)
+-        what, at, to = ("around its first fault", first, 2) if first is not None else ("after the last cut", joined, 30)
+-        if at is not None:
+-            lines = [(t, l) for t, l in s[n].lines if at - 4 <= t <= at + to]
+-            print(f"{n}'s console {what}, at {at:.2f} s{f', the first 120 of {len(lines)} lines' if len(lines) > 120 else ''}:")
+-            for t, l in lines[:120]:
+-                print(f"  {n} {t:8.2f} {l[:400]}")
+-        print(f"{n}'s ticks: {ticks(s[n])}")
+-        for root, _, files in os.walk(s[n].home):
+-            for f in sorted(files):
+-                if f == "console.txt" or f.endswith(".pefault"):
+-                    as_text(f"{'whole console' if f == 'console.txt' else 'bundle ' + f} of {n}", os.path.join(root, f))
+-    sys.stdout.flush()
+-
+-
+-def ticks(p):
+-    """How long a game's ticks took."""
+-    try:
+-        with open(os.path.join(p.home, "ticks.txt"), encoding="utf-8") as f:
+-            ms = [float(m) for m in re.findall(r"\btick_ms=([\d.]+)", f.read())]
+-    except OSError:
+-        ms = []
+-    return f"{sum(ms) / len(ms):.1f} ms on average, longest {max(ms):.0f}, {sum(m > 1000 / 60 for m in ms)} of {len(ms)} too long" if ms else "none"
+-
+-
+-def counted(p):
+-    """What a game that has ended counted as wrong; empty if all is well."""
+-    last = next((l for _, l in reversed(p.lines) if "simulation: SimStats" in l), "")
+-    found = {c: re.search(rf"\b{c}: (\d+)", last) for c in COUNTS}
+-    wrong = {c: int(m[1]) if m else "not said" for c, m in found.items() if not m or int(m[1])}
+-    for c, sound in SOUND.items():
+-        if not re.search(sound, last):
+-            m = re.search(rf"\b{c}: .{{0,300}}", last)
+-            wrong[c] = m[0] if m else "not said"
+-    return wrong
+-
+-
+-def harmless(s):
+-    """How often each game said what isn't a fault here, but worth knowing if the clocks are ever suspected."""
+-    many = {n: dict(Counter(m[1] for _, l in s[n].lines if (m := HARMLESS.search(l)))) for n in s.names}
+-    return {n: m for n, m in many.items() if m}
+-
+-
+-def until_none(seconds, ask):
+-    """Asks until the answer is empty or the time is up, and gives back the last one."""
+-    end = time.monotonic() + seconds
+-    while (last := ask()) and time.monotonic() < end:
+-        time.sleep(0.5)
+-    return last
+-
+-
+-def topples(s, check, name, boxes):
+-    """Topples a tower that nobody can have touched, so it must still stand as it was built."""
+-    off = topple(s[name], boxes)
+-    check(f"the tower that {name} topples stood straight until then", off <= 0.01, f"{off:.4f} m off")
+-
+-
+-def everybody_has(s, check, made, since, within=120):
+-    """That all marks are in every player's world, within that time after the return."""
+-    want = {*all_marks(made)}
+-    for m in (n for n in s.names if s[n].running()):
+-        # With a range, those in the cells the player has whole, and perhaps some of the others.
+-        there = soon(max(2, since + within - s.now()), lambda: marks_there(s[m]) <= {*marks(s[m])} <= want)
+-        need = marks_there(s[m])
+-        check(f"all {len(need)} marks are in {m}'s world", there,
+-              f"{s.now() - since:.0f} s after the return" if there else f"missing {sorted(need - {*marks(s[m])})[:8]}")
+-
+-
+-@case(1, "Two players 2 km apart, each with a falling tower", "WAB")
+-def two_towers(s, check):
+-    places, towers = {"A": (-1000, 0, 0), "B": (1000, 0, 0)}, {}
+-    for n, at in places.items():
+-        ground(s["W"], f"Ground {n}", at, (12, 0.5, 12))
+-        arrive(s, n, at)
+-        towers[n] = tower(s[n], f"Tower {n}", (at[0] + 3, 0, -3))
+-    time.sleep(2)
+-    each("AB", lambda n: topples(s, check, n, towers[n]))
+-    time.sleep(6)
+-    for n in "AB":
+-        def fallen(m, n=n):
+-            down = lying(s[m], towers[n][1:])
+-            check(f"{n}'s tower has fallen in {m}'s world", down >= 7, f"{down} of 9 boxes on the ground")
+-
+-        look(s, check, places[n], fallen)
+-    ends_well(s, check)
+-
+-
+-@case(2, "A player walks from one tower to the other and grabs something there at once", "WAB")
+-def walks_over(s, check, far=180.0):
+-    ground(s["W"], "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 12))
+-    arrive(s, "A", (1000, 0, 0))
+-    arrive(s, "B", (1003, 0, -far))
+-    here, there = tower(s["A"], "Tower A", (1004, 0, -3)), tower(s["B"], "Tower B", (1005, 0, -far - 3))
+-    thing = s["B"].make(box("$t", "Thing", (1000.25, 0.1, -far - 0.45)))["$t"]
+-    time.sleep(1)
+-    topples(s, check, "A", here)
+-    time.sleep(walk(s["A"], far) - 2)
+-    topples(s, check, "B", there)
+-    time.sleep(2.5)
+-    there = s.who_has((1000, 0, -far))
+-    check("A and B both have the place", {*"AB"} <= {*there}, there)
+-    for m, seconds in held_after(s, s["A"], thing, there).items():
+-        check(f"A holds the thing at once, in {m}'s world", seconds <= 2, f"{seconds} s after closing the hand")
+-    ends_well(s, check)
+-
+-
+-@case(3, "A player gets far away in a moment while their line is 3 s late", "WAB")
+-def late_arrival(s, check, late=3.0):
+-    # Whoever falls into the void stands where players arrive, and that's moved to the other place meanwhile.
+-    here, there = (-1000, 0, 0), (1000, 0, 0)
+-    for at in (here, there):
+-        ground(s["W"], f"Ground {at[0]}", at, (12, 0.5, 12))
+-    arrive(s, "A", here)
+-    arrive(s, "B", there)
+-    boxes = tower(s["B"], "Tower", (1003, 0, -3))
+-    time.sleep(2)
+-    s.late("A", late)
+-    time.sleep(2 * late)
+-    s["A"].play("right rest 0.5", f"body walk 0 1 {20 / WALK:g}")
+-    time.sleep(3)
+-    topples(s, check, "B", boxes)
+-
+-    def stands(n):
+-        x, y, _ = position(s[n].body())
+-        return abs(x - there[0]) < 10 and abs(y) < 0.3
+-
+-    began = s.now()
+-    check("A stands at the other place in A's world", soon(30, lambda: stands("A")), f"after {s.now() - began:.1f} s")
+-
+-    def acts():
+-        try:
+-            mark(s["A"], 1, (996, 0.05, -5))
+-            return True
+-        except Refused as e:
+-            acts.why = e
+-
+-    check("A can act there while the line is late", soon(20, acts), getattr(acts, "why", ""))
+-    time.sleep(2 * late)
+-    s.late("A")
+-    everybody_has(s, check, {"A": 1}, s.now(), within=60)
+-
+-    def fallen(m):
+-        down = lying(s[m], boxes[1:])
+-        check(f"the tower has fallen in {m}'s world", down >= 7, f"{down} of 9 boxes on the ground")
+-
+-    look(s, check, there, fallen)
+-    ends_well(s, check, within=120)
+-    check("A still stands there", stands("A"), position(s["A"].body()))
+-
+-
+-@case(4, "A player is cut off for two minutes, acts here, walks over and acts there, then is back", "WAB")
+-def cut_off(s, check, far=150.0, gone=120.0):
+-    ground(s["W"], "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 12))
+-    arrive(s, "B", (1003, 0, -far))
+-    there = tower(s["B"], "Tower there", (1005, 0, -far - 4))
+-    again(s, "B", (1003, 0, 0))
+-    here = tower(s["B"], "Tower here", (1005, 0, -4))
+-    arrive(s, "A", (1000, 0, 0))
+-    time.sleep(2)
+-    s.cut("A")
+-    began, made = s.now(), {"A": 0, "B": 0}
+-
+-    def build_until(end):
+-        while s.now() - began < end:
+-            z = position(s["A"].body())[2]
+-            for n, at in (("A", (996.5 + 0.2 * (made["A"] % 10), 0.05, z - 1)), ("B", (1006.5, 0.05, 5 - 0.2 * made["B"]))):
+-                made[n] += 1
+-                mark(s[n], made[n], at)
+-            time.sleep(4)
+-
+-    build_until(12)
+-    topples(s, check, "A", here)
+-    build_until(20)
+-    build_until(22 + walk(s["A"], far))
+-    topples(s, check, "A", there)
+-    build_until(gone)
+-    each_alone(s, check, ["A", "WB"])
+-    s.mend("A")
+-    everybody_has(s, check, made, s.now())
+-    for name, boxes, z in (("here", here, 0), ("there", there, -far)):
+-        def fallen(m, name=name, boxes=boxes):
+-            down = lying(s[m], boxes[1:])
+-            check(f"the tower {name} that A toppled while cut off has fallen in {m}'s world", down >= 7, f"{down} of 9 boxes")
+-
+-        look_at_end(s, (1003, 0, z), fallen)
+-    ends_well(s, check, within=120)
+-
+-
+-@case(5, "A ball flies out of everyone's range, and somebody comes back later", "WAB")
+-def lost_ball(s, check, away=75.0):
+-    # Down a slide 25 m high and without friction along the road, out of sight of the player who let it go. The air stops it.
+-    ground(s["W"], "Road", (1000, 0, -200), (6, 0.5, 212))
+-    x, y, z = slide(s["W"], "Slide", (1000, 0, 11), 40.0, math.radians(40))
+-    from_here = (1004, 0, 3)
+-    arrive(s, "A", from_here)
+-    ball = s["A"].make({"op": "create", "as": "$b", "name": "Ball", "parent": "/Plane", "components": {
+-        "Transform": {"position": offset((x, y - 0.4, z - 1))},
+-        **solid(SPHERE, [0.1] * 3, {"kind": 2, "grabbable": True, "friction": 0.0, "linear_damping": 0.1, "density": 300.0})}}, label="Ball")["$b"]
+-    if s.range:
+-        return ball_out_of_range(s, check, ball, away)
+-    time.sleep(away)
+-    lies = s["W"].place_of(ball)
+-    if not lies:
+-        raise Failed("the ball is gone from W's world")
+-    check("the ball has left A's range", math.dist(lies, from_here) > 100, f"{math.dist(lies, from_here):.0f} m away")
+-    arrive(s, "B", (lies[0] - 0.25, 0, lies[2] + 0.45))
+-    found = s["B"].place_of(ball)
+-    check("B finds it where W knows it", found and math.dist(found, lies) < 0.01, found)
+-    me = member(s["B"])
+-    grab(s["B"])
+-    check("B can pick it up", soon(5, lambda: holder(s["W"], ball) == me), holder(s["W"], ball))
+-    ends_well(s, check)
+-
+-
+-def ball_out_of_range(s, check, ball, away):
+-    """The rest of case 5 where nobody sees the ball go on: it leaves A's range, and time stands still there until B comes."""
+-    last, end = None, s.now() + away
+-    while (at := s["A"].place_of(ball)) and s.now() < end:
+-        last = at
+-        time.sleep(0.05)
+-    if not check("the ball has left A's range", last and not at, last):
+-        return
+-    time.sleep(20)
+-    arrive(s, "B", (1003, 0, last[2] - 15))
+-    check("B finds the ball", soon(30, lambda: s["B"].place_of(ball)), f"last seen by A at {last}")
+-    was = [None]
+-
+-    def lies():
+-        before, was[0] = was[0], s["B"].place_of(ball)
+-        time.sleep(1)
+-        return before and was[0] and math.dist(before, was[0]) < 0.01
+-
+-    soon(away, lies)
+-    check("it went on from where A saw it last", was[0] and was[0][2] < last[2] + 1, was[0] or "it has left B's range as well")
+-    ends_well(s, check)
+-
+-
+-@case(6, "The only player in a place loses power", "WAB")
+-def loses_power(s, check, builds=20):
+-    # W is the admin whose PC stores everything. What A placed more than about a second earlier must be there.
+-    ground(s["W"], "Ground", (1000, 0, 0), (12, 0.5, 12))
+-    arrive(s, "B", (0, 0, 0))
+-    arrive(s, "A", (1000, 0, 0))
+-    shaken, placed = tower(s["A"], "Tower", (1003, 0, -3)), {}
+-    time.sleep(2)
+-    for k in range(1, builds + 1):
+-        mark(s["A"], k, (996 + 0.2 * k, 0.05, -4))
+-        placed[k] = s.now()
+-        if k == builds - 3:
+-            topples(s, check, "A", shaken)
+-        time.sleep(0.5)
+-    s["A"].process.kill()
+-    s["A"].process.wait()
+-    off = s.now()
+-    s.say("A's PC is off")
+-    s.made.perhaps |= s.made.by_since("A", off - 1.0)
+-    safe = {f"Mark A {k}" for k, t in placed.items() if off - t > 1.0}
+-    time.sleep(5)
+-    for m in s.who_has((1000, 0, 0)):
+-        there = {*marks(s[m])}
+-        check(f"what A had placed more than a second before is in {m}'s world", safe <= there, sorted(safe - there) or f"{len(there)} of {builds}")
+-    arrive(s, "A", (1000, 0, 0), within=180)
+-    there = {*marks(s["A"])}
+-    check("A finds it again on returning", safe <= there, sorted(safe - there) or f"{len(there)} of {builds}")
+-    if s.range:
+-        # What A placed in the last second may be gone, and then nobody has to have it.
+-        s.marked = {name: at for name, at in s.marked.items() if name in there}
+-
+-    def fallen(m):
+-        down = lying(s[m], shaken[1:])
+-        check(f"the tower that was falling lies on the ground in {m}'s world", down >= 7, f"{down} of 9 boxes")
+-
+-    look(s, check, (1000, 0, 0), fallen)
+-    ends_well(s, check, within=120)
+-
+-
+-@case(7, "A ship with crates on deck, pushed by a player far from the crates", "WAB", preset="gym")
+-def ship(s, check, long=300.0):
+-    # It slides on ground with little friction. A stands beside the crates at its bow, and B pushes at its stern. In this kind of
+-    # world players have a body that pushes; elsewhere a heavy thing only stops them.
+-    ground(s["W"], "Ice", (1000, 0, -long / 2), (15, 0.5, long / 2 + 40), friction=0.0007)
+-    hull = s["W"].make(box("$h", "Ship", (1000, 1.0, -long / 2 - 2), half=(3, 1, long / 2), density=1.0, grabbable=False), label="Ship")["$h"]
+-    arrive(s, "A", (1005, 0, -long + 3))
+-    crates = [b for k in range(4) for b in tower(s["A"], f"Crates {k}", (998.5 + k, 2.0, -long + 3), boxes=3)]
+-    arrive(s, "B", (1000, 0, 0))
+-    time.sleep(2)
+-    before = {i: s["A"].place_of(i) for i in [hull, *crates]}
+-    time.sleep(walk(s["B"], 15) + 15)
+-    went = {i: [b - a for a, b in zip(before[i], s["A"].place_of(i))] for i in before}
+-    check("the ship has moved", went[hull][2] < -1, f"{-went[hull][2]:.2f} m")
+-    slid = max(math.dist(went[i], went[hull]) for i in crates)
+-    check("its cargo went along", slid < 0.5, f"slid at most {slid:.3f} m on deck")
+-    ends_well(s, check)
+-
+-
+-GATE = """#![no_std]
+-#![forbid(unsafe_code)]
+-use pe_sdk::engine::Transform;
+-use pe_sdk::prelude::*;
+-
+-pe_sdk::component! {
+-    /// The control box's lever.
+-    pub struct Lever { open: u32 }
+-}
+-pe_sdk::component! {
+-    /// A gate, and the control box that moves it.
+-    pub struct Gate { by: ObjectId }
+-}
+-pe_sdk::link! {
+-    /// An open gate sinks into the ground but for a sill.
+-    fn moves(read: [g: Gate { by }], through: [g.by -> l: Lever { open }], write: [t: Transform { mut scale }]) |me| {
+-        let open = me.l.is_some_and(|l| l.open != 0);
+-        me.t.set_scale([1.0, if open { 0.01 } else { 1.0 }, 1.0]);
+-    }
+-}
+-pe_sdk::script!(components: [Lever, Gate, Transform], systems: [moves]);
+-"""
+-
+-
+-@case(8, "A small control box moves a large gate for a player who hasn't loaded the box", "WAB", scripts=True)
+-def gate(s, check, far=180.0):
+-    # W and A stand beside the box where the world begins, and the road leads from the edge of its floor to the gate.
+-    w, wall_z = s["W"], -far - 5
+-    ground(w, "Road", (0, 0, -32 - far / 2), (8, 0.5, far / 2))
+-    got = w.make({"op": "create", "as": "$l", "name": "Control box", "parent": "/Plane", "components": {
+-                      "Transform": {"position": offset((-3, 0.1, -5))}, **solid(BOX, [0.1] * 3, GROUND)}},
+-                 {"op": "create", "as": "$g", "name": "Gate", "parent": "/Plane", "components": {
+-                      "Transform": {"position": offset((0, 0, wall_z))}, **solid(BOX, [8, 3, 0.3], GROUND)}})
+-    lever, wall = got["$l"], got["$g"]
+-    try:
+-        # The script by itself first, as a world with a range wants it.
+-        script = w.call("world_apply", label="the gate's script", ops=[{"op": "code", "id": "$gate", "source": GATE}])["scripts"]["$gate"]["id"]
+-        w.call("world_apply", label="put the script on", ops=[{"op": "attach", "script": script, "to": [lever, wall], "mode": "linked"}])
+-    except Refused as e:
+-        raise Failed(f"the gate's script: {e}") from None
+-
+-    def connect():
+-        try:
+-            return w.make({"op": "add", "id": lever, "component": "Lever", "fields": {"open": 0}},
+-                          {"op": "add", "id": wall, "component": "Gate", "fields": {"by": lever}}, label="connect the gate") is not None
+-        except Refused as e:
+-            connect.why = e
+-
+-    if not soon(180, connect):
+-        raise Failed(f"the gate's script doesn't start: {connect.why}")
+-    arrive(s, "A", (0, 0, 0), within=300)
+-    arrive(s, "B", (0, 0, -far), within=300)
+-    body = s["B"].body()["id"]
+-    time.sleep(walk(s["B"], 10) + 1)
+-    z = s["B"].place_of(body)[2]
+-    check("the closed gate stops B", z > wall_z, f"{z - wall_z:.2f} m before it")
+-    s["A"].make({"op": "set", "id": lever, "field": "Lever.open", "value": 1}, label="open the gate")
+-    time.sleep(1)
+-    time.sleep(walk(s["B"], 10) + 1)
+-
+-    def through(m):
+-        z = s[m].place_of(body)[2]
+-        check(f"B has walked through the open gate in {m}'s world", z < wall_z - 1, f"{wall_z - z:.2f} m past it")
+-
+-    look(s, check, position(s["B"].body()), through)
+-    ends_well(s, check)
+-
+-
+-@case(9, "A heap across several cells, with a player at each end", "WAB")
+-def long_heap(s, check, things=400):
+-    # Low and long: its middle is out of reach of both players, and a small PC keeps up with three games of it. Its boxes are as
+-    # long as they may be: a hand's `reach` takes nothing with a radius above half a metre for a target.
+-    ground(s["W"], "Ground", (1000, 0, -things / 4), (10, 0.5, things / 4 + 12))
+-    # A builds it, walking along beside it.
+-    arrive(s, "A", (1003, 0, 0))
+-
+-    def beside(z):
+-        time.sleep(walk(s["A"], max(0.1, position(s["A"].body())[2] - z)) + 0.7)
+-
+-    long = heap(s["A"], (1000, 0, 0), things, wide=1, high=2, long_box=0.9, group=40, before=beside)
+-    s.say(f"{things} boxes in one heap {long:.0f} m long")
+-    again(s, "A", (1000, 0, 0.8))
+-    arrive(s, "B", (1000, 0, -long - 0.6), within=300)
+-    s["B"].play("body turn 180 0.5", "body wait 1")
+-    time.sleep(3)
+-    ends = {n: near(s[n], s[n].body()["id"], "Box") for n in "AB"}
+-    was = {i: s[n].place_of(i) for n, boxes in ends.items() for i in boxes}
+-    each("AB", lambda n: s[n].play(*["right reach pile 0.5", "right close", "right swing 1.4 0.4 0 0.5", "right swing -1.4 0 0 1.0",
+-                                     "right open", "right wait 0.3"] * 6))
+-    time.sleep(18)
+-    for n, boxes in ends.items():
+-        moved = sum(1 for i in boxes if math.dist(was[i], s[n].place_of(i)) > 0.02)
+-        check(f"the heap has moved where {n} stirred it", moved > 0, f"{moved} of {len(boxes)} boxes there")
+-    ends_well(s, check, within=120)
+-
+-
+-def near(p, body, name):
+-    """The things of that name that a player can reach."""
+-    return [o["id"] for o in p.query({"near": {"of": body, "within_m": 3.5}}, fields=("Name",)) if o["name"] == name]
+-
+-
+-@case(10, "A player at 100 m/s, carrying something", "WAB", preset="gym")
+-def fast(s, check, high=700.0):
+-    # A long fall: these players have a body of their own, and nothing holds back its speed. Below lies ground 8 m thick. With a
+-    # range B doesn't see A fall from there, so A's own world is what's looked at.
+-    eye = "A" if s.range else "B"
+-    ground(s["W"], "Ground", (1000, 0, 0), (40, 4, 40))
+-    plate = ground(s["W"], "Plate", (1000, high, 0), (10, 0.1, 10))
+-    arrive(s, "A", (1000, high, 0))
+-    arrive(s, "B", (1020, 0, 0))
+-    thing = s["A"].make(box("$t", "Thing", (1000.25, high + 0.1, -0.45)))["$t"]
+-    me, body = member(s["A"]), s["A"].body()["id"]
+-    time.sleep(1)
+-    grab(s["A"])
+-    if not soon(6, lambda: holder(s["A"], thing) == me):
+-        raise Failed("A didn't get hold of the thing")
+-    s["W"].make({"op": "delete", "id": plate}, label="let go")
+-    s.places.remove((1000, high, 0))
+-
+-    def carried():
+-        """Who holds it, and how far from A's body it is, in one look: at this speed two looks are metres apart."""
+-        both = {o["id"]: o for o in s[eye].query({"ids": [body, thing]})}
+-        by = both[thing].get("held_by")
+-        return (by.get("member") if isinstance(by, dict) else by) == me, math.dist(position(both[body]), position(both[thing]))
+-
+-    speed, looks = fastest_fall(s[eye], body, 5, carried)
+-    check(f"A was as fast as 100 m/s in {eye}'s world", speed >= 100, f"{speed:.0f} m/s")
+-    check("A held on to the thing all the way", looks and all(h for h, _ in looks), f"in {sum(h for h, _ in looks)} of {len(looks)} looks")
+-    far = max((d for _, d in looks), default=math.inf)
+-    check(f"the thing came along with A in {eye}'s world", far < 3, f"at most {far:.1f} m from A's body")
+-    time.sleep(3)
+-    ends_well(s, check)
+-
+-
+-@case(11, "Two groups who were cut off from each other meet in one place, each with its own version of it", "WABC")
+-def two_versions(s, check, apart=60.0):
+-    # W and A on one side, B and C on the other, and all but W in the same place.
+-    ground(s["W"], "Ground", (1000, 0, 0), (20, 0.5, 20))
+-    for i, n in enumerate("ABC"):
+-        arrive(s, n, (998 + 2 * i, 0, 2))
+-    # Both sides move the same two boxes. A change is refused if somebody changed the thing since it was read, so there the first
+-    # one stays; one that asks for no such check overwrites what came before it.
+-    got = s["B"].make(box("$x", "The first stays", (1000, 0.1, -4)), box("$y", "The later stays", (1000, 0.1, -6)))
+-    first, later = got["$x"], got["$y"]
+-
+-    def move(n, x):
+-        s[n].make({"op": "set", "id": first, "field": "Transform.position", "value": offset((x, 0.1, -4))}, label="move the first")
+-        s[n].make({"op": "set", "id": later, "field": "Transform.position", "value": offset((x, 0.1, -6)), "if_version": "any"},
+-                  label="move the second")
+-
+-    shared = tower(s["B"], "Tower", (1004, 0, -4))
+-    time.sleep(2)
+-    for n in "WA":
+-        s.cut(n, ["B", "C"])
+-    began, made = s.now(), {n: 0 for n in "ABC"}
+-    move("A", 996)
+-    topples(s, check, "B", shared)
+-    time.sleep(3)
+-    move("C", 1008)
+-    while s.now() - began < apart:
+-        for i, n in enumerate("ABC"):
+-            made[n] += 1
+-            mark(s[n], made[n], (996 + 3 * i, 0.05, -8 - 0.3 * made[n]))
+-        time.sleep(4)
+-    each_alone(s, check, ["WA", "BC"])
+-    for n in "WA":
+-        s.mend(n, ["B", "C"])
+-    everybody_has(s, check, made, s.now())
+-
+-    def one_version(m):
+-        for box_id, x, whose in ((first, 996, "where the first change put it"), (later, 1008, "where the later one put it")):
+-            at = s[m].place_of(box_id)
+-            check(f"a box that both moved is {whose} in {m}'s world", at and abs(at[0] - x) < 0.05, at)
+-        down = lying(s[m], shared[1:])
+-        check(f"the tower that one side toppled has fallen in {m}'s world", down >= 7, f"{down} of 9 boxes on the ground")
+-
+-    look_at_end(s, (1000, 0, 0), one_version)
+-    ends_well(s, check, within=120)
+-
+-
+-@case(12, "Everyone within 70 m of each other", "WABC")
+-def all_near(s, check, play=60.0):
+-    # With everybody near everybody, regions mustn't change anything: this is today's game, played hard.
+-    for n in "ABC":
+-        s.join(n)
+-    towers = [tower(s["W"], f"Tower {k}", (-3 + 2 * k, 0, -4)) for k in range(4)]
+-    loose = s["W"].make(*[box(f"$b{i}", "Loose", (0.3 * (i % 5), 0.1 + 0.21 * (i // 5), 0.6)) for i in range(20)], label="loose boxes")
+-    time.sleep(2)
+-    was = {i: s["W"].place_of(i) for i in loose.values()}
+-    stir = ["right reach pile 0.8", "right close", "right swing 1.4 0.3 0 0.6", "right swing -1.4 0 0 1.2", "right open", "right wait 0.3"]
+-    run = ["body walk 0 1 1.5", "body turn 100 0.5", "right swing 1 0 -1 0.4", "right rest 0.4"]
+-    carry = ["body walk 0 0.6 1", "body turn -80 0.5", "right reach top 0.8", "right close", "right lift 0.4 0.5", "right open"]
+-    each({"W": stir, "A": stir, "B": run, "C": carry}, lambda n: s[n].play(*{"W": stir, "A": stir, "B": run, "C": carry}[n] * 25))
+-    for n, t in zip("ABCW", towers):
+-        time.sleep(play / 5)
+-        topple(s[n], t)
+-    time.sleep(play / 5)
+-    ends_well(s, check)
+-    down = [lying(s["W"], t[1:]) for t in towers]
+-    if not check("all four towers have fallen", min(down) >= 6, f"{down} of 9 boxes each on the ground"):
+-        for k in (k for k in range(4) if down[k] < 6):
+-            s.say(f"the boxes of tower {k} from the bottom up: {[[round(x, 2) for x in s['W'].place_of(b) or ()] for b in towers[k][1:]]}")
+-    moved = sum(1 for i, at in was.items() if math.dist(at, s["W"].place_of(i)) > 0.3)
+-    check("hands and bodies have moved loose boxes", moved >= 3, f"{moved} of {len(was)}")
+-
+-
+-@case(13, "A cut-off player takes a hammer elsewhere and builds with it, while somebody here uses the same one", "WAB")
+-def two_hammers(s, check, far=120.0, gone=60.0):
+-    ground(s["W"], "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 12))
+-    arrive(s, "A", (1000, 0, 0))
+-    arrive(s, "B", (1002, 0, 0))
+-    hammer = s["B"].make(box("$h", "Hammer", (1000.25, 0.1, -0.45)))["$h"]
+-    me = member(s["A"])
+-    time.sleep(1.5)
+-    s.cut("A")
+-    began, made = s.now(), {"A": 0, "B": 0}
+-    # All in one: a hand lets go when its next steps begin.
+-    s["A"].play("right reach first 0.8", "right wait 0.2", "right close", "right wait 0.4", "right lift 0.3 0.6",
+-                f"right wait {gone:g}", "body wait 3", f"body walk 0 1 {far / WALK:.2f}")
+-    if not soon(6, lambda: holder(s["A"], hammer) == me):
+-        raise Failed("A didn't get hold of the hammer")
+-    # For B it still lies here.
+-    s["B"].make({"op": "set", "id": hammer, "field": "Transform.position", "value": offset((1003, 0.1, -1))}, label="use the hammer")
+-    time.sleep(far / WALK + 2)
+-    while s.now() - began < gone:
+-        for n, z in (("A", -far - 1), ("B", -3)):
+-            made[n] += 1
+-            mark(s[n], made[n], (996 + 0.3 * made[n], 0.05, z))
+-        time.sleep(3)
+-    where = {n: s[n].place_of(hammer) for n in "AB"}
+-    check("while they're apart, B has the hammer where B put it", math.dist(where["B"], (1003, 0.1, -1)) < 0.2, where["B"])
+-    check("and A has it far away, in the hand", where["A"][2] < -far + 10, where["A"])
+-    each_alone(s, check, ["A", "WB"])
+-    s.mend("A")
+-    everybody_has(s, check, made, s.now())
+-    found = {}
+-
+-    def hammers(m):
+-        found[m] = [place(o) for o in s[m].query({"name": "Hammer"}, fields=("Transform",))]
+-        check(f"there's {'at most ' if s.range else ''}one hammer in {m}'s world", len(found[m]) == 1 or s.range and not found[m], found[m])
+-
+-    for z in (0, -far):
+-        look_at_end(s, (1000, 0, z), hammers)
+-    ends_well(s, check, within=120)
+-    places = {tuple(round(x, 1) for x in at) for all_ in found.values() for at in all_}
+-    check("and it lies in one place", len(places) == 1, sorted(places))
+-
+-
+-@case(14, "A cut-off player walks through many places where nobody is, and others come to some of them", "WAB")
+-def many_places(s, check, places=12, wide=32.0):
+-    long = places * wide
+-    for k in range(places):
+-        ground(s["W"], f"Place {k}", (1000, 0, -(k + 0.5) * wide), (8, 0.5, wide / 2))
+-    arrive(s, "A", (1000, 0, -2))
+-    arrive(s, "B", (1003, 0, -long + 2))
+-    time.sleep(2)
+-    s.cut("A")
+-    began, made = s.now(), {"A": 0, "B": 0}
+-    s["A"].play("right rest 0.5", f"body walk 0 1 {(long - 6) / WALK:.2f}", "body wait 1")
+-    # B turns round and comes to meet A, through a third of the places. They pass each other, and neither sees the other.
+-    s["B"].play("right rest 0.5", "body turn 180 1", f"body walk 0 1 {long / 3 / WALK:.2f}", "body wait 1")
+-    while s.now() - began < long / WALK + 5:
+-        for n, x in (("A", 996), ("B", 1007)):
+-            made[n] += 1
+-            mark(s[n], made[n], (x, 0.05, min(-1.0, position(s[n].body())[2])))
+-        time.sleep(3)
+-    end = position(s["A"].body())[2]
+-    check("A came through all places", end < -long + wide, f"{-end:.0f} of {long:.0f} m")
+-    each_alone(s, check, ["A", "WB"])
+-    s.mend("A")
+-    everybody_has(s, check, made, s.now())
+-    ends_well(s, check, within=120)
+-
+-
+-@case(15, "A player at 100 m/s comes to a floor that arrives 3 s late, reaching for something behind it", "WAB", preset="gym")
+-def late_floor(s, check, high=700.0, deep=6.0):
+-    # As in case 10 it's a fall. The floor and the thing below it are small, so with a range A learns of them only on the way.
+-    ground(s["W"], "Ground", (1000, -deep, 0), (40, 4, 40))
+-    plate = ground(s["W"], "Plate", (1000, high, 0), (10, 0.1, 10))
+-    arrive(s, "B", (1008, -deep, 0))
+-    ground(s["B"], "Floor", (1000, 0, 0), (2, 0.1, 2))
+-    lay = (1000.25, 0.1 - deep, -0.45)
+-    thing = s["B"].make(box("$t", "Thing", lay))["$t"]
+-    arrive(s, "A", (1000, high, 0))
+-    s.places.remove((1000, high, 0))
+-    body = s["A"].body()["id"]
+-    time.sleep(1)
+-    s.late("A", 3)
+-    time.sleep(7)
+-    s["A"].play("right reach first 0.1", *["right close", "right wait 0.2", "right open", "right wait 0.1"] * 80)
+-    s["W"].make({"op": "delete", "id": plate}, label="let go")
+-    speed, _ = fastest_fall(s["A"], body, 20, lambda: None)
+-    check("A was as fast as 100 m/s", speed >= 100, f"{speed:.0f} m/s")
+-    time.sleep(10)
+-    s.late("A")
+-
+-    def as_it_was(m):
+-        at = s[m].place_of(body) or (0, math.inf, 0)
+-        check(f"the floor has stopped A in {m}'s world", -0.3 < at[1] < 0.5, at)
+-        at = s[m].place_of(thing)
+-        check(f"the thing below it lies where it was in {m}'s world", at and math.dist(at, lay) < 0.05, at)
+-
+-    look_at_end(s, (1000, 0, 0), as_it_was)
+-    ends_well(s, check, within=120)
+-
+-
+-@case(16, "A player who is cut off has a place with a house; somebody else builds in it without knowing, then they meet", "WAB")
+-def the_real_place(s, check, builds=60.0):
+-    ground(s["W"], "Ground", (1000, 0, 0), (20, 0.5, 20))
+-    arrive(s, "B", (997, 0, 2))
+-    # Until every game knows that B is in: what happens to somebody cut off sooner isn't this case's question, but 11's and 14's.
+-    time.sleep(12)
+-    s.cut("B")
+-    house, made = tower(s["B"], "House", (997, 0, -4)), {"A": 0, "B": 0}
+-    began = s.now()
+-    arrive(s, "A", (1004, 0, 2))
+-    while s.now() - began < builds:
+-        for n, x in (("A", 1001), ("B", 992)):
+-            made[n] += 1
+-            mark(s[n], made[n], (x + 0.3 * (made[n] % 10), 0.05, -6 - made[n] // 10))
+-        time.sleep(3)
+-    each_alone(s, check, ["B", "WA"])
+-    s.mend("B")
+-    everybody_has(s, check, made, s.now())
+-
+-    def stands(m):
+-        at = [s[m].place_of(b) for b in house]
+-        check(f"the house stands in {m}'s world", all(p and math.dist(p, (997, STEP / 2 + i * STEP, -4)) < 0.05 for i, p in enumerate(at)), at[-1])
+-
+-    look_at_end(s, (997, 0, -4), stands)
+-    ends_well(s, check, within=120)
+-
+-
+-@case(17, "A player whose line is late sends a ball to where others are, and they don't have that place yet", "WAB")
+-def ball_to_others(s, check, far=80.0):
+-    ground(s["W"], "Road", (1000, 0, -100), (6, 0.5, 112))
+-    x, y, z = slide(s["W"], "Slide", (1000, 0, 11), 40.0, math.radians(40))
+-    arrive(s, "B", (1004, 0, -far))
+-    pins = tower(s["B"], "Pins", (1000, 0, -far), boxes=5)
+-    arrive(s, "A", (1004, 0, 3))
+-    time.sleep(2)
+-    s.late("A", 3)
+-    time.sleep(6)
+-    s["A"].make({"op": "create", "as": "$b", "name": "Ball", "parent": "/Plane", "components": {
+-        "Transform": {"position": offset((x, y - 0.4, z - 1))},
+-        **solid(SPHERE, [0.1] * 3, {"kind": 2, "grabbable": True, "friction": 0.0, "linear_damping": 0.1, "density": 3000.0})}}, label="Ball")
+-    time.sleep(30)
+-    s.late("A")
+-
+-    def hit(m):
+-        down = lying(s[m], pins)
+-        check(f"the ball has knocked down what stood there in {m}'s world", down >= 3, f"{down} of 5 boxes on the ground")
+-
+-    look_at_end(s, (1000, 0, -far), hit)
+-    ends_well(s, check, within=120)
+-
+-
+-@case(18, "A player walks into a place that isn't there yet, and there's no floor", "WAB")
+-def no_floor_yet(s, check, away=190.0, tiles=20):
+-    # The road is wide and there from the start; the tiles behind it are small, and the line is cut before A gets near them.
+-    ground(s["W"], "Road", (1000, 0, 100), (8, 0.5, 100))
+-    ground(s["W"], "Ground", (1000, 0, -76), (12, 0.5, 12))
+-    arrive(s, "B", (1000, 0, -76))
+-    for k in range(tiles):
+-        ground(s["B"], f"Tile {k}", (1000, 0, -1.5 - 3 * k), (1.5, 0.2, 1.5))
+-    arrive(s, "A", (1000, 0, away))
+-    time.sleep(2)
+-    s.cut("A")
+-    time.sleep(walk(s["A"], away + 30) + 3)
+-    s.mend("A")
+-    time.sleep(5)
+-    ends_well(s, check, within=120)
+-    at = position(s["A"].body())
+-    # Whoever fell too deep stands again where players arrive.
+-    check("A stands on something in the end", abs(at[1]) < 0.3, at)
+-    if not s.range:
+-        check("and came to the tiles", at[2] < -20, at)
+-
+-
+-@case(19, "Something rolls in a place that everybody leaves, and somebody comes back after more than a minute", "WAB")
+-def rolls_alone(s, check, far=110.0, gone=100.0, speed=0.15):
+-    # Balls without friction on a plate that's hardly tilted, in air that holds them back: after a few seconds each rolls at an even
+-    # speed, so how far it got says for how long time ran. All of their way lies in one cell of 32 m.
+-    ground(s["W"], "Road", (1008, 0, 6 - far / 2), (8, 0.5, far / 2 + 10))
+-    arrive(s, "A", (1008, 0, 4))
+-    arrive(s, "B", (1010, 0, 4))
+-    thick = 2.0
+-    tilt = math.asin(speed * thick / 9.81)
+-    s["A"].make({"op": "create", "as": "$p", "name": "Plate", "parent": "/Plane", "components": {
+-        "Transform": {"position": offset((1008, 0.8, 24)), "rotation_quat": [0, 0, math.sin(-tilt / 2), math.cos(tilt / 2)]},
+-        **solid(BOX, [15, 0.1, 4], {**GROUND, "friction": 0.0})}}, label="Plate")
+-    top = lambda x: 0.8 + 0.1 / math.cos(tilt) + (1008 - x) * math.tan(tilt)
+-    balls = [*s["A"].make(*[{"op": "create", "as": f"$b{i}", "name": f"Ball {i}", "parent": "/Plane", "components": {
+-        "Transform": {"position": offset((994.5 + i / 2, top(994.5 + i / 2) + 0.2, 22 + 2 * i))},
+-        **solid(SPHERE, [0.2] * 3, {"kind": 2, "friction": 0.0, "linear_damping": thick, "density": 300.0})}} for i in range(3)],
+-        label="Balls").values()]
+-    time.sleep(14)
+-    first = rolling(s["A"], balls)
+-    time.sleep(5)
+-    then = rolling(s["A"], balls)
+-    even = {b: (then[1][b] - first[1][b]) / (then[0] - first[0]) for b in balls}
+-    if not check("the balls roll at an even speed", all(0.8 < 60 * v / speed < 1.2 for v in even.values()),
+-                 [round(60 * v, 3) for v in even.values()]):
+-        return
+-    for n in "AB":
+-        walk(s[n], far)
+-    left = then
+-    end = s.now() + far / WALK + 3
+-    while s.now() < end:
+-        for n in "AB":
+-            now = rolling(s[n], balls)
+-            left = now if s.range and len(now[1]) == len(balls) and now[0] > left[0] else left
+-        time.sleep(0.05)
+-    if s.range:
+-        cell = cell_at((1008, 0, 24))
+-        check("nobody is in the balls' place any more", not any(rolling(s[n], balls)[1] for n in "AB"), f"left at frame {left[0]}")
+-    time.sleep(gone)
+-    if s.range:
+-        # A place outside a player's range isn't shown, but its hashes at the signed frames are.
+-        stands = {n: {h["hash"] for h in s[n].cell(cell).get("hashes", []) if h["frame"] > left[0] + 300} for n in "AB"}
+-        for n, hashes in stands.items():
+-            check(f"time stands still there in {n}'s world", len(hashes) == 1,
+-                  f"{len(balls) if len(hashes) == 1 else 0} things that rolled stand; {len(hashes)} states since, {s[n].cell(cell).get('state', 'gone')}")
+-        check("it stands alike for both", len(set.union(*stands.values())) == 1)
+-    s["B"].play("right rest 0.5", f"body walk 0 -1 {far / WALK:.2f}", "body wait 1")
+-    if not check("B finds the balls", soon(60, lambda: len(rolling(s["B"], balls)[1]) == len(balls))):
+-        return
+-    came = s["B"].cell(cell)["present"][0]["since"] if s.range else left[0]
+-    time.sleep(8)
+-    found = rolling(s["B"], balls)
+-    ran = [((found[1][b] - left[1][b]) / even[b] - (found[0] - came)) / 60 for b in balls]
+-    away = (came - left[0]) / 60
+-    if s.range:
+-        check("somebody was away for more than a minute", away > 70, f"{away:.1f} s")
+-        check("the balls rolled on by one minute", all(57 < r < 62 for r in ran), f"{[round(r, 1) for r in ran]} s")
+-    else:
+-        check("the balls rolled on all the time", all(abs(r) < 2 for r in ran), f"{(found[0] - left[0]) / 60:.1f} s")
+-    s["A"].play("right rest 0.5", f"body walk 0 -1 {far / WALK:.2f}", "body wait 1")
+-    check("A finds the balls, too", soon(60, lambda: len(rolling(s["A"], balls)[1]) == len(balls)))
+-    time.sleep(3)
+-    a, b = rolling(s["A"], balls), rolling(s["B"], balls)
+-    off = [a[1][x] + (b[0] - a[0]) * even[x] - b[1][x] for x in balls]
+-    check("both have them in the same place", all(abs(o) < 0.02 for o in off), [round(o, 4) for o in off])
+-    # They come to rest at a wall in front of the first.
+-    ground(s["A"], "Wall", (max(b[1].values()) + 1.5, 1, 24), (0.1, 0.5, 4))
+-    time.sleep(12)
+-    ends_well(s, check)
+-
+-
+-def rolling(p, things):
+-    """How far along x each of these things is that this player's world shows, and the frame of that: (frame, {id: x})."""
+-    r = p.call("world_query", at="latest", fields=["Transform"], frame="world_origin", limit=256, where={"ids": things})
+-    p.session.made.look(p, r.get("objects", []))
+-    return r["frame"], {o["id"]: position(o)[0] for o in r.get("objects", [])}
+-
+-
+-@case(20, "One group has things in two places, and nobody is in one of them for a while", "WAB")
+-def one_group_two_places(s, check, far=150.0, off=110.0, gone=15.0):
+-    ground(s["W"], "Road", (1000, 0, (off - far) / 2), (8, 0.5, (off + far) / 2 + 12))
+-    arrive(s, "A", (1000, 0, 0))
+-    arrive(s, "B", (1003, 0, -far))
+-    # As something large it's there for B as well; once B's things hang on it, it's an ordinary group.
+-    group = s["A"].make({"op": "create", "as": "$g", "name": "Group", "parent": "/Plane", "components": {
+-        "Transform": {"position": offset((1000, 0, -2))}, "SimSize": {"metres": 64.0}}}, label="Group")["$g"]
+-    until("B has the group", 30, lambda: s["B"].object(group))
+-    places = {"A": (1002, 0, -3), "B": (1004, 0, -far - 3)}
+-    things = {n: list(s[n].make(
+-        box("$c", f"Crate {n}", (x, 0.1, z), parent=group),
+-        {"op": "create", "as": "$l", "name": f"Lamp {n}", "parent": group, "components": {
+-            "Transform": {"position": offset((x + 1, 1, z))}, "Light": {"intensity": 0.5, "range": 4}}},
+-        label=f"What {n} puts there").values()) for n, (x, _, z) in places.items()}
+-    s["A"].make({"op": "set", "id": group, "field": "SimSize.metres", "value": 1.0}, label="an ordinary group")
+-    time.sleep(3)
+-    s["A"].play("right rest 0.5", f"body walk 0 -1 {off / WALK:.2f}", "body wait 1")
+-    time.sleep(off / WALK + 3)
+-    if s.range:
+-        here = [n for n in "AB" if s[n].cell(cell_at(places["A"])).get("present")]
+-        check("nobody is in A's place any more", not here, here or "")
+-    time.sleep(gone)
+-    walk(s["A"], off)
+-    time.sleep(off / WALK + 3)
+-    back = s["A"].info()["frame"]
+-    for n, at in places.items():
+-        check(f"{n} has its crate and its lamp", soon(30, lambda: all(s[n].place_of(t) for t in things[n])))
+-        if s.range:
+-            cell = [{}]
+-
+-            def guess():
+-                c = cell[0] = s[n].cell(cell_at(at))
+-                return c.get("state") != "here" or "open_since" in c or c.get("settled_frame", 0) <= back
+-
+-            check(f"{n}'s place settles, and nothing there is a guess", not until_none(60, guess),
+-                  {k: cell[0].get(k) for k in ("state", "open_since", "settled_frame", "waits_for")})
+-    ends_well(s, check)
+-
+-
+-# A street of The Mercaz that is flat and free from end to end, a few steps beside where players arrive: x, and z of both ends.
+-STREET, ENDS = 2.4, {"A": 95.0, "B": -78.0}
+-
+-
+-@case(21, "Two players in The Mercaz: far apart, together again, and one without a connection for half a minute", "AB", preset="mercaz")
+-def in_the_mercaz(s, check, apart=70.0, gone=30.0):
+-    # What the user tests with a friend, step by step, in a world as it ships: only the two of them, who arrive where players do.
+-    s.hanger()
+-    def at_now(n):
+-        """Where this player's body is, or None while it has none."""
+-        try:
+-            return position(s[n].body())
+-        except Refused:
+-            return None
+-
+-    def stands(n):
+-        """Where this player's body is. Whoever has none, after a fall for example, gets some time to come back."""
+-        began, got = s.now(), at_now(n)
+-        if not got:
+-            got = until(f"{n} has a body again", 30, lambda: at_now(n))
+-            s.say(f"{n} had no body for {s.now() - began:.1f} s more, and is at {got and [round(v, 1) for v in got]} now")
+-        return got
+-
+-    def steps(n, x, z):
+-        """Walks to a place on the street: sideways first, if at all, then along it. How long that takes."""
+-        at, does, takes = stands(n), [], 0.0
+-        across, along = x - at[0] if x is not None else 0, z - at[2]
+-        # Every script begins with the player facing -z, whatever the last one ended with, and there right is +x.
+-        if abs(across) > 0.05:
+-            does.append(f"body walk {1 if across > 0 else -1} 0 {abs(across) / WALK:.2f}")
+-            takes += abs(across) / WALK
+-        if along > 0:
+-            does.append("body turn 180 1")
+-            takes += 1
+-        does.append(f"body walk 0 1 {abs(along) / WALK:.2f}")
+-        takes += abs(along) / WALK
+-        s[n].play("right rest 0.5", *does, "body wait 1")
+-        return takes + 1.5
+-
+-    def go(**where):
+-        """Both walk to where they're told, at once; checks that they get there."""
+-        ways, left = {n: [] for n in where}, dict(where)
+-        # A walk goes by the clock, so a game whose frames come late is there too early. Then it walks the rest.
+-        for _ in range(4):
+-            ends = max(steps(n, *to) for n, to in left.items()) + s.now()
+-            while True:
+-                for n in where:
+-                    ways[n].append(at_now(n))
+-                if s.now() >= ends:
+-                    break
+-                time.sleep(1)
+-            left = {n: to for n, to in left.items() if (p := at_now(n)) and abs(p[2] - to[1]) > 1.5}
+-            if not left:
+-                break
+-            s.say(f"walks on, since it isn't there yet: {', '.join(left)}")
+-        for n, (x, z) in where.items():
+-            s.say(f"{n}'s way, z and height once a second: " + ", ".join(f"{p[2]:.0f} {p[1]:.1f}" if p else "no body" for p in ways[n]))
+-            lost = next((i for i, p in enumerate(ways[n]) if not p or p[1] < -0.5), None)
+-            check(f"{n} has ground under its feet all the way to z = {z:g}", lost is None,
+-                  "" if lost is None else f"from the {lost}th second on not: {[p and [round(v, 1) for v in p] for p in ways[n][max(lost - 1, 0):lost + 3]]}")
+-
+-            def there(n=n, x=x, z=z):
+-                at = at_now(n)
+-                return at and math.dist((at[0], at[2]), (x if x is not None else at[0], z)) < 2 and abs(at[1]) < 0.4
+-            if not check(f"{n} walks to z = {z:g}", soon(10, there), (p := at_now(n)) and [round(v, 2) for v in p]):
+-                # Everything after this happens there, and a game refuses changes from somebody who isn't.
+-                raise Failed(f"{n} didn't get to z = {z:g}, " + ("but stands elsewhere" if at_now(n) else "since they have no body any more"))
+-
+-    def sees(n, other):
+-        """Whether the other one's body is in this player's world."""
+-        who = member(s[other])
+-        return any(o["components"]["Player"]["owner"] == who for o in s[n].query({"has": "Player"}))
+-
+-    began = s.now()
+-    s.join("B")
+-    check("A sees B's body soon after they came", soon(10, lambda: sees("A", "B")), f"{s.now() - began:.1f} s after B's game was started")
+-    check("and B sees A's", soon(10, lambda: sees("B", "A")))
+-    go(A=(STREET, ENDS["A"]), B=(STREET + 1, ENDS["B"]))
+-    s.places += [(STREET, 0, z) for z in ENDS.values()]
+-    at = {n: (0.0, 0, z + (3 if z > 0 else -3)) for n, z in ENDS.items()}
+-    towers = {n: takes_out(s[n], f"Tower {n}", [(x, STEP / 2 + i * STEP, z) for i in range(10)]) for n, (x, _, z) in at.items()}
+-    time.sleep(3)
+-    each("AB", lambda n: topples(s, check, n, towers[n]))
+-    if s.range:
+-        for n, other in ("AB", "BA"):
+-            check(f"{n} doesn't have {other}'s place", other not in s.who_has(at[n]), s.who_has(at[n]))
+-            check(f"{n} doesn't see {other}'s body any more", soon(10, lambda: not sees(n, other)))
+-    time.sleep(apart)
+-
+-    def same_places(where):
+-        """That both have the fallen tower that stood there, box by box in the same places."""
+-        boxes = towers[where][1:]
+-        for n in "AB":
+-            check(f"{n} has all of {where}'s boxes", soon(30, lambda: all(s[n].place_of(b) for b in boxes)))
+-            down = lying(s[n], boxes)
+-            check(f"{where}'s tower has fallen in {n}'s world", down >= 7, f"{down} of 9 boxes on the ground")
+-
+-        def off():
+-            a, b = ([s[n].place_of(i) for i in boxes] for n in "AB")
+-            far = max((math.dist(p, q) if p and q else math.inf) for p, q in zip(a, b))
+-            return f"up to {far:.3f} m apart" if far > 0.01 else None
+-
+-        left = until_none(30, off)
+-        check(f"both see {where}'s boxes in the same places", not left, left or "")
+-
+-    go(A=(None, ENDS["B"]))
+-    check("A sees B's body again", soon(10, lambda: sees("A", "B")))
+-    same_places("B")
+-    go(A=(None, ENDS["A"]), B=(None, ENDS["A"]))
+-    same_places("A")
+-
+-    # Without a connection for half a minute, each moves two boxes that lie here, to places of their own.
+-    s.cut("B")
+-    time.sleep(5)
+-    moved = {}
+-    for n, boxes, x in (("A", towers["A"][2:4], -2.0), ("B", towers["A"][4:6], -1.0)):
+-        for k, b in enumerate(boxes):
+-            moved[b] = (n, (x, STEP / 2, ENDS["A"] + 6 + k))
+-            s[n].make({"op": "set", "id": b, "field": "Transform.position", "value": offset(moved[b][1])}, label="moves a box")
+-    time.sleep(gone - 5)
+-    s.mend("B")
+-    back = s.now()
+-
+-    def not_yet():
+-        return [f"{by}'s {b} isn't there in {n}'s world" for n in "AB" for b, (by, to) in moved.items()
+-                if not (p := s[n].place_of(b)) or math.dist(p, to) > 0.05]
+-
+-    left = until_none(120, not_yet)
+-    check("both see all four boxes where they were moved to, within two minutes", not left, left or f"{s.now() - back:.0f} s after B was back")
+-    check("and see each other", soon(10, lambda: sees("A", "B") and sees("B", "A")))
+-    ends_well(s, check, within=120)
+-
+-
+-@case(22, "A player falls into the void far from where players arrive: once with nobody near, once with somebody", "WAB")
+-def falls_far_away(s, check, far=1000.0, within=10.0):
+-    ground(s["W"], "Plate", (far, 0, 0), (3, 0.5, 3))
+-
+-    def falls(who):
+-        """A walks over the edge, while players arrive 1 km away, where W is."""
+-        s.arrive_at((0, 0, 0))
+-        if s.range:
+-            # A sun is everywhere, so everybody would have the thing that marks the place, however far away.
+-            s.seen_from_afar(False)
+-        time.sleep(3)
+-        s["A"].play("right rest 0.5", f"body walk 0 1 {8 / WALK:g}", "body wait 1")
+-
+-        def at():
+-            try:
+-                return position(s["A"].body())
+-            except Refused:
+-                return None
+-
+-        fell = until_none(15, lambda: not ((p := at()) and p[1] < -5) and "not yet")
+-        check(f"A falls, {who}", not fell, at())
+-        began = s.now()
+-        back = soon(60, lambda: (p := at()) and math.dist((p[0], p[2]), (0, 0)) < 20 and abs(p[1]) < 0.3)
+-        check(f"A stands where players arrive within {within:g} s, {who}", back and s.now() - began < within, f"{s.now() - began:.1f} s after falling 5 m, at {at()}")
+-        time.sleep(3)
+-        me, mine = member(s["A"]), at()
+-        for n in s.who_has((0, 0, 0)):
+-            there = [position(o) for o in s[n].query({"has": "Player"}) if o["components"]["Player"]["owner"] == me]
+-            check(f"{n} sees A at the same place, once", len(there) == 1 and mine and math.dist(there[0], mine) < 0.05, there)
+-        if s.range:
+-            s.seen_from_afar(True)
+-
+-    arrive(s, "A", (far, 0, 1))
+-    falls("with nobody near")
+-    arrive(s, "B", (far - 1, 0, 1))
+-    again(s, "A", (far + 1, 0, 1))
+-    falls("with B near")
+-    check("B stands where it stood", math.dist(position(s["B"].body()), (far - 1, 0, 1)) < 3, position(s["B"].body()))
+-    ends_well(s, check)
+-
+-
+-@case(23, "A player carries something out of another's range, who fetches it there and brings it back", "WAB")
+-def fetched(s, check, far=120.0):
+-    ground(s["W"], "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 12))
+-    arrive(s, "A", (1000, 0, 0))
+-    arrive(s, "B", (1002, 0, 0))
+-    parcel = s["B"].make(box("$p", "Parcel", (1000.25, 0.1, -0.45)))["$p"]
+-    time.sleep(1.5)
+-
+-    def carries(n, others, metres, *before):
+-        """Takes the parcel, walks with it, and puts it down. How long the way takes."""
+-        way = metres / WALK
+-        s[n].play("right reach first 0.8", "right wait 0.2", "right close", "right wait 0.4", "right lift 0.3 0.6",
+-                  f"right wait {way + 2:.2f}", "right lift -0.25 0.6", "right open", "right wait 0.5", "right rest 0.5",
+-                  "body wait 3", *before, f"body walk 0 1 {way:.2f}", "body wait 1")
+-        for m in [n, *others]:
+-            check(f"{n} has the parcel in the hand in {m}'s world", soon(3, lambda: holder(s[m], parcel) == member(s[n])), holder(s[m], parcel))
+-        time.sleep(way + 5)
+-
+-    def lies(n, near, what):
+-        """Where the parcel lies in this player's world, on the ground near that place."""
+-        ok = soon(20, lambda: not holder(s[n], parcel) and (at := s[n].place_of(parcel)) and at[1] < 0.2 and abs(at[2] - near) < 3)
+-        check(f"{what} in {n}'s world", ok, s[n].place_of(parcel))
+-        return s[n].place_of(parcel)
+-
+-    carries("A", "B", far)
+-    there = lies("A", -far, "the parcel lies where A put it down")
+-    left = s["B"].place_of(parcel)
+-    check("no parcel stays behind on the way in B's world", (s.range and not left) or left and math.dist(left, there) < 0.05, left)
+-    # A steps aside, and B walks to where the parcel is within reach, as it was for A.
+-    s["A"].play("right rest 0.5", f"body walk 1 0 {3 / WALK:.2f}", "body wait 1")
+-    at = position(s["B"].body())
+-    x, z = there[0] - 0.25 - at[0], at[2] - (there[2] + 0.45)
+-    s["B"].play("right rest 0.5", f"body walk {-1 if x < 0 else 1} 0 {abs(x) / WALK:.3f}", f"body walk 0 1 {z / WALK:.3f}", "body wait 1")
+-    time.sleep((abs(x) + z) / WALK + 1)
+-    check("B finds the parcel where A put it down", soon(20, lambda: (p := s["B"].place_of(parcel)) and math.dist(p, there) < 0.05), s["B"].place_of(parcel))
+-    carries("B", "A", far, "body turn 180 1")
+-    back = lies("B", 0, "the parcel lies where it came from")
+-    s["A"].play("right rest 0.5", "body turn 180 1", f"body walk 0 1 {far / WALK:.2f}", "body wait 1")
+-    time.sleep(far / WALK + 2)
+-    check("A finds it where B put it down", soon(20, lambda: (p := s["A"].place_of(parcel)) and math.dist(p, back) < 0.05), s["A"].place_of(parcel))
+-    ends_well(s, check)
+-
+-
+-def tent(ref, at, parent="/Plane", rows=24):
+-    """The operation that creates a loose box drawn with a mesh that no player has yet, too large to come along with the box."""
+-    points = [(0.05 * math.cos(i), 0.1 * i / rows, 0.05 * math.sin(i)) for i in range(rows)]
+-    sides = [(0, i, i + 1) for i in range(1, rows - 1)]
+-    mesh = b"".join([b"PEM1", struct.pack("<I", len(points)), *(struct.pack("<3f", *p) for p in points),
+-                     struct.pack("<I", len(sides)), *(struct.pack("<3I", *t) for t in sides)])
+-    own = box(ref, "Tent", at, parent=parent)
+-    own["components"]["Renderer"]["mesh"] = {"bytes": base64.b64encode(mesh).decode()}
+-    return own
+-
+-
+-def holds(p, mesh):
+-    """Whether this player's game has the bytes of a mesh. It takes a mesh by its hash only then, and here it's only asked."""
+-    try:
+-        p.call("world_apply", label="asked", mode="dry_run", ops=[{"op": "create", "name": "Asked", "parent": p.session.hangs_on or "/Plane", "components": {
+-            "Transform": {"position": offset((0, 1, 0))}, "Renderer": {"mesh": mesh, "size": [0.05] * 3}}}])
+-    except Refused as e:
+-        if "doesn't hold blob" in str(e):
+-            return False
+-        raise
+-    return True
+-
+-
+-@case(24, "What a thing looks like comes along when somebody walks up to it, and whoever opened the world gets it too", "WAB")
+-def looks_come_along(s, check, far=120.0):
+-    ground(s["W"], "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 12))
+-    arrive(s, "A", (1000, 0, -far))
+-    arrive(s, "B", (1002, 0, 0))
+-    thing = s["A"].make(tent("$t", (1000, 0.1, -far - 1.5)))["$t"]
+-    mesh = s["A"].object(thing)["components"]["Renderer"]["mesh"]
+-    check("a game says so when it lacks a mesh", not holds(s["A"], {**mesh, "hash": "ab" * 32}))
+-    check("A has the mesh it made", mesh.get("len", 0) > 256 and holds(s["A"], mesh), mesh)
+-    time.sleep(3)
+-    if s.range:
+-        check("B, 120 m away, doesn't have the thing yet", not s["B"].place_of(thing), s["B"].place_of(thing))
+-    way = far / WALK
+-    s["B"].play("right rest 0.5", f"body walk 0 1 {way:.2f}", "body wait 1")
+-    time.sleep(way + 1)
+-    check("B sees the thing there", soon(20, lambda: s["B"].place_of(thing)), s["B"].place_of(thing))
+-    asked = s.now()
+-    check("B has what it looks like", soon(30, lambda: holds(s["B"], mesh)), f"{s.now() - asked:.1f} s after the thing was there")
+-    check("whoever opened the world has it too, 1 km away", soon(60, lambda: holds(s["W"], mesh)), f"{s.now() - asked:.1f} s after that")
+-    ends_well(s, check)
+-
+-
+-@case(25, "A player goes to a second world, stays connected to the first, and comes back to it", "WABZ")
+-def two_worlds(s, check):
+-    ground(s["W"], "Yard", (1000, 0, 0), (12, 0.5, 12))
+-    arrive(s, "A", (1000, 0, 0))
+-    arrive(s, "B", (1002, 0, 0))
+-    # Z has a world of their own.
+-    s["Z"].start()
+-    until("Z opens a world", 120, lambda: s._up(s["Z"]))
+-    mine = s["B"].make(box("$g", "Going", (1003, 0.1, -3)), box("$s", "Staying", (1001, 0.1, -3)))
+-    going, staying = mine["$g"], mine["$s"]
+-    check("A has B's two boxes", soon(5, lambda: s["A"].place_of(going) and s["A"].place_of(staying)))
+-
+-    def of_b(n):
+-        """Where B's body is in the world that this player is in, who has another name for B in each."""
+-        is_b = (lambda who: who != member(s["Z"])) if n == "Z" else (lambda who: who == member(s["B"]))
+-        return next((position(o) for o in s[n].query({"has": "Player"}) if is_b(o["components"]["Player"]["owner"])), None)
+-
+-    def goes(to, sees, what):
+-        """B enters the world that `to` is in, by address, and stays connected to the one they were in. An agent goes on asking the
+-        world its game began in. So what tells is that B's steps move their body there, as `sees` has it."""
+-        began, was = s.now(), None
+-        s["B"].tell(f"enter {HOST}:{s.front[to]}")
+-        while True:
+-            was = was or of_b(sees)
+-            s["B"].play("right rest 0.2", "body walk 0 1 0.3")
+-            time.sleep(2)
+-            at = of_b(sees)
+-            if was and at and math.dist(was, at) > 0.5:
+-                break
+-            if s.now() - began > 90:
+-                raise Failed(f"B's steps don't move them in {what} within 90 s: {was}, {at}")
+-        s.say(f"B walks in {what} after {s.now() - began:.1f} s")
+-
+-    goes("Z", "Z", "Z's world")
+-    left = of_b("A")
+-    s["B"].play("right rest 0.2", "body walk 0 1 0.5")
+-    time.sleep(2)
+-    check("B's steps in Z's world don't move them in the first one", of_b("A") == left, [left, of_b("A")])
+-    # What happens at B's place meanwhile: something goes, something comes, and something is moved.
+-    s["A"].make({"op": "delete", "id": going}, label="gone")
+-    new = s["A"].make(box("$n", "New", (1002, 0.1, 3)))["$n"]
+-    s["A"].play("right rest 0.5", "body walk 1 0 1", "body wait 1")
+-    time.sleep(12)
+-    goes("W", "A", "the first world again")
+-    check("B has what A made meanwhile", soon(30, lambda: s["B"].place_of(new)), s["B"].place_of(new))
+-    check("B doesn't have what A deleted meanwhile", soon(30, lambda: not s["B"].object(going)))
+-    s["Z"].quit()
+-    check("Z's game ended as asked", s["Z"].process.returncode == 0, s["Z"].process.returncode)
+-    s.names.remove("Z")
+-    ends_well(s, check)
+-
+-
+-def reopens(s, **settings):
+-    """W, who has their home open, closes it and opens it again, with these lines changed in its settings."""
+-    w = s["W"]
+-    w.quit()
+-    if w.process.returncode:
+-        raise Failed(f"W's game ended with {w.process.returncode} when it closed its home")
+-    if settings:
+-        found = [os.path.join(d, "domain.toml") for d, _, files in os.walk(w.home) if "domain.toml" in files and os.path.basename(d) == "home"]
+-        if len(found) != 1:
+-            raise Failed(f"W has {len(found)} homes: {found}")
+-        with open(found[0], encoding="utf-8") as f:
+-            lines = [l for l in f.read().splitlines() if l.split("=")[0].strip() not in settings]
+-        with open(found[0], "w", encoding="utf-8") as f:
+-            f.write("\n".join([*lines, *(f"{k} = {v}" for k, v in settings.items())]) + "\n")
+-    since = len(w.lines)
+-    w.start()
+-    until("W opens the home again", 120, lambda: s._up(w))
+-    w.tell("row 4 admin")
+-    until("whoever comes in is an admin", 30, lambda: w.said("comes in by Stranger", since))
+-
+-
+-@case(26, "A friend builds far out in a player's home, everybody leaves, and another friend finds it there", "WAB", preset="home")
+-def built_in_a_home(s, check, far=120.0):
+-    # A new home lets nobody in, and is there as a whole.
+-    reopens(s, private="false", **({"range": s.range} if s.range else {}))
+-    s.hanger()
+-    # On the ground outside, beyond the court with its terraces. W stays in the court.
+-    at = 250.0
+-    arrive(s, "A", (at, 0, -far))
+-    thing = s["A"].make(tent("$t", (at, 0.1, -far - 1.5), parent=hangs(s["A"])))["$t"]
+-    mesh = s["A"].object(thing)["components"]["Renderer"]["mesh"]
+-    stands = s["A"].place_of(thing)
+-    check("whoever opened the home has what it looks like", soon(60, lambda: holds(s["W"], mesh)))
+-    s["A"].quit()
+-    s.names.remove("A")
+-    time.sleep(3)
+-    reopens(s)
+-    ends = s["W"].object(thing)
+-    check("the thing isn't there for W in the court", not s.range or not ends, ends and position(ends))
+-    arrive(s, "B", (at + 2, 0, 0))
+-    way = far / WALK
+-    s["B"].play("right rest 0.5", f"body walk 0 1 {way:.2f}", "body wait 1")
+-    time.sleep(way + 1)
+-    there = lambda: (p := s["B"].place_of(thing)) and math.dist(p, stands) < 0.05
+-    check("B finds it where A left it", soon(30, there), [s["B"].place_of(thing), stands])
+-    check("B has what it looks like", soon(30, lambda: holds(s["B"], mesh)))
+-    ends_well(s, check)
+-
+-
+-def play(number, exe, out, seed=1, range=0):
+-    """Plays one case, and gives back its result."""
+-    title, players, how, body = ALL[number]
+-    if range:
+-        players, how = players + "V", {**how, "range": range}
+-    print(f"case {number}: {title}", flush=True)
+-    result = {"case": number, "title": title, "checks": [], "played": False}
+-    began = time.monotonic()
+-    try:
+-        with Session(exe, os.path.join(out, f"case-{number}"), players, seed=seed, later=players[1:], **how) as s:
+-            result["came_in_s"] = s.came
+-            check = Checks(s)
+-            result["checks"] = check.list
+-            try:
+-                body(s, check)
+-            except Exception:
+-                evidence(s, check.then, state(s))
+-                raise
+-            last = state(s) if check.then else None
+-            running = [n for n in s.names if s[n].running()]
+-            each(running, lambda n: s[n].quit())
+-            codes = {n: s[n].process.returncode for n in s.names if s[n].process}
+-            check("every game ended as asked", set(codes.values()) == {0} and running == [n for n in s.names if n != "V"], codes)
+-            wrong = {n: c for n in codes if (c := counted(s[n]))}
+-            check("no game counted a fault of its own", not wrong, wrong or "")
+-            result["clock_estimates_off"] = harmless(s)
+-            print(f"case {number}: clock estimates that were off for a while: {result['clock_estimates_off'] or 'none'}")
+-            result["played"] = True
+-            if not all(c["ok"] for c in check.list):
+-                evidence(s, check.then, last)
+-    except Failed as e:
+-        result["why"] = str(e)
+-    except Exception as e:
+-        result["why"] = f"{type(e).__name__}: {e}"
+-        traceback.print_exc()
+-    result["ok"] = result["played"] and all(c["ok"] for c in result["checks"])
+-    result["seconds"] = round(time.monotonic() - began, 1)
+-    print(f"case {number}: {verdict(result)}{'' if result['played'] else ', ' + result['why']}, {result['seconds']} s", flush=True)
+-    return result
+-
+-
+-def verdict(result):
+-    return "good" if result["ok"] else "BAD" if result["played"] else "NOT PLAYED"
+-
+-
+-def main():
+-    a = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+-    a.add_argument("exe")
+-    a.add_argument("cases", nargs="*", type=int, help=f"of {sorted(ALL)}; none: all of them")
+-    a.add_argument("--out", default="regions-cases")
+-    a.add_argument("--seed", type=int, default=1, help="of the lines' delays and losses")
+-    a.add_argument("--range", type=int, default=0, help="how many cells on every side of a player's own are there for them; 0: the whole world")
+-    o = a.parse_intermixed_args()
+-    if unknown := [n for n in o.cases if n not in ALL]:
+-        a.error(f"no case {unknown}; there are {sorted(ALL)}")
+-    left_out = DROPOUT if o.range and regions() not in ("2", "own") else set()
+-    if asked := sorted(left_out & {*o.cases}):
+-        a.error(f"with a range, cases {asked} say something only with PE_REGIONS=2: somebody drops out in them")
+-    if left_out:
+-        print(f"left out, since somebody drops out in them and PE_REGIONS isn't 2: cases {sorted(left_out)}", flush=True)
+-    os.makedirs(o.out, exist_ok=True)
+-    results = [play(n, o.exe, o.out, o.seed, o.range) for n in o.cases or sorted({*ALL} - left_out)]
+-    with open(os.path.join(o.out, "cases.json"), "w", encoding="utf-8") as f:
+-        json.dump(results, f, indent=1)
+-    print(f"cases.json with a range of {o.range}: {json.dumps(results)}")
+-    for r in results:
+-        print(f"{r['case']:3} {verdict(r):10} {r['seconds']:6.1f} s  {r['title']}")
+-    sys.exit(0 if all(r["ok"] for r in results) else 1)
+-
+-
+-if __name__ == "__main__":
+-    main()
+diff --git a/crates/pe-harness/regions/faults.txt b/crates/pe-harness/regions/faults.txt
+deleted file mode 100644
+index 01a6907013f3d119212576c924ff71c67f316f3c..0000000000000000000000000000000000000000
+--- a/crates/pe-harness/regions/faults.txt
++++ /dev/null
+@@ -1,11 +0,0 @@
+-# Pieces of the lines with which a game says on its console that something is wrong, one line each, " ... " for what varies.
+-desync: ... desynced at frame
+-desync: ... signed two roots for frame
+-desync: ... signed frame ... differently
+-divergence: the physics self-test ... failed
+-divergence: fault bundle
+-split: proof against
+-net: fault from
+-net: clock fault
+-didn't finish joining and is being removed
+-a bug, please report it
+diff --git a/crates/pe-harness/regions/relay.py b/crates/pe-harness/regions/relay.py
+deleted file mode 100644
+index acfe7ec351bf9cdc8985dd8d433e1e9c55128021..0000000000000000000000000000000000000000
+--- a/crates/pe-harness/regions/relay.py
++++ /dev/null
+@@ -1,148 +0,0 @@
+-"""The lines between the players of a session: a UDP relay on this machine that delays, loses, limits, counts and cuts.
+-
+-Every player M listens at a port of its own and advertises the relay's port for M. What player D sends there goes on to M
+-from a socket of the pair's own, so M's answers come back the same way. It's a process of its own, since a relay that waits
+-for the driver's work would add delays nobody asked for.
+-
+-    relay.py <listen: JSON {name: port}> <front: JSON {name: port}> <seed>
+-
+-It reads one JSON command a line and answers "counts" with one JSON line:
+-    {"line": [a, b], "delay_ms": [lo, hi], "loss": 0.0025, "mbit": 20}    both directions between a and b; left out: none
+-    {"cut": [a, b]} and {"join": [a, b]}                                  nothing passes between them, until it's joined
+-    {"counts": true}                                                      {"a>b": [packets, bytes, lost], ...} so far
+-A sender it doesn't know counts as "port N". No cut, delay or loss applies to that one, so a session must have none.
+-It ends when its input closes.
+-"""
+-import heapq
+-import json
+-import queue
+-import random
+-import select
+-import socket
+-import sys
+-import threading
+-import time
+-
+-HOST = "127.0.0.1"
+-# What a limited line holds before it drops: a quarter of a second at its rate, at least this many bytes.
+-QUEUE_S, QUEUE_LEAST = 0.25, 64 * 1024
+-
+-
+-def udp(port=0):
+-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+-    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+-    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+-    s.bind((HOST, port))
+-    s.setblocking(False)
+-    return s
+-
+-
+-class Relay:
+-    def __init__(self, listen, front, seed):
+-        self.listen = listen
+-        self.name_at = {p: n for n, p in listen.items()}
+-        self.fronts = {udp(p): n for n, p in front.items()}
+-        self.rng = random.Random(seed)
+-        self.lines, self.cuts = {}, set()
+-        self.towards, self.backwards = {}, {}
+-        self.counts, self.free_at, self.last_due = {}, {}, {}
+-        self.waiting, self.order = [], 0
+-
+-    def command(self, c):
+-        if "line" in c:
+-            self.lines[frozenset(c["line"])] = c
+-        elif "cut" in c:
+-            self.cuts.add(frozenset(c["cut"]))
+-        elif "join" in c:
+-            self.cuts.discard(frozenset(c["join"]))
+-        elif "counts" in c:
+-            print(json.dumps(self.counts), flush=True)
+-
+-    def send(self, now, a, b, out, data, to):
+-        pair, way = frozenset((a, b)), f"{a}>{b}"
+-        line, n = self.lines.get(pair, {}), self.counts.setdefault(way, [0, 0, 0])
+-        if pair in self.cuts or self.rng.random() < line.get("loss", 0):
+-            n[2] += 1
+-            return
+-        due = now
+-        if line.get("mbit"):
+-            rate = line["mbit"] * 1e6 / 8
+-            free = max(now, self.free_at.get(way, 0))
+-            if (free - now) * rate > max(QUEUE_S * rate, QUEUE_LEAST):
+-                n[2] += 1
+-                return
+-            due = self.free_at[way] = free + len(data) / rate
+-        n[0] += 1
+-        n[1] += len(data)
+-        if line.get("delay_ms"):
+-            due += self.rng.uniform(*line["delay_ms"]) / 1000
+-        if due <= now:
+-            self.pass_on(out, data, to)
+-            return
+-        # In order in each direction: a transport reads swapped packets as loss.
+-        due = self.last_due[way] = max(due, self.last_due.get(way, 0))
+-        self.order += 1
+-        heapq.heappush(self.waiting, (due, self.order, out, data, to))
+-
+-    @staticmethod
+-    def pass_on(out, data, to):
+-        try:
+-            out.sendto(data, to)
+-        except OSError:
+-            pass
+-
+-    def received(self, now, s, data, src):
+-        if s in self.fronts:
+-            b = self.fronts[s]
+-            a = self.name_at.get(src[1], f"port {src[1]}")
+-            out = self.towards.get((src, b))
+-            if out is None:
+-                out = self.towards[(src, b)] = udp()
+-                self.backwards[out] = (b, s, src, a)
+-            self.send(now, a, b, out, data, (HOST, self.listen[b]))
+-        else:
+-            b, front, src, a = self.backwards[s]
+-            self.send(now, b, a, front, data, src)
+-
+-    def run(self, commands):
+-        while True:
+-            try:
+-                while True:
+-                    c = commands.get_nowait()
+-                    if c is None:
+-                        return
+-                    self.command(c)
+-            except queue.Empty:
+-                pass
+-            now = time.monotonic()
+-            while self.waiting and self.waiting[0][0] <= now:
+-                _, _, out, data, to = heapq.heappop(self.waiting)
+-                self.pass_on(out, data, to)
+-            wait = min(0.02, max(0.0, self.waiting[0][0] - now)) if self.waiting else 0.02
+-            for s in select.select([*self.fronts, *self.backwards], [], [], wait)[0]:
+-                for _ in range(64):
+-                    try:
+-                        data, src = s.recvfrom(65535)
+-                    except ConnectionResetError:
+-                        continue  # Windows tells a receiver that a port it sent to is closed.
+-                    except OSError:
+-                        break
+-                    self.received(time.monotonic(), s, data, src)
+-
+-
+-def main():
+-    commands = queue.Queue()
+-
+-    def read():
+-        for l in sys.stdin:
+-            commands.put(json.loads(l))
+-        commands.put(None)
+-
+-    relay = Relay(json.loads(sys.argv[1]), json.loads(sys.argv[2]), int(sys.argv[3]))
+-    threading.Thread(target=read, daemon=True).start()
+-    print("ready", flush=True)
+-    relay.run(commands)
+-
+-
+-if __name__ == "__main__":
+-    main()
+diff --git a/crates/pe-harness/regions/session.py b/crates/pe-harness/regions/session.py
+deleted file mode 100644
+index 5e8a53c58d2fbe13ea9f8f71c6d00fb67e1e3038..0000000000000000000000000000000000000000
+--- a/crates/pe-harness/regions/session.py
++++ /dev/null
+@@ -1,730 +0,0 @@
+-"""Sessions of the real game without a window, driven from outside: the players are headless pe-apps on this machine, the lines
+-between them go through relay.py, and what happens in the world is done and read as an agent would, over the game's own API.
+-
+-- `Session` starts the players, connects them, cuts and joins their lines, and puts them somewhere.
+-- `Player` is one game: its console, its scripted hands and body, its API.
+-- `same_world` compares what the players have, cell by cell (below).
+-
+-**Comparing worlds of which each has only a part.** The world's things are put in cells of the fixed grid, each with its parts,
+-and each cell gets a hash of everything in it. Two players must have the same hash for every cell that both have whole, and
+-every cell must have been compared with somebody's. In a world without a range everybody has every cell. In one with a range
+-(`Session(range=1)`) the game says which cells it has (`Has`) and which cell a thing lies in, and the world has nobody who
+-sees all of it.
+-
+-**Nothing lost, nothing twice.** Two who agree can both lack a thing, or each have another one where the other can't see it. So
+-the session keeps what the players made and deleted (`Made`), and looks for each thing in all worlds together.
+-"""
+-import hashlib
+-import json
+-import math
+-import os
+-import re
+-import shutil
+-import subprocess
+-import sys
+-import threading
+-import time
+-import urllib.error
+-import urllib.request
+-from collections import Counter
+-
+-HERE = os.path.dirname(os.path.abspath(__file__))
+-HOST = "127.0.0.1"
+-QUIET = {"creationflags": 0x08000000} if os.name == "nt" else {}
+-# An ordinary line: about 40 ms one way between any two, and a lost packet now and then.
+-ORDINARY = {"delay_ms": [16, 24], "loss": 0.0025}
+-# The edge of the cells of things of ordinary size, and how many times its size a thing's cell is wide at least.
+-CELL, CELLS_PER_SIZE = 32.0, 32.0
+-# How many whole objects are asked for at once: a page holds 48 KB.
+-PIECE = 40
+-# What two players may differ in although they have the same world: when a player or a hand was heard last, and the hash of a
+-# body's physics, which a game writes only at the frames it signs. The signed frames themselves are compared by the games.
+-MOMENTARY = {"Player": ("stamp", "span", "moved", "prev_feet", "prev_head", "prev_heading"),
+-             "Hand": ("stamp", "prev_stamp"), "BodyState": ("digest",)}
+-
+-
+-class Failed(Exception):
+-    """The session couldn't be played as the case says: neither a pass nor a fault of what it checks."""
+-
+-
+-class Refused(Exception):
+-    """The game refused a call; its answer is the text."""
+-
+-
+-def until(what, seconds, ask, every=0.1):
+-    """Asks until the answer is true, and gives it back."""
+-    end = time.monotonic() + seconds
+-    while True:
+-        got = ask()
+-        if got:
+-            return got
+-        if time.monotonic() > end:
+-            raise Failed(f"{what}: not within {seconds:g} s")
+-        time.sleep(every)
+-
+-
+-def cargo():
+-    """The cargo of the toolchain this repository uses, for a game that builds scripts. The one on the path may be rustup's,
+-    which stands in for it and lies in a folder that holds no toolchain."""
+-    try:
+-        root = subprocess.run(["rustc", "--print", "sysroot"], cwd=HERE, capture_output=True, text=True, check=True, **QUIET).stdout.strip()
+-    except (OSError, subprocess.CalledProcessError) as e:
+-        raise Failed(f"scripts need a Rust toolchain: {e}") from None
+-    return os.path.join(root, "bin", "cargo" + (".exe" if os.name == "nt" else ""))
+-
+-
+-def regions():
+-    """How much of regions a game with a range uses: 1, unless PE_REGIONS says 2. 1 is enough to join and walk. Whoever is silent
+-    for more than 3 s comes back properly only with 2: with 1 the others go on without them, but what they did meanwhile comes
+-    in one by one, below what is settled. A fault there says nothing. "own": the game isn't told, for one that has all of regions
+-    on by itself."""
+-    return os.environ.get("PE_REGIONS", "1")
+-
+-
+-class Has:
+-    """The cells a player has whole. A game lists those with something in them; an empty one within its range it has too, or a
+-    thing that's missing there would never be noticed. The middle of a range stays an eighth of a cell past the border before it
+-    follows, so near a border both sides count as possible."""
+-
+-    def __init__(self, listed, body, reach, guessed=()):
+-        self.listed, self.body, self.reach, self.guessed = listed, body, reach, {*guessed}
+-
+-    def sure(self, cell):
+-        """Whether what lies there is no guess: not around the player's range where somebody else is present, who knows better."""
+-        return cell in self and cell not in self.guessed
+-
+-    def __contains__(self, cell):
+-        if cell == EVERYWHERE:
+-            return True
+-        if cell in self.listed:
+-            return self.listed[cell] == "here"
+-        level, at = cell.split(":")
+-        edge = 1024.0 * 2.0 ** int(level)
+-        return all(abs(int(c) - math.floor(x / edge + off)) <= self.reach
+-                   for c, x in zip(at.split(","), self.body) for off in (-1 / 8, 1 / 8))
+-
+-
+-DARK_SUN = {"op": "add", "component": "Light", "fields": {"kind": 2, "intensity": 0.0}, "replace": True}
+-# In place of a cell, for what lies in none: the world's settings and the templates. Every player has those.
+-EVERYWHERE = "everywhere"
+-
+-
+-def cell_at(at, level=-5):
+-    """The name of the cell at this place; left out, on the level of things of ordinary size, 32 m wide."""
+-    return f"{level}:" + ",".join(str(math.floor(x / (1024.0 * 2.0 ** level))) for x in at)
+-
+-
+-class Made:
+-    """What the players of a session made and deleted, by the ids the games gave; it follows from what was asked for alone."""
+-
+-    def __init__(self):
+-        # {id: (name, the thing above it, who made it, when)}, and where each was seen last: (when, by whom, place).
+-        self.things, self.deleted, self.seen = {}, set(), {}
+-        # What may be gone all the same, by what the case allows.
+-        self.perhaps = set()
+-
+-    def note(self, p, ops, created):
+-        ref = lambda x: created[x]["id"] if x in created else x
+-        for op in ops:
+-            if op["op"] == "create" and op.get("as") in created:
+-                i, at = ref(op["as"]), (op.get("components") or {}).get("Transform", {}).get("position", {})
+-                self.things[i] = (op.get("name"), ref(op.get("parent")), p.name, p.session.now())
+-                if at.get("relative_to") == "world_origin":
+-                    self.seen.setdefault(i, (p.session.now(), p.name, at["offset"]))
+-            elif op["op"] == "delete":
+-                self.deleted.add(ref(op["id"]))
+-
+-    def look(self, p, objects):
+-        for o in objects:
+-            if o["id"] in self.things and "Transform" in o.get("components", {}):
+-                self.seen[o["id"]] = (p.session.now(), p.name, position(o))
+-
+-    def gone(self, i):
+-        """Whether it was deleted, itself or with something above it."""
+-        while i in self.things and i not in self.deleted:
+-            i = self.things[i][1]
+-        return i in self.deleted
+-
+-    def by_since(self, name, when):
+-        return {i for i, t in self.things.items() if t[2] == name and t[3] >= when}
+-
+-    def about(self, i):
+-        name, _, by, when = self.things.get(i, ("?", None, "?", 0))
+-        at, who, place = self.seen.get(i, (0, "nobody", None))
+-        return f"{name} ({i}), made by {by} at {when:.1f} s, last seen by {who} at {at:.1f} s, {place and [round(x, 2) for x in place]}"
+-
+-
+-class Player:
+-    def __init__(self, session, name):
+-        self.session, self.name = session, name
+-        self.home = os.path.join(session.out, name)
+-        self.agent_file = os.path.join(self.home, "agent.json")
+-        self.lines, self.process, self.scripts, self.has_shape = [], None, 0, False
+-        os.makedirs(self.home)
+-
+-    # The game itself
+-
+-    def start(self, through=None, more=()):
+-        s = self.session
+-        if os.path.exists(self.agent_file):
+-            os.remove(self.agent_file)
+-        env = dict(os.environ)
+-        # Without a toolchain a game builds no scripts, and starts and joins faster.
+-        env.pop("CARGO", None)
+-        if s.scripts:
+-            env["CARGO"] = cargo()
+-        if s.range:
+-            # Whoever joins can't tell beforehand that the world has a range, and is refused without it.
+-            env["PE_REGIONS"] = regions()
+-        told = env.get("PE_REGIONS")
+-        if told == "own":
+-            del env["PE_REGIONS"]
+-        env.update(s.env, LOCALAPPDATA=self.home, APPDATA=self.home, HOME=self.home,
+-                   XDG_DATA_HOME=self.home, XDG_CONFIG_HOME=self.home,
+-                   PE_TICK_TRACE=os.path.join(self.home, "ticks.txt"), PE_TICK_TRACE_MS="0")
+-        args = [s.exe, "--headless", "--arm-kick", "--preset", s.preset, "--hands", "idle",
+-                "--identity", os.path.join(self.home, "identity.seed"),
+-                "--listen", f"{HOST}:{s.listen[self.name]}", "--advertise", f"{HOST}:{s.front[self.name]}"]
+-        args += ["--join", f"{HOST}:{s.front[through]}"] if through else ["--open"]
+-        if told and not through:
+-            # Unless it's told, a game with regions gives a new world a range.
+-            args += ["--range", str(s.range)]
+-        args += [*more, "--mcp-http", "--agent", sys.executable, os.path.join(HERE, "bridge.py"), self.agent_file]
+-        self.process = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+-                                        stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", bufsize=1, **QUIET)
+-        threading.Thread(target=self._read, args=(self.process,), daemon=True).start()
+-
+-    def _read(self, process):
+-        with open(os.path.join(self.home, "console.txt"), "a", encoding="utf-8") as log:
+-            for l in process.stdout:
+-                self.lines.append((self.session.now(), l.rstrip("\n")))
+-                log.write(f"{self.session.now():.2f} {l}")
+-                log.flush()
+-
+-    def running(self):
+-        return self.process is not None and self.process.poll() is None
+-
+-    def said(self, text, since=0):
+-        """When it first said something with `text` in it, from its line `since` on."""
+-        return next((t for t, l in self.lines[since:] if text in l), None)
+-
+-    def tell(self, line):
+-        self.process.stdin.write(line + "\n")
+-        self.process.stdin.flush()
+-
+-    def quit(self):
+-        if self.running():
+-            self.tell("quit")
+-            try:
+-                self.process.wait(60)
+-            except subprocess.TimeoutExpired:
+-                self.process.kill()
+-                raise Failed(f"{self.name} didn't quit within 60 s") from None
+-
+-    def play(self, *steps):
+-        """Hands and body steps, as `pe_app::scripted` describes them, from now on."""
+-        self.scripts += 1
+-        f = os.path.join(self.home, f"steps-{self.scripts}.txt")
+-        with open(f, "w", encoding="utf-8") as out:
+-            out.write("\n".join(steps) + "\n")
+-        self.tell(f"hands {f}")
+-
+-    # Its API
+-
+-    def call(self, tool, **arguments):
+-        try:
+-            with open(self.agent_file, encoding="utf-8") as f:
+-                agent = json.load(f)
+-        except (OSError, ValueError):
+-            raise Refused(f"{self.name} takes no calls yet") from None
+-        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+-        ask = urllib.request.Request(agent["url"], json.dumps(body).encode(), {
+-            "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+-            "Authorization": "Bearer " + agent["token"]})
+-        try:
+-            with urllib.request.urlopen(ask, timeout=30) as r:
+-                text = r.read().decode()
+-        except (urllib.error.URLError, OSError) as e:
+-            raise Refused(f"{self.name}: {e}") from None
+-        events = [l[5:].strip() for l in text.splitlines() if l.startswith("data:") and l[5:].strip()]
+-        answer = json.loads(events[-1] if events else text)
+-        result = answer.get("result") or {}
+-        if "error" in answer or result.get("isError"):
+-            raise Refused(f"{self.name}: {tool}: {json.dumps(answer)[:600]}")
+-        got = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+-        if got.get("refusal"):
+-            raise Refused(f"{self.name}: {tool}: {json.dumps(got['refusal'])[:600]}")
+-        return got
+-
+-    def info(self):
+-        return self.call("session_info")
+-
+-    def make(self, *ops, label="a case"):
+-        """Changes the world; the ids of what it created, by the names the operations gave. A game up to v0.3.0 still has one
+-        component Shape for what's solid and drawn: it says so when it refuses, and from then on gets things in that form."""
+-        try:
+-            got = self.call("world_apply", label=label, ops=[as_shape(o) for o in ops] if self.has_shape else list(ops))
+-        except Refused as e:
+-            if self.has_shape or not re.search(r"There is no component\W+Collider|Body has no field\W+density", str(e)):
+-                raise
+-            self.has_shape = True
+-            return self.make(*ops, label=label)
+-        self.session.made.note(self, ops, got.get("created") or {})
+-        return {k: v["id"] for k, v in (got.get("created") or {}).items()}
+-
+-    def query(self, where=None, fields=("*",), at="latest"):
+-        """The objects a selector names (left out: the roots). It must fit on one page: the next page would be read from the
+-        same frame, and in a session a game keeps hardly any older frame."""
+-        ask = {"where": where} if where else {}
+-        r = self.call("world_query", at=at, fields=list(fields), frame="world_origin", limit=256, **ask)
+-        if r.get("more"):
+-            raise Failed(f"{self.name}: more than a page for {str(where)[:200]}")
+-        if at == "latest":
+-            self.session.made.look(self, r.get("objects", []))
+-        return r.get("objects", [])
+-
+-    def these(self, ids, at):
+-        """These objects, whole, in as many pieces as they need."""
+-        fields = ["*", "cell"] if self.session.range else ["*"]
+-        r = self.call("world_query", at=at, fields=fields, frame="world_origin", limit=256, where={"ids": ids})
+-        if r.get("more") and len(ids) > 1:
+-            half = len(ids) // 2
+-            return self.these(ids[:half], at) + self.these(ids[half:], at)
+-        return r.get("objects", [])
+-
+-    def parts(self):
+-        """What its game says of the session, with the cells it has. It puts those together about once a second, and only once
+-        somebody has asked."""
+-        def told():
+-            info = self.call("session_info", cells=True)
+-            return info if (info.get("parts") or {}).get("cells") else None
+-
+-        return until(f"{self.name}'s game says which cells it has", 10, told)
+-
+-    def has(self):
+-        """The cells it has whole, to ask with `in`; None for all of them."""
+-        if not self.session.range:
+-            return None
+-        info = self.parts()
+-        cells = info["parts"]["cells"]
+-        listed = {c["cell"]: c["state"] for c in cells}
+-        there = {c["cell"]: {m["member"] for m in c.get("present", [])} for c in cells}
+-        guessed = {c for c, who in there.items() if who and info["me"]["member"] not in who}
+-        return Has(listed, position(self.body()), self.session.range, guessed)
+-
+-    def cell(self, name):
+-        """What its game says of one cell; empty if it has nothing of it."""
+-        return next((c for c in self.parts()["parts"]["cells"] if c["cell"] == name), {})
+-
+-    def world(self):
+-        """Everything it has, as far as it's settled: {id: object}. Read in pieces, so it's one state only if nothing
+-        changes meanwhile; `Session.same_world` is made for that."""
+-        found, ask = {}, [None]
+-        while ask:
+-            above = ask.pop()
+-            where = {"where": {"child_of": above}} if above else {}
+-            r = self.call("world_query", at="settled", summary=True, limit=1000, **where)
+-            if r["summary"].get("more"):
+-                raise Failed(f"{self.name}: more than a page of things directly under {above}; group them")
+-            ids = [o["id"] for o in r["summary"]["objects"]]
+-            for i in range(0, len(ids), PIECE):
+-                for o in self.these(ids[i:i + PIECE], "settled"):
+-                    found[o["id"]] = o
+-            ask += ids
+-        return found
+-
+-    def object(self, object_id, at="latest"):
+-        """One object as it is, or None if it doesn't exist."""
+-        found = self.query({"ids": [object_id]}, at=at)
+-        return found[0] if found else None
+-
+-    def place_of(self, object_id):
+-        o = self.object(object_id)
+-        return position(o) if o else None
+-
+-    def body(self):
+-        """Its own player's topmost object."""
+-        me = self.info()["me"]["member"]
+-        players = self.query({"has": "Player"})
+-        mine = [o for o in players if o["components"]["Player"]["owner"] == me]
+-        if not mine:
+-            raise Refused(f"{self.name} has no body yet")
+-        return mine[0]
+-
+-
+-def as_shape(op):
+-    """A `create` as games up to v0.3.0 take it."""
+-    c = dict(op.get("components") or {})
+-    if "Collider" not in c:
+-        return op
+-    body, _ = dict(c.pop("Body")), c.pop("Renderer")
+-    shape = {**c.pop("Collider"), **({"density": body.pop("density")} if "density" in body else {})}
+-    return {**op, "components": {**c, "Body": body, "Shape": shape}}
+-
+-
+-def position(o):
+-    return o["components"]["Transform"]["position"]["offset"]
+-
+-
+-def offset(at):
+-    return {"relative_to": "world_origin", "offset": [float(x) for x in at]}
+-
+-
+-def cell_of(o):
+-    """The cell a thing lies in, as the game says it. Where the world isn't kept by cells, a name for a place in reports: the
+-    smallest power of two that is at least 32 times its size wide, and at least the usual 32 m here."""
+-    if o.get("cell"):
+-        return o["cell"]
+-    size = (o["components"].get("SimSize") or {}).get("metres") or 1.0
+-    edge = CELL
+-    while edge < CELLS_PER_SIZE * size:
+-        edge *= 2
+-    return (edge, *(math.floor(x / edge) for x in position(o)))
+-
+-
+-def cells_of(world):
+-    """{cell: {id: record}}: every thing with its parts under the cell of the thing."""
+-    cells = {}
+-    by_cell = any(o.get("cell") for o in world.values())
+-    for i, o in world.items():
+-        if by_cell and not o.get("cell"):
+-            cells.setdefault(EVERYWHERE, {})[i] = o
+-            continue
+-        top, seen = o, set()
+-        while top.get("parent") in world and top["id"] not in seen:
+-            seen.add(top["id"])
+-            above = world[top["parent"]]
+-            if "Body" not in above["components"] and "Player" not in above["components"] and "Hand" not in above["components"]:
+-                break
+-            top = above
+-        # The game gives a part its thing's cell.
+-        cells.setdefault(cell_of(o if o.get("cell") else top), {})[i] = o
+-    return cells
+-
+-
+-def digest(things):
+-    return hashlib.sha256(json.dumps(things, sort_keys=True).encode()).hexdigest()[:16]
+-
+-
+-def fields(x, y):
+-    """Which fields of a component differ, with both values."""
+-    if not isinstance(x, dict) or not isinstance(y, dict):
+-        return ""
+-    return " (" + "; ".join(f"{k} {x.get(k)} / {y.get(k)}" for k in sorted({*x, *y}) if x.get(k) != y.get(k)) + ")"
+-
+-
+-def differences(a, b, most=6):
+-    """What differs between two versions of a cell, in words."""
+-    out = []
+-    for i in sorted({*a, *b}):
+-        if a.get(i) == b.get(i):
+-            continue
+-        name = (a.get(i) or b.get(i)).get("name")
+-        if i not in a or i not in b:
+-            out.append(f"{name} {i} only on the {'first' if i in a else 'second'}")
+-            continue
+-        x, y = a[i], b[i]
+-        kinds = [k for k in sorted({*x["components"], *y["components"]}) if x["components"].get(k) != y["components"].get(k)]
+-        kinds += [k for k in sorted({*x, *y} - {"components"}) if x.get(k) != y.get(k)]
+-        apart = math.dist(position(x), position(y)) if "Transform" in kinds else 0
+-        what = [k + fields(x["components"].get(k), y["components"].get(k)) for k in kinds]
+-        out.append(f"{name or 'unnamed'} {i}: {', '.join(what)}" + (f", {apart:.3f} m apart" if apart else ""))
+-    return out[:most] + ([f"and {len(out) - most} more"] if len(out) > most else [])
+-
+-
+-class Session:
+-    """`with Session(exe, out, names) as s:` opens a world as the first name and joins the others through it."""
+-
+-    def __init__(self, exe, out, names, line=ORDINARY, base=None, seed=1, env=None, later=(), preset="plane",
+-                 scripts=False, range=0):
+-        self.exe, self.out, self.names, self.seed = os.path.abspath(exe), os.path.abspath(out), list(names), seed
+-        self.env, self.line, self.later = dict(env or {}), dict(line), set(later)
+-        # How many cells on every side of a player's own are there for them; 0 for the whole world.
+-        self.range = range
+-        # What a case looks at in a place, for whoever has that place: (where, what to do with a player's name, only at the end).
+-        self.looks, self.marked, self.places = [], {}, []
+-        self.in_no_cell, self.in_no_cell_said, self.hangs_on = set(), False, None
+-        # Who came in, and how many seconds after their game was started.
+-        self.came = []
+-        self.preset, self.scripts, self.made = preset, scripts, Made()
+-        base = base or int(os.environ.get("PE_CASES_PORTS", 27000))
+-        self.listen = {n: base + i for i, n in enumerate(names)}
+-        self.front = {n: base + 50 + i for i, n in enumerate(names)}
+-        self.began, self.log = time.monotonic(), []
+-        shutil.rmtree(self.out, ignore_errors=True)
+-        os.makedirs(self.out)
+-        self.players, self.arrival = {n: Player(self, n) for n in names}, None
+-
+-    def now(self):
+-        return time.monotonic() - self.began
+-
+-    def say(self, text):
+-        self.log.append((self.now(), text))
+-        print(f"  {self.now():6.1f} {text}", flush=True)
+-
+-    def __getitem__(self, name):
+-        return self.players[name]
+-
+-    def __enter__(self):
+-        self.relay = subprocess.Popen(
+-            [sys.executable, os.path.join(HERE, "relay.py"), json.dumps(self.listen), json.dumps(self.front), str(self.seed)],
+-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8", bufsize=1, **QUIET)
+-        try:
+-            if self.relay.stdout.readline().strip() != "ready":
+-                raise Failed("the relay didn't start")
+-            for i, a in enumerate(self.names):
+-                for b in self.names[i + 1:]:
+-                    self.line_between(a, b, **self.line)
+-            first = self[self.names[0]]
+-            first.start()
+-            until(f"{first.name} opens a world", 120, lambda: self._up(first))
+-            # The others come by address, as strangers, and a stranger is a guest, who may change nothing that others made. Here
+-            # they play as friends do, whom a world lets in as admins. A game up to v0.3.0 knows no such rows, and no guests.
+-            first.tell("row 4 admin")
+-            until("whoever comes in is an admin", 30, lambda: first.said("comes in by Stranger") or first.said("isn't a command here"))
+-            for n in self.names[1:]:
+-                if n not in self.later:
+-                    self.join(n)
+-        except BaseException:
+-            self._end()
+-            raise
+-        return self
+-
+-    def __exit__(self, *_):
+-        self._end()
+-
+-    def _end(self):
+-        for p in self.players.values():
+-            if p.running():
+-                p.process.kill()
+-                p.process.wait()
+-            if os.path.exists(p.agent_file):
+-                os.remove(p.agent_file)
+-        self.relay.stdin.close()
+-        self.relay.wait(10)
+-
+-    def _up(self, p):
+-        if not p.running():
+-            raise Failed(f"{p.name} ended: {[l for _, l in p.lines[-3:]]}")
+-        try:
+-            return p.body()
+-        except Refused:
+-            return None
+-
+-    def join(self, name, through=None, within=120):
+-        """Starts a player's game and waits until it stands in the world; how long that took."""
+-        began = self.now()
+-        self[name].start(through or self.names[0])
+-        until(f"{name} joins", within, lambda: self._up(self[name]))
+-        self.came.append((name, round(self.now() - began, 1)))
+-        self.say(f"{name} is in after {self.now() - began:.1f} s")
+-        return self.now() - began
+-
+-    # The lines
+-
+-    def _relay(self, **command):
+-        self.relay.stdin.write(json.dumps(command) + "\n")
+-        self.relay.stdin.flush()
+-
+-    def line_between(self, a, b, **how):
+-        self._relay(line=[a, b], **how)
+-
+-    def late(self, name, seconds=None):
+-        """Whatever `name` asks the others for arrives that much later: half of it on the way there, half on the way back. Left out:
+-        as usual again."""
+-        for b in (n for n in self.names if n != name):
+-            self.line_between(name, b, **(dict(self.line, delay_ms=[500 * seconds] * 2) if seconds else self.line))
+-        self.say(f"{name}'s line is {f'{seconds:g} s late' if seconds else 'as usual again'}")
+-
+-    def cut(self, name, others=None):
+-        """Nothing passes between `name` and the others any more."""
+-        if self.range and regions() != "2":
+-            raise Failed("with a range, a dropout says something only with PE_REGIONS=2")
+-        for b in others or [n for n in self.names if n != name]:
+-            self._relay(cut=[name, b])
+-        self.say(f"{name} is cut off from {', '.join(others) if others else 'everybody'}")
+-
+-    def mend(self, name, others=None):
+-        for b in others or [n for n in self.names if n != name]:
+-            self._relay(join=[name, b])
+-        self.say(f"{name} is connected again")
+-
+-    def passed(self):
+-        """What passed so far: {(from, to): bytes}."""
+-        self._relay(counts=True)
+-        return {tuple(way.split(">")): n[1] for way, n in json.loads(self.relay.stdout.readline()).items()}
+-
+-    def bytes_of(self, name):
+-        """What this player sent and received so far, on all its lines."""
+-        passed = self.passed()
+-        return sum(n for (a, _), n in passed.items() if a == name), sum(n for (_, b), n in passed.items() if b == name)
+-
+-    def strangers(self):
+-        """Senders the relay can't tell whose they are, and the bytes that passed to and from each. No cut and no delay applies
+-        to them. A game that joins is one for a moment: from a socket of its own it asks the address who is there."""
+-        much = {}
+-        for way, n in self.passed().items():
+-            for x in {*way} - {*self.players}:
+-                much[x] = much.get(x, 0) + n
+-        return much
+-
+-    # Where the players are
+-
+-    def arrive_at(self, at, by=None):
+-        """From now on, whoever joins or falls into the void stands at this place. That's how a player gets far away: the
+-        world has no edit that moves one, but the object named Arrival says where players arrive, and an admin may move it.
+-        It has to be a root and `create` makes none, so in a world without one the root for spawned things, which nothing here
+-        uses, becomes it."""
+-        if self.arrival is None:
+-            by = by or self[self.names[0]]
+-            roots = {o.get("name"): o["id"] for o in by.query(fields=("Name",))}
+-            self.arrival = roots.get("Arrival")
+-            if self.arrival is None:
+-                self.arrival = roots["Spawned"]
+-                by.make({"op": "set", "id": self.arrival, "field": "Name.text", "value": "Arrival"}, label="where players arrive")
+-            if self.range:
+-                self.seen_from_afar(True, by)
+-        (by or self[self.names[0]]).make(
+-            {"op": "set", "id": self.arrival, "field": "Transform.position", "value": offset(at)}, label="arrive here")
+-
+-    def hanger(self):
+-        """In a world without /Plane: a root for things to hang on, since `create` makes none. Not the one that marks where players
+-        arrive: that moves, and all on it with it. So it's the world's background sound, which nobody moves. With a dark sun every player
+-        has it, wherever they are. The first call has to come while the first player has it."""
+-        if self.hangs_on is None:
+-            by = self[self.names[0]]
+-            self.hangs_on = next((o["id"] for o in by.query(fields=("Name",)) if (o.get("name") or "").endswith(" ambience")), None)
+-            if self.hangs_on is None:
+-                raise Failed(f"{by.name} has no background sound for things to hang on")
+-            if self.range:
+-                by.make({**DARK_SUN, "id": self.hangs_on}, label="seen from afar")
+-        return self.hangs_on
+-
+-    def seen_from_afar(self, so, by=None):
+-        """Whether everybody has the thing that marks where players arrive, and may move it to any place. A sun is everywhere, so
+-        it gets a dark one. No number for its size does that: such a number counts for 64 m at most."""
+-        (by or self[self.names[0]]).make({**(DARK_SUN if so else {"op": "remove", "component": "Light"}), "id": self.arrival},
+-                                         label="seen from afar" if so else "an ordinary marker")
+-
+-    def who_has(self, at):
+-        """Whose world has this place whole, of those who play now."""
+-        names = [n for n in self.names if self[n].running()]
+-        return [n for n in names if not self.range or cell_at(at) in self[n].has()]
+-
+-    # Whether they have the same
+-
+-    def same_world(self, names=None, within=60):
+-        """Waits until all these players have the same in every cell they share, and gives back {"same", "after_s", "cells",
+-        "things", "differ"}, and in a world with a range "compared" and "alone": the cells that two of them have, and those with
+-        something in them that only one has. "have" is {id: {player: (cell, place)}} of all things that players made, in cells
+-        that a player has for sure (`Has.sure`): what lies in others may be a guess or an old copy. For the end of a case, when everything has come to rest: the worlds are
+-        read one after another in pieces, and two that are the same at two moments are only the same world if nothing moves any
+-        more. That they agree while things move is what the game itself compares, by the frames the players sign
+-        (`out_of_step`)."""
+-        names = [n for n in (names or self.names) if self[n].running()]
+-        began = self.now()
+-        while True:
+-            worlds = {}
+-
+-            def read(n):
+-                worlds[n] = self[n].world()
+-
+-            each(names, read)
+-            for n in names if self.range else ():
+-                self.placeless(n, worlds[n])
+-            last = compare(worlds, {n: self[n].has() for n in names}, bool(self.range))
+-            if last["same"] or self.now() - began > within:
+-                return {**last, "after_s": round(self.now() - began, 1)}
+-            time.sleep(1)
+-
+-    def placeless(self, name, world):
+-        """Says once of each thing that the game names no cell for it, and whether it has a place all the same. The world's settings
+-        and what lies under the templates are meant to be in none, so of those only how many."""
+-        meant = Counter()
+-        for i, o in world.items():
+-            if o.get("cell"):
+-                continue
+-            top = o
+-            while top.get("parent") in world:
+-                top = world[top["parent"]]
+-            if top.get("name") in ("World settings", "Templates"):
+-                meant[top["name"]] += 1
+-            elif i not in self.in_no_cell:
+-                self.in_no_cell.add(i)
+-                at = position(o) if "Transform" in o["components"] else None
+-                self.say(f"in no cell in {name}'s world: {o.get('name') or 'unnamed'} {i}, {f'at {at}' if at else 'without a place'}")
+-        if meant and not self.in_no_cell_said:
+-            self.in_no_cell_said = True
+-            self.say(f"in no cell, as meant: {dict(meant)}")
+-
+-    def out_of_step(self, since=0):
+-        """Which running players aren't shown to be in step at a frame from `since` on, by the frames both signed. Without a range
+-        a signature covers the whole world, and a pair of which nothing was compared yet counts as not in step. With one, two may
+-        have no place in common, so only those who say they differ count."""
+-        infos = {n: self[n].info() for n in self.names if self[n].running()}
+-        out = []
+-        for a, info in infos.items():
+-            about = {m["member"]: m.get("sync") for m in info.get("members", [])}
+-            for b, other in infos.items():
+-                sync = about.get(other["me"]["member"]) or {}
+-                late = sync.get("state") != "in_step" or (sync.get("last_in_step_frame") or 0) < since
+-                if a != b and (sync.get("state") == "desynced" if self.range else late):
+-                    out.append(f"{a} about {b}: {sync or 'nothing compared'}, wanted from frame {since} on")
+-        return out
+-
+-
+-def each(names, do):
+-    """Does it for all of them at once. The first that fails fails the whole."""
+-    wrong = []
+-
+-    def one(n):
+-        try:
+-            do(n)
+-        except Exception as e:
+-            wrong.append(e)
+-
+-    threads = [threading.Thread(target=one, args=(n,)) for n in names]
+-    for t in threads:
+-        t.start()
+-    for t in threads:
+-        t.join()
+-    if wrong:
+-        raise wrong[0]
+-
+-
+-def compare(worlds, has, parts=False):
+-    names = list(worlds)
+-    cells = {n: cells_of({i: lasting(o) for i, o in w.items()}) for n, w in worlds.items()}
+-    differ, compared, checked = [], set(), {n: set() for n in names}
+-    for i, a in enumerate(names):
+-        for b in names[i + 1:]:
+-            for c in sorted({*cells[a], *cells[b]}):
+-                if any(has[n] is not None and c not in has[n] for n in (a, b)):
+-                    continue
+-                compared.add(c)
+-                checked[a].add(c)
+-                checked[b].add(c)
+-                x, y = cells[a].get(c, {}), cells[b].get(c, {})
+-                if digest(x) != digest(y):
+-                    differ += [f"{a} and {b}, cell {c}: {d}" for d in differences(x, y)]
+-    alone = {c for n in names for c in {*cells[n]} - checked[n] if has[n] is None or c in has[n]}
+-    have = {}
+-    for n in names:
+-        for c, things in cells[n].items():
+-            if has[n] is None or has[n].sure(c):
+-                # What the game made itself, the world's own things and players' bodies, is nobody's.
+-                for i, o in ((i, o) for i, o in things.items() if o.get("creator", "").strip("m:0")):
+-                    have.setdefault(i, {})[n] = (c, position(o) if "Transform" in o["components"] else None)
+-    if not parts:
+-        # Two worlds that share nothing aren't the same world, and neither is a part that nobody else could be asked about.
+-        differ += [f"cell {c} of {n} was compared with nobody's" for n in names for c in sorted({*cells[n]} - checked[n])]
+-        if not compared:
+-            differ.append("nothing was compared")
+-    return {"same": not differ, "cells": len(compared), "things": max(len(w) for w in worlds.values()), "differ": differ[:12],
+-            "compared": compared, "alone": alone, "have": have}
+-
+-
+-def lasting(o):
+-    """An object without what two players may differ in."""
+-    return {**o, "components": {c: {k: v for k, v in row.items() if k not in MOMENTARY.get(c, ())} if isinstance(row, dict) else row
+-                                for c, row in o["components"].items()}}
+diff --git a/crates/pe-harness/regions/table.py b/crates/pe-harness/regions/table.py
+deleted file mode 100644
+index 282625e3d2a53ffe3985981b5243ba8cbc8eaf12..0000000000000000000000000000000000000000
+--- a/crates/pe-harness/regions/table.py
++++ /dev/null
+@@ -1,423 +0,0 @@
+-"""What regions must achieve, as one table: each row's limit, the figure of the given game, and whether it was measured.
+-
+-    python table.py <pe-app> [--range 1] [--against <another pe-app>] [--out <folder>] [--rounds 3] [row ...]
+-
+-Made on the game before regions first, so that it can be shown later what they gained. The figures of a game without them are
+-expected to miss most limits. Rows that can't be measured yet say so, and why. With `--range 1` each player has only what's near,
+-as in `cases.py`, and so whoever stands at a place builds what's there.
+-
+-Times come from the game's own trace of its frames (PE_TICK_TRACE). They only count on a machine that does nothing else, and the
+-table says how busy it was.
+-"""
+-import argparse
+-import json
+-import os
+-import statistics
+-import sys
+-import time
+-
+-from build import again, arrive, ground, mark, marks, marks_there, soon, topple, tower
+-from session import Failed, Session, position
+-
+-ROWS = {}
+-STIR = ["right reach pile 0.5", "right close", "right swing 1.4 0.4 0 0.5", "right swing -1.4 0 0 1.0", "right open", "right wait 0.3"]
+-# 2 km apart, and each within reach of W, who stands in the middle and lays the ground for both.
+-HERE, THERE = (1000, 0, 0), (-1000, 0, 0)
+-
+-
+-def row(name, what, limit):
+-    def keep(measure):
+-        ROWS[name] = (what, limit, measure)
+-        return measure
+-    return keep
+-
+-
+-class Unmeasured(Exception):
+-    """Why a row has no figure."""
+-
+-
+-class Run:
+-    """What a row may ask for: a session of the game, and how often to repeat a time."""
+-
+-    def __init__(self, exe, out, rounds, against=None, range=0):
+-        self.exe, self.out, self.rounds, self.against, self.range, self.sessions = exe, out, rounds, against, range, 0
+-
+-    def session(self, players="WAB", exe=None, **how):
+-        self.sessions += 1
+-        how.setdefault("range", self.range)
+-        return Session(exe or self.exe, os.path.join(self.out, f"session-{self.sessions}"), players, later=players[1:], **how)
+-
+-
+-# The frames of a stretch, from the game's trace
+-
+-def frames(p, since, seconds):
+-    """Each frame's time in ms, and whether earlier frames were worked out again in it, in the seconds after `since` (Unix time).
+-    A game ticks up to twice a frame, so a frame is what ran in its sixtieth of a second."""
+-    n = int(seconds * 60)
+-    took, again = [0.0] * n, [False] * n
+-    with open(os.path.join(p.home, "ticks.txt"), encoding="utf-8") as f:
+-        opened = float(f.readline().split("Unix time ")[1].split(":")[0])
+-        for l in f:
+-            if not l.startswith("long ") or not l.endswith("\n"):
+-                continue
+-            t = dict(x.split("=", 1) for x in l.split()[1:])
+-            i = int((opened + float(t["t"]) - since) * 60)
+-            if 0 <= i < n:
+-                took[i] += float(t["tick_ms"])
+-                again[i] = again[i] or t["rollback_to"] != "-"
+-    if not any(took):
+-        raise Failed(f"{p.name}'s trace has nothing of this stretch")
+-    return took, again
+-
+-
+-def figures(p, since, seconds):
+-    took, again = frames(p, since, seconds)
+-    back = [t for t, a in zip(took, again) if a]
+-    return {"average frame": statistics.mean(took), "longest frame": max(took), "average with a rollback": statistics.mean(back) if back else 0.0}
+-
+-
+-def falling(s, falls):
+-    """A's tower of 60 boxes falls, and with it whatever `falls` does at the same moment; A's frames in the 5 s after it."""
+-    boxes = [b for k in range(6) for b in tower(s["A"], f"Mine {k}", (1002 + 0.21 * k, 0, -2))]
+-    time.sleep(2)
+-    since = time.time()
+-    s["A"].play(*STIR * 3)
+-    topple(s["A"], boxes[:10])
+-    falls()
+-    time.sleep(5.5)
+-    got = figures(s["A"], since, 5)
+-    s["A"].make(*[{"op": "delete", "id": b} for b in boxes[1:]], label="cleared")
+-    time.sleep(1)
+-    return got
+-
+-
+-def towers(p, name, at, many):
+-    """That many towers of 10 boxes in rows 1 m apart, 5 to a change."""
+-    out = []
+-    for k in range(many):
+-        out.append(tower(p, f"{name} {k}", (at[0] + k % 10, at[1], at[2] - k // 10)))
+-    return out
+-
+-
+-def more_than(alone, beside):
+-    """By how much each figure is higher, from the middle of the rounds."""
+-    middle = {k: [statistics.median(r[k] for r in rounds) for rounds in (alone, beside)] for k in alone[0]}
+-    if none := [k for k, (a, _) in middle.items() if not a]:
+-        raise Unmeasured(f"nothing to compare with: alone there was no {', '.join(none)}")
+-    over = {k: 100 * (b / a - 1) for k, (a, b) in middle.items()}
+-    text = "; ".join(f"{k} {over[k]:+.0f} % ({a:.1f} to {b:.1f} ms)" for k, (a, b) in middle.items())
+-    return text, max(over.values())
+-
+-
+-@row("beside", "My tower falls beside 100 resting towers", "at most 10 % more than alone")
+-def beside(run):
+-    alone, among = [], []
+-    with run.session("WA") as s:
+-        ground(s["W"], "Ground", HERE, (30, 0.5, 30))
+-        arrive(s, "A", HERE)
+-        falling(s, lambda: None)  # The first one is slower than all others, whatever stands beside it.
+-        for _ in range(run.rounds):
+-            # In turns, so that what a session gathers over time falls on both.
+-            alone.append(falling(s, lambda: None))
+-            builder = s["A" if s.range else "W"]
+-            resting = towers(builder, "Resting", (995, 0, -8), 100)
+-            time.sleep(8)
+-            among.append(falling(s, lambda: None))
+-            for t in resting:
+-                builder.make(*[{"op": "delete", "id": b} for b in t], label="cleared")
+-            time.sleep(3)
+-    text, worst = more_than(alone, among)
+-    return text, worst <= 10
+-
+-
+-@row("far falls", "The same with 40 towers falling around another player 2 km away", "at most 10 % more: average, longest and rollback")
+-def far_falls(run):
+-    alone, among = [], []
+-    with run.session() as s:
+-        for at in (HERE, THERE):
+-            ground(s["W"], "Ground", at, (30, 0.5, 30))
+-        arrive(s, "A", HERE)
+-        arrive(s, "B", THERE)
+-        s["B"].play(*STIR * 200)
+-        falling(s, lambda: None)
+-        for _ in range(run.rounds):
+-            alone.append(falling(s, lambda: None))
+-            theirs = towers(s["B"], "Theirs", (THERE[0] - 5, 0, -8), 40)
+-            time.sleep(3)
+-            among.append(falling(s, lambda: [topple(s["B"], t) for t in theirs]))
+-            for t in theirs:
+-                s["B"].make(*[{"op": "delete", "id": b} for b in t[1:]], label="cleared")
+-            time.sleep(1)
+-    text, worst = more_than(alone, among)
+-    return text, worst <= 10
+-
+-
+-@row("far silence", "A cut-off player 2 km away", "my changes go on settling")
+-def far_silence(run, seconds=30):
+-    with run.session() as s:
+-        for at in (HERE, THERE):
+-            ground(s["W"], "Ground", at, (12, 0.5, 12))
+-        arrive(s, "A", HERE)
+-        arrive(s, "B", THERE)
+-        time.sleep(2)
+-        s.cut("B")
+-        time.sleep(1)
+-        before, made, settled = s["A"].info()["settled_frame"], 0, 0
+-        for k in range(seconds):
+-            mark(s["A"], k, (995 + 0.2 * k, 0.05, -5))
+-            made += 1
+-            frame = s["A"].info()["frame"]
+-            time.sleep(1)
+-            settled += s["A"].info()["settled_frame"] > frame
+-        went = s["A"].info()["settled_frame"] - before
+-    return f"{settled} of {made} changes settled within a second; settling went on for {went / 60:.1f} of {seconds} s", settled == made
+-
+-
+-@row("far traffic", "Upload and download caused by a far player, for the game itself", "at most 1 kB/s each")
+-def far_traffic(run, seconds=30):
+-    with run.session() as s:
+-        def rate():
+-            """All that A sends and receives in kB/s: what comes from B may come by way of W."""
+-            before = s.bytes_of("A")
+-            time.sleep(seconds)
+-            return [(b - a) / seconds / 1000 for a, b in zip(before, s.bytes_of("A"))]
+-
+-        for at in (HERE, THERE):
+-            ground(s["W"], "Ground", at, (12, 0.5, 12))
+-        arrive(s, "A", HERE)
+-        if s.range:
+-            arrive(s, "B", THERE)
+-        towers(s["B" if s.range else "W"], "Theirs", (THERE[0] - 3, 0, -2), 3)
+-        if s.range:
+-            s["B"].quit()
+-        time.sleep(5)
+-        without = rate()
+-        arrive(s, "B", THERE)
+-        time.sleep(5)
+-        s["B"].play(*["body walk 0 0.5 1", "body turn 90 0.5", "right swing 1 0 0 0.5", "right swing -1 0 0 0.5"] * seconds)
+-        up, down = [b - a for a, b in zip(without, rate())]
+-    return f"up {up:.1f} kB/s, down {down:.1f} kB/s more on all lines than without the far player, who walks and moves a hand", \
+-           max(up, down) <= 1
+-
+-
+-@row("far storing", "The same for storing what happens there", "at most 10 kB/s per far player, always behind the game's own traffic")
+-def far_storing(run, seconds=30):
+-    """What W, whose PC stores everything, gets and sends only for that, while B builds and topples far away."""
+-    if not run.range:
+-        raise Unmeasured("without a range everybody has everything, so nothing is sent only to be stored")
+-    with run.session("WB") as s:
+-        def stored():
+-            about = (s["W"].call("session_info", cells=True).get("parts") or {}).get("traffic") or []
+-            return sum(m[way]["messages"]["stored"] for m in about for way in ("sent", "received"))
+-
+-        ground(s["W"], "Ground", THERE, (12, 0.5, 12))
+-        arrive(s, "B", THERE)
+-        time.sleep(5)
+-        before, began = stored(), s.now()
+-        s["B"].play(*["body walk 0 0.5 1", "body turn 90 0.5", *STIR] * seconds)
+-        for k in range(seconds // 6):
+-            boxes = tower(s["B"], f"Theirs {k}", (THERE[0] - 4 + k, 0, -6))
+-            time.sleep(3)
+-            topple(s["B"], boxes)
+-            time.sleep(3)
+-        time.sleep(2)
+-        rate = (stored() - before) / (s.now() - began) / 1000
+-    if not rate:
+-        raise Unmeasured("the game counted nothing as sent only to be stored, although B changed things far from W")
+-    return f"{rate:.1f} kB/s. Whether it always waits behind the game's own traffic isn't shown by this", rate <= 10
+-
+-
+-@row("entering", "Entering a world of a million things", "playing after about 2 s at 20 Mbit/s if the surroundings hold 500 things")
+-def entering(run, many=(500, 4000)):
+-    took = {}
+-
+-    def fill(p, at, things):
+-        for k in range(0, things // 10):
+-            tower(p, f"Thing {at[0]} {k}", (at[0] - 15 + 0.6 * (k // 20), 0, at[2] - 4 - 0.5 * (k % 20)))
+-
+-    for things in many:
+-        with run.session("WBA" if run.range else "WA") as s:
+-            for at in (HERE, THERE):
+-                ground(s["W"], "Ground", at, (30, 0.5, 30))
+-            if s.range:
+-                # 500 things are around whoever comes, and the others far away.
+-                if things > many[0]:
+-                    arrive(s, "B", THERE)
+-                    fill(s["B"], THERE, things - many[0])
+-                    s["B"].quit()
+-                arrive(s, "B", HERE)
+-                fill(s["B"], HERE, many[0])
+-            else:
+-                fill(s["W"], HERE, things)
+-            time.sleep(8)
+-            # All of A's lines together carry 20 Mbit/s.
+-            for n in s.names[:-1]:
+-                s.line_between(n, "A", delay_ms=[16, 24], loss=0.0025, mbit=20 / (len(s.names) - 1))
+-            s.arrive_at(HERE)
+-            began = s.now()
+-            s.join("A")
+-            up = next(t for t, l in s["A"].lines if "joining" in l)
+-            mark(s["A"], 1, (1003, 0.05, 1))
+-            took[things] = (s.now() - up, sum(s.bytes_of("A")) / 1e6, up - began)
+-    text = "; ".join(f"with {n} things {t:.1f} s and {mb:.1f} MB" for n, (t, mb, _) in took.items())
+-    if run.range:
+-        return f"{text}, until the first change of one's own. {many[0]} of them are near, the others 2 km away", max(t for t, _, _ in took.values()) <= 2
+-    raise_at = max(many)
+-    return f"{text}, until the first change of one's own. All of it is loaded, so it grows with the world: a million things can't be " \
+-           f"played today, and {raise_at} is the most measured", False
+-
+-
+-@row("returning", "After a two-minute dropout in which somebody walked in here", "caught up within 30 s on a PC that isn't overloaded")
+-def returning(run, gone=120, far=150.0):
+-    with run.session() as s:
+-        ground(s["W"], "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 12))
+-        arrive(s, "A", (1000, 0, -far))
+-        arrive(s, "B", (1000, 0, -far + 1))
+-        theirs = tower(s["B"], "Tower", (1003, 0, -far + 3))
+-        again(s, "B", (1000, 0, 0))
+-        time.sleep(12)
+-        s.cut("B")
+-        began, made = s.now(), {"A": 0, "B": 0}
+-        s["B"].play("body wait 60", f"body walk 0 1 {(far - 2) / 5:.1f}", "body wait 1")
+-        while s.now() - began < gone:
+-            for i, n in enumerate("AB"):
+-                made[n] += 1
+-                z = position(s[n].body())[2]
+-                mark(s[n], made[n], (996 + 8 * i, 0.05, z - 0.2 * (made[n] % 10)))
+-            if 105 < s.now() - began < 111:
+-                topple(s["B"], theirs)
+-            time.sleep(6)
+-        s.mend("B")
+-        frame = max(s[n].info()["frame"] for n in "WAB")
+-        back = s.now()
+-        there = soon(180, lambda: all(marks_there(s[n]) <= {*marks(s[n])} for n in "WAB"))
+-        acts = s.now() - back
+-        level = soon(180, lambda: all(caught_up(s[n]) for n in "WAB") and not s.out_of_step(frame))
+-        all_of_it = s.now() - back
+-    if not there or not level:
+-        return f"not caught up {all_of_it:.0f} s after the return", False
+-    return f"everybody has all changes after {acts:.0f} s, and settles again and is in step after {all_of_it:.0f} s", all_of_it <= 30
+-
+-
+-def caught_up(p):
+-    i = p.info()
+-    return i["frame"] - i.get("settled_frame", 0) < 60
+-
+-
+-@row("kept logs", "Kept logs, while somebody is silent", "no more disk per PC than today, about 114 MB per player-hour")
+-def kept_logs(run, seconds=90):
+-    with run.session() as s:
+-        for at in (HERE, THERE):
+-            ground(s["W"], "Ground", at, (12, 0.5, 12))
+-        arrive(s, "A", HERE)
+-        arrive(s, "B", THERE)
+-        towers(s["A"], "Mine", (998, 0, -2), 3)
+-        time.sleep(3)
+-        s.cut("B")
+-        s["A"].play(*["body walk 0 0.5 1", "body turn 90 0.5", *STIR] * seconds)
+-        time.sleep(30)
+-        before = disk(s["A"])
+-        time.sleep(seconds)
+-        grew = (disk(s["A"]) - before) / 1e6
+-    # Two players act in A's world, W and A, and W only stands there.
+-    return f"{grew * 3600 / seconds:.0f} MB per hour on one PC, with one player busy, one at rest and one silent", grew * 3600 / seconds <= 2 * 114
+-
+-
+-def disk(p):
+-    """What its log takes on disk; the trace and the console are only written for these runs."""
+-    return sum(os.path.getsize(os.path.join(d, f)) for d, _, files in os.walk(os.path.join(p.home, "spill")) for f in files)
+-
+-
+-@row("long ship", "A ship a kilometre long, in range of many players", "no limit yet: the cost at 8 and 50 players")
+-def long_ship(run):
+-    raise Unmeasured("8 players are the most a session holds, and that many games on one PC say little about the time of one of them")
+-
+-
+-@row("small world", "A small world where everyone is near everyone", "the same result as today, bit for bit, and at most 2 % slower")
+-def small_world(run):
+-    def average(exe):
+-        with run.session("WAB", exe=exe, range=0 if exe == run.against else run.range) as s:
+-            for n in "AB":
+-                s.join(n)
+-            towers(s["W"], "Tower", (-4, 0, -3), 8)
+-            time.sleep(3)
+-            for n in "WAB":
+-                s[n].play(*STIR * 10)
+-            since = time.time()
+-            time.sleep(20.5)
+-            return figures(s["A"], since, 20)["average frame"]
+-
+-    now, before = [], []
+-    for _ in range(run.rounds):
+-        now.append(average(run.exe))
+-        if run.against:
+-            before.append(average(run.against))
+-    middle = statistics.median(now)
+-    if not before:
+-        return f"average frame {middle:.2f} ms. That's the figure to compare with (--against)", None
+-    slower = 100 * (middle / statistics.median(before) - 1)
+-    return f"average frame {middle:.2f} ms, {slower:+.1f} % against the other game. That the result is the same to the bit is for tests " \
+-           "that step both on the same actions, not for a session in real time", slower <= 2
+-
+-
+-def busy(seconds=3):
+-    """How much of the processor is in use, in percent, or None where that can't be read."""
+-    def times():
+-        if os.name == "nt":
+-            import ctypes
+-            idle, kernel, user = (ctypes.c_uint64() for _ in range(3))
+-            ctypes.windll.kernel32.GetSystemTimes(*map(ctypes.byref, (idle, kernel, user)))
+-            return idle.value, kernel.value + user.value  # Windows counts the idle time as the kernel's.
+-        with open("/proc/stat", encoding="utf-8") as f:
+-            t = [int(x) for x in f.readline().split()[1:9]]
+-        return t[3] + t[4], sum(t)
+-
+-    try:
+-        idle, everything = times()
+-        time.sleep(seconds)
+-        idle, everything = (b - a for a, b in zip((idle, everything), times()))
+-        return 100 * (1 - idle / everything)
+-    except (OSError, AttributeError):
+-        return None
+-
+-
+-def main():
+-    a = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+-    a.add_argument("exe")
+-    a.add_argument("rows", nargs="*", help=f"of {', '.join(ROWS)}; none: all of them")
+-    a.add_argument("--against", help="another game, to compare a small world's time with")
+-    a.add_argument("--rounds", type=int, default=3, help="how often each time is taken; the middle one counts")
+-    a.add_argument("--range", type=int, default=0, help="how many cells on every side of a player's own are there for them; 0: the whole world")
+-    a.add_argument("--out", default="regions-table")
+-    o = a.parse_intermixed_args()
+-    if unknown := [r for r in o.rows if r not in ROWS]:
+-        a.error(f"no row {unknown}; there are {list(ROWS)}")
+-    os.makedirs(o.out, exist_ok=True)
+-    run, results, load = Run(o.exe, o.out, o.rounds, o.against, o.range), [], busy()
+-    before = f"Before the runs this PC was {'busy to an unknown degree' if load is None else f'{load:.0f} % busy'}."
+-    print(before, flush=True)
+-    for name in o.rows or ROWS:
+-        what, limit, measure = ROWS[name]
+-        print(f"{name}: {what}", flush=True)
+-        try:
+-            figure, holds = measure(run)
+-            result = "no limit to compare with" if holds is None else "holds" if holds else "doesn't hold"
+-        except Unmeasured as e:
+-            figure, result = str(e), "not measured"
+-        except Exception as e:
+-            figure, result = f"{type(e).__name__}: {e}", "failed"
+-        results.append({"row": name, "what": what, "limit": limit, "figure": figure, "result": result})
+-        print(f"  {result}: {figure}", flush=True)
+-    lines = ["| What | Limit | Figure | |", "|---|---|---|---|"]
+-    lines += [f"| {r['what']} | {r['limit']} | {r['figure']} | {r['result']} |" for r in results]
+-    lines += ["", before]
+-    with open(os.path.join(o.out, "table.md"), "w", encoding="utf-8") as f:
+-        f.write("\n".join(lines) + "\n")
+-    with open(os.path.join(o.out, "table.json"), "w", encoding="utf-8") as f:
+-        json.dump({"busy_before_percent": load, "rows": results}, f, indent=1)
+-    print("\n".join(lines))
+-    sys.exit(1 if any(r["result"] == "failed" for r in results) else 0)
+-
+-
+-if __name__ == "__main__":
+-    main()
+diff --git a/crates/pe-harness/tests/regions_cases.rs b/crates/pe-harness/tests/regions_cases.rs
+deleted file mode 100644
+index ffa5b6033dd44d53f8a9e7c776b7d0656222a699..0000000000000000000000000000000000000000
+--- a/crates/pe-harness/tests/regions_cases.rs
++++ /dev/null
+@@ -1,174 +0,0 @@
+-//! The cases regions have to answer (`regions/cases.py`), a test each: sessions of the real game without a window, played
+-//! in real time over loopback. Ignored, since each takes one to three minutes and up to four games at once:
+-//!
+-//!     cargo test -p pe-harness --release --locked --test regions_cases -- --ignored a_ship_with_cargo
+-//!
+-//! They need Python 3. The game is built first, in release, unless PE_CASES_GAME names one that's built already. With
+-//! PE_CASES_RANGE=1 they play in a world with a range of one cell, where each player has only what's near.
+-
+-use std::path::{Path, PathBuf};
+-use std::process::Command;
+-use std::sync::{Mutex, OnceLock, PoisonError};
+-
+-/// The game to play with, built once.
+-fn game() -> &'static Path {
+-    static GAME: OnceLock<PathBuf> = OnceLock::new();
+-    GAME.get_or_init(|| {
+-        if let Some(built) = std::env::var_os("PE_CASES_GAME") {
+-            return built.into();
+-        }
+-        let cargo = std::env::var_os("CARGO").unwrap_or("cargo".into());
+-        let built = Command::new(cargo)
+-            .args(["build", "--release", "--locked", "-p", "pe-app"])
+-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+-            .status()
+-            .expect("cargo runs");
+-        assert!(built.success(), "the game doesn't build: {built}");
+-        target().join("release").join(format!("pe-app{}", std::env::consts::EXE_SUFFIX))
+-    })
+-}
+-
+-/// The folder cargo builds into: this test lies in its `<profile>/deps`.
+-fn target() -> PathBuf {
+-    let me = std::env::current_exe().expect("a test has a path");
+-    me.ancestors().nth(3).expect("a test lies in <target>/<profile>/deps").to_owned()
+-}
+-
+-/// Plays one case.
+-fn play(case: u32) {
+-    let range = std::env::var("PE_CASES_RANGE").unwrap_or("0".into());
+-    let good = run(&[&case.to_string(), "--range", &range], None);
+-    assert!(good, "case {case} is red: its checks are above, and each game's console in its folder");
+-}
+-
+-/// Runs `cases.py`, and says whether all it played was good. One at a time: each case has several games that must keep up with real
+-/// time, and they share their ports. `regions`: how much of regions the games use, unless `PE_REGIONS` says it.
+-fn run(args: &[&str], regions: Option<&str>) -> bool {
+-    static ONE: Mutex<()> = Mutex::new(());
+-    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+-    let game = game();
+-    let python = if cfg!(windows) { "python" } else { "python3" };
+-    let mut cases = Command::new(python);
+-    if let (Some(all), None) = (regions, std::env::var_os("PE_REGIONS")) {
+-        cases.env("PE_REGIONS", all);
+-    }
+-    let ended = cases
+-        .arg("-u")
+-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("regions").join("cases.py"))
+-        .arg(game)
+-        .args(args)
+-        .arg("--out")
+-        .arg(target().join("regions-cases"))
+-        .env("PYTHONDONTWRITEBYTECODE", "1")
+-        .status()
+-        .expect("Python 3 runs");
+-    ended.success()
+-}
+-
+-/// All cases with everything of regions on: with the range that new domains start with, and with the shortest one.
+-#[test]
+-#[ignore = "plays the real game for an hour and a half"]
+-fn every_case_with_a_range() {
+-    let good = ["2", "1"].map(|range| run(&["--range", range], Some("2")));
+-    assert_eq!(good, [true; 2], "with a range of 2, and of 1: the red cases are above");
+-}
+-
+-/// The first ones to play on a new build: a mistake in how the cases set their worlds up shows in a few minutes.
+-#[test]
+-#[ignore = "plays the real game for a quarter of an hour"]
+-fn the_first_cases_with_a_range() {
+-    let good = ["2", "1"].map(|range| run(&["24", "26", "1", "6", "8", "12", "21", "--range", range], Some("2")));
+-    assert_eq!(good, [true; 2], "with a range of 2, and of 1: the red cases are above");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_24_2() {
+-    assert!(run(&["24", "--range", "2"], Some("2")), "case 24 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_1_2() {
+-    assert!(run(&["1", "--range", "2"], Some("2")), "case 1 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_6_2() {
+-    assert!(run(&["6", "--range", "2"], Some("2")), "case 6 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_1_1() {
+-    assert!(run(&["1", "--range", "1"], Some("2")), "case 1 is red");
+-}
+-
+-macro_rules! cases {
+-    ($($name:ident = $case:literal,)*) => {$(
+-        #[test]
+-        #[ignore = "plays the real game for one to three minutes"]
+-        fn $name() {
+-            play($case);
+-        }
+-    )*};
+-}
+-
+-cases! {
+-    two_falling_towers_far_apart = 1,
+-    walks_over_and_grabs_at_once = 2,
+-    arrives_far_away_while_their_line_is_late = 3,
+-    cut_off_for_two_minutes_and_acts_in_two_places = 4,
+-    a_ball_nobody_sees_is_found_later = 5,
+-    the_only_player_there_loses_power = 6,
+-    a_ship_with_cargo = 7,
+-    a_control_box_moves_a_far_gate = 8,
+-    a_heap_across_cells = 9,
+-    a_hundred_metres_a_second = 10,
+-    two_versions_of_one_place = 11,
+-    everybody_near_everybody = 12,
+-    one_hammer_used_in_two_places = 13,
+-    cut_off_through_many_places = 14,
+-    a_floor_that_arrives_late_stops_a_fall = 15,
+-    the_real_place_with_a_house_comes_back = 16,
+-    a_ball_into_a_place_not_here_yet = 17,
+-    walks_into_a_place_without_a_floor = 18,
+-    something_rolls_where_nobody_is = 19,
+-    one_group_in_two_places = 20,
+-    two_friends_in_the_mercaz = 21,
+-    falls_far_from_the_arrival = 22,
+-    carried_away_and_fetched = 23,
+-    looks_come_along = 24,
+-    two_worlds = 25,
+-    built_in_a_home = 26,
+-}
+-
+-/// The cases read a game's faults from its console, by `regions/faults.txt`. A line that the game no longer says would make them
+-/// miss that fault, so each is looked for in its code: all pieces in one line of code that isn't a comment.
+-#[test]
+-fn the_game_still_says_each_line_that_a_case_takes_for_a_fault() {
+-    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+-    let mut code = String::new();
+-    for f in std::fs::read_dir(here.join("../pe-app/src")).expect("the game's code") {
+-        let f = f.expect("an entry").path();
+-        if f.extension().is_some_and(|e| e == "rs") {
+-            code += &std::fs::read_to_string(f).expect("a source file");
+-        }
+-    }
+-    let says = |line: &str| {
+-        code.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| {
+-            line.split(" ... ").try_fold(l, |rest, piece| rest.split_once(piece).map(|(_, after)| after)).is_some()
+-        })
+-    };
+-    let faults = std::fs::read_to_string(here.join("regions/faults.txt")).expect("the list");
+-    let lines: Vec<&str> = faults.lines().filter(|l| !l.starts_with('#')).collect();
+-    assert!(lines.len() >= 9, "{lines:?}");
+-    let gone: Vec<&&str> = lines.iter().filter(|l| !says(l)).collect();
+-    assert!(gone.is_empty(), "the game says these no longer: {gone:?}");
+-    assert!(!says("desync: ... signed three roots"), "a line that no game says");
+-}
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 7ff93b44dbc26fd0555f603eb548d8d04788d938..d00411ad2776b9511df5e8975de55653791bf9b1 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -327,9 +327,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+ 
+     /// The frames of which cells can be given, or asked for, the newest first: this machine stated them as they are now, and nothing is lost
+     /// before them. None at all while an action from before this world began is missing: every state here is from after that.
+-    ///
+-    /// Nor one that the floor hasn't passed yet, though a copy that stepped it all again may have brought its state along ([`Self::keep_for_others`]): the others
+-    /// give and ask only by what is behind theirs. Whoever asked by a newer one would hear "not yet" from everybody and lose that time.
+     pub(super) fn given_frames(&self) -> impl Iterator<Item = Frame> + '_ {
+         let lost = if self.lacks_an_action() { Frame(0) } else { self.open_loss().unwrap_or(Frame(u64::MAX)) };
+         let same = |(f, ForOthers { key: k, came, .. }): &(&Frame, &ForOthers<W::Saved>)| {
+@@ -341,7 +338,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             stated.is_some_and(|s| s.vector.as_ref().is_some_and(|v| v.same_history(&k.vector)))
+                 && self.telling.near(**f).is_some()
+         };
+-        self.given.range(..=lost.min(self.floor_frame())).rev().filter(same).map(|(f, _)| *f)
++        self.given.range(..=lost).rev().filter(same).map(|(f, _)| *f)
+     }
+ 
+     pub(super) fn state_of(&self, at: Frame) -> Option<(&World, &Keyframe)> {
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index 4bd92fa97e7b94198935dffdd8a48f2953bc1407..8207e60d3c0681098f00b540e4c2b8247d16e729 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -572,7 +572,6 @@ fn gives(m: &mut Machine, asker: MemberKey, at: Frame, cell: CellKey, site: u128
+ 
+ /// Whoever walks takes places in as of their newest stated frame all the time. That frame still counts: they ask by it, and give everything of it that
+ /// was here then, just as before. The new place they give as of the next one. Red with the whole state spoiled by it, and with the place said not to be had.
+-/// Red too with the next one given and asked by before others have it.
+ #[test]
+ fn whoever_takes_a_place_in_goes_on_giving_the_others() {
+     let (mut two, f, wants) = lacking();
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 99ad8edfbb47c7ec84e02b87d6aaa078e06ec31f..62ec487c5600b078a3a8c69916b7a7e683e35701 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1161,8 +1161,7 @@ Nobody has the whole world, so an ask for it (4.5c) is refused with `ImageRefusa
+ 
+ - **What comes in as of a stated frame changes only its own cells there** (4.5g): the state kept for others stays as it was stated, and all else of it is
+   still given and asked by. The cells in which the newcomer changed anything are "not yet" until the next stated frame. Frames stated after it are
+-  stepped again, and are given with it as soon as that is done, but none before the floor has passed it: the others have none newer either, and whoever
+-  asked by one would only hear "not yet".
++  stepped again, and are given with it as soon as that is done.
+ - **Somebody whom nobody hears since before the start** is no reason to begin anew: whoever gave the start had gone on without them too, so what
+   they may have changed is open from the start on (`go_on_without`).
+ - **An action from before the start that turns up later** isn't in the start and can't go into any state here. Nothing here is vouched for
