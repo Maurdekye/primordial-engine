@@ -1,0 +1,130 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ea29f59973fba83232ac7b265d7d8f325fa9d1ac",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--skip",
+    "sim::tests"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ea29f59973fba83232ac7b265d7d8f325fa9d1ac",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--features",
+    "test-util",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--tests"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ea29f59973fba83232ac7b265d7d8f325fa9d1ac",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-physics",
+    "-p",
+    "pe-sim",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ea29f59973fba83232ac7b265d7d8f325fa9d1ac",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-world",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--tests"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ea29f59973fba83232ac7b265d7d8f325fa9d1ac",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "sessions",
+    "--test",
+    "builds",
+    "--test",
+    "join_unbuilt_module",
+    "--test",
+    "tower_round",
+    "--test",
+    "untrusted_media",
+    "--test",
+    "fault_world",
+    "--test",
+    "console_log"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ea29f59973fba83232ac7b265d7d8f325fa9d1ac",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "a_return_that_never_gets_in",
+    "whoever_goes_after_a_second_time_apart"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
