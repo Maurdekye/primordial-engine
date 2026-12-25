@@ -1,0 +1,146 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "75d0e9ea2b94aa96f0c4f02c1dadb7f80b512f59",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "settling_catches_up_once_a_newcomer_has_all",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "356b7366efa4f4b6d0221e4decb6c5405b925c5c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "a_crate_that_runs_into_what_only_one_has_lies_in_the_same_spot_for_both",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9c671a41913dad81645b07f1a2bff24305de1d4c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "whoever_walks_a_few_metres_and_stops_misses_nothing_small",
+    "two_who_run_side_by_side_have_the_same_where_only_one_had_a_small_thing",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1734e2548617e6d4a3f7fe90183e3efed60cf453",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "a_crate_that_runs_into_what_only_one_has_lies_in_the_same_spot_for_both"
+   ],
+   "fails": [
+    "a_crate_that_runs_into_what_only_one_has_lies_in_the_same_spot_for_both"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f5e23602f18d062aa76f1a7d2e29934f2e62d71b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "whoever_walks_a_few_metres_and_stops_misses_nothing_small"
+   ],
+   "fails": [
+    "whoever_walks_a_few_metres_and_stops_misses_nothing_small"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0af682b310f721c095471ac8d881082df1278e10",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "two_who_run_side_by_side_have_the_same_where_only_one_had_a_small_thing"
+   ],
+   "fails": [
+    "two_who_run_side_by_side_have_the_same_where_only_one_had_a_small_thing"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0af682b310f721c095471ac8d881082df1278e10",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--locked",
+    "--",
+    "small_cells_stay_while_somebody_walks"
+   ],
+   "fails": [
+    "small_cells_stay_while_somebody_walks"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}

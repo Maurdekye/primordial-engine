@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/presence/loading.rs b/crates/pe-seams/src/presence/loading.rs
+index f6068071eade0999d82f28698fc2592934f62f44..f59e61ad3bddcde87bc350b8f0bfa87004963c95 100644
+--- a/crates/pe-seams/src/presence/loading.rs
++++ b/crates/pe-seams/src/presence/loading.rs
+@@ -92,7 +92,7 @@ impl Loading<'_> {
+     fn is_small_and_right(&self, cell: &CellKey) -> bool {
+         let Some(centres) = self.presences.range(&self.who).and_then(|r| r.centres()) else { return false };
+         let level = SMALL.max(centres.floor());
+-        if cell.level >= level {
++        if cell.level >= level || level != i32::MAX {
+             return false;
+         }
+         let around = CellKey { level, c: cell.c.map(|c| c >> (level - cell.level)) };

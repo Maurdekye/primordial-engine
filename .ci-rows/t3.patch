@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index bc76e8ff05bcfc9e3c24034e89d6fb092fb806db..5697f0405325b391ea899108b3bffb9aa0953a0a 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -2302,7 +2302,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                     let [long, had] = [(judged, long), (able, by)]
+                         .map(|(all, by)| group.iter().fold(all, |all, x| all & from(x).had(by)));
+                     let Some(afar) = from_afar(there, long, had) else {
+-                        if !who.is_empty() && me.is_some_and(|me| there.has(me)) {
++                        if false && !who.is_empty() && me.is_some_and(|me| there.has(me)) {
+                             let cell = now.places.cell(group[0]);
+                             let first = cell.and_then(|c| speaker(by, there & !who, &c));
+                             let (who, speaks) = (keys(who), first == me);

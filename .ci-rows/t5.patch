@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/presence/loading.rs b/crates/pe-seams/src/presence/loading.rs
+index f6068071eade0999d82f28698fc2592934f62f44..bbf034d7c3b6d03a7ac896475551a71e9a3c95f1 100644
+--- a/crates/pe-seams/src/presence/loading.rs
++++ b/crates/pe-seams/src/presence/loading.rs
+@@ -101,7 +101,7 @@ impl Loading<'_> {
+         let others = || self.presences.ranges().filter(|(m, _)| **m != self.who);
+         let theirs = others().any(|(_, r)| r.ring_since(&large).is_some())
+             || self.presences.holding(&large).any(|h| h.who != self.who);
+-        if theirs || !self.within(&around, KEPT) {
++        if theirs && false || !self.within(&around, KEPT) {
+             return false;
+         }
+         // Whoever has never signed it has it from when the domain was there whole for everybody.
