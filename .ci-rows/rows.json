@@ -1,0 +1,113 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d1c9fa9b83e95c3ac601fa73c2c9fd4c8d0b9b76",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d1c9fa9b83e95c3ac601fa73c2c9fd4c8d0b9b76",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d1c9fa9b83e95c3ac601fa73c2c9fd4c8d0b9b76",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d1c9fa9b83e95c3ac601fa73c2c9fd4c8d0b9b76",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "exchange::",
+    "walking::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dddd45b62e0c5d4d2be4c1fbd3c5ef7f453b8673",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "nobody_is_sure_of_a_place_that_is_on_its_way"
+   ],
+   "fails": [
+    "nobody_is_sure_of_a_place_that_is_on_its_way"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4201c6feb9afca5f53333ee09e1169a04e6c7c00",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_place_that_both_lack_is_no_word_and_holds_none_back"
+   ],
+   "fails": [
+    "a_place_that_both_lack_is_no_word_and_holds_none_back"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
