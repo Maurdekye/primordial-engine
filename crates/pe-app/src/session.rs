@@ -157,6 +157,8 @@ pub struct Kept {
     /// The blobs of the world being drawn, for the renderer's meshes: each session's simulation points it at its
     /// world's store.
     pub meshes: crate::look::MeshStore,
+    /// Players' shaders here, which each session's API reads and commits through (api.md 7.2).
+    pub shaders: Option<crate::player_shaders::PlayerShaders>,
     /// (Q10) The present domain's status line's note on the domains connected in the background, which the manager
     /// writes ([`sim::AwayNotes`]).
     pub away_notes: sim::AwayNotes,
@@ -206,6 +208,7 @@ impl Kept {
             voice: self.voice.clone(),
             invite: Default::default(),
             meshes: Default::default(),
+            shaders: self.shaders.clone(),
             away_notes: Default::default(),
             present: false,
             presence: self.presence.clone(),
@@ -1050,6 +1053,10 @@ pub fn start_with(
             running.builder = Some(builder.clone());
             ports.with_builds(builder)
         }
+        None => ports,
+    };
+    let ports = match &kept.shaders {
+        Some(s) => ports.with_shaders(Arc::new(s.clone())),
         None => ports,
     };
     let ports = match &kept.captures {
@@ -3750,6 +3757,7 @@ mod tests {
             voice: None,
             invite: Default::default(),
             meshes: Default::default(),
+            shaders: None,
             away_notes: Default::default(),
             present: true,
             presence: Default::default(),
@@ -6614,7 +6622,7 @@ mod tests {
         home.scripts.scripts.push(pe_world::saved_scripts::SavedScript {
             asset,
             source,
-            local: false,
+            kind: pe_world::script::Kind::Shared,
             components,
             declared: lamp.modes,
             ran: Some(Ran { born: 7, changed: 9 }),
@@ -6699,7 +6707,7 @@ pe_sdk::script!(components: [], systems: []);
         home.scripts.scripts.push(pe_world::saved_scripts::SavedScript {
             asset: [7; 32],
             source,
-            local: false,
+            kind: pe_world::script::Kind::Shared,
             components,
             declared: vec![],
             ran: None,

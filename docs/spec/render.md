@@ -395,6 +395,25 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   - Pictures and cards are in a stand-in with their average colour, which the app keeps without the image; one mostly
     see-through isn't in it, so lettering on a clear ground vanishes that far away. The shadow has the things themselves.
   - Display only: two machines may show different versions of the same world.
+- **What comes and goes with its place** (regions; `RenderSettings::fades`, off by default): when a part of the world is
+  loaded or dropped, its things fade in or out over 0.3 s. What is made, removed or thrown in beside the player does so at
+  once, and never waits.
+  - **Which those are** is told, never guessed: `SceneKeeper::set_with_place` names the objects that came or went so. One
+    that isn't named appears or vanishes as ever, so a mistake costs a fade and hides nothing.
+  - **They thin out pixel by pixel** (`left_out`, scene.wgsl), so nothing has to be sorted. The pattern lies on the thing
+    itself, with a grain that goes by its distance in steps of two: it turns and moves with the thing, and both eyes see
+    the same holes. Where a player's shader moves the surface, it stays on the unmoved mesh. A see-through thing gets
+    fainter as a whole. Shadows, pictures and cards fade with their thing.
+  - **What it costs:** an object's record says when its fade began, and is written then and at its end, at most 500 ends in
+    a picture. Fading things have pipelines of their own, made beside the frames once fades are on and after all others,
+    since leaving out pixels would keep the card from skipping hidden ones. Until they are there, things are drawn as ever
+    and vanish at once. All else is drawn by the same shaders as without fades.
+  - **One whose mesh file isn't here** begins once it is, after a second at the latest. Within 16 m of the player it
+    doesn't wait: what is solid there, a floor say, has to be seen, if only as a box. One that comes back while it goes
+    goes on from there.
+  - **A new renderer** (as VR starts, or after the card was reset) shows at once what is there, whatever it came with.
+  - Not yet: lights, which go on and off at once; players' bodies; and far things' models, which give way to their things
+    as one of them leaves.
 - **Faces** (`faces.rs`): a picture, or the card a file is drawn as, on an object's +Z side.
   - It is a thing in the world, unlike an overlay: lit, fogged and depth-tested with the object, 0.5 mm off its surface.
     A part under half opaque is cut out, not blended. A picture shows from its front, and from behind too (mirrored) if
@@ -432,6 +451,7 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   - **Hidden players:** a material says who made its object (`Material::by`). Where the maps are drawn, a player who hides
     that maker sees none of them, on any object that uses the material; its colours stay.
   - **A player's own values** of a material are found under the material's object, so they show on everything that uses it.
+    Those of a player's shader's inputs too (6.3), its numbers: an image can't be a player's own yet.
     The kept picture knows which objects use which material, so such a change costs those objects and no others.
   - **Texture coordinates, tangents and colours** are drawn by materials (6.2). A mesh without coordinates shows a
     material's values alone.
@@ -551,6 +571,130 @@ An object's `Material` and `Standard` (world-model.md 3.2b) as they are drawn (`
   Things with holes and see-through things are never in one: they are drawn on their own at any distance.
 - **The first one costs no frame:** the pipelines are made on a thread when the first such surface comes into a picture.
   Until then its colours are drawn by the plain ones.
+
+### 6.3 Players' own shaders (M3, in work)
+
+A `Material` can name a shader that a player wrote. `pe-shader` reads, checks and changes its text; `custom.rs` and
+`custom.wgsl` draw it. Display only: a shader decides nothing in the simulation, and machines may draw it differently.
+
+**The text (`pe-shader`)** is WGSL with `fn surface(p: Pixel) -> Surface`, and if the author likes `fn moved` (where a
+corner goes) and `fn light` (its own answer to one light). A `struct Inputs` with its `const DEFAULTS` says which inputs
+it has, and images are plain `var name: texture_2d<f32>;`. What it can use besides is `helpers.wgsl`, version 1. That
+file never changes once a build has shipped with it.
+
+- **Refused, with the line and what to do instead:** entry points, buffers, storage images, `discard`, a `@group` or
+  `@binding` of the author's, names that start with `pe_`, a plain image read or derivative in a loop, in `moved` or in
+  `light`, and whatever is past a limit below.
+- **Images are flat ones.** For the other kinds a shader language has (layers, cubes, solid), no file holds one yet. The
+  helpers `in_tile` and `in_panorama` find a place in a flat image of tiles, or in one of all that is around.
+- **What comes out** is written by naga, not by the author. What the renderer calls is `u_surface` and its kin; everything
+  else of the author's gets a number in its name (`u_f3_wave`), so nothing they name can take the place of one of those.
+  Functions that nothing calls are left out.
+- **Loops pay for their turns.** Each pixel, and each corner, has a budget, and a turn costs what is in it: 1 for
+  adding, 30 for dividing whole numbers, 300 for an image read, since an author can make every read one that no cache
+  holds. When it is spent, each loop ends at its next turn and the rest runs through once. Nothing returns early, since
+  cards work out pixels in groups of four. The price of `light` is paid for every lamp; the lamps left after that are
+  answered in the usual way.
+
+| Limit | Now [I, to be measured] |
+|---|---|
+| Text | 256 KiB |
+| Price of running it through once | 20,000 |
+| Budget of a pixel | 100,000; 10,000 a layer where something shows behind it (see-through or cut-out) |
+| Budget of a corner, and price of `moved` | 5,000 |
+| Price of `light` for one lamp | 5,000 |
+| Images | 48, or as many as the graphics card reads at once |
+| What a pixel remembers at once: inputs, variables, values still to be used, those of the functions called | 4 KiB |
+| Constants | 16 KiB together |
+| Finished text | 1 MiB |
+| Nesting of expressions, and of blocks | 64 |
+| Depth of calls | 16 |
+| Numbers in one input | 64 |
+
+**The drawing (`custom.rs`, `custom.wgsl`):**
+
+- **The shader takes the place of the six images.** Lights, fog, both eyes, see-through order, holes and their shadows are
+  the same code as for other materials.
+- **Only the nearest solid surface of a pixel is worked out,** however many lie behind it and in whatever order they are
+  drawn. All solid surfaces with a player's shader come after the other solid things, in two goes: first their depth,
+  then those that nothing is nearer than. Both goes have the same depth to the last bit (`@invariant`). So a corner is
+  worked out twice for each eye. See-through and cut-out surfaces don't have this, which is why a layer has less to spend.
+  Pictures and cards come after them, so that one lying flat on such a wall is seen.
+  - **In the very same place** each of several is worked out, so a stack of plates there costs what all of them do. What
+    makes pictures slow is turned off (below), also when many shaders share the blame (tested with 40 plates and ten).
+- **Its inputs** are a run of 32-bit words in one table, a run for each different set of values. Changing one regroups
+  nothing. A thing whose number of words or images isn't the shader's shows its plain values. The table takes 64 MB at
+  most [I]; whatever finds no room there has zeros for its inputs until there is some. When it is full, all runs are laid
+  out anew in one picture, which writes every row again: a cost of what rests, but seldom, and nothing at ordinary sizes.
+- **Another image for one of its inputs:** the one it had stays until the new one is here, as with other materials (6.2).
+- **What it returns is cleaned:** a number that isn't finite is 0, colours and glow are at most 100, the rest is within its
+  range, and a normal of no length is the surface's own. So one bad pixel doesn't spread.
+- **`moved` moves a corner by at most 10 cm,** and the shadow with it. The thing counts as that much larger when what is in
+  view is picked.
+- **The time** it sees is the drawn time in seconds, from 0 again every hour.
+- **A lamp that doesn't reach a pixel** isn't given to `light` there. The key light always is.
+- **The plain values show,** with both sides and without light if the material says so, until its pipelines are made,
+  on a thread and only those that a picture needs; where it doesn't compile; and for a player who hides who made the
+  material. It is tried once, and the source is told why it failed.
+- **wgpu's own checks stay on** for this text: reads past the end of a list, and loops.
+- **Far away** a stand-in has the plain values. A thing without any is drawn on its own at any distance.
+- **One that makes pictures slow is turned off (`watch.rs`),** for this run of the game, and its things have their plain
+  values. What a shader costs shows only in the picture: how close a thing is, how many lie on each other, how many lamps and
+  shadows there are. So when 15 pictures in a row take the graphics card longer than one and a half of the display's
+  periods (25 ms in a window) [I], no player's shader is drawn for a moment. Then they come back one by one, a dozen pictures
+  each, and when a picture is too long again, the one that costs the most of it goes for good. If pictures are as slow
+  without any, none is to blame, and the next search comes 3,000 pictures later at the earliest. Captures don't count.
+  - **It needs the card's own clock** (`TIMESTAMP_QUERY`). On a card without one the trial (below) turns every shader down.
+  - **It can't stop one picture that takes seconds.** That is what the trial is for, and what follows a reset.
+  - **While one is being tried** (below) no picture counts: the card has other work then too.
+- **When the graphics card resets (4.1), those in the last four pictures aren't drawn again** in this run, nor one that was
+  being compiled: any of them may have done it. Captures count. After a driver update that is unjust to them, until the next start. If one
+  was being tried just then, or its trial went wrong in the last 5 s [I], it takes the blame alone, and
+  gets one more trial in a later run, as one that took too long. A trial's end excuses the others once, and only if it lost
+  the card itself or gave no answer. Their 20 s (below) begin anew. A new commit gives one another chance at once.
+- **A player can turn them all off** in the menu, under Configuration > Display, from the next picture on (setting
+  `shaders.players`; the row is there in a run that can draw them). Then none is asked for, read or tried either. Hiding a
+  player hides theirs, with their pictures and sounds, and they aren't asked for, tried or compiled either.
+- **What nobody looks at costs nothing:** only shaders in the picture are asked for, and one that no look has any more is
+  forgotten.
+
+**Each shader is tried apart before the game draws with it** (`trial.rs`; pe-app's `shader_trial.rs`). The game starts itself
+once more, without a window or a world, and that process draws the shader's defaults on the same card: solid, with holes and
+see-through, 16, 64 and 256 pixels wide, and once for both eyes. The driver's compiler and the card meet the shader there
+first, and what breaks is that process.
+
+- **Turned down is** what would take longer than 500 ms for a headset picture full of it [I], what the driver fails on, and
+  what isn't done 20 s after the trial has the card [I]. What goes wrong before that isn't put down to the shader.
+- **Turning them all off, closing the game or changing to another card ends a trial.** It counts as if it hadn't begun. One that wasn't done, that lost the card or gave no answer, or during whose trial the
+  game ended, gets one more in a later run.
+- **The game's own pictures wait** while the card is at one of the trial's. So a step that would take longer than 50 ms isn't
+  drawn [I], and between two pictures the trial pauses for about one of the game's. Of the first and smallest nothing is
+  known beforehand: when two in a row take longer than 200 ms [I], the trial ends there.
+- **It has limits on memory, processors and time, but no walls:** a graphics driver can't be reached from inside the sandbox.
+  Its text has been through `pe-shader-read` and the game's checks, and the same driver would compile it in the game next.
+- **Once for each card, driver and version of the game,** whose text is around the player's. On Windows the window (DX12) and
+  the headset (Vulkan) count as two cards. How it went is kept in `shaders.txt` (below), for the last four.
+- **One after the other.** After three of a player's failed, no more of theirs is tried until the next start [I]. That goes
+  by who made the material.
+- **It has seen one case only:** the defaults, four lamps, one layer. The rest is for the budget and for `watch.rs`.
+
+**Not measured yet:** how long the game's own pictures take during a trial, and whether a reset of the card in that
+process holds them up. How long the renderer's own compiling takes has no limit: its thread holds the lock under which
+pipelines are made, so meanwhile a new kind of picture (the headset's, as it starts) and quitting wait for it. The
+driver has seen the text by then, and keeps what it made of it.
+
+**So the game draws no player's shader yet,** unless it is started with `PE_PLAYER_SHADERS=1`, and then those that were
+committed on that machine, or with `PE_PLAYER_SHADERS=all`, and then everyone's (`crates/pe-app/src/player_shaders.rs`), for
+trying them out. Committing, saving and sending them works everywhere (world-model.md 7.9c, api.md 7), and who doesn't draw
+one sees the material's plain values.
+
+- **The text is read by `pe-shader-read`** beside the game, in the sandbox, one at a time, with 512 MiB and 10 s. Its list of
+  inputs has to be the one the shader was committed with, and the authors' helpers this game's version.
+- **`shaders.txt`** beside the settings says which shaders were committed on this machine and how each did on each card. The
+  thread that has them tried writes it, never the one that draws. A second game on the same computer only reads it. A line
+  is written before a shader's trial, another before the renderer gets it, and one once the renderer has had it for 20 s, or
+  refused it, or the game closes. If the game ended after the second without a third, the shader isn't tried again until it
+  is committed anew: it may be what ended the game. Nor is one whose trial failed.
 
 ## 7. Time: interpolation, the drawn time (X8) and rates
 

@@ -14,11 +14,8 @@
 //! `Rebuilt`, `Teleported`) follow as for any entry; the body's motion is pe-replica's `copy_motion`, after them. The
 //! rules, per object `x` (r8, @diverge-eng; @coordinator-opus's ruling A):
 //! - **Both copies have `x`:** each record read becomes O's. A row read is O's row and version, or none. A `Node` read
-//!   is the parent link and place: O's parent, if W has it (else W's stays), after the nearest of `x`'s earlier
-//!   siblings in O that is under it in W, else first; the record's other fields (creator, versions, `born_on`) are O's.
-//!   The child list is never copied: a child only W has stays under `x`. An edit that gives a place by its number reads
-//!   the list, not the children before it: one of those that B moved away stays away, and the edit's object can then lie
-//!   further along than in O. A place decides no verdict, and every member gets the same one. Existence and a child-list read change
+//!   is the parent and place: O's, if W has that parent (else W's stay); the record's other fields (creator, version,
+//!   `made`) are O's. The child list is never copied: a child only W has stays under `x`. Existence and a child-list read change
 //!   nothing here. A body's pose follows the `Transform` rows read, the ancestors' included.
 //! - **O has `x` and W lacks it** (B deleted it): it comes back whole, with every row, its record, its parent (O's,
 //!   if W has it), O's world pose, claim, input-table entries and per-player rows, since it needs a body (9.3).
@@ -572,22 +569,11 @@ impl World {
             Some(_) if existed => return Ok(()),
             Some(_) => None,
         };
-        // After the nearest earlier sibling in O that W has under the same parent; else first.
-        // Found from `x` backwards, so only the siblings W lacks are passed, not the folder.
-        let index = target.map(|p| {
-            let before = |c: ObjectId| from.store.node(c).prev_sibling.some();
-            let earlier = std::iter::successors(before(x), |&c| before(c))
-                .filter(|&c| self.store.parent(c) == Some(p))
-                .find_map(|c| self.store.index_in(p, c));
-            // Its place once `x` itself is taken out.
-            let gone = self.store.index_in(p, x).is_some_and(|k| earlier.is_some_and(|e| k < e));
-            earlier.map_or(0, |e| e + 1 - usize::from(gone))
-        });
-        let at = |w: &World| target.map(|p| w.store.index_in(p, x));
-        if was == target && at(self) == index.map(Some) {
+        let place = target.map(|_| from.store.node(x).place);
+        if was == target && place.is_none_or(|p| self.store.node(x).place == p) {
             return Ok(());
         }
-        if self.store.set_parent_keep_world(x, target, index).is_err() {
+        if self.store.set_parent_keep_world(x, target, place).is_err() {
             // A cycle through objects not put back: `x` is left a root.
             self.store.set_parent_keep_world(x, None, None)?;
         }

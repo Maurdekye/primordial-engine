@@ -2705,7 +2705,7 @@ as a new device / object automstically"). `crate::media` makes the object:
   trigger or R in the window. Only that player sees it. A program (by its name, as the system judges it) takes a second
   press. On Windows a copy is marked as come from the internet, so Windows warns before it runs.
 - **Hiding a person's media** (`crate::hidden`): the People page lists whoever's pictures, sounds and files are in the world,
-  gone players too, each with Hide or Show. The images of a material count as its maker's. Hidden, their cards and boards are
+  gone players too, each with Hide or Show. The images and the shader of a material count as its maker's. Hidden, their cards and boards are
   blank, their materials show plain values and their files are silent, for this player only: `media.player.<member key>.hidden` in the local settings.
 
 ## 5. What pe-app needs from each crate

@@ -11,6 +11,7 @@ use pe_world::components::{
 };
 use pe_world::content::Content;
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
+use pe_world::script::LogicReport;
 use pe_world::switch::get_on;
 use pe_world::{BlobStore, Claim, Footprint, GENESIS, Read, World, perm};
 
@@ -276,6 +277,24 @@ fn a_song_goes_on_from_where_it_was_switched_off() {
         assert_eq!(f.position(2), (20 * S, at(50)), "{switched}");
         assert_eq!(f.w.store().get::<Playback>(oid(2)).unwrap().at(at(55), 60), 25 * S);
     }
+}
+
+/// The same when a script destroys what is off above a song and leaves the song behind: it is on again, and goes on from
+/// where it was.
+#[test]
+fn a_song_that_a_script_leaves_behind_goes_on_from_there_too() {
+    let at = |s: u64| s * 60;
+    let mut f = fx();
+    f.set(at(20), 1, off());
+    let left = [oid(2), oid(3)];
+    f.w.logic_stage(|store, _, _, _, _| {
+        left.iter().for_each(|&x| store.set_parent_keep_world(x, None, None).unwrap());
+        store.destroy(oid(1)).unwrap();
+    });
+    let report = LogicReport { removed: vec![oid(1)], orphaned: left.to_vec(), ..LogicReport::default() };
+    let fp = f.w.after_logic(Frame(at(40)), &report);
+    assert!(!f.w.off(oid(2)) && fp.rows.contains(&(oid(2), ids::PLAYBACK)));
+    assert_eq!(f.position(2), (20 * S, at(40)));
 }
 
 /// An object keeps its name, its colliders count and it is saved while it is off, still off.

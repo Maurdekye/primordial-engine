@@ -22,12 +22,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-use pe_core::{ChainId, EntryRef, LineId, MemberKey};
+use pe_core::{ChainId, EntryRef, Frame as CoreFrame, LineId, MemberKey, ObjectId};
 use pe_seams::world_api::{Frame, HeldBatch, SessionEvent, SessionHealth, Status, TxId, Wait};
 use pe_seams::{Activation, ActivationKey, Class, Cut, Health, Outcome as WorldOutcome, StepRecord, VoidReason};
 use pe_world::WorldSnapshot;
 use pe_world::edit::Transaction;
 
+use crate::children::Marks;
 use crate::queue::Submission;
 use crate::resend::{self, BOUND, Carrier, Later, Map, Slots, backoff};
 use crate::stream::{Retention, Stream};
@@ -294,6 +295,10 @@ struct Inner {
     /// Those told, by the commit's entry, for `history` and `get`; bounded like the fates.
     told: HashMap<TxId, Activation>,
     told_order: VecDeque<TxId>,
+    /// This machine's own changes that applied and whose marks aren't worked out yet ([`ChangeLog::place`]), and the marks of
+    /// the others, each with the frame it was stepped at.
+    unplaced: BTreeSet<TxId>,
+    marks: HashMap<TxId, (CoreFrame, Marks)>,
     /// [`ChangeLog::close`]d.
     closed: bool,
 }
@@ -381,6 +386,8 @@ impl ChangeLog {
                 activations: BTreeMap::new(),
                 told: HashMap::new(),
                 told_order: VecDeque::new(),
+                unplaced: BTreeSet::new(),
+                marks: HashMap::new(),
                 closed: false,
             }),
             latest: OnceLock::new(),
@@ -501,6 +508,55 @@ impl ChangeLog {
         self.record_inner(steps, final_frame, None);
     }
 
+    /// pe-app, after each publication's snapshot is kept: notes what this machine's own changes in it have put under which objects
+    /// and taken out ([`crate::children`]). `edit` gives a change's transaction. One whose transaction isn't there yet, or whose
+    /// step `snap` doesn't have, waits for the next call.
+    pub fn place(&self, snap: &WorldSnapshot, edit: &dyn Fn(EntryRef) -> Option<Arc<Transaction>>) {
+        let due: Vec<StepRecord> = {
+            let g = self.lock();
+            let steps = g.unplaced.iter().filter_map(|t| g.fates.get(t)?.step.as_ref());
+            steps.filter(|s| s.frame < snap.frame()).cloned().collect()
+        };
+        for s in due {
+            let Some(tx) = edit(s.entry) else { continue };
+            let marks = crate::children::marks_of(&tx, &s.outcome, snap);
+            let mut g = self.lock();
+            let t = TxId::from(s.entry);
+            // Stepped again meanwhile: the new step's are still due.
+            if g.fates.get(&t).is_some_and(|f| f.step.as_ref() == Some(&s)) && g.unplaced.remove(&t) {
+                g.marks.insert(t, (s.frame, marks));
+            }
+        }
+    }
+
+    /// What `principal`'s own changes have added to the mark of the children of each object in `seen`, from the frame on that it
+    /// was seen at. The whole log is gone over once, for however many objects.
+    pub fn marks_since(&self, principal: &str, seen: &HashMap<ObjectId, CoreFrame>) -> HashMap<ObjectId, u128> {
+        let mut out = HashMap::new();
+        if seen.is_empty() {
+            return out;
+        }
+        let g = self.lock();
+        for (t, (frame, marks)) in &g.marks {
+            let fate = g.fates.get(t);
+            let owner = fate.and_then(|f| f.owner.as_ref());
+            let owner = owner.or_else(|| Some(&g.own.get(g.carrier_of.get(t)?)?.owner));
+            // One that a cut left out never happened.
+            let undone = fate.is_none_or(|f| f.status == Status::Dropped);
+            if undone || owner.is_none_or(|o| *o.principal != *principal) {
+                continue;
+            }
+            for (parent, by) in marks {
+                // A snapshot of frame F is the state before F's step.
+                if seen.get(parent).is_some_and(|at| frame >= at) {
+                    let m: &mut u128 = out.entry(*parent).or_default();
+                    *m = m.wrapping_add(*by);
+                }
+            }
+        }
+        out
+    }
+
     /// The view's health, as of the newest publication.
     pub fn health(&self) -> Health {
         self.lock().health
@@ -572,6 +628,15 @@ impl ChangeLog {
                 resent_as: None,
                 note: None,
             };
+            if !same || !g.marks.contains_key(&change) {
+                g.marks.remove(&change);
+                let ours = f.owner.is_some() || g.carrier_of.contains_key(&change);
+                if ours && applied(&s.outcome) {
+                    g.unplaced.insert(change);
+                } else {
+                    g.unplaced.remove(&change);
+                }
+            }
             g.fates.insert(change, f);
             if !g.pool.contains_key(&change) {
                 g.remember(change, Pool::of(s.class));
@@ -868,6 +933,8 @@ impl Inner {
                 self.members[p as usize].count -= 1;
                 self.pool.remove(&t);
                 self.fates.remove(&t);
+                self.unplaced.remove(&t);
+                self.marks.remove(&t);
                 self.settled.remove(&t);
                 self.coords.remove(&t);
             }
@@ -1545,7 +1612,7 @@ impl ChangeLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pe_core::{Frame as CoreFrame, Hash, LineId, MemberKey};
+    use pe_core::{Hash, LineId, MemberKey};
     use pe_seams::{ChainHead, CutRef, Reason};
     use std::sync::Arc;
     use std::time::Duration;
