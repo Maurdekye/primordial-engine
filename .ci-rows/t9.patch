@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index da3a73deb2bff420ee7f204ac6d4e2bd1493dad8..39fa423f017b77a0ace06400e922188143155cc9 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -861,7 +861,7 @@ impl Course {
+     /// their part goes further than what is compared (@chunks-reviewer, @engine-architect).
+     pub fn has_gone_over(&mut self, who: &MemberKey, last: Frame, now: HostTime) {
+         let Phase::Gathering(g) = &self.phase else { return };
+-        if last < g.upto
++        if last < g.upto && *who == self.cfg.me
+             && let Some(s) = self.sources.get_mut(&Whose { old: None, who: *who })
+         {
+             // As long as anybody has to answer.

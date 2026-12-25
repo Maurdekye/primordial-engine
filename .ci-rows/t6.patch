@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index c19fcef9992bd2c7aec143ea754cab45f861bf97..b9584e4c1cd40869972fb4a94a523896205e872a 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -983,7 +983,7 @@ impl Returning {
+                 ));
+             }
+         }
+-        needs.retain(|n| !self.leaving.contains_key(&n.what.of) || !self.mute.contains(&n.what.of));
++        let _ = needs;
+     }
+ 
+     fn failed(&mut self, id: u32, why: Failed, now: HostTime) {

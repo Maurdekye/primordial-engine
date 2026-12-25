@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index c19fcef9992bd2c7aec143ea754cab45f861bf97..e738aea8d5ab92163981f67fa7017b4813bbb571 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -1529,7 +1529,7 @@ impl Returning {
+         // Nobody keeps another's game, nor one of their own that has ended.
+         let r = r.filter(|_| what.of == me && what.old.is_none()).ok_or(Word::Not)?;
+         // Nor what was in their own world before they went over to the others', and that never comes: whoever hears "not yet" asks for a minute.
+-        if matches!(what.ask, ApartAsk::Past { .. }) && self.began.is_some_and(|began| what.from < began) {
++        if matches!(what.ask, ApartAsk::Past { .. }) && self.began.is_some_and(|began| what.from < began && began == Frame(0)) {
+             return Err(Word::Not);
+         }
+         let holds = holds.filter(|_| !self.is_ahead() && !r.steps_again()).ok_or(Word::NotYet)?;

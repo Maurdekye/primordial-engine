@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index c19fcef9992bd2c7aec143ea754cab45f861bf97..2fbfb77566753d6dcf7521c2f4cca78d31968df3 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -964,7 +964,7 @@ impl Returning {
+     fn is_outdated(&self, d: &Doing, ends: &Ends) -> Option<MemberKey> {
+         let as_of = d.job.as_of.filter(|_| matches!(d.stage, Stage::Waits | Stage::Working { .. }))?;
+         let out = |who: &MemberKey, before: &Option<Frame>| {
+-            ends.of(who).iter().any(|g| g.again.is_some() && g.again > *before && g.last < as_of)
++            ends.of(who).iter().any(|g| before.is_none_or(|b| g.begun > b) && g.last < as_of)
+         };
+         self.made_of.iter().find(|(who, before)| out(who, before)).map(|(who, _)| *who)
+     }

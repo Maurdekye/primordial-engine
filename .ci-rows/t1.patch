@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index c19fcef9992bd2c7aec143ea754cab45f861bf97..fcf35a1e366ce13e756d732d36b7f816e64e1011 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -1438,7 +1438,7 @@ impl Returning {
+         } else if now >= need.until {
+             // What of theirs hasn't gone out yet isn't asked for any more either.
+             needs.retain(|n| n.what.of != what.of || n.next.is_none());
+-            self.mute.insert(what.of);
++
+         }
+     }
+ 

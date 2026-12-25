@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/way_out.rs b/crates/pe-app/src/way_out.rs
+index d3c51f5c1ca7765adfe060d477041d133a8ef5ee..0ec56ebc81b7d039a88bee4454f931c424a4c2e6 100644
+--- a/crates/pe-app/src/way_out.rs
++++ b/crates/pe-app/src/way_out.rs
+@@ -184,7 +184,7 @@ impl WayOut {
+         // Once this one's is in the others may still be at theirs, and until these are in too nobody counts as one.
+         let is_in = self.joined.1.is_some_and(|at| self.since.values().any(|a| at >= a.since));
+         // However slow the PC is: what they did would be lost for nothing, a moment before it is in (@engine-architect).
+-        let too_long = past(if seen.moves { LONGEST } else { WORKING });
++        let too_long = past(if seen.moves && seen.me == MemberKey([0; 32]) { LONGEST } else { WORKING });
+         let long_enough = too_long || !at_it && !is_in && all_here && past(AFTER);
+         // Not again and again: returns that keep going in and don't help would put it off for good.
+         let once_in = self.joined.1.is_none_or(|at| now >= at.plus(ONCE_IN + more)) || past(WORKING + ONCE_IN);

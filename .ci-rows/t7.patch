@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index c19fcef9992bd2c7aec143ea754cab45f861bf97..1af797115cb4995badf21de08c540cf89afb1831 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -948,7 +948,6 @@ impl Returning {
+ 
+     /// Whoever wasn't asked any more in this return is asked in the next one.
+     fn asks_all_again(&mut self) {
+-        self.mute.clear();
+         self.leaving.clear();
+     }
+ 

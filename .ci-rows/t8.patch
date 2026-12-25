@@ -1,0 +1,15 @@
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index da3a73deb2bff420ee7f204ac6d4e2bd1493dad8..b37d2cb517032d97057d2bf87da5a304e1d081be 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -852,9 +852,7 @@ impl Course {
+             self.begin_again(now);
+             return;
+         }
+-        self.counts.again += 1;
+-        self.sources.clear();
+-        (self.phase, self.seen) = (Phase::Quiet, None);
++        self.begin_again(now);
+     }
+ 
+     /// `who` is in another world by now, and had a part in the one they left up to `last`. While it is gathered what everybody noted, that is asked for anew: what came was noted in the old one. Not if
