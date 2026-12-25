@@ -7,6 +7,12 @@ It FAILS on (all but the mail ids skip a maker's pinned bytes, --upstream and --
   - a mail id of the team's (m and 12 hex digits, standing alone);
   - an e-mail address outside the licence and notice files (where crate authors' addresses belong);
   - a tailnet address (the shared address space of RFC 6598) or a .ts.net name.
+A word term of at most three letters turns up by chance in every build's machine code, as the distance of a call or
+of an address load. Such a match doesn't fail when all of this holds (`chance_in_code`), and a NOTE counts it:
+  - it lies in the code of an x86-64 program (ELF or PE), in a readable run of at most 5 bytes;
+  - its letters lie within the 4-byte distance of a call (e8, ff 15) or of an address load (48|4c 8d, rip-relative);
+  - that distance leads, for e8, into the program's code, for ff 15 into its table of imported addresses, and for an
+    address load into any of its sections. A matching byte in front can be chance; a target that fits as well hardly is.
 It NOTES, without failing, the absolute build paths a binary keeps (a drive path, /mnt/<drive>, /var/tmp): cargo
 records the crate folders it compiled, and a review reads them to confirm they name nothing private.
 
@@ -47,6 +53,7 @@ Exit 0 when nothing fails, 1 when something does, 2 on an error.
 import hashlib
 import os
 import re
+import struct
 import sys
 import tarfile
 import zipfile
@@ -92,6 +99,57 @@ def show(text):
     return repr(text.decode("utf-8", "replace"))
 
 
+def sections(data):
+    """An x86-64 program's sections: (name, file from, file to, address, size in memory, is code). Empty for any other
+    file, and for one whose headers don't read."""
+    try:
+        if data[:5] == b"\x7fELF\x02" and struct.unpack_from("<H", data, 18)[0] == 62:
+            at, = struct.unpack_from("<Q", data, 0x28)
+            size, n, names = struct.unpack_from("<HHH", data, 0x3A)
+            rows = [struct.unpack_from("<IIQQQQ", data, at + i * size) for i in range(n)]
+            text = rows[names][4]
+            # Only what is loaded (flag 2); type 8 has no bytes in the file.
+            return [(data[text + r[0]:data.index(0, text + r[0])].decode(), r[4], r[4] + (0 if r[1] == 8 else r[5]),
+                     r[3], r[5], bool(r[2] & 4)) for r in rows if r[2] & 2]
+        if data[:2] == b"MZ":
+            pe, = struct.unpack_from("<I", data, 0x3C)
+            machine, n = struct.unpack_from("<HH", data, pe + 4)
+            if data[pe:pe + 4] != b"PE\0\0" or machine != 0x8664:
+                return []
+            at, out = pe + 24 + struct.unpack_from("<H", data, pe + 20)[0], []
+            for s in range(at, at + 40 * n, 40):
+                size, va, raw, start = struct.unpack_from("<IIII", data, s + 8)
+                flags, = struct.unpack_from("<I", data, s + 36)
+                out.append((data[s:s + 8].rstrip(b"\0").decode(), start, start + raw, va, max(size, raw), bool(flags & 0x20)))
+            return out
+    except (struct.error, ValueError, IndexError, UnicodeDecodeError):
+        pass
+    return []
+
+
+def chance_in_code(data, parts, m):
+    """Whether the match is only the distance of a call or an address load in the program's code (see the top)."""
+    here = next((p for p in parts if p[1] <= m.start() < p[2]), None)
+    if not here or not here[5] or len(token(data, m)) > 5:
+        return False
+    for d in (m.start(), m.start() - 1):  # where the 4-byte distance may begin
+        if m.end() > d + 4:
+            continue
+        if data[d - 3] in (0x48, 0x4C) and data[d - 2] == 0x8D and data[d - 1] & 0xC7 == 0x05:
+            kind = "load"
+        elif data[d - 2:d] == b"\xff\x15":
+            kind = "table"
+        elif data[d - 1] == 0xE8:
+            kind = "call"
+        else:
+            continue
+        target = here[3] + (d + 4 - here[1]) + struct.unpack_from("<i", data, d)[0]
+        there = next((p for p in parts if p[3] <= target < p[3] + p[4]), None)
+        return bool(there) and (kind == "load" or kind == "call" and there[5]
+                                or kind == "table" and there[0] in (".got", ".got.plt", ".rdata", ".idata"))
+    return False
+
+
 def load_terms(path):
     terms = []
     for line in open(path, encoding="utf-8").read().splitlines():
@@ -102,7 +160,9 @@ def load_terms(path):
         if kind not in ("fixed", "word", "start") or not text:
             die(f"bad line in the term file: {line}")
         before, after = BOUNDS.get(kind, (b"", b""))
-        terms.append((f"{kind} term #{len(terms) + 1}", re.compile(before + re.escape(text.encode()) + after, re.I)))
+        # Three letters at most: `chance_in_code` may explain a match.
+        short = ", short" if kind == "word" and len(text) <= 3 and text.isalpha() else ""
+        terms.append((f"{kind} term #{len(terms) + 1}{short}", re.compile(before + re.escape(text.encode()) + after, re.I)))
     if not terms:
         die("the term file holds no terms")
     return terms
@@ -210,7 +270,7 @@ def main():
                     die(f"{public_path}: a stem matches the term file ({label}); remove it from the public list")
     public_hits = Counter()
 
-    failed, notes, files, from_upstream, pinned_terms = 0, defaultdict(Counter), 0, 0, Counter()
+    failed, notes, files, from_upstream, pinned_terms, by_chance = 0, defaultdict(Counter), 0, 0, Counter(), Counter()
     for archive in archives:
         for name, data in members(archive):
             files += 1
@@ -227,8 +287,14 @@ def main():
             pins = (upstream.get(rel, set()) if rel else set()) | deps.get(base, set())
             ours = not (pins and hashlib.sha256(data).hexdigest() in pins)
             from_upstream += not ours
+            parts = sections(data) if ours else []
             for label, rx in terms:
-                found = Counter(token(data, m) for m in rx.finditer(data))
+                ms = list(rx.finditer(data))
+                if parts and label.endswith("short"):
+                    kept = [m for m in ms if not chance_in_code(data, parts, m)]
+                    by_chance[name] += len(ms) - len(kept)
+                    ms = kept
+                found = Counter(token(data, m) for m in ms)
                 for text, n in found.most_common():
                     if not ours:
                         pinned_terms[name] += n
@@ -286,6 +352,9 @@ def main():
     # files' matches locally before accepting them.
     for name, n in sorted(pinned_terms.items()):
         print(f"NOTE term matches in a maker's pinned file (not a failure): {n} in {name}")
+    for name, n in sorted(by_chance.items()):
+        if n:
+            print(f"NOTE short terms by chance in the machine code (not a failure): {n} in {name}")
     for stem, n in sorted(public_hits.items()):
         print(f"assetscan: {n} e-mail match(es) hold the public stem {stem} ({os.path.basename(public_path)})")
     if upstream_path or deps_path:
