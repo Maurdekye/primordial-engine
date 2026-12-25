@@ -66,24 +66,55 @@ pub trait Services: Send {
     fn row_size(&self, _: u32) -> Option<usize> {
         None
     }
-    /// One row of `component` on `object`, into `dst`; `false` when the object has no such row.
-    fn get(&mut self, component: u32, object: [u8; 16], dst: &mut [u8], fuel: &mut i64) -> Result<bool, Fault>;
+    /// One row of `component` on `object`, into `dst`; `false` when the object has no such row. `by` is the object it is read
+    /// for, if the module says so.
+    fn get(
+        &mut self,
+        component: u32,
+        object: [u8; 16],
+        dst: &mut [u8],
+        fuel: &mut i64,
+        by: Option<[u8; 16]>,
+    ) -> Result<bool, Fault>;
     /// Objects near the bound object with `component`, nearest first then by id, as records written into `dst`;
-    /// returns how many (at most `cap`).
+    /// returns how many (at most `cap`). `flags`: [`pe_sdk::layout::near`]'s.
     fn query_near(
         &mut self,
         component: u32,
         centre: [u8; 16],
         radius: f32,
+        flags: u32,
         dst: &mut [u8],
         fuel: &mut i64,
     ) -> Result<u32, Fault>;
     /// 64 bits of the domain's counter-based stream for (frame, system, `object`, `stream`).
     fn rand(&mut self, object: [u8; 16], stream: u32) -> u64;
-    /// Runs the system's declared call `slot` on `object`, `depth` guest calls deep (3.8): its results into `results`,
-    /// and a [`pe_sdk::layout::call`] status.
-    fn call(&mut self, _: u32, _: [u8; 16], _: &[u8], _: &mut [u8], _: &mut i64, _: u32) -> Result<i32, Fault> {
+    /// Runs the system's declared call `slot` on `object`, `depth` guest calls deep (3.8), for the row of object `by`: its
+    /// results into `results`, and a [`pe_sdk::layout::call`] status.
+    #[allow(clippy::too_many_arguments)]
+    fn call(
+        &mut self,
+        _slot: u32,
+        _object: [u8; 16],
+        _args: &[u8],
+        _results: &mut [u8],
+        _fuel: &mut i64,
+        _depth: u32,
+        _by: [u8; 16],
+    ) -> Result<i32, Fault> {
         Err(Fault::Other("call: the system declares no calls".into()))
+    }
+    /// [`Services::call`], of which the caller hears nothing (3.8a).
+    fn tell(
+        &mut self,
+        _slot: u32,
+        _object: [u8; 16],
+        _args: &[u8],
+        _fuel: &mut i64,
+        _depth: u32,
+        _by: [u8; 16],
+    ) -> Result<(), Fault> {
+        Err(Fault::Other("tell: the system declares no calls".into()))
     }
     /// The member list (7.5), for a system that declares it; `None` faults the call.
     fn members(&self) -> Option<&pe_world::MemberList> {
@@ -97,8 +128,18 @@ pub trait Services: Send {
     fn elapsed(&self) -> Option<f32> {
         None
     }
-    /// How many more objects the script could make as the system call began (4.4).
-    fn room(&self) -> u32 {
+    /// Whether the system may set the component at `slot` of its `sets` on `object`, from `by`, which it runs on (3.3b): a
+    /// [`pe_sdk::layout::set`] status, and with `OK` that row in `dst`.
+    fn for_set(&mut self, _: u32, _: [u8; 16], _: [u8; 16], _: &mut [u8]) -> Result<i32, Fault> {
+        Err(Fault::Other("set: undeclared component".into()))
+    }
+    /// Whether `object` is there and on, and if a component is given, whether it has that one and it is on, too (3.2a). The last
+    /// is the object that asks, if the module says so.
+    fn is_on(&mut self, _: [u8; 16], _: Option<u32>, _: Option<[u8; 16]>) -> Result<bool, Fault> {
+        Ok(false)
+    }
+    /// How many more objects the script could make for `_object` as the system call began (4.4).
+    fn room(&self, _object: [u8; 16]) -> u32 {
         0
     }
     /// [`Services::get`] with each per-player field as a shared script reads it, for a local script.
@@ -116,10 +157,10 @@ fn not_local(what: &str) -> Fault {
 pub struct NoServices;
 
 impl Services for NoServices {
-    fn get(&mut self, _: u32, _: [u8; 16], _: &mut [u8], _: &mut i64) -> Result<bool, Fault> {
+    fn get(&mut self, _: u32, _: [u8; 16], _: &mut [u8], _: &mut i64, _: Option<[u8; 16]>) -> Result<bool, Fault> {
         Ok(false)
     }
-    fn query_near(&mut self, _: u32, _: [u8; 16], _: f32, _: &mut [u8], _: &mut i64) -> Result<u32, Fault> {
+    fn query_near(&mut self, _: u32, _: [u8; 16], _: f32, _: u32, _: &mut [u8], _: &mut i64) -> Result<u32, Fault> {
         Ok(0)
     }
     fn rand(&mut self, _: [u8; 16], _: u32) -> u64 {
@@ -197,6 +238,44 @@ fn small_call(c: &mut Caller<'_, HostState>, operation: &'static str) -> wasmtim
     global.set(c, Val::I64(fuel))
 }
 
+/// `is_on` and `is_on_for`.
+fn is_on(mut c: Caller<'_, HostState>, object: i32, component: i32, by: Option<i32>) -> wasmtime::Result<i32> {
+    let (global, mut fuel) = host_fuel(&mut c);
+    charge(&mut fuel, GET_FUEL, "is_on").map_err(HostFault)?;
+    global.set(&mut c, Val::I64(fuel))?;
+    let m = memory(&mut c)?;
+    let (data, st) = m.data_and_store_mut(&mut c);
+    let id = |at: i32| -> wasmtime::Result<[u8; 16]> {
+        Ok(data[range(data.len(), at as u32, 16)?].try_into().expect("16 bytes"))
+    };
+    let (object, by) = (id(object)?, by.map(id).transpose()?);
+    Ok(st.services.is_on(object, u32::try_from(component).ok(), by).map_err(HostFault)? as i32)
+}
+
+/// `query_near` and `query_near_with`.
+fn query_near(
+    c: &mut Caller<'_, HostState>,
+    component: i32,
+    centre: i32,
+    radius: f32,
+    flags: u32,
+    dst: i32,
+    cap: i32,
+) -> wasmtime::Result<i32> {
+    use pe_sdk::layout::{MAX_NEAR, NEAR_BYTES};
+
+    let (global, mut fuel) = host_fuel(c);
+    let m = memory(c)?;
+    let (data, st) = m.data_and_store_mut(&mut *c);
+    let id = data[range(data.len(), centre as u32, 16)?].try_into().expect("16 bytes");
+    let cap = usize::try_from(cap).map_err(|_| BadPointer)?.min(MAX_NEAR);
+    let out = range(data.len(), dst as u32, cap * NEAR_BYTES)?;
+    let found = st.services.query_near(component as u32, id, radius, flags, &mut data[out], &mut fuel);
+    let n = found.map_err(HostFault)?;
+    global.set(c, Val::I64(fuel))?;
+    Ok(n as i32)
+}
+
 fn get_row(
     mut caller: Caller<'_, HostState>,
     component: i32,
@@ -204,18 +283,20 @@ fn get_row(
     dst: i32,
     cap: Option<i32>,
     published: bool,
+    by: Option<i32>,
 ) -> wasmtime::Result<i32> {
     let (global, mut fuel) = host_fuel(&mut caller);
     let m = memory(&mut caller)?;
     let (data, st) = m.data_and_store_mut(&mut caller);
     let id = data[range(data.len(), object as u32, 16)?].try_into().expect("16 bytes");
+    let by = by.map(|by| range(data.len(), by as u32, 16)).transpose()?.map(|r| data[r].try_into().expect("16 bytes"));
     let size = st.services.row_size(component as u32);
     let len = cap.map_or(size.unwrap_or(0), |cap| cap as u32 as usize);
     let out = range(data.len(), dst as u32, len)?;
     charge(&mut fuel, GET_FUEL + len as u64, "get row").map_err(HostFault)?;
     let mut get = |out: &mut [u8]| match published {
         true => st.services.get_published(component as u32, id, out, &mut fuel),
-        false => st.services.get(component as u32, id, out, &mut fuel),
+        false => st.services.get(component as u32, id, out, &mut fuel, by),
     };
     let found = size == Some(len) && get(&mut data[out]).map_err(HostFault)?;
     global.set(&mut caller, Val::I64(fuel))?;
@@ -226,19 +307,28 @@ fn get_row(
 fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
     let mut l = Linker::<HostState>::new(e);
     l.func_wrap(abi::IMPORT_MODULE, "get", |c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32| {
-        get_row(c, comp, obj, dst, None, false)
+        get_row(c, comp, obj, dst, None, false, None)
     })?;
     l.func_wrap(
         abi::IMPORT_MODULE,
         "get_sized",
         |c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32, cap: i32| {
-            get_row(c, comp, obj, dst, Some(cap), false)
+            get_row(c, comp, obj, dst, Some(cap), false, None)
+        },
+    )?;
+    l.func_wrap(
+        abi::IMPORT_MODULE,
+        "get_for",
+        |c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32, cap: i32, by: i32| {
+            get_row(c, comp, obj, dst, Some(cap), false, Some(by))
         },
     )?;
     l.func_wrap(
         abi::IMPORT_MODULE,
         "get_published",
-        |c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32, len: i32| get_row(c, comp, obj, dst, Some(len), true),
+        |c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32, len: i32| {
+            get_row(c, comp, obj, dst, Some(len), true, None)
+        },
     )?;
     l.func_wrap(abi::IMPORT_MODULE, "local_user", |mut c: Caller<'_, HostState>, dst: i32| {
         let m = memory(&mut c)?;
@@ -251,25 +341,52 @@ fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
     l.func_wrap(abi::IMPORT_MODULE, "elapsed", |c: Caller<'_, HostState>| {
         Ok(c.data().services.elapsed().ok_or_else(|| HostFault(not_local("elapsed")))?)
     })?;
-    l.func_wrap(abi::IMPORT_MODULE, "room", |mut c: Caller<'_, HostState>| {
+    l.func_wrap(
+        abi::IMPORT_MODULE,
+        "for_set",
+        |mut c: Caller<'_, HostState>, slot: i32, by: i32, object: i32, dst: i32, len: i32| {
+            let (global, mut fuel) = host_fuel(&mut c);
+            let m = memory(&mut c)?;
+            let (data, st) = m.data_and_store_mut(&mut c);
+            let id = |at: i32| -> wasmtime::Result<[u8; 16]> {
+                Ok(data[range(data.len(), at as u32, 16)?].try_into().expect("16 bytes"))
+            };
+            let (by, object) = (id(by)?, id(object)?);
+            let out = range(data.len(), dst as u32, len as u32 as usize)?;
+            charge(&mut fuel, GET_FUEL + out.len() as u64, "for_set").map_err(HostFault)?;
+            let status = st.services.for_set(slot as u32, by, object, &mut data[out]).map_err(HostFault)?;
+            global.set(&mut c, Val::I64(fuel))?;
+            Ok(status)
+        },
+    )?;
+    l.func_wrap(abi::IMPORT_MODULE, "is_on", |c: Caller<'_, HostState>, object: i32, component: i32| {
+        is_on(c, object, component, None)
+    })?;
+    l.func_wrap(abi::IMPORT_MODULE, "is_on_for", |c: Caller<'_, HostState>, object: i32, component: i32, by: i32| {
+        is_on(c, object, component, Some(by))
+    })?;
+    l.func_wrap(abi::IMPORT_MODULE, "room", |mut c: Caller<'_, HostState>, object: i32| {
         small_call(&mut c, "room")?;
-        Ok(c.data().services.room() as i32)
+        let m = memory(&mut c)?;
+        let (data, st) = m.data_and_store_mut(&mut c);
+        let id = data[range(data.len(), object as u32, 16)?].try_into().expect("16 bytes");
+        Ok(st.services.room(id) as i32)
+    })?;
+    l.func_wrap(abi::IMPORT_MODULE, "mark", |_: Caller<'_, HostState>, _: i32| -> wasmtime::Result<()> {
+        Err(HostFault(Fault::Other("mark: the metering pass leaves no call to it".into())).into())
     })?;
     l.func_wrap(
         abi::IMPORT_MODULE,
         "query_near",
         |mut c: Caller<'_, HostState>, comp: i32, centre: i32, radius: f32, dst: i32, cap: i32| {
-            use pe_sdk::layout::{MAX_NEAR, NEAR_BYTES};
-
-            let (global, mut fuel) = host_fuel(&mut c);
-            let m = memory(&mut c)?;
-            let (data, st) = m.data_and_store_mut(&mut c);
-            let id = data[range(data.len(), centre as u32, 16)?].try_into().expect("16 bytes");
-            let cap = usize::try_from(cap).map_err(|_| BadPointer)?.min(MAX_NEAR);
-            let out = range(data.len(), dst as u32, cap * NEAR_BYTES)?;
-            let n = st.services.query_near(comp as u32, id, radius, &mut data[out], &mut fuel).map_err(HostFault)?;
-            global.set(&mut c, Val::I64(fuel))?;
-            Ok(n as i32)
+            query_near(&mut c, comp, centre, radius, 0, dst, cap)
+        },
+    )?;
+    l.func_wrap(
+        abi::IMPORT_MODULE,
+        "query_near_with",
+        |mut c: Caller<'_, HostState>, comp: i32, centre: i32, radius: f32, flags: i32, dst: i32, cap: i32| {
+            query_near(&mut c, comp, centre, radius, flags as u32, dst, cap)
         },
     )?;
     l.func_wrap(abi::IMPORT_MODULE, "rand", |mut c: Caller<'_, HostState>, obj: i32, stream: i32| {
@@ -306,7 +423,14 @@ fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
     l.func_wrap(
         abi::IMPORT_MODULE,
         "call",
-        |mut c: Caller<'_, HostState>, slot: i32, obj: i32, args: i32, args_len: i32, out: i32, out_len: i32| {
+        |mut c: Caller<'_, HostState>,
+         slot: i32,
+         obj: i32,
+         args: i32,
+         args_len: i32,
+         out: i32,
+         out_len: i32,
+         by: i32| {
             use pe_sdk::layout::MAX_VALUE_BYTES;
 
             let (global, mut fuel) = host_fuel(&mut c);
@@ -315,18 +439,40 @@ fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
             let m = memory(&mut c)?;
             let (data, st) = m.data_and_store_mut(&mut c);
             let id = data[range(data.len(), obj as u32, 16)?].try_into().expect("16 bytes");
+            let by = data[range(data.len(), by as u32, 16)?].try_into().expect("16 bytes");
             if args_len as u32 > MAX_VALUE_BYTES || out_len as u32 > MAX_VALUE_BYTES {
                 return Err(BadPointer.into());
             }
             let args = data[range(data.len(), args as u32, args_len as usize)?].to_vec();
             let out = range(data.len(), out as u32, out_len as usize)?;
             let mut results = vec![0; out.len()];
-            let status = st.services.call(slot as u32, id, &args, &mut results, &mut fuel, depth).map_err(HostFault)?;
+            let status =
+                st.services.call(slot as u32, id, &args, &mut results, &mut fuel, depth, by).map_err(HostFault)?;
             if status == pe_sdk::layout::call::OK {
                 data[out].copy_from_slice(&results);
             }
             global.set(&mut c, Val::I64(fuel))?;
             Ok(status)
+        },
+    )?;
+    l.func_wrap(
+        abi::IMPORT_MODULE,
+        "tell",
+        |mut c: Caller<'_, HostState>, slot: i32, obj: i32, args: i32, args_len: i32, by: i32| {
+            let (global, mut fuel) = host_fuel(&mut c);
+            let depth = c.get_export(DEPTH_GLOBAL).and_then(Extern::into_global).expect("added by the pass");
+            let depth = depth.get(&mut c).unwrap_i32() as u32;
+            let m = memory(&mut c)?;
+            let (data, st) = m.data_and_store_mut(&mut c);
+            let id = data[range(data.len(), obj as u32, 16)?].try_into().expect("16 bytes");
+            let by = data[range(data.len(), by as u32, 16)?].try_into().expect("16 bytes");
+            if args_len as u32 > pe_sdk::layout::MAX_VALUE_BYTES {
+                return Err(BadPointer.into());
+            }
+            let args = data[range(data.len(), args as u32, args_len as usize)?].to_vec();
+            st.services.tell(slot as u32, id, &args, &mut fuel, depth, by).map_err(HostFault)?;
+            global.set(&mut c, Val::I64(fuel))?;
+            Ok(())
         },
     )?;
     l.func_wrap(abi::IMPORT_MODULE, "log", |mut c: Caller<'_, HostState>, ptr: i32, len: i32| {
@@ -436,15 +582,31 @@ impl Script {
         pe_core::Hash::of("pe.logic.module", &self.metered)
     }
 
-    /// Whether the module asks how many more objects it could make.
-    pub(crate) fn asks_room(&self) -> bool {
-        self.pre.module().imports().any(|i| i.name() == "room")
+    /// Whether the module imports host function `name`, so that it may ask what that answers.
+    pub(crate) fn asks(&self, name: &str) -> bool {
+        self.pre.module().imports().any(|i| i.name() == name)
+    }
+
+    /// Whether the module can ask for another object's rows or call a method for its result.
+    pub(crate) fn asks_others(&self) -> bool {
+        let of = ["get", "get_sized", "get_for", "call", "for_set", "is_on", "is_on_for"];
+        self.pre.module().imports().any(|i| of.contains(&i.name()))
     }
 
     /// Whether the module imports a function only a local script has ([`abi::LOCAL_IMPORTS`]).
     pub(crate) fn imports_local(&self) -> bool {
         self.pre.module().imports().any(|i| abi::LOCAL_IMPORTS.contains(&i.name()))
     }
+}
+
+/// What a run needed and isn't here ([`Fault::NotHere`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missing {
+    pub what: String,
+    /// The object that asked and what it asked for, if that was one thing.
+    pub want: Option<(pe_core::ObjectId, pe_core::ObjectId)>,
+    /// If it looked around itself: the places there that are here only as they were.
+    pub places: Vec<pe_core::coords::CellKey>,
 }
 
 /// How a call ended badly (3.6). Every kind but `HostStack` is the same on every machine.
@@ -488,6 +650,13 @@ pub enum Fault {
     /// wasmtime's own stack check fired before the depth meter: `max_wasm_stack` is below what the depth limit
     /// allows on this machine. A local fault (a configuration bug), never world state.
     HostStack,
+    /// It needed what isn't here, in a part of a world (logic.md 3.6a): the run on that object ends without a trace. Never
+    /// world state, and no failure.
+    NotHere(Missing),
+    /// Somebody else says that the run failed there, with this code of theirs ([`Fault::code`]).
+    Elsewhere {
+        code: u8,
+    },
     /// A host-service argument refusal or another trap reported by wasmtime.
     Other(String),
 }
@@ -505,11 +674,12 @@ impl Fault {
 
     /// True for the faults that are world state (3.6); false for a local fault of this machine.
     pub fn is_deterministic(&self) -> bool {
-        !matches!(self, Fault::HostStack)
+        !matches!(self, Fault::HostStack | Fault::NotHere(_))
     }
 
     /// The fault's kind as the world records it in the script's modules row (3.6; world-model's codec reads this
-    /// table). Stable: a code is never reused or renumbered. None for [`Fault::HostStack`], which is never world state.
+    /// table). Stable: a code is never reused or renumbered. None for [`Fault::HostStack`] and [`Fault::NotHere`], which are
+    /// never world state.
     pub fn code(&self) -> Option<u8> {
         Some(match self {
             Fault::Fuel { .. } | Fault::HostFuel { .. } | Fault::StepFuel { .. } => 1,
@@ -525,7 +695,8 @@ impl Fault {
             Fault::InvalidRow { .. } => 11,
             Fault::BadCommand(_) => 12,
             Fault::Other(_) => 13,
-            Fault::HostStack => return None,
+            Fault::Elsewhere { code } => *code,
+            Fault::HostStack | Fault::NotHere(_) => return None,
         })
     }
 }
@@ -689,13 +860,13 @@ impl Instance {
     /// where the host ended it, since the module's count is written down before both. Otherwise all of it, so that nothing
     /// a script ran goes uncounted.
     pub fn used(&mut self, fault: &Fault, budget: u64) -> u64 {
-        match fault {
-            Fault::Unreachable | Fault::Status(_) | Fault::BadPointer | Fault::Other(_) => {
-                let left = self.fuel.get(&mut self.store).unwrap_i64();
-                budget - (left.max(0) as u64).min(budget)
-            }
-            _ => budget,
-        }
+        self.left(fault).map_or(budget, |left| budget - left.min(budget))
+    }
+
+    /// What a call that ended with `fault` had left, where that is known ([`Instance::used`]).
+    pub(crate) fn left(&mut self, fault: &Fault) -> Option<u64> {
+        let known = matches!(fault, Fault::Unreachable | Fault::Status(_) | Fault::BadPointer | Fault::Other(_));
+        known.then(|| self.fuel.get(&mut self.store).unwrap_i64().max(0) as u64)
     }
 
     /// Call an export with a fuel budget. Returns the results and the fuel used, or the fault.
