@@ -1,0 +1,187 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2bd91b6f698944ef665b67b0e524cb7aa30118a4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "test-util",
+    "--tests"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2bd91b6f698944ef665b67b0e524cb7aa30118a4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--tests"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2bd91b6f698944ef665b67b0e524cb7aa30118a4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "-p",
+    "pe-sim",
+    "-p",
+    "pe-anim",
+    "-p",
+    "pe-core",
+    "--tests"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2bd91b6f698944ef665b67b0e524cb7aa30118a4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-blobs",
+    "-p",
+    "pe-fork",
+    "-p",
+    "pe-net",
+    "-p",
+    "pe-net-crypto",
+    "-p",
+    "pe-mcp",
+    "-p",
+    "pe-api",
+    "-p",
+    "pe-sandbox",
+    "-p",
+    "pe-shader",
+    "--tests"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2bd91b6f698944ef665b67b0e524cb7aa30118a4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--tests"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2bd91b6f698944ef665b67b0e524cb7aa30118a4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "-p",
+    "pe-seams",
+    "--tests"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2bd91b6f698944ef665b67b0e524cb7aa30118a4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "builds",
+    "--test",
+    "console_log",
+    "--test",
+    "demo",
+    "--test",
+    "fault_world",
+    "--test",
+    "grounds",
+    "--test",
+    "hand_reach",
+    "--test",
+    "join_unbuilt_module",
+    "--test",
+    "light_blink",
+    "--test",
+    "sessions",
+    "--test",
+    "shader_trial",
+    "--test",
+    "spill_first",
+    "--test",
+    "spill_sweep",
+    "--test",
+    "tower_install",
+    "--test",
+    "tower_round",
+    "--test",
+    "untrusted_media"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2bd91b6f698944ef665b67b0e524cb7aa30118a4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-render",
+    "--tests"
+   ],
+   "patch": null
+  }
+ ]
+}
