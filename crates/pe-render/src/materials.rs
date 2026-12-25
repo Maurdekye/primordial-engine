@@ -10,18 +10,22 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
-use pe_seams::{Blend, BlobRef, Material, MemberKey, ObjectId};
+use pe_seams::{Blend, BlobRef, Custom, Material, MemberKey, ObjectId};
 
+use crate::custom::{Customs, Known};
 use crate::faces::{FaceSource, ImageKey, Read};
 use crate::images::Images;
+use crate::runs::Runs;
 
 /// The maps of a material, in the order the shader binds them.
 pub(crate) const MAPS: usize = 6;
 /// The maps of a material, each file with how it is read.
-pub(crate) type Files = [Option<(BlobRef, Read)>; MAPS];
+pub(crate) type Files = [File; MAPS];
+pub(crate) type File = Option<(BlobRef, Read)>;
 /// [`Look::maps`]' normal map.
 const NORMAL: usize = 1;
 /// How long the image a map had stays while its new one isn't here.
@@ -35,18 +39,38 @@ const LOOKED_AT: usize = 16;
 const MORE_FOR_EACH: usize = 2;
 
 /// What is drawn together, besides the mesh.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Look {
     pub blend: Blend,
     pub both_sides: bool,
     sharp: bool,
     clamp: bool,
     pub maps: Files,
-    /// What stands in for a map whose image isn't here: the one it had, if it was changed. Things that have the same maps
-    /// now but came by them otherwise are drawn apart, until they are dressed again.
-    pub before: Files,
-    /// Who made the material, if it has maps: they may be hidden.
+    /// What stands in for an image that isn't here, of the maps or of the shader's: the one it had, if it was changed.
+    /// Empty if nothing does. Things that have the same images now but came by them otherwise are drawn apart, until they
+    /// are dressed again.
+    pub before: Vec<File>,
+    /// Who made the material, if it has maps or a shader: they may be hidden.
     pub by: Option<MemberKey>,
+    /// A player's shader, in place of the maps.
+    pub custom: Option<CustomLook>,
+}
+
+/// What things drawn together with a player's shader have in common.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CustomLook {
+    pub shader: pe_seams::Hash,
+    pub images: Arc<[Option<BlobRef>]>,
+    /// How many words its inputs have here. One that differs from the shader's isn't drawn.
+    words: usize,
+}
+
+/// What a row holds: a [`Surface`]'s bits (a NaN isn't equal to itself, and there is none), and a player's
+/// shader with its inputs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Row {
+    surface: [u32; (ROW / 4) as usize],
+    words: Option<(pe_seams::Hash, Arc<[u32]>)>,
 }
 
 /// mapped.wgsl's `Surface`: what the shader reads of a material, besides the values each instance has.
@@ -65,6 +89,8 @@ const ROW: u64 = std::mem::size_of::<Surface>() as u64;
 /// [`Surface::flags`].
 const GREEN_DOWN: u32 = 1;
 const UNLIT: u32 = 2;
+/// Of a player's shader alone: it has less to spend, since several can lie one behind the other.
+const LAYERED: u32 = 4;
 
 impl Surface {
     const PLAIN: Surface = Surface {
@@ -111,10 +137,15 @@ pub(crate) struct Dress {
 
 /// Whether `m` is drawn as its colours alone, whatever the mesh.
 pub(crate) fn is_plain(m: &Material) -> bool {
-    m.blend == Blend::Solid && !m.both_sides && !m.unlit && maps_of(m).iter().all(Option::is_none)
+    let own = m.custom.is_some() || maps_of(m).iter().any(Option::is_some);
+    m.blend == Blend::Solid && !m.both_sides && !m.unlit && !own
 }
 
+/// The maps `m` is drawn with: none beside a player's shader.
 pub(crate) fn maps_of(m: &Material) -> Files {
+    if m.custom.is_some() {
+        return [None; MAPS];
+    }
     let s = &m.maps;
     // Only a cut-out or see-through surface's colour has an alpha that counts.
     let color = if m.blend == Blend::Solid { Read::Opaque } else { Read::Colour };
@@ -130,8 +161,10 @@ fn whole<'a>(images: &'a Images, file: &(BlobRef, Read)) -> Option<&'a crate::im
 /// A material as it was last dressed, by the object it is on: so that a new image takes the old one's place without
 /// nothing in between.
 struct Dressed {
-    maps: Files,
-    before: Files,
+    /// The player's shader whose images these are, if it has one.
+    shader: Option<pe_seams::Hash>,
+    maps: Vec<File>,
+    before: Vec<File>,
     /// When the first of `before` began to stand in.
     since: Instant,
     look: u32,
@@ -139,10 +172,10 @@ struct Dressed {
 
 impl Dressed {
     /// Dresses it with `maps`. What it shows stays where an image isn't here yet.
-    fn change(&mut self, maps: Files, now: Instant, here: impl Fn(&(BlobRef, Read)) -> bool) {
+    fn change(&mut self, maps: &[File], now: Instant, here: impl Fn(&(BlobRef, Read)) -> bool) {
         if now.saturating_duration_since(self.since) >= STAYS {
             // They stood in for long enough: one that never comes doesn't keep the next change from having its own.
-            self.before = [None; MAPS];
+            self.before.fill(None);
         }
         for (map, before) in self.maps.iter().zip(&mut self.before) {
             *before = before.filter(|_| !map.as_ref().is_some_and(&here));
@@ -151,11 +184,11 @@ impl Dressed {
         if self.before.iter().all(Option::is_none) {
             self.since = now;
         }
-        for k in (0..MAPS).filter(|&k| maps[k] != self.maps[k]) {
+        for k in (0..maps.len()).filter(|&k| maps[k] != self.maps[k]) {
             let shown = self.maps[k].filter(&here).or(self.before[k]);
             self.before[k] = shown.filter(|_| maps[k].as_ref().is_some_and(|m| !here(m)));
         }
-        self.maps = maps;
+        self.maps = maps.to_vec();
     }
 }
 
@@ -176,7 +209,7 @@ impl<K> Default for Numbered<K> {
     }
 }
 
-impl<K: Copy + Eq + Hash> Numbered<K> {
+impl<K: Clone + Eq + Hash> Numbered<K> {
     /// Its number, and whether it is new.
     fn number(&mut self, k: K, now: u64) -> (u32, bool) {
         if let Some(&n) = self.of.get(&k) {
@@ -185,7 +218,7 @@ impl<K: Copy + Eq + Hash> Numbered<K> {
         }
         // Without a gap: every number up to `all.len() + free.len()` is in one of the two.
         let n = self.free.pop().unwrap_or(self.all.len() as u32 + 1);
-        self.of.insert(k, n);
+        self.of.insert(k.clone(), n);
         self.all.insert(n, (k, now));
         self.fresh += 1;
         (n, true)
@@ -199,12 +232,12 @@ impl<K: Copy + Eq + Hash> Numbered<K> {
         let many = LOOKED_AT + MORE_FOR_EACH * std::mem::take(&mut self.fresh);
         for _ in 0..self.all.len().min(many) {
             let next = self.all.range((Excluded(self.looked), Unbounded)).next().or_else(|| self.all.iter().next());
-            let Some((&n, &(k, at))) = next else { break };
+            let Some((&n, &(_, at))) = next else { break };
             self.looked = n;
             if drawn(n) {
                 self.all.get_mut(&n).expect("just seen").1 = now;
             } else if now - at > keep {
-                self.all.remove(&n);
+                let (k, _) = self.all.remove(&n).expect("just seen");
                 self.of.remove(&k);
                 self.free.push(n);
                 gone.push(n);
@@ -214,11 +247,65 @@ impl<K: Copy + Eq + Hash> Numbered<K> {
     }
 }
 
-/// A look's group of bindings, and what it was made of.
+/// A look's group of bindings, and what it was made of: its images, and the buffers.
 struct Bound {
     group: wgpu::BindGroup,
-    of: [u64; MAPS],
-    rows: u64,
+    of: Vec<u64>,
+    buffers: u64,
+}
+
+/// The inputs of players' shaders on the card.
+struct Words {
+    buffer: wgpu::Buffer,
+    runs: Runs,
+    /// The rows whose shader isn't here yet, and that shader: they have no run before it is known that they fit it.
+    waiting: HashMap<pe_seams::Hash, BTreeSet<u32>>,
+    waits_for: HashMap<u32, pe_seams::Hash>,
+}
+
+impl Words {
+    fn new(device: &wgpu::Device) -> Words {
+        let limits = device.limits();
+        let runs = Runs::new(limits.max_buffer_size.min(limits.max_storage_buffer_binding_size));
+        let buffer = words_buffer(device, runs.bytes());
+        Words { buffer, runs, waiting: HashMap::new(), waits_for: HashMap::new() }
+    }
+
+    fn wait(&mut self, row: u32, shader: pe_seams::Hash) {
+        self.waiting.entry(shader).or_default().insert(row);
+        self.waits_for.insert(row, shader);
+    }
+
+    fn give_back(&mut self, row: u32) {
+        self.runs.give_back(row);
+        if let Some(shader) = self.waits_for.remove(&row)
+            && let Some(rows) = self.waiting.get_mut(&shader)
+        {
+            rows.remove(&row);
+            if rows.is_empty() {
+                self.waiting.remove(&shader);
+            }
+        }
+    }
+}
+
+/// Which of `shaders`, those in the picture, have come while rows are `waiting` for them, by what is `known` of each: how
+/// many inputs it has. Nothing else is asked after, however many wait in the rest of the world.
+fn come<'a>(
+    waiting: &HashMap<pe_seams::Hash, BTreeSet<u32>>,
+    shaders: impl Iterator<Item = &'a pe_seams::Hash>,
+    known: impl Fn(&pe_seams::Hash) -> Option<usize>,
+) -> Vec<(pe_seams::Hash, usize)> {
+    shaders.filter(|s| waiting.contains_key(s)).filter_map(|s| Some((*s, known(s)?))).collect()
+}
+
+fn words_buffer(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shader inputs"),
+        size: bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 /// The materials' side of the renderer.
@@ -231,10 +318,10 @@ pub(crate) struct Materials {
     since: HashMap<u32, Instant>,
     dressed: BTreeMap<ObjectId, Dressed>,
     dressed_looked: Option<ObjectId>,
-    /// By their bits: a NaN isn't equal to itself, and there is none.
-    rows: Numbered<[u32; (ROW / 4) as usize]>,
+    rows: Numbered<Row>,
     to_write: Vec<u32>,
     buffer: wgpu::Buffer,
+    words: Words,
     /// Differs for every buffer made.
     buffers: u64,
     /// Smooth or sharp, repeated or clamped.
@@ -243,6 +330,11 @@ pub(crate) struct Materials {
     white: wgpu::TextureView,
     straight: wgpu::TextureView,
     bound: HashMap<u32, Bound>,
+    /// The bindings of a look with a player's shader that isn't drawn: no maps. With the [`Materials::buffers`] they are of.
+    blank: Option<(u64, wgpu::BindGroup)>,
+    /// The player's shader of each look that has one, and how many looks have it.
+    shader_of: HashMap<u32, pe_seams::Hash>,
+    looks_of: HashMap<pe_seams::Hash, u32>,
 }
 
 fn pixel(device: &wgpu::Device, label: &str) -> wgpu::Texture {
@@ -331,6 +423,10 @@ impl Materials {
             rows: Numbered::default(),
             to_write: Vec::new(),
             buffer,
+            words: Words::new(device),
+            shader_of: HashMap::new(),
+            looks_of: HashMap::new(),
+            blank: None,
             buffers: 0,
             samplers: [false, true].map(|s| [false, true].map(|c| sampler(s, c))),
             white: white.create_view(&Default::default()),
@@ -340,8 +436,11 @@ impl Materials {
     }
 
     /// How a surface of `m` is dressed on a mesh with these. `images`: those that are here.
-    pub fn dress(&mut self, m: Option<&Material>, has: Has, images: &Images, now: u64) -> Dress {
+    pub fn dress(&mut self, m: Option<&Material>, has: Has, images: &Images, customs: &Customs, now: u64) -> Dress {
         let Some(m) = m.or(has.colours.then_some(&Material::PLAIN)) else { return Dress::default() };
+        if let Some(c) = &m.custom {
+            return self.dress_custom(m, c, images, customs, now);
+        }
         let maps = if has.uv { maps_of(m) } else { [None; MAPS] };
         let mapped = maps.iter().any(Option::is_some);
         if has.uv
@@ -353,14 +452,8 @@ impl Materials {
         if m.blend == Blend::Solid && !m.both_sides && !m.unlit && !mapped && !has.colours {
             return Dress::default();
         }
-        let changed = m.source.filter(|_| mapped).map(|source| {
-            let time = Instant::now();
-            let none = [None; MAPS];
-            let d = self.dressed.entry(source).or_insert(Dressed { maps, before: none, since: time, look: 0 });
-            d.change(maps, time, |f| whole(images, f).is_some());
-            (source, d.before, d.since)
-        });
-        let before = changed.map_or([None; MAPS], |(_, before, _)| before);
+        let source = m.source.filter(|_| mapped);
+        let before = source.map_or(vec![], |s| self.change(s, None, &maps, images));
         let look = Look {
             blend: m.blend,
             both_sides: m.both_sides,
@@ -370,16 +463,11 @@ impl Materials {
             maps,
             before,
             by: m.by.filter(|_| mapped),
+            custom: None,
         };
         let surface = Surface::of(m, look.clamp);
-        let row: [u32; (ROW / 4) as usize] = bytemuck::cast(surface);
-        let (look, _) = self.looks.number(look, now);
-        if let Some((source, before, since)) = changed {
-            self.dressed.get_mut(&source).expect("just dressed").look = look;
-            if before.iter().any(Option::is_some) {
-                self.since.entry(look).and_modify(|s| *s = since.max(*s)).or_insert(since);
-            }
-        }
+        let row = Row { surface: bytemuck::cast(surface), words: None };
+        let look = self.number_look(look, source, now);
         if mapped {
             let times = surface.tile[0].abs().min(surface.tile[1].abs()).max(1.0);
             self.repeats.entry(look).and_modify(|t| *t = t.min(times)).or_insert(times);
@@ -389,6 +477,86 @@ impl Materials {
             self.to_write.push(row);
         }
         Dress { look, row }
+    }
+
+    /// The object `source` is dressed with `maps`, of the player's `shader` if it has one: what stands in for them.
+    fn change(
+        &mut self,
+        source: ObjectId,
+        shader: Option<pe_seams::Hash>,
+        maps: &[File],
+        images: &Images,
+    ) -> Vec<File> {
+        let now = Instant::now();
+        let new = || Dressed { shader, maps: maps.to_vec(), before: vec![None; maps.len()], since: now, look: 0 };
+        let d = self.dressed.entry(source).or_insert_with(new);
+        if (d.shader, d.maps.len()) != (shader, maps.len()) {
+            *d = new();
+        }
+        d.change(maps, now, |f| whole(images, f).is_some());
+        if d.before.iter().any(Option::is_some) { d.before.clone() } else { vec![] }
+    }
+
+    /// The number of `look`, which the object `source` was just [changed](Materials::change) to.
+    fn number_look(&mut self, look: Look, source: Option<ObjectId>, now: u64) -> u32 {
+        let stands_in = !look.before.is_empty();
+        let shader = look.custom.as_ref().map(|c| c.shader);
+        let (look, new) = self.looks.number(look, now);
+        if let Some(shader) = shader.filter(|_| new) {
+            self.shader_of.insert(look, shader);
+            *self.looks_of.entry(shader).or_default() += 1;
+        }
+        if let Some(d) = source.and_then(|s| self.dressed.get_mut(&s)) {
+            d.look = look;
+            if stands_in {
+                self.since.entry(look).and_modify(|s| *s = d.since.max(*s)).or_insert(d.since);
+            }
+        }
+        look
+    }
+
+    /// How a surface of `m` is dressed that has a player's shader.
+    fn dress_custom(&mut self, m: &Material, c: &Custom, images: &Images, customs: &Customs, now: u64) -> Dress {
+        let custom = CustomLook { shader: c.shader, images: c.images.clone(), words: c.words.len() };
+        // How its images are read is known once the shader is here, and before that nothing of them shows.
+        let reads = custom.known(customs).map(|k| &k.shader.images[..]);
+        let read = |k: usize| reads.map_or(Read::Colour, |r| r[k]);
+        let maps: Vec<File> = c.images.iter().enumerate().map(|(k, f)| f.map(|f| (f, read(k)))).collect();
+        let source = m.source.filter(|_| !maps.is_empty());
+        if source.is_none()
+            && let Some(source) = &m.source
+        {
+            self.dressed.remove(source);
+        }
+        if let Some(d) = source.and_then(|s| self.dressed.get_mut(&s)).filter(|d| d.shader == Some(c.shader)) {
+            for (k, map) in d.maps.iter_mut().enumerate().take(maps.len()) {
+                *map = map.map(|(file, _)| (file, read(k)));
+            }
+        }
+        let before = source.map_or(vec![], |s| self.change(s, Some(c.shader), &maps, images));
+        let look = Look {
+            blend: m.blend,
+            both_sides: m.both_sides,
+            sharp: false,
+            clamp: false,
+            maps: [None; MAPS],
+            before,
+            by: m.by,
+            custom: Some(custom),
+        };
+        let Surface { cutoff, mut flags, .. } = Surface::of(m, false);
+        if m.blend != Blend::Solid {
+            flags |= LAYERED;
+        }
+        let surface =
+            Surface { tile: [0.0; 2], normal_strength: 0.0, occlusion_strength: 0.0, cutoff, flags, ..Surface::PLAIN };
+        let row = Row { surface: bytemuck::cast(surface), words: Some((c.shader, c.words.clone())) };
+        let (row, new) = self.rows.number(row, now);
+        if new {
+            self.words.wait(row, c.shader);
+            self.to_write.push(row);
+        }
+        Dress { look: self.number_look(look, source, now), row }
     }
 
     pub fn look(&self, look: u32) -> Option<&Look> {
@@ -401,11 +569,28 @@ impl Materials {
     }
 
     /// Forget what nothing draws, a few looked at in each frame. `looks` and `rows`: whether the kept world draws one.
-    pub fn forget_unused(&mut self, now: u64, looks: impl Fn(u32) -> bool, rows: impl Fn(u32) -> bool) {
-        for look in self.looks.unused((now, KEEP_FRAMES), looks) {
-            self.bound.remove(&look);
-            self.repeats.remove(&look);
-            self.since.remove(&look);
+    pub fn forget_unused(
+        &mut self,
+        now: u64,
+        customs: &mut Customs,
+        looks: impl Fn(u32) -> bool,
+        rows: impl Fn(u32) -> bool,
+    ) {
+        let gone = self.looks.unused((now, KEEP_FRAMES), looks);
+        for look in &gone {
+            self.bound.remove(look);
+            self.repeats.remove(look);
+            self.since.remove(look);
+            let Some(shader) = self.shader_of.remove(look) else { continue };
+            let left = self.looks_of.get_mut(&shader).expect("counted with it");
+            *left -= 1;
+            if *left == 0 {
+                self.looks_of.remove(&shader);
+                customs.forget(&shader);
+            }
+        }
+        for row in self.rows.unused((now, KEEP_ROWS), rows) {
+            self.words.give_back(row);
         }
         for _ in 0..self.dressed.len().min(LOOKED_AT) {
             use std::ops::Bound::{Excluded, Unbounded};
@@ -417,7 +602,6 @@ impl Materials {
                 self.dressed.remove(&source);
             }
         }
-        self.rows.unused((now, KEEP_ROWS), rows);
     }
 
     /// Make what the looks in this picture need: the new rows, and the groups of bindings with the `images` that are whole.
@@ -427,6 +611,7 @@ impl Materials {
         ctx: &crate::gpu::GpuContext,
         images: &Images,
         source: Option<&dyn FaceSource>,
+        customs: &Customs,
         looks: &BTreeSet<u32>,
     ) {
         // Row 0 is there from the start.
@@ -437,36 +622,92 @@ impl Materials {
             ctx.queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&Surface::PLAIN));
             self.to_write = self.rows.all.keys().copied().collect();
         }
-        for row in std::mem::take(&mut self.to_write) {
-            if let Some((bits, _)) = self.rows.all.get(&row) {
-                ctx.queue.write_buffer(&self.buffer, u64::from(row) * ROW, bytemuck::cast_slice(bits));
+        // One whose number of inputs isn't the shader's shows its plain values.
+        let known = |s: &pe_seams::Hash| Some(customs.get(s)?.shader.words as usize);
+        let shaders = looks.iter().filter_map(|n| self.shader_of.get(n));
+        for (shader, words) in come(&self.words.waiting, shaders, known) {
+            for row in self.words.waiting.remove(&shader).unwrap_or_default() {
+                self.words.waits_for.remove(&row);
+                let own = self.rows.all.get(&row).and_then(|(r, _)| r.words.as_ref());
+                if own.is_some_and(|(_, w)| w.len() == words) {
+                    self.words.runs.take(row, words as u32);
+                    self.to_write.push(row);
+                }
             }
         }
-        for &n in looks {
-            let Some(look) = self.look(n).copied() else { continue };
-            let on = shows(&look, source);
-            let stays = self.since.get(&n).is_some_and(|s| s.elapsed() < STAYS);
-            let image = |k: usize| {
-                let file = look.maps[k].as_ref().filter(|_| on)?;
-                whole(images, file).or_else(|| whole(images, look.before[k].as_ref().filter(|_| stays)?))
-            };
-            let of = std::array::from_fn(|k| image(k).map_or(0, |t| t.stamp));
-            if self.bound.get(&n).is_some_and(|b| b.of == of && b.rows == self.buffers) {
+        if self.words.runs.lay_out() {
+            if self.words.runs.bytes() > self.words.buffer.size() {
+                self.words.buffer = words_buffer(&ctx.device, self.words.runs.bytes());
+                self.buffers += 1;
+            }
+            self.to_write.extend(self.words.runs.rows());
+        }
+        for row in std::mem::take(&mut self.to_write) {
+            let Some((Row { surface, words }, _)) = self.rows.all.get(&row) else { continue };
+            let mut surface = *surface;
+            if let (Some((_, words)), Some((first, own))) = (words, self.words.runs.of(row)) {
+                // custom.wgsl's `Surface`.
+                surface[0] = first;
+                if own && !words.is_empty() {
+                    ctx.queue.write_buffer(&self.words.buffer, u64::from(first) * 4, bytemuck::cast_slice(words));
+                }
+            }
+            ctx.queue.write_buffer(&self.buffer, u64::from(row) * ROW, bytemuck::bytes_of(&surface));
+        }
+        if self.blank.as_ref().is_none_or(|(of, _)| *of != self.buffers)
+            && looks.iter().any(|n| self.shader_of.contains_key(n))
+        {
+            self.blank = Some((self.buffers, self.bind_group(&ctx.device, [false; 2], &[None; MAPS])));
+        }
+        for n in looks {
+            let Some((look, _)) = self.looks.all.get(n) else { continue };
+            let on = shows(look, source);
+            let custom = look.custom.as_ref().map(|c| c.known(customs).filter(|_| !hidden(look, source)));
+            if let Some(None) = custom {
+                // Its shader isn't here, or its maker is hidden: the plain values.
+                self.bound.remove(n);
                 continue;
             }
-            let views = std::array::from_fn(|k| image(k).map(|t| &t.view));
-            let group = self.bind_group(&ctx.device, &look, views);
-            self.bound.insert(n, Bound { group, of, rows: self.buffers });
+            let known = custom.flatten();
+            let stays = self.since.get(n).is_some_and(|s| s.elapsed() < STAYS);
+            let shown = |(file, before): (File, Option<&(BlobRef, Read)>)| {
+                let file = file.filter(|_| on)?;
+                whole(images, &file).or_else(|| whole(images, before?))
+            };
+            let textures = || {
+                let before = look.before.iter().map(|f| f.as_ref().filter(|_| stays)).chain(std::iter::repeat(None));
+                files(look, known).zip(before).map(shown)
+            };
+            let stamps = || textures().map(|t| t.map_or(0, |t| t.stamp));
+            // The same as in the last picture, mostly.
+            let bound = self.bound.get(n).filter(|b| b.buffers == self.buffers);
+            if bound.is_some_and(|b| b.of.iter().copied().eq(stamps())) {
+                continue;
+            }
+            let views: Vec<_> = textures().map(|t| t.map(|t| &t.view)).collect();
+            let group = match known {
+                Some(known) => self.custom_group(&ctx.device, known, &customs.samplers, &views),
+                None => self.bind_group(&ctx.device, [look.sharp, look.clamp], &views),
+            };
+            let of = stamps().collect();
+            self.bound.insert(*n, Bound { group, of, buffers: self.buffers });
         }
     }
 
     /// Say which images are drawn: those of each look, and how long the things that have it are on the screen, pixels.
-    pub fn want(&self, images: &mut Images, source: Option<&dyn FaceSource>, looks: &BTreeMap<u32, f64>) {
+    pub fn want(
+        &self,
+        images: &mut Images,
+        source: Option<&dyn FaceSource>,
+        customs: &Customs,
+        looks: &BTreeMap<u32, f64>,
+    ) {
         for (n, px) in looks {
             let Some(look) = self.look(*n).filter(|l| shows(l, source)) else { continue };
             let once = *px as f32 / self.repeats.get(n).copied().unwrap_or(1.0);
-            for (file, read) in look.maps.iter().flatten() {
-                images.want(&ImageKey::File(*file, *read), once);
+            let known = look.custom.as_ref().and_then(|c| c.known(customs));
+            for (file, read) in files(look, known).flatten() {
+                images.want(&ImageKey::File(file, read), once);
             }
         }
     }
@@ -474,8 +715,8 @@ impl Materials {
     fn bind_group(
         &self,
         device: &wgpu::Device,
-        look: &Look,
-        views: [Option<&wgpu::TextureView>; MAPS],
+        [sharp, clamp]: [bool; 2],
+        views: &[Option<&wgpu::TextureView>],
     ) -> wgpu::BindGroup {
         let views: [&wgpu::TextureView; MAPS] =
             std::array::from_fn(|k| views[k].unwrap_or(if k == NORMAL { &self.straight } else { &self.white }));
@@ -486,7 +727,7 @@ impl Materials {
                 .zip(1..)
                 .map(|(v, binding)| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) }),
         );
-        let sampler = &self.samplers[usize::from(look.sharp)][usize::from(look.clamp)];
+        let sampler = &self.samplers[usize::from(sharp)][usize::from(clamp)];
         entries
             .push(wgpu::BindGroupEntry { binding: MAPS as u32 + 1, resource: wgpu::BindingResource::Sampler(sampler) });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -496,15 +737,68 @@ impl Materials {
         })
     }
 
+    /// The bindings of a player's shader, in pe-shader's order (custom.rs).
+    fn custom_group(
+        &self,
+        device: &wgpu::Device,
+        known: &Known,
+        samplers: &[wgpu::Sampler; 4],
+        views: &[Option<&wgpu::TextureView>],
+    ) -> wgpu::BindGroup {
+        let missing = |read: &Read| if *read == Read::Normal { &self.straight } else { &self.white };
+        let views = views.iter().zip(&known.shader.images).map(|(v, read)| v.unwrap_or_else(|| missing(read)));
+        let all: Vec<wgpu::BindGroupEntry<'_>> =
+            [self.buffer.as_entire_binding(), self.words.buffer.as_entire_binding()]
+                .into_iter()
+                .chain(views.map(wgpu::BindingResource::TextureView))
+                .chain(samplers.iter().map(wgpu::BindingResource::Sampler))
+                .zip(0..)
+                .map(|(resource, binding)| wgpu::BindGroupEntry { binding, resource })
+                .collect();
+        let label = Some("player's shader");
+        device.create_bind_group(&wgpu::BindGroupDescriptor { label, layout: &known.bgl, entries: &all })
+    }
+
     /// What `look` is drawn with, once [`Materials::prepare`] had it.
     pub fn bind(&self, look: u32) -> Option<&wgpu::BindGroup> {
         Some(&self.bound.get(&look)?.group)
     }
+
+    /// The player's shader of look `n` and who made the material, unless they are hidden: then it isn't even asked for.
+    pub fn shader(&self, n: u32, source: Option<&dyn FaceSource>) -> Option<(&pe_seams::Hash, Option<MemberKey>)> {
+        let look = self.look(n).filter(|l| !hidden(l, source))?;
+        Some((&look.custom.as_ref()?.shader, look.by))
+    }
+
+    /// What a look with a player's shader is drawn with where its shader isn't: its plain values.
+    pub fn blank(&self) -> Option<&wgpu::BindGroup> {
+        self.blank.as_ref().map(|(_, group)| group)
+    }
 }
 
-/// Whether a look's images are drawn: not for a player who hides its maker.
+impl CustomLook {
+    /// Its shader, if it is here and has the inputs this look gives it.
+    pub fn known<'a>(&self, customs: &'a Customs) -> Option<&'a Known> {
+        let fits = |k: &&Known| (k.shader.words as usize, k.shader.images.len()) == (self.words, self.images.len());
+        customs.get(&self.shader).filter(fits)
+    }
+}
+
+/// The images of a look, in the order of its bindings. `known`: its shader, if it has one.
+fn files<'a>(look: &'a Look, known: Option<&'a Known>) -> impl Iterator<Item = File> + 'a {
+    let maps = look.maps.iter().filter(move |_| look.custom.is_none()).copied();
+    let own = look.custom.iter().zip(known).flat_map(|(c, k)| c.images.iter().zip(&k.shader.images));
+    maps.chain(own.map(|(file, read)| Some(((*file)?, *read))))
+}
+
+/// Whether the player hides who made a look: nothing of theirs is drawn but the values.
+fn hidden(look: &Look, source: Option<&dyn FaceSource>) -> bool {
+    source.is_some_and(|s| look.by.is_some_and(|by| s.hides(&by)))
+}
+
+/// Whether a look's images are drawn.
 fn shows(look: &Look, source: Option<&dyn FaceSource>) -> bool {
-    source.is_some_and(|s| !look.by.is_some_and(|by| s.hides(&by)))
+    source.is_some() && !hidden(look, source)
 }
 
 #[cfg(test)]
@@ -544,24 +838,40 @@ mod tests {
         let start = Instant::now();
         let at = |s: u64| start + Duration::from_secs(s);
         let here = |all: &'static [u8]| move |f: &(BlobRef, Read)| all.contains(&f.0.0.0[0]);
-        let mut d = Dressed { maps: maps(1, 9), before: [None; MAPS], since: start, look: 0 };
-        d.change(maps(2, 9), at(5), here(&[1, 9]));
+        let mut d = Dressed { shader: None, maps: maps(1, 9).into(), before: vec![None; MAPS], since: start, look: 0 };
+        d.change(&maps(2, 9), at(5), here(&[1, 9]));
         assert_eq!((d.before[0], d.before[5], d.since), (file(1), None, at(5)));
-        d.change(maps(3, 9), at(6), here(&[1, 9]));
+        d.change(&maps(3, 9), at(6), here(&[1, 9]));
         assert_eq!((d.before[0], d.since), (file(1), at(5)), "what is seen is still the first");
-        d.change(maps(3, 9), at(7), here(&[1, 3, 9]));
+        d.change(&maps(3, 9), at(7), here(&[1, 3, 9]));
         assert_eq!(d.before, [None; MAPS], "it is here");
-        d.change(maps(4, 9), at(8), here(&[3, 9]));
+        d.change(&maps(4, 9), at(8), here(&[3, 9]));
         assert_eq!((d.before[0], d.since), (file(3), at(8)));
-        d.change([None, None, None, None, None, file(9)], at(9), here(&[3, 9]));
+        d.change(&[None, None, None, None, None, file(9)], at(9), here(&[3, 9]));
         assert_eq!(d.before[0], None, "taken away, nothing stands in for it");
-        d.change(maps(9, 9), at(9), here(&[3, 9]));
+        d.change(&maps(9, 9), at(9), here(&[3, 9]));
         assert_eq!(d.before[0], None, "nor for one that is here at once");
         // The last map's next image never comes. Long after that the first one's has its two seconds even so.
-        d.change(maps(9, 5), at(10), here(&[3, 9]));
+        d.change(&maps(9, 5), at(10), here(&[3, 9]));
         assert_eq!((d.before[5], d.since), (file(9), at(10)));
-        d.change(maps(4, 5), at(20), here(&[3, 9]));
+        d.change(&maps(4, 5), at(20), here(&[3, 9]));
         assert_eq!((d.before[0], d.before[5], d.since), (file(9), None, at(20)));
+    }
+
+    /// Thousands of resting things wait for shaders that nobody has looked at: a picture asks after those it has.
+    #[test]
+    fn a_picture_asks_after_its_own_shaders_only() {
+        let id = |k: u16| pe_seams::Hash(std::array::from_fn(|i| if i < 2 { k.to_le_bytes()[i] } else { 0 }));
+        let waiting: HashMap<_, _> = (0..4_000).map(|k| (id(k), BTreeSet::from([u32::from(k)]))).collect();
+        let asked = std::cell::Cell::new(0);
+        let known = |s: &pe_seams::Hash| {
+            asked.set(asked.get() + 1);
+            (*s != id(7)).then_some(5)
+        };
+        // Two that wait, one of which isn't here yet, and one that nothing waits for.
+        let picture = [id(3), id(7), id(9_000)];
+        assert_eq!(come(&waiting, picture.iter(), known), [(id(3), 5)]);
+        assert_eq!(asked.get(), 2);
     }
 
     /// A number out of range or not a number at all is drawn as something: anyone writes these.

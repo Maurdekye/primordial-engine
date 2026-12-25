@@ -1,0 +1,56 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9c8f30269fdd092f4d0128914f8475a5100f6092",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "sim::tests::how_far_things_are_there_changes_while_two_are_in",
+    "sim::tests::only_what_is_stored_goes_when_a_domain_is_set_to_near",
+    "sim::tests::what_went_comes_from_the_file_when_a_domain_is_set_to_everything",
+    "sim::tests::whoever_jumps_just_after_a_domain_is_set_to_near_finds_the_place_as_it_is"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9c8f30269fdd092f4d0128914f8475a5100f6092",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "presence"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9c8f30269fdd092f4d0128914f8475a5100f6092",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica"
+   ],
+   "patch": null
+  }
+ ]
+}
