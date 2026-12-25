@@ -1,0 +1,115 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "96f431aa8ec99cb636d63dad5385a597bd69002d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_joins_and_never",
+    "whoever_joins_as_somebody",
+    "whoever_joins_while_a_return",
+    "whoever_lost_something",
+    "two_who_each_lack",
+    "a_slow_player_",
+    "whoever_loses_everybody_right_after_joining",
+    "who_comes_back_after_somebody_else_joined",
+    "two_go_on_while_a_third",
+    "leap::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "96f431aa8ec99cb636d63dad5385a597bd69002d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "alone",
+    "statements",
+    "holding"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6ea7faf5821b737cad0347ca3aac4317e4b59ce8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_joins_and_never_settles_anything_holds_nobody_up_for_long"
+   ],
+   "fails": [
+    "whoever_joins_and_never_settles_anything_holds_nobody_up_for_long"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "32d09d489c60a0e68bf4f6c42c98494dd08821e5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_joins_as_somebody_else_holds_settling_up_stays"
+   ],
+   "fails": [
+    "whoever_joins_as_somebody_else_holds_settling_up_stays"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "45265d4fdf6042cb22be8e7376c606227baff416",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_still_loads_holds_nobody_up"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
