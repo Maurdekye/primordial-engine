@@ -1,0 +1,256 @@
+diff --git a/crates/pe-app/src/gave.rs b/crates/pe-app/src/gave.rs
+index cadf798c0a747762cbb7375c71996aa53f19272a..38783246a5d15411880d12520263a20668e6d9bd 100644
+--- a/crates/pe-app/src/gave.rs
++++ b/crates/pe-app/src/gave.rs
+@@ -48,11 +48,26 @@ pub struct Gave {
+     complete: Frame,
+     /// From where on something changed that lies before that.
+     late: Option<Frame>,
+-    /// Who is still to hear of what, each cube until when, and when it is said again.
+-    tells: BTreeMap<MemberKey, BTreeMap<CellKey, HostTime>>,
++    /// Who is still to hear of what, and when all of it is said again.
++    tells: BTreeMap<MemberKey, BTreeMap<CellKey, Tell>>,
+     next: Option<HostTime>,
+ }
+ 
++/// A cube that somebody is still to hear of.
++#[derive(Clone, Copy, Debug)]
++struct Tell {
++    until: HostTime,
++    /// It was said since it changed, and they haven't asked for it yet: whatever else changes in it until then, they get with that.
++    said: bool,
++}
++
++impl Tell {
++    /// `cell` is another now.
++    fn put(tells: &mut BTreeMap<CellKey, Tell>, cell: CellKey, now: HostTime) {
++        tells.entry(cell).or_insert(Tell { until: now, said: false }).until = until(now);
++    }
++}
++
+ /// Whether one of the two is the other or lies in it, and then the smaller one.
+ fn both(a: &Lack, b: &Lack) -> Option<CellKey> {
+     if a.cell == b.cell || a.within && lies_in(&b.cell, &a.cell) {
+@@ -98,8 +113,7 @@ impl Gave {
+     pub fn replaced(&mut self, by: &MemberKey, cubes: &[Lack], now: HostTime) {
+         for g in self.given.iter().filter(|g| g.to != *by) {
+             for c in g.cubes.iter().flat_map(|c| cubes.iter().filter_map(move |r| both(c, r))) {
+-                self.tells.entry(g.to).or_default().insert(c, until(now));
+-                self.next = None;
++                Tell::put(self.tells.entry(g.to).or_default(), c, now);
+             }
+         }
+     }
+@@ -127,20 +141,32 @@ impl Gave {
+                 // Whoever was present in one gets the action itself. Of a large one they may have been in some cells only.
+                 let there = |c: &&Lack| !c.within && all.holding(&c.cell).any(|h| h.who == g.to && h.since <= from);
+                 for c in g.cubes.iter().filter(|c| !there(c)) {
+-                    self.tells.entry(g.to).or_default().insert(c.cell, until(now));
+-                    self.next = None;
++                    Tell::put(self.tells.entry(g.to).or_default(), c.cell, now);
+                 }
+             }
+         }
+         for tells in self.tells.values_mut() {
+-            tells.retain(|_, until| now < *until);
++            tells.retain(|_, t| now < t.until);
+         }
+         self.tells.retain(|_, tells| !tells.is_empty());
+-        if self.tells.is_empty() || self.next.is_some_and(|n| now < n) {
+-            return Vec::new();
++        // What is new goes out at once, by itself. With all the rest each time, whoever hears it looked for hundreds of places anew several times a second while a friend
++        // came in (case 32; @chunks-reviewer).
++        let all = self.next.is_none_or(|n| now >= n) || self.tells.values().flat_map(|t| t.values()).any(|t| !t.said);
++        if all && !self.tells.is_empty() {
++            self.next = Some(now.plus(AGAIN));
++        }
++        let mut out = Vec::new();
++        for (m, cubes) in &mut self.tells {
++            let say = |(c, t): (&CellKey, &mut Tell)| {
++                let was = std::mem::replace(&mut t.said, true);
++                (all || !was).then_some(*c)
++            };
++            let cubes: Vec<CellKey> = cubes.iter_mut().filter_map(say).collect();
++            if !cubes.is_empty() {
++                out.push((*m, cubes));
++            }
+         }
+-        self.next = Some(now.plus(AGAIN));
+-        self.tells.iter().map(|(m, cubes)| (*m, cubes.keys().copied().collect())).collect()
++        out
+     }
+ }
+ 
+@@ -335,6 +361,33 @@ mod tests {
+         assert_eq!([28, 30, 79, 80].map(|t| due(&mut g, t)), [1, 1, 1, 0]);
+     }
+ 
++    /// Places change one after the other while the first ones aren't asked for yet: each is said at once when it is new, and all of them every two seconds. One that changes
++    /// after it was asked for is new again. Red with everything said again for each new one.
++    #[test]
++    fn what_is_new_is_said_by_itself() {
++        let mut g = Gave::default();
++        g.add(C, Frame(1_100), vec![one(5), one(6), one(7)]);
++        let ms = |t: i64| HostTime(t * 1_000_000);
++        let due = |g: &mut Gave, t| {
++            let out = g.due(&Presences::default(), (ms(t), Frame(1_300)), HZ);
++            out.into_iter().flat_map(|(_, c)| c).map(|c| c.c[0]).collect::<Vec<_>>()
++        };
++        g.replaced(&A, &[one(5), one(6)], ms(20_000));
++        assert_eq!(due(&mut g, 20_000), [5, 6]);
++        g.replaced(&A, &[one(5), one(7)], ms(20_500));
++        assert_eq!(due(&mut g, 20_500), [7]);
++        assert!(due(&mut g, 21_900).is_empty());
++        assert_eq!(due(&mut g, 22_000), [5, 6, 7]);
++        g.asked(&C, &[ask(one(5))]);
++        g.replaced(&A, &[one(5), one(6)], ms(22_500));
++        assert_eq!(due(&mut g, 22_500), [5]);
++        assert_eq!(due(&mut g, 24_000), [5, 6, 7]);
++        // The end of each counts from its last change.
++        let end = |t: i64| t + 1_000 * CAME_FOR as i64;
++        assert_eq!(due(&mut g, end(20_500)), [5, 6]);
++        assert!(due(&mut g, end(22_500)).is_empty());
++    }
++
+     /// B gave C what it had from A. When B's is replaced after A's word, C hears it from B, of the smaller one of what C got and what was
+     /// wrong, and A, from whom it comes now, doesn't. Red with nothing passed on.
+     #[test]
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 7236004c7e656c7ea3e6a7b46ea470e5acda99e7..e5823a90ba67903e6c7d7bf357351392b4742a98 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -279,30 +279,6 @@ pub(crate) fn lies_in(cell: &CellKey, cube: &CellKey) -> bool {
+     up >= 0 && (0..3).all(|a| cell.c[a] >> up.min(127) == cube.c[a])
+ }
+ 
+-/// Those of `cells` that are among `cubes` or, where one stands for all in it, lie in it, in their order. The cubes are gone through once and not again for each
+-/// cell: whoever has played with somebody for minutes got tens of thousands from them, and for each of the hundreds of cells they named as others by now that took up
+-/// to 0.3 s in one tick, for as long as a friend was coming in (case 32).
+-pub(crate) fn those_in(cells: &[CellKey], cubes: impl Iterator<Item = Lack>) -> Vec<CellKey> {
+-    if cells.is_empty() {
+-        return Vec::new();
+-    }
+-    let mut among: QuickMap<CellKey, bool> = cells.iter().map(|c| (*c, false)).collect();
+-    // Those with all in them, each once, and the levels there are of them.
+-    let (mut whole, mut levels): (QuickMap<CellKey, ()>, _) = (QuickMap::default(), BTreeSet::new());
+-    for c in cubes {
+-        if let Some(is) = among.get_mut(&c.cell) {
+-            *is = true;
+-        }
+-        if c.within && whole.insert(c.cell, ()).is_none() {
+-            levels.insert(c.cell.level);
+-        }
+-    }
+-    // The cube of a level in which a cell lies, as [`lies_in`] has it.
+-    let around = |c: &CellKey, level: i32| CellKey { level, c: c.c.map(|x| x >> (level - c.level).min(127)) };
+-    let is_in = |c: &&CellKey| among[*c] || levels.range(c.level..).any(|l| whole.contains_key(&around(*c, *l)));
+-    cells.iter().filter(is_in).copied().collect()
+-}
+-
+ /// Whether one of the last who had this cell besides `me` is here, in one world with this side. Not those of `over`, whose part has
+ /// ended.
+ fn is_had(s: &Step<'_>, over: &BTreeSet<MemberKey>, trail: &Trail, cell: &CellKey, present: Frame) -> bool {
+@@ -3303,10 +3279,12 @@ impl Walking {
+     /// `from` says that these are others now than those they gave ([`crate::gave`]): they are asked for again, by their hashes. Only what
+     /// came from them counts.
+     fn hear_changed(&mut self, from: &MemberKey, cells: Vec<CellKey>) {
++        let theirs: Vec<Lack> =
++            self.came_at.iter().filter(|(_, giver, _)| giver == from).flat_map(|(.., cubes)| cubes).copied().collect();
++        let gave = |c: &CellKey| theirs.iter().any(|t| t.cell == *c || t.within && lies_in(c, &t.cell));
+         // The largest cells everybody works out for themselves: there a comparison says what differs.
+-        let small: Vec<CellKey> = cells.into_iter().filter(|c| c.level < pe_world::walk::ALL_FROM).collect();
+-        let theirs = self.came_at.iter().filter(|(_, giver, _)| giver == from).flat_map(|(.., cubes)| cubes);
+-        for c in those_in(&small, theirs.copied()) {
++        let small = |c: &CellKey| c.level < pe_world::walk::ALL_FROM;
++        for c in cells.into_iter().filter(small).filter(gave) {
+             self.counts.told += u64::from(!self.doubt.contains(&c));
+             self.prefer.insert(c, *from);
+             self.may_be_old([c]);
+@@ -4637,59 +4615,6 @@ mod tests {
+         assert_eq!((w.prefer.clone(), w.counts().told), ([(cell(1), A), (cell(9), A)].into(), 2));
+     }
+ 
+-    /// For any cells and cubes it is as if each cell had been held against each cube, on both sides of the origin and up to the cube of everything. Red with the cubes
+-    /// taken that stand for themselves alone, and without the larger ones.
+-    #[test]
+-    fn those_in_cubes_are_found_as_if_each_was_held_against_each() {
+-        let mut n = 0x9e37_79b9_7f4a_7c15u64;
+-        let mut dice = |of: u64| {
+-            n ^= n << 13;
+-            n ^= n >> 7;
+-            n ^= n << 17;
+-            n % of
+-        };
+-        let mut found = [0u64; 3];
+-        for _ in 0..2_000 {
+-            let mut one = || {
+-                let level = ORDINARY - 3 + dice(8) as i32;
+-                let far = 256i128 >> (level - ORDINARY + 3);
+-                CellKey { level, c: [0; 3].map(|_| dice(2 * far as u64) as i128 - far) }
+-            };
+-            let cells: Vec<CellKey> = (0..40).map(|_| one()).collect();
+-            let mut cubes: Vec<Lack> = (0..60).map(|i| Lack { cell: one(), within: i % 2 == 0 }).collect();
+-            cubes.extend((0..6).map(|i| Lack { cell: cells[i * 5], within: false }));
+-            if dice(20) == 0 {
+-                cubes.push(Lack { cell: EVERYTHING, within: true });
+-            }
+-            let same = |c: &CellKey| cubes.iter().any(|t| t.cell == *c);
+-            let is = |c: &CellKey| cubes.iter().any(|t| t.cell == *c || t.within && lies_in(c, &t.cell));
+-            let want: Vec<CellKey> = cells.iter().filter(|c| is(c)).copied().collect();
+-            assert_eq!(those_in(&cells, cubes.iter().copied()), want);
+-            for c in &cells {
+-                found[if same(c) { 2 } else { usize::from(is(c)) }] += 1;
+-            }
+-        }
+-        println!("{found:?}");
+-        assert!(found.iter().all(|n| *n > 1_000), "it tests nothing: {found:?}");
+-    }
+-
+-    /// 500 cells of which somebody says that they are others now, and 50,000 cubes that came from them. Prints how long it takes, and each against each before.
+-    #[test]
+-    #[ignore = "it measures"]
+-    fn what_it_costs_to_hear_what_changed() {
+-        let at = |i: i128, level| CellKey { level, c: [i % 40, i / 40 % 40, i / 1_600] };
+-        let cubes: Vec<Lack> = (0..50_000).map(|i| Lack { cell: at(i, ORDINARY - 2), within: i % 10 == 0 }).collect();
+-        let cells: Vec<CellKey> = (0..500).map(|i| at(1_000_000 + 7 * i, ORDINARY - 3)).collect();
+-        let begun = Instant::now();
+-        let new = those_in(&cells, cubes.iter().copied()).len();
+-        let took = begun.elapsed();
+-        let begun = Instant::now();
+-        let old =
+-            cells.iter().filter(|c| cubes.iter().any(|t| t.cell == **c || t.within && lies_in(c, &t.cell))).count();
+-        println!("500 cells, 50,000 cubes: {new} in {took:?}; each against each: {old} in {:?}", begun.elapsed());
+-        assert_eq!(new, old);
+-    }
+-
+     /// C was silent, and an action of theirs is here and not yet at A, who gives a cell as of a later frame and says "the same" when asked
+     /// again. That counts only once A has the action too. Red with A's word taken from before that.
+     #[test]
+diff --git a/crates/pe-app/src/walking/held.rs b/crates/pe-app/src/walking/held.rs
+index e894b3aec17cf8157b3ebd63c91695d2b7340d20..2b6b2a06276ec6409b750d97dc6ebc8c9072012a 100644
+--- a/crates/pe-app/src/walking/held.rs
++++ b/crates/pe-app/src/walking/held.rs
+@@ -15,10 +15,9 @@ use std::time::Duration;
+ use bytes::Bytes;
+ use pe_diverge::CellsProof;
+ use pe_seams::presence::walking::{CellAsk, Says, Zone};
+-use pe_seams::statement::Lack;
+ use pe_seams::{CellKey, Frame, HostTime, LineId, MemberKey};
+ 
+-use super::{lies_in, those_in};
++use super::lies_in;
+ 
+ /// The longest that questions and answers wait before they go all the same.
+ pub(super) const HELD_FOR: Duration = Duration::from_secs(5);
+@@ -126,9 +125,8 @@ impl Held {
+     /// `from` says that these are others by now. What of it waits here goes in all the same, since it may be one of hundreds in the same answer, and is asked for anew after that.
+     pub fn changed(&mut self, from: &MemberKey, cells: &[CellKey]) {
+         for a in self.answers.iter_mut().filter(|a| a.from == *from) {
+-            // As [`Answer::has`] has it for one cell.
+-            let has = a.cells.iter().filter(|(_, says)| matches!(says, Says::Here(_) | Says::Same));
+-            let has = those_in(cells, has.map(|(c, _)| Lack { cell: c.cell, within: c.within }));
++            let has: Vec<CellKey> =
++                cells.iter().filter(|&&cell| a.has(&CellAsk { cell, within: false, have: None })).copied().collect();
+             a.changed.extend(has);
+         }
+     }
