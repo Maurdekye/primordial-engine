@@ -1,0 +1,112 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7abc98f4759e0bd072156732e19f2e42db765e09",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_both_did"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "38f028fb2ad4f4b236c2e68bd47fe7ab76ace6ea",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "what_both_did_right_after_they_lost",
+    "what_both_did_counts_if_the_first_one",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "101c190a809ef989d019cca9e2ad015756ec0a49",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_walk_over_places_that_nobody_has",
+    "what_is_thrown_to_where_nobody_has_been_settles",
+    "whoever_comes_to_a_place_whose_player_left",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a8eeb6fb51d42e2f89763a9091c7dff0e0355dde",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--",
+    "--ignored",
+    "--exact",
+    "the_first_cases_with_a_range",
+    "--nocapture"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7abc98f4759e0bd072156732e19f2e42db765e09",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "whoever_fetched_a_place_hears_what_a_silent_player_did_there_before",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  }
+ ]
+}

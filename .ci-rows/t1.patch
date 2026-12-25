@@ -1,0 +1,209 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 505157c48a02451ff9a65eb96a97a088f054b1e1..04bf160f35fee6c89e26cb01e285b0024975fbd4 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -22182,6 +22182,63 @@ pub(crate) mod tests {
+         both_push_past_the_border(None, 3, [0, 2]);
+     }
+ 
++    /// TRACE: in which places that both have the two differ, and by what; and what each lacks.
++    fn trace_differ(f: u64, sims: &[Sim]) {
++        use pe_seams::statement::Lack;
++        let [a, b] = [&sims[0], &sims[1]];
++        let [ka, kb] = [a, b].map(|s| s.local_member().expect("a player"));
++        let held = [a, b].map(|s| s.replica.parts_held().into_iter().map(|(f, _)| f).collect::<BTreeSet<_>>());
++        let Some(at) = held[0].intersection(&held[1]).max().copied() else {
++            return println!("DIFFER at {f}: no frame that both hold: {held:?}");
++        };
++        let [pa, pb] = [a, b].map(|s| s.replica.part_at(at).expect("held").1);
++        let cells = |p: &Arc<dyn pe_seams::statement::Part>| -> BTreeMap<_, _> {
++            p.cells(&ka, &kb, &[]).into_iter().map(|c| (c.cell, c.hash)).collect()
++        };
++        let (ca, cb) = (cells(&pa), cells(&pb));
++        let [wa, wb] = [a, b].map(|s| crate::api::snapshot_of(&*s.replica).expect("a world"));
++        let all: BTreeSet<_> = ca.keys().chain(cb.keys()).copied().collect();
++        let unlike: Vec<_> = all.into_iter().filter(|c| ca.get(c) != cb.get(c)).collect();
++        println!(
++            "DIFFER at {f} of the state {at:?}, now {:?} and {:?}: {} of {} and {} cells",
++            a.replica.frame(),
++            b.replica.frame(),
++            unlike.len(),
++            ca.len(),
++            cb.len()
++        );
++        for c in unlike.iter().take(40) {
++            let one = [(*c, false)];
++            let (ta, tb) = (wa.things_in(&one), wb.things_in(&one));
++            let known = [&wa, &wb].map(|w| w.here().known(c));
++            println!("DIFFER   {c:?}: {:?} and {:?}, {known:?}; things {ta:?} and {tb:?}", ca.get(c), cb.get(c));
++            println!("DIFFER     gone {:?} and {:?}", wa.trace_gone(&one), wb.trace_gone(&one));
++            for x in ta.union(&tb) {
++                let (ha, hb) = (pa.thing(*x), pb.thing(*x));
++                if ha == hb {
++                    continue;
++                }
++                println!("DIFFER     {x:?}: {ha:?} and {hb:?}");
++                let (ra, rb) = (wa.trace_thing(*x), wb.trace_thing(*x));
++                let keys: BTreeSet<_> = ra.keys().chain(rb.keys()).collect();
++                for k in keys.into_iter().filter(|k| ra.get(*k) != rb.get(*k)) {
++                    println!("DIFFER       {k}: {:02x?} and {:02x?}", ra.get(k), rb.get(k));
++                }
++            }
++        }
++        for (i, (p, k, w, s)) in [(&pa, &ka, &wa, a), (&pb, &kb, &wb, b)].into_iter().enumerate() {
++            let lacks = p.lacks(k);
++            println!("DIFFER   {i} lacks {}, open {:?}", lacks.len(), p.open());
++            for Lack { cell, within } in lacks.iter().take(24) {
++                println!(
++                    "DIFFER     {i} lacks {cell:?} {within}: {:?}, {}",
++                    w.here().known(cell),
++                    s.walking.trace_cell(cell)
++                );
++            }
++        }
++    }
++
+     /// Two who stand 32 m apart don't hear each other for 40 s, and `pushed` seconds after that began each pushes the crate at the border.
+     /// `late`: who does nothing about it for the first 15 s after that. `longer`: for how many seconds more each still hears the other one.
+     #[track_caller]
+@@ -22232,6 +22289,9 @@ pub(crate) mod tests {
+                 println!("{case}: parted at {parted:?}");
+                 assert!(longer[0] == longer[1] || parted[0] != parted[1], "{case}: it tests nothing: {parted:?}");
+             }
++            if f > back && f < back + 20 * hz && f % 60 == 30 || f + 1 == end {
++                trace_differ(f, &sims);
++            }
+             if f > back && there.is_none() && along(&sims[0]).is_some_and(|z| z > 64.1) {
+                 there = Some((f - back) as f64 / hz as f64);
+             }
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 68e75fd3c128f137c8bb115da00edef1e8b86bca..ecb51e24b71a46bc26209071f425fcc28c64897b 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -874,6 +874,28 @@ impl Walking {
+         self.handed.waits = true;
+     }
+ 
++    /// TRACE: all that is known of `c` here.
++    #[cfg(test)]
++    pub(crate) fn trace_cell(&self, c: &CellKey) -> String {
++        format!(
++            "doubt {} alone {} apart {} mine {} later {} again {} begun {} newer {} old here {} old copy {} not yet one {:?} unlike {} prefer {:?} handed {}",
++            self.doubt.contains(c),
++            self.alone_in_doubt.contains(c),
++            self.apart.contains_key(c),
++            self.mine.contains_key(c),
++            self.later.contains(c),
++            self.again.contains_key(c),
++            self.begun.contains_key(c),
++            self.newer.contains_key(c),
++            self.old_here.contains_key(c),
++            self.old_copies.contains_key(c),
++            self.not_yet_one.get(c),
++            self.unlike.contains_key(c),
++            self.prefer.get(c).map(|m| m.0[0]),
++            self.handed.wanted().any(|w| w == c),
++        )
++    }
++
+     /// Nothing goes from memory, though the file or somebody who stores has it.
+     pub fn with_everything_kept(mut self) -> Walking {
+         self.keeps_all = true;
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 90916aa9daac37084ea23d88b14266d514e4d615..b19e8521f7a2a30d5b52059556c896d6a4b6421b 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -383,7 +383,19 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+     }
+ 
+     fn lacks(&self, sees: &dyn Sees, most: usize) -> Vec<CellAsk> {
+-        let sees = &Waking { sees, wakes: &|c| self.wakes_itself(c) };
++        let traced = |c: &CellKey| {
++            let wakes = self.wakes_itself(c);
++            if wakes && self.frame.0 > 3_400 && self.frame.0 < 4_200 && self.frame.0 % 60 < 15 {
++                let known = self.world.part_world().and_then(|w| w.here().known(c));
++                println!(
++                    "WAKES {:?} at {:?}: {c:?} wakes itself, {known:?}",
++                    self.telling.me.map(|m| m.0[0]),
++                    self.frame
++                );
++            }
++            wakes
++        };
++        let sees = &Waking { sees, wakes: &traced };
+         self.world.part_world().map_or_else(Vec::new, |w| w.lacks(sees, most))
+     }
+ 
+diff --git a/crates/pe-seams/src/statement.rs b/crates/pe-seams/src/statement.rs
+index 5e36774e02b1aa83cf83765150348189b13220f6..9679dde2506365bd31fcd128051381e8ec2dc2b3 100644
+--- a/crates/pe-seams/src/statement.rs
++++ b/crates/pe-seams/src/statement.rs
+@@ -494,6 +494,27 @@ pub fn state(
+             }
+         }
+         let cells = part.cells(me, &member, &left);
++        if frame.0 >= 3_240 && frame.0 <= 3_960 && frame.0 % 120 == 0 {
++            let short = |h: &Hash| u32::from_be_bytes([h.0[0], h.0[1], h.0[2], h.0[3]]);
++            println!(
++                "BOTH {:02x} with {:02x} at {}: {} cells, things {:?}, left {left:?}, guessed {guessed:?}",
++                me.0[0],
++                member.0[0],
++                frame.0,
++                cells.len(),
++                things.iter().map(|(x, h)| (*x, short(h))).collect::<Vec<_>>()
++            );
++            for c in &cells {
++                println!(
++                    "BOTH {:02x} at {} cell {} {:?} {:08x}",
++                    me.0[0],
++                    frame.0,
++                    c.cell.level,
++                    c.cell.c,
++                    short(&c.hash)
++                );
++            }
++        }
+         let both = shared(&cells, &things, &left, &guessed);
+         let [told, got, acts] = [passed.told(&member, frame), passed.got(&member, frame), passed.acts(&member, frame)];
+         let since = passed.since(&member, frame);
+diff --git a/crates/pe-world/src/read.rs b/crates/pe-world/src/read.rs
+index 1603609a74268a6662b8c925bf658942245af914..4c30644602879085e38bee1a7a5e85554e23438b 100644
+--- a/crates/pe-world/src/read.rs
++++ b/crates/pe-world/src/read.rs
+@@ -86,6 +86,36 @@ impl WorldSnapshot {
+         self.world.known_cells(true).into_iter().map(|(c, k)| (c, k.within))
+     }
+ 
++    /// TRACE: all that goes into the hash of the thing `x`, by name.
++    pub fn trace_thing(&self, x: ObjectId) -> std::collections::BTreeMap<String, Vec<u8>> {
++        let mut out = std::collections::BTreeMap::new();
++        let mut all = self.world.with_all_below([x]);
++        all.insert(x);
++        for y in all {
++            for d in self.store.registry().iter() {
++                if let Some(b) = self.store.get_raw(d.id(), y) {
++                    out.insert(format!("{y:?} component {:?}", d.name()), b.to_vec());
++                }
++            }
++            for t in crate::tree::object_tables() {
++                for (k, v) in self.world.rows_naming(t, y) {
++                    out.insert(format!("{y:?} table {t} key {k:02x?}"), v);
++                }
++            }
++            for t in crate::tree::cells::WITH_OBJECT.into_iter().rev().take(2) {
++                if let Some(h) = pe_seams::Trie::get(self.world.bodies.of(t), y) {
++                    out.insert(format!("{y:?} body {t}"), h.0.to_vec());
++                }
++            }
++        }
++        out
++    }
++
++    /// TRACE: the marks of what is gone in these cells.
++    pub fn trace_gone(&self, cells: &[(pe_core::coords::CellKey, bool)]) -> std::collections::BTreeSet<ObjectId> {
++        self.world.gone_in(cells)
++    }
++
+     /// The things that lie in these cells, and with `true` in all smaller ones in them ([`World::things_in`]).
+     pub fn things_in(&self, cells: &[(pe_core::coords::CellKey, bool)]) -> std::collections::BTreeSet<ObjectId> {
+         self.world.things_in(cells)
