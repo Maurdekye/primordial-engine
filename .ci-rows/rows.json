@@ -1,0 +1,66 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "19a68555b5e4769c58a48f1cbac5eef5ed62742c",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_came_of_the_last_actions_of_one_far_away_who_crashed"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "196fa714c01a24d8b7e3a3ee3eb9403691deb17d",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_is_on_their_way_is_told_so_until_they_are_there",
+    "a_slow_player_in_a_domain_of_cells_goes_on_where_the_others_are",
+    "whoever_never_gets_to_the_others_world_comes_in_anew"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1727ef1bf84daa1aae75e1222596bd7fb198a1d4",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_is_on_their_way_is_told_so_until_they_are_there"
+   ],
+   "fails": [
+    "whoever_is_on_their_way_is_told_so_until_they_are_there"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
