@@ -1,0 +1,43 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b10252ebff652f700c6876bc611a71f0ef2bcb38",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whoever_was_left_alone",
+    "a_line_that_is_gone_for_seconds",
+    "only_one_of_three_not_hearing"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b10252ebff652f700c6876bc611a71f0ef2bcb38",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whoever_is_left_alone_by_a_dropped_line",
+    "two_who_are_left_by_a_dropped_line"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
