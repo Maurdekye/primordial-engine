@@ -1,0 +1,940 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index ca6f03b9ced3c7be37f7fb7efc0ceb27f595893a..1597f0fba562498871b149e9e7ab7cc820ec6811 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -43,7 +43,6 @@ pub(crate) mod log_keep;
+ pub(crate) mod numbers;
+ /// An author's announcements before the newest one, while an entry that only the newest names is missing.
+ mod promises;
+-mod pruned;
+ mod stating;
+ mod telling;
+ use log_keep::{Moved, PastHead};
+@@ -923,8 +922,6 @@ pub struct Node {
+     /// (M2 F6 E, `EntrySource::voided_on`) Per chain, the seqs this node declared void and never serves (back-stamped),
+     /// so the replica counts them as filled places in the chain, not holes. Few: one per bad entry.
+     void_seqs: BTreeMap<pe_seams::ChainId, BTreeSet<u64>>,
+-    /// (Regions, step 4) What was read back from disk to see where a chain stood at some frame ([`pruned`]).
+-    stretches: pruned::Read,
+     /// (The full review's recovery finding 1; `EntrySource::held_on`) Per chain, the seqs of the entries on its linked
+     /// path the member filter holds as last judged (an author not a member at the entry's place), so the replica counts
+     /// them as filled places, not holes, under the chain's later served entries (a readmitted member's). Set and
+@@ -2134,7 +2131,6 @@ impl Node {
+             quiet_present: false,
+             relinking: None,
+             void_seqs: BTreeMap::new(),
+-            stretches: Default::default(),
+             held_seqs: std::cell::RefCell::default(),
+             held_back: std::cell::Cell::default(),
+             ingest_queue: std::collections::VecDeque::new(),
+@@ -5621,7 +5617,6 @@ impl Node {
+                 self.kept_places.entry(key).or_default().insert(e.entry.seq, id);
+                 continue;
+             }
+-            self.is_pruned_at(&key, e.entry.seq);
+             if !self.log.prune(&key, &id) {
+                 continue;
+             }
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index 228e619f7c16d72d419fa5e832fb8fc08b1d5903..eb4d0b73a46ffec2317bf06cab46794e72fb37f7 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -28,7 +28,6 @@ use pe_seams::agree::ChainHead;
+ use pe_seams::holding::{HeldBack, HeldRun, Holds, HoldsBack, TAKE_OVER_S};
+ use pe_seams::{ChainId, EntryRef, Frame, MemberKey, SignedEntry};
+ 
+-use super::pruned::Pruned;
+ use super::{AWAY_NS, ChainKey, Node, SeqRanges};
+ 
+ /// An entry with an effect: its place, itself, its stamp.
+@@ -41,8 +40,6 @@ pub(super) struct Holding {
+     holds: Option<Holds>,
+     /// Something was held back since that names it.
+     more: bool,
+-    /// As of which frame this world was last put together with that of others who had been apart. It begins there: there is no state from before.
+-    begins: Option<Frame>,
+ }
+ 
+ /// Somebody who fell silent, until their world fits this one again.
+@@ -69,8 +66,6 @@ struct Now {
+     again: Option<Frame>,
+     /// From where on their statements may fit: all of theirs is in.
+     joined: Option<Frame>,
+-    /// The frame as of which this world was last put together with theirs, from before they were apart or since ([`Holding::begins`]).
+-    as_of: Option<Frame>,
+ }
+ 
+ #[derive(Default)]
+@@ -113,11 +108,6 @@ impl Holding {
+         self.by.get(who).is_some_and(|a| a.now.is_some())
+     }
+ 
+-    /// The frame as of which this member's world was last put together with one that `who` had part in. `None` if they have been away since before that, or there was no such frame.
+-    pub(super) fn put_together_at(&self, who: &MemberKey) -> Option<Frame> {
+-        self.by.get(who).and_then(|a| a.now).map_or(self.begins, |n| n.as_of)
+-    }
+-
+     /// The frame of the first entry held back of the game in which `who` is a member now.
+     pub(super) fn first(&self, who: &MemberKey) -> Option<Frame> {
+         self.by.get(who)?.first_of_now()
+@@ -249,7 +239,7 @@ impl Node {
+                 },
+             );
+             if by.is_some() && !is_there {
+-                (n.again, n.joined, n.as_of) = (None, None, None);
++                (n.again, n.joined) = (None, None);
+             }
+             if n.again.is_none() && is_there {
+                 // What came of theirs a moment before is held back already, though it is stamped for now. A stamp far ahead
+@@ -321,10 +311,9 @@ impl Node {
+     /// `m` is silent from now on. What is in effect of theirs stays so, whatever it links with later.
+     fn part(&mut self, m: MemberKey, present: Frame) {
+         let keys: BTreeSet<ChainKey> = self.log.keys().into_iter().chain(self.pred_head.keys().copied()).collect();
+-        let as_of = self.holding.put_together_at(&m);
+         let mut a = self.holding.by.remove(&m).unwrap_or_default();
+         let opened = self.fold.opening(&m).map(|o| o.at.0);
+-        a.now = Some(Now { since: present, opened, again: None, joined: None, as_of });
++        a.now = Some(Now { since: present, opened, again: None, joined: None });
+         for key in keys.into_iter().filter(|k| k.author == m) {
+             // One of an earlier time apart has been kept up since.
+             let c = a.chains.entry(key.chain).or_insert_with(|| {
+@@ -348,21 +337,14 @@ impl Node {
+     }
+ 
+     /// The last entry of `key` on its path that is stamped below `before` and has an effect: not void, and not one that `held` names.
+-    /// On disk too, if it has left memory ([`super::pruned`]); if it isn't there either, the last one that memory has, which may be too early but never too late: whoever goes by it finds something missing
+-    /// and asks.
++    /// Only as far back as memory goes.
+     fn last_worked(&self, key: &ChainKey, before: Option<Frame>, held: impl Fn(u64) -> bool) -> Option<Last> {
+         let void = self.void_seqs.get(&key.chain);
+         let effect =
+             |seq: u64| !held(seq) && void.is_none_or(|v| !v.contains(&seq)) && self.gaps.at(key, seq).is_none();
+-        let slots = self.path_high.get(key).into_iter().flat_map(|all| all.iter().rev());
+-        let mut slots = slots.map(|(seq, (id, stamp))| (*seq, *id, *stamp)).filter(|(seq, ..)| effect(*seq));
+-        let here = slots.find(|(.., stamp)| before.is_none_or(|b| *stamp < b));
+-        let above = here.map_or(0, |(seq, ..)| seq);
+-        let on_disk = match self.last_pruned(key, (above, u64::MAX), before, effect) {
+-            Pruned::At(seq) => self.first_pruned(key, seq).filter(|(at, ..)| *at == seq),
+-            _ => None,
+-        };
+-        on_disk.or(here)
++        let slots = self.path_high.get(key)?.iter().rev().map(|(seq, (id, stamp))| (*seq, *id, *stamp));
++        let mut slots = slots.filter(|(seq, ..)| effect(*seq));
++        slots.find(|(.., stamp)| before.is_none_or(|b| *stamp < b))
+     }
+ 
+     /// `None` if nothing of `who`'s is or was held back here, else their newest entry with an effect that is stamped up to `at`, if there is one, its stamp first.
+@@ -388,13 +370,8 @@ impl Node {
+             let held = |seq| c.is_some_and(|c| c.held.contains_key(&seq));
+             let last = self.last_worked(&key, until, held).map(|(seq, id, _)| (seq, id));
+             let last = last.or_else(|| match c {
+-                Some(c) => c.begun.filter(|l| until.is_none_or(|b| l.2 < b)).map(|(seq, id, _)| (seq, id)),
+-                // What was before all that ever came here of it. Of a chain that began later than that there is nothing.
+-                None => match self.last_pruned(&key, (0, u64::MAX), until, |_| true) {
+-                    Pruned::Before(seq) if seq == self.log.floor(&key) => Some((seq, self.log.floor_id(&key)?)),
+-                    Pruned::At(_) if until.is_none() => Some((self.log.floor(&key), self.log.floor_id(&key)?)),
+-                    _ => None,
+-                },
++                Some(c) => c.begun.map(|(seq, id, _)| (seq, id)),
++                None => Some((self.log.floor(&key), self.log.floor_id(&key)?)),
+             });
+             let Some((seq, entry)) = last else { continue };
+             out.heads.push(ChainHead { chain: key.chain, author: key.author, seq, entry });
+@@ -444,8 +421,6 @@ impl Node {
+         }
+         if let Some(a) = self.holding.by.get_mut(&m) {
+             a.by.insert(by, at);
+-            // They never were in this world.
+-            a.now.iter_mut().for_each(|n| n.as_of = None);
+         }
+     }
+ 
+@@ -618,11 +593,6 @@ impl HoldsBack for Node {
+         self.members_from = [before.1, self.members_from].into_iter().flatten().min();
+         for n in self.holding.by.iter_mut().filter(|(m, _)| whole.contains(m)).filter_map(|(_, a)| a.now.as_mut()) {
+             n.joined = n.again.map(|again| as_of.or(first.map(|f| f.min(again))).unwrap_or(again));
+-            n.as_of = as_of.filter(|_| n.again.is_some()).or(n.as_of);
+-        }
+-        self.holding.begins = as_of.or(self.holding.begins);
+-        if let (Some(at), Some(s)) = (as_of, &mut self.stating) {
+-            s.statements.begins_at(at);
+         }
+     }
+ 
+@@ -716,26 +686,15 @@ impl HoldsBack for Node {
+         let counts = |seq: u64| void.is_none_or(|v| !v.contains(&seq)) && self.gaps.at(&key, seq).is_none();
+         let slots = || self.path_high.get(&key).into_iter().flat_map(move |slots| slots.range(..=to));
+         let last = slots().rev().filter(|(_, (_, stamp))| *stamp < below).map(|(seq, _)| *seq).find(|seq| counts(*seq));
+-        match self.last_pruned(&key, (last.unwrap_or(0), to), Some(below), counts) {
+-            Pruned::At(seq) => Some(seq),
+-            Pruned::Unknown => None,
+-            Pruned::Not => Some(last.unwrap_or(0)),
+-            Pruned::Before(first) => last.or_else(|| {
+-                let later = slots().find(|(_, (_, stamp))| *stamp >= below).map(|(seq, _)| seq.saturating_sub(1));
+-                Some(later.unwrap_or(to).min(first).min(to))
+-            }),
+-        }
++        last.or_else(|| {
++            let later = slots().find(|(_, (_, stamp))| *stamp >= below).map(|(seq, _)| seq.saturating_sub(1));
++            Some(later.unwrap_or(to).min(self.log.floor(&key)).min(to))
++        })
+     }
+ 
+     fn stamp_from(&self, chain: &ChainId, seq: u64) -> Option<Frame> {
+         let key = self.key_of(chain)?;
+-        let here =
+-            self.path_high.get(&key).and_then(|all| all.range(seq..).next()).map(|(at, (_, stamp))| (*at, *stamp));
+-        if here.is_some_and(|(at, _)| at == seq) || self.log.floor(&key) < seq {
+-            return here.map(|(_, stamp)| stamp);
+-        }
+-        let on_disk = self.first_pruned(&key, seq).map(|(at, _, stamp)| (at, stamp));
+-        here.into_iter().chain(on_disk).min().map(|(_, stamp)| stamp)
++        self.path_high.get(&key)?.range(seq..).next().map(|(_, (_, stamp))| *stamp)
+     }
+ }
+ 
+diff --git a/crates/pe-agree/src/node/log_keep.rs b/crates/pe-agree/src/node/log_keep.rs
+index 2b7b0f8748ccbedd05a3d83cfcb40c395b2bc967..8f893c10cd94433a3ab725696656ab1090da9a9e 100644
+--- a/crates/pe-agree/src/node/log_keep.rs
++++ b/crates/pe-agree/src/node/log_keep.rs
+@@ -367,7 +367,7 @@ impl Node {
+     }
+ 
+     /// The frame the log on disk holds all of `key` from ([`LogKeep::whole_from`]).
+-    pub(super) fn on_disk_from(&self, key: &ChainKey) -> Frame {
++    fn on_disk_from(&self, key: &ChainKey) -> Frame {
+         self.log_keep.whole_from.get(key).copied().unwrap_or(Frame(0))
+     }
+ 
+diff --git a/crates/pe-agree/src/node/pruned.rs b/crates/pe-agree/src/node/pruned.rs
+deleted file mode 100644
+index ace3e78abd6b3c40cfec3e5691f61d175550c480..0000000000000000000000000000000000000000
+--- a/crates/pe-agree/src/node/pruned.rs
++++ /dev/null
+@@ -1,135 +0,0 @@
+-//! (Regions, step 4; case 44, found by @provenance-eng) Where a chain stood at some frame, also when its entries from about then have left memory.
+-//!
+-//! Ordinary entries leave memory after a while and are on disk then. Admissions, kicks and what is held back stay. So what memory still has of a chain below its floor is no run of it, and the last one of
+-//! those before a frame isn't the last one of the chain: whoever took it for that had all that came after it for missing, and the world that a return had put together never stated a frame.
+-//!
+-//! The chain log knows the stamps of some of what it pruned ([`pe_log::ChainLog::checkpoint_at`]), never more than [`CHECKPOINT_SPAN`] frames apart. So a place is found with the few frames after one of
+-//! those read from disk, and mostly without.
+-
+-use std::cell::RefCell;
+-use std::collections::BTreeMap;
+-use std::sync::Arc;
+-
+-use pe_log::{CHECKPOINT_SPAN, ChainKey};
+-use pe_seams::{EntryRef, Frame};
+-
+-use super::Node;
+-
+-/// An entry: its place, itself, its stamp.
+-pub(super) type Placed = (u64, EntryRef, Frame);
+-
+-/// How many stretches are remembered. A plan asks for the same few of each chain again and again.
+-const STRETCHES: usize = 64;
+-
+-/// What was read from disk: by chain, a stretch from one kept stamp up to the next, given by its first place and the first one after it.
+-#[derive(Default)]
+-pub(super) struct Stretches {
+-    /// [`super::gaps::Gaps::back`], as of when they were read: from another base a chain may go another way.
+-    back: u64,
+-    of: BTreeMap<(ChainKey, u64, u64), Arc<Vec<Placed>>>,
+-}
+-
+-/// Which place of what a chain has pruned was asked for.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub(super) enum Pruned {
+-    /// Here.
+-    At(u64),
+-    /// None of them.
+-    Not,
+-    /// None from here on. What was before that was never here.
+-    Before(u64),
+-    /// Nothing here can say: it isn't on disk any more.
+-    Unknown,
+-}
+-
+-impl Node {
+-    /// The last of `key`'s pruned places past `above` and up to `to` that has an effect and is stamped below `before`.
+-    pub(super) fn last_pruned(
+-        &self,
+-        key: &ChainKey,
+-        (above, to): (u64, u64),
+-        before: Option<Frame>,
+-        effect: impl Fn(u64) -> bool,
+-    ) -> Pruned {
+-        let floor = self.log.floor(key);
+-        let mut to = to.min(floor);
+-        while to > above {
+-            let Some(from) = self.log.checkpoint_at(key, to, before) else {
+-                return Pruned::Before(
+-                    self.log.checkpoint_after(key, 0).map_or(floor, |(seq, _)| seq.saturating_sub(1)),
+-                );
+-            };
+-            let next = self.log.checkpoint_after(key, from.0);
+-            let last = next.map_or(floor, |(seq, _)| seq.saturating_sub(1)).min(to);
+-            // All of them are stamped before that frame, wherever they are by now.
+-            let all = before.is_none_or(|b| Self::latest(from.1, next) < b);
+-            let found = match all {
+-                true => (from.0.max(above + 1)..=last).rev().find(|seq| effect(*seq)),
+-                false => {
+-                    let Some(there) = self.stretch(key, from) else { return Pruned::Unknown };
+-                    let is = |(seq, _, stamp): &&Placed| {
+-                        *seq > above && *seq <= last && before.is_none_or(|b| *stamp < b) && effect(*seq)
+-                    };
+-                    there.iter().rev().find(is).map(|(seq, ..)| *seq)
+-                }
+-            };
+-            if let Some(seq) = found {
+-                return Pruned::At(seq);
+-            }
+-            to = from.0.saturating_sub(1);
+-        }
+-        Pruned::Not
+-    }
+-
+-    /// The first of `key`'s pruned entries from `seq` on. `None` if there is none, or it isn't on disk any more.
+-    pub(super) fn first_pruned(&self, key: &ChainKey, seq: u64) -> Option<Placed> {
+-        let first = |from| self.stretch(key, from)?.iter().find(|(at, ..)| *at >= seq).copied();
+-        let here = self.log.checkpoint_at(key, seq, None).and_then(first);
+-        here.or_else(|| self.log.checkpoint_after(key, seq).and_then(first))
+-    }
+-
+-    /// No entry of the stretch that begins at a kept stamp is stamped later. The next kept one may be long after it, and what lies between is empty then.
+-    fn latest(from: Frame, next: Option<(u64, Frame)>) -> Frame {
+-        // Twice as far as the rule goes, as one that came late can have moved the first stamp down.
+-        let far = Frame(from.0.saturating_add(2 * CHECKPOINT_SPAN));
+-        next.map_or(far, |(_, at)| at.min(far))
+-    }
+-
+-    /// `key`'s entries from the kept stamp `from` up to the next one, by place. `None` if they aren't on disk any more.
+-    fn stretch(&self, key: &ChainKey, from: (u64, Frame)) -> Option<Arc<Vec<Placed>>> {
+-        let next = self.log.checkpoint_after(key, from.0);
+-        let end = next.map_or(self.log.floor(key).saturating_add(1), |(seq, _)| seq);
+-        let mut known = self.stretches.borrow_mut();
+-        if known.back != self.gaps.back {
+-            *known = Stretches { back: self.gaps.back, ..Stretches::default() };
+-        }
+-        if let Some(there) = known.of.get(&(*key, from.0, end)) {
+-            return Some(there.clone());
+-        }
+-        if from.1 < self.on_disk_from(key) {
+-            return None;
+-        }
+-        let mut there: BTreeMap<u64, (EntryRef, Frame)> = BTreeMap::new();
+-        for f in (from.1.0..=Self::latest(from.1, next).0).map(Frame) {
+-            let all = self.spilled_final(f)?;
+-            let of = all.iter().filter(|e| ChainKey::of(e) == *key && (from.0..end).contains(&e.entry.seq));
+-            there.extend(of.map(|e| (e.entry.seq, (e.id(), e.entry.stamp))));
+-        }
+-        let there = Arc::new(there.into_iter().map(|(seq, (id, at))| (seq, id, at)).collect::<Vec<_>>());
+-        if known.of.len() >= STRETCHES {
+-            known.of.clear();
+-        }
+-        known.of.insert((*key, from.0, end), there.clone());
+-        Some(there)
+-    }
+-
+-    /// An entry of `key` at `seq` leaves memory. If it came late, a stretch may have been read without it.
+-    pub(super) fn is_pruned_at(&mut self, key: &ChainKey, seq: u64) {
+-        if seq <= self.log.floor(key) {
+-            self.stretches.get_mut().of.retain(|(k, ..), _| k != key);
+-        }
+-    }
+-}
+-
+-/// The field's type in [`Node`].
+-pub(super) type Read = RefCell<Stretches>;
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index e49d6c9e38c91ab8c2ac6655dde8df785219c359..3c6652d4944481c234bd86535e782c1d40ef5b8a 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -534,13 +534,7 @@ impl Node {
+         let until = until.unwrap_or_else(|| s.last_before(gone, begun));
+         let silent = self.silent_now();
+         let parted = s.statements.parted(gone, Some(until), others, &silent, s.statements.ends(), ranges)?;
+-        // This world was put together with others', with them in it. They had part in it, also if they stated nothing since or nothing has fitted: it begins there, and an end from before that nobody could
+-        // step any more, so all would lose their part. It is the first frame stated after that, and nobody names one that is still to come.
+-        let first = self.holding.put_together_at(gone).map_or(Frame(0), |at| s.statements.first_after(at));
+-        if self.present.is_some_and(|p| p <= first) {
+-            return None;
+-        }
+-        Some(Parted { act, silent, fits: parted.fits.max(first), ..parted })
++        Some(Parted { act, silent, ..parted })
+     }
+ 
+     /// Where those who are gone don't count, as the world has it from everybody's actions ([`Ends::of_all`]).
+diff --git a/crates/pe-agree/src/node_tests/holding.rs b/crates/pe-agree/src/node_tests/holding.rs
+index 16be82e2b72c00b4eab12d264f9f4b4188e97cfa..97de3ca00da8770a4f4bd39f4b8905d7a75608f0 100644
+--- a/crates/pe-agree/src/node_tests/holding.rs
++++ b/crates/pe-agree/src/node_tests/holding.rs
+@@ -10,7 +10,7 @@ use pe_diverge::course::{Answer, Course, Do, Whose};
+ use pe_seams::acting::ActAt;
+ use pe_seams::holding::HoldsBack;
+ use pe_seams::noted::Noted;
+-use pe_seams::statement::{Ends, Gap, Heard, Short};
++use pe_seams::statement::{Heard, Short};
+ use pe_seams::{CellKey, RemoveReason, Return, Stating};
+ use std::cell::Cell;
+ use std::collections::BTreeMap;
+@@ -815,77 +815,6 @@ fn what_is_held_back_is_found_when_what_came_after_it_has_left_memory() {
+     assert!(first.is_some_and(|seq| seq < run.from), "{first:?}, held back from {}", run.from);
+ }
+ 
+-/// Three members who keep a second of everything in memory, and the rest on disk.
+-fn with_little_memory(seed: u64) -> Sim {
+-    let mut s = Sim::with(3, seed, |c| (c.state_every, c.parts_only, c.keep_s) = (G, true, 1.0));
+-    let log = || {
+-        let dir = std::path::Path::new("spill");
+-        crate::spill::Spill::create(crate::store::SimFs::new(), dir, crate::spill::DEFAULT_CAP_BYTES).unwrap()
+-    };
+-    let nodes = std::mem::take(&mut s.nodes);
+-    s.nodes = nodes.into_iter().map(|n| n.with_spill(Box::new(log()))).collect();
+-    s.nodes.iter_mut().for_each(|n| Stating::go_on_without(n, true));
+-    s
+-}
+-
+-/// Everybody knows exactly where everybody's chain stood at each frame before `to`, though memory begins behind that.
+-fn all_know_where_all_stood(s: &Sim, to: Frame) {
+-    for (i, n) in s.nodes.iter().enumerate() {
+-        for (j, at) in s.submitted_at.iter().enumerate() {
+-            let who = s.keys.key(j);
+-            let [(chain, last)] = n.chains_of(&who)[..] else { panic!("{:?}", n.chains_of(&who)) };
+-            let floor = n.chain_floor(&pe_log::ChainKey { author: who, chain });
+-            assert!(at[floor as usize - 1] >= to, "of {j} at {i}: it tests nothing");
+-            for f in (frame(500).0..to.0).step_by(7).map(Frame) {
+-                let below = at.iter().filter(|stamp| **stamp < f).count();
+-                let what = format!("of {j} at {i} before {f:?}");
+-                assert_eq!(n.last_place(&chain, last, f), Some(below as u64), "{what}");
+-                let head = n.holds_below(f).heads.into_iter().find(|h| h.author == who).expect("it did something");
+-                assert_eq!((head.seq, head.entry), (below as u64, s.submitted[j][below - 1]), "{what}");
+-            }
+-            for (seq, stamp) in (1..).zip(at).take(last as usize).step_by(5) {
+-                assert_eq!(n.stamp_from(&chain, seq), Some(*stamp), "of {j} at {i}, place {seq}");
+-            }
+-        }
+-    }
+-}
+-
+-/// (Case 44, found by @provenance-eng) Where everybody's chain stood at a frame is known exactly however long ago that was. Ordinary entries are only on disk by then, but the one that
+-/// gives somebody a role stays in memory: the last one before the frame that memory has is that, and far from the last one there was. Member 1 did nothing for six seconds, and there it is known without
+-/// a look at the disk. Red with memory alone asked: a return that had taken some minutes began with what everybody had done up to the last admission, and no frame after it was ever stated.
+-#[test]
+-fn where_a_chain_stood_is_known_when_all_from_then_has_left_memory() {
+-    let mut s = with_little_memory(9717);
+-    s.run(3_000);
+-    let _ = admit(&mut s, 0, 1, 2);
+-    s.run(8_000);
+-    let every = std::mem::replace(&mut s.every_ms[1], 0);
+-    s.run(14_000);
+-    s.every_ms[1] = every;
+-    s.run(25_000);
+-    all_know_where_all_stood(&s, frame(22_000));
+-}
+-
+-/// (@chunks-reviewer) What was held back leaves memory only once it goes in, long after what came later. Member 2 was cut off for 19 seconds and did nothing for twelve of them. Red with the stamps that are kept
+-/// going by the newest one that left: then none is kept after that pause, and what came after it passes for older than a frame in the middle of it.
+-#[test]
+-fn where_a_chain_stood_is_known_also_of_what_was_held_back() {
+-    let mut s = with_little_memory(9718);
+-    s.partition = Some((2, 3_000, 22_000));
+-    s.run(5_000);
+-    let every = std::mem::replace(&mut s.every_ms[2], 0);
+-    s.run(17_000);
+-    s.every_ms[2] = every;
+-    s.run(28_000);
+-    for i in 0..3 {
+-        let back = back(&s, i);
+-        assert_eq!(back.len(), if i == 2 { 2 } else { 1 }, "all are heard again at {i}");
+-        s.nodes[i].take_in(&back, &[], None);
+-    }
+-    s.run(36_000);
+-    all_know_where_all_stood(&s, frame(33_000));
+-}
+-
+ /// Both sides' actions by frame, before any of the other's has an effect: what each serves, put together, in one order on both, and as if
+ /// all were in. So a kick on the other side takes the kicked one's actions out, and what this member serves stays as it is. Red with
+ /// members judged by this side's list alone.
+@@ -961,118 +890,3 @@ fn nothing_of_an_old_game_goes_in_unasked_however_near_it_is() {
+     assert!(h[0].count > 0 && h[0].first > Some(frame(60_000)) && h[0].needs_a_word(hz), "{h:?}");
+     assert!(!s.nodes[0].take_over(&one, &acts));
+ }
+-
+-/// (Case 44, @provenance-eng) Two worlds are put together after a time apart, and before anything has fitted since, member 2 falls behind and goes over to the others: their part ends. The others say that it fits up
+-/// to the first frame stated after that, not up to what fitted last before the time apart: their worlds begin where they were put together, and all of them would have to go over as well. That is so
+-/// too if they stated nothing since (@domain-eng: a friend who was gone two seconds after that). Whoever wasn't in it then ends where they did. Red without it. It is so whoever had been away: member 2, also if they drop off
+-/// once more before that, or member 0, so that member 1 had always been with member 2. Red with that frame known only of those who are being compared after their own return (@chunks-reviewer).
+-#[test]
+-fn whoever_goes_over_right_after_a_return_was_there_until_then() {
+-    for (seed, away, once_more) in [(9733, 2, false), (9734, 2, true), (9735, 0, false)] {
+-        let mut s = sim(seed, true);
+-        s.partition = Some((away, 3_000, 8_000));
+-        let two = s.keys.key(2);
+-        s.run(1_000);
+-        all_state(&mut s, &[0, 1, 2], 2 * G);
+-        s.run(1_500);
+-        for i in 0..3 {
+-            assert_eq!(s.nodes[i].settle_parts(&Everywhere), Some(Frame(2 * G)), "seed {seed}: member {i}");
+-        }
+-        // They went by other actions than the others, before the return and also right after it.
+-        let state = |s: &mut Sim, f: u64| {
+-            all_state(s, &[0, 1], f);
+-            let mut theirs = fine(s, 2, f);
+-            theirs.with.iter_mut().for_each(|w| w.acts = Short([1; 16]));
+-            s.nodes[2].state(theirs, Heard::default());
+-            s.nodes[2].last_number()
+-        };
+-        s.run(9_500);
+-        let at = s.nodes[1].held_back()[0].again.flatten().expect("heard again");
+-        let first = (at.0 / G + 1) * G;
+-        let before = state(&mut s, first - 2 * G);
+-        let after = state(&mut s, first);
+-        s.run(10_000);
+-        // Whoever was with the one who had been away the whole time has nobody else to compare with here.
+-        let others: &[usize] = if away == 2 { &[0, 1] } else { &[1] };
+-        let say = |s: &Sim, number: u64| -> std::collections::BTreeSet<Frame> {
+-            let began = Frame(s.now as u64 / MS as u64 * 60 / 1_000);
+-            let of = |i: &usize| {
+-                let p = s.nodes[*i].parted_from(&two, began, Some(number), &[], &Everywhere).expect("a world");
+-                assert_eq!(p.last, number, "seed {seed}: member {i} has it");
+-                p.fits
+-            };
+-            others.iter().map(of).collect()
+-        };
+-        assert_eq!(say(&s, after), [Frame(2 * G)].into(), "seed {seed}: still apart");
+-        if away == 2 {
+-            // Somebody else's world went in, and member 2 has been away since before that.
+-            others.iter().for_each(|i| s.nodes[*i].take_in(&[], &[], Some(at)));
+-            assert_eq!(say(&s, after), [Frame(2 * G)].into(), "seed {seed}: they weren't in it");
+-        }
+-        for i in others {
+-            let all = back(&s, *i);
+-            s.nodes[*i].take_in(&all, &[], Some(at));
+-        }
+-        if once_more {
+-            s.partition = Some((2, 10_000, 16_000));
+-            s.run(17_500);
+-            assert!(matches!(held(&s, 0)[..], [(2, Some(Some(_)), _)]), "seed {seed}: {:?}", held(&s, 0));
+-        }
+-        assert_eq!(say(&s, after), [Frame(first)].into(), "seed {seed}");
+-        assert_eq!(say(&s, before), [Frame(first)].into(), "seed {seed}: also if they had stated nothing since");
+-    }
+-}
+-
+-/// (@chunks-reviewer) Member 2 comes back, the worlds are put together, they state the first frame after that, it doesn't fit, and they are taken out. Their part ends at that very frame, and nobody can put it
+-/// right any more: it holds nobody up, and the others settle past it. If it ends later, the others have a state to step from, so it does count that nothing of theirs has fitted. Red without the first:
+-/// nothing settles until that frame isn't kept any more.
+-#[test]
+-fn what_doesn_t_fit_of_somebody_who_was_gone_right_after_a_return_holds_nobody_up() {
+-    for (seed, later) in [(9741, 0), (9742, 1)] {
+-        let mut s = apart(seed, 3_000, 8_000);
+-        let two = s.keys.key(2);
+-        s.run(1_000);
+-        all_state(&mut s, &[0, 1, 2], 2 * G);
+-        s.run(1_500);
+-        for i in 0..3 {
+-            assert_eq!(s.nodes[i].settle_parts(&Everywhere), Some(Frame(2 * G)), "seed {seed}: member {i}");
+-        }
+-        s.run(9_500);
+-        let at = s.nodes[0].held_back()[0].again.flatten().expect("heard again");
+-        let first = (at.0 / G + 1) * G;
+-        for i in [0, 1] {
+-            let all = back(&s, i);
+-            s.nodes[i].take_in(&all, &[], Some(at));
+-        }
+-        let last = first + later * G;
+-        for f in (first..=last).step_by(G as usize) {
+-            all_state(&mut s, &[0, 1], f);
+-            let mut theirs = fine(&s, 2, f);
+-            theirs.with.iter_mut().for_each(|w| w.acts = Short([1; 16]));
+-            s.nodes[2].state(theirs, Heard::default());
+-        }
+-        s.run(10_000);
+-        remove(&mut s, 0, 2, RemoveReason::Admin);
+-        let begun = *s.submitted_at[0].last().expect("the removal");
+-        s.run(11_500);
+-        assert!([0, 1].iter().all(|i| !Agreement::present(&s.nodes[*i]).contains(&two)), "seed {seed}: they are out");
+-        let gap = Gap { begun, last: Frame(last), again: None };
+-        for i in [0, 1] {
+-            s.nodes[i].set_ends([(two, gap)].into_iter().collect::<Ends>());
+-        }
+-        let next = frame(11_000).0 / G * G;
+-        assert!(next > begun.0 && begun.0 > last, "seed {seed}: {next}, {begun:?}, {last}");
+-        for i in [0, 1] {
+-            let mut stated = fine(&s, i, next);
+-            stated.with.retain(|w| w.member != two);
+-            s.nodes[i].state(stated, Heard::default());
+-        }
+-        s.run(11_800);
+-        for i in [0, 1] {
+-            let waits = s.nodes[i].parts_wait_for(Frame(next), &Everywhere);
+-            assert_eq!(waits, [], "seed {seed}: member {i}");
+-            let settled = s.nodes[i].settle_parts(&Everywhere);
+-            assert_eq!(settled, (later == 0).then_some(Frame(next)), "seed {seed}: member {i}");
+-        }
+-    }
+-}
+diff --git a/crates/pe-agree/src/statements.rs b/crates/pe-agree/src/statements.rs
+index d2f2bbd1956a45fb857246b0df7fe5a9e7cd6758..4387e294386c6ad7a3b4852140b13a6345e6ab1b 100644
+--- a/crates/pe-agree/src/statements.rs
++++ b/crates/pe-agree/src/statements.rs
+@@ -210,8 +210,6 @@ pub struct Statements {
+     /// Frames to look at again.
+     changed: BTreeSet<Frame>,
+     settled: Option<Frame>,
+-    /// The first frame stated after this world was last put together with others', which is where it begins.
+-    begins: Option<Frame>,
+     /// What this member had stated of the frame that was settled when that was taken back, until it states it anew. For the log.
+     taken_back: Option<Arc<Stated>>,
+     /// What it stated otherwise then ([`Self::take_said_anew`]).
+@@ -243,7 +241,6 @@ impl Statements {
+             heard: BTreeMap::new(),
+             changed: BTreeSet::new(),
+             settled: None,
+-            begins: None,
+             taken_back: None,
+             said_anew: Vec::new(),
+             ends: Ends::default(),
+@@ -730,17 +727,6 @@ impl Statements {
+         }
+     }
+ 
+-    /// The first frame that is stated after `at`.
+-    pub fn first_after(&self, at: Frame) -> Frame {
+-        Frame((at.0 / self.every + 1) * self.every)
+-    }
+-
+-    /// This world was put together with others' as of `at`: it begins there.
+-    pub fn begins_at(&mut self, at: Frame) {
+-        self.begins = Some(self.first_after(at));
+-        self.look_again();
+-    }
+-
+     /// Who counts, or where they are, is another than before: every frame is looked at again.
+     pub fn look_again(&mut self) {
+         self.changed.extend(self.held.keys().copied());
+@@ -795,8 +781,6 @@ impl Statements {
+     /// differs from what somebody has stated since: that one may only have got what they lacked before, and `who` has left it out.
+     /// - They can't state that frame any more ([`Stated::from`]).
+     /// - It is settled for them, by what everybody had stated until then, and so they don't state it anew.
+-    /// - Their part ended by the first frame stated since this world was put together with others' ([`Self::begins_at`]): they are gone, and nobody has a state from before that could put it right
+-    ///   (@chunks-reviewer).
+     ///
+     /// If something is really wrong, a later frame that doesn't fit shows it. By statements of the same game alone: what somebody who came
+     /// back with a new one has settled says nothing of their old one's words.
+@@ -804,8 +788,7 @@ impl Statements {
+         let later = |of: &BTreeMap<u64, Frame>| {
+             of.range((Excluded(h.number), Included(last_of_game(h.number)))).any(|(_, to)| f < *to)
+         };
+-        let is_over = |first: Frame| self.ends.of(who).iter().any(|g| f <= g.last && g.last <= first);
+-        self.begins.is_some_and(is_over) || self.done_to.get(who).is_some_and(later)
++        self.done_to.get(who).is_some_and(later)
+     }
+ 
+     /// Whether two of `all` stated of `f` what isn't the same, though nothing is on its way between them, and either may still state it
+diff --git a/crates/pe-log/src/lib.rs b/crates/pe-log/src/lib.rs
+index 7caf4ba80084639502017e81b32cdea0c650ad61..c46dc86f8b418bfc1a925fd05027ccd02a47c0f9 100644
+--- a/crates/pe-log/src/lib.rs
++++ b/crates/pe-log/src/lib.rs
+@@ -321,9 +321,8 @@ impl ChainLog {
+         }
+         chain.pruned_high = Some(chain.pruned_high.map_or(stamp, |h| h.max(stamp)));
+         let gap = chain.last_pruned.is_some_and(|l| stamp.0 > l.0.saturating_add(CHECKPOINT_GAP));
+-        // From the last one at or below it: what was held back is pruned long after what came later (@chunks-reviewer).
+-        let below = chain.checkpoints.range(..=seq).next_back();
+-        let span = below.is_none_or(|(_, c)| stamp.0 > c.0.saturating_add(CHECKPOINT_SPAN));
++        let span =
++            chain.checkpoints.values().next_back().is_some_and(|c| stamp.0 > c.0.saturating_add(CHECKPOINT_SPAN));
+         chain.last_pruned = Some(chain.last_pruned.map_or(stamp, |l| l.max(stamp)));
+         if chain.checkpoints.is_empty() || seq.is_multiple_of(CHECKPOINT_EVERY) || gap || span {
+             let at = chain.checkpoints.entry(seq).or_insert(stamp);
+@@ -409,18 +408,6 @@ impl ChainLog {
+         (c.checkpoints.range(..=seq).next_back()).or_else(|| c.checkpoints.iter().next()).map(|(_, f)| *f)
+     }
+ 
+-    /// The last pruned entry of chain `key` up to `seq` whose stamp is kept and lies below `before`: its seq and stamp.
+-    pub fn checkpoint_at(&self, key: &ChainKey, seq: u64, before: Option<Frame>) -> Option<(u64, Frame)> {
+-        let kept = self.chains.get(key)?.checkpoints.range(..=seq).rev();
+-        kept.map(|(s, f)| (*s, *f)).find(|(_, f)| before.is_none_or(|b| *f < b))
+-    }
+-
+-    /// The first one past `seq` whose stamp is kept.
+-    pub fn checkpoint_after(&self, key: &ChainKey, seq: u64) -> Option<(u64, Frame)> {
+-        let kept = &self.chains.get(key)?.checkpoints;
+-        kept.range(seq.saturating_add(1)..).next().map(|(s, f)| (*s, *f))
+-    }
+-
+     /// (M3 A8, own-log) Pruned entry `seq` of chain `key` is stamped `at`, as read back from disk:
+     /// [`ChainLog::low_stamp`] answers for it exactly from now on.
+     pub fn note_pruned(&mut self, key: &ChainKey, seq: u64, at: Frame) {
+diff --git a/crates/pe-replica/src/replica/again.rs b/crates/pe-replica/src/replica/again.rs
+index d3501cd677483dd879728749f63e0862a8a862ca..2b0c97a4ae3b074ae82a80b069d28ea8c1774c88 100644
+--- a/crates/pe-replica/src/replica/again.rs
++++ b/crates/pe-replica/src/replica/again.rs
+@@ -389,6 +389,19 @@ fn is_guess(p: &Past, k: Frame, c: &CellKey) -> bool {
+         || !open.things.is_empty() && w.things_in(&[(*c, false)]).iter().any(|x| open.things.contains_key(x))
+ }
+ 
++/// Whether nothing of `w` is a guess but what lies in one of the places in `fetch`, and these themselves. The others have those right and give them once a return is in, and until then all in them is a
++/// guess anyway. If one that lies there had touched anything elsewhere, that would be a guess too. (Case 44: what somebody's body stood on, far from all that was worked out, had been a guess as the two
++/// parted, for both of them, and was another by the time it was none. Every return of the other one came to nothing because of it.)
++fn is_known_but_in(w: &World, fetch: &BTreeSet<CellKey>) -> bool {
++    let open = w.open();
++    if open.things.is_empty() && open.cells.is_empty() {
++        return true;
++    }
++    let places = w.places();
++    open.cells.keys().all(|c| fetch.contains(c))
++        && open.things.keys().all(|x| places.cell(*x).is_some_and(|c| fetch.contains(&c)))
++}
++
+ /// What of `a`, which is from a state at `k`, is a guess in it and turned out to be right on one of the two sides: there it is none in that state or in the first later one in which it's here for certain,
+ /// and just as it is in `a`. Somebody who has only just come in has guesses for some seconds, and may lose the others before they end. In the small world nothing would end them, and whatever comes
+ /// near one would be one too (case 44: who lost everybody two seconds after they had come in never got a return in). What moved meanwhile stays a guess: nobody can say how it was.
+@@ -1612,9 +1625,14 @@ impl<W: WorldModel<Saved = World> + Clone> Again<W> {
+     }
+ 
+     pub fn worked(&mut self) -> Result<Worked, Failed> {
++        self.worked_beside(&BTreeSet::new())
++    }
++
++    /// [`Self::worked`], and the places in `fetch` are fetched from the others once it is in: what lies there may still be a guess here.
++    pub(super) fn worked_beside(&mut self, fetch: &BTreeSet<CellKey>) -> Result<Worked, Failed> {
+         let (world, key) = self.r.save_state().ok_or(Failed::Refused)?;
+         let at = self.r.frame;
+-        if !world.open().things.is_empty() || !world.open().cells.is_empty() {
++        if !is_known_but_in(&world, fetch) {
+             return Err(Failed::Open);
+         }
+         self.worked_of(at, (&world, &key), &self.seen, |k| k <= at)
+@@ -1744,6 +1762,31 @@ mod tests {
+     use super::super::joined::tests::{BODY, BOX, part, two_boxes};
+     use super::*;
+ 
++    /// (Case 44, @provenance-eng, @engine-architect) What is still a guess at the end doesn't hold up a return if it lies in a place that is fetched from the others after it: there all is a guess until they
++    /// have said how it is. Anywhere else it does, and so does a place that is one itself. Red with any guess holding it up, and with none.
++    #[test]
++    fn a_guess_where_the_others_are_right_holds_up_nothing() {
++        let mut r = two_boxes((-12.8, 0.25), (16.3, 0.25));
++        let (w, _) = r.save_state().expect("a state");
++        let [here, there] = [BODY, BOX].map(|x| w.places().cell(x).expect("a place"));
++        assert_ne!(here, there);
++        let with = |things: &[ObjectId], cells: &[CellKey]| {
++            let mut w = w.clone();
++            w.mark_open(things.iter().copied(), Frame(20));
++            w.open_cells(cells.iter().copied().collect(), Frame(20));
++            w
++        };
++        for (what, w, fetch, known) in [
++            ("nothing is one", with(&[], &[]), vec![], true),
++            ("it lies where they are right", with(&[BOX], &[there]), vec![there], true),
++            ("nobody is asked for its place", with(&[BOX], &[there]), vec![here], false),
++            ("another one lies elsewhere", with(&[BOX, BODY], &[there]), vec![there], false),
++            ("another place is one", with(&[BOX], &[there, here]), vec![there], false),
++        ] {
++            assert_eq!(is_known_but_in(&w, &fetch.into_iter().collect()), known, "{what}");
++        }
++    }
++
+     /// (Case 44, @provenance-eng, @engine-architect) A box was a guess at the state the small world begins with. If either side had it for certain then or later, just as it is, it is none. If it was another
+     /// when it was known at last, or never was, it stays one. Its place goes by it. Red with the guess taken over as it is: nothing in the small world ends it, and the return ends open.
+     #[test]
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index c0eca93fc578c9d7d6eb8912e9f8e8ae2e926019..43767ff91ab02214956df6156e0b8c21300c1156 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -330,7 +330,7 @@ impl<W: WorldModel<Saved = World> + Clone> Joins<W> {
+         }
+         let own = r.save_state().ok_or(Failed::Refused)?;
+ 
+-        let worked = again.worked()?;
++        let worked = again.worked_beside(fetch)?;
+         let small = again.replica().world.part_world().ok_or(Failed::Refused)?.clone();
+         put_worked(&mut r, &worked, &small, fetch, gone)?;
+         let root = r.take_root_at(at).ok_or(Failed::Refused)?;
+@@ -435,17 +435,36 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+     let fetched = |c: Option<CellKey>| c.is_some_and(|c| fetch.contains(&c));
+     let waits_there = |x: &ObjectId| bodies.contains(x) && fetched(places.cell(*x));
+     let own_places = w.places();
++    let key = Keyframe::Grouped(old.image.clone());
++    // What is still a guess there lies in a place that is fetched ([`super::again`]), and says nothing about where it lies: it may be somewhere else here, for certain. So it stays as it is here, and so
++    // does a body that would bring it along (@chunks-reviewer).
++    let unsure = |x: &ObjectId| old.world.open().things.contains_key(x);
++    let is_sure = |x: &ObjectId| old.ids.contains(x) && !unsure(x);
++    let brings_one: BTreeSet<ObjectId> = if old.world.open().things.is_empty() {
++        BTreeSet::new()
++    } else {
++        let brings =
++            |x: &ObjectId| things_of(at, Some(&old.world), &key, [*x]).is_none_or(|a| a.ids.iter().any(unsure));
++        bodies.iter().copied().filter(|x| old.ids.contains(x) && waits_there(x) && brings(x)).collect()
++    };
++    // One that lies here in a place that was worked out can't stay: what was worked out clears that place, and whoever gives the other one doesn't name it. Then nothing goes in, as with any guess
++    // elsewhere (@chunks-reviewer).
++    let cleared: BTreeSet<CellKey> = old.cells.iter().map(|(c, _)| *c).collect();
++    let is_cleared = |x: &ObjectId| own_places.cell(*x).is_some_and(|c| cleared.contains(&c));
++    if old.world.open().things.keys().chain(&brings_one).any(is_cleared) {
++        return Err(Failed::Open);
++    }
+     let stays: BTreeSet<ObjectId> = {
+         let taken = |x: &ObjectId| old.ids.contains(x) || worked.absent.contains(x);
+         let kept = |x: &ObjectId| {
+             let c = own_places.cell(*x);
+-            !old.world.store().exists(*x) && (fetched(c) || taken(x) && c.is_some_and(|c| away(&c)))
++            let lost = !old.world.store().exists(*x) && (fetched(c) || taken(x) && c.is_some_and(|c| away(&c)));
++            lost || brings_one.contains(x)
+         };
+         bodies.iter().copied().filter(kept).collect()
+     };
+     let there = |x: &ObjectId| comes(x) || goes_on(x) || went(x) || waits_there(x);
+     let named: Vec<ObjectId> = old.ids.iter().copied().filter(|x| there(x) && !stays.contains(x)).collect();
+-    let key = Keyframe::Grouped(old.image.clone());
+     let a = things_of(at, Some(&old.world), &key, named).ok_or(Failed::Refused)?;
+     // What came out elsewhere, or nowhere, is no longer where it is here.
+     let mut ids = a.ids.clone();
+@@ -456,7 +475,7 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+     let fixed: BTreeSet<ObjectId> = {
+         let is_led = |x: &ObjectId| w.store().get::<RigidBody>(*x).is_some_and(|b| b.kind == body_kind::KINEMATIC);
+         let there = w.units(w.things_in(&fetch.iter().map(|c| (*c, false)).collect::<Vec<_>>()));
+-        let known = |x: &ObjectId| old.ids.contains(x) || worked.absent.contains(x) || gone.contains(x);
++        let known = |x: &ObjectId| is_sure(x) || worked.absent.contains(x) || gone.contains(x);
+         let tops: BTreeSet<ObjectId> =
+             there.iter().filter(|x| r.physics.is_static(**x) || is_led(x)).map(|x| w.unit_of(*x)).collect();
+         let part: BTreeSet<ObjectId> = there.iter().filter(|x| known(x)).map(|x| w.unit_of(*x)).collect();
+@@ -466,7 +485,8 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+         there.into_iter().filter(|x| tops.contains(&w.unit_of(*x))).chain(above).collect()
+     };
+     let stay = w.with_all_below(stays.iter().map(|x| w.unit_of(*x)));
+-    ids.extend(old.ids.iter().chain(&worked.absent).copied().filter(|x| w.store().exists(*x) && !stay.contains(x)));
++    let elsewhere = old.ids.iter().filter(|x| old.ids.contains(x)).chain(&worked.absent).copied();
++    ids.extend(elsewhere.filter(|x| w.store().exists(*x) && !stay.contains(x)));
+     // A place is as old as what it began with, whosever that was. Somebody else may have been there last, whom neither side knew of: else it
+     // would count as right from now on, and nobody would look for the newer one any more (@world-chunks, @engine-architect).
+     let as_old = |(c, k): (CellKey, Known)| match worked.since.get(&c) {
+@@ -1221,7 +1241,7 @@ pub(super) mod tests {
+     }
+ 
+     /// (Case 44, @provenance-eng) The floor lies in a place that is to be fetched, which is much larger than the one that a player's body stands in. They stand on it as before until it
+-    /// has come, for a second here, and so does what else lies there. Where everybody holds the whole domain nothing need be a guess once it has. Red with the floor taken out with all in its
++    /// has come, for a second here, and so does what else lies there. Where everybody holds the whole domain nothing is a guess soon after it has. Red with the floor taken out with all in its
+     /// place: a player who came back was 100 m below it when the return had gone in. Red too with it taken out and put back, then or as it comes, alone or
+     /// with a place that is here already: the two that stand on it stay guesses.
+     #[test]
+@@ -1263,18 +1283,65 @@ pub(super) mod tests {
+             for _ in 0..10 {
+                 r.step(&[], false);
+             }
+-            // What touched it while it was one still is. In the game the players' statements end that, and not before nothing that it touches is a guess any more ([`ReplicaImpl::end_guesses`]).
+-            let (now, me) = (r.frame, TestKeys::new(5, 1).key(0));
+-            r.tell_others(me, 60);
+-            let left: Vec<_> = part(&r).open().things.keys().map(|x| (now, *x, Frame(u64::MAX))).collect();
+-            r.end_guesses(&left);
+-            r.guesses_end(now);
+             let open = &part(&r).open().things;
+             assert!(!open.contains_key(&floor) && (!holds || open.is_empty()), "{what}: {open:?}, before: {before:?}");
+             assert!([BODY, BOX].iter().all(|x| lies(&r, *x).is_some()));
+         }
+     }
+ 
++    /// (@chunks-reviewer, case 44) In the small world the box is still a guess, in a place that is to be fetched. Here it lies somewhere else for certain: it stays there, for whoever gives that place doesn't
++    /// name it, and nobody would ever name the other one. The same if somebody's body stands on it there: that one stays as it is here too, a guess where its own place is fetched. And a floor that is
++    /// one there holds up whoever stands on it. Red with it taken from where it lies, with the body bringing it along, with the floor gone until its place has come, and with it
++    /// cleared from a place that was worked out.
++    #[test]
++    fn what_is_still_a_guess_in_a_fetched_place_stays_as_it_is_here() {
++        for carries in [false, true] {
++            let mut r = two_boxes((16.3, 0.25), (-12.3, 0.25));
++            let mut small = two_boxes((16.3, 0.75), (16.3, 0.25));
++            if carries {
++                let player = |r: &mut ReplicaImpl<PeWorld>| {
++                    let me = TestKeys::new(5, 1).key(0);
++                    r.world.world_mut().insert(BODY, Player { owner: me, ..Player::default() }).expect("a player's");
++                };
++                [&mut r, &mut small].into_iter().for_each(player);
++            }
++            let fetch: BTreeSet<CellKey> = [BODY, BOX].map(|x| cell_of(&small, x)).into();
++            assert!(!fetch.contains(&cell_of(&r, BOX)), "it tests nothing");
++            let lay = [BODY, BOX].map(|x| lies(&r, x));
++            small.world.part_world_mut().expect("a part").mark_open([BOX], Frame(20));
++            put(&mut r, &mut small, if carries { BODY } else { BOX }, &BTreeSet::new(), &fetch);
++            assert_eq!(lies(&r, BOX), lay[1], "carries {carries}");
++            assert!(!part(&r).open().things.contains_key(&BOX), "carries {carries}: {:?}", part(&r).open().things);
++            assert!(!carries || lies(&r, BODY) == lay[0], "{:?}", lies(&r, BODY));
++        }
++
++        // Where the box lies here was worked out, and that says it isn't there: it could neither stay nor come, so the return is held up.
++        let mut r = two_boxes((16.3, 0.25), (-12.3, 0.25));
++        let mut small = two_boxes((16.3, 0.75), (16.3, 0.25));
++        let fetch: BTreeSet<CellKey> = [cell_of(&small, BOX)].into();
++        small.world.part_world_mut().expect("a part").mark_open([BOX], Frame(20));
++        let arrival = Arrival { replaces: true, ..given(&mut small, [BOX], &[cell_of(&r, BOX)].into()) };
++        let (absent, nobodys, since) = Default::default();
++        let worked = Worked { arrival, absent, nobodys, since };
++        let got = put_worked(&mut r, &worked, part(&small), &fetch, &BTreeSet::new());
++        assert_eq!(got, Err(Failed::Open));
++
++        let apart = || two_boxes((16.3, 0.25), (-12.3, 0.25));
++        let (mut r, mut small) = (apart(), apart());
++        let floor = pe_world::preset::find(part(&r), pe_world::preset::plane_names::FLOOR).expect("the floor");
++        let (fetch, there) = ([cell_of(&r, floor)].into(), [cell_of(&r, BOX)].into());
++        small.world.part_world_mut().expect("a part").mark_open([floor], Frame(20));
++        let stood = [BODY, BOX].map(|x| lies(&r, x).expect("it is there")[1]);
++        put(&mut r, &mut small, BOX, &there, &fetch);
++        for _ in 0..60 {
++            r.step(&[], false);
++        }
++        for (x, was) in [BODY, BOX].into_iter().zip(stood) {
++            let now = lies(&r, x).expect("it is there")[1];
++            assert!((now - was).abs() < 0.01, "{x:?} was at {was} and is at {now}");
++        }
++    }
++
+     /// (@engine-architect) The group that the floor and much else hangs in lies in a place that is to be fetched. What hangs in it lies elsewhere, in
+     /// places that are here and that nobody worked out: it is no guess afterwards, nor once the group has come. Red with it left one, for
+     /// nobody else has these places, and so nothing ever settles.
+diff --git a/crates/pe-seams/src/holding.rs b/crates/pe-seams/src/holding.rs
+index e6b569b71a7c844d4bc5e9f464ef6bb2c45be9d0..5ad25b77a7af810caf41862a75f54516fb6e2c31 100644
+--- a/crates/pe-seams/src/holding.rs
++++ b/crates/pe-seams/src/holding.rs
+@@ -141,9 +141,9 @@ pub trait HoldsBack {
+     }
+     /// The chains of somebody, each with its last place that is here.
+     fn chains_of(&self, who: &MemberKey) -> Vec<(ChainId, u64)>;
+-    /// The last place of a chain up to `to` whose entry is here, is stamped below `below` and isn't void, also if it has left memory. From before
+-    /// this member had anything of the chain, the place it begins at, but never one behind an entry that is here and stamped later.
+-    /// `None` while not everything up to `to` is here, and if nothing here can say it any more.
++    /// The last place of a chain up to `to` whose entry is here, is stamped below `below` and isn't void. From before memory begins, the place it begins
++    /// at, but never one behind an entry that is still in memory and stamped later: what is held back stays there while what came after it goes.
++    /// `None` while not everything up to `to` is here.
+     fn last_place(&self, chain: &ChainId, to: u64, below: Frame) -> Option<u64>;
+     /// The stamp of the first entry of a chain from this place on that is here.
+     fn stamp_from(&self, chain: &ChainId, seq: u64) -> Option<Frame>;
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index 922d3c575f05a592a487aa0cc57b8835e16a30da..e1ec78ae84b03af97e0f50bcb2a7da62d0613fbe 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -1373,8 +1373,6 @@ grid.
+   hold up everybody for as long as it is kept. **Never for a frame that was only forgotten:** every machine forgets after a moment, and if
+   that counted, two who really differ would soon pass over it. What that gives up: if two really differed at
+   such a frame and nothing of it is left later, nobody hears of it; and what somebody who has left told them alone isn't compared.
+-- **Nor does the word of whoever was gone right after a return hold anybody up:** if their part ended by the first frame stated since the world was put together with
+-  others' (3c), what they stated up to there counts for nothing where it doesn't fit. They can't put it right, and whoever stays has no state from before that they could. What is really wrong there shows between those who stay.
+ - **Nor does anybody state a settled frame anew,** except for whoever is back (3c). Somebody who comes in later may get a place there that they
+   lacked as the others settled it, and state it with that. Then the others' word leaves out what theirs has in it, for good. So a word counts for
+   nothing either once its author has said that the frame is settled for them. Two who have both settled nothing there still hold each other
+diff --git a/docs/spec/world-model.md b/docs/spec/world-model.md
+index 6157b45ba7421551dbf909956549d076f572d961..3df5e40b4b9d75e1888a478e890bbc3e9b40396a 100644
+--- a/docs/spec/world-model.md
++++ b/docs/spec/world-model.md
+@@ -1611,9 +1611,7 @@ is there to 60 m at least and 100 m at most, at two cells.
+ - **Time** ran because of them only up to that frame. Each of the others says what they know (`Input::Gone`, tag 16): which end is
+   meant, by the frame at which it began; the last frame at which their statements fit, the number of their last statement, up to
+   where everything is settled, their last entry; whose time had ended in the world this is said of, each with the frame at which
+-  their newest end began; and of whom the author hears nothing. If the author's world was put together with others' after a time apart
+-  (agreement.md 3c) and whoever is gone had part in it, that counts as fitting at least up to the first stated frame after it, also if they
+-  stated nothing since: whoever put it together has no state from before, and an end that lies there would be one that nobody can step again. [I] The frame (`World::ends`) follows from these alone
++  their newest end began; and of whom the author hears nothing. The frame (`World::ends`) follows from these alone
+   (agreement.md): the lowest that fits, never below what anybody has settled, and never later than another's end that not all
+   who said it reckoned with. The state at that frame is the last
+   that they have part in; no step from it on runs because of them, whatever the entries' stamps.

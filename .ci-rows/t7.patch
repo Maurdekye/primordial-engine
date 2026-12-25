@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index e49d6c9e38c91ab8c2ac6655dde8df785219c359..b6ea1729e7f7e9bc7e407dadf9a2824b944cc76d 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -540,7 +540,7 @@ impl Node {
+         if self.present.is_some_and(|p| p <= first) {
+             return None;
+         }
+-        Some(Parted { act, silent, fits: parted.fits.max(first), ..parted })
++        Some(Parted { act, silent, ..parted })
+     }
+ 
+     /// Where those who are gone don't count, as the world has it from everybody's actions ([`Ends::of_all`]).

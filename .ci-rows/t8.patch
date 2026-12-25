@@ -1,0 +1,14 @@
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index e49d6c9e38c91ab8c2ac6655dde8df785219c359..bb9659886386f93e20d63e1ad0451a401238e046 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -536,7 +536,8 @@ impl Node {
+         let parted = s.statements.parted(gone, Some(until), others, &silent, s.statements.ends(), ranges)?;
+         // This world was put together with others', with them in it. They had part in it, also if they stated nothing since or nothing has fitted: it begins there, and an end from before that nobody could
+         // step any more, so all would lose their part. It is the first frame stated after that, and nobody names one that is still to come.
+-        let first = self.holding.put_together_at(gone).map_or(Frame(0), |at| s.statements.first_after(at));
++        let since = parted.fits < s.statements.newest_frame(gone).unwrap_or_default() && s.statements.newest(gone) == parted.last;
++        let first = self.holding.put_together_at(gone).filter(|_| since).map_or(Frame(0), |at| s.statements.first_after(at));
+         if self.present.is_some_and(|p| p <= first) {
+             return None;
+         }

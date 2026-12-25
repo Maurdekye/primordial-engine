@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index 228e619f7c16d72d419fa5e832fb8fc08b1d5903..21d445cd96cb9b5f92605a3082e5a6cf65ec1471 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -324,7 +324,7 @@ impl Node {
+         let as_of = self.holding.put_together_at(&m);
+         let mut a = self.holding.by.remove(&m).unwrap_or_default();
+         let opened = self.fold.opening(&m).map(|o| o.at.0);
+-        a.now = Some(Now { since: present, opened, again: None, joined: None, as_of });
++        a.now = Some(Now { since: present, opened, again: None, joined: None, as_of: as_of.filter(|_| false) });
+         for key in keys.into_iter().filter(|k| k.author == m) {
+             // One of an earlier time apart has been kept up since.
+             let c = a.chains.entry(key.chain).or_insert_with(|| {

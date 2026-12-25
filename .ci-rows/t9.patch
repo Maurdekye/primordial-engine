@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index 228e619f7c16d72d419fa5e832fb8fc08b1d5903..b58ce2e53a24425cef45026d2a46be63b64b2b37 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -115,7 +115,7 @@ impl Holding {
+ 
+     /// The frame as of which this member's world was last put together with one that `who` had part in. `None` if they have been away since before that, or there was no such frame.
+     pub(super) fn put_together_at(&self, who: &MemberKey) -> Option<Frame> {
+-        self.by.get(who).and_then(|a| a.now).map_or(self.begins, |n| n.as_of)
++        self.by.get(who).and_then(|a| a.now).and_then(|n| n.as_of)
+     }
+ 
+     /// The frame of the first entry held back of the game in which `who` is a member now.
