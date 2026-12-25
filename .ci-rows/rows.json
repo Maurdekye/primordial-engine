@@ -1,0 +1,215 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "675005f667e2bb709c82df20886c4d9f941eb09f",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c49a8a95802dd827e38abf49cb7ad3134e566835",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "fails": [
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "af317e44035459059f6910502033addcc3ffa94c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "fails": [
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e4a7815cbf00889f15f58ba7a3a9aa01f432c3db",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "fails": [
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "675005f667e2bb709c82df20886c4d9f941eb09f",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--test",
+    "again"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "675005f667e2bb709c82df20886c4d9f941eb09f",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "exchange::",
+    "walking::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7a928e4f8c6974082b21cb7748e687b5620a1d41",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_came_of_the_last_actions_of_one_far_away"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "faaa23b28d0ddce1d4983cfd6a4776ea2cee3437",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "an_old_copy_yields_once_somebody_is_certain"
+   ],
+   "fails": [
+    "an_old_copy_yields_once_somebody_is_certain"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "675005f667e2bb709c82df20886c4d9f941eb09f",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "what_came_of_the_last_actions_of_one_far_away",
+    "a_wall_that_a_script_made_far_away"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5253c264fd4c2b93cffcc47d7d04fede840ff5e0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "fails": [
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "patch": "t7.patch"
+  }
+ ]
+}
