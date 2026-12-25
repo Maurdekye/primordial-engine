@@ -1,0 +1,45 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a397724f2ae34913df17ead330ee79a9017ba1bd",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e8b419cf18bc70d8a6b17bde81930cfc490fb5f7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "--nocapture",
+    "only_whoever_gives_up_had_their_part_until_their_word"
+   ],
+   "fails": [
+    "only_whoever_gives_up_had_their_part_until_their_word"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
