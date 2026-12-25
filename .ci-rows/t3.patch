@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index ccdc8eb284af3022f1bf9e4714743719d4be2d52..93ec7d32752c3bf31886a3b63f6fda09511a9195 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -1485,7 +1485,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             let fixed = self.physics.is_static(*x) && a.image.has_static(*x);
+             fixed && open(x) && !a.world.open().things.contains_key(x) && world.same_but_digest(&a.world, *x)
+         };
+-        let right: BTreeSet<ObjectId> = match a.named.is_none() {
++        let right: BTreeSet<ObjectId> = match a.replaces && a.named.is_none() {
+             true => ids.iter().copied().filter(is_right).collect(),
+             false => BTreeSet::new(),
+         };

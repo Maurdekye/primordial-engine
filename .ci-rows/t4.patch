@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 64e8acef4417019016f9b8cdd0df3a0fe2950950..0873419df7ac11537690f33bc984ea6fc39a1c03 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -423,7 +423,7 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+         let tops: BTreeSet<ObjectId> = tops.difference(&part).copied().collect();
+         let above = tops.iter().flat_map(|x| std::iter::successors(w.store().parent(*x), |a| w.store().parent(*a)));
+         let above: BTreeSet<ObjectId> = above.filter(|x| !r.physics.has_body(*x) && !known(x)).collect();
+-        there.into_iter().filter(|x| tops.contains(&w.unit_of(*x))).chain(above).collect()
++        there.into_iter().filter(|x| at.0 == u64::MAX && tops.contains(&w.unit_of(*x))).chain(above).collect()
+     };
+     let stay = w.with_all_below(stays.iter().map(|x| w.unit_of(*x)));
+     ids.extend(old.ids.iter().chain(&worked.absent).copied().filter(|x| w.store().exists(*x) && !stay.contains(x)));

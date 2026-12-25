@@ -1,0 +1,435 @@
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index 17574f9635b9a5a8161a2f2da8d389709dcf381f..292c589467a32661bfb2bda317c2f42412f91e91 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -1614,6 +1614,25 @@ pub(crate) mod tests {
+             TestFile { dir, job: std::sync::Arc::new(job) }
+         }
+ 
++        /// The same of a home, whose scenery stands in no file.
++        pub(crate) fn of_home(name: &str, built: (pe_seams::LineId, u64)) -> TestFile {
++            let dir = temp(name);
++            let w = pe_world::World::new(0, pe_world::BlobStore::default());
++            let (_, mut job) = saver_of(&w, &Store::at(dir.clone()).with_tables());
++            (job.built, job.exclude) = (built, pe_world::preset::home::scenery_ids().to_vec());
++            TestFile { dir, job: std::sync::Arc::new(job) }
++        }
++
++        /// Reads these cells by themselves for the world `now`. Why they can't be, if so.
++        pub(crate) fn reads(
++            &self,
++            now: &pe_world::WorldSnapshot,
++            cells: &[(pe_seams::CellKey, bool)],
++        ) -> Result<pe_world::savelog::SavedPlace, String> {
++            let mut running = self.job.running.lock().unwrap();
++            running.as_mut().ok_or("it isn't open")?.place(now, cells, &|_| true).map_err(|e| e.to_string())
++        }
++
+         pub(crate) fn elsewhere(&self) -> places::FromFile {
+             places::FromFile::waiting(places::FileSide::start(self.job.clone()).unwrap())
+         }
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index a64694460efc9699f90ad669833a90f29415fbac..6dfd5cb29bfb43bdf0d47e64e3dea73823fbcf25 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -29861,6 +29861,105 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    /// (Case 43, @provenance-eng) Two whole games in a home that v0.3.0 saved. One walks, both build boxes that hang on the court's sound, and the home is saved now and then. Each place of it can be
++    /// read from the file by itself at any time, an empty one too: whatever was saved since the last table of contents comes along with each. Red as it was found: with something that this little
++    /// world refuses, the file gives no place at all, and one that nobody online has stays on its way.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: half a minute of two games on scripted time (run with --release)")]
++    fn a_place_of_a_home_in_play_reads_by_itself() {
++        use pe_world::components::{Collider, Light, RigidBody, body_kind, light_kind, shape_kind};
++        use pe_world::edit::{Op, Row, Target};
++        const SAVED: &[u8] = include_bytes!("../../pe-world/tests/data/home-v0.3.0.bin");
++        let line = pe_world::preset::m1_line();
++        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
++        let (keys, hub) = (pe_seams::test_util::TestKeys::new(12, 2), Hub::default());
++        let saved = pe_world::savelog::read(SAVED).expect("a home").state.content().0;
++        let home = pe_world::preset::home::home_on(line, 0, pe_world::BlobStore::default(), Pos::ORIGIN, &saved);
++        let mut world = home.expect("it opens").world;
++        world.set_sim_range(2).expect("its settings");
++        for i in 0..2 {
++            let all = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
++            let spawn = world.join_spawn().checked_add(pe_seams::Offset([2.0 * i as f64, 0.0, 0.0])).expect("in range");
++            world.admit(line, keys.key(i), all, Frame(0), spawn).expect("admitted");
++        }
++        let game = |i: usize, walks| a_game_at(Budget::new(RATE), i, &world, &keys, (&hub, &clock), walks, true);
++        let file = crate::home::tests::TestFile::of_home("in-play", (line, 0));
++        let mut sims = [game(0, Strolls(0.0, 0.0)), game(1, Strolls(0.5, 10.0))];
++        let snap = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world");
++        let exclude = pe_world::preset::home::scenery_ids();
++        let w = snap(&sims[0]);
++        let named = |x: &ObjectId| w.name(*x).is_some_and(|n| n.ends_with("ambience"));
++        let sound = w.roots().into_iter().find(named).expect("the court's sound");
++        let hz = u64::from(RATE.hz());
++        let mut wrong = std::collections::BTreeMap::<String, (u64, usize)>::new();
++        let mut read = 0;
++        for f in 1..=30 * hz {
++            let now = clock.host_time_of(Frame(f));
++            hub.now.store(now.0, Ordering::SeqCst);
++            sims.iter_mut().for_each(|s| _ = s.tick(now).expect("ticked"));
++            if f == 8 * hz {
++                writes(&mut sims[0], sound, Light { kind: light_kind::DIRECTIONAL, intensity: 0.0, ..Light::default() });
++            }
++            if f >= 12 * hz && f.is_multiple_of(4 * hz) {
++                for (i, s) in sims.iter_mut().enumerate() {
++                    let at = Pos::ORIGIN.checked_add(pe_seams::Offset([f as f64 / hz as f64, 0.5, 3.0 * i as f64]));
++                    let body = RigidBody { kind: body_kind::DYNAMIC, density: 300.0, ..RigidBody::DYNAMIC_DEFAULT };
++                    let shape = Collider { kind: shape_kind::BOX, size: [0.25; 3], ..Collider::default() };
++                    let rows = vec![
++                        Row::of(&pe_sim::Transform::at(at.expect("in range"))),
++                        Row::of(&body),
++                        Row::of(&shape),
++                    ];
++                    makes(s, vec![Op::Create { new: 0, parent: Target::Existing(sound), index: None, rows }]);
++                }
++            }
++            if f.is_multiple_of(3 * hz) {
++                file.save(&sims[0].to_save().expect("a state"));
++            }
++            if f.is_multiple_of(hz) && f > 3 * hz {
++                let w = snap(&sims[0]);
++                let mut cells: Vec<(pe_seams::CellKey, bool)> = Vec::new();
++                for x in [0.2, 12.1, 252.2] {
++                    let at = Pos::ORIGIN.checked_add(pe_seams::Offset([x, 0.2, 0.0])).expect("in range");
++                    cells.extend([-13, -8, -5].map(|l| (at.cell(l).expect("a cell"), l == -8)));
++                }
++                for c in cells {
++                    read += 1;
++                    if let Err(why) = file.reads(&w, &[c]) {
++                        let e = wrong.entry(why).or_insert((f, 0));
++                        e.1 += 1;
++                    }
++                }
++            }
++        }
++        let boxes = snap(&sims[0]).store().objects().filter(|x| snap(&sims[0]).store().parent(*x) == Some(sound)).count();
++        println!("{read} places read, {boxes} things hang on the sound; refused, each with when first and how often: {wrong:#?}");
++        let roots = snap(&sims[0]).roots().into_iter().filter(|x| !exclude.contains(x)).count();
++        assert!(boxes >= 8 && roots > 1, "{boxes} boxes: it tests nothing");
++        assert!(wrong.is_empty(), "{wrong:#?}");
++        file.remove();
++    }
++
++    fn makes(s: &mut Sim, ops: Vec<pe_world::edit::Op>) {
++        let edit = pe_world::edit::Transaction {
++            inline: vec![],
++            actor: pe_world::edit::Actor::Person,
++            label: None,
++            preconditions: vec![],
++            ops,
++            blobs: vec![],
++        };
++        let (domain, mut stamp) = (s.replica.domain(), Frame(s.replica.frame().0 + 6));
++        let l = s.local.as_mut().expect("a player");
++        loop {
++            let entry = l.chain.entry(domain, stamp, Class::Edit, edit.encode());
++            match l.chain.submit(&mut *s.agree, entry) {
++                Err(pe_seams::SubmitError::BelowOwnStamp) => stamp.0 += 1,
++                done => return drop(done.expect("its own")),
++            }
++        }
++    }
++
+     /// (Every player holds the whole domain; blobs.md 2b) Somebody draws a crate far from the player whose machine has the domain's file, with a mesh that only they have: it is in the file soon after,
+     /// though that player is never shown the crate. Then one whose mesh nobody has at all: its place isn't named again and again for that. (Whoever draws one and
+     /// leaves at once takes it along: nobody waits for files yet.) Red with files asked for only as they are shown.
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index 5f8e93c442a22095fd9b1af777306684e24b552d..d862e899f415fb01894af76520aae0b164e1db3e 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -1433,6 +1433,14 @@ impl Course {
+         let named = g.named.unwrap_or(now);
+         let g = Gathering { named: Some(named), next: now.plus(LOOK_AGAIN), ..g };
+         self.phase = Phase::Gathering(g);
++        // While not all is here that was done before that, as everybody's own numbers say, nothing can be planned either way, and what comes in may be what they name. Taken for silent, they would be so
++        // for good: their notes were thrown away, and what they had of a friend who joined them meanwhile wasn't taken in (@engine-architect).
++        let ends = self.sources.values().filter_map(|s| if let Got::Here(g) = &s.got { g.holds.until } else { None });
++        let upto = ends.chain(mine.until).chain([g.upto]).min().unwrap_or(g.upto);
++        if !here.log().all_here(upto) {
++            self.phase = Phase::Gathering(Gathering { named: None, ..g });
++            return;
++        }
+         if now > named.plus(PATIENCE) {
+             self.phase = Phase::Gathering(Gathering { named: None, ..g });
+             let (log, present) = (here.log(), here.present());
+diff --git a/crates/pe-diverge/src/course/tests.rs b/crates/pe-diverge/src/course/tests.rs
+index 192195fc7aa31d287b19cd173a16b078f50a1f74..2269d0c5cd6a5fb45c8c09692945c8eb09db6ee6 100644
+--- a/crates/pe-diverge/src/course/tests.rs
++++ b/crates/pe-diverge/src/course/tests.rs
+@@ -1246,6 +1246,22 @@ fn what_nobody_has_is_waited_for_ten_seconds() {
+     assert_eq!((j.take.whole, c.counts.blind), (vec![B], 1));
+ }
+ 
++/// The same, and by their numbers it isn't here yet: then nothing can be planned either way, and it is waited for however long that takes. Once it is here B's notes count. Red with B taken for silent after ten seconds:
++/// all where B was counted then, and what a friend did whom B had let in wasn't taken in (@provenance-eng, 677).
++#[test]
++fn what_is_still_on_its_way_is_waited_for_longer_than_ten_seconds() {
++    let (mut a, b) = a_minute_apart();
++    a.here.insert(chain(B, 0), 140);
++    a.heard = s(140.0);
++    let given = |_: &ApartOf| b.gives();
++    let mut c = course(A);
++    assert_eq!(go(&mut c, &a, &[A, B], (0.0, 45.0), &given), []);
++    a.here.clear();
++    a.heard = s(165.0);
++    let j = job(&go(&mut c, &a, &[A, B], (45.0, 47.0), &given));
++    assert_eq!((j.work.contains_key(&cell(5)), j.work.contains_key(&cell(2)), c.counts.blind), (true, false, 0));
++}
++
+ /// Two whose games stayed open can't be worked out together: on both machines the same one stays, the larger side's, and of two as large
+ /// that with the lowest key. What belongs to no place is worked out all the same. If the small world comes out open, or not even that can
+ /// be worked out, nothing goes in, and it is tried again after half a minute. Red if nothing is worked out then.
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index ccdc8eb284af3022f1bf9e4714743719d4be2d52..99d556506efb9142dded7fa76ffb42347a0a5efb 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -1480,12 +1480,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let mut ids: BTreeSet<ObjectId> =
+             a.ids.iter().copied().filter(|x| !exists(*x) || open(x) || wrong(x) || is_copy(x)).collect();
+         // Something fixed that was a guess and comes just as it is here: it is right, and stays where it is. Taken out and put back it would have met all that stands on it only now, and
+-        // that would be a guess from then on. Whether it takes the place of anything doesn't matter: a place that was on its way comes as one that wasn't here.
++        // that would be a guess from then on.
+         let is_right = |x: &ObjectId| {
+             let fixed = self.physics.is_static(*x) && a.image.has_static(*x);
+-            fixed && open(x) && !a.world.open().things.contains_key(x) && world.same_but_digest(&a.world, *x)
++            fixed && open(x) && !a.world.open().things.contains_key(x) && world.same_object(&a.world, *x)
+         };
+-        let right: BTreeSet<ObjectId> = match a.named.is_none() {
++        let right: BTreeSet<ObjectId> = match a.replaces && a.named.is_none() {
+             true => ids.iter().copied().filter(is_right).collect(),
+             false => BTreeSet::new(),
+         };
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 64e8acef4417019016f9b8cdd0df3a0fe2950950..e505cc48f28a695c95f398a41ae6c422b3b179d4 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -1151,12 +1151,10 @@ pub(super) mod tests {
+ 
+     /// (Case 44, @provenance-eng) The floor lies in a place that is to be fetched, which is much larger than the one that a player's body stands in. They stand on it as before until it
+     /// has come, for a second here, and so does what else lies there. Where everybody holds the whole domain nothing is a guess soon after it has. Red with the floor taken out with all in its
+-    /// place: a player who came back was 100 m below it when the return had gone in. Red too with it taken out and put back, then or as it comes, alone or
+-    /// with a place that is here already: the two that stand on it stay guesses.
++    /// place: a player who came back was 100 m below it when the return had gone in. Red too with it taken out and put back, then or as it comes: the two that stand on it stay guesses.
+     #[test]
+     fn nobody_falls_while_the_floor_is_on_its_way() {
+-        for (holds, replaces) in [(true, false), (true, true), (false, false), (false, true)] {
+-            let what = format!("holds {holds}, takes the place of something {replaces}");
++        for holds in [true, false] {
+             let apart = || {
+                 let mut r = two_boxes((16.3, 0.25), (-12.3, 0.25));
+                 if holds {
+@@ -1180,20 +1178,18 @@ pub(super) mod tests {
+             }
+             for (x, was) in [BODY, BOX].into_iter().zip(stood) {
+                 let now = lies(&r, x).expect("it is there")[1];
+-                assert!((now - was).abs() < 0.01, "{what}: {x:?} was at {was} and is at {now}");
++                assert!((now - was).abs() < 0.01, "holds {holds}: {x:?} was at {was} and is at {now}");
+             }
+             let named = part(&giver).things_in(&fetch.iter().map(|c| (*c, false)).collect::<Vec<_>>());
+-            let came = Arrival { replaces, ..given(&mut giver, named, &fetch) };
+-            let before = part(&r).open().things.clone();
++            let came = given(&mut giver, named, &fetch);
+             r.put_arrival(&came).expect("it goes in");
+             r.world.part_world_mut().expect("a part").follow_open();
+-            let open = &part(&r).open().things;
+-            assert!(!open.contains_key(&floor), "{what}: it has come: {open:?}, before: {before:?}");
++            assert!(!part(&r).open().things.contains_key(&floor), "holds {holds}: it has come");
+             for _ in 0..10 {
+                 r.step(&[], false);
+             }
+             let open = &part(&r).open().things;
+-            assert!(!open.contains_key(&floor) && (!holds || open.is_empty()), "{what}: {open:?}, before: {before:?}");
++            assert!(!open.contains_key(&floor) && (!holds || open.is_empty()), "holds {holds}: {open:?}");
+             assert!([BODY, BOX].iter().all(|x| lies(&r, *x).is_some()));
+         }
+     }
+diff --git a/crates/pe-replica/src/replica/sending.rs b/crates/pe-replica/src/replica/sending.rs
+index 35ecdae7780ec57d3683a53afa0fbf9dc5a5cf5b..88cb3ccb936ffb44f96b1d4ac6bf42f7fb8ab3f8 100644
+--- a/crates/pe-replica/src/replica/sending.rs
++++ b/crates/pe-replica/src/replica/sending.rs
+@@ -407,27 +407,41 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.telling.sending.needed_by(self.telling.roll.place(who), ask)
+     }
+ 
+-    /// Who needs which of this player's own actions, as far as that is new since the last call.
++    /// Who needs which of this player's own actions, as far as that is new since the last call. What goes to everybody goes to members too of whom it isn't known here where they are.
+     pub fn acts_to_send(&mut self) -> Vec<(ActAt, Vec<MemberKey>)> {
+         let new = std::mem::take(&mut self.telling.sending.new);
+         let roll = &self.telling.roll;
+-        let who = |all: Players| -> Vec<MemberKey> { all.places().filter_map(|p| roll.key(p)).collect() };
++        let who = |all: Players| -> Vec<MemberKey> {
++            let mut who: Vec<MemberKey> = all.places().filter_map(|p| roll.key(p)).collect();
++            if all.places().any(|p| roll.key(p).is_none())
++                && let Some(w) = self.world.pe_world()
++            {
++                who.extend(w.member_list().present.into_iter().filter(|m| roll.place(m).is_none()));
++            }
++            who
++        };
+         new.into_iter().map(|(_, at, all)| (at, who(all))).filter(|(_, who)| !who.is_empty()).collect()
+     }
+ 
+-    /// After the step of `f`: whom its actions go to.
++    /// After the step of `f`: whom its actions go to. Where nothing is known of what was near whom, as after a history that says nothing of it has taken this one's place, that is everybody:
++    /// an action of which nobody says whom it goes to goes to nobody, none of the others asks for it, and no later frame would ever be signed there (case 44).
+     pub(super) fn note_whom(&mut self, f: Frame, acts: &[Act]) {
+         let t = &self.telling;
+-        let (Some(before), Some(after)) = (t.near(f), t.near(f.next())) else { return };
+-        let Some(world) = self.world.pe_world() else { return };
+-        let by = Signed { now: &after.present, roll: &t.roll, since: None };
++        let Some(world) = self.world.pe_world().filter(|w| t.on() && w.has_ranges()) else { return };
++        if acts.is_empty() && !t.sending.of.contains_key(&f) {
++            return;
++        }
++        let near = t.near(f).zip(t.near(f.next()));
++        let present = near.map_or_else(|| world.presences(), |(_, after)| after.present.clone());
++        let by = Signed { now: &present, roll: &t.roll, since: None };
+         let now = self.reached.max(f);
+         let choice = |act: &Act| {
+-            let some = self.goes_to(world, act, before, after);
++            let some = near.and_then(|(before, after)| self.goes_to(world, act, before, after));
+             let author = t.roll.place(&act.author).map_or(Players::NONE, Players::one);
+             let needed = some.unwrap_or(Players::ALL);
+             let cells = act.names.then(|| {
+-                let of = |x| [before, after].into_iter().filter_map(move |n| n.cell(x));
++                let near = near.map(|(before, after)| [before, after]);
++                let of = |x| near.into_iter().flatten().filter_map(move |n| n.cell(x));
+                 act.changed().flat_map(of).collect::<BTreeSet<_>>().into_iter().collect()
+             });
+             Choice {
+@@ -438,7 +452,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                     .says
+                     .clone()
+                     .filter(|s| s.takes_out || act.about.as_ref().is_some_and(|a| !a.counts_everywhere))
+-                    .map(|s| Said { edit: self.edit_lacks(f, act, before, after), ..s }),
++                    .map(|s| Said { edit: near.and_then(|(b, a)| self.edit_lacks(f, act, b, a)), ..s }),
+                 counted: act.about.as_ref().is_some_and(|a| a.counts_everywhere),
+                 author,
+                 others: (by.everybody() & !author).count(),
+@@ -540,6 +554,51 @@ mod tests {
+         }
+     }
+ 
++    /// (Case 44, @engine-architect) A box goes to whoever is near it, and what this player does to it as well. If nothing is known any more of what was near whom, that goes to everybody. Red with nobody
++    /// named then, and with only those named of whom it is known where they are: it went to nobody, none of the others knew that they lacked anything, and nothing settled any more.
++    #[test]
++    fn what_nobody_can_say_whom_it_concerns_goes_to_everybody() {
++        use pe_seams::test_util::TestKeys;
++        use pe_seams::{Offset, Pos};
++
++        let keys = TestKeys::new(5, 4);
++        let [me, near, far, lost] = [0, 1, 2, 3].map(|n| keys.key(n));
++        let mut r = joined::tests::two_boxes((16.3, 0.25), (18.3, 0.25));
++        let at = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 0.25, 16.3])).expect("in range");
++        let there = [(me, at(16.3)), (near, at(18.3)), (far, at(5_000.0))];
++        pe_world::test_util::stand_at(r.world.world_mut(), 1, &there, Frame(5));
++        // Of one of them nobody knows here where they are.
++        [me, near, far, lost].into_iter().for_each(|m| r.world.world_mut().set_member(m, pe_world::perm::EDIT));
++        r.tell_others(me, 60);
++        (0..3).for_each(|_| _ = r.step(&[], true));
++        let f = Frame(r.frame.0 - 1);
++        assert!(r.telling.near(f).is_some() && r.telling.near(r.frame).is_some(), "it tests nothing");
++        let act = |id: u8| Act {
++            id: EntryRef(Hash([id; 32])),
++            author: me,
++            chain: ChainId(Hash([9; 32])),
++            seq: id.into(),
++            about: Some(About { named: [joined::tests::BOX].into(), ..About::default() }),
++            made: Vec::new(),
++            says: None,
++            applied: true,
++            by_hand: true,
++            names: true,
++            cells: Vec::new(),
++            judged: false,
++            lacks_verdict: false,
++            is_edit: false,
++            bytes: 10,
++        };
++        let mut goes = |r: &mut ReplicaImpl<crate::PeWorld>, id: u8| -> Vec<(u64, BTreeSet<MemberKey>)> {
++            r.note_whom(f, &[act(id)]);
++            r.acts_to_send().into_iter().map(|(at, who)| (at.seq, who.into_iter().collect())).collect()
++        };
++        assert_eq!(goes(&mut r, 1), [(1, [near].into())]);
++        r.telling.near.clear();
++        assert_eq!(goes(&mut r, 2), [(2, [near, far, lost].into())]);
++    }
++
+     /// Asked again, an action goes to whoever is new, and nobody is taken back. What is counted is what became of it in the end.
+     #[test]
+     fn an_action_goes_to_whoever_a_later_answer_names_and_is_counted_once() {
+diff --git a/crates/pe-world/src/savelog/as_world.rs b/crates/pe-world/src/savelog/as_world.rs
+index 6135a279cc142fed247b40cea08a67fadc459bf5..b445a049e894d8468e1a11a018b448e371ed7af8 100644
+--- a/crates/pe-world/src/savelog/as_world.rs
++++ b/crates/pe-world/src/savelog/as_world.rs
+@@ -129,7 +129,12 @@ impl Part {
+         // Its own map comes last: until then it is a world like any, which what is put in is judged by.
+         w.set_here(Here::default());
+         let draft = home::placed_by(now.line, now.store().seed());
++        // What hangs on something has its place in the order there, which says at which step it was put there, and a world takes none of a later step than its own. In frame 0 that would refuse
++        // whatever this session hung somewhere (case 43), and with it every place, for all that was saved since the last table comes along with each.
++        let steps = w.steps_before();
++        w.set_steps_before(steps.max(content.steps_before()));
+         let (placed, ids) = content.put_in(&mut w, Frame(0), pe_core::Pos::ORIGIN, &draft);
++        w.set_steps_before(steps);
+         w.members = members;
+         if !placed.whole() {
+             let what = |l: &crate::content::LeftOut| (ids.get(l.item as usize).copied(), l.why.clone());
+diff --git a/crates/pe-world/tests/saved_in_part.rs b/crates/pe-world/tests/saved_in_part.rs
+index 0d64e5140ab4dc5fe9db58adb61b11fd30a826f0..a5930c48536b65ffef3970af6f3dd467e40bbecd 100644
+--- a/crates/pe-world/tests/saved_in_part.rs
++++ b/crates/pe-world/tests/saved_in_part.rs
+@@ -754,6 +754,48 @@ fn the_file_brings_what_the_running_world_does() {
+     assert!(left > 20 && alone > 5, "{left} came by themselves, {alone} without all their parts");
+ }
+ 
++/// (Case 43, @provenance-eng, @engine-architect) In one session, things are hung on a box one after another, and each time the domain is saved. Every place of the file can be read at any time, that one with all that hangs
++/// there. And the file opens whole with all of it, of which the next save takes nothing out. Red with a place that is put together at the step at which this session began: each thing hung on something since is
++/// refused, and with it every place.
++#[test]
++fn what_this_session_hung_on_something_is_read_with_its_place() {
++    const HUNG: usize = 10;
++    let mut d = Domain::new();
++    d.save(true);
++    d.table();
++    let (on, own, other) = (oid(d.boxes[0].0), site_of(d.boxes[0].1), site_of(d.boxes[5].1));
++    let places = |d: &Domain, hung: usize, what: &str| {
++        // What hangs there is small, and lies in smaller cells than the box.
++        for c in [own, other] {
++            let part = d.by_place().near_in(&[(c, true)], &|_| true).expect("a cell");
++            let place = part.as_world_in(&d.w, &[(c, true)], &|_| true);
++            let place = place.unwrap_or_else(|e| panic!("{what}, {hung} hung there, {c:?}: {e:?}")).world;
++            if c == own {
++                assert_eq!(place.store().children(on).count(), hung, "{what}");
++            }
++        }
++    };
++    for n in 1..=HUNG {
++        d.pass(1);
++        let rows = vec![row(Transform::local([0.2 * n as f64, 0.5, 0.0])), row(Light::default())];
++        d.edit(Op::Create { new: 0, parent: Target::Existing(on), index: None, rows });
++        d.pass(1);
++        d.save(true);
++        places(&d, n, "saved since the table");
++    }
++    d.table();
++    places(&d, HUNG, "in the table");
++
++    let (saved, line) = (read(&d.file).expect("a file").state, pe_world::preset::genesis_line(b"a home's record"));
++    let (c, numbers) = saved.content();
++    let home = home_on(line, 5, BlobStore::default(), Pos::ORIGIN, &c).expect("it opens");
++    assert!(home.left.whole(), "{:?}", home.left);
++    assert_eq!(home.world.store().children(on).count(), HUNG, "opened whole");
++    let t = Tracker::open(&saved, &c.ids, &numbers, scenery_ids().to_vec());
++    let next = t.next(&home.world.snapshot(Frame(1)), false).expect("a save");
++    assert!(next.change.gone.is_empty(), "the next save takes out {:?}", next.change.gone);
++}
++
+ /// A group that has nothing of its own but a script takes along what is below it, so it has no mark. Neither has it after a save,
+ /// opened whole or in part: its script's row comes after everything else. Red with the marks set before that.
+ #[test]
