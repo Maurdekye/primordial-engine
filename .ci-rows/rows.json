@@ -1,0 +1,575 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3200cb49f3de35f237798b10aa7cc21cc3577da8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a2fde92f63b2c5e918992be9c0920f82b2727471",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive",
+    "--",
+    "what_is_asked_for_on_coming_to_a_place_is_let_in_soon"
+   ],
+   "fails": [
+    "what_is_asked_for_on_coming_to_a_place_is_let_in_soon"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ef934b1732714cc2afa56aedd6fd2ae6d2bd1855",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "gaps::",
+    "--nocapture"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "adbab200738af218b531454180b21eba0c5dd7e3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_two_did_comes_side_by_side",
+    "--nocapture"
+   ],
+   "fails": [
+    "what_two_did_comes_side_by_side"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca098c3efba5e4cae05baf48384ba1b48c018f53",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "leap::",
+    "join::",
+    "joining::",
+    "standstill::",
+    "way_out::"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca098c3efba5e4cae05baf48384ba1b48c018f53",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--test-threads=2",
+    "sim::tests::a_donor_s_waited_hold_that_comes_back_not_yet_answers_not_yet",
+    "sim::tests::a_join_s_catch_up_is_never_noted_as_behind",
+    "sim::tests::a_leave_that_never_goes_out_says_so",
+    "sim::tests::a_member_whose_link_is_lost_and_is_unheard_is_said_closed_after_the_grace_period_and_back_when_heard",
+    "sim::tests::a_push_that_was_refused_while_apart_leaves_nobody_apart",
+    "sim::tests::a_return_that_never_gets_in_ends_though_the_line_drops_again_and_again",
+    "sim::tests::a_slow_one_who_gives_up_sends_nobody_far_back_and_gets_over",
+    "sim::tests::after_a_short_time_apart_what_they_did_goes_in_as_late_actions",
+    "sim::tests::nothing_jumps_back_where_somebody_comes_with_an_older_copy",
+    "sim::tests::somebody_joins_just_as_something_is_missing_there",
+    "sim::tests::two_who_come_back_together_get_nothing_new",
+    "sim::tests::what_a_player_who_crashed_did_is_as_the_newest_word_of_it_has_it",
+    "sim::tests::what_somebody_deleted_while_cut_off_is_gone_for_whoever_is_far_away_too",
+    "sim::tests::who_comes_back_after_somebody_else_joined_makes_one_world_with_both",
+    "sim::tests::whoever_is_back_at_once_goes_on_settling_while_others_act_far_away",
+    "sim::tests::whoever_joins_and_never_settles_anything_holds_nobody_up_for_long",
+    "sim::tests::whoever_joins_in_the_first_second_of_a_domain_gets_in",
+    "sim::tests::whoever_joins_while_the_arrival_spot_moves_comes_in_at_the_new_one",
+    "sim::tests::work_done_while_away_reaches_a_member_that_took_a_world_meanwhile"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca098c3efba5e4cae05baf48384ba1b48c018f53",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--test-threads=2",
+    "sim::tests::a_fourth_player_joins_while_the_others_merge_a_long_absence",
+    "sim::tests::a_join_s_line_logged_again_isn_t_shown_as_news",
+    "sim::tests::a_member_dark_for_a_while_then_back_finalizes_on_a_loaded_machine",
+    "sim::tests::a_model_deleted_and_brought_back_minutes_later_is_whole_for_whoever_is_far_away_too",
+    "sim::tests::a_quit_doesn_t_wait_for_a_game_that_crashed_before",
+    "sim::tests::a_return_waits_while_something_is_stepped_again_here",
+    "sim::tests::a_slow_player_stays_as_long_as_going_over_would_throw_away_more",
+    "sim::tests::all_goes_on_settling_however_far_back_is_stepped_again",
+    "sim::tests::once_all_begin_anew_each_crate_is_where_whoever_was_there_has_it",
+    "sim::tests::travel_away_and_back_alone_never_rolls_back",
+    "sim::tests::two_who_join_at_the_same_moment_both_get_in",
+    "sim::tests::what_a_return_brought_is_no_guess_again_while_somebody_else_s_is_under_way",
+    "sim::tests::what_somebody_did_in_a_time_apart_isn_t_replaced_by_what_was_there_before",
+    "sim::tests::who_falls_for_good_while_nobody_answers_comes_back",
+    "sim::tests::whoever_is_back_at_once_has_no_body_until_their_leaving_is_known",
+    "sim::tests::whoever_joins_and_settles_nothing_more_goes_too",
+    "sim::tests::whoever_joins_late_waits_no_longer_than_whoever_joins_soon",
+    "sim::tests::whoever_joins_without_a_link_to_one_of_them_is_in_as_soon"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca098c3efba5e4cae05baf48384ba1b48c018f53",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--test-threads=2",
+    "sim::tests::a_held_late_pose_moves_the_other_players_hand_as_one_rolled_back_at_once_on_a_loaded_machine",
+    "sim::tests::a_join_s_line_shows_on_the_status_line_and_comes_down_on_time",
+    "sim::tests::a_member_dark_for_a_while_then_back_finalizes_on_a_slow_machine",
+    "sim::tests::a_place_that_a_return_has_worked_out_is_in_no_doubt_once_it_is_in",
+    "sim::tests::a_range_switched_on_while_the_other_one_is_away_holds_for_both",
+    "sim::tests::a_rollback_re_stepped_over_a_few_ticks_is_not_behind_real_time",
+    "sim::tests::a_third_player_comes_back_with_every_action_on_its_way",
+    "sim::tests::an_old_copy_doesn_t_pull_a_crate_back_from_whoever_pushes_it",
+    "sim::tests::one_who_comes_back_to_two_others_makes_one_world_with_both",
+    "sim::tests::travel_away_shows_the_body_idle_and_coming_back_clears_it",
+    "sim::tests::two_who_join_in_the_first_second_of_a_domain_both_get_in",
+    "sim::tests::what_came_of_the_last_actions_of_one_far_away_who_crashed_is_the_same_for_both_after_a_return",
+    "sim::tests::what_somebody_did_who_is_back_after_three_minutes_counts",
+    "sim::tests::who_falls_into_the_void_far_away_is_back_where_members_arrive",
+    "sim::tests::whoever_is_back_at_once_keeps_their_new_body",
+    "sim::tests::whoever_joins_as_somebody_else_holds_settling_up_stays",
+    "sim::tests::whoever_joins_while_a_return_waits_asks_at_once_for_what_was_done",
+    "sim::tests::whoever_never_gets_to_the_others_world_comes_in_anew"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca098c3efba5e4cae05baf48384ba1b48c018f53",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--test-threads=2",
+    "sim::tests::a_held_walk_stops_or_jumps_at_every_phase_of_the_window_as_rolled_back_at_once",
+    "sim::tests::a_join_waits_for_a_live_only_donor_s_late_image",
+    "sim::tests::a_member_dark_for_a_while_then_back_finalizes_with_the_others_and_never_diverges",
+    "sim::tests::a_player_cut_off_for_a_moment_lets_go_of_nothing",
+    "sim::tests::a_rejoin_closes_no_chain_of_the_player_who_stayed",
+    "sim::tests::a_script_commit_drained_while_a_join_holds_commits_is_held_back",
+    "sim::tests::a_third_player_joins_with_every_action_on_its_way",
+    "sim::tests::an_open_dash_s_pose_reaches_the_other_member_and_its_close_takes_it_away",
+    "sim::tests::one_who_is_away_longer_comes_back_to_two_who_were_apart_themselves",
+    "sim::tests::two_go_on_settling_once_a_third_that_crashed_is_kicked",
+    "sim::tests::two_whose_words_and_worlds_have_parted_have_the_same_in_the_end",
+    "sim::tests::what_falls_far_away_lies_there_in_everybody_s_copy",
+    "sim::tests::what_somebody_did_who_was_cut_off_as_they_left_counts",
+    "sim::tests::whoever_comes_back_is_with_the_others_while_both_sides_are_merged",
+    "sim::tests::whoever_is_far_away_gets_a_player_s_name_too",
+    "sim::tests::whoever_joins_at_a_standstill_waits_and_begins_with_the_others",
+    "sim::tests::whoever_joins_while_a_return_waits_holds_up_no_plan_that_is_made_beside_the_game",
+    "sim::tests::whoever_stood_still_for_a_moment_makes_nobody_s_return_a_large_one"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca098c3efba5e4cae05baf48384ba1b48c018f53",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--test-threads=2",
+    "sim::tests::a_held_walk_that_steers_walks_in_the_room_or_sways_draws_the_body_as_rolled_back_at_once",
+    "sim::tests::a_join_whose_only_sender_never_comes_back_ends_within_30_s",
+    "sim::tests::a_member_said_to_have_dropped_that_comes_back_to_leave_is_told_left_not_back",
+    "sim::tests::a_player_joins_with_the_whole_domain",
+    "sim::tests::a_return_that_goes_on_unlike_on_both_sides_ends_with_both_together",
+    "sim::tests::a_script_far_away_leaves_a_return_as_it_is",
+    "sim::tests::a_voided_away_goes_again",
+    "sim::tests::each_rollback_s_line_names_the_entries_it_stepped_again_for",
+    "sim::tests::p2_8_a_member_dark_past_keep_s_then_back_finalizes_with_the_others",
+    "sim::tests::two_go_on_while_a_third_s_return_never_gets_in_and_it_ends_all_the_same",
+    "sim::tests::under_the_session_s_routing_late_changes_cheaper_than_a_swap_roll_back_inline",
+    "sim::tests::what_is_drawn_far_away_is_in_the_domain_s_file",
+    "sim::tests::what_somebody_made_far_away_is_gone_when_a_player_gets_there",
+    "sim::tests::whoever_comes_back_states_again_though_somebody_far_away_went_on",
+    "sim::tests::whoever_is_left_with_a_hole_lets_the_returned_player_in",
+    "sim::tests::whoever_joins_from_before_a_script_gets_in",
+    "sim::tests::whoever_joins_while_a_return_waits_learns_where_somebody_walked_meanwhile",
+    "sim::tests::whoever_walks_off_as_the_line_is_back_is_where_they_are_for_everybody"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 9",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca098c3efba5e4cae05baf48384ba1b48c018f53",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--test-threads=2",
+    "sim::tests::a_join_is_told_once_to_who_was_there_and_not_to_the_joiner",
+    "sim::tests::a_joiner_doesn_t_go_back_to_a_world_from_before_it_joined",
+    "sim::tests::a_member_stalled_past_the_pending_cap_comes_back_and_finality_resumes",
+    "sim::tests::a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner",
+    "sim::tests::a_return_that_is_brought_in_puts_nobody_behind",
+    "sim::tests::a_script_that_one_of_two_changed_while_they_were_apart_is_the_same_for_both",
+    "sim::tests::a_walking_body_and_its_hands_move_while_held_as_rolled_back_at_once",
+    "sim::tests::everybody_gets_out_of_a_standstill",
+    "sim::tests::settling_catches_up_once_a_newcomer_has_all_that_is_around_them",
+    "sim::tests::two_pairs_that_were_apart_don_t_wait_for_each_other_for_good",
+    "sim::tests::what_a_friend_does_far_away_is_saved_though_nobody_lets_go_of_anything",
+    "sim::tests::what_one_of_three_never_got_to_join_isn_t_lost_when_they_drop_out",
+    "sim::tests::what_stood_where_only_one_of_them_was_is_there_after_a_dropout",
+    "sim::tests::whoever_goes_after_a_second_time_apart_has_what_they_did_then",
+    "sim::tests::whoever_joins_after_somebody_left_while_cut_off_has_it_all_for_certain",
+    "sim::tests::whoever_joins_goes_only_once_while_the_others_wait_for_each_other_too",
+    "sim::tests::whoever_joins_while_a_return_waits_settles_with_the_others",
+    "sim::tests::with_nobody_left_who_has_it_all_the_join_ends"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 10",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca098c3efba5e4cae05baf48384ba1b48c018f53",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--test-threads=2",
+    "sim::tests::a_join_outlives_its_only_sender_s_8_s_freeze",
+    "sim::tests::a_kicked_joiner_joins_again_and_plays",
+    "sim::tests::a_member_unheard_on_every_path_is_said_to_have_dropped_after_the_grace_period_and_back_when_heard",
+    "sim::tests::a_player_whose_game_was_killed_comes_back_and_plays",
+    "sim::tests::a_return_that_never_gets_in_ends_in_the_others_world",
+    "sim::tests::a_second_player_joins_without_waiting_for_anybody",
+    "sim::tests::a_wall_that_a_script_made_far_away_is_there_for_both_after_a_return",
+    "sim::tests::nobody_at_a_standstill_waits_for_somebody_who_goes_over",
+    "sim::tests::somebody_joins_a_world_whose_loss_was_let_be",
+    "sim::tests::two_who_are_far_apart_send_each_other_next_to_nothing",
+    "sim::tests::what_a_player_left_behind_comes_back_from_the_file",
+    "sim::tests::what_slides_far_away_meets_a_small_crate_there",
+    "sim::tests::what_two_did_apart_counts_for_both_once_they_hear_each_other_again",
+    "sim::tests::whoever_had_the_newest_word_of_a_crashed_player_may_crash_too",
+    "sim::tests::whoever_joins_and_never_settles_anything_goes_if_the_others_are_slow_too",
+    "sim::tests::whoever_joins_has_what_was_moved_there_just_before",
+    "sim::tests::whoever_joins_while_somebody_does_something_there_gets_in",
+    "sim::tests::without_the_outage_mark_a_dropout_raises_a_stamp_lead"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1821c8230fe1abe7f84e0d79cd03e65b9361c16d",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "scripts_stand"
+   ],
+   "fails": [
+    "a_script_stands_where_nobody_is_and_catches_up_a_minute_once"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1124bd4aafe7c5eaf76dc4cebe30696fdac52137",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "scripts_stand"
+   ],
+   "fails": [
+    "what_lies_in_no_place_runs_on"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "295662fd6531c64e577b2dbd21f42bb68674aafa",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "scripts_stand"
+   ],
+   "fails": [
+    "what_stopped_later_begins_later_in_the_minute"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "569c218621fbebced5dfdae5385a61219915112e",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "scripts_stand"
+   ],
+   "fails": [
+    "what_changed_while_nobody_was_there_starts_a_script_once_somebody_comes"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "de7f4c68e8f9dcca2fa0a384f972441670fd1ec3",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "scripts_stand"
+   ],
+   "fails": [
+    "what_changed_there_starts_a_script_once_it_is_brought_to_somebody"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e53da6aa547dcd210e701b7c1c0c122ffc70b3ea",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "scripts_stand"
+   ],
+   "fails": [
+    "what_changed_where_nobody_ever_was_starts_a_script_once_somebody_comes"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0d06f80138c0c28c8d4a430ead612f3b2aed203e",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--lib",
+    "whose_scripts_stand_still"
+   ],
+   "fails": [
+    "whose_scripts_stand_still"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bf821542738d913605c411dddc36b996fcc77a55",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "when",
+    "--",
+    "what_waits_where_nobody_is_costs_nothing"
+   ],
+   "fails": [
+    "what_waits_where_nobody_is_costs_nothing"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "98f99093db8e0d6e3cefb994b330563cc6b6ce14",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "when",
+    "--",
+    "what_waits_where_nobody_is_costs_nothing"
+   ],
+   "fails": [
+    "what_waits_where_nobody_is_costs_nothing"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e6685dddcf537daf283188ba9414a33f1da8a8fc",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "when",
+    "--",
+    "a_first_mark_where_nobody_is"
+   ],
+   "fails": [
+    "a_first_mark_where_nobody_is_isn_t_lost_when_the_budget_runs_out"
+   ],
+   "patch": "t15.patch"
+  }
+ ]
+}
