@@ -88,8 +88,10 @@ pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWor
     pe_world::set_search_thread_start(lower_priority);
     let replica = replica
         .with_threaded_reruns(Some(lower_priority))
+        .with_returns()
         .with_hold_thread(Some(lower_priority))
-        .with_swaps(SWAP_WITHIN);
+        .with_swaps(SWAP_WITHIN)
+        .with_places();
     // The root each machine signs every 2 s covers the whole world, so it is taken on a thread too.
     let (thread, check) = sig_switches();
     let replica = if check { replica.with_sig_check(true).with_handed_check(true) } else { replica };
@@ -114,10 +116,16 @@ pub fn sig_switches() -> (bool, bool) {
     (!is("PE_SIG_THREAD", "0"), is("PE_SIG_CHECK", "1"))
 }
 
+/// (Regions, step 2) Whether this player comes into a domain once what lies around them is there, with the rest following
+/// ([`crate::entering`]): only where `PE_ENTER_EARLY=1` says so, for a trial. Local: nobody else needs to know.
+pub fn enters_early() -> bool {
+    std::env::var("PE_ENTER_EARLY").is_ok_and(|v| v.trim() == "1")
+}
+
 /// [`with_reruns`] as v0.1.3 and v0.1.4 ran it, and as pe-app's lockstep unit rows do: each job steps on the simulation
 /// thread, at most 8 frames a tick.
 pub(crate) fn on_sim_thread(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
-    replica.with_reruns().with_swaps(SWAP_WITHIN).with_sig_thread_inline()
+    replica.with_reruns().with_returns().with_swaps(SWAP_WITHIN).with_places().with_sig_thread_inline()
 }
 
 /// Run on a re-run job's thread as it starts: below normal priority, so the simulation, render and network threads
