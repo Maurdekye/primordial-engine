@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/silent.rs b/crates/pe-replica/src/replica/silent.rs
+index 31bb6a26c726615e15b12a278c05424ca25bbb3e..fbe78127e183abeaf15c97435c8f9ee324180a1f 100644
+--- a/crates/pe-replica/src/replica/silent.rs
++++ b/crates/pe-replica/src/replica/silent.rs
+@@ -125,7 +125,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             _ if from >= self.frame || self.may_begin_at(from).is_ok() => from,
+             // Less is known than was thought, from before all that is still kept: what is open stays so.
+             Some((_, at)) => (*at).max(from),
+-            None => self.open_since.map_or(from, |settled| settled.max(from)),
++            None => from,
+         }
+     }
+ 
