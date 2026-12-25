@@ -1,0 +1,67 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e3426cabfe8d70a39bb4c8405fc75bd098a2869a",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "still",
+    "--",
+    "what_was_built_just_after",
+    "what_was_only_changed"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c0cd6fa3d0963c42886af2a63fa216e0bda67375",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "still",
+    "--",
+    "what_was_built_just_after",
+    "what_was_only_changed"
+   ],
+   "fails": [
+    "what_was_built_just_after_the_copy_stays_as_the_place_wakes"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "83a5107972676922871b85d04667848afc8d6aed",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "still",
+    "--",
+    "what_was_built_just_after",
+    "what_was_only_changed"
+   ],
+   "fails": [
+    "what_was_only_changed_after_the_copy_goes_if_the_copy_lacks_it"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

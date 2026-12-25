@@ -81,7 +81,7 @@ fn resolve_contact_body_sim(
 }
 
 /// (b3RemoveNonTouchingContact)
-fn remove_non_touching_contact(world: &mut World, set_index: i32, local_index: i32) {
+pub(crate) fn remove_non_touching_contact(world: &mut World, set_index: i32, local_index: i32) {
     let set = &mut world.solver_sets[set_index as usize];
     let moved_index = set.contact_indices.len() as i32 - 1;
     set.contact_indices.swap_remove(local_index as usize);
