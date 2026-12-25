@@ -1,0 +1,129 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bea87ae88921ea1144d5cfb78684d9e2b9ca2be2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "walking::",
+    "returning::",
+    "exchange::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7417c06d6a0984c0281d31e091db89f438d37c2d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "exchange::tests::a_place_that_nobody_gives_is_known_after_a_minute"
+   ],
+   "fails": [
+    "a_place_that_nobody_gives_is_known_after_a_minute"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f423732955d062db7bbed06a5628b21dc7bc0e1a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_place_of_which_everybody_has_only_an_old_copy"
+   ],
+   "fails": [
+    "a_place_of_which_everybody_has_only_an_old_copy_is_waited_for_no_longer"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a36a9bb3961662e58bb26efa2237562305d118a5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "an_old_copy_stays_if_whoever_had_it_since_is_gone"
+   ],
+   "fails": [
+    "an_old_copy_stays_if_whoever_had_it_since_is_gone"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bea87ae88921ea1144d5cfb78684d9e2b9ca2be2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_came_of_the_last_actions_of_one_far_away",
+    "a_place_that_somebody_only_promises",
+    "a_place_that_nobody"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "68b021a7770699ecb57be83e4f24d7f4dbcacad8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_loads_on_a_slow_line",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
