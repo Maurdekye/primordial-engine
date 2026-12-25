@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..48176394e93bb6583ef7705427915abb83f18e58 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -261,7 +261,7 @@ impl Inner {
+             if was == Word::Fine {
+                 return Ok(s.round);
+             }
+-            let (Some(card), Some(_)) = (s.card, &self.programs.game) else { return Err(No::Because(NO_CARD.into())) };
++            let (Some(card), Some(_)) = (s.card, &self.programs.game) else { return Ok(s.round) };
+             // The line comes first: once the card has it, there may be no time for one.
+             s.notes.write(if was == Word::Late { Word::ApartAgain } else { Word::Apart }, v);
+             s.on_trial = Some((*v, false));

@@ -105,7 +105,9 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
             }
             Op::Delete { id } => format!("deleted {}", obj(id)),
             Op::Reparent { id, parent, .. } => format!("moved {} under {}", obj(id), obj(parent)),
-            Op::SetField { id, component, field: f, .. } => format!("set {} on {}", field(*component, *f), obj(id)),
+            Op::SetField { id, component, field: f, .. } | Op::SetAsset { id, component, field: f, .. } => {
+                format!("set {} on {}", field(*component, *f), obj(id))
+            }
             Op::SetLink { id, component, field: f, to: Target::Root, .. } => {
                 format!("cleared {} on {}", field(*component, *f), obj(id))
             }
@@ -154,6 +156,13 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
                     "committed {} of script {hex}… for attestation",
                     if base.is_some() { "a new version" } else { "the first version" }
                 )
+            }
+            Op::CommitShader { script: pe_world::edit::AssetTarget::New(_), .. } => {
+                "committed a new shader".to_string()
+            }
+            Op::CommitShader { script: pe_world::edit::AssetTarget::Existing(script), .. } => {
+                let hex: String = script[..4].iter().map(|b| format!("{b:02x}")).collect();
+                format!("committed a new version of shader {hex}…")
             }
             Op::AttestBuild { script, .. } => {
                 let hex: String = script[..4].iter().map(|b| format!("{b:02x}")).collect();

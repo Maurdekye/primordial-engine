@@ -132,7 +132,7 @@ pub mod sneak {
     use super::Sneak;
     use pe_sdk::component::Component;
     use pe_sdk::guest::{Batch, BatchArea, System};
-    use pe_sdk::layout::{Access, Stage, status};
+    use pe_sdk::layout::{Access, Stage};
     use pe_sdk::manifest::SystemInfo;
 
     const DECLARED: SystemInfo = SystemInfo {
@@ -161,8 +161,7 @@ pub mod sneak {
             Ok(c) => c.iter_mut().for_each(|s| s.n = 999),
             Err(s) => return s,
         }
-        b.finish();
-        status::OK
+        b.finish()
     }
 }
 
@@ -225,7 +224,7 @@ pub mod nosy {
     use super::{Counter, Nosy};
     use pe_sdk::component::Component;
     use pe_sdk::guest::{Batch, BatchArea, System};
-    use pe_sdk::layout::{Access, Stage, status};
+    use pe_sdk::layout::{Access, Stage};
     use pe_sdk::manifest::SystemInfo;
 
     const DECLARED: SystemInfo = SystemInfo {
@@ -247,9 +246,8 @@ pub mod nosy {
         let declared = DECLARED;
         match Batch::new(area, &declared, &[<Nosy as Component>::SIZE]) {
             Ok(mut b) => b.finish(),
-            Err(s) => return s,
+            Err(s) => s,
         }
-        status::OK
     }
 }
 
@@ -268,7 +266,7 @@ pub mod follow {
     use pe_sdk::component::Component;
     use pe_sdk::engine::{Pose, Transform};
     use pe_sdk::guest::{Batch, BatchArea, System};
-    use pe_sdk::layout::{Access, Stage, status};
+    use pe_sdk::layout::{Access, Stage};
     use pe_sdk::manifest::SystemInfo;
     use pe_sdk::space::Offset;
 
@@ -318,8 +316,7 @@ pub mod follow {
                 let _ = t[i].translate(Offset::new(dx, 0.0, 0.0));
             }
         }
-        b.finish();
-        status::OK
+        b.finish()
     }
 }
 

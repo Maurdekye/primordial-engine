@@ -77,6 +77,8 @@ pub struct System {
     pub results: Values,
     /// The fields it waits for (SDK 5), by component: it runs only on objects where one has changed. Empty: in every step.
     pub when: Vec<(String, Fields)>,
+    /// What it sets on other objects (SDK 6; logic.md 3.3b), by component: the fields it sets, and those it only reads.
+    pub sets: Vec<(String, Grain)>,
 }
 
 impl System {
@@ -291,7 +293,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
     }
     let abi = r.u32()?;
     let sdk = r.u32()?;
-    if !matches!(sdk, 1..=5) {
+    if !matches!(sdk, 1..=6) {
         return Err(ManifestError(format!("unsupported SDK version {sdk}")));
     }
     let batch_addr = r.u32()?;
@@ -430,6 +432,23 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
             }
             check_when(&name, context, &components, &bound, &grain, &when)?;
         }
+        let mut sets: Vec<(String, Grain)> = Vec::new();
+        if sdk >= 6 {
+            for _ in 0..r.count(MAX_BOUND as u32, "components it sets")? {
+                let c = r.component_name(&uses)?;
+                let n = components.iter().find(|k: &&Component| k.name == c).map(|k| k.fields.len() as u32);
+                let at = format!("system {name}, sets {c}");
+                let g = Grain { reads: r.fields(n, &at)?, writes: r.fields(n, &at)?, prev: r.fields(n, &at)? };
+                check_grain(&g, Access::Write, &at)?;
+                if !g.prev.is_empty() {
+                    return Err(ManifestError(format!("{at}: it can't read last step's values")));
+                }
+                if sets.iter().any(|(b, _)| *b == c) {
+                    return Err(ManifestError(format!("{at}: listed twice")));
+                }
+                sets.push((c, g));
+            }
+        }
         let s = System {
             name,
             context,
@@ -448,6 +467,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
             args,
             results,
             when,
+            sets,
         };
         check_context(&s)?;
         systems.push(s);
@@ -587,6 +607,7 @@ fn check_context(s: &System) -> Result<(), ManifestError> {
             &[
                 (s.creates, "creates objects"),
                 (s.physics, "sets velocities"),
+                (!s.sets.is_empty(), "sets other objects' fields"),
                 (s.members, "reads the member list"),
                 (!s.reads_other.is_empty(), "reads other objects without a reference"),
                 (!s.emits.is_empty(), "emits events"),
@@ -601,6 +622,7 @@ fn check_context(s: &System) -> Result<(), ManifestError> {
             &[
                 (s.creates, "creates objects"),
                 (s.physics, "sets velocities"),
+                (!s.sets.is_empty(), "sets other objects' fields"),
                 (!s.emits.is_empty(), "emits events"),
                 (!s.calls.is_empty(), "calls methods"),
                 (prev, "reads last step's values"),

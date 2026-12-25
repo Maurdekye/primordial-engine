@@ -221,21 +221,22 @@ itself is WS-diverge's (M5, "re-merging later, by choice"):
   the old place. A note for WS-logic's documentation.
 - **Settings** (answer 2): the line merged into keeps its settings unless the admins choose otherwise in the preview.
 - **World-wide logic** (answer 4): it stays limited to the things it came with unless an admin widens it. For that,
-  every object records the line it was born on, as a small index (`Node.born_on: u32`) into a hashed world table,
-  `lines`, of the line ids that object births name; and each script row (5.4) holds the set of lines its world-wide
+  every incoming object gets a component that names the line it came from, by its place in a hashed list of lines (the
+  `lines` table); an object without one was born here. The merge writes those objects anyway, and no other object pays for
+  it. And each script row (5.4) holds the set of lines its world-wide
   queries cover, which only an admin's edit widens. The rule itself and its worked example are WS-logic's, before
   it is built (file 20, 7) [I].
 - **Merging two `lines` tables** (@design-reviewer's r9 Low 1; @chunks-reviewer's r9 L3): the two sides may give one
   index to different lines. The line merged into keeps its indices unchanged; the incoming side's lines that it
-  lacks are appended in `LineId` order; and the incoming objects' `born_on` values are remapped to the merged
+  lacks are appended in `LineId` order; and the incoming objects' components are written for the merged
   indices. It is deterministic. The cost is one row write per incoming object (shared objects already carry the
   merged-into side's index), which the placement shift touches anyway.
 - **History is kept, deleted things included** (file 20, 5): the world record of each side comes along, joined at
   the common ancestor. Dropping history on purpose ("share from now, without its past") is a branch from a cut with
   the history cut off, a later feature.
 
-**For M1:** the origin constant, line ids in every derivation, and the reserved `Node.born_on` field and `lines`
-table. Merging unrelated worlds is M5's.
+**For M1:** the origin constant, line ids in every derivation, and the reserved `lines`
+table. (`Node` had a reserved `born_on` until 2026-12-24; `made` has its place, 3.3.) Merging unrelated worlds is M5's.
 
 ### 2.4 M1's ball pit: disposable genesis code
 
@@ -505,7 +506,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     save writes them as it read them, however often. A script that comes with content appended to other content has
     never run there, and joins the script there that has its source, if one does. That a fault stopped a script isn't
     saved: it starts again when the domain opens. No built module is saved, and no player's own values. The section `steps` is the domain's step
-    count (6.6, config item 10).
+    count (6.6, config item 10), with or without scripts.
   - **A copy of single objects** leaves scripts out so far, and counts their rows (`skipped_rows`).
 
   One object inside another is copied on its own too, with its subtree, standing where it stood: out of content
@@ -837,7 +838,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   WorldApi's `query` and the inspector read poses and velocities from the replica's frame view (S5), never from `BodyState`.
 - **Edit versions are not a component** (@chunks-reviewer's F6). Every column keeps, beside each row, that row's
   version (7.3): the `EntryRef` of the last edit that wrote it and the op's index, 36 bytes padded to 40, in a
-  parallel array of the column's blocks. An object's structural version and its object version (7.3) are fields of
+  parallel array of the column's blocks. An object's version (7.3) is a field of
   its `Node` row. All are in the object's leaf hash (6.3).
 - **No string kind, no list kind.** Variable-length data is a blob [I, from file 04 A1]. A name is a `BlobRef` to
   UTF-8 bytes. A list of objects is children, or a blob. That keeps rows fixed-size, which is what makes them cheap
@@ -886,7 +887,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `Hand` | no | each member's own, through inputs (8.1) |
   | `SimSize` | no | it chooses the object's region level (3.5, M4); writes come with that work |
   | `Protection` | no | rewriting `owner` would be an ownership change through logic (@iter-bench's question) |
-  | another script's components or tag | no | a script writes only its own components and the engine ones marked here |
+  | another script's components | those of a script it `uses` | on the objects it runs on (logic.md 7.5); never a tag |
 
 - **Sound** (the home ambience item; registered in every world by the engine registry, so a sounding object can be
   carried into any world): a source on an object, world state like `Light`, written by edits and scripts, hashed and
@@ -984,7 +985,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     number, since the table names it. The bytes before the number never change.
 - **Component ids are derived too** (@chunks-reviewer's F7). `ComponentId` widens to 128 bits. Engine components keep
   small fixed values below 2^32. A script's component gets `u128::from_le_bytes(BLAKE3("pe.component" ‖ V ‖ name ‖
-  schema hash)[..16])` (the schema hash is 6.6's BLAKE3 hash of the description, which has no id in it, so the
+  schema hash)[..16])` (the schema hash is 6.6's BLAKE3 hash of the description, here always without a default row (7.9c), which has no id in it, so the
   derivation is not circular: pe-sim's own XXH64 schema hash covers the id and is not used here; @iter-bench), where **V is the content hash of one script version**, the hash of its source archive (one blob,
   logic.md 4.1a; @coordinator-opus, @iter-bench), not the stable asset
   id: this supersedes r7's asset-keyed ids. Every version has its own ids, and a commit **re-keys** the old version's
@@ -1047,7 +1048,7 @@ and stops nothing without one.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `shader` | hash | all zeros: the engine's own, whose inputs are the `Standard` on the same object; any other is refused so far |
+| `shader` | hash | all zeros: the engine's own, whose inputs are the `Standard` on the same object; else the asset id of a player's shader (7.9c), whose inputs are its component there |
 | `blend` | `u32` | 0 solid, 1 cutout (below the shader's cutoff nothing is drawn), 2 blended; any other is refused |
 | `both_sides` | bool | draws the back of each triangle too |
 
@@ -1069,7 +1070,10 @@ and stops nothing without one.
 
 - **Many objects can share one material:** each names the object that has it, and an edit of it shows on all of them.
 - **`Material` says how, the shader's component says with what.** `shader` empty is the engine's standard one, whose inputs
-  are the `Standard` row beside it; no other is accepted yet. A map multiplies its number, so a map given without its
+  are the `Standard` row beside it. A player's (7.9c) has its own component beside it, and without that row, or while it is
+  off, its defaults. A `Standard` there too is what stands for the shader wherever it can't be drawn: it isn't ready here,
+  it has a mistake, its maker is hidden, or it is far away. Without one that is plain grey. An id the world has no shader for
+  counts as the engine's own. A map multiplies its number, so a map given without its
   number starts from 1 (`default_row`).
 - **`Collider`** is a part of the nearest `Body` at or above it, without another `Body` between (3.2's compound rule). Without
   one it stops nothing. **Its weight** follows the body's `density`, unless `own_density` is on.
@@ -1107,7 +1111,8 @@ densities are compared by their bits.
 exist, outside of meta-manipulative scripts or inspection tools that list slots and components". And on 2026-12-24: "when
 referencing objects directly, being switched off shouldnt prevent them from being read or manipulated. when listing the
 children of an object, whether or not switched off objects appear depends on an optional "include disabled" parameter thats
-off by default. for most operations like this, include such a parameter".)
+off by default. for most operations like this, include such a parameter"; and "reading state from a switched off object
+functions as normal, but the switched off object should not influence the world around it directly".)
 
 - **`Active` (33)** is an object's switch: `on`, and `off`, a list of up to 16 of its components that are off while it is on.
   An object without one is on. **An object is off if it or anything above it is.** The list has one form: ids in ascending
@@ -1123,8 +1128,11 @@ off by default. for most operations like this, include such a parameter".)
   with the material it names though that is off, or its object, or a group above. What is only found beside
   something and not named itself, a renderer's own `Material` or a material's `Standard`, is left out while it is off by
   itself. A script copies a template that is off; the copy is off only if the template itself was.
-- **Scripts don't follow it yet** [@logic-eng's part, designed]: a script on an object that is off runs on, and scripts still
-  find what is off. No release has this section without that part.
+- **Scripts** (logic.md 3.2a): none runs on what is off, and where one runs again it starts afresh. A search leaves out what is
+  off unless it asks for it; whoever names it reads and changes it as if it were on (user, 2026-12-24). Scripts can't switch
+  other objects yet, only their own object's `Renderer`.
+- **The list names components by id,** so a new version of a script puts its own in the place of the old ones of their names,
+  and one that is gone from the script drops out, as all do when the script is removed (7.9, 7.9a).
 - **It differs from being removed** in this: what is under it goes and comes back with it; it stays protected (7.8); it counts
   for the world's limits; its files stay shared; and it is saved and copied, still off.
 - **What can't be removed can't be switched off** (`Invalid`): hands, player bodies and the domain's settings, nor anything a
@@ -1143,6 +1151,31 @@ off by default. for most operations like this, include such a parameter".)
   `Transform`), and deterministic composition [V `crates/pe-sim/src/transform.rs:1-37`].
 - Kept: plain edits store what they are given; keep-world edits are explicit [V `transform.rs:11-21`]. A reparent
   edit says which it wants.
+- **A child knows its parent and its own place, and nobody else knows about the child** (@physics-2's finding,
+  @engine-architect's decision, 2026-12-24; code `pe-sim/order.rs`). An object's record holds its `parent` and its `place`
+  among the parent's children, and no record names a sibling or a child. So making, moving or deleting an object changes
+  no other object's record, and with regions a box spawned far away leaves the hash of a cell here as it is.
+  - **The order:** children go by their places, and by their ids where two are equal. The lists are kept beside the rows,
+    sorted; they follow from the rows and are never hashed, saved or sent.
+  - **A place is one `u128`,** from the top: 40 bits of the domain's step at which it was given (`World::steps`), 8 of its
+    giver's key, 8 of the giver's entry's number, 24 that count within the entry, and 48 of room.
+  - **At the end** (`index: None`): every machine works the place out of the entry itself, so nobody needs the list. Several
+    children from one entry keep their order. What a script copies goes behind the last child there, inside the copy.
+  - **Between two others:** the author, who sees the list, takes the middle of the two places (`SimStore::place_at`), and
+    the edit carries it. After 48 at the same spot there is no room left; then the author's edit moves as few of the
+    siblings behind it as make some. A place of a later step than the entry's own would stay behind everything until
+    then, and is refused as `Invalid`; so is 0, the place of an object without a parent.
+  - **Undo, `Undelete` and a put-back** (9.3) bring the old place back.
+  - **A domain that opens** counts its steps on: every save of a home with a change in it has how many it has made. A file that lost the count goes on from
+    the highest saved place and `made` at least, so whatever is made then goes to the end and is no older.
+  - **Is a list whole?** One question in one place (`SimStore::children_whole`): yes for now. In a world that holds only some
+    cells, a plain group's list never counts as whole (@physics-2's part).
+- **An object says when it was made** (`Node.made`, `u32`; @domain-eng, 2026-12-24): the domain's step at which its entry
+  applied, by 64, so about in seconds, but never by the rate, which can differ from one session to the next. 0 is also what a
+  preset has and what is from an older home: old. What was added to a closed home was made at the steps it had by then. A
+  move, a save, an undelete and a put-back leave it; a copy is made when it was copied. Putting a place back to an older
+  version goes by it. [V `an_object_says_when_it_was_made`, `what_a_script_makes_was_made_now`,
+  `what_is_added_to_a_closed_home_was_made_then`, `what_is_made_in_a_reopened_home_goes_behind_what_was_there`]
 - **A cycle** (reparenting an object under its own descendant) is refused.
 - **A depth limit** (@chunks-reviewer's Q2 on pe-api, via @coordinator-opus): an object may be at
   most 256 levels below its root [I; a world setting, at most 4,096]. A `Create`, `Copy`, `Reparent` or `Undelete`
@@ -1398,6 +1431,7 @@ A link is an `ObjectRef`, `BlobRef` or `SimBlobRef` field. Its description may s
 | `CollisionMesh` | `SimBlobRef` | a mesh physics builds; every machine needs its bytes, so a drawn mesh doesn't fit |
 | `Texture2D`, `Sound`, `File` | `BlobRef` | a picture, a sound, any file |
 | `Material` | `ObjectRef` | an object with a `Material`; one without it, or gone, counts as an empty link |
+| `Shader` | `Hash` | a player's shader by its asset id (7.9c); one the world doesn't have counts as empty |
 
 - **It is shared state.** The type is in the description's bytes (6.6), so it is in the registry's hash, in a script
   component's id (7.9) and in what a joiner imports. It sits where another field's unit does: a link has no unit.
@@ -1675,7 +1709,7 @@ World
 ├── objects: the object table and one sorted column per component type
 └── world tables:
     ├── registry           component descriptions (3.2)
-    ├── lines              the line ids that objects' `born_on` indices name (2.3)
+    ├── lines              the branch record (2.4), and later a list of lines (2.3)
     ├── modules            per script asset: its version (source), toolchain, declared components (5.4)
     ├── governance         each member's permission bits, as the roles table gives them
     ├── roles              the agreed table: roles, matrix, what an admin chose for a player (agreement.md 8)
@@ -1698,8 +1732,8 @@ World
     nodes above it. The tree's shape follows from the ids alone, never from the order of the edits.
   - **The rows' edit versions lie in a tree of their own,** and so do the cached object hashes (6.4), the objects whose
     hash is stale, and the roots of the hierarchy. The object list is the `Node` column.
-  - **An object's place among its siblings** is counted in a tree beside the links (`pe-sim/order.rs`), so moving to a
-    place, deleting and undoing don't walk the folder. It says what the links say, and it is no state.
+  - **The children of an object** lie in a tree by their places, beside the rows (`pe-sim/order.rs`, 3.3), so putting one
+    in, taking one out and undoing don't walk the folder. It says what the rows say, and it is no state.
   - **No caller gets a column as one piece of memory.** `SimStore::rows` walks it in id order and can jump ahead
     (`Rows::seek`); `get` reads one row.
   - **What differs between two states** is found by passing over what they share: `keep_rows` and `keep_columns` keep a
@@ -2036,9 +2070,8 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
     written back before the next is the base's value at K, not the live one. `object_rows()` lists every
     object-keyed row [V `tree::table_row_tests`: first take, rollback, import, the seed at K].
   - **Records written beside an edit's rows:** `Footprint::touched` (and a leave's `LeaveReport::touched`) lists
-    every object whose `Node` record the edit wrote: the version stamps on parents, and the links a hierarchy op
-    rewrote on neighbours and parents, from pe-sim's node log. A write to a leaf-side record is a join, so a sibling
-    created beside a parked body is caught by its rewritten link.
+    every object whose `Node` record the edit wrote, from pe-sim's node log: those whose rows it wrote (their version) and
+    those it moved. No parent and no sibling is among them for that alone (3.3).
 
 ### 6.6 The byte-level definitions (slice C) [I, for review]
 
@@ -2153,7 +2186,7 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     steps both sides and compares roots.
 - **The tables**, in this order (the `LeafKey::Table` index is the position): 0 registry, 1 lines, 2 modules, 3
   governance, 4 claims, 5 cooldowns, 6 tombstones, 7 hand packs, 8 push windows, 9 field modes, 10 feed, 11 cycle pins,
-  12 roles, 13 guests' counts (7.8a).
+  12 roles, 13 guests' counts (7.8a), 14 whose things went (7.8b).
   6.2's list gains hand packs and push windows, which 8.1 already puts in the root, and 9 and 10 (logic.md 7.4,
   per-player fields): both are empty in a world with no per-player field, but they are always in the tables node, so
   adding them moved every world's root once (@logic-eng, U3). The cycle pins (logic.md 3.5) moved it once more: key
@@ -2213,17 +2246,19 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     script asset that registered the id (zero for an engine component; slice D, so a script id names its asset, 7.9)
     and **description** = `lp(name) ‖ row
     size u32 ‖ field count u32 ‖ per field, in offset order: lp(name) ‖ kind u8 ‖ offset u32 ‖ count u32 ‖
-    lp(note)`, the note the unit in 3.6's canonical spelling or a link's type (3.6a), empty for none. The kind byte holds the kind's number in its
+    lp(note) ‖ default row`, the note the unit in 3.6's canonical spelling or a link's type (3.6a), empty for none. The
+    default row is what a new row of the component starts as, `row size` bytes; it is only there if it isn't all zero, and
+    only a player's shader has one (7.9c), so every other description's bytes and hash are what they were. The kind byte holds the kind's number in its
     low five bits and the field's colour space (3.6) in its high three: 0 none, 1 `LinearSrgb`. The kind
     numbering is frozen: U8 0, U16 1, U32 2, U64 3, I8 4, I16 5, I32 6, I64 7, F32 8, F64 9, Bool 10, ObjectRef 11,
     BlobRef 12, SimBlobRef 13, Pos 14, MemberKey 15, EntryRef 16, Hash 17; a new kind takes the next number, up to 31;
   - lines (the branch record, 2.4; empty for a world that never branched): key `[1]` holds parent line (32) ‖
     `u32` count ‖ per chain in chain order, chain (32) ‖ member (32) ‖ head seq `u64`; key `[2] ‖ chain ‖ seq` (seq
     big-endian, so rows sort by chain then seq) holds the sealed original's entry id (32) ‖ payload hash (32). Key
-    `[0]` is kept for the line list `Node.born_on` indexes (2.3). It imports like any table; a record whose sealed
+    `[0]` is kept for a list of lines (2.3). It imports like any table; a record whose sealed
     rows lie outside the suffix, or that has sealed rows without key `[1]`, does not decode;
   - modules (slice D; pending commits since logic.md 6.2a): key the script asset id (32); value `flags u8` (bit 0: a
-    current row, bit 1: a pending commit, bit 3: an idle entry, logic.md 6.2c; at least one, and never both bits 0
+    current row, bit 1: a pending commit, bit 3: an idle entry, logic.md 6.2c; bit 4: that entry is a shader's, 7.9c; at least one, and never both bits 0
     and 3; bit 2: the row or the entry is a local script's, 7.9, never without one of them), then `u32 len ‖ current
     row or idle entry` if present, then the pending commit if present. The current
     row is `version entry (32) ‖ version op u32 ‖ source (hash 32 ‖ len u64) ‖ toolchain (32) ‖ sdk (32) ‖
@@ -2255,10 +2290,10 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     domain closes, 2 for good)`. An import whose two tables disagree about a member's rights is refused;
   - claims: key the object id; value `hand u128 ‖ member (32) ‖ since u64 ‖ until u64`;
   - cooldowns: key `member (32) ‖ object id`; value `until u64`;
-  - tombstones: key the object id; value `by (32) ‖ frame u64 ‖ expires u64 ‖ parent (optional id) ‖ place u32 ‖
-    world pose (a byte 0, or 1 ‖ canonical Pos ‖ rot 4 × f32 ‖ scale 3 × f32) ‖ Node record ‖ row count u32 ‖ per
-    row, in component order: component id u128 ‖ row version ‖ lp(canonical row bytes)`. A tombstone keeps one
-    instance per component, as M1 has;
+  - tombstones: key the object id; value `by (32) ‖ frame u64 ‖ expires u64 ‖ parent (optional id) ‖
+    protecting owner (a byte 0, or 1 ‖ member (32); 7.8) ‖ world pose (a byte 0, or 1 ‖ canonical Pos ‖ rot 4 × f32 ‖
+    scale 3 × f32) ‖ Node record ‖ row count u32 ‖ per row, in component order: component id u128 ‖ row version ‖
+    lp(canonical row bytes)`. A tombstone keeps one instance per component, as M1 has;
   - hand packs: key the hand id; value `stamp u64 ‖ hold u8 ‖ pose count u32 ‖ per pose: canonical Pos ‖ rot 4 ×
     f32 ‖ grip f32 ‖ engaged u8`;
   - push windows: key the member key (32); value `pair count u32 ‖ per pair, oldest first: frame u64 ‖ |impulse|
@@ -2276,10 +2311,9 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
 - **The schema hash** in an object leaf and the registry is `H("pe.schema" ‖ description)`, the same description
   bytes the registry value carries after it. BLAKE3 like every commitment; pe-sim's `u64` schema hash is XXH64 and
   stays out of the tree (6.1).
-- **The `Node` record** is 192 bytes, in this order, every integer little-endian: `parent`, `first_child`,
-  `last_child`, `prev_sibling`, `next_sibling` (each a `u128` id, 0 for none), `creator` (32 bytes),
-  `version_entry` (32), `structural_entry` (32), `version_op`, `structural_op`, `born_on` (each `u32`), then 4 zero
-  bytes. **A row version** is 52 bytes: `entry` (32), `op` (`u32`), `tag` (16); pe-sim's
+- **The `Node` record** is 104 bytes, in this order, every integer little-endian: `parent` (a `u128` id, 0 for none),
+  `place` (`u128`, 3.3; 0 without a parent), `creator` (32 bytes), `version_entry` (32), `version_op` and `made` (3.3; each
+  `u32`). **A row version** is 52 bytes: `entry` (32), `op` (`u32`), `tag` (16); pe-sim's
   `_pad` is not part of it. These are the
   format, written field by field: they are not pe-sim's in-memory layouts (an `ObjectId` is stored high half
   first), and a test checks the encoder against the fields.
@@ -2310,19 +2344,21 @@ pub struct Transaction {
     pub inline: Vec<Vec<u8>>,             // the inline-class ones' bytes, ascending by hash, ≤ 16 KiB (3.4)
 }
 pub enum Op {
-    Create { new: u32, parent: Target, index: Option<u32>, class: Class, rows: Vec<Row> },
+    Create { new: u32, parent: Target, index: Option<Place>, class: Class, rows: Vec<Row> },   // None: at the end (3.3)
     Delete { id: Target },                                    // the object and its subtree
     SetRow { id: Target, component: ComponentId, instance: u16, row: Bytes },   // add or overwrite
     SetField { id: Target, component: ComponentId, instance: u16, field: u16, value: Bytes },
     SetLink { id: Target, component: ComponentId, instance: u16, field: u16, element: u32, to: Target },   // an ObjectRef
     RemoveRow { id: Target, component: ComponentId, instance: u16, tag: u128 },   // names the instance (7.6)
-    Reparent { id: Target, parent: Target, index: Option<u32>, keep_world: bool },
-    Copy { source: Target, new: u32, parent: Target, index: Option<u32>, size: u32 },   // the subtree; templates
+    Reparent { id: Target, parent: Target, index: Option<Place>, keep_world: bool },
+    Copy { source: Target, new: u32, parent: Target, index: Option<Place>, size: u32 },   // the subtree; templates
     Undelete { id: ObjectId },                                // restore a deleted subtree from its tombstones (7.5)
     Register { components: Vec<ComponentDesc> },             // with a script commit (WS-logic)
     CommitScript { script: ScriptId, source: SimBlobRef, toolchain: Hash, sdk: Hash, author_module: Hash,
                    activate_at: Frame, base: Option<Version> },   // WS-logic's commit; no module bytes (5.4)
     RemoveScript { script: ScriptId, base: Version },         // a script and all its data (7.9a)
+    CommitShader { script: ScriptId, base: Option<Version>, source: SimBlobRef },   // a player's shader (7.9c)
+    SetAsset { id: Target, component: ComponentId, instance: u16, field: u16, to: ScriptId },   // Material.shader (7.9c)
 }
 pub enum Target { Existing(ObjectId), New(u32), Root }
 pub enum Actor {
@@ -2332,10 +2368,11 @@ pub enum Actor {
 }
 pub enum Precondition {
     Version { id: ObjectId, component: ComponentId, instance: u16, is: Version },  // the version the author read
-    ObjectVersion { id: ObjectId, is: Version },              // anything about the object: any row, parent, children
+    ObjectVersion { id: ObjectId, is: Version },              // anything about the object: any row, its parent
     Exists(ObjectId),
     Absent(ObjectId),
     Content { id: ObjectId, component: ComponentId, instance: u16, hash: Hash },  // the row's bytes, as read
+    Children { id: ObjectId, is: u128 },                      // the direct children, as read, in any order (7.3)
 }
 ```
 
@@ -2479,15 +2516,20 @@ pub enum Precondition {
 ### 7.3 Rule 2: edits with a precondition, refused if stale
 
 - **What a version is.** Every component row has a version: the `EntryRef` of the last *edit* that wrote it, with
-  the op's index. Every object also has a structural version: the last edit that created it, reparented it or changed
-  its children. Row versions sit beside their rows and the structural version in `Node` (3.2), so both are in the hash.
+  the op's index. Row versions sit beside their rows, so they are in the hash.
 - **The instance tag** (@coordinator-opus, after @fable-reviewer). Beside each row's version sits a
   128-bit tag that names one addition of the row: `BLAKE3("pe.row" ‖ line ‖ author ‖ chain ‖ seq ‖ op)[..16]` of the
   edit op that added it where there was none, the coordinates `ObjectId::created` uses (2.1), so an author can name a
   row its own transaction adds. Overwrites keep it; a row no edit added has tag 0. `RemoveRow` names it (7.6).
-- **The object version** (@api-eng's O1) is the last edit that changed anything about the object: any of its rows,
-  its parent or its children. It is also kept in `Node`, and it is what an `ObjectVersion` precondition checks, so
+- **The object version** (@api-eng's O1) is the last edit that changed anything about the object: any of its rows
+  or its parent. A child that comes or goes doesn't move it (3.3). It is also kept in `Node`, and it is what an `ObjectVersion` precondition checks, so
   an agent that read a whole object can ask "nobody edited it since". Row versions are the finer option.
+- **A `Children` precondition** is for a delete, which takes along whatever is under the object (@api-eng). It holds a mark
+  of the direct children the author saw (`WorldSnapshot::children_mark`: a sum over their ids, each mixed first; 0 for
+  none) and is `Stale` if they are others now: one more, one less, or one for another. Their order and their own rows
+  don't matter. No winner is named, since any number of edits may have changed them. The store keeps the mark beside the
+  list, so it costs a lookup however many children there are. While a merge records reads, it reads every child, so a
+  put-back brings back exactly those (9.3).
 - **Versions are entry ids, not frames.** A version names the edit (its `EntryRef` and op index), so a late entry
   ordered earlier than the author's read still moves the version and is still a change.
 - **Only edits move versions** [I]. Physics write-backs, logic systems and inputs do not. Otherwise a moving ball or
@@ -2555,12 +2597,12 @@ orphaned. if the delete occured second, then everything is destroyed."
     local transform;
   - a reparented object keeps its own world pose.
 
-  The outcome is `Applied` with the note `Orphaned { deleted_by }`. The parent's structural version is never an
-  implicit precondition of an add-on.
+  The outcome is `Applied` with the note `Orphaned { deleted_by }`. Nothing about the parent is an implicit precondition of
+  an add-on.
 - **Tombstones** make that possible. A delete leaves a tombstone for **every object of the deleted subtree**, each
-  with the deleting `EntryRef`, the frame, that object's own last world transform, and its rows, versions and place
-  in its parent as they were (shared copy-on-write with the snapshot before the delete, so it costs no copy). The
-  tombstone's hash covers what it holds, not the object's last leaf hash, which includes its
+  with the deleting `EntryRef`, the frame, that object's own last world transform, its rows, versions and place
+  in its parent as they were (shared copy-on-write with the snapshot before the delete, so it costs no copy), and whose
+  protection it was under (7.8). The tombstone's hash covers what it holds, not the object's last leaf hash, which includes its
   `BodyState`. So an add-on to a grandchild
   of the deleted object is orphaned at the grandchild's last place, as the user's rule asks (@design-reviewer's
   High 1). Tombstones are a world table, so they are hashed.
@@ -2577,7 +2619,7 @@ orphaned. if the delete occured second, then everything is destroyed."
   parent is gone too), and drops the tombstones. It is valid only while the tombstone lives and the id is absent;
   otherwise it refuses with `Unknown(id)` or `Exists(id)`. Because the ids are the same, every `ObjectRef`, script
   target and precondition that named the deleted objects resolves again. A one-step revert of a delete uses it.
-  Row versions are restored as they were, but each restored object's object version and structural version move
+  Row versions are restored as they were, but each restored object's version moves
   to the `Undelete` entry, so an `ObjectVersion` precondition read before the delete is stale afterwards: "nobody
   edited it since" stays strictly true (@design-reviewer's r3 Low).
 - **Deleting an object already deleted** applies, with the note `AlreadyDeleted { by }` (@design-reviewer's
@@ -2672,8 +2714,7 @@ its reason and the index of the op [I]:
   - the edit payload has no format version byte. That is fine while no encoded entry outlives a build; one must
     be added before entries are stored across builds (@chunks-reviewer's note on f1a720b2);
   - `Undelete` restores the subtree of that one delete: the delete's tombstones below the id, by their recorded
-    parents and their place among their siblings at the delete, never through sibling links, which may name an
-    object undeleted since (@design-reviewer's Medium 1);
+    parents and places, each at the place it had (3.3);
   - the depth-limit refusal is `TooDeep { object, limit }`;
   - the inverse is the undo ops in reverse order, with a `Version` precondition on the last version the
     transaction set on each row it wrote and that still exists, and the zero version on each row it left removed,
@@ -2724,6 +2765,18 @@ The user (V1): "simple protections can exist for objects the same way resonite f
 - Adding a `Protection` inside someone else's protected subtree is refused too.
 - A member who is not the owner may not: `Copy` a protected object (or a subtree containing one); remove or change
   its `Protection` row. Such an op refuses its transaction with `Protected { owner }`.
+- **Nor may they take a thing out from under it** (@coordinator-opus, 2026-12-24), or they could copy it afterwards. A thing
+  without a `Protection` of its own is refused in the same way, if afterwards the nearest one above it isn't the same
+  owner's:
+  - by a `Reparent`, also one that ends at the top because the place it names was deleted (7.5);
+  - by an `Undelete` that brings it back to where that one's protection isn't, in its old place or at the top. Its tombstone
+    says whose it was under at the delete (7.5), for each object that comes back: what was above it may have moved since
+    (@design-reviewer, 2026-12-24). If the owner has taken the protection off meanwhile, only they bring it back.
+  Three things stay allowed: a move between places that the same owner protects; a move of a thing with its own
+  `Protection`, which goes with it; and **whoever made a thing takes it out again**, else anybody's lamp would be stuck once
+  its maker or somebody else puts it into a protected folder. For that, all that loses the protection has to be the
+  author's own making: what somebody else put on the lamp stays, unless it has a `Protection` of its own.
+  Being an admin gives no right to it, but an admin may delete. [V `tests/protection.rs`]
 - Every other edit stays under the ordinary role permissions, so an admin can still delete a griefing object.
 - One exception (8.1, agent powers, a later slice): an admin may clear `Protection`'s lock flag, and only that
   flag, so a departed owner's grab-and-push lock does not bind a shared object forever.
@@ -2763,9 +2816,18 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
 - **What a script makes is its spawner's maker's,** the maker of the object its call ran on, whoever added the script. If a
   guest made that one, what the script makes for it has a `Made` row and counts, and a create or copy past a limit does
   nothing, as at the script limit; the script goes on. So the tower game's pieces stay nobody's.
+  - **A copy of what a guest made, in whole or in part, is that guest's,** whatever object the script runs on (the first
+    guest's in the order of the subtree). It carries the other scripts on it with their data, and as an admin's it would
+    reach what the guest can't.
 - **Trust goes with the object, not with the script.** Whoever puts a player's script on a thing of their own trusts its
   later versions too: the player may change it without asking, and what it makes there doesn't count for them. It still
   puts nobody but its player with `place_player`.
+- **On a guest's object a script reaches what that guest could change by hand.** A `destroy` there is refused, and the script
+  goes on, if somebody else made any part of what it takes or of what it leaves behind as a root. Otherwise a guest could
+  copy an admin's script and point it at an admin's things. `ctx.set` (logic.md 3.3b) answers `NotYours` there for anything
+  that guest didn't make. For the same reason `place_player` moves only that guest there:
+  a copied teleporter would take anyone wherever the guest likes. Whether the maker was a guest is what the object's `Made` row
+  says, so it holds after they left, and after they became something else.
 - **A method runs with its own script's rights** (logic.md 3.8), also when a guest's script calls an admin's. So a teleporter
   whose method takes a player moves whomever a guest's script names. A method that shouldn't do that for everyone has to
   check it itself.
@@ -2782,6 +2844,38 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
   changes nothing, and deleting it makes room there. A merge takes O's verdict on them, as on the other counts (9.3).
 - **A saved home keeps who made each object,** and a guest's cube (`savelog`). Older homes' objects are world logic's.
   Nothing else that is saved or copied names a maker: players pass it on.
+
+### 7.8b Everything one player made goes at once [I]
+
+An admin's button, for after a guest has left a mess. The design is agreed with @engine-architect and @gnosarium-ux; code
+`cleared`.
+
+- **`Input::Clear { maker }`** (tag 20) has the maker's key and nothing else, so it is as small for ten thousand things as for
+  one, and it needs nobody to have the whole world in hand. Only an admin's applies (`NoPermission` otherwise); world
+  logic's key is `Invalid`. Phase 1. It names no object.
+- **What goes** is every thing of that maker's that is here at its step, wherever it is, on somebody else's too. A thing is the
+  topmost object they made: one with another of theirs above it, past what world logic made, is a part of that one.
+- **What stays, whole:** a thing with something in it that somebody else made, one of which anybody holds anything, and one with
+  a player's body or hand in it. What world logic made in it, such as a script's parts, goes with it. So does whatever is
+  switched off or a folder's content. A thing of theirs that is on somebody else's thing in a thing of theirs goes by itself.
+  A group whose list of children isn't whole on a machine that has a part of the world stays: nobody there can say whose
+  things are in it.
+- **It goes as in a delete** (7.5), with tombstones, so what is added to it too late is orphaned, and an `Undelete` brings one
+  thing back within the minute. Nothing refuses it for the tombstones' room (6.6): where their record would grow past its
+  limit, a thing leaves none, and what comes too late for it is refused `Unknown`. Guests' counts follow (7.8a).
+- **The outcome says nothing of what went,** and the entry reads only its author's right. So in a merge it comes out the same
+  in both copies, each of which takes out what it has (divergence.md 9.3), and nothing is put back for it. Whoever asks how
+  much would go or stay asks `World::made_by` first.
+- **A player who was cut off then** keeps what they made after it: an entry stamped later is applied later.
+- **The table** (`CLEARED`): the maker's 32 bytes to the step (`u64` little-endian, counted over all sessions) of the latest
+  one. It is for objects that stood still or weren't here at that step, once a world steps in parts: before they go on,
+  `World::clear_late` takes from them what every maker's row says since the step they stood at, the oldest first. A whole
+  world never needs it, and a home's file doesn't have it. One row for each player ever named.
+- **Its cost** is one look at every object, once for each press, and what the deletes cost: it is an admin's act, not a frame's.
+  A replay looks again, and one that would step only part of the world steps all of it for such an entry
+  (`pe_world::reads_all`).
+- Tests: `everything_one_player_made_goes_at_once`, `a_clear_depends_on_nothing_but_the_right_to_it`,
+  `what_stood_still_loses_the_same_when_it_goes_on`, pe-replica `a_box_falls_when_what_it_lay_on_is_cleared`.
 
 ### 7.9 Scripts in the world (slice D) [I, for review: r2]
 
@@ -2804,7 +2898,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   pe-sim allows zero-field components and empty row writes for this (10).
 - **The marks.** A version with pure links, or with systems that wait for a change, has one more component nobody declares,
   `"pe.marks"`: for each of them a `[u32; 4]` under its name, which says what it last saw on the object (logic.md 3.7,
-  3.5b). They go when the script's tag is removed. pe-logic's manifest decoder
+  3.5b). They go when the script's tag is removed, and wherever the script stops running or runs again because an object was
+  switched, moved, or made a folder or none (3.2c, 7.1; logic.md 3.2a). pe-logic's manifest decoder
   adds it, so it is registered, re-keyed and removed like the version's others, and `Register` takes that name only in
   that layout. It differs from them in four ways:
   - an edit that would write or remove it is `Invalid`, and no field of it can be per player;
@@ -2837,8 +2932,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   @coordinator-opus): the holder's pose wins, the row keeps its value, the runner reports it, and the script runs on,
   since a script can't see holds and a fault would let any player kill it by grabbing. pe-world exports the table of
   engine components a script may name: the
-  manifest name (`pe.Transform`, `pe.Light`, `pe.Material`, `pe.Standard`, `pe.Sound`, and the read-only ones, `pe.Renderer`, `pe.Collider` and `pe.Body` among
-  them), the id and the mark.
+  manifest name (`pe.Transform`, `pe.Light`, `pe.Material`, `pe.Standard`, `pe.Sound`, `pe.Renderer`, of which scripts may write only
+  `active`, and the read-only ones, `pe.Collider` and `pe.Body` among them), the id and the mark.
 - **Physical commands** (G2, G3 of the tower world, v0.1.2; @ticket:primordial-engine/tower-gaps-g2-g3-logic-places-bodies-seat-return;
   @coordinator-opus's rulings after @fable-reviewer, agreed with @world-model and @vdw-physics). A script places
   bodies and makes physical objects only through three commands, never by writing `Body`, `Collider`, `BodyState` or a
@@ -2879,7 +2974,7 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     8.1) and at most an eighth of a turn per frame; past them the call faults, nothing is clamped.
   - **`place_player(body, feet)`** (a `physics` command) puts a player body's feet at `feet`: any player, by any
     running script (D2; release note: "scripts can move players; whoever can edit a world can commit one"), but a
-    guest's script only the guest who added it (7.8a). The target must have a `Player` row (else a fault); gone is
+    guest's script only the guest who added it, and any script on a guest's thing only that guest (7.8a). The target must have a `Player` row (else a fault); gone is
     refused. pe-world writes the body's `Transform` (position only) and `Player.prev_feet` as world logic, so the
     jump adds nothing to a grab's reach slack (`moved`); pe-replica then puts the player there at rest (8.2).
 - **A superseded version's ids** (@chunks-reviewer's M1). An edit that adds or writes a row, or adds a tag, of a
@@ -3026,8 +3121,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     retyping a field. A blocked author can still ship a compatible change (add a field instead of retyping one).
   - **Tombstones are re-keyed too** (@chunks-reviewer's code M1): a deleted object's rows (7.5) move like live ones
     and count in the bound, so an `Undelete` brings back the new version's rows, never ones no system binds. A loss
-    there is judged by the protection the object had: its tombstone's own `Protection` row, else its nearest
-    ancestor's, live or tombstoned (7.8 covers the whole subtree). Claims end at a delete, so none applies.
+    there is judged by the protection the object had at its delete, which its tombstone names (7.8 covers the whole
+    subtree). Claims end at a delete, so none applies.
   - **Its own bound** (@chunks-reviewer's M2): a re-key moves at most `MAX_REKEY_ROWS` = 32,768 rows [I, to
     measure: the frame-time spike of moving them in one step]; past it the commit is refused as
     `TooLarge { limit: 32768 }`. It is separate from 7.1's per-transaction limits, which count only the author's
@@ -3041,6 +3136,15 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     objects, more }` (S2 v1.6): the first 16 blocking objects in id order, and how many more. At activation a block
     voids the commit instead (`RekeyBlockedAtActivation`, logic.md 6.2a), since no entry is there to refuse; the
     void names the objects the same way (`FrameEnd`'s `Blocked`, built by the same helper).
+  - **In a merge both limits are counts** (divergence.md 9.3): a commit gets O's verdict on them in W, with O's reason. They go
+    over every object that has the script's data, and B may have changed any of those, or have some that O doesn't, which
+    no put-back takes away. So the others' commit stands, and data it drops goes from B's objects too, protected ones among
+    them, with the losses in the report [`a_script_s_new_version_gets_o_s_verdict_whatever_b_protects`]. Which objects a
+    version moved or a removal took is said in a note that may differ between O and W: it is no part of the verdict
+    (`Outcome::agrees`). A frame's end is no
+    entry, and it too does in W what it did in O (`World::end_frame_as`): a waiting version becomes active or is voided there
+    as in O, and one that O still waits for waits on. A commit only B has is judged as ever
+    [`a_frame_s_end_does_in_a_merge_what_it_did_in_o`].
 
 ### 7.9a Removing a script
 
@@ -3093,6 +3197,49 @@ While the object that carries `Access` has a `ScriptsHeld` row (component 34, re
 is refused with the reason `ScriptsHeld`, a local one and an admin's too. World logic puts the row there at genesis, for a
 home opened without its scripts (logic.md 6.2c). An edit can only take it away, and only an admin's; that starts the
 scripts. A script can be removed meanwhile (7.9a). No save holds the row.
+
+### 7.9c Players' shaders
+
+[V pe-world `tests/shader.rs`; `src/shader.rs`]
+
+A player's shader (render.md 6.3) is an asset like a script, of a kind of its own, and shares the scripts' ids, limits and
+rights. Nothing of it runs in the world: it only gives objects a component with its inputs, and what each machine draws with
+them decides nothing here.
+
+- **Its block** is what a commit carries and what a save and a joiner get: the version of the authors' helpers it was
+  written for, its name, its comment, the list of its inputs and its text (`Shader::pack`; the bytes are described there).
+  At most 256 KiB, one form for each shader. Its hash is the version V.
+- **Its component** follows from the block alone: a field for each input in the author's order, with the padding they need
+  and the defaults as the component's default row. Its id is a script's component's (`script_component_id`), but made from
+  `H("pe.shader" ‖ asset id ‖ V)` instead of V: many shaders begin as the same sample, and each has inputs of its own. It has
+  no tag. So every
+  machine has the same fields and defaults, one that can't compile the text too. Whether a text compiles is never asked
+  here, since machines may differ there.
+- **`CommitShader { script, base, archive }`** (op tag 23) takes effect in the entry itself, and nobody votes, since nothing
+  has to be built. `script`, `base` and the right to commit are judged as for a script (7.9), and a commit is refused
+  while the domain's scripts are held back (7.9b). It is the only commit of its transaction and takes no `Register`. A
+  block that can't be read is `Invalid`, and so is a commit of a script over a shader or the other way round, also over one
+  that was removed. `FrameEnd`
+  reports it as activated.
+- **The re-key** is a script's, with its limits, its losses and its refusal. What it adds is the defaults: a new field, or
+  one whose type changed, starts at its default instead of zero, and a value that goes is no loss if it was the default. Taking the
+  shader out (7.9a) judges what is lost the same way, against the default row. The
+  one component takes the other's rows whatever its author calls it now, and so do the lists of what is switched off (3.2c) and
+  the values players have of their own (logic.md 7.5). A
+  value that stays, stays, also where it was the old version's default and the new one has another. In a merge it goes as it
+  went in the others' world, as a script's does [`a_shader_s_new_version_gets_o_s_verdict_whatever_b_protects`].
+- **In the modules table** it only ever has an idle entry, marked as a shader's (6.6), never a row or a pending commit. So
+  nobody builds it or waits for it, `modules()` doesn't list it, and a world with shaders and no scripts counts as one
+  without scripts. Its entry stays though no object has its data, until somebody takes it out (7.9a).
+- **`SetAsset { id, component, instance, field, to }`** (op tag 24) points a field that takes a shader (3.6a, `Shader`), so
+  `Material.shader`, at one by its id, or at `New(k)`, the one this transaction commits, whose id follows from the entry.
+  `Invalid` for any other field, and for a `New(k)` the transaction doesn't commit.
+- **Saving:** a home keeps its shaders as it keeps its scripts, with the kind in each one's entry. A game from before
+  shaders that can open the file can't read such an entry, says so, and opens the rest; once it writes the home anew, the
+  shader is gone. So the file's version number goes up in the first release with shaders, unless it goes up there anyway since the
+  release before. A shader is current as soon as its home is open, also in
+  one opened without its scripts. An entry whose component isn't the one its block makes stays out.
+- **Undo:** none, as for scripts. Its author commits the old block again.
 
 ## 8. Inputs: hands, pushes and grabs
 
@@ -3875,6 +4022,7 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
     `turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the_list`,
     `two_admins_invites_in_one_frame_both_stand_and_a_crossing_removal_stays_removed`; pe-replica
     `a_kick_takes_the_kicked_key_off_the_invited_list_and_a_leave_keeps_it`].
+- **`Input::Clear { maker }`** (tag 20; 15 to 17 are presence's): 7.8b.
 - **The frame, as pe-replica's drive runs it** (@engine-architect, L3): each body's `Player` row into L1's
   `MoverInput` (`walk_axes` in pe-physics turns heading plus stick yaw into world axes with the fork's trig), then
   `move_player` in id order, then the hand targets from the returned pose times each hand's local transform, then the
@@ -4038,7 +4186,7 @@ outcomes (7.7), and the edit history by version. Two points for WS-api [I]:
   in the outcome for that.
 - **The read side is built** (world/read-v1, agreed with @api-eng): `World::snapshot` gives an
   `Arc<WorldSnapshot>` that shares the world's copy-on-write buffers, with `roots` and `all` in id order, `children` in
-  their order, `info` (name, parent, object and structural versions, creator, `held_by`, `protected_by`, component
+  their order, `children_mark` (7.3), `info` (name, parent, version, creator, `held_by`, `protected_by`, component
   types), `fields` decoded by name (padding hidden; a `Transform`'s place is one `pos` field, a `Pos` for a root and an
   `Offset` in its frame's space otherwise), `world_transform`, `offset_in(id, frame)` and `distance`. pe-app adapts
   it to pe-api's port.
@@ -4159,10 +4307,9 @@ For the reviewers and the coordinator. None needs the user, as far as I can see 
     pe-sim's `state_hash` and `Snapshot` do not cover (`members`, `tombstones`, `rate`, `claims`, `depth_limit`;
     tombstones decide `Orphaned`, `AlreadyDeleted` and `Undelete`). The BLAKE3 root (6.2) and the world transfer
     must cover all of them, or two replicas with equal store hashes could still give different outcomes.
-12. **A child's creation moves its parent's version** (@fable-reviewer). So an agent that recolours
-    `/Table` with an `ObjectVersion` precondition is refused whenever anyone adds a child to it. If that proves
-    common, the parent's own rows and its child list could carry separate versions. Measure before changing it.
-    A row `Version` precondition already avoids it.
+12. **A child's creation moved its parent's version** (@fable-reviewer). Settled on 2026-12-24: it doesn't any more (3.3), so
+    an agent that recolours `/Table` isn't refused because somebody put something on it. A delete names the children its
+    author saw instead (`Children`, 7.3).
 13. **Field modes (3.7), open from file 21's section 12:**
     - the default sizes and rates for published values, and the shape of the "fed by" declaration;
     - where per-player values the world remembers (Q11) are stored. They must stay on the owner's machine for a
