@@ -113,6 +113,9 @@ impl Entry {
     }
 }
 
+/// What a list says of a domain that nobody has all of (one with a range).
+pub const AROUND: &str = "These are the things around you. More may be farther away.";
+
 /// Which revision of its source a view shows. Two views of one domain with the same `Rev` hold the same entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Rev {

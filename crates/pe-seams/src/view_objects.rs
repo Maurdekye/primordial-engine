@@ -28,7 +28,7 @@ impl ViewHas {
     pub const FACE: ViewHas = ViewHas::kind(32);
     /// Carries a file ([`ViewObject::file`]), with a card or without.
     pub const FILE: ViewHas = ViewHas::kind(64);
-    /// Drawn with a material that has images ([`Material::has_images`](crate::Material::has_images)).
+    /// Drawn with a material that has images or a player's shader ([`Material::has_media`](crate::Material::has_media)).
     pub const MAPS: ViewHas = ViewHas::kind(128);
 
     const fn kind(kinds: u8) -> ViewHas {
@@ -50,7 +50,7 @@ impl ViewHas {
             (o.sound.is_some(), ViewHas::SOUND),
             (o.face.is_some(), ViewHas::FACE),
             (o.file.is_some(), ViewHas::FILE),
-            (o.drawn.as_ref().is_some_and(|d| d.material.has_images()), ViewHas::MAPS),
+            (o.drawn.as_ref().is_some_and(|d| d.material.has_media()), ViewHas::MAPS),
         ];
         kinds.into_iter().filter(|(has, _)| *has).fold(ViewHas::flag(o.flags), |all, (_, k)| all | k)
     }
