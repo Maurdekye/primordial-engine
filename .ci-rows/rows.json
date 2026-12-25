@@ -1,0 +1,236 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a4a0208284b474a13687b4c063286c2bea9056a6",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_who_load_at_the_same_time_through_two",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d4fce77268e14617941303b35ccfd9d69bdf174e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c49a8a95802dd827e38abf49cb7ad3134e566835",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "fails": [
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "af317e44035459059f6910502033addcc3ffa94c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "fails": [
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e4a7815cbf00889f15f58ba7a3a9aa01f432c3db",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "fails": [
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d4fce77268e14617941303b35ccfd9d69bdf174e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--test",
+    "again"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d4fce77268e14617941303b35ccfd9d69bdf174e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "exchange::",
+    "walking::"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7a928e4f8c6974082b21cb7748e687b5620a1d41",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_came_of_the_last_actions_of_one_far_away"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "faaa23b28d0ddce1d4983cfd6a4776ea2cee3437",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "an_old_copy_yields_once_somebody_is_certain"
+   ],
+   "fails": [
+    "an_old_copy_yields_once_somebody_is_certain"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d4fce77268e14617941303b35ccfd9d69bdf174e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "what_came_of_the_last_actions_of_one_far_away",
+    "a_wall_that_a_script_made_far_away"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1c08338e82f6f65068423de13daed660377b2232",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "fails": [
+    "a_place_into_which_a_return_put_something_is_certain"
+   ],
+   "patch": "t8.patch"
+  }
+ ]
+}
