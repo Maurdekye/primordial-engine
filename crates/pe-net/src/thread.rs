@@ -157,8 +157,8 @@ pub enum Command {
 pub enum Output {
     Received(Received),
     Event(NetEvent),
-    /// With the bytes of answers the Core had been given for that peer by then ([`answer_bytes`]).
-    Stats(PeerId, LinkStats, u64),
+    /// With the bytes the Core had been given for that peer by then, as [`counted_bytes`] has them.
+    Stats(PeerId, LinkStats, [u64; 2]),
 }
 
 /// The host clock, shared with the simulation (seam S5).
@@ -190,9 +190,9 @@ pub struct NetHandle {
     /// peer's link budget (3.3).
     received: VecDeque<Received>,
     stats: BTreeMap<PeerId, LinkStats>,
-    /// The bytes of answers given for each peer so far, and how many of them its last statistics know of: the rest is on
-    /// its way to the thread, and counts as owed ([`LinkStats::answers_owed`]).
-    answers: BTreeMap<PeerId, (u64, u64)>,
+    /// The bytes given for each peer so far that are counted ([`counted_bytes`]), and how many of them its last statistics know of: the
+    /// rest is on its way to the thread, and counts as owed ([`LinkStats::answers_owed`], [`LinkStats::protocol_owed`]).
+    counted: BTreeMap<PeerId, [[u64; 2]; 2]>,
     /// The voice end's channels, until [`NetHandle::voice`] takes them.
     voice: Option<(SyncSender<VoiceOut>, Receiver<VoiceReceived>)>,
     voice_shared: Arc<VoiceShared>,
@@ -418,7 +418,7 @@ impl NetHandle {
             overflow: VecDeque::new(),
             received: VecDeque::new(),
             stats: BTreeMap::new(),
-            answers: BTreeMap::new(),
+            counted: BTreeMap::new(),
             voice: Some((voice_out_tx, voice_in_rx)),
             voice_shared,
         })
@@ -511,9 +511,9 @@ impl NetHandle {
                 Output::Received(r) if until_received => return Some(r),
                 Output::Received(r) => self.received.push_back(r),
                 Output::Event(e) => self.events.push(e),
-                Output::Stats(p, s, answers) => {
+                Output::Stats(p, s, known) => {
                     self.stats.insert(p, s);
-                    self.answers.entry(p).or_default().1 = answers;
+                    self.counted.entry(p).or_default()[1] = known;
                 }
             }
         }
@@ -551,9 +551,10 @@ impl Drop for NetHandle {
 
 impl Transport for NetHandle {
     fn send(&mut self, to: PeerId, lane: Lane, bytes: Bytes) {
-        let answer = answer_bytes(lane, &bytes);
+        let more = counted_bytes(lane, &bytes);
         if self.command(Command::Send { to, lane, bytes }) {
-            self.answers.entry(to).or_default().0 += answer;
+            let given = &mut self.counted.entry(to).or_default()[0];
+            given.iter_mut().zip(more).for_each(|(all, n)| *all += n);
         } else {
             self.events.push(NetEvent::QueueFull { lane });
         }
@@ -564,11 +565,13 @@ impl Transport for NetHandle {
     }
 
     /// The latest statistics taken in by `poll` or `events` (they come every `STATS_EVERY`; `link` itself takes
-    /// `&self` and can't drain the queue). `answers_owed` alone is up to date: what was given since counts too.
+    /// `&self` and can't drain the queue). Only `answers_owed` and `protocol_owed` are up to date: what was given
+    /// since counts too.
     fn link(&self, peer: PeerId) -> LinkStats {
         let mut stats = self.stats.get(&peer).cloned().unwrap_or_default();
-        let (given, known) = self.answers.get(&peer).copied().unwrap_or_default();
-        stats.answers_owed += given.saturating_sub(known);
+        let [given, known] = self.counted.get(&peer).copied().unwrap_or_default();
+        stats.answers_owed += given[0].saturating_sub(known[0]);
+        stats.protocol_owed += given[1].saturating_sub(known[1]);
         stats
     }
 
@@ -643,6 +646,11 @@ impl Inbox<'_> {
     }
 }
 
+/// The bytes of a message that count in [`LinkStats::answers_owed`] and in [`LinkStats::protocol_owed`] once the Core has it.
+fn counted_bytes(lane: Lane, bytes: &Bytes) -> [u64; 2] {
+    [answer_bytes(lane, bytes), if lane == Lane::Protocol { bytes.len() as u64 } else { 0 }]
+}
+
 /// The bytes of a message that counts in [`LinkStats::answers_owed`] once the Core has it: an Action message too large for a
 /// datagram with others. 0 for any other.
 fn answer_bytes(lane: Lane, bytes: &Bytes) -> u64 {
@@ -692,8 +700,8 @@ fn run_on(
     let mut life_backlog: VecDeque<Lifecycle> = VecDeque::new();
     let mut life_open = true;
     let mut next_stats = clock();
-    // The bytes of answers the Core has been given for each peer.
-    let mut answers: BTreeMap<PeerId, u64> = BTreeMap::new();
+    // The bytes that count ([`counted_bytes`]) the Core has been given for each peer.
+    let mut counted: BTreeMap<PeerId, [u64; 2]> = BTreeMap::new();
     // The last time the Core was given: a datagram's time is its receive time but never earlier than this, so the
     // Core's time never goes back.
     let mut given = clock();
@@ -708,7 +716,8 @@ fn run_on(
         while let Ok(c) = cmds.try_recv() {
             match c {
                 Command::Send { to, lane, bytes } => {
-                    *answers.entry(to).or_default() += answer_bytes(lane, &bytes);
+                    let more = counted_bytes(lane, &bytes);
+                    counted.entry(to).or_default().iter_mut().zip(more).for_each(|(all, n)| *all += n);
                     core.send(to, lane, bytes);
                 }
                 Command::Dial(i) => core.dial(now, &i),
@@ -794,7 +803,7 @@ fn run_on(
         if now >= next_stats {
             next_stats = now.plus(STATS_EVERY);
             for p in core.peers() {
-                backlog.push_back(Output::Stats(p, core.link(p), answers.get(&p).copied().unwrap_or(0)));
+                backlog.push_back(Output::Stats(p, core.link(p), counted.get(&p).copied().unwrap_or_default()));
             }
         }
         // A full outgoing queue waits here: the simulation thread is behind, and nothing is dropped.
