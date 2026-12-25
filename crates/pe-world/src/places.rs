@@ -5,7 +5,7 @@
 //! they reach, so a car's wheels are never elsewhere than the car.
 //!
 //! **Its size** is the largest reach of its parts: how far a part's origin is from the thing's, and the part's own
-//! radius beyond that. Reaches are measured in the thing's own frame, so moving or turning it changes none of them.
+//! radius beyond that. Its [`SimSize`] can make it count as larger, but only up to [`SimSize::MOST`]. Reaches are measured in the thing's own frame, so moving or turning it changes none of them.
 //! Only the level of cells a reach calls for counts, and how many parts call for each, so a part that moves changes two
 //! numbers.
 //!
@@ -13,6 +13,9 @@
 //! neither how tall they stand nor how far they stretch a hand counts, or a wave would take them to other cells.
 //!
 //! **A sun** lies in the largest cells there are ([`is_sun`]), so it shines wherever one is.
+//!
+//! **The object with the domain's settings** lies in no cell ([`is_of_the_domain`]), as the templates don't: every part of a world
+//! has it. What comes by itself below it has its own cell.
 //!
 //! **It follows the world** by comparing rows ([`pe_sim::KeptRows`]), as [`crate::near`] does, so it is right for any
 //! copy of a world, whatever led there. It costs what moved or was regrouped, never what there is. Copies share what
@@ -27,42 +30,41 @@ use std::sync::Arc;
 use pe_core::coords::{CellKey, MAX_LEVEL, MIN_LEVEL, Pos, level_for_extent};
 use pe_core::idmap::{ArcRow, Row};
 use pe_core::{IdMap, MemberKey, ObjectId};
+use pe_sim::transform::rotate;
 use pe_sim::{Component, ComponentId, KeptRows, SimStore, Transform, WorldTransform};
 
 use crate::by_object::ByObject;
+use crate::components::ids::OF_THE_DOMAIN;
 use crate::components::{
-    Active, BuiltinMesh, Collider, Folder, Hand, Light, Name, Player, Protection, Renderer, RigidBody, SimSize,
-    body_kind, light_kind, shape_kind,
+    Active, BuiltinMesh, Collider, Folder, Hand, Light, Name, OneThing, Player, Protection, Renderer, RigidBody,
+    SimSize, light_kind, shape_kind,
 };
 use crate::follow::Touched;
-use crate::switch::{get_own, off_in};
+use crate::switch::{has_own, off_in};
+use crate::together::{Objects, PLAIN, is_of_the_domain, is_template, moves_freely, owner};
 use crate::world::World;
 
-/// The rows all of this follows from.
-const READ: [ComponentId; 13] = [
-    ComponentId::NODE,
-    ComponentId::TRANSFORM,
-    RigidBody::ID,
-    Collider::ID,
-    Renderer::ID,
-    Active::ID,
-    Name::ID,
-    Folder::ID,
-    Player::ID,
-    Hand::ID,
-    Protection::ID,
-    SimSize::ID,
-    Light::ID,
-];
+/// A number for the rules here: what is one thing, how large it is and which cell that makes. It goes up with any change to
+/// them, so that whoever wrote down cells by the old ones knows ([`crate::savelog::by_place`]). A test holds it to that.
+pub const RULES: u16 = 4;
+
+/// The plain rows ([`PLAIN`]) that all of this follows from, besides every other there is.
+const READ: [ComponentId; 6] =
+    [ComponentId::NODE, ComponentId::TRANSFORM, Active::ID, Name::ID, Protection::ID, SimSize::ID];
+
+/// Whether it matters here that an object has a row of `c`, whatever the row says.
+fn counts(c: ComponentId) -> bool {
+    PLAIN.iter().all(|p| p.0 != c) || OF_THE_DOMAIN.contains(&c)
+}
 
 /// A thing's cell is at least this many times as wide as the thing is large.
-const CELLS_PER_SIZE: f64 = 32.0;
+pub const CELLS_PER_SIZE: f64 = 32.0;
 
 /// Where an object belongs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Home {
-    /// The thing it is a part of, itself if it is one. `None` for what has no place: no `Transform` at or above it, or under
-    /// a template folder.
+    /// The thing it is a part of, itself if it is one. `None` for what has no place: no `Transform` at or above it, under a
+    /// template folder, or with the domain's settings.
     pub thing: Option<ObjectId>,
     /// The level of cells its reach calls for; `None` if it has none, at the thing's origin and without a shape.
     reach: Option<i32>,
@@ -87,16 +89,23 @@ pub struct Thing {
     pub protector: Option<MemberKey>,
     /// and whether something above it is switched off (3.2c). Whether it is itself, its own row says.
     pub off: bool,
-    /// How many of its parts call for each level of cells.
-    levels: BTreeMap<i32, u32>,
+    /// How many of its parts call for each level of cells; `None` for those that call for none.
+    levels: BTreeMap<Option<i32>, u32>,
+    /// The level that those of its parts call for which are here.
+    level: i32,
     /// The thing it hangs below, if there is one: when that one moves, so does this one.
     outer: Option<ObjectId>,
+    /// What it hangs on right below: that thing or a part of it.
+    on: Option<ObjectId>,
 }
 
 impl ArcRow for Thing {
     type Sum = ();
     fn sum(&self) {}
 }
+
+/// How many more or fewer parts of a thing call for each level.
+type Levels = BTreeMap<Option<i32>, i64>;
 
 /// Where every object of a world belongs, and every thing's cell.
 #[derive(Clone, Debug, Default)]
@@ -107,6 +116,12 @@ pub struct Places {
     things: IdMap<Arc<Thing>>,
     /// The things that hang below each thing, whichever part they hang on.
     below: ByObject<ObjectId, ()>,
+    /// The objects that lie in no cell.
+    nowhere: IdMap<()>,
+    /// Those with the name that marks where members arrive ([`crate::preset::ARRIVAL`]).
+    arrivals: IdMap<()>,
+    /// The levels of those things that can't be worked out from what is here ([`World::alone`]).
+    alone: Arc<BTreeMap<ObjectId, i32>>,
 }
 
 thread_local! {
@@ -119,41 +134,17 @@ pub fn looked() -> u64 {
     LOOKED.with(Cell::get)
 }
 
-/// The nearest object above `x` that `is` holds for.
-fn above(s: &SimStore, x: ObjectId, is: impl Fn(ObjectId) -> bool) -> Option<ObjectId> {
-    std::iter::successors(s.parent(x), |&a| s.parent(a)).find(|&a| is(a))
-}
-
-/// The thing `x` is a part of, itself if it is one; `None` under a template folder (every part of the world has those at
-/// hand, to copy from) and for an object that has no place.
+/// The thing `x` is a part of, itself if it is one ([`crate::together`]); `None` under a template folder (every part of the
+/// world has those at hand, to copy from), for what has the domain's settings, and for an object that has no place.
 ///
-/// - What lies in a folder goes where the folder goes: it is a part of whatever the outermost folder above it is a part of.
-/// - What has a body of its own that moves freely is a thing, whatever is above it. So is a player's body, with the hands.
-/// - What has a body at or above it is a part of that body's object; and that, unless it moves freely itself, of the first
-///   object above it with a body that can move.
-/// - What has none is a thing of its own: an object that only groups others doesn't make one of them.
-///
-/// A body or a folder that is off by itself makes nothing a part, as if it weren't there (3.2c). That the object is off, or
-/// something above it, changes nothing: a car that is switched off stays one thing, where it is.
-fn thing_of(s: &SimStore, x: ObjectId) -> Option<ObjectId> {
-    let top = std::iter::successors(Some(x), |&a| s.parent(a)).last()?;
-    if crate::templates::is_template_folder_in(s, top) {
+/// That the object is off, or something above it, changes nothing: a car that is switched off stays one thing, where it is.
+pub(crate) fn thing_of(s: &SimStore, x: ObjectId) -> Option<ObjectId> {
+    if is_template(s, x) {
         return None;
     }
-    let folder =
-        std::iter::successors(s.parent(x), |&a| s.parent(a)).filter(|&a| get_own::<Folder>(s, a).is_some()).last();
-    let x = folder.unwrap_or(x);
-    let kind = |a: ObjectId| match s.has::<Player>(a) {
-        true => Some(body_kind::DYNAMIC),
-        false => get_own::<RigidBody>(s, a).map(|b| b.kind),
-    };
-    let bodied = if kind(x).is_some() { Some(x) } else { above(s, x, |a| kind(a).is_some()) };
-    let mut thing = bodied.unwrap_or(x);
-    while kind(thing).is_some_and(|k| k != body_kind::DYNAMIC) {
-        match above(s, thing, |a| kind(a).is_some_and(|k| k != body_kind::STATIC)) {
-            Some(mover) => thing = mover,
-            None => break,
-        }
+    let thing = owner(s, x);
+    if is_of_the_domain(s, thing) {
+        return None;
     }
     (s.has::<Transform>(thing) || s.frame_of(thing).is_some()).then_some(thing)
 }
@@ -165,7 +156,7 @@ fn placed(s: &SimStore, x: ObjectId) -> Option<WorldTransform> {
 
 /// The smallest level whose cells a thing `size` metres large fits [`CELLS_PER_SIZE`] times; the largest there is for one
 /// that is larger still, or has no finite size.
-fn level_of(size: f64) -> Option<i32> {
+pub(crate) fn level_of(size: f64) -> Option<i32> {
     if size == 0.0 {
         return None;
     }
@@ -195,14 +186,39 @@ fn solid_radius(c: Option<&Collider>) -> f64 {
 /// What is drawn of an object, on or not, as its row says: a stored mesh's bytes aren't everywhere. A size that is no
 /// number, which no row can have, counts as 0.
 fn drawn_radius(r: Option<&Renderer>) -> f64 {
-    let Some(r) = r.filter(|r| !r.mesh.is_none()) else { return 0.0 };
+    drawn(r).map_or(0.0, |(kind, size)| radius(kind, size))
+}
+
+/// How far an object with these reaches from its middle, unscaled.
+pub(crate) fn own_radius(solid: Option<&Collider>, drawn: Option<&Renderer>) -> f64 {
+    solid_radius(solid).max(drawn_radius(drawn))
+}
+
+/// The shape and the half extents [`drawn_radius`] goes by.
+fn drawn(r: Option<&Renderer>) -> Option<(u32, [f32; 3])> {
+    let r = r.filter(|r| !r.mesh.is_none())?;
     let size = r.size.map(|v| if v.is_finite() { v } else { 0.0 });
-    match BuiltinMesh::named(&r.mesh) {
-        Some(BuiltinMesh::Sphere) => radius(shape_kind::SPHERE, size),
-        Some(BuiltinMesh::Capsule) => radius(shape_kind::CAPSULE, size),
-        Some(BuiltinMesh::Flat) => radius(shape_kind::BOX, [size[0], size[1], 0.0]),
-        Some(BuiltinMesh::Box) | None => radius(shape_kind::BOX, size),
+    Some(match BuiltinMesh::named(&r.mesh) {
+        Some(BuiltinMesh::Sphere) => (shape_kind::SPHERE, size),
+        Some(BuiltinMesh::Capsule) => (shape_kind::CAPSULE, size),
+        Some(BuiltinMesh::Flat) => (shape_kind::BOX, [size[0], size[1], 0.0]),
+        Some(BuiltinMesh::Box) | None => (shape_kind::BOX, size),
+    })
+}
+
+/// How far a shape at `at` reaches from its middle along each of the world's axes: a box as it is turned, anything round as
+/// a ball around it.
+fn along(kind: u32, size: [f32; 3], at: &WorldTransform) -> [f64; 3] {
+    let scale = at.scale.map(|v| f64::from(v.abs()));
+    if matches!(kind, shape_kind::SPHERE | shape_kind::CAPSULE) {
+        return [radius(kind, size) * scale.iter().fold(0.0, |m: f64, v| m.max(*v)); 3];
     }
+    let edges = [0, 1, 2].map(|i| {
+        let mut edge = [0.0; 3];
+        edge[i] = f64::from(size[i].abs()) * scale[i];
+        rotate(at.rot, edge)
+    });
+    std::array::from_fn(|k| edges.iter().map(|e| e[k].abs()).sum())
 }
 
 /// The level that the reach of `x` calls for, a part of `from` ([`measured_from`]) or itself.
@@ -224,7 +240,7 @@ fn reach(s: &SimStore, from: ObjectId, x: ObjectId) -> Option<i32> {
         at = next;
     }
     let k = at.scale.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
-    let radius = solid_radius(s.get(x)).max(drawn_radius(s.get(x))) * k;
+    let radius = own_radius(s.get(x), s.get(x)) * k;
     level_of((at.pos - Pos::ORIGIN).length() + radius)
 }
 
@@ -247,11 +263,12 @@ fn directional(light: Option<&Light>) -> bool {
 /// (@xr-eng). Switched off or not makes no difference. Only for one that is a thing of its own with no body anywhere in it
 /// (a folder may hold some): what touches a body is simulated wherever that is, so a lamp of this kind in a tower would
 /// have everybody step the tower (@design-reviewer), and as a part of a house it would have everybody load the house.
-fn is_sun(s: &SimStore, x: ObjectId) -> bool {
-    directional(s.get::<Light>(x))
-        && get_own::<RigidBody>(s, x).is_none()
-        && get_own::<Folder>(s, x).is_none()
-        && !s.has::<Player>(x)
+pub(crate) fn is_sun<S: Objects>(s: &S, x: S::Id) -> bool {
+    s.row::<Light, _>(x, |l| directional(Some(l))) == Some(true)
+        && !has_own::<RigidBody, S>(s, x)
+        && !has_own::<Folder, S>(s, x)
+        && s.row::<OneThing, _>(x, |_| ()).is_none()
+        && s.row::<Player, _>(x, |_| ()).is_none()
 }
 
 /// Where `x`, which there is, belongs.
@@ -261,6 +278,29 @@ fn home_of(s: &SimStore, x: ObjectId) -> Home {
         return Home { thing, reach: Some(MAX_LEVEL) };
     }
     Home { thing, reach: thing.and_then(|t| reach(s, measured_from(s, t, x)?, x)) }
+}
+
+/// The things that `top` and what is below it make in `s`, but for those that move freely, and the longest side of the box,
+/// along the world's axes, that holds all their parts ([`along`]).
+pub(crate) fn spread(s: &SimStore, top: ObjectId) -> (BTreeSet<ObjectId>, f64) {
+    let (mut things, mut low, mut high) = (BTreeSet::new(), [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for x in s.subtree(top) {
+        let Some(thing) = thing_of(s, x) else { continue };
+        if moves_freely(s, thing) && thing != top {
+            continue;
+        }
+        things.insert(thing);
+        let Some(at) = placed(s, x) else { continue };
+        let from = at.pos - Pos::ORIGIN;
+        let shapes =
+            [s.get::<Collider>(x).map(|c| (c.kind, c.size)), drawn(s.get(x)), Some((shape_kind::SPHERE, [0.0; 3]))];
+        for (kind, size) in shapes.into_iter().flatten() {
+            let half = along(kind, size, &at);
+            low = std::array::from_fn(|i| low[i].min(from.0[i] - half[i]));
+            high = std::array::from_fn(|i| high[i].max(from.0[i] + half[i]));
+        }
+    }
+    (things, (0..3).map(|i| high[i] - low[i]).fold(0.0, f64::max))
 }
 
 impl Places {
@@ -274,10 +314,22 @@ impl Places {
     /// Brings it to `w`'s state, which may be any state of any world.
     pub fn follow(&mut self, w: &World) {
         let s = &w.store;
-        let (again, moved) = match &self.kept {
-            None => (s.objects().collect(), BTreeSet::new()),
-            Some(kept) => self.changed(s, kept),
+        let (again, moved, named) = match &self.kept {
+            // In a part: where each of those here belongs.
+            None => (s.objects().collect(), BTreeSet::new(), s.iter::<Name>().map(|(x, _)| x).collect()),
+            Some(kept) => {
+                let (again, moved) = self.changed(s, kept);
+                (again, moved, s.changed_rows(kept, Name::ID))
+            }
         };
+        let arrival = crate::components::BlobRef::of(crate::preset::ARRIVAL.as_bytes());
+        for x in named {
+            if s.get::<Name>(x).is_some_and(|n| n.text == arrival) {
+                self.arrivals.insert(x, ());
+            } else {
+                self.arrivals.remove(&x);
+            }
+        }
         let mut things = self.rehome(s, &again);
         // Whatever hangs below something that moved has moved with it.
         let (mut stack, mut seen) = (Vec::from_iter(moved), BTreeSet::new());
@@ -287,9 +339,16 @@ impl Places {
                 stack.extend(self.below.of(t).map(|(&b, ())| b));
             }
         }
+        if !Arc::ptr_eq(&self.alone, &w.alone) {
+            let was = std::mem::replace(&mut self.alone, Arc::clone(&w.alone));
+            let other = |t: &&ObjectId| was.get(*t) != self.alone.get(*t);
+            was.keys().chain(self.alone.keys()).filter(other).for_each(|&t| _ = things.entry(t).or_default());
+        }
         let changed: Vec<_> = things.iter().filter_map(|(&t, parts)| Some((t, self.settle(s, t, parts)?))).collect();
         self.things.insert_all(changed);
-        self.kept = Some(s.keep_columns(&READ));
+        let plain = PLAIN.map(|p| p.0);
+        let skip: Vec<ComponentId> = plain.into_iter().filter(|c| !READ.contains(c) && !counts(*c)).collect();
+        self.kept = Some(s.keep_rows(&skip));
     }
 
     /// The objects whose home may be another than in `kept`, and the things that moved as they are.
@@ -303,12 +362,17 @@ impl Places {
                 .into_iter()
                 .filter(|&x| kind(kept.get::<RigidBody>(x)) != kind(s.get::<RigidBody>(x))),
         );
-        tops.extend(t.rows(Player::ID).into_iter().filter(|&x| kept.get::<Player>(x).is_some() != s.has::<Player>(x)));
-        // A hand's row is written with every pose.
-        tops.extend(t.rows(Hand::ID).into_iter().filter(|&x| kept.get::<Hand>(x).is_some() != s.has::<Hand>(x)));
+        // Of any other row than the plain ones only whether there is one: a hand's is written with every pose, and scripts write
+        // thousands in a frame.
+        for c in s.registry().iter().map(|d| d.id()).filter(|&c| counts(c)) {
+            tops.extend(t.rows(c).into_iter().filter(|&x| kept.has(c, x) != s.get_raw(c, x).is_some()));
+        }
+        // Not one that only flickers.
+        let suns = |x: &ObjectId| directional(kept.get::<Light>(*x)) != directional(s.get::<Light>(*x));
+        tops.extend(t.rows(Light::ID).into_iter().filter(suns));
         let folder = |n: Option<&Name>| n.is_some_and(|n| crate::templates::is_folder_name_ref(&n.text));
         tops.extend(t.rows(Name::ID).into_iter().filter(|&x| folder(kept.get::<Name>(x)) != folder(s.get::<Name>(x))));
-        for c in [Folder::ID, Protection::ID, Active::ID] {
+        for c in [Protection::ID, Active::ID] {
             tops.extend(t.rows(c));
         }
         let mut moved = BTreeSet::new();
@@ -333,27 +397,27 @@ impl Places {
         }
         again.extend(t.rows(Collider::ID));
         again.extend(t.rows(Renderer::ID));
-        // Not one that only flickers.
-        let suns = |x: &ObjectId| directional(kept.get::<Light>(*x)) != directional(s.get::<Light>(*x));
-        again.extend(t.rows(Light::ID).into_iter().filter(suns));
         moved.extend(t.rows(SimSize::ID).into_iter().filter(|x| self.things.contains_key(x)));
         (again, moved)
     }
 
     /// Works out where each of `again` belongs, those that are gone among them. The things that lost or got a part, with how
     /// many more or fewer of their parts call for each level now.
-    fn rehome(&mut self, s: &SimStore, again: &BTreeSet<ObjectId>) -> BTreeMap<ObjectId, BTreeMap<i32, i64>> {
-        let mut things: BTreeMap<ObjectId, BTreeMap<i32, i64>> = BTreeMap::new();
+    fn rehome(&mut self, s: &SimStore, again: &BTreeSet<ObjectId>) -> BTreeMap<ObjectId, Levels> {
+        let mut things: BTreeMap<ObjectId, Levels> = BTreeMap::new();
         for &x in again {
             LOOKED.with(|l| l.set(l.get() + 1));
             let was = self.homes.get(&x).copied();
             let now = s.exists(x).then(|| home_of(s, x));
             for (home, n) in [(was, -1), (now, 1)] {
                 let Some((home, thing)) = home.and_then(|h| Some((h, h.thing?))) else { continue };
-                let parts = things.entry(thing).or_default();
-                if let Some(level) = home.reach {
-                    *parts.entry(level).or_default() += n;
-                }
+                *things.entry(thing).or_default().entry(home.reach).or_default() += n;
+            }
+            let is_nowhere = |h: Option<Home>| h.is_some_and(|h| h.thing.is_none());
+            match (is_nowhere(was), is_nowhere(now)) {
+                (false, true) => drop(self.nowhere.insert(x, ())),
+                (true, false) => drop(self.nowhere.remove(&x)),
+                _ => {}
             }
             match now {
                 Some(now) if was != Some(now) => drop(self.homes.insert(x, now)),
@@ -366,7 +430,7 @@ impl Places {
 
     /// Works out `t` as a whole, with `parts` more or fewer at each level: what to keep of it now, if it changed. Takes it out
     /// if it is a thing no more.
-    fn settle(&mut self, s: &SimStore, t: ObjectId, parts: &BTreeMap<i32, i64>) -> Option<Arc<Thing>> {
+    fn settle(&mut self, s: &SimStore, t: ObjectId, parts: &Levels) -> Option<Arc<Thing>> {
         LOOKED.with(|l| l.set(l.get() + 1));
         let was = self.things.get(&t).cloned();
         let is = self.homes.get(&t).is_some_and(|h| h.thing == Some(t));
@@ -398,19 +462,23 @@ impl Places {
     }
 
     /// `t`, a thing, whose parts call for `levels`.
-    fn whole(&self, s: &SimStore, t: ObjectId, levels: BTreeMap<i32, u32>) -> Thing {
+    fn whole(&self, s: &SimStore, t: ObjectId, levels: BTreeMap<Option<i32>, u32>) -> Thing {
         // Every object of a world has the row (3.5). Without it, the size an ordinary player's things have.
-        let own = level_of(s.get::<SimSize>(t).map_or(1.0, |z| z.metres));
-        let level = levels.keys().next_back().copied().max(own).unwrap_or(MIN_LEVEL);
+        let own = level_of(s.get::<SimSize>(t).map_or(1.0, SimSize::counts_as));
+        let level = levels.keys().next_back().copied().flatten().max(own).unwrap_or(MIN_LEVEL);
         let at = placed(s, t);
+        // Moving and turning it, or what it hangs on, change nothing of how large it is.
+        let real = self.alone.get(&t).copied().unwrap_or(level);
         Thing {
             // Past the end of the space, in the largest cell there is: it is told of everywhere.
-            cell: at.and_then(|at| at.pos.cell(level)).unwrap_or(CellKey { level: MAX_LEVEL, c: [0; 3] }),
+            cell: at.and_then(|at| at.pos.cell(real)).unwrap_or(CellKey { level: MAX_LEVEL, c: [0; 3] }),
             at,
             protector: crate::apply::protector(s, t),
             off: s.parent(t).is_some_and(|p| off_in(s, p)),
             levels,
+            level,
             outer: s.parent(t).and_then(|p| self.homes.get(&p)?.thing),
+            on: s.parent(t),
         }
     }
 
@@ -429,7 +497,7 @@ impl Places {
     /// Whether `t`, a thing with itself and `parts` in it and nothing else, counts them right.
     pub fn counts(&self, t: ObjectId, parts: &[ObjectId]) -> bool {
         let mut levels = BTreeMap::new();
-        for level in parts.iter().chain([&t]).filter_map(|x| self.homes.get(x)?.reach) {
+        for level in parts.iter().chain([&t]).filter_map(|x| Some(self.homes.get(x)?.reach)) {
             *levels.entry(level).or_default() += 1;
         }
         self.things.get(&t).is_some_and(|k| k.levels == levels)
@@ -443,14 +511,54 @@ impl Places {
         }
     }
 
+    /// Where everything belongs, without the rows it follows from: nothing can follow on from it.
+    pub(crate) fn without_rows(&self) -> Places {
+        Places { homes: self.homes.clone(), things: self.things.clone(), ..Places::default() }
+    }
+
+    /// The objects that lie in no cell, in id order.
+    pub fn nowhere(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.nowhere.keys().copied()
+    }
+
+    /// Those with the name that marks where members arrive, in id order.
+    pub(crate) fn arrivals(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.arrivals.keys().copied()
+    }
+
     /// Where `x` belongs; `None` for no such object.
     pub fn home(&self, x: ObjectId) -> Option<Home> {
         self.homes.get(&x).copied()
     }
 
+    /// How many objects are one thing with `t`, itself among them; 0 unless it is a thing.
+    pub(crate) fn parts(&self, t: ObjectId) -> u64 {
+        self.thing(t).map_or(0, |t| t.levels.values().map(|&n| u64::from(n)).sum())
+    }
+
+    /// The level that `x` itself calls for by its reach.
+    pub(crate) fn reach(&self, x: ObjectId) -> Option<i32> {
+        self.homes.get(&x)?.reach
+    }
+
+    /// The level that what is here of `t` calls for, whatever its cell is; `None` unless it is a thing.
+    pub(crate) fn level_here(&self, t: ObjectId) -> Option<i32> {
+        Some(self.thing(t)?.level)
+    }
+
     /// `t` as a whole; `None` unless it is a thing.
     pub fn thing(&self, t: ObjectId) -> Option<&Thing> {
         self.things.get(&t).map(|t| &**t)
+    }
+
+    /// The thing that `t` hangs below: when that one moves, so does this one.
+    pub fn hangs_below(&self, t: ObjectId) -> Option<ObjectId> {
+        self.thing(t)?.outer
+    }
+
+    /// The object that `t`, a thing, hangs on.
+    pub fn hangs_on(&self, t: ObjectId) -> Option<ObjectId> {
+        self.thing(t)?.on
     }
 
     /// The objects that belong elsewhere than in `before` or only are in one of the two, and the things that aren't the same in
@@ -471,6 +579,9 @@ impl Places {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::Access;
+    use crate::components::Separate;
+    use crate::components::body_kind;
     use pe_core::coords::Offset;
 
     use crate::{BlobRef, BlobStore, GENESIS};
@@ -489,6 +600,7 @@ mod tests {
         let mut w = World::new(1, BlobStore::default());
         w.register_folders();
         crate::components::register_player(&mut w.store);
+        crate::components::register_access(&mut w.store);
         w
     }
 
@@ -513,7 +625,7 @@ mod tests {
     }
 
     /// Every object's home, every thing, and what hangs below what.
-    type All = (Vec<(ObjectId, Home)>, Vec<(ObjectId, Thing)>, Vec<(ObjectId, ObjectId)>);
+    type All = (Vec<(ObjectId, Home)>, Vec<(ObjectId, Thing)>, Vec<(ObjectId, ObjectId)>, [Vec<ObjectId>; 2]);
 
     /// All of it, to compare what was followed with what is worked out anew.
     fn all(p: &Places) -> All {
@@ -521,6 +633,7 @@ mod tests {
             p.homes.iter().map(|(&x, &h)| (x, h)).collect(),
             p.things.iter().map(|(&t, thing)| (t, (**thing).clone())).collect(),
             p.below.iter().map(|(t, &b, ())| (t, b)).collect(),
+            [p.nowhere().collect(), p.arrivals().collect()],
         )
     }
 
@@ -581,6 +694,21 @@ mod tests {
         w.insert(oid(51), body(body_kind::DYNAMIC)).expect("a template");
         made(&mut w, 60, None, None);
         made(&mut w, 61, Some(60), Some(at(3.0, 0.0, 0.0)));
+        // The domain's settings, with a crate and a lamp that somebody hung there. Then ones that are drawn, with a part of
+        // them; and ones on a body, which no edit makes.
+        made(&mut w, 70, None, Some(at(0.0, 0.0, 0.0)));
+        w.insert(oid(70), Access::default()).expect("the settings");
+        made(&mut w, 71, Some(70), here);
+        w.insert(oid(71), body(body_kind::DYNAMIC)).expect("a crate");
+        made(&mut w, 72, Some(70), here);
+        w.insert(oid(72), Light::default()).expect("a lamp");
+        made(&mut w, 73, None, Some(at(0.0, 0.0, 0.0)));
+        w.insert(oid(73), Access::default()).expect("the settings");
+        w.insert(oid(73), Renderer::default()).expect("drawn");
+        made(&mut w, 74, Some(73), here);
+        made(&mut w, 75, None, Some(at(0.0, 0.0, 0.0)));
+        w.insert(oid(75), Access::default()).expect("the settings");
+        w.insert(oid(75), body(body_kind::STATIC)).expect("a body");
 
         let p = Places::new(&w);
         // Switched off, all of it stays where it is, and what hangs below something that is off knows it.
@@ -592,13 +720,14 @@ mod tests {
         assert!(p.homes.iter().eq(q.homes.iter()));
         let off: Vec<u128> = q.things.iter().filter(|(_, t)| t.off).map(|(t, _)| t.to_u128()).collect();
         assert_eq!(off, [2, 5, 16], "not 1, 10 and 42, whose own rows say it");
-        // A body that is off by itself, or a folder, isn't there: then the car is a group of things, and the chest is open.
+        // A body that is off by itself doesn't move freely, but it is still the car's: all of it stays one thing. The chest is
+        // open then, so the ball in it is free.
         let mut without = w.clone();
         without.insert(oid(10), RigidBody { active: 0, ..body(body_kind::DYNAMIC) }).expect("its body is off");
         without.insert(oid(20), Active::default().listing([Folder::ID]).expect("a list")).expect("its folder is off");
         let q = Places::new(&without);
         let of = |id: u128| q.home(oid(id)).expect("an object").thing.map(ObjectId::to_u128);
-        assert_eq!([10, 12, 14, 15, 20, 21, 23].map(of), [10, 12, 13, 15, 20, 21, 21].map(Some));
+        assert_eq!([10, 12, 14, 15, 20, 21, 23].map(of), [10, 10, 10, 10, 10, 21, 21].map(Some));
 
         let of = |id: u128| p.home(oid(id)).expect("an object").thing.map(ObjectId::to_u128);
         let want = [
@@ -624,13 +753,19 @@ mod tests {
             (32, Some(30)),
             (33, Some(33)),
             (40, Some(40)),
-            (41, Some(41)),
+            (41, Some(40)),
             (42, Some(42)),
             (43, Some(42)),
             (50, None),
             (51, None),
             (60, None),
             (61, Some(61)),
+            (70, None),
+            (71, Some(71)),
+            (72, Some(72)),
+            (73, None),
+            (74, None),
+            (75, Some(75)),
         ];
         for (id, thing) in want {
             assert_eq!(of(id), thing, "object {id}");
@@ -638,7 +773,97 @@ mod tests {
         assert_eq!((p.home(oid(99)), p.cell(oid(51))), (None, None));
         assert_eq!(p.cell(oid(17)), p.cell(oid(16)));
         let below = |t: u128| p.below.of(oid(t)).map(|(b, ())| b.to_u128()).collect::<Vec<_>>();
-        assert_eq!((below(1), below(10), below(30), below(40)), (vec![2, 5], vec![16], vec![33], vec![41]));
+        assert_eq!((below(1), below(10), below(30), below(40)), (vec![2, 5], vec![16], vec![33], vec![]));
+    }
+
+    /// An imported house: walls with fixed bodies and a window without any in a plain group, a lift, and a ball that is free.
+    /// Said to be one thing, all but the ball are parts of it, also of a street that is said to be one around it.
+    #[test]
+    fn what_is_said_to_be_one_thing_is_one() {
+        let mut w = world();
+        let here = Some(Transform::local([1.0, 0.0, 0.0]));
+        made(&mut w, 1, None, Some(at(0.0, 0.0, 0.0)));
+        made(&mut w, 2, Some(1), here);
+        for (id, on) in [(3, 2), (4, 2), (5, 4), (6, 2), (7, 3), (8, 7), (9, 6)] {
+            made(&mut w, id, Some(on), here);
+        }
+        for (id, kind) in [(3, body_kind::STATIC), (4, body_kind::STATIC), (6, body_kind::KINEMATIC)] {
+            w.insert(oid(id), body(kind)).expect("walls and a lift");
+        }
+        w.insert(oid(7), body(body_kind::DYNAMIC)).expect("a ball on a wall");
+        w.insert(oid(9), body(body_kind::STATIC)).expect("the lift's rail");
+        let mut p = Places::new(&w);
+        let mut of = |w: &World| {
+            p.follow(w);
+            assert_eq!(all(&p), all(&Places::new(w)));
+            [2, 3, 4, 5, 6, 7, 8, 9].map(|x| p.home(oid(x)).expect("an object").thing.expect("placed").to_u128())
+        };
+        let apart = [2, 3, 4, 4, 6, 7, 7, 6];
+        assert_eq!(of(&w), apart);
+        w.insert(oid(2), OneThing::default()).expect("one thing");
+        assert_eq!(of(&w), [2, 2, 2, 2, 2, 7, 7, 2]);
+        w.insert(oid(1), OneThing::default()).expect("the street");
+        assert_eq!(of(&w), [1, 1, 1, 1, 1, 7, 7, 1]);
+        w.insert(oid(1), Active::default().listing([OneThing::ID]).expect("a list")).expect("that is off");
+        assert_eq!(of(&w), [1, 1, 1, 1, 1, 7, 7, 1], "on or off, it has the row");
+        w.store.remove::<OneThing>(oid(1)).expect("the street is a group again");
+        assert_eq!(of(&w), [2, 2, 2, 2, 2, 7, 7, 2]);
+        w.store.remove::<OneThing>(oid(2)).expect("taken apart");
+        assert_eq!(of(&w), apart);
+    }
+
+    /// A house with a picture on it, and in it a bowl of fruit, a cup and a box that is said to be one thing. Below the bowl each is a thing of
+    /// its own, and the bowl stays a part of the house. The nearest above decides, and of both on one object the bowl's. What can
+    /// move takes all along, and so does a folder. Red with the outermost that counts, with the bowl a thing of its own, and with
+    /// what can move separated too.
+    #[test]
+    fn what_is_said_to_be_separate_is_many_things() {
+        let mut w = world();
+        let here = Some(Transform::local([1.0, 0.0, 0.0]));
+        made(&mut w, 1, None, Some(at(0.0, 0.0, 0.0)));
+        w.insert(oid(1), ball(5.0)).expect("a house");
+        // The bowl, an apple with a leaf, a box with two spoons, and a cup beside the bowl.
+        for (id, on) in [(2, 1), (3, 2), (4, 3), (5, 2), (6, 5), (7, 5), (8, 1)] {
+            made(&mut w, id, Some(on), here);
+        }
+        for id in [2, 3, 6, 7, 8] {
+            w.insert(oid(id), ball(0.1)).expect("a shape");
+        }
+        let mut p = Places::new(&w);
+        let mut of = |w: &World| {
+            p.follow(w);
+            assert_eq!(all(&p), all(&Places::new(w)));
+            [2, 3, 4, 5, 6, 7, 8].map(|x| p.home(oid(x)).expect("an object").thing.expect("placed").to_u128())
+        };
+        assert_eq!(of(&w), [1; 7]);
+        w.insert(oid(2), Separate::default()).expect("a bowl");
+        let apart = [1, 3, 3, 5, 6, 7, 1];
+        assert_eq!(of(&w), apart, "each spoon by itself, too: the box only groups them");
+        w.insert(oid(5), OneThing::default()).expect("a box of spoons");
+        assert_eq!(of(&w), [1, 3, 3, 5, 5, 5, 1]);
+        w.insert(oid(5), Separate::default()).expect("said to be both");
+        assert_eq!(of(&w), apart);
+        w.store.remove::<Separate>(oid(5)).expect("one again");
+        w.store.remove::<OneThing>(oid(5)).expect("a group again");
+        w.insert(oid(1), OneThing::default()).expect("the house is one thing");
+        assert_eq!(of(&w), apart, "the nearest above decides");
+        w.insert(oid(2), Active { on: 1, ..Active::default() }.listing([Separate::ID]).expect("a list"))
+            .expect("that is off");
+        assert_eq!(of(&w), apart, "on or off, it has the row");
+        // Carried, driven, or in a chest, all of it comes along.
+        w.insert(oid(2), body(body_kind::DYNAMIC)).expect("a bowl to carry");
+        assert_eq!(of(&w), [2, 2, 2, 2, 2, 2, 1]);
+        w.insert(oid(2), body(body_kind::STATIC)).expect("fixed again");
+        assert_eq!(of(&w), apart);
+        w.insert(oid(1), body(body_kind::KINEMATIC)).expect("a house on wheels");
+        assert_eq!(of(&w), [1; 7]);
+        w.store.remove::<RigidBody>(oid(1)).expect("off its wheels");
+        w.insert(oid(1), Folder::default()).expect("a chest");
+        assert_eq!(of(&w), [1; 7]);
+        w.store.remove::<Folder>(oid(1)).expect("no chest");
+        assert_eq!(of(&w), apart);
+        w.store.remove::<Separate>(oid(2)).expect("a bowl like any other");
+        assert_eq!(of(&w), [1; 7]);
     }
 
     /// A thing is as large as its parts reach, wherever it is and however it is turned; and its own size can only be larger.
@@ -668,7 +893,7 @@ mod tests {
         w.insert(oid(1), SimSize { metres: 50.0 }).expect("a size");
         assert_eq!(level(&w), 1, "its own size counts where it is larger");
         w.insert(oid(1), SimSize { metres: 1.0e300 }).expect("a size");
-        assert_eq!(level(&w), MAX_LEVEL);
+        assert_eq!(level(&w), 1, "but no number makes it count as larger than SimSize::MOST");
     }
 
     /// What is only drawn counts by the size its renderer says, on or off; a size that is no number is refused.
@@ -826,7 +1051,7 @@ mod tests {
                     w.create(id, None, ME, GENESIS).expect("made");
                 }
                 let amount = [0.1, 1.0, 3.0, 40.0][next(4) as usize];
-                match next(19) {
+                match next(21) {
                     0 | 1 => {
                         let active = u8::from(next(4) > 0);
                         w.insert(id, RigidBody { active, ..body(next(3) as u32) }).expect("a body");
@@ -836,6 +1061,8 @@ mod tests {
                         w.insert(id, Light { kind: next(3) as u32, ..Light::default() }).expect("a light");
                     }
                     18 => drop(w.store.remove::<Light>(id)),
+                    19 if next(2) == 0 => w.insert(id, Access::default()).expect("settings"),
+                    19 => drop(w.store.remove::<Access>(id)),
                     3 => w.insert(id, ball(amount as f32)).expect("a shape"),
                     4 => drop(w.store.remove::<Collider>(id)),
                     5..=7 => {
@@ -844,11 +1071,15 @@ mod tests {
                         let _ = w.store.set_parent(id, to, None);
                     }
                     8 => {
-                        let text = if next(3) == 0 { crate::templates::FOLDER } else { "a name" };
+                        let text = [crate::templates::FOLDER, crate::preset::ARRIVAL, "a name"][next(3) as usize];
                         w.insert(id, named(text)).expect("named");
                     }
                     9 if next(2) == 0 => w.insert(id, Folder::default()).expect("a folder"),
                     9 => drop(w.store.remove::<Folder>(id)),
+                    17 if next(2) == 0 => w.insert(id, OneThing::default()).expect("one thing"),
+                    17 => drop(w.store.remove::<OneThing>(id)),
+                    20 if next(2) == 0 => w.insert(id, Separate::default()).expect("separate"),
+                    20 => drop(w.store.remove::<Separate>(id)),
                     10 if next(2) == 0 => w.insert(id, Player::default()).expect("a player"),
                     10 => drop(w.store.remove::<Player>(id)),
                     14 if next(4) == 0 => w.insert(id, Hand::default()).expect("a hand"),
@@ -861,9 +1092,8 @@ mod tests {
                     12 => w.insert(id, SimSize { metres: amount }).expect("a size"),
                     15 if next(3) == 0 => drop(w.store.remove::<Active>(id)),
                     15 => {
-                        let mut off = vec![Folder::ID, Name::ID, crate::components::Light::ID];
-                        off.retain(|_| next(3) == 0);
                         let a = Active { on: u8::from(next(3) > 0), ..Active::default() };
+                        let off = [Folder::ID, OneThing::ID, Name::ID, Light::ID].into_iter().filter(|_| next(3) == 0);
                         w.insert(id, a.listing(off).expect("room")).expect("a switch");
                     }
                     16 => {
@@ -895,7 +1125,79 @@ mod tests {
                 states.push((w.clone(), followed));
             }
         }
-        assert!(parts > 6_000 && crossed > 10_000, "{parts} parts, {crossed} in another cell than before");
+        assert!(parts > 6_000 && crossed > 9_000, "{parts} parts, {crossed} in another cell than before");
+    }
+
+    /// Where things of every kind lie. If this goes red, the rules for it have changed: [`RULES`] goes up with them, or a home
+    /// saved before is read by places where its things aren't.
+    #[test]
+    fn the_rules_are_the_ones_with_this_number() {
+        let mut w = world();
+        let mut n = 0;
+        let mut put = |w: &mut World, parent: Option<u128>, t: Transform| {
+            n += 1;
+            made(w, n, parent, Some(t));
+            n
+        };
+        for size in [0.01, 0.3, 2.0, 40.0, 900.0] {
+            let id = put(&mut w, None, at(100.0, -3.0, 7.0));
+            w.insert(oid(id), ball(size)).expect("a shape");
+            let box_ = put(&mut w, None, at(-50.0, 20.0, 1.0).with_scale([2.0, 1.0, 0.5]));
+            let shape = Collider { kind: shape_kind::BOX, size: [size, 0.1, 0.2], ..ball(size) };
+            w.insert(oid(box_), shape).expect("a shape");
+        }
+        // A car with a wheel far out and a crate on it, a folder of two, a light and a sun.
+        let car = put(&mut w, None, at(10.0, 0.0, 10.0));
+        w.insert(oid(car), body(body_kind::DYNAMIC)).expect("a body");
+        let wheel = put(&mut w, Some(car), Transform::local([6.0, 0.0, 0.0]));
+        w.insert(oid(wheel), ball(0.4)).expect("a shape");
+        let load = put(&mut w, Some(car), Transform::local([0.0, 1.0, 0.0]));
+        w.insert(oid(load), body(body_kind::DYNAMIC)).expect("a body");
+        let folder = put(&mut w, None, at(-9.0, 0.0, 0.0));
+        w.insert(oid(folder), Folder::default()).expect("a folder");
+        for x in [1.0, 300.0] {
+            put(&mut w, Some(folder), Transform::local([x, 0.0, 0.0]));
+        }
+        for kind in [light_kind::POINT, light_kind::DIRECTIONAL] {
+            let id = put(&mut w, None, at(5.0, 5.0, 5.0));
+            w.insert(oid(id), Light { kind, range: 12.0, ..Light::default() }).expect("a light");
+        }
+        // A capsule, a small player's, a tall player's body with something in the hand, a fixed body below one that moves, and
+        // what lies in the folder of templates.
+        let capsule = put(&mut w, None, at(70.0, 0.0, 70.0));
+        w.insert(oid(capsule), Collider { kind: shape_kind::CAPSULE, size: [0.3, 1.2, 0.0], ..ball(0.3) })
+            .expect("a shape");
+        w.insert(oid(capsule), SimSize { metres: 0.05 }).expect("a size");
+        let player = put(&mut w, None, at(-70.0, 0.0, 70.0).with_scale([3.0; 3]));
+        w.insert(oid(player), Player::default()).expect("a player");
+        let hand = put(&mut w, Some(player), Transform::local([0.4, 1.2, -0.5]));
+        w.insert(oid(hand), Hand::default()).expect("a hand");
+        let held = put(&mut w, Some(hand), Transform::local([0.0, 0.0, -2.0]));
+        w.insert(oid(held), ball(0.1)).expect("a shape");
+        let lift = put(&mut w, None, at(0.0, 0.0, -80.0));
+        w.insert(oid(lift), body(body_kind::KINEMATIC)).expect("a body");
+        let fixed = put(&mut w, Some(lift), Transform::local([12.0, 0.0, 0.0]));
+        w.insert(oid(fixed), body(body_kind::STATIC)).expect("a body");
+        let templates = put(&mut w, None, at(0.0, 0.0, 0.0));
+        w.insert(oid(templates), named(crate::templates::FOLDER)).expect("named");
+        put(&mut w, Some(templates), Transform::local([1.0, 0.0, 0.0]));
+        // The domain's settings, and a crate that hangs there.
+        let settings = put(&mut w, None, at(0.0, 0.0, 0.0));
+        w.insert(oid(settings), Access::default()).expect("the settings");
+        let hung = put(&mut w, Some(settings), Transform::local([40.0, 0.0, 0.0]));
+        w.insert(oid(hung), body(body_kind::DYNAMIC)).expect("a body");
+        // A small thing whose number alone says it is larger than any world.
+        let small = put(&mut w, None, at(3_000.0, 0.0, -5_000.0));
+        w.insert(oid(small), ball(0.1)).expect("a shape");
+        w.insert(oid(small), SimSize { metres: 1.0e9 }).expect("a size");
+        let places = Places::new(&w);
+        let mut said = String::new();
+        for id in 1..=n {
+            let thing = places.home(oid(id)).and_then(|h| h.thing).map(ObjectId::to_u128);
+            said += &format!("{id} {thing:?} {:?}; ", places.cell(oid(id)).map(|c| (c.level, c.c)));
+        }
+        let hash = pe_core::Hash::plain(said.as_bytes()).0;
+        assert_eq!((RULES, u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]])), (4, 1_848_874_853), "{said}");
     }
 
     /// (Isolation Invariance) Moving something costs what moves, not what the world holds; and of a thing with many parts
