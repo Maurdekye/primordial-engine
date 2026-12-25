@@ -1,0 +1,73 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fc1526182a83d7832d8ad30a2d0291009fe5de57",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "held::",
+    "walking::",
+    "returning::",
+    "way_out::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c30924ebbed07db291f833cd34c0a21dd1990903",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "held::"
+   ],
+   "fails": [
+    "walking::held::tests::long_rounds_come_to_an_end_though_something_is_always_lacking",
+    "walking::held::tests::only_a_round_that_gets_ahead_is_left_alone"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bd7f8d467f6e5c93993c31031cb761c441fdb55d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "held::"
+   ],
+   "fails": [
+    "walking::held::tests::only_a_round_that_gets_ahead_is_left_alone"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
