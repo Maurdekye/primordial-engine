@@ -502,7 +502,7 @@ fn time_of_a_unit_of_fuel() {
         let imports = || {
             vec![
                 ("pe", "rand", vec![ValType::I32; 2], vec![ValType::I64]),
-                ("pe", "room", vec![], vec![ValType::I32]),
+                ("pe", "room", vec![ValType::I32], vec![ValType::I32]),
                 ("pe", "get", vec![ValType::I32; 3], vec![ValType::I32]),
             ]
         };
@@ -583,7 +583,7 @@ fn time_of_a_unit_of_fuel() {
                 ],
             ),
             ("pe.rand", vec![I::I32Const(0), I::I32Const(0), I::Call(0), I::Drop]),
-            ("pe.room", vec![I::Call(1), I::Drop]),
+            ("pe.room", vec![I::I32Const(0), I::Call(1), I::Drop]),
             ("pe.get of nothing", vec![I::I32Const(0), I::I32Const(0), I::I32Const(0), I::Call(2), I::Drop]),
             ("f64x2.sqrt", vec![I::LocalGet(9), I::F64x2Sqrt, I::LocalSet(9)]),
             ("f64x2.div", lane(I::F64x2Div)),

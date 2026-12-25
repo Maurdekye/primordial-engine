@@ -5,11 +5,17 @@
 // SPDX-License-Identifier: MIT
 
 mod sleep;
+mod stand;
+pub(crate) use stand::put_marks;
 mod transfer;
 mod wake;
 
 pub use sleep::try_sleep_island;
 pub(crate) use sleep::park_island;
+pub use stand::{
+    contact_when_stopped, joint_when_stopped, marked_when_stopped, set_when_stopped, stand_still, standing_sets, stands,
+    state_when_stopped, take_went_on, Stood,
+};
 pub use transfer::{merge_solver_sets, transfer_body, transfer_joint};
 pub use wake::wake_solver_set;
 pub(crate) use wake::{unpark_solver_set, SavedColors};
@@ -45,6 +51,7 @@ pub struct SolverSet {
     pub body_sims: Vec<BodySim>,
 
     /// Body state only exists for active set
+    /// (Primordial Engine fork: and for a set that stands still, `stand.rs`.)
     pub body_states: Vec<BodyState>,
 
     /// Sleeping/disabled joints. Empty for static/active set.
@@ -111,5 +118,8 @@ pub fn destroy_solver_set(world: &mut World, set_index: i32) {
     world.sleep_order.remove(&(set.slept_at, set_index));
     *set = SolverSet::default();
     set.set_index = NULL_INDEX;
+    if !world.stood.is_empty() {
+        world.stood.remove(&set_index);
+    }
     world.solver_set_id_pool.free_id(set_index);
 }
