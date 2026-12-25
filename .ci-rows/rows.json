@@ -1,0 +1,130 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fdec74d8d993c2b4c4c6152e0fbd73b8f2ad46e5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fdec74d8d993c2b4c4c6152e0fbd73b8f2ad46e5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "07a7a125195c195c501788c7edc55c9fd3c7be05",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "3",
+    "what_a_slow_player_builds_as_they_go_over_is_there_for_everybody",
+    "a_slow_player_stays_as_long_as_going_over_would_throw_away_more",
+    "nobody_waits_for_good_for_a_slow_player",
+    "whoever_comes_to_a_slow_player_s_place_has_it_as_it_was",
+    "a_slow_player_in_a_domain_of_cells_goes_on_where_the_others_are"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8966e59d89990d5e5e10bc36bf53a0f1d9c5ce22",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "nobody_waits_for_good_for_a_slow_player"
+   ],
+   "fails": [
+    "nobody_waits_for_good_for_a_slow_player"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d3de511c9904d88a47f9d39d0de15a15bc176d9d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_comes_to_a_slow_player_s_place_has_it_as_it_was"
+   ],
+   "fails": [
+    "whoever_comes_to_a_slow_player_s_place_has_it_as_it_was"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d3de511c9904d88a47f9d39d0de15a15bc176d9d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "a_slow_player_in_a_domain_of_cells_goes_on_where_the_others_are"
+   ],
+   "fails": [
+    "a_slow_player_in_a_domain_of_cells_goes_on_where_the_others_are"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}

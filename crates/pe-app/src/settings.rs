@@ -90,6 +90,8 @@ const KEYS: &[(&str, Kind)] = &[
     // VR program's OpenXR manifest; empty means the PC's own default.
     (crate::launch::AGENTS, Kind::Bool(crate::launch::AGENTS_BY_DEFAULT)),
     (crate::launch::RUNTIME, Kind::Text),
+    // Players' shaders are drawn (crate::player_shaders).
+    (crate::player_shaders::SHOWN, Kind::Bool(true)),
     // The player opened the menu in the window once, so it no longer says how.
     (crate::launch::MENU_KNOWN, Kind::Bool(false)),
     // "Let other players find me": the standing connections to friends (crate::standing).
