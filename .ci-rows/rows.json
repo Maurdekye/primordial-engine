@@ -1,0 +1,92 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a3a98901c1168584085ad56914872a7e98cec677",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "a_module_committed_below_the_joiner_s_image_runs_on_the_joiner_too"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a3a98901c1168584085ad56914872a7e98cec677",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "a_module_committed_below_the_joiner_s_image_runs_on_the_joiner_too"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fafb118a1f8f795be4ac79aba84ea31e5278c718",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "a_module_committed_below_the_joiner_s_image_runs_on_the_joiner_too"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fafb118a1f8f795be4ac79aba84ea31e5278c718",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "a_module_committed_below_the_joiner_s_image_runs_on_the_joiner_too"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
