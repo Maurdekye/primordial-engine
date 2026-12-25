@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index 5305e48d074865dca9208bb6598b3c15a29162a9..123638e0f64b562e19ca29553b39c8fe5ab86bbe 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -216,7 +216,7 @@ impl Node {
+     /// Never what this member's own earlier game did: that is taken in whenever it comes.
+     pub(super) fn has_settled_for_good(&self, who: &MemberKey, frame: Frame) -> bool {
+         let Some(s) = self.stating.as_ref().filter(|_| *who != self.me) else { return false };
+-        !s.statements.ends().counts(who, frame) || s.silent.get(who).is_none_or(|fits| frame < *fits)
++        s.silent.get(who).is_none_or(|fits| frame < *fits)
+     }
+ 
+     /// Whether that is from after the end of `who`'s part of the world, and from before they had one again.

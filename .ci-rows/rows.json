@@ -1,0 +1,47 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ab8d0379ea544aead07d2c4c4a2062cd9b00a6be",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_somebody_did_before_they_went_over_sets_nobody_back",
+    "whoever_lost_something_goes_over_to_the_others"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "64e2a3d90adae80ba6e80c17433c18ad49a272e7",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "what_somebody_did_before_they_went_over_sets_nobody_back"
+   ],
+   "fails": [
+    "what_somebody_did_before_they_went_over_sets_nobody_back"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
