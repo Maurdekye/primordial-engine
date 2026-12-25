@@ -1,0 +1,76 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4dc71a13c16323babb95ecfd5c019329d4334fdd",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "walking::",
+    "leap::",
+    "part_start",
+    "what_only_they_had",
+    "whoever_lost_something",
+    "what_a_slow_player_builds",
+    "a_slow_player_far_from",
+    "whoever_is_slow"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6270fa83bf5c530ed8259cbfa6e3bd505bdbdde2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "a_place_that_comes_in_parts",
+    "what_only_they_had_is_there_once",
+    "a_slow_player_far_from"
+   ],
+   "fails": [
+    "a_place_that_comes_in_parts_is_asked_for_again_only_once",
+    "what_only_they_had_is_there_once_for_both_though_it_moved_on",
+    "a_slow_player_far_from_the_others_goes_over_at_once"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6ae5276d01dac1a59c8d0375de3f2fb61757b1fb",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "a_slow_player_far_from",
+    "what_only_they_had"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

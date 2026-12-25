@@ -200,6 +200,7 @@ impl crate::World {
     pub fn court_y(&self) -> Option<f64> {
         let found = self
             .store
+            // In a part: never, since it is for a world being made.
             .iter::<Renderer>()
             .filter_map(|(id, s)| Some((s.mesh.hash, (self.store.world_transform(id)?.pos - self.origin).0[1])));
         court_of(found).map(|(court, _)| court)
