@@ -1,0 +1,86 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6cc59af93cf426f20816321fbabdfb0f5d5804a0",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "anew"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "51ad4458b4923b7487869b8b6bd86ed9279b4d99",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "what_still_moves_there_is_an_old_copy"
+   ],
+   "fails": [
+    "what_still_moves_there_is_an_old_copy_for_the_other_one_too"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6cc59af93cf426f20816321fbabdfb0f5d5804a0",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "once_all_begin_anew_each"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "51ad4458b4923b7487869b8b6bd86ed9279b4d99",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "once_all_begin_anew_each"
+   ],
+   "fails": [
+    "sim::tests::once_all_begin_anew_each_crate_is_where_whoever_was_there_has_it"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

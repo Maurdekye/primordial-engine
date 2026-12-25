@@ -6,12 +6,16 @@ use std::collections::{HashMap, VecDeque};
 
 use pe_seams::world_api::{ObjectId, Version};
 
+use crate::children::Seen;
+
 pub const DEFAULT_CAPACITY: usize = 100_000;
 
 pub struct VersionTable {
     cap: usize,
     /// The version seen, the frame it was seen at, and the stamp of its latest insertion.
     map: HashMap<ObjectId, (Version, u64, u64)>,
+    /// The children seen, of objects in `map`.
+    children: HashMap<ObjectId, Seen>,
     /// Insertion order; entries whose stamp no longer matches the map are stale and skipped.
     order: VecDeque<(ObjectId, u64)>,
     stamp: u64,
@@ -20,7 +24,7 @@ pub struct VersionTable {
 impl VersionTable {
     pub fn new(cap: usize) -> Self {
         assert!(cap > 0);
-        VersionTable { cap, map: HashMap::new(), order: VecDeque::new(), stamp: 0 }
+        VersionTable { cap, map: HashMap::new(), children: HashMap::new(), order: VecDeque::new(), stamp: 0 }
     }
 
     /// Records the version of `id` seen at `frame` (from a query, a watch or an apply result; an apply result's frame
@@ -39,6 +43,7 @@ impl VersionTable {
             let (old, s) = self.order.pop_front().expect("order covers the map");
             if self.map.get(&old).is_some_and(|(_, _, cur)| *cur == s) {
                 self.map.remove(&old);
+                self.children.remove(&old);
             }
         }
         // Keep the order queue from growing without bound under repeated sightings of the same ids.
@@ -48,9 +53,22 @@ impl VersionTable {
         }
     }
 
+    /// Records which children `id` had, for an object whose version was seen too. An older snapshot's are ignored.
+    pub fn saw_children(&mut self, id: ObjectId, seen: Seen) {
+        if self.map.contains_key(&id) && self.children.get(&id).is_none_or(|was| was.1 <= seen.1) {
+            self.children.insert(id, seen);
+        }
+    }
+
+    /// The children this connection last saw under `id`.
+    pub fn children(&self, id: &ObjectId) -> Option<Seen> {
+        self.children.get(id).copied()
+    }
+
     /// Forgets an object (deleted).
     pub fn forget(&mut self, id: &ObjectId) {
         self.map.remove(id);
+        self.children.remove(id);
     }
 
     pub fn get(&self, id: &ObjectId) -> Option<&Version> {
@@ -135,7 +153,10 @@ mod tests {
     fn forgetting_a_deleted_object() {
         let mut t = VersionTable::new(3);
         t.saw(id(1), v("v:1"), 1);
+        t.saw_children(id(1), (7, pe_core::Frame(1)));
+        t.saw_children(id(1), (8, pe_core::Frame(0)));
+        assert_eq!(t.children(&id(1)), Some((7, pe_core::Frame(1))), "an older look doesn't count");
         t.forget(&id(1));
-        assert!(t.is_empty());
+        assert!(t.is_empty() && t.children(&id(1)).is_none());
     }
 }
