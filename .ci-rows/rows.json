@@ -1,0 +1,110 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "39e730abf44aa4d19989e3a6adbb19008f9254b7",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "course::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "39e730abf44aa4d19989e3a6adbb19008f9254b7",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_script_far_away_leaves",
+    "a_script_that_one_of_two_changed",
+    "returning::",
+    "way_out::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8f50eb281d613c5640f855cbf771dc717416d324",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "course::"
+   ],
+   "fails": [
+    "course::tests::a_script_keeps_one_version_only_where_it_lies",
+    "course::tests::whoever_got_the_notes_too_late_gives_up_no_more_than_the_other_says",
+    "course::tests::what_can_t_be_worked_out_leaves_the_same_side_on_both",
+    "course::tests::what_whoever_was_to_say_it_lacks_stays_as_it_is_here",
+    "course::tests::what_whoever_was_to_say_it_lacks_stays_as_it_is_here"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fd0564fa50f0a46014424191b5a3ca4db0e36707",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "course::"
+   ],
+   "fails": [
+    "course::tests::what_whoever_was_to_say_it_lacks_stays_as_it_is_here"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fd0564fa50f0a46014424191b5a3ca4db0e36707",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "what_stands_still_for_a_reason_gets_on"
+   ],
+   "fails": [
+    "returning::tests::what_stands_still_for_a_reason_gets_on"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
