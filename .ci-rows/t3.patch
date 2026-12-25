@@ -1,0 +1,95 @@
+diff --git a/crates/pe-app/src/way_out.rs b/crates/pe-app/src/way_out.rs
+index db48f4859f703f7d94f0acb0596a38cc47405192..91461a8a4544386e97e4edc8fd84c2bb32a8c07b 100644
+--- a/crates/pe-app/src/way_out.rs
++++ b/crates/pe-app/src/way_out.rs
+@@ -5,9 +5,8 @@
+ //! - **It goes by one thing alone:** somebody is heard again, and [`AFTER`] later the two still don't count as one. That holds whether no
+ //!   return was ever planned, one is tried without end, or one went in and came out otherwise on each side. While what they did apart still
+ //!   comes in nothing can be planned, so [`AFTER`] counts from the last of it, but no longer than until [`WORKING`]. One that is being
+-//!   worked on has until then too. The next one after one that came to nothing has [`NEXT_ONE`] to begin, also after [`WORKING`] if that
+-//!   one got on until it ended. Nobody goes before [`LONGEST`] while their return gets on, is worked out or is being put in, nor once it
+-//!   is in: the others may still be at theirs.
++//!   worked on has until then too. The next one after one that came to nothing has [`NEXT_ONE`] to begin. Nobody goes before [`LONGEST`]
++//!   while their return gets on, is worked out or is being put in, nor once it is in: the others may still be at theirs.
+ //! - **Who goes** both sides work out alike, from what everybody knows ([`goes`]).
+ //! - **Their version is saved first** ([`crate::home::versions`]). If that fails they stay, read why, and it is tried again.
+ //! - **Then their game ends here and joins again,** as if the player had left and come back ([`crate::session`]). So the others are free at
+@@ -30,7 +29,7 @@ pub const WORKING: Duration = Duration::from_secs(300);
+ /// How long they may take at the most while the return that is being worked on gets on, or once one is in. It ends all the same: returns that come to nothing one after the other get on as well, and some that
+ /// go in don't help.
+ pub const LONGEST: Duration = Duration::from_secs(600);
+-/// How long the next one has to begin after one came to nothing, within [`WORKING`], or within [`LONGEST`] if that one got on until it ended: it is planned only some seconds later, and may go in at once since the others have theirs in by then. Without this whoever
++/// How long the next one has to begin after one came to nothing, within [`WORKING`]: it is planned only some seconds later, and may go in at once since the others have theirs in by then. Without this whoever
+ /// had worked on one for more than two minutes was out two seconds after it failed (case 4).
+ pub const NEXT_ONE: Duration = Duration::from_secs(60);
+ /// How much later the side goes that would stay if only the keys counted ([`goes`]).
+@@ -85,8 +84,6 @@ pub struct WayOut {
+     joined: (u64, Option<HostTime>),
+     /// When a return was worked on last, for those who are heard now.
+     worked: Option<HostTime>,
+-    /// The same if something still came of it then.
+-    got_on: Option<HostTime>,
+     saving: Option<Receiver<Result<(), String>>>,
+     rests: Option<HostTime>,
+     over: bool,
+@@ -141,7 +138,6 @@ impl WayOut {
+         }
+         if seen.works || self.since.is_empty() {
+             self.worked = Some(now).filter(|_| seen.works);
+-            self.got_on = self.worked.filter(|_| seen.moves);
+         }
+         if seen.joined != self.joined.0 {
+             self.joined = (seen.joined, Some(now));
+@@ -187,9 +183,7 @@ impl WayOut {
+         // Once this one's is in the others may still be at theirs, and until these are in too nobody counts as one. Theirs may take minutes longer (case 4 in 739).
+         let is_in = self.joined.1.is_some_and(|at| self.since.values().any(|a| at >= a.since));
+         // However slow the PC is: what they did would be lost for nothing, a moment before it is in (@engine-architect).
+-        // Nor between two of them: the next one is planned only after this one has ended (@chunks-reviewer).
+-        let between = !seen.works && self.got_on.is_some_and(|at| now < at.plus(NEXT_ONE));
+-        let too_long = past(if seen.moves || is_in || between { LONGEST } else { WORKING });
++        let too_long = past(if seen.moves { LONGEST } else { WORKING });
+         (too_long || !at_it && !is_in && all_here && past(AFTER)).then_some(to)
+     }
+ 
+@@ -489,27 +483,6 @@ mod tests {
+         );
+     }
+ 
+-    /// (@chunks-reviewer, @engine-architect) A return gets on for more than five minutes and comes to nothing. The next one has a minute to begin then as well, and nobody goes in between; if it gets on too they have
+-    /// ten minutes in all, and if it doesn't they go at once. Red without that minute: they went the moment the first one ended.
+-    #[test]
+-    fn nobody_goes_between_a_return_that_got_on_and_the_next_one() {
+-        let t = table(Some(A));
+-        let held = [apart(A, Some(600))];
+-        // The first one gets on until 310 s. From when on the next one is worked on, and whether it gets on.
+-        let goes = |next: Option<(u32, bool)>| {
+-            let mut w = WayOut::default();
+-            (0..1_000).find(|secs| {
+-                let second = next.filter(|(from, _)| secs >= from);
+-                let first = (10..310).contains(secs);
+-                let (works, moves) = (first || second.is_some(), first || second.is_some_and(|(_, moves)| moves));
+-                let seen = Seen { me: B, table: &t, held: &held, linked: &[A], busy: false, works, moves, joined: 0 };
+-                w.next(&seen, at(f64::from(*secs))) == Do::Save
+-            })
+-        };
+-        let all = [None, Some((320, true)), Some((320, false)), Some((400, true))];
+-        assert_eq!(all.map(goes), [Some(369), Some(600), Some(320), Some(369)]);
+-    }
+-
+     /// What A did apart takes 130 s to come in, and until then no return can be planned. The two minutes count from there, but it is no more
+     /// than five in all, and what goes in slice by slice doesn't count as more. Red with the two minutes from when they heard each other.
+     #[test]
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 418dd9bac0d6b1a25d9828f42e12ee24a7c1cab4..142d688074d9c4886b1f98398acea2cfb34e613f 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1770,8 +1770,7 @@ more. So one side goes on in the world of the other. `pe-app/way_out.rs`:
+   they did apart still comes in no return can be planned, so the two minutes count from the last of it, up to five minutes in all. While a return is being worked on
+   they have five minutes too. Nobody goes before ten minutes in all while their own return still gets on, a step further or an answer within the last half minute, while it is worked out or being put in, or
+   once it is in: the others may still be at theirs, and until these are in too the two don't count as one. In case 4 (739) one was thrown out 0.16 s after theirs was in, and the others had theirs
+-  24 s later. If one that got on until it ended came to nothing, the next one has a minute to begin, also after the five (@engine-architect, @chunks-reviewer; [not run yet in the engine:
+-  `nobody_goes_while_their_return_gets_on`, `whoever_has_theirs_in_waits_for_the_others`, `nobody_goes_between_a_return_that_got_on_and_the_next_one`]). Not while a return is just being stepped up to the present, or while a player goes over to another world anyway
++  24 s later (@engine-architect; [not run yet: `nobody_goes_while_their_return_gets_on`, `whoever_has_theirs_in_waits_for_the_others`]). Not while a return is just being stepped up to the present, or while a player goes over to another world anyway
+   (4.5m).
+ - **Who goes:** whoever isn't on the side of the player who opened the session: that is their home as a rule, and their game saves it. They are the only one who has been a member since frame 0,
+   and everybody's table says so. If they aren't there, or it can't be told, the side with the lowest key stays, of those who were in before the two parted. The number of players on each side isn't

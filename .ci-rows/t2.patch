@@ -1,0 +1,15 @@
+diff --git a/crates/pe-app/src/way_out.rs b/crates/pe-app/src/way_out.rs
+index db48f4859f703f7d94f0acb0596a38cc47405192..2a01b235271f1072d5ae2c14a2882173f3fe5258 100644
+--- a/crates/pe-app/src/way_out.rs
++++ b/crates/pe-app/src/way_out.rs
+@@ -188,8 +188,8 @@ impl WayOut {
+         let is_in = self.joined.1.is_some_and(|at| self.since.values().any(|a| at >= a.since));
+         // However slow the PC is: what they did would be lost for nothing, a moment before it is in (@engine-architect).
+         // Nor between two of them: the next one is planned only after this one has ended (@chunks-reviewer).
+-        let between = !seen.works && self.got_on.is_some_and(|at| now < at.plus(NEXT_ONE));
+-        let too_long = past(if seen.moves || is_in || between { LONGEST } else { WORKING });
++        let _between = !seen.works && self.got_on.is_some_and(|at| now < at.plus(NEXT_ONE));
++        let too_long = past(if seen.moves || is_in { LONGEST } else { WORKING });
+         (too_long || !at_it && !is_in && all_here && past(AFTER)).then_some(to)
+     }
+ 

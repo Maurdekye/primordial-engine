@@ -1,0 +1,128 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e8813ff28b65f7a4ae3e752659ed20e486498615",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "way_out::",
+    "returning::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a091165afc01798ff6bc70d48e19105fcb2bc200",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "a_place_that_is_a_guess",
+    "where_everybody_only_guesses",
+    "a_place_on_its_way",
+    "a_guess_that_was_to_come"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0d42174f122284f6bfd2185b9e8ee9a8f8bf1925",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "way_out::"
+   ],
+   "fails": [
+    "nobody_goes_between_a_return_that_got_on_and_the_next_one"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "326bdcff2d786941352c0f001777e732ac8cf18c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "way_out::"
+   ],
+   "fails": [
+    "whoever_has_theirs_in_waits_for_the_others"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b30dadd232e87ae7d270b8f009e66d18a29be4d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_names_a_head_can_say_where_it_lies"
+   ],
+   "fails": [
+    "whoever_names_a_head_can_say_where_it_lies"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7a2a8ea58973b5638b67155318dc92ea18c3d219",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "a_place_that_is_a_guess_and_nobody_gives_goes_on_as_it_is"
+   ],
+   "fails": [
+    "a_place_that_is_a_guess_and_nobody_gives_goes_on_as_it_is"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
