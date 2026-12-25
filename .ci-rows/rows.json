@@ -1,0 +1,151 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5e079263cfd357e0652d25b49aaca156450b3095",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "walking",
+    "--",
+    "whoever_waits_for_a_world_does_not_keep_it_from_themselves",
+    "nobody_starts_with_a_state_that_an_action_may_still_change",
+    "somebody_starts_with_the_whole_domain"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5e079263cfd357e0652d25b49aaca156450b3095",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "whoever_joins_in_the_first_second_of_a_domain_gets_in",
+    "two_who_join_in_the_first_second_of_a_domain_both_get_in",
+    "two_who_join_at_the_same_moment_both_get_in",
+    "who_comes_back_after_somebody_else_joined_makes_one_world_with_both",
+    "a_player_joins_with_the_whole_domain",
+    "part_start::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5e079263cfd357e0652d25b49aaca156450b3095",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "cells::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9dfff6eec14941ba3c57d5ff71ba9de26fb548aa",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "walking",
+    "--",
+    "whoever_waits_for_a_world_does_not_keep_it_from_themselves"
+   ],
+   "fails": [
+    "whoever_waits_for_a_world_does_not_keep_it_from_themselves"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9dfff6eec14941ba3c57d5ff71ba9de26fb548aa",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "whoever_joins_in_the_first_second_of_a_domain_gets_in"
+   ],
+   "fails": [
+    "whoever_joins_in_the_first_second_of_a_domain_gets_in"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9dfff6eec14941ba3c57d5ff71ba9de26fb548aa",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "two_who_join_in_the_first_second_of_a_domain_both_get_in"
+   ],
+   "fails": [
+    "two_who_join_in_the_first_second_of_a_domain_both_get_in"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d6427b9b46a94586c61bef52da3ca7d7fc0b25e9",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "walking",
+    "--",
+    "nobody_starts_with_a_state_that_an_action_may_still_change"
+   ],
+   "fails": [
+    "nobody_starts_with_a_state_that_an_action_may_still_change"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

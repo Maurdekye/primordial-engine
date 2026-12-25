@@ -1,0 +1,14 @@
+diff --git a/crates/pe-replica/src/replica/starting.rs b/crates/pe-replica/src/replica/starting.rs
+index b53b66e2171e9ab1f18911440a3a6e8ba11dc272..622635350fe6442f688d2f083c0eea5cebd2a28e 100644
+--- a/crates/pe-replica/src/replica/starting.rs
++++ b/crates/pe-replica/src/replica/starting.rs
+@@ -180,7 +180,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     fn start_at(&self, at: Frame) -> Result<Frame, Says> {
+         let old = self.rate.frames(WHOLE_WITHIN);
+         let may = |f: &Frame| {
+-            at > Frame(0) || self.horizon.is_none_or(|h| *f <= h) || f.0.saturating_add(old) <= self.frame.0
++            let _ = old;
++            self.horizon.is_none_or(|h| *f <= h)
+         };
+         let mut whole = self.given_frames().filter(may).peekable();
+         let newest = whole.peek().copied();
