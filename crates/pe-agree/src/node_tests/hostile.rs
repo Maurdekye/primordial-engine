@@ -238,6 +238,27 @@ impl Sim {
                 }
                 _ => Wire::FrameSig(f),
             },
+            // (Regions, step 3d) Another frame, a stranger's signer, other contents under the same number.
+            Wire::Statement(mut x) => {
+                match self.rng.next() % 4 {
+                    0 => x.stated.frame = Frame(self.wild(x.stated.frame.0)),
+                    1 => x.signer = self.some_key(),
+                    2 => x.stated.actions = self.hash(),
+                    _ => {}
+                }
+                Wire::Statement(x)
+            }
+            // (Regions, step 3) Told where nobody tells anything: a fault, whatever is in it.
+            w @ (Wire::Told { .. }
+            | Wire::States(_)
+            | Wire::FetchStates(_)
+            | Wire::Sought(_)
+            | Wire::Seen(_)
+            | Wire::Numbered { .. }
+            | Wire::FetchNumbers { .. }
+            | Wire::Counts(_)
+            | Wire::FetchActs(_)
+            | Wire::Acts(_)) => w,
             Wire::Progress { stepped, heads, mut lateness } => match self.rng.next() % 3 {
                 0 => Wire::Progress { stepped: Frame(self.wild(stepped.0)), heads, lateness },
                 1 => {
