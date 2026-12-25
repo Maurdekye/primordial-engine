@@ -1,0 +1,129 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "38a7848dc189d4b8d928c6473c07b25adb5ad9b7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "leaves_at_home",
+    "far_e3_throws_and_two_go",
+    "--nocapture",
+    "--test-threads=3"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "38a7848dc189d4b8d928c6473c07b25adb5ad9b7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "far_first_through_",
+    "one_is_a_minute_ahead",
+    "--nocapture",
+    "--test-threads=3"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "38a7848dc189d4b8d928c6473c07b25adb5ad9b7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "far_not_yet_",
+    "far_there_before_long_after_",
+    "far_there_before_meanwhile_",
+    "--nocapture",
+    "--test-threads=4"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "38a7848dc189d4b8d928c6473c07b25adb5ad9b7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "stays_until_it_is_given",
+    "far_moved_right_before_",
+    "--nocapture",
+    "--test-threads=3"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "924eddc0baf4e4b7c71e32547cdd05c8449e34cc",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "leave_loading_",
+    "--nocapture",
+    "--test-threads=3"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "924eddc0baf4e4b7c71e32547cdd05c8449e34cc",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "leave_apart_",
+    "--nocapture",
+    "--test-threads=4"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

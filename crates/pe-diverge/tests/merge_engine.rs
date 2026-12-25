@@ -835,6 +835,31 @@ fn the_report_names_reordered_pairs_whose_writes_overlap_and_changed_outcomes() 
     assert_eq!(report.stats.frames, u64::from(A - FB));
 }
 
+/// The returner committed a new version of a script, and in the merged world it moved data on main's objects as well: that
+/// isn't another outcome. Any other note is.
+#[test]
+fn which_objects_a_version_moved_changes_no_outcome() {
+    let mine = entry(1, RETURNER, 1, Op::Write(Obj::P, 1));
+    let other = entry(1, 0, 1, Op::Write(Obj::X, 1));
+    let mi = plain(vec![(other, m::Verdict::Late)], vec![mine, other], 0);
+    let version = pe_seams::Version { entry: eref(other.id()), op: 0 };
+    let moved = Note::Rekeyed(std::sync::Arc::new(vec![(oid(Obj::P), version)]));
+    for (note, changed) in [(moved, 0), (Note::NoEffect { op: 1 }, 1)] {
+        let (mut input, _) = engine_input(&mi, false);
+        let alone = Outcome::Applied { created: vec![], overwrote: vec![], notes: vec![note], inverse: None };
+        input.t_outcomes.insert(eref(mine.id()), alone);
+        let mut o = OHalf::new(Toy::base(1, None));
+        let mut w = WHalf::new(Toy::base(1, None));
+        for f in FB..A {
+            let step = o.step(&input, Frame(u64::from(f)), &[], &[]).unwrap();
+            w.step(&input, Frame(u64::from(f)), &[], &[], step).unwrap();
+        }
+        let report = w.finish(Frame(u64::from(A)), None).unwrap();
+        assert!(matches!(report.returning[&eref(mine.id())], Returning::MergedIn(_)));
+        assert_eq!(report.changed.len(), changed, "{:?}", report.changed);
+    }
+}
+
 #[test]
 fn entries_the_pass_never_applies_are_reported() {
     // fb = 1: the toy starts there. The returner's entry stamped 0 is below the base, one at F_M after the merge
