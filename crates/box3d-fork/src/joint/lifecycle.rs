@@ -88,6 +88,13 @@ pub(crate) fn create_joint(world: &mut World, def: &JointDef, joint_type: JointT
         destroy_contacts_between_bodies(world, body_id_a, body_id_b);
     }
 
+    // Primordial Engine fork (regions): what stands still goes on before it is joined to anything; two sleeping sets merge.
+    for b in [body_id_a, body_id_b] {
+        if crate::solver_set::stands(world, b) {
+            crate::body::wake_body(world, b);
+        }
+    }
+
     let max_set_index = max_int(
         world.bodies[body_id_a as usize].set_index,
         world.bodies[body_id_b as usize].set_index,
