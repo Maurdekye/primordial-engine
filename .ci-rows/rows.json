@@ -1,0 +1,69 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "10c457db758545b7d46157bd27147aafe0bd3c4d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "58cf729c5df2a3eb147392389103a5713f28209e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_somebody_did_isn_t_named_for_not_knowing_where_they_stand"
+   ],
+   "fails": [
+    "what_somebody_did_isn_t_named_for_not_knowing_where_they_stand"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a01192d5bd20bf2bdb07afd1a0df3dc44420d772",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "--nocapture",
+    "how_somebody_moved_whose_place_isn_t_known_here_is_theirs_to_say"
+   ],
+   "fails": [
+    "how_somebody_moved_whose_place_isn_t_known_here_is_theirs_to_say"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

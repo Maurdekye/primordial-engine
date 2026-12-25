@@ -342,6 +342,7 @@ impl PhysicsWorld {
             enable_moves(&mut self.world);
         }
         self.gone_moves.clear();
+        self.forget_went_on();
     }
 
     /// Each Box3D body slot's object now, shared until the bodies change (a new bodies generation).
@@ -419,7 +420,7 @@ impl PhysicsWorld {
 
     /// Whether what a player's move reads is noted at all.
     pub(crate) fn notes_reads(&self) -> bool {
-        self.couplings.is_some() || self.looked.is_some()
+        self.couplings.is_some() || self.looked.is_some() || self.waits.is_some()
     }
 
     /// A player's move read the world inside `area` (Box3D's broad-phase boxes) and the players in `players` (those its
@@ -442,8 +443,9 @@ impl PhysicsWorld {
         });
         if let Some(looked) = &mut self.looked {
             looked.looks.push(crate::looked::Look { object: player, bounds: Bounds::of(area), opens: true });
-            looked.joined.push(met.iter().copied().chain([player]).collect());
         }
+        let joined = met.iter().copied().chain([player]).collect();
+        self.note_links(crate::looked::Links { joined: vec![joined], ..Default::default() });
         if let Some(log) = &mut self.couplings {
             log.read.extend(met.into_iter().map(|o| ordered(player, o)));
             log.areas.push((player, Bounds::of(area)));
