@@ -25,6 +25,11 @@ impl KeptRows {
     pub fn get<T: Component>(&self, id: ObjectId) -> Option<&T> {
         self.0.get(&T::ID)?.get(&id).map(bytemuck::from_bytes)
     }
+
+    /// Whether `id` had a row of `c`.
+    pub fn has(&self, c: ComponentId, id: ObjectId) -> bool {
+        self.0.get(&c).is_some_and(|rows| rows.get(&id).is_some())
+    }
 }
 
 impl SimStore {

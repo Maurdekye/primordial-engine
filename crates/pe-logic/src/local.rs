@@ -15,7 +15,7 @@ use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 
 use super::{
     BindError, Checks, Cmd, EngineComponent, FrameOrder, Gather, Loaded, Purse, RowCheck, RunSettings, ScriptKey,
-    StageReport, Work, bound_objects, call_system, near::Near, nodes_of,
+    StageReport, Work, away::Away, call_system, near::Near, nodes_of, work,
 };
 use pe_world::MemberList;
 
@@ -158,6 +158,7 @@ pub struct LocalLogic {
     noted: BTreeSet<(ScriptKey, ComponentId, u16)>,
     /// As a shared script's ([`super::Logic`]).
     near: Arc<Mutex<Near>>,
+    away: Away,
 }
 
 /// What all local scripts may use in one pass before a display frame: a part of a step's, since a frame comes at least
@@ -174,6 +175,7 @@ impl LocalLogic {
             stopped: BTreeMap::new(),
             noted: BTreeSet::new(),
             near: Arc::default(),
+            away: Away::default(),
         }
     }
 
@@ -245,8 +247,11 @@ impl LocalLogic {
             fuel_per_call: self.settings.fuel_per_call / part,
             ..self.settings
         };
-        let mut work = Work::at_start(settings.fuel_per_step);
+        let mut work = Work::at_start(settings.fuel_per_step, 0, None);
         self.near.lock().expect("a pass runs on one thread").frame();
+        // What is off is so for every player alike, whatever this one's own value of a switch says. A pass changes none of it.
+        self.away.frame();
+        let out = self.away.follow(state);
         let mut view = Own::new(state, ctx, own, &self.scripts);
         // The pass's writes in order, each with its script: a script that faults loses its own.
         let mut writes: Vec<(ScriptKey, FieldAt, Vec<u8>)> = Vec::new();
@@ -254,16 +259,17 @@ impl LocalLogic {
         for (si, pi) in calls {
             let script = &mut self.scripts[si];
             let key = script.key;
-            if work.over || self.stopped.contains_key(&key) {
+            if work.over() || self.stopped.contains_key(&key) {
                 continue;
             }
+            // Whoever ran out before this one has been stopped: that doesn't end its call.
+            while work.next_ran_out().is_some() {}
             // The area's rows are another call's: nothing is trusted from one call to the next.
             script.resident.clear();
             script.resident_ids.clear();
             let plan = script.plans[pi].clone();
             let mut stage = StageReport::default();
-            let join = script.join(&plan);
-            let objects = bound_objects(&view.store, &join, &mut stage.join_steps);
+            let objects = plan.here.objects(state, &out, &mut stage.join_steps);
             let present = ctx.members.clone();
             let (elapsed, members) = match self.last.insert((key, pi), (ctx.at_ns, present.clone())) {
                 Some((was, before)) => {
@@ -283,14 +289,28 @@ impl LocalLogic {
                 members: Some(&members),
                 local: Some(&call),
                 calls: None,
-                room: 0,
+                part: None,
+                room: None,
                 late: false,
                 near: &self.near,
+                out: &out,
             };
             let engine = script.engine.clone();
-            let mut purse = Purse { work: &mut work, payer: key, turn: None };
-            let paid = purse.system(&plan, &join, &objects, &view.store);
-            let ran = paid.and_then(|_| {
+            let wakes = [(key, work::wake(script.inst.initial_memory()))];
+            let system = work::Call {
+                script: key,
+                tag: script.tag,
+                join: plan.here.join.len(),
+                batch: plan.rows,
+                each: work::each(&plan),
+                wakes: wakes.into(),
+                objects: objects[..].into(),
+            };
+            work.begin(system, &view.store);
+            let ran = if work.over() {
+                Err(Fault::StepFuel { budget: settings.fuel_per_step })
+            } else {
+                let purse = Some(Purse { work: &mut work, paid: None });
                 call_system(
                     script,
                     &plan,
@@ -301,24 +321,29 @@ impl LocalLogic {
                     checks,
                     &mut stage,
                     &mut Gather::default(),
-                    &mut purse,
+                    purse,
                 )
+            };
+            // Here a script that fails on one object stops as a whole.
+            let ran = ran.and_then(|ran| match ran.failed.into_iter().next() {
+                Some((failed, _)) => Err(failed.fault),
+                None if work.over() => Err(Fault::StepFuel { budget: settings.fuel_per_step }),
+                None => Ok((ran.rows, ran.given)),
             });
             report.fuel += stage.fuel;
             // Not this script's own: the one that has to go is found as in a step.
             let (key, system, ran) = match ran {
                 Err(Fault::StepFuel { budget }) => {
-                    work.over = true;
                     let of = |k: &ScriptKey| self.scripts.iter().find(|l| l.key == *k).map(Loaded::stops_by);
-                    let stops = work.heaviest_newcomer(of).filter(|_| report.faults.is_empty());
+                    let stops = work.heaviest_newcomer(0, of).filter(|_| report.faults.is_empty());
                     let Some(stops) = stops else { continue };
                     (stops, String::new(), Err(Fault::StepFuel { budget }))
                 }
                 ran => (key, plan.name.clone(), ran),
             };
             match ran {
-                Ok((rows, cmds, _)) => {
-                    for c in cmds {
+                Ok((rows, given)) => {
+                    for c in given.into_iter().flat_map(|g| g.cmds) {
                         if let Cmd::Draw { object, placed } = c {
                             placements.push((key, object, placed));
                         }
