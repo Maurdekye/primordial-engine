@@ -165,11 +165,24 @@ pub struct Stats {
     pub bad_files: u64,
 }
 
+/// Who to ask first: whoever's entry named the blob, whose caps are charged, or whoever gave the place it is in, who had only to
+/// hand it on ([`Fetcher::note_given`]).
+#[derive(Clone, Copy, Debug)]
+struct First {
+    who: PeerId,
+    named_it: bool,
+}
+
+impl First {
+    fn charged(first: Option<First>) -> Option<PeerId> {
+        first.filter(|f| f.named_it).map(|f| f.who)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Want {
     r: BlobRef,
-    /// Who to ask first: the member whose entry named it. Its caps are charged.
-    hint: Option<PeerId>,
+    first: Option<First>,
     /// Members that lacked it, or let an ask run out, since the last round, each with when it may be asked again while
     /// another member still may hold the blob ([`Params::retry`] after a lack; not this round after wrong bytes or an
     /// ask that ran out).
@@ -188,7 +201,7 @@ struct Want {
 #[derive(Clone, Debug)]
 struct FileNote {
     r: BlobRef,
-    hint: Option<PeerId>,
+    first: Option<First>,
     /// Its chunks, once the manifest is here; empty for one that isn't a manifest.
     chunks: Option<Vec<BlobRef>>,
 }
@@ -302,20 +315,37 @@ impl Fetcher {
     /// it may be served from now on, and is wanted if the store lacks it. `hint` is the member whose entry named it.
     /// A parked want is asked again.
     pub fn note(&mut self, r: BlobRef, hint: Option<PeerId>, store: &BlobStore) {
-        self.note_inner(r, hint, store, true);
+        self.note_inner(r, hint.map(|who| First { who, named_it: true }), store, true);
+    }
+
+    /// [`Fetcher::note`] for a blob, or a file's manifest, that is named in a place which `giver` gave: they are asked first, also if it is
+    /// wanted already, since they may be the only one who has it. Nothing is charged to them.
+    pub fn note_given(&mut self, r: BlobRef, file: bool, giver: PeerId, store: &BlobStore) {
+        let first = Some(First { who: giver, named_it: false });
+        match file {
+            true => self.note_file_inner(r, first, store),
+            false => self.note_inner(r, first, store, true),
+        }
     }
 
     /// [`Fetcher::note`] for a file's manifest ([`file`]): it, and once it is here, each of its chunks, with the same
     /// `hint`. One that turns out not to be a manifest, or of a file over [`file::MAX_FILE`], brings nothing more.
     pub fn note_file(&mut self, r: BlobRef, hint: Option<PeerId>, store: &BlobStore) {
+        self.note_file_inner(r, hint.map(|who| First { who, named_it: true }), store);
+    }
+
+    fn note_file_inner(&mut self, r: BlobRef, first: Option<First>, store: &BlobStore) {
         if r.is_none() || r.len == 0 {
             return;
         }
-        self.note(r, hint, store);
-        let f = self.files.entry(r.hash).or_insert(FileNote { r, hint, chunks: None });
+        self.note_inner(r, first, store, true);
+        let f = self.files.entry(r.hash).or_insert(FileNote { r, first, chunks: None });
+        if f.chunks.is_none() && first.is_some_and(|f| !f.named_it) {
+            f.first = first;
+        }
         match f.chunks.clone() {
             // Named again: its parked chunks are asked again, as a blob's would be.
-            Some(chunks) => chunks.into_iter().for_each(|c| self.note(c, hint, store)),
+            Some(chunks) => chunks.into_iter().for_each(|c| self.note_inner(c, first, store, true)),
             None => self.open_file(&r.hash, store),
         }
     }
@@ -329,11 +359,11 @@ impl Fetcher {
         let chunks: Vec<BlobRef> = manifest.iter().flat_map(|m| m.chunks()).collect();
         f.chunks = Some(chunks.clone());
         chunks.iter().for_each(|c| *self.chunks.entry(c.hash).or_default() += 1);
-        let hint = f.hint;
-        chunks.into_iter().for_each(|c| self.note(c, hint, store));
+        let first = f.first;
+        chunks.into_iter().for_each(|c| self.note_inner(c, first, store, true));
     }
 
-    fn note_inner(&mut self, r: BlobRef, hint: Option<PeerId>, store: &BlobStore, rearm: bool) {
+    fn note_inner(&mut self, r: BlobRef, first: Option<First>, store: &BlobStore, rearm: bool) {
         if r.is_none() || r.len == 0 {
             return;
         }
@@ -342,6 +372,13 @@ impl Fetcher {
             if rearm && w.parked {
                 w.ask_again();
                 self.dirty = true;
+            }
+            if let Some(f) = first.filter(|f| !f.named_it) {
+                // The author's charge stays the author's, who is asked first if they are here. Whoever gave the place may have it by now.
+                if w.first.is_none_or(|was| !was.named_it) {
+                    w.first = first;
+                }
+                self.dirty |= w.lacked.remove(&f.who).is_some();
             }
             return;
         }
@@ -352,6 +389,7 @@ impl Fetcher {
             self.stats.too_large += 1;
             return;
         }
+        let hint = First::charged(first);
         let load = hint.and_then(|h| self.load.get(&h)).copied().unwrap_or_default();
         let over = self.wanted.len() >= self.p.max_wanted
             || self.wanted_bytes + self.stats.fetched_bytes + r.len > self.p.machine_bytes
@@ -369,7 +407,7 @@ impl Fetcher {
         self.wanted_bytes += r.len;
         let w = Want {
             r,
-            hint,
+            first,
             lacked: BTreeMap::new(),
             asked: None,
             latest: HostTime(i64::MIN),
@@ -386,7 +424,7 @@ impl Fetcher {
     fn unwant(&mut self, hash: &[u8; 32], fetched: bool) -> Option<Want> {
         let w = self.wanted.remove(hash)?;
         self.wanted_bytes -= w.r.len;
-        if let Some(l) = w.hint.and_then(|h| self.load.get_mut(&h)) {
+        if let Some(l) = First::charged(w.first).and_then(|h| self.load.get_mut(&h)) {
             l.wants = l.wants.saturating_sub(1);
             if !fetched {
                 l.bytes = l.bytes.saturating_sub(w.r.len);
@@ -723,7 +761,7 @@ impl Fetcher {
                         .min_by_key(|m| self.asked.get(*m).map_or(0, |a| a.blobs))
                         .copied()
                 };
-                let hint = w.hint.filter(|h| up.contains(h) && !w.lacked.contains_key(h) && room(h));
+                let hint = w.first.map(|f| f.who).filter(|h| up.contains(h) && !w.lacked.contains_key(h) && room(h));
                 let Some(m) = hint.or_else(|| least(false)).or_else(|| least(true)) else {
                     // Every member it may ask is full: an answer marks dirty. The others, once their lack is old enough.
                     if let Some(t) =
