@@ -838,6 +838,7 @@ mod tests {
         near(time(&mut presenter(), 90, 987_654_321, 0), 1.5);
         near(time(&mut presenter(), 90, 1_500, 10), 1.51);
         near(time(&mut presenter(), 3_600 * 60 + 90, 5_000, 0), 1.5);
+        near(Scene::simulated(&view(90)).time, 1.5);
         let p = &mut presenter();
         near(time(p, 90, 1_500, 0), 1.5);
         // No further than anything else is drawn past the last view: 0.1 s and a picture's length.

@@ -297,7 +297,9 @@ impl Scene {
 
     /// The view at its simulated poses, the display layer bypassed: what the world holds (render.md 11).
     pub fn simulated(view: &FrameView) -> Scene {
-        let mut s = Scene::default();
+        // Every world the game opens runs at this rate.
+        let time = shader_time(view.frame, 0.0, pe_seams::SimRate::DEFAULT.hz());
+        let mut s = Scene { time, ..Scene::default() };
         for o in view.objects.iter().filter(|o| !own_body(o)) {
             let pose = WorldPose::of(o);
             if let Some(l) = o.light {
