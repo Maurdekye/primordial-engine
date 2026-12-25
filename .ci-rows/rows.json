@@ -1,0 +1,51 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "598883b58f258cbd726478dcf6d7a1d2f54d1bb1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_script_that_names_what_nobody_has"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "40320da3db677bf71044f5058b8462dcd8d32cab",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_script_that_names_what_nobody_has"
+   ],
+   "fails": [
+    "a_script_that_names_what_nobody_has_goes_on_for_two_beside_it",
+    "a_script_that_names_what_nobody_has_goes_on_for_whoever_walks_up_later",
+    "a_script_that_names_what_nobody_has_goes_on_for_whoever_was_cut_off_meanwhile"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
