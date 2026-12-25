@@ -1,0 +1,223 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 7f6164f12c71ccc55ad76eb04fce91c248488a96..11cac0cc8abe122e440ce1c64badb003d60c8ccd 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -24899,19 +24899,24 @@ pub(crate) mod tests {
+         ObjectId::from_u128(REAL + 0x51ab_1000 + u128::from(n))
+     }
+ 
+-    /// Three whole games with a range of 2 beside a box 2 km wide and deep and 10 m high, whose edge is 40 m from their way: it reaches so far that
+-    /// it lies in the largest cells, which everybody has. The first player stays and keeps all of the domain, the other two walk off in opposite
+-    /// directions for 40 s and let go what is behind them. `glides`: the box floats over the ground at 5 m/s, and in its way,
+-    /// from 1.1 km on, stand crates where nobody ever is, 40 of them 4 m apart. Otherwise it lies on a ground of its own with the crates on it,
+-    /// 8 m apart along the edge. All three have the same of whatever two of them have, and everything settles. What it cost
+-    /// is printed.
+-    fn three_and_a_large_box(glides: bool) {
++    /// (Regions; world-model.md 3.5) A thing may have any size. Three whole games, each with all of the domain, beside a box 2 km wide and deep and 10 m high, whose edge is 40 m from
++    /// their way: it reaches so far that it lies in the largest cells, which everybody works out. The first player stays, the other two walk off in opposite directions for 40 s. The
++    /// box, light as a kite, floats over the ground, the first player pushes it to 5 m/s, and in its way, from 1.1 km on, hang crates in the air where nobody ever is, 40 of
++    /// them 4 m apart, at the height of its middle, so that it doesn't tilt and slide over them. In the end all three have the same of all of it, to the last bit, everything settles, and
++    /// no frame that was settled is open again. What it cost is printed.
++    #[test]
++    #[cfg_attr(
++        debug_assertions,
++        ignore = "release only: two minutes of three games on scripted time (run with --release)"
++    )]
++    fn a_box_of_two_kilometres_pushes_what_nobody_sees() {
+         use pe_seams::test_util::TestKeys;
+-        use pe_world::components::{BodyState, Collider, RigidBody, SimSize, shape_kind};
++        use pe_world::components::{Collider, RigidBody, SimSize, shape_kind};
+         const LAID: u32 = 40;
+         let hz = u64::from(RATE.hz());
+         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+         let (keys, hub) = (TestKeys::new(12, 3), Hub::default());
++        let names: Vec<MemberKey> = (0..3).map(|i| keys.key(i)).collect();
+         let members: Vec<_> = keys.sorted_keys().into_iter().map(|k| (k, 0.0)).collect();
+         let mut world = a_row_of_crates(pe_world::preset::m1_line(), &members);
+         world.set_sim_range(2).expect("a settings object");
+@@ -24924,125 +24929,95 @@ pub(crate) mod tests {
+             let shape = Collider { kind: shape_kind::BOX, size: half, ..Collider::default() };
+             world.insert(id, shape).expect("a shape");
+         };
+-        let loose = RigidBody { density: 100.0, ..RigidBody::DYNAMIC_DEFAULT };
+-        let ground = ObjectId::from_u128(REAL + 0x51ab_0001);
+-        if glides {
+-            // It touches nothing but what stands in its way, and nothing slows it down.
+-            let slab = RigidBody { gravity_scale: 0.0, linear_damping: 0.0, friction: 0.0, may_sleep: 0, ..loose };
+-            put(SLAB, [1_040.0, 5.2, 0.0], slab, [1_000.0, 5.0, 1_000.0]);
+-            put(ground, [46.0, -0.5, 1_400.0], RigidBody::STATIC_DEFAULT, [8.0, 0.5, 360.0]);
+-            for n in 0..LAID {
+-                put(laid_crate(n), [46.0, 0.5, 1_100.0 + 4.0 * f64::from(n)], loose, [0.5; 3]);
+-            }
+-        } else {
+-            put(ground, [1_040.0, -20.0, 0.0], RigidBody::STATIC_DEFAULT, [1_010.0, 5.0, 1_010.0]);
+-            put(SLAB, [1_040.0, -10.0, 0.0], loose, [1_000.0, 5.0, 1_000.0]);
+-            for n in 0..LAID {
+-                put(laid_crate(n), [44.0, -4.5, 8.0 * (f64::from(n) - 19.5)], loose, [0.5; 3]);
+-            }
+-        }
+-        if glides {
+-            let state = BodyState { linear: [0.0, 0.0, 5.0], awake: 1, ..BodyState::default() };
+-            world.insert(SLAB, state).expect("under way");
++        // The box touches nothing but what hangs in its way, before its middle, and nothing slows it down. It weighs 800 kg, since that is what a player can push, and the
++        // crates 100 g each.
++        let light = |density| RigidBody { friction: 0.0, density, ..RigidBody::DYNAMIC_DEFAULT };
++        let slab = RigidBody { gravity_scale: 0.0, linear_damping: 0.0, may_sleep: 0, ..light(2e-5) };
++        put(SLAB, [1_040.0, 5.2, 0.0], slab, [1_000.0, 5.0, 1_000.0]);
++        let stood = |n: u32| 1_100.0 + 4.0 * f64::from(n);
++        for n in 0..LAID {
++            let floats = RigidBody { gravity_scale: 0.0, ..light(0.1) };
++            put(laid_crate(n), [1_040.0, 5.2, stood(n)], floats, [0.5; 3]);
+         }
++        let settings = pe_world::InputSettings { push_budget: 1_000_000, ..world.input_settings() };
++        world.set_input_settings(settings).expect("within what is allowed");
+         let cell = world.places().cell(SLAB).expect("a cell");
+         assert!(cell.level >= pe_world::walk::ALL_FROM, "{cell:?}");
+         let game = |i: usize, way: f32| {
+             let walks = Strolls(way, 40.0);
+             a_game_at(Budget::new(RATE), i, &world, &keys, (&hub, &clock), walks, false)
+         };
+-        let mut sims = vec![
+-            game(0, 0.0),
+-            game(1, 1.0).with_letting_go(Box::new(|_| true)),
+-            game(2, -1.0).with_letting_go(Box::new(|_| true)),
+-        ];
+-        let (mut slowest, mut lag, mut both) = ([Duration::ZERO; 3], [0u64; 3], 0u64);
++        let mut sims = vec![game(0, 0.0), game(1, 1.0), game(2, -1.0)];
++        let (mut slowest, mut lag) = ([Duration::ZERO; 3], [0u64; 3]);
++        // By member: the last frame it had settled, and each time that went back, with what came in and went out in that tick.
++        let (mut settled, mut back) = ([0u64; 3], Vec::new());
+         let end = 120 * hz;
+         for f in 1..=end {
+             let now = clock.host_time_of(Frame(f));
+             hub.now.store(now.0, Ordering::SeqCst);
+             for (i, s) in sims.iter_mut().enumerate() {
+-                let began = std::time::Instant::now();
++                let (before, began) = (s.walk_counts(), std::time::Instant::now());
+                 s.tick(now).expect("ticked");
+                 slowest[i] = slowest[i].max(began.elapsed());
++                let is = s.agree.stating().expect("it states").settled().map_or(0, |f| f.0);
++                if is < settled[i] {
++                    let after = s.walk_counts();
++                    back.push(format!("at {f}, member {i}: {} to {is}; {before:?}, then {after:?}", settled[i]));
++                }
++                settled[i] = is;
++                if f > 10 * hz {
++                    lag[i] = lag[i].max(f - is.min(f));
++                }
+             }
+-            if f < 10 * hz || !f.is_multiple_of(hz / 2) {
+-                continue;
+-            }
+-            for (i, s) in sims.iter_mut().enumerate() {
+-                let settled = s.agree.stating().expect("it states").settled().map_or(0, |f| f.0);
+-                lag[i] = lag[i].max(f - settled.min(f));
+-            }
+-            // The frame each of them shows may differ by the last steps: only what rests is compared while the game runs.
+-            if glides {
+-                continue;
++            // As much as one may push in a second, four times.
++            if (2..6).any(|n| f == 2 * n * hz) {
++                let s = &mut sims[0];
++                let (domain, l) = (s.replica.domain(), s.local.as_mut().expect("a player"));
++                let push = pe_world::Input::Push { object: SLAB, impulse: [0.0, 0.0, 1_000.0], at: None }.encode();
++                let entry = l.chain.entry(domain, Frame(f + hz / 10), Class::Input, push);
++                l.chain.submit(&mut *s.agree, entry).expect("its own");
+             }
+-            let views = [0, 1, 2].map(|i: usize| sims[i].replica.view());
+-            for id in (0..LAID).map(laid_crate).chain([SLAB]) {
+-                let is = [0, 1, 2].map(|i: usize| views[i].objects.get(id).map(|o| (o.pos, o.rotation)));
+-                assert!(is[0].is_some(), "at {f}: the first one has everything");
+-                for (i, o) in is.iter().enumerate().skip(1).filter(|(_, o)| o.is_some()) {
+-                    assert_eq!(*o, is[0], "at {f}, game {i}: {id:?}");
+-                    both += 1;
++            // What holds it up, if something does.
++            if f.is_multiple_of(10 * hz) {
++                for (i, s) in sims.iter_mut().enumerate().filter(|(i, _)| settled[*i] + 6 * hz < f) {
++                    let ranges = pe_replica::drive::PartRanges(&*s.replica);
++                    let waits = s.agree.stating().expect("it states").held_up_by(Frame(f - 2 * hz), &ranges);
++                    let waits: Vec<_> = waits.iter().map(|w| (names.iter().position(|k| *k == w.0), w.1)).collect();
++                    println!("at {f}, member {i}: settled {}, waits for {waits:?}", settled[i]);
+                 }
+             }
+         }
+-        // How far things came, and how the three compare once nobody does anything any more: at the same frame.
++        // At the same frame, once nobody does anything any more.
+         let frames = [0, 1, 2].map(|i: usize| sims[i].replica.frame());
+-        let views = [0, 1, 2].map(|i: usize| sims[i].replica.view());
+-        let place = |i: usize, id: ObjectId| views[i].objects.get(id).map(|o| (o.pos - Pos::ORIGIN).0);
+-        let slab = [0, 1, 2].map(|i| place(i, SLAB).expect("everybody has it"));
+-        let moved = (0..LAID).filter(|n| {
+-            let was = 1_100.0 + 4.0 * f64::from(*n);
+-            glides && place(0, laid_crate(*n)).is_some_and(|p| (p[2] - was).abs() > 0.5)
+-        });
+-        let moved = moved.count();
+-        let has = [0, 1, 2].map(|i| (0..LAID).filter(|n| place(i, laid_crate(*n)).is_some()).count());
++        // A view has only what is near its player.
++        let worlds = [0, 1, 2].map(|i: usize| crate::api::snapshot_of(&*sims[i].replica).expect("a world"));
++        let place = |i: usize, id: ObjectId| {
++            let at = worlds[i].store().world_transform(id).unwrap_or_else(|| panic!("game {i} has no {id:?}"));
++            ((at.pos - Pos::ORIGIN).0, at.rot)
++        };
++        let shown = [0, 1, 2].map(|i: usize| sims[i].replica.view().objects.get(SLAB).is_some());
++        println!("shown: {shown:?}, in {:?}", worlds.each_ref().map(|w| w.places().cell(SLAB)));
++        let slab = [0, 1, 2].map(|i| place(i, SLAB));
++        let moved = (0..LAID).filter(|n| (place(0, laid_crate(*n)).0[2] - stood(*n)).abs() > 0.5).count();
+         let counts = [0, 1, 2].map(|i: usize| sims[i].walk_counts());
+         println!(
+-            "glides {glides}: frames {frames:?}, slab {slab:?}, {moved} crates pushed, crates here {has:?}, {both} compared, \
+-             settled at most {:?} s behind, slowest tick {slowest:?}, {counts:?}",
++            "frames {frames:?}, box {slab:?}, {moved} crates pushed, settled at most {:?} s behind, slowest tick {slowest:?}, {counts:?}",
+             lag.map(|l| l as f64 / hz as f64)
+         );
++        assert!(back.is_empty(), "{} times something settled was open again:\n{}", back.len(), back.join("\n"));
+         assert!(counts.iter().all(|c| c.wrong == 0 && c.differed == 0), "{counts:?}");
+-        assert!(slab[1] == slab[0] && slab[2] == slab[0], "{slab:?}");
+-        if glides {
+-            assert!((550.0..650.0).contains(&slab[0][2]), "it went on: {slab:?}");
+-            assert!(moved >= 30, "{moved} were in its way");
+-        }
+-        for n in 0..LAID {
+-            for i in 1..3 {
+-                let (is, first) = (place(i, laid_crate(n)), place(0, laid_crate(n)));
+-                assert!(is.is_none() || is == first, "crate {n} in game {i}: {is:?}, not {first:?}");
+-            }
+-        }
+-        for (i, s) in sims.iter_mut().enumerate() {
+-            let last = s.agree.stating().expect("it states").settled().map_or(0, |f| f.0);
++        assert!((500.0..600.0).contains(&slab[0].0[2]), "it went on: {slab:?}");
++        assert_eq!(shown[0], true, "it is 40 m from the first player, and 2 km wide");
++        assert!(moved >= 30, "{moved} were in its way");
++        for id in (0..LAID).map(laid_crate).chain([SLAB]) {
++            let is = [0, 1, 2].map(|i| place(i, id));
++            assert!(is[1] == is[0] && is[2] == is[0], "{id:?}: {is:?}");
++        }
++        for (i, last) in settled.into_iter().enumerate() {
+             assert!(last + 4 * hz > end, "member {i} settled {last} last");
+         }
+     }
+ 
+-    /// (Regions; world-model.md 3.5) A thing may have any size: a box 2 km wide that lies there, with crates on it, holds nobody up.
+-    #[test]
+-    #[cfg_attr(
+-        debug_assertions,
+-        ignore = "release only: two minutes of three games on scripted time (run with --release)"
+-    )]
+-    fn a_box_of_two_kilometres_at_rest() {
+-        three_and_a_large_box(false);
+-    }
+-
+-    /// (Regions; world-model.md 3.5) The same box glides over places where nobody is, and pushes what stands there: whoever has it needs
+-    /// those places too, gets them from the one who has all, and all settle.
+-    #[test]
+-    #[cfg_attr(
+-        debug_assertions,
+-        ignore = "release only: two minutes of three games on scripted time (run with --release)"
+-    )]
+-    fn a_box_of_two_kilometres_pushes_what_nobody_sees() {
+-        three_and_a_large_box(true);
+-    }
+-
+     /// Both games at the end, and the last frame. `parts_only`: whether they send each other only what concerns the other.
+     fn two_of_whom_one_walks_far(parts_only: bool) -> (Vec<Sim>, u64) {
+         use pe_seams::test_util::TestKeys;

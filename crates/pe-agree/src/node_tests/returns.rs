@@ -5,7 +5,7 @@ use super::*;
 use pe_seams::{Remove, RemoveReason, Return};
 
 /// Member `i` writes `payload` at the present; the stamp.
-fn protocol(s: &mut Sim, i: usize, payload: Bytes) -> Frame {
+pub(super) fn protocol(s: &mut Sim, i: usize, payload: Bytes) -> Frame {
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let e = s.builders[i].next_unsigned(Class::Protocol, present, payload);
     let e = s.nodes[i].submit(e).expect("an own entry refused");
@@ -48,7 +48,7 @@ fn closed_and_returned(s: &mut Sim) -> Frame {
 }
 
 /// Member 1's new game, let in by member 0's return at `at`: from an image above it, on a chain of its own.
-fn new_game(s: &mut Sim, at: Frame, held: &[usize]) {
+pub(super) fn new_game(s: &mut Sim, at: Frame, held: &[usize]) {
     let cut = s.cut_off;
     let founders: Vec<usize> = (0..s.nodes.len()).filter(|i| *i != 1).collect();
     restart_member_1(s, held, &founders);
@@ -508,5 +508,63 @@ fn a_history_fetched_from_before_the_kick_brings_the_old_game_s_work_back() {
     for i in 0..3 {
         let h = s.final_frame(i);
         assert!(h.0 + 60 > present.0, "member {i}'s h {h:?} at {present:?}, the kick at {at:?}");
+    }
+}
+
+/// (Case 26) Member 1 leaves and is let in again 200 ms later. Its new game gets a world from before the leaving, in which it still
+/// is who it was. So it has to hear of its own leaving, which only its old chain has: else it goes on with the body it had, never
+/// says where it is, and nobody has it. Red with its old chains left alone whatever its base.
+#[test]
+fn whoever_is_back_at_once_hears_of_their_own_leaving() {
+    for by_parts in [false, true] {
+        let mut s = Sim::build(3, 3, 936, |_, c| {
+            if by_parts {
+                super::gaps::parts(c);
+            }
+        });
+        s.run(2_000);
+        let k1 = s.keys.key(1);
+        let old = pe_log::ChainKey { author: k1, chain: s.builders[1].chain() };
+        let base = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 20);
+        let (table, heads) = (Agreement::present_table(&s.nodes[0]), heads_below(&s, &[0, 1, 2], base));
+        let leaving = leave(&mut s, 1);
+        let (end, left) = (s.submitted[1].len() as u64, *s.submitted_at[1].last().expect("the leave"));
+        let named = heads.iter().find(|h| h.chain == old.chain).map_or(0, |h| h.seq);
+        assert!(base < left && named < end, "the world is from before the leaving");
+        run_on(&mut s, 200);
+        let _ = admit(&mut s, 0, 1, pe_seams::ROLE_ADMIN);
+        let at = *s.submitted_at[0].last().expect("the admit");
+        run_on(&mut s, 300);
+        restart_member_1(&mut s, &[0, 1, 2], &[0, 2]);
+        // As a game gets it: its admission first, and then a world from before that.
+        let mut cfg = s.base.clone();
+        cfg.members = [0, 2].map(|i| s.keys.key(i)).to_vec();
+        cfg.members.sort();
+        if by_parts {
+            super::gaps::parts(&mut cfg);
+        }
+        s.nodes[1] = Node::awaiting_base(cfg, Box::new(s.keys.signer(1)), Box::new(s.keys.clone()), HostTime(s.now));
+        s.nodes[1].let_in(at);
+        s.nodes[1].rebase(crate::JoinBase { frame: base, table, heads });
+        s.events[1].clear();
+        run_on(&mut s, 5_000);
+        assert_eq!(s.nodes[1].linked_seq(&old), end, "by parts {by_parts}: it has its old chain, with the leave");
+        assert!(!s.submitted[1].is_empty(), "by parts {by_parts}: it plays");
+        let has = |i: usize, f: Frame| -> Vec<EntryRef> {
+            let view = s.nodes[i].entries_at(f).unwrap_or_else(|| panic!("member {i} serves {f:?}"));
+            view.iter().map(|e| e.id()).collect()
+        };
+        for f in (base.0..=at.0).map(Frame) {
+            assert_eq!(has(1, f), has(2, f), "by parts {by_parts}: {f:?}, the new game and member 2");
+        }
+        assert!(has(1, left).contains(&leaving), "by parts {by_parts}");
+        let own = |e: &&AgreeEvent| matches!(e, AgreeEvent::Left { member, .. } if *member == k1);
+        assert_eq!(s.events[1].iter().filter(own).count(), 0, "by parts {by_parts}: nor is it told that it isn't in");
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        for i in 0..3 {
+            assert!(Agreement::present(&s.nodes[i]).contains(&k1), "by parts {by_parts}: member {i} counts it");
+            let h = s.final_frame(i);
+            assert!(h.0 + 60 > present.0, "by parts {by_parts}: member {i}'s h {h:?} at {present:?}, let in at {at:?}");
+        }
     }
 }

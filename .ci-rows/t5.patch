@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index c160faf938160de4f0badbf3b454ed60fdcd20c1..5987821efb3345417cd5e7dba06de1d3a36efb2b 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -2067,7 +2067,7 @@ impl Walking {
+         let wait = there.is_none();
+         let own = own.filter(|(lacks, n)| wait || near(n, lacks)).zip(newest);
+         let Some(((mut lacks, sees), frame)) = own.or(there.zip(from)) else { return };
+-        let large: Vec<CellKey> = large_in(&self.doubt).collect();
++        let large: Vec<CellKey> = large_in(&self.doubt).take(0).collect();
+         lacks.extend(large.iter().map(|&cell| CellAsk { cell, within: false, have: None }));
+         let asks = walks.with_own(frame, &sees.zone, lacks);
+         let guesses = walks.guesses(frame, &sees.zone, &asks);
