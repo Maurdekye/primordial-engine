@@ -1,0 +1,103 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d9da5a45d44ff0bea8006bfb7d864d622dff7460",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7b5a01741b57b7875ee2849dacda874e04398bb3",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "whoever_is_heard_is_waited_for_though_they_say_nothing"
+   ],
+   "fails": [
+    "course::tests::whoever_is_heard_is_waited_for_though_they_say_nothing"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c72c38803a9d073650b531b91c33d13848136ff3",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "notes_that_don_t_come_are_waited_for_a_minute"
+   ],
+   "fails": [
+    "course::tests::notes_that_don_t_come_are_waited_for_a_minute"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7129b3512b1da095ecb33ed7eca11b0498c1ff44",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "what_doesn_t_come_is_told_of"
+   ],
+   "fails": [
+    "apart::tests::what_doesn_t_come_is_told_of"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "80f79dfee2a9b7de0e556e4fb6ce6e84a298f1fc",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "the_few_places_that_are_left_to_others_are_worked_out_from_the_start"
+   ],
+   "fails": [
+    "course::tests::the_few_places_that_are_left_to_others_are_worked_out_from_the_start"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
