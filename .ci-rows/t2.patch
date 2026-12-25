@@ -1,0 +1,26 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 2cc3ac801eec37f36a92f3c84b2b9e3b8bf26ceb..009096dd51be951f85f8356c42951f7047d915a5 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -453,7 +453,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 let mut ids: BTreeSet<ObjectId> = ids.filter(|x| !is_known(*x) && !ours(*x)).collect();
+                 // Nor does time stand still again where somebody is by now.
+                 let awake = w.marks_of_awake(&b.world, &ids);
+-                let _ = awake;
++                ids.retain(|x| !awake.contains_key(x));
+                 // Nor does the body of somebody who left since then, or came in anew, come back.
+                 match w.without_old_bodies(&b.world, &b.ids) {
+                     None => (&b.world, ids),
+diff --git a/crates/pe-replica/src/replica/wakes.rs b/crates/pe-replica/src/replica/wakes.rs
+index 5b97774fb779410fd46a095e6152c01bb5c5a33f..663e7f24fa47dcb99cacd7b7b59a6052090ec9a5 100644
+--- a/crates/pe-replica/src/replica/wakes.rs
++++ b/crates/pe-replica/src/replica/wakes.rs
+@@ -307,7 +307,7 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> ReplicaImpl<W> {
+         let next = match w.late.checked_sub(TRIES) {
+             None => self.frame.next(),
+             // Awake by now, or they are gone: whoever comes next wakes it.
+-            Some(_) if !self.world.part_world().is_some_and(|w| w.is_waking(&w.presences(), &at.1)) => return,
++            Some(_) if self.world.part_world().is_some() => return,
+             Some(n) => Frame(self.frame.0 + u64::from(self.rate.hz()) * (1u64 << n.min(63)).min(LONGEST)),
+         };
+         self.ring.ask(next);

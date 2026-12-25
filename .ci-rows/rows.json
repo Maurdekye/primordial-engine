@@ -1,0 +1,193 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d9fb4a561c404ac4cf5bf65534d929fcb0a223e5",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--locked",
+    "--",
+    "time_runs_on_where_somebody_is_whatever_an_older_answer_says"
+   ],
+   "fails": [
+    "time_runs_on_where_somebody_is_whatever_an_older_answer_says"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "24dd8cfc98dfae4d12113c93d38aee850a372706",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--locked",
+    "--",
+    "a_place_on_its_way_isn_t_here_for_an_answer"
+   ],
+   "fails": [
+    "a_place_on_its_way_isn_t_here_for_an_answer"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4859d35c238ab1bc2a4cc151988712c8dc3c7e3c",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_is_tried_to_be_woken_as_long_as_somebody_is_there"
+   ],
+   "fails": [
+    "a_place_is_tried_to_be_woken_as_long_as_somebody_is_there"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "32ccfb5e1c4e0ace62a466521dd1283c37602509",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "what_somebody_did_after_the_end_of_their_part_reopens_nothing"
+   ],
+   "fails": [
+    "what_somebody_did_after_the_end_of_their_part_reopens_nothing",
+    "what_somebody_did_after_the_end_of_their_part_reopens_nothing"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "32ccfb5e1c4e0ace62a466521dd1283c37602509",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "what_somebody_did_before_they_went_over_sets_nobody_back"
+   ],
+   "fails": [
+    "what_somebody_did_before_they_went_over_sets_nobody_back",
+    "what_somebody_did_before_they_went_over_sets_nobody_back"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "45762dd9d99ae5308d9edc9bbe9288085c5cdc1c",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--test",
+    "joined",
+    "what_took_long_to_be_worked_out_goes_in_and_nothing_is_lost"
+   ],
+   "fails": [
+    "what_took_long_to_be_worked_out_goes_in_and_nothing_is_lost"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d12184c9df6d26171e38acb9910aec12f06d5139",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_loses_everybody_right_after_joining_is_put_together_with_them"
+   ],
+   "fails": [
+    "whoever_loses_everybody_right_after_joining_is_put_together_with_them"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1c640bd57141046ed5f2eb9fa12e5c2a1d399596",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--test",
+    "joined",
+    "what_somebody_of_one_s_own_side_gives_counts_though_they_were_there"
+   ],
+   "fails": [
+    "what_somebody_of_one_s_own_side_gives_counts_though_they_were_there"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8f05f88d87c9d4222e4c945ed77198995f930d6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--test",
+    "joined",
+    "what_somebody_of_one_s_own_side_gives_counts_though_they_were_there"
+   ],
+   "fails": [
+    "what_somebody_of_one_s_own_side_gives_counts_though_they_were_there"
+   ],
+   "patch": "t7.patch"
+  }
+ ]
+}

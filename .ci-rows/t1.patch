@@ -1,0 +1,22 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 2cc3ac801eec37f36a92f3c84b2b9e3b8bf26ceb..8db7010210710d3563a1369460d74c224d03bee8 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -453,7 +453,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 let mut ids: BTreeSet<ObjectId> = ids.filter(|x| !is_known(*x) && !ours(*x)).collect();
+                 // Nor does time stand still again where somebody is by now.
+                 let awake = w.marks_of_awake(&b.world, &ids);
+-                let _ = awake;
++                ids.retain(|x| !awake.contains_key(x));
+                 // Nor does the body of somebody who left since then, or came in anew, come back.
+                 match w.without_old_bodies(&b.world, &b.ids) {
+                     None => (&b.world, ids),
+@@ -586,7 +586,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let mut here = w.here().clone();
+         // The largest places are here in any world, and the map doesn't name them. What lies in them has gone in by itself.
+         let small = here.all_from().unwrap_or(i32::MAX);
+-        for (c, is) in a.places.iter().filter(|(c, _)| c.level < small && !waking.contains(c)) {
++        for (c, is) in a.places.iter().filter(|(c, _)| c.level < small) {
+             // An older copy that is a guess stays old, however new it is.
+             if !matches!(is, PlaceIs::Guess(_)) && w.as_of(c) < Some(a.at) {
+                 let since = if a.alone.contains(c) { f } else { a.at };
