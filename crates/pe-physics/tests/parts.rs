@@ -226,6 +226,46 @@ fn a_part_that_isnt_closed_names_what_is_missing() {
     assert_eq!(made.physics_hash().unwrap(), there.physics_hash().unwrap());
 }
 
+/// (Case 12) The same state is the same bytes: stepped again from a kept state, and in a world where other things happened before. What players tell each other of a thing goes by the hash of its
+/// part, so what differs only in Box3D's slots was told anew after every step done again, and each time all others took it for something new. Red with the contacts, the joints, the islands or
+/// the static bodies as Box3D has them.
+#[test]
+fn the_same_state_is_the_same_bytes_whatever_happened_before() {
+    let mut one = build();
+    donor(&mut one);
+    let kept = Keyframe::Grouped(image(&mut one));
+    // Every group by itself, as one is told, and what each of them says of the static bodies it leans on.
+    let told = |pw: &mut PhysicsWorld| -> (Digest, BTreeMap<ObjectId, Vec<u8>>) {
+        let state = image(pw);
+        let (_, _, groups) = state.physics_hash_and_groups().unwrap();
+        let parts = groups.into_iter().map(|g| (g.key, state.part(&g.members).unwrap())).collect();
+        (pw.physics_hash().unwrap(), parts)
+    };
+    let on = |pw: &mut PhysicsWorld| {
+        let mut all = Vec::new();
+        for f in 0..90u32 {
+            if f == 5 {
+                (30..34).for_each(|n| pw.push(oid(n), Push::Impulse([1.5, 0.5, 1.0])).unwrap());
+            }
+            step(pw, [0.0, -1.0]);
+            all.push(told(pw));
+        }
+        all
+    };
+    let first = on(&mut one);
+    let mut other = build();
+    mine(&mut other, 57);
+    for (pw, what) in [(&mut one, "stepped again"), (&mut other, "where other things happened")] {
+        pw.restore_keyframe(&kept).unwrap();
+        for (f, ((hash, parts), (was, before))) in on(pw).into_iter().zip(&first).enumerate() {
+            assert_eq!(hash, *was, "{what}: the same state after {f}");
+            assert_eq!(parts.len(), before.len());
+            let differ: Vec<_> = parts.iter().filter(|(k, v)| before.get(k) != Some(v)).map(|(k, _)| *k).collect();
+            assert!(differ.is_empty(), "{what}, after {f}: {} of {} groups in other bytes", differ.len(), parts.len());
+        }
+    }
+}
+
 /// Asked about what didn't change, this side keeps its own images; an object neither side has is no trouble.
 #[test]
 fn what_comes_out_the_same_stays_shared() {
