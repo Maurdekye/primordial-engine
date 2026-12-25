@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index 224cba4c1308cd8d6c2399ecf343eed60e85b629..6bf22d0f54c011d8f75e13a7221dad40eaebf5f7 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -1881,7 +1881,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                     None => {
+                         // Just taken back, it counts until the next step. Or this machine has all that the edit takes for certain, and worked out itself what came of it.
+                         if lacks.is_empty() {
+-                            judged = self.steps_from().is_none_or(|f| f > as_of);
++                            judged = true;
+                             lacks.push(Lacks { act: acts[0], teller: *teller, lacking: true, steps: !judged });
+                         }
+                         true

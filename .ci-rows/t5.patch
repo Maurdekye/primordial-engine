@@ -1,0 +1,12 @@
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index 224cba4c1308cd8d6c2399ecf343eed60e85b629..e86f4946fa4c7e99da3f86c50f539d908f3929b3 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -1897,7 +1897,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                     // shows where both of them are. Should it lack something after the next step all the same, the word goes in.
+                     // While that step is still to be done again nobody can say which of the two it is, and nothing counts (@engine-architect).
+                     if judged {
+-                        over.pop();
+                         if let Some(line) = self.had_it_otherwise((at, what), teller, said.hash, &a) {
+                             otherwise.push(line);
+                         }

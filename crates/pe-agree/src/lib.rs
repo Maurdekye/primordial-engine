@@ -8,6 +8,7 @@
 //! - [`core`]: what is left of the vote's consensus core: the timing a node's cadence reads and the invite's members
 //!   hash.
 //! - [`sigs`]: frame signatures and the pair states (M2 F1, S3 v1.26).
+//! - [`statements`]: the members' statements about their parts of a world, and what they settle (regions, step 3d).
 //! - [`journal`]: the S5 overflow journal, other authors' entries, durably, over [`store`].
 //! - [`store`]: the durable storage seam, an append-only record log with fsync and crash recovery.
 //! - [`spill`]: the entry log on disk that the trim spills to; [`defer_store`]: deferred entries beyond memory;
@@ -22,6 +23,7 @@ pub mod mutants;
 pub mod node;
 pub mod sigs;
 pub mod spill;
+pub mod statements;
 pub mod store;
 
 pub use node::log_keep::FREE_FLOOR as LOG_FREE_FLOOR;
@@ -33,5 +35,7 @@ mod journal_tests;
 mod node_tests;
 #[cfg(test)]
 mod sigs_tests;
+#[cfg(test)]
+mod statements_tests;
 #[cfg(test)]
 mod store_tests;
