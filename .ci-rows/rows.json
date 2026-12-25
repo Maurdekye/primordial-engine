@@ -1,0 +1,175 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "887170b657a97989b95e3d37df8cd020747064d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "a_member_back_after_5_min_away_is_re_run_from_the_entry_log_and_everyone_confirms_again"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "887170b657a97989b95e3d37df8cd020747064d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "a_member_dark_for_ten_minutes_brings_back_everything_it_did"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "887170b657a97989b95e3d37df8cd020747064d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "a_member_dark_for_thirty_minutes_brings_back_everything_it_did"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "887170b657a97989b95e3d37df8cd020747064d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "at_two_players_a_member_back_after_5_min_away_and_both_confirm_again"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "887170b657a97989b95e3d37df8cd020747064d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "with_no_entry_log_120_s_away_every_world_holds_the_returner_s_actions"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "887170b657a97989b95e3d37df8cd020747064d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final",
+    "a_half_second_dropout_leaves_both_stamp_leads_at_or_near_0",
+    "a_member_back_after_120_s_away_from_90_s_in_is_re_run_from_the_entry_log_and_everyone_confirms_again",
+    "a_member_back_after_70_s_away_is_re_run_from_the_entry_log_and_everyone_confirms_again",
+    "a_member_dark_both_ways_past_keep_s_catches_up_by_entries"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "887170b657a97989b95e3d37df8cd020747064d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "a_member_dark_for_40_s_at_the_default_keep_s_finalizes_to_the_present_and_never_diverges",
+    "a_member_dark_for_40_s_leaves_every_member_unrepaired",
+    "a_member_hearing_nothing_past_keep_s_catches_up_by_entries",
+    "a_ten_second_blackout_resumes_and_every_entry_becomes_final",
+    "at_4_ms_a_frame_a_40_s_dark_member_holds_h_and_then_every_member_publishes_what_agreement_settled"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "887170b657a97989b95e3d37df8cd020747064d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "both_on_time_members_take_in_a_40_s_dark_members_backlog_within_3_s",
+    "two_who_lack_the_same_actions_take_the_world_of_one_who_says_not_yet_at_first",
+    "with_16_kib_kept_a_member_40_s_dark_holds_h_and_every_member_then_settles_to_the_present",
+    "with_no_entry_log_on_the_on_time_members_120_s_away_each_takes_the_returner_s_world"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
