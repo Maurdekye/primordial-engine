@@ -1,0 +1,509 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index b3763ffc855f1d423a35ac0434893343e78bcba5..4a0e069a839f7fc2965528e029f6dbe41cb5a782 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -4279,7 +4279,7 @@ impl Sim {
+                 let unsure = self.unsure_members;
+                 if let Some(run) = &mut self.image_join {
+                     (run.joiner, run.confirm) = (None, None);
+-                    run.parts = Some(crate::part_start::Starting::new(run.inviter, unsure).with_all());
++                    run.parts = Some(crate::part_start::Starting::new(run.inviter, unsure));
+                 }
+                 self.set_status(Some(crate::entering::loading_status()));
+             }
+diff --git a/crates/pe-world/src/here.rs b/crates/pe-world/src/here.rs
+index 3db9926d94c52921424d704b07c930614c6f5ea7..1da904db7e1568334b496fee377f6a9e72872662 100644
+--- a/crates/pe-world/src/here.rs
++++ b/crates/pe-world/src/here.rs
+@@ -405,7 +405,6 @@ impl World {
+         what: Judge<'_>,
+         f: impl FnOnce(&mut World) -> (Outcome, Footprint),
+     ) -> (Outcome, Footprint) {
+-        let is_edit = matches!(what, Judge::Edit { .. });
+         let (traced, by) = match what {
+             Judge::Edit { traced, by, touches } => {
+                 (traced, (SOME_LACK_PARTS && self.in_parts()).then(|| (by, touches())))
+@@ -497,7 +496,7 @@ impl World {
+         if let Some(entry) = traced.filter(|_| known) {
+             self.note_happened(frame, &named, entry, matches!(done.0, Outcome::Applied { .. }));
+         }
+-        if traced.is_some() && is_edit {
++        if traced.is_some() && by.is_some() {
+             self.note_edit(&before, &missed, &named, &done.1);
+         }
+         if !known || guessed {
+diff --git a/crates/pe-world/src/old.rs b/crates/pe-world/src/old.rs
+index 2f67b5f2d769aa30773fd8fa08be8e9eac52b51a..936715a964074b49f0514c701ff6a7893c1dec18 100644
+--- a/crates/pe-world/src/old.rs
++++ b/crates/pe-world/src/old.rs
+@@ -349,7 +349,6 @@ impl World {
+             return Vec::new();
+         };
+         let copies: BTreeSet<ObjectId> = {
+-            // In a part: only what is here can be a copy, and it is for tests alone.
+             let all: Vec<ObjectId> = self.store.unrecorded(|| self.store.objects().collect());
+             all.into_iter().filter(|x| self.is_copy(*x)).collect()
+         };
+diff --git a/crates/pe-world/src/places.rs b/crates/pe-world/src/places.rs
+index 1f9bc70b0d27163dc7197c93b8821d05472657d8..426b8eeed92f6be0e4fa07fe98cfc8a0fd136151 100644
+--- a/crates/pe-world/src/places.rs
++++ b/crates/pe-world/src/places.rs
+@@ -1125,7 +1125,7 @@ mod tests {
+                 states.push((w.clone(), followed));
+             }
+         }
+-        assert!(parts > 6_000 && crossed > 9_000, "{parts} parts, {crossed} in another cell than before");
++        assert!(parts > 6_000 && crossed > 10_000, "{parts} parts, {crossed} in another cell than before");
+     }
+ 
+     /// Where things of every kind lie. If this goes red, the rules for it have changed: [`RULES`] goes up with them, or a home
+diff --git a/crates/pe-world/src/reported.rs b/crates/pe-world/src/reported.rs
+index 5ac9b06dcf0741c5a9c882391eaba2574f1f43fa..63bb68e83a4c81d22ae4291a00700fdb38bd284e 100644
+--- a/crates/pe-world/src/reported.rs
++++ b/crates/pe-world/src/reported.rs
+@@ -93,7 +93,6 @@ const FIELDS: &[Fields] = &[
+     Fields(ids::FOLDER, Says::Edit, &["flags"]),
+     Fields(ids::STARTER, Says::Edit, &["key"]),
+     Fields(ids::ONE_THING, Says::Edit, &["flags"]),
+-    Fields(ids::SEPARATE, Says::Edit, &["flags"]),
+     Fields(ids::SOUND, Says::Edit, &["kind", "generator", "flags", "seed", "gain", "radius", "params", "asset"]),
+     Fields(ids::FILE, Says::Edit, &["content", "len", "kind", "card"]),
+     // Where it is in its playing follows from the row and the frame, so the row changes only when somebody presses something.
+diff --git a/crates/pe-world/src/still.rs b/crates/pe-world/src/still.rs
+index 3b137c01c68f3115d23b72843f16de7a818674a7..405823dbf77933286fa8470453aa4b066a4c131c 100644
+--- a/crates/pe-world/src/still.rs
++++ b/crates/pe-world/src/still.rs
+@@ -286,8 +286,6 @@ mod tests {
+     use pe_sim::Transform;
+ 
+     const ME: MemberKey = MemberKey([1; 32]);
+-    /// Comes only at frame 200, where a test has them.
+-    const LATE: MemberKey = MemberKey([7; 32]);
+ 
+     fn oid(n: u128) -> ObjectId {
+         ObjectId::from_u128(n)
+@@ -361,15 +359,16 @@ mod tests {
+         assert!(w.time_runs(&w.presences(), &a) && w.stands_since(&[oid(1)]).is_none());
+     }
+ 
+-    /// Somebody hears of all that comes into places where nobody is, however far away, but only since they are there themselves: a copy from before says nothing, nor does one
+-    /// of the next place, from which something may reach into the box. Red with whatever is here taken for sure, with only the box's own cells asked, and
++    /// A place that somebody only has beside theirs: a copy from before it came there says nothing, nor does one of a place farther out, from
++    /// which something may reach into the box. Red with whatever is here taken for sure, with only the box's own cells asked, and
+     /// with only the entries of the map asked.
+     #[test]
+     fn an_old_copy_around_is_not_sure() {
+         let mut w = world();
+-        w.set_member(LATE, perm::EDIT);
++        w.set_frame(Frame(90));
++        w.present_input(Frame(90), ME, there(1_005.0), true).expect("a jump");
+         w.set_frame(Frame(200));
+-        w.present_input(Frame(200), LATE, there(5.0), true).expect("they come");
++        w.present_input(Frame(200), ME, there(5.0), true).expect("a jump");
+         let in_middle = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 16.0, 16.0])).expect("in range");
+         // Their range goes up to 96 m, and the ring around it up to 128 m.
+         let [beside, beyond] = [110.0, 130.0].map(|x| in_middle(x).cell(ORDINARY).expect("a cell"));
+@@ -382,22 +381,21 @@ mod tests {
+         };
+         let mut is = |since: &[(CellKey, u64)], x: f64| {
+             w.set_here(map(since));
+-            w.has_surely_around(&LATE, in_middle(x), in_middle(x + 1.0))
++            w.has_surely_around(&ME, in_middle(x), in_middle(x + 1.0))
+         };
+         assert!(!is(&[], 110.0), "it isn't here");
+         assert!(!is(&[(beside, 199)], 110.0), "a copy from before");
+         assert!(is(&[(beside, 200)], 110.0));
+         assert!(is(&[(beside, 200), (beyond, 200)], 110.0), "the next one is 17 m away");
+         assert!(!is(&[(beside, 200)], 126.0), "what lies in the next one may reach here");
+-        assert!(!is(&[(beside, 200), (beyond, 199)], 126.0), "a copy from before of that one");
+-        assert!(is(&[(beside, 200), (beyond, 200)], 126.0), "they would have heard of it");
++        assert!(!is(&[(beside, 200), (beyond, 200)], 126.0), "nobody says when that one changes");
+         // The same where the next one has no entry of its own.
+         let mut far = |x: f64| {
+             w.set_here(map(&[(beside, 200)]).with_beyond([-100; 3], [100; 3], Frame(0)));
+-            w.has_surely_around(&LATE, in_middle(x), in_middle(x + 1.0))
++            w.has_surely_around(&ME, in_middle(x), in_middle(x + 1.0))
+         };
+         assert!(far(110.0));
+-        assert!(!far(126.0) && !far(2_000.0), "it was empty before they came");
++        assert!(!far(126.0) && !far(2_000.0), "it was empty once, and nobody says when that changes");
+     }
+ 
+     /// (@home-eng, @engine-architect) A place that nobody had is here without what is smaller in it, and nobody asks for more than the player's
+@@ -446,11 +444,10 @@ mod tests {
+         const OTHER: MemberKey = MemberKey([9; 32]);
+         let mut w = world();
+         w.set_member(OTHER, perm::EDIT);
+-        w.set_member(LATE, perm::EDIT);
+         w.set_frame(Frame(200));
+         let at = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 16.0, 16.0])).expect("in range");
+         let stands = |x: f64, floor: i32| Centres::of(at(x), floor).expect("a place");
+-        w.present_input(Frame(200), LATE, stands(16.0, ORDINARY - 6), true).expect("they come");
++        w.present_input(Frame(200), ME, stands(16.0, ORDINARY - 6), true).expect("a jump");
+         // All of their ring has begun, each place without what is smaller in it.
+         let mut here = Here::only_from(ORDINARY + 1);
+         for level in (ORDINARY - 6..=ORDINARY).rev() {
+@@ -465,21 +462,21 @@ mod tests {
+         let (lo, hi) = (at(26.5), at(27.5));
+         let small = at(27.0).cell(ORDINARY - 4).expect("a cell");
+         assert!(!w.here().has(&small) && !w.here().around_from(lo, hi, small.level).is_here());
+-        assert!(w.has_surely_around(&LATE, lo, hi));
++        assert!(w.has_surely_around(&ME, lo, hi));
+         here.set(small, Known { state: CellState::Whole { since: Frame(1) }, within: true });
+         w.set_here(here);
+-        assert!(!w.is_sure_of(&LATE, &small) && w.has_surely_around(&LATE, lo, hi), "one that they kept");
++        assert!(!w.is_sure_of(&ME, &small) && w.has_surely_around(&ME, lo, hi), "one that they kept");
+         // What is no smaller than 8 m counts wherever it is: here only the place of 32 m around it has begun.
+-        assert!(!w.has_surely_around(&LATE, at(79.0), at(81.0)), "nobody's ring, but places of 16 m and 8 m");
++        assert!(!w.has_surely_around(&ME, at(79.0), at(81.0)), "nobody's ring, but places of 16 m and 8 m");
+         // Not to somebody so fast that they take part in none of those.
+         let mut fast = w.clone();
+-        fast.present_input(Frame(200), LATE, stands(16.0, ORDINARY), true).expect("a jump");
+-        assert!(fast.has_surely_around(&LATE, at(79.0), at(81.0)));
++        fast.present_input(Frame(200), ME, stands(16.0, ORDINARY), true).expect("a jump");
++        assert!(fast.has_surely_around(&ME, at(79.0), at(81.0)));
+         for (x, present) in [(32.5, false), (27.0, true), (1_000.0, false)] {
+             let mut w = w.clone();
+             w.present_input(Frame(200), OTHER, stands(x, small.level), true).expect("a jump");
+             assert_eq!(w.presences().in_cell(&small).next().is_some(), present, "{x}");
+-            assert_eq!(w.has_surely_around(&LATE, lo, hi), x > 100.0, "somebody at {x}");
++            assert_eq!(w.has_surely_around(&ME, lo, hi), x > 100.0, "somebody at {x}");
+         }
+     }
+ 
+diff --git a/crates/pe-world/src/test_util.rs b/crates/pe-world/src/test_util.rs
+index 2a31a23b1a05bda7d01ff6fb6638058acd7d4ee8..bdd3157c8a154b6613cdc2f7ecae9d015bf10659 100644
+--- a/crates/pe-world/src/test_util.rs
++++ b/crates/pe-world/src/test_util.rs
+@@ -267,11 +267,6 @@ pub fn five_kinds() -> World {
+     w
+ }
+ 
+-/// Players can have a body in `w`.
+-pub fn give_bodies(w: &mut World) {
+-    crate::components::register_player(&mut w.store);
+-}
+-
+ /// Makes `w` a domain of which everybody has only what is near them, without a frame's end for it.
+ pub fn give_range(w: &mut World) {
+     let members: Vec<MemberKey> = w.members.keys().copied().filter(|m| *m != MemberKey::LOGIC).collect();
+diff --git a/crates/pe-world/src/tree/stated.rs b/crates/pe-world/src/tree/stated.rs
+index 23d172cfa18aa77b945565e83f83be791ec646da..ed3e553421ad624aa3bad5145f8ea0891d89072e 100644
+--- a/crates/pe-world/src/tree/stated.rs
++++ b/crates/pe-world/src/tree/stated.rs
+@@ -562,15 +562,15 @@ mod tests {
+         assert_eq!(parts.open(), [(oid(11), Some(cell(10)))]);
+         assert!(!parts.knows(&ME, oid(11)) && parts.knows(&ME, oid(12)));
+ 
+-        // Boxes 14 and 15 lie in cells 13 and 14, where nobody is, and box 17 where `YOU` is. `ME` hears of all that comes to where nobody is, but only since they came.
++        // Boxes 14 and 15 lie in cells 13 and 14, where nobody is, the first beside `ME`'s range. They know it only by a copy from since they have had it there.
+         // The home was played before, and the marks of cells count all steps there have been.
+         let with = |f: u64, stands: u64| {
+             let mut w = row(20);
+             w.set_steps_before(50_000);
+             w.stands_from(&[cell(13)], 50_000 + stands);
+-            // `ME` came at frame 1, and walked from ten cells farther on.
++            // `ME` came from ten cells farther on at frame 4.
+             let mut t = Trail::new(60, Frame(0), Presences::default());
+-            t.add(Frame(0), 0, Event::Reach { reach: Reach::NEAR, members: vec![YOU] });
++            t.add(Frame(0), 0, Event::Reach { reach: Reach::NEAR, members: vec![ME, YOU] });
+             for (at, who, x) in [(1, ME, 20), (1, YOU, 17), (4, ME, 10)] {
+                 let centres = Centres::of(pos(f64::from(x) * 32.0 + 1.0), -5).expect("a place");
+                 t.add(Frame(at), at, Event::Signed { who, centres, jumps: false });
+@@ -580,15 +580,15 @@ mod tests {
+             let known = Known { state: CellState::Whole { since: Frame(f) }, within: false };
+             (0..20).for_each(|x| here.set(cell(x), known));
+             w.set_here(here);
+-            let since = w.presences().range(&ME).expect("signed").told_since();
++            let since = w.presences().range(&ME).expect("signed").ring_since(&cell(13)).expect("beside theirs");
+             (since, w.parts().expect("a part"))
+         };
+         let since = with(0, 0).0;
+         let knows = |f: u64, n: u128| with(f, 0).1.knows(&ME, oid(n));
+         assert!(!with(4, 5).1.knows(&ME, oid(14)) && with(5, 5).1.knows(&ME, oid(14)), "somebody was in it until then");
+-        assert!([13, 14, 15].iter().all(|n| knows(since.0, *n)), "in range, and where nobody is");
++        assert!(knows(since.0, 14) && knows(since.0, 13), "beside it, and in range");
+         assert!(since.0 > 0 && !knows(since.0 - 1, 14) && knows(since.0 - 1, 13), "an older copy counts only in range");
+-        assert!(!knows(since.0, 17), "nobody tells them what somebody else does there");
++        assert!(!knows(since.0, 15), "nobody tells them what happens farther away");
+ 
+         // Of what went only a trace is left after a while: it is known to be gone, in a part as well. Red with only whole marks counted.
+         let trace = crate::stones::Trace { by: crate::GENESIS.entry, frame: Frame(3), ends: Frame(9_000), cell: None };
+diff --git a/crates/pe-world/src/walk.rs b/crates/pe-world/src/walk.rs
+index 3baa7f734d26164f3219e61e1e88f1cf99d9f0ae..89a5bf4a8adc87278e4dee379dd2b67aba59babb 100644
+--- a/crates/pe-world/src/walk.rs
++++ b/crates/pe-world/src/walk.rs
+@@ -683,8 +683,7 @@ mod tests {
+         };
+         let most = all.len() / 2;
+         let found = p.lacks(&goes, most);
+-        // One step further that is only the row of cubes at the edge.
+-        assert!(most > 1 && found.len() == most, "{} of {}", found.len(), all.len());
++        assert!(most > 10 && found.len() == most, "{} of {}", found.len(), all.len());
+         let hidden = *all.iter().find(|a| !found.contains(a)).expect("one that a look doesn't get to");
+         goes.own = all.iter().map(|a| a.cell).filter(|c| *c != hidden.cell).collect();
+         assert_eq!(p.lacks(&goes, most), [hidden]);
+diff --git a/crates/pe-world/tests/far.rs b/crates/pe-world/tests/far.rs
+index 5099faa087c778c04d806fae1aae239ac730856e..00f32b8e6dc25025640d6ca20db3425da9eacbd1 100644
+--- a/crates/pe-world/tests/far.rs
++++ b/crates/pe-world/tests/far.rs
+@@ -60,8 +60,6 @@ fn world(keys: &TestKeys) -> World {
+         w.create(oid(id), on, keys.key(0), GENESIS).expect("made");
+         w.insert(oid(id), t).expect("placed");
+     }
+-    // As everybody has it: what is known of no place is here all the same, and an edit isn't refused for want of it.
+-    w.hold_all(Frame(0));
+     let mut here = Here::only_from(MAX_LEVEL + 1);
+     let cell = w.places().cell(oid(CART)).expect("a cell");
+     here.set(cell, Known { state: CellState::Whole { since: Frame(10) }, within: true });
+@@ -146,7 +144,7 @@ fn hangs(id: u128, on: u128) -> Op {
+ /// names it. With the cart's right place the edit is judged again, and the box is where it is for everybody. Red with only the named rows put in.
+ #[test]
+ fn what_was_taken_off_something_that_moved_is_where_it_was() {
+-    let keys = TestKeys::new(3, 2);
++    let keys = TestKeys::new(3, 1);
+     let mut b = EntryBuilder::new(&keys, 0);
+     let mut w = world(&keys);
+     let taken = happens(&mut w, 100, &edit(&mut b, 100, off(BOX)));
+@@ -164,7 +162,7 @@ fn what_was_taken_off_something_that_moved_is_where_it_was() {
+ /// An edit stamped with the very frame of the answer isn't in it yet, and goes on top. One from before is in it.
+ #[test]
+ fn an_edit_of_the_answer_s_own_frame_goes_on_top() {
+-    let keys = TestKeys::new(3, 2);
++    let keys = TestKeys::new(3, 1);
+     let mut b = EntryBuilder::new(&keys, 0);
+     let mut w = world(&keys);
+     let _ = happens(&mut w, 90, &edit(&mut b, 90, moves(CART, 500.0)));
+@@ -180,7 +178,7 @@ fn an_edit_of_the_answer_s_own_frame_goes_on_top() {
+ /// the edit. If it comes out alike, nothing has to be done. And an edit on the table alone isn't judged again at all.
+ #[test]
+ fn what_runs_here_and_comes_out_differently_goes_back() {
+-    let keys = TestKeys::new(3, 2);
++    let keys = TestKeys::new(3, 1);
+     let mut b = EntryBuilder::new(&keys, 0);
+     let mut w = world(&keys);
+     let _ = happens(&mut w, 95, &edit(&mut b, 95, moves(TABLE, 3.0)));
+@@ -196,7 +194,7 @@ fn what_runs_here_and_comes_out_differently_goes_back() {
+ /// says it once more has corrected themselves. Red with the first one that comes.
+ #[test]
+ fn which_of_two_answers_counts_goes_by_neither_s_coming_first() {
+-    let keys = TestKeys::new(3, 4);
++    let keys = TestKeys::new(3, 3);
+     let [a, c] = [keys.key(1), keys.key(2)];
+     let x = oid(CART);
+     let at = Frame(50);
+@@ -221,7 +219,7 @@ fn which_of_two_answers_counts_goes_by_neither_s_coming_first() {
+ #[test]
+ fn what_went_with_something_deleted_stays_gone() {
+     const CUP: u128 = 21;
+-    let keys = TestKeys::new(3, 2);
++    let keys = TestKeys::new(3, 1);
+     let mut b = EntryBuilder::new(&keys, 0);
+     let mut w = world(&keys);
+     w.create(oid(CUP), Some(oid(TABLE)), keys.key(0), GENESIS).expect("made");
+@@ -242,7 +240,7 @@ fn what_went_with_something_deleted_stays_gone() {
+ /// What an edit made of something old is right once whoever moved that has had their say up to then. Red with any later answer enough for it.
+ #[test]
+ fn an_edit_is_settled_once_its_places_are_known_up_to_then() {
+-    let keys = TestKeys::new(3, 2);
++    let keys = TestKeys::new(3, 1);
+     let mut b = EntryBuilder::new(&keys, 0);
+     let mut w = world(&keys);
+     let e = happens(&mut w, 100, &edit(&mut b, 100, off(BOX)));
+@@ -261,7 +259,7 @@ fn an_edit_is_settled_once_its_places_are_known_up_to_then() {
+ /// asked for, both as of the same frame: the box stays where it is. Red with an edit judged again on what was here before any answer.
+ #[test]
+ fn the_next_answer_undoes_nothing_that_the_one_before_put_right() {
+-    let keys = TestKeys::new(3, 3);
++    let keys = TestKeys::new(3, 2);
+     let mut b = EntryBuilder::new(&keys, 0);
+     let mut w = world(&keys);
+     let _ = happens(&mut w, 100, &edit(&mut b, 100, hangs(BOX, TABLE)));
+@@ -279,7 +277,7 @@ fn the_next_answer_undoes_nothing_that_the_one_before_put_right() {
+ /// the box ends where it is for everybody. Red with an edit judged again on what was here before any answer: the last one alone counts.
+ #[test]
+ fn two_answers_as_of_one_frame_both_count_in_either_order() {
+-    let keys = TestKeys::new(3, 3);
++    let keys = TestKeys::new(3, 2);
+     let mut b = EntryBuilder::new(&keys, 0);
+     let mut start = world(&keys);
+     let _ = happens(&mut start, 100, &edit(&mut b, 100, hangs(BOX, TABLE)));
+@@ -301,7 +299,7 @@ fn two_answers_as_of_one_frame_both_count_in_either_order() {
+ /// with what is newer than the edit overwritten.
+ #[test]
+ fn what_is_newer_than_the_edit_stays_when_that_is_judged_again() {
+-    let keys = TestKeys::new(3, 3);
++    let keys = TestKeys::new(3, 2);
+     let mut b = EntryBuilder::new(&keys, 0);
+     let mut w = world(&keys);
+     let _ = happens(&mut w, 100, &edit(&mut b, 100, off(BOX)));
+@@ -316,7 +314,7 @@ fn what_is_newer_than_the_edit_stays_when_that_is_judged_again() {
+ /// same, and moved. Red with an edit judged on the running world, in which the group is there already: it is refused as a whole.
+ #[test]
+ fn what_an_edit_made_is_made_again_when_it_is_judged_again() {
+-    let keys = TestKeys::new(3, 2);
++    let keys = TestKeys::new(3, 1);
+     let mut b = EntryBuilder::new(&keys, 0);
+     let mut w = world(&keys);
+     let row = |t: Transform| Row {
+@@ -349,7 +347,7 @@ fn what_an_edit_made_is_made_again_when_it_is_judged_again() {
+ /// right. Red with only those edits judged again that went by something old, or that wrote what came.
+ #[test]
+ fn what_was_made_of_something_put_right_is_put_right_too() {
+-    let keys = TestKeys::new(3, 2);
++    let keys = TestKeys::new(3, 1);
+     let mut b = EntryBuilder::new(&keys, 0);
+     let mut w = world(&keys);
+     let _ = happens(&mut w, 100, &edit(&mut b, 100, off(BOX)));
+@@ -370,7 +368,7 @@ fn what_was_made_of_something_put_right_is_put_right_too() {
+ #[test]
+ fn answers_in_any_order_come_to_what_really_happened() {
+     const CARTS: [u128; 3] = [CART, TABLE, 30];
+-    let keys = TestKeys::new(3, 4);
++    let keys = TestKeys::new(3, 3);
+     let mut seed = 7u64;
+     let mut roll = move |n: u64| {
+         // xorshift: the same numbers on every machine.
+diff --git a/crates/pe-world/tests/only_some.rs b/crates/pe-world/tests/only_some.rs
+index 03f675b872844de8bafb1116920bace1e2f0a1ec..1be9083e29298ff6243ef893357e2582c532906a 100644
+--- a/crates/pe-world/tests/only_some.rs
++++ b/crates/pe-world/tests/only_some.rs
+@@ -270,7 +270,6 @@ fn the_latest_value_goes_by_the_order_of_the_frame() {
+ /// has to learn that it acts there. Also if it would be refused as things are now. One that takes nothing goes to everybody, and so does
+ /// one whose author lacks a thing of it. Red with only the cells of what is there already; and with those of a refused edit left out.
+ #[test]
+-#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
+ fn an_edit_names_where_it_puts_things_too() {
+     let keys = TestKeys::new(11, 4);
+     let (w, _) = world(&keys);
+diff --git a/crates/pe-world/tests/parts.rs b/crates/pe-world/tests/parts.rs
+index efcaf703cf38fefbc260a0413ae4a6bed3535820..5ddb82af6c6d1e615ff01a30fb14858959432b19 100644
+--- a/crates/pe-world/tests/parts.rs
++++ b/crates/pe-world/tests/parts.rs
+@@ -712,7 +712,7 @@ fn what_comes_back_on_a_guess_is_one() {
+ 
+ /// A box with a lamp on it is a guess only for the place it flew to, which isn't here. Whoever pushes it there, or paints its lamp, gives it no other
+ /// reason to be one: it is as right as before, and certain once the place is here. Whoever takes hold of it, deletes it or hangs it on something does,
+-/// and so does an edit about two such things. Letting go doesn't, and neither does an edit by somebody far away: one counts from anywhere. Red if whatever is done to it makes it a guess for good: then nobody ever has it for certain.
++/// and so does an edit about two such things, or by somebody who may be too far away from where it really is. Letting go doesn't. Red if whatever is done to it makes it a guess for good: then nobody ever has it for certain.
+ #[test]
+ fn what_is_done_to_a_thing_that_flew_off_is_no_other_reason() {
+     let keys = TestKeys::new(1, 1);
+@@ -751,12 +751,12 @@ fn what_is_done_to_a_thing_that_flew_off_is_no_other_reason() {
+             assert!(is_under || p.open().away.contains(x) != not_only.contains(x), "{n}: {x:?}");
+         }
+     }
+-    for x in [5.0, 165.0] {
++    for (x, near) in [(5.0, true), (165.0, false)] {
+         let mut p = p.clone();
+         stand_at(&mut p, 1, &[(keys.key(0), at_pos(x, 5.0))], Frame(1));
+         let is = apply(&mut p, &acts[1].0);
+         assert!(matches!(is, Outcome::Applied { .. }), "{x}: {is:?}");
+-        assert!(p.open().away.contains(&on_it), "from {x} m");
++        assert_eq!(p.open().away.contains(&on_it), near, "from {x} m");
+     }
+     // One that was a guess for another reason stays that.
+     p.mark_open([flew, on_it], Frame(1));
+@@ -797,8 +797,6 @@ fn what_is_taken_off_an_old_cart_is_a_guess_where_it_lands() {
+         w.create(oid(id), parent.map(oid), keys.key(0), GENESIS).expect("made");
+         w.insert(oid(id), t).expect("placed");
+     }
+-    // All that hangs on what can move is one thing with it.
+-    w.insert(oid(600), RigidBody { kind: body_kind::DYNAMIC, ..RigidBody::default() }).expect("a body");
+     w.settle_apart_anew();
+     let mut p = part(&w, &[10, 20, 30, 40, 50, 60]);
+     let old = p.places().cell(oid(600)).expect("a cell");
+@@ -831,7 +829,6 @@ fn what_is_taken_off_an_old_cart_is_a_guess_where_it_lands() {
+ fn a_player_who_moves_stays_a_guess_for_the_missing_place_alone() {
+     let keys = TestKeys::new(1, 2);
+     let mut w = world(1, &[keys.key(0), keys.key(1)]);
+-    pe_world::test_util::give_bodies(&mut w);
+     let (body, hands) = (oid(700), [701, 702, 703].map(oid));
+     w.create(body, None, keys.key(0), GENESIS).expect("made");
+     w.insert(body, at(6.0, 6.0)).expect("placed");
+@@ -2545,7 +2542,6 @@ fn what_is_deleted_lets_go_of_what_hangs_on_it_elsewhere() {
+ /// A group without a place of its own goes by the house's. It stays when a guest deletes that, and stands where the house stood from
+ /// then on, so what hangs on it needn't be written anew, wherever that is. Red without a place given to it.
+ #[test]
+-#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
+ fn a_group_without_a_place_gets_one_when_it_is_let_go() {
+     let keys = TestKeys::new(1, 3);
+     let mut w = world(1, &[0, 1, 2].map(|k| keys.key(k)));
+@@ -2581,7 +2577,6 @@ fn a_group_without_a_place_gets_one_when_it_is_let_go() {
+ /// that is a guess, and so is the small cell it lies in now, if they have that one. Red with the rest of the house waited for, with
+ /// the house taken for as large as before, with no guess, and with only the cell it lay in opened.
+ #[test]
+-#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
+ fn a_house_that_lost_its_largest_part_is_a_guess_to_whoever_lacks_the_rest() {
+     let keys = TestKeys::new(1, 1);
+     let (mut w, mut a) = (world(1, &[keys.key(0)]), EntryBuilder::new(&keys, 0));
+@@ -2657,7 +2652,6 @@ fn a_house_that_lost_its_largest_part_is_a_guess_to_whoever_lacks_the_rest() {
+ /// lay in. The other wall goes: how large the house is is a guess still, and it may lie in a smaller cell now than it might
+ /// before. Red with the first guess told by the cell that is open, which is gone by then.
+ #[test]
+-#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
+ fn how_large_a_house_is_stays_a_guess() {
+     let keys = TestKeys::new(1, 1);
+     let (mut w, mut a) = (world(1, &[keys.key(0)]), EntryBuilder::new(&keys, 0));
+@@ -2749,7 +2743,6 @@ fn a_house_that_isn_t_in_its_cell_has_another_size() {
+ /// A plain group with another one in it, which has no place of its own, is deleted and comes back. The inner one, from a place that
+ /// stood still since before, is let go, and stands where it did. Red with a place given only to what is let go at once.
+ #[test]
+-#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
+ fn a_group_from_an_old_place_gets_one_too() {
+     let keys = TestKeys::new(1, 1);
+     let (mut w, mut a) = (world(1, &[keys.key(0)]), EntryBuilder::new(&keys, 0));
+diff --git a/crates/pe-world/tests/preset.rs b/crates/pe-world/tests/preset.rs
+index 64605d1475c44b649a17cb25d77e0a1651810f95..b2900b9141f8942953c4c7167691e20e69b58cc1 100644
+--- a/crates/pe-world/tests/preset.rs
++++ b/crates/pe-world/tests/preset.rs
+@@ -210,8 +210,8 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
+     // children, and got its own place and when it was made (3.3); and again when the objects went by cell (6.2a), a record said
+     // whether something below it comes by itself (3.5a), and the root gained the tables of regions; and again when a material's
+     // shader became a link of its own type (3.6a, 7.9c), which is in the registry's hashed descriptions; and again when the ids of
+-    // hands and bodies got a mark (`ObjectId::of_player`); and again when the engine registry gained `Separate` (3.5a).
+-    assert_eq!(r.to_string(), "37bbf44ed495017926af428eb2f8f8f5ee7827c761c4f02bb243dcd3837f6220");
++    // hands and bodies got a mark (`ObjectId::of_player`).
++    assert_eq!(r.to_string(), "943bcbe80720b5b78f516c307a8f71243322ca1c0eb75008f94878aceb0e90f2");
+     let w = m1_session(&session, BlobStore::default()).expect("a session");
+     assert_eq!((w.line(), w.m1_marker()), (session.line, Some(m1_line())));
+     assert_eq!(
+diff --git a/crates/pe-world/tests/saved_in_part.rs b/crates/pe-world/tests/saved_in_part.rs
+index 0d64e5140ab4dc5fe9db58adb61b11fd30a826f0..5675eb4924e2665305f1cb2a4c9d62262347d180 100644
+--- a/crates/pe-world/tests/saved_in_part.rs
++++ b/crates/pe-world/tests/saved_in_part.rs
+@@ -486,7 +486,6 @@ fn what_hung_on_a_deleted_thing_stands_where_it_was() {
+ /// box isn't loaded. The inner one gets the place where the outer one stood, so the box, which nobody saved again, stands where it was.
+ /// Red with the inner one left without a place.
+ #[test]
+-#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
+ fn a_group_without_a_place_keeps_what_is_below_it_where_it_was() {
+     let mut d = Domain::new();
+     with_a_house(&mut d);
+diff --git a/crates/pe-world/tests/tree.rs b/crates/pe-world/tests/tree.rs
+index d00b217325e7dc8dca91871331fd3ee25d944d96..2ff441480568f238520d7e0bd470eb1f3670c847 100644
+--- a/crates/pe-world/tests/tree.rs
++++ b/crates/pe-world/tests/tree.rs
+@@ -256,8 +256,7 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
+ /// own from the start, which moves the root of such a domain, and when the place of a real state said what the cell rested on before
+ /// (3.5b), which moves the root of a domain with one, and when the ids of hands and bodies got a mark
+ /// (`ObjectId::of_player`), which moves the root of a world with any, and when the row that says how far things are there said how large they
+-/// may be, too (3.5), which moves the root of a domain with a range, and when the registry gained `Separate` (3.5a), which moves
+-/// every root; the root, and the root
++/// may be, too (3.5), which moves the root of a domain with a range; the root, and the root
+ /// with nothing given (no leaves, no rows), are still the same bytes.
+ #[test]
+ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
+@@ -271,9 +270,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
+     // All of them at once, so a change that moves them shows every new value.
+     let mut moved = Vec::new();
+     for (name, w, pinned) in [
+-        ("ball pit", &pit, "88c4466d029f2a201fddcfbad1b5984aedb0502cf7a04a4c63076422e40f0057"),
+-        ("five kinds", &five, "514b702ababcf8eb972e04e19c3f48c6c203f27d8478bfa5ade8709521a1f4da"),
+-        ("plane", &plane, "bb45dd1cb70cb449d4cbba31c0bb5502945fb7f4c2e2bea1a59818223b681651"),
++        ("ball pit", &pit, "3803ef824901fe287a8d47d7c1f765798618d697c76b5fed65dba0b6bae6d3e1"),
++        ("five kinds", &five, "32cc2ea9f58137b505326bdc9aee9c9892f2a65f4fc82c23fbc6e756bdc092d5"),
++        ("plane", &plane, "012401e9d6a5e4bc1fad7ba011664dbcbb0890992d5653f8a66fe0ec731ea0eb"),
+     ] {
+         let root = w.root_hash(D).to_string();
+         if root != pinned {
