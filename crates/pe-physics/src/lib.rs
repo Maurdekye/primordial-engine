@@ -43,10 +43,13 @@ mod legs;
 mod looked;
 mod mask;
 mod mesh;
+mod piles;
 mod player;
 mod saved_rows;
 mod selftest;
 mod slots;
+mod still;
+mod waits;
 mod world;
 
 pub mod coupling;
@@ -73,9 +76,12 @@ pub use looked::{Look, Looked};
 pub use mask::{InPlace, WouldKind, WouldLink};
 pub use mesh::{HULL_MAGIC, Mesh, hull_blob_as_mesh_blob, hull_points_from_blob};
 pub use pe_core::ids::ObjectId;
+pub use piles::{PileRefusal, PileRows, PilesSince};
 pub use player::{Ground, MoverInput, PLAYER, PLAYER_CATEGORY, PlayerParams, PlayerState, Walk, walk, walk_axes};
 pub use saved_rows::BodyRow;
 pub use selftest::{SELF_TEST_DT, SELF_TEST_FRAMES, SelfTestDigest, self_test_digest};
+pub use still::SetAside;
+pub use waits::Wait;
 pub use world::{
     Carried, GrabSpring, Hit, HoldReach, JointDesc, JointKey, JointKind, PhysicsWorld, Pose, Push, Rider, WriteBack,
     check_hull, hull_vertices,
