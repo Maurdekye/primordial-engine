@@ -5,7 +5,7 @@ use super::*;
 use pe_seams::{Remove, RemoveReason, Return};
 
 /// Member `i` writes `payload` at the present; the stamp.
-fn protocol(s: &mut Sim, i: usize, payload: Bytes) -> Frame {
+pub(super) fn protocol(s: &mut Sim, i: usize, payload: Bytes) -> Frame {
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let e = s.builders[i].next_unsigned(Class::Protocol, present, payload);
     let e = s.nodes[i].submit(e).expect("an own entry refused");
@@ -48,7 +48,7 @@ fn closed_and_returned(s: &mut Sim) -> Frame {
 }
 
 /// Member 1's new game, let in by member 0's return at `at`: from an image above it, on a chain of its own.
-fn new_game(s: &mut Sim, at: Frame, held: &[usize]) {
+pub(super) fn new_game(s: &mut Sim, at: Frame, held: &[usize]) {
     let cut = s.cut_off;
     let founders: Vec<usize> = (0..s.nodes.len()).filter(|i| *i != 1).collect();
     restart_member_1(s, held, &founders);
