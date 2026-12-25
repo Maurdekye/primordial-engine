@@ -1,4 +1,4 @@
-//! In-game voice, device-free (AV1; S:\orgtree\...\voice-eng\voice-design.md, reviewed by @shader-reviewer).
+//! In-game voice, device-free.
 //!
 //! Voice is network presentation, never simulation input (user ruling). This crate holds what
 //! is testable without a device: the voice packet pe-net carries as opaque bytes ([`packet`]), the per-speaker

@@ -1,0 +1,66 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca358a0d619ccd9eaf743940883b6efb19676ce7",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--",
+    "--skip=sim::tests::one_who_is_away_longer_comes_back_to_two_who_were_apart_themselves"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca358a0d619ccd9eaf743940883b6efb19676ce7",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca358a0d619ccd9eaf743940883b6efb19676ce7",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3566be473d0fc97f08e369a8ecec08694587b596",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--",
+    "--skip=sim::tests::one_who_is_away_longer_comes_back_to_two_who_were_apart_themselves"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
