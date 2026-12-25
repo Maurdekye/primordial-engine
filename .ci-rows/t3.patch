@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 85cbe1b6d54ceffa14619a8879d2f7eaa6ca8850..582999829eebc208eaa72590bff599fc785d8c1d 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -619,7 +619,7 @@ impl Arrivals {
+                 && b.older.is_none()
+                 && part(a, &brings).zip(part(b, &brings)).is_some_and(|(a, b)| super::wakes::is_same(&a, &b));
+             if !same {
+-                return false;
++                continue;
+             }
+             left = rest;
+             if left.is_empty() {
