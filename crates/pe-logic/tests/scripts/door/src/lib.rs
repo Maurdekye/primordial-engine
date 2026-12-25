@@ -100,4 +100,18 @@ pe_sdk::system! {
     }
 }
 
-pe_sdk::script!(components: [Door, Lock, Seen, Knock, Transform], systems: [open, angle, grow, knock, watch, clock, nth]);
+pe_sdk::method! {
+    /// Shuts the lock of `other`, a door too, from this one: 100, or why it can't.
+    fn lock_up(other: ObjectId) -> u32, read: [], write: [], sets: [Lock { mut state }] |ctx, _me| {
+        match ctx.set::<Lock>(other, |l| l.state = SHUT) {
+            Ok(()) => 100,
+            Err(SetError::NotYours) => 4,
+            Err(_) => 5,
+        }
+    }
+}
+
+pe_sdk::script!(
+    components: [Door, Lock, Seen, Knock, Transform],
+    systems: [open, angle, grow, knock, watch, clock, nth, lock_up]
+);
