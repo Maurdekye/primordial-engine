@@ -1425,6 +1425,42 @@ fn a_renderer_draws_its_mesh_and_a_material_s_own_values_show_on_all_that_use_it
     assert!(Scene::simulated(&v).items.iter().all(|i| i.appearance.base_color == color), "a capture is everyone's");
 }
 
+/// A player's own inputs for a shader show on everything that uses the material, over the shared ones, and in no capture.
+/// Those for a version that the material no longer has don't.
+#[test]
+fn a_player_s_own_inputs_for_a_shader_are_drawn() {
+    use pe_render::own_looks::{OwnInput, OwnLook, OwnLooks};
+    use pe_render::scene::Scene;
+    use pe_seams::{Custom, Hash};
+    let shader = Hash([5; 32]);
+    let custom = Custom { shader, words: [1, 2, 3, 4].into(), images: [].into(), has_values: false };
+    let material = Arc::new(Material { custom: Some(custom), ..(*own_look(9).material).clone() });
+    let drawn = || Some(Drawn { material: material.clone(), ..own_look(9) });
+    let alone = |id| ball(id, at(id as f64, 1.0, -1.0), [0.0; 3]);
+    let objects = vec![
+        ViewObject { drawn: drawn(), ..alone(1) },
+        ViewObject { drawn: drawn(), ..alone(2) },
+        ViewObject { shape: None, radius: 0.0, ..alone(3) },
+    ];
+    let v = view(1, frame_time(1, 60), objects);
+    let words = |s: Scene| -> Vec<Option<Vec<u32>>> {
+        let custom = |i: &pe_render::scene::DrawItem| Some(i.material.as_ref()?.custom.as_ref()?.words.to_vec());
+        s.flat().items.iter().map(custom).collect()
+    };
+    let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
+    p.set_own_looks(|| {
+        let input = |k, first, words: &[u32]| OwnInput { shader: Hash([k; 32]), first, words: words.into() };
+        // The third would run over the end, and the last is another version's.
+        let inputs = vec![input(5, 1, &[7, 8]), input(5, 2, &[9]), input(5, 3, &[9, 9]), input(6, 0, &[9])];
+        Arc::new(OwnLooks::from([(ObjectId::from_u128(9), OwnLook { inputs, ..OwnLook::default() })]))
+    });
+    let local = LocalPresentation { display_time: frame_time(1, 60), hands: [None, None] };
+    let mine = Some(vec![1, 7, 9, 4]);
+    assert_eq!(words(p.frame(&v, &local, &[]).scene), [mine.clone(), mine, None]);
+    let shared = Some(vec![1, 2, 3, 4]);
+    assert_eq!(words(Scene::simulated(&v)), [shared.clone(), shared, None], "a capture is everyone's");
+}
+
 /// What a local script places is drawn there, what is under it with it, its light too, and nothing else learns of it:
 /// the display layer's frame, which pointing reads, and a capture keep every object where it is (render.md 7.1, DR3,
 /// DR11). A held object takes only its own offset, a blocked one none (DR4); a cycle draws at the default.
@@ -1798,9 +1834,11 @@ fn what_rests_is_drawn_as_if_it_were_gone_over() {
             held.flags = ViewFlags::CORRECTED;
         }
         all.push(held);
-        // Comes at 50, goes at 70, and is there again from 75 on, elsewhere.
+        // Comes at 50 and lies still, rolls from 53 on, goes at 70, and is there again from 75 on, elsewhere.
         if (50..70).contains(&f) || f >= 75 {
-            all.push(ball(3, at(if f < 75 { -1.0 } else { 2.5 }, 0.0, -3.5), [0.0; 3]));
+            let rolls = (53..70).contains(&f);
+            let x = if f < 75 { -1.0 + f.saturating_sub(52) as f64 * 0.01 } else { 2.5 };
+            all.push(ball(3, at(x, 0.0, -3.5), [if rolls { 0.6 } else { 0.0 }, 0.0, 0.0]));
         }
         // Rolls on for good.
         all.push(ball(4, at(f as f64 * 0.01, 0.0, -5.0), [0.6, 0.0, 0.0]));
@@ -1928,6 +1966,40 @@ fn what_rests_is_drawn_as_if_it_were_gone_over() {
         assert_eq!(seen(resting.counters()), seen(whole.counters()), "{rule:?}");
         assert!(resting.counters().corrections > 0 && resting.counters().hold_ends > 0, "{:?}", resting.counters());
         assert!(fewest <= 4, "at rest all but the hand, the rolling ball and what just changed: {fewest}");
+    }
+}
+
+/// What comes into view and lies still is at rest at once, however much of it comes in one view after another; what comes
+/// moving isn't, nor what was there a moment ago.
+#[test]
+fn what_comes_and_lies_still_is_at_rest_at_once() {
+    let vols = volumes();
+    for rule in
+        [DrawnTime::shown(Duration::ZERO, 60), DrawnTime::InterpolateLate { d_render: Duration::from_millis(50) }]
+    {
+        let mut layer = DisplayLayer::new(DisplaySettings { drawn_time: rule, ..Default::default() });
+        let mut objects = vec![ball(1, at(0.0, 0.0, -5.0), [0.0; 3])];
+        let mut unrested = vec![];
+        for f in 0..30u64 {
+            match f {
+                10..=14 => {
+                    objects.extend((0..100).map(|n| ball(u128::from(f * 100 + n), at(n as f64, 0.0, -9.0), [0.0; 3])))
+                }
+                16 => objects.push(ball(5_000, at(0.0, 3.0, -5.0), [0.0, -1.0, 0.0])),
+                18 => objects.retain(|o| o.id != ObjectId::from_u128(1)),
+                20 => objects.push(ball(1, at(1.0, 0.0, -5.0), [0.0; 3])),
+                _ => {}
+            }
+            objects.sort_by_key(|o| o.id);
+            let t = frame_time(f, 60);
+            let v = view(f, t, objects.clone());
+            let local = LocalPresentation { display_time: t, hands: [None, None] };
+            let d = layer.frame(FrameInput { view: &v, display_time: t, volumes: &vols, local: &local });
+            unrested.push(d.objects.iter().map(|o| o.id.to_u128()).collect::<Vec<_>>());
+        }
+        assert!(unrested[10..16].iter().all(|ids| ids.is_empty()), "{rule:?}: {:?}", &unrested[10..16]);
+        assert_eq!(unrested[17], [5_000], "{rule:?}: it falls");
+        assert_eq!(unrested[20], [1, 5_000], "{rule:?}: it lay elsewhere a moment ago");
     }
 }
 

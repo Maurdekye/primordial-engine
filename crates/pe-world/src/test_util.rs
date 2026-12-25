@@ -29,6 +29,14 @@ impl World {
         self.store.destroy(id).expect("there is one");
     }
 
+    /// `id` and everything below it are gone, each with its tombstone.
+    pub fn delete_for_test(&mut self, id: ObjectId, frame: Frame) {
+        let doomed = self.store.subtree(id);
+        let stones = self.stones_of(&doomed, EntryRef(Hash([12; 32])), frame);
+        self.store.destroy(id).expect("there is one");
+        self.bury(stones, true);
+    }
+
     /// `member` may not grab `id`, which there may not be, until `until`.
     pub fn cooldown_for_test(&mut self, member: MemberKey, id: ObjectId, until: Frame) {
         Arc::make_mut(&mut self.inputs).cooldowns.insert((member, id), until);
@@ -72,13 +80,30 @@ pub enum Kind {
     CyclePin,
     /// The guests' counts (7.8a): how many things one has made.
     Guests,
+    /// Whose things went (7.8b): the step.
+    Cleared,
+    /// Who is in range of what (3.5b): since when.
+    Presence,
+    /// What began without its real state (3.5b): from which frame.
+    Started,
+    /// What happened to each object (agreement.md 3b): one's running hash.
+    Happened,
+    /// The newest arrival of each member (8.2a): its frame.
+    Arrived,
+    /// Since when a group has stood still (3.5a): the step.
+    Stops,
+    /// What admins said of joining histories (3.5d): when.
+    Agreed,
+    /// What was called back from wherever it was (7.8c): the step.
+    Called,
+    Freed,
     /// A row's edit version alone (7.3), its bytes unchanged: hashed in the object's leaf, read by preconditions and
     /// merges, and the damage a repair comparing only row bytes would miss (@chunks-reviewer).
     RowVersion,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 18] = [
+    pub const ALL: [Kind; 27] = [
         Kind::Field,
         Kind::Governance,
         Kind::Roles,
@@ -96,6 +121,15 @@ impl Kind {
         Kind::Feed,
         Kind::CyclePin,
         Kind::Guests,
+        Kind::Cleared,
+        Kind::Presence,
+        Kind::Started,
+        Kind::Happened,
+        Kind::Arrived,
+        Kind::Stops,
+        Kind::Agreed,
+        Kind::Called,
+        Kind::Freed,
         Kind::RowVersion,
     ];
 }
@@ -125,10 +159,10 @@ pub fn five_kinds() -> World {
     // (@diverge-eng).
     w.insert(hand, Hand { owner: a, ..Hand::default() }).expect("live object");
     // The lamp counts as a guest's.
-    let before = w.store().clone();
+    let before = w.clone();
     w.mark_made(&[lamp]);
     w.settle_guests(&before, [lamp]);
-    let stone = crate::apply::tombstone_of(&w.store, gone, EntryRef(Hash([11; 32])), Frame(3), Frame(3603), None, 2);
+    let stone = crate::apply::tombstone_of(&w.store, gone, EntryRef(Hash([11; 32])), Frame(3), Frame(3603));
     w.store.destroy(gone).expect("live object");
     Arc::make_mut(&mut w.tombstones).insert(gone, stone);
     let inputs = Arc::make_mut(&mut w.inputs);
@@ -212,7 +246,28 @@ pub fn five_kinds() -> World {
     );
     let pin = crate::cycle_pins::PinKey { script: ASSET, component: id, system: "blink".into(), field: None };
     Arc::make_mut(&mut w.cycle_pins).insert(pin, crate::cycle_pins::PinRow::Cut);
+    Arc::make_mut(&mut w.cleared).insert(MemberKey([9; 32]), 3);
+    crate::components::register_sim_range(&mut w.store);
+    w.insert(lamp, crate::components::SimRange { cells: 2 }).expect("live object");
+    w.present = crate::presence::Present::sample(a, b);
+    w.happened.insert(lamp, crate::happened::Trace(pe_seams::Short([7; 16])));
+    let came = crate::arrive::Arrived { at: Frame(3), body: lamp, at_spot: true };
+    Arc::make_mut(&mut w.arrivals).insert(b, came);
+    w.stops.insert(lamp, crate::still::Since(7));
+    let entry = pe_core::EntryRef(pe_core::Hash([5; 32]));
+    let said = crate::agreed::Said { answer: crate::agreed::Answer::Join, by: a, at: Frame(3), entry };
+    let whose = crate::agreed::Whose::Return { who: b, began: Frame(2) };
+    Arc::make_mut(&mut w.agreed).insert(whose, crate::agreed::Agreed { join: Some(said), keep: None });
+    Arc::make_mut(&mut w.called).insert(ObjectId::from_u128(77), 3);
+    Arc::make_mut(&mut w.freed).insert(ObjectId::from_u128(78), (4, crate::freed::Whose::Of(b)));
     w
+}
+
+/// Makes `w` a domain of which everybody has only what is near them, without a frame's end for it.
+pub fn give_range(w: &mut World) {
+    let members: Vec<MemberKey> = w.members.keys().copied().filter(|m| *m != MemberKey::LOGIC).collect();
+    let frame = w.store.frame();
+    w.present.at.set_reach(pe_seams::presence::Reach::NEAR, members, frame);
 }
 
 /// Moves the first object that has a transform, and keeps the hash it had: a row that changed with nobody noting it. The
@@ -365,6 +420,41 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             Arc::make_mut(&mut w.guests).members.values_mut().next()?.parts += 1;
             Some(LeafKey::Table(table::GUESTS))
         }
+        Kind::Cleared => {
+            *Arc::make_mut(&mut w.cleared).values_mut().next()? += 1;
+            Some(LeafKey::Table(table::CLEARED))
+        }
+        Kind::Arrived => {
+            Arc::make_mut(&mut w.arrivals).values_mut().next()?.at.0 += 1;
+            Some(LeafKey::Table(table::ARRIVED))
+        }
+        Kind::Agreed => {
+            Arc::make_mut(&mut w.agreed).values_mut().next()?.join.as_mut()?.at.0 += 1;
+            Some(LeafKey::Table(table::AGREED))
+        }
+        Kind::Called => {
+            *Arc::make_mut(&mut w.called).values_mut().next()? += 1;
+            Some(LeafKey::Table(table::CALLED))
+        }
+        Kind::Freed => {
+            Arc::make_mut(&mut w.freed).values_mut().next()?.0 += 1;
+            Some(LeafKey::Table(table::FREED))
+        }
+        Kind::Presence => w.present.spoil().then_some(LeafKey::Table(table::PRESENCE)),
+        Kind::Happened => {
+            let (&id, t) = w.happened.iter().next()?;
+            let mut t = *t;
+            t.0.0[3] ^= 1;
+            w.happened.insert(id, t);
+            Some(rows_leaf(w, table::HAPPENED, id))
+        }
+        Kind::Stops => {
+            let (&id, s) = w.stops.iter().next()?;
+            let s = crate::still::Since(s.0 + 1);
+            w.stops.insert(id, s);
+            Some(rows_leaf(w, table::STOPS, id))
+        }
+        Kind::Started => w.present.spoil_started().then_some(LeafKey::Table(table::STARTED)),
         Kind::RowVersion => {
             let c = ComponentId::TRANSFORM;
             let id = w.store.objects().find(|&id| w.store.row_version(c, id).is_some())?;
@@ -446,6 +536,22 @@ pub fn register_links(w: &mut World) {
     w.store.register(link_desc()).expect("registered");
 }
 
+/// Registers what a player's body has, as a preset with players does.
+pub fn register_player(w: &mut World) {
+    crate::components::register_player(&mut w.store);
+}
+
+/// Gives `x` a link to `to` in the data of a script's version that isn't the current one: its component is registered, and no
+/// script here lists it.
+pub fn outdated_link(w: &mut World, x: ObjectId, to: ObjectId) {
+    let id = pe_sim::ComponentId(crate::script::SCRIPT_ID_FLOOR + 7);
+    let d = pe_sim::ComponentDesc::new(id, "Links", link_desc().fields().to_vec()).expect("a description");
+    let mut row = vec![0; d.size()];
+    row[..16].copy_from_slice(bytemuck::bytes_of(&to));
+    w.store.register(d).expect("registered");
+    w.store.insert_raw(id, x, &row).expect("its row");
+}
+
 /// Marks `asset`'s current version local (logic.md 7.5), as if it had been committed so.
 pub fn make_local(w: &mut World, asset: crate::script::AssetId) {
     Arc::make_mut(&mut w.modules).get_mut(&asset).expect("a script").local = true;
@@ -484,6 +590,18 @@ pub fn big_home(loose: u32, folders: u32, each: u32) -> crate::content::Content 
     b.finish()
 }
 
+/// A saved home of one object that only groups `each` spheres: no folder and no body, so each of them is a thing of its own, which goes
+/// along when the group is moved.
+pub fn group(each: u32) -> crate::content::Content {
+    let mut b = crate::content::Builder::default();
+    let id = b.top(&[place(0.0, 0.0, 5.0)], "Lamps");
+    for k in 0..each {
+        let ball = shape(crate::components::shape_kind::SPHERE, [0.1, 0.0, 0.0]);
+        b.child(id, &[place(0.0, f64::from(k) * 0.1, 0.0), ball], "Lamp");
+    }
+    b.finish()
+}
+
 fn row<T: pe_sim::Component>(v: T) -> crate::edit::Row {
     crate::edit::Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(&v).to_vec() }
 }
@@ -498,4 +616,25 @@ fn shape(kind: u32, size: [f32; 3]) -> crate::edit::Row {
 
 fn folder() -> crate::edit::Row {
     row(crate::components::Folder::default())
+}
+
+/// Makes `w` a domain of cells, `n` on every side of the one a player is in, with each of `stand` where they signed to be.
+pub fn stand_at(w: &mut World, n: u8, stand: &[(pe_core::MemberKey, pe_core::Pos)], frame: pe_seams::Frame) {
+    use pe_seams::presence::{Centres, ORDINARY, Reach};
+    w.present.at.set_reach(Reach::Cells(n), [], frame);
+    for (who, at) in stand {
+        let centres = Centres::of(*at, ORDINARY).expect("a place");
+        w.present.at.sign(*who, centres, false, frame, 60).expect("it counts");
+    }
+}
+
+/// Makes `w` a world that all `members` have whole.
+pub fn everywhere(w: &mut World, members: &[pe_core::MemberKey]) {
+    let from = w.frame();
+    w.present.at.set_reach(pe_seams::presence::Reach::Everything, members.iter().copied(), from);
+}
+
+/// `who` signs at `frame` how cells began without their real state, or that they have one after all.
+pub fn start_cells(w: &mut World, who: pe_core::MemberKey, frame: pe_seams::Frame, s: crate::presence::Started) {
+    w.started_input(frame, who, s).expect("a member says so");
 }
