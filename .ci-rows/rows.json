@@ -1,0 +1,27 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a145844caf995cea2babcfe5d4ad49e9a11e9c4c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins_and_never_settles_anything_holds_nobody_up_for_long",
+    "whoever_joins_while_a_return_waits_settles_with_the_others",
+    "whoever_loses_everybody_right_after_joining_is_put_together_with_them"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
