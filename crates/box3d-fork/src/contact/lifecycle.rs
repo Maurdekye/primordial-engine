@@ -67,6 +67,17 @@ fn shape_radius(world: &World, shape_index: i32) -> f32 {
     }
 }
 
+/// Primordial Engine fork: whether [`create_contact`] makes a contact of the two with `shape_id_a` first. A compound shape's
+/// children aren't looked at: no.
+pub(crate) fn makes_contact(world: &World, shape_id_a: i32, shape_id_b: i32) -> bool {
+    let (type_a, type_b) =
+        (world.shapes[shape_id_a as usize].shape_type(), world.shapes[shape_id_b as usize].shape_type());
+    let key = |s| crate::contact::collide::canonical_shape_key(world, s);
+    contact_register(type_a, type_b) == Some(true)
+        && type_a != ShapeType::Compound
+        && !(world.canonical_contact_order && type_a == type_b && key(shape_id_a) > key(shape_id_b))
+}
+
 /// Create a contact between two shapes. (b3CreateContact)
 pub fn create_contact(world: &mut World, shape_id_a: i32, shape_id_b: i32, child_index: i32) {
     let type_a = world.shapes[shape_id_a as usize].shape_type();

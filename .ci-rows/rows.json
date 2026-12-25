@@ -1,0 +1,231 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b0233ba746447ff9b732cbf2220f6974026c24d4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "put_back::tests::it_goes_on_while_nothing_settles",
+    "sim::tests::a_place_is_put_back_while_somebody_is_gone_and_they_have_it_too"
+   ],
+   "fails": [
+    "put_back::tests::it_goes_on_while_nothing_settles",
+    "sim::tests::a_place_is_put_back_while_somebody_is_gone_and_they_have_it_too"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e46022cd5401d82ba7c1ff01a813833ebb6434bc",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "put_back::tests::what_is_refused_after_all_comes_once_more",
+    "put_back::tests::what_is_refused_twice_after_all_is_named"
+   ],
+   "fails": [
+    "put_back::tests::what_is_refused_after_all_comes_once_more",
+    "put_back::tests::what_is_refused_twice_after_all_is_named"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6ed08d5653db667e4e39ebc56a61af6a2e3f5d8e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "put_back::tests::what_others_changed_before_it_settled_stays"
+   ],
+   "fails": [
+    "put_back::tests::what_others_changed_before_it_settled_stays"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cb3c9c43716b179ce825811ccd7dbe823e3ec7af",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "put_back::tests::a_later_press_counts_for_what_the_first_one_left_open"
+   ],
+   "fails": [
+    "put_back::tests::a_later_press_counts_for_what_the_first_one_left_open"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1af259a5cfe13a8255023b2a18d1c88c916fa1d7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "put_back::tests::what_is_refused_twice_after_all_is_named"
+   ],
+   "fails": [
+    "put_back::tests::what_is_refused_twice_after_all_is_named"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3c1c8776312172ba1c95cc9466d519b549b9e306",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "put_back::tests::it_goes_on_while_nothing_settles"
+   ],
+   "fails": [
+    "put_back::tests::it_goes_on_while_nothing_settles"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4202e8caf5dfff36ca9dbffb8fac129fc65e33b2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "put_back::tests::all_of_it_is_looked_at_though_somebody_has_crashed",
+    "sim::tests::a_place_is_put_back_after_somebody_has_crashed"
+   ],
+   "fails": [
+    "put_back::tests::all_of_it_is_looked_at_though_somebody_has_crashed",
+    "sim::tests::a_place_is_put_back_after_somebody_has_crashed"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "01a47c2b14588e5e16ae0a1993d3bdcf21d6c5f0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "put_back::tests::all_of_it_is_looked_at_though_somebody_has_crashed"
+   ],
+   "fails": [
+    "put_back::tests::all_of_it_is_looked_at_though_somebody_has_crashed"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1594ac74817ddc7af277091484e41217f975e803",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "put_back::tests::what_the_others_world_lacks_is_named_after_going_over"
+   ],
+   "fails": [
+    "put_back::tests::what_the_others_world_lacks_is_named_after_going_over"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "704fb6b67b2af0e6bcf16f172ff5430412bd1d93",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--test",
+    "putting_back",
+    "--",
+    "--exact",
+    "what_lies_in_two_portions_makes_them_one"
+   ],
+   "fails": [
+    "what_lies_in_two_portions_makes_them_one"
+   ],
+   "patch": "t10.patch"
+  }
+ ]
+}
