@@ -1,0 +1,641 @@
+//! (Regions, step 3c; replica.md 6.5) What a replica does for a player who walks: it says which cells are missing or may be old,
+//! gives others theirs, and takes in what they give, checked ([`Walks`]). Which cells are wanted and whom to ask is the
+//! driver's.
+//!
+//! - **Cells are given as of a frame this machine stated** ([`Replica::part_at`]), with the hash that statement has for them.
+//!   Every action from before it is here, so two who are right have the same.
+//! - **What comes is hashed anew by whoever gets it,** its bodies' rows from its physics. So a giver can't send one thing and say
+//!   another, nor leave anything out of a cell: each one asked for has to be there.
+//! - **A place with nothing in it, or that is as it was, costs no step:** it is written into the maps of the states that are kept.
+//!   Only while something here is a guess are the frames stepped again, for that guess may have been this place's.
+
+use pe_core::coords::{CellKey, MIN_LEVEL};
+use pe_seams::presence::walking::{
+    Came, CellAsk, ForTheDisk, Gave, LinkCounts, NotTaken, Says, Sees, Walks, Wanted, Zone,
+};
+use pe_seams::told::state_hash;
+use pe_world::World;
+use pe_world::here::{CellState, Here, Known, covers};
+use pe_world::walk::CellsNow;
+
+use super::by_group::groups_of;
+use super::cells::{Arrival, ArriveError};
+use super::*;
+use crate::peworld::PeWorld;
+
+/// `known`, right as of `at`.
+pub(super) fn as_of(known: Known, at: Frame) -> Known {
+    let state = match known.state {
+        CellState::Started { .. } => CellState::Started { since: at },
+        _ => CellState::Whole { since: at },
+    };
+    Known { state, ..known }
+}
+
+/// `a`'s world with its bodies' rows and hashes as its physics has them, as a statement hashes them. `None` where they can't be had.
+pub(super) fn hashed(a: &Arrival) -> Option<World> {
+    let mut w = PeWorld::new(a.world.clone(), DomainId(0));
+    let hands = w.hands();
+    let (rows, part) = saved_rows(&Keyframe::Grouped(a.image.clone()), &hands)?;
+    w.write_physics(&rows, &part);
+    Some(w.world().clone())
+}
+
+/// Whether `a` is what its giver says and what was asked for.
+pub(super) fn check(a: &Arrival, c: &Came<'_>) -> Result<(), &'static str> {
+    if a.at != c.at {
+        return Err("of another frame");
+    }
+    let cells: BTreeMap<CellKey, Known> = a.cells.iter().copied().collect();
+    if cells.len() != a.cells.len() {
+        return Err("a cell twice");
+    }
+    let w = hashed(a).ok_or("physics that can't be read")?;
+    let (now, mut seen) = (w.cells_now(), BTreeSet::new());
+    for (ask, says) in c.cells {
+        let (Says::Here(hash) | Says::Guess(hash)) = says else { continue };
+        if !now.answers(ask, c.zone, &cells, &mut seen) {
+            return Err("a cell is left out");
+        }
+        if now.hash_asked(ask, c.zone) != *hash {
+            return Err("another hash");
+        }
+    }
+    if seen.len() != cells.len() {
+        return Err("a cell nobody asked for");
+    }
+    // What lies in none of them came along, and has a hash of its own.
+    let named = all_in(&w, a.cells.iter().copied());
+    let of = |ids: &mut dyn Iterator<Item = ObjectId>| {
+        super::cells::things_of(a.at, Some(&a.world), &Keyframe::Grouped(a.image.clone()), ids)
+    };
+    let with = of(&mut named.into_iter()).ok_or("a group that isn't whole")?;
+    let beside: Vec<ObjectId> = a.ids.iter().copied().filter(|x| !with.ids.contains(x)).collect();
+    let rest = match beside.is_empty() {
+        true => Hash::ZERO,
+        false => {
+            let all = of(&mut beside.into_iter()).ok_or("a group that isn't whole")?;
+            state_hash(&all.to_bytes().ok_or("physics that can't be read")?)
+        }
+    };
+    if rest == c.rest { Ok(()) } else { Err("something else came along") }
+}
+
+/// What a cell's hash covers: the things in `cells`, and the marks of what went from there and since when time stands.
+fn all_in(w: &World, cells: impl IntoIterator<Item = (CellKey, Known)>) -> BTreeSet<ObjectId> {
+    let of: Vec<_> = cells.into_iter().map(|(c, k)| (c, k.within)).collect();
+    w.things_in(&of).into_iter().chain(w.gone_in(&of)).collect()
+}
+
+/// Gives the maps of kept states, one after the other, the same change: states that share one share the new one too.
+struct Writes<'a> {
+    cells: &'a [(CellKey, Known)],
+    last: Option<(Here, Here)>,
+}
+
+impl Writes<'_> {
+    fn write(&mut self, w: &mut World) {
+        if w.here().is_all() {
+            return;
+        }
+        let here = match &self.last {
+            Some((was, is)) if was.is_same(w.here()) => is.clone(),
+            _ => {
+                let mut here = w.here().clone();
+                self.cells.iter().for_each(|&(c, known)| here.set(c, known));
+                self.last = Some((w.here().clone(), here.clone()));
+                here
+            }
+        };
+        w.set_here(here);
+    }
+}
+
+/// Whether `cell`, with `within` also all in it that `zone` holds, is among what came. An answer names each cell by itself, and one of them stands
+/// for all in it only where that is nothing.
+fn has_come(came: &BTreeMap<CellKey, bool>, cell: &CellKey, within: bool, zone: &Zone) -> bool {
+    let Some(&all) = came.get(cell) else { return false };
+    let smaller = |n: i128| CellKey {
+        level: cell.level - 1,
+        c: [2 * cell.c[0] + (n & 1), 2 * cell.c[1] + (n >> 1 & 1), 2 * cell.c[2] + (n >> 2)],
+    };
+    let wanted = || (0..8).map(smaller).filter(|c| zone.holds(c));
+    all || !within || cell.level == MIN_LEVEL || wanted().all(|c| has_come(came, &c, true, zone))
+}
+
+/// How many stated frames' states are kept for others: a few seconds' worth, so that a question on a slow line still finds the
+/// one it names.
+pub(super) const GIVEN: usize = 12;
+
+/// Fewer bytes than any thing with a body takes in an answer.
+const LEAST_BYTES: usize = 200;
+
+/// How much some things add to an answer ([`ReplicaImpl::size_of`]).
+enum Size {
+    /// Without the largest group of them it is still more than may come.
+    TooMuch,
+    /// They come with all that touches them. `rest`: about how many of the bytes aren't the largest group's.
+    Is { ids: BTreeSet<ObjectId>, bytes: usize, rest: usize },
+}
+
+impl<W: WorldModel> ReplicaImpl<W> {
+    /// From when on states are kept for what is on its way here ([`Walks::keep_since`]).
+    pub(super) fn on_its_way_since(&self) -> Option<Frame> {
+        let oldest = self.frame.0.saturating_sub(GIVEN as u64 * self.sig_interval());
+        self.cells.on_its_way.iter().copied().filter(|f| f.0 >= oldest).min()
+    }
+
+    /// The cells that came in and aren't in the running world yet, since the frames from theirs on are still to be stepped again: also where an older
+    /// copy is.
+    fn not_in_yet(&self) -> BTreeMap<CellKey, bool> {
+        if self.vector.came() == self.cells.arrivals.came_before(self.frame) {
+            return BTreeMap::new();
+        }
+        let here = self.world.part_world().map(World::here);
+        self.cells.arrivals.cells_but(|c, came| {
+            let known = here.and_then(|h| h.known(c));
+            known.is_some_and(|k| match k.state {
+                CellState::Whole { since } | CellState::Started { since } => since >= came,
+                CellState::Coming => false,
+            })
+        })
+    }
+
+    /// How much `ids` add to an answer as of `at`, whole groups as they go. With `most`, whether all but the largest group is more than that. It costs
+    /// what they are, or little if that is far too much. `None` for what can't be given.
+    fn size_of(&self, at: Frame, ids: BTreeSet<ObjectId>, most: Option<usize>) -> Option<Size> {
+        let (world, image) = self.state_of(at)?;
+        let groups = groups_of(image)?;
+        // A part counts with its body, and everything that lies in no group by itself.
+        let largest = |ids: &BTreeSet<ObjectId>| {
+            let mut by: BTreeMap<*const _, usize> = BTreeMap::new();
+            let of = ids.iter().filter_map(|x| groups.group_of(super::notes::body_of(world, *x)?));
+            of.for_each(|g| *by.entry(Arc::as_ptr(g)).or_default() += 1);
+            by.into_values().max().unwrap_or(0)
+        };
+        let too_much = |rest: usize| most.is_some_and(|most| rest > most);
+        if too_much((ids.len() - largest(&ids)).saturating_mul(LEAST_BYTES)) {
+            return Some(Size::TooMuch);
+        }
+        let all = self.things_then(at, ids)?;
+        let bytes = all.to_bytes()?.len();
+        let rest = bytes * (all.ids.len() - largest(&all.ids)) / all.ids.len().max(1);
+        Some(if too_much(rest) { Size::TooMuch } else { Size::Is { ids: all.ids, bytes, rest } })
+    }
+
+    /// [`Walks::give`], or, for whoever only stores it, [`Walks::give_to_store`].
+    fn give_for(&self, w: &Wanted<'_>, sure: &dyn Fn(&CellKey, Frame) -> bool, to_store: bool) -> Gave {
+        if super::starting::is_common(w) {
+            return self.give_common(w);
+        }
+        let none = |word| Gave { at: w.at, ..Gave::none(w.cells.len(), word) };
+        let newest = self.given_frames().next();
+        if !self.given_frames().any(|f| f == w.at) {
+            return none(if newest.is_none_or(|f| f < w.at) { Says::NotYet } else { Says::NotKept });
+        }
+        let (Some(state), Some((world, _))) = (self.sig_heads.get(&w.at), self.state_of(w.at)) else {
+            return none(Says::NotKept);
+        };
+        let Some(part) = &state.part else { return none(Says::NotKept) };
+        let (mut cells, mut says) = (BTreeMap::new(), Vec::with_capacity(w.cells.len()));
+        let guessed = if to_store { world.guessed_cells() } else { BTreeSet::new() };
+        let now = world.cells_now();
+        // What is in the answer already, how much more goes into it, and whether a group is in it that is more than that by itself.
+        let limited = !w.only_hashes && w.most > 0;
+        let (mut sent, mut room, mut large) = (BTreeSet::new(), w.most, false);
+        for ask in w.cells {
+            let asked = if to_store { now.asked_to_store(ask, w.zone, sure) } else { now.asked(ask, w.zone, sure) };
+            let Some(all) = asked else {
+                // It is waking here ([`super::wakes`]).
+                let wakes = world.here().known(&ask.cell).is_some_and(|k| !k.state.is_here());
+                says.push(if wakes { Says::NotYet } else { Says::NotWhole });
+                continue;
+            };
+            let hash = part.asked(ask, w.zone);
+            if ask.have == Some(hash) {
+                says.push(Says::Same);
+                continue;
+            }
+            // What touches goes together, wherever it lies: a pile over several cells is in the answer once, and counts once.
+            let new: BTreeSet<ObjectId> = match limited {
+                true => all_in(world, all.iter().copied()).difference(&sent).copied().collect(),
+                false => BTreeSet::new(),
+            };
+            if !new.is_empty() {
+                if room == 0 {
+                    says.push(Says::NoRoom);
+                    continue;
+                }
+                // One cell alone can't be asked for in parts: it comes, however much it is.
+                let most = ask.within.then_some(if ask.have.is_some() { w.most / 8 } else { w.most });
+                let Some(size) = self.size_of(w.at, new, most) else {
+                    says.push(Says::NotWhole);
+                    continue;
+                };
+                let Size::Is { ids, bytes, rest } = size else {
+                    says.push(Says::TooMuch);
+                    continue;
+                };
+                // A group that is too much by itself comes all the same, one in each answer, and then all of the cells it lies in find room beside it.
+                let is_large = bytes - rest > w.most;
+                let counts = if is_large { rest } else { bytes };
+                if !sent.is_empty() && (counts > room || is_large && large) {
+                    room = 0;
+                    says.push(Says::NoRoom);
+                    continue;
+                }
+                large |= is_large;
+                room = room.saturating_sub(counts);
+                sent.extend(ids);
+            }
+            cells.extend(all.into_iter().map(|(c, k)| (c, as_of(k, w.at))));
+            says.push(if guessed.contains(&ask.cell) { Says::Guess(hash) } else { Says::Here(hash) });
+        }
+        let refused = |mut says: Vec<Says>| {
+            says.iter_mut().filter(|s| matches!(s, Says::Here(_) | Says::Guess(_))).for_each(|s| *s = Says::NotWhole);
+            Gave { at: w.at, says, ..Gave::none(0, Says::NotWhole) }
+        };
+        let cells: Vec<(CellKey, Known)> = cells.into_iter().collect();
+        let named = all_in(world, cells.iter().copied());
+        let Some(with) = self.things_then(w.at, named.iter().copied()) else { return refused(says) };
+        // What else they need from there on, and what they only guess. What lies near them comes with its cell, or has.
+        let places = world.places();
+        let near = |x: &ObjectId| places.cell(*x).is_some_and(|c| w.zone.holds(&c));
+        let range = world.presences().range(&w.asker).cloned().filter(|_| !w.alone);
+        let links: Vec<CellKey> = world.presences().links(&w.asker).map(|(c, _)| c).collect();
+        let needed = range.and_then(|r| self.needed_beside(&r, &links, w.at)).unwrap_or_default();
+        let guessed = w.guessed.iter().copied().filter(|x| world.store().exists(*x));
+        let beside: BTreeSet<ObjectId> =
+            needed.into_iter().filter(|x| !near(x)).chain(guessed).filter(|x| !with.ids.contains(x)).collect();
+        let mut rest = Hash::ZERO;
+        let mut all = with;
+        if !beside.is_empty() {
+            let along = self.things_then(w.at, beside.iter().copied()).and_then(|a| a.to_bytes());
+            let Some(along) = along else { return refused(says) };
+            rest = state_hash(&along);
+            let Some(both) = self.things_then(w.at, named.into_iter().chain(beside)) else { return refused(says) };
+            all = both;
+        }
+        let bytes = match w.only_hashes || cells.is_empty() && all.ids.is_empty() {
+            true => Some(Vec::new()),
+            false => Arrival { cells, ..all }.to_bytes(),
+        };
+        let Some(bytes) = bytes else { return refused(says) };
+        Gave { at: w.at, says, set: state.digest, rest, bytes }
+    }
+
+    /// The frames of which cells can be given, or asked for, the newest first: this machine stated them as they are now.
+    pub(super) fn given_frames(&self) -> impl Iterator<Item = Frame> + '_ {
+        let same = |(f, (k, came)): &(&Frame, &(Key<W::Saved>, u64))| {
+            // What came in at the frame itself is in the state, but not in its own sum.
+            if *came != self.cells.arrivals.came_before(f.next()) {
+                return false;
+            }
+            let stated = self.sig_heads.get(*f).filter(|s| s.part.is_some());
+            stated.is_some_and(|s| s.vector.as_ref().is_some_and(|v| v.same_history(&k.vector)))
+                && self.telling.near(**f).is_some()
+        };
+        self.given.iter().rev().filter(same).map(|(f, _)| *f)
+    }
+
+    pub(super) fn state_of(&self, at: Frame) -> Option<(&World, &Keyframe)> {
+        let (key, _) = self.given.get(&at)?;
+        Some((W::saved_world(&key.world)?, &key.image))
+    }
+
+    pub(super) fn things_then(&self, at: Frame, named: impl IntoIterator<Item = ObjectId>) -> Option<Arrival> {
+        let (world, image) = self.state_of(at)?;
+        super::cells::things_of(at, Some(world), image, named)
+    }
+
+    /// `a` comes in, at no step if nothing in it is new to a world without guesses. That something here should lie in one of its cells
+    /// and isn't in it is new: it has another size by now ([`World::sizes_were_wrong`]).
+    fn let_come(&mut self, a: Arrival, new: bool) -> Result<(), NotTaken> {
+        let other = |w: &World| {
+            let came: BTreeMap<CellKey, bool> = a.cells.iter().map(|&(c, known)| (c, known.within)).collect();
+            let open = w.open();
+            // Of a house whose size is a guess, cells elsewhere are open for long.
+            let cells = || open.cells.keys().any(|c| pe_world::here::covers(&came, c));
+            open.asked().next().is_some() || open.arrivals.is_some() || cells() || !w.partly_in(&came).is_empty()
+        };
+        if new || self.world.part_world().is_some_and(other) {
+            return self.arrive(a).map_err(|e| match e {
+                ArriveError::Whole => NotTaken::Whole,
+                ArriveError::Ahead => NotTaken::Ahead,
+                ArriveError::TooOld { .. } => NotTaken::TooOld,
+            });
+        }
+        self.write_known(a.at, &a.cells);
+        self.wanted_again(&a);
+        // A roll-back to before it puts it in as any other. A re-run that is past it already doesn't have it: then it is asked
+        // for again.
+        self.names_arrival(&a);
+        self.cells.arrivals.add(a);
+        Ok(())
+    }
+
+    /// This is known of these cells from `at` on, in every state that is kept and in the present. No step is made for it.
+    fn write_known(&mut self, at: Frame, cells: &[(CellKey, Known)]) {
+        let mut writes = Writes { cells, last: None };
+        for k in self.ring.from_mut(at) {
+            W::saved_world_mut(&mut k.world).into_iter().for_each(|w| writes.write(w));
+        }
+        self.world.part_world_mut().into_iter().for_each(|w| writes.write(w));
+    }
+
+    /// The cells of `asks` as this machine has them at `at`, now known to be right there; those that changed since they were asked
+    /// for are left out.
+    fn own_again(&self, at: Frame, zone: &Zone, asks: &[CellAsk]) -> Option<Arrival> {
+        let (world, _) = self.state_of(at)?;
+        let part = self.sig_heads.get(&at)?.part.as_ref()?;
+        let mut cells: BTreeMap<CellKey, Known> = BTreeMap::new();
+        let now = world.cells_now();
+        for ask in asks.iter().filter(|a| a.have == Some(part.asked(a, zone))) {
+            cells.extend(now.asked(ask, zone, &|_, _| true)?.into_iter().map(|(c, k)| (c, as_of(k, at))));
+        }
+        let cells: Vec<(CellKey, Known)> = cells.into_iter().collect();
+        let named = all_in(world, cells.iter().copied());
+        Some(Arrival { cells, ..self.things_then(at, named)? })
+    }
+}
+
+impl<W: WorldModel> Walks for ReplicaImpl<W> {
+    fn is_whole(&self) -> bool {
+        self.world.part_world().is_none()
+    }
+
+    fn become_part(&mut self) {
+        self.become_a_part();
+    }
+
+    fn asks_as_of(&self) -> Option<Frame> {
+        self.given_frames().next()
+    }
+
+    fn goes_in_at(&self, at: Frame) -> bool {
+        self.given.contains_key(&at) && self.may_begin_at(at).is_ok()
+    }
+
+    fn keep_since(&mut self, at: Vec<Frame>) {
+        self.cells.on_its_way = at;
+    }
+
+    fn lacks(&self, sees: &dyn Sees, most: usize) -> Vec<CellAsk> {
+        let mut lacks = self.world.part_world().map_or_else(Vec::new, |w| w.lacks(sees, most));
+        lacks.retain(|a| !self.wakes_itself(&a.cell) || sees.apart(&a.cell));
+        lacks
+    }
+
+    fn with_own(&self, at: Frame, zone: &Zone, mut asks: Vec<CellAsk>) -> Vec<CellAsk> {
+        let came = self.not_in_yet();
+        asks.retain(|a| !has_come(&came, &a.cell, a.within, zone));
+        if asks.is_empty() {
+            return asks;
+        }
+        let part = self.sig_heads.get(&at).and_then(|s| s.part.as_ref());
+        let (Some(part), Some((world, _))) = (part, self.state_of(at)) else { return asks };
+        let now = world.cells_now();
+        let own = |a: CellAsk| {
+            // One that is a guess, or partly missing, comes whole.
+            let has = now.asked(&a, zone, &|_, _| true).is_some();
+            CellAsk { have: has.then(|| part.asked(&a, zone)), ..a }
+        };
+        asks.into_iter().map(own).collect()
+    }
+
+    fn looked_out(&self) -> Vec<(Pos, Pos)> {
+        self.cells.looked_out.clone()
+    }
+
+    fn alone(&self) -> Vec<(CellKey, bool)> {
+        self.cells_alone()
+    }
+
+    fn to_link(&self) -> Vec<CellKey> {
+        self.linking.links().to_vec()
+    }
+
+    fn link_counts(&self) -> LinkCounts {
+        let (l, g) = (self.linking.counts, self.finding.counts);
+        LinkCounts { nowhere: g.nowhere, late: g.late, ..l }
+    }
+
+    fn guesses(&self, at: Frame, zone: &Zone, asks: &[CellAsk]) -> Vec<ObjectId> {
+        let Some((world, image)) = self.state_of(at) else { return Vec::new() };
+        let mut out: BTreeSet<ObjectId> = world.open().asked().collect();
+        if asks.iter().all(|a| a.have.is_none()) {
+            return out.into_iter().collect();
+        }
+        let now = world.cells_now();
+        let mine = |a: &CellAsk| now.asked(a, zone, &|_, _| true).unwrap_or_default();
+        let had: BTreeMap<CellKey, Known> = asks.iter().filter(|a| a.have.is_some()).flat_map(mine).collect();
+        let named = world.things_in(&had.iter().map(|(c, k)| (*c, k.within)).collect::<Vec<_>>());
+        if !named.is_empty() {
+            let places = world.places();
+            let others = self.things_then(at, named.iter().copied()).map(|a| a.ids).unwrap_or_default();
+            let elsewhere = |x: &ObjectId| places.cell(*x).is_some_and(|c| !had.contains_key(&c));
+            // No push moves what is fixed: its own cell's hash says whether it is right. Else the floor under a place would come
+            // each time that place is asked for again, and be stepped with, though all was the same.
+            let fixed = |x: &ObjectId| groups_of(image).is_some_and(|i| i.has_static(*x));
+            out.extend(others.into_iter().filter(|x| !named.contains(x) && elsewhere(x) && !fixed(x)));
+        }
+        out.into_iter().collect()
+    }
+
+    fn give(&self, w: &Wanted<'_>, sure: &dyn Fn(&CellKey, Frame) -> bool) -> Gave {
+        self.give_for(w, sure, false)
+    }
+
+    fn why_not_common(&self, at: Frame) -> Option<String> {
+        let at = if at == Frame(0) { self.given_frames().next()? } else { at };
+        self.state_of(at)?.0.common_is_open()
+    }
+
+    fn give_to_store(
+        &self,
+        asker: MemberKey,
+        cells: &[CellAsk],
+        zone: &Zone,
+        sure: &dyn Fn(&CellKey, Frame) -> bool,
+    ) -> Gave {
+        let Some(at) = self.given_frames().next() else { return Gave::none(cells.len(), Says::NotYet) };
+        self.give_for(
+            &Wanted { asker, at, cells, zone, guessed: &[], only_hashes: false, alone: true, most: 0 },
+            sure,
+            true,
+        )
+    }
+
+    fn for_the_disk(&self, c: &Came<'_>) -> Result<ForTheDisk, NotTaken> {
+        let world = self.world.part_world().ok_or(NotTaken::Whole)?.clone();
+        let image = self.ring.frames().filter_map(|f| super::by_group::groups_of(&self.ring.get(f)?.image)).last();
+        let image = image.ok_or(NotTaken::Whole)?.clone();
+        let (at, rest, zone) = (c.at, c.rest, c.zone.clone());
+        let (cells, bytes) = (c.cells.to_vec(), c.bytes.to_vec());
+        Ok(Box::new(move || {
+            let a = Arrival::from_bytes(&bytes, &world, &image).map_err(|_| "bytes that can't be read")?;
+            check(&a, &Came { at, cells: &cells, zone: &zone, rest, bytes: &bytes })?;
+            let world = hashed(&a).ok_or("physics that can't be read")?;
+            let rows = a.image.piles_since(None, |_| true).rows.into_iter();
+            let piles = rows.map(|r| pe_world::piles::Rows { members: r.members, on: r.statics, bytes: r.bytes });
+            Ok(Box::new(pe_world::savelog::FromFar { world, piles: piles.collect() }) as pe_seams::Sealed)
+        }))
+    }
+
+    fn is_same(&self, at: Frame, zone: &Zone, ask: &CellAsk, sure: &dyn Fn(&CellKey, Frame) -> bool) -> bool {
+        let part = self.sig_heads.get(&at).and_then(|s| s.part.as_ref());
+        let (Some(have), Some(part), true) = (ask.have, part, self.given_frames().any(|f| f == at)) else {
+            return false;
+        };
+        // The hash first: it is cheaper, and mostly they aren't.
+        part.asked(ask, zone) == have
+            && self.state_of(at).is_some_and(|(world, _)| world.cells_now().asked(ask, zone, sure).is_some())
+    }
+
+    fn stands_empty(&mut self, cells: &[CellKey], at: Frame) -> bool {
+        let known = Known { state: CellState::Started { since: at }, within: false };
+        let Some(a) = self.things_then(at, []) else { return false };
+        let cells: Vec<_> = cells.iter().map(|c| (*c, known)).collect();
+        let older = Some(Arc::new(self.lay_of(&cells, true)));
+        let is_in = self.let_come(Arrival { cells: cells.clone(), older, ..a }, false).is_ok();
+        if is_in {
+            self.cells.older.extend(cells.into_iter().map(|(c, _)| (c, BTreeSet::new())));
+        }
+        is_in
+    }
+
+    fn renew(
+        &mut self,
+        at: Frame,
+        zone: &Zone,
+        newly: &dyn Fn(&CellKey, Frame) -> bool,
+        right: &dyn Fn(&CellKey, Frame, bool) -> bool,
+    ) -> (usize, bool) {
+        let (Some((world, _)), Some(present)) = (self.state_of(at), self.world.part_world()) else { return (0, false) };
+        let Some(from) = present.here().all_from() else { return (0, true) };
+        let now = world.cells_now();
+        // A mark counts the steps of every session, a copy the frames of this one.
+        let stopped =
+            |c: &CellKey| present.cell_stands(c).map(|step| Frame(step.saturating_sub(present.steps_before())));
+        let to_renew = |c: &CellKey, since: Frame| newly(c, since) || stopped(c).is_some_and(|f| since < f && f <= at);
+        let (mut cells, mut all) = (BTreeMap::<CellKey, Known>::new(), true);
+        let mut cubes: BTreeMap<CellKey, bool> = BTreeMap::new();
+        // Empty ones too: whoever says that nothing lies there has to be as sure of it. The largest first.
+        for cell in (zone.floor()..from).rev().flat_map(|level| zone.on(level)) {
+            // By what is known by now: the states kept for others don't hear of it.
+            let Some(known) = present.here().known(&cell) else { continue };
+            let since =
+                pe_world::walk::since(&known).filter(|s| *s < at && to_renew(&cell, *s) && right(&cell, *s, false));
+            let Some(since) = since.filter(|_| !covers(&cubes, &cell)) else { continue };
+            let Some(then) = now.asked(&CellAsk { cell, within: false, have: None }, zone, &|_, _| true) else {
+                // A guess.
+                all = false;
+                continue;
+            };
+            // One entry for all in it says so of every smaller cell, those outside the zone too, and may be another by now.
+            let within = known.within && then.iter().all(|(_, k)| k.within) && right(&cell, since, true);
+            if within {
+                cubes.insert(cell, true);
+            }
+            cells.insert(cell, Known { within, ..as_of(known, at) });
+        }
+        let cells: Vec<(CellKey, Known)> = cells.into_iter().rev().collect();
+        if !cells.is_empty() {
+            self.write_known(at, &cells);
+        }
+        (cells.len(), all)
+    }
+
+    fn take(&mut self, c: &Came<'_>) -> Result<usize, NotTaken> {
+        if self.world.part_world().is_none() {
+            return Err(NotTaken::Whole);
+        }
+        if c.at > self.frame {
+            return Err(NotTaken::Ahead);
+        }
+        if c.cells.iter().any(|(_, s)| matches!(s, Says::Guess(_))) {
+            return Err(NotTaken::Wrong("a guess, which nobody goes on from"));
+        }
+        let mut came = 0;
+        if !c.bytes.is_empty() {
+            let mut a = self.read_arrival(c.bytes).map_err(|_| NotTaken::Wrong("bytes that can't be read"))?;
+            check(&a, c).map_err(NotTaken::Wrong)?;
+            let has = |c: &CellKey| self.world.part_world().is_some_and(|w| w.here().has(c));
+            a.replaces = a.cells.iter().any(|(c, _)| has(c));
+            a.cells.iter_mut().for_each(|(_, known)| *known = as_of(*known, c.at));
+            // An older copy stood in here: whoever gives this couldn't know what came there since.
+            a.older = Some(self.lay_of(&a.cells, false)).filter(|lay| !lay.is_empty()).map(Arc::new);
+            came = a.ids.len();
+            let new = !a.ids.is_empty() || a.replaces;
+            self.let_come(a, new)?;
+        } else if c.rest != Hash::ZERO || c.cells.iter().any(|(_, s)| matches!(s, Says::Here(_))) {
+            return Err(NotTaken::Wrong("said to be here, and not sent"));
+        }
+        let same: Vec<CellAsk> = c.cells.iter().filter(|(_, s)| *s == Says::Same).map(|(a, _)| *a).collect();
+        if !same.is_empty() {
+            // One that nobody can be the same as wasn't said to be here either.
+            if same.iter().any(|a| a.have.is_none()) {
+                return Err(NotTaken::Wrong("the same as nothing"));
+            }
+            let own = self.own_again(c.at, c.zone, &same).ok_or(NotTaken::TooOld)?;
+            if !own.cells.is_empty() {
+                self.let_come(own, false)?;
+            }
+        }
+        Ok(came)
+    }
+
+    fn drop_unkept(
+        &mut self,
+        keeps: &dyn Fn(&CellKey) -> bool,
+        meets: &dyn Fn(&CellKey) -> bool,
+        most: usize,
+    ) -> Vec<(CellKey, bool)> {
+        let Some(world) = self.world.part_world() else { return Vec::new() };
+        let mut going = Going { now: world.cells_now(), keeps, meets, most, held: 0, cells: Vec::new() };
+        for (c, k) in world.known_cells(false) {
+            going.look(&c, k.within);
+        }
+        let cells = going.cells;
+        self.let_go(cells.iter().copied());
+        cells
+    }
+}
+
+/// What isn't kept any more ([`Walks::drop_unkept`]).
+struct Going<'a> {
+    now: CellsNow<'a>,
+    keeps: &'a dyn Fn(&CellKey) -> bool,
+    meets: &'a dyn Fn(&CellKey) -> bool,
+    most: usize,
+    /// How many of the cells that go hold anything: those cost.
+    held: usize,
+    cells: Vec<(CellKey, bool)>,
+}
+
+impl Going<'_> {
+    fn look(&mut self, c: &CellKey, within: bool) {
+        if self.held >= self.most {
+            return;
+        }
+        let held = self.now.cells_held_in(c, self.most + 1);
+        if !(self.meets)(c) {
+            // Nothing in it is kept. A full one goes piece by piece.
+            if held <= self.most || c.level == MIN_LEVEL {
+                self.held += held;
+                self.cells.push((*c, true));
+                return;
+            }
+        } else if !(self.keeps)(c) {
+            self.held += 1;
+            self.cells.push((*c, false));
+        }
+        if within && held > 0 && c.level > MIN_LEVEL && !self.now.nothing_smaller(c) {
+            let (level, at) = (c.level - 1, c.c);
+            for n in 0..8i128 {
+                let c = CellKey { level, c: [2 * at[0] + (n & 1), 2 * at[1] + (n >> 1 & 1), 2 * at[2] + (n >> 2)] };
+                self.look(&c, true);
+            }
+        }
+    }
+}

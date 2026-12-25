@@ -1,0 +1,147 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "826870023c49cde5db07e0b2e947c048331f8def",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--",
+    "--ignored",
+    "--exact",
+    "one_1_2",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "826870023c49cde5db07e0b2e947c048331f8def",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--",
+    "--ignored",
+    "--exact",
+    "one_1_1",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "38a8eb72de8a2bcfa3a99ca05c34960e084fe1cf",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "two_who_join_at_the_same_moment",
+    "who_comes_back_after_somebody_else_joined"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "38a8eb72de8a2bcfa3a99ca05c34960e084fe1cf",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "part_start::",
+    "returning::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "38a8eb72de8a2bcfa3a99ca05c34960e084fe1cf",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--test",
+    "again"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "38a8eb72de8a2bcfa3a99ca05c34960e084fe1cf",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-replica",
+    "--lib"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "38a8eb72de8a2bcfa3a99ca05c34960e084fe1cf",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "silent",
+    "--test",
+    "still",
+    "--test",
+    "walking",
+    "--test",
+    "telling"
+   ],
+   "patch": null
+  }
+ ]
+}
