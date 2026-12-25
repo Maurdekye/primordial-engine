@@ -136,6 +136,7 @@ impl Author {
                 parent: Target::Existing(spawned),
                 index: None,
                 size,
+                of: pe_world::edit::copied_mark(&snap.copied_with(template, 100)),
             },
             Op::SetRow { id: Target::New(0), row: row(Transform::local(local)) },
         ];

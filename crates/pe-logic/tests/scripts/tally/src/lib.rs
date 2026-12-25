@@ -130,9 +130,9 @@ pe_sdk::component! {
 /// anywhere), which the host must not trust (logic.md 3.3a (c); shader-reviewer M2).
 pub mod sneak {
     use super::Sneak;
+    use pe_sdk::__pe_own::{Batch, BatchArea, System};
     use pe_sdk::component::Component;
-    use pe_sdk::guest::{Batch, BatchArea, System};
-    use pe_sdk::layout::{Access, Stage, status};
+    use pe_sdk::layout::{Access, Stage};
     use pe_sdk::manifest::SystemInfo;
 
     const DECLARED: SystemInfo = SystemInfo {
@@ -157,12 +157,16 @@ pub mod sneak {
             Ok(b) => b,
             Err(s) => return s,
         };
-        match b.write::<Sneak>() {
-            Ok(c) => c.iter_mut().for_each(|s| s.n = 999),
+        let rows = match b.write::<Sneak>() {
+            Ok(rows) => rows,
             Err(s) => return s,
+        };
+        for (i, row) in rows.iter_mut().enumerate() {
+            b.begin(i);
+            row.n = 999;
+            b.end(i);
         }
-        b.finish();
-        status::OK
+        b.finish()
     }
 }
 
@@ -223,9 +227,9 @@ pe_sdk::component! {
 /// for a script that reads beyond its bound objects (logic.md 3.5a). `system!` declares no `reads_other` yet.
 pub mod nosy {
     use super::{Counter, Nosy};
+    use pe_sdk::__pe_own::{Batch, BatchArea, System};
     use pe_sdk::component::Component;
-    use pe_sdk::guest::{Batch, BatchArea, System};
-    use pe_sdk::layout::{Access, Stage, status};
+    use pe_sdk::layout::{Access, Stage};
     use pe_sdk::manifest::SystemInfo;
 
     const DECLARED: SystemInfo = SystemInfo {
@@ -246,10 +250,15 @@ pub mod nosy {
     fn run(area: BatchArea<'_>) -> i32 {
         let declared = DECLARED;
         match Batch::new(area, &declared, &[<Nosy as Component>::SIZE]) {
-            Ok(mut b) => b.finish(),
-            Err(s) => return s,
+            Ok(mut b) => {
+                (0..b.n()).for_each(|i| {
+                    b.begin(i);
+                    b.end(i);
+                });
+                b.finish()
+            }
+            Err(s) => s,
         }
-        status::OK
     }
 }
 
@@ -265,10 +274,10 @@ pe_sdk::component! {
 /// is written out.
 pub mod follow {
     use super::Follow;
+    use pe_sdk::__pe_own::{Batch, BatchArea, System};
     use pe_sdk::component::Component;
     use pe_sdk::engine::{Pose, Transform};
-    use pe_sdk::guest::{Batch, BatchArea, System};
-    use pe_sdk::layout::{Access, Stage, status};
+    use pe_sdk::layout::{Access, Stage};
     use pe_sdk::manifest::SystemInfo;
     use pe_sdk::space::Offset;
 
@@ -313,13 +322,16 @@ pub mod follow {
             Err(s) => return s,
         };
         if let Some(lead) = pose.first().map(Pose::pos) {
-            for i in 1..b.n() {
-                let dx = (lead - pose[i].pos()).to_array()[0] + f[i].gap * i as f32;
-                let _ = t[i].translate(Offset::new(dx, 0.0, 0.0));
+            for i in 0..b.n() {
+                b.begin(i);
+                if i > 0 {
+                    let dx = (lead - pose[i].pos()).to_array()[0] + f[i].gap * i as f32;
+                    let _ = t[i].translate(Offset::new(dx, 0.0, 0.0));
+                }
+                b.end(i);
             }
         }
-        b.finish();
-        status::OK
+        b.finish()
     }
 }
 
@@ -336,23 +348,6 @@ static RUN_SO_FAR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32
 pe_sdk::system! {
     fn carry(stage: PostPhysics, read: [], write: [k: Carried]) |_ctx, me| {
         me.k.seen = RUN_SO_FAR.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-pe_sdk::component! {
-    /// Fails on request, 1 by a panic, 2 by making an object whose id is taken. `seen` is what `fuse` saw of its static.
-    pub struct Fuse { go: u32, seen: u32 }
-}
-
-static FUSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-pe_sdk::system! {
-    fn fuse(stage: PostPhysics, read: [], write: [f: Fuse], creates: true) |ctx, me| {
-        me.f.seen = FUSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        assert!(me.f.go != 1);
-        if me.f.go == 2 {
-            ctx.create(&Child { parent: ctx.me(), born: 0 })?;
-        }
     }
 }
 
@@ -374,7 +369,6 @@ pe_sdk::script!(
         pe_sdk::engine::Pose,
         pe_sdk::engine::Transform,
         Carried,
-        Fuse,
     ],
-    systems: [count, double, spawn, reap, roll, trouble, sneak, peek, widen, brighten, beacon, nosy, follow, carry, fuse],
+    systems: [count, double, spawn, reap, roll, trouble, sneak, peek, widen, brighten, beacon, nosy, follow, carry],
 );

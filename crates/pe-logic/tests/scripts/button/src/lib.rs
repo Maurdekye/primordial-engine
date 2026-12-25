@@ -18,6 +18,7 @@ pe_sdk::methods_of! {
         fn knock(kind: u32);
         fn clock() -> u32;
         fn nth() -> u32;
+        fn lock_up(other: ObjectId) -> u32;
     }
 }
 
@@ -47,6 +48,29 @@ pub const CLOCKS: u32 = 9;
 /// Asks the door how often it was asked, and then may panic.
 pub const ASKS: u32 = 10;
 pub const ASKS_AND_PANICS: u32 = 11;
+/// Has the door opened and doesn't ask what came of it: `result` is 1 all the same.
+pub const TELLS: u32 = 12;
+pub const TELLS_AND_PANICS: u32 = 13;
+/// Neither asks nor looks.
+pub const TELLS_ONLY: u32 = 14;
+
+/// Opens, and is gone itself once its door is.
+pub const GOES_WITH_IT: u32 = 15;
+/// Opens until it is told that the door is gone, and flies off then, once.
+pub const FLIES_OFF: u32 = 16;
+/// `open` opens its own door, then calls one that is nowhere.
+pub const LOOKS_FOR_MORE: u32 = 17;
+/// `open` only tells its own door.
+pub const PASSES_ON: u32 = 18;
+/// `open` first calls one that is nowhere, then opens its own door.
+pub const LOOKS_FIRST: u32 = 19;
+/// Has the door shut the lock on the button's own object.
+pub const LOCKS_UP: u32 = 20;
+/// `open` first reads the angle of [`KEY`], and only tells its own door.
+pub const READS_FIRST: u32 = 21;
+/// The door 5001 of pe-replica's tests.
+const KEY: ObjectId = ObjectId([0, 0, 0, 0, 0, 0, 0, 0, 0x89, 0x13, 0, 0, 0, 0, 0, 0]);
+const NOWHERE: ObjectId = ObjectId([0x77; 16]);
 
 fn why(e: CallError) -> u32 {
     match e {
@@ -56,6 +80,7 @@ fn why(e: CallError) -> u32 {
         CallError::Busy => 4,
         CallError::Circle => 5,
         CallError::TooDeep => 6,
+        CallError::Off => 7,
     }
 }
 
@@ -64,7 +89,7 @@ fn result(r: Result<bool, CallError>) -> u32 {
 }
 
 pe_sdk::system! {
-    fn press(stage: PrePhysics, read: [b: Button], write: [p: Pressed], reads: [Door], creates: true, emits: ["pressed"], calls: [door::open, door::angle, door::grow, door::knock, door::clock, door::nth]) |ctx, me| {
+    fn press(stage: PrePhysics, read: [b: Button], write: [p: Pressed], reads: [Door], creates: true, physics: true, emits: ["pressed"], calls: [door::open, door::angle, door::grow, door::knock, door::clock, door::nth, door::lock_up]) |ctx, me| {
         match me.b.does & 0xff {
             OPENS | PANICS => {
                 me.p.result = result(ctx.call(door::open, me.b.door, (me.b.force,)));
@@ -72,7 +97,24 @@ pe_sdk::system! {
                 me.p.through = ctx.get::<Door>(me.b.door).map_or(-1.0, |d| d.angle);
                 assert!(me.b.does != PANICS);
             }
+            GOES_WITH_IT => {
+                if ctx.call(door::open, me.b.door, (me.b.force,)) == Err(CallError::Gone) {
+                    let me = ctx.me();
+                    ctx.destroy(me)?;
+                }
+            }
+            FLIES_OFF => {
+                if me.p.result == 0 && ctx.call(door::open, me.b.door, (me.b.force,)) == Err(CallError::Gone) {
+                    me.p.result = 1;
+                    let me = ctx.me();
+                    ctx.set_velocity(me, [30.0, 3.0, 0.0], [0.0; 3])?;
+                }
+            }
             FORCES_NAN => me.p.result = result(ctx.call(door::open, me.b.door, (f32::NAN,))),
+            LOCKS_UP => {
+                let other = ctx.me();
+                me.p.result = ctx.call(door::lock_up, me.b.door, (other,)).unwrap_or_else(why);
+            }
             CLOCKS => {
                 me.p.result = ctx.call(door::clock, me.b.door, ()).unwrap_or_else(why);
                 me.p.angle = ctx.frame() as f32;
@@ -81,6 +123,13 @@ pe_sdk::system! {
                 me.p.result = ctx.call(door::nth, me.b.door, ()).unwrap_or_else(why);
                 assert!(does != ASKS_AND_PANICS);
             }
+            does @ (TELLS | TELLS_AND_PANICS) => {
+                ctx.tell(door::open, me.b.door, (me.b.force,));
+                me.p.result = 1;
+                me.p.through = ctx.get::<Door>(me.b.door).map_or(-1.0, |d| d.angle);
+                assert!(does != TELLS_AND_PANICS);
+            }
+            TELLS_ONLY => ctx.tell(door::open, me.b.door, (me.b.force,)),
             GROWS => me.p.result = ctx.call(door::grow, me.b.door, (me.b.force,)).map_or_else(why, |()| 100),
             does @ (KNOCKS | KNOCKS_AND_PANICS | KNOCKS_AND_MAKES) => {
                 ctx.emit(0, &[])?;
@@ -134,11 +183,28 @@ pe_sdk::system! {
 }
 
 pe_sdk::method! {
-    fn open(force: f32) -> bool, read: [b: Button { door, does }], write: [], calls: [door::open, door::grow] |ctx, me| {
+    fn open(force: f32) -> bool, read: [b: Button { door, does }], write: [], calls: [door::open, door::grow, door::angle] |ctx, me| {
+        if me.b.does == READS_FIRST {
+            let there = ctx.call(door::angle, KEY, ()).is_ok();
+            if there {
+                ctx.tell(door::open, me.b.door, (force,));
+            }
+            return there;
+        }
+        if me.b.does == PASSES_ON {
+            ctx.tell(door::open, me.b.door, (force,));
+            return true;
+        }
+        if me.b.does == LOOKS_FIRST {
+            let _ = ctx.call(door::open, NOWHERE, (force,));
+        }
         let opened = ctx.call(door::open, me.b.door, (force,)) == Ok(true);
         if me.b.does == BREAKS {
             let _ = ctx.call(door::grow, me.b.door, (2.0,));
             panic!();
+        }
+        if me.b.does == LOOKS_FOR_MORE {
+            let _ = ctx.call(door::open, NOWHERE, (force,));
         }
         opened
     }
