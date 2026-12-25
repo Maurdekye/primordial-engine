@@ -48,6 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::time::Duration;
 
 use pe_agree::NodeConfig;
+use pe_physics::PileRows;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, ScriptRunner};
 use pe_seams::agree::{Cut, CutRef};
 use pe_seams::{DomainId, Frame, FrameClock, Hash, LineId, MemberKey, Pos, Replica, SimRate};
@@ -56,8 +57,9 @@ use pe_world::{BlobStore, World, perm};
 
 use crate::fault::FaultWorld;
 
-/// The record's format: a change to its fields or their encoding bumps it. Format 4: the domain id.
-pub const FORMAT: u16 = 4;
+/// The record's format: a change to its fields or their encoding bumps it. Format 4: the domain id. Format 5: a
+/// session of a home that was opened in part names the home's file instead of the two roots.
+pub const FORMAT: u16 = 5;
 /// The largest delay a record may carry, ms: a second, far past any headset's lead [I].
 pub const MAX_DISPLAY_DELAY_MS: u32 = 1_000;
 /// The largest per-world input delay, in frames (the user's cap, 2026-11-29: "no higher than 5 frames").
@@ -168,6 +170,10 @@ pub struct Genesis {
     pub root: Hash,
     /// The replica's root at frame 0: the same world after the replica writes its physics into it.
     pub replica_root: Hash,
+    /// (Regions) The home was opened in part: the hash of all that was in its file (pe-world's
+    /// `savelog::by_place::ByPlace::whole_hash`). Nobody has worked out a root of the whole, so both roots are zero. A joiner looks at
+    /// neither, and a replay needs the whole home.
+    pub part_of: Option<Hash>,
     /// A home's content (preset `home`), which the frame-0 root covers: the opener's, so its frame-0 world can be built
     /// again (a replay). Not in the record's bytes: a joiner never builds the world, it imports it at a cut.
     pub home: Option<Arc<pe_world::content::Content>>,
@@ -381,6 +387,7 @@ impl Genesis {
             epoch_ns: params.epoch_ns,
             root: Hash([0; 32]),
             replica_root: Hash([0; 32]),
+            part_of: params.home.as_ref().and_then(|c| c.part.as_ref()).map(|p| p.file),
             home: params.home.clone(),
             home_access: params.home_access.clone(),
             home_left: Default::default(),
@@ -388,7 +395,9 @@ impl Genesis {
         genesis.bounds()?;
         let world;
         (world, genesis.home_left) = genesis.world_and_left()?;
-        genesis.root = world.root_hash(DomainId(0));
+        if genesis.part_of.is_none() {
+            genesis.root = world.root_hash(DomainId(0));
+        }
         let (replica, node, replica_root) = genesis.start(world, Some(params.opener), clock, runner)?;
         genesis.replica_root = replica_root;
         Ok((genesis, replica, node))
@@ -490,11 +499,11 @@ impl Genesis {
         node
     }
 
-    /// What the table of roles starts with beside the members (guest rights): a player's home, the only world with a
-    /// `home_access`, is stricter with an admin's friends. The world and pe-agree both start from it; a joiner takes the table
+    /// What the table of roles starts with beside the members (guest rights): a player's home is stricter with an admin's friends.
+    /// Any other world has a `home_access` only for its range. The world and pe-agree both start from it; a joiner takes the table
     /// from its cut.
     fn table(&self) -> pe_seams::GovTable {
-        let home = self.home_access.is_some();
+        let home = self.home_access.is_some() && self.preset() == Ok(preset::Preset::Home);
         pe_seams::GovTable::joining_as(if home { pe_seams::JOINS_A_HOME_AS } else { pe_seams::JOINS_AS })
     }
 
@@ -542,6 +551,9 @@ impl Genesis {
         clock: Arc<dyn FrameClock>,
         runner: Box<dyn ScriptRunner>,
     ) -> Result<Box<dyn Replica>, GenesisError> {
+        if self.part_of.is_some() {
+            return Err(GenesisError::World("the home was opened in part, and a replay needs all of it".into()));
+        }
         let world = self.world()?;
         let built = world.root_hash(DomainId(0));
         if built != self.root {
@@ -591,15 +603,24 @@ impl Genesis {
         Cut { at: CutRef { line: self.line(), height: 0, frame: Frame(0) }, heads: Vec::new() }
     }
 
-    /// The record's bytes: its parameters, then the two roots.
+    /// The record's bytes: its parameters, then `0 ‖ the two roots`, or `1 ‖ the hash of the home's file`.
     ///
     /// # Panics
     ///
     /// As [`Genesis::line`].
     pub fn encode(&self) -> Vec<u8> {
         let mut b = self.encode_params();
-        b.extend_from_slice(&self.root.0);
-        b.extend_from_slice(&self.replica_root.0);
+        match &self.part_of {
+            None => {
+                b.push(0);
+                b.extend_from_slice(&self.root.0);
+                b.extend_from_slice(&self.replica_root.0);
+            }
+            Some(file) => {
+                b.push(1);
+                b.extend_from_slice(&file.0);
+            }
+        }
         b
     }
 
@@ -657,8 +678,11 @@ impl Genesis {
         let (origin, used) = Pos::decode(r.0).map_err(|_| GenesisError::Decode("origin"))?;
         r.0 = &r.0[used..];
         let epoch_ns = r.u64()? as i64;
-        let root = Hash(r.array()?);
-        let replica_root = Hash(r.array()?);
+        let (root, replica_root, part_of) = match r.u8()? {
+            0 => (Hash(r.array()?), Hash(r.array()?), None),
+            1 => (Hash::ZERO, Hash::ZERO, Some(Hash(r.array()?))),
+            _ => return Err(GenesisError::Decode("unknown kind of start")),
+        };
         if !r.0.is_empty() {
             return Err(GenesisError::Decode("trailing bytes"));
         }
@@ -679,6 +703,7 @@ impl Genesis {
             epoch_ns,
             root,
             replica_root,
+            part_of,
             home: None,
             home_access: None,
             home_left: Default::default(),
@@ -810,11 +835,27 @@ impl Genesis {
         }
         let mut config = replica_config(&node, self.rate, clock);
         config.local = me;
-        let replica = ReplicaImpl::new(FaultWorld::armed(PeWorld::new(world, DomainId(0))), config)
+        // A saved home's piles, as they were ([`Genesis::replay_replica`]'s too: frame 0 is one state).
+        let piles = self.home.as_deref().map(|c| preset::home::content_piles(self.line(), self.preset.seed, c));
+        // What was called back or taken away while its place wasn't loaded has just gone ([`pe_world::content::Content::late`]). The rest of
+        // such a pile starts awake, and nothing is wrong with the file.
+        let there = |p: &pe_world::piles::Rows| p.members.iter().chain(&p.on).all(|x| world.store().exists(*x));
+        let row = |p: pe_world::piles::Rows| PileRows { members: p.members, statics: p.on, bytes: p.bytes };
+        let piles: Vec<PileRows> = piles.into_iter().flatten().filter(there).map(row).collect();
+        let replica = ReplicaImpl::opened(FaultWorld::armed(PeWorld::new(world, DomainId(0))), config, &piles)
             .map_err(|e| GenesisError::World(format!("{e:?}")))?
             .with_runner(runner);
+        if let (n @ 1.., Some(why)) = replica.refused_piles() {
+            crate::err!(
+                "home: {n} of {} piles didn't fit their things and start awake; the first: {why:?}",
+                piles.len()
+            );
+        }
         let replica = crate::world::probed(crate::world::with_reruns(replica));
-        let root = replica.live_root(Frame(0)).ok_or_else(|| GenesisError::World("no root at frame 0".into()))?;
+        let root = match self.part_of {
+            Some(_) => Hash::ZERO,
+            None => replica.live_root(Frame(0)).ok_or_else(|| GenesisError::World("no root at frame 0".into()))?,
+        };
         Ok((replica, node, root))
     }
 }
@@ -847,6 +888,7 @@ pub(crate) fn replica_config(node: &NodeConfig, rate: SimRate, clock: Arc<dyn Fr
     config.cut_every = node.cut_every(rate.hz());
     // (M2 F1) Signature frames: pe-agree's interval, rounded to this grid by both (note 4d).
     config.sig_every = node.sig_every;
+    config.state_every = node.state_every;
     config.physics = config.physics.with_workers(physics_workers());
     config.skip_replay_roots = skip_replay_roots();
     // Only signature frames' roots are used (M2 F6), so a session's live line takes no other.
@@ -947,7 +989,61 @@ fn interval_ms(node: &NodeConfig) -> Result<u32, GenesisError> {
 fn node_config(line: LineId, members: Vec<MemberKey>, genesis: Cut) -> NodeConfig {
     let mut c = world_node(line, members, genesis);
     c.silence_s = f64::INFINITY;
+    c.state_every = parts_every(states_parts(), &c);
+    c.parts_only = PARTS_ONLY.load(Ordering::Relaxed);
     c
+}
+
+/// (Regions) How often members state their parts of a domain with a range: as often as they would sign a whole one.
+fn parts_every(on: bool, c: &NodeConfig) -> u64 {
+    if on { c.sig_every } else { 0 }
+}
+
+/// (Regions) Whether the games that this process plays state their parts where a domain has a range, without which nobody can give
+/// anybody a place, or join there. Off unless main reads `PE_REGIONS=1` or is given `--range`. A consensus setting: a domain's record
+/// says nothing of a range, so everybody in it has to run with the same, and a game that doesn't is refused by name.
+static STATES_PARTS: AtomicBool = AtomicBool::new(false);
+
+/// Set [`states_parts`], before any session is made.
+pub fn set_states_parts(on: bool) {
+    STATES_PARTS.store(on, Ordering::Relaxed);
+    pe_api::names::offer_range(on);
+}
+
+/// (Regions) What a new domain starts with, in cells: [`Reach::NEAR`](pe_seams::presence::Reach::NEAR), also a small one (the user's
+/// default); 0, all of it, in a game that states no parts.
+pub fn new_range() -> u32 {
+    range_of_new(states_parts())
+}
+
+pub(crate) fn range_of_new(parts: bool) -> u32 {
+    match pe_seams::presence::Reach::NEAR {
+        pe_seams::presence::Reach::Cells(n) if parts => n.into(),
+        _ => 0,
+    }
+}
+
+/// (Regions, step 5) Whether members then also send each other only what concerns the other. Only with this is whoever comes back after a
+/// dropout held back, and both sides' work put together ([`NodeConfig::parts_only`]). Without it the others go on without whoever is silent
+/// all the same, and what that one did meanwhile then goes in below what is settled, action by action: neither the way from before
+/// regions nor this one, so nothing about coming back is to be tried that way. Off unless main reads `PE_REGIONS=2`; a consensus
+/// setting too.
+static PARTS_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Set [`PARTS_ONLY`], and with it [`states_parts`], before any session is made.
+pub fn set_parts_only() {
+    set_states_parts(true);
+    PARTS_ONLY.store(true, Ordering::Relaxed);
+}
+
+/// [`set_parts_only`].
+pub fn parts_only() -> bool {
+    PARTS_ONLY.load(Ordering::Relaxed)
+}
+
+/// [`set_states_parts`].
+pub fn states_parts() -> bool {
+    STATES_PARTS.load(Ordering::Relaxed)
 }
 
 /// pe-agree's defaults for a node over pe-world: every pe-app construction starts here, never at `NodeConfig::new`.
@@ -1165,6 +1261,11 @@ mod tests {
         assert_eq!(hands, 2, "A's two hands");
         let home = Params { preset: preset::Preset::Home, home_access: Some(Default::default()), ..alone.clone() };
         let (home, _, at_home) = Genesis::ball_pit(&home, clock(), runner()).expect("a home");
+        // Another world with a range of its own is no home.
+        let ranged = pe_world::preset::HomeAccess { range: 2, ..Default::default() };
+        let ranged = Params { home_access: Some(ranged), ..alone.clone() };
+        let (g, _, node) = Genesis::ball_pit(&ranged, clock(), runner()).expect("with a range");
+        assert!(g.world().expect("its world").sim_range() == pe_seams::presence::Reach::NEAR);
         // A confidant of an admin, a friend of one, another player's friend, a stranger (the user, 2026-12-23).
         for (g, node, wanted) in [(&g, &node, [0, 0, 1, 1]), (&home, &at_home, [0, 1, 1, 1])] {
             let world = g.world().expect("its world");
@@ -1207,7 +1308,8 @@ mod tests {
     fn the_line_is_the_hash_of_the_record_without_its_root() {
         let (g, _, _) = Genesis::ball_pit(&params(), clock(), runner()).expect("A's genesis");
         let bytes = g.encode();
-        let want = preset::genesis_line(&bytes[..bytes.len() - 64]);
+        // Before the roots, a byte says that they come.
+        let want = preset::genesis_line(&bytes[..bytes.len() - 65]);
         assert_eq!(g.line(), want);
         let mut other = g.clone();
         other.root = Hash([1; 32]);
@@ -1371,6 +1473,22 @@ mod tests {
         g.check(B, A, BUILD).expect("B's check");
         let (_, node_b) = g.build(B, clock(), runner()).expect("B's world");
         assert_eq!(node_b.consensus_hash(), g.agree, "and the settings B runs");
+    }
+
+    /// (Regions) A game with regions on states its parts as often as it would sign, and is another build to one without: neither can be in
+    /// a domain in which the other one states nothing. Off, the settings are those of before. Red as it was: no game ever stated a part,
+    /// and nobody could join a domain with a range (@harness-eng).
+    #[test]
+    fn with_regions_on_everybody_states_their_part() {
+        let mut c = settings();
+        assert_eq!((c.state_every, parts_every(false, &c)), (0, 0), "off by default");
+        let off = c.consensus_hash();
+        c.state_every = parts_every(true, &c);
+        assert!(c.state_every == c.sig_every && c.state_every > 0);
+        let stated = c.consensus_hash();
+        assert!(stated != off && !c.parts_only, "that alone still sends everybody everything");
+        c.parts_only = true;
+        assert!(c.consensus_hash() != stated, "nor can those two be in one domain");
     }
 
     /// Each machine's start compares the configuration it runs with the record's, `check` or not: a record for other

@@ -102,6 +102,12 @@ impl WorldModel for Faulty {
     fn apply(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
         self.inner.apply(frame, entry)
     }
+    fn asks_physics(&self, frame: Frame, entry: &SignedEntry) -> Option<pe_world::arrive::ArrivalAsk> {
+        self.inner.asks_physics(frame, entry)
+    }
+    fn physics_said(&mut self, found: Option<usize>) {
+        self.inner.physics_said(found);
+    }
     fn end_frame(&mut self, frame: Frame) -> Vec<Activation> {
         let acts = self.inner.end_frame(frame);
         let mut plan = self.plan.lock().unwrap();
@@ -535,7 +541,10 @@ impl Net {
                 | ImageEvent::Overtaken { .. } => {
                     p.ask_next(now);
                 }
-                ImageEvent::Imported { .. } | ImageEvent::JoinerWaits { .. } => {}
+                ImageEvent::Imported { .. }
+                | ImageEvent::JoinerWaits { .. }
+                | ImageEvent::Entered { .. }
+                | ImageEvent::Witness { .. } => {}
             }
             p.events.push(ev);
         }
