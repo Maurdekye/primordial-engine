@@ -243,6 +243,16 @@ impl Sigs {
         Some(revision)
     }
 
+    /// What `signer` signed last at each of the last `n` signature frames below `below` held here, newest first.
+    pub fn newest_of(&self, signer: MemberKey, below: Frame, n: usize) -> Vec<SigPoint> {
+        let signed = self.held.range(..(below, MemberKey([0; 32]))).rev().filter(|((_, by), _)| *by == signer);
+        let last = signed.filter_map(|((frame, _), roots)| {
+            let (digest, held) = roots.iter().max_by_key(|(_, h)| h.revision)?;
+            Some(SigPoint { frame: *frame, digest: *digest, root: held.root })
+        });
+        last.take(n).collect()
+    }
+
     /// Own signatures refused for a frame off the grid in force (L3: after a rate change, until the replica follows it).
     pub fn own_off_grid(&self) -> u64 {
         self.own_off_grid
@@ -413,6 +423,11 @@ impl Sigs {
     /// whatever their roots.
     pub fn same_set_through(&self, a: MemberKey, b: MemberKey) -> Option<Frame> {
         self.pairs.get(&if a < b { (a, b) } else { (b, a) })?.alike
+    }
+
+    /// The newest frame `signer` signed, of the signatures still in the window.
+    pub fn newest_signed(&self, signer: MemberKey) -> Option<Frame> {
+        self.held.keys().rev().find(|(_, k)| *k == signer).map(|(f, _)| *f)
     }
 
     /// Events dropped past [`MAX_EVENTS`].
