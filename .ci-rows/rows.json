@@ -1,0 +1,64 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d195b9feb8b4302cf46a57c5fb80e4fc4340a79a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "what_somebody_does_after_they_are_back"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1f1dff21693d18f2481a6b3415f8d2210a249662",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "what_somebody_does_after_they_are_back"
+   ],
+   "fails": [
+    "what_somebody_does_after_they_are_back"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "29cdf3e003b09ba6ce4e93df9d3dc6ca458f2de8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "whoever_drops_out_twice_in_a_row"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
