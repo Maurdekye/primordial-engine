@@ -1,0 +1,90 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_comes_back_is_with_the_others_while_both_sides_are_merged"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c2841774d84638838afcc1136a485194d6898606",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_comes_back_is_with_the_others_while_both_sides_are_merged"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_comes_back_is_with_the_others_while_both_sides_are_merged"
+   ],
+   "fails": [
+    "whoever_comes_back_is_with_the_others_while_both_sides_are_merged"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_comes_back_is_with_the_others_while_both_sides_are_merged"
+   ],
+   "fails": [
+    "whoever_comes_back_is_with_the_others_while_both_sides_are_merged"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
