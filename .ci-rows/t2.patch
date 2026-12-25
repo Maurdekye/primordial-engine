@@ -1,0 +1,26 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 49c83f9df69c644b126673bc868ad45ba5144eeb..dfa8566f04ce86e0cead9118226a419797029a0d 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -630,7 +630,7 @@ impl Lost<'_> {
+ /// "I haven't got it" is "not yet" for each place that `comes`: else whoever asks takes it for one that nobody has. What every part has is no
+ /// place: whoever comes in needs no word of somebody who can't tell, and would wait for it ([`crate::part_start`], @chunks-reviewer).
+ fn wait_for_places(asks: &[CellAsk], says: &mut [Says], comes: &dyn Fn(&CellKey) -> bool) {
+-    let all = asks.iter().zip(says).filter(|(a, says)| **says == Says::NotWhole && a.cell != EVERYTHING);
++    let all = asks.iter().zip(says).filter(|(a, says)| **says == Says::NotWhole);
+     all.filter(|(a, _)| comes(&a.cell)).for_each(|(_, says)| *says = Says::NotYet);
+ }
+ 
+diff --git a/crates/pe-replica/src/replica/starting.rs b/crates/pe-replica/src/replica/starting.rs
+index 4b02653ff27da3bfd9fad40709ea9eb8bb200be5..1a5aa25ff8bb28b9922f7a53797490256aa1f1dd 100644
+--- a/crates/pe-replica/src/replica/starting.rs
++++ b/crates/pe-replica/src/replica/starting.rs
+@@ -83,7 +83,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             );
+             return none(match newest {
+                 Some(f) if f >= w.at => Says::NotKept,
+-                _ if self.cant_tell_from(w.at) => Says::NotWhole,
++                _ if self.cant_tell_from(w.at) => Says::NotYet,
+                 _ => Says::NotYet,
+             });
+         };

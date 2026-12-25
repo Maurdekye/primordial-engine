@@ -35,7 +35,7 @@
 
 use core::time::Duration;
 use std::any::Any;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -44,10 +44,13 @@ use crate::agree::{ChainHead, Cut, CutRef, VoidReason};
 use crate::cubes::CubeNode;
 use crate::entry::{DomainId, SignedEntry};
 use crate::frames::{OwnFeet, SigCounts, SigPoint};
-use crate::ids::{ChainId, EntryRef, Frame, Hash, Hasher, MemberKey, ObjectId};
+use crate::ids::{ChainId, EntryRef, Frame, Hash, Hasher, LineId, MemberKey, ObjectId};
 use crate::placed::Placed;
+use crate::presence::walking::{Came, Left, NotTaken};
+use crate::statement::Part;
 use crate::time::{HostTime, SimRate};
 use crate::view::FrameView;
+use pe_core::coords::CellKey;
 
 // ---- outcomes ------------------------------------------------------------------------------------------------------
 
@@ -65,6 +68,15 @@ pub struct FieldPath {
     /// The component id (128 bits, world-model.md 10).
     pub component: u128,
     pub field: u32,
+}
+
+/// What a verdict takes that isn't here ([`Outcome::NotHere`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Needs {
+    /// This object. It may lie in a cell this machine doesn't have, or not exist at all.
+    Object(ObjectId),
+    /// Everything that hangs below this object, which is here: there may be more than this machine has.
+    ChildrenOf(ObjectId),
 }
 
 /// What every machine computes for an entry at its place in the agreed order (world-model.md 7.7). Outcomes are a
@@ -97,11 +109,31 @@ pub enum Outcome {
     /// only its result is unknown here.
     /// Fetching the true verdicts from the repair source comes after M1.
     Unknown { repaired_at: CutRef },
+    /// (S2 v1.44, regions) In the order, but this machine holds a part of the world, and what the verdict takes isn't in it: it
+    /// changed nothing here, and whatever it would have changed here is open until that is loaded. Never a refusal: another
+    /// machine may have applied it.
+    NotHere { needs: Vec<Needs> },
     /// Not in the final order: this replica stepped the entry, but a final cut voided it, or left it out below its
     /// frame, so it is pending until a void (S3). `reason` is S3's ([`EntrySource::void_reason`]), and `Late` for a
     /// pending entry, as S3 voids it later. Recorded before `final_frame` passes the entry's frame (S2 v1.5;
     /// @coordinator-opus).
     Dropped { reason: VoidReason },
+}
+
+impl Outcome {
+    /// Whether it is the same verdict on the entry as `other`, which another copy of the world gave (a merge's,
+    /// divergence.md 9.3): the same in everything but which objects a script's or a shader's version moved or a removal took.
+    /// Such an entry goes over every object with the script's data, and one copy can have some that the other hasn't.
+    pub fn agrees(&self, other: &Outcome) -> bool {
+        let said = |n: &&Note| !matches!(n, Note::Rekeyed(_) | Note::ScriptRemoved(_));
+        match (self, other) {
+            (
+                Outcome::Applied { created, overwrote, notes, inverse },
+                Outcome::Applied { created: c, overwrote: o, notes: n, inverse: i },
+            ) => (created, overwrote, inverse) == (c, o, i) && notes.iter().filter(said).eq(n.iter().filter(said)),
+            _ => self == other,
+        }
+    }
 }
 
 /// Something an applied entry did that its author may want to know. Like [`Reason`], the list grows, so it is
@@ -131,6 +163,9 @@ pub enum Note {
     /// It removed a script (world-model.md 7.9a). Such an entry names only the script, so who reads the changes learns
     /// here which objects it touched.
     ScriptRemoved(Arc<ScriptTook>),
+    /// It committed a version that was current at once (a local script's or a shader's), and that moved the data of these
+    /// objects, in id order: each with the version it had just before.
+    Rekeyed(Arc<Vec<(ObjectId, Version)>>),
 }
 
 /// What went with a script, every list in object order.
@@ -186,6 +221,12 @@ pub enum Reason {
     Invalid { field: Option<FieldPath> },
     /// A position past the supported range (world-model.md 4.3).
     OutOfRange,
+    /// (S2 v1.45, regions) `object`, or what goes along with it, lies or would lie where the author isn't in range at the edit's
+    /// frame (world-model.md 7.6).
+    TooFar { object: ObjectId },
+    /// (Regions) `object` would reach farther from its middle than the domain takes, `limit` metres, and farther than it did
+    /// (world-model.md 3.5). Everybody would have to simulate it, wherever they are.
+    TooWide { object: ObjectId, limit: u32 },
     /// A reparent that would make a cycle.
     Cycle,
     /// An op would put an object deeper than the world's depth limit (world-model.md 3.3).
@@ -195,6 +236,9 @@ pub enum Reason {
     /// The transaction would leave the world more collision shapes (`Shape` rows) than it may hold, `limit`, and more
     /// than it had: `count` is how many it would leave (world-model.md 7.1, 7.6 step 5). The whole edit is refused.
     TooManyShapes { limit: u32, count: u32 },
+    /// The same where the limit goes by cell: a cell held `had` shapes, and the transaction would leave `adds` more there, past
+    /// `limit`.
+    TooManyShapesHere { limit: u32, had: u32, adds: u32 },
     /// The object is claimed by another hand; the first grab in the order wins (R5).
     Held { by: MemberKey },
     /// A grab that would take its member past `limit`, the number of objects it may hold at once (`max_claims`;
@@ -227,6 +271,10 @@ pub enum Reason {
     /// A commit of a script into a domain that was opened without its scripts (world-model.md 7.9), until an admin starts
     /// them.
     ScriptsHeld,
+    /// In a domain with a range, the edit asks for all that hangs below an object that may have more below it than anybody can
+    /// tell: it would delete, move, switch, copy or resize it, or hang it elsewhere (world-model.md 3.5a). Everybody refuses it
+    /// alike, whatever of it they have.
+    MoreBelow,
 }
 
 // ---- the frame -----------------------------------------------------------------------------------------------------
@@ -687,8 +735,9 @@ pub enum Node {
     Placed { cells: Hash, nowhere: Hash, left: Vec<(u8, Hash)> },
     /// A cube with what lies in it.
     Cube(CubeNode),
-    /// A cell, which always has something in it: the root of its things' trie. Its place is in its [`Node::Cube`].
-    Cell { things: Hash },
+    /// A cell, which always has something in it: the root of its things' trie, and that of the marks of what went in it
+    /// ([`GONE`](crate::placed::GONE)). Its place is in its [`Node::Cube`].
+    Cell { things: Hash, gone: Hash },
     /// A thing: the leaf hash of the object it is, what it has from above it, worked out (pe-world's bytes), and the root of
     /// its parts' trie. In its cell's trie it is a [`Node::Leaf`] with this node's hash as `object_hash`.
     Thing { id: ObjectId, own: Hash, from_above: Vec<u8>, parts: Hash },
@@ -788,7 +837,11 @@ impl Node {
                 h.finish()
             }
             Node::Cube(n) => n.hash()?,
-            Node::Cell { things } => Hash::of("pe.cell", &things.0),
+            Node::Cell { things, gone } => {
+                let mut h = Hasher::new("pe.cell");
+                h.write_hash(things).write_hash(gone);
+                h.finish()
+            }
             Node::Thing { id, own, from_above, parts } => {
                 let mut h = Hasher::new("pe.thing");
                 h.write_u128(id.to_u128()).write_hash(own).write_len_prefixed(from_above).write_hash(parts);
@@ -1175,6 +1228,110 @@ pub trait Replica: Send {
         Err(ImportError::NotKept)
     }
 
+    /// (S2 v1.44; regions, step 2) Takes a part of the world as it was at a signed frame, checked by the nodes above each
+    /// record, with all it has taken of the same frame before. The first one starts the live world there; what more comes is
+    /// stepped from that frame up to the present beside it and takes its place, as a history fetch's image does. The last one,
+    /// with nothing missing, is the whole world, and its root must be the signed one.
+    ///
+    /// Until then the replica vouches for no frame from the signed one on ([`Replica::first_unvouched`]): it signs none, settles
+    /// none and gives none to anybody.
+    ///
+    /// Only while [`Replica::portion`] is [`PortionState::Idle`], or to add what it said it [`PortionState::Needs`]; but one that
+    /// [`Portion::starts`] is taken whatever came before. The default refuses.
+    fn take_portion(&mut self, portion: Portion, source: &mut dyn EntrySource) {
+        let _ = (portion, source);
+    }
+
+    /// (Regions) Becomes the part of a world that has what every part has and no place yet: `came` is somebody's answer for the cube
+    /// of everything alone, of the line `of.0` and with the actions whose digest is `of.1`. The hash is taken from what came of it.
+    /// Nothing changes if it isn't right. The default refuses.
+    fn start_in_part(
+        &mut self,
+        came: &crate::presence::walking::Came<'_>,
+        of: (LineId, Hash),
+        source: &mut dyn EntrySource,
+    ) -> Result<Started, crate::presence::walking::NotTaken> {
+        let _ = (came, of, source);
+        Err(crate::presence::walking::NotTaken::Whole)
+    }
+
+    /// (Regions, step 4) Starts as [`Replica::start_in_part`] does, beside the live world, which goes on as it was. Each advance steps
+    /// both, this one first. One that was begun before is given up. The default refuses.
+    fn start_beside(
+        &mut self,
+        came: &crate::presence::walking::Came<'_>,
+        of: (LineId, Hash),
+        source: &mut dyn EntrySource,
+    ) -> Result<Started, crate::presence::walking::NotTaken> {
+        let _ = (came, of, source);
+        Err(crate::presence::walking::NotTaken::Whole)
+    }
+
+    /// (Regions, step 4) The same, only to be looked at ([`Replica::look_beside`]): the others' world as it goes on, while this machine
+    /// works out what both sides did apart. It never takes the live one's place, so it lacks nothing if an action from before its start is
+    /// here that its giver didn't have.
+    fn start_to_look(
+        &mut self,
+        came: &crate::presence::walking::Came<'_>,
+        of: (LineId, Hash),
+        source: &mut dyn EntrySource,
+    ) -> Result<Started, crate::presence::walking::NotTaken> {
+        self.start_beside(came, of, source)
+    }
+
+    /// Whether the player sees and acts in the world beside the live one, if there is one ([`Replica::looked_at`]).
+    fn look_beside(&mut self, on: bool) {
+        let _ = on;
+    }
+
+    /// The world beside the live one while the player is in that one: what is drawn, reached for and pointed at is there. `None` while
+    /// they are in the live one. Whatever others are told, and what is stated and saved, is the live one's all the while.
+    fn looked_at(&self) -> Option<&dyn Replica> {
+        None
+    }
+
+    /// The world begun beside the live one, to be asked and given cells like any.
+    fn beside(&mut self) -> Option<&mut dyn Replica> {
+        None
+    }
+
+    /// Whether something is here that a world of parts can't take in any more: an action from before that world began, or whatever
+    /// couldn't be stepped again in time. From there on it is wrong and states nothing, and only a later beginning has it.
+    fn lacks_from_before(&self) -> bool {
+        false
+    }
+
+    /// Nobody is there who has another version: what couldn't be stepped again stays out, and so does an action from before this world began. This
+    /// world counts as it is, until something else is lost. Whether there was any.
+    fn let_loss_be(&mut self) -> bool {
+        false
+    }
+
+    /// Whether what is missing changes who is a member, so that [`Self::let_loss_be`] doesn't let it be.
+    fn lacks_a_member_change(&self) -> bool {
+        false
+    }
+
+    /// Gives up the world beside the live one.
+    fn leave_beside(&mut self) {}
+
+    /// The world beside the live one takes its place, with all that was fetched for it. Of the old one the stated frames are kept until
+    /// [`Places::left_behind`] has been asked. `false` where there is none.
+    fn go_over_beside(&mut self) -> bool {
+        false
+    }
+
+    /// From now on the states of all stated frames from this one on are kept, however many; with `None` as many as usual.
+    fn keep_stated_from(&mut self, from: Option<Frame>) {
+        let _ = from;
+    }
+
+    /// What came of the last [`Replica::take_portion`]. Asked on each tick while one is with the replica.
+    fn portion(&mut self, source: &mut dyn EntrySource) -> PortionState {
+        let _ = source;
+        PortionState::Refused(ImportError::NotKept)
+    }
+
     /// The roots this member is serving to a resync or a join, as a donor (S2 v1.9; F3, a slow member's resync from
     /// the newest final cut, @diverge-eng's slow-member design v2 S4). A whole-state fetch can outlast `T_keep`, past
     /// which the replica would release a final cut's snapshot, so each root named stays held, with its tree and its
@@ -1239,6 +1396,18 @@ pub trait Replica: Send {
     /// stop below it. `None` when it vouches for every frame. The default vouches for all.
     fn first_unvouched(&self) -> Option<Frame> {
         None
+    }
+
+    /// (Regions, step 4a; @engine-architect) The first frame of which this machine itself holds back what became of the actions,
+    /// whatever the others have settled: it can't vouch for it ([`Replica::first_unvouched`]), or has corrections of it still to
+    /// tell. The view's `final_frame` stops there too, but also where a silent player stops it. `None` for no such frame.
+    fn first_withheld(&self) -> Option<Frame> {
+        self.first_unvouched()
+    }
+
+    /// (Regions, step 2) Whether something of the world this one came from isn't here yet ([`Replica::take_portion`]).
+    fn is_part(&self) -> bool {
+        false
     }
 
     /// (M2 F5) A joiner's import of a donor's image at the signed frame `frame`, whose signed root is `root`: the
@@ -1361,6 +1530,18 @@ pub trait Replica: Send {
         None
     }
 
+    /// The live state for a file that keeps the domain: the world as [`Replica::world_snapshot`] gives it, and the physics of
+    /// the very same frame, `None` where they can't be had apart from the world's. Costs about a keyframe, on the thread of
+    /// the simulation, so it is asked for once per save. `None` from a model without snapshots, the default.
+    fn state_to_save(&mut self) -> Option<StateToSave> {
+        None
+    }
+
+    /// (Regions, step S) What it does with places from the domain's file. `None`, the default, for a replica that can't.
+    fn places(&mut self) -> Option<&mut dyn Places> {
+        None
+    }
+
     /// (S2 v1.22; M2 F1, @fable-reviewer's design note 2.3) The frame signatures due, at most `max`, oldest first:
     /// this machine's own state at signature frames that no rollback can change any more (below its rollback floor,
     /// which while the vote runs is its newest final cut), each with the set digest of the entries it applied and its
@@ -1371,11 +1552,103 @@ pub trait Replica: Send {
         Vec::new()
     }
 
+    /// (Regions, step 3d) Whether everybody has only what is near them of this world now. Then they state that part instead of
+    /// signing a root: [`Self::sig_points_due`]'s frames are those of [`Self::parts_held`].
+    fn in_parts(&self) -> bool {
+        false
+    }
+
+    /// (Regions, step 3d) The signature frames of which this machine can state its part ([`Self::part_at`]) in the world it
+    /// has now, oldest first, each with that state's root: a frame that goes, or comes back with another root, isn't what was
+    /// stated of it any more. Those of the frames [`Self::sig_points_due`] has given out alone, so nothing here is due that
+    /// isn't there. Empty by default, and in a world that is there whole for everybody.
+    fn parts_held(&self) -> Vec<(Frame, Hash)> {
+        Vec::new()
+    }
+
+    /// The part at one of those frames, with the set digest of the entries it was computed with.
+    fn part_at(&self, frame: Frame) -> Option<(Hash, Arc<dyn Part>)> {
+        let _ = frame;
+        None
+    }
+
+    /// (Regions, step 3) Whose machine this is, and how often in frames it states its part: said before each advance, whether or not
+    /// the world goes by places yet. One advance may step the frame at whose end that begins and the next one, whose actions
+    /// count already for what two compare. `settled`: up to which frame all parts are known to fit. What others tell of a later one may
+    /// still come, or change, so every frame since can be stepped again.
+    fn states_as(&mut self, me: MemberKey, every: u64, settled: Option<Frame>) {
+        let _ = (me, every, settled);
+    }
+
+    /// (Regions, step 3) What this machine's part has to tell others and hears from them ([`crate::told`]). `None`, the
+    /// default, where everybody has all of the world.
+    fn tells(&mut self) -> Option<&mut dyn crate::told::Tells> {
+        None
+    }
+
+    /// (Regions, step 3c) What it does for a player who walks on ([`crate::presence::walking`]). `None`, the default, where
+    /// everybody has all of the world.
+    fn walks(&mut self) -> Option<&mut dyn crate::presence::walking::Walks> {
+        None
+    }
+
+    /// (Regions, step 4) What it does where two sides that didn't hear each other are put together ([`crate::returning`]). `None`, the
+    /// default, where everybody has all of the world.
+    fn returns(&mut self) -> Option<&mut dyn crate::returning::Returns> {
+        None
+    }
+
+    /// What was told so far, for the statements.
+    fn passed(&self) -> Option<&dyn crate::statement::Passed> {
+        None
+    }
+
+    /// (Regions, step 4a) The members that the others go on without now, each with up to where their actions and statements are
+    /// known. What they may have changed since is named by [`Self::open_parts`] from the next advance on.
+    fn go_on_without(&mut self, silent: &[crate::statement::Silent]) {
+        let _ = silent;
+    }
+
+    /// (Regions, step 4a) What of the live world those may have changed; `None` while there is nobody.
+    fn open_parts(&self) -> Option<crate::statement::OpenParts> {
+        None
+    }
+
+    /// (Regions, step 3d) For those who are gone, the last frame at which time ran because of them, as the live world has it.
+    fn ends(&self) -> crate::statement::Ends {
+        crate::statement::Ends::default()
+    }
+
+    /// (Regions, step 4a) Whether `me` has said that its part ends, being too slow, and hasn't gone on with that of the others yet.
+    fn part_ends(&self, me: &MemberKey) -> bool {
+        let _ = me;
+        false
+    }
+
+    /// (Regions; divergence.md 4.5q) The frame at which the part of `who` ended, if they haven't gone on since: whether anybody knows yet how
+    /// far it goes ([`Self::ends`]) or not. So whoever knows of their own end sees every one that began before it.
+    fn part_ended_at(&self, who: &MemberKey) -> Option<Frame> {
+        let _ = who;
+        None
+    }
+
+    /// (Regions, step 3d) The ends of which `me` has to say what it knows, as the live world has them.
+    fn asked_of(&self, me: &MemberKey) -> Vec<crate::statement::Asked> {
+        let _ = me;
+        Vec::new()
+    }
+
     /// (S2 v1.22; M2 F1) What kept this machine's own signature frames from being signed, counted since its start:
     /// frames passed without a record, records dropped for a root that can't be had, set roots refused. 0 in an
     /// ordinary session; pe-app reports them. Default: none (a replica without signatures).
     fn sig_counts(&self) -> SigCounts {
         SigCounts::default()
+    }
+
+    /// How often something an edit made took the place of something here with the same id (world-model.md 2.1). 0 in every honest
+    /// game; pe-app reports it. Default: none (a replica that doesn't count it).
+    fn pushed_out(&self) -> u64 {
+        0
     }
 
     /// (S2 v1.38) Whether the world's players are physics-based (world-model.md 6.6, config item 9), instead of walked
@@ -2006,6 +2279,50 @@ pub enum PullBase {
     Ready,
 }
 
+/// (S2 v1.44; regions, step 2) Some of the world at a signed frame ([`Replica::take_portion`]): what came since the last one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Portion {
+    /// It is a pull's first: nothing of an earlier one is any part of it, not even of one of the same frame. That one's giver may
+    /// have given what was wrong, and the records come anew.
+    pub starts: bool,
+    /// The signed frame, with the heads of its set, and the root signed there.
+    pub cut: Cut,
+    pub target_root: Hash,
+    pub records: Vec<Record>,
+    pub blobs: Vec<Bytes>,
+    /// Parts of the donor's physics ([`Replica::physics_part`]): of every body these records are of.
+    pub bodies: Vec<Bytes>,
+    /// The cubes that something is still missing from, in what a walk of the donor's tree has seen. None: this is all of the
+    /// world.
+    pub missing: Vec<CellKey>,
+}
+
+/// Where a replica started in a part of a world ([`Replica::start_in_part`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Started {
+    pub at: Frame,
+    /// The last action of every chain in its state: agreement goes on from these.
+    pub heads: Vec<ChainHead>,
+    /// The hashes of what may differ from part to part (pe-world `World::apart_hashes`), to compare with a second member's.
+    pub apart: [Hash; 5],
+}
+
+/// Where a replica is with a [`Portion`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortionState {
+    /// It has none under way: the last one is in the live world.
+    Idle,
+    /// It is being put together and checked.
+    Making,
+    /// It rests on more: these objects, which something in it names and an honest world always has, and the physics of these
+    /// bodies. Another portion of the same frame adds them.
+    Needs { objects: Vec<ObjectId>, bodies: Vec<ObjectId> },
+    /// It is right, as far as it goes, and is being stepped up to the present.
+    Stepping,
+    /// It can't be taken: what was taken before stays.
+    Refused(ImportError),
+}
+
 /// What came of a part of a donor's physics put into [`Replica::pull_base`]'s state ([`Replica::groups_taken`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GroupsTaken {
@@ -2134,6 +2451,140 @@ pub fn module_wait(source_lengths: &[u64], w_fg: std::time::Duration) -> std::ti
     let n = u32::try_from(source_lengths.len()).unwrap_or(u32::MAX);
     w_fg.saturating_add(std::time::Duration::from_millis(bytes.saturating_mul(1_000) / R_THIN))
         .saturating_add(T_BUILD.saturating_mul(n))
+}
+
+/// Something of pe-replica's or pe-world's that only passes through whoever drives the replica.
+pub type Sealed = Box<dyn Any + Send>;
+/// Makes of a place read from the domain's file (pe-world's `savelog::SavedPlace`) what [`Places::wake`] takes, on whatever
+/// thread; and how many of its piles don't fit and start awake. An error says why it can't.
+pub type BuildPlace = Box<dyn FnOnce(Sealed) -> Result<(Sealed, usize), String> + Send>;
+/// Steps what a place missed, on whatever thread, and gives what [`Places::put_in`] takes. `None` if a step can't be made.
+pub type WakePlace = Box<dyn FnOnce() -> Option<Sealed> + Send>;
+
+/// (Regions, step S) What a replica does with a place that nobody has loaded and that comes from the domain's file.
+pub trait Places {
+    fn builds(&self) -> BuildPlace;
+    /// Keeps the state of `f` as long as any from so far back is kept: a place may be woken there. To be called before that
+    /// frame is stepped.
+    fn keep_state(&mut self, f: Frame);
+    /// `place` goes on from `wakes`, the frame of the first signed presence there, with up to a minute caught up before it.
+    /// `None` if this machine has no state of that frame any more, or it isn't a place.
+    fn wake(&self, place: &Sealed, wakes: Frame) -> Option<WakePlace>;
+    /// These cells have been in use here since that frame, from a copy that isn't the newest, and a newer one is being looked for, or they stand
+    /// in ([`Self::stands`], [`crate::presence::walking::Walks::stands_empty`]): what lies there then is remembered, of those that stand in from
+    /// when they came. Whatever comes there after that stays when another copy goes in, a newer one or the real one, since nobody who had it could
+    /// know of it. Of those not named any more it is forgotten. It costs what lies in those that are new.
+    fn uses_older(&mut self, cells: &BTreeMap<CellKey, Frame>) {
+        let _ = cells;
+    }
+    /// Those of these cells in which something lies that wasn't there when they began to stand in, and that is no guess. It costs what lies in them.
+    fn came_into(&self, cells: &BTreeSet<CellKey>) -> BTreeSet<CellKey> {
+        let _ = cells;
+        BTreeSet::new()
+    }
+    /// (Step 4) Places that are here, in which time stood still and somebody is present now: each is to be run, soon and on whatever
+    /// thread, and what it gives put in. At most `most` at a time; the rest is named the next time. It costs a look at one map where
+    /// there is none. One that turns out otherwise, since an action from before came late, is named again.
+    fn wake_here(&mut self, most: usize) -> Vec<WakePlace> {
+        let _ = most;
+        Vec::new()
+    }
+    /// Puts in what [`WakePlace`] gave: how many things came.
+    fn put_in(&mut self, woken: Sealed) -> Result<usize, NotPutIn>;
+    /// (Step 4) What this machine had to itself in the world it has left ([`Replica::go_over_beside`]), as it was at the stated frame
+    /// `last`. `of` says of a cube, with all in it or alone and right since that frame, what becomes of it. What stands is as of `now`,
+    /// to be put in as it is; what runs is woken at `now` first ([`Self::wake_at_once`]). `None` if there's nothing left of that frame.
+    fn left_behind(
+        &mut self,
+        last: Frame,
+        now: Frame,
+        of: &dyn Fn(&CellKey, bool, Frame) -> Left,
+    ) -> Option<LeftBehind> {
+        let _ = (last, now, of);
+        None
+    }
+    /// (Step 4b) What somebody else gave of a place that they had to themselves and in which time has stood still since: for [`Self::wake`],
+    /// checked like any other answer. `others_came`: whether somebody has come near a cell since, so that nothing is known of the smaller
+    /// ones in it.
+    fn handed(&self, came: &Came<'_>, others_came: &dyn Fn(&CellKey) -> bool) -> Result<Sealed, NotTaken> {
+        let _ = (came, others_came);
+        Err(NotTaken::Whole)
+    }
+    /// The same of an older copy, since nobody who is here has the place as it was last. What was in it then and lies elsewhere by now,
+    /// where somebody is, stays there.
+    fn handed_older(&self, came: &Came<'_>) -> Result<Sealed, NotTaken> {
+        self.handed(came, &|_| true)
+    }
+    /// These cells with nothing in them from `at` on, for [`Self::put_in`]: nobody who is here has them. `None` if it can't be made.
+    fn empty_place(&self, cells: &[CellKey], at: Frame) -> Option<Sealed> {
+        let _ = (cells, at);
+        None
+    }
+    /// `place`, an older copy, as it stands at `at`, a frame that this machine can give, for [`Self::put_in`]: nobody is present there, so
+    /// it isn't woken yet, and its marks say since when time has stood still. It is no real state, but in those cells that are `real`: nobody
+    /// was in them since. `None` if it can't be made.
+    fn stands(&self, place: &Sealed, at: Frame, real: &dyn Fn(&CellKey) -> bool) -> Option<Sealed> {
+        let _ = (place, at, real);
+        None
+    }
+    /// (Step 4) The state of a cell in what [`LeftBehind::kept`] has. `None` if it isn't in it.
+    fn copy_in(&self, kept: &Sealed, cell: &CellKey) -> Option<CellCopy> {
+        let _ = (kept, cell);
+        None
+    }
+    /// The state of a cell that is here and in which time stood still from `at` until `to`, or a later frame. `None` if no state from between them is
+    /// kept, it wasn't here for certain, or it was used without its real state itself.
+    fn copy_before(&self, cell: &CellKey, (at, to): (Frame, Frame)) -> Option<CellCopy> {
+        let _ = (cell, at, to);
+        None
+    }
+    /// The hash that `cell` has in what somebody gave as its state ([`CellCopy::bytes`]). `None` if that is something else.
+    fn copy_hash(&self, cell: &CellKey, bytes: &[u8]) -> Option<Hash> {
+        let _ = (cell, bytes);
+        None
+    }
+    /// [`Self::wake`] with nothing caught up.
+    fn wake_at_once(&self, place: &Sealed, wakes: Frame) -> Option<WakePlace> {
+        self.wake(place, wakes)
+    }
+}
+
+/// What [`Places::left_behind`] gives; `None` where nothing is of that kind.
+#[derive(Default)]
+pub struct LeftBehind {
+    pub runs: Option<Sealed>,
+    pub stands: Option<Sealed>,
+    /// All of that and what somebody else has begun anew ([`Left::Begun`]), as it was then, for [`Places::copy_in`]. Not a place that this
+    /// player used without its real state themselves: that is no real state, however new it is.
+    pub kept: Option<Sealed>,
+}
+
+/// The state of one cell, for somebody who has to work with it, whoever gives it to them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellCopy {
+    pub hash: Hash,
+    /// It was right as of this frame.
+    pub at: Frame,
+    pub bytes: Vec<u8>,
+}
+
+/// Why a place wasn't put in. Nothing was changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotPutIn {
+    /// All of the world is here.
+    Whole,
+    /// It is as of a frame that this machine doesn't keep any more, or hasn't stepped yet: it is to be woken again.
+    When,
+    /// It is something else.
+    NoPlace,
+}
+
+/// A state as [`Replica::state_to_save`] gives it, both parts of one frame and opaque here.
+pub struct StateToSave {
+    /// pe-world's `WorldSnapshot`.
+    pub world: Arc<dyn Any + Send + Sync>,
+    /// pe-physics's `Keyframe`, by group.
+    pub physics: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 #[cfg(test)]
