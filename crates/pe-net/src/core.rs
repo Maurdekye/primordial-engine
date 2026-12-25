@@ -3468,6 +3468,8 @@ impl Transport for Core {
             oldest_unacked_ns: oldest.map(|d| d.as_nanos() as u64),
             repair_in: c.repair_in,
             repair_out: c.repair_out,
+            line_in: s.udp_rx.bytes,
+            line_out: s.udp_tx.bytes,
             repair_owed: queued[Lane::Repair as usize] + on_streams(Lane::Repair),
             answers_owed: c.link.waiting_for_streams(Lane::Action) + on_streams(Lane::Action),
         }
