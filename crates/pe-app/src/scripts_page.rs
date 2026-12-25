@@ -22,7 +22,7 @@ use crate::script_list::{Removed, Scripts, View, objects};
 use crate::sessions_page::wrapped;
 
 /// The page's first button id, between the Domains page's own and People's.
-pub const BASE: u32 = 0x2_8000;
+pub const BASE: u32 = 0x3_0000;
 const BACK: u32 = BASE;
 const START: u32 = BASE + 1;
 const AGAIN: u32 = BASE + 2;
