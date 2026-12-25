@@ -179,8 +179,24 @@ pub enum Job {
     Tx(String, Transaction),
 }
 
-/// How many things of whose a [`Job::CountOf`] found.
-pub type Counted = (MemberKey, usize);
+/// How many things of whose a [`Job::CountOf`] found, and among how much.
+pub type Counted = (MemberKey, usize, Reach);
+
+/// Whether something was looked for in the whole domain, or only in what is here of one with a range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    All,
+    Near,
+}
+
+impl Reach {
+    fn of(world: &WorldSnapshot) -> Reach {
+        if world.has_everything() { Reach::All } else { Reach::Near }
+    }
+}
+
+/// What is said after deleting what is here, where more may be elsewhere.
+const FARTHER: &str = "There may be more farther away.";
 
 /// How often the worker looks for `/Spawned` while it hasn't found it.
 pub const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
@@ -365,7 +381,7 @@ impl Spawner {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clear_status.clone()
     }
 
-    /// What became of the last [`Job::ClearOf`], once.
+    /// What became of the last [`Job::ClearOf`], or why the last [`Job::CountOf`] couldn't be done, once.
     pub(crate) fn take_of_status(&self) -> Option<String> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).of_status.take()
     }
@@ -694,21 +710,33 @@ fn work(
             return;
         }
         let said = match &job {
+            // Read before anything is looked for: these go by all there is.
+            Job::CountOf(_) | Job::ClearOf(_) | Job::Clear | Job::ClearHome if world.newest().is_part() => {
+                crate::entering::NOT_ALL_HERE.into()
+            }
             Job::Tx(what, tx) => match api.apply(c, tx.clone(), &ApplyOpts::default()) {
                 Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => format!("{what}: done"),
                 r => said(what, r),
             },
             Job::AddHome(what, tx) => home.add(api, c, what, tx),
-            Job::ClearHome => home.clear(api, c),
+            Job::ClearHome => near_only(home.clear(api, c), Reach::of(&world.newest())),
+            Job::ClearOf(k) if Reach::of(&world.newest()) == Reach::Near => clear_everywhere(world, *k, stop),
             Job::ClearOf(k) => clear_with(api, c, &ApplyOpts::default(), CLEAR_ROUNDS, Whose::Of(world, *k)),
             Job::CountOf(k) => {
-                let n = made_by(&world.newest(), *k).0.len();
-                state.lock().unwrap_or_else(|e| e.into_inner()).counted = Some((*k, n));
-                format!("What {} brought: {n}", crate::leave::player(*k))
+                let snap = world.newest();
+                let (n, reach) = match Reach::of(&snap) {
+                    Reach::All => (made_by(&snap, *k).0.len(), Reach::All),
+                    // As the world itself will go by it: a thing on another's goes too.
+                    // What may stay, because something of another's may hang below it, isn't counted: it is a least number.
+                    Reach::Near => (snap.made_by(*k).go.len(), Reach::Near),
+                };
+                state.lock().unwrap_or_else(|e| e.into_inner()).counted = Some((*k, n, reach));
+                let least = if reach == Reach::Near { "at least " } else { "" };
+                format!("What {} brought: {least}{n}", crate::leave::player(*k))
             }
             _ if !look(&mut found) => "This world has no Spawned folder: spawning needs the test course".into(),
             Job::Spawn(k, at) => said(k.name(), paced(api, c, &spawn_tx(*k, *at), &ApplyOpts::default())),
-            Job::Clear => clear(api, c),
+            Job::Clear => near_only(clear(api, c), Reach::of(&world.newest())),
             Job::Limit(n) => match api.apply(c, limit_tx(*n), &ApplyOpts::default()) {
                 Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => {
                     format!("Shape limit {n}: set (every member switches at this change's frame)")
@@ -722,7 +750,8 @@ fn work(
         if matches!(job, Job::Clear | Job::ClearHome) {
             st.clear_status = Some(said.clone());
         }
-        if matches!(job, Job::ClearOf(_)) {
+        // A count that says why it can't be made, too: no number comes then.
+        if matches!(job, Job::ClearOf(_)) || matches!(job, Job::CountOf(_)) && said == crate::entering::NOT_ALL_HERE {
             st.of_status = Some(said.clone());
         }
         st.status = Some(said);
@@ -934,6 +963,35 @@ fn clear(api: &dyn WorldApi, c: &Caller) -> String {
     let own = !crate::may::May::here(Some(c.member.into())).others;
     let whose = if own { Whose::Own } else { Whose::Everyone };
     clear_with(api, c, &ApplyOpts::default(), CLEAR_ROUNDS, whose)
+}
+
+/// What a clear that takes only what is here says, with a word on the rest where there may be one.
+fn near_only(said: String, reach: Reach) -> String {
+    let done = said.starts_with("Cleared") || said.starts_with("Nothing");
+    if reach == Reach::Near && done { format!("{said}. {FARTHER}") } else { said }
+}
+
+/// (Regions, world-model.md 7.8b) In a domain with a range nobody has all that somebody made. So an admin signs that all of it goes: what
+/// runs loses it at once, and what stands still when somebody goes there. Says what came of it.
+fn clear_everywhere(world: &ApiShared, who: MemberKey, stop: &AtomicBool) -> String {
+    let name = crate::leave::player(who);
+    let before = world.newest().cleared(&who);
+    world.ask_clear(who);
+    let until = std::time::Instant::now() + RATE_PATIENCE;
+    while world.newest().cleared(&who) == before {
+        if stop.load(Ordering::Acquire) || std::time::Instant::now() >= until {
+            return match world.drop_clear(who) {
+                true => format!("What {name} made couldn't be deleted now. Try again."),
+                false => {
+                    format!("Deleting what {name} made in this domain: sent, but it hasn't taken effect here yet.")
+                }
+            };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    format!(
+        "Deleted what {name} made here. What somebody holds stays, and so does anything with other players' things in it. What's farther away goes as soon as somebody gets there."
+    )
 }
 
 /// [`clear`] with `opts` and at most `rounds` rounds (a test's dry run takes one: nothing is removed between rounds).
@@ -1252,6 +1310,117 @@ mod tests {
         assert!(s.available(), "the panel comes up once the plane is here");
     }
 
+    /// (Regions) In a domain with a range the game has only what is near, and doesn't say of that that it is all there is: the count is a
+    /// least number, what an admin deletes is signed for the whole domain and not deleted thing by thing, and a clear says that there may be
+    /// more. Without a range all of it is as ever. Red with a range that isn't asked for.
+    #[test]
+    fn what_is_near_is_not_taken_for_the_whole_domain() {
+        let (me, sam) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
+        for range in [0, 1] {
+            let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
+            w.set_member(me, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
+            for n in 1..=3 {
+                let id = pe_seams::ObjectId::from_u128(0x5a5a_0000 + n);
+                w.create(id, None, sam, pe_world::GENESIS).expect("made");
+            }
+            w.set_sim_range(range).expect("a settings object");
+            w.set_frame(pe_seams::Frame(4));
+            let facts =
+                crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
+            let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {});
+            let snap = ports.shared.newest();
+            assert_eq!(snap.has_everything(), range == 0, "{range}");
+            let s = Spawner::start(&ports, me).expect("the worker");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            assert!(s.ask(Job::CountOf(sam)));
+            let counted = loop {
+                if let Some(c) = s.take_counted() {
+                    break c;
+                }
+                assert!(Instant::now() < deadline, "it was never counted");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(counted, (sam, 3, if range == 0 { Reach::All } else { Reach::Near }));
+            assert_eq!(near_only("Cleared 3".into(), counted.2) == "Cleared 3", range == 0);
+            assert_eq!(near_only("Clear: refused".into(), counted.2), "Clear: refused");
+            if range == 0 {
+                continue;
+            }
+            // It is asked of the simulation, with nothing deleted by itself. Where agreement doesn't take it, it wasn't sent, and the
+            // menu says so; where it does, the world here never shows it in this test.
+            for (taken, says) in
+                [(false, "couldn't be deleted now. Try again."), (true, "it hasn't taken effect here yet.")]
+            {
+                assert!(s.ask(Job::ClearOf(sam)));
+                let mut asked = BTreeSet::new();
+                let said = loop {
+                    ports.shared.sign_clears(|k| {
+                        asked.insert(k);
+                        taken
+                    });
+                    if let Some(said) = s.take_of_status() {
+                        break said;
+                    }
+                    assert!(Instant::now() < deadline, "the job never ended");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(asked, BTreeSet::from([sam]));
+                assert!(said.ends_with(says), "{said}");
+                let mut left = 0;
+                ports.shared.sign_clears(|_| {
+                    left += 1;
+                    true
+                });
+                assert_eq!(left, 0, "and nothing is signed after the menu has given up");
+            }
+        }
+    }
+
+    /// (Regions, step 2; @engine-architect) Sam's folder is here, and Bob's house under it isn't yet: what is here says that the folder
+    /// is Sam's alone. So nothing is counted or deleted by it before all of the domain is here, and the admin reads why. Red with
+    /// the folder deleted by what is here.
+    #[test]
+    fn what_somebody_brought_isn_t_deleted_while_more_of_the_domain_arrives() {
+        let (me, sam, bob) = (MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32]));
+        let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
+        let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
+        w.set_member(me, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
+        let [folder, house] = [1, 2].map(|n| pe_seams::ObjectId::from_u128(0x5a5a_0000 + n));
+        w.create(folder, None, sam, pe_world::GENESIS).expect("made");
+        w.set_part(true);
+        w.set_frame(pe_seams::Frame(4));
+        let facts =
+            crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
+        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {});
+        assert_eq!(made_by(&ports.shared.newest(), sam).0.len(), 1, "by what is here it would go");
+        let s = Spawner::start(&ports, me).expect("the worker");
+        let done = |s: &Spawner| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while s.state.lock().unwrap().pending > 0 {
+                assert!(Instant::now() < deadline, "the job never ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for job in [Job::CountOf(sam), Job::ClearOf(sam), Job::Clear] {
+            assert!(s.ask(job.clone()));
+            done(&s);
+            assert_eq!(s.status().as_deref(), Some(crate::entering::NOT_ALL_HERE), "{job:?}");
+        }
+        assert!(s.take_counted().is_none(), "no number that isn't right");
+        assert_eq!(s.take_of_status().as_deref(), Some(crate::entering::NOT_ALL_HERE));
+        // All of it is here: the folder stays, for the house in it.
+        w.create(house, Some(folder), bob, pe_world::GENESIS).expect("made");
+        w.set_part(false);
+        w.set_frame(pe_seams::Frame(5));
+        ports.shared.keep(w.snapshot(pe_seams::Frame(5)));
+        assert!(s.ask(Job::CountOf(sam)));
+        done(&s);
+        assert_eq!(s.take_counted(), Some((sam, 0, Reach::All)));
+        ports.close();
+        s.stop(Duration::from_secs(6));
+    }
+
     /// A session's end (app.md 4.1; design d3's L4): with pe-api's ports closed first, as the session's stop does,
     /// the spawn worker stops within its bound: the job it is on is answered at once, and the counted spawn's other
     /// jobs, queued behind it, are never run. The menu and the console then see no spawner.
@@ -1376,6 +1545,7 @@ mod tests {
                 parent: Target::Existing(spawned),
                 index: None,
                 size: 1,
+                of: pe_world::edit::copied_mark(&[template]),
             };
             let t = pe_world::edit::Transaction {
                 inline: vec![],
@@ -1415,12 +1585,13 @@ mod tests {
         let (_, spare) = (copies.remove(0), copies.remove(0));
         for (f, parent) in [(5, spawned), (6, copies[0])] {
             let (source, parent) = (Target::Existing(template), Target::Existing(parent));
+            let of = pe_world::edit::copied_mark(&[template]);
             let t = pe_world::edit::Transaction {
                 inline: vec![],
                 actor: Actor::Person,
                 label: None,
                 preconditions: vec![],
-                ops: vec![Op::Copy { source, new: 0, parent, index: None, size: 1 }],
+                ops: vec![Op::Copy { source, new: 0, parent, index: None, size: 1, of }],
                 blobs: vec![],
             };
             let e = other.next(pe_seams::Class::Edit, pe_seams::Frame(f), bytes::Bytes::from(t.encode()));
@@ -1475,6 +1646,7 @@ mod tests {
                 parent: Target::Existing(spawned),
                 index: None,
                 size: 1,
+                of: pe_world::edit::copied_mark(&[template]),
             };
             let t = pe_world::edit::Transaction {
                 inline: vec![],
@@ -1696,6 +1868,7 @@ mod tests {
             parent: Target::Existing(spawned),
             index: None,
             size: 1,
+            of: pe_world::edit::copied_mark(&[template]),
         };
         let t = pe_world::edit::Transaction {
             inline: vec![],
