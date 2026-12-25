@@ -76,6 +76,25 @@ own file decides, and nothing in the simulation reads either. Everything below h
   since they couldn't fetch its chunks.
 - **The limit** is 16 MiB a file for now, since the store is in memory and a save holds every byte.
 
+## 2b. Where a machine has only a part of the world
+
+(Regions; world-model.md 3.5a.) What physics needs of a place comes along with it, and so do its small blobs. What is only drawn or heard
+is fetched like any other blob, and three things differ from a world that everybody has whole:
+
+- **A place that comes in names files that no edit told of.** So the present state is compared with the last one looked at every quarter of
+  a second, whatever way something came in: walked to, from the domain's file, after a return, or in the world beside this one that
+  the player is in. It costs the rows that differ, and nothing where nothing came. Each new name is asked first of whoever gave the place
+  (`Fetcher::note_given`): they may be the only one who has it. Nothing is charged to them as an author.
+- **What goes with its place isn't deleted.** Others who come there may have nobody else to ask. So a machine goes on serving what an
+  object named that went with its place, if it has all bytes of it, and no longer fetches what it hasn't. An object is told from a deleted one
+  by its mark (`World::find`).
+- **It ends once the place is here again without the object:** then it was deleted or taken elsewhere meanwhile. What went out of a place that
+  stayed, as when somebody threw it, is kept. 64 of those away are looked
+  at each time. One that is known for longer is only given to somebody who names its hash.
+- **The machine with the domain's file fetches what others' places name** (`47-storing-far-places.md`), though its own world never has
+  them: as soon as such a place is written, first from whoever gave it. They wait with leaving until the place counts as stored, and
+  that it does only with all its files. What comes after they are gone goes in with the next save. From then on this machine serves it too.
+
 ## 3. Messages (Bulk lane)
 
 Each message is the format byte `1`, a kind byte and a body. It has one encoding: a list's count is implied by its

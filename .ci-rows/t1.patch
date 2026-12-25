@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 86d740d7dc49dc91798472bbb02c08aae49cf32b..68bacf6b1cf3bf3738f6cac153f93d170f10eb4b 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -856,7 +856,7 @@ impl Sees for Now<'_> {
+     /// Also one that is in doubt without what lies in it. Asked for with all of that, nobody could give it to whoever stands there themselves: the smaller places around them
+     /// only they have as they are now. So of two who both guessed a place one never got the other's, though it counted.
+     fn apart(&self, cube: &CellKey) -> bool {
+-        self.apart.contains_key(cube) || self.doubt.is_alone(cube)
++        self.apart.contains_key(cube)
+     }
+ 
+     fn comes_by_itself(&self, ask: &CellAsk) -> bool {
