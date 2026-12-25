@@ -49,7 +49,13 @@ pub use runtime::Settings;
 /// - 11: `pe.query_near` is paid for by what is near its centre, not by the world's size (logic.md 3.4).
 /// - 12: a script's step count goes on over a domain's sessions (logic.md 3.4a).
 /// - 13: a script that fails stops on that object only (logic.md 3.6), and failed work has an allowance of its own (4.5).
-pub const RESULT_VERSION: u32 = 13;
+/// - 14: a script's destroy, and what its copy of a guest's thing is, go by whose the things are (world-model.md 7.8a).
+/// - 15: on a guest's thing `place_player` moves only that guest (world-model.md 7.8a).
+/// - 16: no script runs on what is switched off or in a folder, and searches leave out what is off (logic.md 3.2a).
+/// - 17: a script sets fields of other objects (logic.md 3.3b).
+/// - 19: a call runs on with the next object when it fails on one, and no longer runs everything again to find it; work is
+///   priced by object, so it can be counted by cell (logic.md 3.6, 4.5).
+pub const RESULT_VERSION: u32 = 19;
 
 /// The wasmtime release pe-logic runs on, as pinned in the workspace manifest (`=50.0.1`). A test checks it against
 /// Cargo.lock.
@@ -83,6 +89,7 @@ pub fn identity(settings: &Settings, run: &run::RunSettings) -> Vec<u8> {
     }
     b.extend_from_slice(&run::LINK_FUEL.to_le_bytes());
     b.extend_from_slice(&run::CALL_FUEL.to_le_bytes());
+    b.extend_from_slice(&run::TELL_FUEL.to_le_bytes());
     b.extend_from_slice(&(run::MAX_CHAIN as u32).to_le_bytes());
     // Only the field graph adds bytes, so `KeyThenIndex` keeps the identity runners had before it (3.5).
     if *order == run::Rule::FieldGraph {
