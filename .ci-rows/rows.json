@@ -1,0 +1,56 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "23a2290373ab751d0af5fa40dae524aa1c28c21e",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "681a3e8a23d9d368cf0a84a25223b1a6e6cf0895",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_is_back_at_once_hears_of_a_visit"
+   ],
+   "fails": [
+    "whoever_is_back_at_once_hears_of_a_visit_that_began_after_their_world"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "55a0539b99f554af03e7a2f24011c66bae57ea75",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_is_back_at_once_hears_of_a_visit"
+   ],
+   "fails": [
+    "whoever_is_back_at_once_hears_of_a_visit_that_began_after_their_world"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
