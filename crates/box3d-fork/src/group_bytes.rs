@@ -362,7 +362,7 @@ pub fn read_group(r: &mut SnapReader<'_>, geometry: &Geometries, statics: usize,
         if members.is_empty() {
             return None;
         }
-        islands.push(GroupIsland { bodies: members, constraint_remove_count, asleep });
+        islands.push(GroupIsland { bodies: members, constraint_remove_count, asleep, stands: false });
     }
     // Which bodies are in an island is told by the islands alone: the reader's bodies name none.
     for (b, _) in bodies.iter_mut().zip(&in_one).filter(|(_, i)| **i) {
