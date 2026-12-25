@@ -2,14 +2,16 @@
 //! address; B joins by that address at the cut that admits it (app.md 4, "Joining from a cut"; "Join by address", the
 //! only way in). Once A's console says B joined, an agent
 //! on A commits a lamp script through MCP, binds it to the preset's Lamp with the script's `Blink`
-//! and `Glow`, then commits a second version that glows blue instead of warm white. B's own agent watches the Lamp
-//! through B's MCP and finds the first kept frame it glows blue: `F + 2`, where `F` is the activation frame A's `mine`
-//! reports, which every machine takes from final frames. The new code runs from `F + 1` (S6's
+//! and `Glow`, then commits a second version that glows blue instead of warm white, one brighter at each step. B's own
+//! agent watches the Lamp through B's MCP and reads the frames around the change. `F` is the activation frame A's
+//! `mine` reports, which every machine takes from final frames. The new code runs from `F + 1` (S6's
 //! `ActivationNote::Activated`; logic.md 6.2 step 3), and a snapshot at frame f is the state before f is stepped
-//! (app.md 3.1), so `F + 1` still shows warm white and `F + 2` is the first state the new code wrote. Last, A replays
-//! its session from frame 0 (`--check-replay`, the console's `replay`; the plan's "the live run equals the replay"),
-//! and the root at every signature frame A signed must be the signed one. The test drives pe-app through its command
-//! line, its console and MCP only.
+//! (app.md 3.1), so `F + 1` still shows warm white and `F + 2` is the first state the new code wrote, at brightness 2.
+//! A machine that steps several frames at once shows an agent only the last of them (api.md 9.1), so `F + 1` or `F + 2`
+//! may never have been shown. That is why the blue lamp counts: any blue frame says when the new code began. Last, A
+//! replays its session from frame 0 (`--check-replay`, the console's `replay`; the plan's "the live run equals the
+//! replay"), and the root at every signature frame A signed must be the signed one. The test drives pe-app through its
+//! command line, its console and MCP only.
 //!
 //! Each agent is this test binary again: pe-app's `--agent` runs it with `demo_agent` as the one test, and with
 //! `PE_DEMO_ROLE` (`author` on A, `observer` on B) and `PE_DEMO_DIR` passed through pe-app's environment. It writes
@@ -30,10 +32,9 @@ use serde_json::{Value, json};
 /// pe-logic's lamp; its "on" colour is the first version's.
 const LAMP: &str = include_str!("../../pe-logic/tests/scripts/lamp/src/lib.rs");
 const WARM: &str = "Glow { r: 1.0, g: 0.8, b: 0.6, intensity: 1.0 }";
-/// The second version's "on" colour.
-const BLUE: &str = "Glow { r: 0.2, g: 0.4, b: 1.0, intensity: 1.0 }";
+/// The second version's "on" colour: one brighter at each step, from the first version's 1.
+const BLUE: &str = "Glow { r: 0.2, g: 0.4, b: 1.0, intensity: me.glow.intensity + 1.0 }";
 const WARM_RGBA: [f64; 4] = [1.0, 0.8, 0.6, 1.0];
-const BLUE_RGBA: [f64; 4] = [0.2, 0.4, 1.0, 1.0];
 /// Each pe-app's `--seconds`: a run that fails ends on its own by then, with its stats in its log.
 const RUN_S: u64 = 150;
 /// The whole demo's limit, from A's start.
@@ -68,16 +69,19 @@ fn an_agent_on_a_edits_the_lamp_and_b_sees_it_at_the_agreed_frame() {
     let author = result(&dir, "author", &mut [&mut a, &mut b], until);
     let observer = result(&dir, "observer", &mut [&mut a, &mut b], until);
     let f2 = author["f2"].as_u64().unwrap_or_else(|| panic!("A's activation frame: {author}"));
-    let first = observer["first_blue"].as_u64().unwrap_or_else(|| panic!("B's first blue frame: {observer}"));
     // The new code runs from F + 1 (logic.md 6.2 step 3), and a snapshot at frame f is the state before f is stepped
-    // (app.md 3.1): F + 1 is the last warm state, and F + 2 the first one the new code wrote.
-    assert_eq!(
-        first,
-        f2 + 2,
-        "B's Lamp is first blue once F + 1, the new code's first frame, is stepped: {author} {observer}"
-    );
-    let before = rgba(&observer["before"][1]).unwrap_or_else(|| panic!("B's Lamp at F + 1: {observer}"));
-    assert!(is(before, WARM_RGBA), "and warm white before F + 1 is stepped: {observer}");
+    // (app.md 3.1): F + 1 is the last warm state, and F + 2 the first one the new code wrote. Whichever frames B could
+    // read, each shows just that.
+    let seen = observer["seen"].as_array().unwrap_or_else(|| panic!("what B saw: {observer}"));
+    for s in seen {
+        let (f, g) = s[0].as_u64().zip(rgba(&s[1])).unwrap_or_else(|| panic!("{s}: {observer}"));
+        assert!(
+            is(g, glow_at(f, f2)),
+            "B's Lamp at {f}, with F = {f2}: {g:?}, not {:?}: {author} {observer}",
+            glow_at(f, f2)
+        );
+    }
+    println!("B's Lamp around F = {f2}: {observer}");
     // The plan's "the live run equals the replay" (pe-app's `replay`): A replays its session from frame 0, B's join and
     // both versions of the lamp included, and the root at every signature frame A signed is the signed one.
     writeln!(a_in, "replay").and_then(|()| a_in.flush()).expect("A reads `replay`");
@@ -177,12 +181,13 @@ async fn author(dir: &Path) -> Value {
             _ => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     };
-    assert!(is(fin.1, BLUE_RGBA), "A's final Lamp after F = {f2}: {fin:?}");
+    assert!(is(fin.1, glow_at(fin.0, f2)), "A's final Lamp after F = {f2}: {fin:?}");
     json!({"lamp": lamp, "script": script, "f1": f1, "f2": f2, "warm_seen_at": warm, "final": [fin.0, fin.1]})
 }
 
-/// B: polls its own newest frames until the Lamp glows blue, then finds the first blue frame among the kept ones
-/// (api.md 9.1, the last 2 s) and reads the frame before it.
+/// B: polls its own newest frames until the Lamp glows blue, then reads the frames between the last warm one and that one
+/// (api.md 9.1, the last 2 s). `seen` is what the Lamp was at each frame it could read, the first of them warm and the
+/// last blue; `never_shown` are the frames between that B's game stepped together with a later one.
 async fn observer() -> Value {
     let c = connect().await;
     let lamp = lamp_id(&c).await;
@@ -197,22 +202,19 @@ async fn observer() -> Value {
         }
         assert!(Instant::now() < until, "B's Lamp never turned blue; last warm frame {last_warm:?}");
         match glow(&c, &lamp, json!("latest")).await {
-            Some((frame, g)) if is(g, WARM_RGBA) => last_warm = Some(frame),
-            Some((frame, g)) if is(g, BLUE_RGBA) => {
+            Some((frame, g)) if is(g, WARM_RGBA) => last_warm = Some((frame, g)),
+            Some((frame, blue)) if is_blue(blue) => {
                 let warm = last_warm.unwrap_or_else(|| panic!("blue at {frame} before any warm frame"));
-                let mut first = frame;
-                for f in warm + 1..frame {
-                    match glow(&c, &lamp, json!(f)).await {
-                        Some((_, g)) if is(g, BLUE_RGBA) => {
-                            first = f;
-                            break;
-                        }
-                        Some(_) => {}
-                        None => panic!("frame {f} isn't kept"),
+                let (mut seen, mut never_shown) = (vec![warm], vec![]);
+                for f in warm.0 + 1..frame {
+                    match call(&c, "world_query", glow_query(&lamp, json!(f))).await {
+                        Ok(q) => seen.push(parse_glow(&q).unwrap_or_else(|| panic!("no Glow at {f}: {q}"))),
+                        Err(e) if e["code"] == "snapshot_gone" => never_shown.push(f),
+                        Err(e) => panic!("the Lamp at {f}: {e}"),
                     }
                 }
-                let before = glow(&c, &lamp, json!(first - 1)).await;
-                return json!({"first_blue": first, "before": before, "seen_blue_at": frame, "last_warm_seen": warm});
+                seen.push((frame, blue));
+                return json!({"seen": seen, "never_shown": never_shown});
             }
             _ => {}
         }
@@ -360,7 +362,11 @@ async fn settled(c: &Client, mut cursor: Value, change: &str) -> bool {
 
 /// The Lamp's `Glow` at `at` and the frame read; `None` while it has none, or for a frame not kept.
 async fn glow(c: &Client, lamp: &str, at: Value) -> Option<(u64, [f64; 4])> {
-    parse_glow(&call(c, "world_query", json!({"where": {"id": lamp}, "fields": ["Glow"], "at": at})).await.ok()?)
+    parse_glow(&call(c, "world_query", glow_query(lamp, at)).await.ok()?)
+}
+
+fn glow_query(lamp: &str, at: Value) -> Value {
+    json!({"where": {"id": lamp}, "fields": ["Glow"], "at": at})
 }
 
 fn parse_glow(q: &Value) -> Option<(u64, [f64; 4])> {
@@ -394,6 +400,16 @@ fn rgba(g: &Value) -> Option<[f64; 4]> {
         return Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?, a.get(3)?.as_f64()?]);
     }
     Some([g["r"].as_f64()?, g["g"].as_f64()?, g["b"].as_f64()?, g["intensity"].as_f64()?])
+}
+
+/// The Lamp in the state at frame `f`, when the blue version became the current one at the end of `f2`: warm white up to
+/// `f2 + 1`, and from then on blue and one brighter for each frame the new code has stepped.
+fn glow_at(f: u64, f2: u64) -> [f64; 4] {
+    if f <= f2 + 1 { WARM_RGBA } else { [0.2, 0.4, 1.0, (f - f2) as f64] }
+}
+
+fn is_blue(c: [f64; 4]) -> bool {
+    is([c[0], c[1], c[2], 0.0], [0.2, 0.4, 1.0, 0.0])
 }
 
 fn is(c: [f64; 4], want: [f64; 4]) -> bool {
