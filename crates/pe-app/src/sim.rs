@@ -14386,6 +14386,10 @@ pub(crate) mod tests {
                 admitted = stamp.0;
                 sims.push(set.joiner(new, ids[0], 0, stamp, now));
             }
+            // The world is put together, checked and stepped up on threads of their own.
+            if works(&sims) {
+                pace_while_open();
+            }
         }
         let (st, not_yets) = (sims[new].stats(), sims.iter().map(|s| s.stats().image_not_yets).sum());
         println!(
@@ -14503,8 +14507,8 @@ pub(crate) mod tests {
                 if joined.is_none() && !d_sim.joining() && d_sim.join_failed().is_none() {
                     joined = Some((f, running));
                 }
-                // D's own jobs run on threads of their own.
-                if d_sim.replica.rerun_status().job.is_some() {
+                // What D has under way is on threads of its own, and so is the world that A puts together for it.
+                if works([&*d_sim]) || founders.iter().any(|sim| sim.hold_waiters.is_some()) {
                     pace_while_open();
                 }
             } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
