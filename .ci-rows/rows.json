@@ -1,0 +1,24 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e85416713c3a28f6ad7bc0f031e03cb9db9b2b4c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "--nocapture",
+    "two_where_a_silent_one_was_have_it_as_the_later_word_says"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
