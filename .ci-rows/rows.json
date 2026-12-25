@@ -1,0 +1,23 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b956342c550413dce87ce4f0c3d7e2735b2ba030",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "what_was_thrown_in_stays_as_an_older_copy_stands_in",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
