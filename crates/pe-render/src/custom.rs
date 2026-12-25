@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use pe_seams::{Blend, Hash, MemberKey};
+use pe_seams::{Blend, Hash};
 
 use crate::faces::Read;
 use crate::materials::Look;
@@ -22,9 +22,8 @@ use crate::shaders::{Sources, Target, Variant};
 
 /// Where the renderer gets players' shaders.
 pub trait CustomSource: Send + Sync {
-    /// The shader, once it has passed its checks here. Asked for in every picture until it is there. `by`: who made a
-    /// material that has it.
-    fn shader(&self, id: &Hash, by: Option<MemberKey>) -> Option<Arc<CustomShader>>;
+    /// The shader, once it has passed its checks here. Asked for in every picture until it is there.
+    fn shader(&self, id: &Hash) -> Option<Arc<CustomShader>>;
 
     /// Its pipelines couldn't be made, and `why` is the compiler's word for it. It isn't tried again.
     fn failed(&self, _id: &Hash, _why: &str) {}
@@ -235,18 +234,18 @@ impl Customs {
     }
 
     /// Before a picture is prepared: ask for the shaders of its looks that aren't here yet.
-    pub fn ask<'a>(&mut self, device: &wgpu::Device, wanted: impl Iterator<Item = (&'a Hash, Option<MemberKey>)>) {
+    pub fn ask<'a>(&mut self, device: &wgpu::Device, wanted: impl Iterator<Item = &'a Hash>) {
         let Some(source) = self.source.clone() else { return };
         self.off = source.off();
         if self.off {
             return;
         }
         source.again().iter().for_each(|id| self.forget(id));
-        for (id, by) in wanted {
+        for id in wanted {
             if self.known.contains_key(id) || self.refused.contains(id) {
                 continue;
             }
-            match source.shader(id, by).map(|shader| Known::new(device, &self.groups, shader)) {
+            match source.shader(id).map(|shader| Known::new(device, &self.groups, shader)) {
                 None => {}
                 Some(Ok(known)) => {
                     self.known.insert(*id, known);

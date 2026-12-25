@@ -25,7 +25,7 @@ use pe_render::gpu::{AdapterChoice, Card, GpuContext};
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, RenderSettings, Renderer, Scene, StereoTarget};
 use pe_render::wgpu;
-use pe_seams::{Custom, Hash, Material, MemberKey, ObjectId, Offset, Pos, Shape};
+use pe_seams::{Custom, Hash, Material, ObjectId, Offset, Pos, Shape};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 90);
@@ -112,7 +112,7 @@ struct Shown {
 }
 
 impl CustomSource for Shown {
-    fn shader(&self, id: &Hash, _: Option<MemberKey>) -> Option<Arc<CustomShader>> {
+    fn shader(&self, id: &Hash) -> Option<Arc<CustomShader>> {
         self.shader.lock().expect("no panic").as_ref().filter(|(i, _)| i == id).map(|(_, s)| s.clone())
     }
 

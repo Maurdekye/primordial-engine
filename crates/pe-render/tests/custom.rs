@@ -35,7 +35,7 @@ struct Shaders {
 }
 
 impl CustomSource for Shaders {
-    fn shader(&self, id: &Hash, _: Option<MemberKey>) -> Option<Arc<CustomShader>> {
+    fn shader(&self, id: &Hash) -> Option<Arc<CustomShader>> {
         self.asked.lock().unwrap().insert(*id);
         self.all.lock().unwrap().get(id).cloned()
     }

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glam::DQuat;
-use pe_seams::{Blend, BlobRef, Custom, Hash, Light, LightKind, Material, MemberKey, ObjectId, Offset, Pos, Shape};
+use pe_seams::{Blend, BlobRef, Custom, Hash, Light, LightKind, Material, ObjectId, Offset, Pos, Shape};
 
 use crate::camera::{Camera, DepthRange, Fov};
 use crate::capture::CAPTURE_FORMAT;
@@ -59,7 +59,7 @@ struct Only {
 }
 
 impl CustomSource for Only {
-    fn shader(&self, _: &Hash, _: Option<MemberKey>) -> Option<Arc<CustomShader>> {
+    fn shader(&self, _: &Hash) -> Option<Arc<CustomShader>> {
         Some(self.shader.clone())
     }
 

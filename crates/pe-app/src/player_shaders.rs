@@ -9,8 +9,6 @@
 //! - **None is turned off for being slow or for a reset of the card,** and none waits for a new commit because the game ended
 //!   while it was in the picture. If the game ended during a shader's trial apart, or that took too long, it gets one more in a
 //!   later run.
-//! - **Of a player whose shaders keep failing, no more are tried** in this run ([`MOST_FAILURES`]): each may take
-//!   minutes, and other players' wait for it.
 //! - **The renderer never waits for the disk:** what it reports is written by the thread that has the shaders read, and
 //!   nothing is written while [`Inner::state`] is held.
 
@@ -25,7 +23,7 @@ use pe_render::custom::{CustomShader, CustomSource};
 use pe_render::faces::Read;
 use pe_render::gpu::Card;
 use pe_render::wgpu::AdapterInfo;
-use pe_seams::{Hash, MemberKey};
+use pe_seams::Hash;
 use pe_shader::apart::Failed;
 use pe_world::shader::{ImageUse, Input, Inputs, Shader, What};
 
@@ -36,9 +34,6 @@ use crate::shader_trial::{Tried, try_apart};
 /// The most shaders kept here. The renderer has its own copy of what it draws, so past this all are let go and read again if
 /// asked for.
 const MOST: usize = 256;
-
-/// So many of a player's shaders may fail in one run [I].
-const MOST_FAILURES: u32 = 3;
 
 /// Set to `0`, it has the game draw no player's shader in this run; to `1`, only those that were committed on this machine.
 pub const DRAW_VAR: &str = "PE_PLAYER_SHADERS";
@@ -115,8 +110,6 @@ struct State {
     round: u64,
     /// Those that the renderer has given up and that somebody committed anew since.
     again: Vec<Hash>,
-    /// How many failed in this run, by who made the materials that have them. Those committed here don't count.
-    failures: HashMap<Option<MemberKey>, u32>,
     /// To the thread that has them read, started by the first; it ends with the last [`PlayerShaders`].
     work: Option<mpsc::Sender<Job>>,
     /// The game is closing: nothing more is begun or noted.
@@ -124,8 +117,8 @@ struct State {
 }
 
 enum Job {
-    /// Read and try a shader: its version, who made the material it was asked for, and its block.
-    Try(Hash, Option<MemberKey>, Arc<[u8]>),
+    /// Read and try a shader: its version, and its block.
+    Try(Hash, Arc<[u8]>),
     /// Write what was noted.
     Write,
 }
@@ -157,7 +150,6 @@ const UNSEEN: &str = "nothing that has it has been in view on this machine yet";
 const TURNED_OFF: &str = "players' shaders are turned off in this player's settings";
 const NOT_OURS: &str = "it was committed on another computer, and this run of the game draws only this one's own";
 const FAILED: &str = "its trial on this graphics card failed before; commit it again to see why";
-const TOO_MANY: &str = "others of the same player's failed here, so it isn't tried until the next start";
 const NO_CARD: &str = "this copy of the game can't try it on the graphics card first";
 const NO_PROGRAM: &str = "this copy of the game has no pe-shader-read";
 
@@ -276,7 +268,7 @@ impl Inner {
     }
 
     /// The thread's work on one: read, tried, and given to the renderer or not.
-    fn work(&self, v: Hash, by: Option<MemberKey>, block: &[u8]) {
+    fn work(&self, v: Hash, block: &[u8]) {
         {
             let mut s = lock(&self.state);
             if s.closed || self.off() {
@@ -284,23 +276,12 @@ impl Inner {
                 s.here.remove(&v);
                 return;
             }
-            if !s.notes.ours(&v) && s.failures.get(&by).is_some_and(|n| *n >= MOST_FAILURES) {
-                drop(s);
-                return self.refuse(v, TOO_MANY.into());
-            }
         }
         let made = self.make(block).map_err(No::Because);
         match made.and_then(|(shader, words)| Ok((self.may_draw(&v, &shader, &words)?, shader))) {
             Ok((round, shader)) => self.give(v, shader, round),
             Err(No::NotYet) => drop(lock(&self.state).here.remove(&v)),
-            Err(No::Because(why)) => {
-                let mut s = lock(&self.state);
-                if !s.notes.ours(&v) {
-                    *s.failures.entry(by).or_default() += 1;
-                }
-                drop(s);
-                self.refuse(v, why);
-            }
+            Err(No::Because(why)) => self.refuse(v, why),
         }
     }
 
@@ -373,7 +354,7 @@ fn left_by(tried: &Tried, was: Word) -> Word {
 }
 
 impl CustomSource for PlayerShaders {
-    fn shader(&self, v: &Hash, by: Option<MemberKey>) -> Option<Arc<CustomShader>> {
+    fn shader(&self, v: &Hash) -> Option<Arc<CustomShader>> {
         let mut s = lock(&self.0.state);
         match s.here.get(v) {
             Some(Stand::Drawn(shader)) => return Some(shader.clone()),
@@ -399,7 +380,7 @@ impl CustomSource for PlayerShaders {
             return None;
         }
         s.here.insert(*v, Stand::Reading);
-        if !self.send(&mut s, Job::Try(*v, by, block)) {
+        if !self.send(&mut s, Job::Try(*v, block)) {
             s.here.insert(*v, Stand::Not("this computer has no room for one more thread".into()));
         }
         None
@@ -454,8 +435,8 @@ fn start(of: std::sync::Weak<Inner>) -> mpsc::Sender<Job> {
     let run = move || {
         for job in rx {
             let Some(inner) = of.upgrade() else { return };
-            if let Job::Try(v, by, block) = job {
-                inner.work(v, by, &block);
+            if let Job::Try(v, block) = job {
+                inner.work(v, &block);
             }
             inner.flush();
         }
@@ -853,12 +834,12 @@ mod tests {
     fn a_shader_from_elsewhere_isnt_drawn_until_it_is_committed_here() {
         let b = block(LEAST, vec![]);
         let (s, v) = with(std::slice::from_ref(&b), None);
-        assert!(s.shader(&Hash([9; 32]), None).is_none() && s.why_not(&Hash([9; 32])).is_none(), "still on its way");
-        assert!(s.shader(&v[0], None).is_none());
+        assert!(s.shader(&Hash([9; 32])).is_none() && s.why_not(&Hash([9; 32])).is_none(), "still on its way");
+        assert!(s.shader(&v[0]).is_none());
         assert_eq!(s.why_not(&v[0]).as_deref(), Some(NOT_OURS));
         s.committed(&b);
         assert_eq!(s.not_drawn(&v[0]).as_deref(), Some(UNSEEN));
-        assert!(s.shader(&v[0], None).is_none());
+        assert!(s.shader(&v[0]).is_none());
         let end = Instant::now() + Duration::from_secs(20);
         while s.why_not(&v[0]).is_none() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
@@ -878,7 +859,7 @@ mod tests {
         let v = Hash(store.put(&b).hash);
         let s = PlayerShaders::new(meshes, Programs::default(), None, Whose::Nobodys, Settings::in_memory());
         s.committed(&b);
-        assert!(s.shader(&v, None).is_none());
+        assert!(s.shader(&v).is_none());
         assert_eq!(s.why_not(&v).as_deref(), Some(OFF));
     }
 
@@ -897,7 +878,7 @@ mod tests {
         set(true);
         assert_eq!(s.not_drawn(&v[0]).as_deref(), Some(READING));
         set(false);
-        s.0.work(v[0], None, &b);
+        s.0.work(v[0], &b);
         set(true);
         assert!(s.why_not(&v[0]).is_none() && !lock(&s.0.state).here.contains_key(&v[0]), "it is asked for again");
         give(&s, v[0]);
@@ -913,11 +894,11 @@ mod tests {
         let (s, v) = with(std::slice::from_ref(&b), Some(at.0.clone()));
         s.committed(&b);
         give(&s, v[0]);
-        assert!(s.shader(&v[0], None).is_some());
+        assert!(s.shader(&v[0]).is_some());
         over(s);
         let (s, _) = with(std::slice::from_ref(&b), Some(at.0.clone()));
         assert_eq!(s.0.may_draw(&v[0], &made(), &[]), Ok(0), "without another trial");
-        assert!(s.shader(&v[0], None).is_none() && s.why_not(&v[0]).is_none_or(|why| why.contains(NO_PROGRAM)));
+        assert!(s.shader(&v[0]).is_none() && s.why_not(&v[0]).is_none_or(|why| why.contains(NO_PROGRAM)));
     }
 
     /// How a shader did is only true of the card and driver it was tried on, and is known again when that one draws again: the
@@ -968,16 +949,16 @@ mod tests {
         s.card(&adapter("1.0", Dx12));
         let word = |v: &Hash| lock(&s.0.state).notes.word(v);
         give(&s, v[0]);
-        assert!(s.shader(&v[0], None).is_some());
+        assert!(s.shader(&v[0]).is_some());
         let round = lock(&s.0.state).round;
         s.card(&adapter("1.0", Dx12));
-        assert!(s.shader(&v[0], None).is_some() && lock(&s.0.state).round == round, "the same card made anew");
+        assert!(s.shader(&v[0]).is_some() && lock(&s.0.state).round == round, "the same card made anew");
         s.card(&adapter("1.0", Vulkan));
         assert_ne!(lock(&s.0.state).round, round, "a trial for the old one counts no more");
         assert!(!matches!(lock(&s.0.state).here.get(&v[0]), Some(Stand::Drawn(_))), "it hasn't been tried on this one");
         assert_eq!(word(&v[0]), Word::New, "nor drawn there");
         s.0.give(v[1], made(), round);
-        assert!(s.shader(&v[1], None).is_none(), "the trial that let it through was on the other one");
+        assert!(s.shader(&v[1]).is_none(), "the trial that let it through was on the other one");
         s.card(&adapter("1.0", Dx12));
         assert_eq!(word(&v[0]), Word::Fine, "it was there");
     }
@@ -994,7 +975,7 @@ mod tests {
         let render = s.clone();
         std::thread::spawn(move || {
             render.card(&adapter("1.0", pe_render::wgpu::Backend::Vulkan));
-            render.shader(&v[0], None);
+            render.shader(&v[0]);
             render.failed(&v[1], "no");
             let _ = tell.send(render.again());
         });
@@ -1014,7 +995,7 @@ mod tests {
         let before = std::fs::read_to_string(&at.0).unwrap();
         give(&s, v[0]);
         assert_eq!(s.0.may_draw(&v[1], &made(), &[]), Err(No::NotYet));
-        assert!(v.iter().all(|v| s.shader(v, None).is_none()));
+        assert!(v.iter().all(|v| s.shader(v).is_none()));
         let state = lock(&s.0.state);
         assert!(state.here.is_empty() && state.work.is_none());
         drop(state);
@@ -1065,23 +1046,39 @@ mod tests {
         assert_eq!(next(Word::ApartAgain, false), Word::Failed);
     }
 
-    /// Whoever's shaders keep failing has no more of them tried in this run. Others', and those committed here, are.
+    /// The next of a player's shaders is tried however many of theirs failed. Red: with a count of those.
     #[test]
-    fn a_player_whose_shaders_fail_gets_no_more_tries() {
-        let blocks: Vec<Vec<u8>> = (0..6).map(|k| block(&format!("{LEAST}// {k}"), vec![])).collect();
+    fn each_shader_is_tried_whatever_became_of_the_others() {
+        let blocks: Vec<Vec<u8>> = (0..8).map(|k| block(&format!("{LEAST}// {k}"), vec![])).collect();
         let (s, v) = with(&blocks, None);
-        let guest = Some(MemberKey([7; 32]));
-        let work = |k: usize, by| {
-            s.0.work(v[k], by, &blocks[k]);
-            s.why_not(&v[k]).unwrap()
-        };
-        for k in 0..3 {
-            assert!(work(k, guest).contains(NO_PROGRAM));
+        for (v, b) in v.iter().zip(&blocks) {
+            s.0.work(*v, b);
+            assert!(s.why_not(v).unwrap().contains(NO_PROGRAM), "it was to be read");
         }
-        assert_eq!(work(3, guest), TOO_MANY);
-        assert!(work(4, None).contains(NO_PROGRAM), "someone else's");
-        s.committed(&blocks[5]);
-        assert!(work(5, guest).contains(NO_PROGRAM), "one of ours in a guest's material");
+    }
+
+    /// The line for it in the settings file, written there by hand before the game starts, turns them all off: none is given to
+    /// the renderer, read or tried.
+    #[test]
+    fn a_line_in_the_settings_file_turns_them_all_off() {
+        let at = file("settings");
+        std::fs::write(
+            &at.0,
+            "shaders.players = false
+",
+        )
+        .unwrap();
+        let (settings, skipped) = Settings::load(&at.0).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (meshes, store) = (MeshStore::default(), pe_world::BlobStore::default());
+        meshes.follow(&store);
+        let b = block(LEAST, vec![]);
+        let v = Hash(store.put(&b).hash);
+        let s = PlayerShaders::new(meshes, Programs::default(), None, Whose::Everyones, settings);
+        assert!(s.off(), "the renderer draws none");
+        s.0.work(v, &b);
+        assert!(!lock(&s.0.state).here.contains_key(&v), "nor is it read");
+        assert_eq!(s.not_drawn(&v).as_deref(), Some(TURNED_OFF));
     }
 
     /// Without a card to try it on, a shader isn't drawn; one that has drawn on it before needs no trial. One whose trial
@@ -1096,7 +1093,7 @@ mod tests {
         assert_eq!(s.0.may_draw(&v[0], &made(), &[]), Ok(0));
         s.committed(&blocks[1]);
         lock(&s.0.state).notes.write(Word::Failed, &v[1]);
-        assert!(s.shader(&v[1], None).is_none());
+        assert!(s.shader(&v[1]).is_none());
         assert_eq!(s.why_not(&v[1]).as_deref(), Some(FAILED));
         s.committed(&blocks[1]);
         assert_eq!((s.why_not(&v[1]), lock(&s.0.state).notes.word(&v[1])), (None, Word::New), "it gets another try");

@@ -677,8 +677,7 @@ first, and what breaks is that process.
   Its text has been through `pe-shader-read` and the game's checks, and the same driver would compile it in the game next.
 - **Once for each card, driver and version of the game,** whose text is around the player's. On Windows the window (DX12) and
   the headset (Vulkan) count as two cards. How it went is kept in `shaders.txt` (below), for the last four.
-- **One after the other.** After three of a player's failed, no more of theirs is tried until the next start [I]. That goes
-  by who made the material.
+- **One after the other,** and each, whatever became of the player's others.
 - **It has seen one case only:** the defaults, four lamps, one layer.
 
 **Not measured yet:** how long the game's own pictures take during a trial, and whether a reset of the card in that
