@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/arrive.rs b/crates/pe-world/src/arrive.rs
+index d8606a1671f9da7c6326dea848ff2263693668d6..719acbeb7d0ee20ae24f2fc21693c1dd7f97cdd4 100644
+--- a/crates/pe-world/src/arrive.rs
++++ b/crates/pe-world/src/arrive.rs
+@@ -320,7 +320,7 @@ impl World {
+         let (_, own) = self.bodies_of(author);
+         // Whoever comes in where nobody was wakes that place, and it is on its way for as long as its minute isn't in. In a game that works these frames out again that may be so at the very
+         // frame at which they arrive, though they waited for it the first time. What lies there is here to be seen, so they come in as a guess; with the minute this is stepped once more.
+-        self.asks_of(from, places, own, self.holds_all().is_some())
++        self.asks_of(from, places, own, false)
+     }
+ 
+     /// `Err`: whether what it takes to say isn't here, rather than that there is nothing to ask.
