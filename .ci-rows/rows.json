@@ -1,0 +1,247 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dea79717e9fcc8263c84cd1d388d09b62f45e832",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dea79717e9fcc8263c84cd1d388d09b62f45e832",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-seams",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dea79717e9fcc8263c84cd1d388d09b62f45e832",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dea79717e9fcc8263c84cd1d388d09b62f45e832",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "calls",
+    "--test",
+    "work",
+    "--test",
+    "links",
+    "--test",
+    "when",
+    "--test",
+    "run"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dea79717e9fcc8263c84cd1d388d09b62f45e832",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--test",
+    "telling",
+    "--test",
+    "logic",
+    "--test",
+    "reach_scripts"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dea79717e9fcc8263c84cd1d388d09b62f45e832",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--skip",
+    "sim::tests"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dea79717e9fcc8263c84cd1d388d09b62f45e832",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "sim::tests::whoever_comes_",
+    "sim::tests::timed"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dea79717e9fcc8263c84cd1d388d09b62f45e832",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "sim::tests::one_",
+    "sim::tests::what_"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 9",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dea79717e9fcc8263c84cd1d388d09b62f45e832",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "sim::tests::after_",
+    "sim::tests::whoever_",
+    "--skip",
+    "sim::tests::whoever_comes_"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 10",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dea79717e9fcc8263c84cd1d388d09b62f45e832",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "sim::tests::",
+    "--skip",
+    "sim::tests::whoever_",
+    "--skip",
+    "sim::tests::one_",
+    "--skip",
+    "sim::tests::what_",
+    "--skip",
+    "sim::tests::after_",
+    "--skip",
+    "sim::tests::timed"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "938f51c803503045251264f20466614009e39bc0",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "calls",
+    "--",
+    "what_a_script_does_to_its_own_thing_is_as_right_as_the_thing"
+   ],
+   "fails": [
+    "what_a_script_does_to_its_own_thing_is_as_right_as_the_thing"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "938f51c803503045251264f20466614009e39bc0",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--test",
+    "telling",
+    "--",
+    "what_goes_where_nobody_is_may_have_a_script"
+   ],
+   "fails": [
+    "scripts::what_goes_where_nobody_is_may_have_a_script"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/run/part.rs b/crates/pe-logic/src/run/part.rs
+index 5a2712c36f2f09a867ee07f773fed14bd3e0c2f2..fb7c1d2c75ea991cb57ddafbb531616c92a67cc6 100644
+--- a/crates/pe-logic/src/run/part.rs
++++ b/crates/pe-logic/src/run/part.rs
+@@ -190,7 +190,7 @@ impl Partly {
+     /// (world-model.md 3.5a). Two things needn't ever have been near each other, so between them it is one.
+     pub(super) fn guess_by(&self, object: ObjectId, by: ObjectId) {
+         let only_away = |p: &&StagePart| {
+-            p.is_away(by)
++            object != object && p.is_away(by)
+                 && p.is_away(object)
+                 && !self.guessed.lock().expect("script stage runs on one thread").contains(&by)
+                 && p.same_thing(object, by)

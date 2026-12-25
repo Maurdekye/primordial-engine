@@ -4,12 +4,16 @@
 use std::collections::BTreeSet;
 
 use pe_core::{Frame, LineId, MemberKey, ObjectId, Offset, Pos};
+use pe_seams::test_util::{EntryBuilder, TestKeys};
+use pe_seams::{Class, Outcome};
 use pe_sim::{ComponentId, Transform};
 use pe_world::components::{Hand, Name, RigidBody, body_kind, ids};
 use pe_world::content::{Content, ContentError, Item, KeptBack, LeftOut, MAGIC};
-use pe_world::edit::MAX_EDIT_BYTES;
+use pe_world::edit::{Actor, MAX_EDIT_BYTES, Op, Target, Transaction};
+use pe_world::piles::{self, On, Pile};
 use pe_world::preset::home::{self, Home, home_on, starter};
 use pe_world::preset::{Preset, Session, find, genesis_line, m1_session_with, plane_names};
+use pe_world::savelog::{At, Changed, State, encode, header, read};
 use pe_world::{BlobStore, World, perm};
 
 fn origin() -> Pos {
@@ -234,21 +238,88 @@ fn a_saved_home_opens_with_its_ids() {
     assert_eq!(ids_of(&both).1.len(), 2 * saved.items.len(), "an appended copy has ids of its own");
 }
 
-/// A file can say anything: an id that is there twice, a scenery's, the physics' own or none leaves its object with a new
+/// The piles in a home's file come out with the ids the home opens with, the scenery's among them; one that names what
+/// isn't there doesn't.
+#[test]
+fn saved_piles_name_the_opened_things() {
+    let first = home(&starter());
+    let mut saved = Content::whole(&first.world, &ids_of(&first).0, origin(), None).unwrap();
+    let pile = |members: &[u64], on: &[On], n| Pile { members: members.to_vec(), on: on.to_vec(), bytes: vec![n] };
+    let far = saved.items.len() as u64;
+    saved.piles = vec![
+        pile(&[2, 0], &[On::Scenery(0), On::Thing(1)], 1),
+        pile(&[3], &[On::Scenery(9)], 2),
+        pile(&[far], &[], 3),
+        pile(&[4], &[], 4),
+    ];
+    saved.ids[2] = ObjectId::NONE;
+    let line = genesis_line(b"another session");
+    let ids = home::content_ids(line, 5, &saved);
+    let rows = home::content_piles(line, 5, &saved);
+    let one = piles::Rows { members: vec![ids[2], ids[0]], on: vec![first.scenery[0], ids[1]], bytes: vec![1] };
+    assert_eq!(rows, [one, piles::Rows { members: vec![ids[4]], on: vec![], bytes: vec![4] }]);
+    let there = ids_of(&reopened(&saved)).1;
+    assert!(rows.iter().flat_map(|r| &r.members).all(|x| there.contains(x)));
+}
+
+/// A reopened home counts its steps on, though the session begins at frame 0: what is made then comes last and is the newer
+/// one, and what was there was made when it was. So too if the file has lost the count.
+#[test]
+fn what_is_made_in_a_reopened_home_goes_behind_what_was_there() {
+    let keys = TestKeys::new(1, 1);
+    let mut made = EntryBuilder::new(&keys, 0);
+    let mut add = |h: &mut Home, table: ObjectId, frame: u64| {
+        h.world.set_member(keys.key(0), perm::EDITOR);
+        let op = Op::Create { new: 0, parent: Target::Existing(table), index: None, rows: vec![] };
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops: vec![op],
+            blobs: vec![],
+        };
+        let e = made.next(Class::Edit, Frame(frame), tx.encode().into());
+        let Outcome::Applied { created, .. } = h.world.apply_edit(Frame(frame), &e).0 else { panic!("refused") };
+        assert_eq!(h.world.store().children(table).last(), Some(created[0]), "at step {frame}");
+        (created[0], h.world.store().node(created[0]).made)
+    };
+    let mut first = home(&starter());
+    let table = find(&first.world, plane_names::STACK).unwrap();
+    let (one, made) = add(&mut first, table, 500);
+    assert_eq!((first.world.store().node(table).made, made), (0, 7), "in 64 steps");
+    first.world.set_frame(Frame(900));
+    let saved = Content::whole(&first.world, &ids_of(&first).0, origin(), None).unwrap();
+    assert_eq!(saved.steps, 900);
+    let Changed { change, next, .. } = State::default().change_to(&saved);
+    let mut file = header();
+    file.extend(encode(&mut At::first([7; 8]), &change, next, 0, true));
+    let read = read(&file).unwrap().state.content().0;
+    for (steps, now) in [(900, 14), (0, 7)] {
+        let mut again = reopened(&Content { steps, ..read.clone() });
+        assert_eq!(again.world.store().node(one).made, made);
+        assert_eq!(add(&mut again, table, 1).1, now, "{steps} steps saved");
+        assert_eq!(again.world.store().node(table).made, 0, "from the beginning");
+    }
+}
+
+/// A file can say anything: an id that is there twice, a scenery's, a player's hand's or body's, the physics' own or none leaves its object with a new
 /// one, and the home opens whole.
 #[test]
 fn an_id_that_can_t_be_is_replaced() {
     let first = home(&starter());
     let mut saved = Content::whole(&first.world, &ids_of(&first).0, origin(), None).unwrap();
     let was = saved.ids.clone();
-    let bad = [was[0], first.scenery[0], ObjectId::from_u128(u128::MAX), ObjectId::NONE];
-    saved.ids[1..5].copy_from_slice(&bad);
+    let ann = MemberKey([9; 32]);
+    let players = [ObjectId::hand(line(), ann, 0, Frame(40)), ObjectId::body(line(), ann, 1, Frame(40))];
+    let bad = [was[0], first.scenery[0], ObjectId::from_u128(u128::MAX), ObjectId::NONE, players[0], players[1]];
+    saved.ids[1..7].copy_from_slice(&bad);
     let again = reopened(&Content::decode(&saved.encode()).unwrap());
     assert!(again.left.whole(), "{:?}", again.left);
     let now = ids_of(&again).1;
     assert_eq!(now.len(), was.len());
-    assert!(now.contains(&was[0]) && was[5..].iter().all(|id| now.contains(id)));
-    assert!(bad[1..].iter().chain(&was[1..5]).all(|id| !now.contains(id)));
+    assert!(now.contains(&was[0]) && was[7..].iter().all(|id| now.contains(id)));
+    assert!(bad[1..].iter().chain(&was[1..7]).all(|id| !now.contains(id)));
     // More or fewer of them than objects are none.
     saved.ids.truncate(3);
     assert_eq!(&home::content_ids(line(), 5, &saved)[..1], &was[..1]);

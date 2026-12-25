@@ -246,7 +246,7 @@ impl ModuleInbox {
             let id =
                 script_component_id(&Hash(of.asset), name, fields.clone()).ok_or_else(|| bad("its layout".into()))?;
             let theirs = ComponentDesc::new(id, name, fields).map_err(|e| bad(e.to_string()))?;
-            others.push((c.name.clone(), theirs.id()));
+            others.push(Other { name: c.name.clone(), id: theirs.id(), tag: None });
             registry.register(theirs).map_err(|e| bad(e.to_string()))?;
         }
         let ids: Vec<ComponentId> = own.iter().map(|c| c.id()).collect();
@@ -420,7 +420,7 @@ impl pe_logic::feed::PerPlayer for View {
 /// 3.2's table of the engine components a script may name, as pe-logic's bind takes it.
 fn engine_table() -> Vec<EngineComponent<'static>> {
     (ENGINE_COMPONENTS.iter())
-        .map(|e| EngineComponent { name: e.name, id: e.id, scripts_may_write: e.scripts_may_write })
+        .map(|e| EngineComponent { name: e.name, id: e.id, scripts_may_write: e.scripts_may_write, tag: None })
         .collect()
 }
 
@@ -476,25 +476,36 @@ struct Binding {
     uses: Vec<Option<Vec<ComponentId>>>,
 }
 
+/// Another script's component that a manifest names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Other {
+    /// Under the manifest's name for it (`door.Hinge`).
+    pub name: String,
+    pub id: ComponentId,
+    /// Its script's tag in that version.
+    pub tag: Option<ComponentId>,
+}
+
 /// The components of other scripts that `manifest` names (logic.md 7.5), each with its id in this world: the one of that
 /// name among the components of its asset's current version. One the world doesn't have is left out. A function of the
-/// world alone, so every machine answers alike, whether or not it holds the other script's module.
-pub fn others(manifest: &Manifest, modules: Option<&Modules>, registry: &Registry) -> Vec<(String, ComponentId)> {
+/// world alone, so every machine answers alike, whether or not it holds the other script's module. A player's shader is
+/// named the same way, for its inputs.
+pub fn others(manifest: &Manifest, modules: Option<Modules>, registry: &Registry) -> Vec<Other> {
     (manifest.components.iter().filter(|c| is_theirs(&c.name)))
         .filter_map(|c| {
             let (alias, name) = c.name.split_once('.')?;
             let of = manifest.uses.iter().find(|u| u.alias == alias)?;
-            let ids = &modules?.get(&of.asset)?.components;
-            let id = ids.iter().find(|&&id| registry.get(id).is_some_and(|d| d.name() == name))?;
-            Some((c.name.clone(), *id))
+            let ids = modules?.components(&of.asset)?;
+            let named = |name| ids.iter().copied().find(|&id| registry.get(id).is_some_and(|d| d.name() == name));
+            Some(Other { name: c.name.clone(), id: named(name)?, tag: named(pe_world::script::TAG_NAME) })
         })
         .collect()
 }
 
 /// [`engine_table`] and `others`, as pe-logic's bind takes them.
-fn table_with(others: &[(String, ComponentId)]) -> Vec<EngineComponent<'_>> {
+fn table_with(others: &[Other]) -> Vec<EngineComponent<'_>> {
     let mut t: Vec<EngineComponent<'_>> = engine_table();
-    t.extend(others.iter().map(|(name, id)| EngineComponent { name, id: *id, scripts_may_write: true }));
+    t.extend(others.iter().map(|o| EngineComponent { name: &o.name, id: o.id, scripts_may_write: true, tag: o.tag }));
     t
 }
 
@@ -504,7 +515,7 @@ struct Parts {
     manifest: Manifest,
     own: Vec<ComponentId>,
     tag: ComponentId,
-    others: Vec<(String, ComponentId)>,
+    others: Vec<Other>,
 }
 
 /// pe-logic's runner (module doc).
@@ -697,7 +708,7 @@ impl LogicRunner {
 
     /// `row`'s module bound under its ids, or why not. `Err((reason, of_the_module))`: `of_the_module` is true when
     /// the reason is the module's own, so the same module, version and ids would fail again whatever the world holds.
-    fn bind(&self, row: &ScriptRow, modules: Option<&Modules>, registry: &Registry) -> Result<Loaded, (String, bool)> {
+    fn bind(&self, row: &ScriptRow, modules: Option<Modules>, registry: &Registry) -> Result<Loaded, (String, bool)> {
         let p = self.parts(row, modules, registry)?;
         let table = table_with(&p.others);
         let mut loaded = Loaded::bind(Hash(row.asset), p.script, p.manifest, &p.own, p.tag, &table, registry)
@@ -709,7 +720,7 @@ impl LogicRunner {
 
     /// What binding `row` needs, for either kind of script: its module, its own components' ids and its tag, each checked
     /// against the row and the registry. Errors as [`LogicRunner::bind`]'s.
-    fn parts(&self, row: &ScriptRow, modules: Option<&Modules>, registry: &Registry) -> Result<Parts, (String, bool)> {
+    fn parts(&self, row: &ScriptRow, modules: Option<Modules>, registry: &Registry) -> Result<Parts, (String, bool)> {
         let held = self.held.get(&row.module).ok_or_else(|| (super::MODULE_NOT_HELD.to_string(), false))?;
         let tag = tag_desc(&row.version).id();
         let mut own = Vec::new();
@@ -733,7 +744,7 @@ impl LogicRunner {
     }
 
     /// What `row` binds in a world with `modules`.
-    fn binding(&self, row: &ScriptRow, modules: Option<&Modules>) -> Binding {
+    fn binding(&self, row: &ScriptRow, modules: Option<Modules>) -> Binding {
         let uses = self.held.get(&row.module).map_or(&[][..], |h| &h.manifest.uses[..]);
         Binding {
             module: row.module,
@@ -741,12 +752,12 @@ impl LogicRunner {
             components: row.components.clone(),
             born: row.born,
             activated: (row.activated, row.guest),
-            uses: uses.iter().map(|u| Some(modules?.get(&u.asset)?.components.clone())).collect(),
+            uses: uses.iter().map(|u| Some(modules?.components(&u.asset)?.to_vec())).collect(),
         }
     }
 
     /// Makes the bound scripts exactly `scripts`' rows that bind; returns the rows that don't.
-    fn rebind(&mut self, scripts: &[ScriptRow], modules: Option<&Modules>, registry: &Registry) -> Vec<AssetId> {
+    fn rebind(&mut self, scripts: &[ScriptRow], modules: Option<Modules>, registry: &Registry) -> Vec<AssetId> {
         let gone: Vec<AssetId> =
             self.bound.keys().filter(|a| !scripts.iter().any(|r| r.asset == **a)).copied().collect();
         for a in gone {
@@ -819,6 +830,10 @@ impl ScriptRunner for LogicRunner {
 
     fn stopped_on(&self) -> BTreeMap<AssetId, (usize, String)> {
         self.stopped_on.iter().map(|(a, s)| (*a, (s.objects, s.why.clone()))).collect()
+    }
+
+    fn asking(&self) -> Vec<(ComponentId, Vec<ComponentId>)> {
+        self.logic.scripts().filter(|l| l.asks()).map(|l| (l.tag(), l.component_ids().to_vec())).collect()
     }
 
     fn no_room(&self) -> BTreeMap<AssetId, String> {
@@ -951,10 +966,15 @@ impl ScriptRunner for LogicRunner {
         let faulted: BTreeSet<Hash> = world.faulted.iter().map(|a| Hash(*a)).collect();
         let mut ctx = StageCtx::new(world.line, world.rate_hz, sdk_stage, &faulted);
         ctx.touches = world.touches;
+        ctx.afar = world.elsewhere.map(|e| &e.runs);
+        ctx.spoken_for = world.elsewhere.map(|e| &*e.spoken_for as &dyn Fn(pe_core::ObjectId) -> bool);
+        ctx.others = world.elsewhere.and_then(|e| e.others.clone());
+        ctx.note_runs = world.elsewhere.is_some();
         ctx.steps_before = world.steps_before;
         ctx.guard = Some(Arc::clone(world.guard));
         ctx.validate = Some(Arc::clone(world.check));
         ctx.acts = world.acts;
+        ctx.cells = world.acts.and_then(|a| a.cells.clone()).map(|c| Arc::new(move |o| c.cell(o)) as run::CellOf);
         ctx.per_player = world.per_player.map(|v| Arc::new(View(v.clone())) as Arc<dyn pe_logic::feed::PerPlayer>);
         ctx.members = Some(Arc::new(world.members.clone()));
         ctx.physics = Some(physics_fields());
@@ -974,6 +994,15 @@ impl ScriptRunner for LogicRunner {
             near_missed: u64::from(r.near_missed),
         };
         let mut out = StageOutcome { missing, fp_resets: r.fp_resets, looks, ..StageOutcome::default() };
+        out.report.wants = r.wants;
+        out.ran = crate::logic::Ran {
+            runs: r.runs,
+            onward: r.onward,
+            lacks: r.lacks,
+            refused: r.afar_refused,
+            differs: r.afar_differs,
+            room: r.room,
+        };
         self.faults.retain(|a, _| world.faulted.contains(a));
         for f in &r.faults {
             let at = (f.fault.of_all())
@@ -1005,6 +1034,7 @@ impl ScriptRunner for LogicRunner {
         out.report.copied = r.copied;
         out.report.launched = r.launched;
         out.report.placed = r.placed;
+        out.report.open = r.open.into_iter().collect();
         out.report.scripts = (r.touches.into_iter())
             .map(|t| ScriptTouch { script: t.script.0, reads_other: t.reads_other, touched: t.touched, reads: t.reads })
             .collect();
@@ -1020,5 +1050,61 @@ impl ScriptRunner for LogicRunner {
             });
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pe_logic::manifest::{Component, Use};
+    use pe_world::script::{Author, Kind};
+    use pe_world::shader::{Input, Inputs, Shader, What};
+
+    /// A script names a player's shader as it does a script, by its asset, and finds its inputs' component at each version.
+    /// One that is only a script without a running version has none.
+    #[test]
+    fn a_shader_s_inputs_are_found_by_its_asset() {
+        let (water, idle) = ([7; 32], [8; 32]);
+        let mut w = pe_world::World::new(1, pe_world::BlobStore::default());
+        let commit = |w: &mut pe_world::World, text: &str| {
+            let what = What::F32 { default: vec![0.4], color: false, range: None };
+            let list = vec![Input { name: "speed".into(), what, about: String::new() }];
+            let s = Shader { helpers: 1, inputs: Inputs::new("Water", "", list).unwrap(), text: text.into() };
+            let source = w.blobs().put(&s.pack());
+            let desc = s.component(&water, &Hash(source.hash));
+            w.add_idle_script(water, source, Kind::Shader, std::slice::from_ref(&desc), &[], None, Author::LOGIC)
+                .unwrap();
+            desc.id()
+        };
+        let first = commit(&mut w, "1");
+        let source = w.blobs().put(b"a script");
+        let v = Hash(source.hash);
+        let own = ComponentDesc::new(script_component_id(&v, "Water", vec![]).unwrap(), "Water", vec![]).unwrap();
+        let own = [pe_world::script::tag_desc(&v), own];
+        w.add_idle_script(idle, source, Kind::Shared, &own, &[], None, Author::LOGIC).unwrap();
+
+        let component = |name: &str| Component { name: name.into(), size: 4, align: 4, fields: vec![] };
+        let named = |alias: &str, asset| Use { alias: alias.into(), asset };
+        let manifest = Manifest {
+            abi: 1,
+            sdk: 4,
+            batch_addr: 0,
+            batch_cap: 0,
+            uses: vec![named("pond", water), named("old", idle), named("gone", [9; 32])],
+            components: ["pond.Water", "pond.Lava", "old.Water", "gone.Water", "Water"].map(component).into(),
+            systems: vec![],
+            modes: vec![],
+            bytes: Arc::from([]),
+        };
+        let found = |w: &pe_world::World| {
+            let found = others(&manifest, Some(Modules::new(w.modules(), w.idle_scripts())), w.store().registry());
+            found.into_iter().map(|o| (o.name, o.id, o.tag)).collect::<Vec<_>>()
+        };
+        assert_eq!(found(&w), [("pond.Water".to_string(), first, None)]);
+        assert!(others(&manifest, None, w.store().registry()).is_empty());
+        let mut later = pe_world::World::new(1, pe_world::BlobStore::default());
+        let second = commit(&mut later, "2");
+        assert_ne!(second, first);
+        assert_eq!(found(&later), [("pond.Water".to_string(), second, None)]);
     }
 }
