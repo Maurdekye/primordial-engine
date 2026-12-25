@@ -5,6 +5,7 @@ The Windows side of the friend test: this PC opens the session in VR, and the fr
 The kit also carries `toolchain/` (the Rust compiler that builds a world's scripts, about 440 MB) and `pe-sdk/` (what
 scripts build against). Keep both beside `pe-app.exe`: without them, a world with scripts (the tower game) can't be
 opened or joined. Nothing needs installing; the kit uses its own copy, never another Rust on the machine.
+`pe-shader-read.exe` beside them reads the shaders players write; without it none can be written or drawn here.
 
 ## Before the session
 
