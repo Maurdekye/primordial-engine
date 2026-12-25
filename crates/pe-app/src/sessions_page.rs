@@ -1639,7 +1639,12 @@ mod tests {
             let mut p = SessionsPage::default();
             p.press(ACCESS, 1_000);
             let s = p.visible(&Ctx { gov: gov.clone(), ..ctx(&l) });
-            let row = s.sections.into_iter().flat_map(|x| x.rows).find(|r| r.text.starts_with("Stays open")).unwrap();
+            let row = s
+                .sections
+                .into_iter()
+                .flat_map(|x| x.rows)
+                .find(|r| r.text.starts_with("Open without admins"))
+                .unwrap();
             let says: Vec<_> = row.buttons.iter().map(|b| (b.label.clone(), b.enabled)).collect();
             let does: Vec<_> = row
                 .buttons
