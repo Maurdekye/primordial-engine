@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/far.rs b/crates/pe-world/src/far.rs
+index a591949bcc8b6b28924ef5bcf251c44f54a05efc..aab856f90f4fc60a550c724452e52aa084a03740 100644
+--- a/crates/pe-world/src/far.rs
++++ b/crates/pe-world/src/far.rs
+@@ -381,7 +381,7 @@ impl World {
+         // something newer, of one after the other (@chunks-reviewer). That somebody else only guesses the same isn't either.
+         if let Some(said) = self.old.rows.get(&x).filter(|s| s.at == at) {
+             let now = Said::of(came, x, *who, at);
+-            if said.is == now.is && (said.guess == now.guess || now.guess && said.who != *who) {
++            if false && said.is == now.is && (said.guess == now.guess || now.guess && said.who != *who) {
+                 return false;
+             }
+             // Somebody corrects themselves: something late came to them from before that frame.

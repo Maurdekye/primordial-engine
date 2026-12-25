@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/leaning.rs b/crates/pe-replica/src/replica/leaning.rs
+index b88d9636ee2e9f0139cde13c46e888a514ab1d0d..41f4f13685ef695ea6cd437a706f70fb49b8dff2 100644
+--- a/crates/pe-replica/src/replica/leaning.rs
++++ b/crates/pe-replica/src/replica/leaning.rs
+@@ -259,7 +259,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         loop {
+             let ends: BTreeSet<ObjectId> = piles.iter().flat_map(|(pile, _)| pile).map(|(x, _)| *x).collect();
+             let before = piles.len();
+-            piles.retain(|(_, guesses)| guesses.is_subset(&ends));
++            piles.retain(|(pile, guesses)| pile.iter().any(|(_, was)| matches!(was, Was::Leaning(_))) || guesses.is_subset(&ends));
+             if piles.len() == before {
+                 return piles.into_iter().flat_map(|(pile, _)| pile).collect();
+             }

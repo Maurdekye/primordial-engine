@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 2acf66698b57e38122fe74e99f5e4afd967f0901..64c28a31de544c55821bd820c552987802b559f9 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -362,7 +362,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             since.is_some_and(|f| *f <= a.at) && w.leans(*x).is_none_or(|on| on.last() <= a.at)
+         };
+         let is_same = |x: &ObjectId| {
+-            (w.store().exists(*x) && then.store().exists(*x) && !w.was_put_in_since(*x, a.at))
++            (w.store().exists(*x) && then.store().exists(*x) && (true || !w.was_put_in_since(*x, a.at)))
+                 && !self.came_as_of(a.at, places.cell(*x))
+                 && !ends(x)
+                 && came.same_but_digest(then, *x)
