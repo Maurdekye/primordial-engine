@@ -78,6 +78,10 @@ impl Node {
         let mut disk: Option<bool> = None;
         let mut on_disk = Some(on_disk);
         for seq in relinks.unwrap_or(first)..=last.min(linked) {
+            // Passed over: it never was here, so nothing of it goes.
+            if self.gaps.at(key, seq).is_some() {
+                continue;
+            }
             let held = slots.and_then(|m| m.get(&seq)).and_then(|(id, high)| Some((self.log.get(key, id)?, *high)));
             let here = match held {
                 // One a late kick took the effect of, or never had any, is no loss.

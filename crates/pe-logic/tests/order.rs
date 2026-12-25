@@ -13,7 +13,8 @@ use pe_sdk::layout::Stage;
 use pe_sim::{ComponentDesc, ComponentId, Registry, SimStore};
 
 const LIGHT: ComponentId = pe_world::components::ids::LIGHT;
-const ENGINE: &[EngineComponent<'static>] = &[EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: true }];
+const ENGINE: &[EngineComponent<'static>] =
+    &[EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: true, tag: None }];
 
 fn big_stack(f: impl FnOnce() + Send + 'static) {
     let s = Settings::default();

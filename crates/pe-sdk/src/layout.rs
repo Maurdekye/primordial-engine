@@ -6,7 +6,7 @@
 pub const MANIFEST_MAGIC: [u8; 4] = *b"PEM1";
 
 /// pe-sdk's version, recorded in the manifest and pinned under the SDK hash in `CommitScript`.
-pub const SDK_VERSION: u32 = 5;
+pub const SDK_VERSION: u32 = 6;
 
 /// The most components one system may bind.
 pub const MAX_BOUND: usize = 8;
@@ -14,6 +14,12 @@ pub const MAX_BOUND: usize = 8;
 /// Size and maximum count of query records in one host call.
 pub const NEAR_BYTES: usize = 32;
 pub const MAX_NEAR: usize = 256;
+
+/// The flags of `query_near_with`. Any other bit faults the call.
+pub mod near {
+    /// What is switched off counts too: an object, or the component that is searched for.
+    pub const INCLUDE_DISABLED: u32 = 1;
+}
 
 /// Alignment of the batch area and of every column in it.
 pub const BATCH_ALIGN: usize = 16;
@@ -39,7 +45,8 @@ pub struct BatchHeader {
     pub columns: [u32; MAX_BOUND],
     /// 1 if a pure link that drives something the system reads has objects waiting for their turn (logic.md 3.7).
     pub late: u32,
-    pub _pad: u32,
+    /// Offset of the rows' [`Mark`]s; 0 if the host wants none.
+    pub marks: u32,
 }
 
 pub const HEADER_BYTES: usize = core::mem::size_of::<BatchHeader>();
@@ -51,7 +58,7 @@ impl BatchHeader {
         b[0..8].copy_from_slice(&self.frame.to_le_bytes());
         b[8..16].copy_from_slice(&self.seed.to_le_bytes());
         let words = [self.rate_hz, self.n, self.ids, self.cmd, self.cmd_cap, self.cmd_len];
-        for (k, w) in words.iter().chain(&self.columns).chain(&[self.late, self._pad]).enumerate() {
+        for (k, w) in words.iter().chain(&self.columns).chain(&[self.late, self.marks]).enumerate() {
             b[16 + 4 * k..20 + 4 * k].copy_from_slice(&w.to_le_bytes());
         }
         b
@@ -74,8 +81,33 @@ impl BatchHeader {
             cmd_len: w(5),
             columns,
             late: w(6 + MAX_BOUND),
-            _pad: w(7 + MAX_BOUND),
+            marks: w(7 + MAX_BOUND),
         }
+    }
+}
+
+/// What the guest notes about each row of a step system's batch, so that the host knows what each one cost and gave
+/// (logic.md 4.5), and which was running when a call failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mark {
+    /// The fuel left as the row's body began, and as it ended. The metering pass writes both. Of a row that isn't done
+    /// the second is what the host put there ([`Mark::NOT_YET`]).
+    pub fuel: [i64; 2],
+    /// `cmd_len` as it ended.
+    pub cmd_end: u32,
+}
+
+pub const MARK_BYTES: usize = 24;
+/// Where `cmd_end` sits in a mark.
+pub const MARK_CMD_AT: usize = 16;
+
+impl Mark {
+    /// What the host writes over both before a call: no fuel that is left is this low.
+    pub const NOT_YET: i64 = i64::MIN;
+
+    pub fn from_bytes(b: &[u8; MARK_BYTES]) -> Mark {
+        let at = |k: usize| i64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap());
+        Mark { fuel: [at(0), at(1)], cmd_end: at(2) as u32 }
     }
 }
 
@@ -257,7 +289,7 @@ pub enum Command {
     /// objects that object has created in the frame (pe-core `ObjectId::spawned`), so it is the same on every
     /// machine.
     Create = 1,
-    /// Payload: the object id (16 bytes).
+    /// Payload: the object id (16 bytes), the calling row's index in the batch (u32), 4 zero bytes. [`DESTROY_LEN`] bytes.
     Destroy = 2,
     /// Payload: the emitting row's index in the batch (u32), the event type's index in the system's `emits` list
     /// (u32), then its bytes.
@@ -274,7 +306,8 @@ pub enum Command {
     /// bytes.
     SetVelocity = 5,
     /// Put a player body's feet at a position, at rest (a `physics` command; world-model.md 8.2). Payload: the
-    /// body's id (16), then the feet's position (a `Pos`'s row). [`PLACE_LEN`] bytes.
+    /// body's id (16), the feet's position (a `Pos`'s row), then the calling row's index in the batch (u32) and 4 zero
+    /// bytes. [`PLACE_LEN`] bytes.
     PlacePlayer = 6,
     /// Place the bound row's object in this display frame's picture (a per-frame system that declares `draws`; logic.md
     /// 7.5). Payload: the row's index in the batch (u32), a [`draw_space`] (u32), the followed object's id (16, zero
@@ -282,6 +315,10 @@ pub enum Command {
     /// (`[f32; 3]`, m), a rotation (`[f32; 4]`, a quaternion `[x, y, z, w]`) and a scale (`[f32; 3]`, a factor on the
     /// object's own). [`DRAW_LEN`] bytes.
     Draw = 7,
+    /// Set fields of another object's component (logic.md 3.3b). Payload: the calling row's index in the batch (u32), the
+    /// component's index in the system's `sets` (u32), the object's id (16), then the whole row ([`SET_ROW_AT`]), of which
+    /// the host takes the fields the system declares with `mut`.
+    Set = 8,
 }
 
 /// What a [`Command::Draw`] is relative to.
@@ -301,12 +338,16 @@ pub mod draw_space {
 /// The payload length of a [`Command::Draw`] record.
 pub const DRAW_LEN: usize = 8 + 16 + 48 + 12 + 16 + 12;
 
+/// Where the row begins in a [`Command::Set`] record's payload.
+pub const SET_ROW_AT: usize = 8 + 16;
+/// The payload length of a [`Command::Destroy`] record.
+pub const DESTROY_LEN: usize = 16 + 8;
 /// The payload length of a [`Command::Copy`] record.
 pub const COPY_LEN: usize = 8 + 16 + 48 + 16 + 12 + 12;
 /// The payload length of a [`Command::SetVelocity`] record.
 pub const VELOCITY_LEN: usize = 16 + 12 + 12;
 /// The payload length of a [`Command::PlacePlayer`] record.
-pub const PLACE_LEN: usize = 16 + 48;
+pub const PLACE_LEN: usize = 16 + 48 + 8;
 
 /// A system's flags byte in the manifest (logic.md 3.2): bit 0 `creates` (create, destroy and copy), bit 1 `physics`
 /// (set a velocity, place a player). A manifest from before `physics` has 0 or 1 there, so it decodes unchanged.
@@ -318,6 +359,19 @@ pub const FLAG_MEMBERS: u8 = 4;
 pub const FLAG_DRAWS: u8 = 8;
 
 pub const COMMAND_HEADER: usize = 8;
+
+/// What the host's `for_set` returns (logic.md 3.3b). Every one is the same on every machine.
+pub mod set {
+    pub const OK: i32 = 0;
+    /// The object is gone, or was made only in this call.
+    pub const GONE: i32 = 1;
+    /// It has no such component.
+    pub const MISSING: i32 = 2;
+    /// It doesn't carry the script's tag.
+    pub const NOT_MARKED: i32 = 3;
+    /// A guest made the object the call runs on, and somebody else this one (world-model.md 7.8a).
+    pub const NOT_YOURS: i32 = 4;
+}
 
 /// What the host's `call` returns (logic.md 3.8). Every one is the same on every machine.
 pub mod call {
@@ -334,6 +388,9 @@ pub mod call {
     pub const CIRCLE: i32 = 5;
     /// Too many scripts deep.
     pub const TOO_DEEP: i32 = 6;
+    /// The object is there, but no script runs on it, since it is switched off or in a folder; or the method's script is off
+    /// there, or a component of its own that the method binds.
+    pub const OFF: i32 = 7;
 }
 
 /// Status codes `pe_run` returns; any other non-zero value is the script's own.
@@ -345,4 +402,7 @@ pub mod status {
     pub const BAD_BATCH: i32 = -2;
     /// The command buffer is full.
     pub const COMMANDS_FULL: i32 = -3;
+    /// A row's commands didn't fit behind those of the rows before it: it has done nothing yet, and runs again as the
+    /// first of a new call (logic.md 3.3).
+    pub const AGAIN: i32 = -4;
 }
