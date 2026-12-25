@@ -1,0 +1,784 @@
+//! (Regions, step 3d; agreement.md 3b) The members' statements about their parts of the world ([`pe_seams::Stated`]), and
+//! up to which frame they settle it.
+//!
+//! **A frame is settled** once, for everybody who counts there ([`Statements::settle`]):
+//! 1. all actions stamped below it are here, and each has stated it;
+//! 2. every two statements fit: the same actions, the same of what both have, and what one told is what the other got;
+//! 3. nobody misses anything that nobody else has whole, or holds something only as a guess that nobody has for real;
+//! 4. this member's own statement is still what it holds; and
+//! 5. no frame before it is known not to fit, and one has fitted with whoever is gone since ([`Statements::passes`]).
+//!
+//! Otherwise it waits, however long. It is said of stated frames alone: what differed between two of them and is equal again
+//! shows only if it left something in a cell's running hash.
+//!
+//! **Kept** per member and frame: the statement with the highest number. A member numbers its statements one after another,
+//! whatever frames they are for, so two that differ under one number prove that it says different things to different people
+//! ([`Taken::Twice`]). The numbers go on after a restart, as [`crate::sigs`]' revisions do.
+//!
+//! **Everybody is compared with everybody** (step 3). Leaving out those who can't have touched a place is step 4.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::Arc;
+
+use pe_seams::statement::{Ends, Heard, Lack, Parted, Ranges, Stated, Unlike, With};
+use pe_seams::{Frame, MemberKey, ObjectId, Signature};
+
+/// All statements are kept for this many stated frames behind this member's present (a minute and a half at three a second);
+/// beyond it only every [`THIN`]th, while they aren't settled.
+pub const WINDOW: u64 = 300;
+/// Of the older ones, frames that are multiples of this many steps stay, so a member back from a long absence and the others
+/// state some of the same.
+pub const THIN: u64 = 10;
+/// None is kept further behind than this many stated frames (two hours at three a second).
+pub const OLDEST: u64 = 20_000;
+/// Stated frames taken ahead of this member's present: another may be a few seconds ahead.
+pub const AHEAD: u64 = 40;
+/// How many stated frames that are settled stay, while somebody's statements are waited for who doesn't count yet: five seconds.
+const LOOKED_AT: u64 = 16;
+/// How many stated frames back it is looked for somebody who lacks what they were told ([`Statements::untold`]).
+const UNTOLD: usize = 8;
+/// The most places that one member's statements kept here name in all: enough for one that comes somewhere new and misses all
+/// of it for some seconds, and no more than about 1 MB. One with more isn't taken while others of them wait.
+pub const MAX_LACKS_KEPT: usize = 16_384;
+
+/// A statement as it goes to the others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Statement {
+    pub signer: MemberKey,
+    /// One more with each statement of the signer's, whatever frame it is for.
+    pub number: u64,
+    pub stated: Stated,
+    pub sig: Signature,
+}
+
+/// How two statements go together ([`Statements::unlike`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    Fits,
+    /// Something between them is on its way by its own path.
+    Waits,
+    Unlike {
+        acts: bool,
+    },
+}
+
+/// Why a frame isn't settled yet. Of two members, the lower key comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Wait {
+    /// Not all actions stamped below it are here.
+    Actions,
+    /// This member hasn't stated it.
+    Unstated(MemberKey),
+    /// The two computed it with different actions, or have something else in common that differs because of it.
+    OtherActions(MemberKey, MemberKey),
+    /// One of the two doesn't reckon with the other there.
+    NotNamed(MemberKey, MemberKey),
+    /// The two were apart, and one of them doesn't know yet from where on what they tell each other counts.
+    BeginsAnew(MemberKey, MemberKey),
+    /// This member still reckons with somebody whose time had ended there.
+    Reckons(MemberKey),
+    /// What the first told isn't what the second got: it is on its way, or was corrected.
+    Told { by: MemberKey, to: MemberKey },
+    /// This member misses something that nobody else has whole.
+    Lacks(MemberKey),
+    /// This member guesses something that nobody has for real.
+    Guesses(MemberKey),
+    /// What both have differs. If this is all there is ([`Statements::apart`]), one of them computes wrongly.
+    Differ(MemberKey, MemberKey),
+}
+
+impl Wait {
+    /// Whom it is about, and a word for it. [`Self::Actions`] is about nobody here: the node knows whose are missing.
+    pub fn about(&self) -> (Vec<MemberKey>, &'static str) {
+        match *self {
+            Wait::Actions => (vec![], "actions"),
+            Wait::Unstated(m) => (vec![m], "unstated"),
+            Wait::OtherActions(a, b) => (vec![a, b], "other-actions"),
+            Wait::NotNamed(a, b) => (vec![a, b], "not-named"),
+            Wait::BeginsAnew(a, b) => (vec![a, b], "begins-anew"),
+            Wait::Reckons(m) => (vec![m], "reckons"),
+            Wait::Told { by, to } => (vec![by, to], "told"),
+            Wait::Lacks(m) => (vec![m], "lacks"),
+            Wait::Guesses(m) => (vec![m], "guesses"),
+            Wait::Differ(a, b) => (vec![a, b], "differ"),
+        }
+    }
+}
+
+/// What [`Statements::take`] did with one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Taken {
+    Kept,
+    /// Held already, or one with a higher number for the same frame is.
+    Old,
+    /// Off the grid, or for a frame that isn't kept here.
+    OutOfWindow,
+    /// More places than are kept of one member ([`MAX_LACKS_KEPT`]).
+    TooMuch,
+    /// It differs from one with the same number: both, as proof against their signer. The first stays.
+    Twice(Box<[Statement; 2]>),
+}
+
+#[derive(Clone, Debug)]
+struct Held {
+    number: u64,
+    stated: Arc<Stated>,
+    sig: Signature,
+}
+
+/// The statements this member holds, and what follows from them ([module docs](self)).
+#[derive(Debug)]
+pub struct Statements {
+    me: MemberKey,
+    every: u64,
+    held: BTreeMap<Frame, BTreeMap<MemberKey, Held>>,
+    /// Which frame each number kept was for.
+    numbers: BTreeMap<(MemberKey, u64), Frame>,
+    /// Each member's newest number seen, kept or not.
+    newest: BTreeMap<MemberKey, u64>,
+    /// The newest frame each of them has stated.
+    furthest: BTreeMap<MemberKey, Frame>,
+    /// How many places each member's kept statements name.
+    lacks: BTreeMap<MemberKey, usize>,
+    /// What went into this member's own statements.
+    heard: BTreeMap<Frame, Heard>,
+    /// Frames to look at again.
+    changed: BTreeSet<Frame>,
+    settled: Option<Frame>,
+    /// Where members who are gone, or were, don't count.
+    ends: Ends,
+    /// (Step 4) Who counts again once a statement of theirs fits. The others settle without them, so theirs come too late for that.
+    looked_for: BTreeSet<MemberKey>,
+    boot: u32,
+    signed: u32,
+}
+
+impl Statements {
+    /// `me`'s, of every `every`th frame.
+    pub fn new(me: MemberKey, every: u64) -> Statements {
+        Statements {
+            me,
+            every: every.max(1),
+            held: BTreeMap::new(),
+            numbers: BTreeMap::new(),
+            newest: BTreeMap::new(),
+            furthest: BTreeMap::new(),
+            lacks: BTreeMap::new(),
+            heard: BTreeMap::new(),
+            changed: BTreeSet::new(),
+            settled: None,
+            ends: Ends::default(),
+            looked_for: BTreeSet::new(),
+            boot: 0,
+            signed: 0,
+        }
+    }
+
+    /// The interval in force, which changes with the world's rate. A statement held for a frame off the new grid ages out.
+    pub fn set_every(&mut self, every: u64) {
+        self.every = every.max(1);
+    }
+
+    /// The durable start counter that this member's numbers carry.
+    pub fn set_boot(&mut self, boot: u32) {
+        self.boot = boot;
+    }
+
+    pub fn every(&self) -> u64 {
+        self.every
+    }
+
+    /// Who states that it got something else from this member than this one states it told, at the newest frame before
+    /// `before` that both have stated.
+    pub fn untold(&self, before: Frame) -> Vec<MemberKey> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        // Whoever states nothing any more isn't looked for all the way back.
+        for (f, of) in self.held.range(..before).rev().take(UNTOLD) {
+            let Some(mine) = of.get(&self.me) else { continue };
+            // What was told while one of the two didn't count is nothing.
+            for w in mine.stated.with.iter().filter(|w| [&self.me, &w.member].iter().all(|m| self.ends.counts(m, *f))) {
+                let theirs = of.get(&w.member).and_then(|h| h.stated.with.iter().find(|t| t.member == self.me));
+                if let Some(t) = theirs.filter(|_| seen.insert(w.member))
+                    && t.since == w.since
+                    && t.got != w.told
+                {
+                    out.push(w.member);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whose statement and this member's don't fit at the newest frame before `before` that both have stated, in what they had to
+    /// get or in what they hold; or at the first one that isn't settled, if they fit again since: a push counts for a second, and
+    /// nothing settles past that all the same. What one of them says it lacks isn't compared: that is on its way by its own path.
+    pub fn unlike(&self, before: Frame) -> Vec<Unlike> {
+        let mut out: BTreeMap<MemberKey, Unlike> = BTreeMap::new();
+        let (mut done, mut fits) = (BTreeSet::new(), BTreeMap::new());
+        for (f, of) in self.held.range(..before).rev().take(UNTOLD) {
+            for m in of.keys().filter(|m| **m != self.me) {
+                let Some(fit) = (!done.contains(m)).then(|| self.fit(*f, of, m)).flatten() else { continue };
+                match (out.get_mut(m), fit) {
+                    // Further back: up to the last one that fits.
+                    (Some(u), Fit::Fits) => (u.fitted, _) = (Some(*f), done.insert(*m)),
+                    (Some(_), _) => {}
+                    (None, Fit::Unlike { acts }) => {
+                        out.insert(*m, Unlike { with: *m, fitted: self.settled, now: *f, acts });
+                    }
+                    (None, fit) => {
+                        done.insert(*m);
+                        if fit == Fit::Fits {
+                            fits.insert(*m, self.settled);
+                        }
+                    }
+                }
+            }
+        }
+        // Those who fit now: what isn't settled yet, from its beginning.
+        for (f, of) in self.held.range(..before).take(UNTOLD) {
+            fits.retain(|m, fitted| {
+                match self.fit(*f, of, m) {
+                    Some(Fit::Fits) => *fitted = Some(*f),
+                    Some(Fit::Unlike { acts }) => {
+                        out.insert(*m, Unlike { with: *m, fitted: *fitted, now: *f, acts });
+                        return false;
+                    }
+                    Some(Fit::Waits) => return false,
+                    None => {}
+                }
+                true
+            });
+        }
+        out.into_values().collect()
+    }
+
+    /// From which frame on each of the others has what it and this member tell each other count, by its newest statement.
+    pub fn named_since(&self) -> Vec<(MemberKey, Frame)> {
+        let mut out: BTreeMap<MemberKey, Frame> = BTreeMap::new();
+        for (m, h) in self.held.values().rev().take(UNTOLD).flatten().filter(|(m, _)| **m != self.me) {
+            if let Some(w) = h.stated.with(&self.me) {
+                out.entry(*m).or_insert(w.since);
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Who doesn't count now and will again once their statement fits.
+    pub fn look_for(&mut self, who: BTreeSet<MemberKey>) {
+        self.looked_for = who;
+    }
+
+    /// Whether a statement of `signer`'s for `frame`, which is settled, is taken all the same.
+    pub fn looks_at(&self, signer: &MemberKey, frame: Frame) -> bool {
+        self.looked_for.contains(signer) && self.on_grid(frame) && self.still_looked_at(frame)
+    }
+
+    fn still_looked_at(&self, frame: Frame) -> bool {
+        let settled = self.settled.filter(|s| !self.looked_for.is_empty() && frame <= *s);
+        settled.is_some_and(|s| (s.0 - frame.0) / self.every <= LOOKED_AT)
+    }
+
+    /// Whether `who`'s statement and this member's fit at a frame from `from` on. With the same actions behind them, since those are
+    /// compared too.
+    pub fn fits_from(&self, who: &MemberKey, from: Frame) -> bool {
+        self.held.range(from..).any(|(_, of)| {
+            let (Some(mine), Some(theirs)) = (of.get(&self.me), of.get(who)) else { return false };
+            let mut waits = Vec::new();
+            pair((self.me, &*mine.stated), (*who, &*theirs.stated), &mut waits);
+            waits.is_empty()
+        })
+    }
+
+    /// How `m`'s statement and this member's go together at `f`, of which `of` is what was stated. `None` if one of them has none, or
+    /// doesn't count there.
+    fn fit(&self, f: Frame, of: &BTreeMap<MemberKey, Held>, m: &MemberKey) -> Option<Fit> {
+        let (mine, theirs) = (&*of.get(&self.me)?.stated, &*of.get(m)?.stated);
+        if ![m, &self.me].iter().all(|m| self.ends.counts(m, f)) {
+            return None;
+        }
+        let mut waits = Vec::new();
+        pair((self.me, mine), (*m, theirs), &mut waits);
+        let acts = waits.iter().any(|w| matches!(w, Wait::OtherActions(..)));
+        let holds = mine.is_whole() && theirs.is_whole() && matches!(waits[..], [Wait::Differ(..)]);
+        Some(match waits.is_empty() {
+            true => Fit::Fits,
+            false if acts || holds => Fit::Unlike { acts },
+            false => Fit::Waits,
+        })
+    }
+
+    /// The newest frame settled.
+    pub fn settled(&self) -> Option<Frame> {
+        self.settled
+    }
+
+    /// Whether `frame` is one that is stated.
+    pub fn on_grid(&self, frame: Frame) -> bool {
+        frame.0.is_multiple_of(self.every)
+    }
+
+    /// Whether a statement for `frame` is kept, with this member's present at `present`.
+    pub fn keeps(&self, frame: Frame, present: Frame) -> bool {
+        let behind = present.0.saturating_sub(frame.0) / self.every;
+        self.on_grid(frame)
+            && self.settled.is_none_or(|s| frame > s)
+            && frame.0 <= present.0.saturating_add(AHEAD * self.every)
+            && (behind <= WINDOW || behind <= OLDEST && frame.0.is_multiple_of(THIN * self.every))
+    }
+
+    /// What the others state at `frame` that goes into this member's own.
+    pub fn heard(&self, frame: Frame) -> Heard {
+        let mut heard = Heard::default();
+        for (m, h) in self.held.get(&frame).into_iter().flatten().filter(|(m, _)| **m != self.me) {
+            if !h.stated.lacks.is_empty() {
+                heard.lacks.insert(*m, h.stated.lacks.clone());
+            }
+            if !h.stated.open.is_empty() {
+                heard.open.insert(*m, h.stated.open.clone());
+            }
+        }
+        heard
+    }
+
+    /// The frames that this member has stated with something else in mind than what the others state now: to be stated again.
+    pub fn outdated(&self) -> Vec<Frame> {
+        self.heard.iter().filter(|(f, h)| self.heard(**f) != **h).map(|(f, _)| *f).collect()
+    }
+
+    /// This member states `stated`, made with `heard` ([`Self::heard`]) in mind: the number to sign it under, or `None` if it
+    /// has said just that already, or the frame isn't kept. The signature goes in with [`Self::signed`].
+    pub fn own(&mut self, stated: Stated, heard: Heard, present: Frame) -> Option<Statement> {
+        let frame = stated.frame;
+        let said = self.held.get(&frame).and_then(|of| of.get(&self.me));
+        // That more is settled since is no reason to say it again.
+        let same = said.is_some_and(|h| *h.stated == Stated { settled: h.stated.settled, ..stated.clone() });
+        let stated = Stated { settled: self.settled.unwrap_or(Frame(0)).min(frame), ..stated };
+        if !self.keeps(frame, present) || !stated.is_well_formed(&self.me) {
+            return None;
+        }
+        self.heard.insert(frame, heard);
+        if same {
+            self.changed.insert(frame);
+            return None;
+        }
+        self.signed = self.signed.wrapping_add(1);
+        let number = (u64::from(self.boot) << 32) | u64::from(self.signed);
+        let s = Statement { signer: self.me, number, stated, sig: Signature([0; 64]) };
+        self.insert(&s);
+        self.note(self.me, number);
+        Some(s)
+    }
+
+    /// The signature under this member's own statement, for those it passes them on to.
+    pub fn signed(&mut self, s: &Statement) {
+        let held = self.held.get_mut(&s.stated.frame).and_then(|of| of.get_mut(&s.signer));
+        if let Some(h) = held.filter(|h| h.number == s.number) {
+            h.sig = s.sig;
+        }
+    }
+
+    /// `member`'s newest statement that got here, by its number: of two members with the same, neither lacks a later one. 0 for
+    /// none.
+    pub fn newest(&self, member: &MemberKey) -> u64 {
+        self.newest.get(member).copied().unwrap_or(0)
+    }
+
+    /// The newest frame that `member` has stated, settled or not.
+    pub fn newest_frame(&self, member: &MemberKey) -> Option<Frame> {
+        self.furthest.get(member).copied()
+    }
+
+    /// `member` signed a statement under `number` that isn't kept, since its frame is settled or too long ago.
+    pub fn note(&mut self, member: MemberKey, number: u64) {
+        let newest = self.newest.entry(member).or_default();
+        *newest = number.max(*newest);
+    }
+
+    /// Another member's statement, checked as signed by it, whoever sent it.
+    pub fn take(&mut self, s: &Statement, present: Frame) -> Taken {
+        let frame = s.stated.frame;
+        if s.signer == self.me {
+            return Taken::Old;
+        }
+        self.note(s.signer, s.number);
+        if let Some(first) = self.numbers.get(&(s.signer, s.number)).and_then(|f| self.held.get(f)?.get(&s.signer)) {
+            return if *first.stated == s.stated {
+                Taken::Old
+            } else {
+                Taken::Twice(Box::new([first.statement(s.signer), s.clone()]))
+            };
+        }
+        if !self.keeps(frame, present) && !self.looks_at(&s.signer, frame) {
+            return Taken::OutOfWindow;
+        }
+        let before = self.held.get(&frame).and_then(|of| of.get(&s.signer));
+        if before.is_some_and(|h| h.number > s.number) {
+            return Taken::Old;
+        }
+        let kept = self.lacks.get(&s.signer).copied().unwrap_or(0) - before.map_or(0, |h| h.stated.lacks.len());
+        if !s.stated.lacks.is_empty() && kept + s.stated.lacks.len() > MAX_LACKS_KEPT {
+            return Taken::TooMuch;
+        }
+        self.insert(s);
+        Taken::Kept
+    }
+
+    fn insert(&mut self, s: &Statement) {
+        let frame = s.stated.frame;
+        let held = Held { number: s.number, stated: Arc::new(s.stated.clone()), sig: s.sig };
+        *self.lacks.entry(s.signer).or_default() += s.stated.lacks.len();
+        self.numbers.insert((s.signer, s.number), frame);
+        let furthest = self.furthest.entry(s.signer).or_insert(frame);
+        *furthest = frame.max(*furthest);
+        if let Some(was) = self.held.entry(frame).or_default().insert(s.signer, held) {
+            self.forget(s.signer, &was);
+        }
+        self.changed.insert(frame);
+    }
+
+    /// What was kept beside `was`, which is held no more.
+    fn forget(&mut self, signer: MemberKey, was: &Held) {
+        self.numbers.remove(&(signer, was.number));
+        *self.lacks.entry(signer).or_default() -= was.stated.lacks.len();
+    }
+
+    /// This member's world is another from `from` on, so what it stated there isn't what it holds any more.
+    pub fn withdraw(&mut self, from: Frame) {
+        let (me, mut gone) = (self.me, Vec::new());
+        for (f, of) in self.held.range_mut(from..) {
+            if let Some(h) = of.remove(&me) {
+                self.changed.insert(*f);
+                gone.push(h);
+            }
+        }
+        for h in gone {
+            self.forget(me, &h);
+        }
+        self.heard.retain(|f, _| *f < from);
+    }
+
+    /// Somebody came back who changes what was settled: nothing at or above `from` is settled any more.
+    pub fn reopen(&mut self, from: Frame) {
+        if self.settled.is_some_and(|s| s >= from) {
+            self.settled = from.0.checked_sub(1).map(|f| Frame(f - f % self.every));
+        }
+        self.look_again();
+    }
+
+    /// Where those who are gone, or were, don't count.
+    pub fn ends(&self) -> &Ends {
+        &self.ends
+    }
+
+    pub fn set_ends(&mut self, ends: Ends) {
+        if self.ends != ends {
+            self.ends = ends;
+            self.look_again();
+        }
+    }
+
+    /// Who counts, or where they are, is another than before: every frame is looked at again.
+    pub fn look_again(&mut self) {
+        self.changed.extend(self.held.keys().copied());
+    }
+
+    /// Looks at the frames where something changed, and says up to where all is settled now, if that is further than before.
+    ///
+    /// `complete`: all actions stamped below it are here, as a state at that frame holds them. `counts`: everybody who counts
+    /// at a frame, this member among them, silent or not, until their end is known; also whoever is no member there any more
+    /// and has no end yet (@chunks-reviewer).
+    ///
+    /// One frame at which everything fits settles all before it, whether each of those was stated or not: what a statement
+    /// names runs since the beginning. But not past an earlier one that is known not to fit ([`Self::passes`]).
+    ///
+    /// `silent` (step 4): they count, and are named by the others as ever, but nobody waits for their statements or compares
+    /// them, however far they go. What they may have changed since is open, which the world says.
+    pub fn settle(
+        &mut self,
+        complete: Frame,
+        counts: impl Fn(Frame) -> Vec<MemberKey>,
+        silent: &BTreeSet<MemberKey>,
+        ranges: &dyn Ranges,
+    ) -> Option<Frame> {
+        let mut newest = None;
+        // From the newest down: the first that fits is all there is to find. The rest above it has to change first, unless
+        // that one alone was in their way.
+        loop {
+            let after = self.settled;
+            let next =
+                self.changed.range(..=complete).rev().take_while(|f| after.is_none_or(|s| **f > s)).copied().find(
+                    |&f| {
+                        self.waits(f, complete, &counts(f), silent, ranges).is_empty()
+                            && self.passes(after, f, &counts, silent)
+                    },
+                );
+            let Some(next) = next else { break };
+            (newest, self.settled) = (Some(next), Some(next));
+        }
+        // What isn't complete yet is looked at once it is, and what fits but for something before it, once that has changed.
+        let later = complete.0.checked_add(1).map(Frame);
+        let mut left = later.map(|l| self.changed.split_off(&l)).unwrap_or_default();
+        let blocked = |f: &Frame| self.waits(*f, complete, &counts(*f), silent, ranges).is_empty();
+        left.extend(self.changed.iter().filter(|f| self.settled.is_none_or(|s| **f > s)).filter(|f| blocked(f)));
+        self.changed = left;
+        if newest.is_some() {
+            self.prune_settled();
+        }
+        newest
+    }
+
+    /// Whether `f`, which fits, settles all that comes after `settled`. Not
+    /// - past a frame at which two who miss nothing differ: whatever it was may have gone since, and the mark it left too. One
+    ///   of the two has to state that frame otherwise first, or be gone from before it (@chunks-reviewer, @design-reviewer).
+    /// - past the end of somebody who is gone, before a frame with them in it has fitted: the last one that all have stated.
+    ///   Else what they told only some of the others is never compared. The same if they count again at `f`: what was told
+    ///   before and since then runs in a hash of its own.
+    fn passes(
+        &self,
+        settled: Option<Frame>,
+        f: Frame,
+        counts: &impl Fn(Frame) -> Vec<MemberKey>,
+        silent: &BTreeSet<MemberKey>,
+    ) -> bool {
+        let now: BTreeSet<MemberKey> = counts(f).into_iter().collect();
+        let mut gone = BTreeSet::new();
+        for (e, of) in self.held.range(..f).rev().take_while(|(e, _)| settled.is_none_or(|s| **e > s)) {
+            let then: Vec<MemberKey> = counts(*e).into_iter().filter(|m| !silent.contains(m)).collect();
+            let between =
+                |m: &MemberKey| self.ends.of(m).iter().any(|g| g.last >= *e && g.again.is_some_and(|a| a <= f));
+            gone.extend(then.iter().filter(|m| !now.contains(*m) || between(m)).copied());
+            let all: Vec<_> = then.iter().filter_map(|m| Some((*m, &*of.get(m)?.stated))).collect();
+            if all.len() == then.len() && gone.iter().any(|m| then.contains(m)) {
+                return false;
+            }
+            if all.iter().enumerate().any(|(i, a)| all[i + 1..].iter().any(|b| differ(*a, *b))) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// All that `frame` waits for, in order; nothing if it fits.
+    pub fn waits(
+        &self,
+        frame: Frame,
+        complete: Frame,
+        counts: &[MemberKey],
+        silent: &BTreeSet<MemberKey>,
+        ranges: &dyn Ranges,
+    ) -> Vec<Wait> {
+        let mut out = Vec::new();
+        if frame > complete {
+            out.push(Wait::Actions);
+        }
+        let of = self.held.get(&frame);
+        let mut all: Vec<(MemberKey, &Stated)> = Vec::with_capacity(counts.len());
+        for m in counts.iter().filter(|m| !silent.contains(m)) {
+            match of.and_then(|of| of.get(m)) {
+                Some(h) => all.push((*m, &*h.stated)),
+                None => out.push(Wait::Unstated(*m)),
+            }
+        }
+        all.sort_unstable_by_key(|(m, _)| *m);
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                pair(*a, *b, &mut out);
+            }
+            if a.1.with.iter().any(|w| !counts.contains(&w.member)) {
+                out.push(Wait::Reckons(a.0));
+            }
+            missing(frame, *a, &all, ranges, &mut out);
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// What holds up settling: the newest frame below `before` that doesn't fit yet, and what that waits for. `None` if they
+    /// all fit.
+    pub fn held_up(
+        &self,
+        before: Frame,
+        complete: Frame,
+        counts: impl Fn(Frame) -> Vec<MemberKey>,
+        silent: &BTreeSet<MemberKey>,
+        ranges: &dyn Ranges,
+    ) -> Option<(Frame, Vec<Wait>)> {
+        let open = self.held.keys().rev().skip_while(|f| **f >= before);
+        let mut open = open.take_while(|f| self.settled.is_none_or(|s| **f > s));
+        open.find_map(|&f| Some((f, self.waits(f, complete, &counts(f), silent, ranges))).filter(|w| !w.1.is_empty()))
+    }
+
+    /// The pairs that differ at `frame` although nothing else is left to wait for there: the actions are the same, everything
+    /// told has come, and nobody misses or guesses anything. One of the two computes wrongly, or was told wrongly by somebody
+    /// who does. Empty where the frame fits or simply waits.
+    pub fn apart(
+        &self,
+        frame: Frame,
+        complete: Frame,
+        counts: &[MemberKey],
+        silent: &BTreeSet<MemberKey>,
+        ranges: &dyn Ranges,
+    ) -> Vec<(MemberKey, MemberKey)> {
+        let waits = self.waits(frame, complete, counts, silent, ranges);
+        let pairs = waits.iter().map(|w| if let Wait::Differ(a, b) = w { Some((*a, *b)) } else { None });
+        pairs.collect::<Option<Vec<_>>>().unwrap_or_default()
+    }
+
+    /// What this member answers about `gone`, once it holds all statements and actions of theirs that anybody has: up to where
+    /// its own fits with theirs, and theirs with those of `others`, who are gone too and count there. `ends`: whose time has
+    /// ended in this member's world. `until`: the number of the last statement that counts, if they are still here and only
+    /// their old part ends. `silent`: who isn't heard of, and is compared with as far as they have stated. `None` while it hasn't stated as far as they have: its world is being worked out again.
+    ///
+    /// A statement of theirs doesn't fit where it reckons with somebody whose time had ended before, or where they missed or
+    /// guessed something that nobody else has: what comes of it would never be corrected (@chunks-reviewer).
+    pub fn parted(
+        &self,
+        gone: &MemberKey,
+        until: Option<u64>,
+        others: &[MemberKey],
+        silent: &BTreeSet<MemberKey>,
+        ends: &Ends,
+        ranges: &dyn Ranges,
+    ) -> Option<Parted> {
+        let of_theirs = |h: &&Held| until.is_none_or(|n| h.number <= n);
+        // What somebody silent has settled by their own word counts as well: nobody is taken to end below it.
+        let named = silent.iter().filter(|m| *m != gone);
+        let named = named.filter_map(|m| self.held.values().rev().find_map(|of| of.get(m)).map(|h| h.stated.settled));
+        let settled = named.chain(self.settled).max().unwrap_or(Frame(0));
+        let newest = self.held.iter().rev().find(|(_, of)| of.get(gone).filter(of_theirs).is_some()).map(|(f, _)| *f);
+        if newest > self.held.iter().rev().find(|(_, of)| of.contains_key(&self.me)).map(|(f, _)| *f) {
+            return None;
+        }
+        let mut fits = settled;
+        for (f, of) in self.held.range((Excluded(settled), Unbounded)) {
+            let Some(theirs) = of.get(gone).filter(of_theirs).map(|h| (*gone, &*h.stated)) else { continue };
+            let beside = others.iter().filter(|m| *m != gone && ends.counts(m, *f)).chain([&self.me]);
+            let beside: Vec<_> = beside.map(|m| Some((*m, &*of.get(m)?.stated))).collect();
+            if beside.iter().flatten().any(|b| differ(*b, theirs)) {
+                break;
+            }
+            let Some(mut beside) = beside.into_iter().collect::<Option<Vec<_>>>() else { continue };
+            // They may have something else, and will say so only once they are back.
+            let quiet = silent.iter().filter(|m| *m != gone && !others.contains(m) && ends.counts(m, *f));
+            beside.extend(quiet.filter_map(|m| Some((*m, &*of.get(m)?.stated))));
+            if beside.iter().any(|b| differ(*b, theirs)) {
+                break;
+            }
+            let mut waits = Vec::new();
+            beside.iter().for_each(|b| pair(*b, theirs, &mut waits));
+            let all: Vec<_> = of.iter().filter(|(m, _)| ends.counts(m, *f)).map(|(m, h)| (*m, &*h.stated)).collect();
+            missing(*f, theirs, &all, ranges, &mut waits);
+            if waits.is_empty() && theirs.1.with.iter().all(|w| ends.counts(&w.member, *f)) {
+                fits = *f;
+            }
+        }
+        let last = until.map_or(self.newest(gone), |n| n.min(self.newest(gone)));
+        let reckons_with = ends.newest();
+        Some(Parted { fits, settled, last, act: Default::default(), reckons_with, silent: BTreeSet::new() })
+    }
+
+    /// `member`'s statements that are held, for others who may lack them.
+    pub fn of<'a>(&'a self, member: &'a MemberKey) -> impl Iterator<Item = Statement> + 'a {
+        self.held.values().filter_map(|of| Some(of.get(member)?.statement(*member)))
+    }
+
+    /// Lets go of what isn't kept any more, with this member's present at `present`.
+    pub fn prune(&mut self, present: Frame) {
+        let old: Vec<Frame> = self.held.keys().copied().filter(|f| !self.keeps(*f, present)).collect();
+        // The settled one stays, or there'd be nothing to say of one who is gone.
+        for f in old {
+            if Some(f) != self.settled && !self.still_looked_at(f) {
+                self.drop_frame(f);
+            }
+        }
+    }
+
+    fn prune_settled(&mut self) {
+        let Some(s) = self.settled else { return };
+        while let Some(f) = self.held.keys().next().copied().filter(|f| *f < s && !self.still_looked_at(*f)) {
+            self.drop_frame(f);
+        }
+    }
+
+    fn drop_frame(&mut self, f: Frame) {
+        for (m, h) in self.held.remove(&f).into_iter().flatten() {
+            self.forget(m, &h);
+        }
+        self.heard.remove(&f);
+        self.changed.remove(&f);
+    }
+
+    /// How many statements are held.
+    pub fn len(&self) -> usize {
+        self.numbers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.numbers.is_empty()
+    }
+}
+
+impl Held {
+    fn statement(&self, signer: MemberKey) -> Statement {
+        Statement { signer, number: self.number, stated: (*self.stated).clone(), sig: self.sig }
+    }
+}
+
+/// What `a` misses at `frame` that nobody else of `all` has whole, and what it guesses that nobody has for real.
+fn missing(
+    frame: Frame,
+    a: (MemberKey, &Stated),
+    all: &[(MemberKey, &Stated)],
+    ranges: &dyn Ranges,
+    out: &mut Vec<Wait>,
+) {
+    let others = || all.iter().filter(|b| b.0 != a.0);
+    // Whoever else should have the place has it whole.
+    let had = |l: &Lack| {
+        others().any(|b| !b.1.more && !b.1.lacks.iter().any(|x| x.meets(l)) && ranges.has_all(&b.0, &a.0, frame, l))
+    };
+    if a.1.more || !a.1.lacks.iter().all(had) {
+        out.push(Wait::Lacks(a.0));
+    }
+    let known = |x: &ObjectId| others().any(|b| b.1.vouched.binary_search(x).is_ok());
+    if !a.1.open.iter().all(known) {
+        out.push(Wait::Guesses(a.0));
+    }
+}
+
+/// Whether the two hold other things at one frame though nothing is on its way between them, and neither misses or guesses
+/// anything. While one of them does, they may only have left out other places so far.
+fn differ(a: (MemberKey, &Stated), b: (MemberKey, &Stated)) -> bool {
+    let mut waits = Vec::new();
+    pair(a, b, &mut waits);
+    a.1.is_whole() && b.1.is_whole() && matches!(waits[..], [Wait::Differ(..)])
+}
+
+/// What the statements of two members at one frame wait for between them.
+fn pair(a: (MemberKey, &Stated), b: (MemberKey, &Stated), out: &mut Vec<Wait>) {
+    let (a, b) = if a.0 < b.0 { (a, b) } else { (b, a) };
+    let with = (a.1.with(&b.0), b.1.with(&a.0));
+    if with.0.zip(with.1).is_some_and(|(ab, ba)| ab.since != ba.since) {
+        // What else differs may differ because of it.
+        return out.push(Wait::BeginsAnew(a.0, b.0));
+    }
+    let acts = with.0.zip(with.1).is_none_or(|(ab, ba)| ab.acts == ba.acts);
+    if a.1.actions != b.1.actions || a.1.common != b.1.common || !acts {
+        out.push(Wait::OtherActions(a.0, b.0));
+    }
+    let (Some(ab), Some(ba)) = with else {
+        return out.push(Wait::NotNamed(a.0, b.0));
+    };
+    let told = |x: &With, y: &With| x.told == y.got;
+    if !told(ab, ba) {
+        out.push(Wait::Told { by: a.0, to: b.0 });
+    }
+    if !told(ba, ab) {
+        out.push(Wait::Told { by: b.0, to: a.0 });
+    }
+    if ab.both != ba.both {
+        out.push(Wait::Differ(a.0, b.0));
+    }
+}

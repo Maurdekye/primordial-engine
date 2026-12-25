@@ -15,6 +15,9 @@
 //! - **A frame whose root can't be had is dropped and counted** ([`SigCounts::dropped`]), a panicked thread's too. The
 //!   simulation thread never takes one instead.
 //!
+//! **What a statement takes** (regions, step 3d; [`WorldModel::part`]) comes from the same copy, right after its root. So a
+//! world of which everybody states a part has to take its roots here: a root filled in elsewhere has none.
+//!
 //! **The check** ([`ReplicaImpl::with_sig_check`], and every debug build) takes each root in the step as well and compares
 //! them. It keeps the state first and takes that root on a clone of the world, so the thread still gets the state a
 //! machine without the check gives it, its rows unwritten. Its root takes nothing from an earlier one's making
@@ -29,7 +32,9 @@ const TENTH: u64 = 10;
 
 /// Where a job runs: on a thread of its own (with what it runs first there), or, `None`, at once on this one.
 type Thread = Option<Option<fn()>>;
-type Slot<S> = Arc<std::sync::Mutex<Option<(Hash, Option<Rooted<S>>)>>>;
+type Slot<S> = Arc<std::sync::Mutex<Option<Done<S>>>>;
+/// A state's root, what a statement of it takes, and what the next job starts from.
+type Done<S> = ((Hash, Option<Arc<dyn pe_seams::Part>>), Option<Rooted<S>>);
 type Start<W> = fn(Seed<W>, Thread) -> std::io::Result<Started<<W as WorldModel>::Saved>>;
 
 /// What the replica needs `W: Clone + 'static` for.
@@ -98,6 +103,12 @@ pub(super) struct SigRoots<W: WorldModel> {
 }
 
 impl<W: WorldModel> SigRoots<W> {
+    /// Set up as `of`, with nothing under way.
+    pub(super) fn like(&mut self, of: &SigRoots<W>) {
+        self.makings = of.makings.as_ref().map(|m| Makings { thread: m.thread, world: m.world, start: m.start });
+        self.check = of.check;
+    }
+
     pub(super) fn new() -> SigRoots<W> {
         SigRoots {
             makings: None,
@@ -124,7 +135,7 @@ impl<W: WorldModel> SigRoots<W> {
 }
 
 impl<W: WorldModel> Seed<W> {
-    fn run(mut self, stop: &AtomicBool) -> Option<(Hash, Option<Rooted<W::Saved>>)> {
+    fn run(mut self, stop: &AtomicBool) -> Option<Done<W::Saved>> {
         #[cfg(test)]
         match self.fault.take() {
             Some(Fault::Panic) => panic!("a test's job"),
@@ -149,7 +160,10 @@ impl<W: WorldModel> Seed<W> {
             let (rows, part) = live_rows(&physics, &self.world.hands())?;
             self.world.write_physics(&rows, &part);
         }
-        (!stop.load(Ordering::Acquire)).then(|| (self.world.root(), rooted))
+        (!stop.load(Ordering::Acquire)).then(|| {
+            let root = self.world.root();
+            ((root, self.world.part()), rooted)
+        })
     }
 }
 
@@ -241,13 +255,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub(super) fn sig_root_job(&mut self, at: Frame) {
         let Some(state) = self.sig_heads.get(&at) else { return };
         let key = (self.ring.get(at).filter(|_| !self.replaced_at(at)))
-            .filter(|k| !k.set && state.vector.as_ref() == Some(&k.vector))
+            .filter(|k| !k.set && state.vector.as_ref().is_some_and(|v| v.same_history(&k.vector)))
             .cloned();
         let (Some(key), Some(makings)) = (key, self.sig_roots.makings.as_ref()) else {
             self.drop_sig_record(at);
             return;
         };
         let (world, expect) = ((makings.world)(&self.world), state.expect);
+        if world.in_parts() {
+            self.given.insert(at, (key.clone(), self.cells.arrivals.came_before(at.next())));
+            let from = self.given_from.unwrap_or(Frame(u64::MAX));
+            while self.given.len() > walking::GIVEN && self.given.first_key_value().is_some_and(|(f, _)| *f < from) {
+                self.given.pop_first();
+            }
+        }
         // A state the step had no whole root of is compared with one taken from it here: that checks the thread alone.
         let expect = match expect {
             None if self.sig_roots.check => self.key_root(at).map(|root| Expected { root, live: false }),
@@ -308,10 +329,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // Only an ended thread is taken, so nothing here waits for one; one without a root couldn't have it, or panicked.
         let ended = |r: &mut Running<W::Saved>| r.started.handle.as_ref().is_none_or(|h| h.is_finished());
         let Some(r) = self.sig_roots.running.take_if(ended) else { return };
-        let (root, last) = r.started.out.lock().unwrap_or_else(|e| e.into_inner()).take().unzip();
+        let (done, last) = r.started.out.lock().unwrap_or_else(|e| e.into_inner()).take().unzip();
         // After a job that came to nothing the next one starts afresh.
         self.sig_roots.last = last.flatten();
-        self.sig_root_done(r.job, r.frame, root);
+        self.sig_root_done(r.job, r.frame, done);
         if let Some(seed) = self.sig_waiting() {
             self.start_sig_job(seed);
         }
@@ -323,13 +344,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.sig_heads.get(&seed.frame).is_some_and(|s| s.job == Some(seed.job)).then_some(seed)
     }
 
-    fn sig_root_done(&mut self, job: u64, at: Frame, root: Option<Hash>) {
+    fn sig_root_done(&mut self, job: u64, at: Frame, done: Option<(Hash, Option<Arc<dyn pe_seams::Part>>)>) {
         let Some(state) = self.sig_heads.get_mut(&at).filter(|s| s.job == Some(job)) else { return };
-        let Some(root) = root else {
+        let Some((root, part)) = done else {
             self.faults += 1;
             self.drop_sig_record(at);
             return;
         };
+        state.part = part;
         state.root = Some(state.expect.map_or(root, |e| e.root));
         if let Some(expect) = state.expect {
             *(if expect.live { &mut self.sig_counts.checked } else { &mut self.sig_counts.checked_kept }) += 1;
