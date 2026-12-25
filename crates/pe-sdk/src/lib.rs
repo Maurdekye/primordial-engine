@@ -28,22 +28,34 @@
 
 #![no_std]
 
+mod batch;
 pub mod color;
 pub mod component;
 pub mod engine;
-pub mod guest;
 pub mod layout;
 pub mod manifest;
 pub mod space;
 #[cfg(doctest)]
 mod walls;
 
+/// What a script may name of its side of a batch. Nothing here holds or gives more than one row: what a script does on
+/// an object can't depend on the rows beside it (logic.md 4.1b). pe-logic's `tests/own_files.rs` holds this list.
+pub mod guest {
+    pub use crate::batch::{CallError, Ctx, Full, Members, Method, Near, Placement, Search, SetError, Values};
+}
+
+/// The rest of it, for the macros alone: pe-logic's `own_files` refuses this name in a script.
+#[doc(hidden)]
+pub mod __pe_own {
+    pub use crate::batch::{Batch, BatchArea, System, ValuesArea, fitting, manifest, run, size_of_values};
+}
+
 /// What `pe_abi_version()` returns: pe-logic's `abi::ABI_VERSION`.
 pub const ABI_VERSION: i32 = 1;
 
 pub mod prelude {
     pub use crate::component::{Component, LinearRgb, LinearRgba, ObjectId};
-    pub use crate::guest::{CallError, Ctx, Full, Near, Placement};
+    pub use crate::guest::{CallError, Ctx, Full, Near, Placement, Search, SetError};
     pub use crate::space::{CellKey, ORIGIN, Offset, OffsetFrom, OutOfRange, Own, Parent, Pos, Target, World};
 }
 
