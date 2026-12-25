@@ -1,0 +1,25 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "aa33b4a779876bfa448eaf794d9029ccdb451f23",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--exact",
+    "sim::tests::two_who_run_side_by_side_have_the_same_where_only_one_had_a_small_thing",
+    "sim::tests::who_falls_into_the_void_far_away_is_back_where_members_arrive"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
