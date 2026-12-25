@@ -1,0 +1,82 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index bbd3adf764e7f91805a118cc17cd1091cca32355..323401ae3b4726c92dd34414198d28be530ade3e 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -610,34 +610,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 all
+             }
+         };
+-        if !ids.is_empty() {
+-            let far = |x: &ObjectId| {
+-                let theirs = world.store().world_transform(*x)?.pos;
+-                let had = self.world.part_world()?.store().world_transform(*x)?.pos;
+-                let guess = self.world.part_world()?.open().things.contains_key(x);
+-                let w = self.world.part_world()?;
+-                // When this machine last worked it out, as of when its row is, and with how many it lies together.
+-                let ran = self.telling.near_now().and_then(|n| n.right_as_of(*x)).map(|f| f.0);
+-                let with = if self.physics.has_body(*x) { self.physics.island_of(*x).len() } else { 0 };
+-                let is = (self.physics.is_awake(*x).ok(), guess, guessed.contains(x));
+-                // Up to when its place is right for the giver (@chunks-reviewer).
+-                let right = a.brings.as_ref().and_then(|b| b.right_as_of(&b.world.places().cell(*x)?)).map(|f| f.0);
+-                Some((x.to_u128() & 0xffff_ffff, (theirs - had).length(), is, (ran, right), w.row_as_of(*x).map(|f| f.0), with))
+-            };
+-            let mut all: Vec<_> = ids.iter().filter_map(far).collect();
+-            all.sort_by(|a, b| b.1.total_cmp(&a.1));
+-            let from = a.from.0[0];
+-            println!(
+-                "GOESIN {:p} at {}: from {from:02x} as of {}, back {back_to:?}, {} things, {} of them a guess there, farthest {:?}",
+-                self,
+-                f.0,
+-                a.at.0,
+-                ids.len(),
+-                guessed.len(),
+-                all.iter().take(12).collect::<Vec<_>>()
+-            );
+-        }
+-        println!("NONEWS {:p} at {}: {} things of {:02x} as of {}", self, f.0, no_news.len(), a.from.0[0], a.at.0);
+         let bodies = self.bodies_go_in(a, &world, &ids, &edited)?;
+         // Each as of the frame that it's right for ([`GoesIn::right_as_of`]).
+         let mut rows: BTreeMap<Frame, Vec<ObjectId>> = BTreeMap::new();
+diff --git a/crates/pe-replica/src/replica/leaning.rs b/crates/pe-replica/src/replica/leaning.rs
+index 87bc342030a70849709c2ced2b4fa6b70d088cff..eba9709aebf742bbf33eb2ce46d8a8db21f65f31 100644
+--- a/crates/pe-replica/src/replica/leaning.rs
++++ b/crates/pe-replica/src/replica/leaning.rs
+@@ -135,19 +135,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let mut mine: BTreeMap<ObjectId, Frame> = mine.map(|(at, x, _)| (*x, *at)).collect();
+         mine.extend(turns.iter().map(|(x, (at, _))| (*x, *at)));
+         let lean = |x: ObjectId, at: Frame| w.leans(x).filter(|on| on.last() < at && w.is_all_said(on, &me)).cloned();
+-        let leaning: BTreeMap<ObjectId, Was> = mine.iter().filter_map(|(x, at)| Some((*x, Was::Leaning(lean(*x, *at)?)))).collect();
+-        if now.0 % 60 == 0 && !w.open().things.is_empty() {
+-            let left: Vec<_> = w.open().things.keys().filter(|x| !mine.contains_key(x)).take(4).map(|x| (x.to_u128() & 0xffff_ffff, w.leans(*x).map(|on| (on.last().0, w.is_all_said(on, &me))), w.is_only_copy(*x))).collect();
+-            println!("GUESSES of {:02x} at {}: {}, its turn {}, leaning and all said {}, not its turn {left:?}", me.0[0], now.0, w.open().things.len(), mine.len(), BTreeMap::len(&leaning));
+-        }
++        let leaning = mine.iter().filter_map(|(x, at)| Some((*x, Was::Leaning(lean(*x, *at)?)))).collect();
+         let ends = self.piles_that_end(w, &me, &mine, leaning);
+         if ends.is_empty() {
+             return Vec::new();
+         }
+         let ids = ends.iter().map(|(x, _)| *x).collect();
+         let said: Vec<Counted> = ends.iter().filter_map(|(x, _)| Some(turns.get(x)?.1.clone())).collect();
+-        let of: Vec<_> = ends.iter().map(|(x, _)| (x.to_u128() & 0xffff_ffff, w.leans(*x).map(|on| on.last().0))).collect();
+-        println!("ENDED by {:02x} at {}: {} things {of:?}", me.0[0], now.0, of.len());
+         self.note_whose(&ends.iter().map(|(x, _)| *x).collect::<Vec<_>>(), me, now);
+         self.cells.arrivals.ended().counts().said.extend(said);
+         self.cells.arrivals.ended().add(now, ends);
+@@ -314,17 +308,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         loop {
+             let ends: BTreeSet<ObjectId> = piles.iter().flat_map(|(pile, _)| pile).map(|(x, _)| *x).collect();
+             let before = piles.len();
+-            if self.frame.0 % 30 == 0 {
+-                for (pile, guesses) in piles.iter().filter(|(_, g)| !g.is_subset(&ends)) {
+-                    let of = |y: &ObjectId| {
+-                        let on = w.leans(*y).map(|on| (on.last().0, w.is_all_said(on, me)));
+-                        (y.to_u128() & 0xffff_ffff, w.open().things.get(y).map(|f| f.0), on, w.is_only_copy(*y), mine.contains_key(y))
+-                    };
+-                    let held: Vec<_> = guesses.difference(&ends).take(5).map(of).collect();
+-                    let n = guesses.difference(&ends).count();
+-                    println!("HELD by {:02x} at {}: {} things, by {n}: (id, since, leans until and all said, only a copy, this player's turn) {held:?}", me.0[0], self.frame.0, pile.len());
+-                }
+-            }
+             piles.retain(|(_, guesses)| guesses.is_subset(&ends));
+             if piles.len() == before {
+                 return piles.into_iter().flat_map(|(pile, _)| pile).collect();

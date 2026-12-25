@@ -84,7 +84,7 @@ pub fn uses(asset: [u8; 32], inputs: &OrderInputs) -> Vec<([u8; 32], bool)> {
 pub fn ids_of(
     manifest: &Manifest,
     own: &[pe_sim::ComponentDesc],
-    theirs: &[(String, ComponentId)],
+    theirs: &[pe_replica::logic::Other],
 ) -> Vec<ComponentId> {
     let engine = pe_world::script::ENGINE_COMPONENTS;
     (manifest.components.iter().enumerate())
@@ -94,7 +94,7 @@ pub fn ids_of(
             }
             (engine.iter().find(|e| e.name == c.name).map(|e| e.id))
                 .or_else(|| own.iter().find(|d| d.name() == c.name).map(|d| d.id()))
-                .or_else(|| theirs.iter().find(|(name, _)| *name == c.name).map(|(_, id)| *id))
+                .or_else(|| theirs.iter().find(|o| o.name == c.name).map(|o| o.id))
                 .unwrap_or(ComponentId(u128::MAX - 1 - k as u128))
         })
         .collect()
@@ -432,7 +432,7 @@ mod tests {
         named("door.Gone");
         named("door.Lost");
         let own = [pe_sim::ComponentDesc::new(OWN_V2, "Spin", vec![]).unwrap()];
-        let ids = ids_of(&m, &own, &[("door.Dial".into(), TAG)]);
+        let ids = ids_of(&m, &own, &[pe_replica::logic::Other { name: "door.Dial".into(), id: TAG, tag: None }]);
         assert_eq!(ids[..3], [OWN_V2, T, TAG]);
         let known = [ComponentId::NODE, OWN_V2, T, TAG];
         assert!(ids[3] != ids[4] && !known.contains(&ids[3]) && !known.contains(&ids[4]), "{ids:?}");
