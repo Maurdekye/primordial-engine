@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/exchange.rs b/crates/pe-app/src/exchange.rs
+index 0f5bd030aa1bf22250294acdc12877a5800e4d40..68d9130c2bf125dceb9225961af681501cfad817 100644
+--- a/crates/pe-app/src/exchange.rs
++++ b/crates/pe-app/src/exchange.rs
+@@ -259,7 +259,7 @@ impl Exchanging {
+     /// What they were about to tell was asked for by the world from before, so that goes too.
+     pub fn goes_back(&mut self, words: &BTreeMap<MemberKey, Frame>) {
+         for (m, o) in &mut self.of {
+-            o.since = o.since.min(words.get(m).copied());
++            o.since = o.since.min(words.get(m).copied().max(o.since));
+             (o.on, o.list, o.all) = (None, None, None);
+             o.todo.clear();
+             o.failed.clear();

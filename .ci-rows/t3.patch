@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 1d46d7081386ab735481476ad49b3b866ad96e01..9daeebb14caf5d4a19d68482b98a3a2a04f2f3ca 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -251,7 +251,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// world too.
+     pub(super) fn leaves_out_now(&self) -> Option<Arc<BTreeSet<CellKey>>> {
+         let (root, cells) = self.joins_out.as_ref()?;
+-        (self.has_joined(*root) == Some(false)).then(|| cells.clone())
++        (self.has_joined(*root) == Some(false) && cells.is_empty()).then(|| cells.clone())
+     }
+ 
+     /// Whether the running world goes on from the joined one with this root ([`Self::go_on_joined`]); `None` once its job has ended

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index d321618ada50bcb52a2ac177e5c99f1faa278f11..a71fe05e887318f8c1c0969621312479ce77cfc4 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -121,7 +121,7 @@ impl Shared {
+     /// says that all of somebody's places are in as of a frame, and with these taken out they aren't.
+     pub(super) fn leave_out(&self, from: Frame, cells: &BTreeSet<CellKey>) {
+         self.with(|l| {
+-            for all in l.answers.range_mut(from..).map(|(_, all)| all) {
++            for all in l.answers.range_mut(from..).map(|(_, all)| all).take(0) {
+                 let was = std::mem::take(all);
+                 all.extend(was.into_iter().filter_map(|a| match a.names_one(cells) || a.since.is_some() {
+                     true => GoesIn::clone(&a).but(cells).map(Arc::new),
