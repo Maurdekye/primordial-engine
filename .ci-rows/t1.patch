@@ -1,0 +1,201 @@
+diff --git a/crates/pe-replica/tests/telling.rs b/crates/pe-replica/tests/telling.rs
+index 959716800af0cb192ef202aa3a5e34e0b1d382da..f31983151176159afc2762c3049c05cd37c5d290 100644
+--- a/crates/pe-replica/tests/telling.rs
++++ b/crates/pe-replica/tests/telling.rs
+@@ -7518,183 +7518,3 @@ mod near_and_far {
+         m.r.world().world().open().asked().collect()
+     }
+ }
+-
+-/// (Case 32; @physics-2, @chunks-reviewer) All of a home hangs on one group. Player 0 stands where that lies, and player 1, far from there, has it only as it was.
+-mod under_one_group {
+-    use pe_replica::ScriptRunner;
+-    use pe_replica::logic::{ScriptRow, StageOutcome, StageWorld};
+-    use pe_seams::Stage;
+-    use pe_sim::{ComponentId, SimStore};
+-    use pe_world::BlobRef;
+-    use pe_world::edit::AssetTarget;
+-    use pe_world::script::{pack_source, tag_desc};
+-
+-    use super::*;
+-
+-    const GROUP: u128 = 40;
+-    /// It hangs on the group, and lies where player 1 is.
+-    const CRATE: u128 = 41;
+-    /// What has the script, beside player 0.
+-    const LEVER: u128 = 42;
+-    const MODULE: Hash = Hash([3; 32]);
+-    /// How far the group goes along the row, in metres.
+-    const GOES: f64 = 2.0;
+-
+-    /// The script of the lever moves the group, a little with each frame from 30 to 49. `runs`: whether this machine says what it does.
+-    struct Moves {
+-        runs: bool,
+-    }
+-
+-    impl ScriptRunner for Moves {
+-        fn identity(&self) -> Bytes {
+-            Bytes::from_static(b"what moves the group, version 1")
+-        }
+-
+-        fn holds(&self, module: &Hash) -> bool {
+-            *module == MODULE
+-        }
+-
+-        fn module(&self, _: &Hash) -> Option<Bytes> {
+-            None
+-        }
+-
+-        fn run_stage(
+-            &mut self,
+-            stage: Stage,
+-            scripts: &[ScriptRow],
+-            store: &mut SimStore,
+-            w: &StageWorld<'_>,
+-        ) -> StageOutcome {
+-            let mut out = StageOutcome::default();
+-            if self.runs && !scripts.is_empty() && stage == Stage::LogicPrePhysics && (30..50).contains(&w.frame.0) {
+-                let mut t = store.get::<Transform>(oid(GROUP)).copied().expect("the group");
+-                t.pos[0] += GOES / 20.0;
+-                store.insert(oid(GROUP), t).expect("placed");
+-                out.report.written.push((ComponentId::TRANSFORM, oid(GROUP)));
+-            }
+-            out
+-        }
+-    }
+-
+-    fn edit(b: &mut EntryBuilder, f: u64, ops: Vec<Op>) -> SignedEntry {
+-        let (actor, label) = (Actor::Person, None);
+-        let t = Transaction { inline: vec![], actor, label, preconditions: vec![], ops, blobs: vec![] };
+-        b.next(Class::Edit, Frame(f), Bytes::from(t.encode()))
+-    }
+-
+-    fn put(x: u128, t: Transform) -> Op {
+-        Op::SetRow { id: Target::Existing(oid(x)), row: Row::of(&t) }
+-    }
+-
+-    /// Where the crate really is, by its row and by its body.
+-    fn lies(m: &Machine) -> [f64; 2] {
+-        let row = m.r.world().world().store().world_transform(oid(CRATE)).expect("it is here").pos;
+-        let body = m.r.physics().pose(oid(CRATE)).expect("a body").position;
+-        let origin = pos(0.0, 0.0, 0.0);
+-        [(row - origin).0[0], f64::from(body[0])]
+-    }
+-
+-    /// The group moves while player 1 puts the crate elsewhere, and hasn't heard of the group yet. `script`: whether a script moves it, or an edit of player 0 that comes late.
+-    fn moves_meanwhile(script: bool) -> Net {
+-        let keys = TestKeys::new(5, PLAYERS as u32);
+-        let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+-        let mut w = genesis(&keys, false);
+-        let from = middle(1);
+-        for (x, on, t) in [
+-            (GROUP, None, Transform::at(pos(from, 0.0, 10.0))),
+-            (LEVER, None, Transform::at(pos(from, 0.0, 8.0))),
+-            (CRATE, Some(oid(GROUP)), Transform::local([middle(4) - from, 0.25, 0.0])),
+-        ] {
+-            w.create(oid(x), on, keys.key(0), GENESIS).expect("made");
+-            w.insert(oid(x), t).expect("placed");
+-        }
+-        w.insert(oid(CRATE), free(body_kind::DYNAMIC, DENSITY)).expect("a body");
+-        w.insert(oid(CRATE), cuboid([0.25; 3])).expect("a shape");
+-        // One of the others has to have built it too.
+-        let mut voter = EntryBuilder::restarted(&keys, 1, 1);
+-        let source: Bytes = pack_source(&[("src/lib.rs", b"// it moves the group\n".as_slice())]).expect("one").into();
+-        let version = Hash(BlobRef::of(&source).hash);
+-        let hashes = [1, 2].map(|n| Hash([n; 32]));
+-        let commit = vec![
+-            Op::Register { components: vec![tag_desc(&version)], modes: vec![] },
+-            Op::commit_script(AssetTarget::New(0), None, source, hashes[0], hashes[1], MODULE, 0),
+-        ];
+-        let e = edit(&mut b[0], 0, commit);
+-        let done = |o: Outcome| assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
+-        done(w.apply_edit(Frame(0), &e).0);
+-        let c = &e.entry;
+-        let asset = pe_world::script::asset_created(c.line, c.author, c.chain, c.seq, 0);
+-        done(
+-            w.apply_edit(
+-                Frame(0),
+-                &edit(&mut voter, 0, vec![Op::AttestBuild { script: asset, version, module: MODULE }]),
+-            )
+-            .0,
+-        );
+-        assert_eq!(w.end_frame(Frame(0)).activated.len(), 1);
+-        let tag = Row { component: tag_desc(&version).id(), instance: 0, bytes: vec![] };
+-        done(
+-            w.apply_edit(
+-                Frame(0),
+-                &edit(&mut b[0], 0, vec![Op::SetRow { id: Target::Existing(oid(LEVER)), row: tag }]),
+-            )
+-            .0,
+-        );
+-
+-        let with = |m: Machine, runs: bool| Machine { r: m.r.with_runner(Box::new(Moves { runs })), ..m };
+-        let one = |p: usize| {
+-            let mut m = Machine::of(w.clone(), keys.key(p), false);
+-            m.r.hold_everything();
+-            with(m, script && p == 0)
+-        };
+-        let whole = with(Machine::new(w.clone(), false), script);
+-        let stands = [0, 1, 2].map(first);
+-        let mut net = Net::among(whole, (0..PLAYERS).map(one).collect(), stands.to_vec(), 3, &keys, &mut b);
+-        (net.guesses, net.too_far, net.words, net.ask_every) = (true, true, Some(30), Some(40));
+-        let late = edit(&mut b[0], 40, vec![put(GROUP, Transform::at(pos(from + GOES, 0.0, 10.0)))]);
+-        for f in 1..=400 {
+-            if f == 40 && !script {
+-                net.parts[0].source.add(late.clone());
+-                net.whole.source.add(late.clone());
+-            }
+-            if f == 50 {
+-                let away = middle(4) - from;
+-                net.add(&edit(&mut b[1], 50, vec![put(CRATE, Transform::local([away + 5.0, 0.25, 0.0]))]));
+-            }
+-            if f == 53 {
+-                let w = net.parts[1].r.world().world();
+-                let [group, truly] = [&net.parts[1], &net.whole].map(|m| row_at(m, oid(GROUP)));
+-                assert!(w.is_old_thing(oid(GROUP)) && group != truly, "script {script}: it tests nothing");
+-                assert!(!w.open().things.contains_key(&oid(CRATE)), "script {script}: {:?}", w.open());
+-            }
+-            if f == 70 && !script {
+-                net.parts[1].source.add(late.clone());
+-                net.parts[2].source.add(late.clone());
+-            }
+-            net.to(f);
+-        }
+-        let all: Vec<[f64; 2]> = net.parts.iter().chain([&net.whole]).map(lies).collect();
+-        println!("script {script}: {all:?}");
+-        net
+-    }
+-
+-    /// Player 0 moves the group with an edit, and that comes only after player 1's. An edit on a group goes to everybody, so all is stepped again with it, and the crate is where everybody has it.
+-    #[test]
+-    fn a_group_that_an_edit_moved_meanwhile_takes_what_hangs_on_it_along() {
+-        same(&moves_meanwhile(false));
+-    }
+-
+-    /// A script moves it, which runs only where player 0 is. Player 1 hears of it with what player 0 says of their place.
+-    #[test]
+-    fn a_group_that_a_script_moved_meanwhile_takes_what_hangs_on_it_along() {
+-        same(&moves_meanwhile(true));
+-    }
+-
+-    fn same(net: &Net) {
+-        for (p, m) in net.parts.iter().enumerate() {
+-            assert_eq!(row_at(m, oid(GROUP)), row_at(&net.whole, oid(GROUP)), "the group at {p}");
+-            assert_eq!(seen(m, oid(CRATE)), seen(&net.whole, oid(CRATE)), "the crate at {p}");
+-            assert!(m.r.world().world().open().asked().next().is_none(), "{p}: {:?}", m.r.world().world().open());
+-        }
+-    }
+-}
+diff --git a/crates/pe-world/src/here.rs b/crates/pe-world/src/here.rs
+index 67940a18d6ce10a6d2b646210350666a8ada9016..0f52f3e4057a46bdc2e4123d9fa33e2e1a11592d 100644
+--- a/crates/pe-world/src/here.rs
++++ b/crates/pe-world/src/here.rs
+@@ -462,7 +462,7 @@ impl World {
+             && before.asks_for_more(&missed, self, &done.1);
+         // What is here only as it was may be otherwise where it really is. Its newest state is wanted, by everybody who gets here.
+         let mut old = before.rests_on_old(&missed, frame);
+-        if is_edit && !old.is_empty() && done.1.reparented.is_empty() {
++        if false && !old.is_empty() && done.1.reparented.is_empty() {
+             // A mere group that it only came by, on the way up from what it is about: whatever hangs on that rests on where the group is with every step and is no guess for it, so nor is what an
+             // edit did to it. What somebody does to such a group goes to everybody. With everything below one group in the middle of a home, each edit far away from there was a guess until
+             // whoever stood there had their say, and all since was stepped again (case 32). Not if it took something from one place in the tree to another: where that lies follows

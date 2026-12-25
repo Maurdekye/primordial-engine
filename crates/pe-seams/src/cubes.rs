@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pe_core::commit::Hasher;
-use pe_core::coords::{CellKey, MAX_LEVEL, MIN_LEVEL};
+use pe_core::coords::{CHUNK, CellKey, MAX_LEVEL, MIN_LEVEL, Pos, cell_size};
 
 use crate::ids::Hash;
 
@@ -19,7 +19,9 @@ use crate::ids::Hash;
 /// of the largest level meet, which no cell contains together.
 pub const TOP_LEVEL: i32 = MAX_LEVEL + 1;
 
-const TOP: CellKey = CellKey { level: TOP_LEVEL, c: [0; 3] };
+/// The cube that holds all others.
+pub const EVERYTHING: CellKey = CellKey { level: TOP_LEVEL, c: [0; 3] };
+const TOP: CellKey = EVERYTHING;
 
 /// Whether `cube` is one: a cell of a level there is, within the largest ones, or the cube that holds everything.
 pub fn is_cube(cube: &CellKey) -> bool {
@@ -66,6 +68,54 @@ fn common(a: &CellKey, b: &CellKey) -> CellKey {
     // How many levels further up the last axis on which they differ comes together.
     let up = (0..3).map(|axis| i128::BITS - (x.c[axis] ^ y.c[axis]).leading_zeros()).max().unwrap_or(0) as i32;
     if level == TOP_LEVEL || level + up > MAX_LEVEL { TOP } else { above(a, level + up) }
+}
+
+/// What lies near a place, by its size as well as its distance: each cube of which some point is, along every axis, at most
+/// `metres` and `eighths` eighths of the cube's own edge away. A cube in one that isn't near isn't either, so whoever walks
+/// down the tree leaves out whole branches.
+///
+/// A thing reaches at most an eighth of its cell's edge beyond the cell (world-model.md 3.5a). So with one eighth it is
+/// everything that can reach to within `metres`; with sixteen and no metres, a thing's own cell and two more on each side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Near {
+    pub at: Pos,
+    pub metres: u32,
+    pub eighths: u32,
+}
+
+/// Its place is never NaN.
+impl Eq for Near {}
+
+impl Near {
+    /// As `eighths`: everything there is.
+    pub const ALL: u32 = u32::MAX;
+
+    pub fn has(&self, cube: &CellKey) -> bool {
+        let (Some(edge), Some(here)) = (cell_size(cube.level), self.at.cell(cube.level)) else {
+            // The one that holds everything; there's no other without a size.
+            return cube.level == TOP_LEVEL;
+        };
+        if self.eighths == Near::ALL {
+            return true;
+        }
+        let within = f64::from(self.metres) + edge / 8.0 * f64::from(self.eighths);
+        // Where it is in its own cell of that level, exact but for what lies below a chunk's last bits.
+        let chunk = self.at.chunk_index();
+        let local = self.at - Pos::at_chunk(chunk).expect("its own");
+        (0..3).all(|axis| {
+            let inside = match cube.level {
+                0.. => (i128::from(chunk[axis]) - (here.c[axis] << cube.level)) as f64 * CHUNK + local.0[axis],
+                _ => local.0[axis] - (local.0[axis] / edge).floor() * edge,
+            };
+            let cells = cube.c[axis] - here.c[axis];
+            let away = match cells {
+                0 => 0.0,
+                1.. => (cells - 1) as f64 * edge + (edge - inside),
+                _ => (-cells - 1) as f64 * edge + inside,
+            };
+            away <= within
+        })
+    }
 }
 
 /// One node as it goes to another player: a cube, the hash of the cell it is, if it has one, and its present children by
@@ -308,6 +358,35 @@ impl<C: Content> Cubes<C> {
         }
     }
 
+    /// The cells for which `holds`, with what each holds, a cell before those in it, then octant by octant. Only branches are
+    /// walked whose cube `meets` lets through, which it has to for every cube around a cell that `holds`: so it costs what is
+    /// asked for, not what there is.
+    pub fn each_in<'t>(
+        tree: Option<&'t Arc<Cubes<C>>>,
+        meets: &dyn Fn(&CellKey) -> bool,
+        holds: &dyn Fn(&CellKey) -> bool,
+        out: &mut Vec<(CellKey, &'t C)>,
+    ) {
+        let Some(t) = tree.filter(|t| meets(&t.cube)) else { return };
+        out.extend(t.cell.as_ref().filter(|_| holds(&t.cube)).map(|c| (t.cube, c)));
+        t.children.iter().for_each(|(_, c)| Cubes::each_in(Some(c), meets, holds, out));
+    }
+
+    /// The first `most` cells that are `cube` or lie in it.
+    pub fn cells_in(tree: Option<&Arc<Cubes<C>>>, cube: &CellKey, most: usize) -> Vec<CellKey> {
+        let mut out = Vec::new();
+        if let Some(t) = tree.and_then(|t| t.covering(cube, &mut Vec::new())) {
+            t.collect_after(None, most, &mut out);
+        }
+        out
+    }
+
+    /// Whether nothing lies in `cube` but what is on its own level, if that.
+    pub fn nothing_smaller(tree: Option<&Arc<Cubes<C>>>, cube: &CellKey) -> bool {
+        let within = tree.and_then(|t| t.covering(cube, &mut Vec::new()));
+        within.is_none_or(|t| t.cube == *cube && t.children.is_empty())
+    }
+
     /// Every cell at or beneath this node.
     pub fn cells(&self, out: &mut BTreeSet<CellKey>) {
         out.extend(self.cell.is_some().then_some(self.cube));
@@ -381,6 +460,34 @@ mod tests {
         let mut out: Vec<CubeNode> = t.iter().map(|t| t.node()).collect();
         t.iter().flat_map(|t| &t.children).for_each(|(_, c)| out.extend(every_node(Some(c))));
         out
+    }
+
+    /// What lies in a cube is found by walking to it alone. Red with `meets` left out: every node is looked at.
+    #[test]
+    fn a_walk_costs_what_it_asks_for() {
+        let mut next = numbers(0x1234_5678_9abc_def1);
+        let cells = close_cells(&mut next);
+        let all: BTreeMap<CellKey, Hash> = cells.iter().map(|c| (*c, Hash([3; 32]))).collect();
+        let t = tree(&all);
+        let mut found = 0;
+        for around in &cells {
+            let cube = if around.level < MAX_LEVEL { above(around, around.level + 1) } else { *around };
+            let looked = Cell::new(0);
+            let within = |c: &CellKey| *c == cube || octant_of(&cube, c).is_some();
+            let meets = |c: &CellKey| {
+                looked.set(looked.get() + 1);
+                within(c) || octant_of(c, &cube).is_some()
+            };
+            let mut out = Vec::new();
+            Cubes::each_in(t.as_ref(), &meets, &within, &mut out);
+            let got: BTreeSet<CellKey> = out.iter().map(|(c, _)| *c).collect();
+            let want: BTreeSet<CellKey> = cells.iter().filter(|c| within(c)).copied().collect();
+            assert_eq!((got.len(), &got), (out.len(), &want));
+            // Itself, its nodes, and on the way down at most eight at each level.
+            assert!(looked.get() <= 2 * want.len() + 8 * (TOP_LEVEL - cube.level + 2) as usize, "{}", looked.get());
+            found += want.len();
+        }
+        assert!(found > cells.len(), "{found}: more than the cells themselves");
     }
 
     /// Cells set, changed and taken out over 400 rounds, a few at a time and now and then all: each tree, made from the one
@@ -541,6 +648,54 @@ mod tests {
         let under =
             *held.iter().find(|c| octant_of(&t.cube, c) == Some(t.children[0].0)).expect("a cell in that octant");
         assert!(!Cubes::holds(Some(&moved), &under, Some(value(&under))), "two branches in each other's place");
+    }
+
+    /// What is near a place, against the distance worked out from the cubes' corners; and whatever lies in a cube that isn't
+    /// near isn't near either, or a walk down the tree would leave it out unseen.
+    #[test]
+    fn near_goes_by_distance_and_size_and_a_whole_branch_is_near_or_not() {
+        let mut seed: u64 = 0x5851_f42d_4c95_7f2d;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut near, mut far, mut held) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let p: [f64; 3] = [(); 3].map(|()| next(60_000) as f64 / 16.0 - 1_900.0);
+            let at = Pos::ORIGIN.checked_add(pe_core::coords::Offset(p)).expect("in range");
+            let n = Near { at, metres: [0, 16, 200][next(3) as usize], eighths: [0, 1, 16][next(3) as usize] };
+            let level = next(12) as i32 - 8;
+            let edge = cell_size(level).expect("a level");
+            let c = p.map(|p| (p / edge).floor() as i128 + i128::from(next(9)) - 4);
+            let cube = CellKey { level, c };
+            let within = f64::from(n.metres) + edge / 8.0 * f64::from(n.eighths);
+            let away = |axis: usize| {
+                let lo = c[axis] as f64 * edge;
+                (lo - p[axis]).max(p[axis] - (lo + edge)).max(0.0)
+            };
+            let want = (0..3).all(|axis| away(axis) <= within);
+            assert_eq!(n.has(&cube), want, "{n:?} {cube:?}");
+            if want {
+                near += 1
+            } else {
+                far += 1
+            }
+            let inner = cube_at(&cube, next(8) as u8).expect("a smaller one");
+            if n.has(&inner) {
+                assert!(want, "{inner:?} is near and {cube:?} around it isn't");
+                held += 1;
+            }
+            assert!(Near { eighths: Near::ALL, ..n }.has(&cube) && n.has(&TOP));
+        }
+        assert!(near > 2_000 && far > 2_000 && held > 1_000, "{near}, {far}, {held}");
+        // At the end of the space, where metres from the origin aren't exact any more.
+        let at = Pos::at_chunk([i64::MAX, 0, i64::MIN + 1]).expect("in range");
+        let n = Near { at, metres: 16, eighths: 1 };
+        let own = at.cell(-5).expect("a level");
+        let beside = |x: i128| CellKey { c: [own.c[0] - x, own.c[1], own.c[2]], ..own };
+        assert!(n.has(&own) && n.has(&beside(1)) && !n.has(&beside(2)));
     }
 
     /// What isn't a node of any canonical tree has no hash.

@@ -1,0 +1,105 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c3a6838e297b900ea72be12c5a0307887b06d766",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c3a6838e297b900ea72be12c5a0307887b06d766",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--test",
+    "arrive",
+    "--test",
+    "cells",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "700e8849beb972f79bacec18bc99544ab7b75591",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "parts",
+    "--",
+    "what_hangs_on_a_group_that_lies_elsewhere_is_edited_for_certain"
+   ],
+   "fails": [
+    "what_hangs_on_a_group_that_lies_elsewhere_is_edited_for_certain"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1101ebcda9c01a909ec230ea12508b786f4e7fb0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "parts",
+    "--",
+    "what_hangs_on_a_group_that_lies_elsewhere_is_edited_for_certain"
+   ],
+   "fails": [
+    "what_hangs_on_a_group_that_lies_elsewhere_is_edited_for_certain"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7de75ccf1b51abe5ed5d1b6265a5592eec2723ca",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "parts",
+    "--",
+    "what_hangs_on_a_group_that_lies_elsewhere_is_edited_for_certain"
+   ],
+   "fails": [
+    "what_hangs_on_a_group_that_lies_elsewhere_is_edited_for_certain"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
