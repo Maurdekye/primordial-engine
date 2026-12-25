@@ -9,9 +9,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::backdrop::BackdropPipelines;
 use crate::custom::Part;
+use crate::gpu::{creation_lock, others_first};
 use crate::scene::{DEPTH_FORMAT, SHADOW_FORMAT};
 
 /// The text of the shader files. The default is the text this build was compiled with.
@@ -241,7 +243,7 @@ impl Mapping {
         let Some(&want) = wanted.iter().filter(may).find(lacks) else { return };
         let (device, layouts, source) = (device.clone(), layouts.clone(), shaders.source.clone());
         let make = move || {
-            let _compiling = crate::gpu::creation_lock();
+            let _compiling = creation_lock();
             let (t, made) = match want {
                 Want::Mapped(t) => (t, Made::Mapped(mapped_pipelines(&device, &layouts, &source, t))),
                 Want::Fading(t) => (t, Made::Fading(fading_pipelines(&device, &layouts, &source, t))),
@@ -410,7 +412,7 @@ impl Shaders {
     /// The pipelines for `t`, made on first use.
     pub fn ensure(&mut self, device: &wgpu::Device, layouts: &Layouts, t: Target) {
         if !self.scene.contains_key(&t) || !self.skin.contains_key(&t) {
-            let _compiling = crate::gpu::creation_lock();
+            let _compiling = creation_lock();
             self.make(device, layouts, t);
         }
     }
@@ -418,7 +420,7 @@ impl Shaders {
     /// The headset's depth resolve into `format`, made on first use.
     pub fn ensure_depth(&mut self, device: &wgpu::Device, layouts: &Layouts, how: (wgpu::TextureFormat, bool)) {
         if !self.depth.contains_key(&how) {
-            let _compiling = crate::gpu::creation_lock();
+            let _compiling = creation_lock();
             self.make_depth(device, layouts, how);
         }
     }
@@ -788,6 +790,7 @@ pub(crate) fn custom_pipelines(
     source: &Sources,
     shader: &crate::custom::CustomShader,
     keys: &[(Option<Target>, Part)],
+    stop: &AtomicBool,
 ) -> Vec<((Option<Target>, Part), wgpu::RenderPipeline)> {
     let buffers = material_buffers();
     let mut modules: Vec<(Variant, wgpu::ShaderModule)> = Vec::new();
@@ -825,7 +828,22 @@ pub(crate) fn custom_pipelines(
         };
         ((target, part), target_pipeline(device, module, t, Look { label: "player's shader", ..look }))
     };
-    keys.iter().map(make).collect()
+    one_by_one(keys, stop, make)
+}
+
+/// Makes something of each of `keys` until `stop`, each under a [`creation_lock`] of its own: a driver may take seconds over
+/// one, and whatever else is made then, such as the headset's renderer, waits for that one and not for all of them.
+fn one_by_one<K, T>(keys: &[K], stop: &AtomicBool, mut make: impl FnMut(&K) -> T) -> Vec<T> {
+    let mut made = Vec::with_capacity(keys.len());
+    for key in keys {
+        others_first();
+        let _compiling = creation_lock();
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        made.push(make(key));
+    }
+    made
 }
 
 fn mapped_pipelines(device: &wgpu::Device, layouts: &Layouts, source: &Sources, t: Target) -> MappedPipelines {
@@ -881,4 +899,44 @@ fn depth_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Whoever else makes something gets the lock after one of them. Red: with one lock for all of them; without
+    /// `others_first`.
+    #[test]
+    fn who_waits_for_the_lock_waits_for_one_pipeline() {
+        let (tell, told) = mpsc::channel();
+        let mut waiter = None;
+        let had = one_by_one(&[0, 1, 2, 3], &AtomicBool::new(false), |k| {
+            if *k == 0 {
+                // Begun while the lock is held here, so it has to wait.
+                let tell = tell.clone();
+                waiter = Some(std::thread::spawn(move || {
+                    drop(creation_lock());
+                    let _ = tell.send(());
+                }));
+            }
+            // As long as a slow driver takes: the other one is there by then.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            told.try_recv().is_ok()
+        });
+        assert_eq!(had, [false, true, false, false], "it got the lock right after the first");
+        waiter.expect("it began").join().expect("it ended");
+    }
+
+    /// Once nobody wants the rest, the one that is being made is the last.
+    #[test]
+    fn it_ends_after_the_one_it_is_making() {
+        let stop = AtomicBool::new(false);
+        let made = one_by_one(&[1, 2, 3, 4], &stop, |k| {
+            stop.store(*k == 2, Ordering::Relaxed);
+            *k
+        });
+        assert_eq!(made, [1, 2]);
+    }
 }
