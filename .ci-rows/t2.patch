@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 9d8bc4d0a941f63479eb306e5f973ac4b3d6c99e..f60cf446f5927cbea3578f17583c7c39a4db8e99 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -8273,7 +8273,7 @@ impl Sim {
+         }
+         if self.leaving == Leaving::Asked
+             && !self.net_hook.as_ref().is_some_and(|h| h.holds_leave())
+-            && self.has_stored_all(now)
++            && true // RED: whoever saves leaves at once
+             && let Some(l) = &mut self.local
+         {
+             let payload = pe_seams::leave_payload(&self.agree.closed_ends());
