@@ -1,0 +1,25 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e41a755a375b5ca7ebe91d55196e616b7f594186",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_somebody_who_is_gone_had_otherwise_holds_nobody_up_for_good"
+   ],
+   "fails": [
+    "what_somebody_who_is_gone_had_otherwise_holds_nobody_up_for_good"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
