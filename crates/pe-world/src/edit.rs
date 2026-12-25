@@ -12,7 +12,7 @@
 use pe_core::commit::Hasher;
 use pe_core::{ChainId, EntryRef, Frame, Hash, LineId, MemberKey, ObjectId};
 use pe_seams::Version;
-use pe_sim::{ComponentDesc, ComponentId, FieldDesc};
+use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Place};
 
 use crate::components::BlobRef;
 use crate::script::BuildFailure;
@@ -94,6 +94,13 @@ pub enum Precondition {
         instance: u16,
         hash: Hash,
     },
+    /// The object's direct children are those the author saw, whatever their order: `is` is their mark
+    /// ([`crate::WorldSnapshot::children_mark`]), 0 for none. For a delete, which takes along what is there: no version of
+    /// the object says that something was put under it. Stale if they are others now.
+    Children {
+        id: ObjectId,
+        is: u128,
+    },
 }
 
 /// An object an op names: an existing one, the `k`-th this transaction creates, or the world's root (for a parent).
@@ -131,9 +138,11 @@ pub enum AssetTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// Creates object `new` (its id derives from the entry and `new`, 2.1) under `parent`, at `index` among its
-    /// children (`None`: last), with `rows`.
-    Create { new: u32, parent: Target, index: Option<u32>, rows: Vec<Row> },
+    /// Creates object `new` (its id derives from the entry and `new`, 2.1) under `parent`, at the place `index`
+    /// among its children, with `rows`. `None` is behind every child there is: each machine works that place out of the
+    /// entry alone (`Place::last`). To put it between two others, the author takes a place between theirs
+    /// ([`pe_sim::SimStore::place_at`]), so nobody needs the list to judge the edit (3.3).
+    Create { new: u32, parent: Target, index: Option<Place>, rows: Vec<Row> },
     /// Deletes the object and its subtree (7.5).
     Delete { id: Target },
     /// Adds or overwrites a row.
@@ -144,16 +153,21 @@ pub enum Op {
     /// ([`row_tag`]). If that instance is already gone (no row, or a row added again since, with another tag), the op
     /// changes nothing and its outcome notes "no effect" (7.6), so a stale remove cannot take out a later row.
     RemoveRow { id: Target, component: ComponentId, instance: u16, tag: u128 },
-    /// Moves `id` under `parent` at `index` (`None`: last). `keep_world` keeps its world pose; otherwise its local
+    /// Moves `id` under `parent` to the place `index`, as [`Op::Create`]'s. `keep_world` keeps its world pose; otherwise its local
     /// transform is kept (3.3).
-    Reparent { id: Target, parent: Target, index: Option<u32>, keep_world: bool },
+    Reparent { id: Target, parent: Target, index: Option<Place>, keep_world: bool },
     /// Copies `source` and its subtree under `parent`. The copies take `New` indices `new .. new + size` in
     /// depth-first order, children in their order (7.1). `size` is the number of objects in the subtree as the author
     /// read it. If the subtree has another size now, the indices would name other objects, so the op is refused as
-    /// `Stale` with `precondition` [`OWN_CHECK`] (@coordinator-opus).
-    Copy { source: Target, new: u32, parent: Target, index: Option<u32>, size: u32 },
+    /// `Stale` with `precondition` [`OWN_CHECK`] (@coordinator-opus). And so it is if as many others are there now, or the same in
+    /// another order: `of` is the mark of those the author read ([`copied_mark`]; @api-eng). 0 is for a new object alone, all of
+    /// whose subtree this transaction makes; of an existing one it is `Invalid`.
+    Copy { source: Target, new: u32, parent: Target, index: Option<Place>, size: u32, of: u128 },
     /// Restores a deleted subtree from its tombstones, with the same ids (7.5).
     Undelete { id: ObjectId },
+    /// Brings `id` back as it was, with these rows, by whom and when it was made, and takes it out first if it is here. The author's
+    /// [`crate::Input::Calls`] behind it takes it out everywhere else ([`crate::called`], 7.8c). Only an admin's; `parent` and `index` as [`Op::Create`]'s.
+    Bring { id: ObjectId, parent: Target, index: Option<Place>, creator: MemberKey, made: u32, rows: Vec<Row> },
     /// Registers a script version's components, its tag included, with the transaction's one `CommitScript` (7.9).
     /// `modes`: the component-wide per-player modes its schema declares (logic.md 7.4), beside the descriptions and
     /// never in them, in one encoding ([`crate::per_player::Declared`]).
@@ -227,6 +241,14 @@ pub enum Op {
     /// saw: the one in use, the idle entry's, or one waiting to activate. Refused as `Stale` if it's none of these by now. The only op
     /// of its transaction. Its inverse is empty: a rollback undoes it, an undo doesn't yet.
     RemoveScript { script: crate::script::AssetId, base: Version },
+    /// Commits a version of a player's shader (7.9c) and moves the old one's rows, in this commit: nobody votes, since
+    /// nothing runs. `archive` is its block ([`crate::shader::Shader::pack`]), from which every machine works out its
+    /// component, so there's no `Register`; `source` is the block's reference, as a script's. Build one with
+    /// [`Op::commit_shader`].
+    CommitShader { script: AssetTarget, base: Option<Version>, source: BlobRef, archive: bytes::Bytes },
+    /// Points field `field`, which takes a shader ([`pe_sim::LinkType::Shader`]), at `to`: an asset by its id, or the one
+    /// this transaction commits, whose id nobody can know before the entry is signed. `Invalid` if it commits none there.
+    SetAsset { id: Target, component: ComponentId, instance: u16, field: u16, to: AssetTarget },
 }
 
 /// Whose value a field edit sets (logic.md 7.4; the user's ruling A, 2026-11-28: "a hand edit of a per-player field
@@ -262,6 +284,66 @@ impl Scope {
 }
 
 impl Op {
+    /// The existing objects it may change or put something under, given to `f`. A copy leaves its source as it is.
+    pub fn changes(&self, mut f: impl FnMut(ObjectId)) {
+        let mut target = |t: &Target| {
+            if let Target::Existing(id) = t {
+                f(*id);
+            }
+        };
+        match self {
+            Op::Create { parent, .. } | Op::Copy { parent, .. } => target(parent),
+            Op::Reparent { id, parent, .. } => [id, parent].into_iter().for_each(target),
+            Op::Delete { id }
+            | Op::SetRow { id, .. }
+            | Op::SetField { id, .. }
+            | Op::SetFieldIn { id, .. }
+            | Op::RemoveRow { id, .. }
+            | Op::SetFieldMode { id, .. }
+            | Op::SetLink { id, .. }
+            | Op::SetAsset { id, .. } => target(id),
+            Op::Undelete { id } | Op::RestoreFeed { id, .. } => f(*id),
+            Op::Bring { id, parent, .. } => {
+                target(parent);
+                f(*id);
+            }
+            Op::Register { .. }
+            | Op::CommitScript { .. }
+            | Op::CommitShader { .. }
+            | Op::AttestBuild { .. }
+            | Op::BuildFailed { .. }
+            | Op::SetCycleBreak { .. }
+            | Op::RemoveScript { .. } => {}
+        }
+    }
+
+    /// Whether it changes the list of scripts and shaders, which everybody has whole, and nothing that lies in a place.
+    pub fn is_of_scripts(&self) -> bool {
+        match self {
+            Op::Register { .. }
+            | Op::CommitScript { .. }
+            | Op::CommitShader { .. }
+            | Op::AttestBuild { .. }
+            | Op::BuildFailed { .. }
+            | Op::SetCycleBreak { .. }
+            | Op::RemoveScript { .. } => true,
+            Op::Create { .. }
+            | Op::Copy { .. }
+            | Op::Reparent { .. }
+            | Op::Delete { .. }
+            | Op::SetRow { .. }
+            | Op::SetField { .. }
+            | Op::SetFieldIn { .. }
+            | Op::RemoveRow { .. }
+            | Op::SetFieldMode { .. }
+            | Op::SetLink { .. }
+            | Op::SetAsset { .. }
+            | Op::Undelete { .. }
+            | Op::RestoreFeed { .. }
+            | Op::Bring { .. } => false,
+        }
+    }
+
     /// A `CommitScript` whose `source` is `archive`'s reference.
     pub fn commit_script(
         script: AssetTarget,
@@ -282,6 +364,21 @@ impl Op {
             author_module,
             activate_at,
             local: false,
+        }
+    }
+
+    /// A `CommitShader` whose `source` is `archive`'s reference.
+    pub fn commit_shader(script: AssetTarget, base: Option<Version>, archive: bytes::Bytes) -> Op {
+        Op::CommitShader { script, base, source: BlobRef::of(&archive), archive }
+    }
+
+    /// What a `CommitScript` or a `CommitShader` commits, to which asset: its source's reference and bytes.
+    pub fn commits(&self) -> Option<(AssetTarget, BlobRef, &bytes::Bytes)> {
+        match self {
+            Op::CommitScript { script, source, archive, .. } | Op::CommitShader { script, source, archive, .. } => {
+                Some((*script, *source, archive))
+            }
+            _ => None,
         }
     }
 
@@ -308,6 +405,17 @@ pub fn row_tag(line: LineId, author: MemberKey, chain: ChainId, seq: u64, op: u3
     let mut b = [0; 16];
     b.copy_from_slice(&h[..16]);
     // Zero means "no edit added it", so an edit's tag is never zero.
+    u128::from_le_bytes(b).max(1)
+}
+
+/// The mark of what a copy takes, in the order of [`crate::World::copied_with`], for [`Op::Copy`]: never 0. Where they hang is no
+/// part of it: each number still means the same object, and the copy looks as they do when it is made.
+pub fn copied_mark(ids: &[ObjectId]) -> u128 {
+    let mut h = Hasher::new("pe.copied");
+    ids.iter().for_each(|x| _ = h.write_u128(x.to_u128()));
+    let h = h.finish().0;
+    let mut b = [0; 16];
+    b.copy_from_slice(&h[..16]);
     u128::from_le_bytes(b).max(1)
 }
 
@@ -353,12 +461,46 @@ impl W {
     pub(crate) fn id(&mut self, id: ObjectId) {
         self.u128(id.to_u128());
     }
-    pub(crate) fn opt_u32(&mut self, v: Option<u32>) {
+    fn rows(&mut self, rows: &[Row]) {
+        self.len(rows.len());
+        for r in rows {
+            self.u128(r.component.0);
+            self.u16(r.instance);
+            self.bytes(&r.bytes);
+        }
+    }
+    fn asset(&mut self, a: &AssetTarget) {
+        match a {
+            AssetTarget::Existing(a) => {
+                self.u8(0);
+                self.raw(a);
+            }
+            AssetTarget::New(k) => {
+                self.u8(1);
+                self.raw(&k.to_le_bytes());
+            }
+        }
+    }
+    /// What a script's commit and a shader's begin with.
+    fn commit(&mut self, script: &AssetTarget, base: &Option<Version>, archive: &[u8]) {
+        self.asset(script);
+        match base {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                self.version(v);
+            }
+        }
+        // The archive, not its reference: the reference is derived on decoding (7.9).
+        self.len(archive.len());
+        self.raw(archive);
+    }
+    pub(crate) fn opt_place(&mut self, v: Option<Place>) {
         match v {
             None => self.u8(0),
-            Some(x) => {
+            Some(p) => {
                 self.u8(1);
-                self.u32(x);
+                self.u128(p.to_u128());
             }
         }
     }
@@ -382,6 +524,24 @@ impl W {
 }
 
 impl Transaction {
+    /// Whether it changes the list of scripts and does, or asks for, anything of an object besides. Where nobody has all objects such an
+    /// edit is refused (world-model.md 7.9): whoever lacks one of them can judge none of it, and would miss the script.
+    pub fn mixes_scripts_and_objects(&self) -> bool {
+        self.ops.iter().any(Op::is_of_scripts)
+            && (!self.preconditions.is_empty() || !self.ops.iter().all(Op::is_of_scripts))
+    }
+
+    /// The existing objects its ops may change or put something under ([`Op::changes`]).
+    pub fn changes(&self) -> std::collections::BTreeSet<ObjectId> {
+        let mut out = std::collections::BTreeSet::new();
+        for op in &self.ops {
+            op.changes(|id| {
+                out.insert(id);
+            });
+        }
+        out
+    }
+
     /// Sets every `CommitScript`'s `activate_at` to `frame`, which must be the frame the entry is applied at (its
     /// stamp), or the commit is refused `Invalid` (7.9). The submitting machine calls it with the entry's stamp before
     /// encoding, since only it knows that frame (with stamp-ahead, the present plus a lead); a dry run calls it with
@@ -449,6 +609,11 @@ impl Transaction {
                     w.u16(*instance);
                     w.raw(&hash.0);
                 }
+                Precondition::Children { id, is } => {
+                    w.u8(5);
+                    w.id(*id);
+                    w.u128(*is);
+                }
             }
         }
         w.len(self.ops.len());
@@ -458,13 +623,8 @@ impl Transaction {
                     w.u8(0);
                     w.u32(*new);
                     w.target(*parent);
-                    w.opt_u32(*index);
-                    w.len(rows.len());
-                    for r in rows {
-                        w.u128(r.component.0);
-                        w.u16(r.instance);
-                        w.bytes(&r.bytes);
-                    }
+                    w.opt_place(*index);
+                    w.rows(rows);
                 }
                 Op::Delete { id } => {
                     w.u8(1);
@@ -496,20 +656,30 @@ impl Transaction {
                     w.u8(5);
                     w.target(*id);
                     w.target(*parent);
-                    w.opt_u32(*index);
+                    w.opt_place(*index);
                     w.u8(*keep_world as u8);
                 }
-                Op::Copy { source, new, parent, index, size } => {
+                Op::Copy { source, new, parent, index, size, of } => {
                     w.u8(6);
                     w.target(*source);
                     w.u32(*new);
                     w.target(*parent);
-                    w.opt_u32(*index);
+                    w.opt_place(*index);
                     w.u32(*size);
+                    w.u128(*of);
                 }
                 Op::Undelete { id } => {
                     w.u8(7);
                     w.id(*id);
+                }
+                Op::Bring { id, parent, index, creator, made, rows } => {
+                    w.u8(25);
+                    w.id(*id);
+                    w.target(*parent);
+                    w.opt_place(*index);
+                    w.raw(&creator.0);
+                    w.u32(*made);
+                    w.rows(rows);
                 }
                 Op::Register { components, modes } => {
                     w.u8(8);
@@ -537,26 +707,7 @@ impl Transaction {
                     script, base, archive, toolchain, sdk, author_module, activate_at, local, ..
                 } => {
                     w.u8(if *local { 17 } else { 9 });
-                    match script {
-                        AssetTarget::Existing(a) => {
-                            w.u8(0);
-                            w.raw(a);
-                        }
-                        AssetTarget::New(k) => {
-                            w.u8(1);
-                            w.raw(&k.to_le_bytes());
-                        }
-                    }
-                    match base {
-                        None => w.u8(0),
-                        Some(v) => {
-                            w.u8(1);
-                            w.version(v);
-                        }
-                    }
-                    // The archive, not its reference: the reference is derived on decoding (7.9).
-                    w.len(archive.len());
-                    w.raw(archive);
+                    w.commit(script, base, archive);
                     w.raw(&toolchain.0);
                     w.raw(&sdk.0);
                     w.raw(&author_module.0);
@@ -608,6 +759,18 @@ impl Transaction {
                     w.u16(*field);
                     w.u32(*element);
                     w.target(*to);
+                }
+                Op::SetAsset { id, component, instance, field, to } => {
+                    w.u8(24);
+                    w.target(*id);
+                    w.u128(component.0);
+                    w.u16(*instance);
+                    w.u16(*field);
+                    w.asset(to);
+                }
+                Op::CommitShader { script, base, archive, .. } => {
+                    w.u8(23);
+                    w.commit(script, base, archive);
                 }
                 Op::RemoveScript { script, base } => {
                     w.u8(19);
@@ -742,8 +905,24 @@ impl<'a> R<'a> {
         }
         String::from_utf8(self.take(n)?.to_vec()).ok()
     }
-    pub(crate) fn opt_u32(&mut self) -> Option<Option<u32>> {
-        Some(if self.flag()? { Some(self.u32()?) } else { None })
+    fn asset(&mut self) -> Option<AssetTarget> {
+        Some(match self.u8()? {
+            0 => AssetTarget::Existing(self.arr()?),
+            1 => AssetTarget::New(u32::from_le_bytes(self.arr()?)),
+            _ => return None,
+        })
+    }
+    /// What a script's commit and a shader's begin with.
+    fn commit(&mut self) -> Option<(AssetTarget, Option<Version>, bytes::Bytes)> {
+        let script = self.asset()?;
+        let base = if self.flag()? { Some(self.version()?) } else { None };
+        // Not row bytes: the payload's own bound limits it, and apply refuses it over `MAX_SOURCE_BYTES` as `TooLarge`
+        // (7.9).
+        let n = self.u32()? as usize;
+        Some((script, base, bytes::Bytes::copy_from_slice(self.take(n)?)))
+    }
+    pub(crate) fn opt_place(&mut self) -> Option<Option<Place>> {
+        Some(if self.flag()? { Some(Place::from_u128(self.u128()?)) } else { None })
     }
     pub(crate) fn version(&mut self) -> Option<Version> {
         Some(Version { entry: EntryRef(Hash(self.arr()?)), op: self.u32()? })
@@ -755,6 +934,13 @@ impl<'a> R<'a> {
             2 => Target::Root,
             _ => return None,
         })
+    }
+
+    fn rows(&mut self) -> Option<Vec<Row>> {
+        let n = self.count(22, MAX_OPS)?;
+        (0..n)
+            .map(|_| Some(Row { component: self.component()?, instance: self.u16()?, bytes: self.bytes()? }))
+            .collect()
     }
 
     pub(crate) fn transaction(&mut self) -> Option<Transaction> {
@@ -788,6 +974,7 @@ impl<'a> R<'a> {
                     instance: self.u16()?,
                     hash: Hash(self.arr()?),
                 },
+                5 => Precondition::Children { id: self.id()?, is: self.u128()? },
                 _ => return None,
             });
         }
@@ -798,13 +985,8 @@ impl<'a> R<'a> {
                 0 => {
                     let new = self.u32()?;
                     let parent = self.target()?;
-                    let index = self.opt_u32()?;
-                    let m = self.count(22, MAX_OPS)?;
-                    let mut rows = Vec::with_capacity(m);
-                    for _ in 0..m {
-                        rows.push(Row { component: self.component()?, instance: self.u16()?, bytes: self.bytes()? });
-                    }
-                    Op::Create { new, parent, index, rows }
+                    let index = self.opt_place()?;
+                    Op::Create { new, parent, index, rows: self.rows()? }
                 }
                 1 => Op::Delete { id: self.target()? },
                 2 => Op::SetRow {
@@ -827,17 +1009,26 @@ impl<'a> R<'a> {
                 5 => Op::Reparent {
                     id: self.target()?,
                     parent: self.target()?,
-                    index: self.opt_u32()?,
+                    index: self.opt_place()?,
                     keep_world: self.flag()?,
                 },
                 6 => Op::Copy {
                     source: self.target()?,
                     new: self.u32()?,
                     parent: self.target()?,
-                    index: self.opt_u32()?,
+                    index: self.opt_place()?,
                     size: self.u32()?,
+                    of: self.u128()?,
                 },
                 7 => Op::Undelete { id: self.id()? },
+                25 => Op::Bring {
+                    id: self.id()?,
+                    parent: self.target()?,
+                    index: self.opt_place()?,
+                    creator: self.key()?,
+                    made: self.u32()?,
+                    rows: self.rows()?,
+                },
                 8 => {
                     let n = self.count(1, MAX_REGISTER)?;
                     let mut components = Vec::with_capacity(n);
@@ -874,16 +1065,7 @@ impl<'a> R<'a> {
                     Op::Register { components, modes }
                 }
                 tag @ (9 | 17) => {
-                    let script = match self.u8()? {
-                        0 => AssetTarget::Existing(self.arr()?),
-                        1 => AssetTarget::New(u32::from_le_bytes(self.arr()?)),
-                        _ => return None,
-                    };
-                    let base = if self.flag()? { Some(self.version()?) } else { None };
-                    // Not row bytes: the payload's own bound limits it, and apply refuses it over
-                    // `MAX_SOURCE_BYTES` as `TooLarge` (7.9).
-                    let n = self.u32()? as usize;
-                    let archive = bytes::Bytes::copy_from_slice(self.take(n)?);
+                    let (script, base, archive) = self.commit()?;
                     Op::CommitScript {
                         script,
                         base,
@@ -972,6 +1154,17 @@ impl<'a> R<'a> {
                     to: self.target()?,
                 },
                 19 => Op::RemoveScript { script: self.arr()?, base: self.version()? },
+                23 => {
+                    let (script, base, archive) = self.commit()?;
+                    Op::commit_shader(script, base, archive)
+                }
+                24 => Op::SetAsset {
+                    id: self.target()?,
+                    component: self.component()?,
+                    instance: self.u16()?,
+                    field: self.u16()?,
+                    to: self.asset()?,
+                },
                 _ => return None,
             });
         }
