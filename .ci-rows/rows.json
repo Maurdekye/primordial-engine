@@ -1,0 +1,26 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5e323263c501db90d7920e771c8fa4ced00e952b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_45_2"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
