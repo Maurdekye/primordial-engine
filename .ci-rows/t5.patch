@@ -1,0 +1,127 @@
+diff --git a/crates/pe-app/src/put_back/told.rs b/crates/pe-app/src/put_back/told.rs
+index 29d53ebf1670e552642d0b3bb9ed62d9aa1e0f4d..dbce47ac6f1a9d44073b83c8c56832c6abe6982f 100644
+--- a/crates/pe-app/src/put_back/told.rs
++++ b/crates/pe-app/src/put_back/told.rs
+@@ -133,9 +133,7 @@ mod tests {
+     use super::*;
+ 
+     const ME: MemberKey = MemberKey([2; 32]);
+-    /// Small numbers are no ids: a call that names one is none.
+-    const OTHER: ObjectId = ObjectId::from_u128(5 << 70);
+-    const THING: ObjectId = ObjectId::from_u128(77 << 70);
++    const THING: ObjectId = ObjectId::from_u128(77);
+ 
+     fn keys() -> TestKeys {
+         TestKeys::new(3, 1)
+@@ -166,7 +164,7 @@ mod tests {
+             what.iter().map(|w| chain.next(Class::Edit, frame, edit(&label(w, "just now")))).collect();
+         let by = with.first().map_or(EntryRef(Hash([n; 32])), |e| e.id());
+         let cells = vec![CellKey { level: 5, c: [x, 0, 0] }];
+-        Called { at: frame, who: sam(), calls: Calls { by, cells, ids: vec![OTHER, THING] }, with }
++        Called { at: frame, who: sam(), calls: Calls { by, cells, ids: vec![ObjectId::from_u128(5), THING] }, with }
+     }
+ 
+     /// The step after `frame`.
+diff --git a/crates/pe-logic/src/run/part.rs b/crates/pe-logic/src/run/part.rs
+index 5a2712c36f2f09a867ee07f773fed14bd3e0c2f2..fb7c1d2c75ea991cb57ddafbb531616c92a67cc6 100644
+--- a/crates/pe-logic/src/run/part.rs
++++ b/crates/pe-logic/src/run/part.rs
+@@ -190,7 +190,7 @@ impl Partly {
+     /// (world-model.md 3.5a). Two things needn't ever have been near each other, so between them it is one.
+     pub(super) fn guess_by(&self, object: ObjectId, by: ObjectId) {
+         let only_away = |p: &&StagePart| {
+-            p.is_away(by)
++            object != object && p.is_away(by)
+                 && p.is_away(object)
+                 && !self.guessed.lock().expect("script stage runs on one thread").contains(&by)
+                 && p.same_thing(object, by)
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index 526ff5ae4acaa343549c58f0a8692fb8fb5abaf2..1bbbe9a0dfe2a3b7b6c3111b43c61ffa86d40f4a 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -209,8 +209,6 @@ struct Cx<'a> {
+     chain: pe_core::ChainId,
+     seq: u64,
+     ids: &'a [ObjectId],
+-    /// A saved home's edit, made here and never sent ([`World::apply_unsent`]).
+-    unsent: bool,
+     frame: Frame,
+     /// The transaction's `New` indices and the ids they took, and the same ids by themselves.
+     new: BTreeMap<u32, ObjectId>,
+@@ -704,7 +702,6 @@ impl World {
+             chain: src.chain,
+             seq: src.seq,
+             ids: src.ids,
+-            unsent: src.unsettled,
+             frame,
+             new: BTreeMap::new(),
+             new_ids: BTreeSet::new(),
+@@ -2674,8 +2671,6 @@ impl World {
+             // What an admin brings back is protected as it was (7.8c): by who made it, and by nobody else.
+             let creator = self.store.node(id).creator;
+             match creating && cx.fp.brought.last() == Some(&id) {
+-                // What a home was saved with is protected as it was, by whoever that is.
+-                _ if creating && cx.unsent => {}
+                 true if p.owner == creator => {}
+                 true => return Err(Reason::Protected { owner: creator }),
+                 false => self.check_protection_write(cx.author, id, Some(p.owner))?,
+diff --git a/crates/pe-world/tests/content.rs b/crates/pe-world/tests/content.rs
+index 10f2bc60086ccce238e7d80f63154026e396ae07..bf2f31aa47aaf3aff440fd540ce5ee92c194fc3f 100644
+--- a/crates/pe-world/tests/content.rs
++++ b/crates/pe-world/tests/content.rs
+@@ -825,41 +825,6 @@ fn a_protected_material_comes_along_for_its_owner_only() {
+     }
+ }
+ 
+-/// What somebody protects is there when the saved home opens again, protected by them as before, also inside something that another one
+-/// protects. Red with the rule for edits, by which only whoever makes a thing may protect it: a home is opened by nobody, so all of that
+-/// was left out.
+-#[test]
+-fn what_is_protected_in_a_home_opens_with_it() {
+-    use pe_world::components::Protection;
+-    let keys = TestKeys::new(6, 2);
+-    let mut first = home(&starter()).world;
+-    let roots = first.content_roots(&home::scenery_ids());
+-    let inner = ObjectId::from_u128(0xb0b << 96);
+-    first.create(inner, Some(roots[0]), keys.key(1), pe_world::GENESIS).expect("made");
+-    first.insert(inner, Transform::local([0.0, 0.1, 0.0])).expect("placed");
+-    let owners = [(roots[0], keys.key(0)), (inner, keys.key(1))];
+-    for (x, owner) in owners {
+-        first.insert(x, Protection { owner }).expect("protected");
+-    }
+-    let saved = Content::decode(&Content::whole(&first, &roots, origin(), None).unwrap().encode()).unwrap();
+-    let again = reopened(&saved);
+-    assert_eq!(again.left.left, []);
+-    for (x, owner) in owners {
+-        assert_eq!(again.world.store().get::<Protection>(x), Some(&Protection { owner }));
+-    }
+-    // Nobody can do so by an edit.
+-    let mut w = again.world;
+-    w.set_member(keys.key(0), perm::EDITOR);
+-    let protect = bytemuck::bytes_of(&Protection { owner: keys.key(1) }).to_vec();
+-    let rows = vec![pe_world::edit::Row { component: ids::PROTECTION, instance: 0, bytes: protect }];
+-    let ops = vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }];
+-    let (actor, label, preconditions) = (Actor::Person, None, vec![]);
+-    let tx = Transaction { actor, label, preconditions, ops, blobs: vec![], inline: vec![] };
+-    let e = EntryBuilder::new(&keys, 0).next(Class::Edit, Frame(1), bytes::Bytes::from(tx.encode()));
+-    let out = w.apply_edit(Frame(1), &e).0;
+-    assert!(matches!(out, Outcome::Refused { reason: pe_seams::Reason::Protected { .. }, .. }), "{out:?}");
+-}
+-
+ /// One object the world refuses is left out with what is under it. Everything else opens under the id it would have had,
+ /// so links worked out before still hold.
+ #[test]
+diff --git a/docs/spec/world-model.md b/docs/spec/world-model.md
+index bf446c989bdd8f526c307ddd7c0e09e7ba7fefa6..5adb8ac933a5849393904dac619989647f98656c 100644
+--- a/docs/spec/world-model.md
++++ b/docs/spec/world-model.md
+@@ -3452,9 +3452,6 @@ The user (V1): "simple protections can exist for objects the same way resonite f
+ - **Auto-protection** applies on import and on creation only, never later. Wearing an avatar never claims or
+   protects it.
+ - Adding a `Protection` inside someone else's protected subtree is refused too.
+-- **A saved home opens with what was protected in it,** by whoever protected it, also inside another one's. No edit does that: the home is
+-  put in by no player. Until 2026-12-25 such a thing was left out, and the page said that it couldn't be opened.
+-  [not run yet: `tests/content.rs`, `what_is_protected_in_a_home_opens_with_it`]
+ - A member who is not the owner may not: `Copy` a protected object (or a subtree containing one); remove or change
+   its `Protection` row. Such an op refuses its transaction with `Protected { owner }`.
+ - **Nor may they take a thing out from under it** (@coordinator-opus, 2026-12-24), or they could copy it afterwards. A thing
