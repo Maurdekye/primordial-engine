@@ -1,0 +1,83 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "27cefe10d7f9a5f2001e0e6a974e9214ceece83d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::a_slow_player_in_a_domain_of_cells_goes_on_where_the_others_are"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "27cefe10d7f9a5f2001e0e6a974e9214ceece83d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::two_slow_players_in_one_place_go_over_with_the_newer_state"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "27cefe10d7f9a5f2001e0e6a974e9214ceece83d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::nobody_waits_for_good_for_a_slow_player",
+    "sim::tests::somebody_ahead_who_gives_nothing_keeps_nobody_from_going_on"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "92c4ec5a151bddd735411668f09acebcd8ab4485",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--test",
+    "again"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
