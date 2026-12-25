@@ -1,0 +1,463 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6110aa1a48f02a44ee7078fd81f90393f7d8db28",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::a_joiner_already_in_signs_nothing_over_a_kick_it_only_knows_from_a_report"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6110aa1a48f02a44ee7078fd81f90393f7d8db28",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::somebody_new_gets_in_after_a_kick_by_a_player_who_was_away_for_long"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ac9bb3fdcd1866ee4ae77e634380c85e12ac6d39",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::what_a_member_did_after_its_kick_is_lacked_by_no_world_once_it_left_memory"
+   ],
+   "fails": [
+    "what_a_member_did_after_its_kick_is_lacked_by_no_world_once_it_left_memory"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e202ae19c31cf24d341a67cde98f1159fd7c87ba",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::somebody_new_gets_in_long_after_a_kick"
+   ],
+   "fails": [
+    "somebody_new_gets_in_long_after_a_kick"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "36c756d495f2d1869fa002b6ca80f988ce6dbee3",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::held_chains::whoever_a_reported_kick_takes_out_does_not_limit_the_bound"
+   ],
+   "fails": [
+    "whoever_a_reported_kick_takes_out_does_not_limit_the_bound"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3fa95a306f7010798d6289970f7f166e47a7beb1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::a_joiner_already_in_signs_nothing_over_a_kick_it_only_knows_from_a_report"
+   ],
+   "fails": [
+    "a_joiner_already_in_signs_nothing_over_a_kick_it_only_knows_from_a_report"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1a72167a9f78ea07a06a6674286ecbba611ca591",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::a_kick_that_comes_after_what_followed_it_left_memory_still_ends_what_counts"
+   ],
+   "fails": [
+    "a_kick_that_comes_after_what_followed_it_left_memory_still_ends_what_counts"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b8f2576bbe0f4c7996cdc2964571768b2bd63968",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::what_followed_a_kick_that_others_report_is_lacked_by_no_world_that_has_it"
+   ],
+   "fails": [
+    "what_followed_a_kick_that_others_report_is_lacked_by_no_world_that_has_it"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7c3c7d672fadf49904bce15b7cb1ed5ab5316322",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::what_followed_a_kick_that_others_report_is_lacked_by_no_world_that_has_it"
+   ],
+   "fails": [
+    "what_followed_a_kick_that_others_report_is_lacked_by_no_world_that_has_it"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "61f4e845d8563b2e91e30ee4f984110b4de9f1e2",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::what_followed_a_kick_that_others_report_is_lacked_by_no_world_that_has_it"
+   ],
+   "fails": [
+    "what_followed_a_kick_that_others_report_is_lacked_by_no_world_that_has_it"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e92204f442bfccaee17b4d53d6f9fd1da045feaf",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::what_followed_a_kick_that_others_report_is_lacked_by_no_world_that_has_it"
+   ],
+   "fails": [
+    "what_followed_a_kick_that_others_report_is_lacked_by_no_world_that_has_it"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "82f58bd579d10e2a89613bae25185b6e557eecd9",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::what_followed_a_kick_that_others_report_is_lacked_by_no_world_that_has_it"
+   ],
+   "fails": [
+    "what_followed_a_kick_that_others_report_is_lacked_by_no_world_that_has_it"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fa2ba4f7ac4cb450210831690f9995cfbb508927",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::a_joiner_already_in_signs_nothing_over_a_kick_it_only_knows_from_a_report"
+   ],
+   "fails": [
+    "a_joiner_already_in_signs_nothing_over_a_kick_it_only_knows_from_a_report"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0ebf4a4bda46cd786ec3459a97879cb92e72ad77",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::a_world_with_a_kick_lacks_nothing_of_what_followed_it"
+   ],
+   "fails": [
+    "a_world_with_a_kick_lacks_nothing_of_what_followed_it"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "91365b26708d53b03fa420edefd0ae29f6a6e63b",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::a_world_with_a_kick_lacks_nothing_of_what_followed_it"
+   ],
+   "fails": [
+    "a_world_with_a_kick_lacks_nothing_of_what_followed_it"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "207711db2b858d445aa3471bf71ee7dfa4975570",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::a_world_with_a_kick_lacks_nothing_of_what_followed_it"
+   ],
+   "fails": [
+    "a_world_with_a_kick_lacks_nothing_of_what_followed_it"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d932b8326fc46752d6cad098a4a70030859af6d4",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::a_world_with_a_kick_lacks_nothing_of_what_followed_it"
+   ],
+   "fails": [
+    "a_world_with_a_kick_lacks_nothing_of_what_followed_it"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3ea63c80a3c50563f56f1e6d9580f813badf6531",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::a_world_with_a_kick_lacks_nothing_of_what_followed_it"
+   ],
+   "fails": [
+    "a_world_with_a_kick_lacks_nothing_of_what_followed_it"
+   ],
+   "patch": "t17.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7318c4e827c6a553e26171c32c9daa888f1fac23",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::what_followed_a_kick_that_turns_out_void_counts_again"
+   ],
+   "fails": [
+    "what_followed_a_kick_that_turns_out_void_counts_again"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "88d6f40f49f54043770d9ec10fb0b19f15aef0e9",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "node_tests::trim::what_a_member_did_after_its_kick_is_lacked_by_no_world_once_it_left_memory"
+   ],
+   "fails": [
+    "what_a_member_did_after_its_kick_is_lacked_by_no_world_once_it_left_memory"
+   ],
+   "patch": "t19.patch"
+  }
+ ]
+}
