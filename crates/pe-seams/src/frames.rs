@@ -38,6 +38,20 @@ pub fn sig_interval(sig_every: u64, cut_every: u64) -> u64 {
     ((sig_every.saturating_mul(2) + c) / (2 * c)).max(1) * c
 }
 
+/// About how many seconds lie between two common frames ([`common_interval`]).
+pub const COMMON_EVERY: u64 = 5;
+
+/// (Every player holds the whole domain; `regions/95`) As of which frames everybody tells the others what has changed at theirs: the multiples of
+/// this, the multiple of `stated` ([`sig_interval`]) that is nearest to [`COMMON_EVERY`] seconds. A state can only be given as of a stated
+/// frame. 360 at 60 Hz, 600 at 120 Hz, 357 at 72 Hz, 468 at 90 Hz. 0 where nothing is stated.
+pub fn common_interval(stated: u64, rate_hz: u32) -> u64 {
+    if stated == 0 {
+        return 0;
+    }
+    let want = COMMON_EVERY * u64::from(rate_hz);
+    ((want * 2 + stated) / (2 * stated)).max(1) * stated
+}
+
 /// (M2 F6, the signature-frame predicate.) Whether `f` is a signature frame at `interval` (a [`sig_interval`]): its
 /// multiples, never counted from a rate change. Frame 0 is one, so a joiner's first frame can be. The replica takes a
 /// root, and records it, at exactly these frames (F6 piece B). `false` for every frame at interval 0.
@@ -151,6 +165,16 @@ mod tests {
         }
         assert_eq!(sig_interval(1, 9), 9, "at least one grid step");
         assert_eq!(sig_interval(120, 0), 120);
+    }
+
+    #[test]
+    fn common_frames_are_stated_ones_about_five_seconds_apart() {
+        for (rate, stated, common) in [(60, 120, 360), (72, 119, 357), (90, 117, 468), (120, 120, 600), (30, 120, 120)]
+        {
+            assert_eq!(common_interval(stated, rate), common, "at {rate} Hz");
+            assert!(is_sig_frame(Frame(common * 7), stated));
+        }
+        assert_eq!((common_interval(0, 60), common_interval(5_000, 60)), (0, 5_000));
     }
 
     #[test]
