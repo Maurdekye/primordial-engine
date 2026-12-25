@@ -75,6 +75,35 @@ own file decides, and nothing in the simulation reads either. Everything below h
   object is refused until they are here, and a visitor who browses without joining can't take a file's object at all,
   since they couldn't fetch its chunks.
 - **The limit** is 16 MiB a file for now, since the store is in memory and a save holds every byte.
+- **What a file says about whoever took or made it** is taken out before it is stored (`pe_world::private`, called by
+  `file::take_in`, which every file goes through that a player or an agent brings in). A phone writes the place, the time and
+  the phone into a photograph, and everyone here gets the file.
+  - **JPEG, PNG, WebP and GIF** are written anew from the parts needed to show them. The picture's own bytes are copied, not
+    decoded. Which way up it is and its colour profile stay. A colour profile can name the screen or program it is of.
+  - **HEIC and AVIF:** whatever isn't an item of the picture's is overwritten where it is, so that no other part moves. A
+    small picture that is an item of its own stays, and could show what somebody has cut away from the large one.
+  - **MP4, MOV, M4A and their kin** (`private::film`) are overwritten where they are, too. Such a file is made of boxes, and a
+    player skips those it doesn't know: one that tells something becomes a `free` one of the same length, full of zeros. No
+    other byte moves or changes, and the pictures and sounds aren't read.
+    - *What goes:* places, dates, makers and models, comments, people, paths, purchases, and whatever isn't known. Also the
+      tracks that are nothing to see, hear or read, with all their samples: action cameras keep the route there, others the
+      time of day. So do subtitles that are a drone's route. And what lies among the pictures and is no track's, such as a scene
+      that was cut away, unless a track of sound or a protected one doesn't say plainly what is its own.
+    - *What stays:* title, artist, album, genre, number, cover (cleaned as a picture of its own), chapters, language and which way up
+      it is.
+    - **The whole file is looked through first.** One that isn't built as expected, or that is written in pieces and has such
+      a track, stays as it is, and the player reads that.
+    - What a camera writes into the pictures themselves isn't found.
+  - **MKV and WebM** (`private::matroska`) likewise: what tells something becomes a `Void` of the same length, and the sums
+    that some programs put in front of a part are worked out anew. When it was made, the programs' names, its file's name, other
+    tags than a song's or a film's own, and attached files go; the tracks' names, subtitles' fonts and the cover stay.
+  - **MP3** (`private::song`) likewise, in the lists before and behind the sound (ID3 and APE): lyrics, loudness and what
+    players need to join two songs without a gap stay with the title and its like. Three rare lists behind the sound aren't looked
+    for: Lyrics3, `TAG+` and an ID3v2 list at the very end.
+  - **A picture that can't be followed** isn't taken in. TIFF, JPEG XL, JPEG 2000, Photoshop's and cameras' raw files stay as
+    they are; the player reads that they may still say it, and chooses them a second time to share them.
+  - **Not looked into yet:** FLAC, Ogg, WAV, AVI, WMV, documents, 3D files, archives, and the file's name.
+  - **Files from before** stay as they were, in worlds, saves and kept objects: another file would have another hash.
 
 ## 3. Messages (Bulk lane)
 

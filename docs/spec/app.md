@@ -2827,6 +2827,9 @@ as a new device / object automstically"). `crate::media` makes the object:
   in front of the player, facing them. Copies are saved where the Archive saves, in the Gnosarium folder.
 - **What a file is** comes from its first bytes, never from its name. One that says it is a sound or a picture and doesn't
   decode is a card. The game never runs a file, and opens none but with its decoders.
+- **What it says about whoever made it** (where, when, with what) is taken out before it is stored (blobs.md 2a). A damaged
+  picture isn't shared. A file that may still say it is shared when the player chooses it a second time, having read so. Of a
+  kind that nobody looks into yet (FLAC, Ogg and WAV sounds, 3D files, documents, archives) that is asked once for each ending in a session.
 - **Its bytes** go into this machine's store in chunks before the edit is made, and the others fetch them (blobs.md 2a). A
   card shows how much has come.
 - **The buttons on a sound** (`crate::mediaui`): aim within 5 m and press. A press is an ordinary edit of the `Playback`, so
