@@ -1,0 +1,408 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index ca97b53aff75615b816a25686159716fddd0c935..a3a61d731ca461fd3bc43718e645a641393529f9 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3430,12 +3430,7 @@ impl Sim {
+                     self.looking.at(old, horizon, now);
+                 }
+             }
+-            let mut newest = std::borrow::Cow::Borrowed(own.wants_newest());
+-            for (c, at) in self.walking.guesses_left_behind(&me, &all) {
+-                let up_to = newest.to_mut().entry(c).or_insert(at);
+-                *up_to = at.max(*up_to);
+-            }
+-            self.exchange.want(&self.looking.wants(&newest, |c| own.right_up_to(c), horizon, now));
++            self.exchange.want(&self.looking.wants(own.wants_newest(), |c| own.right_up_to(c), horizon, now));
+             for c in self.on_their_way.named(&own.here().coming(), now) {
+                 let up_to = own.wants_newest().get(&c).map(|f| f.0);
+                 crate::out!(
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 33cbb76028dc384083e0274bc8ac203b6e8e4be6..5ddf03b0c0b0f013bbde2130380776006bfbd09f 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -630,10 +630,6 @@ pub struct Walking {
+     apart_since: BTreeMap<MemberKey, HostTime>,
+     /// Who is still asked which actions they have ([`Walking::still_asks`]).
+     asking: BTreeSet<MemberKey>,
+-    /// Whom which places were given as a guess, since this is still the world of before somebody's return: they are told once it isn't.
+-    gave_guesses: BTreeMap<MemberKey, BTreeSet<CellKey>>,
+-    /// The places that came as a guess, when, and as of which frame. As long as they are one nobody gets them from here ([`Walking::follow_guesses`]).
+-    came_guessed: BTreeMap<CellKey, (HostTime, Frame)>,
+     /// This player is about to leave ([`Walking::is_leaving`]).
+     leaves: bool,
+     /// What each said of places that this player asked for though they aren't there.
+@@ -1288,7 +1284,6 @@ impl Walking {
+         (self.mine, self.again, self.own_put) = (BTreeMap::new(), BTreeMap::new(), None);
+         self.large_open.clear();
+         self.guesses.clear();
+-        self.came_guessed.clear();
+         (self.apart, self.apart_since) = (BTreeMap::new(), BTreeMap::new());
+         (self.prefer, self.differ) = (BTreeMap::new(), Differ::default());
+         (self.came_in, self.before) = (CameIn::default(), Vec::new());
+@@ -2298,7 +2293,6 @@ impl Walking {
+             self.doubt_large(&open, s.now);
+         }
+         let open = replica.walks().map(|w| w.guessed_places()).unwrap_or_default();
+-        self.follow_guesses(s, &open, replica.frame(), cells);
+         let counts = self.doubt_guesses(s, &open);
+         let ended = replica.walks().map(|w| w.places_count(&counts)).unwrap_or_default();
+         if !ended.is_empty() {
+@@ -2451,18 +2445,9 @@ impl Walking {
+             });
+         }
+         let begun = Instant::now();
+-        // Whoever comes to a place needs a floor at once. But as long as this is the world of before somebody's return, it isn't right: they get it as a guess, and never hear that theirs is the
+-        // same. Otherwise what was done there during the time apart would be gone for all, for whoever has their return in already gives this on as the newest (case 44).
+-        let as_guess = !all.only_hashes
+-            && self.has_the_world_of_before(s, &all.asker)
+-            && !all.cells.iter().any(|a| a.cell == EVERYTHING);
+         // The first of them are what matters most to whoever asks. What there is no time for has no room, and is asked for again at once.
+         let n = if all.only_hashes { all.cells.len() } else { self.at_once(all.cells.len()) };
+-        let whole_ones: Vec<CellAsk> = match as_guess {
+-            true => all.cells[..n].iter().map(|a| CellAsk { have: None, ..*a }).collect(),
+-            false => Vec::new(),
+-        };
+-        let wanted = &Wanted { cells: if as_guess { &whole_ones } else { &all.cells[..n] }, ..*all };
++        let wanted = &Wanted { cells: &all.cells[..n], ..*all };
+         let present = replica.frame();
+         let trail = self.trail.as_ref();
+         let Some(walks) = replica.walks() else { return };
+@@ -2555,14 +2540,6 @@ impl Walking {
+                 }
+             }
+         }
+-        if as_guess {
+-            for (ask, says) in wanted.cells.iter().zip(&mut gave.says) {
+-                if let Says::Here(hash) = *says {
+-                    *says = Says::Guess(hash);
+-                    self.gave_guesses.entry(all.asker).or_default().insert(ask.cell);
+-                }
+-            }
+-        }
+         self.begin_old(&begin, s.steps_before);
+         // For a few places what an answer takes by itself would count as theirs.
+         if n >= LEAST_AT_ONCE {
+@@ -2716,29 +2693,6 @@ impl Walking {
+         !s.returns.is_empty() && !s.returns.contains(asker) && !self.leaves
+     }
+ 
+-    /// Whoever was given places as a guess is told once they can have them for certain. And what came here as one is forgotten once it is none any more: `open` are the guesses here, and what has only
+-    /// just come may not be in yet.
+-    fn follow_guesses(&mut self, s: &Step<'_>, open: &[(CellKey, Frame)], present: Frame, cells: &mut Cells) {
+-        if s.returns.is_empty() && !self.gave_guesses.is_empty() {
+-            for (who, of) in std::mem::take(&mut self.gave_guesses) {
+-                if s.linked.contains(&who) && !s.apart.contains(&who) {
+-                    cells.tell_changed(s.line, who, present, &of.into_iter().collect::<Vec<_>>());
+-                }
+-            }
+-        }
+-        if !self.came_guessed.is_empty() {
+-            let open: BTreeSet<CellKey> = open.iter().map(|(c, _)| *c).collect();
+-            self.came_guessed.retain(|c, (came, _)| open.contains(c) || s.now < came.plus(GUESS_SAID));
+-        }
+-    }
+-
+-    /// The places that came as a guess and that this player isn't in any more, each with the frame up to which it is wanted: nobody asks for them because of where they are, so they are fetched from
+-    /// afar, of whoever has them for certain.
+-    pub fn guesses_left_behind(&self, me: &MemberKey, all: &Presences) -> BTreeMap<CellKey, Frame> {
+-        let left = self.came_guessed.iter().filter(|(c, _)| all.present(me, c).is_none());
+-        left.map(|(c, (_, at))| (*c, *at)).collect()
+-    }
+-
+     /// Somebody stores cells that they aren't in, as this machine has them now. They aren't told what changes in them.
+     ///
+     /// **Not while somebody who was cut off is heard again and isn't put together with this player yet.** What is here is still the world of one side, up to the present, and what the others did meanwhile isn't in it. Whoever asks
+@@ -2778,19 +2732,9 @@ impl Walking {
+             };
+             !doubt.contains(c) && !old.contains_key(c) && !gone.contains(c) && trail.is_some_and(|t| !is_old(t))
+         };
+-        // What came here as a guess nobody gets from here: it may be older than what they have, and is as of now all the same.
+-        let guess = |a: &CellAsk| self.came_guessed.keys().any(|c| *c == a.cell || a.within && lies_in(c, &a.cell));
+-        let given: Vec<CellAsk> = asks.iter().copied().filter(|a| !guess(a)).collect();
+-        let Some(mut gave) = replica.walks().map(|w| w.give_to_store((asker, s.horizon), &given, zone, &sure)) else {
++        let Some(gave) = replica.walks().map(|w| w.give_to_store((asker, s.horizon), asks, zone, &sure)) else {
+             return;
+         };
+-        if given.len() < asks.len() {
+-            let mut said = std::mem::take(&mut gave.says).into_iter();
+-            gave.says = asks
+-                .iter()
+-                .map(|a| if guess(a) { Says::NotYet } else { said.next().unwrap_or(Says::NotYet) })
+-                .collect();
+-        }
+         let at = gave.at;
+         let wanted = Wanted { asker, at, cells: asks, zone, guessed: &[], only_hashes: false, alone: true, most: 0 };
+         self.hand(s, &wanted, re, gave, &*replica, agree, cells);
+@@ -3548,14 +3492,6 @@ impl Walking {
+                     match says {
+                         Says::Here(hash) => here.push((*ask, *hash)),
+                         Says::Same => self.counts.same += 1,
+-                        // It is asked for again until somebody has it for certain ([`Self::doubt_guesses`]). Nobody counts it as had from them.
+-                        Says::Guess(_) => {
+-                            self.came_guessed.insert(ask.cell, (s.now, came.at));
+-                            self.guesses.entry(ask.cell).and_modify(|g| g.waits = false);
+-                            if ask.cell.level >= pe_world::walk::ALL_FROM {
+-                                self.large_are_guesses([ask.cell].into_iter(), s.now);
+-                            }
+-                        }
+                         _ => continue,
+                     }
+                     self.has_come(ask);
+@@ -3605,13 +3541,6 @@ impl Walking {
+     fn hear_changed(&mut self, from: &MemberKey, cells: Vec<CellKey>) {
+         // The largest cells everybody works out for themselves: there a comparison says what differs.
+         let small: Vec<CellKey> = cells.into_iter().filter(|c| c.level < pe_world::walk::ALL_FROM).collect();
+-        // What came as a guess they have for certain now. Where this player isn't, it is fetched from afar ([`Self::guesses_left_behind`]).
+-        for c in small.iter().filter(|c| self.came_guessed.contains_key(c)) {
+-            if let Some(g) = self.guesses.get_mut(c) {
+-                (g.due, g.wait) = (HostTime::default(), GUESS_AGAIN[0]);
+-                self.next = None;
+-            }
+-        }
+         let theirs = self.came_at.iter().filter(|(_, giver, _)| giver == from).flat_map(|(.., cubes)| cubes);
+         for c in those_in(&small, theirs.copied()) {
+             self.counts.told += u64::from(!self.doubt.contains(&c));
+diff --git a/crates/pe-diverge/src/cells.rs b/crates/pe-diverge/src/cells.rs
+index ada1327cbb203463dd6e24aa6d3053cbda5dd052..39478bafee82778188228f6bf8326d01637cf561 100644
+--- a/crates/pe-diverge/src/cells.rs
++++ b/crates/pe-diverge/src/cells.rs
+@@ -828,10 +828,7 @@ impl Cells {
+     }
+ 
+     fn whole(&mut self, f: Flight, now: HostTime) {
+-        // Of a place where they will be somebody is also given what the giver only guesses.
+-        let guesses = f.what == For::Here && !f.only_hashes;
+-        let comes = |s: &Says| matches!(s, Says::Here(_)) || guesses && matches!(s, Says::Guess(_));
+-        if !f.says.iter().any(comes) {
++        if !f.says.iter().any(|s| matches!(s, Says::Here(_))) {
+             if let ([c], [says], false) = (&f.cells[..], &f.says[..], f.only_hashes)
+                 && c.cell == EVERYTHING
+             {
+@@ -854,7 +851,7 @@ impl Cells {
+             self.events.push(CellEvent::Hashes { from, at, zone, cells, proof, bytes: came });
+             return;
+         }
+-        let here = says.iter().filter(|s| comes(s)).count();
++        let here = says.iter().filter(|s| matches!(s, Says::Here(_))).count();
+         if let Some(each) = came.len().checked_div(here) {
+             let took = now.0.saturating_sub(asked.0).max(1_000_000);
+             let half = |was: Option<usize>, is: usize| Some(was.map_or(is, |w| w / 2 + is / 2));
+@@ -868,8 +865,10 @@ impl Cells {
+             self.silent.remove(&(c.cell, from));
+             match s {
+                 // What had no room is asked for with the next request.
+-                Says::Here(_) | Says::Guess(_) | Says::Same | Says::NoRoom => {}
+-                Says::NotWhole | Says::NotKept | Says::Older(_) => self.cant((c.cell, at), from, (AGAIN, false), now),
++                Says::Here(_) | Says::Same | Says::NoRoom => {}
++                Says::NotWhole | Says::NotKept | Says::Older(_) | Says::Guess(_) => {
++                    self.cant((c.cell, at), from, (AGAIN, false), now)
++                }
+                 // Not asked for as it is any more: the driver names its parts next. A cell alone has none, and always comes: whoever says that of one is wrong.
+                 Says::TooMuch if !c.within => self.cant((c.cell, at), from, (AGAIN, false), now),
+                 Says::TooMuch => {
+@@ -884,7 +883,7 @@ impl Cells {
+         }
+         // It is the driver's now, whether it is right or not.
+         let given: BTreeSet<CellKey> = (cells.iter().zip(&says))
+-            .filter(|(_, s)| matches!(s, Says::Here(_) | Says::Guess(_) | Says::Same))
++            .filter(|(_, s)| matches!(s, Says::Here(_) | Says::Same))
+             .map(|(c, _)| c.cell)
+             .collect();
+         self.wants.retain(|w| !given.contains(&w.ask.cell));
+diff --git a/crates/pe-replica/src/replica/again.rs b/crates/pe-replica/src/replica/again.rs
+index e7b8bee1cbe89034c75bb77c8a3a5a7053e5e761..54e56d41456358a0671e4b694492cad26777e712 100644
+--- a/crates/pe-replica/src/replica/again.rs
++++ b/crates/pe-replica/src/replica/again.rs
+@@ -1772,7 +1772,6 @@ impl<W: WorldModel<Saved = World> + Clone> Again<W> {
+                 woke: false,
+                 own: None,
+                 older: None,
+-                guess: false,
+             },
+             absent,
+             nobodys: self.nobodys.clone(),
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index ae2afde9389f5d039f793f36a6756a8ab884b599..572152d2c4179c2bfaa024105dc00992715996e5 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -59,8 +59,6 @@ pub struct Arrival {
+     /// ([`pe_seams::Places::uses_older`]). It takes the place of that copy, and what came there since stays: whoever has this one couldn't know of it.
+     /// Of a place that stands in ([`pe_seams::Places::stands`]) also those that were missing until then: nothing lay in them.
+     pub older: Option<Arc<Lay>>,
+-    /// Whoever gives it doesn't have it for certain ([`Says::Guess`](pe_seams::presence::walking::Says::Guess)): all of it is a guess here until it comes from somebody who does.
+-    pub guess: bool,
+ }
+ 
+ /// What lay in each of some cells.
+@@ -107,7 +105,6 @@ impl Arrival {
+             woke: self.woke,
+             own: self.own.clone(),
+             older: self.older.clone(),
+-            guess: self.guess,
+             ..of
+         })
+     }
+@@ -309,7 +306,6 @@ impl Arrival {
+             woke: false,
+             own: None,
+             older: None,
+-            guess: false,
+         })
+     }
+ }
+@@ -1607,15 +1603,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         if !a.woke {
+             self.stand_as_came(&ids.union(&begins).copied().collect())?;
+         }
+-        if a.guess {
+-            // What is fixed goes by its place alone: marked by itself it would make a guess of all that stands on it, wherever that goes later.
+-            let moves = |x: &ObjectId| !stays.contains(x) && !a.image.has_static(*x);
+-            let theirs: Vec<ObjectId> = a.ids.iter().copied().filter(moves).collect();
+-            let w = self.world.part_world_mut().expect("a part");
+-            w.open_cells(a.cells.iter().map(|(c, _)| *c).collect(), a.at);
+-            w.mark_open(w.with_all_below(theirs), a.at);
+-            w.follow_open();
+-        }
+         let w = self.world.part_world_mut().expect("a part");
+         let missed: BTreeSet<ObjectId> = put.missed.iter().flat_map(|&(x, y)| [x, y]).collect();
+         if a.woke {
+@@ -1698,7 +1685,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// `a` is in, and has the place where this machine's player is. If their own body was a guess, it is none any more, unless something else that it touches still is, or it leans on a copy
+     /// elsewhere: nobody else has it for real, so nobody would ever end that (@chunks-reviewer). But if somebody has been there since before it was one, they know better, and tell.
+     fn own_is_known(&mut self, a: &Arrival) {
+-        let world = self.world.part_world().filter(|w| w.holds_all().is_some() && !a.cells.is_empty() && !a.guess);
++        let world = self.world.part_world().filter(|w| w.holds_all().is_some() && !a.cells.is_empty());
+         let Some((w, me)) = world.zip(self.cells.arrivals.me()) else { return };
+         let open = &w.open().things;
+         let mine = w.on_player(me);
+@@ -2388,7 +2375,6 @@ pub(super) fn things_of(
+                 woke: false,
+                 own: None,
+                 older: None,
+-                guess: false,
+             });
+         }
+     }
+@@ -2475,7 +2461,6 @@ mod tests {
+             woke: i.is_multiple_of(5),
+             own: None,
+             older: None,
+-            guess: false,
+         };
+         let live = Arrivals::default();
+         let mut found = 0;
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index d786a3adcc89553cf6494d1d881dd0b346f9be11..78578f7304961c1240b5d2a6e60701e6739cc77b 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -646,16 +646,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             }
+         }
+         w.set_here(here);
+-        // A place that this player came to and left again while it was a guess ends as one with this. Where they are themselves it comes otherwise ([`super::cells`]).
+-        let is_over = |(c, is): &(CellKey, PlaceIs)| {
+-            let since = w.open().cells.get(c).filter(|since| **since <= a.at);
+-            let elsewhere = !comes.contains(c) && !waking.contains(c) && now.there.present(&me, c).is_none();
+-            (since.is_some() && elsewhere && !matches!(is, PlaceIs::Guess(_))).then_some((*c, false))
+-        };
+-        let closed: BTreeMap<CellKey, bool> = a.places.iter().filter_map(is_over).collect();
+-        if !closed.is_empty() {
+-            w.close_cells(&closed);
+-        }
+         // Somebody who is gone couldn't say any more that time stands there.
+         let over = ends.of(&a.from).last().filter(|g| a.at <= g.last && ends.word(&a.from, g.begun).is_some());
+         if let Some(g) = over {
+diff --git a/crates/pe-replica/src/replica/stood.rs b/crates/pe-replica/src/replica/stood.rs
+index fda9bbdddb86742ae777169b31e4fb93539109eb..d9da181a5d95530cdcf9a8be6009d75b28309e63 100644
+--- a/crates/pe-replica/src/replica/stood.rs
++++ b/crates/pe-replica/src/replica/stood.rs
+@@ -268,7 +268,6 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+             woke: false,
+             own: None,
+             older: None,
+-            guess: false,
+         })
+     }
+ 
+@@ -540,7 +539,6 @@ impl<W: WorldModel<Saved = World> + Clone> StoodStill<W> {
+             woke: true,
+             own: None,
+             older: None,
+-            guess: false,
+         })
+     }
+ }
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 4dc14872956ca4a58c07391e601b72731425907a..e6f23d0feff6d46f66c7552044cf1cb54049e31e 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -860,25 +860,13 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+         if c.at > self.frame {
+             return Err(NotTaken::Ahead);
+         }
+-        let guess = c.cells.iter().any(|(_, s)| matches!(s, Says::Guess(_)));
+-        if guess && c.cells.iter().any(|(_, s)| matches!(s, Says::Here(_) | Says::Same)) {
+-            return Err(NotTaken::Wrong("a guess beside what is certain"));
++        if c.cells.iter().any(|(_, s)| matches!(s, Says::Guess(_))) {
++            return Err(NotTaken::Wrong("a guess, which nobody goes on from"));
+         }
+         let mut came = 0;
+         if !c.bytes.is_empty() {
+             let mut a = self.read_arrival(c.bytes).map_err(|_| NotTaken::Wrong("bytes that can't be read"))?;
+             check(&a, c).map_err(NotTaken::Wrong)?;
+-            if guess {
+-                // What is a guess here already stays: another one is no better, and what this player did there since would be stepped again each time.
+-                let is = |w: &World, c: &CellKey| w.here().has(c) && w.open().cells.contains_key(c);
+-                let of = |w: &World| a.cells.iter().map(|(c, _)| *c).filter(|c| is(w, c)).collect::<BTreeSet<_>>();
+-                let already = self.world.part_world().map(of).unwrap_or_default();
+-                if !already.is_empty() {
+-                    let Some(rest) = a.but(&already) else { return Ok(0) };
+-                    a = rest;
+-                }
+-                a.guess = true;
+-            }
+             let has = |c: &CellKey| self.world.part_world().is_some_and(|w| w.here().has(c));
+             a.replaces = a.cells.iter().any(|(c, _)| has(c));
+             a.cells.iter_mut().for_each(|(_, known)| *known = as_of(*known, c.at));
+@@ -888,8 +876,7 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+             // With "the same" for every cell, what comes along with them is all there is in it.
+             if !same || !a.cells.is_empty() {
+                 came = if same { 0 } else { a.ids.len() };
+-                // As a guess it goes in also where all is the same.
+-                self.let_come(a, !same || guess)?;
++                self.let_come(a, !same)?;
+             }
+         } else if c.rest != Hash::ZERO || c.cells.iter().any(|(_, s)| matches!(s, Says::Here(_))) {
+             return Err(NotTaken::Wrong("said to be here, and not sent"));
+diff --git a/crates/pe-seams/src/presence/walking.rs b/crates/pe-seams/src/presence/walking.rs
+index dc8cecc1131e13b799234765abe30edaec6ae5ed..e0dae81096e43817d4cd048e72c6abef72c7a31e 100644
+--- a/crates/pe-seams/src/presence/walking.rs
++++ b/crates/pe-seams/src/presence/walking.rs
+@@ -108,8 +108,8 @@ pub enum Says {
+     Here(Hash),
+     /// As the asker's own copy.
+     Same,
+-    /// The same, but something of it is a guess at the giver's: for whoever stores it ([`Walks::give_to_store`]), or for whoever comes there while the giver still has the world of before
+-    /// somebody's return. They go on from it as a guess, until they get it from somebody who has it for certain.
++    /// The same, but something of it is a guess at the giver's: only for whoever stores it ([`Walks::give_to_store`]), and nobody goes on
++    /// from it.
+     Guess(Hash),
+     /// Something of it is missing at the giver's, a guess, or old.
+     NotWhole,
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 3b0d85130b39c28d693e40195d10203472f6f9cf..5cb664d8d125aa08f147594ba552052a7629557d 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1651,11 +1651,7 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
+ - [I: not run yet.]
+ - **Once whoever was cut off is heard again, a player gives nobody places from far away until the two are put together** ("not yet"). Not while they are simply away. What they have up to the present is still one side's world. Somebody else of
+   their side may be done already and would take it for the newest, and they would later take it back from them. Only whoever is leaving gives what they have.
+-  - **Whoever comes to a place meanwhile is given it as a guess** (`Says::Guess`), so that they stand on something. It stays one until the giver is put together with whoever was cut off, tells
+-    them so, and gives it once more; nobody gets it from whoever has it only as that. While they have it, they don't settle.
+-    If they walk off before that, the place is fetched from afar, of whoever has it for certain.
+-  - *A known gap:* whoever joins meanwhile and asks this player for the whole domain gets the world of before for certain. (v0.4.0: they get it from somebody who is put together with everybody.)
+-  - *A known gap:* somebody hears whoever was cut off again, and is done, before this player hears them at all. Then this player still gives them the world of before.
++  *A known gap:* somebody hears whoever was cut off again, and is done, before this player hears them at all. Then this player still gives them the world of before.
+ 
+ ### 4.5l Cells that only the other side had (regions, step 4)
+ 
