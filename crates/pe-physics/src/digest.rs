@@ -248,7 +248,8 @@ impl PhysicsWorld {
                 transform: body_get_transform(world, body),
                 linear: body_get_linear_velocity(world, body),
                 angular: body_get_angular_velocity(world, body),
-                awake: body_is_awake(world, body),
+                // One that stands still is as it was when it stopped (still.rs).
+                awake: body_is_awake(world, body) || box3d_rust::solver_set::stands(world, body.index1 - 1),
                 sleep_time: world.bodies[index].sleep_time,
             };
             out.push((id, digest_of(id, &parts, contacts)));

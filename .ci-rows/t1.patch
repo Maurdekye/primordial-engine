@@ -1,0 +1,166 @@
+diff --git a/crates/pe-agree/src/node_tests/holding.rs b/crates/pe-agree/src/node_tests/holding.rs
+index 294810c575132a6e7e9a6f9d40ef1a9bee8732c2..b4ce060b4a5f6b1a1d885819db15436692eff2e8 100644
+--- a/crates/pe-agree/src/node_tests/holding.rs
++++ b/crates/pe-agree/src/node_tests/holding.rs
+@@ -378,6 +378,10 @@ impl pe_diverge::course::Here for OfNode<'_> {
+     fn works_out(&self, _: &CellKey) -> bool {
+         true
+     }
++    fn came_to(&self, _: &MemberKey, _: &std::collections::BTreeSet<CellKey>, _: Frame) -> BTreeMap<CellKey, Frame> {
++        BTreeMap::new()
++    }
++
+     fn begins(&self, cells: &BTreeMap<CellKey, Frame>, _: bool) -> Option<std::collections::BTreeSet<CellKey>> {
+         Some(cells.keys().copied().collect())
+     }
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index f85cdb7f456fbc112191fb1c3248f831ccce3e55..d4f4c260f1057bc8383a16fe9cdb2346c1c45c33 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -493,6 +493,12 @@ impl Here for HereNow<'_> {
+         self.trail?.last_by(who, cell, r)
+     }
+ 
++    fn came_to(&self, who: &MemberKey, cells: &BTreeSet<CellKey>, at: Frame) -> BTreeMap<CellKey, Frame> {
++        let Some(then) = self.trail.map(|t| t.at(at)) else { return BTreeMap::new() };
++        let since = |c: &CellKey| then.present(who, c).into_iter().chain(then.linked(who, c)).min();
++        cells.iter().filter_map(|c| Some((*c, since(c)?))).collect()
++    }
++
+     fn known_before(&self, r: Frame) -> KnownBefore {
+         let mut known = self.trail.map(|t| t.known_before(r)).unwrap_or_default();
+         #[cfg(test)]
+@@ -1999,6 +2005,19 @@ mod tests {
+         });
+         assert_eq!(in_it, [None, Some(250), Some(301), Some(401), Some(501)]);
+         assert!(here.noted(Frame(250)).is_none(), "nobody is silent as far as its world knows, so it can't say yet");
++
++        // (@chunks-reviewer) Since when they have a place is the same with a record that begins only while they are there. Red with the beginning of that taken for it.
++        let mut later = Trail::new(rate.hz(), Frame(350), trail.at(Frame(350)));
++        later.add_all(trail.events().filter(|(f, ..)| *f > Frame(350)).map(|(f, seq, e)| (f, seq, e.clone())));
++        let place = at_x(2_000.0).cell(ORDINARY).expect("a cell");
++        let of = |t: &Trail, at: u64| {
++            let here = HereNow { trail: Some(t), left: RefCell::default(), ends: Ends::default(), ..here };
++            here.came_to(&A, &[place].into(), Frame(at)).get(&place).copied()
++        };
++        let since = of(&trail, 360);
++        assert!(since.is_some_and(|f| (300..=301).contains(&f.0)), "{since:?}");
++        assert_eq!(of(&later, 360), since);
++        assert_eq!([&trail, &later].map(|t| of(t, 450)), [None; 2], "they went on");
+     }
+ 
+     /// Takes what it is given, but for what begins with a 9; lacks a place so many times, and is there then.
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index 7a763b4155fdd588f06808bf0d8ffab771a17586..c23e001fb3242daa536ce651c0f46456160a113e 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -124,6 +124,9 @@ pub trait Here {
+     /// At which frame before `r` this player had the cell last, by being there or by a link, as the signed actions of all say. What a player
+     /// did who couldn't be heard needn't be in it.
+     fn had(&self, who: &MemberKey, cell: &CellKey, r: Frame) -> Option<Frame>;
++    /// Of `cells` those that `who` had at the end of `at`, by being there or by a link, each with since when without a break. The signed positions say it, and whoever gets a world gets that with it. So everybody
++    /// finds the same, however far back their own record of who was where goes.
++    fn came_to(&self, who: &MemberKey, cells: &BTreeSet<CellKey>, at: Frame) -> BTreeMap<CellKey, Frame>;
+     /// What [`Self::had`] goes by for frames before `r`.
+     fn known_before(&self, r: Frame) -> KnownBefore;
+     /// When this player left last: what they had in a game that has ended is gone.
+@@ -2091,17 +2094,17 @@ impl Course {
+ 
+     /// Those places among `both` in which something was a guess for both sides as they parted ([`Job::cant_begin`]), and that this machine works out all the same, with what it has. Of whatever hangs together
+     /// with one it is the player who was there since and came there first, by the signed actions: whoever is new in a world has guesses for some seconds, and whoever was there before knows how it was
+-    /// (case 44, 721, @engine-architect). If nobody was there, it is one that everybody finds alike. Whoever this names and for whom nothing there is a guess works it out as ever.
++    /// (case 44, 721, @engine-architect). Whoever left and came back counts from then on. Not by when each is first seen there: a record of that begins anew with a world that somebody gives, and to
++    /// two machines another one may have come first (@chunks-reviewer). If nobody was there, it is one that everybody finds alike. Whoever this names and for whom nothing there is a guess works it out as ever.
+     fn knows_no_less(&self, job: &Job, sides: [&Group; 2], both: &BTreeSet<CellKey>, here: &dyn Here) -> Vec<CellKey> {
+         if job.cant_begin.is_disjoint(both) || job.begins_alone() {
+             return Vec::new();
+         }
+         let r = job.as_of.unwrap_or(Frame(u64::MAX));
+         let of = |(w, side): (&Whose, Side)| {
+-            let from = |f: Frame| here.where_they_were(w, f).present.into_iter().filter(|(_, s)| s.from <= r);
+-            let since: BTreeSet<CellKey> = from(job.parted).map(|(c, _)| c).collect();
+-            let mut first: BTreeMap<CellKey, Frame> = BTreeMap::new();
+-            for (c, s) in from(Frame(0)).filter(|(c, _)| since.contains(c)) {
++            // Up to the parting everybody has the same.
++            let mut first = here.came_to(&w.who, both, Frame(job.parted.0.saturating_sub(1)));
++            for (c, s) in here.where_they_were(w, job.parted).present.into_iter().filter(|(_, s)| s.from <= r) {
+                 first.entry(c).and_modify(|f| *f = s.from.min(*f)).or_insert(s.from);
+             }
+             ((side != job.stays, w.who), first)
+diff --git a/crates/pe-diverge/src/course/tests.rs b/crates/pe-diverge/src/course/tests.rs
+index 06e4671e8f6cfaa39cbbd74e48376d3d0a134f60..f810fd0c6509cc817d341272b04e71e96c8b715d 100644
+--- a/crates/pe-diverge/src/course/tests.rs
++++ b/crates/pe-diverge/src/course/tests.rs
+@@ -87,6 +87,8 @@ struct Pc {
+     agreed: BTreeMap<Whose, (Answer, Frame)>,
+     /// Who had which cell last, and when.
+     had: BTreeMap<(MemberKey, CellKey), Frame>,
++    /// Who has had which cell since when.
++    came: BTreeMap<(MemberKey, CellKey), Frame>,
+     left: BTreeMap<MemberKey, Frame>,
+ }
+ 
+@@ -115,6 +117,7 @@ fn pc(many: u8, away: &[Away], present: f64) -> Pc {
+         heard: s(present),
+         agreed: BTreeMap::new(),
+         had: BTreeMap::new(),
++        came: BTreeMap::new(),
+         left: BTreeMap::new(),
+     }
+ }
+@@ -315,6 +318,10 @@ impl Here for Pc {
+         self.had.get(&(*who, *cell)).copied()
+     }
+ 
++    fn came_to(&self, who: &MemberKey, cells: &BTreeSet<CellKey>, _: Frame) -> BTreeMap<CellKey, Frame> {
++        cells.iter().filter_map(|c| Some((*c, *self.came.get(&(*who, *c))?))).collect()
++    }
++
+     fn known_before(&self, _: Frame) -> KnownBefore {
+         let had = self.had.iter().map(|((who, c), f)| ((*who, Frame(c.c[0] as u64)), *f));
+         KnownBefore { gaps: had.collect(), ..KnownBefore::default() }
+@@ -2262,6 +2269,26 @@ fn what_is_a_guess_for_everybody_is_worked_out_by_one() {
+     assert_eq!(mine.iter().filter(|m| **m).count(), 1, "{mine:?}");
+ }
+ 
++/// (@chunks-reviewer) The same with both in the place since long before they parted: whoever came there first works it out, whatever their key, and both machines find the same one. Red with the key deciding.
++#[test]
++fn of_two_who_were_there_the_first_one_works_it_out() {
++    for first in [A, B] {
++        let mut a = pc(2, &[away(B, 150.0, 168.0)], 175.0);
++        a.noted = was_in(5, s(160.0), 1);
++        a.came = [A, B].map(|who| ((who, cell(5)), s(if who == first { 50.0 } else { 100.0 }))).into();
++        let mut b = pc(2, &[away(A, 150.0, 168.0)], 175.0);
++        b.noted = was_in(5, s(161.0), 2);
++        b.came = a.came.clone();
++        for (me, here, there, other) in [(A, &a, &b, B), (B, &b, &a, A)] {
++            let mut c = course(me);
++            let j = job(&go(&mut c, here, &[other], (175.0, 180.0), &|_| there.gives()));
++            c.cant_begin(j.id, [cell(5)].into(), at(180.0));
++            let again = job(&go(&mut c, here, &[other], (180.0, 185.0), &|_| there.gives()));
++            assert_eq!(again.work.contains_key(&cell(5)), me == first, "{me:?} of {first:?}: {again:?}");
++        }
++    }
++}
++
+ /// A guess is found only as it is to be put in. Then it is planned anew too, and at once. If nothing of it is worked out here, it rests like any other that came to nothing. Red with the first one resting, and
+ /// with the second one still being put in for good.
+ #[test]
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 78d90366aec9b796d75a33ac7e81b9a7b1c35762..f775b0049cc77f26ec77fba85fa814471c4b0869 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1448,10 +1448,12 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
+     they had done was lost (case 44, 721: another player's hand, a kilometre away). So:
+     - **The small world looks before its first step.** What turned out to be right just as it is, on either side, is no guess (`is_known_by_now`). If one is left in a place of its own, it names that place
+       (`Ran::CantBegin`), and the return is planned anew without it, at once and without counting as a try. What is a guess only for a place that isn't there doesn't count: that one may still come.
+-    - **Who works the place out then:** of those who were in it since `parted`, whoever came there first, by the signed actions. They leave it to nobody, the others fetch it. If nobody was there, it is
++    - **Who works the place out then:** of those who were in it since `parted`, whoever has been there longest without a break, by the signed positions as of `parted`, which go along with a world that
++      somebody gives. So everybody finds the same one, however far back their record goes (@chunks-reviewer). They leave it to nobody, the others fetch it. If nobody was there, it is
+       the player on the side whose version would stay, with the smallest key. Whoever that is and has no guess there works it out as ever.
+     - **If they have a guess there too,** it begins with the first state of either side in which there is none. If there is no such state, it counts as it is: nobody knows better.
+     - **A guess that comes in only on the way, from outside,** shows as it is to be put in. If it was one before the small world began, the places it came to are named the same way.
++    - **Known gap** (@chunks-reviewer; for v0.4.0): if it begins with a later state, since there is no guess in that, what the other side did in the place before that state is lost.
+     - **Known gap** [@light-bounce; for v0.4.0]: if whoever is named has a guess there and only states from after `parted`, they leave the place too, and nobody works it out.
+       It is empty for nobody then: whoever had it goes on with what they had there before the joining, as with any place that nobody gives. That may be two versions, which the comparison by cell
+       (4.5h) settles, and what was done there apart counts only as far as the one that stays has it.
