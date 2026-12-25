@@ -1,0 +1,46 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "0474bafb3fbd14c0a8bba9902a4a07019944e900",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "again_"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0474bafb3fbd14c0a8bba9902a4a07019944e900",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "again_"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
