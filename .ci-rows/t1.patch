@@ -1,0 +1,76 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 6511027e629bafa6bd594d2fd84e4bbf835a1af8..4fd82fcfbb5beea7d96d6aa21ec08fc7729f039b 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -23667,7 +23667,8 @@ pub(crate) mod tests {
+                 let said = said.into_iter().filter(|(who, ..)| *who == from).map(|(.., says)| (f, says));
+                 if f < back && second {
+                     away.extend(said);
+-                } else if f > back + hz && second && !third {
++                } else if f > back + hz && sims[1].returned().joined == 0 && !third {
++                    // Up to the very step in which the world with all of it is the one they play in.
+                     early.extend(said);
+                 } else if f > back + 60 * hz {
+                     later.extend(said);
+@@ -23733,8 +23734,8 @@ pub(crate) mod tests {
+             &[(1, 12, 1, 500.0)],
+             [Odd::default(), held_up, Odd::default()],
+             &[
+-                (0, GoesAndComes { out: 15.0 + 12.0, back: 1_000.0, secs: 24.0, again: None }),
+-                (2, GoesAndComes { out: 1.0, back: 15.0 + 48.0, secs: 20.0, again }),
++                (0, GoesAndComes { out: 15.0 + 12.0, back: 1_000.0, secs: 24.0, again: None, turned: false }),
++                (2, GoesAndComes { out: 1.0, back: 15.0 + 48.0, secs: 20.0, again, turned: true }),
+             ],
+             (130, None),
+             &mut |f, sims| {
+@@ -23904,7 +23905,7 @@ pub(crate) mod tests {
+             &[(0, 2, (0, 100)), (1, 2, (0, 40)), (0, 1, (60, 100))],
+             &[(2, 20, 2, 500.0), (0, 80, 2, 400.0), (1, 85, -2, 500.0)],
+             [held_up, Odd::default(), Odd::default()],
+-            &[(2, GoesAndComes { out: 15.0 + 22.0, back: 15.0 + 140.0, secs: 12.0, again: None })],
++            &[(2, GoesAndComes { out: 15.0 + 22.0, back: 15.0 + 140.0, secs: 12.0, again: None, turned: false })],
+             (90, None),
+             &mut |_, _| (),
+         );
+@@ -24555,6 +24556,8 @@ pub(crate) mod tests {
+         secs: f64,
+         /// When they set out once more.
+         again: Option<f64>,
++        /// Towards the other end of the row: whoever stands behind somebody walks into them.
++        turned: bool,
+     }
+ 
+     impl pe_seams::MoveFeed for GoesAndComes {
+@@ -24562,7 +24565,8 @@ pub(crate) mod tests {
+             let now = at.secs_since(HostTime(0));
+             let during = |from: f64| (from..from + self.secs).contains(&now);
+             let out = during(self.out) || self.again.is_some_and(during);
+-            Strolls(f32::from(u8::from(out)) - f32::from(u8::from(during(self.back))), f64::INFINITY).move_at(at)
++            let on = f32::from(u8::from(out)) - f32::from(u8::from(during(self.back)));
++            Strolls(if self.turned { -on } else { on }, f64::INFINITY).move_at(at)
+         }
+     }
+ 
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index b2d7a1c68a35ebd9cc6e5d95dfa816532f9d97d6..51ad2d9352bed2ad2c3e91082296c06d352c5661 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -2873,7 +2873,8 @@ impl Walking {
+         if self.mute {
+             return;
+         }
+-        if self.has_the_world_of_before(s, &asker) {
++        // Also from when all actions are in here until the world with them is the one that is played in: by then those who come back may count as put together already, and this is still the old one.
++        if self.waits || self.has_the_world_of_before(s, &asker) {
+             let at = s.horizon.min(replica.frame());
+             let wanted =
+                 Wanted { asker, at, cells: asks, zone, guessed: &[], only_hashes: false, alone: true, most: 0 };
+@@ -3108,7 +3109,7 @@ impl Walking {
+         let Some(world) = crate::api::snapshot_of(&*replica) else { return };
+         // As long as this is the world of before somebody's return, a copy of it isn't given as an older one: once the return is in there is a newer one here, and whoever asks waits for that
+         // ([`handed`]). If they have nothing there they are given it as a guess ([`Self::give`]).
+-        if self.has_the_world_of_before(s, &asker) {
++        if self.waits || self.has_the_world_of_before(s, &asker) {
+             let wanted =
+                 Wanted { asker, at, cells: asks, zone, guessed: &[], only_hashes: only_age, alone: true, most: 0 };
+             let gave = Gives { at, ..Gives::none(asks.len(), Says::NotYet) };
