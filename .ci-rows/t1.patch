@@ -1,0 +1,788 @@
+diff --git a/crates/pe-agree/src/statements.rs b/crates/pe-agree/src/statements.rs
+index 362b766c516f0253bcb81ac2213e23293f2e5214..19f2223760c31eb005e2214047d268eccc7f6cf9 100644
+--- a/crates/pe-agree/src/statements.rs
++++ b/crates/pe-agree/src/statements.rs
+@@ -1065,6 +1065,55 @@ impl Statements {
+         of_now.find_map(|(_, of)| both(of)).is_some_and(|(of_a, of_b)| {
+             let mut waits = Vec::new();
+             pair((*a, &*of_a), (*b, &*of_b), &mut waits);
++            {
++                thread_local! {
++                    static SAID: std::cell::RefCell<BTreeMap<(MemberKey, MemberKey), String>> =
++                        const { std::cell::RefCell::new(BTreeMap::new()) };
++                }
++                let of = |s: &Stated| {
++                    let with: Vec<String> = s
++                        .with
++                        .iter()
++                        .map(|w| {
++                            let hex = |x: &pe_seams::statement::Short| {
++                                x.0[..3].iter().map(|b| format!("{b:02x}")).collect::<String>()
++                            };
++                            format!(
++                                "{:02x}: both {} told {} got {} acts {} since {}",
++                                w.member.0[0],
++                                hex(&w.both),
++                                hex(&w.told),
++                                hex(&w.got),
++                                hex(&w.acts),
++                                w.since.0
++                            )
++                        })
++                        .collect();
++                    format!(
++                        "lacks {} open {} copies {} more {} {with:?}",
++                        s.lacks.len(),
++                        s.open.len(),
++                        s.copies.len(),
++                        s.more
++                    )
++                };
++                let kinds: Vec<&str> = waits.iter().map(|w| w.about().1).collect();
++                let now = format!("from {} at {}: {kinds:?}", from.0, of_a.frame.0);
++                SAID.with_borrow_mut(|said| {
++                    if said.get(&(*a, *b)) != Some(&now) {
++                        println!(
++                            "DBG together? {:02x} with {:02x} {now}; {:02x} states {}; {:02x} states {}",
++                            a.0[0],
++                            b.0[0],
++                            a.0[0],
++                            of(&of_a),
++                            b.0[0],
++                            of(&of_b)
++                        );
++                        said.insert((*a, *b), now);
++                    }
++                });
++            }
+             waits.iter().all(|w| matches!(w, Wait::Differ(..)))
+         })
+     }
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index 5ac7473d5221fd7347c9f48621f4aa2fd2169a58..a9371f03f225a54348c4ebd59cc5420a9a28302d 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -474,6 +474,11 @@ impl Here for HereNow<'_> {
+     }
+ }
+ 
++thread_local! {
++    /// Trace: every job, with what it does with each place.
++    pub(crate) static DBG_JOBS: RefCell<Vec<(String, BTreeMap<CellKey, String>)>> = const { RefCell::new(Vec::new()) };
++}
++
+ impl Returning {
+     /// Small worlds are stepped in the tick, for sessions in simulated time.
+     pub fn go_inline(&mut self) {
+@@ -784,6 +789,58 @@ impl Returning {
+         self.over.retain(|(_, until)| now < *until);
+     }
+ 
++    /// Trace.
++    pub(crate) fn dbg_job(what: &str, me: &MemberKey, job: &Job) {
++        let who = |all: &[Whose]| {
++            all.iter()
++                .map(|w| format!("{:02x}{:02x}{}", w.who.0[0], w.who.0[1], if w.old.is_some() { "old" } else { "" }))
++                .collect::<Vec<_>>()
++        };
++        println!(
++            "DBG {:02x}{:02x} {what} job {} ours {:?} theirs {:?} parted {} apart {} as_of {:?} work {} fetch {} disputed {} elsewhere {} right A {} B {} stays {:?} one_stays {} keep {} anew {} back {} from {:?}",
++            me.0[0],
++            me.0[1],
++            job.id,
++            who(&job.ours),
++            who(&job.theirs),
++            job.parted.0,
++            job.apart.0,
++            job.as_of,
++            job.work.len(),
++            job.fetch.len(),
++            job.disputed.len(),
++            job.elsewhere.len(),
++            job.right.values().filter(|s| **s == Side::A).count(),
++            job.right.values().filter(|s| **s == Side::B).count(),
++            job.stays,
++            job.one_stays.len(),
++            job.keep,
++            job.anew,
++            job.back,
++            job.from.iter().map(|m| format!("{:02x}{:02x}", m.0[0], m.0[1])).collect::<Vec<_>>()
++        );
++        let mut of: BTreeMap<CellKey, String> = BTreeMap::new();
++        for c in job.work.keys() {
++            of.entry(*c).or_default().push_str(" work");
++        }
++        for c in &job.fetch {
++            of.entry(*c).or_default().push_str(" fetch");
++        }
++        for c in job.disputed.keys() {
++            of.entry(*c).or_default().push_str(" disputed");
++        }
++        for c in &job.elsewhere {
++            of.entry(*c).or_default().push_str(" elsewhere");
++        }
++        for c in &job.nowhere {
++            of.entry(*c).or_default().push_str(" nowhere");
++        }
++        for (c, s) in &job.right {
++            of.entry(*c).or_default().push_str(&format!(" right{s:?}"));
++        }
++        DBG_JOBS.with(|j| j.borrow_mut().push((format!("{:02x}{:02x} {what} {}", me.0[0], me.0[1], job.id), of)));
++    }
++
+     /// Begins a small world.
+     fn work(
+         &mut self,
+@@ -794,6 +851,7 @@ impl Returning {
+         trail: Option<&Trail>,
+     ) {
+         let s = now.step;
++        Self::dbg_job("begins", &s.me, &job);
+         let newest = newest(s.me, trail, gone(now.members, replica.ends()));
+         self.partings = replica.returns().map_or(0, |r| r.partings());
+         let task = (|| {
+@@ -847,6 +905,7 @@ impl Returning {
+     }
+ 
+     fn failed(&mut self, id: u32, why: Failed, now: HostTime) {
++        println!("DBG job {id} failed {why:?}");
+         self.counts.failed += 1;
+         self.said.push(format!("regions: a return came to nothing for now: {why:?}"));
+         self.doing = None;
+@@ -970,6 +1029,7 @@ impl Returning {
+             Stage::GoingOn { together, root, old, came } => {
+                 match root.and_then(|root| replica.returns()?.is_in(root)) {
+                     Some(true) => {
++                        Self::dbg_job("is in", &s.me, &d.job);
+                         let kept = agree.kept_from();
+                         let mut entries = agree
+                             .holds_back()
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 3e583e434760dad2d4010435263ab655cf621e3e..b351b07fae52b08ae6240fe9eccdc2ddf67aa528 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -18363,6 +18363,59 @@ pub(crate) mod tests {
+         assert!(late.0 < soon.0 + 2.0, "{} s after a minute, {} s after four", soon.0, late.0);
+     }
+ 
++    /// Trace: what is on its way at whom, and what the others have of it.
++    fn dbg_ways(sims: &mut [Sim], f: u64) {
++        let short = |m: &MemberKey| format!("{:02x}{:02x}", m.0[0], m.0[1]);
++        let mut some: BTreeSet<pe_seams::CellKey> = BTreeSet::new();
++        for s in sims.iter_mut() {
++            let me = s.local_member().expect("a player");
++            let Some(w) = crate::api::snapshot_of(&*s.replica) else { continue };
++            let coming = w.here().coming();
++            some.extend(coming.iter().take(2).chain(coming.iter().rev().take(2)));
++            let held: Vec<u64> = s.replica.parts_held().into_iter().map(|(f, _)| f.0).collect();
++            let settled = s.agree.stating().and_then(|x| x.settled());
++            let apart: Vec<String> = s
++                .agree
++                .holds_back()
++                .map(|h| h.held_back().iter().map(|h| format!("{}:{:?}", short(&h.who), h.again)).collect())
++                .unwrap_or_default();
++            println!(
++                "DBG at {f} {}: coming {} wanted {} settled {settled:?} horizon {:?} unvouched {:?} held {:?}..{:?} holds back {apart:?} exchange {:?} returned {:?}",
++                short(&me),
++                coming.len(),
++                w.wants_newest().len(),
++                s.agree.horizon(),
++                s.replica.first_unvouched(),
++                held.first(),
++                held.last(),
++                s.exchange.counts(),
++                s.returned()
++            );
++        }
++        for c in some {
++            for s in sims.iter() {
++                let Some(w) = crate::api::snapshot_of(&*s.replica) else { continue };
++                let there: Vec<String> = w
++                    .ranges()
++                    .map(|r| r.ranges().filter(|(m, _)| r.present(m, &c).is_some()).map(|(m, _)| short(m)).collect())
++                    .unwrap_or_default();
++                println!(
++                    "DBG   {c:?} at {}: {:?} old {} right to {:?} wanted {:?} there {there:?}",
++                    s.local.as_ref().map(|l| short(&l.chain.me())).unwrap_or_default(),
++                    w.here().cell(&c),
++                    w.is_old(&c),
++                    w.right_up_to(&c),
++                    w.wants_newest().get(&c)
++                );
++            }
++            crate::returning::DBG_JOBS.with(|j| {
++                for (what, of) in j.borrow().iter() {
++                    println!("DBG     {what}: {}", of.get(&c).map_or(" -", |s| s.as_str()));
++                }
++            });
++        }
++    }
++
+     /// (Case 26, 522 part 2) Somebody joins, does nothing, and a second later hears nobody any more for twenty seconds. Meanwhile one of the others walks away and pushes crates. The newcomer has nothing
+     /// of their own to add, and is put together with the others all the same: soon, once, with a body, and all three settle. Red with a return refused that one of the largest places is among.
+     #[test]
+@@ -18429,6 +18482,9 @@ pub(crate) mod tests {
+                 sims[1].came_up.insert(c);
+                 sims.push(third);
+             }
++            if f > 2_800 && f.is_multiple_of(600) || f == end {
++                dbg_ways(&mut sims, f);
++            }
+             if works(&sims) {
+                 pace_while_open();
+             }
+@@ -18541,6 +18597,9 @@ pub(crate) mod tests {
+                 sims[0].came_up.insert(c);
+                 sims.push(third);
+             }
++            if f > 2_800 && f.is_multiple_of(600) || f == end {
++                dbg_ways(&mut sims, f);
++            }
+             if works(&sims) {
+                 pace_while_open();
+             }
+@@ -23130,6 +23189,12 @@ pub(crate) mod tests {
+                 before = sims.iter().map(moved).collect();
+             }
+             each(f, &mut sims);
++            if f >= first && f % (2 * hz) == 0 {
++                dbg_stand(f, &mut sims);
++                if f % (10 * hz) == 0 {
++                    dbg_ways(&mut sims, f);
++                }
++            }
+         }
+         let after: Vec<_> = sims.iter().map(moved).collect();
+         for (i, s) in sims.iter_mut().enumerate() {
+@@ -26311,6 +26376,33 @@ pub(crate) mod tests {
+             let now = clock.host_time_of(Frame(f));
+             hub.now.store(now.0, Ordering::SeqCst);
+             sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
++            if f % (5 * hz) == 0 {
++                dbg_stand(f, sims);
++            }
++        }
++    }
++
++    /// Trace: where each of them stands.
++    fn dbg_stand(f: u64, sims: &mut [Sim]) {
++        for (i, s) in sims.iter_mut().enumerate() {
++            let settled = s.agree.stating().and_then(|x| x.settled()).map_or(0, |f| f.0);
++            let held = s.agree.holds_back().map(|h| format!("{:?}", h.held_back()));
++            let leap: String = format!("{:?}", s.leap).chars().take(900).collect();
++            let now = s.replica.rerun_status();
++            println!(
++                "DBG {f} {i}: settled {settled}, at {}, not vouched for from {:?}, job {:?}, lacking {:?}, lost {:?}, from before {}, ahead {}, {:?}, held {held:?}, set back {:?}, guesses {:?}, {:?}, leap {leap}",
++                s.replica.frame().0,
++                s.replica.first_unvouched().map(|f| f.0),
++                now.job,
++                now.lacking_from,
++                now.lost,
++                s.replica.lacks_from_before(),
++                s.returning.is_ahead(),
++                s.returned(),
++                s.set_back,
++                s.replica.walks().map(|w| w.large_guesses().len()),
++                s.walk_counts(),
++            );
+         }
+     }
+ 
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index e5823a90ba67903e6c7d7bf357351392b4742a98..342482fdeb8fc4bbd6b6164b3087b44bee1d235d 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -2467,6 +2467,30 @@ impl Walking {
+                 }
+             }
+         }
++        if present.0 > 3_300 {
++            thread_local! {
++                static SAID: std::cell::RefCell<BTreeMap<(MemberKey, MemberKey, bool), String>> =
++                    const { std::cell::RefCell::new(BTreeMap::new()) };
++            }
++            let mut tally: BTreeMap<String, usize> = BTreeMap::new();
++            for says in &gave.says {
++                let what: String = format!("{says:?}").chars().take_while(|c| c.is_alphanumeric()).collect();
++                *tally.entry(what).or_default() += 1;
++            }
++            let is_apart = s.apart.contains(&wanted.asker);
++            let first = wanted.cells.first().map(|a| a.cell);
++            let now = format!("as of {}: {tally:?}, apart {is_apart}, whole {whole}, first {first:?}", wanted.at.0);
++            let key = (s.me, wanted.asker, wanted.only_hashes);
++            SAID.with_borrow_mut(|said| {
++                if said.get(&key) != Some(&now) {
++                    println!(
++                        "DBG at {} {:02x} is asked by {:02x} (hashes {}) {now}",
++                        present.0, s.me.0[0], wanted.asker.0[0], wanted.only_hashes
++                    );
++                    said.insert(key, now);
++                }
++            });
++        }
+         self.begin_old(&begin, s.steps_before);
+         // For a few places what an answer takes by itself would count as theirs.
+         if n >= LEAST_AT_ONCE {
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index ab118e57649debc0018ed37a93c054df5ae8b015..f4139a2c2619de868af17d903f38e0816432dd46 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -48,7 +48,7 @@ mod went;
+ pub use acts::Acts;
+ pub use starts::Starts;
+ use starts::{Began, had_last};
+-use together::{hang_together, of_scripts};
++use together::{hang_together, with_scripts};
+ use went::{Rank, Words};
+ 
+ /// How long somebody's notes are waited for, and then what they name.
+@@ -1582,9 +1582,8 @@ impl Course {
+                     let both: BTreeSet<CellKey> = both.map(|(c, _)| c).collect();
+                     let places = hang_together(&both, noted, self.cfg.strip);
+                     // Where a script lies one of the two has to stay, and which one is the admin's to say.
+-                    let scripts = of_scripts(noted);
+-                    let cant = games.iter().any(|w| self.cant.contains(w))
+-                        || places.iter().any(|c| c.iter().any(|c| scripts.contains(c)));
++                    let cant =
++                        games.iter().any(|w| self.cant.contains(w)) || places.iter().any(|c| with_scripts(c, noted));
+                     let lay = |(x, lay): (&ObjectId, &Vec<(Frame, Option<CellKey>)>)| {
+                         lay.iter().any(|(_, c)| c.is_some_and(|c| both.contains(&c))).then_some(*x)
+                     };
+@@ -1847,9 +1846,8 @@ impl Course {
+             sorted.iter().filter(|(_, v)| matches!(v, Verdict::Again { .. })).map(|(c, _)| *c).collect();
+         let sides = [&ours.noted, &theirs.noted];
+         job.say_where_it_ends(sides);
+-        let scripts = of_scripts(sides);
+         for cells in hang_together(&both, sides, self.cfg.strip) {
+-            if cells.iter().any(|c| scripts.contains(c)) {
++            if with_scripts(&cells, sides) {
+                 job.one_stays.extend(cells);
+             }
+         }
+diff --git a/crates/pe-diverge/src/course/together.rs b/crates/pe-diverge/src/course/together.rs
+index af5a8f932b528c3a63f5946dccd88c1655035088..113c25b354542c7f2afab080519262e7023f96d4 100644
+--- a/crates/pe-diverge/src/course/together.rs
++++ b/crates/pe-diverge/src/course/together.rs
+@@ -179,9 +179,9 @@ pub(super) fn hang_together(cells: &BTreeSet<CellKey>, noted: [&Noted; 2], strip
+     out.into_values().collect()
+ }
+ 
+-/// The places in which something of a script lay on either side.
+-pub(super) fn of_scripts(noted: [&Noted; 2]) -> BTreeSet<CellKey> {
+-    noted.iter().flat_map(|n| n.scripts.iter().map(|(c, ..)| *c)).collect()
++/// Whether something of a script lay in one of `cells` on either side.
++pub(super) fn with_scripts(cells: &BTreeSet<CellKey>, noted: [&Noted; 2]) -> bool {
++    noted.iter().any(|n| n.scripts.iter().any(|(c, ..)| cells.contains(c)))
+ }
+ 
+ #[cfg(test)]
+@@ -299,8 +299,6 @@ mod tests {
+             sets.into_iter().chain([vec![cell(9, 0)]]).map(|s| s.into_iter().collect()).collect();
+         assert_eq!(found, want);
+         assert_eq!(found, hang_together(&cells, [&b, &a], 3.0), "on both machines alike");
+-        let scripts = of_scripts([&a, &b]);
+-        let has = |s: &BTreeSet<CellKey>| s.iter().any(|c| scripts.contains(c));
+-        assert_eq!(found.iter().map(has).collect::<Vec<_>>(), [false, false, true, false]);
++        assert_eq!(found.iter().map(|s| with_scripts(s, [&a, &b])).collect::<Vec<_>>(), [false, false, true, false]);
+     }
+ }
+diff --git a/crates/pe-diverge/src/returned.rs b/crates/pe-diverge/src/returned.rs
+index 5b6d1896e150551fc575c857489e1c25e7c760c2..486f4386991c25487c118799cf985f351657d442 100644
+--- a/crates/pe-diverge/src/returned.rs
++++ b/crates/pe-diverge/src/returned.rs
+@@ -135,12 +135,14 @@ fn sort_without(without: Option<Rule>, apart: Frame, strip: f64, noted: [&Noted;
+         spread(&mut first, &groups);
+         first
+     });
+-    let happened = noted.map(|n| n.happened.iter().map(|(c, ..)| *c).collect::<BTreeSet<CellKey>>());
+     let any = |x: usize, c: &CellKey| {
+-        runs[x].contains_key(c) || did[x].contains_key(c) || with(Rule::Waiting) && happened[x].contains(c)
++        runs[x].contains_key(c)
++            || did[x].contains_key(c)
++            || with(Rule::Waiting) && noted[x].happened.iter().any(|(at, ..)| at == c)
+     };
++    let happened: BTreeSet<CellKey> = noted.iter().flat_map(|n| n.happened.iter().map(|(c, ..)| *c)).collect();
+     let started = noted.iter().flat_map(|n| n.started.keys().copied());
+-    let mut cells: BTreeSet<CellKey> = happened.iter().flatten().copied().chain(started).collect();
++    let mut cells: BTreeSet<CellKey> = happened.into_iter().chain(started).collect();
+     cells.extend(runs.iter().flat_map(|r| r.keys()).chain(did.iter().flat_map(|d| d.keys())));
+ 
+     let mut out = BTreeMap::new();
+@@ -276,8 +278,7 @@ fn did(x: &Noted, y: &Noted, y_ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64, w
+     let mut theirs: BTreeMap<(ObjectId, Frame), Vec<&Change>> = BTreeMap::new();
+     y.changed.iter().for_each(|c| theirs.entry((c.id, c.from)).or_default().push(c));
+     let both = |c: &&Change| theirs.get(&(c.id, c.from)).is_some_and(|of| of.contains(c));
+-    let mut changed: Vec<&Change> = x.changed.iter().filter(|c| !both(c)).collect();
+-    changed.sort_by_key(|c| c.from);
++    let changed: Vec<&Change> = x.changed.iter().filter(|c| !both(c)).collect();
+     if with(Rule::Aimed) {
+         // It met the object where it lay then, not where it was brought later: that follows from it, for whoever steps it. Where
+         // `y` never moved the object, it's in the cell that the thing was sent to, or `x` moved it, and has that noted.
+@@ -296,7 +297,19 @@ fn did(x: &Noted, y: &Noted, y_ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64, w
+     }
+     if with(Rule::Strip) {
+         // Also where nothing moved: what lies in the strip may touch something at rest, and what still moves there goes on.
+-        touched(&changed, y_ran, strip, &mut |cell, f| _ = earlier(&mut first, cell, f));
++        let mut ran: BTreeMap<i32, BTreeMap<CellKey, Vec<Span>>> = BTreeMap::new();
++        for (c, spans) in y_ran {
++            ran.entry(c.level).or_default().insert(*c, spans.clone());
++        }
++        for c in &changed {
++            for (&level, cells) in &ran {
++                near(c, level, strip, cells, |cell, spans| {
++                    if let Some(f) = spans.iter().filter_map(|s| s.at_or_after(c.from)).min() {
++                        earlier(&mut first, cell, f);
++                    }
++                });
++            }
++        }
+     }
+     if with(Rule::Reads) && !y.reads.is_empty() {
+         let mut by_id: BTreeMap<ObjectId, Frame> = BTreeMap::new();
+@@ -318,9 +331,8 @@ fn did(x: &Noted, y: &Noted, y_ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64, w
+     }
+     if with(Rule::Searches) {
+         for (cell, lo, hi, span) in &y.searched {
+-            // A later one says no earlier frame.
+-            let met = changed.iter().find(|c| overlap((c.lo, c.hi), (*lo, *hi)));
+-            if let Some(f) = met.and_then(|c| span.at_or_after(c.from)) {
++            let met = changed.iter().filter(|c| overlap((c.lo, c.hi), (*lo, *hi)));
++            if let Some(f) = met.filter_map(|c| span.at_or_after(c.from)).min() {
+                 earlier(&mut first, *cell, f);
+             }
+         }
+@@ -334,14 +346,9 @@ fn did(x: &Noted, y: &Noted, y_ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64, w
+     }
+     if with(Rule::Common) {
+         let theirs: BTreeSet<&(Common, Frame)> = y.common.iter().collect();
+-        // The first time counts: a later one says no earlier frame.
+-        let mut common: BTreeMap<&Common, Frame> = BTreeMap::new();
+         for (what, f) in x.common.iter().filter(|c| !theirs.contains(c)) {
+-            common.entry(what).and_modify(|g| *g = (*f).min(*g)).or_insert(*f);
+-        }
+-        for (what, f) in common {
+             let mut at = |cell: &CellKey, span: &Span| {
+-                if let Some(f) = span.at_or_after(f) {
++                if let Some(f) = span.at_or_after(*f) {
+                     earlier(&mut first, *cell, f);
+                 }
+             };
+@@ -376,53 +383,34 @@ fn spread(first: &mut First, groups: &[&(Vec<CellKey>, Span)]) {
+     }
+ }
+ 
+-/// Gives `f` each cell of `ran` that one of `changed` can touch, or a thing in it: within the strip, and as far as a thing reaches out of its cell. Each with the first frame at which time
+-/// ran there from such a change on.
+-///
+-/// A later change says no earlier frame of a cell than one before it. So they come in the order of their frames, each cell counts once, and of the changes that reach the same cells only the
+-/// first is looked at. Each change with each cell that it reaches took seconds in a domain of which everybody has every place, and the game stood still for it (case 33).
+-fn touched(changed: &[&Change], ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64, f: &mut dyn FnMut(CellKey, Frame)) {
+-    debug_assert!(changed.is_sorted_by_key(|c| c.from));
+-    let mut levels: BTreeMap<i32, BTreeMap<[i128; 3], &[Span]>> = BTreeMap::new();
+-    for (c, spans) in ran {
+-        levels.entry(c.level).or_default().insert(c.c, spans);
+-    }
+-    for (level, mut cells) in levels {
+-        let Some(edge) = cell_size(level) else { continue };
+-        let out = Offset([strip + edge * REACHES_OUT; 3]);
+-        let cell = |p: Option<Pos>| p.and_then(|p| p.cell(level)).map(|k| k.c);
+-        let (mut least, mut most) = ([i128::MAX; 3], [i128::MIN; 3]);
+-        for c in cells.keys() {
+-            (least, most) = ([0, 1, 2].map(|a| least[a].min(c[a])), [0, 1, 2].map(|a| most[a].max(c[a])));
+-        }
+-        let mut seen: BTreeSet<([i128; 3], [i128; 3])> = BTreeSet::new();
+-        for c in changed {
+-            if cells.is_empty() {
+-                break;
+-            }
+-            // Beyond the end of the space there is nothing.
+-            let (lo, hi) = (cell(c.lo.checked_sub(out).ok()), cell(c.hi.checked_add(out).ok()));
+-            let lo = [0, 1, 2].map(|a| lo.map_or(least[a], |l| l[a].max(least[a])));
+-            let hi = [0, 1, 2].map(|a| hi.map_or(most[a], |h| h[a].min(most[a])));
+-            if (0..3).any(|a| lo[a] > hi[a]) || !seen.insert((lo, hi)) {
+-                continue;
+-            }
+-            let around = (0..3).try_fold(1i128, |n, a| n.checked_mul(hi[a].checked_sub(lo[a])?.checked_add(1)?));
+-            // It costs the cells around the change or those there are, whichever is less.
+-            let there: Vec<[i128; 3]> = if around.is_some_and(|n| n <= cells.len() as i128) {
+-                let [x, y, z] = [0, 1, 2].map(|a| lo[a]..=hi[a]);
+-                let all = x.flat_map(|x| y.clone().map(move |y| (x, y)));
+-                all.flat_map(|(x, y)| z.clone().map(move |z| [x, y, z])).filter(|k| cells.contains_key(k)).collect()
+-            } else {
+-                cells.keys().filter(|k| (0..3).all(|a| (lo[a]..=hi[a]).contains(&k[a]))).copied().collect()
+-            };
+-            for k in there {
+-                let spans = cells.remove(&k).unwrap_or_default();
+-                if let Some(at) = spans.iter().filter_map(|s| s.at_or_after(c.from)).min() {
+-                    f(CellKey { level, c: k }, at);
++/// Gives `f` each of `cells`, all of one level, that a thing in which `c` can touch: within the strip, and as far as a thing
++/// reaches out of its cell. It costs the cells around the change or those there are, whichever is less.
++fn near(c: &Change, level: i32, strip: f64, cells: &BTreeMap<CellKey, Vec<Span>>, mut f: impl FnMut(CellKey, &[Span])) {
++    let Some(edge) = cell_size(level) else { return };
++    let out = Offset([strip + edge * REACHES_OUT; 3]);
++    let cell = |p: Option<Pos>| p.and_then(|p| p.cell(level)).map(|k| k.c);
++    let (lo, hi) = (cell(c.lo.checked_sub(out).ok()), cell(c.hi.checked_add(out).ok()));
++    // Beyond the end of the space there is nothing.
++    let from = |a: usize| lo.map_or(i128::MIN, |l| l[a]);
++    let to = |a: usize| hi.map_or(i128::MAX, |h| h[a]);
++    let around = (0..3).try_fold(1i128, |n, a| n.checked_mul(to(a).checked_sub(from(a))?.checked_add(1)?));
++    if around.is_some_and(|n| n <= cells.len() as i128) {
++        for x in from(0)..=to(0) {
++            for y in from(1)..=to(1) {
++                for z in from(2)..=to(2) {
++                    let k = CellKey { level, c: [x, y, z] };
++                    if let Some(spans) = cells.get(&k) {
++                        f(k, spans);
++                    }
+                 }
+             }
+         }
++    } else {
++        for (k, spans) in cells {
++            if (0..3).all(|a| (from(a)..=to(a)).contains(&k.c[a])) {
++                f(*k, spans);
++            }
++        }
+     }
+ }
+ 
+diff --git a/crates/pe-diverge/src/returned/tests.rs b/crates/pe-diverge/src/returned/tests.rs
+index fd27584485589de5d6ee4db23927888c78ede0b9..671b3f54cde02b1f096aec0d58f86fa60690f4dc 100644
+--- a/crates/pe-diverge/src/returned/tests.rs
++++ b/crates/pe-diverge/src/returned/tests.rs
+@@ -328,115 +328,3 @@ fn a_change_is_looked_up_at_every_level() {
+     assert_eq!(of(-1e9, 1e9), [(small, again(20)), (large, again(20))].into());
+     assert_eq!(of(3e3, 4e3), [(small, mine), (large, mine)].into());
+ }
+-
+-/// Every change with every cell it can touch, or a thing in it: as [`touched`] says it, one by one.
+-fn touched_one_by_one(changed: &[&Change], ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64) -> First {
+-    let mut first = First::new();
+-    for c in changed {
+-        for (k, spans) in ran {
+-            let edge = cell_size(k.level).expect("a level");
+-            let out = Offset([strip + edge * REACHES_OUT; 3]);
+-            let cell = |p: Option<Pos>| p.and_then(|p| p.cell(k.level)).map(|k| k.c);
+-            let (lo, hi) = (cell(c.lo.checked_sub(out).ok()), cell(c.hi.checked_add(out).ok()));
+-            let is = |a: usize| lo.is_none_or(|l| l[a] <= k.c[a]) && hi.is_none_or(|h| k.c[a] <= h[a]);
+-            if (0..3).all(is)
+-                && let Some(f) = spans.iter().filter_map(|s| s.at_or_after(c.from)).min()
+-            {
+-                earlier(&mut first, *k, f);
+-            }
+-        }
+-    }
+-    first
+-}
+-
+-/// Numbers from a seed.
+-fn numbers(mut seed: u64) -> impl FnMut(u64) -> u64 {
+-    move |of| {
+-        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+-        (seed >> 33) % of
+-    }
+-}
+-
+-/// Every place around somebody who walks `far` metres, on each level from 0.1 m up: that is what counts of them in a domain of which everybody has every place.
+-fn around(levels: std::ops::RangeInclusive<i32>, far: i64) -> BTreeMap<CellKey, Vec<Span>> {
+-    let mut ran = BTreeMap::new();
+-    for at in (0..=far).map(pos) {
+-        for c in levels.clone().filter_map(|l| at.cell(l)) {
+-            for n in 0..125 {
+-                let by = [n / 25 - 2, n / 5 % 5 - 2, n % 5 - 2];
+-                let k = CellKey { level: c.level, c: [0, 1, 2].map(|a: usize| c.c[a] + by[a]) };
+-                ran.entry(k).or_insert_with(|| vec![span(10, None)]);
+-            }
+-        }
+-    }
+-    ran
+-}
+-
+-/// What the changes touch is the same as if each place were looked at with each of them.
+-#[test]
+-fn what_the_changes_touch_is_the_same_as_one_by_one() {
+-    let mut some = 0;
+-    for seed in 1..=300 {
+-        let mut n = numbers(seed);
+-        let at = |n: &mut dyn FnMut(u64) -> u64| {
+-            let far = [3, 30, 300, 100_000][n(4) as usize];
+-            let v = [0; 3].map(|_| (n(2 * far) as f64 - far as f64) / 3.0);
+-            Pos::ORIGIN.checked_add(Offset(v)).expect("in range")
+-        };
+-        let mut ran: BTreeMap<CellKey, Vec<Span>> = BTreeMap::new();
+-        for _ in 0..n(150) {
+-            let Some(c) = at(&mut n).cell(n(30) as i32 - 13) else { continue };
+-            let spans = ran.entry(c).or_default();
+-            for _ in 0..=n(2) {
+-                let from = n(60);
+-                let to = (n(3) > 0).then(|| from + 1 + n(20));
+-                add(spans, span(from, to));
+-            }
+-        }
+-        let changes: Vec<Change> = (0..n(40))
+-            .map(|i| {
+-                let lo = at(&mut n);
+-                let wide = [0.0, 0.5, 40.0][n(3) as usize];
+-                let hi = lo.checked_add(Offset([wide; 3])).expect("in range");
+-                Change { id: oid(i), from: Frame(n(80)), lo, hi }
+-            })
+-            .collect();
+-        let mut changes: Vec<&Change> = changes.iter().collect();
+-        changes.sort_by_key(|c| c.from);
+-        let mut first = First::new();
+-        touched(&changes, &ran, 0.3, &mut |c, f| assert!(earlier(&mut first, c, f), "each cell once"));
+-        assert_eq!(first, touched_one_by_one(&changes, &ran, 0.3), "seed {seed}");
+-        some += first.len();
+-    }
+-    assert!(some > 1_000, "it tests nothing: {some}");
+-}
+-
+-/// Two players walk side by side for a minute, and each moves something in every frame: sorting their places takes a moment, though there are ten thousand of them. The game stands still for it. Red with each
+-/// change looked at with each place it touches: seconds (case 33).
+-#[test]
+-#[cfg_attr(debug_assertions, ignore = "release only: it measures (run with --release)")]
+-fn ten_thousand_places_are_sorted_in_a_moment() {
+-    let ran = around(-13..=64, 60);
+-    let side = |id: u64| {
+-        let change = |f: u64| {
+-            let x = Offset([f as f64 / 60.0, 1.0, 1.0]);
+-            let lo = Pos::ORIGIN.checked_add(x).expect("in range");
+-            let hi = lo.checked_add(Offset([0.5; 3])).expect("in range");
+-            Change { id: oid(id), from: Frame(10 + f), lo, hi }
+-        };
+-        let present: Vec<(CellKey, Span)> = ran.iter().map(|(c, s)| (*c, s[0])).collect();
+-        Noted {
+-            now: ran.keys().map(|c| (*c, Hash([id as u8; 32]))).collect(),
+-            present,
+-            changed: (0..3_600).map(change).collect(),
+-            ..Noted::default()
+-        }
+-    };
+-    let (a, b) = (side(1), side(2));
+-    let begun = std::time::Instant::now();
+-    let sorted = sort(Frame(10), 0.3, [&a, &b]);
+-    let took = begun.elapsed();
+-    println!("{} places and twice 3,600 changes: {took:?}", sorted.len());
+-    assert!(sorted.len() >= 9_000 && sorted.values().all(|v| matches!(v, Verdict::Again { .. })), "it tests nothing");
+-    assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+-}
+diff --git a/crates/pe-replica/src/replica/again.rs b/crates/pe-replica/src/replica/again.rs
+index cc19ee08dd8701d139fe417db973839ab641c32d..6ce37e5108fa6df984b71ac748ddb9876fa4bb34 100644
+--- a/crates/pe-replica/src/replica/again.rs
++++ b/crates/pe-replica/src/replica/again.rs
+@@ -440,6 +440,12 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+     }
+ }
+ 
++/// Trace.
++fn dbg_no_state(line: u32) -> Failed {
++    println!("DBG no state: line {line}");
++    Failed::NoState
++}
++
+ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+     /// A small world for `cells`, each with the frame from which it has to be worked out ([`Again`]). `right` names the cells that
+     /// only one of `past` has right, by its place there; `entries` are the actions of both sides, by frame and in the agreed order.
+@@ -498,16 +504,35 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+         }
+         let of_copies: BTreeSet<CellKey> =
+             comes_at.values().flatten().flat_map(|a| &a.cells).map(|(c, _)| *c).collect();
+-        let past = histories.as_ref().ok_or(Failed::NoState)?;
++        let past = histories.as_ref().ok_or_else(|| dbg_no_state(line!()))?;
+         // A part of a history that was given from later on lacks the states before that, and says so once they are needed.
+         // With no cell to work out nothing of it is needed: what belongs to no place follows from the actions.
+         let none = cells.is_empty().then_some(Frame(u64::MAX));
+-        let first = past[1].states.keys().next().copied().or(none).ok_or(Failed::NoState)?;
++        let first = past[1].states.keys().next().copied().or(none).ok_or_else(|| dbg_no_state(line!()))?;
+         let both = |f: &Frame| *f < first || past[1].states.contains_key(f);
+         let kept: BTreeSet<Frame> = past[0].states.keys().copied().filter(both).collect();
+         // Notes that began later, or lack what a re-run changed, may name less than there was.
+         let noted = past.iter().map(|p| p.notes.whole_from()).max().unwrap_or_default();
+-        let before = |f: Frame| kept.range(noted..).take_while(|k| **k <= f).last().copied().ok_or(Failed::NoState);
++        let before = |f: Frame| {
++            kept.range(noted..).take_while(|k| **k <= f).last().copied().ok_or_else(|| dbg_no_state(line!()))
++        };
++        println!(
++            "DBG make: apart {}, own states {:?}..{:?}, theirs {:?}..{:?} ({}), noted {:?} and {:?}, both {:?}..{:?}, cells {} from {:?} to {:?}, begun {}",
++            apart.0,
++            past[0].states.keys().next().map(|f| f.0),
++            past[0].states.keys().last().map(|f| f.0),
++            past[1].states.keys().next().map(|f| f.0),
++            past[1].states.keys().last().map(|f| f.0),
++            past[1].states.len(),
++            past[0].notes.whole_from().0,
++            past[1].notes.whole_from().0,
++            kept.first().map(|f| f.0),
++            kept.last().map(|f| f.0),
++            cells.len(),
++            cells.values().min().map(|f| f.0),
++            cells.values().max().map(|f| f.0),
++            begun.len()
++        );
+         // Whoever only threw something into a place that they never had takes the other side for having it. That one never heard of it, and so says nothing
+         // even if it hasn't got it either: then what went there waits.
+         let somebody_had = |c: &CellKey| past.iter().any(|p| p.states.values().any(|(w, _)| w.here().has(c)));
+@@ -524,7 +549,9 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+             let had = |of: &[Past]| kept.range(k..).find(|k| of.iter().any(|p| p.has_cell(**k, &c))).copied();
+             match begun.get(&c) {
+                 None | Some(Begun::Empty) => Ok(k),
+-                Some(Begun::Of(side)) => had(&past[*side..=*side]).or_else(|| had(past)).ok_or(Failed::NoState),
++                Some(Begun::Of(side)) => {
++                    had(&past[*side..=*side]).or_else(|| had(past)).ok_or_else(|| dbg_no_state(line!()))
++                }
+                 Some(Begun::Any) => Ok(had(past).unwrap_or(k)),
+             }
+         };
+@@ -544,12 +571,12 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+         // (@chunks-reviewer). A history that begins only later than that would leave something out here.
+         // So the other side needn't have a state there either.
+         let of_none = past[0].states.keys().copied().filter(|k| past[0].notes.whole_from() <= *k && *k <= apart);
+-        let of_none = of_none.last().ok_or(Failed::NoState)?;
+-        let start = first.into_iter().chain([of_none]).min().ok_or(Failed::NoState)?;
++        let of_none = of_none.last().ok_or_else(|| dbg_no_state(line!()))?;
++        let start = first.into_iter().chain([of_none]).min().ok_or_else(|| dbg_no_state(line!()))?;
+         let (world, key) = &past[0].states[&start];
+         let mut saved = world.part([]).map_err(|_| Failed::Refused)?;
+         saved.set_here(Here::only_from(pe_core::coords::MAX_LEVEL + 1));
+-        let image = groups_of(key).ok_or(Failed::NoState)?.only(&[]).map_err(|_| Failed::Refused)?.0;
++        let image = groups_of(key).ok_or_else(|| dbg_no_state(line!()))?.only(&[]).map_err(|_| Failed::Refused)?.0;
+         let copy = CopyFrom {
+             arrivals: Default::default(),
+             telling: Default::default(),
+@@ -590,7 +617,7 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+                 comes.push(Arrival { cells: vec![(c, known)], ..nothing.ok_or(Failed::Refused)? });
+                 continue;
+             }
+-            let side = side.ok_or(Failed::NoState)?;
++            let side = side.ok_or_else(|| dbg_no_state(line!()))?;
+             let (w, key) = &past[side].states[&k];
+             let named = now.entry((side, k)).or_insert_with(|| w.cells_now()).named_in(&c);
+             let known = Known { state: CellState::Whole { since: k }, within: false };
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index ee9cc75ba73a96350036037b77c918ae29664f08..5ce8b6a18b2a1adda019d1e6089e4afd6df26b4e 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -169,6 +169,14 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+         let Joined { base, at, acted, before, was, own } = j;
+         let folds = self.telling.me.map(|me| folds(&me, &base.world.presences(), reached)).unwrap_or_default();
+         let cut = CutRef { line: LineId::origin(), height: u64::MAX, frame: at };
++        println!(
++            "DBG folds as of {} at {:?}: {} groups, {} of them went, {:?}",
++            at.0,
++            self.telling.me.map(|m| format!("{:02x}", m.0[0])),
++            reached.len(),
++            reached.iter().filter(|g| !g.reached.is_empty()).count(),
++            folds.iter().map(|(m, h)| format!("{:02x}: {:02x}{:02x}", m.0[0], h.0[0], h.0[1])).collect::<Vec<_>>()
++        );
+         let root = self.run_history(at, base.root, (cut, heads), HistoryBase::Portion(base), source)?;
+         // What is stated of the actions goes by what the running world was stepped with, and that is still the old one.
+         self.telling.joins = Some((root, at, acted, folds));
+@@ -330,7 +338,7 @@ fn folds(me: &MemberKey, all: &Presences, reached: &[Reached]) -> BTreeMap<Membe
+     let others = all.ranges().map(|(m, _)| *m).filter(|m| m != me);
+     let of = |m: MemberKey| {
+         let both = |g: &&Reached| g.disputed.iter().chain(&g.reached).any(|c| all.has(me, c) && all.has(&m, c));
+-        // Where nothing went anywhere else nobody learns of more to work out. As a rule nobody is told of it either, but for what somebody took over whose notes came too late.
++        // Where nothing went anywhere else nobody can learn of more to work out, and nobody is told of it.
+         let went = reached.iter().filter(|g| !g.reached.is_empty());
+         let cells: BTreeSet<CellKey> = went.filter(both).flat_map(|g| &g.disputed).copied().collect();
+         let mut h = pe_core::commit::Hasher::new("pe.joined.reached.v1");

@@ -2,8 +2,12 @@
 //! machine.
 //!
 //! The bytes hold what the id-free encoding holds ([`crate::id_free`]: through the same masks, so that a field Box3D adds
-//! is classed once), and nothing it masks but the shapes' names and the order of what it reads as a set. So a hash of what
-//! was read, against one that is trusted, vouches for every value an insert goes by.
+//! is classed once), and nothing it masks but the shapes' names. So a hash of what was read, against one that is trusted,
+//! vouches for every value an insert goes by.
+//!
+//! **What the encoding reads as a set is written in an order of its own,** never in that of Box3D's slots, which goes by all
+//! that ever happened in a world. So two worlds that have the same group write the same bytes, and those can be compared.
+//! The reader takes any order.
 //!
 //! **The reader takes bytes from anyone.** It gives `None` rather than panic, reserves nothing the bytes left can't fill,
 //! and checks what hashing the result leans on: that every reference names a body the image has, that no body is in two
@@ -261,16 +265,45 @@ fn take_ref(r: &mut SnapReader<'_>, members: usize, statics: usize) -> Option<Gr
     }
 }
 
-/// A group, its shared geometry put into `registry`.
-pub fn write_group(buf: &mut RecBuffer, image: &GroupImage, registry: &mut GeometryRegistry) -> Option<()> {
+/// The order in which [`write_group`] writes what the owner has names for: Box3D's own goes by its slots.
+pub struct GroupOrder<'a> {
+    /// The place of each static body among those the owner writes.
+    pub statics: &'a [usize],
+    /// The joints of the image, as the owner writes theirs.
+    pub joints: &'a [usize],
+}
+
+impl GroupOrder<'_> {
+    fn of(&self, r: GroupRef) -> GroupRef {
+        match r {
+            GroupRef::Static(s) => GroupRef::Static(self.statics[s]),
+            GroupRef::Member(_) => r,
+        }
+    }
+}
+
+/// A group, its shared geometry put into `registry`. The same bytes for the same group, whatever world it was saved from.
+pub fn write_group(
+    buf: &mut RecBuffer,
+    image: &GroupImage,
+    order: &GroupOrder<'_>,
+    registry: &mut GeometryRegistry,
+) -> Option<()> {
     put_len(buf, image.bodies.len());
     for b in &image.bodies {
         write_body(buf, b, registry)?;
     }
     put_len(buf, image.contacts.len());
-    for c in &image.contacts {
+    // By the shapes that touch, of which no two contacts have the same.
+    let side = |(body, place): (GroupRef, usize)| match order.of(body) {
+        GroupRef::Member(m) => (0u8, m, place),
+        GroupRef::Static(s) => (1, s, place),
+    };
+    let mut contacts: Vec<&GroupContact> = image.contacts.iter().collect();
+    contacts.sort_by_key(|c| (side(c.a), side(c.b), c.contact.child_index));
+    for c in contacts {
         for (body, place) in [c.a, c.b] {
-            put_ref(buf, body);
+            put_ref(buf, order.of(body));
             put_len(buf, place);
         }
         sc::ser_contact_scalars(buf, &masked_contact(&c.contact));
@@ -280,25 +313,35 @@ pub fn write_group(buf: &mut RecBuffer, image: &GroupImage, registry: &mut Geome
         }
         if let ContactGeometry::Mesh(m) = &c.contact.geometry {
             put_len(buf, m.triangle_cache.len());
-            for t in &m.triangle_cache {
+            let mut triangles: Vec<&TriangleCache> = m.triangle_cache.iter().collect();
+            triangles.sort_by_key(|t| t.triangle_index);
+            for t in triangles {
                 buf.append_i32(t.triangle_index);
                 sc::ser_contact_cache(buf, &t.cache);
             }
         }
     }
     put_len(buf, image.joints.len());
-    for j in &image.joints {
-        put_ref(buf, j.a);
-        put_ref(buf, j.b);
+    for j in order.joints.iter().map(|&j| &image.joints[j]) {
+        put_ref(buf, order.of(j.a));
+        put_ref(buf, order.of(j.b));
         sj::ser_joint(buf, &masked_joint(&j.joint));
         sj::ser_joint_sim(buf, &masked_joint_sim(&j.sim));
     }
     put_len(buf, image.islands.len());
-    for i in &image.islands {
+    // No body is in two of them.
+    let members = |i: &GroupIsland| {
+        let mut all = i.bodies.clone();
+        all.sort_unstable();
+        all
+    };
+    let mut islands: Vec<(Vec<usize>, &GroupIsland)> = image.islands.iter().map(|i| (members(i), i)).collect();
+    islands.sort_by(|a, b| a.0.cmp(&b.0));
+    for (bodies, i) in islands {
         buf.append_i32(i.constraint_remove_count);
         buf.append_bool(i.asleep);
-        put_len(buf, i.bodies.len());
-        for &b in &i.bodies {
+        put_len(buf, bodies.len());
+        for b in bodies {
             put_len(buf, b);
         }
     }
@@ -362,7 +405,7 @@ pub fn read_group(r: &mut SnapReader<'_>, geometry: &Geometries, statics: usize,
         if members.is_empty() {
             return None;
         }
-        islands.push(GroupIsland { bodies: members, constraint_remove_count, asleep });
+        islands.push(GroupIsland { bodies: members, constraint_remove_count, asleep, stands: false });
     }
     // Which bodies are in an island is told by the islands alone: the reader's bodies name none.
     for (b, _) in bodies.iter_mut().zip(&in_one).filter(|(_, i)| **i) {
