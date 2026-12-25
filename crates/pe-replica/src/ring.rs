@@ -59,6 +59,10 @@ impl Policy {
 pub struct Ring<K> {
     keys: BTreeMap<Frame, K>,
     pinned: BTreeSet<Frame>,
+    /// Frames somebody asked for ([`Ring::ask`]): their keyframes stay down to the tail, whatever the policy says.
+    asked: BTreeSet<Frame>,
+    /// The same of the newest few that are stated ([`Ring::ask_newest`]).
+    stated: BTreeSet<Frame>,
     /// Cut frames whose root a re-step left for a vote to take from the keyframe there ([`Ring::owe`]), with that
     /// keyframe's bytes.
     owed: BTreeMap<Frame, usize>,
@@ -69,7 +73,14 @@ pub struct Ring<K> {
 
 impl<K> Default for Ring<K> {
     fn default() -> Self {
-        Ring { keys: BTreeMap::new(), pinned: BTreeSet::new(), owed: BTreeMap::new(), deps: BTreeMap::new() }
+        Ring {
+            keys: BTreeMap::new(),
+            pinned: BTreeSet::new(),
+            asked: BTreeSet::new(),
+            stated: BTreeSet::new(),
+            owed: BTreeMap::new(),
+            deps: BTreeMap::new(),
+        }
     }
 }
 
@@ -122,6 +133,11 @@ impl<K> Ring<K> {
     /// The keyframes before `frame`.
     pub fn before_mut(&mut self, frame: Frame) -> impl Iterator<Item = &mut K> + '_ {
         self.keys.range_mut(..frame).map(|(_, k)| k)
+    }
+
+    /// The keyframes from `frame` on.
+    pub fn from_mut(&mut self, frame: Frame) -> impl Iterator<Item = &mut K> + '_ {
+        self.keys.range_mut(frame..).map(|(_, k)| k)
     }
 
     /// The newest keyframe at or before `frame`: where a re-simulation of `frame` starts.
@@ -208,6 +224,24 @@ impl<K> Ring<K> {
         self.pinned = frames.into_iter().collect();
     }
 
+    /// Keep a keyframe at `frame`, on whatever line, until the tail is past it. One that a re-step replaces goes with the
+    /// others and is taken again.
+    pub fn ask(&mut self, frame: Frame) {
+        self.asked.insert(frame);
+    }
+
+    /// The same for a frame that is stated, but only for the newest `most` of these.
+    pub fn ask_newest(&mut self, frame: Frame, most: usize) {
+        self.stated.insert(frame);
+        while self.stated.len() > most {
+            self.stated.pop_first();
+        }
+    }
+
+    pub fn is_asked(&self, frame: Frame) -> bool {
+        self.asked.contains(&frame) || self.stated.contains(&frame)
+    }
+
     /// Apply the policy at `present` ([`Policy::keeps`]) from `tail` up, and drop everything below `tail.min(floor)`
     /// that is not pinned. The newest keyframe at or below the floor is kept too, so a re-simulation can always start
     /// at or below any frame above it, and so is the one at `tail`. With `tail` at the floor this is the trim the
@@ -216,13 +250,15 @@ impl<K> Ring<K> {
         let base = self.at_or_before(floor).map(|(f, _)| f);
         let low = tail.min(floor);
         self.owed.retain(|f, _| *f >= floor);
-        let (pinned, owed) = (&self.pinned, &self.owed);
+        self.asked = self.asked.split_off(&low);
+        self.stated = self.stated.split_off(&low);
+        let (pinned, asked, stated, owed) = (&self.pinned, &self.asked, &self.stated, &self.owed);
         let keep = |f: Frame| {
             pinned.contains(&f)
                 || owed.contains_key(&f)
                 || Some(f) == base
                 || f == tail
-                || (f >= low && policy.keeps(f, present))
+                || (f >= low && (asked.contains(&f) || stated.contains(&f) || policy.keeps(f, present)))
         };
         let mut kept: BTreeSet<Frame> = self.keys.keys().copied().filter(|&f| keep(f)).collect();
         // A kept keyframe keeps the one it depends on (`depend`): one level, since that one depends on none.
@@ -354,6 +390,31 @@ mod tests {
     }
 
     /// A rollback never goes below a pinned frame (the floor and `Cv`), and keeps them.
+    #[test]
+    fn an_asked_frame_stays_until_the_tail_is_past_it() {
+        let p = Policy::log4(60);
+        let mut r = filled(p, 1000);
+        r.ask(Frame(884));
+        assert!(!p.keeps(Frame(884), Frame(1000)));
+        r.trim(p, Frame(1000), Frame(900), Frame(800));
+        assert!(r.get(Frame(884)).is_some() && r.get(Frame(888)).is_none());
+        r.trim(p, Frame(1000), Frame(900), Frame(885));
+        assert!(r.get(Frame(884)).is_none() && !r.is_asked(Frame(884)));
+    }
+
+    /// Of the frames that are stated the newest few stay as well, however old they are; not one that the tail is past.
+    #[test]
+    fn the_newest_stated_frames_stay_too() {
+        let p = Policy::log4(60);
+        let mut r = filled(p, 1000);
+        [120, 360, 600, 840].into_iter().for_each(|f| r.ask_newest(Frame(f), 3));
+        assert!([360, 600, 840].iter().all(|f| r.is_asked(Frame(*f)) && !p.keeps(Frame(*f), Frame(1000))));
+        r.trim(p, Frame(1000), Frame(900), Frame(100));
+        assert_eq!([120, 360, 600, 840].map(|f| r.get(Frame(f)).is_some()), [false, true, true, true]);
+        r.trim(p, Frame(1000), Frame(900), Frame(500));
+        assert_eq!([360, 600, 840].map(|f| r.get(Frame(f)).is_some()), [false, true, true]);
+    }
+
     #[test]
     fn a_rollback_keeps_pinned_frames() {
         let p = Policy::log4(60);
