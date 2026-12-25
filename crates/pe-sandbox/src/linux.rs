@@ -5,6 +5,7 @@
 //!   is refused, those no one has thought of yet included. No `open` of any kind, so it needs a statically linked program:
 //!   [`start`] refuses another. `io_uring`, which does files and network where no filter sees, isn't on the list.
 //! - `execve` is allowed: it is how the program starts, and whatever is started inherits all of this.
+//! - **With limits alone** ([`crate::start_limited`]) the program has a filter of its own, which only refuses new processes.
 //! - **Limits:** address space, no files written, no core file, few files open, some of the processors, a lower priority.
 //! - **Landlock** (kernel 5.13 and later) refuses every file but the program itself. A second layer: the filter refuses them
 //!   already, so a kernel without it does.
@@ -214,6 +215,26 @@ fn filter() -> Vec<sock_filter> {
     f
 }
 
+/// The filter for limits alone: whatever the program likes but another program, which would outlive the game.
+fn no_processes() -> Vec<sock_filter> {
+    let nr = |n: c_long| n as u32;
+    let mut f = vec![op(LOAD, 0, 0, MACHINE), op(IF_IS, 1, 0, ARCH), op(ANSWER, 0, 0, END), op(LOAD, 0, 0, NR)];
+    f.extend([op(IF_FROM, 0, 1, 0x4000_0000), op(ANSWER, 0, 0, END)]);
+    f.extend([op(IF_IS, 0, 1, nr(libc::SYS_clone3)), op(ANSWER, 0, 0, refuse(libc::ENOSYS))]);
+    #[cfg(target_arch = "x86_64")]
+    for n in [libc::SYS_fork, libc::SYS_vfork] {
+        f.extend([op(IF_IS, 0, 1, nr(n)), op(ANSWER, 0, 0, refuse(libc::EPERM))]);
+    }
+    f.extend([
+        op(IF_IS, 0, 3, nr(libc::SYS_clone)),
+        op(LOAD, 0, 0, low(0)),
+        op(IF_HAS, 1, 0, libc::CLONE_THREAD as u32),
+        op(ANSWER, 0, 0, refuse(libc::EPERM)),
+        op(ANSWER, 0, 0, ALLOW),
+    ]);
+    f
+}
+
 // ---- Landlock ---------------------------------------------------------------------------------------------------------
 
 /// `struct landlock_ruleset_attr`, as far as its version 6.
@@ -342,16 +363,26 @@ fn why(e: io::Error) -> Error {
 
 pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, layers: Layers) -> Result<Child, Error> {
     let file = File::open(program).map_err(Error::Program)?;
-    if !is_static(&file).map_err(Error::Program)? {
+    // With limits alone it may load libraries, write its driver's cache and have files.
+    let alone = layers.limits && !layers.walls && !layers.landlock;
+    if !alone && !is_static(&file).map_err(Error::Program)? {
         return Err(Error::NoSandbox("the program is not statically linked, so it can't start in one".into()));
     }
-    let filter = if layers.walls { filter() } else { Vec::new() };
+    let filter = match layers.walls {
+        true => filter(),
+        false if alone => no_processes(),
+        false => Vec::new(),
+    };
     let landlock = if layers.landlock { landlock(&file)? } else { None };
     let (memory, limited) = (limits.memory, layers.limits);
     let processors =
         some_processors(limits.processors).map_err(|e| Error::NoSandbox(format!("the processors it may use: {e}")))?;
     let mut command = Command::new(program);
-    command.args(args).env_clear().stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if !alone {
+        // With limits alone it keeps the game's: what is in it may say which card and driver are used.
+        command.env_clear();
+    }
+    command.args(args).stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
     // SAFETY: gives this process's own number.
     let game = unsafe { libc::getpid() };
     // SAFETY: after `fork` only system calls, on values made before it: no allocation, no lock. An error is a number.
@@ -367,11 +398,13 @@ pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, la
             ok(libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC))?;
             if limited {
                 let most = |n: u64| libc::rlimit { rlim_cur: n, rlim_max: n };
-                ok(libc::setrlimit(libc::RLIMIT_AS, &most(memory)).into())?;
+                ok(libc::setrlimit(if alone { libc::RLIMIT_DATA } else { libc::RLIMIT_AS }, &most(memory)).into())?;
                 ok(libc::setrlimit(libc::RLIMIT_CORE, &most(0)).into())?;
-                ok(libc::setrlimit(libc::RLIMIT_FSIZE, &most(0)).into())?;
-                ok(libc::setrlimit(libc::RLIMIT_NOFILE, &most(16)).into())?;
-                // The filter refuses to change it back.
+                if !alone {
+                    ok(libc::setrlimit(libc::RLIMIT_FSIZE, &most(0)).into())?;
+                    ok(libc::setrlimit(libc::RLIMIT_NOFILE, &most(16)).into())?;
+                }
+                // The filter refuses to change it back; the one for limits alone doesn't.
                 ok(libc::sched_setaffinity(0, size_of_val(&processors), &processors).into())?;
                 ok(libc::setpriority(libc::PRIO_PROCESS, 0, 10).into())?;
             }
@@ -447,6 +480,24 @@ mod tests {
         }
         assert_eq!(answer(&f, ARCH ^ 1, libc::SYS_read, [0; 6]), END, "another machine's numbers");
         assert_eq!(ask(libc::SYS_read | 0x4000_0000, [0; 6]), END, "x32's");
+    }
+
+    #[test]
+    fn with_limits_alone_only_new_processes_are_refused() {
+        let f = no_processes();
+        let ask = |nr, args| answer(&f, ARCH, nr, args);
+        for n in [libc::SYS_openat, libc::SYS_ioctl, libc::SYS_mmap, libc::SYS_socket, libc::SYS_execve] {
+            assert_eq!(ask(n, [u64::MAX; 6]), ALLOW, "{n}");
+        }
+        let thread = libc::CLONE_THREAD as u64 | libc::CLONE_VM as u64;
+        assert_eq!(ask(libc::SYS_clone, [thread, 0, 0, 0, 0, 0]), ALLOW);
+        assert_eq!(ask(libc::SYS_clone, [17, 0, 0, 0, 0, 0]), refuse(libc::EPERM));
+        assert_eq!(ask(libc::SYS_clone3, [0; 6]), refuse(libc::ENOSYS));
+        #[cfg(target_arch = "x86_64")]
+        for n in [libc::SYS_fork, libc::SYS_vfork] {
+            assert_eq!(ask(n, [0; 6]), refuse(libc::EPERM));
+        }
+        assert_eq!(answer(&f, ARCH ^ 1, libc::SYS_read, [0; 6]), END, "another machine's numbers");
     }
 
     #[test]
