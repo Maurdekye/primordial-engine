@@ -1,0 +1,61 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "71c2ffdf0fb4f16b20cedd419c0a54d55586746c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "how_far_things_are_there_changes",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9045985f47c678d59aa5dfd0c4848892996a4351",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "cells"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "11e90ec2e356393cef55f3c3faf1d96d30e7e83f",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "whoever_keeps_no_state_of_that_frame"
+   ],
+   "fails": [
+    "cells::tests::whoever_keeps_no_state_of_that_frame_may_have_it"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

@@ -1,0 +1,12 @@
+diff --git a/crates/pe-diverge/src/cells.rs b/crates/pe-diverge/src/cells.rs
+index 2e7efb2eb3fbee82cf45a606257142e7d7ddca2f..2d51e55f807b5a187a02b6ecd6016a7342cf53bd 100644
+--- a/crates/pe-diverge/src/cells.rs
++++ b/crates/pe-diverge/src/cells.rs
+@@ -698,7 +698,6 @@ impl Cells {
+                 Says::NotWhole | Says::Older(_) | Says::Guess(_) => self.cant((c.cell, at), from, (AGAIN, false), now),
+                 // Only of that frame. A machine that works something out again asks as of an old one, and they may well have it as it is now.
+                 Says::NotKept => {
+-                    self.silent.insert((c.cell, from), now);
+                     self.cant((c.cell, at), from, (AGAIN, false), now);
+                 }
+                 // Not asked for as it is any more: the driver names its parts next. A cell alone has none, and always comes: whoever says that of one is wrong.
