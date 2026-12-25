@@ -211,7 +211,10 @@ impl Part {
                 return None;
             }
             let marked = body.shapes.iter().any(|s| s.moved);
-            statics.push((id, SavedStatic { marked, digest: OnceLock::new(), row: OnceLock::new(), body }));
+            statics.push((
+                id,
+                SavedStatic { marked, digest: OnceLock::new(), row: OnceLock::new(), built: OnceLock::new(), body },
+            ));
         }
         let mut groups = Vec::new();
         for _ in 0..r.count(16) {
@@ -342,6 +345,9 @@ impl GroupedImage {
             .collect();
         let mut groups = self.groups.clone();
         groups.replace(&replaced, new);
+        // The part has no lists: what stays keeps its own ([`GroupedImage::with_waits`] adds what came beside it).
+        let went = named.iter().filter(|id| groups.least_of(**id).is_none() && !statics.contains_key(id));
+        let waits = super::both_waits(self.waits.as_ref(), went, None);
         Ok(GroupedImage {
             step: part.state.step,
             // Equal generations mean equal statics, in this process: other statics need one of their own.
@@ -354,6 +360,7 @@ impl GroupedImage {
             statics,
             groups,
             couplings: None,
+            waits,
             world: Some(part.world),
             last_tree: self.last_tree.clone(),
         })

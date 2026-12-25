@@ -1,0 +1,133 @@
+diff --git a/crates/pe-replica/src/replica/again.rs b/crates/pe-replica/src/replica/again.rs
+index c57f2c6cf7576e0ea7de5dac973aaf208c3170dc..3f917d9c35e30a8553dca319dc0167c7750bc032 100644
+--- a/crates/pe-replica/src/replica/again.rs
++++ b/crates/pe-replica/src/replica/again.rs
+@@ -458,29 +458,10 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+     #[allow(clippy::result_large_err)]
+     pub(super) fn begin(&self, about: About, past: [Past; 2]) -> Result<Again<W>, (Failed, [Past; 2])> {
+         let mut past = Some(past);
+-        // Whoever can't ask for more has no state to begin with.
+-        let why = |why| if why == Failed::Lacks { Failed::NoState } else { why };
+-        let made = self.make(about, &mut past, &mut BTreeMap::new());
+-        made.map_err(|e| (why(e), past.take().expect("it isn't made")))
++        self.make(about, &mut past).map_err(|why| (why, past.take().expect("it isn't made")))
+     }
+ 
+-    /// [`Self::begin`]. With [`Failed::Lacks`]: the places that neither history has as they were at the frame at which they would begin, each with that. In a
+-    /// world that has every place one of them may be there as a copy only, and somebody else of the own side was in it last.
+-    pub(super) fn begin_or_lack(
+-        &self,
+-        about: About,
+-        past: [Past; 2],
+-    ) -> Result<Again<W>, (Failed, BTreeMap<CellKey, Frame>)> {
+-        let mut lacks = BTreeMap::new();
+-        self.make(about, &mut Some(past), &mut lacks).map_err(|why| (why, lacks))
+-    }
+-
+-    fn make(
+-        &self,
+-        about: About,
+-        histories: &mut Option<[Past; 2]>,
+-        lacks: &mut BTreeMap<CellKey, Frame>,
+-    ) -> Result<Again<W>, Failed> {
++    fn make(&self, about: About, histories: &mut Option<[Past; 2]>) -> Result<Again<W>, Failed> {
+         let About { apart, cells, right, entries, others, copies, begun, without, own_only } = about;
+         // Of several small worlds each has its own places.
+         let mut comes_at: BTreeMap<Frame, Vec<Arc<Arrival>>> = BTreeMap::new();
+@@ -526,14 +507,6 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+         };
+         let cells: BTreeMap<CellKey, Frame> =
+             cells.iter().map(|(&c, &f)| Ok((c, begins(c, f)?))).collect::<Result<_, Failed>>()?;
+-        let own = if own_only { &past[..1] } else { &past[..] };
+-        let nobody_has = |c: &CellKey, k: Frame| {
+-            !of_copies.contains(c) && !begun.contains_key(c) && !own.iter().any(|p| p.has_cell(k, c))
+-        };
+-        lacks.extend(cells.iter().filter(|(c, k)| nobody_has(c, **k)).map(|(c, k)| (*c, *k)));
+-        if !lacks.is_empty() {
+-            return Err(Failed::Lacks);
+-        }
+         let first = cells.values().map(|f| before(*f)).collect::<Result<Vec<_>, _>>()?;
+         // What belongs to no place follows from this side's own state and the actions. The other one gives its history only from the first action on that
+         // the two don't share, and that may be long after `apart`. All actions before that are shared, so this side's own notes name all that its would
+diff --git a/crates/pe-replica/src/replica/returning.rs b/crates/pe-replica/src/replica/returning.rs
+index a88d2cec2ce881297bcd14fce15699115cf10574..832fb1a7792185aa6f8581b58c245614a3521b4c 100644
+--- a/crates/pe-replica/src/replica/returning.rs
++++ b/crates/pe-replica/src/replica/returning.rs
+@@ -47,8 +47,6 @@ struct Small<W: WorldModel> {
+     /// Both sides' history is one: what it is without some edits is worked out ([`ToWorkOut::without`]).
+     one_history: bool,
+     apart: Frame,
+-    /// Its own side was asked for the places that nobody had as it was to begin.
+-    asked: bool,
+     again: Option<Again<W>>,
+ }
+ 
+@@ -69,16 +67,12 @@ impl<W: WorldModel<Saved = World> + Clone> Small<W> {
+         let own = Past { newest: what.newest.clone(), ..own };
+         let (theirs, noted, made) = Default::default();
+         let (one_history, apart) = (!what.without.is_empty(), what.apart);
+-        let (what, asked, again) = (Some(what), false, None);
+-        Small { seed, own, theirs, what, until, me, shared, noted, made, one_history, apart, asked, again }
++        Small { seed, own, theirs, what: Some(what), until, me, shared, noted, made, one_history, apart, again: None }
+     }
+ 
+-    /// Makes it, if it isn't there yet. If not all that it begins with is here: the places that are to be asked for on this machine's own side. In a world with every place, what this player
+-    /// has of one may be a copy, and somebody else of their side was in it last (536 part 7). Whoever isn't there any more can't say. Then what went to such a place waits in it, as in one that
+-    /// nobody has.
+-    fn begin(&mut self) -> Result<BTreeMap<CellKey, Frame>, Failed> {
+-        if let Some(w) = self.what.clone() {
+-            let mut theirs = self.theirs.clone();
++    fn begin(&mut self) -> Result<&mut Again<W>, Failed> {
++        if let Some(w) = self.what.take() {
++            let mut theirs = std::mem::take(&mut self.theirs);
+             if !w.without.is_empty() {
+                 // Both sides' history is this machine's own.
+                 theirs = self.own.clone();
+@@ -98,29 +92,13 @@ impl<W: WorldModel<Saved = World> + Clone> Small<W> {
+                 Begins::Empty => Begun::Empty,
+                 Begins::Any => Begun::Any,
+             };
+-            // Of a place that is only put right, or goes on without an edit, there is no other side, and what a side has alone nobody else can give.
+-            let asks = about.copies.is_empty() && w.without.is_empty() && !w.own_only;
+-            let about = about.without(w.without);
++            let about = about.with_begun(w.begun.iter().map(|(c, b)| (*c, of(b))).collect()).without(w.without);
+             let about = if w.own_only { about.own_only() } else { about };
+-            let mut begun: BTreeMap<CellKey, Begun> = w.begun.iter().map(|(c, b)| (*c, of(b))).collect();
+-            let made = loop {
+-                let past = [self.own.clone(), theirs.clone()];
+-                match self.seed.begin_or_lack(about.clone().with_begun(begun.clone()), past) {
+-                    Ok(again) => break again,
+-                    Err((Why::Lacks, places)) if asks && !self.asked => {
+-                        self.asked = true;
+-                        return Ok(places);
+-                    }
+-                    Err((Why::Lacks, places)) if asks => begun.extend(places.into_keys().map(|c| (c, Begun::Any))),
+-                    Err((Why::Lacks, _)) => return Err(Failed::NoState),
+-                    Err((e, _)) => return Err(why(e)),
+-                }
+-            };
+-            (self.what, self.theirs) = (None, Past::default());
++            let made = self.seed.begin(about, [self.own.clone(), theirs]).map_err(|(why, _)| why);
+             (self.noted, self.made) = (w.theirs, w.made.clone());
+-            self.again.insert(made).counts_for(w.me, w.made);
++            self.again.insert(made.map_err(why)?).counts_for(w.me, w.made);
+         }
+-        Ok(BTreeMap::new())
++        self.again.as_mut().ok_or(Failed::Refused)
+     }
+ }
+ 
+@@ -145,12 +123,7 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> WorksOut for Small<W> {
+ 
+     fn run(&mut self, frames: u64) -> Result<Ran, Failed> {
+         let (until, one_history) = (self.until, self.one_history);
+-        let lacks = self.begin()?;
+-        if !lacks.is_empty() {
+-            let own = lacks.into_iter().map(|(c, f)| ((c, false), f)).collect();
+-            return Ok(Ran::Lacks { places: [own, BTreeMap::new()], things: BTreeSet::new() });
+-        }
+-        let again = self.again.as_mut().ok_or(Failed::Refused)?;
++        let again = self.begin()?;
+         match again.run(until, frames) {
+             Ok(true) => Ok(Ran::There),
+             Ok(false) => Ok(Ran::To(again.frame())),
