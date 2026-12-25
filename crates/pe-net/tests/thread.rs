@@ -129,13 +129,18 @@ fn what_was_just_given_counts_as_owed_before_the_next_statistics() {
         a.send(kb, Lane::Action, Bytes::from(vec![n; 40_000]));
         assert_eq!(a.link(kb).answers_owed, u64::from(n) * 40_000);
     }
+    // Of the messages that go before the actions every byte counts at once, small ones too: by it what is told is held back.
+    let owed = a.link(kb).protocol_owed;
+    a.send(kb, Lane::Protocol, Bytes::from(vec![7; 40_000]));
+    a.send(kb, Lane::Protocol, Bytes::from_static(b"small"));
+    assert_eq!(a.link(kb).protocol_owed, owed + 40_005);
     let mut got = 0;
     assert!(until(|| {
         a.events();
         got += std::iter::from_fn(|| b.poll()).count();
         // Each once, whether the thread has it yet or not, with a few bytes of framing on a stream.
         assert!(a.link(kb).answers_owed < 6 * 40_020, "{}", a.link(kb).answers_owed);
-        got == 7 && a.link(kb).answers_owed == 0
+        got == 9 && a.link(kb).answers_owed == 0 && a.link(kb).protocol_owed == 0
     }));
     a.stop().unwrap();
     b.stop().unwrap();

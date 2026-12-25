@@ -1,0 +1,263 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6a1d2e96dad3da80bdfc5a47baa159e972dd0cfb",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "replica::far"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6a1d2e96dad3da80bdfc5a47baa159e972dd0cfb",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "restore"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6a1d2e96dad3da80bdfc5a47baa159e972dd0cfb",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "telling"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6a1d2e96dad3da80bdfc5a47baa159e972dd0cfb",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "walking"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6a1d2e96dad3da80bdfc5a47baa159e972dd0cfb",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "07c59ae795a28226a1c9973ca51e58de61dfd719",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::far::tests::what_was_deleted_since_is_no_news_if_it_was_the_same"
+   ],
+   "fails": [
+    "what_was_deleted_since_is_no_news_if_it_was_the_same"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5eac837d8cd29f93faa5049a7d24eb152de407be",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::far::tests::what_was_deleted_since_is_news_if_it_was_elsewhere"
+   ],
+   "fails": [
+    "what_was_deleted_since_is_news_if_it_was_elsewhere"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2e567b14edce40f6b983547d27e18196f303132a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::far::tests::a_plain_group_keeps_nothing_together"
+   ],
+   "fails": [
+    "a_plain_group_keeps_nothing_together"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0856bea295964fb3ad6ecc5f5a16709ac1dcdf5f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::far::tests::one_thing_goes_in_whole"
+   ],
+   "fails": [
+    "one_thing_goes_in_whole"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c39584342fd4d8774bac7b60d8ac77bdf4d41b34",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::far::tests::what_hangs_on_a_group_that_was_elsewhere_goes_in"
+   ],
+   "fails": [
+    "what_hangs_on_a_group_that_was_elsewhere_goes_in"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e31d12e84fb2fffc69eeffae1d41cee7c26bec27",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::far::tests::what_hung_on_another_group_then_goes_in_with_that"
+   ],
+   "fails": [
+    "what_hung_on_another_group_then_goes_in_with_that"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7ac2c2745a92616da51a23fbcdd6c8d0bcedc5a0",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::far::tests::what_was_deleted_goes_in_with_what_hung_on_it_for_others"
+   ],
+   "fails": [
+    "what_was_deleted_goes_in_with_what_hung_on_it_for_others"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "723d2505704862fa53c83ad88b81f1c275711dff",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::far::tests::a_word_ends_the_guess_that_something_deleted_was"
+   ],
+   "fails": [
+    "a_word_ends_the_guess_that_something_deleted_was"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "72169405dfcd62bce228d187a1282cc10dd82475",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "far",
+    "--",
+    "a_word_from_before_many_were_deleted_looks_each_up_a_few_times"
+   ],
+   "fails": [
+    "a_word_from_before_many_were_deleted_looks_each_up_a_few_times"
+   ],
+   "patch": "t10.patch"
+  }
+ ]
+}
