@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7167264e4b0d82059d2f6b5222b45ecfb4b54924",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_was_thrown_where_nobody_ever_was_is_there_for_both"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

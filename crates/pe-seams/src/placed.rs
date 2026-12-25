@@ -21,6 +21,8 @@ pub enum Placed {
     Cell(CellKey),
     /// A node of the trie over the things in this cell, by their ids. A leaf there names a [`Node::Thing`] by its hash.
     Things { cell: CellKey, prefix: Nibbles },
+    /// A node of the trie over the marks of what went in this cell ([`GONE`]), by the ids of the objects.
+    Gone { cell: CellKey, prefix: Nibbles },
     /// This thing, whichever cell it lies in: so one that only moved is compared with itself, and none of its parts are
     /// fetched.
     Thing(ObjectId),
@@ -31,6 +33,11 @@ pub enum Placed {
     /// A node of the trie over the rows that name no object there is, of this table, whose rows go with their object.
     Left { table: u8, prefix: Nibbles },
 }
+
+/// The table of the marks that removed objects leave: pe-world's tombstones. Each hangs in the cell where its object lay, or
+/// with the rows that name no object there is if that lay in none. So whoever has the cell's hash and this branch can prove
+/// that a thing went, whatever else they have.
+pub const GONE: u8 = 6;
 
 /// In place of a table's index, a domain's physics: the hash of a static body, by its object, and that of a group of moving
 /// bodies, by its least member ([`TreePath::Statics`](crate::TreePath::Statics), [`TreePath::Groups`](crate::TreePath::Groups)).
@@ -135,7 +142,7 @@ fn names(above: &Node, h: Hash) -> bool {
     match above {
         Node::Placed { cells, nowhere, left } => *cells == h || *nowhere == h || left.iter().any(|(_, l)| *l == h),
         Node::Cube(n) => n.cell == Some(h) || n.children.iter().any(|(_, c)| *c == h),
-        Node::Cell { things } => *things == h,
+        Node::Cell { things, gone } => *things == h || *gone == h,
         Node::Inner { children, .. } => children.iter().any(|(_, c)| *c == h),
         Node::Leaf { object_hash, .. } => *object_hash == h,
         Node::Thing { parts, .. } => *parts == h,
@@ -170,8 +177,12 @@ impl Placed {
                 let child = |(o, h): &(u8, Hash)| Some((Placed::Cubes(cube_at(&n.cube, *o)?), *h));
                 cell.into_iter().chain(n.children.iter().filter_map(child)).collect()
             }
-            (Placed::Cell(cell), Node::Cell { things }) => {
-                vec![(Placed::Things { cell: *cell, prefix: start() }, *things)]
+            (Placed::Cell(cell), Node::Cell { things, gone }) => {
+                let cell = *cell;
+                vec![
+                    (Placed::Things { cell, prefix: start() }, *things),
+                    (Placed::Gone { cell, prefix: start() }, *gone),
+                ]
             }
             (Placed::Things { .. }, Node::Leaf { id, object_hash }) => vec![(Placed::Thing(*id), *object_hash)],
             (Placed::Thing(_), Node::Thing { id, parts, .. }) => {
@@ -207,6 +218,7 @@ impl Placed {
     pub fn prefix(&self) -> Option<&Nibbles> {
         match self {
             Placed::Things { prefix, .. }
+            | Placed::Gone { prefix, .. }
             | Placed::Parts { prefix, .. }
             | Placed::Nowhere(prefix)
             | Placed::Left { prefix, .. } => Some(prefix),
@@ -218,6 +230,7 @@ impl Placed {
     pub fn with_prefix(&self, prefix: Nibbles) -> Option<Placed> {
         match self {
             Placed::Things { cell, .. } => Some(Placed::Things { cell: *cell, prefix }),
+            Placed::Gone { cell, .. } => Some(Placed::Gone { cell: *cell, prefix }),
             Placed::Parts { thing, .. } => Some(Placed::Parts { thing: *thing, prefix }),
             Placed::Nowhere(_) => Some(Placed::Nowhere(prefix)),
             Placed::Left { table, .. } => Some(Placed::Left { table: *table, prefix }),
@@ -232,6 +245,7 @@ impl Placed {
         match (self, node) {
             (Placed::Thing(_), Node::Thing { id, .. })
             | (Placed::Parts { .. } | Placed::Nowhere(_), Node::Leaf { id, .. }) => Some(LeafKey::Placed(*id)),
+            (Placed::Gone { .. }, Node::Leaf { id, .. }) => Some(LeafKey::Rows { table: GONE, id: *id }),
             (Placed::Left { table, .. }, Node::Leaf { id, .. }) => Some(LeafKey::Rows { table: *table, id: *id }),
             _ => None,
         }
@@ -308,9 +322,12 @@ fn objects_under(tree: &dyn Tree, domain: DomainId, prefix: Nibbles, keys: &mut 
 }
 
 /// The records two trees by cell of one domain differ in, or that only one of them has. Only what has another hash in the
-/// other is walked, on both sides, so it costs what differs: a thing that is in another cell is compared with itself.
+/// other is walked, on both sides, so it costs what differs: a thing that is in another cell is compared with itself. What either walk
+/// finds the same in both is left out, though the other walk may have come to it by another way: with something beside it on one side
+/// only, a thing hangs elsewhere in the tree.
 pub fn differing(mine: &dyn Tree, theirs: &dyn Tree, domain: DomainId) -> BTreeSet<LeafKey> {
-    let leaves = |of: &dyn Tree, other: &dyn Tree| {
+    let mut same = BTreeSet::new();
+    let mut leaves = |of: &dyn Tree, other: &dyn Tree| {
         let node = |t: &dyn Tree, at: &Placed| t.node(&TreePath::Placed { domain, at: at.clone() });
         let (mut leaves, mut stack) = (BTreeSet::new(), vec![Placed::Root]);
         while let Some(at) = stack.pop() {
@@ -319,13 +336,17 @@ pub fn differing(mine: &dyn Tree, theirs: &dyn Tree, domain: DomainId) -> BTreeS
                 let (Node::Thing { own: hash, .. } | Node::Leaf { object_hash: hash, .. }) = here else { continue };
                 leaves.insert((key, hash));
             }
-            let below = at.below(&here).into_iter();
-            stack.extend(below.filter(|(at, h)| node(other, at).and_then(|n| n.hash()) != Some(*h)).map(|(at, _)| at));
+            for (at, h) in at.below(&here) {
+                match node(other, &at).filter(|n| n.hash() == Some(h)) {
+                    Some(n) => same.extend(at.record_at(&n)),
+                    None => stack.push(at),
+                }
+            }
         }
         leaves
     };
     let (a, b) = (leaves(mine, theirs), leaves(theirs, mine));
-    a.symmetric_difference(&b).map(|(key, _)| *key).collect()
+    a.symmetric_difference(&b).map(|(key, _)| *key).filter(|key| !same.contains(key)).collect()
 }
 
 #[cfg(test)]
@@ -409,6 +430,9 @@ mod tests {
         assert!(!Placed::Cubes(small).lies_in(&Placed::Cell(small)), "a cube holds more than its cell");
         let parts = |t: u128, p: &[u8]| Placed::Parts { thing: ObjectId::from_u128(t), prefix: nib(p) };
         assert!(parts(1, &[3, 4]).lies_in(&parts(1, &[3])) && !parts(1, &[3]).lies_in(&parts(1, &[3, 4])));
+        let (things, gone) =
+            (Placed::Things { cell: big, prefix: nib(&[3]) }, Placed::Gone { cell: big, prefix: nib(&[3]) });
+        assert!(gone.lies_in(&gone.with_prefix(nib(&[])).expect("a trie")) && !gone.lies_in(&things));
         assert!(!parts(1, &[3, 4]).lies_in(&parts(2, &[3])) && !parts(1, &[3]).lies_in(&Placed::Nowhere(nib(&[3]))));
     }
 }
