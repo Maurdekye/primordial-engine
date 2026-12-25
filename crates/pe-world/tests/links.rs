@@ -137,10 +137,14 @@ fn a_copy_links_to_its_own_parts_and_shares_the_rest() {
     let [top, a, b, other] = [m[0], m[1], m[2], m[3]];
     let to = |id, r| Op::SetRow { id: Target::Existing(id), row: links_row(r) };
     f.ok(vec![to(top, [b, other, NONE]), to(a, [top, a, b]), to(b, [a, other, b])]);
-    let copy = |id| Op::Copy { source: Target::Existing(id), new: 0, parent: Target::Root, index: None, size: 3 };
+    let copy = |w: &World, id| {
+        let of = pe_world::edit::copied_mark(&w.copied_with(id, 3));
+        Op::Copy { source: Target::Existing(id), new: 0, parent: Target::Root, index: None, size: 3, of }
+    };
     let mut from = top;
     for _ in 0..2 {
-        let (c, _) = f.ok(vec![copy(from)]);
+        let one = copy(&f.w, from);
+        let (c, _) = f.ok(vec![one]);
         assert_eq!(f.row(c[0]), [c[2], other, NONE]);
         assert_eq!(f.row(c[1]), [c[0], c[1], c[2]]);
         assert_eq!(f.row(c[2]), [c[1], other, c[2]]);
@@ -157,7 +161,14 @@ fn a_copy_links_to_its_own_parts_and_shares_the_rest() {
 fn a_link_may_name_a_copy_the_change_makes() {
     let mut f = fx();
     let (m, _) = f.ok(vec![make(0, Target::Root), make(1, Target::New(0))]);
-    let copy = Op::Copy { source: Target::Existing(m[0]), new: 5, parent: Target::Root, index: None, size: 2 };
+    let copy = Op::Copy {
+        source: Target::Existing(m[0]),
+        new: 5,
+        parent: Target::Root,
+        index: None,
+        size: 2,
+        of: pe_world::edit::copied_mark(&m),
+    };
     let (c, _) = f.ok(vec![set(Target::Existing(m[0]), 0, 0, Target::New(6)), copy]);
     assert_eq!(f.row(m[0])[0], c[1], "the copy's child");
     assert_eq!(f.row(c[0])[0], c[1], "copied after it was set: it names the copy's child already");

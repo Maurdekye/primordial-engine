@@ -1,0 +1,113 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a17f082b6772c2cd23a85c067fc4b89149e516d7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_pairs_that_were_apart_scanned",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a17f082b6772c2cd23a85c067fc4b89149e516d7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_pairs_that_were_apart_don_t",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a17f082b6772c2cd23a85c067fc4b89149e516d7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_pairs_that_were_apart_don_t",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "two_pairs_that_were_apart_don_t_wait_for_each_other_for_good"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a17f082b6772c2cd23a85c067fc4b89149e516d7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_pairs_that_were_apart_don_t",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "two_pairs_that_were_apart_don_t_wait_for_each_other_for_good"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a17f082b6772c2cd23a85c067fc4b89149e516d7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_pairs_that_were_apart_don_t",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "two_pairs_that_were_apart_don_t_wait_for_each_other_for_good"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
