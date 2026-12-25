@@ -1,0 +1,83 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "349169490131dd40e5f8afdc8b3765a57ed9e93f",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::rejoin_after_a_crash_far"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f23a9593baa410d9d041299e7c57b6d8231d4bae",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::what_somebody_did_in_a_time_apart_isn_t_replaced_by_what_was_there_before"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7c54336d12e914c1e5970ab68049b02807e5879d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "-p",
+    "pe-replica",
+    "--features",
+    "pe-replica/logic"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0e05c22eeb3551fcf30a17301b95c457df941bae",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "a_joiner_who_never_got_in_comes_in_through_another_while_still_listed"
+   ],
+   "fails": [
+    "a_joiner_who_never_got_in_comes_in_through_another_while_still_listed"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}

@@ -17,7 +17,8 @@ pub struct Named {
     pub file: bool,
 }
 
-/// The references `tx`'s ops write (a `Create` row, a `SetRow`, a `SetField` of a blob field, a commit's archive),
+/// The references `tx`'s ops write (a row of a `Create` or a `Bring`, a `SetRow`, a `SetField` or `SetFieldIn` of a blob
+/// field, a commit's archive),
 /// read against `snap`, the state after it, so a component the transaction registers is known; and those of each
 /// object an `Undelete` restores, read from `snap`. A `Copy` writes none: its rows' blobs are the source's, which
 /// this world already named. Each once, in the order found.
@@ -30,9 +31,11 @@ pub fn of_transaction(snap: &WorldSnapshot, tx: &Transaction) -> Vec<Named> {
     };
     for op in &tx.ops {
         match op {
-            Op::Create { rows, .. } => rows.iter().for_each(|r| row(&mut out, r.component, &r.bytes)),
+            Op::Create { rows, .. } | Op::Bring { rows, .. } => {
+                rows.iter().for_each(|r| row(&mut out, r.component, &r.bytes))
+            }
             Op::SetRow { row: r, .. } => row(&mut out, r.component, &r.bytes),
-            Op::SetField { component, field, value, .. } => {
+            Op::SetField { component, field, value, .. } | Op::SetFieldIn { component, field, value, .. } => {
                 let f = snap.component_desc(*component).and_then(|d| d.fields().get(*field as usize).cloned());
                 if let Some(f) =
                     f.filter(|f| matches!(f.kind, pe_sim::FieldKind::BlobRef | pe_sim::FieldKind::SimBlobRef))
@@ -42,9 +45,24 @@ pub fn of_transaction(snap: &WorldSnapshot, tx: &Transaction) -> Vec<Named> {
                     out.extend(refs.map(|r| Named { r, file }));
                 }
             }
-            Op::CommitScript { source, .. } => out.push(Named { r: *source, file: false }),
+            Op::CommitScript { source, .. } | Op::CommitShader { source, .. } => {
+                out.push(Named { r: *source, file: false })
+            }
             Op::Undelete { id } => out.extend(of_object(snap, *id)),
-            _ => {}
+            // They name none that isn't here. By name, so that a new operation has to say it too.
+            Op::Delete { .. }
+            | Op::RemoveRow { .. }
+            | Op::Reparent { .. }
+            | Op::Copy { .. }
+            | Op::Register { .. }
+            | Op::AttestBuild { .. }
+            | Op::BuildFailed { .. }
+            | Op::SetFieldMode { .. }
+            | Op::SetLink { .. }
+            | Op::SetAsset { .. }
+            | Op::RestoreFeed { .. }
+            | Op::SetCycleBreak { .. }
+            | Op::RemoveScript { .. } => {}
         }
     }
     dedup(out)
@@ -88,4 +106,39 @@ fn ref_at(b: &[u8]) -> BlobRef {
 fn dedup(v: Vec<Named>) -> Vec<Named> {
     let mut seen = std::collections::BTreeSet::new();
     v.into_iter().filter(|n| !n.r.is_none() && seen.insert(*n)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use pe_core::{Frame, MemberKey};
+    use pe_sim::{Component, Transform};
+    use pe_world::components::Name;
+    use pe_world::edit::{Actor, Row, Target};
+    use pe_world::{BlobStore, World};
+
+    use super::*;
+
+    /// (@design-reviewer) What is put back names its files like what is made: whoever let them go has to ask for them. Red with a `Bring` naming
+    /// none.
+    #[test]
+    fn what_is_put_back_names_its_files() {
+        // Its rows are those that such an object has.
+        let (mut w, id, key) = (World::new(1, BlobStore::default()), ObjectId::from_u128(7 << 64), MemberKey([1; 32]));
+        let r = BlobRef::of(b"a name that this store lacks");
+        w.create(id, None, key, pe_world::GENESIS).expect("made");
+        w.insert(id, Transform::IDENTITY).expect("placed");
+        w.insert(id, Name { text: r }).expect("named");
+        let row = |c| Row { component: c, instance: 0, bytes: w.store().get_raw(c, id).expect("a row").to_vec() };
+        let rows = vec![row(Transform::ID), row(Name::ID)];
+        let bring = Op::Bring { id, parent: Target::Root, index: None, creator: key, made: 3, rows };
+        let tx = Transaction {
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops: vec![bring],
+            blobs: vec![],
+            inline: vec![],
+        };
+        assert_eq!(of_transaction(&w.snapshot(Frame(1)), &tx), [Named { r, file: false }]);
+    }
 }
