@@ -285,6 +285,9 @@ pub fn deserialize_into_shell(
         world.solver_sets.push(des_solver_set(&mut r));
     }
     crate::solver_set::order_sleeping_sets(world);
+    // No snapshot holds one that stands still.
+    world.stood.clear();
+    world.went_on.clear();
     if !r.ok {
         return false;
     }
