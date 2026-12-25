@@ -17,7 +17,7 @@ use pe_seams::{HostTime, ObjectId};
 use pe_sim::{ComponentDesc, ComponentId};
 use pe_world::WorldSnapshot;
 use pe_world::per_player::MAX_VALUE;
-use pe_world::script::{AssetId, SCRIPT_ID_FLOOR, map_field};
+use pe_world::script::{AssetId, Kind, SCRIPT_ID_FLOOR, heir, map_field};
 
 /// The least time between two publishes of one field while its value keeps changing (logic.md 7.4).
 pub const PUBLISH_EVERY: Duration = Duration::from_millis(100);
@@ -111,18 +111,18 @@ fn rekey<T>(map: &mut BTreeMap<Field, T>, to: impl Fn(&Field) -> Option<Field>) 
     !away.is_empty()
 }
 
-/// Carries a player's values over to a script's new version, as the world re-keys its rows (logic.md 7.4, 7.5): each
-/// version's components have ids of their own.
+/// Carries a player's values over to a new version of a script or a player's shader, as the world re-keys its rows (logic.md
+/// 7.4, 7.5): each version's components have ids of their own.
 #[derive(Clone, Debug, Default)]
 pub struct Versions {
-    /// The components of each script's version in the last world seen: the ids the values are under. The descriptions
+    /// The components of each script's and shader's version in the last world seen: the ids the values are under. The descriptions
     /// are kept, since a rollback can take a version out of the world again.
     seen: BTreeMap<AssetId, Vec<ComponentDesc>>,
 }
 
 impl Versions {
-    /// `world` is the newest predicted state. The values of a script whose version changed move to the component of the
-    /// same name, at the field of the same name, kind, count and unit, if that is per-player there; the others go. Call
+    /// `world` is the newest predicted state. The values of a script whose version changed move to the component that takes
+    /// over ([`heir`]: the one of the same name, or a shader's only one), at the field of the same name, kind, count and unit, if that is per-player there; the others go. Call
     /// it before the local scripts see the state, so that a new version starts from the old one's values. A removed
     /// script's go (world-model.md 7.9a), so that it starts afresh if it comes back; one that a rollback took away keeps
     /// them, and is told apart by its components, which a removal leaves registered.
@@ -137,8 +137,10 @@ impl Versions {
             values.rekey(to);
             rekey(&mut publisher.sent, to);
         }
-        for (asset, row) in world.modules() {
-            let ids = row.components.iter().copied();
+        let scripts = world.modules().iter().map(|(a, m)| (a, &m.components[..]));
+        let shaders = world.idle_scripts().iter().filter(|(_, i)| i.kind == Kind::Shader);
+        for (asset, components) in scripts.chain(shaders.map(|(a, i)| (a, &i.components[..]))) {
+            let ids = components.iter().copied();
             if self.seen.get(asset).is_some_and(|was| was.iter().map(ComponentDesc::id).eq(ids.clone())) {
                 continue;
             }
@@ -146,7 +148,7 @@ impl Versions {
             if let Some(was) = self.seen.get(asset) {
                 let to = |f: &Field| {
                     let Some(old) = was.iter().find(|d| d.id() == f.component) else { return Some(*f) };
-                    let new = now.iter().find(|d| d.name() == old.name())?;
+                    let new = heir(old, &now)?;
                     let to = Field { component: new.id(), field: map_field(old, new, f.field)?, ..*f };
                     // An object that is gone for now has lost the modes set on it, and may come back with them.
                     let mode = world.per_player().mode_of(to.object, to.component, to.field);
@@ -159,7 +161,7 @@ impl Versions {
         }
     }
 
-    /// Drops the values under no script's current version: what a pass that was still running when its script's version
+    /// Drops the values under no script's or shader's current version: what a pass that was still running when its script's version
     /// changed wrote after the others had moved.
     pub fn prune(&self, values: &mut LocalValues) {
         let current: BTreeSet<ComponentId> = self.seen.values().flatten().map(ComponentDesc::id).collect();
@@ -191,7 +193,7 @@ impl pe_logic::run::local::OwnValues for LocalValues {
 /// What the publisher asks about the world, answered from the newest predicted state.
 pub trait Wiring {
     /// Whether the field is decoupled on its object and an active shared script could read its component (it binds
-    /// the component or names it in `reads_other`). False for a desynchronized field: its value never leaves.
+    /// the component or names it in `reads_other` or `sets`). False for a desynchronized field: its value never leaves.
     fn wired(&self, at: &Field) -> bool;
     /// This player's published value of the field in the record, if there is one.
     fn published(&self, at: &Field) -> Option<Vec<u8>>;
@@ -369,6 +371,41 @@ mod tests {
         assert_eq!(p.due(HostTime(0), &v, &r), [(field(1), vec![1])]);
         v.set(field(1), &[2]);
         assert_eq!(p.due(HostTime(17 * MS), &v, &r), [(field(1), vec![2])]);
+    }
+
+    /// A player's shader has its versions beside the scripts', with one component in each. An own value of an input stays
+    /// while nothing changes, and goes along to a version with another name.
+    #[test]
+    fn an_own_value_of_a_shader_s_input_follows_to_a_version_with_another_name() {
+        use pe_world::script::Author;
+        use pe_world::shader::{Input, Inputs, Shader, What};
+        let world = |name: &str, inputs: &[&str]| {
+            let what = What::F32 { default: vec![0.5], color: false, range: None };
+            let input = |n: &&str| Input { name: (*n).into(), what: what.clone(), about: String::new() };
+            let list = Inputs::new(name, "", inputs.iter().map(input).collect()).expect("a list");
+            let s = Shader { helpers: 1, inputs: list, text: "x".into() };
+            let mut w = pe_world::World::new(1, pe_world::BlobStore::default());
+            let source = w.blobs().put(&s.pack());
+            let desc = s.component(&[7; 32], &pe_seams::Hash(source.hash));
+            w.add_idle_script([7; 32], source, Kind::Shader, std::slice::from_ref(&desc), &[], None, Author::LOGIC)
+                .expect("a shader");
+            (w.snapshot(pe_seams::Frame(1)), desc)
+        };
+        // The object is in neither world, as one that a rollback took away for now.
+        let speed = |d: &ComponentDesc| {
+            let field = d.fields().iter().position(|f| f.name == "speed").expect("a field") as u16;
+            Field { object: ObjectId::from_u128(1), component: d.id(), field }
+        };
+        let ((one, was), (two, now)) = (world("Water", &["deep", "speed"]), world("Lake", &["speed"]));
+        let (mut versions, mut v, mut p) = (Versions::default(), LocalValues::default(), Publisher::default());
+        versions.follow(&one, &mut v, &mut p);
+        v.set(speed(&was), &[1, 2, 3, 4]);
+        versions.follow(&one, &mut v, &mut p);
+        versions.prune(&mut v);
+        assert_eq!(v.get(&speed(&was)), Some(&[1, 2, 3, 4][..]), "it is the current version's");
+        versions.follow(&two, &mut v, &mut p);
+        versions.prune(&mut v);
+        assert_eq!((v.get(&speed(&now)), v.len()), (Some(&[1, 2, 3, 4][..]), 1));
     }
 
     #[test]

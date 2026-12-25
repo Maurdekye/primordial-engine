@@ -1,0 +1,77 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b8c8bf13b3f37253a382404514a0c08663e38e88",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_never_gets_to_the_others_world",
+    "whoever_goes_after_a_second_time_apart",
+    "a_return_that_never_gets_in",
+    "leap::",
+    "clocks::",
+    "way_out::",
+    "standstill::",
+    "returning::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1e6802d2924ff2056a986f521f7405a250d87275",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_never_gets_to_the_others_world_comes_in_anew"
+   ],
+   "fails": [
+    "whoever_never_gets_to_the_others_world_comes_in_anew"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b8c8bf13b3f37253a382404514a0c08663e38e88",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_lost_something",
+    "two_who_each_lack",
+    "whoever_notices_last",
+    "of_three_who_lack",
+    "a_slow_player_far_from_the_others",
+    "nobody_at_a_standstill_waits_for_somebody_who_goes_over",
+    "whoever_comes_back_states_again"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
