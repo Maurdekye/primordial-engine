@@ -1,0 +1,84 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "571bc3cc27d706620f2c2240670bce97a3bd18cf",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "571bc3cc27d706620f2c2240670bce97a3bd18cf",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--ignored",
+    "a_thousand_joins_over_a_bad_line",
+    "two_thousand_other_joins_over_a_bad_line"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6d57ffc456886a147481155eea7b00fe04ff7080",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_is_here_counts_while_more_of_it_waits"
+   ],
+   "fails": [
+    "what_is_here_counts_while_more_of_it_waits"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "28494f2e53794a6d712e30dfb2c0138c03ceb435",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_nobody_has_of_a_game_that_ended_is_given_up"
+   ],
+   "fails": [
+    "what_nobody_has_of_a_game_that_ended_is_given_up_though_its_player_is_back"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
