@@ -225,6 +225,7 @@ impl Fork {
             stamp,
             class,
             payload,
+            places: Vec::new(),
         };
         let id = entry.id();
         c.prev = Some(id);

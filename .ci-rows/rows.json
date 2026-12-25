@@ -1,0 +1,26 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d3f66ef191bfa124d250eba49e37ed1696988b25",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "one_who_is_away_longer_comes_back_to_two_who_were",
+    "a_push_that_was_refused_while_apart"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
