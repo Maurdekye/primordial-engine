@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index a7387fc4de4a4303e42763e2416f5ed9323c1e1e..f00b4b746abe0713a5a2bc8e00f32e3693cdfe72 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -13100,7 +13100,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+                 // protocol fault, never dropped silently. With no re-runs nothing else clears `rerun_lost`: the hold
+                 // stands until a repair's import (a re-run-free replica such as the merge gate's keeps it for good).
+                 self.lose_rerun(f);
+-            } else if below && !below_import && self.world.in_parts() && self.horizon.is_some() && f < self.tail() {
++            } else if below && !below_import && self.world.in_parts() && self.horizon.is_some() && f < self.tail() && f == Frame(0) {
+                 // (Case 27) From before the oldest state there is: it is lost. Unsaid, its place would stay a gap in all that follows, and this machine would state nothing any more and
+                 // never say why. What comes now of what had settled doesn't get here (pe-agree's `Node::fill`).
+                 self.lose_rerun(f);

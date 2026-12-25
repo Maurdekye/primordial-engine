@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/gaps.rs b/crates/pe-agree/src/node/gaps.rs
+index fa2df15802e467d552b56e51d956bd77c118ead0..67ea46ebf05bf02fcd49973a0cd44e27835f0c94 100644
+--- a/crates/pe-agree/src/node/gaps.rs
++++ b/crates/pe-agree/src/node/gaps.rs
+@@ -299,7 +299,7 @@ impl Node {
+         if let Some(settled) = self.parts_settled().filter(|s| stamp < *s)
+             && !self.is_for_all(&e)
+             && !self.holding.holds_back(&key, seq, stamp)
+-            && self.had_a_say(&key.author, stamp)
++            && self.unheard_ns(&key.author) <= super::QUIET_NS
+         {
+             let k = self.kept_aside.entry((key.author, from)).or_insert(KeptAside {
+                 author: key.author,

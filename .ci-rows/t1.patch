@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/gaps.rs b/crates/pe-agree/src/node/gaps.rs
+index fa2df15802e467d552b56e51d956bd77c118ead0..d4b474ae6503f38751c31b39f8c8a7a2c8df3b5b 100644
+--- a/crates/pe-agree/src/node/gaps.rs
++++ b/crates/pe-agree/src/node/gaps.rs
+@@ -296,7 +296,7 @@ impl Node {
+             return true;
+         }
+         let stamp = e.entry.stamp;
+-        if let Some(settled) = self.parts_settled().filter(|s| stamp < *s)
++        if let Some(settled) = self.parts_settled().filter(|s| stamp < *s && *s == Frame(0))
+             && !self.is_for_all(&e)
+             && !self.holding.holds_back(&key, seq, stamp)
+             && self.had_a_say(&key.author, stamp)
