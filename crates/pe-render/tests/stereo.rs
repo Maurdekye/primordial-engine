@@ -6,6 +6,7 @@
 //! `PE_RENDER_TEST_HARDWARE=1` runs them on the best hardware adapter instead, which is how multiview is checked on
 //! a real GPU. Set it only for a run the coordinator has approved.
 
+use std::f32::consts::FRAC_PI_4;
 use std::time::{Duration, Instant};
 
 use glam::{DQuat, DVec3};
@@ -13,7 +14,7 @@ use pe_render::DisplayHand;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::gpu::AdapterChoice;
 use pe_render::hands::markers;
-use pe_render::kept::KeptObject;
+use pe_render::kept::{KeptObject, Passing};
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, LightItem, RenderSettings, Renderer, Scene, StereoTarget};
 use pe_render::testing::{Need, TestRenderer, skip};
@@ -362,5 +363,62 @@ fn own_hand_markers_show_in_both_eyes_where_the_hand_is() {
         eprintln!("eye {l}: {n} px, centroid ({cx}, {cy}), hand projects to ({hx}, {hy})");
         assert!(cx > SIZE[0] / 2 && cy > SIZE[1] / 2, "eye {l}: the right hand, below the eyes, lies right and down");
         assert!(cx.abs_diff(hx) < 20 && cy.abs_diff(hy) < 20, "eye {l}: the markers are where the hand is");
+    }
+}
+
+/// What fades (render.md 6) has its holes in the same places for both eyes, or it would flicker between them: a wall
+/// straight ahead is in the right eye's picture as in the left's, only moved. In one pass and in two.
+#[test]
+fn both_eyes_see_the_same_holes_in_what_fades() {
+    // The picture is 2 m wide at 1 m, so 96 pixels go to each metre there, and 24 at 4 m.
+    let fov = Fov { left: -FRAC_PI_4, right: FRAC_PI_4, up: 0.6, down: -0.6 };
+    let (away, moved) = (4.0, 3);
+    let apart = moved as f64 / (f64::from(SIZE[0]) / 2.0 / away);
+    let eyes = [0.0, apart]
+        .map(|x| Camera::placed(WorldPose { pos: at([x, 1.6, 0.0]), rot: DQuat::IDENTITY }, fov, DepthRange::VR));
+    let of = |passing: Passing| {
+        let mut wall = ball(1, at([0.0, 1.6, -away]), 9.0, [0.8, 0.2, 0.1, 1.0]);
+        wall.shape = Shape::Flat { half_extents: [3.0, 3.0] };
+        wall.appearance.emissive = [0.5, 0.0, 0.0];
+        let mut s = Scene::default();
+        s.kept.insert(wall.id, KeptObject { passing, item: Some(wall), ..Default::default() }.into());
+        s
+    };
+    for multiview in [false, true] {
+        let settings = RenderSettings { multiview, simplify: false, fades: true, shadow_size: 0, ..Default::default() };
+        let Some(mut r) = renderer(settings) else { return };
+        if multiview && !r.multiview_available(r.settings().msaa) {
+            skip(Need::Multiview, "the software adapter has no multiview (with MSAA)");
+            return;
+        }
+        let t = texture(&r, wgpu::TextureFormat::Rgba8UnormSrgb, 2);
+        let mut draw = |s: &Scene, clock: f64| {
+            r.set_clock(Some(Duration::from_secs_f64(clock)));
+            r.render_stereo(s, eyes, &StereoTarget { color: &t, depth: None, extent: SIZE });
+            let start = Instant::now();
+            while !r.at_rest() && start.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(20));
+                r.render_stereo(s, eyes, &StereoTarget { color: &t, depth: None, extent: SIZE });
+            }
+            [0, 1].map(|l| read_layer(&r, &t, l, wgpu::TextureAspect::All))
+        };
+        draw(&of(Passing::Stays), 10.0);
+        // From here on it leaves.
+        draw(&of(Passing::Leaves), 20.0);
+        let [left, right] = draw(&of(Passing::Leaves), 20.15);
+        let red = |img: &[u8], x: u32, y: u32| {
+            let p = &img[((y * SIZE[0] + x) * 4) as usize..][..3];
+            p[0] > 2 * p[2].max(1)
+        };
+        let (mut n, mut there, mut other) = (0, 0, 0);
+        for y in 20..SIZE[1] - 20 {
+            for x in 20..SIZE[0] - 20 {
+                n += 1;
+                there += u32::from(red(&left, x, y));
+                other += u32::from(red(&left, x, y) != red(&right, x - moved, y));
+            }
+        }
+        assert!((n / 3..n * 2 / 3).contains(&there), "multiview {multiview}: {there} of {n} pixels are there");
+        assert!(other * 50 < n, "multiview {multiview}: {other} of {n} pixels differ between the eyes");
     }
 }

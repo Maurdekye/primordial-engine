@@ -1,0 +1,554 @@
+//! (Regions, step 4; divergence.md 4.5j) What two sides that didn't hear each other send each other afterwards: what each noted while
+//! they were apart, and the history of the places where both did something. Whose is wanted, from when, and of whom it is asked is
+//! the driver's to say, as is what is in it: here an answer is bytes.
+//!
+//! - **Whose it is and who gives it are two things.** It is signed by the member in whose game it was made ([`signed_bytes`]), so
+//!   anybody who has it may hand it on, also once that member has gone.
+//! - **It says what it holds** ([`Holds`]): the actions in it, and up to which frame it is its side's alone.
+//! - **An answer may take its time.** A member's own game has to have come to the end of its side first, and says so until then
+//!   ([`Word::NotYet`]). Whoever says nothing for a while is told of as one who hasn't got it.
+//!
+//! Sans-IO, and it decides nothing that has to agree between machines.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use pe_seams::holding::Holds;
+use pe_seams::returning::{Kept, Reached};
+use pe_seams::{CellKey, Frame, Hash, Hasher, HostTime, LineId, MemberKey};
+
+use crate::cells::{ANSWER_PIECE, FLIGHTS, MAX_ANSWER, SILENT, pieces};
+use crate::ladder::Diverge;
+use crate::msg::{Key, MAX_ITEMS, MAX_WENT, Msg, Part};
+
+/// The most cubes in one request.
+pub const MAX_CUBES: usize = 512;
+/// How long a piece takes on the slowest line that a game can be played over: so much longer nothing may come.
+const A_PIECE: Duration = Duration::from_secs(1);
+/// Requests of one member that wait for this one's driver.
+const MOST_ASKED: usize = 8;
+
+/// What is wanted of a time apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApartAsk {
+    /// All that was noted from the frame on (`pe_seams::noted`).
+    Noted,
+    /// The history of these cubes from the frame on up to `to`, each alone or with all that lies in it.
+    Past { to: Frame, cubes: Vec<(CellKey, bool)> },
+    /// What the member asked worked out as of the frame, a hash for each cell.
+    Worked,
+    /// The state of a cell that somebody has after it was used without it, by the hash of its bytes; `from` is the step of the domain that it is of. `of` is whoever is
+    /// asked: anybody who has it gives it as their own.
+    Copy { cell: CellKey, hash: Hash },
+}
+
+/// Which: `ask`, of `of`'s game, from `from` on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApartOf {
+    pub of: MemberKey,
+    /// Not of their game now but of one that had ended before they were let in anew at this frame.
+    pub old: Option<Frame>,
+    pub from: Frame,
+    pub ask: ApartAsk,
+}
+
+/// What goes with an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said {
+    pub holds: Holds,
+    /// The signature of [`signed_bytes`] by the member in whose game it was made.
+    pub sig: Vec<u8>,
+}
+
+/// What a member answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Word {
+    Here(Said),
+    /// It will have it in a while.
+    NotYet,
+    /// It hasn't got it, or no longer.
+    Not,
+}
+
+/// What the member signs in whose game this was made.
+pub fn signed_bytes(line: LineId, what: &ApartOf, holds: &Holds, bytes: &[u8]) -> Vec<u8> {
+    let mut h = Hasher::new("pe-diverge/apart/v1");
+    h.write(&line.0.0).write(&what.of.0).write_u64(what.from.0);
+    h.write_u8(u8::from(what.old.is_some())).write_u64(what.old.unwrap_or_default().0);
+    match &what.ask {
+        ApartAsk::Noted => {
+            h.write_u8(0);
+        }
+        ApartAsk::Worked => {
+            h.write_u8(2);
+        }
+        ApartAsk::Copy { cell, hash } => {
+            h.write_u8(3).write(&cell.level.to_le_bytes());
+            cell.c.iter().for_each(|v| {
+                h.write(&v.to_le_bytes());
+            });
+            h.write_hash(hash);
+        }
+        ApartAsk::Past { to, cubes } => {
+            h.write_u8(1).write_u64(to.0).write_u64(cubes.len() as u64);
+            for (cell, within) in cubes {
+                h.write(&cell.level.to_le_bytes()).write_u8(u8::from(*within));
+                cell.c.iter().for_each(|v| {
+                    h.write(&v.to_le_bytes());
+                });
+            }
+        }
+    }
+    h.write_u8(u8::from(holds.until.is_some()) | u8::from(holds.stopped) << 1);
+    h.write_u64(holds.until.unwrap_or_default().0).write_u64(holds.heads.len() as u64);
+    for c in &holds.heads {
+        h.write_hash(&c.chain.0).write(&c.author.0).write_u64(c.seq).write_hash(&c.entry.0);
+    }
+    h.write_u64(holds.but.len() as u64);
+    for b in &holds.but {
+        h.write_hash(&b.chain.0).write_u64(b.from).write_u64(b.to).write_u64(b.stamp.0);
+    }
+    h.write_len_prefixed(bytes);
+    // Under a name of its own, so that it is a signature of nothing else.
+    [&b"pe-diverge/apart/v1"[..], &h.finish().0].concat()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApartEvent {
+    /// Giver's side, answered with [`ApartPlayers::give`].
+    Wanted { asker: MemberKey, re: u32, what: ApartOf },
+    /// Asker's side: it is here, whole, from `by`. Unchecked, the signature too.
+    Came { by: MemberKey, what: ApartOf, said: Said, bytes: Bytes },
+    /// `by` hasn't got it; `later`: ask again in a while.
+    DidntCome { by: MemberKey, what: ApartOf, later: bool },
+    /// `by` says where things went in the joining as of `of`, or that they are still at it ([`crate::Course::heard`]).
+    Went { by: MemberKey, of: Frame, went: Option<Vec<Reached>> },
+    /// `by` gave up working a joining out, and says what stays there ([`crate::Course::heard_kept`]).
+    Stays { by: MemberKey, kept: Kept },
+    /// `by` offers the real states of these cells ([`Offered`]), or says that they have `got` those that
+    /// this member offered.
+    Copies { by: MemberKey, got: bool, copies: Vec<Offered> },
+}
+
+/// The real state of a cell that somebody has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offered {
+    pub cell: CellKey,
+    pub hash: Hash,
+    /// The step of the domain that it is of.
+    pub step: u64,
+    /// The hash of its bytes.
+    pub bytes: Hash,
+}
+
+/// The most copies that one message names.
+pub const MAX_COPIES: usize = MAX_ITEMS;
+
+/// A request under way.
+#[derive(Clone, Debug)]
+struct Flight {
+    to: MemberKey,
+    what: ApartOf,
+    /// When it was asked for.
+    asked: HostTime,
+    said: Option<Said>,
+    /// The pieces that are here, by their number: they may come in any order.
+    came: BTreeMap<u32, Bytes>,
+    /// How many there are, once one is here.
+    of: Option<u32>,
+}
+
+impl Flight {
+    fn whole(&self) -> Bytes {
+        let mut all = BytesMut::with_capacity(self.came.values().map(Bytes::len).sum());
+        self.came.values().for_each(|b| all.extend_from_slice(b));
+        all.freeze()
+    }
+}
+
+/// What this member fetches of a time apart, and what is wanted of it.
+#[derive(Clone, Debug, Default)]
+pub struct ApartPlayers {
+    flights: BTreeMap<u32, Flight>,
+    last_re: u32,
+    /// When something of an answer last came, by whose.
+    heard: BTreeMap<MemberKey, HostTime>,
+    asked: BTreeMap<(MemberKey, u32), ApartOf>,
+    out: Vec<(MemberKey, Msg)>,
+    events: Vec<ApartEvent>,
+}
+
+impl ApartPlayers {
+    /// Asks `to` for `what`. Whether that goes out: not while the same is under way from them, nor with too much under way or asked for
+    /// at once.
+    pub fn ask(&mut self, line: LineId, to: MemberKey, what: ApartOf, now: HostTime) -> bool {
+        let with_them = || self.flights.values().filter(|f| f.to == to);
+        let cubes = if let ApartAsk::Past { cubes, .. } = &what.ask { cubes.len() } else { 0 };
+        if with_them().any(|f| f.what == what) || with_them().count() >= FLIGHTS || cubes > MAX_CUBES {
+            return false;
+        }
+        self.last_re = self.last_re.wrapping_add(1);
+        let (re, at, ask) = (self.last_re, Key::new(line, what.from), what.ask.clone());
+        self.out.push((to, Msg::ApartRequest { at, root: Hash::ZERO, re, of: what.of, old: what.old, ask }));
+        self.flights.insert(re, Flight { to, what, asked: now, said: None, came: BTreeMap::new(), of: None });
+        true
+    }
+
+    /// Tells `to` where things went in the joining as of `of` ([`crate::course::Do::Say`]).
+    pub fn say(&mut self, line: LineId, to: MemberKey, of: Frame, went: Option<Vec<Reached>>) {
+        // With too many to name nobody hears of them, and only the comparison afterwards shows it.
+        let sizes = |w: &Vec<Reached>| w.iter().flat_map(|g| [g.disputed.len(), g.reached.len()]).collect::<Vec<_>>();
+        let fits = |w: &Vec<Reached>| {
+            sizes(w).iter().sum::<usize>() <= MAX_WENT
+                && sizes(w).iter().all(|n| *n <= MAX_ITEMS)
+                && w.len() <= MAX_ITEMS
+        };
+        let went = went.map(|w| if fits(&w) { w } else { Vec::new() });
+        self.out.push((to, Msg::Went { at: Key::new(line, of), root: Hash::ZERO, went }));
+    }
+
+    /// Tells `to` that this member gave up working a joining out ([`crate::course::Do::Stays`]).
+    pub fn stays(&mut self, line: LineId, to: MemberKey, kept: &Kept) {
+        let cells: Vec<CellKey> = kept.cells.iter().copied().collect();
+        for some in cells.chunks(MAX_ITEMS) {
+            let kept = Kept { cells: some.iter().copied().collect(), ..kept.clone() };
+            self.out.push((to, Msg::Stays { at: Key::new(line, kept.of), root: Hash::ZERO, kept }));
+        }
+    }
+
+    pub(crate) fn on_stays(&mut self, by: MemberKey, kept: Kept) {
+        self.events.push(ApartEvent::Stays { by, kept });
+    }
+
+    /// Offers `to` the real states of these cells, or says that this member has `got` them ([`ApartEvent::Copies`]): at most [`MAX_COPIES`].
+    pub fn tell_copies(&mut self, line: LineId, to: MemberKey, got: bool, copies: Vec<Offered>) {
+        debug_assert!(copies.len() <= MAX_COPIES);
+        self.out.push((to, Msg::Copies { at: Key::new(line, Frame(0)), root: Hash::ZERO, got, copies }));
+    }
+
+    pub(crate) fn on_copies(&mut self, by: MemberKey, got: bool, copies: Vec<Offered>) {
+        self.events.push(ApartEvent::Copies { by, got, copies });
+    }
+
+    pub(crate) fn on_went(&mut self, by: MemberKey, of: Frame, went: Option<Vec<Reached>>) {
+        self.events.push(ApartEvent::Went { by, of, went });
+    }
+
+    /// What is under way, and from whom.
+    pub fn under_way(&self) -> impl Iterator<Item = (&MemberKey, &ApartOf)> {
+        self.flights.values().map(|f| (&f.to, &f.what))
+    }
+
+    /// The answer to what `asker` wanted with request `re`; `bytes` goes with [`Word::Here`] alone.
+    pub fn give(&mut self, line: LineId, (asker, re): (MemberKey, u32), word: Word, bytes: Bytes) {
+        let Some(what) = self.asked.remove(&(asker, re)) else { return };
+        let (word, bytes) = match word {
+            // Too much for one: the asker has to ask for less.
+            Word::Here(_) if bytes.len() > MAX_ANSWER => (Word::Not, Bytes::new()),
+            Word::Here(_) => (word, bytes),
+            _ => (word, Bytes::new()),
+        };
+        let mut word = Some(word);
+        for (part, bytes) in pieces(&bytes) {
+            let at = Key::new(line, what.from);
+            self.out.push((asker, Msg::ApartReply { at, root: Hash::ZERO, re, part, word: word.take(), bytes }));
+        }
+    }
+
+    pub fn events(&mut self) -> Vec<ApartEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// These are all there are: what was asked of anybody else doesn't come, and what they wanted isn't answered.
+    pub fn only_with(&mut self, members: &[MemberKey]) {
+        let gone = self.flights.iter().filter(|(_, f)| !members.contains(&f.to)).map(|(re, _)| *re);
+        for re in gone.collect::<Vec<_>>() {
+            self.give_up(re, false);
+        }
+        self.asked.retain(|(k, _), _| members.contains(k));
+        self.heard.retain(|k, _| members.contains(k));
+    }
+
+    fn give_up(&mut self, re: u32, later: bool) {
+        if let Some(f) = self.flights.remove(&re) {
+            self.events.push(ApartEvent::DidntCome { by: f.to, what: f.what, later });
+        }
+    }
+
+    /// Gives up on what doesn't come, and hands over what is to be sent.
+    pub(crate) fn tick(&mut self, now: HostTime) -> Vec<(MemberKey, Msg)> {
+        // What was asked of them before comes first on the line: as long as that comes, so may the rest.
+        let last = |f: &Flight| self.heard.get(&f.to).map_or(f.asked, |h| f.asked.max(*h));
+        let late = self.flights.iter().filter(|(_, f)| now > last(f).plus(SILENT + A_PIECE)).map(|(re, _)| *re);
+        for re in late.collect::<Vec<_>>() {
+            self.give_up(re, false);
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    pub(crate) fn on_request(&mut self, asker: MemberKey, re: u32, what: ApartOf) {
+        // An honest one has no more under way, and what waits for the driver costs it nothing yet.
+        let waiting = self.asked.keys().filter(|(k, _)| *k == asker).count();
+        if waiting >= MOST_ASKED || self.asked.contains_key(&(asker, re)) {
+            return;
+        }
+        self.asked.insert((asker, re), what.clone());
+        self.events.push(ApartEvent::Wanted { asker, re, what });
+    }
+
+    /// A piece of an answer, in whatever order they come (`Lane::Repair` keeps none). `false` for one that nobody asked for, that is here already, or that isn't put
+    /// together right.
+    pub(crate) fn on_reply(
+        &mut self,
+        from: MemberKey,
+        (re, at): (u32, Frame),
+        part: Part,
+        word: Option<Word>,
+        bytes: &Bytes,
+        now: HostTime,
+    ) -> bool {
+        let Some(f) = self.flights.get_mut(&re).filter(|f| f.to == from && f.what.from == at) else { return false };
+        if f.came.contains_key(&part.i) {
+            return false;
+        }
+        let right = word.is_some() == (part.i == 0)
+            && f.of.is_none_or(|of| of == part.of)
+            && f.came.values().map(Bytes::len).sum::<usize>() + bytes.len() <= MAX_ANSWER
+            && part.of as usize <= MAX_ANSWER / ANSWER_PIECE;
+        if !right {
+            self.give_up(re, false);
+            return false;
+        }
+        match word {
+            Some(Word::Here(said)) => f.said = Some(said),
+            Some(word) => {
+                self.give_up(re, word == Word::NotYet);
+                return true;
+            }
+            None => {}
+        }
+        self.heard.insert(from, now);
+        f.of = Some(part.of);
+        f.came.insert(part.i, bytes.clone());
+        if f.came.len() == part.of as usize
+            && let Some(mut f) = self.flights.remove(&re)
+            && let Some(said) = f.said.take()
+        {
+            let bytes = f.whole();
+            self.events.push(ApartEvent::Came { by: from, what: f.what, said, bytes });
+        }
+        true
+    }
+}
+
+impl Diverge {
+    /// (Regions, step 4) What is fetched of a time apart, and what is wanted of this member ([`ApartPlayers`]).
+    pub fn apart(&mut self) -> &mut ApartPlayers {
+        &mut self.apart
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pe_seams::holding::HeldRun;
+    use pe_seams::{ChainHead, ChainId, EntryRef};
+
+    use super::*;
+
+    const LINE: LineId = LineId(Hash([7; 32]));
+    const A: MemberKey = MemberKey([1; 32]);
+    const B: MemberKey = MemberKey([2; 32]);
+    const C: MemberKey = MemberKey([3; 32]);
+
+    fn s(secs: f64) -> HostTime {
+        HostTime((secs * 1e9) as i64)
+    }
+
+    fn noted(of: MemberKey) -> ApartOf {
+        ApartOf { of, old: None, from: Frame(600), ask: ApartAsk::Noted }
+    }
+
+    fn past(of: MemberKey) -> ApartOf {
+        let cubes = vec![(CellKey { level: 0, c: [1, -2, 3] }, false), (CellKey { level: 3, c: [0; 3] }, true)];
+        ApartOf { of, old: None, from: Frame(480), ask: ApartAsk::Past { to: Frame(900), cubes } }
+    }
+
+    fn said() -> Said {
+        let chain = ChainId(Hash([4; 32]));
+        let head = ChainHead { chain, author: C, seq: 20, entry: EntryRef(Hash([5; 32])) };
+        let but = vec![HeldRun { chain, from: 7, to: 9, stamp: Frame(640) }];
+        let holds = Holds { until: Some(Frame(870)), stopped: false, heads: vec![head], but };
+        Said { holds, sig: vec![1; 64] }
+    }
+
+    /// Hands over what one has to say to the other, by way of its bytes.
+    fn pass(out: Vec<(MemberKey, Msg)>, from: MemberKey, to: &mut ApartPlayers, now: HostTime) -> Vec<bool> {
+        let mut took = Vec::new();
+        for (_, m) in out {
+            took.push(match Msg::decode(&m.encode().expect("it fits")).expect("its own bytes") {
+                Msg::ApartRequest { at, re, of, old, ask, .. } => {
+                    to.on_request(from, re, ApartOf { of, old, from: at.frame, ask });
+                    true
+                }
+                Msg::ApartReply { at, re, part, word, bytes, .. } => {
+                    to.on_reply(from, (re, at.frame), part, word, &bytes, now)
+                }
+                other => panic!("{other:?}"),
+            });
+        }
+        took
+    }
+
+    /// What is asked for comes whole, with what it holds, also from somebody else than it is of; and each request is answered by itself.
+    #[test]
+    fn what_somebody_noted_comes_whole_from_anybody_who_has_it() {
+        let (mut a, mut b) = (ApartPlayers::default(), ApartPlayers::default());
+        assert!(a.ask(LINE, B, noted(C), s(0.0)) && a.ask(LINE, B, past(B), s(0.0)));
+        assert!(!a.ask(LINE, B, noted(C), s(0.0)), "it is under way");
+        let out = a.tick(s(0.0));
+        pass(out, A, &mut b, s(0.1));
+        let wanted = |re, what| ApartEvent::Wanted { asker: A, re, what };
+        assert_eq!(b.events(), [wanted(1, noted(C)), wanted(2, past(B))]);
+        let bytes: Bytes = (0..200_000u32).map(|n| n as u8).collect::<Vec<u8>>().into();
+        b.give(LINE, (A, 1), Word::Here(said()), bytes.clone());
+        b.give(LINE, (A, 1), Word::Not, Bytes::new());
+        b.give(LINE, (A, 2), Word::NotYet, bytes.clone());
+        let out = b.tick(s(0.1));
+        assert_eq!(out.len(), 5, "in pieces, and once");
+        assert_eq!(pass(out, B, &mut a, s(0.2)), [true; 5]);
+        let came = ApartEvent::Came { by: B, what: noted(C), said: said(), bytes };
+        assert_eq!(a.events(), [came, ApartEvent::DidntCome { by: B, what: past(B), later: true }]);
+        assert_eq!(a.under_way().count(), 0);
+    }
+
+    /// Whoever says nothing for a while hasn't got it, but not while an earlier answer of theirs is still coming. What comes of it later
+    /// is thrown away. Red with the time counted for each request by itself.
+    #[test]
+    fn what_doesn_t_come_is_told_of() {
+        let (mut a, mut b) = (ApartPlayers::default(), ApartPlayers::default());
+        a.ask(LINE, B, noted(B), s(0.0));
+        a.ask(LINE, B, past(B), s(0.0));
+        let out = a.tick(s(0.0));
+        pass(out, A, &mut b, s(0.0));
+        b.give(LINE, (A, 1), Word::Here(said()), Bytes::from(vec![3; 5 * ANSWER_PIECE]));
+        b.give(LINE, (A, 2), Word::Here(said()), Bytes::from_static(b"past"));
+        let mut out = b.tick(s(0.0));
+        let last = out.split_off(5);
+        for (i, piece) in out.into_iter().enumerate() {
+            let now = s(2.0 * (i + 1) as f64);
+            assert!(a.tick(now).is_empty());
+            assert_eq!(pass(vec![piece], B, &mut a, now), [true]);
+        }
+        assert!(matches!(&a.events()[..], [ApartEvent::Came { .. }]), "ten seconds, and all of it");
+        a.tick(s(13.9));
+        assert_eq!(a.events(), []);
+        a.tick(s(14.1));
+        assert_eq!(a.events(), [ApartEvent::DidntCome { by: B, what: past(B), later: false }]);
+        assert_eq!(pass(last, B, &mut a, s(14.6)), [false]);
+        // Nor from whoever has left.
+        a.ask(LINE, B, noted(B), s(20.0));
+        a.only_with(&[C]);
+        assert_eq!(a.events(), [ApartEvent::DidntCome { by: B, what: noted(B), later: false }]);
+    }
+
+    /// (@provenance-eng) The line promises no order: an answer comes whole whichever piece is here first, and one that comes twice changes nothing. Red with
+    /// only the next one taken.
+    #[test]
+    fn the_pieces_of_an_answer_may_come_in_any_order() {
+        let bytes: Bytes = (0..200_000u32).map(|n| (n / 1_000) as u8).collect::<Vec<u8>>().into();
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2], [2, 3, 0, 1], [0, 3, 1, 2]] {
+            let (mut a, mut b) = (ApartPlayers::default(), ApartPlayers::default());
+            a.ask(LINE, B, noted(C), s(0.0));
+            pass(a.tick(s(0.0)), A, &mut b, s(0.1));
+            b.give(LINE, (A, 1), Word::Here(said()), bytes.clone());
+            let out = b.tick(s(0.1));
+            assert_eq!(out.len(), 4);
+            for (n, i) in order.into_iter().enumerate() {
+                assert_eq!((a.under_way().count(), a.events()), (1, vec![]), "{order:?}, before piece {i}");
+                assert_eq!(pass(vec![out[i].clone()], B, &mut a, s(0.2)), [true], "{order:?}, piece {i}");
+                if n < 3 {
+                    assert_eq!(pass(vec![out[i].clone()], B, &mut a, s(0.2)), [false], "{order:?}, piece {i} again");
+                }
+            }
+            let came = ApartEvent::Came { by: B, what: noted(C), said: said(), bytes: bytes.clone() };
+            assert_eq!((a.under_way().count(), a.events()), (0, vec![came]), "{order:?}");
+        }
+        // One that never comes: nothing is handed over, and whoever sent the rest is told of as one who hasn't got it.
+        for lost in 0..4 {
+            let (mut a, mut b) = (ApartPlayers::default(), ApartPlayers::default());
+            a.ask(LINE, B, noted(C), s(0.0));
+            pass(a.tick(s(0.0)), A, &mut b, s(0.1));
+            b.give(LINE, (A, 1), Word::Here(said()), bytes.clone());
+            let mut out = b.tick(s(0.1));
+            out.remove(lost);
+            assert_eq!(pass(out, B, &mut a, s(0.2)), [true; 3], "without piece {lost}");
+            a.tick(s(4.1));
+            assert_eq!((a.under_way().count(), a.events()), (1, vec![]), "without piece {lost}");
+            a.tick(s(4.3));
+            let not = ApartEvent::DidntCome { by: B, what: noted(C), later: false };
+            assert_eq!((a.under_way().count(), a.events()), (0, vec![not]), "without piece {lost}");
+        }
+    }
+
+    /// An answer nobody asked for, from somebody else, without a word, with a second one or of another number of pieces brings nothing in.
+    #[test]
+    fn an_answer_that_doesn_t_fit_is_thrown_away() {
+        let here = || Some(Word::Here(said()));
+        let gives = |from: MemberKey, re: u32, at: u64, parts: Vec<(Part, Option<Word>)>| {
+            let mut a = ApartPlayers::default();
+            a.ask(LINE, B, noted(B), s(0.0));
+            let mut took = Vec::new();
+            for (part, word) in parts {
+                took.push(a.on_reply(from, (re, Frame(at)), part, word, &Bytes::from_static(b"notes"), s(0.1)));
+            }
+            (took, a.events().iter().any(|e| matches!(e, ApartEvent::Came { .. })))
+        };
+        let two = |i| Part { i, of: 2 };
+        assert_eq!(gives(B, 1, 600, vec![(Part::ONLY, here())]), (vec![true], true));
+        assert_eq!(gives(C, 1, 600, vec![(Part::ONLY, here())]), (vec![false], false));
+        assert_eq!(gives(B, 2, 600, vec![(Part::ONLY, here())]), (vec![false], false));
+        assert_eq!(gives(B, 1, 601, vec![(Part::ONLY, here())]), (vec![false], false));
+        assert_eq!(gives(B, 1, 600, vec![(Part::ONLY, None)]), (vec![false], false));
+        assert_eq!(gives(B, 1, 600, vec![(two(1), here())]), (vec![false], false));
+        assert_eq!(gives(B, 1, 600, vec![(two(0), here()), (two(1), here())]), (vec![true, false], false));
+        assert_eq!(gives(B, 1, 600, vec![(two(0), here()), (Part { i: 1, of: 3 }, None)]), (vec![true, false], false));
+        assert_eq!(gives(B, 1, 600, vec![(two(1), None), (Part { i: 0, of: 3 }, here())]), (vec![true, false], false));
+        assert_eq!(gives(B, 1, 600, vec![(two(0), here()), (two(1), None)]), (vec![true, true], true));
+        assert_eq!(gives(B, 1, 600, vec![(Part { i: 0, of: u32::MAX }, here())]), (vec![false], false));
+    }
+
+    /// Whatever is said of it is under the signature: whose it is, from when, which cubes, what it holds, and what it is.
+    #[test]
+    fn all_of_it_is_signed() {
+        let of = |what: &ApartOf, holds: &Holds, b: &[u8]| signed_bytes(LINE, what, holds, b);
+        let (what, holds) = (past(B), said().holds);
+        let ApartAsk::Past { to, cubes } = what.ask.clone() else { panic!("a past") };
+        let asks = |cubes: Vec<(CellKey, bool)>| ApartOf { ask: ApartAsk::Past { to, cubes }, ..what.clone() };
+        let mut all = vec![
+            of(&what, &holds, b"past"),
+            of(&what, &holds, b"pasT"),
+            of(&noted(B), &holds, b"past"),
+            of(&ApartOf { ask: ApartAsk::Worked, ..noted(B) }, &holds, b"past"),
+            of(&ApartOf { ask: ApartAsk::Copy { cell: cubes[0].0, hash: Hash([1; 32]) }, ..noted(B) }, &holds, b"past"),
+            of(&ApartOf { ask: ApartAsk::Copy { cell: cubes[0].0, hash: Hash([2; 32]) }, ..noted(B) }, &holds, b"past"),
+            of(&ApartOf { ask: ApartAsk::Copy { cell: cubes[1].0, hash: Hash([1; 32]) }, ..noted(B) }, &holds, b"past"),
+            of(&ApartOf { of: C, ..what.clone() }, &holds, b"past"),
+            of(&ApartOf { from: Frame(481), ..what.clone() }, &holds, b"past"),
+            of(&ApartOf { old: Some(Frame(0)), ..what.clone() }, &holds, b"past"),
+            of(&ApartOf { old: Some(Frame(9)), ..what.clone() }, &holds, b"past"),
+            of(&asks(vec![(cubes[0].0, true), cubes[1]]), &holds, b"past"),
+            of(&asks(vec![cubes[0]]), &holds, b"past"),
+            of(&what, &Holds { until: Some(Frame(871)), ..holds.clone() }, b"past"),
+            of(&what, &Holds { stopped: true, ..holds.clone() }, b"past"),
+            of(&what, &Holds { but: vec![], ..holds.clone() }, b"past"),
+            of(&what, &Holds { but: vec![HeldRun { stamp: Frame(1), ..holds.but[0] }], ..holds.clone() }, b"past"),
+            of(&what, &Holds { heads: vec![], ..holds.clone() }, b"past"),
+            signed_bytes(LineId(Hash([8; 32])), &what, &holds, b"past"),
+        ];
+        let many = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), many);
+    }
+}
