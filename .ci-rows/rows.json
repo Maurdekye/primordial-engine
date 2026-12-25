@@ -1,0 +1,58 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2b2879fa4612547b1ad79b2b759dd4b3e676c3cc",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-shader",
+    "--features",
+    "host",
+    "--test",
+    "apart"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "2b2879fa4612547b1ad79b2b759dd4b3e676c3cc",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-shader",
+    "--features",
+    "host",
+    "--test",
+    "apart"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1087d80febd097b70e6c86a046a99b5b8537b29d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "custom",
+    "--",
+    "a_compile_that_ends_with_the_card_lost_is_no_refusal"
+   ],
+   "fails": [
+    "a_compile_that_ends_with_the_card_lost_is_no_refusal"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

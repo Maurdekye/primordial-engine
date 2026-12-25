@@ -22,6 +22,9 @@
 //! - **Somebody is still loading the domain, and nobody else here has all of it**: their join ends with this player
 //!   (@engine-architect, @diverge-eng). They lose more than touch, so the menu says that instead ([`Unlinked::loading`]).
 //!
+//! Neither can somebody who is still loading go on once the last player who has all of the world leaves: they are in, but only
+//! with what lies around them ([`crate::entering`]), and the rest is nowhere else (regions, step 2; @engine-architect).
+//!
 //! It only informs. A second press of the same button always leaves, and nothing here waits for anybody.
 
 use std::collections::{BTreeMap, BTreeSet};

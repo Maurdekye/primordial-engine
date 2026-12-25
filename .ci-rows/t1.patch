@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/custom.rs b/crates/pe-render/src/custom.rs
+index f9e61a871b0f36316020589248f673023a584deb..828d91ce1c6ef2980cbdf6a210f9a2e80e8abae5 100644
+--- a/crates/pe-render/src/custom.rs
++++ b/crates/pe-render/src/custom.rs
+@@ -368,7 +368,7 @@ impl Drop for Customs {
+             && let Some(source) = &self.source
+         {
+             // The driver may have failed over one that it was compiling, too.
+-            let drawn: BTreeSet<Hash> = self.drawn.iter().flatten().copied().chain(making).collect();
++            let drawn: BTreeSet<Hash> = self.drawn.iter().flatten().copied().chain(making.filter(|_| false)).collect();
+             source.lost(&Vec::from_iter(drawn));
+         }
+     }

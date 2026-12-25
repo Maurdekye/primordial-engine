@@ -9,10 +9,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use pe_core::{Frame, MemberKey, ObjectId, Pos};
+use pe_core::{Frame, LineId, MemberKey, ObjectId, Pos};
 use pe_seams::{Class, Note, Outcome, Reason, SignedEntry};
 
 use crate::apply::{Footprint, Push, Thrown};
+use crate::arrive::Arrive;
 use crate::components::{Collider, Hand, RigidBody, shape_kind};
 use crate::edit::{R, W};
 use crate::fingers::{FINGERS_END, FingerSet, read_section, set_valid, write_section};
@@ -77,6 +78,35 @@ pub enum Input {
     /// bytes, empty for no name. The name it already has changes nothing and notes `NoEffect`; one the row can't hold
     /// is refused (`Invalid`), and so is any body but the author's (`NotYourHand`).
     SetName { body: ObjectId, name: Vec<u8> },
+    /// Everything player `maker` made here goes ([`crate::cleared`], 7.8b), but what has something of somebody else's in it
+    /// and what somebody holds. Only an admin's applies (`NoPermission` otherwise); nobody made what world logic did
+    /// (`Invalid`).
+    Clear { maker: MemberKey },
+    /// Where the author is, so what they have in range (3.5b): the cell they are in, for every level they take part in. By a
+    /// jump, if `jumps`: they didn't go there. In a world that is there whole for everybody it is refused (`Invalid`), and so
+    /// is a place nobody gets to in that time without a jump, and a second jump within a second.
+    Present { centres: pe_seams::presence::Centres, jumps: bool },
+    /// What the author knows of the end of somebody who is gone (3.5b): the last word on them follows from everybody's.
+    Gone(crate::presence::Gone),
+    /// Cells that begin without their real state, since nobody in the session has it, or one that the author has after all.
+    Started(crate::presence::Started),
+    /// The cells elsewhere that the author has too, since a script where they are asks something there: always all of them, in order
+    /// (3.5b). No time runs there because of the author, and they may not act there. Refused (`Invalid`) before their first
+    /// `Present`, within a quarter of a second after the last ones, and in a world that is there whole for everybody.
+    Linked { cells: Vec<pe_core::coords::CellKey> },
+    /// The author's machine is too slow, and lets go of its own part of the world to go on with that of the others (3.5b): its
+    /// part ends with its statement number `until`. Everybody else says what they know of that end ([`Self::Gone`]). It stays a
+    /// member, and acts on.
+    Parts { until: u64 },
+    /// The author goes on from this frame. Refused (`Invalid`) until that end is known.
+    GoesOn,
+    /// The author's body comes in, or their away body is here again ([`crate::arrive`], 8.2a).
+    Arrive(Arrive),
+    /// An admin's yes to joining two histories, or which of them stays ([`crate::agreed`], 3.5d).
+    Agrees(crate::agreed::Agrees),
+    /// These things go, wherever they are, but for those that the author's edit before it in the same frame brought back as they
+    /// were ([`crate::called`], 7.8c). Only an admin's.
+    Calls(crate::called::Calls),
 }
 
 const TAG_HAND: u8 = 0;
@@ -95,6 +125,16 @@ const TAG_AWAY: u8 = 11;
 const TAG_INVITE: u8 = 12;
 const TAG_UNINVITE: u8 = 13;
 const TAG_SET_NAME: u8 = 14;
+const TAG_PRESENT: u8 = 15;
+const TAG_GONE: u8 = 16;
+const TAG_STARTED: u8 = 17;
+const TAG_LINKED: u8 = 19;
+const TAG_CLEAR: u8 = 20;
+const TAG_PARTS: u8 = 22;
+const TAG_GOES_ON: u8 = 23;
+const TAG_ARRIVE: u8 = 24;
+const TAG_AGREES: u8 = 25;
+pub(crate) const TAG_CALLS: u8 = 26;
 
 /// The fewest bytes one encoded pose takes: a `Pos` (three one-byte varints and three `f64`), a rotation, a grip and
 /// a flag.
@@ -237,6 +277,7 @@ impl R<'_> {
             TAG_AWAY => Input::Away { body: self.id()? },
             TAG_INVITE => Input::Invite { key: self.key()? },
             TAG_UNINVITE => Input::Uninvite { key: self.key()? },
+            TAG_CLEAR => Input::Clear { maker: self.key()? },
             TAG_SET_NAME => {
                 let body = self.id()?;
                 let n = self.u8()? as usize;
@@ -244,6 +285,26 @@ impl R<'_> {
                     return None;
                 }
                 Input::SetName { body, name: self.take(n)?.to_vec() }
+            }
+            TAG_PRESENT => {
+                let jumps = self.flag()?;
+                Input::Present { centres: pe_seams::presence::Centres::decode(&mut self.b)?, jumps }
+            }
+            TAG_GONE => Input::Gone(crate::presence::Gone::decode(&mut self.b)?),
+            TAG_STARTED => Input::Started(crate::presence::Started::decode(&mut self.b)?),
+            TAG_LINKED => Input::Linked { cells: crate::presence::read_links(&mut self.b)? },
+            TAG_PARTS => Input::Parts { until: u64::from_le_bytes(self.arr()?) },
+            TAG_GOES_ON => Input::GoesOn,
+            TAG_AGREES => Input::Agrees(crate::agreed::Agrees::decode(&mut self.b)?),
+            TAG_CALLS => Input::Calls(crate::called::decode(&mut self.b)?),
+            TAG_ARRIVE => {
+                let body = if self.flag()? { Some(self.id()?) } else { None };
+                let place = if self.flag()? { Some(self.pos()?) } else { None };
+                let heading = u32::from_le_bytes(self.arr()?);
+                Input::Arrive(match body {
+                    Some(body) => Arrive::Wakes { body, place, heading },
+                    None => Arrive::Anew { place, heading },
+                })
             }
             _ => return None,
         })
@@ -264,7 +325,11 @@ impl Input {
             | Input::Publish { object, .. } => vec![*object],
             Input::Grab { object, hand } => [Some(*object), *hand].into_iter().flatten().collect(),
             Input::Move { body, .. } | Input::Away { body } | Input::SetName { body, .. } => vec![*body],
-            Input::Invite { .. } | Input::Uninvite { .. } => Vec::new(),
+            Input::Invite { .. } | Input::Uninvite { .. } | Input::Clear { .. } => Vec::new(),
+            Input::Present { .. } | Input::Gone(_) | Input::Started(_) => Vec::new(),
+            Input::Linked { .. } | Input::Parts { .. } | Input::GoesOn => Vec::new(),
+            Input::Arrive(Arrive::Wakes { body, .. }) => vec![*body],
+            Input::Arrive(Arrive::Anew { .. }) | Input::Agrees(_) | Input::Calls(_) => Vec::new(),
         }
     }
 
@@ -381,12 +446,61 @@ impl Input {
                 w.u8(if matches!(self, Input::Invite { .. }) { TAG_INVITE } else { TAG_UNINVITE });
                 w.raw(&key.0);
             }
+            Input::Clear { maker } => {
+                w.u8(TAG_CLEAR);
+                w.raw(&maker.0);
+            }
             Input::SetName { body, name } => {
                 w.u8(TAG_SET_NAME);
                 w.id(*body);
                 // At most 128 bytes, so one length byte (a longer name encodes, and decodes as malformed).
                 w.u8(name.len().min(255) as u8);
                 w.raw(name);
+            }
+            Input::Present { centres, jumps } => {
+                w.u8(TAG_PRESENT);
+                w.u8(u8::from(*jumps));
+                centres.encode(&mut w.0);
+            }
+            Input::Gone(g) => {
+                w.u8(TAG_GONE);
+                g.encode(&mut w.0);
+            }
+            Input::Started(s) => {
+                w.u8(TAG_STARTED);
+                s.encode(&mut w.0);
+            }
+            Input::Linked { cells } => {
+                w.u8(TAG_LINKED);
+                crate::presence::write_links(&mut w.0, cells);
+            }
+            Input::Parts { until } => {
+                w.u8(TAG_PARTS);
+                w.raw(&until.to_le_bytes());
+            }
+            Input::GoesOn => w.u8(TAG_GOES_ON),
+            Input::Agrees(a) => {
+                w.u8(TAG_AGREES);
+                a.encode(&mut w.0);
+            }
+            Input::Calls(c) => {
+                w.u8(TAG_CALLS);
+                crate::called::encode(c, &mut w.0);
+            }
+            Input::Arrive(a) => {
+                w.u8(TAG_ARRIVE);
+                let (body, Arrive::Anew { place, heading } | Arrive::Wakes { place, heading, .. }) = (
+                    match a {
+                        Arrive::Wakes { body, .. } => Some(*body),
+                        Arrive::Anew { .. } => None,
+                    },
+                    a,
+                );
+                w.u8(u8::from(body.is_some()));
+                body.iter().for_each(|b| w.id(*b));
+                w.u8(u8::from(place.is_some()));
+                place.iter().for_each(|p| w.pos(p));
+                w.raw(&heading.to_le_bytes());
             }
         }
         w.0
@@ -401,19 +515,37 @@ impl Input {
     }
 }
 
-/// Where an entry goes in its frame (8.1, "Order within a frame"): 0 for a hand input (`Hand`, `BodyHand`) or a
-/// `Move` (8.2), 1 for everything else. A
+/// Where an entry goes in its frame (8.1, "Order within a frame"): 0 for a hand input (`Hand`, `BodyHand`), a
+/// `Move` (8.2) or an entry of who is present (`Present`, `Linked`, `Parts`, `GoesOn`; 3.5b: whoever comes into a cell may act there at
+/// once), 1 for everything else. A
 /// frame applies its entries stably sorted by this, so all hand inputs stamped `f` apply before `f`'s grabs,
 /// releases, pushes and edits (8.1, "The apply order of a frame"). Read from the class and the payload's first byte
 /// alone, never world state, so it is total and costs no decode. Exactly two phases; changing this is a world-format
 /// version change.
 pub fn input_phase(entry: &SignedEntry) -> u8 {
     let e = &entry.entry;
+    // Who is there comes before what is done there.
     let first = matches!(
         e.payload.first(),
-        Some(&(TAG_HAND | TAG_MOVE | TAG_BODY_HAND | TAG_HAND_FINGERS | TAG_BODY_HAND_FINGERS))
+        Some(
+            &(TAG_HAND
+                | TAG_MOVE
+                | TAG_BODY_HAND
+                | TAG_HAND_FINGERS
+                | TAG_BODY_HAND_FINGERS
+                | TAG_PRESENT
+                | TAG_LINKED
+                | TAG_PARTS
+                | TAG_GOES_ON)
+        )
     );
     u8::from(!(e.class == Class::Input && first))
+}
+
+/// Whether applying `entry` looks at every object, whatever it changes: an admin's `Clear`; or asks the physics what lies
+/// somewhere: a body that comes in. What it read is then no list of objects, so whoever steps only part of a world (replica.md, L4) has to step all of it for this one.
+pub fn reads_all(entry: &SignedEntry) -> bool {
+    entry.entry.class == Class::Input && matches!(entry.entry.payload.first(), Some(&(TAG_CLEAR | TAG_ARRIVE)))
 }
 
 // ---- settings -----------------------------------------------------------------------------------------------------
@@ -526,6 +658,7 @@ pub(crate) fn copy_cooldown(tables: &mut Arc<InputTables>, from: &InputTables, m
 
 pub(crate) fn copy_object(tables: &mut Arc<InputTables>, from: &InputTables, x: ObjectId) {
     let cooldowns = |t: &InputTables| -> Vec<((MemberKey, ObjectId), Frame)> {
+        // In a part: those of an object that is here.
         t.cooldowns.iter().filter(|((_, o), _)| *o == x).map(|(k, f)| (*k, *f)).collect()
     };
     let same = cooldowns(tables) == cooldowns(from)
@@ -611,8 +744,40 @@ impl World {
     }
 
     /// Applies one input entry at `frame`, its stamp frame (8.1). Total: any entry gives an outcome, and a refused one
-    /// changes nothing. An applied input creates nothing and has no inverse.
+    /// changes nothing, but that a push within the budget is spent all the same. An applied input creates nothing and has no inverse.
     pub fn apply_input(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Footprint) {
+        // Of a new body everybody knows that it counts, and those who have its place where it is: nobody waits for a verdict.
+        if entry.entry.payload.first_chunk() == Some(&[TAG_ARRIVE, 0]) {
+            return self.input_here(frame, entry);
+        }
+        let traced = crate::happened::leaves_a_trace(entry).then(|| entry.id());
+        self.judged(
+            frame,
+            || crate::here::named_by(entry),
+            crate::here::Judge::Input(traced),
+            |w| w.input_here(frame, entry),
+        )
+    }
+
+    /// How many inputs of `frame` were applied so far.
+    pub(crate) fn applied_in(&self, frame: Frame) -> u32 {
+        if self.input_seq.0 == frame { self.input_seq.1 } else { 0 }
+    }
+
+    /// Where a value that `author` publishes in `frame` stands among the others' of that frame (logic.md 7.4). Where everybody gets
+    /// every action it is the input's index in the frame's applied order: every machine applies a frame's inputs in one order,
+    /// so that is a function of the agreed log.
+    ///
+    /// **Where everybody has a part** nobody has all of a frame's inputs, and the index would say how many somebody has got. There
+    /// it is the author's rank in the frame, by which that order goes: of a field each member has one value alone.
+    pub(crate) fn index_in(&self, frame: Frame, line: LineId, author: &MemberKey) -> u32 {
+        match self.in_parts() {
+            true => (pe_seams::tie_rank(line, frame, author) >> 32) as u32,
+            false => self.applied_in(frame),
+        }
+    }
+
+    fn input_here(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Footprint) {
         let e = &entry.entry;
         let input = match (e.class, Input::decode(&e.payload)) {
             (Class::Input, Some(i)) => i,
@@ -620,10 +785,8 @@ impl World {
         };
         let mut fp = Footprint::default();
         let mut notes = Vec::new();
-        // The input's index in its frame's applied order (logic.md 7.4): every machine applies a frame's inputs in one
-        // order, so this is a function of the agreed log.
-        let index = if self.input_seq.0 == frame { self.input_seq.1 } else { 0 };
-        self.input_seq = (frame, index.saturating_add(1));
+        let index = self.index_in(frame, e.line, &e.author);
+        self.input_seq = (frame, self.applied_in(frame).saturating_add(1));
         let r = match input {
             Input::Hand { hand, poses, hold } => self.hand_input(frame, e.author, hand, poses, hold, &mut fp),
             Input::Grab { object, hand } => self.grab(frame, e.author, object, hand, &mut fp),
@@ -645,9 +808,22 @@ impl World {
             Input::Invite { key } => self.invite_input(e.author, key, true, &mut notes, &mut fp),
             Input::Uninvite { key } => self.invite_input(e.author, key, false, &mut notes, &mut fp),
             Input::SetName { body, name } => self.name_input(e.author, body, &name, &mut notes, &mut fp),
+            Input::Clear { maker } => self.clear_input(frame, e.author, entry.id(), maker, &mut fp),
+            Input::Present { centres, jumps } => self.present_input(frame, e.author, centres, jumps),
+            Input::Gone(g) => self.gone_input(frame, e.author, g),
+            Input::Started(s) => self.started_input(frame, e.author, s),
+            Input::Linked { cells } => self.link_input(frame, e.author, &cells),
+            Input::Parts { until } => self.parts_input(frame, e.author, until),
+            Input::GoesOn => self.go_on_input(frame, e.author),
+            Input::Agrees(a) => self.agrees_input(frame, e.author, entry.id(), a),
+            Input::Calls(c) => self.calls_input(frame, e.author, &c, &mut fp),
+            Input::Arrive(a) => self.arrive_input(frame, (e.author, e.line, entry.id()), a, &mut notes, &mut fp),
         };
         match r {
-            Ok(()) => (Outcome::Applied { created: Vec::new(), overwrote: Vec::new(), notes, inverse: None }, fp),
+            Ok(()) => {
+                let created = fp.created.clone();
+                (Outcome::Applied { created, overwrote: Vec::new(), notes, inverse: None }, fp)
+            }
             Err(reason) => (Outcome::Refused { op: None, reason }, Footprint::default()),
         }
     }
@@ -756,6 +932,7 @@ impl World {
             return Err(invalid());
         }
         self.check_feed_value(object, component, field, &value)?;
+        self.acts_within(author, object)?;
         let key = FeedKey { object, component, field, member: author };
         Arc::make_mut(&mut self.per_player).feed.insert(key, FeedValue { value, frame, index });
         Ok(())
@@ -829,6 +1006,7 @@ impl World {
         if !self.store.has::<pe_sim::Transform>(hand) || !framed {
             return Err(invalid());
         }
+        self.hand_within(author, hand, poses.iter().map(|p| p.pos))?;
         let first = poses[0];
         let span = poses.len() as u32 + u32::from(hold);
         let row = Hand {
@@ -861,14 +1039,20 @@ impl World {
         Ok(())
     }
 
-    /// Implicit renewal (8.1): every claim `author` holds with `hand` lasts at least until `now`'s claim length.
+    /// Implicit renewal (8.1): every claim `author` holds with `hand` lasts at least until `now`'s claim length. But not on what
+    /// lies out of their range, or a hand that is somewhere else could keep it from everybody there: that claim ends in its time.
     pub(crate) fn renew_claims_of(&mut self, author: MemberKey, hand: ObjectId, now: Frame) {
-        if self.claims.values().any(|c| c.hand == hand && c.member == author) {
-            let until = self.claim_until(now);
-            for c in Arc::make_mut(&mut self.claims).values_mut() {
-                if c.hand == hand && c.member == author {
-                    c.until = c.until.max(until);
-                }
+        // In a part: what this hand holds here. What it holds elsewhere lasts longer there.
+        let held = self.claims.iter().filter(|(_, c)| c.hand == hand && c.member == author).map(|(&x, _)| x);
+        let held: Vec<ObjectId> = held.filter(|&x| self.acts_within(author, x).is_ok()).collect();
+        if held.is_empty() {
+            return;
+        }
+        let until = self.claim_until(now);
+        let claims = Arc::make_mut(&mut self.claims);
+        for x in held {
+            if let Some(c) = claims.get_mut(&x) {
+                c.until = c.until.max(until);
             }
         }
     }
@@ -950,7 +1134,10 @@ impl World {
         fp: &mut Footprint,
     ) -> Result<(), Reason> {
         let until = self.claim_until(now);
-        match self.grab_check(now, author, object, hand, ReachFrom::Hand)? {
+        let does = self.grab_check(now, author, object, hand, ReachFrom::Hand)?;
+        // A renewal too, or somebody could go away and keep it from everybody there ([`World::renew_claims_of`]).
+        self.acts_within(author, object)?;
+        match does {
             Grabbed::Renews => {
                 let c = Arc::make_mut(&mut self.claims).get_mut(&object).expect("grab_check found the author's claim");
                 c.until = c.until.max(until);
@@ -1019,8 +1206,9 @@ impl World {
         // Another member's claim on the object or anything in its subtree; the first in id order names the holder.
         // While recording (`crate::putback`), the same verdict by walking the subtree down and reading each claim in
         // it, so the reads are the subtree's records, all of them (a scan's whole range), and never another held
-        // object's chain. So too where many objects are held, so a grab doesn't cost more the more others hold.
-        if self.store.recording() || self.claims.len() > FEW_CLAIMS {
+        // object's chain. So too where many objects are held, so a grab doesn't cost more the more others hold. And in a part of
+        // a world, where something held that is a guess is to count only for a grab of what it hangs below.
+        if self.store.recording() || self.claims.len() > FEW_CLAIMS || !self.here().is_all() {
             let mut inside = self.store.subtree(object);
             inside.sort_unstable();
             let holder = inside
@@ -1033,6 +1221,7 @@ impl World {
                 return Err(Reason::Held { by });
             }
         } else {
+            // In a part: it goes the other way, above.
             for (&held, c) in self.claims.iter() {
                 if c.member != author && c.until > now && (held == object || self.is_ancestor(object, held)) {
                     return Err(Reason::Held { by: c.member });
@@ -1056,15 +1245,28 @@ impl World {
     /// notes each as a `Pack(body, KEY_GROUND)` read, beside the body's `Player` row and the ground's chain, so an
     /// entry only O has, or only W has, is in `R` or `R_W` and comes back by its key.
     fn supports(&self, author: MemberKey, object: ObjectId) -> bool {
+        // In a part of a world, what they stand on is known only with their body, and is a guess if that is one.
+        if !self.here().is_all()
+            && let Some(a) = self.arrivals.get(&author)
+        {
+            let _ = self.store.exists(a.body);
+        }
         if self.inputs.grounds.is_empty() {
             return false;
         }
+        // Whose body it is never changes, so another's is no read, a guess or not.
+        let owner = |b: &ObjectId| self.store.get::<crate::components::Player>(*b).map(|p| p.owner);
+        let others = |b: &ObjectId| !self.store.recording() && self.store.unrecorded(|| owner(b)) != Some(author);
         let stands = |(&body, &(ground, _)): (&ObjectId, &(ObjectId, Frame))| {
+            if others(&body) {
+                return false;
+            }
             self.note_table(crate::putback::Read::Pack(body, crate::player::KEY_GROUND));
             self.store.get::<crate::components::Player>(body).is_some_and(|p| p.owner == author)
                 && (ground == object || self.is_ancestor(object, ground))
         };
         if self.store.recording() {
+            // In a part: the author's body is asked for above.
             self.inputs.grounds.iter().map(stands).fold(false, |a, b| a | b)
         } else {
             self.inputs.grounds.iter().any(stands)
@@ -1075,7 +1277,7 @@ impl World {
     /// `now` (pe-app's pick, app.md 3.1 step 2; @coordinator-opus, and its 11-27 ruling after
     /// @fable-reviewer). Of the objects whose `Body` is marked grabbable, hands excepted, it considers those a
     /// `Grab` would claim ([`World::grab_check`]: not held by another member, nothing in their subtree held by one,
-    /// not under the author's cooldown) whose **real shape** is within `reach_mm` alone of `target`. The slack is left
+    /// not under the author's cooldown; and in the author's range) whose **real shape** is within `reach_mm` alone of `target`. The slack is left
     /// for prediction error. Real shapes are a sphere, a capsule, and an oriented box of `size` for boxes, hulls and
     /// meshes, and they sit inside the bounding spheres, so a pick is always in a `Grab`'s reach. Their order:
     /// 1. the gap between the hand's sphere ([`HAND_RADIUS`] about `target`) and the shape, 0 for anything it touches;
@@ -1098,6 +1300,7 @@ impl World {
     /// [`World::pick_grab`] with no index: it goes over every body of the world. The measure of what that saves, and what
     /// it is checked against.
     pub fn pick_grab_among_all(&self, now: Frame, author: MemberKey, hand: ObjectId, target: Pos) -> Option<ObjectId> {
+        // In a part: for the author alone, among what they have.
         self.pick_among(self.store.iter::<RigidBody>().map(|(id, _)| id), now, author, hand, target)
     }
 
@@ -1111,6 +1314,10 @@ impl World {
         target: Pos,
     ) -> Option<ObjectId> {
         let reach = f64::from(self.input_settings.reach_mm) / 1000.0;
+        // Worked out once, and only if something can be taken. This is asked on other threads than the one that steps.
+        let mut places = None;
+        let mut within =
+            |id| !self.in_parts() || self.lies_within(author, id, places.get_or_insert_with(|| self.places_aside()));
         let mut best: Option<(Pick, ObjectId)> = None;
         for id in bodies {
             if !self.grabbable(id) {
@@ -1123,7 +1330,7 @@ impl World {
             if best.as_ref().is_some_and(|(b, bid)| b.cmp(&key).then(bid.cmp(&id)).is_le()) {
                 continue;
             }
-            if self.grab_check(now, author, id, Some(hand), ReachFrom::Target(target)).is_ok() {
+            if self.grab_check(now, author, id, Some(hand), ReachFrom::Target(target)).is_ok() && within(id) {
                 best = Some((key, id));
             }
         }
@@ -1194,6 +1401,23 @@ impl World {
         if !finite(&impulse) {
             return Err(invalid());
         }
+        // The budget first, and spent whatever becomes of the push: so the sum follows from this member's own pushes alone, and
+        // a machine that lacks the object has the same one (world-model.md 8.1). One over the budget isn't spent, or who
+        // pushes too hard all the time would never get one through.
+        let budget = self.input_settings.push_budget;
+        let hz = u64::from(self.rate.hz());
+        let n = norm(impulse);
+        self.note_table(crate::putback::Read::Push(author));
+        let spent: f64 = self
+            .inputs
+            .pushes
+            .get(&author)
+            .map_or(0.0, |q| q.iter().filter(|(s, _)| s.0 + hz > now.0).map(|&(_, m)| m).sum());
+        if budget == 0 || (spent + n) * 1000.0 > f64::from(budget) {
+            return Err(invalid());
+        }
+        Arc::make_mut(&mut self.inputs).pushes.entry(author).or_default().push_back((now, n));
+
         if !self.store.exists(object) {
             return Err(self.absent(object));
         }
@@ -1217,19 +1441,7 @@ impl World {
                 return Err(invalid());
             }
         }
-        let budget = self.input_settings.push_budget;
-        let hz = u64::from(self.rate.hz());
-        let n = norm(impulse);
-        self.note_table(crate::putback::Read::Push(author));
-        let spent: f64 = self
-            .inputs
-            .pushes
-            .get(&author)
-            .map_or(0.0, |q| q.iter().filter(|(s, _)| s.0 + hz > now.0).map(|&(_, m)| m).sum());
-        if budget == 0 || (spent + n) * 1000.0 > f64::from(budget) {
-            return Err(invalid());
-        }
-        Arc::make_mut(&mut self.inputs).pushes.entry(author).or_default().push_back((now, n));
+        self.acts_within(author, object)?;
         fp.pushes.push(Push { object, impulse, at, author });
         Ok(())
     }
@@ -1282,7 +1494,7 @@ impl World {
     /// A body's bounding spheres (7.2): for its own `Collider` and each compound child's (a descendant reached without
     /// passing another `Body`), the shape's world centre and a radius covering it, scaled by the largest axis of its
     /// world scale. A box, mesh or hull is bounded by its `size` read as half extents.
-    pub(crate) fn bounds(&self, body: ObjectId) -> Vec<(Pos, f64)> {
+    pub fn bounds(&self, body: ObjectId) -> Vec<(Pos, f64)> {
         let mut out = Vec::new();
         let mut stack = vec![body];
         while let Some(x) = stack.pop() {
@@ -1310,10 +1522,12 @@ impl World {
         let g = f.next();
         let cool = frames(self.input_settings.cooldown_ms, self.rate.hz());
         let hz = u64::from(self.rate.hz());
+        // In a part: each row by itself, and those of what is here are.
         if self.inputs.cooldowns.values().any(|&u| u <= g) {
             Arc::make_mut(&mut self.inputs).cooldowns.retain(|_, u| *u > g);
         }
         if self.claims.values().any(|c| c.until <= g) {
+            // In a part: here too.
             let ended: Vec<(ObjectId, MemberKey)> =
                 self.claims.iter().filter(|(_, c)| c.until <= g).map(|(&o, c)| (o, c.member)).collect();
             Arc::make_mut(&mut self.claims).retain(|_, c| c.until > g);
