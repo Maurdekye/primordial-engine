@@ -1,0 +1,107 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4b94d0e10031d417b9a1e82490215303941cdc46",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4b94d0e10031d417b9a1e82490215303941cdc46",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling"
+   ],
+   "fails": [
+    "an_answer_with_an_older_guess_leaves_what_was_decided_here",
+    "near_and_far::each_tells_what_they_had_of_it",
+    "what_was_before_an_edit_that_was_judged_here_counts_as_got"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5807411257f2e7ad35f7dcd178b84b5814cdeb85",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive"
+   ],
+   "fails": [
+    "of_what_somebody_guesses_the_newest_answer_goes_and_no_older_one_after_it",
+    "how_much_was_let_go_is_said",
+    "whoever_goes_on_guessing_is_told_of_the_frame_they_stated_last"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "10e18528f7def3261f286fd20a963b224a5fbde4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive"
+   ],
+   "fails": [
+    "of_what_somebody_guesses_the_newest_answer_goes_and_no_older_one_after_it",
+    "how_much_was_let_go_is_said"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "05d710bb7afaedd4013e29fca6ca2a00f6755fd3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "of_two_answers"
+   ],
+   "fails": [
+    "of_two_answers_on_one_guess_only_the_newer_state_is_asked_for"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}

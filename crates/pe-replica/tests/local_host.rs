@@ -371,10 +371,10 @@ fn another_player_s_machine_runs_it_for_that_player() {
     });
 }
 
-/// `mirror`, built to use the script `asset` as its `dial`.
-fn mirror(asset: &[u8; 32]) -> Vec<u8> {
-    let logic = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/mirror");
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mirror");
+/// The test script `name`, built to use the script or shader `asset` as the one it names.
+fn built_for(name: &str, asset: &[u8; 32]) -> Vec<u8> {
+    let logic = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts").join(name);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let hex: String = asset.iter().map(|b| format!("{b:02x}")).collect();
     let sdk = pe_logic::build::engine_sdk().canonicalize().unwrap();
@@ -493,7 +493,7 @@ fn a_shared_script_uses_a_local_one_s_component_through_its_versions() {
         let source: Bytes = pe_world::script::pack_source(&[("src/lib.rs", b"// mirror\n".as_slice())]).unwrap().into();
         let v = Hash(BlobRef::of(&source).hash);
         let mut runner = LogicRunner::new(Settings::default(), RunSettings::default()).unwrap();
-        let wasm = mirror(&owner);
+        let wasm = built_for("mirror", &owner);
         let d = runner.inbox().describe(&wasm, &v).unwrap_or_else(|e| panic!("{e}"));
         assert!(!d.local);
         let names: Vec<_> = d.components.iter().map(|c| c.name()).collect();
@@ -556,5 +556,83 @@ fn a_shared_script_uses_a_local_one_s_component_through_its_versions() {
         let (_, missing, why) = run(&s.w, 2);
         assert_eq!(missing, [script]);
         assert!(why.as_ref().is_some_and(|w| w.contains("dial.Dial") && w.contains("differs")), "{why:?}");
+    });
+}
+
+/// A script moves an input of a player's shader (logic.md 7.5), by the shader's asset: through a new version with the same
+/// inputs too, whose component has another id. One whose inputs lie otherwise stops it with the reason.
+#[test]
+fn a_shared_script_moves_a_shader_s_input_through_its_versions() {
+    use pe_replica::logic::ScriptRunner;
+    use pe_replica::world::WorldModel;
+    use pe_seams::Stage;
+    use pe_world::shader::{Input, Inputs, Shader, What};
+    big_stack(|| {
+        let mut s = scene(&inbox());
+        let object = ObjectId::from_u128(DIAL);
+        let set =
+            |component, bytes| Op::SetRow { id: Target::Existing(object), row: Row { component, instance: 0, bytes } };
+        let block = |text: &str, inputs: &[&str]| -> Bytes {
+            let number = |n: &&str| Input {
+                name: n.to_string(),
+                what: What::F32 { default: vec![0.0], color: false, range: None },
+                about: String::new(),
+            };
+            let inputs = Inputs::new("Water", "", inputs.iter().map(number).collect()).unwrap();
+            Shader { helpers: 1, inputs, text: text.into() }.pack().into()
+        };
+        apply(&mut s.w, &mut s.b, 1, vec![Op::commit_shader(AssetTarget::New(0), None, block("// 1", &["speed"]))]);
+        let water = *s.w.idle_scripts().keys().next().expect("current at once");
+        let inputs = |w: &World| w.idle_scripts()[&water].components[0];
+        let first = inputs(&s.w);
+        apply(&mut s.w, &mut s.b, 1, vec![set(first, 1.0f32.to_le_bytes().to_vec())]);
+
+        // The script, attested by both players and put on the same object.
+        let source: Bytes = pe_world::script::pack_source(&[("src/lib.rs", b"// tide\n".as_slice())]).unwrap().into();
+        let v = Hash(BlobRef::of(&source).hash);
+        let mut runner = LogicRunner::new(Settings::default(), RunSettings::default()).unwrap();
+        let wasm = built_for("tide", &water);
+        let d = runner.inbox().describe(&wasm, &v).unwrap_or_else(|e| panic!("{e}"));
+        let mut components = d.components.clone();
+        components.push(tag_desc(&v));
+        let commit = Op::commit_script(AssetTarget::New(0), None, source, Hash([1; 32]), Hash([2; 32]), d.module, 1);
+        apply(&mut s.w, &mut s.b, 1, vec![Op::Register { components, modes: vec![] }, commit]);
+        let script = *s.w.pending().keys().next().expect("it waits for the other player");
+        let mut other = EntryBuilder::new(&TestKeys::new(5, 2), 1);
+        apply(&mut s.w, &mut other, 1, vec![Op::AttestBuild { script, version: v, module: d.module }]);
+        s.w.end_frame(Frame(1));
+        assert_eq!(s.w.shared_modules().count(), 1, "active");
+        let tide = d.components.iter().find(|c| c.name() == "Tide").unwrap().id();
+        let ours = vec![set(tag_desc(&v).id(), vec![]), set(tide, 0.5f32.to_le_bytes().to_vec())];
+        apply(&mut s.w, &mut s.b, 2, ours);
+        runner.insert(&wasm).unwrap();
+
+        let mut run = |w: &World, f: u64| {
+            let mut p = PeWorld::new(w.clone(), DomainId(0));
+            let missing = p.logic_stage(Frame(f), Stage::LogicPrePhysics, &mut runner).missing;
+            (p.world().clone(), missing, runner.why_missing(&script))
+        };
+        let speed =
+            |w: &World| f32::from_le_bytes(w.store().get_raw(inputs(w), object).unwrap()[..4].try_into().unwrap());
+        let (w, missing, why) = run(&s.w, 2);
+        assert!(missing.is_empty(), "{why:?}");
+        assert_eq!(speed(&w), 1.5, "the script moved it");
+        s.w = w;
+
+        let next = |s: &mut Scene, block| {
+            let base = Some(s.w.idle_scripts()[&water].version);
+            apply(&mut s.w, &mut s.b, 2, vec![Op::commit_shader(AssetTarget::Existing(water), base, block)]);
+        };
+        next(&mut s, block("// 2", &["speed"]));
+        assert_ne!(inputs(&s.w), first, "the new version's own component");
+        let (w, missing, why) = run(&s.w, 3);
+        assert!(missing.is_empty(), "{why:?}");
+        assert_eq!(speed(&w), 2.0, "it goes on where it was");
+
+        next(&mut s, block("// 3", &["speed", "depth"]));
+        let (w, missing, why) = run(&s.w, 3);
+        assert_eq!(missing, [script]);
+        assert!(why.as_ref().is_some_and(|w| w.contains("water.Water") && w.contains("differs")), "{why:?}");
+        assert_eq!(speed(&w), 1.5, "nobody moves it now");
     });
 }
