@@ -3125,7 +3125,9 @@ pub(crate) mod tests {
     fn the_first_table_of_a_session() {
         let line = pe_seams::LineId(pe_seams::Hash([4; 32]));
         let exclude = pe_world::preset::home::scenery_ids().to_vec();
-        for n in [1_000u32, 4_000, 100_000] {
+        // 100,000 objects take over two hours on GitHub's machines, and the landing checks run this too: only by hand.
+        let by_hand = std::env::var_os("PE_HUGE_HOME").map(|_| 100_000u32);
+        for n in [1_000u32, 4_000].into_iter().chain(by_hand) {
             let dir = temp("first-table");
             let store = Store::at(dir.clone()).with_tables();
             let open = |c: &Content| {
