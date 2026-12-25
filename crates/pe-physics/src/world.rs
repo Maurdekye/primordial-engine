@@ -320,6 +320,10 @@ pub struct PhysicsWorld {
     pub(crate) couplings: Option<crate::coupling::Couplings>,
     /// Where steps and moves looked since it was last read, when on ([`PhysicsWorld::set_looking`]). In no image.
     pub(crate) looked: Option<crate::looked::Looked>,
+    /// Whom each object still waits for, when on ([`PhysicsWorld::set_waits`]). In every saved state, in no hash.
+    pub(crate) waits: Option<Box<crate::waits::Waits>>,
+    /// What stood still and went on since it was last asked for ([`PhysicsWorld::went_on`]). In no image.
+    pub(crate) went_on: Vec<Vec<ObjectId>>,
     /// The coupling log's last saved state, shared by saves while the log hasn't changed (L4's (a)).
     pub(crate) coupling_cache: Option<std::sync::Arc<crate::coupling::CouplingState>>,
     /// Restores that seeded the coupling log afresh ([`PhysicsWorld::coupling_reseeds`]).
@@ -649,6 +653,8 @@ impl PhysicsWorld {
             poisoned: false,
             couplings: None,
             looked: None,
+            waits: None,
+            went_on: Default::default(),
             coupling_cache: None,
             coupling_reseeds: 0,
             gone_moves: Vec::new(),
@@ -705,6 +711,7 @@ impl PhysicsWorld {
             config,
             couplings,
             looked,
+            waits,
             coupling_reseeds,
             coupling_costs,
             // A reset not told yet: this world tells it.
@@ -726,6 +733,7 @@ impl PhysicsWorld {
             // What changed since the logs were last read, and what is cached of them: `old`'s line's.
             coupling_cache: _,
             gone_moves: _,
+            went_on: _,
             slot_objects: _,
             // The bookkeeping of saves: relative to each world's own images. The generations are unique in the process.
             bodies_gen: _,
@@ -749,8 +757,14 @@ impl PhysicsWorld {
         if looked.is_some() && !self.looking() {
             self.set_looking(true);
         }
+        if let Some(old) = waits {
+            self.take_waits_place(old);
+        }
         if world.moves.is_some() && self.world.moves.is_none() {
             self.set_moves(true);
+        }
+        if world.notes_wakes && !self.notes_wakes() {
+            self.set_notes_wakes(true);
         }
         self.coupling_reseeds += *coupling_reseeds;
         self.coupling_costs.add(coupling_costs);
@@ -903,12 +917,29 @@ impl PhysicsWorld {
     pub fn remove_body(&mut self, id: ObjectId) -> Result<(), PhysicsError> {
         self.usable()?;
         self.writable(id)?;
+        self.hand_on_waits(id);
+        self.remove_quietly(id)?;
+        // What it touched goes on without it.
+        self.drain_went_on();
+        self.went_on.iter_mut().for_each(|g| g.retain(|&x| x != id));
+        self.went_on.retain(|g| !g.is_empty());
+        Ok(())
+    }
+
+    /// [`Self::remove_body`] of one that goes with all it touches, or that a restore puts back: nobody takes over its list
+    /// ([`crate::Wait`]).
+    pub(crate) fn remove_quietly(&mut self, id: ObjectId) -> Result<(), PhysicsError> {
+        self.usable()?;
+        self.writable(id)?;
         let body = self.bodies.remove(&id).ok_or(PhysicsError::NotBound(id))?;
         self.bodies_changed(&[]);
         self.wrote(id);
         self.contact_caps.remove(&id);
         self.players.remove(&id);
         self.grounds.remove(&id);
+        if let Some(w) = &mut self.waits {
+            w.now.remove(id);
+        }
         let is_static = body_get_type(&self.world, body) == BodyType::Static;
         if is_static {
             self.statics_gen = fresh_gen();
@@ -935,7 +966,7 @@ impl PhysicsWorld {
     }
 
     /// The keys of the joints on Box3D's body `b`.
-    fn joints_on(&self, b: i32) -> Vec<JointKey> {
+    pub(crate) fn joints_on(&self, b: i32) -> Vec<JointKey> {
         let mut out = Vec::new();
         let mut at = self.world.bodies[b as usize].head_joint_key;
         while at != -1 {
@@ -1719,7 +1750,9 @@ impl PhysicsWorld {
         }
         self.world.step(dt, self.config.sub_steps);
         self.drain_step_log();
+        self.drain_went_on();
         self.note_carried(carried, riders);
+        self.spread_waits();
         // A sleeping body a new static lies next to has a new contact in its record, and nothing woke it.
         for b in std::mem::take(&mut self.world.quiet_contacts) {
             if let Some(&id) = self.objects.get(&(b + 1)) {
