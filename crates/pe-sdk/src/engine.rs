@@ -8,7 +8,7 @@
 //! [`Pose`], which the host computes, hands out a [`Pos`] and conversions between spaces, never plain numbers of a
 //! place.
 
-use crate::component::{Component, Field, FieldDesc, LinearRgb, MemberKey};
+use crate::component::{Component, Field, FieldDesc, LinearRgb, MemberKey, ObjectId};
 use crate::layout::FieldKind;
 use crate::space::{Offset, OutOfRange, Own, Parent, Pos, Space, World};
 
@@ -20,6 +20,7 @@ macro_rules! engine_component {
         pub struct $name { $($(#[$fm])* $fv $f: $t),* }
 
         impl Component for $name {
+            fn __pe_made() {}
             fn decode_row(bytes: &[u8]) -> Option<Self> {
                 Some(Self {
                     $($f: crate::component::decode_field::<$t>(bytes, ::core::mem::offset_of!($name, $f))?,)*
@@ -53,6 +54,38 @@ engine_component! {
         pub color: LinearRgb,
         pub inner_angle: f32,
         pub outer_angle: f32,
+    }
+}
+
+engine_component! {
+    /// How an object is drawn (pe-world `Renderer`). A script may write `active` and no other field of it, so it names that:
+    /// `write: [r: Renderer { mut active }]`. While `active` is false the object isn't drawn. Its scripts go on.
+    Renderer = "pe.Renderer" {
+        mesh: File,
+        material: ObjectId,
+        /// A built-in mesh's dimensions, in metres; half the extents of any other's bounds.
+        pub size: [f32; 3],
+        pub active: bool,
+        /// Whether it casts a shadow.
+        pub shadows: bool,
+        _pad: [u8; 2],
+    }
+}
+
+/// A stored file's reference in an engine row: its hash and its length, which a script has no use for.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct File([u64; 5]);
+
+impl Field for File {
+    fn __pe_made() {}
+    const KIND: FieldKind = FieldKind::U64;
+    const COUNT: u32 = 5;
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        <[u64; 5]>::decode(bytes).map(File)
+    }
+    fn encode(&self, out: &mut [u8]) {
+        self.0.encode(out);
     }
 }
 
@@ -163,6 +196,7 @@ impl core::fmt::Debug for EngineOnly {
 }
 
 impl Field for EngineOnly {
+    fn __pe_made() {}
     const KIND: FieldKind = FieldKind::Hash;
     const COUNT: u32 = 1;
     fn decode(bytes: &[u8]) -> Option<Self> {

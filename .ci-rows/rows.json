@@ -1,0 +1,48 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d4eba5f02033229327dcecf779d29c18daad486c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "what_somebody_deleted_while_cut_off_is_gone",
+    "what_two_did_apart_counts_for_both"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "490452fd49b0158b210be8f6e31be17d68217f99",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::missing",
+    "what_somebody_deleted_while_cut_off_is_gone"
+   ],
+   "fails": [
+    "what_a_return_lost_is_said_and_what_was_removed_or_moved_is_not",
+    "what_was_removed_counts_as_removed_though_nothing_says_so_any_more",
+    "what_somebody_deleted_while_cut_off_is_gone_for_whoever_is_far_away_too"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
