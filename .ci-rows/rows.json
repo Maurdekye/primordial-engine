@@ -1,0 +1,62 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ecf273f4d95218e36b26cf879bd210775c412636",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a245c010c897bf9ae1076fcd36e3a7d82e469520",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "whoever_has_the_latest"
+   ],
+   "fails": [
+    "replica::joined::tests::whoever_has_the_latest_version_of_what_nobody_has_goes_on_with_it"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1c2713c3ab9424fe9915734ee648f9c057b371e2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "whoever_has_the_latest"
+   ],
+   "fails": [
+    "replica::joined::tests::whoever_has_the_latest_version_of_what_nobody_has_goes_on_with_it"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
