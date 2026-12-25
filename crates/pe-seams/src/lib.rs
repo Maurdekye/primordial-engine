@@ -93,7 +93,7 @@ pub use transport::{FrameClock, Lane, LinkState, LinkStats, NetEvent, PeerGame, 
 pub use trie::Trie;
 pub use view::{
     Activation, ActivationKey, ActivationOutcome, Appearance, BREAK_AWAY, BREAK_BACK, Blend, BlobRef, BuildFailure,
-    CarriedFile, Drawn, Effect, EffectCause, EffectKey, EffectKind, Face, FileKind, FrameView, Hand, HandFeed,
+    CarriedFile, Custom, Drawn, Effect, EffectCause, EffectKey, EffectKind, Face, FileKind, FrameView, Hand, HandFeed,
     HandInput, HandSource, HeadView, Health, Hit, Holder, Light, LightKind, Maps, Material, MoveFeed, MoveInput,
     ObjectClass, RigPose, RigTransform, Shape, Shows, Sound, SoundClips, SoundGenerator, StepRecord,
     UnlistedCorrections, ViewCounters, ViewFlags, ViewObject, VoidedWhy,

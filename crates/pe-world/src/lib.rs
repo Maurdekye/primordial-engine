@@ -15,6 +15,7 @@ pub mod acts;
 mod apply;
 pub mod branch;
 mod by_object;
+pub mod cleared;
 pub mod components;
 pub mod content;
 mod convert;
@@ -45,6 +46,7 @@ pub mod saved;
 pub mod saved_scripts;
 pub mod savelog;
 pub mod script;
+pub mod shader;
 mod source;
 mod stones;
 pub mod switch;
@@ -56,7 +58,7 @@ mod world;
 
 pub use apply::{ActivationResult, Blocked, Caps, Draft, Footprint, FrameEnd, Push, Thrown, Voided};
 pub use components::BlobRef;
-pub use input::{HandPose, Input, InputSettings, input_phase};
+pub use input::{HandPose, Input, InputSettings, input_phase, reads_all};
 pub use kept::KeptRound;
 pub use leave::LeaveReport;
 pub use near::set_thread_start as set_search_thread_start;
@@ -67,7 +69,7 @@ pub use read::{ObjectInfo, Value, WorldSnapshot};
 pub use removal::Removal;
 pub use replica::{GRAVITY, Settings};
 pub use script::{
-    BuildFailure, EngineComponent, LogicReport, ModuleRow, PendingCommit, PerPlayerDrop, PinDrop, RekeyReport,
+    BuildFailure, EngineComponent, LogicReport, Loss, ModuleRow, PendingCommit, PerPlayerDrop, PinDrop, RekeyReport,
     VoidKind, script_component_id,
 };
 pub use stones::Stones;

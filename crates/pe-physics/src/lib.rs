@@ -47,6 +47,8 @@ mod player;
 mod saved_rows;
 mod selftest;
 mod slots;
+mod still;
+mod waits;
 mod world;
 
 pub mod coupling;
@@ -76,6 +78,7 @@ pub use pe_core::ids::ObjectId;
 pub use player::{Ground, MoverInput, PLAYER, PLAYER_CATEGORY, PlayerParams, PlayerState, Walk, walk, walk_axes};
 pub use saved_rows::BodyRow;
 pub use selftest::{SELF_TEST_DT, SELF_TEST_FRAMES, SelfTestDigest, self_test_digest};
+pub use waits::Wait;
 pub use world::{
     Carried, GrabSpring, Hit, HoldReach, JointDesc, JointKey, JointKind, PhysicsWorld, Pose, Push, Rider, WriteBack,
     check_hull, hull_vertices,
