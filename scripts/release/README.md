@@ -38,7 +38,8 @@ machine, on the downloaded artifact, and scans again with the local term file.
 profile paths, mail ids, e-mail addresses outside the licence files, and tailnet addresses. It reports the
 absolute build paths a binary keeps for a person to read. Its `--allow` file accepts hits found to be harmless
 (a third-party author's address, a byte run in a binary). Like the term file, it stays out of the repository,
-and so does the scan's output.
+and so does the scan's output. A term of at most three letters that is only the distance of a call or an address
+load in x86-64 machine code doesn't stop it: a NOTE counts these per file, and far more than a handful is worth a look.
 
 Each kit carries the build service's Rust toolchain (`toolchain/`) and pe-sdk, so scripted worlds open and join
 (`scripts/friend-kit/kit_toolchain.py`). `scripts/friend-kit/toolchain.sha256` lists the toolchain's files as rustup
