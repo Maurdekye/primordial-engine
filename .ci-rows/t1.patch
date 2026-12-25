@@ -1,0 +1,14 @@
+diff --git a/crates/pe-replica/src/replica/from_file.rs b/crates/pe-replica/src/replica/from_file.rs
+index 0d1a9d3ae4df50be28b7ca8651e559400c325109..aa87204758780482add7b910d1313b643673c32a 100644
+--- a/crates/pe-replica/src/replica/from_file.rs
++++ b/crates/pe-replica/src/replica/from_file.rs
+@@ -148,7 +148,8 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Places for ReplicaImpl<W> {
+     }
+ 
+     fn had_before(&self, cell: &CellKey) -> Option<Frame> {
+-        let kept = self.kept_own(std::slice::from_ref(cell))?;
++        // RED: nothing is kept.
++        let kept = self.kept_own(std::slice::from_ref(cell)).filter(|_| false)?;
+         let i = kept.cells.binary_search_by(|(c, _)| c.cmp(cell)).ok()?;
+         match kept.cells[i].1.state {
+             CellState::Whole { since } | CellState::Started { since } => Some(since),
