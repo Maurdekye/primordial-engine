@@ -1,0 +1,104 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b7ae5f7a0ffa4a8cf75e37d768ca1606c23f6423",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_26_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1e21098166ca2bc8ecc70bddd4edc572a933a4ba",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6515432fd2596348c04075f62e12f8ed0bddbc69",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_joins_far_away_and_walks_up_is_there_for_the_other"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6515432fd2596348c04075f62e12f8ed0bddbc69",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "arrive::"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "818fd1950e291b705d79a363a683f68606d8a59b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_joins_far_away_and_walks_up_is_there_for_the_other"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

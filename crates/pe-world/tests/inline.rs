@@ -241,7 +241,14 @@ fn the_inline_class_and_the_empty_blob() {
 fn a_copy_introduces_nothing() {
     let mut f = fx();
     let id = created(&both(&mut f, &tx(vec![named(b"Cup")], vec![b"Cup".to_vec()])));
-    let copy = Op::Copy { source: Target::Existing(id), new: 0, parent: Target::Root, index: None, size: 1 };
+    let copy = Op::Copy {
+        source: Target::Existing(id),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[id]),
+    };
     assert_eq!(refused(&both(&mut f, &tx(vec![copy.clone()], vec![b"Cup".to_vec()]))), Reason::Invalid { field: None });
     assert!(matches!(both(&mut f, &tx(vec![copy], vec![])), Outcome::Applied { .. }));
 }
