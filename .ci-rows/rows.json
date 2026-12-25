@@ -1,0 +1,123 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9f4878a60e590e2bc29ab6e718882f7e64993875",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_27_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "65d76cbbe95512f22f058c81f239ee9e3ca1bb87",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_27_clocks"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "117525c53964ffafdf1b2e4578dab5bd32b68955",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--no-fail-fast"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "76d7cf7126df866640e29bc4e0374fa1ce2aefee",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--test",
+    "telling",
+    "--test",
+    "silent",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "76d7cf7126df866640e29bc4e0374fa1ce2aefee",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--test",
+    "restore",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "46daf66ecf0dc6b22e1b65b69b44096dbd552cd3",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "whoever_walks_has_every_place_they_come_to"
+   ],
+   "fails": [
+    "whoever_walks_has_every_place_they_come_to"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
