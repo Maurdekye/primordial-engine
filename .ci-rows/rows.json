@@ -1,0 +1,26 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fa575fbb548bd268bd951a3889df0783ae3bba23",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_file_is_asked_of_whoever_named_it",
+    "a_display_blob_one_member_wrote_reaches"
+   ],
+   "patch": null
+  }
+ ]
+}
