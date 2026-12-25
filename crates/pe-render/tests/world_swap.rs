@@ -71,6 +71,7 @@ fn view(frame: u64, epoch: HostTime, objects: Vec<ViewObject>, effects: Vec<Effe
         hits_from: None,
         unlisted_corrections: None,
         heads: Vec::new(),
+        places: None,
     })
 }
 

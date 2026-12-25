@@ -284,8 +284,9 @@ fn a_copy_of_a_template_is_live_and_starts_at_rest_the_template_stays_inert() {
     let mut b = EntryBuilder::on_line(&keys, 0, LINE);
     let (stack, spawned) = (find(&w, n::STACK).unwrap(), find(&w, n::SPAWNED).unwrap());
     let size = subtree(&w, stack).len() as u32;
+    let of = pe_world::edit::copied_mark(&w.copied_with(stack, 100));
     let ops = vec![
-        Op::Copy { source: Target::Existing(stack), new: 0, parent: Target::Existing(spawned), index: None, size },
+        Op::Copy { source: Target::Existing(stack), new: 0, parent: Target::Existing(spawned), index: None, size, of },
         Op::SetRow { id: Target::New(0), row: row(Transform::local([1.0, 0.0, -1.0])) },
     ];
     let (o, fp) = edit(&mut w, &mut b, ops);
