@@ -436,6 +436,173 @@ pub struct SessionInfo {
     /// (S6 v1.18; api.md 5.1.) Admins only: every pair this machine compares by frame signatures. Left out when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pairs: Vec<PairInfo>,
+    /// (S6 v1.25.) How far this machine sees; left out where the whole world is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surroundings: Option<Surroundings>,
+    /// For tests, when asked for (api.md 5.1, "What tests read").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Parts>,
+}
+
+/// What `session` takes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionAsk {
+    // Gives `parts`. Left out of the tool schema: it's for tests, and no agent needs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(skip)]
+    pub cells: bool,
+}
+
+/// What this machine has of the world and what the others cost it, for tests (api.md 5.1, "What tests read").
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Parts {
+    /// The frame it was taken at: about once a second.
+    pub as_of: Frame,
+    /// The hash of the whole world at the last settled signature frames, newest first.
+    pub signed: Vec<SignedAt>,
+    /// Everyone this machine has sent anything to or had anything from, those who left among them.
+    pub traffic: Vec<MemberTraffic>,
+    /// The cells of the world this machine has or is getting, by name. Left out where the whole world is here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<CellPart>,
+    /// How much it holds, all in all. Left out where the whole world is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds: Option<Holds>,
+}
+
+/// One cell of the world on this machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CellPart {
+    /// `"<level>:<x>,<y>,<z>"`: a cell of level n is 1,024 m × 2^n wide, and x, y, z count cells of its level. Every
+    /// machine names a cell alike.
+    pub cell: String,
+    pub state: CellIs,
+    /// The frame it has been in this state from.
+    pub since: Frame,
+    /// Every state kept from this frame on has all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole_from: Option<Frame>,
+    /// Nobody online had the real one, so it was started from something else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<StartedFrom>,
+    /// Something in it is worked out without everything that could have mattered, from this frame on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_since: Option<Frame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_frame: Option<Frame>,
+    /// Who is present in it by their signed word, and since when.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub present: Vec<PresentIn>,
+    /// Those because of whom it doesn't settle further just now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_for: Vec<MemberId>,
+    /// Its hash at the last signed frames, newest first, as it is now: after a return, the new one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hashes: Vec<CellHash>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CellIs {
+    /// In the player's range and on its way.
+    Arriving,
+    /// In the player's range and complete.
+    Here,
+    /// Held only because it borders on what is in range.
+    Strip,
+    /// Kept for others, and not computed.
+    Stored,
+}
+
+/// What a place was started from whose real state nobody online had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StartedFrom {
+    pub at: Frame,
+    /// How old the copy is that it was started from: the step it was made at, counted from the domain's beginning over all
+    /// sessions. A frame counts from the session's. Without a copy it started empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_step: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PresentIn {
+    pub member: MemberId,
+    pub since: Frame,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CellHash {
+    pub frame: Frame,
+    pub hash: String,
+}
+
+/// How much of the world this machine holds, and how much of that lies outside its player's range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Holds {
+    pub cells: u64,
+    pub things: u64,
+    /// Heaps, stacks and single things that move, each one group. Left out while nothing counts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving_groups: Option<u64>,
+    pub cells_outside: u64,
+    pub things_outside: u64,
+}
+
+/// The world's hash at one frame. Two machines have the same world there if both values are the same. Where `entries`
+/// differs, they don't have the same actions yet, and `world` says nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SignedAt {
+    pub frame: Frame,
+    pub entries: String,
+    pub world: String,
+}
+
+/// The bytes between this machine and one member since the game started.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MemberTraffic {
+    pub member: MemberId,
+    pub sent: WayTraffic,
+    pub received: WayTraffic,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WayTraffic {
+    /// Every byte on the line, repeats, encryption and acknowledgements among them, and voice.
+    pub line: u64,
+    /// The messages alone, each counted once.
+    pub messages: KindBytes,
+}
+
+/// Bytes of messages by what they are for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KindBytes {
+    /// How far everybody is, signatures, questions for what is missing.
+    pub statements: u64,
+    /// Edits, roles, joins and leaves.
+    pub actions: u64,
+    /// Players' inputs: hands, grabs, pushes.
+    pub hands: u64,
+    /// The world itself, to join, catch up or repair, or because it came into range.
+    pub world: u64,
+    /// The world only so that the other machine stores it (regions).
+    pub stored: u64,
+    /// Files by their hash: meshes, pictures, sounds.
+    pub files: u64,
+    /// What is only shown, such as a menu's place.
+    pub shown: u64,
+}
+
+impl std::ops::AddAssign for KindBytes {
+    fn add_assign(&mut self, o: KindBytes) {
+        self.statements += o.statements;
+        self.actions += o.actions;
+        self.hands += o.hands;
+        self.world += o.world;
+        self.stored += o.stored;
+        self.files += o.files;
+        self.shown += o.shown;
+    }
 }
 
 /// A script this machine doesn't run (api.md 5.1; S6 v1.9, coordinator): its module isn't held here,
@@ -621,6 +788,11 @@ pub struct ObjectView {
     /// while the shader is drawn, and for a material without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shader_not_drawn: Option<String>,
+    // For tests of regions (S6 v1.29): the cell its thing lies in, named as `CellPart::cell` is. Only when `fields` names
+    // "cell", which "*" doesn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub cell: Option<String>,
 }
 
 /// A field a script's pure link keeps equal to its function of other fields.
@@ -648,6 +820,86 @@ pub struct QueryResult {
     pub cut: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<QuerySummary>,
+    /// (S6 v1.25.) What the query named that isn't here. Left out when empty, as in a world that is whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_here: Vec<NotHere>,
+    /// (S6 v1.25.) Set when something else that isn't here could match too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<Partial>,
+}
+
+/// Why something isn't in an answer (S6 v1.25; api.md 5.2, "A part of the world").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Away {
+    /// In the player's range and on its way.
+    Arriving,
+    /// Outside the range, or not known here at all.
+    Elsewhere,
+    /// Deleted.
+    Gone,
+}
+
+/// (S6 v1.25.) Something a call named by its id or path that isn't here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NotHere {
+    /// As the caller gave it.
+    pub id: ObjRef,
+    pub why: Away,
+    /// One engine-written sentence.
+    pub message: String,
+    /// What helps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<LastSeen>,
+}
+
+/// When this machine last had an object, and how far from the player it was then.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LastSeen {
+    pub frame: Frame,
+    pub away_m: f64,
+}
+
+/// (S6 v1.25.) Something that isn't here could belong to this answer too, so a count means "at least".
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Partial {
+    pub why: Away,
+    /// One engine-written sentence.
+    pub message: String,
+    /// How far from the player everything is here, whatever its size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete_to_m: Option<f64>,
+}
+
+/// (S6 v1.28; api.md 5.3.2a.) How a change stands whose place this machine doesn't have any more.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LeftPlace {
+    /// One engine-written sentence.
+    pub message: String,
+    /// Whose word the status is; left out until somebody who is there has told, or if nobody can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told_by: Option<MemberBrief>,
+}
+
+/// (S6 v1.25.) How far this machine sees, where it has a part of the world.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Surroundings {
+    /// Whether something in the player's range is still on its way.
+    pub loading: bool,
+    /// By size, since large things are here from farther away.
+    pub complete: Vec<Within>,
+    /// Nobody online has the latest state of a place in range: what is done there will be joined with it later.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub latest_missing: bool,
+}
+
+/// Every thing about `things_of_m` metres large is here within `complete_to_m` metres of the player.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Within {
+    pub things_of_m: f64,
+    pub complete_to_m: f64,
 }
 
 // S6 v1.11 (api.md 5.2): a summary query's answer. `count`: every match; `types`: how many matches carry each type;
@@ -926,6 +1178,10 @@ pub enum RefusalCode {
     NotReady,
     Compile,
     Dropped,
+    /// This machine doesn't have what the change names (S6 v1.25; api.md 5.3.3). Nothing was sent.
+    NotHere,
+    /// It was in the player's range when the change was made, and no longer at the change's frame (S6 v1.25).
+    OutOfRange,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1012,6 +1268,9 @@ pub struct Outcome {
     pub count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
+    /// (S6 v1.25.) Set when the change took only what is here of what it names, and there may be more elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<Partial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<Diff>,
     // S6 v1.17 (api.md 7, logic.md 3.5): a `code` change's `order` lines: a write another script's can hide, and
@@ -1047,6 +1306,10 @@ pub struct Outcome {
     /// Replaces a settled status reported earlier (a late change re-run in below the settled frame).
     #[serde(default, skip_serializing_if = "is_false")]
     pub corrected: bool,
+    /// (S6 v1.28.) Set once the player has left the place this change was made in before it settled there: this machine
+    /// can't see any more how it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<LeftPlace>,
 }
 
 // S6 v1.21 (api.md 7): a script's removal, read before the change.
@@ -1274,6 +1537,17 @@ pub enum SessionEvent {
     ScriptsNotRunning {
         count: u32,
     },
+    /// Things in the player's range are on their way, or all of them are here now (S6 v1.25; api.md 5.2.1).
+    Surroundings {
+        loading: bool,
+    },
+    /// Nobody online has the latest state of a place in the player's range, so what is done there will be joined with it
+    /// later; or, with `here`, the latest has come (S6 v1.25). It is at least `away_m` metres away from the player, 0 where
+    /// they are.
+    LatestMissing {
+        here: bool,
+        away_m: f64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1292,6 +1566,12 @@ pub struct Changes {
     pub mine: Vec<Outcome>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session: Vec<SessionEvent>,
+    /// Of the ids `where` names, at most 16: those that came into the player's range, and those that left it (S6 v1.25). Not
+    /// changes: what `went` isn't deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub came: Vec<ObjectId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub went: Vec<ObjectId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub motion: Vec<MotionSample>,
     /// More items wait past `limit`.
@@ -1348,6 +1628,9 @@ pub struct History {
     pub entries: Vec<HistoryEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more: Option<Cursor>,
+    /// Set in a part of the world: this lists what happened here while it was here (S6 v1.25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<Partial>,
 }
 
 // ---- capture (spec 8) ----------------------------------------------------------------------------------------------
@@ -1540,6 +1823,10 @@ impl ApiError {
 /// wait and `capture` block, each until the caller's deadline; none ever blocks the simulation thread.
 pub trait WorldApi: Send + Sync {
     fn session(&self, c: &Caller) -> SessionInfo;
+    /// `session`'s `parts`; `None` where nothing counts them.
+    fn parts(&self, _c: &Caller) -> Option<Parts> {
+        None
+    }
     fn schema(&self, c: &Caller, q: &SchemaQuery) -> Result<Schema, ApiError>;
     fn query(&self, c: &Caller, q: &Query) -> Result<QueryResult, ApiError>;
     fn apply(&self, c: &Caller, tx: Transaction, opts: &ApplyOpts) -> Result<Outcome, ApiError>;
@@ -1674,8 +1961,10 @@ mod tests {
             held: None,
             activation: None,
             scripts: Default::default(),
+            partial: None,
             removal: None,
             corrected: false,
+            left: None,
         };
         let v = serde_json::to_value(&o).unwrap();
         assert_eq!(v["status"], "refused");

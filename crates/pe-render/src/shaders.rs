@@ -180,6 +180,8 @@ pub(crate) struct FadingPipelines {
     pub ghost: wgpu::RenderPipeline,
     pub face: wgpu::RenderPipeline,
     pub shadow: wgpu::RenderPipeline,
+    /// The players' foxes': in the scene pass theirs fade by the ordinary pipeline, which leaves out pixels anyway.
+    pub skin_shadow: wgpu::RenderPipeline,
 }
 
 /// What a picture wants made beside the frames. What is for things that fade comes last, and its failure ends only it.
@@ -495,7 +497,7 @@ impl Shaders {
         } else {
             self.mapped.keys().map(|t| (*t, mapped_pipelines(device, layouts, &new.source, *t))).collect()
         };
-        new.fading = if same_scene {
+        new.fading = if same_scene && same_skin {
             self.fading.clone()
         } else {
             self.fading.keys().map(|t| (*t, fading_pipelines(device, layouts, &new.source, *t))).collect()
@@ -666,10 +668,10 @@ fn face_look<'a>(layouts: &'a Layouts, opaque: Look<'a>) -> Look<'a> {
 
 /// Call under the creation lock.
 fn fading_pipelines(device: &wgpu::Device, layouts: &Layouts, source: &Sources, t: Target) -> FadingPipelines {
-    let module = module(device, "pe-render scene, fading", source.scene_source(t.variant()));
+    let scene = module(device, "pe-render scene, fading", source.scene_source(t.variant()));
     let buffers = crate::scene::vertex_layouts();
     let opaque = plain_look(layouts, &buffers);
-    let make = |look| target_pipeline(device, &module, t, look);
+    let make = |look| target_pipeline(device, &scene, t, look);
     FadingPipelines {
         main: make(opaque),
         ghost: make(ghost_look(opaque)),
@@ -678,8 +680,15 @@ fn fading_pipelines(device: &wgpu::Device, layouts: &Layouts, source: &Sources, 
             device,
             ("fading shadow", "vs_fading_shadow", Some("fs_fading_shadow")),
             &layouts.shadow,
-            &module,
+            &scene,
             &buffers,
+        ),
+        skin_shadow: shadow_pipeline(
+            device,
+            ("fading skin shadow", "vs_skin_fading_shadow", Some("fs_skin_fading_shadow")),
+            &layouts.skin_shadow,
+            &module(device, "pe-render skin, fading", source.skin_source(false)),
+            &crate::skin::vertex_layout(),
         ),
     }
 }

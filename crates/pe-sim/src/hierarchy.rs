@@ -18,7 +18,7 @@ use crate::registry::{Component, ComponentId, FieldDesc, FieldKind};
 use crate::store::SimStore;
 
 /// An object's parent and place, and its own record (world-model.md 3.2, 7.3, 7.8). [`ObjectId::NONE`] means "none".
-/// 104 bytes, no padding.
+/// 112 bytes.
 ///
 /// The hierarchy API keeps the parent and the place; pe-world sets the rest. The version is an edit's `EntryRef` bytes and
 /// the op's index in its transaction; all zero means "never written by an edit" (genesis).
@@ -36,6 +36,12 @@ pub struct Node {
     /// When it was made: the domain's steps then, by [`Node::STEPS`]. 0 is also what is from the beginning, or from before
     /// this was kept.
     pub made: u32,
+    /// 1 once something below it came by itself, for good: in a part of a world there can be more below it than what is
+    /// there. 0: all of it is wherever the object is. pe-world says when ([`SimStore::set_apart`]); the one thing in a row
+    /// that others decide.
+    pub apart: u32,
+    /// Always zero.
+    pub _pad: u32,
 }
 
 impl Node {
@@ -46,6 +52,8 @@ impl Node {
         version_entry: [0; 32],
         version_op: 0,
         made: 0,
+        apart: 0,
+        _pad: 0,
     };
 
     /// How many of the domain's steps are one of [`Node::made`]: about a second.
@@ -68,6 +76,8 @@ impl Component for Node {
             FieldDesc::new("version_entry", FieldKind::EntryRef, offset_of!(Node, version_entry), 1),
             FieldDesc::new("version_op", FieldKind::U32, offset_of!(Node, version_op), 1),
             FieldDesc::new("made", FieldKind::U32, offset_of!(Node, made), 1),
+            FieldDesc::new("apart", FieldKind::U32, offset_of!(Node, apart), 1),
+            FieldDesc::new("_pad", FieldKind::U32, offset_of!(Node, _pad), 1),
         ]
     }
 }
@@ -99,12 +109,21 @@ impl SimStore {
         self.log_node(id);
     }
 
-    /// Sets an object's record fields (creator, version, `made`) from `record`, keeping its parent and place. Returns
-    /// whether the object exists. pe-world's call; the hierarchy never reads these fields.
+    /// Sets an object's record fields (creator, version, `made`) from `record`, keeping its parent and place, and
+    /// [`Node::apart`] if it has it already. Returns whether the object exists. pe-world's call; the hierarchy never reads
+    /// these fields.
     pub fn set_node_record(&mut self, id: ObjectId, record: &Node) -> bool {
         let Some(&n) = self.get::<Node>(id) else { return false };
-        self.set_node(id, Node { parent: n.parent, place: n.place, ..*record });
+        self.set_node(id, Node { parent: n.parent, place: n.place, apart: n.apart | record.apart, ..*record });
         true
+    }
+
+    /// Sets [`Node::apart`] of a live object, or takes it off. pe-world's call.
+    pub fn set_apart(&mut self, id: ObjectId, on: bool) {
+        let Some(&n) = self.get::<Node>(id) else { return };
+        if n.apart != u32::from(on) {
+            self.set_node(id, Node { apart: u32::from(on), ..n });
+        }
     }
 
     pub fn parent(&self, id: ObjectId) -> Option<ObjectId> {
@@ -125,16 +144,11 @@ impl SimStore {
         Children { store: self, list: self.lists.iter(id) }
     }
 
-    /// Whether [`SimStore::children`] of `id` gives all of them. Yes in a whole world. In one that holds only some cells, it
-    /// is to be no for an object whose children can lie in others. Whoever's answer needs the whole list asks here first.
-    pub fn children_whole(&self, _id: ObjectId) -> bool {
-        true
-    }
-
     /// A mark of which children `id` has, whatever their order; 0 for none. Two different sets have the same one only by an
     /// accident nobody will see. It costs a lookup, however many there are; while reads are recorded, a walk of the list,
     /// since the answer depends on each of them.
     pub fn children_mark(&self, id: ObjectId) -> u128 {
+        self.note_list(id);
         if self.recording() {
             self.children(id).for_each(drop);
         }

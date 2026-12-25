@@ -2,7 +2,7 @@
 //! or goes does so at once. Like gpu.rs, these never draw on the user's GPU and pass (reporting themselves skipped) where
 //! there is no software adapter.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,15 +11,17 @@ use pe_render::LocalPresentation;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::capture::Image;
 use pe_render::display::{DisplayLayer, DisplaySettings, FrameInput};
+use pe_render::edge::Edge;
 use pe_render::faces::{FaceImage, FaceItem};
 use pe_render::gpu::AdapterChoice;
 use pe_render::kept::{KeptObject, Passing, SceneKeeper};
 use pe_render::pose::WorldPose;
-use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, RenderSettings, Scene};
+use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, LightItem, RenderSettings, Scene};
 use pe_render::testing::{OneImage, TestRenderer};
 use pe_seams::{
-    Appearance, Blend, BlobRef, DomainId, Drawn, Face, Frame, FrameView, Hash, Health, HostTime, Maps, Material,
-    MemberKey, ObjectClass, ObjectId, Offset, Pos, RigTransform, Shape, Shows, ViewCounters, ViewFlags, ViewObject,
+    Appearance, Blend, BlobRef, DomainId, Drawn, Face, Frame, FrameView, Hash, Health, HostTime, Light, LightKind,
+    Maps, Material, MemberKey, ObjectClass, ObjectId, Offset, Pos, RigTransform, Shape, Shows, ViewCounters, ViewFlags,
+    ViewObject,
 };
 
 const SIZE: [u32; 2] = [256, 144];
@@ -263,6 +265,51 @@ fn without_fades_everything_comes_and_goes_at_once() {
     assert!(r.at_rest(), "it makes nothing for fades");
 }
 
+/// A lamp goes out towards the edge of what is there, whether the renderer keeps it or draws it once, and comes up from
+/// dark with its place; without an edge, the picture is today's to the bit.
+#[test]
+fn a_lamp_goes_out_towards_the_edge() {
+    let lamp_at = at([0.0, 0.0, -1.0]);
+    let light = Light { kind: LightKind::Point, color: [1.0; 3], intensity: 6.0, range: 8.0 };
+    let id = ObjectId::from_u128(1);
+    let lamp = KeptObject { light: Some(LightItem { id, pose: lamp_at, light }), ..Default::default() };
+    let wall = [item(9, [0.0, 0.0, -3.0], Shape::Box { half_extents: [3.0, 2.0, 0.1] }, None)];
+    // Cells of 1 m, so that a step or two of the player is the whole of it. The camera stays where it is.
+    let edge = |x: f64| Edge {
+        me: at([x, 0.0, -1.0]).pos,
+        cells: Arc::new(BTreeMap::from([(id, lamp_at.pos.cell(-10).unwrap())])),
+        ..Default::default()
+    };
+    let mean = |i: &Image| {
+        i.rgba.chunks(4).map(|p| p[..3].iter().map(|v| f64::from(*v)).sum::<f64>()).sum::<f64>() / i.rgba.len() as f64
+    };
+    for fades in [false, true] {
+        let Some(mut r) = renderer(fades, 0) else { return };
+        let mut show = |s: &Scene| ready(&mut r, s, ahead(), 1.0);
+        let full = show(&scene(&wall, Some((&lamp, Passing::Stays))));
+        let dark = show(&scene(&wall, None));
+        assert!(mean(&full) > mean(&dark) + 5.0, "the lamp lights the wall: {} {}", mean(&full), mean(&dark));
+        for listed in [false, true] {
+            let what = format!("fades {fades}, listed {listed}");
+            let mut lit = |edge: Edge, up: Option<f32>| {
+                let mut s = if listed { scene(&wall, None) } else { scene(&wall, Some((&lamp, Passing::Stays))) };
+                s.lights.extend(lamp.light.filter(|_| listed));
+                s.edge = edge;
+                s.dawning.extend(up.map(|up| (id, up)));
+                show(&s)
+            };
+            assert!(lit(Edge::default(), None).rgba == full.rgba, "{what}: no edge");
+            assert!(lit(edge(0.9), None).rgba == full.rgba, "{what}: near");
+            assert!(lit(edge(2.1), None).rgba == dark.rgba, "{what}: out");
+            let half = mean(&lit(edge(1.5), None));
+            assert!(mean(&dark) + 1.0 < half && half < mean(&full) - 1.0, "{what}: halfway {half}");
+            let up = lit(Edge::default(), Some(0.5));
+            assert_eq!(up.rgba == full.rgba, !fades, "{what}: coming up");
+            assert!(mean(&up) > mean(&dark) + 1.0, "{what}: coming up from dark");
+        }
+    }
+}
+
 fn object(id: u128, x: f64) -> ViewObject {
     let shape = Shape::Sphere { radius: 0.3 };
     ViewObject {
@@ -348,5 +395,44 @@ fn the_keeper_marks_what_came_or_went_with_its_place() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(start.elapsed() > Duration::from_millis(300), "it is let go before its fade is over");
+    assert_eq!(keeper.missed, 0, "the rolling check");
+}
+
+/// A lamp that comes with its place comes up, once and for as long as a fade; one that is made there is simply lit. The
+/// edge reaches the picture.
+#[test]
+fn the_keeper_brings_up_the_lamps_that_came_with_their_place() {
+    let mut keeper = SceneKeeper::default();
+    let mut display = DisplayLayer::new(DisplaySettings::default());
+    let mut f = 0;
+    let mut show = |keeper: &mut SceneKeeper, ids: &[u128]| {
+        f += 1;
+        let now = HostTime(f as i64 * 16_666_667);
+        let light = Some(Light { kind: LightKind::Point, color: [1.0; 3], intensity: 6.0, range: 8.0 });
+        let lamps = ids.iter().map(|&n| ViewObject { light, ..object(n, n as f64) }).collect();
+        let v = view(f, now, lamps);
+        let volumes = [ahead().volume()];
+        let local = LocalPresentation { display_time: now, hands: [None, None] };
+        let d = display.frame(FrameInput { view: &v, display_time: now, volumes: &volumes, local: &local });
+        keeper.picture(&v, &d, &Default::default(), &Default::default())
+    };
+    let ids = |s: &Scene| s.dawning.keys().map(|id| id.to_u128()).collect::<Vec<_>>();
+    assert!(show(&mut keeper, &[1]).dawning.is_empty(), "nothing came with its place");
+    let me = at([7.0, 0.0, 0.0]).pos;
+    let with_place = Arc::new([2, 3].map(ObjectId::from_u128).into_iter().collect());
+    keeper.set_edge(Edge { me, with_place, ..Default::default() });
+    let start = Instant::now();
+    let s = show(&mut keeper, &[1, 2, 4]);
+    assert_eq!((ids(&s), s.edge.me), (vec![2], me));
+    let mut last = 0.0;
+    loop {
+        let s = show(&mut keeper, &[1, 2, 4]);
+        let Some(up) = s.dawning.get(&ObjectId::from_u128(2)) else { break };
+        assert!((last..=1.0).contains(up), "{last} and then {up}");
+        assert!(start.elapsed() < Duration::from_secs(20), "it never comes up");
+        last = *up;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(start.elapsed() >= Duration::from_millis(300), "it is up before its fade is over");
     assert_eq!(keeper.missed, 0, "the rolling check");
 }

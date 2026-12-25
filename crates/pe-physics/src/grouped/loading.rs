@@ -10,6 +10,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use box3d_rust::body::body_set_awake;
+use box3d_rust::core::NULL_INDEX;
 use box3d_rust::id_free::read_world_record;
 use box3d_rust::solver_set::{FIRST_SLEEPING_SET, set_slept_at};
 use box3d_rust::step_log::missed_pairs;
@@ -67,6 +69,28 @@ impl GroupedImage {
             ..self.clone()
         };
         Ok((part, along.into_iter().collect()))
+    }
+
+    /// This state without those of `fixed` that it holds as static bodies. A group that leans on one of them still names it: so it is only
+    /// for putting together with a state that has them ([`Self::with`], [`Self::with_part`]).
+    pub fn without_fixed(&self, fixed: impl IntoIterator<Item = ObjectId>) -> GroupedImage {
+        let mut statics = self.statics.clone();
+        fixed.into_iter().filter(|x| *x != ANCHOR).for_each(|x| drop(statics.remove(&x)));
+        GroupedImage { statics, statics_gen: fresh_gen(), ..self.clone() }
+    }
+
+    /// Its static bodies alone.
+    pub fn only_fixed(&self) -> GroupedImage {
+        let waits = self.waits.as_ref().map(|w| w.only(self.statics.keys()));
+        let groups = Default::default();
+        GroupedImage {
+            groups,
+            waits,
+            couplings: None,
+            bodies_gen: fresh_gen(),
+            last_tree: Default::default(),
+            ..self.clone()
+        }
     }
 
     /// Whether it holds `id`.
@@ -256,6 +280,29 @@ impl PhysicsWorld {
         missed.dedup();
         let boxes = part.groups.least.keys().filter_map(|&id| Some((id, self.body_box(id)?))).collect();
         Ok(PutIn { boxes, missed })
+    }
+
+    /// Those of `ids` that move look for all they touch in the next step, awake: things put in beside something they lie in, which
+    /// the next step wouldn't find by itself ([`PutIn::missed`]).
+    pub fn look_anew(&mut self, ids: impl IntoIterator<Item = ObjectId>) -> Result<(), PhysicsError> {
+        for id in ids {
+            if self.is_static(id) {
+                continue;
+            }
+            let body = self.body_id(id).ok_or(PhysicsError::NotBound(id))?;
+            body_set_awake(&mut self.world, body, true);
+            let mut s = self.world.bodies[(body.index1 - 1) as usize].head_shape_id;
+            while s != NULL_INDEX {
+                let shape = &self.world.shapes[s as usize];
+                let (key, next) = (shape.proxy_key, shape.next_shape_id);
+                if key != NULL_INDEX {
+                    self.world.broad_phase.mark_proxy_moved_serial(key);
+                }
+                s = next;
+            }
+            self.wrote(id);
+        }
+        Ok(())
     }
 
     /// Takes `ids`, moving and static, out of the running world as if they had never been in it, with their lists of whom

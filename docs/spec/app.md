@@ -32,7 +32,7 @@ crates/pe-seams (S1-S6, RULINGS.md).
 | MCP | pe-mcp's transports on a tokio runtime of 2 workers; handlers call WorldApi through `spawn_blocking` (WS-api O9) | the token store (pe-app's, O9) | pe-app |
 | Worker | the physics self-test, when pe-diverge asks for one (M1); from M2 also background re-simulation and merges on a second replica copy | its own scratch physics world | the simulation thread's stack, because from M2 it runs guests |
 | I/O | writing fault bundles (M1) and saves (M5) | the data directory | pe-app |
-| World sound | `pe-world-sound`: one generator or file player per sounding object of the newest view that can be heard from where the listener is (world-model.md 3.2 `Sound`, `Playback`; a bed to where it ends, a spatial sound to where it is at -60 dB, 1,000 times its radius at gain 1; `worldsound::heard_to`). A sound beyond that isn't rendered. One that comes into hearing starts then: a file at the place its `Playback` gives, a generated one anywhere in it. Rendered about 85 ms ahead into a ring the audio callback mixes (docs/steam-audio-trial.md, "World sound"). Only where Steam Audio runs: no Steam Audio, no world sound | the generators and the decoders | pe-app, for the whole run |
+| World sound | `pe-world-sound`: one generator or file player per sounding object of the newest view that can be heard from where the listener is (world-model.md 3.2 `Sound`, `Playback`; a bed to where it ends, a spatial sound to where it is at -60 dB, 1,000 times its radius at gain 1; `worldsound::heard_to`). A sound beyond that isn't rendered. One that comes into hearing starts then: a file at the place its `Playback` gives, a generated one anywhere in it. With regions, a sound goes out towards the edge of the world that is there, as a light does (render.md 6, `Edge`; `Tap::edge`). Rendered about 85 ms ahead into a ring the audio callback mixes (docs/steam-audio-trial.md, "World sound"). Only where Steam Audio runs: no Steam Audio, no world sound | the generators and the decoders | pe-app, for the whole run |
 | Pictures | `pe-faces`: decodes the pictures the renderer asks for and draws files' cards (4.7; render.md 6, "Faces"), from the present world's blobs | the images | pe-app, one per presenter |
 
 - **One code path for the event loop.** winit's loop must run on the main thread on some platforms (render.md 3);
@@ -1496,7 +1496,8 @@ the user's rulings, 11-27; @coordinator-opus).
   empty.
 - **Entering it** builds the home at frame 0 from its scenery and that content (pe-world's `preset::home`), on the
   session's line, so a joiner imports it at a cut like any world. The genesis record names preset `home` v1; the
-  content isn't in the record's bytes, the frame-0 root covers it.
+  content isn't in the record's bytes, the frame-0 root covers it. Of a home that was opened in part nobody has worked out a root,
+  so its record (format 5) has the hash of what was in its file in place of the two, and can't be replayed.
 - **Saving** (C3): only this machine saves its home, and only while it is in it. A thread (`pe-home-save`) saves the
   newest published snapshot every 30 s when its content changed, and the session's stop saves its last state.
   - **A save costs what changed, not what the home holds** (Isolation Invariance; pe-world's `savelog`). `home.bin` only
@@ -1505,6 +1506,15 @@ the user's rulings, 11-27; @coordinator-opus).
     the file, which it opens with again, and a number that the file's own links use. What changed is found by
     comparing the snapshot with the one last saved;
     each save also reads 100 other objects again, in turn, and logs and saves one that had changed unnoticed.
+  - **Piles open as they were saved** (pe-world's `piles`, pe-physics's `piles`). The file also holds a record of each
+    pile: its things, what they stand on, and the physics' own bytes, which hold speeds, contacts with their forces and
+    whether it sleeps. So towers don't lean a little more at each opening, and a home that was at rest opens at rest. A
+    save asks the simulation's thread for the world and the physics of one frame (`Replica::state_to_save`) and writes
+    the piles that changed; the session's last state stands ready when that thread ends. With no answer within a second,
+    only the things are saved. The records are read once, as the home opens, and `--check-replay` gets the same ones.
+    **A record that doesn't fit is left out whole:** a thing or the floor under it is missing, was changed or stands
+    elsewhere, or the bytes are damaged. That pile then starts awake and at rest, as in a home saved before there were
+    records, and the log says how many and why the first.
   - **What is in the file is never written again.** Each piece carries its own hash and place. A save that was cut off
     is left out at the next opening, and cut off, flushed, before the next one is added. A save that failed is written
     again whole.
@@ -1521,6 +1531,71 @@ the user's rulings, 11-27; @coordinator-opus).
     couldn't open fails while the home is still in memory.
   - **A file put in `home.bin`'s place while the home runs** (an older copy, say) is kept as `home.bin.found-<unix
     seconds>`, and the running home is written anew. The game knows its own file by the last piece it wrote.
+  - **With a table of contents** (file number 0x010a; pe-world's `savelog::by_place`; regions, not written by the game yet:
+    `Store::with_tables`). A place is read without the rest of the home.
+    - **What it is:** a sorted table in nodes of 4 KB, in a save of its own that changes nothing. It leads from a cell, or a
+      cube of cells, to the things in it, from an object to the piece with its newest version, from a thing to its parts, from
+      an object to its pile, and from an id to its object or its removal. Each piece names where the newest table is, and
+      each reference has the hash of what it names.
+    - **It is derived from the saves and may lag behind them.** It is brought up to date once 256 KB were saved since, or when
+      something moved without being saved itself, such as what hangs below a group. Whoever opens the file reads those saves
+      as well. If anything about the table doesn't fit, the whole file is read, which needs none.
+    - **A table counts only in a file that this machine wrote** (`home.own` beside the home has the ids of its last files). A
+      table's hashes say that nothing was damaged by chance, but whoever makes a file can make a table that hides things. So a home
+      from elsewhere opens whole, and the next save writes it anew.
+    - **If a table can't be written**, the saves go on and each says that only the whole file can be read. After an error of the
+      disk another one is tried 256 KB or a minute later. If the old one is wrong, or its cells are those of other rules
+      (`places::RULES`), the next save writes a new base, with its table.
+    - **What moves as one comes as one:** a reading by cubes gives, with a thing that lies in one of them, whatever hangs together
+      with it (a pile, or things that move on another), wherever its cells are.
+    - **Reading a place** gives the things in the cells asked for and in the larger ones around them, what has no place, and
+      whatever has to come along: parts, parents, whole piles with what they rest on, scripts, pictures. A link that leads
+      out of it is the id of what it leads to.
+    - **A new base** has the objects in the order of the cells, so what is near each other is read together.
+  - **A large home with a table is in several files** (`home/files.rs`, `savelog::clear`), so that what is out of date goes without
+    the whole home being written again.
+    - **`home.bin` is the one that grows.** Once it is 64 MiB long, the next save begins a new one, and it becomes
+      `home.bin.part-<where it starts>`. A save is never in two files. If the change fails, `home.bin` goes on growing.
+    - **What belongs together follows from what the files hold**, not from their names or a list: each but the first names the last
+      piece of the one before it. So an older `home.bin` that is put back never takes in parts of what came after.
+    - **The oldest file goes** when more of the home is out of date than isn't, and at least 64 MiB. What still counts in it is saved
+      again, found by reading the whole home and not by the table; then the table follows, with nothing left in that file; then it is
+      put aside as `home.bin.went-…` for a day. A stop anywhere in between leaves a home that opens as it is. Every piece says where
+      the home begins, so a beginning that went is told from one that is lost.
+    - **Without a `home.bin`, the newest part is the home** (a stop on a drive that gives a file only one name), never a new one.
+    - **If a part is missing** that the home still needs, as in a copy of `home.bin` alone, the home doesn't open, says which, and
+      nothing is written.
+    - A home in several files gets no new base each day; the file put aside takes the older copy's place.
+  - **Where only a part of the domain is loaded** (world-model.md 3.5a), what isn't here isn't gone: the file keeps it as it
+    was saved last. An object goes from the file only if the world says that it is gone, by its tombstone or the trace that
+    is left of one. Each state is looked at for those, whether the disk takes the save or not, since they last for 90 s. A
+    link to something that isn't here stays, and what comes back from another player keeps its number. No base is written
+    from a part. A cell may go from memory once the file has all that is in it (`Tracker::has_all_in`).
+    - **What lies in no object is in the file too** (`savelog::Wide`): whose things an admin took away and up to which step, what was
+      called back and when (both also count when the domain is opened whole, for places that weren't there then: `Content::late`),
+      what each guest has made, the ground's height, what marks where members arrive, and the last eight sessions that saved into it (line,
+      steps before, last step), which say up to where it has a session's own history (`Wide::shared`). And **until when time ran in each
+      place** (`savelog::Stood`), by the domain's steps, which count on from session to session.
+    - **Something deleted while others may hang on it that aren't loaded** (world-model.md 7.5a) stays in the file for its place alone
+      (`Entry::only_place`): it has no id, lies in no cell, and only its transform and what it hung on are kept. Whatever hung on it and
+      wasn't here is read as a top-level object where it stood, also once the deleted one was brought back, which gets a new
+      number. The rows of `FREED` are saved one by one, and come back however the domain is opened. What a place lost to
+      `CALLED`, `CLEARED` or `FREED` as it was read goes from the file with the next save, since time runs on in its cell.
+    - **What is only a guess is saved and marked as one** (`savelog::Unsure`), so a crash while a player is silent costs no more
+      than any other.
+    - **A place comes from the file** as it would from another player, as an arrival (`Part::as_world`,
+      `ReplicaImpl::from_file`): with the members, scripts and scenery of the running world, and its piles as they were saved.
+      It is refused if a script holds data there in the layout of another version than the one that runs. The saver's own file is
+      read, on a thread of its own and never during a save (`home/places.rs`); divergence.md 4.5ga says when.
+    - **A home opens in part** (`Store::load_part`) if things are there only so far in it (`range` in `domain.toml`, pe-world's
+      `SimRange`): with what lies in the cells around the arrival point as far as a player there would see, all of the largest
+      cells, and what has no place. Its session says at once which cells it hasn't got. If anything stands against it (an older
+      file, damage, `--check-replay`), it opens whole.
+    - **What comes from other players** may be in the file already. Before a save, each object without a number here is looked up in
+      the file by its id (`Tracker::unknown`, `ByPlace::those`), so none is ever in it twice.
+    - **Of a house that comes only because a box on it does,** the file says in which cell it lies with all its parts
+      (`Part::alone`, for `World::alone`): by the parts that are here alone it would lie in a smaller one.
+    - [I: only with `PE_HOME_TABLES=1`, for a trial.]
   - **Two older files stay**, `home.bin.1` and `.2`, one of them at least a day old once there is one. **What a player
     deletes, a picture too, stays in the file until the next base and in the older files after that.** Every save since a
     file's base can still be read from it, though nothing offers that yet.
@@ -1574,6 +1649,43 @@ the user's rulings, 11-27; @coordinator-opus).
     home's save fails, until one goes through.
   - **The other way round always works:** every later version opens the homes this one saved (world-model.md 3.2;
     pe-world's `tests/saved_layouts.rs` freezes the layouts and opens a home v0.2.0 saved).
+- **Saved versions beside the home** (`home::versions`, `home::merging`; the user's choice of 2026-12-22, "her own
+  version"). A player was cut off, played on alone and came back; the others leave before both worlds are one again. The
+  player goes back to their own world, and the others' stays as a saved version.
+  - **Each has a folder of its own,** `domains/saved/<domain id>/<version id>/`, with the home's files in it, so all that is
+    said above of saving and damage holds for it too. Its `domain.toml` also says whose world it is, when it was last
+    saved, who was in it (at most 8), whether a merge was under way and how many parts of files hadn't arrived. It
+    never gets the courtyard, comes from no older version's file and never starts over: one that can't be read is
+    listed as that, and nothing in its folder is changed.
+  - **It is there whole or not at all.** The first save goes to a folder that ends in `.part`, which gets its name once it
+    is flushed. A deleted one is renamed to `.gone` first. What a crash leaves of either goes at the next start, unless
+    another copy of the game is still at it.
+  - **While the player's own work isn't in the world they play in, both worlds are on the disk** (@design-reviewer): their
+    own where it is always saved, and the others' beside it, both from the moment they go over. The home's saver is held
+    until their own world is back or the merge is in, since it saves whatever world the session shows (`merging::Hold`).
+    Once the merged world is in the home and read back, the version beside it goes. In somebody else's home the player's
+    own world is a version as well, and both go once the merge is in. A crash in between costs neither: the next start says
+    that both are under Domains. Only admins get this, and only homes; a guest keeps no copy.
+  - **The calls** come from the simulation (`returning::Versions`, divergence.md 4.5e) and return at once. A thread
+    (`pe-versions`) does the work in their order. A state counts as the others' only while theirs is the world played in.
+  - **Opening one** (`Want::OpenSaved`) saves what is open and leaves it, as opening a built-in world does, and refuses if
+    that can't be saved. The version is a session of its own, with the domain's lasting id and a new line. It is Private,
+    with nobody invited, not browsable and on LAN and VPN, whatever was set in the world it came from. Changes in it are
+    saved in it. The game still starts in the home, and My Domain is still the home.
+- **The admins' question** (`crate::joining`; @coordinator-opus, 2026-12-24): somebody comes back after more than about a minute apart and
+  built meanwhile, or a place gets the real state that was missing. Until an admin agrees, nothing is joined (world-model.md 3.5d).
+  - **A card on the Sessions page,** at every admin: who was apart, for how long, where, and how much either side made. Its button,
+    Join them, is held until it fills. If the two can't be joined, there is one button for each that could stay. There is no "later":
+    the card waits. Above several that wait there is Join all, the same as a yes to each; a card that comes up meanwhile isn't in it.
+  - **Both versions are on that admin's disk before the yes is signed** (`home::sides`), as saved versions of the domain with the cells
+    they are of. If they can't be kept, nothing is signed, and the card says so; another admin can press instead.
+  - **The simulation never waits for the disk,** and the card says how far the joining is.
+- **Putting a place back** (`crate::put_back`): a saved version of a place has a button for it on the Domains page, for an admin of that
+  domain while it is open. The first press opens the version and says how many things would come back and how many would go. Held until
+  it fills, it keeps how the place is now as a version too, and only then the first portion is signed (world-model.md 7.8c). The page
+  says how many things are back. Whatever ends it halfway, pressing again does the rest.
+  [V `a_place_comes_back_in_portions_and_can_go_forward_again`, `what_ends_halfway_goes_on_with_another_press`,
+  `nothing_is_signed_without_keeping_how_it_is`]
 - **Everyone's changes count:** the home is saved as it stands, so whatever another player in it leaves, moves or
   deletes is saved too, like the owner's own changes.
 - **What is saved** (C4): every top-level object and its subtree, except the home's scenery (floor, lamp, `World
@@ -2607,11 +2719,16 @@ list. References to the Sessions page below refer to this atlas.
     as a row of its own (`remembered: false`), as does a domain a friend has open that this machine was never admitted
     to.
   - **The rows** (`browse::Listing::domains`, `DomainRow`): the remembered domains (the home first if it was never
-    admitted), then the unremembered ones by label. `saved_locally`: today only the home. `joined_now`: a session of it
+    admitted), then the unremembered ones by label. `saved_locally`: the home, and any domain of
+    which a version is saved here. `joined_now`: a session of it
     runs here. `read_only`: this machine is in a read-only temporary copy of it; nothing supplies that state yet, so it
     is always false. `sessions`: each live session a friend's machine answered for, one per line (the joinable or nearer
     answer stands), joinable first; several are timelines, and none is picked. A full one stays, saying so. A card
     naming no id (an older build's) isn't listed, nor is one of a domain that can only be browsed (`Row::browse_only`).
+  - **Saved versions** (4.1a) have rows of their own in the same list, the newest first, at most 64: whose it is, who was in
+    it, when it was saved, its size and what is wrong with it. Open and Delete each ask once more. They are read from
+    their folders, never from `domains.toml`, so a full list of remembered domains hides none. The one that is open
+    is this domain's own row and can't be deleted.
 - **Cost on the frame thread** (@shader-reviewer's M1 on f4ac4171): the page's image is made once per content, hover and
   press (pe-render's cache, kept across frames since the page is shared with the dash), and only the first is drawn
   on the frame thread: any other is drawn on a thread of its own while the page keeps showing the image it showed, with

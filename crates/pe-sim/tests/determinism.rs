@@ -198,7 +198,8 @@ fn hash_ignores_history_only_state() {
 /// hash, which the trace's state hashes cover, moved with `pos` in m. `GOLDEN_WORLD` did not move.
 /// Re-blessed 2026-12-24 for a change of format on every target at once: a `Node` row has its parent and its own place
 /// (3.2, 3.3) and no siblings or children, and `born_on` is `made` now. `GOLDEN_WORLD` did not move.
-const GOLDEN_TRACE: u64 = 0xd2e9_dbe5_6160_f0d8;
+/// And again the same day: a `Node` row says whether something below it comes by itself (3.5a).
+const GOLDEN_TRACE: u64 = 0xaaaf_0eb3_5ad4_8f0b;
 const GOLDEN_WORLD: u64 = 0x10d0_04da_da21_7a97;
 
 #[test]

@@ -24,8 +24,9 @@ use pe_world::{
 const LAMP: u128 = 100;
 const HAND: u128 = 101;
 
+/// An object's id is a hash: far above any number, or a saved home gives it another one.
 fn oid(n: u128) -> ObjectId {
-    ObjectId::from_u128(n)
+    ObjectId::from_u128((1 << 100) + n)
 }
 
 /// Blink's fields in source version `src`: 1 and 2 have `period` and `phase` as f32 (2 adds `red`); 3 retypes `phase`
@@ -348,7 +349,14 @@ fn a_links_marks_are_not_edited_copied_or_missed() {
         assert!(matches!(refused(&run(&mut f.w, &mut f.a, &tx(vec![op]))), Reason::Invalid { .. }));
     }
 
-    let copy = Op::Copy { source: Target::Existing(oid(LAMP)), new: 0, parent: Target::Root, index: None, size: 1 };
+    let copy = Op::Copy {
+        source: Target::Existing(oid(LAMP)),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[oid(LAMP)]),
+    };
     let r = run(&mut f.w, &mut f.a, &tx(vec![copy]));
     ok(&r);
     let made = r.1.created[0];
@@ -391,7 +399,14 @@ fn a_stop_is_neither_copied_nor_saved() {
     f.w.logic_stage(|store, _, _, _, _| store.insert_raw(stops(1).id(), oid(LAMP), &[7; 16]).unwrap());
     assert_eq!(save(&f.w), before);
 
-    let copy = Op::Copy { source: Target::Existing(oid(LAMP)), new: 0, parent: Target::Root, index: None, size: 1 };
+    let copy = Op::Copy {
+        source: Target::Existing(oid(LAMP)),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[oid(LAMP)]),
+    };
     let r = run(&mut f.w, &mut f.a, &tx(vec![copy]));
     ok(&r);
     let made = r.1.created[0];
@@ -933,7 +948,14 @@ fn a_failed_first_version_stays_only_with_data_on_an_object() {
 fn a_saved_script_starts_again_as_it_was_whatever_its_size() {
     let mut f = reopened();
     let copies = MAX_REKEY_ROWS / 2;
-    let copy = |new| Op::Copy { source: Target::Existing(oid(LAMP)), new, parent: Target::Root, index: None, size: 1 };
+    let copy = |new| Op::Copy {
+        source: Target::Existing(oid(LAMP)),
+        new,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[oid(LAMP)]),
+    };
     for first in (0..copies).step_by(4_096) {
         ok(&run(&mut f.w, &mut f.a, &tx((first..copies.min(first + 4_096)).map(|k| copy(k - first)).collect())));
     }
@@ -2438,7 +2460,7 @@ impl Running {
         if last {
             n.closing();
         }
-        assert_eq!((n.missed, n.skipped), (0, 0));
+        assert_eq!((n.missed.len(), n.skipped), (0, 0));
         let b = savelog::encode(&mut self.at, &n.change, n.next, 0, false);
         self.file.extend_from_slice(&b);
         self.t.saved(n);
@@ -2967,7 +2989,14 @@ fn a_script_with_more_rows_than_a_version_may_move_can_be_removed() {
     let mut f = fx();
     with_v1(&mut f);
     let copies = MAX_REKEY_ROWS / 2;
-    let copy = |new| Op::Copy { source: Target::Existing(oid(LAMP)), new, parent: Target::Root, index: None, size: 1 };
+    let copy = |new| Op::Copy {
+        source: Target::Existing(oid(LAMP)),
+        new,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[oid(LAMP)]),
+    };
     for first in (0..copies).step_by(4_096) {
         ok(&run(&mut f.w, &mut f.a, &tx((first..copies.min(first + 4_096)).map(|k| copy(k - first)).collect())));
     }

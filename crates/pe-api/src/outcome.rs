@@ -17,7 +17,7 @@ use pe_seams::world_api::{
     IdVersion, MemberId, ObjectBrief, ObjectId, Outcome, Refusal, RefusalCode, ScriptVersion, Status, TxId,
 };
 use pe_seams::{GuestLimit, Note, Reason};
-use pe_world::edit::{MAX_OPS, MAX_ROW_BYTES, OWN_CHECK, Op, Precondition};
+use pe_world::edit::{MAX_OPS, MAX_ROW_BYTES, OWN_CHECK, Op, Precondition, Target};
 use pe_world::{Draft, WorldSnapshot};
 use serde_json::json;
 
@@ -96,6 +96,33 @@ pub(crate) fn scripts_held(op: Option<u32>, admin: Option<bool>) -> Refusal {
     f
 }
 
+/// The first op of `tx`, by its place, that takes along what is below an object of which more may be elsewhere, and that object:
+/// one that moves, copies or switches it before any other, since painting such a thing goes through.
+fn asks_for_more(snap: &WorldSnapshot, tx: &pe_world::edit::Transaction) -> Option<(usize, pe_core::ObjectId)> {
+    use pe_world::components::ids;
+    let takes =
+        [pe_sim::ComponentId::TRANSFORM, ids::ACTIVE, ids::FOLDER, ids::RIGID_BODY, ids::COLLIDER, ids::SIM_SIZE];
+    // Whose op it is, and whether it surely asks for all below.
+    let of = |op: &Op| match op {
+        Op::Reparent { id: Target::Existing(id), .. } | Op::Copy { source: Target::Existing(id), .. } => {
+            Some((*id, true))
+        }
+        Op::SetRow { id: Target::Existing(id), row } => Some((*id, takes.contains(&row.component))),
+        Op::SetField { id: Target::Existing(id), component, .. }
+        | Op::RemoveRow { id: Target::Existing(id), component, .. } => Some((*id, takes.contains(component))),
+        _ => None,
+    };
+    let part = |&(_, (id, _)): &(usize, (pe_core::ObjectId, bool))| snap.exists(id) && !snap.goes_along(id);
+    let mut first = None;
+    for (k, (id, surely)) in tx.ops.iter().enumerate().filter_map(|(k, op)| Some((k, of(op)?))).filter(part) {
+        if surely {
+            return Some((k, id));
+        }
+        first.get_or_insert((k, id));
+    }
+    first
+}
+
 /// pe-world's refusal of `e` as the API's, naming the API op.
 pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason: &Reason) -> Refusal {
     let api_op = op.and_then(|o| e.op_of.get(o as usize).copied());
@@ -105,7 +132,7 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
                 e.tx.ops
                     .iter()
                     .map(|o| match o {
-                        Op::Create { rows, .. } => rows.iter().map(|r| r.bytes.len()).sum(),
+                        Op::Create { rows, .. } | Op::Bring { rows, .. } => rows.iter().map(|r| r.bytes.len()).sum(),
                         Op::SetRow { row, .. } => row.bytes.len(),
                         Op::SetField { value, .. } => value.len(),
                         _ => 0,
@@ -156,7 +183,7 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
             // activation that won't come). Every op `World::superseded` guards is here (@neon-reviewer).
             let components: Vec<pe_sim::ComponentId> = match refused {
                 Some(Op::SetRow { row, .. }) => vec![row.component],
-                Some(Op::Create { rows, .. }) => rows.iter().map(|r| r.component).collect(),
+                Some(Op::Create { rows, .. } | Op::Bring { rows, .. }) => rows.iter().map(|r| r.component).collect(),
                 Some(
                     Op::SetField { component, .. }
                     | Op::SetLink { component, .. }
@@ -239,13 +266,40 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
             f
         }
         Reason::Unknown(o) => {
-            let mut f = refusal(RefusalCode::NotFound, api_op, "No such object.");
+            // Only a machine that has the whole world can say that there is none.
+            let mut f = if snap.here().is_all() {
+                refusal(RefusalCode::NotFound, api_op, "No such object.")
+            } else {
+                let (message, next) = crate::reach::says::ELSEWHERE;
+                Refusal { next: Some(next.into()), ..refusal(RefusalCode::NotHere, api_op, message) }
+            };
             f.object = Some(ObjectBrief { id: (*o).into(), name: String::new() });
             f
         }
         Reason::Exists(_) => refusal(RefusalCode::Invalid, api_op, "An object with that id already exists."),
         Reason::Invalid { .. } => refusal(RefusalCode::Invalid, api_op, "A value the world doesn't accept."),
         Reason::OutOfRange => refusal(RefusalCode::Invalid, api_op, "A position past the world's range."),
+        Reason::TooFar { object } => {
+            let (message, next) = crate::reach::says::TOO_FAR;
+            Refusal {
+                next: Some(next.into()),
+                object: brief(snap, *object),
+                ..refusal(RefusalCode::OutOfRange, api_op, message)
+            }
+        }
+        // What the API doesn't refuse before it is sent: the first light, mesh or script on a group, a floor made to move.
+        Reason::MoreBelow => {
+            let (message, next) = crate::reach::says::MORE_BELOW;
+            // The world doesn't say what of the change it is about: those who refuse it agree only that something is. By what
+            // is here it's worked out for the words.
+            let (at, object) = asks_for_more(snap, &e.tx).unzip();
+            let api_op = at.and_then(|k| e.op_of.get(k).copied()).or(api_op);
+            Refusal {
+                next: Some(next.into()),
+                object: object.and_then(|x| brief(snap, x)),
+                ..refusal(RefusalCode::NotHere, api_op, message)
+            }
+        }
         Reason::Cycle => refusal(RefusalCode::Invalid, api_op, "That would put an object inside itself."),
         Reason::TooDeep { object, limit } => {
             let mut f =
@@ -393,7 +447,7 @@ fn op_object(op: &Op) -> Option<pe_core::ObjectId> {
         Op::Reparent { id, .. } => id,
         Op::Copy { source, .. } => source,
         Op::Create { parent, .. } => parent,
-        Op::Undelete { id } => return Some(*id),
+        Op::Undelete { id } | Op::Bring { id, .. } => return Some(*id),
         // A script's ops name no object (world-model.md 7.9).
         Op::Register { .. }
         | Op::CommitScript { .. }
@@ -536,7 +590,9 @@ pub fn dry_run(snap: &WorldSnapshot, r: &Resolved, e: &WorldEdit, draft: &Draft)
         removal: None,
         activation: None,
         scripts: Default::default(),
+        partial: None,
         corrected: false,
+        left: None,
     };
     // A commit's `activate_at` is the frame it applies at (api.md 7); live, step 2 sets it.
     let tx = if e.tx.ops.iter().any(|o| matches!(o, pe_world::edit::Op::CommitScript { .. })) {
@@ -608,6 +664,7 @@ pub fn dry_run(snap: &WorldSnapshot, r: &Resolved, e: &WorldEdit, draft: &Draft)
             Outcome { status: Status::Unknown, repaired_at: Some(repaired_at.frame.0), count: 0, ..base }
         }
         pe_seams::Outcome::Dropped { .. } => Outcome { status: Status::Dropped, count: 0, ..base },
+        pe_seams::Outcome::NotHere { .. } => Outcome { status: Status::Unknown, count: 0, ..base },
     }
 }
 
@@ -748,6 +805,8 @@ mod tests {
             (Reason::Exists(id(20)), C::Invalid),
             (Reason::Invalid { field: None }, C::Invalid),
             (Reason::OutOfRange, C::Invalid),
+            (Reason::TooFar { object: id(20) }, C::OutOfRange),
+            (Reason::MoreBelow, C::NotHere),
             (Reason::Cycle, C::Invalid),
             (Reason::TooDeep { object: id(20), limit: 64 }, C::Invalid),
             (Reason::TooLarge { limit: 1000 }, C::TooLarge),
@@ -1018,7 +1077,7 @@ mod tests {
         assert_eq!((f.code, f.op), (RefusalCode::StaleVersion, Some(0)));
         // No commit here registers the tag: a newer version replaced the one read (never "wait", @gnosarium-ux's M1).
         assert!(f.message.contains("replaced the one you read"), "{}", f.message);
-        let copy = Op::Copy { source: id, new: 0, parent: id, index: None, size: 1 };
+        let copy = Op::Copy { source: id, new: 0, parent: id, index: None, size: 1, of: 1 };
         let f = map_refusal(&snap, &edit(vec![copy]), Some(0), &stale);
         assert!(f.message.contains("subtree you copied"), "{}", f.message);
         // A create carrying a script row no version here lists: replaced, as for an attach (@neon-reviewer).

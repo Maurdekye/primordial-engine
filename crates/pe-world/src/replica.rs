@@ -34,6 +34,7 @@ pub const GRAVITY: [f32; 3] = [0.0, -9.81, 0.0];
 impl World {
     /// The claims (7.2), in the held objects' id order.
     pub fn claims(&self) -> impl Iterator<Item = (ObjectId, Claim)> + '_ {
+        // In a part: of what is here.
         self.claims.iter().map(|(&o, &c)| (o, c))
     }
 
@@ -41,6 +42,7 @@ impl World {
     /// ([`crate::switch`]), its own or a compound child's (a descendant reached without passing another such `Body`), that
     /// is not inert (under a template folder, [`crate::templates`]).
     pub fn physical(&self) -> Vec<ObjectId> {
+        // In a part: what is here is what is stepped here.
         self.store.iter::<RigidBody>().map(|(id, _)| id).filter(|&id| self.is_physical(id)).collect()
     }
 
@@ -307,10 +309,12 @@ impl World {
         let mut want: Vec<(ObjectId, BodyState)> =
             rows.iter().filter(|(id, _)| self.store.exists(*id)).map(|(id, b)| (*id, bare(b))).collect();
         want.sort_by_key(|&(id, _)| id);
+        // In a part: a check of the rows here.
         let held = self.store.iter::<BodyState>().map(|(id, b)| (id, bare(b)));
         let same = |((a, x), (b, y)): ((ObjectId, BodyState), &(ObjectId, BodyState))| {
             a == *b && bytemuck::bytes_of(&x) == bytemuck::bytes_of(y)
         };
+        // In a part: a check of the rows here.
         self.store.iter::<BodyState>().count() == want.len() && held.zip(&want).all(same)
     }
 
@@ -371,6 +375,7 @@ impl World {
         want.dedup_by_key(|&mut (id, _)| id); // keeps the last row given for an id
         want.reverse();
         want.retain(|&(id, _)| self.store.exists(id));
+        // In a part: of what is here.
         let held = self.store.rows(BodyState::ID).map(|(id, _)| id);
         let gone: Vec<ObjectId> = held.filter(|id| want.binary_search_by_key(id, |&(id, _)| id).is_err()).collect();
         for id in gone {
@@ -436,6 +441,7 @@ impl World {
         let mut h = Hasher::new("pe.root.v0");
         h.write_u64(self.store.state_hash());
         h.write_u64(self.claims.len() as u64);
+        // In a part: a hash of what this machine has, to look for faults.
         for (o, c) in self.claims.iter() {
             h.write_u128(o.to_u128()).write_u128(c.hand.to_u128()).write(&c.member.0).write_u64(c.since.0);
             h.write_u64(c.until.0);
@@ -446,6 +452,7 @@ impl World {
         }
         h.write_len_prefixed(&crate::tree::table_record(&self.gov.rows()));
         h.write_u64(self.tombstones.len() as u64);
+        // In a part: as above.
         for (id, t) in self.tombstones.iter() {
             h.write_u128(id.to_u128()).write_hash(&t.by.0).write_u64(t.frame.0).write_u64(t.expires.0);
             h.write_u128(t.parent.map_or(0, |p| p.to_u128())).write_u128(t.node.place.to_u128());
@@ -470,6 +477,10 @@ impl World {
                 crate::per_player::tombstone_modes_bytes(&mut b, &t.modes);
                 h.write_len_prefixed(&b);
             }
+        }
+        // In a part: as above.
+        for (id, t) in self.tombstones.traces() {
+            h.write_u8(2).write_u128(id.to_u128()).write_hash(&t.by.0).write_u64(t.frame.0).write_u64(t.ends.0);
         }
         let mut origin = Vec::new();
         self.origin.encode(&mut origin);
@@ -509,6 +520,15 @@ impl World {
         if !self.cleared.is_empty() {
             h.write_len_prefixed(&crate::tree::table_record(&self.table_entries(crate::tree::table::CLEARED)));
         }
+        // Who is in range of what, what began without its real state, what happened to things, who came in when, since when groups stand still, what admins agreed to, what was called back and what was deleted, appended only when there is
+        // any.
+        use crate::tree::table::{AGREED, ARRIVED, CALLED, FREED, HAPPENED, PRESENCE, STARTED, STOPS};
+        for t in [PRESENCE, STARTED, HAPPENED, ARRIVED, STOPS, AGREED, CALLED, FREED] {
+            let rows = self.table_entries(t);
+            if !rows.is_empty() {
+                h.write_u8(t).write_len_prefixed(&crate::tree::table_record(&rows));
+            }
+        }
         h.finish()
     }
 
@@ -519,6 +539,7 @@ impl World {
         h.write_u32(s.slack_mm);
         let t = &self.inputs;
         h.write_u64(t.cooldowns.len() as u64);
+        // In a part: as above.
         for ((m, o), u) in t.cooldowns.iter() {
             h.write(&m.0).write_u128(o.to_u128()).write_u64(u.0);
         }
@@ -569,6 +590,7 @@ impl World {
         // world without one keeps its hash (@world-model's M1).
         if !t.grounds.is_empty() {
             h.write_u64(t.grounds.len() as u64);
+            // In a part: as above.
             for (body, &(ground, until)) in t.grounds.iter() {
                 h.write_u128(body.to_u128()).write(&crate::player::encode_ground(ground, until));
             }

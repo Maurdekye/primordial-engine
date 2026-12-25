@@ -336,6 +336,8 @@ pub(crate) struct SavedStatic {
     /// Its digest, made when first asked for ([`Self::digest`]).
     digest: OnceLock<Hash>,
     row: OnceLock<BodyRow>,
+    /// The hash of what physics built of it ([`crate::piles`]).
+    built: OnceLock<u64>,
     body: GroupBody,
 }
 
@@ -343,6 +345,11 @@ impl SavedStatic {
     /// What a root says of it.
     pub(crate) fn row(&self, id: ObjectId) -> BodyRow {
         *self.row.get_or_init(|| row_of_static(id, &self.body))
+    }
+
+    /// The hash of what physics built of it, for the rows of the piles on it.
+    pub(crate) fn built(&self) -> u64 {
+        *self.built.get_or_init(|| crate::piles::built(&self.body, true))
     }
 }
 
@@ -566,7 +573,13 @@ impl PhysicsWorld {
             let body =
                 save_static(&self.world, b).map_err(|_| PhysicsError::InvalidValue("a static can't be saved"))?;
             let marked = body.shapes.iter().any(|s| s.moved);
-            Ok(Arc::new(SavedStatic { marked, digest: OnceLock::new(), row: OnceLock::new(), body }))
+            Ok(Arc::new(SavedStatic {
+                marked,
+                digest: OnceLock::new(),
+                row: OnceLock::new(),
+                built: OnceLock::new(),
+                body,
+            }))
         };
         let Some(was) = self.marks_ref.statics.as_ref().filter(|_| !written.all) else {
             let sims = &self.world.solver_sets[STATIC_SET as usize].body_sims;
@@ -915,10 +928,10 @@ impl PhysicsWorld {
 
     /// Debug builds: `image`'s groups keyed by `leasts`, shared from a reference a restore by groups set, put back in
     /// a copy of this world in place of its own: the copy's id-free physics hash must not change. Skipped while
-    /// bodies are parked (a masked replay's save of the reach), where no whole image can be taken.
+    /// bodies are parked (a masked replay's save of the reach) or something stands still, where no whole image can be taken.
     #[cfg(debug_assertions)]
     fn check_shared_up_to_ids(&mut self, image: &GroupedImage, leasts: &[ObjectId]) -> Result<(), PhysicsError> {
-        if self.not_parked().is_err() {
+        if self.not_parked().is_err() || self.none_stands().is_err() {
             return Ok(());
         }
         // The save first: it registers geometry no whole image has held yet.

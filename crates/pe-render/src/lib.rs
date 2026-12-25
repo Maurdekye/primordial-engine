@@ -34,6 +34,7 @@ pub mod desktop_hand;
 pub mod desktop_move;
 pub mod display;
 pub mod drawn_time;
+pub mod edge;
 pub mod effects;
 pub mod faces;
 mod far;

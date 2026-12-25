@@ -20,10 +20,12 @@ use pe_sim::{Component, ComponentId, SimStore};
 
 use crate::components::{Active, Collider, Name, Playback, Renderer, RigidBody, ids};
 use crate::templates::{inert_in, is_folder_name_ref};
+use crate::together::Objects;
 use crate::world::{DEPTH_LIMIT_MAX, World};
 
 /// Whether no object of `store` can be off, or have a component listed as off.
-fn unused(store: &SimStore) -> bool {
+pub(crate) fn unused(store: &SimStore) -> bool {
+    // In a part: what is above something here is here too, and so is its `Active`.
     store.count(ids::ACTIVE) == 0 && !store.recording()
 }
 
@@ -52,12 +54,19 @@ pub fn marks_off(store: &SimStore, id: ObjectId) -> bool {
 
 /// Whether component `c` of `id` is off by itself, whatever its object is.
 pub fn alone_off(store: &SimStore, id: ObjectId, c: ComponentId) -> bool {
-    match c {
-        ids::RENDERER => store.get::<Renderer>(id).is_some_and(|r| r.active == 0),
-        ids::COLLIDER => store.get::<Collider>(id).is_some_and(|r| r.active == 0),
-        ids::RIGID_BODY => store.get::<RigidBody>(id).is_some_and(|r| r.active == 0),
-        _ => !unused(store) && store.get::<Active>(id).is_some_and(|a| a.lists(c)),
-    }
+    alone_off_of(store, id, c)
+}
+
+/// [`alone_off`], whatever says what is there.
+fn alone_off_of<S: Objects>(s: &S, id: S::Id, c: ComponentId) -> bool {
+    let off = match c {
+        ids::RENDERER => s.row::<Renderer, _>(id, |r| r.active == 0),
+        ids::COLLIDER => s.row::<Collider, _>(id, |r| r.active == 0),
+        ids::RIGID_BODY => s.row::<RigidBody, _>(id, |r| r.active == 0),
+        _ if s.none_off() => None,
+        _ => s.row::<Active, _>(id, |a| a.lists(c)),
+    };
+    off == Some(true)
 }
 
 /// Whether `id` has component `c` and both are on.
@@ -74,6 +83,11 @@ pub fn get_on<T: Component + Pod>(store: &SimStore, id: ObjectId) -> Option<&T> 
 /// objects under its own, and for one beside another that a link leads to.
 pub fn get_own<T: Component + Pod>(store: &SimStore, id: ObjectId) -> Option<&T> {
     store.get::<T>(id).filter(|_| !alone_off(store, id, T::ID))
+}
+
+/// Whether [`get_own`] finds a `T`, also in a home's file.
+pub(crate) fn has_own<T: Component, S: Objects>(s: &S, id: S::Id) -> bool {
+    s.row::<T, _>(id, |_| ()).is_some() && !alone_off_of(s, id, T::ID)
 }
 
 /// Whether `id` takes part in play: it is neither off nor inert. Scripts run on no other object (logic.md 3.2).
@@ -205,6 +219,7 @@ impl World {
     }
 
     fn settle_songs(&mut self, before: &SimStore, frame: Frame) -> Vec<ObjectId> {
+        // In a part: the songs here. One elsewhere is settled there.
         if before.count(ids::ACTIVE) == 0 && self.store.count(ids::ACTIVE) == 0 {
             return Vec::new();
         }

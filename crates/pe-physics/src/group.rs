@@ -200,6 +200,11 @@ impl PhysicsWorld {
         Ok(group_partition(&self.world, &seeds).into_iter().map(ids).collect())
     }
 
+    /// Every group with anything awake in it, each in id order. It costs their bodies.
+    pub fn awake_groups(&self) -> Vec<Vec<ObjectId>> {
+        self.partition(&self.awake_objects()).unwrap_or_default()
+    }
+
     /// Every group at this frame, by least member, and the static bodies, sorted: [`LiveGroup`]. Only bodies bound to
     /// an object are listed (not a grab's anchor). O(bodies), with no hashing, so a display may read it each frame.
     pub fn live_groups(&self) -> (Vec<LiveGroup>, Vec<ObjectId>) {

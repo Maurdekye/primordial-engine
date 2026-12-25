@@ -218,7 +218,14 @@ fn holds_and_what_can_t_be_switched_off() {
     assert!(matches!(f.edit(1, vec![under]).0, Outcome::Refused { reason: Reason::Invalid { .. }, .. }));
     // Someone else's protection stops a copy, not this, as it stops no delete (7.8); and it holds while the object is off.
     f.w.insert(oid(5), Protection { owner: keys().key(1) }).unwrap();
-    let copy = |new| Op::Copy { source: Target::Existing(oid(5)), new, parent: Target::Root, index: None, size: 1 };
+    let copy = |new| Op::Copy {
+        source: Target::Existing(oid(5)),
+        new,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[oid(5)]),
+    };
     for v in [Active::default(), off()] {
         f.set(1, 5, v);
         assert!(matches!(f.edit(1, vec![copy(0)]).0, Outcome::Refused { reason: Reason::Protected { .. }, .. }));
@@ -310,7 +317,14 @@ fn what_is_off_is_saved_and_copied_off() {
     let h = pe_world::preset::home::home_on(line, 1, BlobStore::default(), Pos::ORIGIN, &c).unwrap();
     let tray = pe_world::preset::find(&h.world, "Tray").unwrap();
     assert!(h.left.whole() && h.world.off(tray));
-    let copy = Op::Copy { source: Target::Existing(oid(1)), new: 0, parent: Target::Root, index: None, size: 4 };
+    let copy = Op::Copy {
+        source: Target::Existing(oid(1)),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 4,
+        of: pe_world::edit::copied_mark(&f.w.copied_with(oid(1), 4)),
+    };
     let (o, fp) = f.edit(2, vec![copy]);
     assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
     assert!(f.w.off(fp.created[0]));

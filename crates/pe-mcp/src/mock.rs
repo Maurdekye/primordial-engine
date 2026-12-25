@@ -48,6 +48,7 @@ fn obj(n: u8, name: &str, parent: Option<u8>, types: &[&str]) -> ObjectView {
         scripts_not_running: vec![],
         driven: vec![],
         shader_not_drawn: None,
+        cell: None,
     }
 }
 
@@ -133,7 +134,9 @@ impl MockWorld {
             removal: None,
             activation: None,
             scripts: Default::default(),
+            partial: None,
             corrected: false,
+            left: None,
         }
     }
 }
@@ -180,7 +183,12 @@ impl WorldApi for MockWorld {
             held: vec![],
             scripts_not_running: vec![],
             pairs: vec![],
+            surroundings: None,
+            parts: None,
         }
+    }
+    fn parts(&self, _: &Caller) -> Option<pe_seams::world_api::Parts> {
+        Some(Default::default())
     }
 
     fn schema(&self, _c: &Caller, q: &SchemaQuery) -> Result<Schema, ApiError> {
@@ -235,6 +243,8 @@ impl WorldApi for MockWorld {
             more,
             cut: None,
             summary: None,
+            not_here: vec![],
+            partial: None,
         })
     }
 
@@ -302,7 +312,9 @@ impl WorldApi for MockWorld {
             removal: None,
             activation: None,
             scripts: Default::default(),
+            partial: None,
             corrected: false,
+            left: None,
         })
     }
 
@@ -323,6 +335,8 @@ impl WorldApi for MockWorld {
             changes: vec![],
             mine: vec![],
             session: vec![],
+            came: vec![],
+            went: vec![],
             motion: vec![],
             more: false,
         })
@@ -353,7 +367,7 @@ impl WorldApi for MockWorld {
                 activation: None,
             })
             .collect();
-        Ok(History { entries, more: None })
+        Ok(History { entries, more: None, partial: None })
     }
 
     fn revert(&self, c: &Caller, _change: TxId, opts: &ApplyOpts) -> Result<Outcome, ApiError> {

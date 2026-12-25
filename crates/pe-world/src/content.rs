@@ -39,12 +39,15 @@ use pe_seams::Reason;
 use pe_sim::{ComponentDesc, ComponentId, LinkType, Place, SimStore, Transform};
 
 use crate::apply::Draft;
-use crate::components::{BlobRef, Collider, Hand, Material, Name, Playback, Player, Protection, RigidBody, ids};
+use crate::components::{
+    BlobRef, Collider, Hand, Material, Name, OneThing, Playback, Player, Protection, RigidBody, ids,
+};
 use crate::edit::{Actor, MAX_ROW_BYTES, Op, Row, Target, Transaction};
 use crate::file::Manifest;
 use crate::guests::Maker;
 use crate::inline;
 use crate::links::{links, relink, typed};
+use crate::piles::{self, Pile};
 use crate::saved::{content_desc, format_1_hash, is_settings, saved_desc};
 use crate::saved_scripts::Scripts;
 use crate::script::is_kept_for_it;
@@ -64,6 +67,8 @@ const SCRIPTS: &str = "scripts";
 const STEPS: &str = "steps";
 /// And the objects' ids ([`Content::ids`]).
 const IDS: &str = "ids";
+/// And its piles ([`Content::piles`]).
+const PILES: &str = "piles";
 /// The most sections content may have.
 const MAX_SECTIONS: usize = 64;
 /// The prefix of content's text form ([`Content::to_text`]).
@@ -97,8 +102,13 @@ pub struct Content {
     /// The bytes of every blob the rows reference, and of every chunk of a file they name (`crate::file`), by hash.
     pub blobs: BTreeMap<[u8; 32], Vec<u8>>,
     /// The items' ids in the domain it was saved from, in their order; `NONE`, or past the end, for one without.
-    /// Only a whole domain has them, and only its opening reads them ([`Content::placed_ids`]).
+    /// Only a whole domain has them, and only its opening reads them ([`Content::placed_ids`]). In a part of a domain, a
+    /// link can also hold the id of an object that isn't in it ([`is_real`]); nothing else ever has such a link, or it would
+    /// lead into somebody else's domain.
     pub ids: Vec<ObjectId>,
+    /// What the physics remembers of the piles in it, its things by their items' places. As with the ids, only a whole
+    /// domain has them.
+    pub piles: Vec<Pile>,
     /// The items' places among their siblings in the domain it was saved from, in their order: [`Place::NONE`], or past the
     /// end, for one that goes behind the item before it under the same parent. None at all if that is all of them. Not
     /// encoded: only a home's own file has them ([`crate::savelog::Entry::place`]), so its saves go on where they were.
@@ -106,6 +116,9 @@ pub struct Content {
     /// When the items were made ([`pe_sim::Node::made`]), in their order; 0, or past the end, for one of which nobody knows.
     /// Not encoded either.
     pub made: Vec<u32>,
+    /// The items below which something comes by itself, or did ([`pe_sim::Node::apart`]). Not encoded either: whoever opens a whole home
+    /// could work it out, but not whoever opens a part of one.
+    pub apart: BTreeSet<u32>,
     /// The scripts of a saved domain, with their rows on the items.
     pub scripts: Scripts,
     /// How many steps the domain had made when it was saved ([`World::steps`]); 0 for what is no whole domain. Scripts
@@ -116,6 +129,9 @@ pub struct Content {
     /// Who made each item of a saved home (world-model.md 7.8a); none for what world logic made, and for all that is no
     /// home's own file. Not encoded: players pass other content on, and a player's key is no one else's business.
     pub makers: BTreeMap<u32, Maker>,
+    /// Whose things an admin took away from a saved domain, and up to which step ([`crate::cleared`]). Not encoded, for the
+    /// same reason.
+    pub cleared: crate::cleared::Cleared,
     /// Rows of scripts that were left out, for the caller to report. Not encoded.
     pub skipped_rows: usize,
     /// Display blobs and files' chunks [`Content::from_world`] left out because this machine hasn't got them yet, for
@@ -127,6 +143,12 @@ pub struct Content {
     /// Objects of an older save whose rows held something no row may now, put right as they were read, for the caller to
     /// report. Not encoded.
     pub corrected: usize,
+    /// It is only a part of a saved domain, which is opened with what lies around its arrival point
+    /// ([`crate::savelog::InPart`]). Not encoded.
+    pub part: Option<std::sync::Arc<crate::savelog::InPart>>,
+    /// It is a whole saved domain of which only parts were loaded at times: what was taken away since from places that weren't there then
+    /// ([`crate::savelog::by_place::Part`]). `None` if there's nothing. Not encoded.
+    pub late: Option<std::sync::Arc<crate::savelog::by_place::Part>>,
 }
 
 /// A material outside what was copied, whose owner is not who copies.
@@ -142,6 +164,21 @@ pub struct KeptBack {
 pub struct LeftOut {
     pub item: u32,
     pub why: Reason,
+}
+
+/// The largest an import of several things may be to be made one, in metres: the longest side of the box around it, along
+/// the world's axes as it comes in (@coordinator-opus, 2026-12-24). A larger one would be loaded whole from kilometres away.
+/// An import that is one body is one thing by itself at any size, and is.
+pub const ONE_THING_ACROSS: f64 = 32.0;
+
+/// Whether a top-level object and what is below it are one thing (3.5), so that it can be moved as a whole wherever only a
+/// part of the world is loaded. What moves freely by itself counts for none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Together {
+    /// They are, or [`Content::make_one`] made them.
+    One,
+    /// They are this many things, and too large to be one: so many metres across.
+    Apart { things: usize, across: f64 },
 }
 
 /// What [`Content::place`] couldn't put into the world.
@@ -183,6 +220,9 @@ pub enum ContentError {
     Component(ComponentId),
     /// It holds this component in a layout this build can't read. Not damaged either.
     Layout(&'static str),
+    /// Only a part of the domain is loaded ([`World::is_part`]), and this needs all of it: what hangs under an object may not be
+    /// all there.
+    Part,
     /// The object is not in the world.
     Unknown(ObjectId),
     /// The object, or one under it, is a member's hand or body, which belongs to the member, not the domain.
@@ -215,6 +255,7 @@ impl std::fmt::Display for ContentError {
                 write!(f, "another version of the game made it, with {name} data this one can't read")
             }
             ContentError::Malformed(what) => write!(f, "its bytes are damaged ({what})"),
+            ContentError::Part => write!(f, "only a part of the domain is loaded"),
             e => write!(f, "{e:?}"),
         }
     }
@@ -342,6 +383,9 @@ impl Content {
         for (x, i) in &index {
             let n = world.store().node(*x);
             (places[*i as usize], made[*i as usize]) = (n.place, n.made);
+            if n.apart != 0 {
+                c.apart.insert(*i);
+            }
         }
         for (at, _) in places.iter_mut().zip(&c.items).filter(|(_, it)| it.parent.is_none()) {
             *at = Place::NONE;
@@ -370,6 +414,9 @@ impl Content {
         taker: Option<MemberKey>,
         any: bool,
     ) -> Result<(Content, BTreeMap<ObjectId, u32>), ContentError> {
+        if world.is_part() {
+            return Err(ContentError::Part);
+        }
         let store = world.store();
         let mut c = Content::default();
         // Every object's place in the content, for the links between them.
@@ -525,6 +572,9 @@ impl Content {
     /// blob its rows reference, once each, with whether a simulation field holds it, and whether any object in it has
     /// a `Protection` row. The same rows as the copy: no node or body state, no script component; the same errors.
     pub fn shape_in_world(world: &World, root: ObjectId) -> Result<Shape, ContentError> {
+        if world.is_part() {
+            return Err(ContentError::Part);
+        }
         let store = world.store();
         if !store.exists(root) {
             return Err(ContentError::Unknown(root));
@@ -582,9 +632,25 @@ impl Content {
     /// world's store. Every object's id is known before the first is made ([`Content::placed_ids`]).
     ///
     /// An object the world refuses is left out with what is under it, and everything else goes in under the id it would
-    /// have had: a link to one left out counts as empty. Then its scripts' components and rows go in, for the world to run
+    /// have had: a link to one left out counts as empty, and one that leads out of a part of a domain stays
+    /// ([`Content::ids`]). Then its scripts' components and rows go in, for the world to run
     /// once they are built.
     pub fn place(&self, w: &mut World, frame: Frame, origin: Pos, draft: &Draft) -> Placed {
+        let (placed, ids) = self.put_in(w, frame, origin, draft);
+        self.settle_in(w, &ids);
+        placed
+    }
+
+    /// Sets the marks ([`crate::together`]) of what [`Self::put_in`] made as `ids`, once all of its rows are there, the scripts'
+    /// too: those it was saved with, and whatever else it calls for as a whole. Before that an object with nothing but a script
+    /// would count as a mere group for a moment, and keep the mark of one.
+    pub(crate) fn settle_in(&self, w: &mut World, ids: &[ObjectId]) {
+        let marked = self.apart.iter().filter_map(|&i| ids.get(i as usize).copied());
+        w.settle_placed(marked.collect(), ids);
+    }
+
+    /// [`Self::place`] without the marks ([`Self::settle_in`]). And the id of each item, also of those left out.
+    pub(crate) fn put_in(&self, w: &mut World, frame: Frame, origin: Pos, draft: &Draft) -> (Placed, Vec<ObjectId>) {
         for bytes in self.blobs.values() {
             w.blobs().put(bytes);
         }
@@ -592,7 +658,10 @@ impl Content {
         let ids = self.placed_ids(draft);
         let places = self.places_of(0..self.items.len());
         let id_of = |i: u32| ids.get(i as usize).copied();
-        let real = |id: ObjectId| item_at(id).and_then(id_of).unwrap_or(ObjectId::NONE);
+        let outward = |id: ObjectId| !self.ids.is_empty() && is_real(id);
+        let real = |id: ObjectId| {
+            if outward(id) { id } else { item_at(id).and_then(id_of).unwrap_or(ObjectId::NONE) }
+        };
         let mut left = Vec::new();
         for (k, batch) in batches.iter().enumerate() {
             let at = |i: u32| (i - batch.start) as usize;
@@ -648,18 +717,22 @@ impl Content {
         let there: Vec<_> =
             (0..).zip(&ids).filter(|(_, id)| w.store().exists(**id)).map(|(i, id)| (*id, made(i))).collect();
         w.set_made(there.into_iter());
-        let refused = self.scripts.put_into(w, id_of);
+        let refused = self.scripts.put_into(w, id_of, outward);
         w.set_makers(self.makers.iter().filter_map(|(&i, m)| Some((id_of(i)?, *m))).collect());
-        Placed { left, refused }
+        if !self.cleared.is_empty() {
+            w.cleared = std::sync::Arc::new(self.cleared.clone());
+        }
+        (Placed { left, refused }, ids)
     }
 
     /// The ids [`Content::place`] gives the items with `draft`: the one each was saved with ([`Content::ids`]), or one
     /// derived from `draft` and its place. A file can say anything: an id that is another item's before it, a home's
-    /// scenery's or the physics' own is as good as none.
+    /// scenery's, the physics' own or one that a link would take for an item is as good as none.
     pub(crate) fn placed_ids(&self, draft: &Draft) -> Vec<ObjectId> {
         let mut taken: HashSet<ObjectId> = crate::preset::home::scenery_ids().into();
         taken.extend([ObjectId::NONE, ObjectId::from_u128(u128::MAX)]);
-        let mut saved = self.ids.iter().copied().map(|id| Some(id).filter(|id| taken.insert(*id)));
+        let mut saved =
+            self.ids.iter().copied().map(|id| Some(id).filter(|id| item_at(*id).is_none() && taken.insert(*id)));
         let runs = self.batches().into_iter().zip(draft.seq..);
         let derived = runs.flat_map(|(b, seq)| {
             (0..b.end - b.start).map(move |k| ObjectId::created(draft.line, draft.author, draft.chain, seq, k))
@@ -872,6 +945,9 @@ impl Content {
             let ids = self.ids.iter().copied().chain(std::iter::repeat(ObjectId::NONE)).take(self.items.len());
             sections.push((IDS, ids.flat_map(|id| id.to_u128().to_le_bytes()).collect()));
         }
+        if !self.piles.is_empty() {
+            sections.push((PILES, piles::encode(&self.piles)));
+        }
         let version = if sections.is_empty() { WITHOUT_SECTIONS } else { VERSION };
         w.extend_from_slice(&version.to_le_bytes());
         w.extend_from_slice(&[0; 32]);
@@ -1043,6 +1119,10 @@ impl Content {
                     })
                 }
                 STEPS => bytes.try_into().ok().map(|b| self.steps = u64::from_le_bytes(b)),
+                PILES => piles::decode(bytes).map(|all| {
+                    let here = |n| (n < self.items.len() as u64).then_some(n);
+                    self.piles = piles::apart(all).into_iter().filter(|p| p.renumbered(here).is_some()).collect();
+                }),
                 IDS => (bytes.len() == 16 * self.items.len()).then(|| {
                     let all = bytes.as_chunks::<16>().0.iter();
                     self.set_ids(all.map(|b| ObjectId::from_u128(u128::from_le_bytes(*b))).collect());
@@ -1065,6 +1145,12 @@ pub(crate) fn at_item(i: u32) -> ObjectId {
 /// The item a link in content names; `None` for an id no item has.
 pub(crate) fn item_at(id: ObjectId) -> Option<u32> {
     u32::try_from(id.to_u128().checked_sub(1)?).ok()
+}
+
+/// Whether `id` can be an object's of a world: as a link in a content or a saved home's file, no item's place and no number.
+/// An object's id is a hash, so none is as small as those.
+pub(crate) fn is_real(id: ObjectId) -> bool {
+    id.to_u128() > 1 << 64 && id != ObjectId::from_u128(u128::MAX)
 }
 
 /// The rows a material is, whose `Material` row is `row`: that and the built-in shader's inputs, which stand for a
@@ -1217,6 +1303,47 @@ impl Content {
         Some(TopView { name: v.name, pos, shape: v.shape.map(|s| s.0), folder: v.folder })
     }
 
+    /// Makes top-level item `top` with what is below it one thing, if it is several and at most [`ONE_THING_ACROSS`], as its
+    /// scale is now: for an import. It gets a [`OneThing`], which whoever has it can take off again.
+    pub fn make_one(&mut self, top: u32) -> Together {
+        let mut s = SimStore::new(std::sync::Arc::new(crate::components::engine_registry()), 0);
+        crate::components::register_folder(&mut s);
+        let read = [
+            ComponentId::TRANSFORM,
+            ids::RIGID_BODY,
+            ids::COLLIDER,
+            ids::RENDERER,
+            ids::ACTIVE,
+            ids::FOLDER,
+            ids::ONE_THING,
+        ];
+        let id = |i: u32| ObjectId::from_u128(u128::from(i) + 1);
+        for (i, it) in (top..).zip(self.items.iter().skip(top as usize)) {
+            if i > top && it.parent.is_none() {
+                break;
+            }
+            if s.create(id(i)).is_err() || it.parent.is_some_and(|p| s.set_parent(id(i), Some(id(p)), None).is_err()) {
+                continue;
+            }
+            for (c, row) in it.rows.iter().filter(|r| read.contains(&r.0)) {
+                // A row the world would refuse isn't this one's business.
+                let _ = s.insert_raw(*c, id(i), row);
+            }
+        }
+        let (things, across) = crate::places::spread(&s, id(top));
+        if things.iter().all(|t| *t == id(top)) {
+            return Together::One;
+        }
+        if across > ONE_THING_ACROSS {
+            return Together::Apart { things: things.len(), across };
+        }
+        let rows = &mut self.items[top as usize].rows;
+        rows.retain(|r| r.0 != ids::ONE_THING);
+        rows.push((ids::ONE_THING, bytemuck::bytes_of(&OneThing::default()).to_vec()));
+        rows.sort_by_key(|r| r.0);
+        Together::One
+    }
+
     /// Moves top-level item `top` to `x`, `z` from the origin, keeping its height, rotation and scale. Whether it
     /// moved: an index that isn't a top-level item with a transform doesn't.
     pub fn move_top(&mut self, top: u32, x: f64, z: f64) -> bool {
@@ -1252,6 +1379,15 @@ impl Content {
         let tops: Vec<u32> = self.tops().collect();
         tops.into_iter().filter(|&t| self.raise_top(t, dy)).count()
     }
+}
+
+/// The cells in which something isn't as it was saved last ([`crate::WorldSnapshot::unsaved`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unsaved {
+    /// Where something changed, came into being or went.
+    pub changed: BTreeSet<pe_core::coords::CellKey>,
+    /// Those that something left for another one, and that one: the file still has it in the first.
+    pub crossed: BTreeSet<pe_core::coords::CellKey>,
 }
 
 impl crate::WorldSnapshot {
@@ -1300,6 +1436,23 @@ impl crate::WorldSnapshot {
             (new.exists(x) && !new_members.contains(&root_of(new, x)))
                 || (old.exists(x) && !old_members.contains(&root_of(old, x)))
         });
+        out
+    }
+
+    /// The cells in which something isn't as it was in `then`, the state that was saved last. It costs what changed.
+    pub fn unsaved(&self, then: &Self) -> Unsaved {
+        let mut out = Unsaved::default();
+        let changed = self.content_changes(then);
+        if changed.is_empty() {
+            return out;
+        }
+        let (now, was) = (self.world.places(), then.world.places());
+        for x in changed {
+            let (is, was) = (now.cell(x).or_else(|| self.world.went_from(x)), was.cell(x));
+            let crossed = is.is_some() && was.is_some() && is != was;
+            let to = if crossed { &mut out.crossed } else { &mut out.changed };
+            to.extend(is.into_iter().chain(was));
+        }
         out
     }
 
@@ -1493,6 +1646,66 @@ mod tests {
     use crate::preset::home::starter;
     use crate::preset::{Preset, Session, m1_session_with};
     use pe_core::{Frame, LineId, MemberKey};
+    use pe_sim::Component as _;
+
+    /// An import of several fixed parts is made one thing if it is at most 32 m along its longest side, at the scale it comes
+    /// in with; a larger one stays as it is and says how many it is. One with one body at the top, and what moves freely,
+    /// need nothing.
+    #[test]
+    fn an_import_that_is_not_too_large_is_made_one_thing() {
+        use crate::components::{body_kind, shape_kind};
+        let row = |c, b: &[u8]| (c, b.to_vec());
+        let place = |x: f64| Transform::local([x, 0.0, 0.0]);
+        let house = |scale: f32, walls: &[f64], kind: u32| {
+            let top = Transform::IDENTITY.with_scale([scale; 3]);
+            let mut items = vec![Item { parent: None, rows: vec![row(Transform::ID, bytemuck::bytes_of(&top))] }];
+            for &x in walls {
+                let body = RigidBody { kind, ..RigidBody::default() };
+                let solid = Collider { kind: shape_kind::SPHERE, size: [1.0; 3], ..Collider::default() };
+                let rows = vec![
+                    row(Transform::ID, bytemuck::bytes_of(&place(x))),
+                    row(Collider::ID, bytemuck::bytes_of(&solid)),
+                    row(RigidBody::ID, bytemuck::bytes_of(&body)),
+                ];
+                items.push(Item { parent: Some(0), rows });
+            }
+            Content { items, ..Content::default() }
+        };
+        let marked = |c: &Content| c.items[0].rows.iter().any(|r| r.0 == OneThing::ID);
+        let made = |mut c: Content| {
+            let was = c.clone();
+            let t = c.make_one(0);
+            let mut again = c.clone();
+            assert_eq!((again.make_one(0), &again), (t, &c), "and once more changes nothing");
+            assert_eq!(marked(&c), c != was);
+            (t, marked(&c))
+        };
+        let walls = [-10.0, 0.0, 19.0];
+        assert_eq!(made(house(1.0, &walls, body_kind::STATIC)), (Together::One, true), "31 m");
+        // The group itself is the fourth.
+        let apart = Together::Apart { things: 4, across: 62.0 };
+        assert_eq!(made(house(2.0, &walls, body_kind::STATIC)), (apart, false));
+        assert_eq!(made(house(1.0, &walls, body_kind::DYNAMIC)), (Together::One, false), "free things in a group");
+        // A floor in one piece is measured along its sides, not to its corners: 30 m; turned by an eighth, 42 m.
+        let floor = |turned: f32| {
+            let mut c = house(1.0, &[-10.0, 10.0], body_kind::STATIC);
+            let (sin, cos) = (turned.to_radians() / 2.0).sin_cos();
+            let at = Transform::IDENTITY.with_rot([0.0, sin, 0.0, cos]);
+            let solid = Collider { kind: shape_kind::BOX, size: [15.0, 0.1, 15.0], ..Collider::default() };
+            c.items[1].rows[0].1 = bytemuck::bytes_of(&at).to_vec();
+            c.items[1].rows[1].1 = bytemuck::bytes_of(&solid).to_vec();
+            made(c)
+        };
+        assert_eq!(floor(0.0), (Together::One, true));
+        let (Together::Apart { things: 3, across }, false) = floor(45.0) else { panic!("a turned floor is larger") };
+        assert!((42.0..43.0).contains(&across), "{across}");
+        let mut single = house(2.0, &[], 0);
+        single.items[0].rows.push(row(RigidBody::ID, bytemuck::bytes_of(&RigidBody::STATIC_DEFAULT)));
+        for x in walls {
+            single.items.push(Item { parent: Some(0), rows: vec![row(Transform::ID, bytemuck::bytes_of(&place(x)))] });
+        }
+        assert_eq!(made(single), (Together::One, false));
+    }
 
     /// What a home's saver asks before it collects anything: a player who moves changes no content, a moved, deleted or
     /// taken object does, and only that one is named. Red with the filter for players' trees off, and with any one table

@@ -43,8 +43,10 @@ fn put(id: ObjectId, parent: Target) -> Op {
     Op::Reparent { id: on(id), parent, index: None, keep_world: true }
 }
 
-fn copy(id: ObjectId, size: u32) -> Op {
-    Op::Copy { source: on(id), new: 0, parent: Target::Root, index: None, size }
+/// A copy of the first of `ids`, which has the others below it.
+fn copy(ids: &[ObjectId]) -> Op {
+    let (size, of) = (ids.len() as u32, pe_world::edit::copied_mark(ids));
+    Op::Copy { source: on(ids[0]), new: 0, parent: Target::Root, index: None, size, of }
 }
 
 fn fx() -> Fx {
@@ -119,7 +121,7 @@ fn nobody_else_moves_a_thing_out_from_under_a_protection() {
     f.refuses(BOB, vec![put(lamp, Target::Root)], ALICE);
     f.refuses(BOB, vec![put(shelf, Target::Root)], ALICE);
     f.refuses(BOB, vec![put(lamp, on(bobs))], ALICE);
-    f.refuses(BOB, vec![put(lamp, Target::Root), copy(lamp, 1), put(lamp, on(shelf))], ALICE);
+    f.refuses(BOB, vec![put(lamp, Target::Root), copy(&[lamp]), put(lamp, on(shelf))], ALICE);
     // Under it he moves it as before, and the folder itself too, which stays protected wherever it is.
     f.run(BOB, vec![put(lamp, on(folder))]).unwrap();
     f.run(BOB, vec![put(folder, on(bobs))]).unwrap();
@@ -177,7 +179,7 @@ fn nobody_else_brings_a_thing_back_to_where_its_protection_isn_t() {
     };
     let (mut f, lamp, mine) = boxed();
     f.refuses(BOB, vec![put(mine, Target::Root)], ALICE);
-    f.refuses(BOB, vec![del(lamp), put(mine, Target::Root), Op::Undelete { id: lamp }, copy(lamp, 1)], ALICE);
+    f.refuses(BOB, vec![del(lamp), put(mine, Target::Root), Op::Undelete { id: lamp }, copy(&[lamp])], ALICE);
     f.run(BOB, vec![del(lamp)]).unwrap();
     f.run(BOB, vec![put(mine, Target::Root)]).unwrap();
     f.refuses(BOB, vec![Op::Undelete { id: lamp }], ALICE);
@@ -239,7 +241,7 @@ fn whoever_made_a_thing_takes_it_out_again() {
     f.run(BOB, back).unwrap();
     assert_eq!(f.w.store().parent(lamp), None, "his undo");
     f.run(ALICE, vec![put(lamp, on(folder))]).unwrap();
-    f.refuses(BOB, vec![copy(lamp, 2)], ALICE);
+    f.refuses(BOB, vec![copy(&[lamp, shade])], ALICE);
     f.refuses(CAROL, vec![put(lamp, Target::Root)], ALICE);
     f.run(BOB, vec![put(lamp, Target::Root)]).unwrap();
     // With something of Alice's on it, it stays, however far down that is.

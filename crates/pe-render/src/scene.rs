@@ -159,6 +159,11 @@ pub struct Scene {
     pub avatars: Vec<crate::skin::AvatarItem>,
     /// The time that players' shaders see, seconds: from 0 to an hour, then from 0 again.
     pub time: f32,
+    /// Which part of the world is there: lights go out towards its edge (edge.rs).
+    pub edge: crate::edge::Edge,
+    /// The lights that came with their place just now and how far each has come up, 0 to 1. Drawn so only where
+    /// [`RenderSettings::fades`] is on.
+    pub dawning: BTreeMap<ObjectId, f32>,
 }
 
 /// The overlay's pixels: RGBA8, sRGB-encoded colour with straight (not premultiplied) alpha, rows top first.
@@ -1862,6 +1867,13 @@ impl Renderer {
             // In the view's order, by id. Stable: those without one keep theirs.
             reaching.sort_by_key(|l| l.id);
         }
+        scene.edge.dim(&mut reaching);
+        if self.settings.fades && !scene.dawning.is_empty() {
+            // Eased, as a light that gets a place in the view (lights.rs).
+            for l in &mut reaching {
+                l.light.intensity *= scene.dawning.get(&l.id).map_or(1.0, |up| up * up);
+            }
+        }
         let lights = FrameLights::new(&reaching, anchor);
         let (key_dir, key_color) = lights
             .key
@@ -1922,7 +1934,8 @@ impl Renderer {
         // How long the things of each look are on the screen, wherever the views look.
         let sharp = cameras.iter().zip(sizes).map(|(c, s)| c.sharpness(*s)).fold(0.0, f64::max);
         let mut look_px = std::mem::take(&mut picked.widths);
-        stats.avatars = self.skin.prepare(&self.ctx.device, &self.ctx.queue, &scene.avatars, anchor);
+        stats.avatars =
+            self.skin.prepare(&self.ctx.device, &self.ctx.queue, &scene.avatars, anchor, self.settings.fades);
         for (it, is_front) in scene.items.iter().map(|i| (i, false)).chain(scene.front.iter().map(|i| (i, true))) {
             let d = self.fitted(it);
             if d.missing.is_some() && crate::instances::looms(it, &volumes) {
@@ -2198,7 +2211,9 @@ impl Renderer {
             self.shadow_draw(&mut rp, (d.look, d.fades), mesh, d.list.clone());
             draws += 1;
         }
-        draws + self.skin.draw_shadow(&mut rp, &self.shaders.skin_shadow)
+        // Whole until its pipeline is there.
+        let thin = self.shaders.fading.values().next().map_or(&self.shaders.skin_shadow, |f| &f.skin_shadow);
+        draws + self.skin.draw_shadow(&mut rp, thin, &self.shaders.skin_shadow)
     }
 
     /// Draw these into the shadow map, with `look`'s holes if it has any, thinned out if they fade.

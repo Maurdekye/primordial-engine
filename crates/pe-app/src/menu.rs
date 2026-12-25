@@ -203,6 +203,10 @@ pub trait MenuHost: Send {
     fn open_shipped(&mut self, _w: crate::shipped::Shipped) -> bool {
         false
     }
+    /// Leave this session for a saved version of a domain (crate::home::versions); `false` with no manager.
+    fn open_saved(&mut self, _v: crate::home::versions::Version) -> bool {
+        false
+    }
     /// Open the home, or reopen it, with its scripts held back (crate::held); `false` with no manager.
     fn open_without_scripts(&mut self) -> bool {
         false
@@ -299,6 +303,11 @@ pub trait MenuHost: Send {
     /// A standing desync's view and the player's takes (crate::desync_choice): People shows it, and the dial marks
     /// People while it stands. `None`: a session no one else is in.
     fn desync_choice(&self) -> Option<crate::desync_choice::DesyncChoice> {
+        None
+    }
+    /// The admins' question before two histories are joined (crate::joining): Domains shows it, and the dial marks Domains
+    /// while it waits for this player.
+    fn joining(&self) -> Option<crate::joining::Question> {
         None
     }
 }
@@ -809,6 +818,7 @@ impl Menu {
                     unlinked: view.as_ref().map(|v| v.unlinked.clone()).unwrap_or_default(),
                     here_line: here_line.map(|l| l.0.0),
                     shipped: view.as_ref().and_then(|v| v.shipped),
+                    version: view.as_ref().and_then(|v| v.version),
                     install,
                     held: view.as_ref().map(|v| v.scripts.1).unwrap_or_default(),
                     answers: crate::serve::answers(),
@@ -823,6 +833,8 @@ impl Menu {
                             Default::default()
                         }
                     }),
+                    joins: self.host.joining().map(|j| j.texts(now_unix)).unwrap_or_default(),
+                    back: self.host.joining().and_then(|j| j.back()),
                     mine: match (self.host.desk(), &gov) {
                         (Some(d), Some((t, me, _))) => d.asking().mine(t, me),
                         _ => Default::default(),
@@ -1057,6 +1069,32 @@ impl Menu {
                 } else {
                     "Opening another world needs the in-game sessions".into()
                 }
+            }
+            Action::OpenSaved(v) => {
+                if self.host.open_saved(v) {
+                    "Opening the saved version…".into()
+                } else {
+                    "Opening a saved version needs the in-game sessions".into()
+                }
+            }
+            Action::DeleteSaved(v) => match &browser {
+                Some(br) => {
+                    br.delete_saved(v);
+                    "Deleting it…".into()
+                }
+                None => String::new(),
+            },
+            Action::PutBack(v) => {
+                if let Some(j) = self.host.joining() {
+                    j.ask(crate::put_back::Ask::Look(v));
+                }
+                String::new()
+            }
+            Action::Joining(matter, press) => {
+                if let Some(j) = self.host.joining() {
+                    j.press(matter, press);
+                }
+                String::new()
             }
             Action::StayHere => {
                 if self.host.cancel() {
@@ -1310,6 +1348,7 @@ impl Menu {
             nodes,
             selected: Some(self.section.primary().node()),
             alert: self.standing_alert().then_some(Section::People.node()),
+            waits: self.host.joining().is_some_and(|j| j.waits()).then_some(Section::Sessions.node()),
         }
     }
 
@@ -1393,30 +1432,30 @@ impl Menu {
         PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines }
     }
 
-    /// Take their world (crate::desync_choice) fires only once held for [`HOLD_S`](crate::desync_choice::HOLD_S),
-    /// like a lever: `held` is the page button a pointer holds down this frame. The button fills as the hold goes; let
-    /// go early and nothing is taken.
+    /// What can't be called back fires only once held for [`HOLD_S`](crate::desync_choice::HOLD_S), like a lever: Take their
+    /// world (crate::desync_choice), and an admin's answer about two histories (crate::joining). `held` is the page button a
+    /// pointer holds down this frame. The button fills as the hold goes; let go early and nothing happens.
     fn hold_take(&mut self, held: Option<u32>, now: pe_seams::HostTime) {
-        let take = held.filter(|b| self.section == Section::People && crate::people_page::is_held(*b));
+        let take = held.filter(|b| match self.section {
+            Section::People => crate::people_page::is_held(*b),
+            Section::Sessions => self.sessions_page.held(*b).is_some(),
+            _ => false,
+        });
         match (take, self.take_hold) {
             (Some(b), Some((h, start, fired))) if h == b => {
                 if !fired && now.secs_since(start) >= crate::desync_choice::HOLD_S {
                     self.take_hold = Some((b, start, true));
-                    if let Some(act) = self.people_page.confide_of(b) {
-                        self.do_kin(act);
-                    }
-                    if let (Some(who), Some(choice)) = (self.people_page.take_of(b), self.host.desync_choice()) {
-                        choice.press(who);
-                        let them = crate::people_page::name(&who).replacen("Player", "player", 1);
-                        self.host.log(&format!("menu: people: take their world: {them}"));
-                        self.people_page.note(format!("Taking {them}'s world…"));
-                    }
+                    self.held_through(b);
                 }
             }
             (Some(b), _) => self.take_hold = Some((b, now, false)),
-            (None, Some((_, _, false))) => {
+            (None, Some((b, _, false))) => {
                 self.take_hold = None;
-                self.people_page.note("Hold it until it fills; nothing was changed.".into());
+                if crate::sessions_page::owns(b) {
+                    self.sessions_page.say("Hold it until it fills; nothing was done.");
+                } else {
+                    self.people_page.note("Hold it until it fills; nothing was changed.".into());
+                }
             }
             (None, _) => self.take_hold = None,
         }
@@ -1426,6 +1465,28 @@ impl Menu {
             (b, ((part * 20.0).floor() as u8) * 5)
         });
         self.people_page.set_fill(fill);
+        self.sessions_page.set_fill(fill);
+    }
+
+    /// The hold of `b` is full.
+    fn held_through(&mut self, b: u32) {
+        use crate::sessions_page::Filled;
+        if let (Some(held), Some(j)) = (self.sessions_page.held(b), self.host.joining()) {
+            self.host.log(&format!("menu: sessions: held through: {held:?}"));
+            match held {
+                Filled::Answer(all, answer) => {
+                    all.into_iter().for_each(|m| j.press(m, crate::joining::Press::Says(answer)));
+                }
+                Filled::Back(v) => j.ask(crate::put_back::Ask::Go(v)),
+            }
+        } else if let Some(act) = self.people_page.confide_of(b) {
+            self.do_kin(act);
+        } else if let (Some(who), Some(choice)) = (self.people_page.take_of(b), self.host.desync_choice()) {
+            choice.press(who);
+            let them = crate::people_page::name(&who).replacen("Player", "player", 1);
+            self.host.log(&format!("menu: people: take their world: {them}"));
+            self.people_page.note(format!("Taking {them}'s world…"));
+        }
     }
 
     /// Press button `b`.
@@ -2267,6 +2328,8 @@ pub struct AppHost {
     dash_poses: Option<crate::dash_pose::DashPoses>,
     /// A standing desync (crate::desync_choice).
     desync_choice: Option<crate::desync_choice::DesyncChoice>,
+    /// The admins' question (crate::joining).
+    joining: Option<crate::joining::Question>,
 }
 
 impl AppHost {
@@ -2282,6 +2345,7 @@ impl AppHost {
             launch: None,
             dash_poses: None,
             desync_choice: None,
+            joining: None,
         }
     }
 
@@ -2303,6 +2367,13 @@ impl AppHost {
     /// the session's simulation reads and writes.
     pub fn with_desync_choice(mut self, choice: crate::desync_choice::DesyncChoice) -> AppHost {
         self.desync_choice = Some(choice);
+        self
+    }
+
+    /// Domains shows the admins' question and takes their answer through `joining`, which the session's simulation reads and
+    /// writes.
+    pub fn with_joining(mut self, joining: crate::joining::Question) -> AppHost {
+        self.joining = Some(joining);
         self
     }
 
@@ -2407,12 +2478,20 @@ impl MenuHost for AppHost {
         self.desync_choice.clone()
     }
 
+    fn joining(&self) -> Option<crate::joining::Question> {
+        self.joining.clone()
+    }
+
     fn join_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::TravelAddress(addr, pinned)))
     }
 
     fn open_shipped(&mut self, w: crate::shipped::Shipped) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Shipped(w)))
+    }
+
+    fn open_saved(&mut self, v: crate::home::versions::Version) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::OpenSaved(v)))
     }
 
     fn open_without_scripts(&mut self) -> bool {
@@ -2939,12 +3018,15 @@ mod tests {
                 connect_room: false,
                 here_line: None,
                 shipped: None,
+                version: None,
                 install: None,
                 held: crate::held::Held::No,
                 answers: true,
                 served: (Vec::new(), 0),
                 invited: Vec::new(),
                 scripts: None,
+                joins: Vec::new(),
+                back: None,
                 gov: roles.borrow().0.clone(),
                 mine: roles.borrow().1,
             };

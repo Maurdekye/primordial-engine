@@ -59,6 +59,43 @@ fn thing(n: u128) -> ObjectId {
     id(3_000 + n)
 }
 
+/// A state from before something stood still is put in for a moment and stepped, and the present comes back with all that stood in
+/// it: from then on it is as in a world that never looked. Red with a whole image set aside, which can't hold it.
+#[test]
+fn a_look_at_an_older_state_leaves_what_stands() {
+    let (mut looks, mut never) = (heap(5), heap(5));
+    for pw in [&mut looks, &mut never] {
+        pw.add_body(thing(100), &boxed(BodyKind::Dynamic, [20.0, 30.0, 0.0], [0.2; 3])).unwrap();
+    }
+    let old = looks.save_keyframe(None, 1.0).unwrap().0;
+    assert!(matches!(old, Keyframe::Whole { .. }));
+    for pw in [&mut looks, &mut never] {
+        (0..5).for_each(|_| pw.step(DT).unwrap());
+        pw.stand_where(|m| m == thing(100)).unwrap();
+        (0..3).for_each(|_| pw.step(DT).unwrap());
+    }
+    assert!(!looks.standing().is_empty() && looks.save_image().is_err());
+
+    let aside = looks.set_aside().unwrap();
+    looks.restore_keyframe(&old).unwrap();
+    looks.step(DT).unwrap();
+    assert!(looks.standing().is_empty());
+    looks.put_back(&aside).unwrap();
+    let same = |a: &PhysicsWorld, b: &PhysicsWorld, when: &str| {
+        assert_eq!(a.standing(), b.standing(), "{when}");
+        assert_eq!(all_bits(a), all_bits(b), "{when}");
+        assert_eq!(a.physics_hash().unwrap(), b.physics_hash().unwrap(), "{when}");
+    };
+    same(&looks, &never, "back");
+    for pw in [&mut looks, &mut never] {
+        (0..10).for_each(|_| pw.step(DT).unwrap());
+        let all = pw.standing().concat();
+        pw.go_on(&all).unwrap();
+        (0..60).for_each(|_| pw.step(DT).unwrap());
+    }
+    same(&looks, &never, "gone on");
+}
+
 /// Cubes that fall on one another and slide off, some joined, and a lift that pushes through them. Nothing in it is swept: the
 /// swept pass goes by the frame's number, so one that stopped may not end like one that didn't.
 fn heap(seed: u64) -> PhysicsWorld {

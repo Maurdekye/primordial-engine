@@ -55,7 +55,10 @@ fn name(snap: &WorldSnapshot, id: pe_core::ObjectId) -> String {
 pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSnapshot) -> String {
     let made: &[pe_core::ObjectId] = match outcome {
         WorldOutcome::Applied { created, .. } => created,
-        WorldOutcome::Refused { .. } | WorldOutcome::Unknown { .. } | WorldOutcome::Dropped { .. } => &[],
+        WorldOutcome::Refused { .. }
+        | WorldOutcome::Unknown { .. }
+        | WorldOutcome::NotHere { .. }
+        | WorldOutcome::Dropped { .. } => &[],
     };
     let Some(tx) = tx else {
         return match outcome {
@@ -65,6 +68,7 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
                 "A change this machine can't know the result of: a repair at frame {} replaced the state.",
                 repaired_at.frame.0
             ),
+            WorldOutcome::NotHere { .. } => "A change in a part of the world that isn't loaded here.".into(),
             WorldOutcome::Dropped { reason } => format!("Dropped ({reason:?})."),
         };
     };
@@ -131,6 +135,7 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
                 None => format!("removed {} from {}", comp(*component), obj(id)),
             },
             Op::Undelete { id } => format!("restored {}", name(snap, *id)),
+            Op::Bring { id, .. } => format!("brought {} back", name(snap, *id)),
             // Slice D (world-model.md 7.9): logic ops name no object; the summary's cap trims a long list.
             Op::Register { components, .. } => {
                 // Every Register carries the script's tag, and its marks if it has links; they say nothing to a reader

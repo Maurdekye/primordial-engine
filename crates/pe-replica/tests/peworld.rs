@@ -5945,11 +5945,16 @@ fn a_view_is_not_built_whole_for_one_that_comes_or_goes_beside_many() {
     let mut b = EntryBuilder::new(&keys, 0);
     let on = |id: u128| Target::Existing(oid(id));
     let rows = vec![row(Transform::local([0.0, 1.0, 0.0])), row(cuboid([0.1; 3]))];
-    let among = world().store().place_at(oid(GROUP), ObjectId::NONE, 100).0;
+    let among = {
+        let w = world();
+        let place = |id: u128| Some(w.store().node(oid(id)).place);
+        pe_sim::Place::between(place(1099), place(1100))
+    };
+    assert!(among.is_some(), "room among them");
     let mut entries = Vec::new();
     for (f, op) in [
         (20, Op::Create { new: 0, parent: on(GROUP), index: None, rows: rows.clone() }),
-        (40, Op::Create { new: 0, parent: on(GROUP), index: Some(among), rows }),
+        (40, Op::Create { new: 0, parent: on(GROUP), index: among, rows }),
         (60, Op::Reparent { id: on(1200), parent: on(1100), index: None, keep_world: false }),
         (80, Op::Delete { id: on(1299) }),
         (100, Op::Delete { id: on(1000) }),

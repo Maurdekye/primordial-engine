@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pe_core::EntryRef;
+use pe_core::{EntryRef, MemberKey};
 use pe_seams::SubmitError;
 use pe_seams::world_api::{
     ApiError, ApplyOpts, At, AtName, Caller, Changes, CodeCheck, ConnectionId, Cursor, Diagnostics, ErrorCode, Filter,
@@ -37,6 +37,7 @@ use crate::changes::{ChangeLog, FeedItem, Kept, Owner};
 use crate::edit::{Unmapped, WorldEdit, to_world_built};
 use crate::outcome::{dry_run, map_refusal};
 use crate::pages::Pages;
+use crate::part::Part;
 use crate::ports::{Snapshot, SnapshotSource};
 use crate::query::{Budget, EXAMINE_MAX, cursor_of, list_of, pick, run, select_named};
 use crate::queue::{EditQueue, Receipt, Submission};
@@ -75,6 +76,10 @@ pub trait WorldSource: Send + Sync {
     /// What only pe-app knows about the session (api.md 5.1). Members, roles and scale are world state, read
     /// from the snapshot.
     fn session(&self) -> SessionFacts;
+    /// What tests read of this machine's part of the world (api.md 5.1). Nothing by default.
+    fn parts(&self) -> Option<pe_seams::world_api::Parts> {
+        None
+    }
     /// What this machine's runner computed the world's order from (logic.md 3.5), for a commit's `order` lines.
     /// The simulation thread's last publication: it may be a publication newer than the snapshot an answer uses, which
     /// only the notes' wording can show. Empty by default.
@@ -170,7 +175,9 @@ fn refused_outcome(snap: &WorldSnapshot, f: Refusal) -> Outcome {
         removal: None,
         activation: None,
         scripts: Default::default(),
+        partial: None,
         corrected: false,
+        left: None,
     }
 }
 
@@ -269,7 +276,7 @@ fn changed_candidates(
                 out.extend(target(id).and_then(parent_of));
                 out.extend(target(parent));
             }
-            Op::Undelete { id } => {
+            Op::Undelete { id } | Op::Bring { id, .. } => {
                 out.insert(*id);
                 out.extend(parent_of(*id));
             }
@@ -579,7 +586,12 @@ impl<S: WorldSource + 'static> Api<S> {
     }
 
     fn settled_outcome(&self, mut o: Outcome) -> Outcome {
-        o.settled_frame = self.settled(o.settled_frame);
+        o.settled_frame =
+            match o.change.filter(|_| o.is_settled && o.left.is_none()).and_then(|c| self.log.settled_to(c)) {
+                // In a world of cells, up to where the cells it acted in are.
+                Some(to) => to,
+                None => self.settled(o.settled_frame),
+            };
         o
     }
 
@@ -670,8 +682,11 @@ impl<S: WorldSource + 'static> Api<S> {
         let (page, list) = (list.as_ref().map(|(page, _)| page), list.as_ref().map(|(_, list)| *list));
         let worlds = Worlds { src: &*self.src, list: list.map(|l| self.pages.world(l, c.connection, now)) };
         let (world, offset) = pick(&worlds, q.at, page.or(q.cursor.as_ref()))?;
-        let snap = WorldView::new(world.clone(), self.src.head_of(c.member));
+        let snap = WorldView::of(world.clone(), self.src.head_of(c.member), c.member).knowing(&self.log.seen);
         let (mut res, seen) = run(&snap, q, offset)?;
+        if snap.reach().is_some() {
+            self.log.seen.note(&world, c.member.into(), seen.iter().map(|(id, _)| (*id).into()));
+        }
         if list.is_some() || res.more.is_some() {
             let list = self.pages.keep(c.connection, list, &world, res.more.is_some(), now);
             res.more = res.more.map(|more| cursor_of(&more, list));
@@ -703,7 +718,7 @@ impl<S: WorldSource + 'static> Api<S> {
         }
         self.take_rate(c)?;
         let snap = self.base(tx.base)?;
-        let view = WorldView::new(snap.clone(), self.src.head_of(c.member));
+        let view = WorldView::of(snap.clone(), self.src.head_of(c.member), c.member);
         let table = self.table(c.connection);
         let table = table.lock().unwrap_or_else(|e| e.into_inner());
         let lookup = |id: ObjectId| table.get(&id).cloned();
@@ -727,7 +742,9 @@ impl<S: WorldSource + 'static> Api<S> {
             removal: None,
             activation: None,
             scripts: Default::default(),
+            partial: None,
             corrected: false,
+            left: None,
         };
         for (i, op) in tx.ops.iter().enumerate() {
             use pe_seams::world_api::Op;
@@ -822,7 +839,7 @@ impl<S: WorldSource + 'static> Api<S> {
             },
         };
         let made = crate::edit::FromSource { built: built.as_ref(), block: block.as_deref() };
-        let e = match to_world_built(&r, actor(c), &snap, self.src.head_of(c.member), made) {
+        let e = match to_world_built(&r, actor(c), &snap, (self.src.head_of(c.member), Some(c.member)), made) {
             Ok(e) => e,
             Err(Unmapped::Refused(f)) => return Ok(outcome_refused(f)),
             Err(Unmapped::Failed(err)) => return Err(err),
@@ -837,6 +854,7 @@ impl<S: WorldSource + 'static> Api<S> {
         }
         // A change that won't happen has no effect on the order to report, and makes no script local.
         if o.status != Status::Refused {
+            o.partial = r.partial;
             o.diagnostics = notes;
             o.notes.splice(0..0, said);
             self.saw_moved(c, &o);
@@ -870,6 +888,18 @@ impl<S: WorldSource + 'static> Api<S> {
                 table.saw((*id).into(), crate::world::version_text(&i.version), now.frame().0);
             }
         }
+    }
+
+    /// Says in `o` that the player has left the place of the change, and how it ended there if that was told ([`crate::left`]).
+    /// Whether they have.
+    fn place_left(&self, o: &mut Outcome) -> bool {
+        let Some(told) = o.change.and_then(|c| self.log.left(c)) else { return false };
+        let brief = |k: MemberKey| {
+            let member = MemberId::from(k);
+            pe_seams::world_api::MemberBrief { member, name: self.src.member_name(member).unwrap_or_default() }
+        };
+        crate::left::put_in(o, told.map(|(end, by)| (end, by.map(brief))));
+        true
     }
 
     /// Puts into `deletes` which children the caller knows of: those it saw when it read the object (`seen`), and what its own
@@ -990,7 +1020,7 @@ impl<S: WorldSource + 'static> Api<S> {
         // Kept for the re-send backstop (api.md 9.4): shared, with its slots read from the schema now.
         let kept = Kept {
             tx: Arc::new(e.tx.clone()),
-            slots: Arc::new(crate::resend::slots(&e.tx, snap.schema())),
+            slots: Arc::new(crate::resend::slots(&e.tx, snap.schema(), |x, most| snap.copied_with(x, most))),
             line: draft.line,
             author: draft.author,
             first: Instant::now(),
@@ -1026,6 +1056,9 @@ impl<S: WorldSource + 'static> Api<S> {
                     ..queued
                 };
                 crate::watch::backstop(&mut o, fate.resent_as, fate.note);
+                if self.place_left(&mut o) && o.refusal.is_some() {
+                    return Ok(o);
+                }
                 match &fate.outcome {
                     None => {}
                     Some(pe_seams::Outcome::Applied { created, .. }) => {
@@ -1149,6 +1182,11 @@ impl<S: WorldSource + 'static> Api<S> {
                         o.count = 0;
                         o.status = Status::Dropped;
                     }
+                    // Not known here yet: it is once what the change is about has loaded.
+                    Some(pe_seams::Outcome::NotHere { .. }) => {
+                        o.count = 0;
+                        o.status = Status::Unknown;
+                    }
                 }
                 o
             }
@@ -1234,7 +1272,7 @@ impl<S: WorldSource + 'static> Api<S> {
         let select: Option<HashSet<ObjectId>> = match &q.select {
             None => None,
             Some(s) => {
-                let view = WorldView::new(latest.clone(), self.src.head_of(c.member));
+                let view = WorldView::of(latest.clone(), self.src.head_of(c.member), c.member);
                 let b = Budget::new(EXAMINE_MAX);
                 let ids = select_named(&view, s, q.include_disabled, &b);
                 if b.over() {
@@ -1309,7 +1347,10 @@ impl<S: WorldSource + 'static> Api<S> {
             ));
         }
         let more = more.and_then(|_| entries.last().map(|(s, _)| cursor_of(s)));
-        Ok(pe_seams::world_api::History { entries: entries.into_iter().map(|(_, e)| e).collect(), more })
+        // Of a part of the world it knows what happened there while it was here.
+        let partial = Part::of(&latest, Some(c.member.into()))
+            .and_then(|p| crate::reach::partial(&p, crate::reach::Is::Elsewhere));
+        Ok(pe_seams::world_api::History { entries: entries.into_iter().map(|(_, e)| e).collect(), more, partial })
     }
 
     /// `revert` (api.md 5.5): the inverse pe-world recorded for `change`, applied as a new change of this caller's,
@@ -1364,6 +1405,7 @@ impl<S: WorldSource + 'static> Api<S> {
             new_count: 0,
             count: u64::from(n),
             op_of: vec![],
+            partial: None,
         };
         let e = WorldEdit { tx, blobs: vec![], op_of: (0..n).collect(), undo: true, replaced: vec![], notes: vec![] };
         self.submit(c, &self.src.latest(), &r, e, opts)
@@ -1414,7 +1456,7 @@ impl<S: WorldSource + 'static> Api<S> {
         let select: Option<HashSet<ObjectId>> = match &f.select {
             None => None,
             Some(s) => {
-                let view = WorldView::new(self.src.latest(), me);
+                let view = WorldView::of(self.src.latest(), me, c.member);
                 let b = Budget::new(EXAMINE_MAX);
                 let ids = select_named(&view, s, f.include_disabled, &b);
                 if b.over() {
@@ -1423,6 +1465,18 @@ impl<S: WorldSource + 'static> Api<S> {
                 Some(ids)
             }
         };
+        // The few objects the caller follows by id, whether they are here or not.
+        let followed: HashSet<ObjectId> = match &f.select {
+            Some(pe_seams::world_api::Selector::Id(r)) => ObjectId::parse(&r.0).into_iter().collect(),
+            Some(pe_seams::world_api::Selector::Ids(rs)) if rs.len() <= FOLLOWED_MAX => {
+                rs.iter().filter_map(|r| ObjectId::parse(&r.0)).collect()
+            }
+            _ => HashSet::new(),
+        };
+        if !followed.is_empty() {
+            let ids = followed.iter().map(|i| pe_core::ObjectId::from(*i));
+            self.log.follow(ids, cursor.is_some(), &self.src.latest(), c.member.into());
+        }
         let changes_on = f.changes != Some(false);
         let session_on = f.session != Some(false);
         let is_mine = |o: Option<&Owner>, t: TxId| o.is_some_and(|o| *o.principal == *c.principal) || f.of.contains(&t);
@@ -1458,7 +1512,13 @@ impl<S: WorldSource + 'static> Api<S> {
                     if changes_on {
                         // A retraction says what it undid: the earlier step that applied (@chunks-reviewer's M2).
                         let shown = undid.as_ref().unwrap_or(step);
-                        let d = Describe { filter: f, select: select.as_ref(), snap: snap.clone(), me };
+                        let d = Describe {
+                            filter: f,
+                            select: select.as_ref(),
+                            snap: snap.clone(),
+                            me,
+                            who: Some(c.member),
+                        };
                         if let Some(ch) = d.change(shown, undid.is_some(), tx.as_deref(), name(step.author.into())) {
                             out.push(Said::Change(Box::new(ch)));
                         }
@@ -1488,7 +1548,13 @@ impl<S: WorldSource + 'static> Api<S> {
                         && undone
                         && let Some(s) = step
                     {
-                        let d = Describe { filter: f, select: select.as_ref(), snap: snap.clone(), me };
+                        let d = Describe {
+                            filter: f,
+                            select: select.as_ref(),
+                            snap: snap.clone(),
+                            me,
+                            who: Some(c.member),
+                        };
                         if let Some(ch) = d.change(s, true, tx.as_deref(), name(s.author.into())) {
                             out.push(Said::Change(Box::new(ch)));
                         }
@@ -1520,6 +1586,32 @@ impl<S: WorldSource + 'static> Api<S> {
                         out.push(Said::Mine(Box::new(o)));
                     }
                 }
+                FeedItem::Left { change, owner, told } => {
+                    // That somebody is asked is old news once they have answered.
+                    let answered = || self.log.left(*change).is_some_and(|t| t.is_some());
+                    if is_mine(owner.as_ref(), *change)
+                        && (*told || !answered())
+                        && let Some(fate) = self.log.get(*change)
+                    {
+                        let snap = self.src.latest();
+                        let tx = fate.step.as_ref().and_then(|s| self.src.edit(s.entry));
+                        let (now, step) = ((fate.status, fate.is_final), fate.step.as_ref());
+                        let mut o = mine(*change, now, step, fate.frame, fate.owner.as_ref(), tx, &snap);
+                        crate::watch::backstop(&mut o, fate.resent_as, fate.note);
+                        self.place_left(&mut o);
+                        out.push(Said::Mine(Box::new(o)));
+                    }
+                }
+                FeedItem::Range { came, went } => {
+                    let named = |ids: &[pe_core::ObjectId]| {
+                        let named = ids.iter().map(|i| ObjectId::from(*i)).filter(|i| followed.contains(i));
+                        named.collect::<Vec<_>>()
+                    };
+                    let (came, went) = (named(came), named(went));
+                    if !(came.is_empty() && went.is_empty()) {
+                        out.push(Said::Range(came, went));
+                    }
+                }
                 FeedItem::HeldDiscarded { handle, counts } => {
                     let theirs = counts.iter().find(|(p, _)| **p == *c.principal);
                     if let (true, Some((_, count))) = (session_on, theirs) {
@@ -1546,6 +1638,8 @@ impl<S: WorldSource + 'static> Api<S> {
             changes: vec![],
             mine: vec![],
             session: vec![],
+            came: vec![],
+            went: vec![],
             motion: vec![],
             more: read.more,
         };
@@ -1554,6 +1648,13 @@ impl<S: WorldSource + 'static> Api<S> {
                 Said::Change(ch) => out.changes.push(*ch),
                 Said::Mine(o) => out.mine.push(*o),
                 Said::Session(s) => out.session.push(s),
+                // Each is told where it is now: the last word counts.
+                Said::Range(came, went) => {
+                    out.came.retain(|i| !went.contains(i));
+                    out.went.retain(|i| !came.contains(i));
+                    out.came.extend(came);
+                    out.went.extend(went);
+                }
             }
         }
         // Every version a watch result carries enters the connection's table (spec 5.4, 4.2).
@@ -1726,6 +1827,8 @@ impl<S: WorldSource + 'static> Api<S> {
             } else {
                 Vec::new()
             },
+            surroundings: Part::of(&snap, Some(c.member.into())).map(|p| crate::reach::surroundings(&p)),
+            parts: None,
         }
     }
 
@@ -1802,7 +1905,7 @@ impl<S: WorldSource + 'static> Api<S> {
         let Some(captures) = &self.captures else {
             return Err(ApiError::new(ErrorCode::CaptureUnavailable, "This machine has no renderer for captures."));
         };
-        let view = WorldView::new(self.src.latest(), self.src.head_of(c.member));
+        let view = WorldView::of(self.src.latest(), self.src.head_of(c.member), c.member);
         let order = crate::capture::order(&view, c.member, r)?;
         if !self.capturing.lock().expect("captures").insert(c.principal.clone()) {
             return Err(ApiError::new(ErrorCode::RateLimited, "One capture at a time; wait for the one in flight."));
@@ -1992,6 +2095,9 @@ impl<S: WorldSource + 'static> pe_seams::world_api::WorldApi for Api<S> {
         s.settled_frame = self.settled(s.settled_frame);
         s
     }
+    fn parts(&self, _: &Caller) -> Option<pe_seams::world_api::Parts> {
+        self.src.parts()
+    }
     fn schema(
         &self,
         c: &Caller,
@@ -2048,6 +2154,7 @@ enum Said {
     Change(Box<pe_seams::world_api::ChangeItem>),
     Mine(Box<Outcome>),
     Session(SessionEvent),
+    Range(Vec<ObjectId>, Vec<ObjectId>),
 }
 
 /// The frame of the first snapshot that holds frame `f`'s step. A snapshot's frame is the next frame to step:
@@ -2066,6 +2173,8 @@ const CODE_CHECK_WAIT: Duration = Duration::from_secs(30);
 /// `watch`'s items per call: the default and the most (api.md 5.4 [I]).
 const WATCH_LIMIT: u32 = 100;
 const WATCH_LIMIT_MAX: u32 = 1_000;
+/// The most ids a `where` names whose coming and going `watch` tells (api.md 5.4).
+const FOLLOWED_MAX: usize = 16;
 /// The longest `watch` long-polls (api.md 5.4).
 const WATCH_WAIT_MAX: Duration = Duration::from_secs(30);
 
@@ -2487,6 +2596,24 @@ mod tests {
         assert!(a.queue.is_empty());
         let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
         assert_eq!(a.apply(&c, t(), &dry).unwrap().status, Status::Accepted);
+        // And what of the objects a caller follows by id came into its player's range or left it: the last word counts, and
+        // of the others, or of many, nothing is said.
+        let follow = |ids: &[u128]| {
+            let ids = ids.iter().map(|n| pe_seams::world_api::ObjRef(ObjectId::from(id(*n)).to_string())).collect();
+            Filter { select: Some(pe_seams::world_api::Selector::Ids(ids)), ..Default::default() }
+        };
+        let start = a.watch(&c, &Filter::default(), None, Duration::ZERO).unwrap().cursor;
+        a.log.range(vec![id(20), id(90), id(91)], vec![]);
+        a.log.range(vec![id(92)], vec![id(90), id(93)]);
+        let told = |f: &Filter| {
+            let w = a.watch(&c, f, Some(&start), Duration::ZERO).unwrap();
+            assert!(w.changes.is_empty());
+            (w.came, w.went)
+        };
+        let o = |n: u128| ObjectId::from(id(n));
+        assert_eq!(told(&follow(&[90, 91])), (vec![o(91)], vec![o(90)]));
+        assert_eq!(told(&Filter::default()), (vec![], vec![]));
+        assert_eq!(told(&follow(&[90; 17])), (vec![], vec![]), "too many to follow");
         // watch carries the session news pe-app pushes.
         let start = a.watch(&c, &Filter::default(), None, Duration::ZERO).unwrap().cursor;
         a.log.session_event(SessionEvent::CaughtUp);
@@ -2497,6 +2624,40 @@ mod tests {
             a.apply(&c, t(), &ApplyOpts { wait: Wait::None, ..Default::default() }).unwrap().status,
             Status::Queued
         );
+    }
+
+    /// An agent that asks for something it read or followed, and that isn't here any more, hears when it was here last and how
+    /// far away. Red without the notes that a query, or the look for a watch, makes.
+    #[test]
+    fn what_was_here_is_told_with_when_and_how_far_away() {
+        use crate::part::tests::{town, with_body, without};
+        let mut w = town();
+        with_body(&mut w);
+        let publish = |a: &Api<Src>, w: &World| a.src.publish(w.snapshot(CoreFrame(4)));
+        let src = Src(Mutex::new(w.snapshot(CoreFrame(4))));
+        let a = Api::new(src, Arc::new(EditQueue::new(2, || {})), Arc::new(ChangeLog::new()));
+        let c = caller(&[Scope::Read]);
+        // The box at the edge (11), the one past it (12), and the one beside her (10).
+        let last = |ids: &[u128]| {
+            let ids = ids.iter().map(|n| pe_seams::world_api::ObjRef(ObjectId::from(id(*n)).to_string())).collect();
+            let r = a.query(&c, &Query { select: Some(Selector::Ids(ids)), ..Default::default() }).unwrap();
+            let round = |s: pe_seams::world_api::LastSeen| (s.frame, s.away_m.round());
+            r.not_here.iter().map(|n| n.last_seen.map(round)).collect::<Vec<_>>()
+        };
+        assert_eq!(last(&[11, 12]), [None], "one is here, and the other never was");
+        w.set_here(without(&[], &[0, 2]));
+        w.set_frame(CoreFrame(8));
+        publish(&a, &w);
+        assert_eq!(last(&[10, 11, 12]), [None, Some((4, 79.0)), None], "nobody had asked for 10");
+        // A watch follows 10 while it is here, and nobody reads it.
+        w.set_here(without(&[], &[]));
+        publish(&a, &w);
+        a.log.follow([id(10)], false, &a.src.latest(), ALICE);
+        a.log.look_around(&a.src.latest(), Some(ALICE), Instant::now());
+        w.set_here(without(&[], &[0]));
+        w.set_frame(CoreFrame(12));
+        publish(&a, &w);
+        assert_eq!(last(&[10]), [Some((8, 4.0))]);
     }
 
     fn api() -> Api<Src> {
@@ -3312,7 +3473,7 @@ mod tests {
         }
         let step = stepped(entry, BOB, 5, o);
         let told = |select: Option<&std::collections::HashSet<ObjectId>>| {
-            let d = Describe { filter: &Filter::default(), select, snap: a.src.latest(), me: None };
+            let d = Describe { filter: &Filter::default(), select, snap: a.src.latest(), me: None, who: None };
             let ch = d.change(&step, false, Some(&tx), String::new()).unwrap();
             (ch.set.len(), ch.set_total)
         };
@@ -4434,6 +4595,62 @@ mod tests {
         assert!(e.details.unwrap()["retry_after_ms"].as_u64().is_some());
     }
 
+    /// (api.md 5.3.2a) Once the player has left the place of a change, nothing that settles here settles it: its author hears
+    /// that they left, and then how it ended, as the word of whoever told it, whose name it has. Red with the final frame of
+    /// what is still here settling it: `settled`, though nobody has said so.
+    #[test]
+    fn a_change_left_behind_ends_by_the_word_of_who_is_there() {
+        use crate::left::End;
+        let settled = CoreFrame(40).0;
+        let refused = End::Refused { settled, code: RefusalCode::Held, object: Some(id(20).into()) };
+        for (n, end, status) in [
+            (1u8, End::Counted { settled }, Status::Settled),
+            (2, refused, Status::Refused),
+            (3, End::Unknown, Status::Unknown),
+        ] {
+            let a = api();
+            let c = caller(&[Scope::Read, Scope::Edit]);
+            let start = a.watch(&c, &Filter::default(), None, Duration::ZERO).unwrap().cursor;
+            let entry = edit_entry(200 + n, vec![]);
+            let chain = ChainId(Hash([1; 32]));
+            let owner = Owner { principal: c.principal.as_str().into(), op_of: [0].into(), refs: [].into() };
+            a.log.track(entry.into(), chain, 1, CoreFrame(5).0, Some(owner));
+            a.log.record(&[stepped(entry, ALICE, 5, applied(vec![id(99)]))], Some(4));
+            assert_eq!(a.log.unsettled(), [entry]);
+            a.log.told_of_left(entry, end, Some(ALICE));
+            assert_eq!(a.log.get(entry.into()).unwrap().status, Status::Accepted, "nobody asked");
+            a.log.leave(&[entry]);
+            // What is still here settles past it, and a cut has it.
+            let at = pe_seams::CutRef { line: LineId(Hash([0; 32])), height: 1, frame: CoreFrame(6) };
+            let head = pe_seams::ChainHead { chain, author: ALICE, seq: 1, entry };
+            a.log.confirm_cut(&pe_seams::Cut { at, heads: vec![head] }, &[]);
+            a.log.record(&[stepped(entry, ALICE, 5, applied(vec![id(99)]))], Some(20));
+            let f = a.log.get(entry.into()).unwrap();
+            assert_eq!((f.status, f.is_final), (Status::Accepted, false));
+            let heard = || {
+                let w = a.watch(&c, &Filter::default(), Some(&start), Duration::ZERO).unwrap();
+                let mut left = w.mine.into_iter().filter(|o| o.left.is_some());
+                let one = left.next().expect("one word of it");
+                assert_eq!(left.count(), 0, "the last word is enough");
+                (one.left.clone().unwrap(), one)
+            };
+            let (asked, first) = heard();
+            assert_eq!((first.status, first.is_settled, asked.told_by), (Status::Accepted, false, None));
+            let by = (status != Status::Unknown).then_some(ALICE);
+            a.log.told_of_left(entry, end, by);
+            a.log.told_of_left(entry, End::Unknown, None);
+            assert_eq!(a.log.get(entry.into()).unwrap().status, status, "the first word counts");
+            let (told, last) = heard();
+            assert_eq!((last.status, last.is_settled), (status, true));
+            assert_eq!(told.told_by.as_ref().map(|b| b.name.as_str()), by.map(|_| "Alice"));
+            assert_eq!(last.refusal.as_ref().map(|f| f.code), (status == Status::Refused).then_some(RefusalCode::Held));
+            if by.is_some() {
+                assert_eq!(last.settled_frame, settled);
+                assert!(told.message.contains("Alice's game says"), "{}", told.message);
+            }
+        }
+    }
+
     // chunks-reviewer's Low on c322084e: a change nobody waits for is still decided by the final cuts.
     #[test]
     fn a_change_applied_without_waiting_is_still_decided_by_the_cut() {
@@ -4676,7 +4893,8 @@ mod tests {
         let put_in = Op::Reparent { id: jug, parent: table, index: None, keep_world: false };
         let take_out = Op::Reparent { id: lamp, parent: T::Existing(id(60)), index: None, keep_world: false };
         let clear = Op::Delete { id: lamp };
-        let copy = Op::Copy { source: jug, new: 0, parent: table, index: None, size: 1 };
+        let of = pe_world::edit::copied_mark(&[id(61)]);
+        let copy = Op::Copy { source: jug, new: 0, parent: table, index: None, size: 1, of };
         let minutes = (NOBODY, clear.clone());
         assert_eq!(deleted_after(&[]), None);
         for op in [&make, &put_in, &take_out, &clear, &copy] {

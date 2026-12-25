@@ -47,6 +47,7 @@ fn base() -> World {
         let text = w.blobs().put(format!("o{id}").as_bytes());
         w.insert(oid(id), Name { text }).expect("name");
     }
+    w.settle_apart_anew();
     w
 }
 
@@ -747,6 +748,42 @@ fn an_object_put_between_two_reads_no_sibling_and_lies_where_it_does_in_o() {
     assert_eq!(children(&o, 1), [oid(2), oid(3), oid(6), oid(4)]);
     assert_eq!(children(&w, 1), [oid(3), oid(6), oid(4), oid(7)]);
     assert_eq!(w.store().parent(oid(2)), Some(oid(5)), "2 stays where B moved it");
+}
+
+/// The first thing below a group marks it, whichever side hung it there: nothing the other side did takes the mark off, be it a
+/// delete of the group or a change of something else of it. Red with O's record put back as it is.
+#[test]
+fn the_mark_of_a_first_child_outlives_what_the_other_side_did() {
+    let mut o = base();
+    o.create(oid(4), None, MemberKey([1; 32]), GENESIS).expect("an empty group");
+    o.insert(oid(4), Transform::at(Pos::ORIGIN)).expect("transform");
+    rename(&mut o, 4, "o4");
+    o.settle_apart_anew();
+    assert!(o.may_have_more(oid(1)) && !o.may_have_more(oid(4)));
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let below = || {
+        let t = Transform::local([300.0, 0.0, 0.0]);
+        let t = Row { component: Transform::ID, instance: 0, bytes: bytemuck::bytes_of(&t).to_vec() };
+        Op::Create { new: 0, parent: Target::Existing(oid(4)), index: None, rows: vec![t] }
+    };
+    // B deleted it while it was empty.
+    let (mut o1, mut w) = (o.clone(), o.clone());
+    edit(&mut w, &mut b, vec![Op::Delete { id: Target::Existing(oid(4)) }]);
+    let e = signed(&mut them, vec![], vec![plain(below())]);
+    let (_, put) = merge(&mut o1, &mut w, &e);
+    assert!(put.is_some() && w.may_have_more(oid(4)) && w.apart_holds());
+    assert_eq!(w.object_record(oid(4)), o1.object_record(oid(4)));
+    // B hung the first thing there, and the others rename it in an edit that is stale here: 4's own record comes back.
+    let mut w = o.clone();
+    edit(&mut w, &mut b, vec![below()]);
+    let mine = signed(&mut b, vec![], vec![rename_op(&w, 5, "B's")]);
+    assert!(matches!(w.apply_edit(Frame(1), &mine).0, Outcome::Applied { .. }));
+    let guard = Precondition::Version { id: oid(5), component: Name::ID, instance: 0, is: GENESIS };
+    let e = signed(&mut them, vec![guard], vec![rename_op(&o, 4, "C's")]);
+    let (reads, put) = merge(&mut o, &mut w, &e);
+    assert!(put.is_some() && reads.contains(&Read::Row(oid(4), ComponentId::NODE)));
+    assert!(!o.may_have_more(oid(4)) && w.may_have_more(oid(4)) && w.apart_holds());
 }
 
 /// A delete that names the children its author saw comes out as in O, though B took one of them away and put another there.

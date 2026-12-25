@@ -2621,6 +2621,7 @@ name = "pe-diverge"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "pe-core",
  "pe-seams",
 ]
 

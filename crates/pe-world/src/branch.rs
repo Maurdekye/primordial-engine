@@ -129,6 +129,17 @@ pub fn decode_edit(signed: &pe_seams::SignedEntry) -> Option<(Transaction, Origi
     None
 }
 
+/// The transaction of an edit's payload alone, re-issued or not.
+pub fn decode_payload(mut bytes: &[u8]) -> Option<Transaction> {
+    for _ in 0..=MAX_REISSUE_DEPTH {
+        match split_reissue(bytes) {
+            None => return Transaction::decode(bytes),
+            Some((_, inner)) => bytes = inner,
+        }
+    }
+    None
+}
+
 /// The branch record (world-model.md 6.6, the `lines` table): the line the world continues from, the chains' heads
 /// there, and the sealed originals not re-issued yet. Empty until a branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

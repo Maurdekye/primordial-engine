@@ -59,74 +59,17 @@ impl World {
         w.store.begin_node_log();
         let mut report = LeaveReport::default();
         let hands: Vec<ObjectId> =
+            // In a part: those here go, the others where they are.
             w.store.iter::<Hand>().filter(|(_, h)| h.owner == member).map(|(id, _)| id).collect();
-        let step = w.steps();
-        let mut n = 0;
-        for &h in &hands {
-            // A body's hand's children go past the body, which goes below: they become roots (8.2).
-            let parent = w.store.parent(h).filter(|&p| w.store.get_raw(ids::PLAYER, p).is_none());
-            let kids: Vec<ObjectId> = w.store.children(h).collect();
-            for &c in &kids {
-                // A final Leave must apply on every replica, so the move can't fail: if keeping the world pose under
-                // the hand's parent is refused (a rewritten transform past the limits), the child becomes a root
-                // keeping its world pose, and failing that a root keeping its local transform, which needs no
-                // rewrite (@chunks-reviewer's L1).
-                let last = Place::last(step, member.0[0], 0, n);
-                n += 1;
-                let up = w.store.set_parent_keep_world(c, parent, Some(last));
-                let moved = up
-                    .or_else(|_| w.store.set_parent_keep_world(c, None, None))
-                    .or_else(|_| w.store.set_parent(c, None, None));
-                debug_assert!(moved.is_ok(), "a hand's child always moves up: {moved:?}");
-                w.touch(c, v);
-                report.moved.push(c);
-            }
-            let gone = w.store.destroy(h);
-            debug_assert!(gone.is_ok(), "the hand is live: {gone:?}");
-            let t = Arc::make_mut(&mut w.inputs);
-            t.packs.remove(&h);
-            t.body_packs.remove(&h);
-            t.fingers.remove(&h);
-        }
-        // Then its player body (8.2) with its drawn shape: a body's children are all logic's, since no edit puts
-        // anything directly under a body, and its hands went above. What an edit put under one of those children
-        // (under the drawn shape, one level below the body) is its editor's, not logic's: it becomes a root keeping
-        // its world pose, as a hand's child does, with its subtree, its claims and its rows (pe-review-astra's area 02
-        // §1; @coordinator-opus's ruling (a)). The body goes with its Move pack.
         let bodies: Vec<ObjectId> = if w.store.registry().get(ids::PLAYER).is_some() {
+            // In a part: those here go, the others where they are.
             w.store.iter::<Player>().filter(|(_, p)| p.owner == member).map(|(b, _)| b).collect()
         } else {
             Vec::new()
         };
-        for &b in &bodies {
-            let logic: Vec<ObjectId> = w.store.children(b).collect();
-            for d in logic {
-                let kids: Vec<ObjectId> = w.store.children(d).collect();
-                for c in kids {
-                    // Infallible as a hand's child's move is: keeping the world pose, else the local transform.
-                    let moved =
-                        w.store.set_parent_keep_world(c, None, None).or_else(|_| w.store.set_parent(c, None, None));
-                    debug_assert!(moved.is_ok(), "a drawn shape's child always becomes a root: {moved:?}");
-                    w.touch(c, v);
-                    report.moved.push(c);
-                }
-            }
-            report.bodies.extend(w.store.subtree(b));
-            let gone = w.store.destroy(b);
-            debug_assert!(gone.is_ok(), "the body is live: {gone:?}");
-            let t = Arc::make_mut(&mut w.inputs);
-            t.moves.remove(&b);
-            t.grounds.remove(&b);
-        }
-        // The removed objects' per-player rows go with them: these objects leave no tombstone, so nothing else would
-        // drop them (logic.md 7.4; @world-model's M1). A body's subtree can hold script components with per-player
-        // fields.
-        if hands.iter().chain(&report.bodies).any(|o| w.per_player.names(*o)) {
-            let t = Arc::make_mut(&mut w.per_player);
-            for o in hands.iter().chain(&report.bodies) {
-                t.drop_object(*o);
-            }
-        }
+        // In a part: what they held here. The rest is let go of where it is.
+        report.released = w.claims.iter().filter(|(_, c)| c.member == member).map(|(&o, _)| o).collect();
+        w.take_hands_and_bodies(member, hands, bodies, v, &mut report);
         // A hand of the member's that an edit deleted lies in a tombstone: drop it, so no `Undelete` brings back a
         // hand owned by a non-member (@chunks-reviewer's L2).
         let ghost = |t: &Tombstone| {
@@ -137,6 +80,7 @@ impl World {
             })
         };
         let ghosts: Vec<ObjectId> =
+            // In a part: each row by itself, and those of what is here are.
             w.tombstones.with(&[ids::HAND]).filter(|(_, t)| ghost(t)).map(|(id, _)| id).collect();
         if !ghosts.is_empty() {
             let t = Arc::make_mut(&mut w.tombstones);
@@ -145,21 +89,113 @@ impl World {
             }
         }
         report.moved.sort();
-        report.hands = hands;
-        report.released = w.claims.iter().filter(|(_, c)| c.member == member).map(|(&o, _)| o).collect();
-        if !report.released.is_empty() || w.claims.keys().any(|o| report.hands.contains(o)) {
-            Arc::make_mut(&mut w.claims).retain(|o, c| c.member != member && !report.hands.contains(o));
+        // In a part: as above.
+        if w.claims.values().any(|c| c.member == member) {
+            Arc::make_mut(&mut w.claims).retain(|_, c| c.member != member);
+        }
+        if w.arrivals.contains_key(&member) {
+            Arc::make_mut(&mut w.arrivals).remove(&member);
         }
         let t = Arc::make_mut(&mut w.inputs);
         t.cooldowns.retain(|(m, _), _| *m != member);
         t.pushes.remove(&member);
         // Its published values stay (logic.md 7.4, Q-A2): gathers count only members, so they stop counting it, but
         // `Latest` may still read it. They go with their object, or when the field stops being decoupled.
+        let others = self.members.keys().copied().filter(|m| *m != member && *m != MemberKey::LOGIC).collect();
+        w.present.leave(member, w.frame(), w.rate.hz(), others);
         w.members_changed_from(Arc::clone(&self.members));
         w.set_member(member, 0);
+        w.settle_apart(&self.store);
         report.touched = w.store.take_node_log();
         *self = w;
         Ok(report)
+    }
+
+    /// Takes `member`'s `hands` and player `bodies` out, as [`Self::leave`] says at 1: the claims made with those hands end, and on
+    /// them. The caller notes what it writes.
+    pub(crate) fn take_hands_and_bodies(
+        &mut self,
+        member: MemberKey,
+        hands: Vec<ObjectId>,
+        bodies: Vec<ObjectId>,
+        v: Version,
+        report: &mut LeaveReport,
+    ) {
+        let step = self.steps();
+        let mut n = 0;
+        for &h in &hands {
+            // A body's hand's children go past the body, which goes below: they become roots (8.2).
+            let parent = self.store.parent(h).filter(|&p| self.store.get_raw(ids::PLAYER, p).is_none());
+            let kids: Vec<ObjectId> = self.store.children(h).collect();
+            for &c in &kids {
+                // A final Leave must apply on every replica, so the move can't fail: if keeping the world pose under
+                // the hand's parent is refused (a rewritten transform past the limits), the child becomes a root
+                // keeping its world pose, and failing that a root keeping its local transform, which needs no
+                // rewrite (@chunks-reviewer's L1).
+                let last = Place::last(step, member.0[0], 0, n);
+                n += 1;
+                let up = self.store.set_parent_keep_world(c, parent, Some(last));
+                let moved = up
+                    .or_else(|_| self.store.set_parent_keep_world(c, None, None))
+                    .or_else(|_| self.store.set_parent(c, None, None));
+                debug_assert!(moved.is_ok(), "a hand's child always moves up: {moved:?}");
+                self.touch(c, v);
+                report.moved.push(c);
+            }
+            let gone = self.store.destroy(h);
+            debug_assert!(gone.is_ok(), "the hand is live: {gone:?}");
+            let t = Arc::make_mut(&mut self.inputs);
+            t.packs.remove(&h);
+            t.body_packs.remove(&h);
+            t.fingers.remove(&h);
+        }
+        // Then its player body (8.2) with its drawn shape: a body's children are all logic's, since no edit puts
+        // anything directly under a body, and its hands went above. What an edit put under one of those children
+        // (under the drawn shape, one level below the body) is its editor's, not logic's: it becomes a root keeping
+        // its world pose, as a hand's child does, with its subtree, its claims and its rows (pe-review-astra's area 02
+        // §1; @coordinator-opus's ruling (a)). The body goes with its Move pack.
+        let mut gone_with: Vec<ObjectId> = Vec::new();
+        for &b in &bodies {
+            let logic: Vec<ObjectId> = self.store.children(b).collect();
+            for d in logic {
+                let kids: Vec<ObjectId> = self.store.children(d).collect();
+                for c in kids {
+                    // Infallible as a hand's child's move is: keeping the world pose, else the local transform.
+                    let moved = self
+                        .store
+                        .set_parent_keep_world(c, None, None)
+                        .or_else(|_| self.store.set_parent(c, None, None));
+                    debug_assert!(moved.is_ok(), "a drawn shape's child always becomes a root: {moved:?}");
+                    self.touch(c, v);
+                    report.moved.push(c);
+                }
+            }
+            gone_with.extend(self.store.subtree(b));
+            let gone = self.store.destroy(b);
+            debug_assert!(gone.is_ok(), "the body is live: {gone:?}");
+            let t = Arc::make_mut(&mut self.inputs);
+            t.moves.remove(&b);
+            t.grounds.remove(&b);
+        }
+        // The removed objects' per-player rows go with them: these objects leave no tombstone, so nothing else would
+        // drop them (logic.md 7.4; @world-model's M1). A body's subtree can hold script components with per-player
+        // fields.
+        if hands.iter().chain(&gone_with).any(|o| self.per_player.names(*o)) {
+            let t = Arc::make_mut(&mut self.per_player);
+            for o in hands.iter().chain(&gone_with) {
+                t.drop_object(*o);
+            }
+        }
+        self.forget_happened(&hands);
+        self.forget_happened(&gone_with);
+        self.forget_stops(hands.iter().chain(&gone_with));
+        let ends = |o: &ObjectId, hand: &ObjectId| hands.contains(hand) || hands.contains(o);
+        // In a part: each row by itself, and those of what is here are.
+        if self.claims.iter().any(|(o, c)| ends(o, &c.hand)) {
+            Arc::make_mut(&mut self.claims).retain(|o, c| !ends(o, &c.hand));
+        }
+        report.hands.extend(hands);
+        report.bodies.extend(gone_with);
     }
 }
 

@@ -63,12 +63,52 @@ pub enum StoreRead {
 /// The read set's carrier: shared by the clones that [`SimStore::clone_recording`] makes, dropped by any other clone,
 /// so a copy taken for a hash, a dry run or another world never writes into the set.
 #[derive(Debug, Default)]
-pub(crate) struct Recorder(Option<Arc<Mutex<BTreeSet<StoreRead>>>>);
+pub(crate) struct Recorder {
+    /// Whether either is on: the one thing a read looks at.
+    on: bool,
+    reads: Option<Arc<Mutex<BTreeSet<StoreRead>>>>,
+    missed: Option<Arc<Mutex<Missed>>>,
+}
+
+impl Missed {
+    /// Whether nothing rests on what hangs below `id` ([`SimStore::note_aside`]).
+    pub fn is_aside(&self, id: ObjectId) -> bool {
+        self.aside.contains(&id)
+    }
+}
+
+/// A read set that is put aside ([`SimStore::stop_reads`]).
+pub struct HeldReads(Option<Arc<Mutex<BTreeSet<StoreRead>>>>);
 
 impl Clone for Recorder {
     fn clone(&self) -> Recorder {
-        Recorder(None)
+        Recorder::default()
     }
+}
+
+impl Recorder {
+    fn new(reads: Option<Arc<Mutex<BTreeSet<StoreRead>>>>, missed: Option<Arc<Mutex<Missed>>>) -> Recorder {
+        Recorder { on: reads.is_some() || missed.is_some(), reads, missed }
+    }
+}
+
+/// What reads may have missed in a store that holds a part of a world ([`SimStore::note_missed`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Missed {
+    /// Objects that were asked for, in whatever way, and aren't in the store.
+    pub objects: BTreeSet<ObjectId>,
+    /// Objects in the store whose children were asked for: there may be more of them than it has.
+    pub lists: BTreeSet<ObjectId>,
+    /// Objects in the store that were asked for: what the answer rests on.
+    pub read: BTreeSet<ObjectId>,
+    /// Removed objects with which others went whose marks aren't here.
+    pub rest: BTreeSet<ObjectId>,
+    /// New objects of whoever reads, which nobody has yet ([`SimStore::note_new`]).
+    new: BTreeSet<ObjectId>,
+    /// Objects whose lists don't count ([`SimStore::note_aside`]).
+    aside: BTreeSet<ObjectId>,
+    /// Those whose lists count all the same ([`SimStore::note_asked`]).
+    asked: BTreeSet<ObjectId>,
 }
 
 /// Per-object hashes, opaque to pe-sim (pe-world stores its leaf hashes here), and the objects whose rows changed
@@ -132,41 +172,149 @@ impl SimStore {
 
     /// Starts recording the records read (a fresh, empty set), or stops.
     pub fn record_reads(&mut self, on: bool) {
-        self.reads = Recorder(on.then(|| Arc::new(Mutex::new(BTreeSet::new()))));
+        self.reads = Recorder::new(on.then(Arc::default), self.reads.missed.take());
     }
 
-    /// Whether a recorder is on.
+    /// Starts noting what reads miss (from nothing), or stops. For a store with a part of a world: it is noted here, where every
+    /// read of an object comes through, so that no caller can take what isn't here for what isn't there.
+    pub fn note_missed(&mut self, on: bool) {
+        self.reads = Recorder::new(self.reads.reads.take(), on.then(Arc::default));
+    }
+
+    /// What reads missed since [`SimStore::note_missed`], and no longer noted from here on.
+    pub fn take_missed(&mut self) -> Missed {
+        let missed = self.reads.missed.as_ref().map(|m| std::mem::take(&mut *m.lock().expect("what was missed")));
+        self.note_missed(false);
+        let mut missed = missed.unwrap_or_default();
+        let Missed { lists, aside, asked, .. } = &mut missed;
+        lists.retain(|x| !aside.contains(x));
+        lists.extend(asked.iter());
+        missed
+    }
+
+    /// `id` is about to be made by whoever reads: that it isn't in the store is no miss.
+    pub fn note_new(&self, id: ObjectId) {
+        if let Some(m) = &self.reads.missed {
+            m.lock().expect("what was missed").new.insert(id);
+        }
+    }
+
+    /// Something rests on all that hangs below `id`, though it looks at only what is here.
+    pub fn note_list(&self, id: ObjectId) {
+        if let Some(m) = &self.reads.missed {
+            m.lock().expect("what was missed").lists.insert(id);
+        }
+    }
+
+    /// [`Self::note_list`] for something that was asked for by name: it counts though `id` is put aside, before or after.
+    pub fn note_asked(&self, id: ObjectId) {
+        if let Some(m) = &self.reads.missed {
+            m.lock().expect("what was missed").asked.insert(id);
+        }
+    }
+
+    /// Nothing rests on the lists of these: whoever has one of their children has them above it, and does the same.
+    pub fn note_aside(&self, ids: impl IntoIterator<Item = ObjectId>) {
+        if let Some(m) = &self.reads.missed {
+            m.lock().expect("what was missed").aside.extend(ids);
+        }
+    }
+
+    /// Runs `f`, which goes by what everybody has who has the objects it looks at: the lists it reads count as none that were asked
+    /// for. All else it reads or misses is noted.
+    pub fn without_lists<R>(&self, f: impl FnOnce() -> R) -> R {
+        let Some(m) = &self.reads.missed else { return f() };
+        let lists = m.lock().expect("what was missed").lists.clone();
+        let out = f();
+        m.lock().expect("what was missed").lists = lists;
+        out
+    }
+
+    /// Something rests on all that went with `id`, which is gone, and not all of that is here.
+    pub fn note_rest(&self, id: ObjectId) {
+        if let Some(m) = &self.reads.missed {
+            m.lock().expect("what was missed").rest.insert(id);
+        }
+    }
+
+    /// Whether the records read are recorded.
     pub fn recording(&self) -> bool {
-        self.reads.0.is_some()
+        self.reads.reads.is_some()
+    }
+
+    /// Whether anything notes what is read or missed.
+    pub fn noting(&self) -> bool {
+        self.reads.on
     }
 
     /// A clone that shares this store's recorder (an apply's working copy, whose reads are the entry's).
     pub fn clone_recording(&self) -> SimStore {
         let mut c = self.clone();
-        c.reads = Recorder(self.reads.0.clone());
+        c.reads = Recorder::new(self.reads.reads.clone(), self.reads.missed.clone());
         c
     }
 
     /// The records read since recording started, in order, leaving the set empty and recording on. Empty if off.
     pub fn take_reads(&self) -> BTreeSet<StoreRead> {
-        self.reads.0.as_ref().map_or_else(BTreeSet::new, |r| std::mem::take(&mut *r.lock().expect("the read set")))
+        self.reads.reads.as_ref().map_or_else(BTreeSet::new, |r| std::mem::take(&mut *r.lock().expect("the read set")))
+    }
+
+    /// From here on what is read is left out of the read set, until [`SimStore::reads_again`] gets back what this gives. What is
+    /// missed is noted as ever. For a change that no verdict rests on.
+    pub fn stop_reads(&mut self) -> HeldReads {
+        let mut held = std::mem::take(&mut self.reads);
+        self.reads = Recorder::new(None, held.missed.take());
+        HeldReads(held.reads)
+    }
+
+    pub fn reads_again(&mut self, held: HeldReads) {
+        let missed = self.reads.missed.take();
+        self.reads = Recorder::new(held.0, missed);
     }
 
     /// Runs `f` with what it reads left out of the read set: a copy of content that decides no verdict (a delete's
     /// tombstone, which keeps the rows as they are). Notes `f` makes are dropped; the set is as it was before.
     pub fn unrecorded<R>(&self, f: impl FnOnce() -> R) -> R {
-        let Some(r) = &self.reads.0 else { return f() };
-        let saved = std::mem::take(&mut *r.lock().expect("the read set"));
+        let Recorder { on: true, reads, missed } = &self.reads else { return f() };
+        let reads_saved = reads.as_ref().map(|r| std::mem::take(&mut *r.lock().expect("the read set")));
+        let missed_saved = missed.as_ref().map(|m| m.lock().expect("what was missed").clone());
         let out = f();
-        *r.lock().expect("the read set") = saved;
+        if let (Some(r), Some(saved)) = (reads, reads_saved) {
+            *r.lock().expect("the read set") = saved;
+        }
+        if let (Some(m), Some(saved)) = (missed, missed_saved) {
+            *m.lock().expect("what was missed") = saved;
+        }
         out
     }
 
     /// Notes a read if recording: pe-world's own table entries (`StoreRead::Table`), or any other.
     #[inline]
     pub fn note(&self, read: StoreRead) {
-        if let Some(r) = &self.reads.0 {
+        if self.reads.on {
+            self.note_it(read);
+        }
+    }
+
+    #[cold]
+    fn note_it(&self, read: StoreRead) {
+        if let Some(r) = &self.reads.reads {
             r.lock().expect("the read set").insert(read);
+        }
+        if let Some(m) = &self.reads.missed {
+            let (StoreRead::Exists(id) | StoreRead::Row(_, id) | StoreRead::Children(id) | StoreRead::Table(_, id, _)) =
+                read;
+            let mut m = m.lock().expect("what was missed");
+            if !self.live(id) {
+                if !id.is_none() && !m.new.contains(&id) {
+                    m.objects.insert(id);
+                }
+            } else {
+                m.read.insert(id);
+                if matches!(read, StoreRead::Children(_)) {
+                    m.lists.insert(id);
+                }
+            }
         }
     }
 
@@ -554,6 +702,11 @@ impl SimStore {
             .filter(|(c, _)| **c != ComponentId::NODE)
             .filter_map(|(c, col)| col.get(id).map(|row| (*c, row, col.version(id))))
             .collect()
+    }
+
+    /// Whether `id` has a row of any component that `which` holds for. Linear in the columns.
+    pub fn has_row_of(&self, id: ObjectId, which: impl Fn(ComponentId) -> bool) -> bool {
+        self.columns.keys().any(|&c| which(c) && self.row(c, id).is_some())
     }
 
     pub fn get_raw(&self, c: ComponentId, id: ObjectId) -> Option<&[u8]> {

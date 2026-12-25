@@ -156,7 +156,7 @@ fn an_exported_record_proves_itself_against_the_root() {
     // The table: its hash from the bytes, named by the tables node.
     let r = &recs[1];
     let Node::Tables(hashes) = &*r.proof[1] else { panic!() };
-    assert_eq!(hashes.len(), table::COUNT);
+    assert_eq!(hashes.len(), table::ALWAYS, "none of the later ones has a row");
     assert_eq!(Some(hashes[table::REGISTRY as usize]), table_hash(table::REGISTRY, &r.bytes));
     // An absent object gives no record.
     assert!(t.export(&[LeafKey::Object(ObjectId::from_u128(99))]).is_empty());
@@ -209,11 +209,11 @@ fn the_record_layouts_are_the_formats() {
     let rec = w.object_record(root).unwrap();
     assert_eq!(&rec[..16], &root.to_u128().to_le_bytes());
     // 6.6's Node record, field by field: the parent and the place as u128 LE (pe-sim stores an id high half first, so this
-    // is not its memory layout), the creator, the version's entry, two u32: 104 bytes.
+    // is not its memory layout), the creator, the version's entry, three u32: 108 bytes.
     let child = w.store().children(root).nth(1).unwrap();
     let node = w.store().node(child);
     let rec = w.object_record(child).unwrap();
-    let n = &rec[16..120];
+    let n = &rec[16..124];
     assert_eq!(&n[0..16], &root.to_u128().to_le_bytes());
     assert_eq!(&n[16..32], &node.place.to_u128().to_le_bytes());
     assert_ne!(node.place, pe_sim::Place::NONE);
@@ -221,7 +221,8 @@ fn the_record_layouts_are_the_formats() {
     assert_eq!(&n[64..96], &node.version_entry);
     assert_eq!(&n[96..100], &node.version_op.to_le_bytes());
     assert_eq!(&n[100..104], &node.made.to_le_bytes());
-    let rows = u32::from_le_bytes(rec[120..124].try_into().unwrap());
+    assert_eq!(&n[104..108], &node.apart.to_le_bytes());
+    let rows = u32::from_le_bytes(rec[124..128].try_into().unwrap());
     assert!(rows >= 2, "Transform and Name at least");
 }
 
@@ -246,11 +247,15 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 /// deleted objects, field modes and published values got a leaf for each object (6.2), which moves every root, and when
 /// the engine's links to files said what they take (3.6a), which moves every root, and when the root gained the table of
 /// what guests made (table 13), and world logic two of the new rights (7.8a), which moves every root, and when the table of
-/// roles came (5.4, table 12), which moves every root, and when renderers, materials and colliders became components of
-/// their own (3.2b), which moves every root, and when the registry gained `Active` (3.2c), which moves every root, and when an
-/// object's record lost its siblings and children, and got its own place and when it was made (3.3), which moves every root,
-/// and when the objects went by cell (6.2a), which moves every root; the root, and the root with nothing given (no leaves, no
-/// rows), are still the same bytes.
+/// roles came (5.4, table 12), which moves every root, and when renderers, materials and colliders became
+/// components of their own (3.2b) and the registry gained `Active` (3.2c), which moves every root, and when an object's record lost
+/// its siblings and children, and got its own place and when it was made (3.3), which moves every root, and when a material's shader
+/// became a link of its own type (3.6a, 7.9c), which moves every root, and when the objects
+/// went by cell (6.2a), which moves every root, and when an object's record said whether something below it comes by itself (3.5a)
+/// and the root gained the tables of regions, which moves every root, and when a domain with a range knew every kind of the engine's
+/// own from the start, which moves the root of such a domain, and when the place of a real state said what the cell rested on before
+/// (3.5b), which moves the root of a domain with one; the root, and the root
+/// with nothing given (no leaves, no rows), are still the same bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     let mut pit = ball_pit(9, BlobStore::default(), Pos::ORIGIN);
@@ -263,9 +268,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     // All of them at once, so a change that moves them shows every new value.
     let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "b0103e265f15c1d55660b3d58e52e6dd319905f9552390ca682917f34db3c339"),
-        ("five kinds", &five, "c10cc8a9bf39af28a5b6fd94152b81d8ef8d5b05c0065a7a4f315b9aa50572bf"),
-        ("plane", &plane, "760479864e7a72a510040145670cc1cb7493b312b0ea89bf2dee196e4a2cbc45"),
+        ("ball pit", &pit, "d81013feb889e533f3c0ec31d545588286a1711ffed83e05c7f987216cefa560"),
+        ("five kinds", &five, "063f2e88007d08e498dc659950d0738ee96c49a64e379d7fc3ebc571e81f5853"),
+        ("plane", &plane, "5ac590361487197ed475645f32f7d20c6b6e8284c88fb712464b123bb4a6c1db"),
     ] {
         let root = w.root_hash(D).to_string();
         if root != pinned {

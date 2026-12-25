@@ -453,7 +453,7 @@ mod tests {
                 "backdrop.wgsl" => &built.backdrop,
                 _ => &built.depth_copy,
             };
-            let line = line_of(text, from.trim());
+            let line = line_of(text, from);
             let error = check(&edited(file, from, to)).unwrap_err();
             println!("{error}\n");
             // A missing semicolon is noticed at the next word, here two lines on, past a mark.

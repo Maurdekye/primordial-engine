@@ -26,6 +26,7 @@ use pe_world::{BlobRef, WorldSnapshot};
 
 use crate::links;
 use crate::names::Names;
+use crate::ports::LinkOn;
 use crate::resolve::{Obj, ROp, Resolved, Script, asset_text};
 use crate::world::{WorldView, parse_version};
 
@@ -1039,7 +1040,7 @@ pub fn to_world(
     snap: &Arc<WorldSnapshot>,
     me: Option<ObjectId>,
 ) -> Result<WorldEdit, Unmapped> {
-    to_world_built(r, actor, snap, me, FromSource::default())
+    to_world_built(r, actor, snap, (me, None), FromSource::default())
 }
 
 fn refused_at(op: u32, code: RefusalCode, message: String) -> Unmapped {
@@ -1210,7 +1211,7 @@ pub fn to_world_built(
     r: &Resolved,
     actor: Actor,
     snap: &Arc<WorldSnapshot>,
-    me: Option<ObjectId>,
+    (me, who): (Option<ObjectId>, Option<MemberId>),
     made: FromSource,
 ) -> Result<WorldEdit, Unmapped> {
     let FromSource { built, block } = made;
@@ -1219,7 +1220,10 @@ pub fn to_world_built(
         f.op = Some(op);
         Unmapped::Refused(f)
     };
-    let view = WorldView::new(snap.clone(), me);
+    let view = match who {
+        Some(who) => WorldView::of(snap.clone(), me, who),
+        None => WorldView::new(snap.clone(), me),
+    };
     // Each new object's frame, for a position set in the same change: its create's parent (or that parent's own
     // frame). A copy's inner objects, or a parent created in this change, have no known frame yet.
     let mut new_place: std::collections::HashMap<u32, Place> = Default::default();
@@ -1325,7 +1329,7 @@ pub fn to_world_built(
                 }
                 continue;
             }
-            ROp::Copy { source, new, parent, size } => {
+            ROp::Copy { source, new, parent, size, of } => {
                 if let Some(p) = place_under(target(*parent)) {
                     new_place.insert(*new, p);
                 }
@@ -1336,8 +1340,16 @@ pub fn to_world_built(
                 let said = if body { Said::Given } else { Said::Kept };
                 let name = format!("copy ${new}");
                 made.push(MadeObj { new: *new, parent: target(*parent), name, op: prev, shape: None, said });
-                Op::Copy { source: target(*source), new: *new, parent: target(*parent), index: None, size: *size }
+                Op::Copy { source: target(*source), new: *new, parent: target(*parent), index: None, size: *size, of: *of }
             }
+            ROp::Link { target: t, link: LinkOn { component, field, element }, to } => Op::SetLink {
+                id: target(*t),
+                component: *component,
+                instance: 0,
+                field: *field,
+                element: *element,
+                to: target(*to),
+            },
             ROp::Set { target: t, fields } => {
                 // One SetField per field, in field-name order (the map's), all on the same object; a position is
                 // converted to the object's frame first.
@@ -1467,7 +1479,9 @@ pub fn to_world_built(
                         let (name, op) = (name.clone(), prev);
                         made.push(MadeObj { new: *new, parent: target(*parent), name, op, shape: None, said });
                         let source = Target::Existing((*tpl).into());
-                        ops.push(Op::Copy { source, new: *new, parent: target(*parent), index: None, size: *size });
+                        // A template is no group, so what it counts for is what is in it.
+                        let of = pe_world::edit::copied_mark(&snap.copied_with((*tpl).into(), *size as usize + 1));
+                        ops.push(Op::Copy { source, new: *new, parent: target(*parent), index: None, size: *size, of });
                         ops.push(Op::SetRow { id: me, row: name_row });
                         components.iter().collect()
                     }
@@ -2202,10 +2216,11 @@ mod tests {
         let w = to_world(&r, Actor::Person, &s, None).map_err(|e| format!("{e:?}")).unwrap().tx;
         assert_eq!(w.label.as_deref(), Some("edit things"));
         let e = |n: u128| Target::Existing(id(n));
+        let of = pe_world::edit::copied_mark(&s.copied_with(id(10), 4));
         assert_eq!(
             w.ops,
             [
-                Op::Copy { source: e(10), new: 0, parent: e(40), index: None, size: 3 },
+                Op::Copy { source: e(10), new: 0, parent: e(40), index: None, size: 3, of },
                 Op::Reparent { id: e(40), parent: e(20), index: None, keep_world: true },
                 Op::Delete { id: e(30) },
             ]
@@ -2330,10 +2345,10 @@ mod tests {
             json!([{"op": "create", "parent": "/Floor", "name": "Red box", "template": "box", "components": {"Body": {"friction": 0.9}}}]),
         );
         let e = to_world(&r, Actor::Person, &s2, None).map_err(|e| format!("{e:?}")).unwrap();
-        let src = Target::Existing(id(2));
+        let (src, of) = (Target::Existing(id(2)), pe_world::edit::copied_mark(&[id(2)]));
         assert_eq!(
             e.tx.ops[0],
-            Op::Copy { source: src, new: 0, parent: Target::Existing(id(3)), index: None, size: 1 }
+            Op::Copy { source: src, new: 0, parent: Target::Existing(id(3)), index: None, size: 1, of }
         );
         let name_id = s2.component("Name").unwrap().id();
         assert!(matches!(&e.tx.ops[1], Op::SetRow { id: Target::New(0), row } if row.component == name_id));

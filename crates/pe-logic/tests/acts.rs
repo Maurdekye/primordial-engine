@@ -13,7 +13,7 @@ use pe_logic::runtime::{self, Fault, Script, Settings};
 use pe_sdk::layout::Stage;
 use pe_sim::{ComponentDesc, ComponentId, SimStore, Transform};
 use pe_world::BlobRef;
-use pe_world::acts::{Guests, Launch, StageActs};
+use pe_world::acts::{Launch, StageActs};
 use pe_world::components::{Collider, Name, Player, RigidBody, body_kind, engine_registry, shape_kind};
 
 const KEY: Hash = Hash([11; 32]);
@@ -245,7 +245,7 @@ fn what_a_script_makes_for_a_guests_object_is_the_guests() {
         let one = Count { things: 1, parts: 1 };
         w.side.guest_limits = Limits { each: one, cube: Count { things: 9, parts: 9 } };
         assert_eq!(w.frame(4, &[], true).copied.len(), 1, "up to the limit");
-        let mut had = Guests::default();
+        let mut had = pe_world::guests::Guests::default();
         had.members.insert(guest, one);
         w.side.guests = Arc::new(had);
         let r = w.frame(5, &[], true);
@@ -254,7 +254,7 @@ fn what_a_script_makes_for_a_guests_object_is_the_guests() {
         // The same for all guests together, in the cube where it would be.
         w.side.guest_limits = Limits { each: Count { things: 9, parts: 9 }, cube: one };
         assert_eq!(w.frame(6, &[], true).copied.len(), 1);
-        let mut had = Guests::default();
+        let mut had = pe_world::guests::Guests::default();
         had.cubes.insert([0; 3], one);
         w.side.guests = Arc::new(had);
         assert!(w.frame(7, &[], true).copied.is_empty(), "the ball's place is in the cube at the origin");

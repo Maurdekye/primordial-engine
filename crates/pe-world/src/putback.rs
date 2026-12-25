@@ -81,6 +81,8 @@ pub enum Read {
     Roles,
     /// A member's push window (8.1's budget).
     Push(MemberKey),
+    /// What a member has signed to be in range of (3.5b): their edits count only there.
+    Presence(MemberKey),
     /// A hand's pack (tag 0), a player body's hand pack (`KEY_BODY_HAND`), a body's move pack (`KEY_MOVE`) or a player
     /// body's ground (`KEY_GROUND`, 8.1's `Supports`).
     Pack(ObjectId, u8),
@@ -104,7 +106,9 @@ impl Read {
             | Read::Pack(o, _)
             | Read::Feed(FeedKey { object: o, .. }) => Some(o),
             Read::Mode(k) => k.object,
-            Read::Module(_) | Read::Member(_) | Read::Roles | Read::Push(_) | Read::Registry(_) => None,
+            Read::Module(_) | Read::Member(_) | Read::Roles | Read::Push(_) | Read::Presence(_) | Read::Registry(_) => {
+                None
+            }
         }
     }
 
@@ -124,6 +128,7 @@ impl Read {
             StoreRead::Table(table::GOVERNANCE, _, m) => Read::Member(MemberKey(m)),
             StoreRead::Table(table::ROLES, ..) => Read::Roles,
             StoreRead::Table(table::PUSH_WINDOWS, _, m) => Read::Push(MemberKey(m)),
+            StoreRead::Table(table::PRESENCE, _, m) => Read::Presence(MemberKey(m)),
             StoreRead::Table(table::HAND_PACKS, o, k) => Read::Pack(o, k[0]),
             StoreRead::Table(table::FIELD_MODES, o, k) => Read::Mode(ModeKey {
                 component: ComponentId(u128::from_be_bytes(k[..16].try_into().expect("16 bytes"))),
@@ -142,6 +147,7 @@ impl Read {
             Read::Member(m) => StoreRead::Table(table::GOVERNANCE, ObjectId::NONE, m.0),
             Read::Roles => StoreRead::Table(table::ROLES, ObjectId::NONE, z),
             Read::Push(m) => StoreRead::Table(table::PUSH_WINDOWS, ObjectId::NONE, m.0),
+            Read::Presence(m) => StoreRead::Table(table::PRESENCE, ObjectId::NONE, m.0),
             Read::Pack(o, tag) => {
                 let mut k = z;
                 k[0] = tag;
@@ -282,7 +288,8 @@ impl World {
         }
         out.footprint.regrouped.sort_unstable();
         out.footprint.regrouped.dedup();
-        self.settle_made(&saved.store, &out.footprint);
+        self.settle_made(&saved, &out.footprint);
+        out.footprint.touched = self.settle_apart(&saved.store);
         Ok(out)
     }
 
@@ -326,6 +333,7 @@ impl World {
                 }
                 Read::Pack(h, 0) => {
                     for w in [from, self] {
+                        // In a part: what is put back comes from worlds that have all there is.
                         out.extend(w.claims.iter().filter(|(_, c)| c.hand == h).map(|(o, _)| Read::Claim(*o)));
                     }
                 }
@@ -472,7 +480,8 @@ impl World {
                 }
                 differs
             }
-            Read::Exists(_) | Read::Row(..) | Read::Children(_) => false,
+            // Everybody's presence is common to both, and no world of cells is put together this way.
+            Read::Presence(_) | Read::Exists(_) | Read::Row(..) | Read::Children(_) => false,
         };
         if changed {
             out.tables.push(*r);
@@ -534,7 +543,7 @@ impl World {
     fn put_whole(&mut self, from: &World, x: ObjectId, fp: &mut Footprint) -> Result<(), WorldError> {
         self.store.create(x)?;
         fp.created.push(x);
-        if self.tombstones.contains_key(&x) {
+        if self.tombstones.has(&x) {
             Arc::make_mut(&mut self.tombstones).remove(&x);
         }
         let rows = from.store.object_rows(x);
@@ -556,6 +565,8 @@ impl World {
         }
         crate::input::copy_object(&mut self.inputs, &from.inputs, x);
         crate::per_player::copy_object(&mut self.per_player, &from.per_player, x);
+        self.copy_happened(from, x);
+        self.copy_stops(from, x);
         Ok(())
     }
 
@@ -626,18 +637,11 @@ impl World {
             }
             crate::input::copy_object(&mut self.inputs, &from.inputs, x);
             crate::per_player::copy_object(&mut self.per_player, &from.per_player, x);
+            self.copy_happened(from, x);
+            self.copy_stops(from, x);
         }
-        let theirs = from.tombstones.get(&x);
-        if self.tombstones.get(&x) != theirs {
-            let t = Arc::make_mut(&mut self.tombstones);
-            match theirs {
-                Some(s) => {
-                    t.put(x, Arc::clone(s));
-                }
-                None => {
-                    t.remove(&x);
-                }
-            }
+        if !self.tombstones.same_of(&x, &from.tombstones) {
+            Arc::make_mut(&mut self.tombstones).copy(x, &from.tombstones);
         }
         Ok(())
     }
@@ -758,8 +762,9 @@ impl World {
         if !self.store.exists(id) {
             return Err(WorldError::UnknownObject(id));
         }
-        let mut fp = Footprint::default();
+        let (mut fp, before) = (Footprint::default(), self.store.clone());
         self.root_keeping_pose(id, &mut fp)?;
+        fp.touched = self.settle_apart(&before);
         Ok(fp)
     }
 
@@ -850,12 +855,15 @@ impl World {
             let kept: BTreeSet<ObjectId> =
                 loose.into_iter().filter(|o| !rooted.contains(o)).chain(spared.iter().copied()).collect();
             detached = kept.into_iter().collect();
+            // In a part: each row by itself, and those of what is here are.
             if self.claims.keys().any(|o| gone.contains(o)) {
                 Arc::make_mut(&mut self.claims).retain(|o, _| !gone.contains(o));
             }
             if self.inputs.cooldowns.keys().any(|(_, o)| gone.contains(o)) {
                 Arc::make_mut(&mut self.inputs).cooldowns.retain(|(_, o), _| !gone.contains(o));
             }
+            self.forget_happened(&gone);
+            self.forget_stops(&gone);
             if gone.iter().any(|&o| self.per_player.names(o)) {
                 let t = Arc::make_mut(&mut self.per_player);
                 for &o in &gone {
@@ -877,7 +885,8 @@ impl World {
             *self = saved;
             return Err(e);
         }
-        self.settle_made(&saved.store, &fp);
+        self.settle_made(&saved, &fp);
+        fp.touched = self.settle_apart(&saved.store);
         Ok((detached, fp))
     }
 }

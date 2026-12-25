@@ -159,10 +159,15 @@ pub enum Op {
     /// Copies `source` and its subtree under `parent`. The copies take `New` indices `new .. new + size` in
     /// depth-first order, children in their order (7.1). `size` is the number of objects in the subtree as the author
     /// read it. If the subtree has another size now, the indices would name other objects, so the op is refused as
-    /// `Stale` with `precondition` [`OWN_CHECK`] (@coordinator-opus).
-    Copy { source: Target, new: u32, parent: Target, index: Option<Place>, size: u32 },
+    /// `Stale` with `precondition` [`OWN_CHECK`] (@coordinator-opus). And so it is if as many others are there now, or the same in
+    /// another order: `of` is the mark of those the author read ([`copied_mark`]; @api-eng). 0 is for a new object alone, all of
+    /// whose subtree this transaction makes; of an existing one it is `Invalid`.
+    Copy { source: Target, new: u32, parent: Target, index: Option<Place>, size: u32, of: u128 },
     /// Restores a deleted subtree from its tombstones, with the same ids (7.5).
     Undelete { id: ObjectId },
+    /// Brings `id` back as it was, with these rows, by whom and when it was made, and takes it out first if it is here. The author's
+    /// [`crate::Input::Calls`] behind it takes it out everywhere else ([`crate::called`], 7.8c). Only an admin's; `parent` and `index` as [`Op::Create`]'s.
+    Bring { id: ObjectId, parent: Target, index: Option<Place>, creator: MemberKey, made: u32, rows: Vec<Row> },
     /// Registers a script version's components, its tag included, with the transaction's one `CommitScript` (7.9).
     /// `modes`: the component-wide per-player modes its schema declares (logic.md 7.4), beside the descriptions and
     /// never in them, in one encoding ([`crate::per_player::Declared`]).
@@ -279,6 +284,39 @@ impl Scope {
 }
 
 impl Op {
+    /// The existing objects it may change or put something under, given to `f`. A copy leaves its source as it is.
+    pub fn changes(&self, mut f: impl FnMut(ObjectId)) {
+        let mut target = |t: &Target| {
+            if let Target::Existing(id) = t {
+                f(*id);
+            }
+        };
+        match self {
+            Op::Create { parent, .. } | Op::Copy { parent, .. } => target(parent),
+            Op::Reparent { id, parent, .. } => [id, parent].into_iter().for_each(target),
+            Op::Delete { id }
+            | Op::SetRow { id, .. }
+            | Op::SetField { id, .. }
+            | Op::SetFieldIn { id, .. }
+            | Op::RemoveRow { id, .. }
+            | Op::SetFieldMode { id, .. }
+            | Op::SetLink { id, .. }
+            | Op::SetAsset { id, .. } => target(id),
+            Op::Undelete { id } | Op::RestoreFeed { id, .. } => f(*id),
+            Op::Bring { id, parent, .. } => {
+                target(parent);
+                f(*id);
+            }
+            Op::Register { .. }
+            | Op::CommitScript { .. }
+            | Op::CommitShader { .. }
+            | Op::AttestBuild { .. }
+            | Op::BuildFailed { .. }
+            | Op::SetCycleBreak { .. }
+            | Op::RemoveScript { .. } => {}
+        }
+    }
+
     /// A `CommitScript` whose `source` is `archive`'s reference.
     pub fn commit_script(
         script: AssetTarget,
@@ -343,6 +381,17 @@ pub fn row_tag(line: LineId, author: MemberKey, chain: ChainId, seq: u64, op: u3
     u128::from_le_bytes(b).max(1)
 }
 
+/// The mark of what a copy takes, in the order of [`crate::World::copied_with`], for [`Op::Copy`]: never 0. Where they hang is no
+/// part of it: each number still means the same object, and the copy looks as they do when it is made.
+pub fn copied_mark(ids: &[ObjectId]) -> u128 {
+    let mut h = Hasher::new("pe.copied");
+    ids.iter().for_each(|x| _ = h.write_u128(x.to_u128()));
+    let h = h.finish().0;
+    let mut b = [0; 16];
+    b.copy_from_slice(&h[..16]);
+    u128::from_le_bytes(b).max(1)
+}
+
 /// The context of [`Precondition::Content`] hashes.
 pub const CONTENT_CONTEXT: &str = "pe.content";
 
@@ -384,6 +433,14 @@ impl W {
     }
     pub(crate) fn id(&mut self, id: ObjectId) {
         self.u128(id.to_u128());
+    }
+    fn rows(&mut self, rows: &[Row]) {
+        self.len(rows.len());
+        for r in rows {
+            self.u128(r.component.0);
+            self.u16(r.instance);
+            self.bytes(&r.bytes);
+        }
     }
     fn asset(&mut self, a: &AssetTarget) {
         match a {
@@ -440,6 +497,17 @@ impl W {
 }
 
 impl Transaction {
+    /// The existing objects its ops may change or put something under ([`Op::changes`]).
+    pub fn changes(&self) -> std::collections::BTreeSet<ObjectId> {
+        let mut out = std::collections::BTreeSet::new();
+        for op in &self.ops {
+            op.changes(|id| {
+                out.insert(id);
+            });
+        }
+        out
+    }
+
     /// Sets every `CommitScript`'s `activate_at` to `frame`, which must be the frame the entry is applied at (its
     /// stamp), or the commit is refused `Invalid` (7.9). The submitting machine calls it with the entry's stamp before
     /// encoding, since only it knows that frame (with stamp-ahead, the present plus a lead); a dry run calls it with
@@ -522,12 +590,7 @@ impl Transaction {
                     w.u32(*new);
                     w.target(*parent);
                     w.opt_place(*index);
-                    w.len(rows.len());
-                    for r in rows {
-                        w.u128(r.component.0);
-                        w.u16(r.instance);
-                        w.bytes(&r.bytes);
-                    }
+                    w.rows(rows);
                 }
                 Op::Delete { id } => {
                     w.u8(1);
@@ -562,17 +625,27 @@ impl Transaction {
                     w.opt_place(*index);
                     w.u8(*keep_world as u8);
                 }
-                Op::Copy { source, new, parent, index, size } => {
+                Op::Copy { source, new, parent, index, size, of } => {
                     w.u8(6);
                     w.target(*source);
                     w.u32(*new);
                     w.target(*parent);
                     w.opt_place(*index);
                     w.u32(*size);
+                    w.u128(*of);
                 }
                 Op::Undelete { id } => {
                     w.u8(7);
                     w.id(*id);
+                }
+                Op::Bring { id, parent, index, creator, made, rows } => {
+                    w.u8(25);
+                    w.id(*id);
+                    w.target(*parent);
+                    w.opt_place(*index);
+                    w.raw(&creator.0);
+                    w.u32(*made);
+                    w.rows(rows);
                 }
                 Op::Register { components, modes } => {
                     w.u8(8);
@@ -829,6 +902,13 @@ impl<'a> R<'a> {
         })
     }
 
+    fn rows(&mut self) -> Option<Vec<Row>> {
+        let n = self.count(22, MAX_OPS)?;
+        (0..n)
+            .map(|_| Some(Row { component: self.component()?, instance: self.u16()?, bytes: self.bytes()? }))
+            .collect()
+    }
+
     pub(crate) fn transaction(&mut self) -> Option<Transaction> {
         let actor = match self.u8()? {
             0 => Actor::Person,
@@ -872,12 +952,7 @@ impl<'a> R<'a> {
                     let new = self.u32()?;
                     let parent = self.target()?;
                     let index = self.opt_place()?;
-                    let m = self.count(22, MAX_OPS)?;
-                    let mut rows = Vec::with_capacity(m);
-                    for _ in 0..m {
-                        rows.push(Row { component: self.component()?, instance: self.u16()?, bytes: self.bytes()? });
-                    }
-                    Op::Create { new, parent, index, rows }
+                    Op::Create { new, parent, index, rows: self.rows()? }
                 }
                 1 => Op::Delete { id: self.target()? },
                 2 => Op::SetRow {
@@ -909,8 +984,17 @@ impl<'a> R<'a> {
                     parent: self.target()?,
                     index: self.opt_place()?,
                     size: self.u32()?,
+                    of: self.u128()?,
                 },
                 7 => Op::Undelete { id: self.id()? },
+                25 => Op::Bring {
+                    id: self.id()?,
+                    parent: self.target()?,
+                    index: self.opt_place()?,
+                    creator: self.key()?,
+                    made: self.u32()?,
+                    rows: self.rows()?,
+                },
                 8 => {
                     let n = self.count(1, MAX_REGISTER)?;
                     let mut components = Vec::with_capacity(n);

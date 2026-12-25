@@ -267,3 +267,19 @@ fn fog_amount(world: vec3<f32>, eye: vec3<f32>) -> f32 {
 fn finish(c: vec3<f32>, world: vec3<f32>, eye: vec3<f32>) -> vec3<f32> {
     return encode(mix(tone_map(c), g.fog.rgb, fog_amount(world, eye)));
 }
+
+// Whether this pixel of a thing isn't there. `away`: from the anchor, metres, which both eyes share, so the same grains are
+// gone for both. A grain is about two to three pixels of a headset wide, in steps of two, so it doesn't swim as one comes closer.
+fn left_out(on: vec3<f32>, away: f32, share: f32) -> bool {
+    let grain = exp2(floor(log2(max(away, 0.1) * 0.003)));
+    // Not on a round number, or a flat side would lie between two grains.
+    var k = bitcast<vec3<u32>>(vec3<i32>(floor(on / grain + vec3<f32>(0.37))));
+    // pcg3d (Jarzynski and Olano 2020).
+    k = k * 1664525u + 1013904223u;
+    k.x += k.y * k.z;
+    k.y += k.z * k.x;
+    k.z += k.x * k.y;
+    k ^= k >> vec3<u32>(16u);
+    k.x += k.y * k.z;
+    return f32(k.x >> 8u) / 16777216.0 >= share;
+}

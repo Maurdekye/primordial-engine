@@ -274,6 +274,8 @@ fn putting_back_the_diff_makes_the_first_state_the_second() {
         let d = s.changed_since(&pre);
         let mut w = pre.clone();
         w.put_back(&s, &d.reads, &[]).expect("put back");
+        // What was hung somewhere without an entry left no mark; what is put back does.
+        [&mut w, &mut s].into_iter().for_each(World::settle_apart_anew);
         let left = w.changed_since(&s);
         assert!(left.is_empty(), "seed {seed}: {left:?}");
     }

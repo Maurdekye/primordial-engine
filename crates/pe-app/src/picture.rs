@@ -752,7 +752,7 @@ fn look(key: &ImageKey, store: &BlobStore, had: Option<u64>, side: u32, bad: boo
 }
 
 /// A file's size as people say it.
-fn bytes_text(len: u64) -> String {
+pub(crate) fn bytes_text(len: u64) -> String {
     const MB: f64 = (1 << 20) as f64;
     match len {
         0..1024 => format!("{len} bytes"),

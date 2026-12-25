@@ -21,7 +21,7 @@ use pe_core::ObjectId;
 use pe_sim::Component;
 
 use crate::components::{Active, BlobRef, Folder, Name, Playback, Playlist};
-use crate::switch::{get_on, get_own, off_in, there};
+use crate::switch::{get_on, get_own, has_own, off_in, there};
 use crate::world::World;
 
 /// The name of a template folder.
@@ -41,9 +41,12 @@ pub fn is_folder_name(name: &str) -> bool {
 /// Whether `id` is a template folder in `store`: a root (no parent) named [`FOLDER`]. [`World::is_template_folder`]
 /// over a bare store, for a logic stage's copy (world-model.md 7.9), which has the store and not the world.
 pub fn is_template_folder_in(store: &pe_sim::SimStore, id: ObjectId) -> bool {
-    store.exists(id)
-        && store.parent(id).is_none()
-        && get_own::<Name>(store, id).is_some_and(|n| is_folder_name_ref(&n.text))
+    store.exists(id) && store.parent(id).is_none() && has_folder_name(store, id)
+}
+
+/// Whether `id` is named as a template folder is, wherever it hangs.
+pub(crate) fn has_folder_name<S: crate::together::Objects>(s: &S, id: S::Id) -> bool {
+    has_own::<Name, S>(s, id) && s.row::<Name, _>(id, |n| is_folder_name_ref(&n.text)) == Some(true)
 }
 
 /// Whether `id` is a folder in `store`: [`World::is_folder`] over a bare store.

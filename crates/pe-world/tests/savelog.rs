@@ -291,7 +291,7 @@ fn what_stood_in_or_behind_a_lost_object_stays() {
 fn a_later_version_s_file_is_not_a_damaged_one() {
     let l = Log::new(&shelves());
     let mut b = l.bytes.clone();
-    for later in [pe_world::savelog::VERSION + 1, pe_world::content::VERSION + 1] {
+    for later in [pe_world::savelog::GOES_ON + 1, pe_world::content::VERSION + 1] {
         b[HEADER - 2..HEADER].copy_from_slice(&later.to_le_bytes());
         assert_eq!(read(&b), Err(ContentError::Newer(later)));
     }

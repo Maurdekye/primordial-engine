@@ -365,7 +365,7 @@ impl Spawner {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clear_status.clone()
     }
 
-    /// What became of the last [`Job::ClearOf`], once.
+    /// What became of the last [`Job::ClearOf`], or why the last [`Job::CountOf`] couldn't be done, once.
     pub(crate) fn take_of_status(&self) -> Option<String> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).of_status.take()
     }
@@ -694,6 +694,10 @@ fn work(
             return;
         }
         let said = match &job {
+            // Read before anything is looked for: these go by all there is.
+            Job::CountOf(_) | Job::ClearOf(_) | Job::Clear | Job::ClearHome if world.newest().is_part() => {
+                crate::entering::NOT_ALL_HERE.into()
+            }
             Job::Tx(what, tx) => match api.apply(c, tx.clone(), &ApplyOpts::default()) {
                 Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => format!("{what}: done"),
                 r => said(what, r),
@@ -722,7 +726,8 @@ fn work(
         if matches!(job, Job::Clear | Job::ClearHome) {
             st.clear_status = Some(said.clone());
         }
-        if matches!(job, Job::ClearOf(_)) {
+        // A count that says why it can't be made, too: no number comes then.
+        if matches!(job, Job::ClearOf(_)) || matches!(job, Job::CountOf(_)) && said == crate::entering::NOT_ALL_HERE {
             st.of_status = Some(said.clone());
         }
         st.status = Some(said);
@@ -1252,6 +1257,50 @@ mod tests {
         assert!(s.available(), "the panel comes up once the plane is here");
     }
 
+    /// (Regions, step 2; @engine-architect) Sam's folder is here, and Bob's house under it isn't yet: what is here says that the folder
+    /// is Sam's alone. So nothing is counted or deleted by it before all of the domain is here, and the admin reads why. Red with
+    /// the folder deleted by what is here.
+    #[test]
+    fn what_somebody_brought_isn_t_deleted_while_more_of_the_domain_arrives() {
+        let (me, sam, bob) = (MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32]));
+        let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
+        let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
+        w.set_member(me, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
+        let [folder, house] = [1, 2].map(|n| pe_seams::ObjectId::from_u128(0x5a5a_0000 + n));
+        w.create(folder, None, sam, pe_world::GENESIS).expect("made");
+        w.set_part(true);
+        w.set_frame(pe_seams::Frame(4));
+        let facts =
+            crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
+        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {});
+        assert_eq!(made_by(&ports.shared.newest(), sam).0.len(), 1, "by what is here it would go");
+        let s = Spawner::start(&ports, me).expect("the worker");
+        let done = |s: &Spawner| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while s.state.lock().unwrap().pending > 0 {
+                assert!(Instant::now() < deadline, "the job never ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for job in [Job::CountOf(sam), Job::ClearOf(sam), Job::Clear] {
+            assert!(s.ask(job.clone()));
+            done(&s);
+            assert_eq!(s.status().as_deref(), Some(crate::entering::NOT_ALL_HERE), "{job:?}");
+        }
+        assert!(s.take_counted().is_none(), "no number that isn't right");
+        assert_eq!(s.take_of_status().as_deref(), Some(crate::entering::NOT_ALL_HERE));
+        // All of it is here: the folder stays, for the house in it.
+        w.create(house, Some(folder), bob, pe_world::GENESIS).expect("made");
+        w.set_part(false);
+        w.set_frame(pe_seams::Frame(5));
+        ports.shared.keep(w.snapshot(pe_seams::Frame(5)));
+        assert!(s.ask(Job::CountOf(sam)));
+        done(&s);
+        assert_eq!(s.take_counted(), Some((sam, 0)));
+        ports.close();
+        s.stop(Duration::from_secs(6));
+    }
+
     /// A session's end (app.md 4.1; design d3's L4): with pe-api's ports closed first, as the session's stop does,
     /// the spawn worker stops within its bound: the job it is on is answered at once, and the counted spawn's other
     /// jobs, queued behind it, are never run. The menu and the console then see no spawner.
@@ -1376,6 +1425,7 @@ mod tests {
                 parent: Target::Existing(spawned),
                 index: None,
                 size: 1,
+                of: pe_world::edit::copied_mark(&[template]),
             };
             let t = pe_world::edit::Transaction {
                 inline: vec![],
@@ -1415,12 +1465,13 @@ mod tests {
         let (_, spare) = (copies.remove(0), copies.remove(0));
         for (f, parent) in [(5, spawned), (6, copies[0])] {
             let (source, parent) = (Target::Existing(template), Target::Existing(parent));
+            let of = pe_world::edit::copied_mark(&[template]);
             let t = pe_world::edit::Transaction {
                 inline: vec![],
                 actor: Actor::Person,
                 label: None,
                 preconditions: vec![],
-                ops: vec![Op::Copy { source, new: 0, parent, index: None, size: 1 }],
+                ops: vec![Op::Copy { source, new: 0, parent, index: None, size: 1, of }],
                 blobs: vec![],
             };
             let e = other.next(pe_seams::Class::Edit, pe_seams::Frame(f), bytes::Bytes::from(t.encode()));
@@ -1475,6 +1526,7 @@ mod tests {
                 parent: Target::Existing(spawned),
                 index: None,
                 size: 1,
+                of: pe_world::edit::copied_mark(&[template]),
             };
             let t = pe_world::edit::Transaction {
                 inline: vec![],
@@ -1696,6 +1748,7 @@ mod tests {
             parent: Target::Existing(spawned),
             index: None,
             size: 1,
+            of: pe_world::edit::copied_mark(&[template]),
         };
         let t = pe_world::edit::Transaction {
             inline: vec![],

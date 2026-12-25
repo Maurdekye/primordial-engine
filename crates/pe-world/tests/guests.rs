@@ -220,13 +220,13 @@ fn what_a_script_made_for_a_guest_counts() {
     let (mine, lamp) = (f.one(1), f.one(0));
     let made = [(oid(50), mine), (oid(51), lamp), (oid(52), oid(1))];
     f.w.logic_stage(|store, _, _, _, acts| {
-        let mut now = Default::default();
+        let mut now = pe_world::acts::Guests::default();
         for (new, spawner) in made {
             let by = acts.giver(store, spawner);
             store.create(new).unwrap();
             acts.give(store, by, &[new], &mut now);
         }
-        assert_eq!(now.members.get(&f.keys[1]), Some(&Count { things: 1, parts: 1 }));
+        assert_eq!(now.of(&f.keys[1]), Count { things: 1, parts: 1 });
     });
     f.w.after_logic(Frame(1), &LogicReport { created: made.to_vec(), ..Default::default() });
     assert_eq!(*f.w.guests(), f.w.guests_anew());
@@ -273,7 +273,14 @@ fn a_guest_changes_only_what_is_theirs() {
             assert_eq!(f.run(1, vec![op]), Err(Reason::NotYours { object: x, maker: f.keys[whose] }), "{what}");
         }
         let under = |parent| Op::Create { new: 0, parent, index: None, rows: vec![] };
-        let copy = Op::Copy { source: on(mine), new: 0, parent: on(x), index: None, size: 1 };
+        let copy = Op::Copy {
+            source: on(mine),
+            new: 0,
+            parent: on(x),
+            index: None,
+            size: 1,
+            of: pe_world::edit::copied_mark(&[mine]),
+        };
         let hang = Op::Reparent { id: on(mine), parent: on(x), index: None, keep_world: true };
         for op in [under(on(x)), copy, hang] {
             assert_eq!(f.run(1, vec![op]), Err(Reason::NotYours { object: x, maker: f.keys[whose] }));
@@ -282,7 +289,14 @@ fn a_guest_changes_only_what_is_theirs() {
         let off = Op::RemoveRow { id: on(x), component: ids::LIGHT, instance: 0, tag };
         assert_eq!(f.run(1, vec![off]), Err(Reason::NotYours { object: x, maker: f.keys[whose] }));
         // A copy of it is the guest's own.
-        let copy = Op::Copy { source: on(x), new: 0, parent: Target::Root, index: None, size: 1 };
+        let copy = Op::Copy {
+            source: on(x),
+            new: 0,
+            parent: Target::Root,
+            index: None,
+            size: 1,
+            of: pe_world::edit::copied_mark(&[x]),
+        };
         let copied = f.run(1, vec![copy]).unwrap()[0];
         f.run(1, vec![Op::Delete { id: on(copied) }]).unwrap();
     }
@@ -485,7 +499,7 @@ fn everything_one_player_made_goes_at_once() {
     go.sort();
     let mut stay = vec![mixed[0], held[0]];
     stay.sort();
-    assert_eq!(f.w.made_by(maker), MadeBy { go: go.clone(), stay: stay.clone() });
+    assert_eq!(f.w.made_by(maker), MadeBy { go: go.clone(), stay: stay.clone(), ..MadeBy::default() });
     assert_eq!(cleared(&f, 2, maker, 1).1, Err(Reason::NoPermission));
     assert_eq!(cleared(&f, 0, MemberKey::LOGIC, 1).1, Err(Reason::Invalid { field: None }));
 
@@ -497,7 +511,7 @@ fn everything_one_player_made_goes_at_once() {
     let had: BTreeSet<ObjectId> = f.w.store().objects().collect();
     assert_eq!(left, had.difference(&want).copied().collect());
     assert_eq!(w.cleared().get(&maker), Some(&1));
-    assert_eq!(w.made_by(maker), MadeBy { go: vec![], stay });
+    assert_eq!(w.made_by(maker), MadeBy { stay, ..MadeBy::default() });
     assert_eq!(w.guests().members[&maker], Count { things: 2, parts: 4 });
 
     // As after any delete, an admin brings one back, and what comes too late for its place becomes one of its own.
@@ -599,7 +613,7 @@ fn what_stood_still_loses_the_same_when_it_goes_on() {
         let ids = [thing, part, lamp, alone];
         let gone = |stood| {
             let mut w = f.w.clone();
-            let out = w.clear_late(&ids, stood, Frame(20)).removed;
+            let out = w.clear_late(&ids, |_| stood, Frame(20)).removed;
             assert!(out.iter().all(|&id| !w.store().exists(id) && w.tombstone(id).is_some()));
             out.into_iter().collect::<BTreeSet<_>>()
         };

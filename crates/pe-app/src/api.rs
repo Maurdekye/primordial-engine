@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ use pe_api::builds::Builds;
 use pe_api::changes::{CAPACITY, ChangeLog};
 use pe_api::queue::EditQueue;
 use pe_mcp::host::{self, HostOpts};
+use pe_physics::Keyframe;
 use pe_seams::world_api::{self, Link, MemberBrief, MemberId, SessionEvent, WorldApi};
 use pe_seams::{ChainId, EntryRef, Frame, LineId, MemberKey, Replica, SimRate};
 use pe_world::edit::Transaction;
@@ -54,6 +56,20 @@ pub struct Facts {
 /// The replica's present world as pe-world's snapshot (S2 v1.7's `world_snapshot`), if it is a pe-world replica.
 pub fn snapshot_of(replica: &dyn Replica) -> Option<Arc<WorldSnapshot>> {
     replica.world_snapshot()?.downcast::<WorldSnapshot>().ok()
+}
+
+/// A state of the domain for its file: the world, and the physics of the same frame, by group, where there are any.
+#[derive(Clone)]
+pub struct ToSave {
+    pub world: Arc<WorldSnapshot>,
+    pub physics: Option<Arc<Keyframe>>,
+}
+
+/// The replica's present state for a save, if it is a pe-world replica ([`Replica::state_to_save`]).
+pub fn to_save_of(replica: &mut dyn Replica) -> Option<ToSave> {
+    let s = replica.state_to_save()?;
+    let physics = s.physics.and_then(|p| p.downcast::<Keyframe>().ok());
+    Some(ToSave { world: s.world.downcast::<WorldSnapshot>().ok()?, physics })
 }
 
 /// The replica's world at `Cv` as pe-world's snapshot (S2 v1.7's `agreed_snapshot`), if there is one.
@@ -139,9 +155,25 @@ pub struct ApiShared {
     facts: Facts,
     /// The kept snapshots' retention in frames, at the world's rate.
     keep_frames: u64,
+    parts_asked: std::sync::atomic::AtomicBool,
     inner: Mutex<Inner>,
     /// Signalled at each [`ApiShared::keep`], for a thread that follows the newest snapshot (the build thread).
     fresh: Condvar,
+    to_save: Mutex<Asked>,
+    /// Signalled when `to_save` was answered.
+    answered: Condvar,
+    /// Whether a save waits for the state ([`ApiShared::state_wanted`]), so that each tick reads only this.
+    wanted: AtomicBool,
+}
+
+/// The saver's question for the domain's state, and the simulation's answer.
+#[derive(Default)]
+struct Asked {
+    /// A simulation runs that answers.
+    served: bool,
+    state: Option<ToSave>,
+    /// It has ended, and `state` is its last.
+    ended: bool,
 }
 
 struct Inner {
@@ -170,6 +202,10 @@ struct Inner {
     /// Every pair this machine compares by frame signatures, the lower key first (the simulation's
     /// `crate::desync`; S6 v1.18, M2 F2).
     pairs: Vec<pe_seams::PairView>,
+    /// What tests read (api.md 5.1), as the simulation thread last gave it.
+    parts: Option<pe_seams::world_api::Parts>,
+    /// What the simulation adds to that for each cell, once somebody has asked.
+    cells: Option<(MemberKey, crate::cells_told::Held)>,
     /// The scripts this machine's runner doesn't run, or that faulted, as the simulation thread last found them
     /// (`crate::scripts::ScriptWatch::not_running`).
     runner_not_running: Vec<(AssetId, Frame, String)>,
@@ -234,13 +270,24 @@ impl ApiShared {
             scripts_not_running: Vec::new(),
             not_responding: Vec::new(),
             pairs: Vec::new(),
+            parts: None,
+            cells: None,
             runner_not_running: Vec::new(),
             not_started: Vec::new(),
             start_asked: Vec::new(),
             order: Arc::default(),
             told: Told::default(),
         };
-        ApiShared { facts, keep_frames, inner: Mutex::new(inner), fresh: Condvar::new() }
+        ApiShared {
+            facts,
+            keep_frames,
+            parts_asked: false.into(),
+            inner: Mutex::new(inner),
+            fresh: Condvar::new(),
+            to_save: Mutex::default(),
+            answered: Condvar::new(),
+            wanted: AtomicBool::new(false),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -271,6 +318,39 @@ impl ApiShared {
     /// The newest snapshot.
     pub fn newest(&self) -> Arc<WorldSnapshot> {
         self.lock().latest.clone()
+    }
+
+    /// The domain's state now, the world and its physics of one frame, for a save: made by the simulation's thread at its
+    /// next tick, or its last state if it has ended. `None` if no simulation answers within `timeout`.
+    pub fn state_to_save(&self, timeout: Duration) -> Option<ToSave> {
+        let mut g = self.to_save.lock().unwrap_or_else(|e| e.into_inner());
+        if g.served && !g.ended {
+            g.state = None;
+            self.wanted.store(true, Ordering::Release);
+            let wait = self.answered.wait_timeout_while(g, timeout, |g| g.state.is_none() && !g.ended);
+            g = wait.unwrap_or_else(|e| e.into_inner()).0;
+            self.wanted.store(false, Ordering::Release);
+        }
+        if g.ended { g.state.clone() } else { g.state.take() }
+    }
+
+    /// Whether a save waits for the state now (the simulation's thread, each tick).
+    pub fn state_wanted(&self) -> bool {
+        self.wanted.load(Ordering::Acquire)
+    }
+
+    /// From now on a simulation answers [`ApiShared::state_to_save`].
+    pub fn serves_state(&self) {
+        self.to_save.lock().unwrap_or_else(|e| e.into_inner()).served = true;
+    }
+
+    /// The simulation's answer; its `last`, at its end, stands for every later question.
+    pub fn give_state(&self, state: Option<ToSave>, last: bool) {
+        self.wanted.store(false, Ordering::Release);
+        let mut g = self.to_save.lock().unwrap_or_else(|e| e.into_inner());
+        (g.state, g.ended) = (state, last);
+        drop(g);
+        self.answered.notify_all();
     }
 
     /// The replica's world at `Cv`, as `final_()` reads it: the build thread's final state.
@@ -337,6 +417,21 @@ impl ApiShared {
     /// Who isn't responding here, from the simulation thread (crate::responding).
     pub fn not_responding(&self, list: Vec<(MemberKey, u32)>) {
         self.lock().not_responding = list;
+    }
+
+    /// What tests read, from the simulation thread, about once a second.
+    pub fn parts(&self, parts: pe_seams::world_api::Parts) {
+        self.lock().parts = Some(parts);
+    }
+
+    /// Whether anybody has asked for what tests read: the simulation gives what costs something only then.
+    pub fn parts_asked(&self) -> bool {
+        self.parts_asked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What only the simulation knows of the cells `me` has here.
+    pub fn cells(&self, me: MemberKey, held: crate::cells_told::Held) {
+        self.lock().cells = Some((me, held));
     }
 
     /// The pairs this machine compares by frame signatures, from the simulation thread (crate::desync; M2 F2).
@@ -562,6 +657,19 @@ impl WorldSource for ApiWorld {
 
     fn member_name(&self, member: MemberId) -> Option<String> {
         Some(name_of(member.into()))
+    }
+
+    fn parts(&self) -> Option<pe_seams::world_api::Parts> {
+        self.0.parts_asked.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (parts, cells, latest) = {
+            let g = self.0.lock();
+            (g.parts.clone(), g.cells.clone(), g.latest.clone())
+        };
+        let mut parts = parts?;
+        if let Some((me, held)) = cells {
+            (parts.cells, parts.holds) = crate::cells_told::told(&latest, me, &held);
+        }
+        Some(parts)
     }
 
     fn session(&self) -> SessionFacts {

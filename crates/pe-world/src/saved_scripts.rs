@@ -215,25 +215,48 @@ impl Scripts {
     /// Adds these scripts to `w` as ones that don't run yet ([`World::add_idle_script`]) and puts their rows, settings and
     /// pins on the objects `real` gives for the items: the scripts' data is there from the first step. World logic's writes
     /// at genesis, so no right is asked. An item left out of the world loses its rows. Returns the scripts the world
-    /// refused, whose rows stay out too.
-    pub(crate) fn put_into(&self, w: &mut World, real: impl Fn(u32) -> Option<ObjectId>) -> Vec<AssetId> {
+    /// refused, whose rows stay out too. A link for which `outward` is true leads out of this content and stays as it is.
+    pub(crate) fn put_into(
+        &self,
+        w: &mut World,
+        real: impl Fn(u32) -> Option<ObjectId>,
+        outward: impl Fn(ObjectId) -> bool,
+    ) -> Vec<AssetId> {
         let mut refused = Vec::new();
         for s in &self.scripts {
             if w.add_idle_script(s.asset, s.source, s.kind, &s.components, &s.declared, s.ran, s.by).is_err() {
                 refused.push(s.asset);
             }
         }
-        let descs: BTreeMap<ComponentId, &ComponentDesc> = (self.scripts.iter())
+        let descs: BTreeMap<ComponentId, ComponentDesc> = (self.scripts.iter())
             .filter(|s| !refused.contains(&s.asset))
             .flat_map(|s| &s.components)
-            .map(|d| (d.id(), d))
+            .map(|d| (d.id(), d.clone()))
             .collect();
+        self.rows_into(w, real, outward, &descs);
+        for (k, row) in &self.pins {
+            if !refused.contains(&k.script) {
+                Arc::make_mut(&mut w.cycle_pins).insert(k.clone(), *row);
+            }
+        }
+        refused
+    }
+
+    /// Puts the rows of the components in `descs` and the settings on the objects `real` gives for the items, as
+    /// [`Self::put_into`] does.
+    pub(crate) fn rows_into(
+        &self,
+        w: &mut World,
+        real: impl Fn(u32) -> Option<ObjectId>,
+        outward: impl Fn(ObjectId) -> bool,
+        descs: &BTreeMap<ComponentId, ComponentDesc>,
+    ) {
         let live = |w: &World, item: u32| real(item).filter(|&x| w.store().exists(x));
         for (item, c, row) in &self.rows {
             let (Some(x), Some(desc)) = (live(w, *item), descs.get(c)) else { continue };
             let mut row = row.clone();
-            let to = |id| crate::content::item_at(id).and_then(|i| live(w, i)).unwrap_or(ObjectId::NONE);
-            relink(desc, &mut row, to);
+            let here = |id| crate::content::item_at(id).and_then(|i| live(w, i)).unwrap_or(ObjectId::NONE);
+            relink(desc, &mut row, |id| if outward(id) { id } else { here(id) });
             // Its bytes were checked as they were read, and the object is there.
             let _ = w.store.insert_raw(*c, x, &row);
         }
@@ -254,12 +277,6 @@ impl Scripts {
                 Arc::make_mut(&mut w.per_player).modes.insert(key, *row);
             }
         }
-        for (k, row) in &self.pins {
-            if !refused.contains(&k.script) {
-                Arc::make_mut(&mut w.cycle_pins).insert(k.clone(), *row);
-            }
-        }
-        refused
     }
 
     /// The items stand elsewhere now, the one at place `i` at `now[i]`, in the same order: what the scripts hold on them

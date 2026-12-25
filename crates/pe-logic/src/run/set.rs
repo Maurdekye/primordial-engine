@@ -48,7 +48,7 @@ impl Sets {
         match () {
             _ if !store.exists(object) => status::GONE,
             _ if store.get_raw(tag, object).is_none() => status::NOT_MARKED,
-            _ if !Giver::of(store, by).may_change(store, object) => status::NOT_YOURS,
+            _ if !Giver::of(store, by, None).may_change(store, object) => status::NOT_YOURS,
             _ if store.get_raw(self.id, object).is_none() => status::MISSING,
             _ => status::OK,
         }

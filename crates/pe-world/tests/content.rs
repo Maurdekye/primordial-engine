@@ -10,6 +10,7 @@ use pe_sim::{ComponentId, Transform};
 use pe_world::components::{Hand, Name, RigidBody, body_kind, ids};
 use pe_world::content::{Content, ContentError, Item, KeptBack, LeftOut, MAGIC};
 use pe_world::edit::{Actor, MAX_EDIT_BYTES, Op, Target, Transaction};
+use pe_world::piles::{self, On, Pile};
 use pe_world::preset::home::{self, Home, home_on, starter};
 use pe_world::preset::{Preset, Session, find, genesis_line, m1_session_with, plane_names};
 use pe_world::savelog::{At, Changed, State, encode, header, read};
@@ -235,6 +236,30 @@ fn a_saved_home_opens_with_its_ids() {
     let both = reopened(&both);
     assert!(both.left.whole());
     assert_eq!(ids_of(&both).1.len(), 2 * saved.items.len(), "an appended copy has ids of its own");
+}
+
+/// The piles in a home's file come out with the ids the home opens with, the scenery's among them; one that names what
+/// isn't there doesn't.
+#[test]
+fn saved_piles_name_the_opened_things() {
+    let first = home(&starter());
+    let mut saved = Content::whole(&first.world, &ids_of(&first).0, origin(), None).unwrap();
+    let pile = |members: &[u64], on: &[On], n| Pile { members: members.to_vec(), on: on.to_vec(), bytes: vec![n] };
+    let far = saved.items.len() as u64;
+    saved.piles = vec![
+        pile(&[2, 0], &[On::Scenery(0), On::Thing(1)], 1),
+        pile(&[3], &[On::Scenery(9)], 2),
+        pile(&[far], &[], 3),
+        pile(&[4], &[], 4),
+    ];
+    saved.ids[2] = ObjectId::NONE;
+    let line = genesis_line(b"another session");
+    let ids = home::content_ids(line, 5, &saved);
+    let rows = home::content_piles(line, 5, &saved);
+    let one = piles::Rows { members: vec![ids[2], ids[0]], on: vec![first.scenery[0], ids[1]], bytes: vec![1] };
+    assert_eq!(rows, [one, piles::Rows { members: vec![ids[4]], on: vec![], bytes: vec![4] }]);
+    let there = ids_of(&reopened(&saved)).1;
+    assert!(rows.iter().flat_map(|r| &r.members).all(|x| there.contains(x)));
 }
 
 /// A reopened home counts its steps on, though the session begins at frame 0: what is made then comes last and is the newer

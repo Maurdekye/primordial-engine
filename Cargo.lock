@@ -2692,6 +2692,7 @@ dependencies = [
  "blake3",
  "bytes",
  "libc",
+ "pe-diverge",
  "pe-log",
  "pe-seams",
 ]
@@ -2789,7 +2790,9 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "bytes",
+ "pe-core",
  "pe-logic",
+ "pe-physics",
  "pe-replica",
  "pe-seams",
  "pe-sim",

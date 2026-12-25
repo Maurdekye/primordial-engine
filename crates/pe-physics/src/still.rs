@@ -21,22 +21,42 @@ use box3d_rust::solver_set::{
 use pe_core::ids::ObjectId;
 
 use crate::error::PhysicsError;
-use crate::grouped::GroupedImage;
+use crate::grouped::{GroupedImage, Keyframe};
+use crate::image::WorldImage;
 use crate::world::PhysicsWorld;
 
+/// A state set aside ([`PhysicsWorld::set_aside`]).
+pub struct SetAside(Kept);
+
+enum Kept {
+    Whole(Box<WorldImage>),
+    Groups(Box<Keyframe>),
+}
+
 impl PhysicsWorld {
+    /// This state, for a look at another one in this very world: [`Self::put_back`] makes it this one again. Whole, as
+    /// [`Self::save_image`], unless something stands still, which only a state by group holds. Suspend the coupling log in
+    /// between ([`Self::suspend_couplings`]).
+    pub fn set_aside(&mut self) -> Result<SetAside, PhysicsError> {
+        Ok(SetAside(match self.none_stands() {
+            Ok(()) => Kept::Whole(Box::new(self.save_image()?)),
+            Err(_) => Kept::Groups(Box::new(self.save_by_group(None)?.0)),
+        }))
+    }
+
+    /// The state that was set aside is this world's again, with what stood still in it.
+    pub fn put_back(&mut self, aside: &SetAside) -> Result<(), PhysicsError> {
+        match &aside.0 {
+            Kept::Whole(image) => self.restore_image(image),
+            Kept::Groups(key) => self.restore_keyframe(key),
+        }
+    }
+
     /// Every moving island of which `runs` holds for no member stands still from the next step on. Asked for each until the
     /// first that runs. Gives those that now stand. Costs what is awake.
     pub fn stand_where(&mut self, mut runs: impl FnMut(ObjectId) -> bool) -> Result<Vec<Vec<ObjectId>>, PhysicsError> {
         self.between_steps()?;
-        let mut still: Vec<i32> = Vec::new();
-        for i in &self.world.solver_sets[AWAKE_SET as usize].island_sims {
-            let bodies = &self.world.islands[i.island_id as usize].bodies;
-            // One with no object would be nobody's to ask.
-            if !bodies.iter().any(|b| self.objects.get(&(b + 1)).is_none_or(|&o| runs(o))) {
-                still.push(i.island_id);
-            }
-        }
+        let still = self.awake_islands_where(&mut runs);
         let mut out = Vec::with_capacity(still.len());
         for i in still {
             out.push(self.named(self.world.islands[i as usize].bodies.iter().copied()));
@@ -44,6 +64,27 @@ impl PhysicsWorld {
         }
         out.sort_unstable();
         Ok(out)
+    }
+
+    /// The moving islands that [`Self::stand_where`] would let stand still: they move on.
+    pub fn awake_where(&self, mut runs: impl FnMut(ObjectId) -> bool) -> Vec<Vec<ObjectId>> {
+        let of = |i: i32| self.named(self.world.islands[i as usize].bodies.iter().copied());
+        let mut out: Vec<_> = self.awake_islands_where(&mut runs).into_iter().map(of).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The awake islands of which `runs` holds for no member.
+    fn awake_islands_where(&self, runs: &mut impl FnMut(ObjectId) -> bool) -> Vec<i32> {
+        let mut out: Vec<i32> = Vec::new();
+        for i in &self.world.solver_sets[AWAKE_SET as usize].island_sims {
+            let bodies = &self.world.islands[i.island_id as usize].bodies;
+            // One with no object would be nobody's to ask.
+            if !bodies.iter().any(|b| self.objects.get(&(b + 1)).is_none_or(|&o| runs(o))) {
+                out.push(i.island_id);
+            }
+        }
+        out
     }
 
     /// `ids` go on, each with its island, as they were. Gives those. What doesn't stand is passed over.

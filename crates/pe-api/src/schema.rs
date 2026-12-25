@@ -91,6 +91,7 @@ fn summary(name: &str) -> Option<&'static str> {
         }
         "Hand" => "A member's hand, moved only by its owner's inputs.",
         "SimSize" => "The size the simulation range uses for this object, in metres.",
+        "OneThing" => "Everything below the object is moved as one with it, except what moves freely by itself.",
         "Protection" => "Protects the object and its subtree: only the owner may take, copy or re-protect them.",
         _ => return None,
     })

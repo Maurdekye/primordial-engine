@@ -273,6 +273,7 @@ fn late_box(b: &mut EntryBuilder, f: u64) -> SignedEntry {
             parent: Target::Existing(spawned),
             index: None,
             size: 1,
+            of: pe_world::edit::copied_mark(&[find(&plane(), n::BOX).expect("Box")]),
         },
         Op::SetRow { id: Target::New(0), row: row(Transform::local([20.0, 0.5, 20.0])) },
     ];
@@ -486,6 +487,7 @@ impl Author {
                 parent: Target::Existing(spawned),
                 index: None,
                 size: 1,
+                of: pe_world::edit::copied_mark(&[template]),
             },
             Op::SetRow { id: Target::New(0), row: row(Transform::local(local)) },
         ];

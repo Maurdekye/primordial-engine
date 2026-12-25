@@ -62,22 +62,6 @@ fn on_thing(v: VIn, i: Instance) -> vec3<f32> {
     return v.pos * vec3<f32>(length(i.m0.xyz), length(i.m1.xyz), length(i.m2.xyz));
 }
 
-// Whether this pixel of a thing isn't there. `away`: from the anchor, metres, which both eyes share, so the same grains are
-// gone for both. A grain is about two to three pixels of a headset wide, in steps of two, so it doesn't swim as one comes closer.
-fn left_out(on: vec3<f32>, away: f32, share: f32) -> bool {
-    let grain = exp2(floor(log2(max(away, 0.1) * 0.003)));
-    // Not on a round number, or a flat side would lie between two grains.
-    var k = bitcast<vec3<u32>>(vec3<i32>(floor(on / grain + vec3<f32>(0.37))));
-    // pcg3d (Jarzynski and Olano 2020).
-    k = k * 1664525u + 1013904223u;
-    k.x += k.y * k.z;
-    k.y += k.z * k.x;
-    k.z += k.x * k.y;
-    k ^= k >> vec3<u32>(16u);
-    k.x += k.y * k.z;
-    return f32(k.x >> 8u) / 16777216.0 >= share;
-}
-
 // Where a vertex is. The two translations are added first: near the eye they nearly cancel.
 fn place_of(v: VIn, i: Instance) -> vec3<f32> {
     let t = vec3<f32>(i.m0.w, i.m1.w, i.m2.w) + regions[v.drawn.y].xyz;

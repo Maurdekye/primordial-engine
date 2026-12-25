@@ -1,7 +1,7 @@
 //! `query` over one snapshot (api.md 5.2): references and paths, selectors, paging, field projection and inlined
 //! children. Selector resolution here is also what `apply` uses to expand a `where` into explicit ids (api.md 5.3).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use pe_seams::world_api::{
@@ -10,6 +10,7 @@ use pe_seams::world_api::{
 };
 
 use crate::ports::{ObjInfo, Snapshot, SnapshotSource};
+use crate::reach::{Is, not_here, partial};
 
 pub const LIMIT_DEFAULT: u32 = 50;
 pub const LIMIT_MAX: u32 = 256;
@@ -36,9 +37,12 @@ pub enum Named {
 /// How many objects one call (a query) or one change (an apply's resolution) may visit: every node a path walk,
 /// a subtree walk or a selector's candidate scan touches is charged (design-reviewer M3). Walks stop early once it is
 /// spent, and the caller refuses with `too_large`; a partial result is never used.
+///
+/// In a part of the world it also keeps what the call named and didn't find, for [`crate::reach::not_here`].
 pub struct Budget {
     used: Cell<usize>,
     limit: usize,
+    missed: RefCell<Vec<ObjRef>>,
 }
 
 /// The objects one query or one change may visit (provisional [I]; about 0.15 s in release at 150 ns an object).
@@ -46,7 +50,7 @@ pub const EXAMINE_MAX: usize = 1_000_000;
 
 impl Budget {
     pub fn new(limit: usize) -> Budget {
-        Budget { used: Cell::new(0), limit }
+        Budget { used: Cell::new(0), limit, missed: RefCell::default() }
     }
     pub fn unlimited() -> Budget {
         Budget::new(usize::MAX)
@@ -58,6 +62,16 @@ impl Budget {
     }
     pub fn over(&self) -> bool {
         self.used.get() > self.limit
+    }
+    fn miss(&self, r: &ObjRef) {
+        let mut missed = self.missed.borrow_mut();
+        if !missed.contains(r) {
+            missed.push(r.clone());
+        }
+    }
+    /// The ids and paths the call named that aren't here, each once.
+    pub fn missed(&self) -> Vec<ObjRef> {
+        self.missed.borrow().clone()
     }
     pub fn used(&self) -> usize {
         self.used.get()
@@ -174,6 +188,14 @@ pub fn resolve(snap: &dyn Snapshot, r: &ObjRef) -> Named {
 
 /// `resolve`, charging a path's walk to `b`. When `b` is spent the answer is meaningless; the caller refuses.
 pub fn resolve_in(snap: &dyn Snapshot, r: &ObjRef, b: &Budget) -> Named {
+    let named = resolve_here(snap, r, b);
+    if named == Named::None && snap.reach().is_some() && (r.0.starts_with('/') || ObjectId::parse(&r.0).is_some()) {
+        b.miss(r);
+    }
+    named
+}
+
+fn resolve_here(snap: &dyn Snapshot, r: &ObjRef, b: &Budget) -> Named {
     let s = r.0.as_str();
     if s == "me" {
         return Named::Me;
@@ -240,11 +262,27 @@ fn searches(path: &str) -> bool {
     path.starts_with('/') && path.split('/').any(|s| s == "*" || s == "**")
 }
 
-/// The selector, resolved. `named` gets the objects it names directly, by an id or a path that doesn't search: those are
-/// there whether they are switched off or not (api.md 5.2).
-fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget, named: &mut BTreeSet<ObjectId>) -> Compiled<'a> {
-    match s {
+/// How the objects `refs` name stand: a path with `*` in it can name some that aren't here. An id, or a path without, is
+/// for one object, and that one is told of ([`Budget::missed`]).
+fn named_by(snap: &dyn Snapshot, refs: &[ObjRef]) -> Is {
+    if snap.reach().is_some() && refs.iter().any(|r| searches(&r.0)) { Is::Elsewhere } else { Is::Here }
+}
+
+/// How the children of `parents` stand: all here, unless one of them only groups things that may lie anywhere.
+fn below(snap: &dyn Snapshot, parents: &[ObjectId]) -> Is {
+    let whole = snap.reach().is_none_or(|r| parents.iter().all(|p| r.whole(*p)));
+    if whole { Is::Here } else { Is::Elsewhere }
+}
+
+/// The selector, and how what it selects stands: [`Is::Here`] if nothing that isn't here can match, but for what it names
+/// itself and isn't here either ([`Budget::missed`]). `named` gets the objects it names directly, by an id or a path that doesn't
+/// search: those are there whether they are switched off or not (api.md 5.2).
+fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget, named: &mut BTreeSet<ObjectId>) -> (Compiled<'a>, Is) {
+    let anywhere = if snap.reach().is_some() { Is::Elsewhere } else { Is::Here };
+    let mut is = Is::Here;
+    let c = match s {
         Selector::Id(r) => {
+            is = named_by(snap, std::slice::from_ref(r));
             let (s, v) = ordered(refs_to_ids(snap, r, b));
             if !searches(&r.0) {
                 named.extend(&s);
@@ -252,6 +290,7 @@ fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget, named: &mut BTr
             Compiled::Set(s, v)
         }
         Selector::Ids(rs) => {
+            is = named_by(snap, rs);
             let mut all = vec![];
             for r in rs {
                 if b.over() {
@@ -267,17 +306,36 @@ fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget, named: &mut BTr
             Compiled::Set(s, v)
         }
         Selector::Path(p) => {
+            is = anywhere;
             let (s, v) = ordered(walk_path_in(snap, p, b));
             if !searches(p) {
                 named.extend(&s);
             }
             Compiled::Set(s, v)
         }
-        Selector::Name(n) => Compiled::Name(n),
-        Selector::NameLike(n) => Compiled::NameLike(n.to_lowercase()),
-        Selector::Has(t) => Compiled::Has(t),
+        Selector::Name(n) => {
+            is = anywhere;
+            Compiled::Name(n)
+        }
+        Selector::NameLike(n) => {
+            is = anywhere;
+            Compiled::NameLike(n.to_lowercase())
+        }
+        Selector::Has(t) => {
+            is = anywhere;
+            Compiled::Has(t)
+        }
         Selector::Near(n) => {
-            let of = match resolve_in(snap, &n.of, b) {
+            let named = resolve_in(snap, &n.of, b);
+            let center = match &named {
+                Named::One(id) => Some(*id),
+                Named::Me => snap.me(),
+                _ => None,
+            };
+            if let (Some(r), Some(center)) = (snap.reach(), center) {
+                is = r.around(center, n.within_m);
+            }
+            let of = match named {
                 Named::One(id) if n.of.0.starts_with('/') => ObjRef(id.to_string()),
                 _ => n.of.clone(),
             };
@@ -285,14 +343,23 @@ fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget, named: &mut BTr
         }
         Selector::ChildOf(r) => {
             let (s, v) = ordered(refs_to_ids(snap, r, b));
+            is = below(snap, &v).max(named_by(snap, std::slice::from_ref(r)));
             Compiled::ChildOf(s, v)
         }
         Selector::Under(r) => {
-            let (s, v) = ordered(subtree_below(snap, &refs_to_ids(snap, r, b), b));
+            let tops = refs_to_ids(snap, r, b);
+            is = below(snap, &tops).max(named_by(snap, std::slice::from_ref(r)));
+            let (s, v) = ordered(subtree_below(snap, &tops, b));
             Compiled::Under(s, v)
         }
-        Selector::All(v) => Compiled::All(v.iter().map(|s| compile(snap, s, b, named)).collect()),
-    }
+        Selector::All(v) => {
+            // What matches has to match every part, so one part that is all here is enough.
+            let (parts, stand): (Vec<_>, Vec<_>) = v.iter().map(|s| compile(snap, s, b, named)).unzip();
+            is = stand.into_iter().min().unwrap_or(anywhere);
+            Compiled::All(parts)
+        }
+    };
+    (c, is)
 }
 
 impl Compiled<'_> {
@@ -326,7 +393,7 @@ impl Compiled<'_> {
 /// filter per changed object) should keep one compiled selector instead.
 pub fn matches(snap: &dyn Snapshot, id: ObjectId, s: &Selector) -> bool {
     let (b, mut named) = (Budget::unlimited(), BTreeSet::new());
-    let c = compile(snap, s, &b, &mut named);
+    let (c, _) = compile(snap, s, &b, &mut named);
     (named.contains(&id) || !snap.off(id)) && snap.info(id).is_some_and(|info| c.matches(snap, id, &info, false))
 }
 
@@ -351,20 +418,25 @@ fn roots(snap: &dyn Snapshot, disabled: bool) -> Vec<ObjectId> {
 /// What is switched off is left out, objects and components, unless `disabled` asks for it too (api.md 5.2; the user,
 /// 2026-12-24) or the selector names the object directly.
 pub fn select_in(snap: &dyn Snapshot, s: &Selector, disabled: bool, b: &Budget) -> Vec<ObjectId> {
+    select_told(snap, s, disabled, b).0
+}
+
+/// [`select_in`], with how what it selects stands: anything but [`Is::Here`], and there may be more that isn't here.
+pub fn select_told(snap: &dyn Snapshot, s: &Selector, disabled: bool, b: &Budget) -> (Vec<ObjectId>, Is) {
     let mut named = BTreeSet::new();
-    let c = compile(snap, s, b, &mut named);
+    let (c, is) = compile(snap, s, b, &mut named);
     if b.over() {
-        return vec![];
+        return (vec![], is);
     }
     let candidates = c.candidates(snap).unwrap_or_else(|| snap.all());
     if !b.charge(candidates.len()) {
-        return vec![];
+        return (vec![], is);
     }
     let hit = |id: &ObjectId| {
         snap.info(*id).is_some_and(|info| c.matches(snap, *id, &info, disabled))
             && (disabled || named.contains(id) || !snap.off(*id))
     };
-    candidates.into_iter().filter(hit).collect()
+    (candidates.into_iter().filter(hit).collect(), is)
 }
 
 /// What a `where` of `watch` or `history` selects: [`select_in`] of the newest snapshot, and every object it names by its
@@ -432,13 +504,16 @@ enum Projection {
     Some(BTreeMap<String, Option<BTreeSet<String>>>),
 }
 
+/// What `fields` names to get [`ObjectView::cell`]: no component, whose names begin with a capital.
+const CELL: &str = "cell";
+
 fn projection(fields: Option<&Vec<String>>) -> Projection {
     let Some(f) = fields else { return Projection::TypesOnly };
     if f.iter().any(|x| x == "*") {
         return Projection::All;
     }
     let mut m: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
-    for x in f {
+    for x in f.iter().filter(|x| *x != CELL) {
         match x.split_once('.') {
             None => {
                 m.insert(x.clone(), None);
@@ -457,11 +532,14 @@ fn projection(fields: Option<&Vec<String>>) -> Projection {
 struct Builder<'a> {
     snap: &'a dyn Snapshot,
     proj: Projection,
+    cell: bool,
     frame: ObjRef,
     /// Lists what is switched off too: children, and the components of an object.
     disabled: bool,
     inlined: usize,
     seen: Vec<(ObjectId, Version)>,
+    /// How the children it inlined stand.
+    below: Is,
 }
 
 impl Builder<'_> {
@@ -501,6 +579,7 @@ impl Builder<'_> {
         }
         let mut children = vec![];
         if depth > 0 {
+            self.below = self.below.max(below(self.snap, &[id]));
             for c in self.snap.children(id) {
                 if !self.disabled && self.snap.off(c) {
                     continue;
@@ -533,6 +612,7 @@ impl Builder<'_> {
             children,
             scripts_not_running: vec![],
             driven: vec![],
+            cell: self.cell.then(|| self.snap.cell(id)).flatten(),
             shader_not_drawn: None,
         }))
     }
@@ -546,15 +626,30 @@ fn listed(info: &ObjInfo, disabled: bool) -> impl Iterator<Item = &String> {
 /// Runs a query over a snapshot already picked (`pick`), from `offset`. Returns the result and every
 /// (object, version) it reported, for the connection's table of versions seen (api.md 4.2).
 pub fn run(snap: &dyn Snapshot, q: &Query, offset: usize) -> Result<(QueryResult, Vec<(ObjectId, Version)>), ApiError> {
+    let budget = Budget::default();
+    let (mut res, seen, is) = matching(snap, q, offset, &budget)?;
+    if let Some(r) = snap.reach() {
+        if let Some(frame) = q.frame.as_ref().filter(|f| !["parent", "world_origin"].contains(&f.0.as_str())) {
+            resolve_in(snap, frame, &budget);
+        }
+        res.not_here = budget.missed().iter().map(|m| not_here(r, m)).collect();
+        res.partial = partial(r, is);
+    }
+    Ok((res, seen))
+}
+
+type Matching = (QueryResult, Vec<(ObjectId, Version)>, Is);
+
+/// [`run`], with how what matches stands instead of the words for it.
+fn matching(snap: &dyn Snapshot, q: &Query, offset: usize, budget: &Budget) -> Result<Matching, ApiError> {
     let max = if q.summary { SUMMARY_LIMIT_MAX } else { LIMIT_MAX };
     let limit = q.limit.unwrap_or(if q.summary { SUMMARY_LIMIT_MAX } else { LIMIT_DEFAULT });
     if limit == 0 || limit > max {
         return Err(ApiError::arg("limit", format!("between 1 and {max}")));
     }
-    let budget = Budget::default();
-    let ids = match q.select.as_ref() {
-        None => roots(snap, q.include_disabled),
-        Some(s) => select_in(snap, s, q.include_disabled, &budget),
+    let (ids, is) = match q.select.as_ref() {
+        None => (roots(snap, q.include_disabled), if snap.reach().is_some() { Is::Elsewhere } else { Is::Here }),
+        Some(s) => select_told(snap, s, q.include_disabled, budget),
     };
     if budget.over() {
         return Err(ApiError::arg(
@@ -572,20 +667,25 @@ pub fn run(snap: &dyn Snapshot, q: &Query, offset: usize) -> Result<(QueryResult
                 more: None,
                 cut: None,
                 summary: None,
+                not_here: vec![],
+                partial: None,
             },
             vec![],
+            is,
         ));
     }
     if q.summary {
-        return Ok((summary(snap, q, &ids, offset, limit as usize), vec![]));
+        return Ok((summary(snap, q, &ids, offset, limit as usize), vec![], is));
     }
     let mut b = Builder {
         snap,
         proj: projection(q.fields.as_ref()),
+        cell: q.fields.iter().flatten().any(|f| f == CELL),
         frame: q.frame.clone().unwrap_or_else(|| ObjRef("parent".into())),
         disabled: q.include_disabled,
         inlined: 0,
         seen: vec![],
+        below: Is::Here,
     };
     // Up to `limit` objects, and no more than PAGE_BYTES of them: a page cut by size ends early with `cut` saying so.
     let mut objects = vec![];
@@ -627,8 +727,10 @@ pub fn run(snap: &dyn Snapshot, q: &Query, offset: usize) -> Result<(QueryResult
         more,
         cut,
         summary: None,
+        not_here: vec![],
+        partial: None,
     };
-    Ok((r, b.seen))
+    Ok((r, b.seen, is.max(b.below)))
 }
 
 /// A summary query's answer (api.md 5.2): every match's count, types and bounds, and a page of ids and names.
@@ -677,6 +779,8 @@ fn summary(snap: &dyn Snapshot, q: &Query, ids: &[ObjectId], offset: usize, limi
         more,
         cut,
         summary: Some(QuerySummary { count: ids.len() as u64, types, bounds, objects }),
+        not_here: vec![],
+        partial: None,
     }
 }
 
@@ -702,6 +806,65 @@ pub(crate) mod mem {
     pub struct Mem {
         pub frame: u64,
         pub objs: Vec<MemObj>,
+        /// What part of a world it is, if it is one.
+        pub part: Option<Part>,
+        pub cells: BTreeMap<ObjectId, &'static str>,
+        /// What each is linked to.
+        pub links: Vec<(ObjectId, crate::ports::Link)>,
+    }
+
+    /// The map of a machine that sees 64 m far, with what lies up to 90 m away on its way.
+    #[derive(Clone, Default)]
+    pub struct Part {
+        /// What isn't here, as far as this machine knows.
+        pub away: BTreeMap<ObjectId, Is>,
+        /// Things and their parts, each with all there is below it. Of every other object there may be more.
+        pub things: BTreeSet<ObjectId>,
+        /// What comes along with what it hangs on.
+        pub along: BTreeSet<ObjectId>,
+        /// What brings along all there is below it, wherever that is.
+        pub cars: BTreeSet<ObjectId>,
+        /// What is here only for something below it.
+        pub far: BTreeSet<ObjectId>,
+        pub seen: BTreeMap<ObjectId, (u64, f64)>,
+    }
+
+    impl crate::reach::Reach for Part {
+        fn object(&self, id: ObjectId) -> Is {
+            self.away.get(&id).copied().unwrap_or(Is::Elsewhere)
+        }
+        fn around(&self, _: ObjectId, within_m: f64) -> Is {
+            match within_m {
+                m if m <= 64.0 => Is::Here,
+                m if m <= 90.0 => Is::Arriving,
+                _ => Is::Elsewhere,
+            }
+        }
+        fn whole(&self, id: ObjectId) -> bool {
+            self.things.contains(&id)
+        }
+        fn by_itself(&self, id: ObjectId) -> bool {
+            !self.along.contains(&id)
+        }
+        fn lets_go(&self, id: ObjectId) -> bool {
+            !self.cars.contains(&id) && !self.things.contains(&id)
+        }
+        fn lies_in_range(&self, id: ObjectId) -> bool {
+            !self.far.contains(&id)
+        }
+        fn complete(&self) -> Vec<pe_seams::world_api::Within> {
+            let to = |things_of_m, complete_to_m| pe_seams::world_api::Within { things_of_m, complete_to_m };
+            vec![to(16.0, 90.0), to(1.0, 64.0)]
+        }
+        fn loading(&self) -> bool {
+            true
+        }
+        fn latest_missing(&self) -> bool {
+            false
+        }
+        fn last_seen(&self, id: ObjectId) -> Option<(u64, f64)> {
+            self.seen.get(&id).copied()
+        }
     }
 
     pub fn oid(n: u8) -> ObjectId {
@@ -731,7 +894,7 @@ pub(crate) mod mem {
         }
         /// The ball pit's shape: a table with two lamps, and balls at the root.
         pub fn pit(balls: u8) -> Mem {
-            let mut m = Mem { frame: 100, objs: vec![] };
+            let mut m = Mem { frame: 100, ..Mem::default() };
             m.add(1, "Table", None, &["Transform", "Shape"], [0.0, 0.0, 0.0]);
             m.add(2, "Lamp", Some(1), &["Transform", "Light"], [-0.5, 1.0, 0.0]);
             m.add(3, "Lamp", Some(1), &["Transform", "Light"], [0.5, 1.0, 0.0]);
@@ -739,6 +902,23 @@ pub(crate) mod mem {
             for i in 0..balls {
                 m.add(10 + i, &format!("Ball {i}"), None, &["Transform", "Ball"], [i as f64, 0.0, 3.0]);
             }
+            m
+        }
+        /// The pit as a machine has it that holds only a part of the world: the table is a thing with its lamps, `Town`
+        /// (7) groups things of which a lamp (8) is here and others may be elsewhere. 90 is far away and was here once,
+        /// 91 is on its way, 92 was deleted.
+        pub fn part_of_a_town() -> Mem {
+            let mut m = Mem::pit(2);
+            m.add(7, "Town", None, &["Transform"], [0.0, 0.0, 40.0]);
+            m.add(8, "Lamp", Some(7), &["Transform", "Light"], [0.0, 0.0, 41.0]);
+            m.part = Some(Part {
+                away: BTreeMap::from([(oid(90), Is::Elsewhere), (oid(91), Is::Arriving), (oid(92), Is::Gone)]),
+                things: [1, 2, 3, 4, 8, 10, 11].map(oid).into(),
+                along: [2, 3, 4].map(oid).into(),
+                cars: BTreeSet::new(),
+                far: BTreeSet::new(),
+                seen: BTreeMap::from([(oid(90), (60, 85.5))]),
+            });
             m
         }
         fn get(&self, id: ObjectId) -> Option<&MemObj> {
@@ -749,6 +929,15 @@ pub(crate) mod mem {
     impl Snapshot for Mem {
         fn frame(&self) -> u64 {
             self.frame
+        }
+        fn reach(&self) -> Option<&dyn crate::reach::Reach> {
+            self.part.as_ref().map(|p| p as &dyn crate::reach::Reach)
+        }
+        fn me(&self) -> Option<ObjectId> {
+            Some(oid(1))
+        }
+        fn cell(&self, id: ObjectId) -> Option<String> {
+            self.cells.get(&id).map(|c| c.to_string())
         }
         fn final_frame(&self) -> u64 {
             self.frame.saturating_sub(8)
@@ -764,6 +953,24 @@ pub(crate) mod mem {
         }
         fn children(&self, id: ObjectId) -> Vec<ObjectId> {
             self.objs.iter().filter(|o| o.0.parent == Some(id)).map(|o| o.0.id).collect()
+        }
+        fn copied_with(&self, id: ObjectId, most: usize) -> Vec<ObjectId> {
+            use crate::reach::Reach as _;
+            let along = self.part.as_ref().filter(|p| p.lets_go(id)).map(|p| &p.along);
+            let (mut out, mut stack) = (vec![], vec![id]);
+            while let Some(x) = stack.pop().filter(|_| out.len() < most) {
+                out.push(x);
+                stack.extend(self.children(x).into_iter().rev().filter(|c| along.is_none_or(|a| a.contains(c))));
+            }
+            out
+        }
+        fn links(&self, id: ObjectId) -> Vec<crate::ports::Link> {
+            use crate::reach::Reach as _;
+            let gone = |x: ObjectId| self.part.as_ref().is_some_and(|p| p.object(x) == crate::reach::Is::Gone);
+            self.links.iter().filter(|(x, l)| *x == id && !gone(l.to)).map(|(_, l)| *l).collect()
+        }
+        fn is_link(&self, field: &str) -> bool {
+            field.ends_with(".target")
         }
         fn fields(&self, id: ObjectId, c: &str, _frame: &ObjRef) -> Option<BTreeMap<String, Json>> {
             self.get(id)?.1.get(c).cloned()
@@ -1024,6 +1231,25 @@ mod tests {
         );
     }
 
+    /// An object's cell comes when it is asked for by name, and never with everything: no agent needs it.
+    #[test]
+    fn a_cell_is_told_only_where_it_is_named() {
+        let mut m = Mem::pit(0);
+        m.cells.insert(oid(1), "-5:0,0,0");
+        let told = |fields: Option<&[&str]>| {
+            let fields = fields.map(|f| f.iter().map(|x| x.to_string()).collect());
+            let q = Query { select: Some(Selector::Id(r("/Table"))), fields, ..Default::default() };
+            run(&m, &q, 0).unwrap().0.objects.remove(0)
+        };
+        let cell = Some("-5:0,0,0".to_string());
+        assert_eq!(told(Some(&["cell"])).cell, cell);
+        let with_all = told(Some(&["*", "cell"]));
+        assert_eq!((with_all.cell, with_all.components.len()), (cell, 2));
+        for without in [None, Some(&["*"][..]), Some(&["Shape.a"])] {
+            assert_eq!(told(without).cell, None, "{without:?}");
+        }
+    }
+
     #[test]
     fn default_projection_lists_types_and_children_inline() {
         let m = Mem::pit(0);
@@ -1089,6 +1315,99 @@ mod tests {
         let deep = Selector::All(vec![Selector::Under(ObjRef(bid(1_000).to_string())), Selector::Name("Ball".into())]);
         assert_eq!(select(&b, Some(&deep)).len(), 300_000 - 1_001);
         assert!(matches(&b, bid(299_999), &Selector::Under(ObjRef(bid(0).to_string()))));
+    }
+
+    /// (api.md 5.2, "A part of the world") What is asked for and isn't here is told, each with what this machine knows of
+    /// it. Red with the resolver's `None` left untold: the four are silently missing, as if they had never been.
+    #[test]
+    fn what_isnt_here_is_told_as_not_here() {
+        use pe_seams::world_api::Away;
+        let m = Mem::part_of_a_town();
+        let far = [oid(90), oid(91), oid(92), oid(99)].map(|o| r(&o.to_string()));
+        let asked = [&far[..], &[r("/Table"), r("/Town/Lamp"), r("/Port/Crane")]].concat();
+        let q = Query { select: Some(Selector::Ids([&asked[..], &far[..1]].concat())), ..Default::default() };
+        let (res, _) = run(&m, &q, 0).unwrap();
+        assert_eq!(res.objects.iter().map(|o| o.id).collect::<Vec<_>>(), [oid(1), oid(8)], "the rest comes as usual");
+        let told: Vec<_> = res.not_here.iter().map(|n| (n.id.0.as_str(), n.why)).collect();
+        let why = [Away::Elsewhere, Away::Arriving, Away::Gone, Away::Elsewhere];
+        let mut expected: Vec<_> = far.iter().map(|f| f.0.as_str()).zip(why).collect();
+        expected.push(("/Port/Crane", Away::Elsewhere));
+        assert_eq!(told, expected, "each once");
+        let seen: Vec<_> = res.not_here.iter().map(|n| n.last_seen.map(|s| (s.frame, s.away_m))).collect();
+        assert_eq!(seen, [Some((60, 85.5)), None, None, None, None]);
+        for n in &res.not_here {
+            let deleted = n.message.contains("deleted");
+            assert_eq!(deleted, n.why == Away::Gone, "{}", n.message);
+            assert!(n.why != Away::Elsewhere || n.message.contains("too far away from you"), "{}", n.message);
+        }
+        assert_eq!(res.partial, None, "all it asked for is accounted for");
+        // A place to look around, or a frame, that isn't here.
+        let near = Selector::Near(Near { of: far[0].clone(), within_m: 5.0 });
+        let q = Query { select: Some(near), frame: Some(far[1].clone()), ..Default::default() };
+        let (res, _) = run(&m, &q, 0).unwrap();
+        assert_eq!(res.not_here.iter().map(|n| &n.id).collect::<Vec<_>>(), [&far[0], &far[1]]);
+    }
+
+    /// An answer that something elsewhere could belong to says so, and no other does.
+    #[test]
+    fn an_answer_that_may_lack_something_says_so() {
+        use pe_seams::world_api::Away;
+        let m = Mem::part_of_a_town();
+        let ask = |select: Option<Selector>, children: u32| {
+            let every = [
+                Query { select: select.clone(), children, ..Default::default() },
+                Query { select: select.clone(), count_only: true, ..Default::default() },
+                Query { select, summary: true, ..Default::default() },
+            ];
+            let [objects, count, summary] = every.map(|q| run(&m, &q, 0).unwrap().0.partial);
+            assert_eq!(count, summary);
+            (objects.map(|p| p.why), count.map(|p| p.why))
+        };
+        let all = |v: &[Selector]| Selector::All(v.to_vec());
+        let near = |within_m| Selector::Near(Near { of: r("me"), within_m });
+        let (light, lamps) = (Selector::Has("Light".into()), Selector::NameLike("lamp".into()));
+        for (what, select, expected) in [
+            ("the roots", None, Some(Away::Elsewhere)),
+            ("a component", Some(light.clone()), Some(Away::Elsewhere)),
+            ("a name", Some(Selector::Name("Lamp".into())), Some(Away::Elsewhere)),
+            ("part of a name", Some(lamps.clone()), Some(Away::Elsewhere)),
+            ("a path", Some(Selector::Path("/Town/*".into())), Some(Away::Elsewhere)),
+            ("a group's members", Some(Selector::ChildOf(r("/Town"))), Some(Away::Elsewhere)),
+            ("all below a group", Some(Selector::Under(r("/Town"))), Some(Away::Elsewhere)),
+            ("things' and a group's", Some(Selector::ChildOf(r("/*"))), Some(Away::Elsewhere)),
+            ("an open path as an id", Some(Selector::Id(r("/Table/*"))), Some(Away::Elsewhere)),
+            ("a thing's parts", Some(Selector::ChildOf(r("/Table"))), None),
+            ("all below a thing", Some(Selector::Under(r("/Table"))), None),
+            ("a place that is here", Some(near(64.0)), None),
+            ("a place on its way", Some(near(70.0)), Some(Away::Arriving)),
+            ("a place too far", Some(near(200.0)), Some(Away::Elsewhere)),
+            ("lights in a place that is here", Some(all(&[light.clone(), near(5.0)])), None),
+            ("lights in one on its way", Some(all(&[light.clone(), near(70.0)])), Some(Away::Arriving)),
+            ("two that can be anywhere", Some(all(&[light, lamps])), Some(Away::Elsewhere)),
+            ("anything", Some(all(&[])), Some(Away::Elsewhere)),
+            ("one object", Some(Selector::Id(r("/Table"))), None),
+        ] {
+            assert_eq!(ask(select, 0), (expected, expected), "{what}");
+        }
+        // Children shown with their object: a group may have more than these, a thing doesn't.
+        assert_eq!(ask(Some(Selector::Id(r("/Town"))), 1), (Some(Away::Elsewhere), None));
+        assert_eq!(ask(Some(Selector::Id(r("/Table"))), 3), (None, None));
+        // How far the answer is complete: for the smallest things too.
+        let told = run(&m, &Query::default(), 0).unwrap().0.partial.unwrap();
+        assert_eq!(told.complete_to_m, Some(64.0));
+        assert_eq!(told.message, "Complete within 64 m. More may be farther away.");
+    }
+
+    /// With the whole world here nothing is said of it: not one field more than before.
+    #[test]
+    fn a_whole_world_answers_as_ever() {
+        let m = Mem { part: None, ..Mem::part_of_a_town() };
+        let ids = Selector::Ids(vec![r(&oid(90).to_string()), r("/Port/Crane"), r("/Table")]);
+        for select in [None, Some(ids), Some(Selector::Has("Light".into())), Some(Selector::ChildOf(r("/Town")))] {
+            let (res, _) = run(&m, &Query { select, children: 1, ..Default::default() }, 0).unwrap();
+            let said = serde_json::to_string(&res).unwrap();
+            assert!(!said.contains("not_here") && !said.contains("partial"), "{said}");
+        }
     }
 
     #[test]

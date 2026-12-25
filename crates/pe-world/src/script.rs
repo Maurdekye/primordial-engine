@@ -13,6 +13,7 @@ use pe_sim::{ComponentDesc, ComponentId, FieldDesc, RowVersion, SimStore};
 
 use crate::apply::Footprint;
 use crate::components::{Active, BlobRef, Light, RigidBody, SimSize, Sound, ids};
+use crate::guests::Place;
 use crate::world::{TOMBSTONE_SECONDS, World};
 
 pub use crate::source::{
@@ -1108,10 +1109,15 @@ impl World {
     /// domain brought stays, and so does a shader, which a material names only once it's there.
     pub(crate) fn drop_unused_idle(&mut self, a: &AssetId) {
         let Some(i) = self.idle_of(a) else { return };
+        // Of a part of a world nobody can say that nothing holds it.
+        if self.in_parts() {
+            return;
+        }
         if i.version == crate::world::GENESIS || i.ran.is_some() || i.kind == Kind::Shader {
             return;
         }
         let ours = i.components.clone();
+        // In a part: not asked, see above.
         let live = ours.iter().any(|&c| self.store.rows(c).next().is_some());
         let set = |k: crate::per_player::ModeKey| k.object.is_some() && ours.contains(&k.component);
         if live || self.tombstones.with(&ours).next().is_some() || self.per_player.modes.keys().any(set) {
@@ -1227,6 +1233,7 @@ impl World {
         };
         for &o in old {
             let Some(od) = reg.get(o) else { continue };
+            // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
             for (obj, row) in self.store.rows(o) {
                 let (to, lost) = map(od, row);
                 if !lost.is_empty() && !self.committer_may_edit(committer, obj) {
@@ -1240,6 +1247,7 @@ impl World {
         }
         // Tombstones hold rows too (@chunks-reviewer's code M1): left on the old ids, an `Undelete` would bring back
         // rows no system binds and no later commit re-keys. A loss there is judged by the protection the object had.
+        // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
         for (obj, stone) in self.tombstones.with(old) {
             for (c, row, _) in &stone.rows {
                 let Some(od) = old.contains(c).then(|| reg.get(*c)).flatten() else { continue };
@@ -1386,6 +1394,7 @@ impl World {
             drops.insert(PerPlayerDrop { component, field, object: Some(k.object), mode: false });
         }
         let mut stones = Vec::new();
+        // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
         for (obj, stone) in self.tombstones.with(old).filter(|(_, t)| !t.modes.is_empty()) {
             let mut modes: Vec<_> =
                 stone.modes.iter().filter_map(|(k, r)| object_key(k, &mut drops).map(|k| (k, *r))).collect();
@@ -1446,10 +1455,12 @@ impl World {
             let changes = a.listed().any(|c| next(c) != Some(c));
             changes.then(|| a.listing(a.listed().filter_map(next)).expect("no more than there were"))
         };
+        // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
         let live: Vec<_> = self.store.iter::<Active>().filter_map(|(o, a)| Some((o, relisted(a)?))).collect();
         for &(o, a) in &live {
             self.store.insert(o, a).expect("a row of its component");
         }
+        // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
         let gone: Vec<ObjectId> = self.tombstones.with(old).map(|t| t.0).collect();
         for o in gone {
             let had = self.tombstone(o).map(|t| t.active()).and_then(|a| relisted(&a));
@@ -1496,10 +1507,12 @@ impl World {
     /// and the row must be valid as an edit's would be. pe-replica passes the returned closure to the runner, which
     /// faults the call on an `Err`. The sets it needs are taken now, so it borrows nothing of the world.
     pub fn script_row_checker(&self) -> impl Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String> + use<> {
+        // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
         let held: BTreeSet<ObjectId> = self.claims.keys().copied().collect();
         // Hands and player bodies take no script's writes: only world logic and the mover place them (7.5, 8.2).
         let mut hands: BTreeSet<ObjectId> = self.store.rows(ids::HAND).map(|(id, _)| id).collect();
         if self.store.registry().get(ids::PLAYER).is_some() {
+            // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
             for (b, _) in self.store.rows(ids::PLAYER) {
                 hands.insert(b);
                 hands.extend(self.store.children(b));
@@ -1542,6 +1555,7 @@ impl World {
         f: impl FnOnce(&mut SimStore, &StageGuard, &BTreeSet<AssetId>, &StageCheck, &crate::acts::StageActs) -> R,
     ) -> R {
         self.stage_start = Some(self.store.clone());
+        // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
         let held: BTreeSet<ObjectId> = self.claims.keys().copied().collect();
         let acts = crate::acts::StageActs {
             held: held.clone(),
@@ -1549,6 +1563,15 @@ impl World {
             tombstones: Arc::clone(&self.tombstones),
             guests: Arc::clone(&self.guests),
             guest_limits: self.guest_limits(),
+            counts: self.in_parts().then(|| {
+                let counts = crate::guests::StageCounts {
+                    places: self.places(),
+                    counted: Arc::clone(&self.counted),
+                    made_in: Arc::default(),
+                };
+                self.stage_counts = Some(counts.clone());
+                counts
+            }),
             guest_scripts: self.modules.iter().filter(|(_, m)| m.by.guest).map(|(a, m)| (*a, m.by.key)).collect(),
             steps_before: self.steps_before,
         };
@@ -1577,13 +1600,22 @@ impl World {
                 stones.push((d, crate::apply::tombstone_of(&start, d, EntryRef(Hash::ZERO), frame, expires)));
             }
         }
+        if !stones.is_empty() {
+            // Where they lay as the stage started.
+            let now = std::mem::replace(&mut self.store, start.clone());
+            self.place_stones(&mut stones);
+            self.store = now;
+        }
         crate::per_player::bury(&mut self.per_player, &mut stones);
+        self.forget_happened(&report.removed);
+        self.forget_stops(&report.removed);
         if !stones.is_empty() {
             let t = Arc::make_mut(&mut self.tombstones);
             for (d, s) in stones {
                 t.insert(d, s);
             }
         }
+        // In a part: each row by itself, and those of what is here are.
         if self.claims.keys().any(|o| removed.contains(o)) {
             Arc::make_mut(&mut self.claims).retain(|o, _| !removed.contains(o));
         }
@@ -1629,7 +1661,15 @@ impl World {
             }
         }
         self.remark_made(&report.orphaned);
-        self.settle_guests(&start, report.removed.iter().chain(&report.orphaned).chain(&fp.created).copied());
+        let ids = report.removed.iter().chain(&report.orphaned).chain(&fp.created).copied();
+        match self.stage_counts.take() {
+            Some(c) => {
+                let at = |x| c.places.cell(x).map_or(Place::Nowhere, Place::In);
+                let made_in = std::mem::take(&mut *c.made_in.lock().expect("the stage is over"));
+                self.settle_guests_at(&start, at, &made_in, ids);
+            }
+            None => self.settle_guests_at(&start, |_| Place::Nowhere, &BTreeMap::new(), ids),
+        }
         fp.removed.extend(report.removed.iter().filter(|o| start.has::<RigidBody>(**o)).copied());
         for &o in &report.orphaned {
             fp.reparented.push((o, true));
@@ -1645,6 +1685,9 @@ impl World {
                 fp.rows.push((o, c));
             }
         }
+        fp.touched = self.settle_apart(&start);
+        let wrote = report.written.iter().map(|r| r.1).chain(report.orphaned.iter().copied());
+        self.guess_what_scripts_did(&start, wrote.collect(), frame);
         fp
     }
 }

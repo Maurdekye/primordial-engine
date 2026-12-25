@@ -112,6 +112,8 @@ pub struct PeWorld {
     cut_leaves: Option<Arc<CutLeaves>>,
     /// [`WorldModel::report_touches`]. Not state.
     touches: bool,
+    /// [`WorldModel::physics_said`], for the next entry. Not state.
+    said: Option<Option<usize>>,
     /// Where [`WorldModel::check_kept`] is. Not state.
     kept: pe_world::KeptRound,
 }
@@ -300,6 +302,7 @@ impl PeWorld {
             read_all: false,
             cut_leaves: None,
             touches: false,
+            said: None,
             kept: pe_world::KeptRound::default(),
         }
     }
@@ -377,6 +380,8 @@ impl PeWorld {
                 let before = self.world.clone();
                 let (outcome, footprint) = if class == Class::Edit {
                     self.world.apply_edit(frame, entry)
+                } else if let Some(found) = self.said.take() {
+                    self.world.apply_arrival(frame, entry, found)
                 } else {
                     self.world.apply_input(frame, entry)
                 };
@@ -494,14 +499,9 @@ impl PeWorld {
     ) -> (Outcome, Effects) {
         // Where it stands: the lowest slot of the genesis row no hand takes, read from the world as it stands when this
         // `Admit` applies (pe-world's `World::join_spawn`, world-model.md 2.4). From the agreed log, the member is
-        // recorded whatever its spawn does (`World::admission`, M2 F4b), as pe-seams' membership fold counts it.
-        let spawn = self.world.join_spawn();
-        let line = entry.entry.line;
-        let admitted = match gov {
-            Some(gov) => self.world.admission_by(gov, line, key, frame, spawn),
-            None => self.world.admission(line, key, 0, frame, spawn),
-        };
-        match admitted {
+        // recorded whatever its spawn does (`World::admission`, M2 F4b), as pe-seams' membership fold counts it. A machine
+        // without that place records it too, and its body comes with the place (`World::arrive`).
+        match self.world.arrive(entry.entry.line, key, gov, frame) {
             Ok(a) if a.spawn_failed.is_some() => (
                 Outcome::Applied {
                     created: Vec::new(),
@@ -689,6 +689,14 @@ impl WorldModel for PeWorld {
         done
     }
 
+    fn asks_physics(&self, frame: Frame, entry: &SignedEntry) -> Option<pe_world::arrive::ArrivalAsk> {
+        self.world.arrival_asks(frame, entry)
+    }
+
+    fn physics_said(&mut self, found: Option<usize>) {
+        self.said = Some(found);
+    }
+
     fn reports_writes(&self) -> bool {
         true
     }
@@ -713,14 +721,14 @@ impl WorldModel for PeWorld {
     fn end_reads(&mut self) -> Option<crate::world::EntryReads> {
         use pe_world::Read;
         use pe_world::components::ids;
-        // Records only entries write (@world-model's review of L4 (b)): Body, Collider, Name, Folder, Active and Protection
-        // (entry ops only; scripts may not write them), Node (entry ops through `touch` and the script re-key), Renderer,
+        // Records only entries write (@world-model's review of L4 (b)): Body, Collider, Name, Folder, OneThing, Active and
+        // Protection (entry ops only; scripts may not write them), Node (entry ops through `touch` and the script re-key), Renderer,
         // Material, Standard and Light (script-writable, a Renderer's `active` alone: on this list only because a scripted
         // copy goes whole, so they leave it with any change that lets one run masked). Not Hand: its grip and engaged are rewritten at every frame's
         // end from its pack, and a pack is dropped when its pose can't be placed against the (possibly stale) parent.
         // Packs: a hand's (0), a body hand's (1) and a move (2); not a ground (3, `write_grounds`). Everything else,
         // `Transform`, `BodyState`, `Player` and any component added later, is stale-capable (fail-closed).
-        const ENTRY_ONLY: [pe_sim::ComponentId; 11] = [
+        const ENTRY_ONLY: [pe_sim::ComponentId; 12] = [
             pe_sim::ComponentId::NODE,
             ids::NAME,
             ids::COLLIDER,
@@ -731,6 +739,7 @@ impl WorldModel for PeWorld {
             ids::LIGHT,
             ids::PROTECTION,
             ids::FOLDER,
+            ids::ONE_THING,
             ids::ACTIVE,
         ];
         self.recorded.as_ref()?;
@@ -749,7 +758,8 @@ impl WorldModel for PeWorld {
             match (r, r.object()) {
                 (_, Some(o)) => out.keyed.push(o),
                 (Read::Member(m), None) => out.tables.push(crate::world::TableRead::Member(*m)),
-                (Read::Push(m), None) => out.tables.push(crate::world::TableRead::Push(*m)),
+                // Only their own inputs change either: one that comes out differently makes both stale.
+                (Read::Push(m) | Read::Presence(m), None) => out.tables.push(crate::world::TableRead::Push(*m)),
                 (Read::Roles, None) => out.tables.push(crate::world::TableRead::Other),
                 (_, None) => out.tables.push(crate::world::TableRead::Other),
             }
@@ -1033,9 +1043,10 @@ impl WorldModel for PeWorld {
         hands
     }
 
-    /// The lowest free spawn slot, where a member admitted now would stand (pe-world's `World::join_spawn`).
+    /// The lowest free spawn slot, where a member admitted now would stand (pe-world's `World::join_spawn`), if that place is
+    /// here.
     fn respawn_point(&self) -> Option<Pos> {
-        Some(self.world.join_spawn())
+        self.world.arrival_spot()
     }
 
     fn players(&self) -> Vec<PlayerRow> {
@@ -1144,7 +1155,7 @@ impl WorldModel for PeWorld {
             .changed_rows(&mark.rows, Node::ID)
             .into_iter()
             .partition(|id| under(mark.rows.get(*id)) == under(s.get(*id)));
-        let mut moved = with_below(s.changed_since(&mark.rows, &skip));
+        let mut moved = with_below(s.changed_rows(&mark.rows, Transform::ID));
         skip.push(Transform::ID);
         let mut out = with_below([s.changed_since(&mark.rows, &skip), relinked].concat());
         // The materials that name a shader which came, went or has another version. That goes over all materials, but only
@@ -1446,6 +1457,54 @@ impl WorldModel for PeWorld {
         self.world.root_hash_anew(self.domain)
     }
 
+    fn pe_world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+
+    fn pe_world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.world)
+    }
+
+    fn saved_world(saved: &World) -> Option<&World> {
+        Some(saved)
+    }
+
+    fn saved_world_mut(saved: &mut World) -> Option<&mut World> {
+        Some(saved)
+    }
+
+    fn set_here(&mut self, here: pe_world::here::Here) {
+        self.world.set_here(here);
+    }
+
+    fn part_world(&self) -> Option<&World> {
+        (!self.world.here().is_all()).then_some(&self.world)
+    }
+
+    fn part_world_mut(&mut self) -> Option<&mut World> {
+        (!self.world.here().is_all()).then_some(&mut self.world)
+    }
+
+    fn in_parts(&self) -> bool {
+        self.world.in_parts()
+    }
+
+    fn end_presence(&mut self, who: MemberKey) {
+        self.world.end_presence(who);
+    }
+
+    fn count_in(&mut self, all: &[pe_world::guests::Change]) {
+        self.world.count_in(all);
+    }
+
+    fn ends(&self) -> pe_seams::statement::Ends {
+        self.world.ends()
+    }
+
+    fn part(&self) -> Option<Arc<dyn pe_seams::Part>> {
+        Some(Arc::new(self.world.parts()?))
+    }
+
     fn save(&self) -> World {
         self.world.clone()
     }
@@ -1475,6 +1534,22 @@ impl WorldModel for PeWorld {
 
     fn import(&self, saved: &World, import: &pe_seams::CutImport) -> Result<World, ImportError> {
         saved.import(self.domain, import)
+    }
+
+    fn import_part(&self, import: &pe_seams::CutImport) -> Result<Result<World, Vec<ObjectId>>, ImportError> {
+        self.empty().import_part(self.domain, import)
+    }
+
+    fn start(&self, common: &[u8]) -> Result<World, ImportError> {
+        self.empty().from_common(common)
+    }
+
+    fn bodies_to_come(&self, physics: &PhysicsPart) -> Result<Vec<ObjectId>, ImportError> {
+        self.world.bodies_to_come(physics.statics.as_ref(), physics.groups.as_ref())
+    }
+
+    fn exists(&self, id: ObjectId) -> bool {
+        self.world.store().exists(id)
     }
 }
 

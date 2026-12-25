@@ -29,6 +29,7 @@ use pe_world::WorldSnapshot;
 use pe_world::edit::Transaction;
 
 use crate::children::Marks;
+use crate::left::End;
 use crate::queue::Submission;
 use crate::resend::{self, BOUND, Carrier, Later, Map, Slots, backoff};
 use crate::stream::{Retention, Stream};
@@ -222,6 +223,11 @@ pub enum FeedItem {
     /// Session news: from pe-app, membership taking effect, catching up and caught up; from the view, its health
     /// changing (api.md 5.4 `session`).
     Session(pe_seams::world_api::SessionEvent),
+    /// Objects that came into the player's range and that left it (api.md 5.4): not changes, and nobody's.
+    Range { came: Arc<[ObjectId]>, went: Arc<[ObjectId]> },
+    /// The place a change was made in was left before it settled there, or whoever is there has told how it ended
+    /// ([`crate::left`]; `told` says which, [`ChangeLog::left`] what).
+    Left { change: TxId, owner: Option<Owner>, told: bool },
     /// The size limit let a held batch go: to each principal with changes in it, its `held_discarded` with
     /// `count` being theirs (api.md 9.4).
     HeldDiscarded { handle: String, counts: Vec<(Arc<str>, u32)> },
@@ -295,6 +301,15 @@ struct Inner {
     /// Those told, by the commit's entry, for `history` and `get`; bounded like the fates.
     told: HashMap<TxId, Activation>,
     told_order: VecDeque<TxId>,
+    /// This machine's changes whose place it left before they settled there: how each ended and by whose word, once told.
+    left: HashMap<TxId, Option<(End, Option<MemberKey>)>>,
+    /// The world is one of cells ([`ChangeLog::in_cells`]): what settles there [`ChangeLog::settled_in_cells`] says, and the
+    /// final frame doesn't.
+    in_cells: bool,
+    /// This machine's changes that may still settle there. Stale ones are dropped when it is read.
+    waiting: BTreeSet<TxId>,
+    /// Up to which frame its cells were settled when each was told as settled there.
+    told_settled: HashMap<TxId, Frame>,
     /// This machine's own changes that applied and whose marks aren't worked out yet ([`ChangeLog::place`]), and the marks of
     /// the others, each with the frame it was stepped at.
     unplaced: BTreeSet<TxId>,
@@ -311,6 +326,9 @@ pub struct ChangeLog {
     /// The change stream behind `watch`, appended under the log's lock, so its order is the log's (the push is an
     /// append and a notify; nothing takes the log's lock while holding the stream's).
     feed: Stream<Arc<FeedItem>>,
+    pub(crate) followed: crate::follow::Followed,
+    /// When the objects that callers read or follow were last here.
+    pub(crate) seen: Arc<crate::seen::Seen>,
 }
 
 /// A stream epoch unlikely to repeat across runs, so an old cursor is refused, never misread.
@@ -327,6 +345,7 @@ fn status(outcome: Option<&WorldOutcome>, settled: Option<bool>, passed: bool) -
     match (outcome, settled) {
         (_, Some(false)) | (Some(WorldOutcome::Dropped { .. }), _) => (Status::Dropped, true),
         (Some(WorldOutcome::Unknown { .. }), _) => (Status::Unknown, true),
+        (Some(WorldOutcome::NotHere { .. }), _) => (Status::Unknown, false),
         (Some(WorldOutcome::Refused { .. }), s) => (Status::Refused, s == Some(true) && passed),
         (Some(WorldOutcome::Applied { .. }), Some(true)) if passed => (Status::Settled, false),
         (Some(WorldOutcome::Applied { .. }), _) => (Status::Accepted, false),
@@ -363,6 +382,8 @@ impl ChangeLog {
     pub fn with_retention(r: Retention) -> Self {
         ChangeLog {
             feed: Stream::new(epoch(), r),
+            followed: Default::default(),
+            seen: Default::default(),
             inner: Mutex::new(Inner {
                 fates: HashMap::new(),
                 pool: HashMap::new(),
@@ -386,6 +407,10 @@ impl ChangeLog {
                 activations: BTreeMap::new(),
                 told: HashMap::new(),
                 told_order: VecDeque::new(),
+                left: HashMap::new(),
+                in_cells: false,
+                waiting: BTreeSet::new(),
+                told_settled: HashMap::new(),
                 unplaced: BTreeSet::new(),
                 marks: HashMap::new(),
                 closed: false,
@@ -404,6 +429,9 @@ impl ChangeLog {
         let mut g = self.lock();
         g.remember(change, Pool::Own);
         g.coords.insert(change, Coords { chain, seq, stamp, owner: owner.clone() });
+        if g.in_cells {
+            g.waiting.insert(change);
+        }
         g.evict();
         self.feed.push(Arc::new(FeedItem::Submitted { change, frame: stamp, owner }), Instant::now());
         drop(g);
@@ -416,6 +444,76 @@ impl ChangeLog {
         let g = self.lock();
         self.feed.push(Arc::new(FeedItem::Session(e)), Instant::now());
         drop(g);
+    }
+
+    /// pe-app, on the simulation thread: what came into the player's range and what left it. In a world that is whole
+    /// nothing ever does.
+    pub fn range(&self, came: Vec<ObjectId>, went: Vec<ObjectId>) {
+        let g = self.lock();
+        self.feed.push(Arc::new(FeedItem::Range { came: came.into(), went: went.into() }), Instant::now());
+        drop(g);
+    }
+
+    /// This machine's own changes that haven't settled, by their entries as they are now: pe-app looks which of them lie in
+    /// a place it drops.
+    pub fn unsettled(&self) -> Vec<EntryRef> {
+        let g = self.lock();
+        let open =
+            |f: &&Fate| f.owner.is_some() && !f.is_final && matches!(f.status, Status::Accepted | Status::Refused);
+        let mut open: Vec<_> = (g.fates.values().filter(open)).filter_map(|f| f.step.as_ref()).collect();
+        open.sort_by_key(|s| (s.frame, s.entry));
+        open.into_iter().map(|s| s.entry).collect()
+    }
+
+    /// pe-app, when it drops a place: these changes of [`ChangeLog::unsettled`] lie in it. Each keeps its status, and nothing
+    /// that settles here settles them any more.
+    pub fn leave(&self, entries: &[EntryRef]) {
+        self.mark_left(entries.iter().map(|e| (*e, None)));
+    }
+
+    /// How a change left behind ended, by the word of `by`; [`End::Unknown`] from nobody if nobody can say.
+    pub fn told_of_left(&self, entry: EntryRef, end: End, by: Option<MemberKey>) {
+        self.mark_left([(entry, Some((end, by)))].into_iter());
+    }
+
+    /// The place is here again: this machine sees for itself how the change ends, as if it had never left. What it was told
+    /// before stays until its own step says something else.
+    pub fn back(&self, entry: EntryRef) {
+        self.lock().left.remove(&TxId::from(entry));
+    }
+
+    fn mark_left(&self, entries: impl Iterator<Item = (EntryRef, Option<(End, Option<MemberKey>)>)>) {
+        let mut g = self.lock();
+        let mut items = Vec::new();
+        for (e, told) in entries {
+            let t = TxId::from(e);
+            // Told only of what was left, and once.
+            if told.is_some() && g.left.get(&t) != Some(&None) || told.is_none() && g.left.contains_key(&t) {
+                continue;
+            }
+            let Some(f) = g.fates.get_mut(&t) else { continue };
+            match told {
+                None => {}
+                Some((End::Counted { .. }, _)) => (f.status, f.is_final) = (Status::Settled, false),
+                Some((End::Refused { .. }, _)) => (f.status, f.is_final) = (Status::Refused, true),
+                Some((End::Unknown, _)) => (f.status, f.is_final) = (Status::Unknown, true),
+            }
+            let owner = f.owner.clone();
+            let is_told = told.is_some();
+            g.left.insert(t, told);
+            // Under the id its author knows, if it was re-sent since.
+            items.push(FeedItem::Left { change: g.origin(t).unwrap_or(t), owner, told: is_told });
+        }
+        self.push_all(items);
+        drop(g);
+        self.changed.notify_all();
+    }
+
+    /// Whether the place of `change` was left before it settled there, and what has been told since.
+    pub fn left(&self, change: TxId) -> Option<Option<(End, Option<MemberKey>)>> {
+        let g = self.lock();
+        let now = g.own.get(&change).map_or(change, Own::last);
+        g.left.get(&now).or_else(|| g.left.get(&change)).copied()
     }
 
     /// Ends every wait on this log now and from now on (the session ended, app.md 4.1): a change's fate wait gives
@@ -508,6 +606,98 @@ impl ChangeLog {
         self.record_inner(steps, final_frame, None);
     }
 
+    /// pe-app, before each [`ChangeLog::publish`]: whether the world is one of cells, of which everybody has a part.
+    pub fn in_cells(&self, on: bool) {
+        let mut g = self.lock();
+        if g.in_cells == on {
+            return;
+        }
+        g.in_cells = on;
+        g.waiting = if on { g.fates.keys().copied().collect() } else { BTreeSet::new() };
+        // What waits for the final frame, which in a world of cells nothing does.
+        let settled = |t: &TxId| g.settled.get(t) == Some(&true);
+        let open = |(t, f): (&TxId, &Fate)| (!f.is_final && settled(t)).then_some(()).and(f.frame).map(|at| (at, *t));
+        g.awaiting = if on { BTreeSet::new() } else { g.fates.iter().filter_map(open).collect() };
+    }
+
+    /// This machine's changes that wait for their cells to settle, each by its newest step; none in a world everybody has whole.
+    pub fn waiting(&self) -> Vec<StepRecord> {
+        let mut g = self.lock();
+        let g = &mut *g;
+        let steps = |t: &TxId| {
+            let f = g.fates.get(t).filter(|_| !g.left.contains_key(t) && !g.told_settled.contains_key(t))?;
+            let ours = f.owner.is_some() || g.carrier_of.contains_key(t);
+            let open = !f.is_final && matches!(f.status, Status::Accepted | Status::Refused);
+            f.step.clone().filter(|_| ours && open)
+        };
+        let steps: Vec<StepRecord> = g.waiting.iter().filter_map(steps).collect();
+        if steps.len() < g.waiting.len() {
+            g.waiting = steps.iter().map(|s| TxId::from(s.entry)).collect();
+        }
+        steps
+    }
+
+    /// The newest step of each of `entries` that this machine has stepped, whoever made them: for those who ask how they ended.
+    pub fn steps_of<'a>(&self, entries: impl IntoIterator<Item = &'a EntryRef>) -> Vec<StepRecord> {
+        let g = self.lock();
+        entries.into_iter().filter_map(|e| g.fates.get(&TxId::from(*e))?.step.clone()).collect()
+    }
+
+    /// The step of `entry` and up to where it was settled, if this machine has its end as final: for those who ask about one
+    /// whose frame isn't kept here any more.
+    pub fn ended(&self, entry: &EntryRef) -> Option<(StepRecord, Frame)> {
+        let g = self.lock();
+        let t = TxId::from(*entry);
+        let f = g.fates.get(&t).filter(|f| f.is_final && !g.left.contains_key(&t))?;
+        let step = f.step.clone()?;
+        let to = g.told_settled.get(&t).copied().or(g.final_frame).unwrap_or(step.frame.0);
+        Some((step, to))
+    }
+
+    /// pe-app: every cell of these changes of [`ChangeLog::waiting`] is settled past it, up to the frame named. From here on
+    /// another verdict on one of them is a correction, whatever the final frame is: somebody who was away came back.
+    pub fn settled_in_cells(&self, settled: &[(EntryRef, Frame)]) {
+        let mut g = self.lock();
+        let mut items = Vec::new();
+        for (e, to) in settled {
+            let t = TxId::from(*e);
+            let owner = g.fates.get(&t).and_then(|f| f.owner.clone());
+            let owner = g.loud(t, owner);
+            if g.left.contains_key(&t) || g.told_settled.contains_key(&t) {
+                continue;
+            }
+            let Some(f) = g.fates.get_mut(&t) else { continue };
+            let (s, fin) = status(f.outcome.as_ref(), Some(true), true);
+            if (s, fin) == (f.status, f.is_final) {
+                continue;
+            }
+            (f.status, f.is_final) = (s, fin);
+            let step = f.step.clone();
+            g.told_settled.insert(t, *to);
+            g.waiting.remove(&t);
+            items.push(FeedItem::Settled {
+                change: t,
+                status: s,
+                is_final: fin,
+                step,
+                owner,
+                resent_as: None,
+                note: None,
+            });
+        }
+        g.sweep(Instant::now(), &mut items);
+        self.push_all(items);
+        drop(g);
+        self.changed.notify_all();
+    }
+
+    /// Up to which frame the cells of `change` were settled when it was told as settled there.
+    pub fn settled_to(&self, change: TxId) -> Option<Frame> {
+        let g = self.lock();
+        let now = g.own.get(&change).map_or(change, Own::last);
+        g.told_settled.get(&now).copied()
+    }
+
     /// pe-app, after each publication's snapshot is kept: notes what this machine's own changes in it have put under which objects
     /// and taken out ([`crate::children`]). `edit` gives a change's transaction. One whose transaction isn't there yet, or whose
     /// step `snap` doesn't have, waits for the next call.
@@ -590,9 +780,23 @@ impl ChangeLog {
         for s in steps {
             let change = TxId::from(s.entry);
             let settled = g.settled.get(&change).copied();
-            let (status, is_final) = status(Some(&s.outcome), settled, passed(ff, Some(s.frame.0)));
-            if settled == Some(true) && !passed(ff, Some(s.frame.0)) {
+            // Told as settled in its cells, a change never waits again.
+            let told = g.told_settled.contains_key(&change);
+            // Its place has gone since: what was told of it stands.
+            if told && matches!(s.outcome, WorldOutcome::NotHere { .. }) {
+                continue;
+            }
+            let mut step = s.clone();
+            step.corrected |= told;
+            let passes = if g.in_cells || told { told } else { passed(ff, Some(s.frame.0)) };
+            let settled = settled.or(told.then_some(true));
+            let (status, is_final) = status(Some(&s.outcome), settled, passes);
+            let (status, is_final) = g.unless_left(&change, (status, is_final));
+            if settled == Some(true) && !passes && !g.in_cells {
                 g.awaiting.insert((s.frame.0, change));
+            }
+            if g.in_cells && !told && (g.coords.contains_key(&change) || g.carrier_of.contains_key(&change)) {
+                g.waiting.insert(change);
             }
             let prev = g.fates.get(&change);
             let before = prev.and_then(|f| f.step.as_ref());
@@ -623,7 +827,7 @@ impl ChangeLog {
                 status,
                 is_final,
                 outcome: Some(s.outcome.clone()),
-                step: Some(s.clone()),
+                step: Some(step.clone()),
                 owner: owner.clone(),
                 resent_as: None,
                 note: None,
@@ -643,7 +847,7 @@ impl ChangeLog {
             }
             if !same {
                 let owner = g.loud(change, owner);
-                items.push(FeedItem::Stepped { step: s.clone(), undid, status, is_final, owner });
+                items.push(FeedItem::Stepped { step, undid, status, is_final, owner });
             }
         }
         if let Some(h @ Health::Agreed) = health_news {
@@ -653,13 +857,15 @@ impl ChangeLog {
             g.final_frame = ff;
             // The included entries whose step the final frame now passes are final.
             while let Some(&(frame, t)) = g.awaiting.first() {
-                if !passed(ff, Some(frame)) {
+                if g.in_cells || !passed(ff, Some(frame)) {
                     break;
                 }
                 g.awaiting.pop_first();
                 let settled = g.settled.get(&t).copied();
+                let left = g.left.contains_key(&t);
                 if let Some(f) = g.fates.get_mut(&t)
                     && f.frame == Some(frame)
+                    && !left
                 {
                     let (s, fin) = status(f.outcome.as_ref(), settled, true);
                     if (s, fin) != (f.status, f.is_final) {
@@ -703,10 +909,15 @@ impl ChangeLog {
         let quiet = g.quiet(t);
         let tracked = g.coords.get(&t).and_then(|c| c.owner.clone()).filter(|_| !quiet);
         let ff = g.final_frame;
+        if g.left.contains_key(&t) {
+            return None;
+        }
+        let (in_cells, told) = (g.in_cells, g.told_settled.contains_key(&t));
+        let passes = |frame| if in_cells || told { told } else { passed(ff, frame) };
         match g.fates.get_mut(&t) {
             Some(f) => {
-                let (s, fin) = status(f.outcome.as_ref(), Some(included), passed(ff, f.frame));
-                let wait_at = f.frame.filter(|_| included && !passed(ff, f.frame));
+                let (s, fin) = status(f.outcome.as_ref(), Some(included), passes(f.frame));
+                let wait_at = f.frame.filter(|_| included && !passes(f.frame));
                 let item = ((s, fin) != (f.status, f.is_final)).then(|| {
                     f.status = s;
                     f.is_final = fin;
@@ -721,7 +932,7 @@ impl ChangeLog {
                         note: None,
                     }
                 });
-                if let Some(frame) = wait_at {
+                if let Some(frame) = wait_at.filter(|_| !g.in_cells) {
                     g.awaiting.insert((frame, t));
                 }
                 item
@@ -887,6 +1098,16 @@ impl ChangeLog {
 // ---- the re-send backstop (api.md 9.4) ------------------------------------------------------------------------------
 
 impl Inner {
+    /// An entry's verdict from what is stepped here, but for one whose place was left: that one settles by what is told.
+    fn unless_left(&self, t: &TxId, here: (Status, bool)) -> (Status, bool) {
+        match (self.left.get(t), here) {
+            (None, _) => here,
+            (Some(Some(_)), _) => self.fates.get(t).map_or(here, |f| (f.status, f.is_final)),
+            (Some(None), (Status::Settled, _)) => (Status::Accepted, false),
+            (Some(None), (s, _)) => (s, false),
+        }
+    }
+
     /// Puts entry `t` in pool `p`, out of the one it was in.
     fn remember(&mut self, t: TxId, p: Pool) {
         let was = self.pool.insert(t, p);
@@ -937,6 +1158,9 @@ impl Inner {
                 self.marks.remove(&t);
                 self.settled.remove(&t);
                 self.coords.remove(&t);
+                self.left.remove(&t);
+                self.waiting.remove(&t);
+                self.told_settled.remove(&t);
             }
             let (pool, m) = (&self.pool, &mut self.members[p as usize]);
             if m.order.len() > 2 * CAPACITY {
@@ -1475,7 +1699,7 @@ impl ChangeLog {
     pub fn track_own(&self, change: TxId, chain: ChainId, seq: u64, stamp: Frame, owner: Owner, kept: Kept) {
         {
             let mut g = self.lock();
-            let bytes = resend::bytes(&kept.tx);
+            let bytes = resend::bytes(&kept.tx) + kept.slots.bytes();
             let n = g.next_n;
             g.next_n += 1;
             g.own.insert(
@@ -1613,6 +1837,7 @@ impl ChangeLog {
 mod tests {
     use super::*;
     use pe_core::{Hash, LineId, MemberKey};
+    use pe_seams::world_api::Cursor;
     use pe_seams::{ChainHead, CutRef, Reason};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1743,6 +1968,63 @@ mod tests {
 
     // A cut's inclusion is final only once the view's final frame passes the step: before that, this machine's
     // verdict may be one stepped on a diverged state (S5 v1.5; coordinator).
+    /// In a world of cells a change settles when its cells have, though a silent player holds the final frame up; and the final
+    /// frame alone settles nothing there. Somebody comes back and it turns out otherwise: that is told once, as a correction,
+    /// also below no final frame, and it never waits again. Red with the final frame deciding, and without the memory of what
+    /// was told.
+    #[test]
+    fn in_a_world_of_cells_a_change_settles_with_its_cells() {
+        let log = ChangeLog::new();
+        log.in_cells(true);
+        log.track(tx(1), CHAIN, 1, 10, Some(owner()));
+        log.track(tx(2), CHAIN, 2, 10, Some(owner()));
+        log.track(tx(3), CHAIN, 3, 10, None);
+        let waits = |log: &ChangeLog| log.waiting().iter().map(|s| TxId::from(s.entry)).collect::<Vec<_>>();
+        assert!(waits(&log).is_empty(), "not stepped yet");
+        log.record(&[step(1, 10, true), step(2, 10, false), step(3, 10, true)], Some(5));
+        assert_eq!(waits(&log), [tx(1), tx(2)]);
+        // Everybody's actions are here, and nobody has compared what came of them.
+        log.record(&[], Some(20));
+        log.confirm_cut(&cut(20, Some(2)), &[]);
+        assert_eq!((st(&log, 1), st(&log, 2)), ((Status::Accepted, false), (Status::Refused, false)));
+
+        let said = |log: &ChangeLog, c: &Cursor| {
+            let say = |i: &Arc<FeedItem>| match i.as_ref() {
+                FeedItem::Settled { change, status, .. } => Some((*change, *status, false)),
+                FeedItem::Stepped { step, status, .. } => Some((TxId::from(step.entry), *status, step.corrected)),
+                _ => None,
+            };
+            log.feed().read(Some(c), say, usize::MAX, std::time::Duration::ZERO).unwrap().items
+        };
+        let from = log.feed().now_cursor();
+        log.settled_in_cells(&[(entry(1), 30), (entry(2), 32)]);
+        log.settled_in_cells(&[(entry(1), 40)]);
+        assert_eq!((st(&log, 1), st(&log, 2)), ((Status::Settled, false), (Status::Refused, true)));
+        assert_eq!(said(&log, &from), [(tx(1), Status::Settled, false), (tx(2), Status::Refused, false)]);
+        assert_eq!((log.settled_to(tx(1)), log.settled_to(tx(3))), (Some(30), None));
+        assert!(waits(&log).is_empty());
+
+        // The same again is no news, nor that its place has gone. Another verdict is, once.
+        let from = log.feed().now_cursor();
+        let gone = StepRecord { outcome: WorldOutcome::NotHere { needs: vec![] }, ..step(1, 10, true) };
+        log.record(&[step(1, 10, true), gone, step(1, 10, false), step(1, 10, false), step(2, 10, true)], None);
+        assert_eq!(said(&log, &from), [(tx(1), Status::Refused, true), (tx(2), Status::Settled, true)]);
+        assert_eq!((st(&log, 1), st(&log, 2)), ((Status::Refused, true), (Status::Settled, false)));
+        log.confirm_cut(&cut(21, Some(2)), &[]);
+        assert_eq!(st(&log, 2), (Status::Settled, false));
+        assert!(waits(&log).is_empty());
+
+        // In a world everybody has whole nothing waits here, and the final frame decides as ever.
+        log.track(tx(4), CHAIN, 4, 20, Some(owner()));
+        log.record(&[step(4, 20, true)], None);
+        assert_eq!(waits(&log), [tx(4)]);
+        log.in_cells(false);
+        assert!(waits(&log).is_empty());
+        log.confirm_cut(&cut(22, Some(4)), &[]);
+        log.record(&[], Some(22));
+        assert_eq!(st(&log, 4), (Status::Settled, false));
+    }
+
     #[test]
     fn final_waits_for_the_final_frame_to_pass_the_step() {
         let log = ChangeLog::new();
@@ -2353,6 +2635,7 @@ mod tests {
         let slots = Slots {
             refs: vec![RefSlot { op: 0, row: VALUE, at: 0, field: 3, element: 0 }],
             field_at: vec![Some((32, 16))],
+            ..Default::default()
         };
         own(&log, 2, 2, kept_at(txn(vec![r], vec![]), slots, now), ok(vec![]));
         log.confirm_cut(&cut(5, Some(0)), &[(entry(1), VoidReason::Late)]);

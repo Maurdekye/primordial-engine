@@ -120,6 +120,11 @@ fn the_codec_is_strict_and_round_trips() {
         Input::HandMode { hand: oid(HAND_A), mode: hand_mode::WITHIN_REACH },
         Input::HandMode { hand: oid(HAND_A), mode: hand_mode::CLOSED_HAND },
         Input::Clear { maker: pe_core::MemberKey([7; 32]) },
+        Input::Calls(pe_world::called::Calls {
+            by: pe_core::EntryRef(pe_core::Hash([3; 32])),
+            cells: vec![pe_core::coords::CellKey { level: -5, c: [1, 0, -2] }],
+            ids: vec![pe_core::ObjectId::from_u128(1 << 100), pe_core::ObjectId::from_u128(1 << 101)],
+        }),
     ];
     for i in &all {
         let b = i.encode();
@@ -384,13 +389,35 @@ fn pushes_spend_a_budget_per_member_per_second() {
     ok(&input(&mut f.w, 60, &mut f.b, push(1.5)));
     assert!(matches!(input(&mut f.w, 60, &mut f.b, push(f32::INFINITY)).0, Outcome::Refused { .. }));
 
-    // A push on an object someone else holds is refused, on that object only.
-    ok(&input(&mut f.w, 61, &mut f.a, grab(CUP, HAND_A)));
+    // A push on an object someone else holds is refused, on that object only. By now there's room for one again.
+    run(&mut f.w, 60, 70);
+    ok(&input(&mut f.w, 70, &mut f.a, grab(CUP, HAND_A)));
     assert_eq!(
-        refused(&input(&mut f.w, 61, &mut f.b, Input::Push { object: oid(CUP), impulse: [0.1, 0.0, 0.0], at: None })),
+        refused(&input(&mut f.w, 70, &mut f.b, Input::Push { object: oid(CUP), impulse: [0.1, 0.0, 0.0], at: None })),
         Reason::Held { by: f.ka }
     );
-    ok(&input(&mut f.w, 61, &mut f.a, Input::Push { object: oid(CUP), impulse: [0.1, 0.0, 0.0], at: None }));
+    ok(&input(&mut f.w, 70, &mut f.a, Input::Push { object: oid(CUP), impulse: [0.1, 0.0, 0.0], at: None }));
+
+    // Within the budget it is spent whatever comes of it: the sum follows from the member's own pushes alone.
+    let mut f = fx();
+    ok(&input(&mut f.w, 0, &mut f.a, grab(CUP, HAND_A)));
+    let held = Input::Push { object: oid(CUP), impulse: [1.5, 0.0, 0.0], at: None };
+    assert_eq!(refused(&input(&mut f.w, 0, &mut f.b, held)), Reason::Held { by: f.ka });
+    let none = Input::Push { object: oid(99), impulse: [0.25, 0.0, 0.0], at: None };
+    assert!(matches!(input(&mut f.w, 0, &mut f.b, none).0, Outcome::Refused { .. }));
+    assert_eq!(refused(&input(&mut f.w, 0, &mut f.b, push(0.5))), Reason::Invalid { field: None }, "2.25 > 2.0");
+    ok(&input(&mut f.w, 0, &mut f.b, push(0.25)));
+
+    // Over the budget it isn't, so who pushes too hard all the time gets through what fits.
+    let mut f = fx();
+    let mut through = Vec::new();
+    for n in 0..150 {
+        if matches!(input(&mut f.w, n, &mut f.b, push(1.5)).0, Outcome::Applied { .. }) {
+            through.push(n);
+        }
+        run(&mut f.w, n, n + 1);
+    }
+    assert_eq!(through, [0, 60, 120]);
 
     // push_budget = 0 turns remote push off.
     let mut f = fx();

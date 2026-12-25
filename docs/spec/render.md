@@ -412,8 +412,22 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     doesn't wait: what is solid there, a floor say, has to be seen, if only as a box. One that comes back while it goes
     goes on from there.
   - **A new renderer** (as VR starts, or after the card was reset) shows at once what is there, whatever it came with.
-  - Not yet: lights, which go on and off at once; players' bodies; and far things' models, which give way to their things
-    as one of them leaves.
+  - **In portions** (`pe_replica::arriving`, not connected yet): a step lets 500 drawn parts into the view or 200 out of
+    it, or a share of each. What comes goes first, and of either the nearest. A thing's parts go together. What is
+    within 16 m of the player, moves, is touched or is deleted doesn't wait.
+  - **Another player** fades as their things do (avatars.rs; 8.5): in by their pose as it is, out as they last stood. The
+    own fox never fades. Until the pipelines are there, its shadow is whole and then gone.
+  - Not yet: far things' models, which give way to their things as one of them leaves.
+- **Lights and sounds go out towards the edge of the world that is there** (regions; edge.rs, `Edge`; no edge by default, and
+  then nothing changes). A thing is there while it lies in the player's cell of its size or in one of the next n to it on
+  every side; n is the world's setting, 2 or 4. So its light or sound is out n cells' widths from the player and full up to
+  n - 1, by the largest of the three axes: nothing closer than n is ever dropped, wherever the cells' borders lie.
+  - **Which cell** is told, never worked out from where a lamp is: what rides on a ship lies in the ship's cell. A light or
+    sound that isn't named keeps its full strength. A sun, which is an object of its own with a directional light and no
+    body, lies in the largest cell there is and is never out. One on something solid goes by that thing's size, as a lamp.
+    Once it is out, the scene has the light of a world without a sun (`Environment`), at once: known, and rare.
+  - **One whose place comes late,** or that a jump brings into view, comes up over the 0.3 s in which its thing fades in.
+  - **A capture** (`view_capture`) shows lights at full strength: it is of the world and not of what a player sees.
 - **Faces** (`faces.rs`): a picture, or the card a file is drawn as, on an object's +Z side.
   - It is a thing in the world, unlike an overlay: lit, fogged and depth-tested with the object, 0.5 mm off its surface.
     A part under half opaque is cut out, not blended. A picture shows from its front, and from behind too (mirrored) if
@@ -1013,6 +1027,8 @@ that decays to zero. The simulated pose comes from S5; time-resolving it (sectio
   keeps, moving, blended or cued, touched just now, or the local player's own. Any other is drawn where its view has it,
   which is where every drawn-time rule puts it. `DisplayFrame::objects` lists those not at rest; `DisplayFrame::object`
   gives any.
+  What comes into view and lies still never needs one, if none of those 8 views has it: a place that is loaded comes as
+  thousands of such things.
 - **The picture is kept** (`kept.rs`): `SceneKeeper` changes `Scene::kept`, a shared tree by id, only for objects that
   changed, weren't at rest, or have another look or place of the player's own. Hands, what they hold, players' bodies and
   anything cued go into the scene's lists, new in each picture.

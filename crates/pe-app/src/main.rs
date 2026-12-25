@@ -102,6 +102,8 @@ struct MenuSeed {
     dash_poses: pe_app::dash_pose::DashPoses,
     /// A standing desync: the dash's People page shows it and takes the player's choice.
     desync_choice: pe_app::desync_choice::DesyncChoice,
+    /// The admins' question before two histories are joined, on the dash's Domains page.
+    joining: pe_app::joining::Question,
     /// The server browser (M2 F1): favourites.toml in the data folder; this machine's key, whose own domain isn't
     /// listed on the LAN.
     data_dir: std::path::PathBuf,
@@ -120,6 +122,7 @@ impl MenuSeed {
             .with_hidden(hidden())
             .with_dash_poses(self.dash_poses)
             .with_desync_choice(self.desync_choice)
+            .with_joining(self.joining)
             .with_launch(self.launch);
         let host = match self.settings {
             Some(s) => host.with_settings(s),
@@ -266,6 +269,9 @@ struct Options {
     /// `--input-delay N`: the world's input delay an opened session records, in frames (app.md 3.2), 0 to
     /// `genesis::MAX_INPUT_DELAY_FRAMES`, 0 by default. A joiner takes the record's.
     input_delay: u8,
+    /// `--range <cells>` (regions, for tests): how far things are there in a preset world this machine opens; 0 for all of
+    /// it. A home has it in its settings. Whoever joins such a world needs `PE_REGIONS=1`.
+    range: u32,
     /// `--preset home|ball-pit|plane|tower|gym|mercaz`, for headless runs and the gym only ([`preset_refusal`]): the world an
     /// `--open` session starts (genesis.rs `HOME`, `PRESET`, `PLANE`, `TOWER`, `GYM`). When not given: My Domain in VR or in
     /// a window (C1, @coordinator-opus), the ball pit with 500
@@ -316,6 +322,7 @@ fn options() -> Options {
         drawn_time: None,
         display_delay: Duration::ZERO,
         input_delay: 0,
+        range: 0,
         preset: None,
         safe_mode: false,
         inject_fault_at: None,
@@ -381,6 +388,7 @@ fn options() -> Options {
                     _ => usage(),
                 })
             }
+            "--range" => o.range = args.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage()),
             "--safe-mode" => o.safe_mode = true,
             "--arm-fault" => o.arm_fault = true,
             "--arm-kick" => o.arm_kick = true,
@@ -922,6 +930,21 @@ fn main() {
             pe_app::world::arm_cost_probe(probe);
         }
     }
+    // (Regions) `PE_REGIONS=1`: this game states its parts of a domain with a range (pe_app::genesis::set_states_parts). With `--range` it's on
+    // by itself. `PE_REGIONS=2`: members then also send each other only what concerns the other, and whoever comes back does so by place
+    // (set_parts_only). Everybody in a domain needs the same, or is refused as another build.
+    let regions = std::env::var("PE_REGIONS").ok();
+    match regions.as_deref().map(str::trim) {
+        Some("2") => {
+            pe_app::genesis::set_parts_only();
+            pe_app::out!("regions: parts are stated, and actions go only to whom they concern (PE_REGIONS=2)");
+        }
+        at if at == Some("1") || options.range > 0 => {
+            pe_app::genesis::set_states_parts(true);
+            pe_app::out!("regions: parts of a domain with a range are stated (PE_REGIONS=1 or --range)");
+        }
+        _ => {}
+    }
     // `PE_PHYSICS_WORKERS=<n>`: physics worker threads for every replica (pe_app::genesis::set_physics_workers; the
     // re-solve ladder's E2 trial), set before any replica is made. 1 by default; it changes no result.
     if let Some(n) = std::env::var("PE_PHYSICS_WORKERS").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
@@ -1150,6 +1173,7 @@ fn main() {
         safe: options.safe_mode,
         display_delay: options.display_delay,
         input_delay: options.input_delay,
+        range: options.range,
         check_replay: options.check_replay,
         mcp,
         agents: agents.clone(),
@@ -1161,6 +1185,7 @@ fn main() {
     let dash_poses = pe_app::dash_pose::DashPoses::default();
     // A standing desync's notice and choice (pe_app::desync_choice), read by the dash's People page.
     let desync_choice = pe_app::desync_choice::DesyncChoice::default();
+    let joining = pe_app::joining::Question::default();
     let kept = session::Kept {
         host: host.clone(),
         slot: slot.clone(),
@@ -1175,6 +1200,7 @@ fn main() {
         link_notes: link_notes.clone(),
         dash_poses: dash_poses.clone(),
         desync_choice: desync_choice.clone(),
+        joining: joining.clone(),
         voice: voice_attach,
         invite: Default::default(),
         meshes: meshes().clone(),
@@ -1252,6 +1278,7 @@ fn main() {
         link_notes: link_notes.clone(),
         dash_poses: dash_poses.clone(),
         desync_choice: desync_choice.clone(),
+        joining: joining.clone(),
         data_dir: data_dir.clone(),
         me: pe_seams::MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public()),
         launch: launch.clone(),
@@ -1688,7 +1715,7 @@ fn watch_shaders(status: &Arc<StatusLine>) {
 fn usage() -> ! {
     fail(
         "usage: pe-app [--vr | --window | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
-         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--safe-mode] [--mcp-pipe] \
+         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--range <cells>] [--safe-mode] [--mcp-pipe] \
          [--mcp-http] [--arm-fault | --inject-fault-at <frame>] [--slow-frame <ms>] [--check-replay] [--hands <routine|file>] [--log <file>] \
          [--agent-name <name>] [--agent <command> <args>...]",
     )

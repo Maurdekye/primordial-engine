@@ -17,7 +17,8 @@ use pe_sim::{ComponentId, SimStore, Transform};
 
 use crate::components::Name;
 use crate::components::{Collider, Folder, Player, RigidBody, body_kind, ids};
-pub use crate::guests::{Giver, Guests, Making};
+use crate::guests::Place;
+pub use crate::guests::{Giver, MadeSoFar as Guests, Making};
 use crate::templates::{inert_in, is_folder_name_ref, is_template_folder_in, playback_at};
 
 /// The most objects one copy may make: host work fuel doesn't meter, so a copy past it faults.
@@ -67,6 +68,8 @@ pub struct StageActs {
     /// What guests had made as the stage began, and the limits (7.8a).
     pub guests: Arc<crate::guests::Guests>,
     pub guest_limits: crate::guests::Limits,
+    /// In a world of parts, what the counts of this step need.
+    pub counts: Option<crate::guests::StageCounts>,
     /// The scripts guests committed, each with the guest: such a script places nobody else.
     pub guest_scripts: BTreeMap<crate::script::AssetId, pe_core::MemberKey>,
     /// The steps of the sessions before this one ([`crate::World::steps_before`]).
@@ -141,6 +144,7 @@ impl StageActs {
                 }
             }
         }
+        // In a part: fewer than there are, until the limit goes by cell.
         let shapes = subtree.iter().filter(|&&x| store.get_raw(ids::COLLIDER, x).is_some()).count();
         if shapes > 0 && store.count(ids::COLLIDER).saturating_add(shapes) > self.shape_limit {
             return refused("copy: past the world's shape limit");
@@ -197,21 +201,26 @@ impl StageActs {
     /// Whose the things are that a script makes for `object`, one its call ran on, in the store before the call: the call
     /// may destroy the object first.
     pub fn giver(&self, before: &SimStore, object: ObjectId) -> Giver {
-        Giver::of(before, object)
+        let at = self.counts.as_ref().map(|c| match before.exists(object) {
+            true => c.places.cell(object).map_or(Place::Nowhere, Place::In),
+            false => Place::NotHere,
+        });
+        Giver::of(before, object, at)
     }
 
     /// Whose a copy of the objects `source` is that a script makes for a thing of `by`'s (7.8a): theirs, but a guest's if one
     /// made any part of it, the first in the order of the subtree. It carries what that part does, other scripts with their
     /// data, and as somebody else's it would reach what the guest can't.
     pub fn giver_of_copy(&self, by: Giver, store: &SimStore, source: &[ObjectId]) -> Giver {
-        let mut guests = source.iter().map(|&o| Giver::of(store, o)).filter(|g| g.is_guest());
+        let mut guests = source.iter().map(|&o| Giver::of(store, o, by.at)).filter(|g| g.is_guest());
         if by.is_guest() { by } else { guests.next().unwrap_or(by) }
     }
 
     /// Why a script can't make `what` for `by` now, if it is past a guest's limits, `made` being what scripts made for
     /// guests in this stage so far. And whether that comes near a limit, so that what others make may decide the next.
     pub fn room(&self, made: &Guests, by: Giver, what: Making) -> (Option<String>, bool) {
-        let (full, near) = self.guests.room(self.guest_limits, made, by, what);
+        let counted = self.counts.as_ref().map_or(&[][..], |c| &c.counted);
+        let (full, near) = self.guests.room(self.guest_limits, made, counted, by, what);
         let why = |l: GuestLimit| match l {
             GuestLimit::Things | GuestLimit::Parts => "it has made as much for this guest as a guest may have here",
             // (A script adds no scripts.)
@@ -228,6 +237,9 @@ impl StageActs {
             store.set_node_record(id, &pe_sim::Node { made: now, ..n });
         }
         crate::guests::give(store, by, new, made);
+        if let Some((counts, at)) = self.counts.as_ref().zip(by.at) {
+            counts.made_in.lock().expect("script stage runs on one thread").extend(new.iter().map(|x| (*x, at)));
+        }
     }
 
     /// The world's checks for a `set_velocity` on `object` (the runner has checked the tag and the values): refused
@@ -548,6 +560,8 @@ mod tests {
             by: pe_core::EntryRef::default(),
             frame: pe_core::Frame(0),
             expires: pe_core::Frame(9),
+            cell: None,
+            elsewhere: Vec::new(),
             parent: None,
             owner: None,
             world: None,
@@ -578,7 +592,7 @@ mod tests {
     fn a_place_moves_only_a_player_body_and_its_prev_feet_with_it() {
         let mut w = world();
         let feet = pos(4.0, 1.0, -2.0);
-        let by = Giver::of(&w.store, oid(BODY));
+        let by = Giver::of(&w.store, oid(BODY), None);
         assert_eq!(acts().place(&mut w.store, &[1; 32], by, oid(BODY), feet), Ok(()));
         assert_eq!((w.store.world_transform(oid(BODY)).unwrap().pos - feet).0, [0.0; 3]);
         assert_eq!(w.store.get::<Player>(oid(BODY)).unwrap().prev_feet, (feet - Pos::ORIGIN).0, "no reach slack");

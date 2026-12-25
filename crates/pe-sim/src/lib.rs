@@ -34,7 +34,7 @@ pub use order::{Place, child_mark};
 pub use registry::{ColorSpace, Component, ComponentDesc, ComponentId, FieldDesc, FieldKind, LinkType, Registry};
 pub use schedule::{Schedule, SystemFn, TickCtx};
 pub use snapshot::Snapshot;
-pub use store::{SimStore, StoreRead};
+pub use store::{HeldReads, Missed, SimStore, StoreRead};
 pub use transform::{Transform, WorldTransform};
 pub use unit::canonical_unit;
 pub use walk::Rows;

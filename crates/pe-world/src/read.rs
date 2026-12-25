@@ -70,6 +70,147 @@ pub struct WorldSnapshot {
 }
 
 impl WorldSnapshot {
+    /// The domain's steps so far, those of earlier sessions too ([`World::steps`]).
+    pub fn steps(&self) -> u64 {
+        self.world.steps()
+    }
+
+    /// The cells that are here, each with everything smaller in it if so said: none in a world that is here whole, nor of the
+    /// largest ones, which are here everywhere.
+    pub fn cells_here(&self) -> impl Iterator<Item = (pe_core::coords::CellKey, bool)> + '_ {
+        self.world.here().entries().map(|(c, k)| (c, k.within))
+    }
+
+    /// The things that lie in these cells, and with `true` in all smaller ones in them ([`World::things_in`]).
+    pub fn things_in(&self, cells: &[(pe_core::coords::CellKey, bool)]) -> std::collections::BTreeSet<ObjectId> {
+        self.world.things_in(cells)
+    }
+
+    /// Whether all of the world is here ([`crate::here`]), and not a part of it.
+    pub fn is_whole(&self) -> bool {
+        self.world.here().is_all()
+    }
+
+    /// Whether a cell is here, and nothing in it only a guess (3.5a).
+    pub fn has_cell(&self, cell: &pe_core::coords::CellKey) -> bool {
+        self.world.here().has(cell) && !self.world.open().cells.contains_key(cell)
+    }
+
+    /// Since when a cell that is here was right, whether it still is or not.
+    pub fn cell_since(&self, cell: &pe_core::coords::CellKey) -> Option<Frame> {
+        match self.world.here().known(cell)?.state {
+            crate::here::CellState::Whole { since } | crate::here::CellState::Started { since } => Some(since),
+            crate::here::CellState::Coming => None,
+        }
+    }
+
+    /// What lies in each of these cells, hashed ([`World::hash_of_each`]).
+    pub fn hash_of_each(
+        &self,
+        cells: &std::collections::BTreeSet<pe_core::coords::CellKey>,
+    ) -> std::collections::BTreeMap<pe_core::coords::CellKey, pe_core::Hash> {
+        self.world.hash_of_each(cells)
+    }
+
+    /// How a cell began that had no real state, if nobody has that yet ([`World::began`]).
+    pub fn began(&self, cell: &pe_core::coords::CellKey) -> Option<crate::presence::Began> {
+        self.world.began(cell)
+    }
+
+    /// Since when a cell was used without its real state, whether somebody has that by now or not ([`World::used_since`]).
+    pub fn used_since(&self, cell: &pe_core::coords::CellKey) -> Option<pe_core::Frame> {
+        self.world.used_since(cell)
+    }
+
+    /// Whether this copy, which this machine has, counts as the real state of a cell ([`World::counts_as_real`]). One that the cell began
+    /// from doesn't: nobody has to be told.
+    pub fn counts_as_real(
+        &self,
+        cell: &pe_core::coords::CellKey,
+        copy: &crate::presence::Copied,
+    ) -> crate::presence::Counts {
+        self.world.counts_as_real(cell, copy, false)
+    }
+
+    /// The cells that were used without their real state and of which somebody has it by now ([`World::real_states`]).
+    pub fn real_states(&self) -> impl Iterator<Item = (&pe_core::coords::CellKey, &crate::presence::Real)> {
+        self.world.real_states()
+    }
+
+    /// Those of the entries after a frame, up to another, each with since when it is used ([`World::started_in`]).
+    pub fn started_in(&self, time: (Frame, Frame)) -> Vec<(pe_core::coords::CellKey, Frame)> {
+        self.world.started_in(time)
+    }
+
+    /// The cells that began so after a frame, up to another ([`World::begun_in`]).
+    pub fn begun_in(&self, time: (Frame, Frame)) -> Vec<pe_core::coords::CellKey> {
+        self.world.begun_in(time)
+    }
+
+    /// Who is present where at this frame (3.5b); `None` in a domain that is there whole for everybody. It costs references.
+    pub fn ranges(&self) -> Option<pe_seams::presence::Presences> {
+        let all = &self.world.present.at;
+        (all.reach() != pe_seams::presence::Reach::Everything).then(|| all.clone())
+    }
+
+    /// What of the world is here at this frame (3.5a).
+    pub fn here(&self) -> &crate::here::Here {
+        self.world.here()
+    }
+
+    /// Whether `id` is here, gone, or neither for all this machine knows.
+    pub fn find(&self, id: ObjectId) -> crate::here::Found {
+        self.world.find(id)
+    }
+
+    /// Whether all there is below `x` comes along with it, so that whoever has `x` has it all ([`crate::together`]). It may lie in
+    /// other cells: a crate on a car does. Unlike [`World::children_whole`], the same where the whole world is here.
+    pub fn goes_along(&self, x: ObjectId) -> bool {
+        self.world.brings_all_below(x)
+    }
+
+    /// Whether `x` comes by itself, and not along with something it hangs on ([`crate::together`]): it stays where it is when that
+    /// is deleted (7.5a).
+    pub fn comes_by_itself(&self, x: ObjectId) -> bool {
+        self.world.unit_of(x) == x
+    }
+
+    /// What of it is a guess.
+    pub fn open(&self) -> &crate::open::Open {
+        self.world.open()
+    }
+
+    /// The cells that began so ([`World::starts`]).
+    pub fn starts(&self) -> impl Iterator<Item = (pe_core::coords::CellKey, [u8; 3])> + '_ {
+        self.world.starts()
+    }
+
+    /// Where every object belongs, for any thread ([`World::places_aside`]). It costs what differs from the newest state, or the
+    /// whole world as long as nobody has worked it out for that.
+    pub fn places(&self) -> crate::places::Places {
+        self.world.places_aside()
+    }
+
+    /// The newest arrival of each member (8.2a).
+    pub fn arrivals(&self) -> &crate::arrive::Arrivals {
+        self.world.arrivals()
+    }
+
+    /// [`World::comes_in_at`] at this frame.
+    pub fn comes_in_at(&self, member: pe_core::MemberKey) -> Option<pe_core::Pos> {
+        self.world.comes_in_at(member)
+    }
+
+    /// Whether players have bodies here.
+    pub fn has_bodies(&self) -> bool {
+        self.store.registry().get(crate::components::ids::PLAYER).is_some()
+    }
+
+    /// Where a member who arrives now stands ([`World::join_spawn`]); in a part of a world by what is here.
+    pub fn join_spawn(&self) -> pe_seams::Pos {
+        self.world.join_spawn()
+    }
+
     /// The modules table's current rows at this frame (6.6): each script's active version.
     pub fn modules(&self) -> &BTreeMap<crate::script::AssetId, crate::script::ModuleRow> {
         self.world.modules()
@@ -110,6 +251,12 @@ impl WorldSnapshot {
     /// [`World::steps_before`].
     pub fn steps_before(&self) -> u64 {
         self.world.steps_before()
+    }
+
+    /// What a copy of `x` takes, in the order in which `Op::Copy` numbers the copies, `most` of them at the most; its `size` is how
+    /// many they are, and its `of` their mark ([`World::copied_with`], [`crate::edit::copied_mark`]).
+    pub fn copied_with(&self, x: ObjectId, most: usize) -> Vec<ObjectId> {
+        self.world.copied_with(x, most)
     }
 
     /// What removing script `a` would do now if `who` asked for it ([`World::removal`]).
@@ -158,6 +305,16 @@ impl WorldSnapshot {
         &self.store
     }
 
+    /// [`World::is_part`] at this frame.
+    pub fn is_part(&self) -> bool {
+        self.world.is_part()
+    }
+
+    /// [`World::body_of`] at this frame.
+    pub fn body_of(&self, member: pe_core::MemberKey) -> Option<ObjectId> {
+        self.world.body_of(member)
+    }
+
     /// Whether object `id` is switched off, itself or by something above it ([`crate::switch`]).
     pub fn off(&self, id: ObjectId) -> bool {
         crate::switch::off_in(&self.store, id)
@@ -197,6 +354,7 @@ impl WorldSnapshot {
 
     /// Every object, in id order (the order paging follows).
     pub fn all(&self) -> Vec<ObjectId> {
+        // In a part: what is here, for whoever lists or draws it.
         self.store.objects().collect()
     }
 
@@ -290,6 +448,11 @@ impl WorldSnapshot {
         self.world.members.iter().map(|(k, p)| (*k, *p))
     }
 
+    /// What admins said of joining another history with this one ([`crate::World::agreed`]).
+    pub fn agreed(&self, whose: &crate::agreed::Whose) -> Option<&crate::agreed::Agreed> {
+        self.world.agreed(whose)
+    }
+
     /// The agreed table of roles at this frame (pe-seams table.rs): each player's role, the matrix, and what an admin chose.
     pub fn gov(&self) -> &pe_seams::GovTable {
         &self.world.gov
@@ -344,6 +507,24 @@ impl WorldSnapshot {
     /// The name of the player whose body is `body`, if it has given one ([`crate::World::player_name`]).
     pub fn player_name(&self, body: ObjectId) -> Option<&str> {
         self.world.player_name(body)
+    }
+
+    /// [`crate::World::acts_in`].
+    pub fn acts_in(
+        &self,
+        class: pe_seams::Class,
+        payload: &[u8],
+    ) -> Option<std::collections::BTreeSet<pe_core::coords::CellKey>> {
+        self.world.acts_in(class, payload)
+    }
+
+    /// [`crate::World::edit_acts_in`].
+    pub fn edit_acts_in(
+        &self,
+        draft: &crate::apply::Draft,
+        payload: &[u8],
+    ) -> Option<std::collections::BTreeSet<pe_core::coords::CellKey>> {
+        self.world.edit_acts_in(draft, payload)
     }
 
     /// How far joins and browsing reach at this frame (the network access level, [`crate::components::Access`]).
@@ -414,6 +595,7 @@ impl WorldSnapshot {
     /// What `owner`'s hands hold at `now`, either hand (My Domain's "Keep", pe-app), sorted.
     pub fn held_by_member(&self, owner: MemberKey, now: Frame) -> Vec<ObjectId> {
         let hands: Vec<ObjectId> =
+            // In a part: what of theirs is here, for a display.
             self.store.iter::<crate::components::Hand>().filter(|(_, h)| h.owner == owner).map(|(id, _)| id).collect();
         let mut held: Vec<ObjectId> = hands.iter().flat_map(|&h| self.held_by_hand(h, now)).collect();
         held.sort();
@@ -422,6 +604,7 @@ impl WorldSnapshot {
     }
 
     pub fn held_by_hand(&self, hand: ObjectId, now: Frame) -> Vec<ObjectId> {
+        // In a part: what of theirs is here, for a display.
         self.claims.iter().filter(|(_, c)| c.hand == hand && c.until > now).map(|(&o, _)| o).collect()
     }
 

@@ -103,12 +103,13 @@ fn touched_lists_the_records_an_edit_writes_beyond_its_rows() {
     assert_eq!(fp.removed, [b]);
     assert_eq!(fp.touched, []);
 
-    // A reparent of c to q writes c alone.
+    // A reparent of c to q writes c, and q, which had nothing below it until then: that has the mark from now on
+    // (world-model.md 3.5a).
     let t =
         tx(vec![Op::Reparent { id: Target::Existing(c), parent: Target::Existing(q), index: None, keep_world: false }]);
     let (_, fp) = apply(&mut f.w, &entry(&mut f.a, &t));
     assert_eq!(fp.reparented, [(c, false)]);
-    assert_eq!(fp.touched, [c]);
+    assert_eq!(fp.touched.iter().copied().collect::<std::collections::BTreeSet<_>>(), [c, q].into());
 
     // A row write stamps only its own object's version.
     let t = tx(vec![Op::SetRow { id: Target::Existing(a), row: local(1.25) }]);
@@ -450,7 +451,7 @@ fn codec_is_canonical_and_total() {
             },
             Op::SetField { id: Target::New(0), component: ids::STANDARD, instance: 0, field: 7, value: vec![0; 12] },
             Op::RemoveRow { id: Target::New(0), component: ids::LIGHT, instance: 0, tag: 0x1234 },
-            Op::Copy { source: Target::New(0), new: 1, parent: Target::Root, index: place(u128::MAX), size: 1 },
+            Op::Copy { source: Target::New(0), new: 1, parent: Target::Root, index: place(u128::MAX), size: 1, of: 7 },
             Op::Delete { id: Target::New(0) },
         ],
         blobs: vec![pe_world::BlobRef::of(b"x")],
@@ -504,12 +505,26 @@ fn copy_takes_derived_ids_in_depth_first_order() {
     let mut f = fx();
     let (table, ball, _) = table_and_ball(&mut f);
     let t = tx(vec![
-        Op::Copy { source: Target::Existing(table), new: 0, parent: Target::Root, index: None, size: 2 },
+        Op::Copy {
+            source: Target::Existing(table),
+            new: 0,
+            parent: Target::Root,
+            index: None,
+            size: 2,
+            of: pe_world::edit::copied_mark(&[table, ball]),
+        },
         // The copy's indices are 0 (the table) and 1 (the ball): a Create at 1 overlaps.
         Op::Create { new: 1, parent: Target::Root, index: None, rows: vec![] },
     ]);
     assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.a, &t)).0), (Some(1), Reason::NewIndexOverlap));
-    let t = tx(vec![Op::Copy { source: Target::Existing(table), new: 0, parent: Target::Root, index: None, size: 2 }]);
+    let t = tx(vec![Op::Copy {
+        source: Target::Existing(table),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 2,
+        of: pe_world::edit::copied_mark(&[table, ball]),
+    }]);
     let ids = created(&apply(&mut f.w, &entry(&mut f.a, &t)).0);
     assert_eq!(ids.len(), 2);
     let s = f.w.snapshot(Frame(0));
@@ -519,7 +534,14 @@ fn copy_takes_derived_ids_in_depth_first_order() {
     // Only the owner copies a protected object.
     let protect = tx(vec![Op::SetRow { id: Target::Existing(table), row: row(Protection { owner: f.keys.key(0) }) }]);
     created_ok(&apply(&mut f.w, &entry(&mut f.a, &protect)).0);
-    let t = tx(vec![Op::Copy { source: Target::Existing(ball), new: 0, parent: Target::Root, index: None, size: 1 }]);
+    let t = tx(vec![Op::Copy {
+        source: Target::Existing(ball),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[ball]),
+    }]);
     assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.b, &t)).0).1, Reason::Protected { owner: f.keys.key(0) });
 }
 
@@ -727,7 +749,14 @@ fn protections_are_checked_per_op_and_the_first_failure_is_reported() {
     let tag = f.w.snapshot(Frame(0)).row_tag(table, "Protection").unwrap();
     let lift_and_copy = tx(vec![
         Op::RemoveRow { id: Target::Existing(table), component: ids::PROTECTION, instance: 0, tag },
-        Op::Copy { source: Target::Existing(table), new: 0, parent: Target::Root, index: None, size: 2 },
+        Op::Copy {
+            source: Target::Existing(table),
+            new: 0,
+            parent: Target::Root,
+            index: None,
+            size: 2,
+            of: pe_world::edit::copied_mark(&f.w.copied_with(table, 2)),
+        },
     ]);
     let before = state(&f.w);
     assert_eq!(
@@ -738,7 +767,14 @@ fn protections_are_checked_per_op_and_the_first_failure_is_reported() {
     assert_eq!(f.w.snapshot(Frame(0)).protected_by(table), Some(ka));
     // Two faults: the first op's is reported.
     let two = tx(vec![
-        Op::Copy { source: Target::Existing(table), new: 0, parent: Target::Root, index: None, size: 2 },
+        Op::Copy {
+            source: Target::Existing(table),
+            new: 0,
+            parent: Target::Root,
+            index: None,
+            size: 2,
+            of: pe_world::edit::copied_mark(&f.w.copied_with(table, 2)),
+        },
         Op::Delete { id: Target::Existing(ObjectId::from_u128(999)) },
     ]);
     assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.b, &two)).0), (Some(0), Reason::Protected { owner: ka }));
@@ -795,7 +831,14 @@ fn an_object_says_when_it_was_made() {
     let (table, ball, _) = table_and_ball(&mut f);
     f.w.set_steps_before(12_800);
     let made = |w: &World, ids: &[ObjectId]| ids.iter().map(|&x| w.store().node(x).made).collect::<Vec<_>>();
-    let copy = Op::Copy { source: Target::Existing(table), new: 0, parent: Target::Root, index: None, size: 2 };
+    let copy = Op::Copy {
+        source: Target::Existing(table),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 2,
+        of: pe_world::edit::copied_mark(&[table, ball]),
+    };
     let copies = created(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![copy]))).0);
     let out = Op::Reparent { id: Target::Existing(ball), parent: Target::Root, index: None, keep_world: true };
     let back =
@@ -821,7 +864,14 @@ fn a_copy_keeps_the_order_of_the_children() {
         w.store().children(p).map(|c| w.store().get::<SimSize>(c).unwrap().metres).collect()
     };
     assert!(!f.w.store().children(table).is_sorted());
-    let copy = Op::Copy { source: Target::Existing(table), new: 0, parent: Target::Root, index: None, size: 14 };
+    let copy = Op::Copy {
+        source: Target::Existing(table),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 14,
+        of: pe_world::edit::copied_mark(&f.w.copied_with(table, 14)),
+    };
     let new = created(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![copy]))).0)[0];
     assert_eq!(sizes(&f.w, new), sizes(&f.w, table));
 }
@@ -935,8 +985,14 @@ fn a_copy_of_a_subtree_that_changed_size_is_stale() {
     // `New` indices, so it is refused as stale by the op's own check.
     let mut f = fx();
     let (table, ball, _) = table_and_ball(&mut f);
-    let copy =
-        tx(vec![Op::Copy { source: Target::Existing(table), new: 0, parent: Target::Root, index: None, size: 2 }]);
+    let copy = tx(vec![Op::Copy {
+        source: Target::Existing(table),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 2,
+        of: pe_world::edit::copied_mark(&[table, ball]),
+    }]);
     let e = entry(&mut f.a, &copy);
     let mut w = f.w.clone();
     // B adds a grandchild between A's read and A's place in the order.
@@ -954,6 +1010,75 @@ fn a_copy_of_a_subtree_that_changed_size_is_stale() {
     assert_eq!(created(&apply(&mut w, &e).0).len(), 2);
 }
 
+/// As many are there as the copy's author saw, but in another order, or others: then the numbers of the copies would mean other
+/// objects than what else the change says of them. Red with only how many compared.
+#[test]
+fn a_copy_of_the_same_number_in_another_order_is_stale() {
+    let mut f = fx();
+    let make = |new, parent| Op::Create { new, parent, index: None, rows: vec![] };
+    let ops = vec![make(0, Target::Root), make(1, Target::New(0)), make(2, Target::New(0)), make(3, Target::New(2))];
+    let made = created(&apply(&mut f.w, &entry(&mut f.a, &tx(ops))).0);
+    let [group, button, shelf, cup] = made[..] else { panic!("{made:?}") };
+    let seen = f.w.copied_with(group, 100);
+    assert_eq!(seen, [group, button, shelf, cup]);
+    let copy =
+        |of| Op::Copy { source: Target::Existing(group), new: 0, parent: Target::Root, index: None, size: 4, of };
+    let of = pe_world::edit::copied_mark(&seen);
+    let e = entry(&mut f.a, &tx(vec![copy(of)]));
+    assert_eq!(created(&apply(&mut f.w.clone(), &e).0).len(), 4);
+    let stale = Reason::Stale {
+        precondition: pe_world::edit::OWN_CHECK,
+        current: pe_world::GENESIS,
+        winner: pe_world::GENESIS.entry,
+    };
+    // The button goes behind the shelf. In the other world it goes, and something else comes.
+    let mut other = f.w.clone();
+    let behind =
+        Op::Reparent { id: Target::Existing(button), parent: Target::Existing(group), index: None, keep_world: true };
+    created_ok(&apply(&mut f.w, &entry(&mut f.b, &tx(vec![behind]))).0);
+    assert_eq!(f.w.copied_with(group, 100), [group, shelf, cup, button]);
+    let swap = vec![Op::Delete { id: Target::Existing(button) }, make(0, Target::Existing(group))];
+    created_ok(&apply(&mut other, &entry(&mut f.b, &tx(swap))).0);
+    for w in [&mut f.w, &mut other] {
+        let before = state(w);
+        assert_eq!(refused(&apply(w, &e).0), (Some(0), stale.clone()));
+        assert_eq!(state(w), before);
+    }
+    // Whoever says nothing of what they saw has it refused.
+    let nothing = entry(&mut f.a, &tx(vec![copy(0)]));
+    assert_eq!(refused(&apply(&mut f.w, &nothing).0), (Some(0), Reason::Invalid { field: None }));
+}
+
+/// A change makes a group and copies it, which nobody else can have changed, so it says nothing of what is in it. With something older
+/// in it, that may be another by now. Red with nothing asked of any new object.
+#[test]
+fn a_new_object_is_copied_unseen_only_if_all_in_it_is_new() {
+    let mut f = fx();
+    let (table, _, _) = table_and_ball(&mut f);
+    let make = |new, parent| Op::Create { new, parent, index: None, rows: vec![] };
+    let copy = |new, size| Op::Copy { source: Target::New(0), new, parent: Target::Root, index: None, size, of: 0 };
+    let all_new = tx(vec![make(0, Target::Root), make(1, Target::New(0)), copy(2, 2)]);
+    assert_eq!(created(&apply(&mut f.w, &entry(&mut f.a, &all_new)).0).len(), 4);
+    let hang = Op::Reparent { id: Target::Existing(table), parent: Target::New(0), index: None, keep_world: true };
+    let older = tx(vec![make(0, Target::Root), hang, copy(1, 3)]);
+    let (op, reason) = refused(&apply(&mut f.w, &entry(&mut f.a, &older)).0);
+    assert!(op == Some(2) && matches!(reason, Reason::Stale { .. }), "{op:?}: {reason:?}");
+}
+
+/// One edit makes very many things and then copies another new one very often. What each copy costs goes by what it copies, not by all
+/// that the edit has made so far, or one edit could hold everybody up for many seconds (@chunks-reviewer). Red with the ids of the new
+/// ones gathered anew for each copy.
+#[test]
+fn many_copies_after_many_new_things_cost_what_they_copy() {
+    let mut f = fx();
+    let make = |new| Op::Create { new, parent: Target::Root, index: None, rows: vec![] };
+    let copy = |new| Op::Copy { source: Target::New(0), new, parent: Target::Root, index: None, size: 1, of: 0 };
+    let ops: Vec<Op> = (0..1_000).map(make).chain((1_000..1_300).map(copy)).collect();
+    let before = pe_world::gathered();
+    assert_eq!(created(&apply(&mut f.w, &entry(&mut f.a, &tx(ops))).0).len(), 1_300);
+    assert_eq!(pe_world::gathered() - before, 1_300);
+}
+
 #[test]
 fn one_transaction_creates_at_most_max_new_objects() {
     // @coordinator-opus: 65,536 per transaction, a Copy counted by its subtree, checked on the declared
@@ -964,10 +1089,17 @@ fn one_transaction_creates_at_most_max_new_objects() {
     let n = MAX_NEW_OBJECTS as u32;
     let over = tx(vec![
         Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] },
-        Op::Copy { source: Target::Existing(table), new: 1, parent: Target::Root, index: None, size: n },
+        Op::Copy { source: Target::Existing(table), new: 1, parent: Target::Root, index: None, size: n, of: 1 },
     ]);
     assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.a, &over)).0), (Some(1), Reason::TooLarge { limit: n }));
-    let at = tx(vec![Op::Copy { source: Target::Existing(table), new: 1, parent: Target::Root, index: None, size: n }]);
+    let at = tx(vec![Op::Copy {
+        source: Target::Existing(table),
+        new: 1,
+        parent: Target::Root,
+        index: None,
+        size: n,
+        of: 1,
+    }]);
     assert!(
         matches!(refused(&apply(&mut f.w, &entry(&mut f.a, &at)).0).1, Reason::Stale { .. }),
         "at the cap, the size check runs"
@@ -998,7 +1130,14 @@ fn a_part_copied_out_of_its_body_weighs_what_it_did() {
         tx(vec![top(0, 11_000.0), part(1, 0, vec![]), part(2, 1, vec![]), part(3, 1, vec![body(50.0)]), top(4, 200.0)]);
     let made = created(&apply(&mut f.w, &entry(&mut f.a, &make)).0);
     let weights = |f: &mut Fx, parent: Target| {
-        let copy = Op::Copy { source: Target::Existing(made[1]), new: 0, parent, index: None, size: 3 };
+        let copy = Op::Copy {
+            source: Target::Existing(made[1]),
+            new: 0,
+            parent,
+            index: None,
+            size: 3,
+            of: pe_world::edit::copied_mark(&f.w.copied_with(made[1], 3)),
+        };
         let new = created(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![copy]))).0);
         new.iter()
             .map(|&x| f.w.store().get::<Collider>(x).map(|c| (c.own_density, c.density)).expect("a part"))
@@ -1071,8 +1210,14 @@ fn an_edit_past_the_shape_limit_is_refused_whole() {
     // At the limit, a shape added to a shapeless object, a copy of a shaped one and an undelete of one are refused.
     let add = tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(sphere(0.1)) }]);
     assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.a, &add)).0), too_many(max + 1));
-    let copy =
-        tx(vec![Op::Copy { source: Target::Existing(two[0]), new: 0, parent: Target::Root, index: None, size: 1 }]);
+    let copy = tx(vec![Op::Copy {
+        source: Target::Existing(two[0]),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[two[0]]),
+    }]);
     assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.a, &copy)).0), too_many(max + 1));
     let gone = entry(&mut f.a, &tx(vec![Op::Delete { id: Target::Existing(two[1]) }]));
     assert!(matches!(apply(&mut f.w, &gone).0, Outcome::Applied { .. }), "a delete always applies");
@@ -1152,7 +1297,14 @@ fn a_copy_of_size_zero_is_invalid() {
     // @chunks-reviewer's note on f1a720b2: a subtree always has its root.
     let mut f = fx();
     let (table, _, _) = table_and_ball(&mut f);
-    let t = tx(vec![Op::Copy { source: Target::Existing(table), new: 0, parent: Target::Root, index: None, size: 0 }]);
+    let t = tx(vec![Op::Copy {
+        source: Target::Existing(table),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 0,
+        of: 1,
+    }]);
     assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.a, &t)).0), (Some(0), Reason::Invalid { field: None }));
 }
 
@@ -1419,6 +1571,35 @@ fn an_admin_opens_the_world_to_the_lan_with_an_edit_and_no_one_else_may() {
     );
 }
 
+/// Everybody has the domain's settings, whatever part of it is there for them, so they lie in no cell (world-model.md 3.5): no
+/// edit puts them on something with a body, or a body on them, and none hangs them below anything. Something may hang below
+/// them. Red without `keeps_settings_apart`.
+#[test]
+fn a_domain_s_settings_have_no_body_and_hang_nowhere() {
+    use pe_world::components::{Access, body_kind};
+    let (mut f, set) = with_settings();
+    let mut act = |ops: Vec<Op>| apply(&mut f.w, &entry(&mut f.a, &tx(ops))).0;
+    let no = |c: ComponentId| {
+        let field = pe_seams::FieldPath { component: c.0, field: u32::MAX };
+        (Some(0), Reason::Invalid { field: Some(field) })
+    };
+    let place = || row(Transform::at(at(1.0)));
+    let body = || row(RigidBody { kind: body_kind::DYNAMIC, ..RigidBody::default() });
+    let settings = || row(Access::default());
+    let made = |parent, rows| Op::Create { new: 0, parent, index: None, rows };
+    let group = created(&act(vec![made(Target::Root, vec![place()])]))[0];
+    let on = Target::Existing;
+    // Below something, or with a body, whichever comes first.
+    assert_eq!(refused(&act(vec![made(on(group), vec![place(), settings()])])), no(ids::ACCESS));
+    assert_eq!(refused(&act(vec![made(Target::Root, vec![place(), body(), settings()])])), no(ids::ACCESS));
+    assert_eq!(refused(&act(vec![made(Target::Root, vec![place(), settings(), body()])])), no(ids::RIGID_BODY));
+    assert_eq!(refused(&act(vec![Op::SetRow { id: on(set), row: body() }])), no(ids::RIGID_BODY));
+    let hang = |id, parent| Op::Reparent { id: on(id), parent: on(parent), index: None, keep_world: true };
+    assert_eq!(refused(&act(vec![hang(set, group)])), no(ids::ACCESS));
+    let below = act(vec![hang(group, set)]);
+    assert!(matches!(below, Outcome::Applied { .. }), "{below:?}");
+}
+
 /// An input entry's apply at frame 1 (the Private item's `Invite` and `Uninvite`).
 fn input(w: &mut World, b: &mut EntryBuilder, i: &pe_world::input::Input) -> (Outcome, Footprint) {
     let e = b.next(Class::Input, Frame(1), Bytes::from(i.encode()));
@@ -1543,7 +1724,7 @@ fn a_home_s_saved_list_past_the_most_keeps_its_members_on_and_never_fails() {
     let saved: Vec<pe_core::MemberKey> = (0..MAX_INVITED as u8).map(|n| pe_core::MemberKey([n + 1; 32])).collect();
     let by_name = vec![saved[1], *saved.last().unwrap()];
     let access =
-        pe_world::preset::HomeAccess { who: Who::Invited, invited: saved.clone(), by_name, hold_scripts: false };
+        pe_world::preset::HomeAccess { who: Who::Invited, invited: saved.clone(), by_name, ..Default::default() };
     f.w.set_home_access(&access).expect("it opens");
     let list = f.w.invited();
     let mut members = [k0, k1];

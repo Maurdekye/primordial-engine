@@ -211,7 +211,10 @@ impl Part {
                 return None;
             }
             let marked = body.shapes.iter().any(|s| s.moved);
-            statics.push((id, SavedStatic { marked, digest: OnceLock::new(), row: OnceLock::new(), body }));
+            statics.push((
+                id,
+                SavedStatic { marked, digest: OnceLock::new(), row: OnceLock::new(), built: OnceLock::new(), body },
+            ));
         }
         let mut groups = Vec::new();
         for _ in 0..r.count(16) {
