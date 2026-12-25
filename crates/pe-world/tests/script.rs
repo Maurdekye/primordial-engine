@@ -1,19 +1,22 @@
 //! Scripts in the world (world-model.md 7.9, 9.2a; slice D): the tag, `Register` and `CommitScript`, re-keying, the
 //! modules table, the logic stages' hooks and import.
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use pe_core::{Frame, Hash, ObjectId, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, CutImport, DomainId, Outcome, PhysicsImage, Reason, SignedEntry, Tree};
 use pe_sim::{ColorSpace, ComponentDesc, ComponentId, FieldDesc, FieldKind, LinkType, Transform};
-use pe_world::components::{Hand, Light, SimSize, ids};
+use pe_world::components::{Active, Folder, Hand, Light, SimSize, ids};
 use pe_world::content::Content;
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
+use pe_world::here::Here;
 use pe_world::preset::home::{Home, home_on};
 use pe_world::savelog;
 use pe_world::script::{
-    Author, IdleScript, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, STOPS_NAME, TAG_NAME, attest_window,
-    pack_source, quorum, script_component_id, tag_desc,
+    Author, IdleScript, Kind, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, STOPS_NAME, TAG_NAME,
+    attest_window, pack_source, quorum, script_component_id, tag_desc,
 };
 use pe_world::{
     BlobRef, BlobStore, Blocked, BuildFailure, Claim, Footprint, FrameEnd, LogicReport, VoidKind, Voided, World, perm,
@@ -22,8 +25,9 @@ use pe_world::{
 const LAMP: u128 = 100;
 const HAND: u128 = 101;
 
+/// An object's id is a hash: far above any number, or a saved home gives it another one.
 fn oid(n: u128) -> ObjectId {
-    ObjectId::from_u128(n)
+    ObjectId::from_u128((1 << 100) + n)
 }
 
 /// Blink's fields in source version `src`: 1 and 2 have `period` and `phase` as f32 (2 adds `red`); 3 retypes `phase`
@@ -311,6 +315,41 @@ fn a_new_version_rekeys_rows_and_supersedes_the_old_ids() {
     }
 }
 
+/// A place goes back to a version from before the script on a lamp was changed (world-model.md 7.8c). A lamp that is still there keeps the
+/// script as it is now, and isn't touched at all if only that differs; one that is gone comes back without it, and that is counted. Red
+/// with the old version's rows brought: the edit is refused, and with it everything else in its portion.
+#[test]
+fn a_lamp_comes_back_though_its_script_was_changed_since() {
+    use pe_world::back::{Back, Place};
+    let mut f = fx();
+    // As everything that an edit makes has one.
+    f.w.insert(oid(LAMP), SimSize { metres: 1.0 }).unwrap();
+    with_v1(&mut f);
+    let was = f.w.clone();
+    let base = f.w.modules()[&asset()].version;
+    ok(&land(&mut f, false, &commit(asset(), Some(base), 2, 1)).0);
+    f.w.set_member(TestKeys::new(1, 3).key(0), perm::ADMIN);
+    let cells = [was.places().cell(oid(LAMP)).expect("a place")];
+    let of = Place { cells: &cells, parted: 1_000, removed: &[], piles: &[] };
+    let same = Back::of(&f.w, &was, &of);
+    assert!(same.is_empty(), "{same:?}");
+
+    let now = f32s(&[2.0, 0.5, 0.0]);
+    let away = Transform::at(Pos::ORIGIN.checked_add(pe_core::Offset([3.0, 0.0, 0.0])).unwrap());
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, ComponentId::TRANSFORM, bytemuck::bytes_of(&away).to_vec())])));
+    let moved = Back::of(&f.w, &was, &of);
+    assert_eq!((moved.back, moved.skipped), (1, 2), "its tag and its settings");
+    ok(&run(&mut f.w, &mut f.a, &moved.portions[0].edit));
+    assert_eq!(row(&f.w, blink(2).id()), Some(now));
+    assert!(Back::of(&f.w, &was, &of).is_empty(), "it is back");
+
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![Op::Delete { id: Target::Existing(oid(LAMP)) }])));
+    let gone = Back::of(&f.w, &was, &of);
+    assert_eq!((gone.back, gone.skipped), (1, 2));
+    ok(&run(&mut f.w, &mut f.a, &gone.portions[0].edit));
+    assert!(f.w.store().exists(oid(LAMP)) && row(&f.w, blink(2).id()).is_none());
+}
+
 /// Where source version `src`'s links keep what they last saw (logic.md 3.7).
 fn marks(src: u8, links: &[&str]) -> ComponentDesc {
     let fields: Vec<_> = links.iter().enumerate().map(|(k, n)| FieldDesc::new(n, FieldKind::U32, 16 * k, 4)).collect();
@@ -346,7 +385,14 @@ fn a_links_marks_are_not_edited_copied_or_missed() {
         assert!(matches!(refused(&run(&mut f.w, &mut f.a, &tx(vec![op]))), Reason::Invalid { .. }));
     }
 
-    let copy = Op::Copy { source: Target::Existing(oid(LAMP)), new: 0, parent: Target::Root, index: None, size: 1 };
+    let copy = Op::Copy {
+        source: Target::Existing(oid(LAMP)),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[oid(LAMP)]),
+    };
     let r = run(&mut f.w, &mut f.a, &tx(vec![copy]));
     ok(&r);
     let made = r.1.created[0];
@@ -389,7 +435,14 @@ fn a_stop_is_neither_copied_nor_saved() {
     f.w.logic_stage(|store, _, _, _, _| store.insert_raw(stops(1).id(), oid(LAMP), &[7; 16]).unwrap());
     assert_eq!(save(&f.w), before);
 
-    let copy = Op::Copy { source: Target::Existing(oid(LAMP)), new: 0, parent: Target::Root, index: None, size: 1 };
+    let copy = Op::Copy {
+        source: Target::Existing(oid(LAMP)),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[oid(LAMP)]),
+    };
     let r = run(&mut f.w, &mut f.a, &tx(vec![copy]));
     ok(&r);
     let made = r.1.created[0];
@@ -438,6 +491,131 @@ fn a_scripts_marks_go_with_its_tag() {
     assert!(footprint.rows.contains(&(oid(LAMP), stops.id())));
     assert_eq!((row(&f.w, tag(1)), row(&f.w, m.id()), row(&f.w, stops.id())), (None, None, None));
     assert_eq!(row(&f.w, blink(1).id()), Some(f32s(&[2.0, 0.5])), "the script's own data stays");
+}
+
+/// A script starts afresh where it runs again (logic.md 3.5b, 3.6): what the runner kept for it on an object goes when the
+/// object goes out of play or its mark is switched off, and again on the way back, since an object restored in between
+/// brings old ones. Whatever else is switched leaves them. Red: they stay, and the script runs for what changed meanwhile.
+#[test]
+fn a_scripts_marks_go_where_it_stops_and_where_it_runs_again() {
+    const BOX: u128 = 102;
+    const ELSEWHERE: u128 = 103;
+    let mut f = fx();
+    f.w.register_folders();
+    for (n, creator) in [(BOX, 0), (ELSEWHERE, 1)] {
+        f.w.create(oid(n), None, TestKeys::new(1, 3).key(creator), pe_world::GENESIS).unwrap();
+        f.w.insert(oid(n), Transform::at(Pos::ORIGIN)).unwrap();
+    }
+    f.w.insert(oid(ELSEWHERE), Active { on: 0, ..Active::default() }).unwrap();
+    let kept = [marks(1, &["glow"]), stops(1)];
+    ok(&land(&mut f, false, &with(with(first(1, 1), kept[0].clone()), kept[1].clone())).0);
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))])));
+    let hang = |under: Option<u128>| Op::Reparent {
+        id: Target::Existing(oid(LAMP)),
+        parent: under.map_or(Target::Root, |n| Target::Existing(oid(n))),
+        index: None,
+        keep_world: true,
+    };
+    let text = |s: &str| bytemuck::bytes_of(&BlobRef::of(s.as_bytes())).to_vec();
+    let on = |on: u8| bytemuck::bytes_of(&Active { on, ..Active::default() }).to_vec();
+    let off = |c: &[ComponentId]| bytemuck::bytes_of(&Active::default().listing(c.iter().copied()).unwrap()).to_vec();
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![hang(Some(BOX))])));
+    let cases: Vec<(&str, bool, Op, Op)> = vec![
+        ("the lamp", true, set(LAMP, ids::ACTIVE, on(0)), set(LAMP, ids::ACTIVE, on(1))),
+        ("its box", true, set(BOX, ids::ACTIVE, on(0)), set(BOX, ids::ACTIVE, on(1))),
+        ("its mark", true, set(LAMP, ids::ACTIVE, off(&[tag(1)])), set(LAMP, ids::ACTIVE, off(&[]))),
+        ("a move", true, hang(Some(ELSEWHERE)), hang(Some(BOX))),
+        (
+            "the box's name",
+            true,
+            set(BOX, ids::NAME, text(pe_world::templates::FOLDER)),
+            set(BOX, ids::NAME, text("Shelf")),
+        ),
+        ("its data", false, set(LAMP, ids::ACTIVE, off(&[blink(1).id()])), set(LAMP, ids::ACTIVE, off(&[]))),
+        ("a move in play", false, hang(None), hang(Some(BOX))),
+        ("another name", false, set(BOX, ids::NAME, text("Lamp")), set(BOX, ids::NAME, text("Shelf"))),
+    ];
+    let settle = |f: &mut Fx, what: &str, goes: bool, op: Op| {
+        for c in &kept {
+            f.w.logic_stage(|store, _, _, _, _| store.insert_raw(c.id(), oid(LAMP), &[7; 16]).unwrap());
+        }
+        // A name's text comes with the edit that sets it.
+        let words = [pe_world::templates::FOLDER, "Shelf", "Lamp"];
+        let named = words.into_iter().find(|w| matches!(&op, Op::SetRow { row, .. } if row.bytes == text(w)));
+        let inline = named.map(|w| w.as_bytes().to_vec()).into_iter().collect();
+        let r = run(&mut f.w, &mut f.a, &Transaction { inline, ..tx(vec![op]) });
+        assert!(matches!(r.0, Outcome::Applied { .. }), "{what}: {:?}", r.0);
+        for c in &kept {
+            assert_eq!(row(&f.w, c.id()).is_none(), goes, "{what}: {}", c.name());
+            assert_eq!(r.1.rows.contains(&(oid(LAMP), c.id())), goes, "{what}: a replica hears of it");
+        }
+        assert_eq!(row(&f.w, blink(1).id()), Some(f32s(&[2.0, 0.5])), "{what}: the script's own data stays");
+    };
+    for (what, goes, there, back) in cases {
+        settle(&mut f, what, goes, there);
+        settle(&mut f, what, goes, back);
+    }
+    settle(&mut f, "a folder", true, set(BOX, ids::FOLDER, bytemuck::bytes_of(&Folder::default()).to_vec()));
+    let tag_of = f.w.snapshot(Frame(1)).row_tag_of(oid(BOX), ids::FOLDER).unwrap();
+    let open = Op::RemoveRow { id: Target::Existing(oid(BOX)), component: ids::FOLDER, instance: 0, tag: tag_of };
+    settle(&mut f, "no folder any more", true, open);
+    // A script destroys the folder the lamp lies in, and leaves the lamp: with marks it was restored with, say. One that
+    // comes later in the same step runs on the lamp already, and what it writes there stays.
+    settle(&mut f, "a folder again", true, set(BOX, ids::FOLDER, bytemuck::bytes_of(&Folder::default()).to_vec()));
+    f.w.logic_stage(|store, _, _, _, _| {
+        kept.iter().for_each(|c| store.insert_raw(c.id(), oid(LAMP), &[7; 16]).unwrap())
+    });
+    f.w.logic_stage(|store, _, _, _, _| {
+        store.set_parent_keep_world(oid(LAMP), None, None).unwrap();
+        store.destroy(oid(BOX)).unwrap();
+        store.insert_raw(kept[1].id(), oid(LAMP), &[9; 16]).unwrap();
+    });
+    let report = LogicReport { removed: vec![oid(BOX)], orphaned: vec![oid(LAMP)], ..LogicReport::default() };
+    let fp = f.w.after_logic(Frame(1), &report);
+    for (c, there) in kept.iter().zip([None, Some(vec![9; 16])]) {
+        let gone = there.is_none();
+        assert_eq!(row(&f.w, c.id()), there, "left behind: {}", c.name());
+        assert_eq!(fp.rows.contains(&(oid(LAMP), c.id())), gone, "left behind: {}", c.name());
+    }
+    f.w.verify_tree_cache(DomainId(1)).expect("the tree cache stays true");
+}
+
+/// The list of what is off on an object follows the script: a new version's components take the places of the old ones of
+/// their names, one it doesn't have any more drops out, and with the script all of them do. An object in the bin too.
+/// Red: the list names ids that nothing has, and what was off comes back on.
+#[test]
+fn what_is_off_stays_off_in_a_new_version() {
+    const BINNED: u128 = 102;
+    let listed = |w: &World, n: u128| -> BTreeSet<ComponentId> {
+        w.store().get::<Active>(oid(n)).map(|a| a.listed().collect()).unwrap_or_default()
+    };
+    let mut f = fx();
+    f.w.create(oid(BINNED), None, TestKeys::new(1, 3).key(0), pe_world::GENESIS).unwrap();
+    let m = marks(1, &["glow"]);
+    ok(&land(&mut f, false, &with(first(1, 1), m.clone())).0);
+    let off = Active::default().listing([ids::LIGHT, tag(1), blink(1).id()]).unwrap();
+    for n in [LAMP, BINNED] {
+        let rows = vec![
+            set(n, tag(1), vec![]),
+            set(n, blink(1).id(), f32s(&[2.0, 0.5])),
+            set(n, ids::ACTIVE, bytemuck::bytes_of(&off).to_vec()),
+        ];
+        ok(&run(&mut f.w, &mut f.a, &tx(rows)));
+    }
+    let r = run(&mut f.w, &mut f.a, &tx(vec![Op::Delete { id: Target::Existing(oid(BINNED)) }]));
+    ok(&r);
+    let Outcome::Applied { inverse, .. } = r.0 else { panic!("applied") };
+    let base = f.w.modules()[&asset()].version;
+    ok(&land(&mut f, false, &commit(asset(), Some(base), 2, 1)).0);
+    let now = BTreeSet::from([ids::LIGHT, tag(2), blink(2).id()]);
+    assert_eq!(listed(&f.w, LAMP), now);
+    ok(&run(&mut f.w, &mut f.a, &Transaction::decode(&inverse.expect("a delete has one")).unwrap()));
+    assert_eq!(listed(&f.w, BINNED), now, "restored");
+    f.w.verify_tree_cache(DomainId(1)).expect("the tree cache stays true");
+    let base = f.w.modules()[&asset()].version;
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![Op::RemoveScript { script: asset(), base }])));
+    assert_eq!([LAMP, BINNED].map(|n| listed(&f.w, n)), [BTreeSet::from([ids::LIGHT]), BTreeSet::from([ids::LIGHT])]);
+    f.w.verify_tree_cache(DomainId(1)).expect("the tree cache stays true");
 }
 
 /// A component that calls itself the marks but isn't laid out as such is refused, as any other name with a dot is.
@@ -501,6 +679,50 @@ fn a_lossy_rekey_is_refused_on_others_held_objects_and_reported_elsewhere() {
     assert_eq!(rk.losses.len(), 1);
     assert_eq!((rk.losses[0].field.as_deref(), rk.losses[0].zeroed), (Some("phase"), true));
     assert_eq!(&row(&f.w, blink(3).id()).unwrap()[..4], &2.0f32.to_le_bytes(), "period copied");
+}
+
+/// In a merge a frame's end does to a commit in W what it did in O (divergence.md 9.3), whatever W would say of it: a version
+/// that became active does, over data B holds, one that was voided is, and one that still waits waits. What only W has is
+/// judged as ever, and what W hasn't is named.
+#[test]
+fn a_frame_s_end_does_in_a_merge_what_it_did_in_o() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let kb = TestKeys::new(1, 3).key(1);
+    let before = f.w.clone();
+    let t = commit(asset(), Some(f.w.modules()[&asset()].version), 3, 1);
+    ok(&run(&mut f.w, &mut f.a, &t));
+    let version = f.w.pending()[&asset()].version;
+    let deadline = f.w.pending()[&asset()].deadline;
+    let waits = f.w.clone();
+    ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
+    let attested = f.w;
+    let hold = Claim { hand: oid(HAND), member: kb, since: Frame(0), until: Frame(1_000_000) };
+
+    let (mut o, mut w) = (attested.clone(), attested.clone());
+    w.set_claim(oid(LAMP), hold).unwrap();
+    let end = o.end_frame(Frame(1));
+    assert_eq!(w.clone().end_frame(Frame(1)).voided[0].kind, VoidKind::RekeyBlockedAtActivation, "on its own");
+    let (did, missing) = w.end_frame_as(Frame(1), &end, &o);
+    assert_eq!((rekeyed(&did).losses.len(), &missing[..]), (1, &[][..]), "what B's object lost is told");
+    assert_eq!((w.modules(), w.pending()), (o.modules(), o.pending()));
+    assert_eq!(row(&w, blink(3).id()), row(&o, blink(3).id()));
+
+    // O ends the frame with it still waiting; at its deadline it's voided there. B has made a script of their own.
+    let (mut o, mut w) = (waits.clone(), attested.clone());
+    ok(&run(&mut w, &mut f.b, &first(5, 1)));
+    let end = o.end_frame(Frame(1));
+    assert_eq!(w.end_frame_as(Frame(1), &end, &o), (FrameEnd::default(), vec![]));
+    assert_eq!(w.pending()[&asset()].void, None);
+    let end = o.end_frame(deadline);
+    let (did, missing) = w.end_frame_as(deadline, &end, &o);
+    let kinds: Vec<_> = did.voided.iter().map(|v| (v.version == version, v.kind)).collect();
+    assert_eq!(kinds, [(true, VoidKind::Unattested), (false, VoidKind::Unattested)]);
+    assert_eq!((did.activated.len(), missing.len()), (0, 0));
+
+    let (mut o, mut w) = (attested, before);
+    let end = o.end_frame(Frame(1));
+    assert_eq!(w.end_frame_as(Frame(1), &end, &o), (FrameEnd::default(), vec![(asset(), version)]));
 }
 
 #[test]
@@ -660,7 +882,8 @@ fn reopened() -> Fx {
     f.w.set_steps_before(1_000);
     let source = f.w.blobs().put(&archive(1));
     let ran = Some(Ran { born: 7, changed: 9 });
-    f.w.add_idle_script(asset(), source, false, &[tag_desc(&v_of(1)), blink(1)], &[], ran, Author::LOGIC).unwrap();
+    f.w.add_idle_script(asset(), source, Kind::Shared, &[tag_desc(&v_of(1)), blink(1)], &[], ran, Author::LOGIC)
+        .unwrap();
     ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))])));
     f
 }
@@ -701,7 +924,7 @@ fn a_first_version_goes_on_objects_in_the_edit_that_adds_it() {
     let commit_only = first(1, 1);
     ok(&run(&mut f.w, &mut f.a, &t));
     let idle = f.w.idle_scripts()[&asset()].clone();
-    assert_eq!((idle.v(), idle.ran, idle.local), (v_of(1), None, false));
+    assert_eq!((idle.v(), idle.ran, idle.kind), (v_of(1), None, Kind::Shared));
     assert_eq!(IdleScript::from_bytes(&idle.to_bytes()), Some(idle));
     assert!(f.w.modules().is_empty(), "nothing runs yet");
     ok(&run(&mut f.w, &mut f.b, &tx(vec![set(LAMP, blink(1).id(), f32s(&[3.0, 0.5]))])));
@@ -761,7 +984,14 @@ fn a_failed_first_version_stays_only_with_data_on_an_object() {
 fn a_saved_script_starts_again_as_it_was_whatever_its_size() {
     let mut f = reopened();
     let copies = MAX_REKEY_ROWS / 2;
-    let copy = |new| Op::Copy { source: Target::Existing(oid(LAMP)), new, parent: Target::Root, index: None, size: 1 };
+    let copy = |new| Op::Copy {
+        source: Target::Existing(oid(LAMP)),
+        new,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[oid(LAMP)]),
+    };
     for first in (0..copies).step_by(4_096) {
         ok(&run(&mut f.w, &mut f.a, &tx((first..copies.min(first + 4_096)).map(|k| copy(k - first)).collect())));
     }
@@ -819,14 +1049,14 @@ fn a_bad_saved_script_is_refused() {
     let source = f.w.blobs().put(&archive(2));
     let root = f.w.root();
     let (own, other) = ([tag_desc(&v_of(2)), blink(2)], [tag_desc(&v_of(2)), blink(1)]);
-    assert!(f.w.add_idle_script(asset(), source, false, &own, &[], None, Author::LOGIC).is_err());
-    assert!(f.w.add_idle_script([5; 32], source, false, &other, &[], None, Author::LOGIC).is_err());
+    assert!(f.w.add_idle_script(asset(), source, Kind::Shared, &own, &[], None, Author::LOGIC).is_err());
+    assert!(f.w.add_idle_script([5; 32], source, Kind::Shared, &other, &[], None, Author::LOGIC).is_err());
     assert_eq!(f.w.root(), root);
-    f.w.add_idle_script([5; 32], source, true, &own, &[], None, Author::LOGIC).unwrap();
-    assert!(f.w.idle_scripts()[&[5; 32]].local);
+    f.w.add_idle_script([5; 32], source, Kind::Local, &own, &[], None, Author::LOGIC).unwrap();
+    assert_eq!(f.w.idle_scripts()[&[5; 32]].kind, Kind::Local);
     let mut full = with_scripts(MAX_SCRIPTS);
     let source = full.w.blobs().put(&archive(2));
-    assert_eq!(full.w.add_idle_script([5; 32], source, false, &own, &[], None, Author::LOGIC), Err(FULL));
+    assert_eq!(full.w.add_idle_script([5; 32], source, Kind::Shared, &own, &[], None, Author::LOGIC), Err(FULL));
 }
 
 /// A joiner has the entry too, with the source, so it can build the script itself.
@@ -1884,8 +2114,12 @@ fn a_local_commit_takes_effect_in_its_own_entry() {
     let mut f = fx();
     with_v1(&mut f);
     let before = f.w.modules()[&asset()].clone();
+    let was = f.w.snapshot(Frame(1)).info(oid(LAMP)).unwrap().version;
     let r = run2(&mut f.w, &mut f.a, &local(commit(asset(), Some(before.version), 2, 1)));
     ok(&r);
+    let Outcome::Applied { notes, .. } = &r.0 else { unreachable!() };
+    let moved = pe_seams::Note::Rekeyed(std::sync::Arc::new(vec![(oid(LAMP), was)]));
+    assert_eq!(*notes, [moved], "its author learns what it moved, and from which version");
     let m = f.w.modules()[&asset()].clone();
     assert_eq!((m.v(), m.local, m.activate_at, m.born), (v_of(2), true, Frame(2), before.born));
     assert!(f.w.pending().is_empty(), "nothing waits for a quorum");
@@ -2220,7 +2454,11 @@ fn a_saved_domain_opens_with_its_scripts_data() {
     assert!(w.modules().is_empty(), "no version runs yet");
     let idle = &w.idle_scripts()[&asset()];
     let ran = Some(Ran { born: 2, changed: 2 });
-    assert_eq!((idle.v(), idle.ran, idle.local), (v_of(8), ran, false), "and it keeps its place among the scripts");
+    assert_eq!(
+        (idle.v(), idle.ran, idle.kind),
+        (v_of(8), ran, Kind::Shared),
+        "and it keeps its place among the scripts"
+    );
     let key = pe_world::per_player::ModeKey { component: ids::LIGHT, field: brightness(), object: Some(lamp) };
     assert!(w.per_player().modes.contains_key(&key));
     assert_eq!(w.cycle_pins().len(), 1);
@@ -2258,7 +2496,7 @@ impl Running {
         if last {
             n.closing();
         }
-        assert_eq!((n.missed, n.skipped), (0, 0));
+        assert_eq!((n.missed.len(), n.skipped), (0, 0));
         let b = savelog::encode(&mut self.at, &n.change, n.next, 0, false);
         self.file.extend_from_slice(&b);
         self.t.saved(n);
@@ -2593,11 +2831,10 @@ fn an_object_left_with_nothing_goes_with_its_script() {
     f.w.insert(oid(311), Transform::at(Pos::ORIGIN)).unwrap();
     bare(&mut f.w, 312, Some(311));
     ok(&run(&mut f.w, &mut f.a, &tx(vec![data(312)])));
-    let was = f.w.store().node(oid(LAMP));
     let gone = [300, 302, 303, 304, 310, 312].map(oid);
     let versions = {
         let w = f.w.clone();
-        move |of: [ObjectId; 8]| {
+        move |of: [ObjectId; 7]| {
             let mut v = of.map(|o| {
                 let n = w.store().node(o);
                 (o, pe_seams::Version { entry: pe_core::EntryRef(Hash(n.version_entry)), op: n.version_op })
@@ -2621,14 +2858,12 @@ fn an_object_left_with_nothing_goes_with_its_script() {
     lost.extend([LAMP, 301, 306].map(|n| (oid(n), tag(1).0)));
     lost.sort();
     assert_eq!((&took.gone[..], &took.lost), (&gone[..], &lost));
-    assert_eq!(took.was, versions([LAMP, 301, 305, 306, 307, 308, 309, 311].map(oid)));
+    assert_eq!(took.was, versions([LAMP, 301, 305, 306, 307, 308, 309].map(oid)), "not 311, which only lost a child");
     for n in 300..=312 {
         assert_eq!(f.w.store().exists(oid(n)), !gone.contains(&oid(n)), "{n}");
         assert!(f.w.tombstone(oid(n)).is_none());
     }
-    let now = f.w.store().node(oid(LAMP));
     assert_eq!(f.w.store().children(oid(LAMP)).count(), 0);
-    assert_ne!(was.structural_entry, now.structural_entry, "a parent whose child went is told");
     without_script(&f.w);
     without_script(&joined(&f.w));
 }
@@ -2790,7 +3025,14 @@ fn a_script_with_more_rows_than_a_version_may_move_can_be_removed() {
     let mut f = fx();
     with_v1(&mut f);
     let copies = MAX_REKEY_ROWS / 2;
-    let copy = |new| Op::Copy { source: Target::Existing(oid(LAMP)), new, parent: Target::Root, index: None, size: 1 };
+    let copy = |new| Op::Copy {
+        source: Target::Existing(oid(LAMP)),
+        new,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[oid(LAMP)]),
+    };
     for first in (0..copies).step_by(4_096) {
         ok(&run(&mut f.w, &mut f.a, &tx((first..copies.min(first + 4_096)).map(|k| copy(k - first)).collect())));
     }
@@ -2873,4 +3115,40 @@ fn cost_of_a_removal() {
         let plan = f.w.removal(&asset(), me).unwrap();
         println!("  the plan alone {:?}, {} go", t.elapsed(), plan.gone.len());
     }
+}
+
+/// Where nobody has all of the world, a script and what is done to an object come one after the other (7.9): together, whoever lacks
+/// the object could judge neither, and wouldn't have the script. Everybody refuses it alike, by its bytes. Red if it is taken: then
+/// only one of the two has the script.
+#[test]
+fn with_a_range_a_script_and_an_object_come_apart() {
+    let light = || set(LAMP, ids::LIGHT, bytemuck::bytes_of(&Light::default()).to_vec());
+    let together = || {
+        let mut t = first(1, 1);
+        t.ops.push(light());
+        t
+    };
+    let mut whole = fx();
+    ok(&run(&mut whole.w, &mut whole.a, &together()));
+
+    let mut all = fx();
+    pe_world::test_util::give_range(&mut all.w);
+    let mut lacks = fx();
+    lacks.w = all.w.part([oid(HAND)]).unwrap();
+    lacks.w.set_here(Here::only_from(pe_core::coords::MAX_LEVEL + 1));
+    let asks =
+        |t: Transaction| Transaction { preconditions: vec![pe_world::edit::Precondition::Exists(oid(LAMP))], ..t };
+    for f in [&mut all, &mut lacks] {
+        for t in [together(), asks(first(1, 1))] {
+            assert_eq!(refused(&run(&mut f.w, &mut f.b, &t)), Reason::Invalid { field: None });
+            assert!(f.w.pending().is_empty());
+        }
+        ok(&run(&mut f.w, &mut f.a, &first(1, 1)));
+        assert_eq!(f.w.pending().len(), 1);
+    }
+    let r = run(&mut all.w, &mut all.a, &tx(vec![light()]));
+    assert!(matches!(r.0, Outcome::Applied { .. }), "{:?}", r.0);
+    let r = run(&mut lacks.w, &mut lacks.a, &tx(vec![light()]));
+    assert!(matches!(r.0, Outcome::NotHere { .. }), "{:?}", r.0);
+    assert_eq!(lacks.w.pending(), all.w.pending());
 }
