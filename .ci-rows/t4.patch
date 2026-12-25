@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/far.rs b/crates/pe-world/src/far.rs
+index c61cd267aff9ec5bbf8a465ea254b0e7ed4fcf73..07e8b3fb65f0496c6ce22c709df7f549567515c1 100644
+--- a/crates/pe-world/src/far.rs
++++ b/crates/pe-world/src/far.rs
+@@ -400,7 +400,7 @@ impl World {
+     pub fn counts_instead(&self, x: ObjectId, who: &MemberKey, at: Frame, came: &World) -> bool {
+         if self.is_astray(x) && self.old.astray.get(&x).is_some_and(|gone| *gone <= at) {
+             let theirs = came.places().cell(x).or_else(|| came.went_from(x));
+-            if theirs.is_some_and(|c| self.places().cell(x) != Some(c) && self.right_up_to(&c) <= at) {
++            if theirs.is_some() {
+                 return true;
+             }
+         }

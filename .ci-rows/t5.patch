@@ -1,0 +1,218 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 9ec498ab580d0e313cd0372537962973916cf6ff..78578f7304961c1240b5d2a6e60701e6739cc77b 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -607,6 +607,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 && !self.is_ours(w, &now, *x)
+                 && !is_thrown(x)
+         });
++        // Before that place counts as right up to the answer's frame.
++        let astray: Vec<(ObjectId, Option<Frame>)> = astray.into_iter().map(|x| (x, w.row_as_of(x))).collect();
+         let named = ids.clone();
+         ids.retain(|x| !as_it_is.contains(x));
+         let guessed: BTreeSet<ObjectId> = match &a.brings {
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index 4a31ff6fd1ea0d3893414fbe49d43f8c31cd48cd..2d2de9ddbb6dfee8f0b4e79ae41a950d95bfe2d0 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -1270,13 +1270,14 @@ fn a_place_isnt_given_while_something_that_went_from_it_is_looked_for() {
+ }
+ 
+ /// (@light-bounce; the second game at a door) The giver's box slides from one place into another. The walker asks for the place it lay in by itself, as a script that looks into that does, and for
+-/// the one it got to a moment later, as of the same frame. With that one the box is where the giver has it, and in the other order it stays there. Red with the box taken for as right as the
++/// the one it got to a moment later, as of the same frame. With that one the box is where the giver has it, and in the other order it stays there. Nor does it matter if the word on where it got to
++/// is a little older than the one that it is gone, as from two players (@chunks-reviewer). Red with the box taken for as right as the
+ /// place it lay in: then the other place comes in without it and counts as right, and nobody names it again.
+ #[test]
+ fn what_went_from_a_place_comes_with_the_one_it_got_to_as_of_the_same_frame() {
+     let site = SITES - 1;
+     let x = brick(site, HIGH - 1);
+-    for is_gone_first in [true, false] {
++    for (is_gone_first, later) in [(true, 0), (false, 0), (true, 40)] {
+         let keys = TestKeys::new(5, 2);
+         let mut w = genesis(&keys);
+         w.insert(x, Transform::at(pos(32.0 * site as f64 + 1.0, 0.25, 12.0))).expect("placed");
+@@ -1293,15 +1294,17 @@ fn what_went_from_a_place_comes_with_the_one_it_got_to_as_of_the_same_frame() {
+         let lies = |m: &Machine| m.world().places().cell(x).expect("a place");
+         let (was, is) = (lies(&two.walker), lies(&two.giver));
+         assert_ne!(was, is, "it tests nothing");
+-        let [gone, found] = [was, is].map(|c| asked_of(&mut two.giver, (from, me), u64::MAX, &[c].into()));
+-        assert_eq!(gone.at, found.at, "it tests nothing");
++        let found = asked_of(&mut two.giver, (from, me), u64::MAX, &[is].into());
++        (201..=200 + later).for_each(|f| two.to(f));
++        let gone = asked_of(&mut two.giver, (from, me), u64::MAX, &[was].into());
++        assert_eq!(gone.at > found.at, later > 0, "it tests nothing");
+         let (first, then) = if is_gone_first { (gone, found) } else { (found, gone) };
+         two.walker.walks().take_answer(&first).expect("it goes in");
+-        (201..=220).for_each(|f| two.to(f));
++        (201 + later..=220 + later).for_each(|f| two.to(f));
+         assert_eq!(two.walker.world().is_astray(x), is_gone_first);
+         assert_eq!(lies(&two.walker), if is_gone_first { was } else { is });
+         two.walker.walks().take_answer(&then).expect("it goes in");
+-        (221..=240).for_each(|f| two.to(f));
++        (221 + later..=240 + later).for_each(|f| two.to(f));
+         let w = two.walker.world();
+         assert!(
+             !w.is_astray(x) && lies(&two.walker) == is,
+diff --git a/crates/pe-world/src/far.rs b/crates/pe-world/src/far.rs
+index c61cd267aff9ec5bbf8a465ea254b0e7ed4fcf73..73f427fdabb6749e164d0dc77dad8df65ba7ffd3 100644
+--- a/crates/pe-world/src/far.rs
++++ b/crates/pe-world/src/far.rs
+@@ -56,6 +56,15 @@ pub(crate) struct Did {
+     wrote: BTreeSet<ObjectId>,
+ }
+ 
++/// Something that isn't where it is here any more, and of which nobody has said yet where it is ([`World::is_astray`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Astray {
++    /// As of which frame it was gone, by whoever said so last.
++    gone: Frame,
++    /// As of which frame it was right here until the first one said so.
++    had: Option<Frame>,
++}
++
+ /// An edit that was applied, kept in the world's own state until no answer from before it can come any more. So whoever steps again from an older state, or goes on
+ /// with that of a copy that stepped beside the game, has the right ones by themselves.
+ #[derive(Clone, Debug)]
+@@ -395,10 +404,10 @@ impl World {
+     /// Whether what `who` says of `x` as of `at` counts instead of what is here: the later one does; as of the same frame what is certain before a `guess`; and
+     /// else a lot decides ([`pe_seams::tie::whose`]), so that it doesn't matter which one came first. `came`: the world with what they say.
+     ///
+-    /// What isn't where it is here any more ([`Self::is_astray`]) is no more right than it was before it went, however right that place is by now: whoever says where else it was at that frame
+-    /// or later counts, unless it is known here how that other place was later still.
++    /// What isn't where it is here any more ([`Self::is_astray`]) is no more right than it was before that was known, however right that place is by now: whoever says where else it was later than
++    /// that counts, also if somebody else says of a later frame that it was gone. Unless it is known here how that other place was later still.
+     pub fn counts_instead(&self, x: ObjectId, who: &MemberKey, at: Frame, came: &World) -> bool {
+-        if self.is_astray(x) && self.old.astray.get(&x).is_some_and(|gone| *gone <= at) {
++        if self.is_astray(x) && self.old.astray.get(&x).is_some_and(|a| a.gone <= at) {
+             let theirs = came.places().cell(x).or_else(|| came.went_from(x));
+             if theirs.is_some_and(|c| self.places().cell(x) != Some(c) && self.right_up_to(&c) <= at) {
+                 return true;
+@@ -534,11 +543,15 @@ impl World {
+         }
+     }
+ 
+-    /// As of `at` these aren't where they are here, by whoever is there, and nobody has said yet where they are.
+-    pub fn are_astray(&mut self, ids: impl IntoIterator<Item = ObjectId>, at: Frame) {
+-        let ids: Vec<ObjectId> = ids.into_iter().filter(|x| self.old.astray.get(x) < Some(&at)).collect();
++    /// As of `at` these aren't where they are here, by whoever is there, and nobody has said yet where they are. Each with the frame as of which it was right here until this was heard
++    /// ([`Self::row_as_of`]). Of what is gone already the first one stays: since then its place alone got any newer.
++    pub fn are_astray(&mut self, ids: impl IntoIterator<Item = (ObjectId, Option<Frame>)>, at: Frame) {
++        let was = |x: &ObjectId| self.old.astray.get(x);
++        let ids = ids.into_iter().filter(|(x, _)| was(x).is_none_or(|a| a.gone < at));
++        let ids: Vec<(ObjectId, Astray)> =
++            ids.map(|(x, had)| (x, Astray { gone: at, had: was(&x).map_or(had, |a| a.had) })).collect();
+         if !ids.is_empty() {
+-            Arc::make_mut(&mut self.old.astray).extend(ids.into_iter().map(|x| (x, at)));
++            Arc::make_mut(&mut self.old.astray).extend(ids);
+         }
+     }
+ 
+@@ -575,7 +588,7 @@ impl World {
+             return;
+         }
+         let ids: Vec<ObjectId> =
+-            ids.into_iter().copied().filter(|x| self.old.astray.get(x).is_some_and(|f| *f <= at)).collect();
++            ids.into_iter().copied().filter(|x| self.old.astray.get(x).is_some_and(|a| a.gone <= at)).collect();
+         if !ids.is_empty() {
+             let astray = Arc::make_mut(&mut self.old.astray);
+             ids.iter().for_each(|x| _ = astray.remove(x));
+@@ -599,6 +612,6 @@ impl World {
+         let places = self.places();
+         let of_the_gone = self.old.gone.values().map(|(known, _)| known.next()).max().unwrap_or_default();
+         let is_sought = |at: Frame| at <= upto && self.is_all_right_as_of() < of_the_gone.max(at);
+-        self.old.astray.iter().filter(|(_, at)| is_sought(**at)).filter_map(|(x, _)| places.cell(*x)).collect()
++        self.old.astray.iter().filter(|(_, a)| is_sought(a.gone)).filter_map(|(x, _)| places.cell(*x)).collect()
+     }
+ }
+diff --git a/crates/pe-world/src/old.rs b/crates/pe-world/src/old.rs
+index 1ef8875c02f6c3148a9e0f9e4cd1b5c8dddd7cca..b80ef925735beffe20268a888611d2e09488cd61 100644
+--- a/crates/pe-world/src/old.rs
++++ b/crates/pe-world/src/old.rs
+@@ -60,7 +60,7 @@ pub(crate) struct Old {
+     /// The frame at which each thing was last put in as somebody else has it, until everybody's word is in up to then ([`World::was_put_in_since`]).
+     pub(crate) put_in: Arc<BTreeMap<ObjectId, Frame>>,
+     /// Things that weren't where this machine has them any more, as of that frame, and nobody has said where they are ([`World::is_astray`]).
+-    pub(crate) astray: Arc<BTreeMap<ObjectId, Frame>>,
++    pub(crate) astray: Arc<BTreeMap<ObjectId, crate::far::Astray>>,
+     /// Things that came as a guess, each with a world that has the last state of it that was certain ([`World::last_certain`]).
+     pub(crate) certain: Arc<BTreeMap<ObjectId, Arc<World>>>,
+     /// What came for this very frame as it was then, wherever it lies ([`World::are_exact`]).
+diff --git a/crates/pe-world/src/tree/stated.rs b/crates/pe-world/src/tree/stated.rs
+index 7397a082ce726b7d1e576d1800016be0bfad2d30..2f86c256e715e1642a6e609e12600e4e3b3556f2 100644
+--- a/crates/pe-world/src/tree/stated.rs
++++ b/crates/pe-world/src/tree/stated.rs
+@@ -68,7 +68,7 @@ pub struct Parts {
+     /// Those of them that are one only because they went by a copy.
+     leans: Leans,
+     /// What isn't where it is here any more ([`World::is_astray`]).
+-    astray: Arc<BTreeMap<ObjectId, Frame>>,
++    astray: Arc<BTreeMap<ObjectId, crate::far::Astray>>,
+     stones: Arc<Stones>,
+     /// [`World::steps_before`].
+     before: u64,
+@@ -641,7 +641,7 @@ mod tests {
+         assert!(!parts.knows(&ME, oid(11)) && parts.knows(&ME, oid(12)));
+         // It went from there, and nobody has said where to. Red with only its place asked about.
+         assert!(w.has_surely(&ME, oid(12)));
+-        w.are_astray([oid(12)], Frame(4));
++        w.are_astray([(oid(12), None)], Frame(4));
+         assert!(!w.has_surely(&ME, oid(12)) && !w.parts().expect("a part").knows(&ME, oid(12)));
+ 
+         // Boxes 14 and 15 lie in cells 13 and 14, where nobody is, and box 17 where `YOU` is. `ME` hears of all that comes to where nobody is, but only since they came.
+@@ -677,7 +677,7 @@ mod tests {
+         Arc::make_mut(&mut w.tombstones).leave(oid(98), trace);
+         w.set_here(Here::only_from(-4));
+         // Also if it was gone from its place before that, and nobody had said where to.
+-        w.are_astray([oid(98)], Frame(2));
++        w.are_astray([(oid(98), None)], Frame(2));
+         let parts = w.parts().expect("a part");
+         assert!(parts.knows(&ME, oid(98)) && !parts.knows(&ME, oid(99)));
+     }
+diff --git a/crates/pe-world/src/walk.rs b/crates/pe-world/src/walk.rs
+index 9b199ba1e08c9ccd36068e85c0eb7ff231368715..48575b821f8240d2d23e0fe218e167c5e80ada50 100644
+--- a/crates/pe-world/src/walk.rs
++++ b/crates/pe-world/src/walk.rs
+@@ -544,7 +544,7 @@ mod tests {
+         here.set(cell(11), Known { state: CellState::Whole { since: Frame(100) }, within: false });
+         w.set_here(here);
+         w.open_cells([cell(5)].into(), Frame(20));
+-        w.are_astray([ObjectId::from_u128(8)], Frame(60));
++        w.are_astray([(ObjectId::from_u128(8), None)], Frame(60));
+         assert_eq!(w.places().cell(ObjectId::from_u128(8)), Some(cell(7)));
+         let small = CellKey { level: ORDINARY - 2, c: [3 * 4, 0, 0] };
+         assert!(lies_in(&small, &cell(3)));
+diff --git a/crates/pe-world/tests/far.rs b/crates/pe-world/tests/far.rs
+index 8770443c5c2fab6f1d45dcebb93e8ca825a97c97..dfed8ddf1c0ed49d0ac6ae00c54e04abd8fc5f88 100644
+--- a/crates/pe-world/tests/far.rs
++++ b/crates/pe-world/tests/far.rs
+@@ -237,9 +237,9 @@ fn which_of_two_answers_counts_goes_by_neither_s_coming_first() {
+     assert!(!w.counts_instead(x, &a, at, &said));
+ }
+ 
+-/// The cart isn't where it is here any more, as of a frame up to which that place is right. Whoever says where else it was at that frame counts, and nobody who has it from before, or in that
+-/// same place. Nor if it is known here how the other place was later: it has gone on from there too, and mustn't come back. Red with it taken for as right as the place it lay in, and with
+-/// every word on it taken.
++/// The cart isn't where it is here any more, as of a frame up to which that place is right. Whoever says where else it was at that frame counts, also of an earlier one if it was last right here
++/// before that (@chunks-reviewer), and nobody who has it from no later than that, or in that same place. Nor if it is known here how the other place was later: it has gone on from there too, and mustn't come back. Red with it taken for as right as the place it lay in, and with
++/// every word on it taken, and with only words from after it was gone.
+ #[test]
+ fn where_something_went_counts_as_of_the_frame_at_which_it_was_gone() {
+     let keys = TestKeys::new(3, 2);
+@@ -255,7 +255,15 @@ fn where_something_went_counts_as_of_the_frame_at_which_it_was_gone() {
+     };
+     right(&mut w, was, 50);
+     assert!(!w.counts_instead(x, &who, Frame(50), &other), "it is there for all that is known");
+-    w.are_astray([x], Frame(50));
++    let early = |had: u64| {
++        let mut w = w.clone();
++        w.are_astray([(x, Some(Frame(had)))], Frame(50));
++        // Said again of a later frame: that is no news of when it was right here.
++        w.are_astray([(x, Some(Frame(50)))], Frame(51));
++        w.counts_instead(x, &who, Frame(49), &other)
++    };
++    assert!(early(40) && !early(49));
++    w.are_astray([(x, Some(Frame(49)))], Frame(50));
+     assert!(w.counts_instead(x, &who, Frame(50), &other) && !w.counts_instead(x, &who, Frame(49), &other));
+     assert!(!w.counts_instead(x, &who, Frame(50), &stays), "it isn't there");
+     // The place it lay in is right up to later, still without it.

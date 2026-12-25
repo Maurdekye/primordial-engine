@@ -385,3 +385,23 @@ fn a_give_up_cleared_past_its_present_isn_t_put_back_by_a_rebuild() {
     s.retain_by(&[a, b], |key, f| !(*key == a && f.0 == N));
     assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(5 * N) }, "the rebuild put the give-up back");
 }
+
+/// What a member signed last at each frame, newest first: a corrected root in the first one's place, under another set of
+/// entries too, and nobody else's.
+#[test]
+fn the_newest_signature_of_each_frame_is_given() {
+    let (me, other) = (k(1), k(2));
+    let mut s = Sigs::new(N);
+    let point = |i: u64, digest, root| SigPoint { frame: Frame(i * N), digest: h(digest), root: h(root) };
+    for i in 1..=4 {
+        s.own(me, point(i, "d", "first"));
+        take_all(&mut s, &[sig(other, i * N, "d", "theirs", u64::MAX)]);
+    }
+    s.own(me, point(2, "d", "corrected"));
+    for digest in ["a", "z"] {
+        s.own(me, point(1, digest, digest));
+    }
+    let below_4 = s.newest_of(me, Frame(4 * N), 9);
+    assert_eq!(below_4, [point(3, "d", "first"), point(2, "d", "corrected"), point(1, "z", "z")]);
+    assert_eq!(s.newest_of(me, Frame(4 * N + 1), 2), [point(4, "d", "first"), point(3, "d", "first")]);
+}

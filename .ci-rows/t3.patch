@@ -1,0 +1,21 @@
+diff --git a/crates/pe-world/src/far.rs b/crates/pe-world/src/far.rs
+index c61cd267aff9ec5bbf8a465ea254b0e7ed4fcf73..7e0c050f4059d9b28806e82372183204280baa7d 100644
+--- a/crates/pe-world/src/far.rs
++++ b/crates/pe-world/src/far.rs
+@@ -394,16 +394,7 @@ impl World {
+ 
+     /// Whether what `who` says of `x` as of `at` counts instead of what is here: the later one does; as of the same frame what is certain before a `guess`; and
+     /// else a lot decides ([`pe_seams::tie::whose`]), so that it doesn't matter which one came first. `came`: the world with what they say.
+-    ///
+-    /// What isn't where it is here any more ([`Self::is_astray`]) is no more right than it was before it went, however right that place is by now: whoever says where else it was at that frame
+-    /// or later counts, unless it is known here how that other place was later still.
+     pub fn counts_instead(&self, x: ObjectId, who: &MemberKey, at: Frame, came: &World) -> bool {
+-        if self.is_astray(x) && self.old.astray.get(&x).is_some_and(|gone| *gone <= at) {
+-            let theirs = came.places().cell(x).or_else(|| came.went_from(x));
+-            if theirs.is_some_and(|c| self.places().cell(x) != Some(c) && self.right_up_to(&c) <= at) {
+-                return true;
+-            }
+-        }
+         let had = self.row_as_of(x);
+         if had != Some(at) {
+             return had < Some(at);
