@@ -4117,8 +4117,12 @@ mod tests {
                 if let Some((t, s)) = a.queue.drain(4).into_iter().next() {
                     let chain = pe_core::ChainId(Hash([90; 32]));
                     let draft = pe_world::Draft { author: ALICE, line: LineId(Hash([7; 32])), chain, seq };
+                    let had: Vec<_> = w.idle_scripts().values().map(|i| i.version.entry).collect();
                     let (o, mut w) = w.dry_run_draft_state(CoreFrame(at), &draft, &s.tx);
-                    let entry = w.idle_scripts().values().map(|i| i.version.entry).next().expect("the shader");
+                    // The shader it commits has the entry's name, else the Table it changes.
+                    let shader = w.idle_scripts().values().map(|i| i.version.entry).find(|e| !had.contains(e));
+                    let table = || w.snapshot(CoreFrame(at)).info(id(10)).expect("the Table").version.entry;
+                    let entry = shader.unwrap_or_else(table);
                     w.set_frame(CoreFrame(at + 1));
                     a.src.publish(w.snapshot(CoreFrame(at)));
                     a.queue.settle(t, Receipt::Submitted { change: entry.into(), frame: at, chain, seq });
@@ -4188,6 +4192,59 @@ mod tests {
         assert_eq!(turn("/Table"), None, "she had read it as it was");
         assert_eq!(turn("/Table/Lamp"), Some(RefusalCode::StaleVersion), "she never saw what Bob did");
         JOINING.with(|x| x.set(false));
+    }
+
+    /// The shader guide's way to change one object alone: it gets a shader of its own and then its values, and the other
+    /// object that uses the old one keeps it.
+    #[test]
+    fn one_object_alone_gets_another_shader_as_the_guide_says() {
+        use pe_world::components::Material;
+        use pe_world::components::ids::MATERIAL;
+        use pe_world::edit::{Op, Row, Target};
+        use pe_world::script::{Author, Kind};
+        const OLD: [u8; 32] = [7; 32];
+        let mut made = None;
+        let a = api_with(|w| {
+            let block = Reads::default().read("Water", "// 1").unwrap();
+            let source = w.blobs().put(&block);
+            let desc = pe_world::shader::Shader::read(&block).unwrap().component(&OLD, &Hash(source.hash));
+            w.add_idle_script(OLD, source, Kind::Shader, &[desc], &[], None, Author::LOGIC).unwrap();
+            let water = w.idle_scripts()[&OLD].components[0];
+            for (n, speed) in [(10, 2.0f32), (20, 3.0)] {
+                w.insert(id(n), Material { shader: OLD, ..Material::default() }).unwrap();
+                let row = Row { component: water, instance: 0, bytes: speed.to_le_bytes().to_vec() };
+                world_op(w, ALICE, 40 + n as u8, vec![Op::SetRow { id: Target::Existing(id(n)), row }]);
+            }
+            made = Some((w.clone(), water));
+        });
+        let (w, water) = made.unwrap();
+        let a = Arc::new(a.with_shaders(Arc::new(Reads::default())));
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let live = |w, at, seq, ops| {
+            let sim = simulates(&a, w, at, seq);
+            let o = a.apply(&c, tx(ops), &ApplyOpts::default()).unwrap();
+            assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+            sim.join().unwrap()
+        };
+        let w = live(
+            w,
+            5,
+            9,
+            json!([
+                {"op": "shader", "id": "$mine", "name": "MyWater", "source": "// mine"},
+                {"op": "remove", "id": "/Table", "component": "Water"},
+                {"op": "set", "id": "/Table", "field": "Material.shader", "value": "$mine"}
+            ]),
+        );
+        let (mine, new) =
+            w.idle_scripts().iter().find(|(a, _)| **a != OLD).map(|(a, i)| (*a, i.components[0])).unwrap();
+        let add = json!([{"op": "add", "id": "/Table", "component": "MyWater", "fields": {"speed": 2.0}}]);
+        let s = live(w, 8, 20, add).snapshot(CoreFrame(8));
+        for (n, shader, has, hasnt, speed) in [(10, mine, new, water, 2.0f32), (20, OLD, water, new, 3.0)] {
+            assert_eq!(s.raw_row(id(n), MATERIAL).unwrap()[..32], shader, "{n}");
+            assert_eq!(s.raw_row(id(n), has), Some(&speed.to_le_bytes()[..]), "{n}");
+            assert_eq!(s.raw_row(id(n), hasnt), None, "{n}");
+        }
     }
 
     /// A shader the world has: its inputs are the fields of its component, by its bare name on the object whose material names

@@ -1,0 +1,111 @@
+{
+ "rows": [
+  {
+   "name": "check 1",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "77759578b7cb0eb07830034050af9d9781e36c5f",
+   "crates": [
+    "pe-app",
+    "pe-api",
+    "pe-world",
+    "pe-replica",
+    "pe-seams",
+    "pe-diverge",
+    "pe-agree",
+    "pe-core",
+    "pe-logic"
+   ],
+   "features": [
+    "steam-audio-trial",
+    "aac"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "check 2",
+   "kind": "check",
+   "platform": "windows-x64",
+   "tree": "77759578b7cb0eb07830034050af9d9781e36c5f",
+   "crates": [
+    "pe-app",
+    "pe-api",
+    "pe-world",
+    "pe-replica",
+    "pe-seams",
+    "pe-diverge",
+    "pe-agree",
+    "pe-core",
+    "pe-logic"
+   ],
+   "features": [
+    "steam-audio-trial",
+    "aac"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "check 3",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "8855453be9851adb9889d858fa614b16aa6002cf",
+   "crates": [
+    "pe-app",
+    "pe-harness",
+    "pe-world",
+    "pe-replica",
+    "pe-agree"
+   ],
+   "features": [],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "check 4",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "44751fd06dc2c094424b48c237a04d76c2282de0",
+   "crates": [
+    "pe-seams",
+    "pe-world",
+    "pe-api",
+    "pe-replica",
+    "pe-diverge",
+    "pe-app"
+   ],
+   "features": [],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "check 5",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "ede9d77a179c89d584f521ed79e759dcc4419253",
+   "crates": [
+    "pe-seams",
+    "pe-world",
+    "pe-agree",
+    "pe-replica",
+    "pe-diverge",
+    "pe-app"
+   ],
+   "features": [],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "check 6",
+   "kind": "check",
+   "platform": "windows-x64",
+   "tree": "ede9d77a179c89d584f521ed79e759dcc4419253",
+   "crates": [
+    "pe-seams",
+    "pe-world",
+    "pe-agree",
+    "pe-replica",
+    "pe-diverge",
+    "pe-app"
+   ],
+   "features": [],
+   "patch": "t4.patch"
+  }
+ ]
+}
