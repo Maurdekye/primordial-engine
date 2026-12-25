@@ -1,0 +1,41 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a46613378049bdb3c817ab6ceeb8cc12bccf485b",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "89118d16ae341fb84fe7342bdf7142f519cd43ec",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "telling",
+    "--",
+    "what_is_told_once_more_and"
+   ],
+   "fails": [
+    "what_is_told_once_more_and_isn_t_so_any_more_has_nothing_stepped_again"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
