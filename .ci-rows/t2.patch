@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/cells.rs b/crates/pe-diverge/src/cells.rs
+index dbcd515448fb6c6b1a214c796cf6f5f5883bbc39..7b91b384870feefa71cea20adaa192adce52bc5e 100644
+--- a/crates/pe-diverge/src/cells.rs
++++ b/crates/pe-diverge/src/cells.rs
+@@ -149,7 +149,7 @@ impl Pieces {
+         let fits = part.i < part.of
+             && part.of as usize <= MAX_ANSWER / ANSWER_PIECE
+             && (!self.has_any() || part.of == self.of)
+-            && !self.has(part.i)
++            && part.i == self.next
+             && self.len() + bytes.len() <= MAX_ANSWER;
+         if !fits {
+             return false;

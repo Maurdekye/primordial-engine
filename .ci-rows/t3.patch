@@ -1,0 +1,357 @@
+diff --git a/crates/pe-app/src/part_start.rs b/crates/pe-app/src/part_start.rs
+index 3dccc6e79220ce0c78e7057a96e5df19cd613637..ada400f94403b0f20646999f21e86b278eff609b 100644
+--- a/crates/pe-app/src/part_start.rs
++++ b/crates/pe-app/src/part_start.rs
+@@ -219,18 +219,13 @@ impl Starting {
+     pub fn came_all(&mut self, from: MemberKey, came: Option<(Frame, Hash, CellsProof, Bytes)>) {
+         let Some((got, _)) = self.got.as_mut().filter(|(g, _)| self.waits && g.from == from) else { return };
+         self.waits = false;
+-        let why = match came {
+-            None => "nothing whole came, or they didn't sign it",
+-            Some((at, ..)) if at != got.at => "it is as of another frame",
+-            Some((_, word, ..)) if word != got.word => "what every part has is another there",
+-            Some((_, _, proof, _)) if proof.set != got.proof.set => "with other actions",
+-            Some((_, _, proof, bytes)) => {
+-                (got.proof, got.bytes, got.all) = (proof, bytes, true);
+-                return;
+-            }
+-        };
++        let fits = |c: &(Frame, Hash, CellsProof, Bytes)| (c.0, c.1, c.2.set) == (got.at, got.word, got.proof.set);
++        if let Some((_, _, proof, bytes)) = came.filter(fits) {
++            (got.proof, got.bytes, got.all) = (proof, bytes, true);
++            return;
++        }
+         self.said.push(format!(
+-            "join: {} couldn't give all of the domain as of frame {} ({why}); beginning anew",
++            "join: {} couldn't give all of the domain as of frame {}; beginning anew",
+             crate::leave::player(from),
+             got.at.0
+         ));
+@@ -252,12 +247,6 @@ impl Starting {
+         }
+     }
+ 
+-    /// An answer of `from`'s was thrown away since a piece of it doesn't belong to the rest. For the log.
+-    pub fn misfit(&mut self, from: MemberKey, at: Frame, why: &str) {
+-        let who = crate::leave::player(from);
+-        self.said.push(format!("join: the answer of {who} as of frame {} doesn't fit together: {why}", at.0));
+-    }
+-
+     /// All of the domain is on its way.
+     pub fn loads(&self) -> bool {
+         self.waits
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index d1742b8b39a105972cad547d1879c23fd207059c..3c5f2d9433d7c07756996e24477bbafa2056e373 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -1383,10 +1383,6 @@ fn hear_start(
+                 st.refused(from, at, says);
+                 continue;
+             }
+-            CellEvent::Misfit { from, at, why } => {
+-                st.misfit(from, at, &why);
+-                continue;
+-            }
+             // The whole domain doesn't come, or they said that they can't give it. Of what every part has a silent giver is asked again.
+             CellEvent::Nobody { cell, .. } if cell == ASK.cell => {
+                 if let Some(from) = st.got().filter(|_| st.loads()).map(|g| g.from) {
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index fd6190aef5adeb5977faffa425be466a733be798..f010e14d5ccf9780d14d65549375506945ee98da 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -1596,10 +1596,6 @@ impl Walking {
+                 }
+                 // Whoever waits for the whole domain asks somebody else then.
+                 CellEvent::Nobody { cell: EVERYTHING, .. } | CellEvent::Refused { .. } => self.of_all.push(e),
+-                CellEvent::Misfit { from, at, why } => {
+-                    let who = crate::leave::player(from);
+-                    crate::out!("regions: the answer of {who} as of frame {} doesn't fit together: {why}", at.0);
+-                }
+                 CellEvent::Wanted { asker, re, zone, cells: asks, far: true, .. } => {
+                     self.give_to_store(s, (asker, re), (&zone, &asks), replica, agree, cells);
+                 }
+diff --git a/crates/pe-diverge/src/apart.rs b/crates/pe-diverge/src/apart.rs
+index 0d50a23bbc5871b251e7d7b6e3015ab5388ba5c7..a90016f4a877067b8d4771d381cad564bde7092f 100644
+--- a/crates/pe-diverge/src/apart.rs
++++ b/crates/pe-diverge/src/apart.rs
+@@ -313,6 +313,7 @@ impl ApartPlayers {
+             return false;
+         }
+         let right = word.is_some() == (part.i == 0)
++            && part.i as usize == f.came.len()
+             && f.of.is_none_or(|of| of == part.of)
+             && f.came.values().map(Bytes::len).sum::<usize>() + bytes.len() <= MAX_ANSWER
+             && part.of as usize <= MAX_ANSWER / ANSWER_PIECE;
+diff --git a/crates/pe-diverge/src/cells.rs b/crates/pe-diverge/src/cells.rs
+index dbcd515448fb6c6b1a214c796cf6f5f5883bbc39..6d368b76d580ecc9db7cfe6b18d5633a042cb7c3 100644
+--- a/crates/pe-diverge/src/cells.rs
++++ b/crates/pe-diverge/src/cells.rs
+@@ -133,59 +133,6 @@ pub(crate) fn pieces(bytes: &Bytes) -> impl Iterator<Item = (Part, Bytes)> + '_
+     (0..of).map(one)
+ }
+ 
+-/// An answer that comes in [`pieces`]. The lane brings them in any order, so one that comes early waits here for those before it.
+-#[derive(Clone, Debug, Default)]
+-struct Pieces {
+-    came: BytesMut,
+-    next: u32,
+-    /// How many there are, once any of them is here.
+-    of: u32,
+-    early: BTreeMap<u32, Bytes>,
+-}
+-
+-impl Pieces {
+-    /// Takes a piece. `false` for one that can't belong to this answer: one that is here already, of another number of pieces, or past [`MAX_ANSWER`].
+-    fn put(&mut self, part: Part, bytes: &Bytes) -> bool {
+-        let fits = part.i < part.of
+-            && part.of as usize <= MAX_ANSWER / ANSWER_PIECE
+-            && (!self.has_any() || part.of == self.of)
+-            && !self.has(part.i)
+-            && self.len() + bytes.len() <= MAX_ANSWER;
+-        if !fits {
+-            return false;
+-        }
+-        self.of = part.of;
+-        self.early.insert(part.i, bytes.clone());
+-        while let Some(piece) = self.early.remove(&self.next) {
+-            self.came.extend_from_slice(&piece);
+-            self.next += 1;
+-        }
+-        true
+-    }
+-
+-    /// Whether that piece is here already.
+-    fn has(&self, i: u32) -> bool {
+-        i < self.next || self.early.contains_key(&i)
+-    }
+-
+-    fn has_any(&self) -> bool {
+-        self.of > 0
+-    }
+-
+-    fn is_whole(&self) -> bool {
+-        self.has_any() && self.next == self.of
+-    }
+-
+-    /// How many bytes of it are here.
+-    fn len(&self) -> usize {
+-        self.came.len() + self.early.values().map(Bytes::len).sum::<usize>()
+-    }
+-
+-    fn into_bytes(self) -> Bytes {
+-        self.came.freeze()
+-    }
+-}
+-
+ /// A cell the driver wants, and whom to ask for it, the best first.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Want {
+@@ -255,8 +202,6 @@ pub enum CellEvent {
+     Nobody { cell: CellKey, at: Frame, silent: bool },
+     /// `from` was asked for what every part has, or for their whole domain, as of `at` (0: their newest), and says this instead. A [`CellEvent::Nobody`] says the same without them.
+     Refused { from: MemberKey, at: Frame, says: Says },
+-    /// A piece of `from`'s answer doesn't belong to the rest of it, so all of it is thrown away. For the log.
+-    Misfit { from: MemberKey, at: Frame, why: String },
+     /// Somebody has all of this cube, and it is more than one answer may bring: it is to be asked for in parts ([`Says::TooMuch`]).
+     TooMuch { cell: CellKey },
+     /// `from` says that these cells, which they gave, are others now ([`Cells::tell_changed`]). Unchecked.
+@@ -289,7 +234,10 @@ struct Flight {
+     patience: Duration,
+     says: Vec<Says>,
+     proof: Option<CellsProof>,
+-    got: Pieces,
++    came: BytesMut,
++    next: u32,
++    /// How many pieces there are, once the first one is here.
++    of: u32,
+ }
+ 
+ /// Who has been asked for a cell since it was last said that nobody has it.
+@@ -469,8 +417,8 @@ impl Cells {
+ 
+     /// How much of a whole domain has come, and of how much, bytes. `None` if there is none on its way, or nothing of it has come.
+     pub fn all_loads(&self) -> Option<(usize, usize)> {
+-        let f = self.flights.values().find(|f| matches!(f.cells[..], [CellAsk::ALL]) && f.got.has_any())?;
+-        Some((f.got.len(), f.got.of as usize * ANSWER_PIECE))
++        let f = self.flights.values().find(|f| matches!(f.cells[..], [CellAsk::ALL]) && f.of > 0)?;
++        Some((f.came.len(), f.of as usize * ANSWER_PIECE))
+     }
+ 
+     /// This member only joins itself, and `asker` wants to know what every part of the world has: it can't tell, and says so at once. If it said
+@@ -693,9 +641,11 @@ impl Cells {
+             guessed,
+             most: u32::try_from(most).unwrap_or(u32::MAX),
+         };
+-        let (says, proof, got) = (Vec::new(), None, Pieces::default());
++        let (says, came) = (Vec::new(), BytesMut::new());
++        let proof = None;
+         let (asked, last) = (now, now);
+-        let flight = Flight { to, at, zone, cells, only_hashes, what, asked, last, patience, says, proof, got };
++        let flight =
++            Flight { to, at, zone, cells, only_hashes, what, asked, last, patience, says, proof, came, next: 0, of: 0 };
+         self.flights.insert(re, flight);
+         self.out.push((to, msg));
+     }
+@@ -742,28 +692,16 @@ impl Cells {
+         now: HostTime,
+     ) -> bool {
+         // Of whoever could name no frame, the answer does.
+-        let named = |f: &Flight| f.at == at || f.at == Frame(0) && !f.got.has_any();
++        let named = |f: &Flight| f.at == at || f.at == Frame(0) && f.next == 0;
+         let Some(f) = self.flights.get_mut(&re).filter(|f| f.to == from && named(f)) else { return false };
+-        // The lane brings each once. One that comes twice says nothing against what is here.
+-        if f.got.has(part.i) {
+-            return false;
+-        }
+         f.at = at;
+         let first = part.i == 0;
+-        let words = says.len();
+-        let right = words == if first { f.cells.len() } else { 0 } && f.got.put(part, bytes);
++        let right = part.i == f.next
++            && says.len() == if first { f.cells.len() } else { 0 }
++            && f.came.len() + bytes.len() <= MAX_ANSWER
++            && part.of as usize <= MAX_ANSWER / ANSWER_PIECE;
+         if !right {
+             let Some(f) = self.flights.remove(&re) else { return false };
+-            let why = format!(
+-                "piece {} of {}, {} bytes, with {words} words for {} cells; {} bytes of {} pieces were here",
+-                part.i,
+-                part.of,
+-                bytes.len(),
+-                f.cells.len(),
+-                f.got.len(),
+-                f.got.of
+-            );
+-            self.events.push(CellEvent::Misfit { from, at, why });
+             if f.what != For::Here {
+                 return false;
+             }
+@@ -774,8 +712,9 @@ impl Cells {
+         if first {
+             (f.says, f.proof) = (says, proof);
+         }
+-        f.last = now;
+-        let more = !f.got.is_whole();
++        (f.last, f.next, f.of) = (now, f.next + 1, part.of);
++        f.came.extend_from_slice(bytes);
++        let more = f.next < part.of;
+         // They send one after the other: what was asked of them later waits for this one, and may still come.
+         self.flights.range_mut(re..).filter(|(_, f)| f.to == from).for_each(|(_, f)| f.last = now);
+         if more {
+@@ -795,10 +734,9 @@ impl Cells {
+             }
+             self.no_common(&f);
+         }
+-        let Flight { to: from, at, zone, cells, says, proof, got, asked, only_hashes, what, .. } = f;
+-        let came = got.into_bytes();
++        let Flight { to: from, at, zone, cells, says, proof, came, asked, only_hashes, what, .. } = f;
+         if what != For::Here {
+-            let (cells, arrival) = (cells.into_iter().zip(says).collect(), came);
++            let (cells, arrival) = (cells.into_iter().zip(says).collect(), came.freeze());
+             self.events.push(match what {
+                 For::Old => CellEvent::Old { from, at, zone, cells, proof, arrival },
+                 _ => CellEvent::Far { from, at, zone, cells, proof, arrival },
+@@ -807,7 +745,7 @@ impl Cells {
+         }
+         if only_hashes {
+             let cells = cells.into_iter().zip(says).collect();
+-            self.events.push(CellEvent::Hashes { from, at, zone, cells, proof, bytes: came });
++            self.events.push(CellEvent::Hashes { from, at, zone, cells, proof, bytes: came.freeze() });
+             return;
+         }
+         let here = says.iter().filter(|s| matches!(s, Says::Here(_))).count();
+@@ -853,7 +791,7 @@ impl Cells {
+         }
+         if !given.is_empty() {
+             let cells = cells.into_iter().zip(says).collect();
+-            self.events.push(CellEvent::Came { from, at, zone, cells, proof, arrival: came });
++            self.events.push(CellEvent::Came { from, at, zone, cells, proof, arrival: came.freeze() });
+         }
+     }
+ }
+@@ -943,67 +881,6 @@ mod tests {
+         assert_eq!(stops.all_loads(), None);
+     }
+ 
+-    /// The lane brings the pieces of an answer in any order. Whatever comes first, all of it is put together as it was given, also for whoever named no frame. Red with only the next piece taken: a newcomer got the whole domain seven times and
+-    /// threw it away each time (case 26, two real games).
+-    #[test]
+-    fn the_pieces_of_an_answer_come_in_any_order() {
+-        let whole: Vec<u8> = (0..3 * ANSWER_PIECE + 100).map(|i| (i / 1000) as u8).collect();
+-        let all: Vec<(Part, Bytes)> = pieces(&Bytes::from(whole.clone())).collect();
+-        assert_eq!(all.len(), 4);
+-        let asks = |common: bool| {
+-            let mut c = Cells::default();
+-            match common {
+-                true => c.ask_common(LINE, A, (None, &near()), false, s(0.0)),
+-                false => c.ask_all(LINE, A, (F, &near()), s(0.0)),
+-            }
+-            c.tick(LINE, s(0.0));
+-            c
+-        };
+-        let put = |c: &mut Cells, n: usize| {
+-            let (part, bytes) = &all[n];
+-            let says = if n == 0 { vec![Says::Here(hash(1))] } else { Vec::new() };
+-            c.on_reply(A, (1, F), *part, (says, None), bytes, s(0.1))
+-        };
+-        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2], [0, 3, 1, 2], [2, 3, 0, 1]] {
+-            for common in [false, true] {
+-                let mut c = asks(common);
+-                for (k, n) in order.into_iter().enumerate() {
+-                    assert!(c.events().is_empty(), "{order:?}: it isn't whole yet");
+-                    assert!(put(&mut c, n), "{order:?}, {n}");
+-                    let here: usize = order[..=k].iter().map(|n| all[*n].1.len()).sum();
+-                    let loads = (k < 3 && !common).then_some((here, 4 * ANSWER_PIECE));
+-                    assert_eq!(c.all_loads(), loads, "{order:?}: what came early counts");
+-                }
+-                let events = c.events();
+-                let [CellEvent::Came { from: A, at: F, cells, arrival, .. }] = &events[..] else {
+-                    panic!("{order:?}: {} events", events.len())
+-                };
+-                assert!(cells[0].1 == Says::Here(hash(1)) && arrival[..] == whole[..], "{order:?}: other bytes");
+-            }
+-        }
+-        // One that comes twice changes nothing.
+-        let mut c = asks(false);
+-        assert_eq!([2, 2, 0, 0, 1, 2, 3].map(|n| put(&mut c, n)), [true, false, true, false, true, false, true]);
+-        let events = c.events();
+-        assert!(matches!(&events[..], [CellEvent::Came { arrival, .. }] if arrival[..] == whole[..]));
+-        // One of another answer ends it, and the log hears why.
+-        let mut c = asks(false);
+-        assert!(put(&mut c, 2));
+-        assert!(!c.on_reply(A, (1, F), Part { i: 1, of: 3 }, (Vec::new(), None), &all[1].1, s(0.2)));
+-        let events = c.events();
+-        assert!(
+-            matches!(&events[..], [CellEvent::Misfit { from: A, .. }, CellEvent::Nobody { cell: EVERYTHING, .. }]),
+-            "{events:?}"
+-        );
+-        // With one that never comes it is given up after its time.
+-        let mut c = asks(false);
+-        assert_eq!([3, 0, 2].map(|n| put(&mut c, n)), [true; 3]);
+-        c.tick(LINE, s(14.0));
+-        assert!(c.events().is_empty());
+-        c.tick(LINE, s(30.0));
+-        assert!(matches!(c.events()[..], [CellEvent::Nobody { cell: EVERYTHING, .. }]));
+-    }
+-
+     /// Where members send each other what concerns them, no two have the same actions. Two are compared by those that both were to have:
+     /// with each other, and with this machine. Where one of them says nothing of the other they aren't. Red with the sets alone.
+     #[test]
+@@ -1380,7 +1257,7 @@ mod tests {
+         assert!(matches!(&c.events()[..], [CellEvent::Came { from: B, arrival, .. }] if arrival.len() == 45));
+     }
+ 
+-    /// An answer to something else, with a word where none belongs, without a word for each cell, or from somebody who wasn't asked, brings
++    /// An answer to something else, in the wrong order, without a word for each cell, or from somebody who wasn't asked, brings
+     /// nothing in.
+     #[test]
+     fn an_answer_that_doesn_t_fit_is_thrown_away() {
+@@ -1390,7 +1267,7 @@ mod tests {
+             c.want(F, near(), vec![want(1, &[A])], Vec::new(), s(0.0));
+             c.tick(LINE, s(0.0));
+             let took = c.on_reply(from, (re, F), part, (says, None), &Bytes::from_static(b"cells"), s(0.1));
+-            (took, c.events().iter().filter(|e| !matches!(e, CellEvent::Misfit { .. })).count())
++            (took, c.events().len())
+         };
+         assert_eq!(given(A, 1, Part::ONLY, says()), (true, 1));
+         assert_eq!(given(B, 1, Part::ONLY, says()), (false, 0));
