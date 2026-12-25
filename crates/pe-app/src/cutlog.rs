@@ -29,6 +29,7 @@
 //!
 //! ```text
 //! settled t=<s> frame=<n> present=<n>
+//! parts t=<s> frame=<n> present=<n> silent=<n> waits=<16 hex>:<why>,...|-
 //! pair t=<s> peer=<16 hex> state=<InStep|CatchingUp|Desynced|Unknown>
 //! note t=<s> text=<the settling line, or ->
 //! ```
@@ -36,6 +37,8 @@
 //! - `settled`: once a second of host time, this machine's settled frame (pe-agree's h) and its present.
 //! - `pair`: each pair that includes this machine, when its state changes, and once when the pair is first seen.
 //!   `peer` is the other member's key's first 8 bytes in hex.
+//! - `parts` (a world of which everybody has a part, instead of `settled`): once a second, up to where its parts are known to
+//!   fit (agreement.md 3b), how many members the others go on without, and whom it waits for and why, or `-`.
 //! - `note`: the settling line on the status ("Changes aren't settling: waiting on ...", crate::settling) when it
 //!   changes, `-` when it goes away.
 //!
@@ -179,6 +182,24 @@ impl CutLog {
     pub fn settled(&mut self, now: HostTime, frame: pe_seams::Frame, present: pe_seams::Frame) {
         let t = now.0.saturating_sub(self.opened.0) as f64 / 1e9;
         let wrote = writeln!(self.out, "settled t={t:.3} frame={} present={}", frame.0, present.0);
+        self.wrote(now, wrote.is_ok());
+    }
+
+    /// (Regions, step 4a) Up to where the parts of the world fit, with how many members left out who are silent, and whom it
+    /// waits for.
+    pub fn parts(
+        &mut self,
+        now: HostTime,
+        [frame, present]: [pe_seams::Frame; 2],
+        silent: usize,
+        waits: &[(pe_seams::MemberKey, &str)],
+    ) {
+        let t = now.0.saturating_sub(self.opened.0) as f64 / 1e9;
+        let hex = |m: &pe_seams::MemberKey| m.0[..8].iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let waits: Vec<String> = waits.iter().map(|(m, why)| format!("{}:{why}", hex(m))).collect();
+        let waits = if waits.is_empty() { "-".to_string() } else { waits.join(",") };
+        let at = format!("frame={} present={}", frame.0, present.0);
+        let wrote = writeln!(self.out, "parts t={t:.3} {at} silent={silent} waits={waits}");
         self.wrote(now, wrote.is_ok());
     }
 
