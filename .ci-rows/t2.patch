@@ -1,0 +1,14 @@
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 18c365c3347eb0d922931b239fd6814cc1785e57..c493b50dec58caff5a33c78ed7a2937c45c1a832 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -500,7 +500,8 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+     // it to nobody, and took what somebody still had from before the return: a box was gone from every world (case 44, `l44-739c`; @provenance-eng, @engine-architect). One that began with an older
+     // copy is as old as that: somebody else may have been there after it.
+     let as_old = |(c, k): (CellKey, Known)| {
+-        let since = worked.since.get(&c).copied().unwrap_or(at);
++        let had = |c: &CellKey| w.here().known(c).and_then(|k| if let CellState::Whole { since } = k.state { Some(since) } else { None });
++        let since = worked.since.get(&c).copied().or_else(|| had(&c)).unwrap_or(at);
+         (c, Known { state: CellState::Whole { since }, ..k })
+     };
+     let cells: Vec<(CellKey, Known)> = old.cells.iter().copied().filter(|(c, _)| w.here().has(c)).map(as_old).collect();

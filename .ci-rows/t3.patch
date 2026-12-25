@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 18c365c3347eb0d922931b239fd6814cc1785e57..3b181f871988b2adc8e5c100139f29cb82cc43df 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -382,7 +382,7 @@ pub(super) fn own_in(
+ ) -> Option<(Frame, Arrival)> {
+     let (world, key) = own;
+     let known = |c: &CellKey| {
+-        let since = world.as_of(c).unwrap_or_default().min(Frame(parted.0.saturating_sub(1)));
++        let since = world.as_of(c).unwrap_or_default();
+         (*c, Known { state: CellState::Whole { since }, within: false })
+     };
+     let cells: Vec<(CellKey, Known)> = cells.iter().filter(|c| world.here().has(c)).map(known).collect();

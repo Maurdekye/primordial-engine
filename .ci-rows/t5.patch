@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 327c1628d5085f621db5abc130150e5c525d8d8e..5db4bbbae9f708482764d2a7122b1563a8f7c256 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -312,7 +312,8 @@ pub(crate) fn those_in(cells: &[CellKey], cubes: impl Iterator<Item = Lack>) ->
+ /// aren't asked. Only for one of which this player `had` something before their own return: that would pass for the right one. Any other place that a player comes to is held up for [`NOT_YET_ONE`] at most
+ /// (@chunks-reviewer).
+ fn waits_for_others(s: &Step<'_>, had: bool) -> bool {
+-    had && s.apart.iter().any(|m| s.linked.contains(m))
++    let _ = had;
++    s.apart.iter().any(|m| s.linked.contains(m))
+ }
+ 
+ /// Whether one of the last who had this cell besides `me` is here, in one world with this side. Not those of `over`, whose part has
