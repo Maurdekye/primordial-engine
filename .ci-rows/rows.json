@@ -1,0 +1,86 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7b713768edc1cf628d095de25342a3b8b976a423",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "whoever_drops_out_twice_keeps_their_body",
+    "what_both_did_right_after_they_lost_each_other_counts",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "23bb7b20a406b750803e4773ae8be20ff2aabc0e",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "join",
+    "again",
+    "return",
+    "on_its_way"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6f280786ba6892edd87c8aa03b39d2cddc341e30",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "a_body_in_a_place_on_its_way"
+   ],
+   "fails": [
+    "a_body_in_a_place_on_its_way_stays_and_what_was_worked_out_is_no_guess"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "59f8128a24d4b90348840a8c53a3b8529fcc2818",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "what_a_body_lies_against"
+   ],
+   "fails": [
+    "what_a_body_lies_against_in_a_place_on_its_way_waits_for_it_too"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 10719235239f3d3f119d6e84f5361327e3885d07..39e07ffb2cbdc3c4a82a7071d9081bf24550168d 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -461,7 +461,7 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+             let places = world.places();
+             // What was worked out goes by where it came out: that is known already.
+             let lies_there = |x: &ObjectId| stay.contains(x) || fetched(places.cell(*x));
+-            guesses.extend(own.ids.iter().copied().filter(|x| !a.ids.contains(x) && lies_there(x)));
++            guesses.extend(own.ids.iter().copied().filter(|x| lies_there(x)));
+             Some(own)
+         }
+     };

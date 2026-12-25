@@ -1,0 +1,153 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index e0659ecd42a022fdd64b9bc81ac8d9436312f8bc..7e8c457f5eca3cce48b192998cf77bcc99be468e 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3108,25 +3108,6 @@ impl Sim {
+         let guess = own.body_of(me).is_some_and(|b| own.open().things.contains_key(&b));
+         let at = self.own_fall.at(at, guess, self.replica.frame(), hz);
+         self.comes_back(at, &own, me, now);
+-        let f = self.replica.frame().0;
+-        if at.is_none() && f.is_multiple_of(30) {
+-            eprintln!(
+-                "TRACE no body {} at {f}: body {:?}, no_body {:?}, arrives since {:?} at {:?}, fell {}, aim {:?}, lacks {}, asks {:?}, spawn {:?}, may {:?}, apart {:?}, counts {:?}",
+-                crate::leave::player(me),
+-                own.body_of(me),
+-                self.no_body,
+-                self.arrives_since,
+-                self.arrives_at,
+-                self.fell,
+-                self.place_ready(),
+-                self.walking.lacks_some(),
+-                self.walking.asks_now(),
+-                own.join_spawn(),
+-                own.perms(me),
+-                self.agree.holds_back().map(|h| h.held_back().iter().map(|h| h.who.0[0]).collect::<Vec<_>>()),
+-                self.walking.counts()
+-            );
+-        }
+         if self.arrives_since.is_some() {
+             self.arrive_in_part(at, &all, now);
+         }
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index fe27083d1a663f4c2939aae6fd3d079c59c1ccae..f8fa0d5bc669483a0510cfd447efad95c916f4e5 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -978,11 +978,6 @@ impl Walking {
+         std::mem::take(&mut self.of_all)
+     }
+ 
+-    /// (Trace) How many cells are in doubt, and how many are looked for.
+-    pub fn asks_now(&self) -> (usize, usize) {
+-        (self.doubt.len(), self.handed.wanted().count())
+-    }
+-
+     pub fn counts(&self) -> WalkCounts {
+         self.counts
+     }
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 113de240a749109daff4cc4cfdddabc454b7a356..158a118efbf460fffed62735b9ba074f43487bf5 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -1190,38 +1190,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.put_arrival_beside(a, &BTreeSet::new())
+     }
+ 
+-    fn put_arrival_beside(&mut self, a: &Arrival, woke: &BTreeSet<ObjectId>) -> Result<u64, PhysicsError> {
+-        let bodies = |r: &Self| -> BTreeMap<ObjectId, Option<CellKey>> {
+-            let Some(w) = r.world.part_world() else { return BTreeMap::new() };
+-            let places = w.places();
+-            w.players().into_iter().map(|p| (p.body, places.cell(p.body))).collect()
+-        };
+-        let before = bodies(self);
+-        let guess: BTreeSet<ObjectId> =
+-            self.world.part_world().map(|w| w.open().things.keys().copied().collect()).unwrap_or_default();
+-        let done = self.put_arrival_really(a, woke);
+-        let after = bodies(self);
+-        for (x, cell) in before.iter().filter(|(x, _)| !after.contains_key(*x)) {
+-            eprintln!(
+-                "TRACE an arrival as of {:?} takes out the body {x:?} in {cell:?}, a guess {}: that cell comes with it {}, it names the body {}, has it {}, went from {:?}, replaces {}, {} cells, told {:?}, done {}",
+-                a.at,
+-                guess.contains(x),
+-                a.cells.iter().any(|(c, _)| Some(*c) == *cell),
+-                a.ids.contains(x),
+-                a.world.store().exists(*x),
+-                a.world.went_from(*x),
+-                a.replaces,
+-                a.cells.len(),
+-                a.named,
+-                done.is_ok()
+-            );
+-        }
+-        done
+-    }
+-
+     /// [`Self::put_arrival`]. `woke` came with other places that woke at this frame. A group that lies in several of them is in one of
+     /// these alone, and right: the others leave it as it is.
+-    fn put_arrival_really(&mut self, a: &Arrival, woke: &BTreeSet<ObjectId>) -> Result<u64, PhysicsError> {
++    fn put_arrival_beside(&mut self, a: &Arrival, woke: &BTreeSet<ObjectId>) -> Result<u64, PhysicsError> {
+         // What was let go of before is wanted from here on. Also where this is stepped again: an earlier step may have let it go once more
+         // since it came.
+         self.cells.unwanted_things.retain(|x, _| !a.ids.contains(x));
+@@ -1577,14 +1548,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         }
+         let claims = self.world.claims();
+         let w = self.world.part_world_mut().expect("a part");
+-        for x in fell {
+-            let (c, open) = (w.places().cell(*x), w.open().things.contains_key(x));
+-            eprintln!(
+-                "TRACE fell {x:?} at {:?}, cell {c:?}, a guess {open}, here {:?}",
+-                self.frame,
+-                c.and_then(|c| w.here().known(&c))
+-            );
+-        }
+         let going = w.with_all_below(fell.iter().copied());
+         let held: Vec<ObjectId> = claims.iter().filter(|c| going.contains(&c.hand)).map(|c| c.object).collect();
+         w.mark_open(w.with_all_below(held), self.frame);
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 10719235239f3d3f119d6e84f5361327e3885d07..fdeb433e0213dded98136d72a0df08ad2db7fc20 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -351,35 +351,6 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+     gone: &BTreeSet<ObjectId>,
+ ) -> Result<(), Failed> {
+     let at = worked.arrival.at;
+-    let trace_bodies = |r: &ReplicaImpl<W>, when: &str| {
+-        let Some(w) = r.world.part_world() else { return };
+-        let has = w.players().into_iter().map(|p| {
+-            let c = w.places().cell(p.body);
+-            (p.body, c, c.map(|c| (w.here().known(&c), fetch.contains(&c))), r.physics.has_body(p.body))
+-        });
+-        eprintln!(
+-            "TRACE put {when} at {at:?}: bodies, each with its cell, whether that is to be fetched, in physics: {:?}",
+-            has.collect::<Vec<_>>()
+-        );
+-    };
+-    trace_bodies(r, "before");
+-    {
+-        let (o, w) = (&worked.arrival, r.world.part_world());
+-        let all: BTreeSet<ObjectId> =
+-            small.players().iter().map(|p| p.body).chain(w.iter().flat_map(|w| w.players()).map(|p| p.body)).collect();
+-        for x in all {
+-            let c = o.world.places().cell(x);
+-            eprintln!(
+-                "TRACE put {x:?}: worked out {}, in the small world {}, absent {}, its cell there {c:?}, worked there {}, went from {:?}, to be taken out {}",
+-                o.ids.contains(&x),
+-                small.store().exists(x),
+-                worked.absent.contains(&x),
+-                c.is_some_and(|c| o.cells.iter().any(|(d, _)| *d == c)),
+-                small.went_from(x),
+-                gone.contains(&x)
+-            );
+-        }
+-    }
+     // Whoever had all of the world has a map from here on: only so can a place be on its way.
+     r.become_a_part();
+     let w = r.world.part_world_mut().ok_or(Failed::Refused)?;
+@@ -473,7 +444,6 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+         guesses.retain(|x| w.store().exists(*x));
+         w.mark_away(guesses, at);
+     }
+-    trace_bodies(r, "after");
+     Ok(())
+ }
+ 
