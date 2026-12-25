@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use pe_app::ambience::{Layers, Stream};
 use pe_app::clip::{Blobs, Player};
 use pe_app::settings::Settings;
+use pe_render::edge::Edge;
 use pe_render::pose::offset_vec;
 use pe_seams::{ObjectId, Pos, SoundClips, SoundGenerator};
 use pe_voice::ring::{Consumer, Producer, ring};
@@ -38,6 +39,8 @@ const RING: usize = 4 * AHEAD;
 /// The thread renders in chunks of this many frames, each with its own gains.
 const CHUNK: usize = 256;
 const TICK: Duration = Duration::from_millis(10);
+/// How long a sound takes to come up when its place is loaded around the player: as long as its thing takes to fade in.
+const COMES_UP: Duration = Duration::from_millis(300);
 /// Once the newest view's frame is this old, sound files stop until a newer one comes: the world isn't moving on, whether
 /// or not the old view is still drawn.
 const STALLED: Duration = Duration::from_millis(500);
@@ -49,6 +52,10 @@ pub(crate) struct Source {
     pub at: Pos,
     pub sound: pe_seams::Sound,
     pub when: When,
+    /// How much of it is left towards the edge of what this machine has of the world ([`Edge::strength`]).
+    pub strength: f32,
+    /// It came with its place ([`Edge::with_place`]): it comes up over [`COMES_UP`] rather than at once.
+    pub came: bool,
 }
 
 /// When a view's frame was the present: its place in time, which a sound file goes on from until the next view.
@@ -84,13 +91,15 @@ impl Default for Tap {
 
 impl Tap {
     /// Publishes one frame's sources (events.rs): the sounding objects of `objects`, nearest `listener` first. Sound files
-    /// that are paused, or over, take no place among them.
+    /// that are paused, or over, take no place among them, and neither does a sound that is out at the
+    /// world's `edge`.
     pub(crate) fn publish<'a>(
         &self,
         objects: impl Iterator<Item = (ObjectId, Pos, &'a pe_seams::Sound)>,
         listener: Pos,
         veil: f32,
         when: When,
+        edge: &Edge,
     ) {
         self.veil.store(veil.to_bits(), Ordering::Relaxed);
         let Ok(mut list) = self.sources.try_lock() else { return };
@@ -101,6 +110,10 @@ impl Tap {
         let age = when.frame.elapsed().as_micros() as u64;
         let quiet = |s: &pe_seams::Sound| matches!(&s.generator, SoundGenerator::Clips(c) if !c.playing || c.over(age));
         for (id, at, sound) in objects.filter(|o| !quiet(o.2)) {
+            let strength = edge.strength(id, at);
+            if strength <= 0.0 {
+                continue;
+            }
             let d = offset_vec(at - listener).length_squared();
             let before = |i: usize| d.total_cmp(&kept[i]).then(id.cmp(&list[i].id)).is_lt();
             let rank = match (0..list.len()).find(|&i| before(i)) {
@@ -111,7 +124,8 @@ impl Tap {
             if list.len() == MAX_SOURCES {
                 list.pop();
             }
-            list.insert(rank, Source { id, at, sound: sound.clone(), when });
+            let came = edge.with_place.contains(&id);
+            list.insert(rank, Source { id, at, sound: sound.clone(), when, strength, came });
             kept.copy_within(rank..MAX_SOURCES - 1, rank + 1);
             kept[rank] = d;
         }
@@ -247,6 +261,8 @@ struct Voice {
     /// Replaced by another sound of its source (a new seed, a file where a generator was): it fades out while the new one
     /// fades in.
     retired: bool,
+    /// How far one that came with its place has come up, 0 to 1; 1 for any other.
+    up: f32,
 }
 
 /// What a voice plays.
@@ -388,7 +404,9 @@ impl Renderer {
                 v.retired = true;
             }
             let plays = Plays::new(&source.sound, source.when);
-            self.voices.push(Voice { id: source.id, plays, gain: 0.0, retired: false });
+            // Another sound of one that is there already just goes on.
+            let up = if source.came && !self.voices.iter().any(|v| v.id == source.id) { 0.0 } else { 1.0 };
+            self.voices.push(Voice { id: source.id, plays, gain: 0.0, retired: false, up });
         }
         while self.sink.pcm.len() + 2 * CHUNK <= 2 * AHEAD {
             self.render_chunk(listener);
@@ -403,10 +421,11 @@ impl Renderer {
         let now = Instant::now();
         let heard = now + Duration::from_micros((self.sink.pcm.len() / 2) as u64 * 1_000_000 / 48_000);
         for v in &mut self.voices {
+            v.up = (v.up + CHUNK as f32 / (48_000.0 * COMES_UP.as_secs_f32())).min(1.0);
             let target = match (self.sources.iter().find(|s| s.id == v.id && !v.retired), listener) {
                 (Some(s), Some(at)) => {
                     let gain = s.sound.gain;
-                    gain * zone_gain(&s.sound, offset_vec(s.at - at).length() as f32)
+                    gain * s.strength * v.up * v.up * zone_gain(&s.sound, offset_vec(s.at - at).length() as f32)
                 }
                 _ => 0.0,
             };
@@ -549,13 +568,25 @@ mod tests {
         let mut r = Renderer::new(sink, None, no_blobs());
         let sound = dawn(false);
         let id = ObjectId::from_u128(5);
-        tap.publish([(id, Pos::ORIGIN, &sound)].into_iter(), Pos::ORIGIN, 1.0, When::now(Duration::ZERO));
+        tap.publish(
+            [(id, Pos::ORIGIN, &sound)].into_iter(),
+            Pos::ORIGIN,
+            1.0,
+            When::now(Duration::ZERO),
+            &Edge::default(),
+        );
         r.tick();
         assert_eq!(bus.pcm.len(), 2 * AHEAD, "rendered ahead");
         let mut stereo = [0.0; BLOCK * 2];
         bus.render(&mut stereo);
         assert!(stereo.iter().all(|&x| x == 0.0), "the white void is silent");
-        tap.publish([(id, Pos::ORIGIN, &sound)].into_iter(), Pos::ORIGIN, 0.0, When::now(Duration::ZERO));
+        tap.publish(
+            [(id, Pos::ORIGIN, &sound)].into_iter(),
+            Pos::ORIGIN,
+            0.0,
+            When::now(Duration::ZERO),
+            &Edge::default(),
+        );
         let mut energy = 0.0;
         for _ in 0..64 {
             stereo = [0.0; BLOCK * 2];
@@ -567,7 +598,7 @@ mod tests {
         assert_eq!(bus.underflow_blocks.load(Ordering::Relaxed), 0);
         // Gone from the view: the next chunk rendered fades it out, and then it is dropped. The ring is full, so the
         // callback has to free a chunk first.
-        tap.publish(std::iter::empty(), Pos::ORIGIN, 0.0, When::now(Duration::ZERO));
+        tap.publish(std::iter::empty(), Pos::ORIGIN, 0.0, When::now(Duration::ZERO), &Edge::default());
         r.tick();
         assert_eq!(r.voices.len(), 1, "kept until its fade-out chunk is rendered");
         for _ in 0..CHUNK / BLOCK {
@@ -608,7 +639,7 @@ mod tests {
         let sound = dawn(false);
         let id = ObjectId::from_u128(9);
         let far = Pos::ORIGIN.checked_add(pe_seams::Offset([100.0, 0.0, 0.0])).unwrap();
-        tap.publish([(id, far, &sound)].into_iter(), Pos::ORIGIN, 0.0, When::now(Duration::ZERO));
+        tap.publish([(id, far, &sound)].into_iter(), Pos::ORIGIN, 0.0, When::now(Duration::ZERO), &Edge::default());
         let mut stereo = [0.0; BLOCK * 2];
         for _ in 0..8 {
             r.tick();
@@ -617,7 +648,13 @@ mod tests {
         assert_eq!(r.fills, 0, "nothing rendered out of earshot");
         assert!(dawn_position(&r.voices[0]) > 0, "yet it moved on");
         assert!(stereo.iter().all(|&x| x == 0.0));
-        tap.publish([(id, Pos::ORIGIN, &sound)].into_iter(), Pos::ORIGIN, 0.0, When::now(Duration::ZERO));
+        tap.publish(
+            [(id, Pos::ORIGIN, &sound)].into_iter(),
+            Pos::ORIGIN,
+            0.0,
+            When::now(Duration::ZERO),
+            &Edge::default(),
+        );
         let mut energy = 0.0;
         for _ in 0..64 {
             r.tick();
@@ -637,10 +674,22 @@ mod tests {
         let (mut bus, sink) = bus(tap.clone(), listener);
         let mut r = Renderer::new(sink, None, no_blobs());
         let (id, mut sound) = (ObjectId::from_u128(3), dawn(false));
-        tap.publish([(id, Pos::ORIGIN, &sound)].into_iter(), Pos::ORIGIN, 0.0, When::now(Duration::ZERO));
+        tap.publish(
+            [(id, Pos::ORIGIN, &sound)].into_iter(),
+            Pos::ORIGIN,
+            0.0,
+            When::now(Duration::ZERO),
+            &Edge::default(),
+        );
         r.tick();
         sound.seed = 5;
-        tap.publish([(id, Pos::ORIGIN, &sound)].into_iter(), Pos::ORIGIN, 0.0, When::now(Duration::ZERO));
+        tap.publish(
+            [(id, Pos::ORIGIN, &sound)].into_iter(),
+            Pos::ORIGIN,
+            0.0,
+            When::now(Duration::ZERO),
+            &Edge::default(),
+        );
         r.tick();
         assert_eq!(r.voices.len(), 2, "both while the ring is full");
         let mut stereo = [0.0; BLOCK * 2];
@@ -677,7 +726,13 @@ mod tests {
             let blobs = store.clone();
             let mut r = Renderer::new(sink, None, Arc::new(move |h| blobs.get_by_hash(h)));
             let sound = pe_seams::Sound { generator: SoundGenerator::Clips(Arc::new(clips)), ..dawn(false) };
-            tap.publish([(ObjectId::from_u128(4), Pos::ORIGIN, &sound)].into_iter(), Pos::ORIGIN, 0.0, when);
+            tap.publish(
+                [(ObjectId::from_u128(4), Pos::ORIGIN, &sound)].into_iter(),
+                Pos::ORIGIN,
+                0.0,
+                when,
+                &Edge::default(),
+            );
             r.tick();
             let mut stereo = [0.0; BLOCK * 2];
             (0..AHEAD / BLOCK).for_each(|_| bus.render(&mut stereo));
@@ -733,6 +788,7 @@ mod tests {
             Pos::ORIGIN,
             0.0,
             When::now(Duration::ZERO),
+            &Edge::default(),
         );
         let heard: Vec<ObjectId> = tap.sources.lock().unwrap().iter().map(|s| s.id).collect();
         assert_eq!(heard, [ObjectId::from_u128(99), ObjectId::from_u128(100)]);
@@ -774,6 +830,7 @@ mod tests {
                 Pos::ORIGIN,
                 0.0,
                 When::now(Duration::ZERO),
+                &Edge::default(),
             );
             r.tick();
             let secs = 10;
@@ -807,9 +864,75 @@ mod tests {
             Pos::ORIGIN,
             0.0,
             When::now(Duration::ZERO),
+            &Edge::default(),
         );
         let list = tap.sources.lock().unwrap();
         assert_eq!(list.len(), MAX_SOURCES);
         assert_eq!(list[0].id, ObjectId::from_u128(40), "the nearest first");
+    }
+
+    /// A sound goes out towards the edge of what is there, and past it takes no place among those that are heard. Without
+    /// an edge nothing changes.
+    #[test]
+    fn a_sound_goes_out_towards_the_edge() {
+        let at = |x: f64| Pos::ORIGIN.checked_add(pe_seams::Offset([x, 0.0, 0.0])).unwrap();
+        let sound = pe_seams::Sound { radius: 1000.0, ..dawn(false) };
+        let id = |n: u32| ObjectId::from_u128(u128::from(n) + 1);
+        let places = [10.0, 48.0, 65.0, 66.0].map(at);
+        // Cells of 32 m, and one too large for any of it to be out.
+        let levels = [-5, -5, -5, 0];
+        let cells = (0..4).map(|n| (id(n), places[n as usize].cell(levels[n as usize]).unwrap())).collect();
+        let edge = Edge { cells: Arc::new(cells), ..Default::default() };
+        let gains = |edge: Edge| {
+            let tap = Tap::default();
+            let me = WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
+            let (_bus, sink) = bus(tap.clone(), Arc::new(Mutex::new(Some(me))));
+            let mut r = Renderer::new(sink, None, no_blobs());
+            let heard = (0..4).map(|n| (id(n), places[n as usize], &sound));
+            tap.publish(heard, Pos::ORIGIN, 0.0, When::now(Duration::ZERO), &edge);
+            r.tick();
+            r.voices.iter().map(|v| (v.id, v.gain)).collect::<Vec<_>>()
+        };
+        assert_eq!(gains(Edge::default()), [0, 1, 2, 3].map(|n| (id(n), 1.0)));
+        assert_eq!(gains(edge), [(id(0), 1.0), (id(1), 0.5), (id(3), 1.0)]);
+    }
+
+    /// A sound that comes with its place comes up over the time its thing fades in. One made there, and another sound of
+    /// one that is there, begin at once.
+    #[test]
+    fn a_sound_comes_up_with_its_place() {
+        let tap = Tap::default();
+        let (came, made) = (ObjectId::from_u128(1), ObjectId::from_u128(2));
+        let edge = Edge { with_place: Arc::new([came].into_iter().collect()), ..Default::default() };
+        let me = WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
+        let (mut bus, sink) = bus(tap.clone(), Arc::new(Mutex::new(Some(me))));
+        let mut r = Renderer::new(sink, None, no_blobs());
+        let mut sound = dawn(false);
+        let mut stereo = [0.0; BLOCK * 2];
+        let mut gains = Vec::new();
+        for _ in 0..100 {
+            let heard = [came, made].map(|id| (id, Pos::ORIGIN, &sound));
+            tap.publish(heard.into_iter(), Pos::ORIGIN, 0.0, When::now(Duration::ZERO), &edge);
+            r.tick();
+            gains.push(r.voices.iter().map(|v| v.gain).collect::<Vec<_>>());
+            for _ in 0..CHUNK / BLOCK {
+                bus.render(&mut stereo);
+            }
+        }
+        // The first tick renders what the ring holds, 85 ms, and each after it a chunk of 5.
+        assert!(gains[0][0] > 0.0 && gains[0][0] < 0.1, "{:?}", gains[0]);
+        assert!(gains.iter().all(|g| g[1] == 1.0), "one made there is at once at its level");
+        assert!(gains.windows(2).all(|w| w[1][0] >= w[0][0] && w[1][0] - w[0][0] < 0.04), "it jumps");
+        let ticks = gains.iter().filter(|g| g[0] < 1.0).count();
+        assert!((35..=45).contains(&ticks), "215 ms after the first tick, in chunks of 5.3: {ticks}");
+        sound.seed = 7;
+        tap.publish([(came, Pos::ORIGIN, &sound)].into_iter(), Pos::ORIGIN, 0.0, When::now(Duration::ZERO), &edge);
+        for _ in 0..2 {
+            for _ in 0..CHUNK / BLOCK {
+                bus.render(&mut stereo);
+            }
+            r.tick();
+        }
+        assert_eq!(r.voices.iter().map(|v| (v.id, v.gain)).collect::<Vec<_>>(), [(came, 1.0)], "its new sound");
     }
 }
