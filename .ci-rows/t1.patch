@@ -1,0 +1,1362 @@
+diff --git a/crates/pe-app/src/exchange.rs b/crates/pe-app/src/exchange.rs
+index ae20c984e6b18b64cce689bb72db88a8a5789183..aec5faf224bdb53102553d38327b27981b4c2a6f 100644
+--- a/crates/pe-app/src/exchange.rs
++++ b/crates/pe-app/src/exchange.rs
+@@ -164,8 +164,6 @@ pub struct ExchangeCounts {
+     pub wrong: u64,
+     /// Answers that the replica turned down, by why ([`NotTaken`]): not what they said, too old, not stepped here yet, or with a whole world here.
+     pub refused: [u64; 4],
+-    /// How often one was left out whole for what is this player's own ([`pe_seams::Walks::left_out`]).
+-    pub left_out: u64,
+ }
+ 
+ /// This player's side of it.
+@@ -279,13 +277,6 @@ impl Exchanging {
+             self.hurry(n.now);
+         }
+         self.goes_in(n, t.horizon, r);
+-        let left_out = r.walks().map_or(0, |w| w.left_out());
+-        if left_out > self.counts.left_out && self.said.insert("left out") {
+-            crate::out!(
+-                "regions: an answer didn't go in, since it has something else held to what is this player's own; the place is asked for again (said once, counted from here on)"
+-            );
+-        }
+-        self.counts.left_out = left_out;
+         for what in self.next(n, &mut |m| d.exchange().may_ask(m, n.now)) {
+             match what {
+                 Do::Ask { of, since, on } => d.exchange().ask(t.line, of, (since, on), n.now),
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index 38f86c20ccfca34bfcff58a2344c14c8cae1e147..184020fbe330298be32519e390eb1b3574314dd1 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -3299,8 +3299,9 @@ pub(crate) mod tests {
+             let wrote = r.far(&store, &given, &[Told { cell, within: false, age }], theirs.steps()).unwrap();
+             assert!(wrote.older.is_empty() && wrote.bytes > 0);
+         }
+-        // The owner quits, and still has the one as it was and nothing of the other.
++        // The owner quits, and still has the one as it was and nothing of the other. That build named to its saver what was old in its world, and saved none of that.
+         w.set_frame(Frame(660));
++        r.leave_out(&[moved, new].map(|x| theirs.places().cell(x).expect("a place")).into());
+         r.save(&store, &w.snapshot(w.frame()), None, true).unwrap();
+         drop(r);
+ 
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 0611277ca605f4178f41fa5eddfc18cbd1adc42b..21e948d75d7a1a58caf29e42e36d0822cb38d7f6 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -23952,7 +23952,10 @@ pub(crate) mod tests {
+             let mut sims = vec![game(0), game(1).with_letting_go(lets_go).with_moves(Arc::new(stick.clone()))];
+             let at = |s: &Sim| s.place_of(me).map(|p| (p - Pos::ORIGIN).0);
+             let bodies = |s: &Sim| -> Vec<ObjectId> {
+-                s.replica.view().heads.iter().filter(|h| h.member == me).map(|h| h.body).collect()
++                // In the world: what is shown ends with the range.
++                let w = crate::api::snapshot_of(&*s.replica).expect("a world");
++                let all = w.store().iter::<pe_world::components::Player>();
++                all.filter(|(_, p)| p.owner == me).map(|(b, _)| b).collect()
+             };
+             let (mut first, mut fell, mut gone) = (None, None, None);
+             let (mut low, mut f, mut end) = (0.0f64, 0, 110 * hz);
+@@ -28697,7 +28700,14 @@ pub(crate) mod tests {
+                 }
+             }
+         }
+-        assert!(idle.asked > before.asked && idle.fetched == before.fetched, "{before:?}, {idle:?}");
++        // The place that a player's body is in is another in every state, since their row says when they were last heard. That one is still fetched each time: it is to end before v0.4.0 is out
++        // (@engine-architect). No other is.
++        let w = snap(&sims[1]);
++        let theirs = w.body_of(members[1].0).and_then(|b| w.places().cell(b)).expect("a body in a place");
++        let named = &sims[0].exchange.named[named..];
++        assert!(named.iter().all(|(_, _, cell, same)| *same || *cell == theirs), "{theirs:?}: {named:?}");
++        let but = named.iter().filter(|(_, _, cell, same)| !same && *cell == theirs).count() as u64;
++        assert!(idle.asked > before.asked && idle.fetched <= before.fetched + but, "{before:?}, {idle:?}");
+         let refused = sims[0].exchange.counts().refused;
+         assert_eq!(refused, [0; 4], "everything that came went in");
+ 
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 418e42d6debc2e2ead76503f87b2e27ec8d37b37..d9a936d584e4d1ce8cb7943712b78692e9e5a008 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -9187,12 +9187,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.settled_key().map(|(f, key)| (f, &key.world))
+     }
+ 
+-    /// The kept state [`Self::agreed_state`] names, whole: the first of [`Self::settled_keys`]. It is asked for in every tick, so
+-    /// the older ones aren't looked at.
++    /// The kept state [`Self::agreed_state`] names, whole.
+     fn settled_key(&self) -> Option<(Frame, &Key<W::Saved>)> {
+-        let (mut ring, mut derived, first) = self.kept_lists(self.records_settled());
+-        // Of two at one frame `max_by_key` takes the last: the ring's, as the sort there does.
+-        [first, derived.next(), ring.next()].into_iter().flatten().max_by_key(|(f, _)| *f)
++        self.settled_keys().into_iter().next()
+     }
+ 
+     /// The kept states that may be the settled state, newest first ([`Self::agreed_state`]'s rules).
+@@ -9207,32 +9204,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// frame's, so the settled state would otherwise trail by seconds, and a donor's bases by more
+     /// (@design-reviewer).
+     fn kept_keys(&self, at: Frame) -> Vec<(Frame, &Key<W::Saved>)> {
+-        let (ring, derived, first) = self.kept_lists(at);
+-        let mut keys: Vec<(Frame, &Key<W::Saved>)> = ring.chain(derived).chain(first).collect();
+-        keys.sort_by_key(|(f, _)| std::cmp::Reverse(*f));
+-        keys
+-    }
+-
+-    /// [`Self::kept_keys`] by where they are kept, each newest first: the ring's, the derived ones, the first state. Each is checked
+-    /// only once it is asked for.
+-    #[allow(clippy::type_complexity)]
+-    fn kept_lists(
+-        &self,
+-        at: Frame,
+-    ) -> (
+-        impl Iterator<Item = (Frame, &Key<W::Saved>)>,
+-        impl Iterator<Item = (Frame, &Key<W::Saved>)>,
+-        Option<(Frame, &Key<W::Saved>)>,
+-    ) {
+         let tail = self.tail();
+         let own = self.config.skip_unsigned_roots;
+-        let ready = move |f: Frame, key: &Key<W::Saved>| if own { key.rows_ready(f) } else { key.handed() };
++        let ready = |f: Frame, key: &Key<W::Saved>| if own { key.rows_ready(f) } else { key.handed() };
+         let ring = (self.ring.newest_at_or_before(at))
+-            .take_while(move |(f, _)| *f >= tail)
+-            .filter(move |(f, key)| ready(*f, key) && self.key_current(*f, key));
+-        let derived = self.derived.range(..=at).rev().map(|(f, key)| (*f, key)).filter(move |(f, key)| ready(*f, key));
++            .take_while(|(f, _)| *f >= tail)
++            .filter(|(f, key)| ready(*f, key) && self.key_current(*f, key));
++        let derived = self.derived.range(..=at).rev().map(|(f, key)| (*f, key)).filter(|(f, key)| ready(*f, key));
+         let first = self.first.as_ref().map(|(f, key)| (*f, key)).filter(|(f, key)| *f <= at && ready(*f, key));
+-        (ring, derived, first)
++        let mut keys: Vec<(Frame, &Key<W::Saved>)> = ring.chain(derived).chain(first).collect();
++        keys.sort_by_key(|(f, _)| std::cmp::Reverse(*f));
++        keys
+     }
+ 
+     /// (M2 F6 E, @engine-architect's ruling on the donor's tick) Folds the set cursor forward, at most
+@@ -14339,9 +14321,6 @@ mod f6e_tests {
+         let c = good.frame();
+         assert!(c > Frame(8) && c <= Frame(40), "the settled state at or below h: {c:?}");
+         assert_eq!(live.agreed_state().map(|a| a.0), Some(c));
+-        // Looked for without the older ones, it is the same one, also where two are kept at one frame.
+-        let (one, all) = (live.settled_key().expect("a state"), live.settled_keys());
+-        assert!(one.0 == all[0].0 && std::ptr::eq(one.1, all[0].1));
+         // Damage the vector of every kept state at `c` (the ring's, a derived state's, the first state's).
+         if let Some(key) = live.ring.get_mut(c) {
+             key.vector = Vector::default();
+diff --git a/crates/pe-replica/src/replica/as_it_was.rs b/crates/pe-replica/src/replica/as_it_was.rs
+index f7e451b5c9690c7d2a44f3da6dfb4e34bbe3dfcd..c01cc786def0acd201b0454d56f80fd90472301f 100644
+--- a/crates/pe-replica/src/replica/as_it_was.rs
++++ b/crates/pe-replica/src/replica/as_it_was.rs
+@@ -314,12 +314,6 @@ impl Stays {
+         self.ways.iter().any(|w| w.who == *who && w.was(cell.level, &(cell.c, cell.c), during, false))
+     }
+ 
+-    /// Whether `who` was in `cell` in the step of `at`.
+-    pub(super) fn was_there_at(&self, who: &MemberKey, cell: &CellKey, at: Frame) -> bool {
+-        let during = (at, at.next());
+-        self.ways.iter().any(|w| w.who == *who && w.was(cell.level, &(cell.c, cell.c), during, false))
+-    }
+-
+     /// The last steps without a break in which `who` was in `cell`: from which on, and from which on no longer.
+     fn last_in(&self, who: &MemberKey, cell: &CellKey) -> Option<(Frame, Frame)> {
+         let way = self.ways.iter().find(|w| w.who == *who)?;
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index d47ec3e51941fd7bc2e6ec280cc14ffab1282eb0..9b1f9c11549ea4b544c03bc08e86f288683c7e6d 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -466,20 +466,12 @@ impl Held {
+ /// those it was stepped with ([`crate::vector::Vector::came`]).
+ #[derive(Debug, Default)]
+ struct Changes {
+-    /// What each frame puts into the sum, and the sum up to it, itself and `old` with it: every kept state is asked for its sum in
+-    /// each tick, and something comes in at frames without end.
+-    by: BTreeMap<Frame, (u64, u64)>,
++    by: BTreeMap<Frame, u64>,
+     /// The sum over those from before every state that is kept.
+     old: u64,
+     count: u64,
+ }
+ 
+-impl Changes {
+-    fn before(&self, f: Frame) -> u64 {
+-        self.by.range(..f).next_back().map_or(self.old, |(_, (_, sum))| *sum)
+-    }
+-}
+-
+ /// Whether at this frame somebody else answers for every place that isn't here and reaches into the box from the one corner to
+ /// the other: they compute what is there and tell this machine a step before it matters. So a look into it misses nothing. It
+ /// has to follow from the agreed state, or two machines would settle differently.
+@@ -608,21 +600,18 @@ impl Arrivals {
+         let mut tag = c.count.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+         tag = (tag ^ tag >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+         tag = (tag ^ tag >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+-        tag ^= tag >> 31;
+-        let before = c.before(f);
+-        c.by.entry(f).or_insert((0, before)).0 ^= tag;
+-        // Mostly it is the newest frame, or one just before that.
+-        c.by.range_mut(f..).for_each(|(_, (_, sum))| *sum ^= tag);
++        *c.by.entry(f).or_default() ^= tag ^ tag >> 31;
+     }
+ 
+     /// What a step of `f` puts into the sum.
+     fn changed_at(&self, f: Frame) -> u64 {
+-        self.6.read().unwrap_or_else(|e| e.into_inner()).by.get(&f).map_or(0, |(tag, _)| *tag)
++        self.6.read().unwrap_or_else(|e| e.into_inner()).by.get(&f).copied().unwrap_or(0)
+     }
+ 
+     /// The sum that a state at the start of `f` has if it was stepped with all there is.
+     pub(super) fn came_before(&self, f: Frame) -> u64 {
+-        self.6.read().unwrap_or_else(|e| e.into_inner()).before(f)
++        let c = self.6.read().unwrap_or_else(|e| e.into_inner());
++        c.by.range(..f).fold(c.old, |sum, (_, tag)| sum ^ tag)
+     }
+ 
+     fn returns<T>(&self, with: impl FnOnce(&mut Returns) -> T) -> T {
+@@ -654,8 +643,9 @@ impl Arrivals {
+         self.returns(|r| r.of.retain(|(_, word), _| *word >= f));
+         let mut c = self.6.write().unwrap_or_else(|e| e.into_inner());
+         if c.by.first_key_value().is_some_and(|(at, _)| *at < f) {
+-            c.old = c.before(f);
+-            c.by = c.by.split_off(&f);
++            let kept = c.by.split_off(&f);
++            c.old = c.by.values().fold(c.old, |sum, tag| sum ^ tag);
++            c.by = kept;
+         }
+         self.7.forget_below(f);
+         self.8.forget_below(f);
+@@ -721,8 +711,6 @@ pub struct CellCounts {
+     /// How often an answer went in, first or again, and the things that were another then ([`super::far`]).
+     pub answers: u64,
+     pub answered: u64,
+-    /// How often an answer was left out, first or again, since something that stays here is held to something in it ([`ReplicaImpl::without_those`]).
+-    pub left_out: u64,
+ }
+ 
+ impl<W: WorldModel> ReplicaImpl<W> {
+@@ -1264,10 +1252,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         };
+         let rest;
+         let a = match self.without_those(a, &stays)? {
+-            KnownHere::Nothing => {
+-                self.cell_counts.left_out += 1;
+-                return Ok(0);
+-            }
++            KnownHere::Nothing => return Ok(0),
+             KnownHere::Told(b, _) => {
+                 rest = b;
+                 &*rest
+@@ -1282,7 +1267,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // only after the guess had come there, whoever gives it couldn't know: it stays one, whatever made it a guess and however often the
+         // place comes, until they have been told of it ([`super::telling`]) and it comes along (@engine-architect, @chunks-reviewer).
+         let (mut waits, begins) = self.world.part_world().map(|w| waiting(w, a, woke)).unwrap_or_default();
+-        waits.extend(stays.iter().copied());
++        waits.extend(stays);
+         let of_older = |w: &World| a.older.iter().flat_map(|o| o.keys()).any(|c| w.here().has(c));
+         let mut hung = None;
+         if a.replaces || stood || self.world.part_world().is_some_and(of_older) {
+@@ -1323,11 +1308,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let whole = if a.woke { BTreeSet::new() } else { self.beside_those(a, &ids)? };
+         let bodies: Vec<ObjectId> = a.image.objects().filter(|x| ids.contains(x) || whole.contains(x)).collect();
+         let (part, _) = a.image.only(&bodies)?;
+-        // What is fixed and stays comes along if one of them stands on it, and may be another there (@chunks-reviewer).
+-        let part = match stays.iter().any(|x| part.has_static(*x)) {
+-            true => part.without_fixed(stays.iter().copied().filter(|x| self.physics.has_body(*x))),
+-            false => part,
+-        };
+         let bound: Vec<ObjectId> = ids.union(&whole).copied().filter(|&x| self.physics.has_body(x)).collect();
+         let mut left = Vec::new();
+         if !bound.is_empty() {
+@@ -1364,11 +1344,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+ 
+         let w = self.world.part_world_mut().expect("a part");
+         w.put_in(&a.world, &ids).map_err(|_| PhysicsError::InvalidValue("a part of another registry"))?;
+-        // Something that was gone from its place is found again by whatever says where it is, not by an answer alone (@chunks-reviewer).
+-        // Not what is fixed and stays here as it was.
+-        let found: Vec<ObjectId> =
+-            a.ids.iter().copied().filter(|x| w.is_astray(*x) && w.same_object(&a.world, *x)).collect();
+-        w.are_found(&found, a.at);
+         if by_edit && w.holds_all().is_some() {
+             let guess = |x: &ObjectId| a.world.open().things.contains_key(x);
+             let exact: Vec<ObjectId> = a.ids.iter().copied().filter(|x| !guess(x)).collect();
+@@ -1440,9 +1415,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             return BTreeSet::new();
+         };
+         let of: Vec<(CellKey, bool)> = a.cells.iter().map(|(c, known)| (*c, known.within)).collect();
+-        let theirs = a.world.places();
+-        let was_there =
+-            |x: &ObjectId| a.ids.contains(x) && theirs.cell(*x).is_some_and(|c| self.was_there(w, giver, &c, a.at));
++        let (theirs, there) = (a.world.places(), w.presences());
++        let was_there = |x: &ObjectId| a.ids.contains(x) && theirs.cell(*x).is_some_and(|c| there.has(giver, &c));
+         let is_guess = |x: &ObjectId| w.open().things.contains_key(x);
+         let mut stays = w.things_in(&of);
+         stays.extend(a.ids.iter().copied().filter(|x| w.store().exists(*x)));
+@@ -1776,8 +1750,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 into.get(y).into_iter().for_each(|c| on.join(&world.goes_by_places(c.clone(), f)));
+             }
+             had.extend(&all);
+-            // What touches a copy leans on it. The copy itself needs no mark, as in [`Self::touched_copies`]: it doesn't run, and with a mark it would be a guess that nothing here ends.
+-            lean.push((all.into_iter().filter(|y| !world.is_copy(*y)).collect(), on));
++            lean.push((all, on));
+         }
+         self.cells.looked_out = out_there;
+         if from.is_empty() && others.is_empty() && lean.is_empty() {
+@@ -2129,26 +2102,4 @@ mod tests {
+         assert_eq!(live.changed_at(Frame(5)), 0, "nobody needs it any more");
+         assert_ne!(live.came_before(Frame(10)), 0, "and a state from after it still counts it");
+     }
+-
+-    /// The sum of a state is that over all frames before it, in whatever order things came in, twice at one frame too, and it stays
+-    /// when old frames are forgotten.
+-    #[test]
+-    fn a_state_s_sum_is_over_every_frame_before_it() {
+-        let live = Arrivals::default();
+-        let all = |f: u64| (0..f).fold(0, |sum, g| sum ^ live.changed_at(Frame(g)));
+-        for i in 0..200_u64 {
+-            live.changed(Frame(i * 37 % 101));
+-            for f in [0, 1, 50, 100, 101, 500] {
+-                assert_eq!(live.came_before(Frame(f)), all(f), "before {f}, after {i}");
+-            }
+-        }
+-        let was: Vec<u64> = (50..=101).map(|f| live.came_before(Frame(f))).collect();
+-        live.forget_below(Frame(50));
+-        assert_eq!(live.changed_at(Frame(49)), 0);
+-        assert_eq!((50..=101).map(|f| live.came_before(Frame(f))).collect::<Vec<_>>(), was);
+-        let (below, above) = (live.came_before(Frame(60)), live.came_before(Frame(61)));
+-        live.changed(Frame(60));
+-        assert_eq!(live.came_before(Frame(60)), below);
+-        assert_ne!(live.came_before(Frame(61)), above);
+-    }
+ }
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 0f2a5590cca0fbc7831d59ef9ad69cbb6ec0a70a..352aa7fb7601b364e7c9011f35fa66a59f437207 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -169,21 +169,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         Frame(f.0.saturating_sub(KEPT * u64::from(self.world.settings().rate.hz())))
+     }
+ 
+-    /// Whether it is this machine's player's own presence that keeps `x` going now, with whatever it touches. A copy isn't worked out here, whatever runs into it, so what comes for
+-    /// it may always go in (@chunks-reviewer).
++    /// Whether it is this machine's player's own presence that keeps `x` going now, with whatever it touches.
+     fn is_ours(&self, w: &World, now: &Now, x: ObjectId) -> bool {
+         let there = |c: CellKey| now.there.present(&now.me, &c).is_some();
+         let ours = |x: ObjectId| now.places.cell(x).is_some_and(there) && !w.is_copy(x);
+-        !w.is_copy(x) && (ours(x) || self.physics.has_body(x) && self.physics.island_of(x).into_iter().any(ours))
+-    }
+-
+-    /// Whether `giver` was in `c` themselves at the start of `at`, by the running world `w` and who was where before. If not, a guess of this machine's isn't put right by their not
+-    /// having it, or by how it was when they last heard of it ([`Self::knows_better`], [`Self::answer_goes_in`]).
+-    pub(super) fn was_there(&self, w: &World, giver: &MemberKey, c: &CellKey, at: Frame) -> bool {
+-        if at == self.frame {
+-            return w.presences().has(giver, c);
+-        }
+-        self.telling.near_now().is_none_or(|n| n.stays.was_there_at(giver, c, at))
++        ours(x) || self.physics.has_body(x) && self.physics.island_of(x).into_iter().any(ours)
+     }
+ 
+     /// Which of the places in `a` this machine's player was in at its frame already without having followed what goes on there. Whatever comes of these has to
+@@ -432,10 +422,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let whole: Vec<(CellKey, bool)> =
+             a.places.iter().filter(|(_, is)| *is != PlaceIs::Same).map(|(c, _)| (*c, false)).collect();
+         let theirs = |x: &ObjectId| a.brings.as_ref().is_some_and(|b| b.ids.contains(x));
+-        // A throw that came against an old copy is a guess only this machine has. Whoever wasn't there lacks it only for that: it stays, and the lot says how it is (piece 2b).
+-        let is_thrown = |x: &ObjectId| {
+-            w.leans(*x).is_some() && now.places.cell(*x).is_some_and(|c| !self.was_there(w, &a.from, &c, a.at))
+-        };
+         let mut astray = w.things_in(&whole);
+         astray.retain(|x| {
+             !theirs(x)
+@@ -444,7 +430,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 && !later.contains(x)
+                 && !w.has_followed(*x, a.at)
+                 && !self.is_ours(w, &now, *x)
+-                && !is_thrown(x)
+         });
+         let named = ids.clone();
+         ids.retain(|x| !as_it_is.contains(x));
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index 377e5fbda9785a87fe0c918efc0eb3ad626d8a0a..563cc81acc048acb39a3a2766ddfb6b18489a99e 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -2165,7 +2165,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             let bunch = self.bunch_of(&now.places, &ids, STRIP, 0.0);
+             let (by, ran) = (&Signed { now: &now.present, roll: &roll, since: None }, self.that_run(&ids));
+             let has = if ran.is_empty() { bunch.needed(by) } else { bunch.near(by) };
+-            let guess = self.as_guess(&ran, &self.copies_of(&ran));
++            let guess = self.as_guess(&ran);
+             now.put(f, ids, fixed, bunch, [has, Players::NONE], [ran, guess]);
+         }
+         now.copies = self.world.part_world().map(|w| w.near_and_told().0).unwrap_or_default();
+@@ -2178,16 +2178,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         ids.into_iter().filter(runs).copied().collect()
+     }
+ 
+-    /// Those of `ran` that did so though they are old: nobody can say how they are, or something pushed a mere copy. That says nothing of how right they are.
+-    fn as_guess(&self, ran: &[ObjectId], copies: &[ObjectId]) -> Vec<ObjectId> {
++    /// Those of `ran` that did so though they are old.
++    fn as_guess(&self, ran: &[ObjectId]) -> Vec<ObjectId> {
+         let Some(w) = self.world.part_world() else { return Vec::new() };
+-        ran.iter().copied().filter(|x| copies.binary_search(x).is_ok() || w.runs_as_guess(*x)).collect()
+-    }
+-
+-    /// Those of `ids`, which are in order, that are here only as a copy. None where places can be missing.
+-    fn copies_of<'a>(&self, ids: impl IntoIterator<Item = &'a ObjectId>) -> Vec<ObjectId> {
+-        let world = self.world.part_world().filter(|w| w.holds_all().is_some());
+-        world.map_or_else(Vec::new, |w| ids.into_iter().copied().filter(|x| w.is_copy(*x)).collect())
++        ran.iter().copied().filter(|x| w.runs_as_guess(*x)).collect()
+     }
+ 
+     /// What goes together with `seeds`.
+@@ -2536,15 +2530,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             let bunch = self.bunch_of(&now.places, &ids, STRIP, 0.0);
+             let needed = bunch.needed(by);
+             let (near, ran) = (bunch.near(by), self.that_run(&ids));
+-            // Asked once, for the two that go by it below.
+-            let copies = if near == Players::NONE && ran.is_empty() { Vec::new() } else { self.copies_of(&ids) };
+             if let Some(me) = placed {
+                 let keeps = !near.has(me) && ids.iter().any(|&x| !self.is_all_here(next, x));
+                 if near.has(me) {
+                     wanted.extend(&ids);
+                     // By where they are here. Whether they really are there, whoever is there says.
+-                    // What runs here as a guess isn't waited for: it is a guess wherever it goes.
+-                    came_near.extend(&copies);
++                    if let Some(w) = self.world.part_world().filter(|w| w.holds_all().is_some()) {
++                        // What runs here as a guess isn't waited for: it is a guess wherever it goes.
++                        came_near.extend(ids.iter().copied().filter(|x| w.is_copy(*x)));
++                    }
+                 } else if keeps {
+                     kept.extend(&ids);
+                 }
+@@ -2581,11 +2575,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 };
+                 // Whoever had all of it and isn't far away keeps it. But at theirs it goes through a wall that they lack, and they don't hear of what
+                 // somebody or a script does to it out there: they are told of it anew once they need it again.
+-                //
+-                // Where everybody holds the whole domain nobody does: what isn't near them any more is an old copy at once ([`super::as_it_was::AsItWas`]), and stands. Whoever counted them
+-                // as having it still never told them when it came back, and it was missing for good.
+                 let had = ids.iter().fold(Players::ALL, |all, x| all & from(x).had(long));
+-                if !now.whole && !(had & !needed).is_empty() && ids.iter().chain(&fixed).all(|x| !changed.contains(x)) {
++                if !(had & !needed).is_empty() && ids.iter().chain(&fixed).all(|x| !changed.contains(x)) {
+                     let near = had & !needed & self.bunch_of(&now.places, &ids, STRIP, 0.125).near(by);
+                     let walls = fixed.iter().filter_map(|&f| Some((f, now.places.cell(f)?)));
+                     keep = walls
+@@ -2650,7 +2641,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             if !me.is_some_and(|me| has.has(me)) && !has.is_empty() {
+                 unwanted.extend(ids.iter().copied());
+             }
+-            let guess = self.as_guess(&ran, &copies);
++            let guess = self.as_guess(&ran);
+             now.put(next, ids, fixed, bunch, [has, keep], [ran, guess]);
+         }
+         // Of what moves by no physics, or is fixed.
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 5a7fe2577e3a6f6f5d4a1d1b8a74d94980d88559..65de270ee1d27906c013c978a4a2887bc8f3e993 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -843,10 +843,6 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+         all.filter(|(c, _)| was.get(c) == is.get(c)).collect()
+     }
+ 
+-    fn left_out(&self) -> u64 {
+-        self.cell_counts.left_out
+-    }
+-
+     fn take_own(
+         &mut self,
+         a: &pe_seams::far::Answer,
+diff --git a/crates/pe-replica/tests/telling.rs b/crates/pe-replica/tests/telling.rs
+index 04a570bc2f61cd1fb6ea29180a13fc58965be53a..09ce91f2ea513956d01faa4b160d4d25d92d7f4c 100644
+--- a/crates/pe-replica/tests/telling.rs
++++ b/crates/pe-replica/tests/telling.rs
+@@ -336,8 +336,6 @@ struct Net {
+     names: [Vec<ObjectId>; PLAYERS],
+     /// How many things were in the lists of what two both work out.
+     both: std::cell::Cell<usize>,
+-    /// Every so many frames each says how all of their places are, as the exchange has it in a game. Without that a guess that rests on an old copy never ends.
+-    words: Option<u64>,
+ }
+ 
+ impl Net {
+@@ -415,7 +413,6 @@ impl Net {
+             leaps: BTreeSet::new(),
+             before: BTreeSet::new(),
+             both: Default::default(),
+-            words: None,
+             ask_every: None,
+             guessed: 0,
+             names: Default::default(),
+@@ -529,9 +526,6 @@ impl Net {
+             // They are asked about the next time.
+             quiet &= self.parts.iter().all(|m| m.r.world().world().open().asked().next().is_none());
+         }
+-        if self.words.is_some_and(|n| f.is_multiple_of(n)) {
+-            self.say_how_it_is();
+-        }
+         // Whoever has a hash and no state asks, there and back, once it should have come.
+         for p in 0..PLAYERS {
+             for (hash, who) in self.parts[p].r.wanted() {
+@@ -579,26 +573,6 @@ impl Net {
+         signs
+     }
+ 
+-    /// Each says how it is where they are, by the newest state they keep, but for what is a guess there. If there is none, that is all that has changed at theirs.
+-    fn say_how_it_is(&mut self) {
+-        for p in 0..PLAYERS {
+-            let mine: BTreeSet<CellKey> = cells(self.stands[p], SITE).collect();
+-            let m = &self.parts[p];
+-            let w = m.r.world().world();
+-            let places = w.places();
+-            let things = w.store().objects().filter(|x| places.cell(*x).is_some_and(|c| mine.contains(&c)));
+-            let sure = |c: &CellKey| !w.open().cells.contains_key(c);
+-            let (sure, open): (Vec<ObjectId>, Vec<ObjectId>) =
+-                things.partition(|x| places.cell(*x).is_some_and(|c| sure(&c)));
+-            let mut a = says(m, self.keys[p], &sure);
+-            a.since = open.is_empty().then_some(Frame(0));
+-            for q in (0..PLAYERS).filter(|q| *q != p) {
+-                // What is too old by now they say again the next time.
+-                let _ = self.parts[q].r.walks().expect("it walks").take_answer(&a);
+-            }
+-        }
+-    }
+-
+     fn place(&self, who: &MemberKey) -> usize {
+         self.keys.iter().position(|m| m == who).expect("one of them")
+     }
+@@ -1235,167 +1209,10 @@ fn what_hits_something_in_a_place_one_comes_to_is_right_in_the_end() {
+         assert!(was_guess, "{knocked:?}: it hit nothing, and tests nothing");
+         assert!(quiet, "{knocked:?}: {:?}", net.names);
+         net.check(&format!("{knocked:?}"), false);
+-        // It may have flown on to where only player 1 is.
+-        for m in net.parts[..2].iter().filter(|m| !m.r.world().world().is_copy(thrown)) {
+-            assert_eq!(seen(m, thrown), seen(&net.whole, thrown), "{knocked:?}");
+-        }
+-        assert!(!net.parts[1].r.world().world().is_copy(thrown), "{knocked:?}: nobody has it");
+-    }
+-}
+-
+-/// (@chunks-reviewer) The same, but what player 1 says is as of a frame before player 0 came, and comes only once the box touches the old tower. It goes in all the same: the tower lies as
+-/// it did at player 1's then. Red with a copy that something here touches taken for worked out here: then the old tower stays, and would count as right later.
+-#[test]
+-fn what_comes_for_an_old_place_goes_in_though_something_touches_it() {
+-    let keys = TestKeys::new(5, PLAYERS as u32);
+-    let thrown = brick(2, HIGH - 1);
+-    let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+-    let mut net = all_have(&genesis(&keys, false), [1, 4, 7], (false, 0), 3, &keys, &mut b);
+-    net.add(&push(&mut b[1], 20, brick(3, 1), [60.0, 5.0, 10.0]));
+-    (1..300).for_each(|f| _ = net.to(f));
+-    let theirs: Vec<ObjectId> = (0..HIGH).map(|n| brick(3, n)).collect();
+-    let rows = |m: &Machine| theirs.iter().map(|x| seen(m, *x).3.expect("a place")).collect::<Vec<_>>();
+-    let (a, then) = (says(&net.parts[1], keys.key(1), &theirs), rows(&net.parts[1]));
+-    assert!(a.at < Frame(300) && then != rows(&net.parts[0]), "it tests nothing");
+-    net.add(&goes_to(&mut b[0], 300, 3));
+-    net.add(&push(&mut b[0], 301, thrown, [180.0, 30.0, 0.0]));
+-    net.stands[0] = 3;
+-    let touches = |net: &Net| net.parts[0].r.world().world().open().things.contains_key(&thrown);
+-    let hit = (300..500).find(|f| {
+-        net.to(*f);
+-        touches(&net)
+-    });
+-    let hit = hit.expect("it hits the tower");
+-    net.parts[0].r.walks().expect("it walks").take_answer(&a).expect("it goes in");
+-    net.to(hit + 1);
+-    assert_eq!(rows(&net.parts[0]), then, "hit at {hit}, said as of {:?}", a.at);
+-}
+-
+-/// (@chunks-reviewer, @engine-architect) Player 1 was at a tower and left. Player 0 comes there, throws a box of theirs against the tower as they have it, and leaves at once: only they ever worked
+-/// out where the box went. Player 1 says how the tower is, without the box, since they never heard of it; or nobody says anything of the place. Once all have given their word, the lot ends the
+-/// guess, and the box lies where it was thrown, for all three:
+-/// - in the tower's own place, or in another one, since it is larger;
+-/// - with the tower as it was, and also if player 1 had knocked it over.
+-///
+-/// Red with the box taken for gone since player 1 doesn't have it, and with what somebody only knows to be gone from where it was vouched for.
+-#[test]
+-fn what_somebody_threw_and_left_behind_lies_where_they_threw_it() {
+-    let keys = TestKeys::new(5, PLAYERS as u32);
+-    let large = oid(5_800);
+-    let tower = [0, 1, 2, 3].map(|n| brick(3, n));
+-    for (is_large, knocked, answers) in
+-        [(false, false, true), (true, false, true), (false, true, true), (false, false, false)]
+-    {
+-        let what = format!("large {is_large}, knocked over {knocked}, player 1 says {answers}");
+-        let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+-        let mut w = genesis(&keys, false);
+-        if is_large {
+-            w.create(large, None, keys.key(0), GENESIS).expect("made");
+-            w.insert(large, Transform::at(pos(middle(2) + 3.0, 1.0, 16.0))).expect("placed");
+-            w.insert(large, free(body_kind::DYNAMIC, DENSITY)).expect("a body");
+-            w.insert(large, cuboid([0.6; 3])).expect("a shape");
+-        }
+-        let mut net = Net::whole(w, false, 2, &keys, &mut b, [1, 4, 7]);
+-        net.too_far = true;
+-        let (x, impulse) = match is_large {
+-            true => (large, [2_000.0, 100.0, 0.0]),
+-            false => (brick(2, HIGH - 1), [180.0, 30.0, 0.0]),
+-        };
+-        let goes = |net: &mut Net, b: &mut [EntryBuilder; 3], p: usize, f: u64, site: u128| {
+-            net.add(&goes_to(&mut b[p], f, site));
+-            net.stands[p] = site;
+-        };
+-        if knocked {
+-            net.add(&push(&mut b[1], 20, tower[1], [60.0, 5.0, 10.0]));
+-        }
+-        (1..60).for_each(|f| _ = net.to(f));
+-        goes(&mut net, &mut b, 1, 60, 7);
+-        (60..100).for_each(|f| _ = net.to(f));
+-        goes(&mut net, &mut b, 0, 100, 3);
+-        net.add(&push(&mut b[0], 101, x, impulse));
+-        (100..300).for_each(|f| _ = net.to(f));
+-        // Nobody is there from here on.
+-        goes(&mut net, &mut b, 0, 300, 0);
+-        (300..=320).for_each(|f| _ = net.to(f));
+-        let world = |net: &Net, p: usize| net.parts[p].r.world().world().clone();
+-        let is_guess = |net: &Net| world(net, 0).open().things.contains_key(&x);
+-        let (lies, at) = (world(&net, 0).places(), row_at(&net.parts[0], x));
+-        assert!(is_guess(&net) && world(&net, 0).leans(x).is_some(), "{what}: {:?}", world(&net, 0).open());
+-        assert_ne!(at, row_at(&net.parts[1], x), "{what}: it tests nothing");
+-        assert_eq!(lies.cell(x) == lies.cell(tower[0]), !is_large, "{what}: {:?}", lies.cell(x));
+-
+-        // The others hear that it is gone from where it was, and nobody says where to.
+-        let left: Vec<ObjectId> = (0..HIGH).map(|n| brick(2, n)).filter(|y| *y != x).collect();
+-        let gone = says(&net.parts[0], net.keys[0], &left);
+-        assert!(gone.at > Frame(300), "{what}: {:?}", gone.at);
+-        for m in &mut net.parts[1..] {
+-            m.r.walks().expect("it walks").take_answer(&gone).expect("it goes in");
+-        }
+-        if answers {
+-            let a = says(&net.parts[1], net.keys[1], &tower);
+-            net.parts[0].r.walks().expect("it walks").take_answer(&a).expect("it goes in");
+-        }
+-        net.to(321);
+-        assert!(!world(&net, 0).is_astray(x) && is_guess(&net), "{what}: only player 0 can know where it is");
+-        assert_eq!(row_at(&net.parts[0], x), at, "{what}");
+-        for who in [1, 2] {
+-            word_is_in(&mut net, who, Frame(321));
+-        }
+-        // As a statement has it: whoever has it for real says so, and else the one who guesses it says how it is.
+-        let mut ended = Vec::new();
+-        for f in 322..=420 {
+-            net.to(f);
+-            if f % 40 == 30 && is_guess(&net) {
+-                assert!([1, 2].iter().all(|p| !world(&net, *p).has_surely(&net.keys[*p], x)), "{what}, frame {f}");
+-                ended.extend(net.parts[0].r.end_guesses(&[(Frame(f), x, Frame(u64::MAX))]));
+-            }
+-        }
+-        assert_eq!(ended, [x], "{what}: {:?} of {:?}", world(&net, 0).leans(x), world(&net, 0).is_all_right_as_of());
+-        assert!(!is_guess(&net), "{what}");
+-        assert_eq!(row_at(&net.parts[0], x), at, "{what}");
+-
+-        // From here on it is something that changed at player 0's, like any other.
+-        let mut all = tower.to_vec();
+-        all.push(x);
+-        let a = says(&net.parts[0], net.keys[0], &all);
+-        for m in &mut net.parts[1..] {
+-            m.r.walks().expect("it walks").take_answer(&a).expect("it goes in");
+-        }
+-        net.to(421);
+-        for (p, m) in net.parts.iter().enumerate() {
+-            assert_eq!(row_at(m, x), at, "{what}: at player {p}'s");
+-            assert_eq!(tower.map(|y| row_at(m, y)), tower.map(|y| row_at(&net.parts[1], y)), "{what}: {p}");
+-        }
++        assert_eq!(seen(&net.parts[0], thrown), seen(&net.whole, thrown), "{knocked:?}");
+     }
+ }
+ 
+-/// (@chunks-reviewer) A box of player 1's slides out of its place, and player 0 hears only that it is gone from there. Then it slides into player 0's own place, and they are told of it like of
+-/// anything that comes. From then on they work it out and can say how it is. Red with only answers taken for a word on where it is: then it would be an old copy for good.
+-#[test]
+-fn what_was_gone_from_its_place_is_found_again_once_it_is_told() {
+-    let keys = TestKeys::new(5, PLAYERS as u32);
+-    let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+-    let x = brick(4, HIGH - 1);
+-    let mut w = genesis(&keys, false);
+-    w.insert(x, Transform::at(pos(130.0, 0.25, 12.0))).expect("placed");
+-    // Nothing brakes it.
+-    w.insert(x, RigidBody { friction: 0.0, ..free(body_kind::DYNAMIC, DENSITY) }).expect("a body");
+-    let mut net = Net::whole(w, false, 2, &keys, &mut b, [0, 1, 2].map(first));
+-    net.add(&push(&mut b[1], 5, x, [-60.0, 0.0, 0.0]));
+-    (1..=60).for_each(|f| _ = net.to(f));
+-    let world = |net: &Net| net.parts[0].r.world().world().clone();
+-    let rest: Vec<ObjectId> = (0..HIGH - 1).map(|n| brick(4, n)).collect();
+-    let gone = says(&net.parts[1], net.keys[1], &rest);
+-    net.parts[0].r.walks().expect("it walks").take_answer(&gone).expect("it goes in");
+-    net.to(61);
+-    assert!(world(&net).is_astray(x) && !world(&net).has_surely(&net.keys[0], x));
+-    (62..=270).for_each(|f| _ = net.to(f));
+-    let w = world(&net);
+-    assert_eq!(w.places().cell(x).expect("a place").c[0], 2, "{:?}", row_at(&net.whole, x));
+-    assert_eq!(seen(&net.parts[0], x), seen(&net.whole, x));
+-    assert!(!w.is_astray(x) && !w.is_copy(x) && w.has_surely(&net.keys[0], x), "{:?}", w.open());
+-}
+-
+ /// (@chunks-reviewer) The same with a box of player 0's own, which then comes to lie where nobody is, and they walk away from it. Nobody else ever worked it out, so it
+ /// stays a guess, and isn't given to anybody as right. Red with a guess taken for a mere copy wherever it lies.
+ #[test]
+@@ -1418,7 +1235,9 @@ fn whoever_walks_away_from_a_guess_leaves_it_one() {
+     one.source.add(signs(&mut b[0], 100, 5, true));
+     one.to(160);
+     let w = world(&one);
+-    assert!(w.is_copy(x), "nobody works it out any more");
++    // Nobody else was ever there, so only the guess itself makes its place one whose newest state is wanted.
++    let cell = w.places().cell(x).expect("a cell");
++    assert!(w.wants_newest().contains_key(&cell), "{:?}", w.wants_newest());
+     assert!(w.open().things.contains_key(&x), "{:?}", w.open());
+     assert!(!w.has_followed(x, Frame(160)));
+ }
+@@ -1716,7 +1535,7 @@ fn row_at(m: &Machine, x: ObjectId) -> Transform {
+ fn whoever_walks_in_keeps_what_is_theirs_whatever_an_answer_says() {
+     use pe_world::components::{Hand, Player};
+     let keys = TestKeys::new(5, PLAYERS as u32);
+-    let (body, hand, lamp, thrown) = (oid(5_700), oid(5_701), oid(5_702), brick(2, HIGH - 1));
++    let (body, hand, lamp, thrown) = (oid(700), oid(701), oid(702), brick(2, HIGH - 1));
+     // It is thrown at 101, comes over the border at about 135 and hits the tower at about 167.
+     for (until, copy) in [(150, false), (150, true), (180, false)] {
+         let what = format!("{until}, {copy}");
+@@ -1787,39 +1606,6 @@ fn whoever_walks_in_keeps_what_is_theirs_whatever_an_answer_says() {
+     }
+ }
+ 
+-/// Player 0 comes to site 3, where player 1 has knocked the tower over, and pushes the uppermost box of the tower that still stands there at theirs. It is an old copy, however much it is pushed:
+-/// once player 1 says how the place is, all of it is as they have it, with that push in it. Red with a copy that was pushed taken for something this machine has worked out.
+-#[test]
+-fn an_old_copy_that_is_pushed_stays_one() {
+-    let keys = TestKeys::new(5, PLAYERS as u32);
+-    let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+-    let mut entries = Vec::from([(0, 1), (1, 4), (2, 7)].map(|(p, site): (usize, u128)| {
+-        let here = Input::Present { centres: stand(site), jumps: false };
+-        b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
+-    }));
+-    entries.push(push(&mut b[1], 20, brick(3, 1), [60.0, 5.0, 10.0]));
+-    entries.push(goes_to(&mut b[0], 100, 3));
+-    entries.push(push(&mut b[0], 110, brick(3, HIGH - 1), [20.0, 5.0, 0.0]));
+-    let mut all = [0, 1].map(|p| {
+-        let mut m = Machine::of(genesis(&keys, false), keys.key(p), false);
+-        m.r.hold_everything();
+-        entries.iter().for_each(|e| m.source.add(e.clone()));
+-        m.to(130);
+-        m
+-    });
+-    let [one, two] = &mut all;
+-    let tower = |m: &Machine| [0, 1, 2, 3].map(|n| seen(m, brick(3, n)));
+-    assert_ne!(tower(one), tower(two), "it tests nothing");
+-    let a = says(two, keys.key(1), &[brick(3, 0), brick(3, 1), brick(3, 2), brick(3, 3)]);
+-    assert!(a.at > Frame(112), "{:?}", a.at);
+-    one.r.walks().expect("it walks").take_answer(&a).expect("it goes in");
+-    for f in 131..=140 {
+-        one.to(f);
+-        two.to(f);
+-        assert_eq!(tower(one), tower(two), "frame {f}");
+-    }
+-}
+-
+ /// (@engine-architect) Player 2 pushes boxes about alone, and then their part ends: they are too slow. Player 1 has had their say of a later frame, and at player 0's everything
+ /// is right as of that one, but for the places that player 2 was in since their last word. Now player 2 says how it is there, as of that very frame. It goes in, and the place
+ /// isn't old any more. Red with the frame of the whole domain counted for that place too: it is no newer than that, so it is passed over, and nobody says it again.
+@@ -2032,62 +1818,6 @@ fn a_box_that_somebody_changed_out_there_comes_back_right() {
+     assert!(met > 1, "{met}");
+ }
+ 
+-/// (@engine-architect) What it costs that nobody keeps what isn't near them any more: for 30 s player 2 pushes a box to and fro right where player 1 stops being near it, 13.5 m from their places. Each
+-/// time it comes back player 1 is told, and has it as it is. That is less than 5 KB a second.
+-#[test]
+-fn a_box_that_goes_to_and_fro_where_somebody_stops_being_near_is_cheap() {
+-    goes_to_and_fro(1);
+-}
+-
+-/// (@chunks-reviewer) The same with a row of six boxes that touch: the first one is on that line, and all of them are told if one is. They come apart and together again as they are pushed.
+-#[test]
+-fn a_pile_that_goes_to_and_fro_where_somebody_stops_being_near_is_cheap() {
+-    goes_to_and_fro(6);
+-}
+-
+-fn goes_to_and_fro(boxes: usize) {
+-    const SECONDS: u64 = 30;
+-    let keys = TestKeys::new(5, PLAYERS as u32);
+-    let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+-    let x = brick(6, HIGH - 1);
+-    // Player 1's places end at 192 m, and the box is half a metre wide.
+-    let edge = 192.0 + STRIP + 0.25;
+-    let mut w = slide_at(&keys, edge - 0.15);
+-    for n in 1..boxes {
+-        let id = oid(5_200 + n as u128);
+-        w.create(id, None, keys.key(0), GENESIS).expect("made");
+-        w.insert(id, Transform::at(pos(edge - 0.15 + 0.5 * n as f64, 0.25, 12.0))).expect("placed");
+-        w.insert(id, free(body_kind::DYNAMIC, DENSITY)).expect("a body");
+-        w.insert(id, cuboid([0.25; 3])).expect("a shape");
+-    }
+-    let mut net = Net::whole(w, false, 2, &keys, &mut b, [0, 1, 2].map(first));
+-    (1..=60).for_each(|f| _ = net.to(f));
+-    let at = |m: &Machine| (row_at(m, x).root_pos().expect("in range") - Pos::ORIGIN).0[0];
+-    let before = net.parts[2].r.tell_counts();
+-    let (mut was, mut crossed) = (at(&net.whole) < edge, 0);
+-    for f in 61..=60 + 60 * SECONDS {
+-        if f % 40 == 1 {
+-            // Back towards that line, whichever side the first one is on, and all of them with it. Not all are pushed as hard: they come apart a little, and together again.
+-            let way = if at(&net.whole) < edge { 1.0 } else { -1.0 };
+-            for (n, x) in std::iter::once(x).chain((1..boxes).map(|n| oid(5_200 + n as u128))).enumerate() {
+-                net.add(&push(&mut b[2], f + 1, x, [way * (13.0 + (n % 3) as f32), 0.0, 0.0]));
+-            }
+-        }
+-        let quiet = net.to(f);
+-        let is = at(&net.whole) < edge;
+-        crossed += u32::from(is != was);
+-        was = is;
+-        if quiet {
+-            net.check("to and fro", false);
+-        }
+-    }
+-    let now = net.parts[2].r.tell_counts();
+-    let (made, bytes) = (now.made - before.made, now.bytes - before.bytes);
+-    println!("{boxes} boxes, {crossed} times over the line in {SECONDS} s: told {made} times, {bytes} bytes");
+-    assert!(crossed > 10, "it tests nothing: {crossed}");
+-    assert!(bytes < 5_000 * SECONDS, "{bytes} bytes in {SECONDS} s, told {made} times");
+-}
+-
+ /// The world with a box of site 5 at 190 m, in player 1's last cell, and one of site 6 at `x`, both on the floor and in one line.
+ fn slide_at(keys: &TestKeys, x: f64) -> World {
+     let mut w = genesis(keys, false);
+@@ -2430,8 +2160,11 @@ fn what_comes_to_where_nobody_is_is_told_to_everybody() {
+     }
+     // What nobody near them has to do with doesn't make them step anything again.
+     assert_eq!(net.parts[2].again, 0, "player 2 is far away");
++    // Sites 7 to 9 are player 2's and 4 to 6 are player 1's, so one of them asks for the last place of the other.
+     let wants = |p: usize| net.parts[p].r.world().world().wants_newest();
+-    assert!((0..PLAYERS).all(|p| !wants(p).contains_key(&gap)), "nobody is there, and all were told");
++    assert!(wants(1).contains_key(&CellKey { level: SITE, c: [7, 0, 0] }), "{:?}", wants(1));
++    assert!(wants(2).contains_key(&CellKey { level: SITE, c: [6, 0, 0] }), "{:?}", wants(2));
++    assert!(!wants(0).contains_key(&gap), "nobody is there");
+ }
+ 
+ /// The cell of site 3 where nobody is, which player 0 lacks.
+@@ -3037,7 +2770,6 @@ fn what_an_edit_did_is_told_to_whoever_lacks_something_it_takes() {
+     let keys = TestKeys::new(5, PLAYERS as u32);
+     let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+     let mut net = Net::whole(genesis(&keys, true), false, 2, &keys, &mut b, [0, 1, 2].map(first));
+-    net.words = Some(30);
+     net.guesses = true;
+     let body = RigidBody { friction: 0.9, ..free(body_kind::DYNAMIC, DENSITY) };
+     let set = |id: ObjectId, row: Row| Op::SetRow { id: Target::Existing(id), row };
+@@ -3114,7 +2846,6 @@ fn what_is_copied_from_far_away_is_told_by_whoever_has_it() {
+     for (delay, beside, silent) in [(2, false, false), (9, false, true), (3, true, false)] {
+         let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+         let mut net = Net::whole(with_a_lamp(&keys), beside, delay, &keys, &mut b, [0, 1, 2].map(first));
+-        net.words = Some(30);
+         net.silent = silent;
+         net.add(&edit(&mut b[2], 30, copied(brick(0, HIGH - 2), 8, 3.0)));
+         net.add(&edit(&mut b[1], 35, copied(oid(LAMP), 4, 2.0)));
+@@ -3294,7 +3025,6 @@ fn what_is_left_of_a_step_keeps_nothing_out() {
+     for again in [false, true] {
+         let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+         let mut net = Net::whole(with_a_lamp(&keys), false, 2, &keys, &mut b, [0, 1, 2].map(first));
+-        net.words = Some(30);
+         // Something in its way that player 1 never hears of: a box on the post.
+         let mut on_post = copied(brick(1, HIGH - 1), 2, 0.0);
+         on_post[1] = Op::SetRow { id: Target::New(0), row: Row::of(&Transform::at(pos(81.2, 1.55, 15.9))) };
+@@ -3820,7 +3550,6 @@ fn whoever_has_both_places_tells_it_alone() {
+     let keys = TestKeys::new(5, PLAYERS as u32);
+     let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+     let mut net = Net::whole(genesis(&keys, false), false, 2, &keys, &mut b, [1, 3, 5]);
+-    net.words = Some(30);
+     let top = brick(2, HIGH - 1);
+     let puts = edit(&mut b[1], 30, vec![put(top, 4, 3.0)]);
+     net.add(&puts);
+@@ -5603,13 +5332,12 @@ mod leaning {
+ 
+     use super::*;
+ 
+-    /// When the others come, when player 2 goes, and when player 1 makes a box there, which they throw against the uppermost of the tower. A place one comes to stays a
+-    /// copy, but what one makes there is none. Somebody is there all the while, or time would stand there until the place wakes.
++    /// When player 2 goes, when the others come, and when the uppermost box there is pushed.
++    const LEFT: u64 = 60;
+     const CAME: u64 = 70;
+-    const LEFT: u64 = 75;
+-    const MADE: u64 = 90;
+-    /// As of when player 2 says how it was, when it has hit the tower long since; and the round in which it is asked whose version counts.
+-    const SAID: u64 = 130;
++    const PUSHED: u64 = 90;
++    /// As of when player 2 says how it was, and the round in which it is asked whose version counts.
++    const SAID: u64 = 100;
+     const ROUND: Frame = Frame(0);
+ 
+     fn top() -> ObjectId {
+@@ -5617,7 +5345,7 @@ mod leaning {
+     }
+ 
+     /// The players `come` go to site 7. At player 0's the uppermost box there is `off` metres from where it really is.
+-    fn net(come: &[usize], off: f64, keys: &TestKeys) -> Thrown {
++    fn net(come: &[usize], off: f64, keys: &TestKeys) -> Net {
+         let mut b = [0, 1, 2].map(|m| EntryBuilder::new(keys, m));
+         let w = genesis(keys, false);
+         let one = |p: usize| {
+@@ -5641,41 +5369,8 @@ mod leaning {
+         };
+         goes(&mut net, 2, LEFT, 100);
+         come.iter().for_each(|&p| goes(&mut net, p, CAME, 7));
+-        let rows = vec![
+-            Row::of(&Transform::at(pos(middle(7), 2.0, 13.0))),
+-            Row::of(&free(body_kind::DYNAMIC, DENSITY)),
+-            Row::of(&cuboid([0.25; 3])),
+-        ];
+-        let makes = edit(&mut b[1], MADE, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]);
+-        net.add(&makes);
+-        let [_, by, _] = b;
+-        Thrown { net, by, makes: makes.id(), what: None }
+-    }
+-
+-    struct Thrown {
+-        net: Net,
+-        by: EntryBuilder,
+-        makes: EntryRef,
+-        what: Option<ObjectId>,
+-    }
+-
+-    impl Thrown {
+-        /// The next frame. The box is thrown once it is there.
+-        fn to(&mut self, f: u64) {
+-            self.net.to(f);
+-            if f == MADE + 1 {
+-                let x = match self.net.parts[1].r.outcome(&self.makes) {
+-                    Some((_, Outcome::Applied { created, .. })) => created[0],
+-                    other => panic!("it isn't there: {other:?}"),
+-                };
+-                self.what = Some(x);
+-                self.net.add(&push(&mut self.by, f + 1, x, [0.0, 0.0, 90.0]));
+-            }
+-        }
+-
+-        fn what(&self) -> ObjectId {
+-            self.what.expect("it is made")
+-        }
++        net.add(&push(&mut b[1], PUSHED, top(), [60.0, 5.0, 0.0]));
++        net
+     }
+ 
+     /// Everybody who isn't `to` says that nothing is another than they had it.
+@@ -5697,6 +5392,15 @@ mod leaning {
+         m.r.world().world().open().asked().collect()
+     }
+ 
++    /// Whether the tower there is as in the whole world, but for how it settled while only player 2 was there: that is less than a tenth of a millimetre, and nobody says so here.
++    fn is_as_in_whole(m: &Machine, whole: &Machine) {
++        for n in 0..HIGH {
++            let at = |m: &Machine| seen(m, brick(7, n)).3.and_then(|t| t.root_pos()).expect("a place");
++            let off = (at(m) - at(whole)).length();
++            assert!(off < 0.02, "box {n} is {off} m away from where it is in the whole world");
++        }
++    }
++
+     /// As [`pe_seams::Stating::is_ours_to_say`] has it, for the state as it stands: each may end what nobody has for real and is theirs to say.
+     fn ends(net: &mut Net, f: u64) -> usize {
+         let all: Vec<BTreeSet<ObjectId>> = net.parts.iter().map(guesses).collect();
+@@ -5714,31 +5418,32 @@ mod leaning {
+         n
+     }
+ 
+-    /// Player 1 alone comes there and throws the box. Once it hits the tower it is a guess, and stays one for as long as player 2 has said nothing. After that it is as it
+-    /// is here. Red without the end, and with it before player 2 has said something.
++    /// Player 1 alone comes there and pushes the box. It is a guess, and stays one for as long as player 2 has said nothing. After that it is as it is here.
++    /// Red without the end, and with it before player 2 has said something.
+     #[test]
+     fn what_only_one_has_ends_once_the_others_have_said_all() {
+         let keys = TestKeys::new(5, PLAYERS as u32);
+-        let mut t = net(&[1], 0.0, &keys);
++        let mut net = net(&[1], 0.0, &keys);
+         for f in 1..=300 {
+-            t.to(f);
+-            let w = t.net.parts[1].r.world().world();
++            net.to(f);
++            let w = net.parts[1].r.world().world();
+             match f {
+-                100 => assert!(w.open().is_empty(), "it has hit nothing yet: {:?}", w.open()),
+-                140 => {
+-                    let x = t.what();
+-                    assert!(w.open().things.contains_key(&x) && w.leans(x).is_some(), "{:?}", w.open());
+-                    assert_eq!(ends(&mut t.net, f), 0, "player 2 may know better");
++                120 => {
++                    assert!(w.open().things.contains_key(&top()) && w.leans(top()).is_some(), "{:?}", w.open());
++                    assert_eq!(ends(&mut net, f), 0, "player 2 may know better");
+                 }
+-                150 => says(&mut t.net, 1),
++                140 => says(&mut net, 1),
+                 160 => {
+-                    assert!(guesses(&t.net.parts[1]).contains(&t.what()), "nothing ends by itself");
+-                    assert!(ends(&mut t.net, f) > 0);
++                    assert!(guesses(&net.parts[1]).contains(&top()), "nothing ends by itself");
++                    assert!(ends(&mut net, f) > 0);
+                 }
+                 200 => assert!(w.open().is_empty(), "{:?}", w.open()),
+                 _ => {}
+             }
+         }
++        let whole = &net.whole;
++        is_as_in_whole(&net.parts[1], whole);
++        assert_ne!(seen(whole, top()), seen(&Machine::new(genesis(&keys, false), false), top()), "it was pushed");
+     }
+ 
+     /// Two come there side by side, each with another copy, and nobody has the box for real. The version of one of them counts: the other gets it, and from then on
+@@ -5746,27 +5451,28 @@ mod leaning {
+     #[test]
+     fn of_two_who_guess_the_same_one_s_version_counts() {
+         let keys = TestKeys::new(5, PLAYERS as u32);
+-        let mut t = net(&[0, 1], 0.3, &keys);
+-        t.net.ask_every = Some(20);
++        let mut net = net(&[0, 1], 0.6, &keys);
++        net.ask_every = Some(20);
+         let mut ended = 0;
+         for f in 1..=500 {
+-            t.to(f);
++            net.to(f);
+             match f {
+-                140 => {
+-                    let [a, b] = [0, 1].map(|p| seen(&t.net.parts[p], t.what()));
++                120 => {
++                    let [a, b] = [0, 1].map(|p| seen(&net.parts[p], top()));
+                     assert_ne!(a, b, "each has their own");
+-                    assert!((0..2).all(|p| guesses(&t.net.parts[p]).contains(&t.what())));
++                    assert!((0..2).all(|p| guesses(&net.parts[p]).contains(&top())));
+                 }
+-                150 => (0..2).for_each(|p| says(&mut t.net, p)),
+-                160.. if f % 60 == 40 => ended += ends(&mut t.net, f),
++                140 => (0..2).for_each(|p| says(&mut net, p)),
++                160.. if f % 60 == 40 => ended += ends(&mut net, f),
+                 _ => {}
+             }
+         }
+         assert!(ended > 0);
+-        // The rest of the tower isn't asked about: player 0's was another one, and nobody told them here.
+-        assert_eq!(seen(&t.net.parts[0], t.what()), seen(&t.net.parts[1], t.what()));
+-        for m in &t.net.parts[..2] {
+-            assert!(!guesses(m).contains(&t.what()), "{ended} ended: {:?}", m.r.world().world().open());
++        for n in 0..HIGH {
++            assert_eq!(seen(&net.parts[0], brick(7, n)), seen(&net.parts[1], brick(7, n)), "{n}");
++        }
++        for m in &net.parts[..2] {
++            assert!(m.r.world().world().open().is_empty(), "{:?}", m.r.world().world().open());
+         }
+     }
+ 
+@@ -5775,62 +5481,53 @@ mod leaning {
+     #[test]
+     fn whoever_hears_late_of_a_guess_still_tells_how_it_was() {
+         let keys = TestKeys::new(5, PLAYERS as u32);
+-        let mut t = net(&[0, 1], 0.3, &keys);
+-        // It has hit the tower by then, and that is no multiple of what the policy keeps.
+-        let at = Frame(MADE + 45);
++        let mut net = net(&[0, 1], 0.6, &keys);
++        // No multiple of what the policy keeps.
++        let at = Frame(PUSHED + 5);
+         assert_eq!((at.0 % EVERY, at.0 % 4), (0, 3));
+         for f in 1..=at.0 + 50 {
+-            t.to(f);
++            net.to(f);
+             if f == 85 {
+                 for q in [0, 2] {
+-                    let (from, at) = (t.net.keys[q], Frame(80));
++                    let (from, at) = (net.keys[q], Frame(80));
+                     let a = Answer { from, at, since: Some(Frame(0)), places: vec![], also: vec![], bytes: vec![] };
+-                    t.net.parts[1].r.walks().expect("it walks").take_answer(&a).expect("taken");
++                    net.parts[1].r.walks().expect("it walks").take_answer(&a).expect("taken");
+                 }
+             }
+         }
+-        let (zero, x) = (t.net.keys[0], t.what());
+-        let parts = &mut t.net.parts;
+-        assert!(guesses(&parts[0]).contains(&x) && !guesses(&parts[1]).contains(&x));
+-        assert!(parts[1].r.tell_what_is_guessed(zero, at, &[x]));
+-        let told = parts[1].r.to_tell();
++        let zero = net.keys[0];
++        assert!(guesses(&net.parts[0]).contains(&top()) && !guesses(&net.parts[1]).contains(&top()));
++        assert!(net.parts[1].r.tell_what_is_guessed(zero, at, &[top()]));
++        let told = net.parts[1].r.to_tell();
+         assert!(told.iter().any(|(who, all)| *who == zero && all.iter().any(|t| t.at == at && t.said.is_some())));
+     }
+ 
+-    /// Player 1 comes there, and player 2 tells them how it is before they go: they have all of it for real. Player 0, who had yet to hear it, has another copy and guesses it. They
++    /// Player 1 comes there after player 2 has told them how it is: they have the box for real. Player 0, who had yet to hear it, has another copy and guesses it. They
+     /// get it from player 1, without anything ending by itself. Red without what is told to whoever guesses.
+     #[test]
+     fn whoever_has_it_for_real_says_so() {
+         let keys = TestKeys::new(5, PLAYERS as u32);
+-        let mut t = net(&[0, 1], 0.3, &keys);
+-        t.net.ask_every = Some(20);
+-        let (mut guessed, mut told) = (false, Frame(0));
++        let mut net = net(&[0, 1], 0.6, &keys);
++        net.ask_every = Some(20);
+         for f in 1..=500 {
+-            t.to(f);
+-            if f == LEFT - 1 {
+-                let tower: Vec<ObjectId> = (0..HIGH).map(|n| brick(7, n)).collect();
+-                let a = super::says(&t.net.parts[2], t.net.keys[2], &tower);
+-                t.net.parts[1].r.walks().expect("it walks").take_answer(&a).expect("taken");
+-                told = a.at;
+-            }
+-            if f == 85 {
+-                for (q, since) in [(0, Frame(0)), (2, told)] {
+-                    let (from, at) = (t.net.keys[q], Frame(80));
+-                    let a = Answer { from, at, since: Some(since), places: vec![], also: vec![], bytes: vec![] };
+-                    t.net.parts[1].r.walks().expect("it walks").take_answer(&a).expect("taken");
++            net.to(f);
++            match f {
++                85 => {
++                    let said = |net: &mut Net, q: usize| {
++                        let (from, at) = (net.keys[q], Frame(80));
++                        let a = Answer { from, at, since: Some(Frame(0)), places: vec![], also: vec![], bytes: vec![] };
++                        net.parts[1].r.walks().expect("it walks").take_answer(&a).expect("taken");
++                    };
++                    said(&mut net, 0);
++                    said(&mut net, 2);
+                 }
++                PUSHED..100 => assert!(!guesses(&net.parts[1]).contains(&top()), "player 1 knows"),
++                _ => {}
+             }
+-            if let Some(x) = t.what {
+-                assert!(!guesses(&t.net.parts[1]).contains(&x), "frame {f}: player 1 knows");
+-                guessed |= guesses(&t.net.parts[0]).contains(&x);
+-            }
+-        }
+-        assert!(guessed, "player 0 never guessed it");
+-        for x in (0..HIGH).map(|n| brick(7, n)).chain([t.what()]) {
+-            assert_eq!(seen(&t.net.parts[1], x), seen(&t.net.whole, x), "{x:?}");
+         }
+-        assert_eq!(seen(&t.net.parts[0], t.what()), seen(&t.net.parts[1], t.what()));
+-        assert!(!guesses(&t.net.parts[0]).contains(&t.what()));
++        is_as_in_whole(&net.parts[1], &net.whole);
++        assert_eq!(seen(&net.parts[0], top()), seen(&net.parts[1], top()));
++        assert!(!guesses(&net.parts[0]).contains(&top()));
+     }
+ }
+ 
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index c6df87f67ee7725fb2b8b160914ad4a1dd9abef8..87310cbd8b3ba80497c3b0ccd8544eecdb6c82a2 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -980,10 +980,11 @@ fn a_place_that_was_asked_for_goes_in() {
+ fn an_answer_may_name_the_place_that_a_sun_lies_in() {
+     use pe_seams::far::PlaceIs;
+     use pe_world::components::{Light, light_kind};
+-    let keys = TestKeys::new(5, 3);
+-    let sun = oid(5_010);
+-    let mut b = [1, 2].map(|m| EntryBuilder::new(&keys, m));
+-    let stands = [(0, 4), (1, 7)].map(|(p, site): (usize, u128)| {
++    // Whoever was a member as the domain got its range is everywhere until they sign where they are, and works the sun out themselves. So the one who asks is none yet.
++    let keys = TestKeys::new(5, 4);
++    let (sun, newcomer) = (oid(5_010), 3);
++    let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
++    let stands = [(0, 1), (1, 4), (2, 7)].map(|(p, site): (usize, u128)| {
+         let here = Input::Present { centres: stand(site), jumps: false };
+         b[p].next(Class::Input, Frame(2), Bytes::from(here.encode()))
+     });
+@@ -1002,11 +1003,12 @@ fn an_answer_may_name_the_place_that_a_sun_lies_in() {
+         m
+     };
+     let light = |m: &Machine| m.world().store().get::<Light>(sun).expect("it is there").intensity;
+-    let (mut one, mut old, mut new) = (shines(0, 1.0), shines(1, 2.0), shines(2, 3.0));
++    let (mut one, mut old, mut new) = (shines(newcomer, 1.0), shines(1, 2.0), shines(2, 3.0));
+     let place = one.world().places().cell(sun).expect("a place");
++    assert!(!one.world().presences().has(&keys.key(newcomer), &place), "it tests nothing: they work it out themselves");
+     assert!(place.level >= one.world().here().all_from().expect("a map"), "{place:?}");
+-    let newer = asked_of(&mut new, (keys.key(2), keys.key(0)), u64::MAX, &[place].into());
+-    let older = asked_of(&mut old, (keys.key(1), keys.key(0)), newer.at.0 - 1, &[place].into());
++    let newer = asked_of(&mut new, (keys.key(2), keys.key(newcomer)), u64::MAX, &[place].into());
++    let older = asked_of(&mut old, (keys.key(1), keys.key(newcomer)), newer.at.0 - 1, &[place].into());
+     assert!(older.at < newer.at, "{:?}, {:?}", older.at, newer.at);
+     let same = Answer { places: vec![(place, PlaceIs::Same)], bytes: vec![], ..newer.clone() };
+     for (n, (a, is)) in [(&same, 1.0), (&newer, 3.0), (&older, 3.0)].into_iter().enumerate() {
+diff --git a/crates/pe-seams/src/presence/walking.rs b/crates/pe-seams/src/presence/walking.rs
+index e5f5728a4f5a9dc7637ba8092a383a8f59b35f89..d51cf6c30eefb52269f6567342370e6fbdccfac5 100644
+--- a/crates/pe-seams/src/presence/walking.rs
++++ b/crates/pe-seams/src/presence/walking.rs
+@@ -396,10 +396,6 @@ pub trait Walks {
+         let _ = cells;
+         Default::default()
+     }
+-    /// How often an answer was left out whole, since something of this machine's player's own is held to something in it that they have otherwise. The place is asked for again.
+-    fn left_out(&self) -> u64 {
+-        0
+-    }
+     /// (Piece 4b) `a` is what this machine's player had to themselves in the world that they left for this one
+     /// ([`crate::Places::own_behind`]). It goes in like any answer, as [`Self::take_answer`] has it, but
+     /// - **however old it is:** the edits from its frame up to where this world began are read from `source`, and [`NotTaken::TooOld`] says that it doesn't
+diff --git a/crates/pe-world/src/far.rs b/crates/pe-world/src/far.rs
+index 55ac1623343bb3e7f12f2bc8d297ec5c073caf17..cf3c5126571e351b4e13e0e85ccee8051c364d07 100644
+--- a/crates/pe-world/src/far.rs
++++ b/crates/pe-world/src/far.rs
+@@ -498,21 +498,8 @@ impl World {
+         kept.or_else(|| (!self.open.things.contains_key(&x)).then_some(self))
+     }
+ 
+-    /// `ids` have come as they are as of `at`, in whatever way: it is known again where they are.
+-    pub fn are_found<'a>(&mut self, ids: impl IntoIterator<Item = &'a ObjectId>, at: Frame) {
+-        if self.old.astray.is_empty() {
+-            return;
+-        }
+-        let ids: Vec<ObjectId> =
+-            ids.into_iter().copied().filter(|x| self.old.astray.get(x).is_some_and(|f| *f <= at)).collect();
+-        if !ids.is_empty() {
+-            let astray = Arc::make_mut(&mut self.old.astray);
+-            ids.iter().for_each(|x| _ = astray.remove(x));
+-        }
+-    }
+-
+-    /// Whether `x` isn't where it is here, and nobody has said yet where it is. What isn't here any more was deleted, and that is known.
++    /// Whether `x` isn't where it is here, and nobody has said yet where it is.
+     pub fn is_astray(&self, x: ObjectId) -> bool {
+-        self.old.astray.contains_key(&x) && self.store.unrecorded(|| self.store.exists(x))
++        self.old.astray.contains_key(&x)
+     }
+ }
+diff --git a/crates/pe-world/src/here/sets.rs b/crates/pe-world/src/here/sets.rs
+index fcaa4ebd683184c1c30c86abce3081b95fc83def..595b7187783f05fdcdf39462576faaf283eb70e1 100644
+--- a/crates/pe-world/src/here/sets.rs
++++ b/crates/pe-world/src/here/sets.rs
+@@ -79,7 +79,7 @@ mod tests {
+     use pe_seams::Frame;
+ 
+     const TOP: i32 = -5;
+-    const LOW: i32 = -7;
++    const LOW: i32 = -8;
+ 
+     fn numbers(mut seed: u64) -> impl FnMut(u64) -> u64 {
+         move |n| {
+@@ -94,7 +94,7 @@ mod tests {
+ 
+     /// Any cell of a few in the space of two of the largest along each axis.
+     fn any(next: &mut impl FnMut(u64) -> u64) -> CellKey {
+-        let level = LOW + next(3) as i32;
++        let level = LOW + next(4) as i32;
+         CellKey { level, c: std::array::from_fn(|_| i128::from(next(2 << (TOP - level)))) }
+     }
+ 
+diff --git a/crates/pe-world/src/old.rs b/crates/pe-world/src/old.rs
+index 275ef0ca43579018390da4f9ee1a7d1229b92af3..008b6ad3b71e8ff9dec9d416fe54c4f63b973f23 100644
+--- a/crates/pe-world/src/old.rs
++++ b/crates/pe-world/src/old.rs
+@@ -20,7 +20,6 @@ use std::sync::Arc;
+ 
+ use pe_core::coords::{CellKey, Offset, Pos, cell_size};
+ use pe_core::{Frame, MemberKey, ObjectId};
+-use pe_seams::presence::Range;
+ use pe_sim::{Component, ComponentId, FieldDesc, FieldKind, Missed, Transform};
+ 
+ use crate::components::{Collider, Hand, Player, SimSize};
+@@ -356,21 +355,6 @@ impl World {
+         self.old.nonsense = Some((seed, Arc::default()));
+     }
+ 
+-    /// Whether something in `cell` that is moved so comes beside the places of somebody who isn't there. A copy never does by itself, and what is beside somebody's places they are told of: it would
+-    /// count as right.
+-    fn comes_beside_somebody(&self, cell: &CellKey, from: Option<Pos>, to: Pos) -> bool {
+-        /// A little more than how far around their places somebody is told what there is.
+-        const BESIDE: f64 = 16.0;
+-        let there = self.presences();
+-        let corner = |p: Pos, by: f64| p.checked_add(Offset([by; 3])).ok();
+-        let near = |r: &Range, p: Pos| {
+-            let around = corner(p, -BESIDE).zip(corner(p, BESIDE));
+-            around.is_none_or(|(lo, hi)| r.in_box(cell.level.max(r.floor()), lo, hi))
+-        };
+-        let comes = |r: &Range| !r.holds(cell) && near(r, to) && !from.is_some_and(|p| near(r, p));
+-        there.ranges().any(|(_, r)| comes(r))
+-    }
+-
+     /// Fills what has become a copy with nonsense, each thing once, and gives what was moved and what was only changed: a thing lies elsewhere in the same place,
+     /// is on or off otherwise, and all its numbers are others. What is no copy any more may get new nonsense the next time.
+     #[doc(hidden)]
+@@ -391,8 +375,7 @@ impl World {
+         for &x in &new {
+             let mut dice = Dice::of(seed, x);
+             if let Some((cell, t)) = places.cell(x).zip(self.elsewhere_in(x)) {
+-                let to = dice.beside(t.root_pos(), &cell);
+-                if let Some(to) = to.filter(|to| !self.comes_beside_somebody(&cell, t.root_pos(), *to)) {
++                if let Some(to) = dice.beside(t.root_pos(), &cell) {
+                     let to = Transform { rot: t.rot, scale: t.scale, ..Transform::at(to) };
+                     _ = self.store.insert(x, to);
+                 }
+diff --git a/crates/pe-world/src/still.rs b/crates/pe-world/src/still.rs
+index e4e822123825e201fe7e4f20779ea57674f507f9..83022613f3f2b4cc758bbaea7b49e816f1815673 100644
+--- a/crates/pe-world/src/still.rs
++++ b/crates/pe-world/src/still.rs
+@@ -72,10 +72,10 @@ pub(crate) fn is_sure(
+ }
+ 
+ impl World {
+-    /// [`is_sure`] of the cell `x` lies in. Not of what isn't there any more, however right that place is ([`World::is_astray`]).
++    /// [`is_sure`] of the cell `x` lies in.
+     pub fn has_surely(&self, me: &MemberKey, x: ObjectId) -> bool {
+         let cell = self.places().cell(x).or_else(|| self.went_from(x));
+-        !self.is_astray(x) && cell.is_none_or(|c| self.is_sure_of(me, &c))
++        cell.is_none_or(|c| self.is_sure_of(me, &c))
+     }
+ 
+     /// [`is_sure`].
+diff --git a/crates/pe-world/src/tree/stated.rs b/crates/pe-world/src/tree/stated.rs
+index f577a156d92a2e5799150e56d4ae2328ecdd27b2..23d172cfa18aa77b945565e83f83be791ec646da 100644
+--- a/crates/pe-world/src/tree/stated.rs
++++ b/crates/pe-world/src/tree/stated.rs
+@@ -1,12 +1,12 @@
+ //! What a machine states of its part of a world (agreement.md 3b, regions step 3d): the cells it shares with another member,
+ //! each with its hash, and what is common to everybody.
+ 
+-use std::collections::{BTreeMap, BTreeSet};
++use std::collections::BTreeSet;
+ use std::sync::Arc;
+ 
+ use pe_core::commit::Hasher;
+ use pe_core::coords::{CellKey, MAX_LEVEL};
+-use pe_core::{Frame, Hash, MemberKey, ObjectId};
++use pe_core::{Hash, MemberKey, ObjectId};
+ use pe_seams::cubes::EVERYTHING;
+ use pe_seams::presence::walking::CellAsk;
+ use pe_seams::presence::{Presences, Range, Zone};
+@@ -67,8 +67,6 @@ pub struct Parts {
+     open: Arc<Open>,
+     /// Those of them that are one only because they went by a copy.
+     leans: Leans,
+-    /// What isn't where it is here any more ([`World::is_astray`]).
+-    astray: Arc<BTreeMap<ObjectId, Frame>>,
+     stones: Arc<Stones>,
+     /// [`World::steps_before`].
+     before: u64,
+@@ -135,9 +133,7 @@ impl Part for Parts {
+     }
+ 
+     fn knows(&self, me: &MemberKey, x: ObjectId) -> bool {
+-        // Whoever vouches for something that is only known to be elsewhere would keep whoever guesses where it is from ever being asked.
+-        let is_astray = || self.astray.contains_key(&x) && self.cells.places.home(x).is_some();
+-        if self.open.things.contains_key(&x) || is_astray() {
++        if self.open.things.contains_key(&x) {
+             return false;
+         }
+         let sure = |c: &CellKey| crate::still::is_sure(&self.here, (&self.stones, self.before), &self.presences, me, c);
+@@ -293,7 +289,6 @@ impl World {
+             here: self.here.clone(),
+             open: self.open.clone(),
+             leans: self.leaning_by(),
+-            astray: Arc::clone(&self.old.astray),
+             stones: self.tombstones.clone(),
+             before: self.steps_before(),
+             old: Some(self.was_old()),
+@@ -337,6 +332,7 @@ mod tests {
+     use super::*;
+     use crate::here::{CellState, Known};
+     use crate::{BlobStore, GENESIS};
++    use pe_core::Frame;
+     use pe_core::coords::{Offset, Pos};
+     use pe_seams::cubes::cubes_hashed;
+     use pe_seams::presence::{Centres, Event, Reach, Trail};
+@@ -565,10 +561,6 @@ mod tests {
+         assert!(parts.lacks(&YOU).is_empty(), "it isn't in their range");
+         assert_eq!(parts.open(), [(oid(11), Some(cell(10)))]);
+         assert!(!parts.knows(&ME, oid(11)) && parts.knows(&ME, oid(12)));
+-        // It went from there, and nobody has said where to. Red with only its place asked about.
+-        assert!(w.has_surely(&ME, oid(12)));
+-        w.are_astray([oid(12)], Frame(4));
+-        assert!(!w.has_surely(&ME, oid(12)) && !w.parts().expect("a part").knows(&ME, oid(12)));
+ 
+         // Boxes 14 and 15 lie in cells 13 and 14, where nobody is, and box 17 where `YOU` is. `ME` hears of all that comes to where nobody is, but only since they came.
+         // The home was played before, and the marks of cells count all steps there have been.
+@@ -602,8 +594,6 @@ mod tests {
+         let trace = crate::stones::Trace { by: crate::GENESIS.entry, frame: Frame(3), ends: Frame(9_000), cell: None };
+         Arc::make_mut(&mut w.tombstones).leave(oid(98), trace);
+         w.set_here(Here::only_from(-4));
+-        // Also if it was gone from its place before that, and nobody had said where to.
+-        w.are_astray([oid(98)], Frame(2));
+         let parts = w.parts().expect("a part");
+         assert!(parts.knows(&ME, oid(98)) && !parts.knows(&ME, oid(99)));
+     }

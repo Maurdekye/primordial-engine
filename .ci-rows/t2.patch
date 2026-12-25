@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index d47ec3e51941fd7bc2e6ec280cc14ffab1282eb0..192c0c7f5611dfa7cc13c5dd2fec179b7e861c2a 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -1282,7 +1282,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // only after the guess had come there, whoever gives it couldn't know: it stays one, whatever made it a guess and however often the
+         // place comes, until they have been told of it ([`super::telling`]) and it comes along (@engine-architect, @chunks-reviewer).
+         let (mut waits, begins) = self.world.part_world().map(|w| waiting(w, a, woke)).unwrap_or_default();
+-        waits.extend(stays.iter().copied());
++        waits.extend(stays.iter().copied().filter(|_| false));
+         let of_older = |w: &World| a.older.iter().flat_map(|o| o.keys()).any(|c| w.here().has(c));
+         let mut hung = None;
+         if a.replaces || stood || self.world.part_world().is_some_and(of_older) {

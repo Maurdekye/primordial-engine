@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 0f2a5590cca0fbc7831d59ef9ad69cbb6ec0a70a..e86a438344d6aabcfd43aa6c281443482837a077 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -444,7 +444,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 && !later.contains(x)
+                 && !w.has_followed(*x, a.at)
+                 && !self.is_ours(w, &now, *x)
+-                && !is_thrown(x)
++                && !(is_thrown(x) && false)
+         });
+         let named = ids.clone();
+         ids.retain(|x| !as_it_is.contains(x));

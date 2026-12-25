@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree/stated.rs b/crates/pe-world/src/tree/stated.rs
+index f577a156d92a2e5799150e56d4ae2328ecdd27b2..b706017d21c5324d285bfb21df9b910c0902eb08 100644
+--- a/crates/pe-world/src/tree/stated.rs
++++ b/crates/pe-world/src/tree/stated.rs
+@@ -137,7 +137,7 @@ impl Part for Parts {
+     fn knows(&self, me: &MemberKey, x: ObjectId) -> bool {
+         // Whoever vouches for something that is only known to be elsewhere would keep whoever guesses where it is from ever being asked.
+         let is_astray = || self.astray.contains_key(&x) && self.cells.places.home(x).is_some();
+-        if self.open.things.contains_key(&x) || is_astray() {
++        if self.open.things.contains_key(&x) || is_astray() && false {
+             return false;
+         }
+         let sure = |c: &CellKey| crate::still::is_sure(&self.here, (&self.stones, self.before), &self.presences, me, c);

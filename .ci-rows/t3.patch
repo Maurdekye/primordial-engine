@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index d47ec3e51941fd7bc2e6ec280cc14ffab1282eb0..0c1cbbffb021415a4ff6d44e0501e3570d65088b 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -1446,7 +1446,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let is_guess = |x: &ObjectId| w.open().things.contains_key(x);
+         let mut stays = w.things_in(&of);
+         stays.extend(a.ids.iter().copied().filter(|x| w.store().exists(*x)));
+-        stays.retain(|x| w.has_worked_out(*x, a.at) && !(is_guess(x) && was_there(x)));
++        stays.retain(|x| w.has_followed(*x, a.at) && !(is_guess(x) && was_there(x)));
+         stays.extend(w.on_player(me));
+         stays
+     }

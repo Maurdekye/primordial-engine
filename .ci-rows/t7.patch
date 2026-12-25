@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/still.rs b/crates/pe-world/src/still.rs
+index e4e822123825e201fe7e4f20779ea57674f507f9..84e1a9859ce925ca9aa4e03fc02744784c600913 100644
+--- a/crates/pe-world/src/still.rs
++++ b/crates/pe-world/src/still.rs
+@@ -75,7 +75,7 @@ impl World {
+     /// [`is_sure`] of the cell `x` lies in. Not of what isn't there any more, however right that place is ([`World::is_astray`]).
+     pub fn has_surely(&self, me: &MemberKey, x: ObjectId) -> bool {
+         let cell = self.places().cell(x).or_else(|| self.went_from(x));
+-        !self.is_astray(x) && cell.is_none_or(|c| self.is_sure_of(me, &c))
++        cell.is_none_or(|c| self.is_sure_of(me, &c))
+     }
+ 
+     /// [`is_sure`].
