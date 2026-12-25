@@ -1,0 +1,115 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "97b82bb371ee511a53d366569b798350c77aa2a3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "97b82bb371ee511a53d366569b798350c77aa2a3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "nobody_at_a_standstill_waits_for_somebody_who_goes_over",
+    "lets_go_of_their_part"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "97b82bb371ee511a53d366569b798350c77aa2a3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "slow_player",
+    "two_slow_players",
+    "whoever_lost_something",
+    "what_only_they_had",
+    "whoever_never_gets_to_the_others_world_comes_in_anew",
+    "what_somebody_did_before_they_went_over_sets_nobody_back",
+    "whoever_stays_in_their_world_keeps_what_they_did_after_both_parts_ended",
+    "somebody_who_gives_nothing_keeps_nobody_from_going_over_to_another"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "44e6334ad43dea62a5f5dfa9edea2e86c7618323",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "a_slow_one_who_gives_up_sends_nobody_far_back_and_gets_over"
+   ],
+   "fails": [
+    "a_slow_one_who_gives_up_sends_nobody_far_back_and_gets_over"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "edb123e37d2c3a252cfb60a674220ed5edccbae3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "--nocapture",
+    "only_whoever_gives_up_had_their_part_until_their_word"
+   ],
+   "fails": [
+    "only_whoever_gives_up_had_their_part_until_their_word"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
