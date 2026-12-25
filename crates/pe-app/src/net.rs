@@ -108,17 +108,22 @@ pub fn source_part() -> &'static str {
     &env!("PE_SOURCE_HASH")[..12]
 }
 
+/// The start of the commit the build came from, for a person.
+pub fn source_commit() -> &'static str {
+    let commit = env!("PE_SOURCE_COMMIT");
+    &commit[..commit.len().min(12)]
+}
+
 /// The console's first line (app.md 4, "The build id"): pe-app's version, the source part, and the commit the build
 /// came from with whether its sources differed from it, as git said when the build script last ran. It's for a person
 /// reading the console only: the commit isn't part of the build id.
 pub fn source_line() -> String {
-    let commit = env!("PE_SOURCE_COMMIT");
     let changes = match env!("PE_SOURCE_DIRTY") {
         "no" => "",
         "yes" => ", with local changes",
         _ => ", local changes unknown",
     };
-    let commit = &commit[..commit.len().min(12)];
+    let commit = source_commit();
     format!("pe-app {}, sources {} (commit {commit}{changes})", env!("CARGO_PKG_VERSION"), source_part())
 }
 
@@ -417,7 +422,13 @@ fn with_spill(node: Node) -> Node {
 /// (`%LOCALAPPDATA%\Primordial Engine` on Windows, per machine, never the roaming profile, which could carry one
 /// identity to two machines; `~/Library/Application Support/Primordial Engine` on macOS, the XDG
 /// data folder elsewhere), never the working directory, where a checkout could commit it (@engine-architect's L3).
+/// This build is a trial and has a folder of its own beside that one ([`crate::trial`]).
 pub fn default_identity_path() -> io::Result<PathBuf> {
+    Ok(crate::trial::folder(&real_data_folder()?).join("identity.seed"))
+}
+
+/// The per-user data folder of the game that isn't a trial.
+pub fn real_data_folder() -> io::Result<PathBuf> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let dir = if cfg!(windows) {
         var("LOCALAPPDATA").map(|d| d.join("Primordial Engine"))
@@ -428,7 +439,7 @@ pub fn default_identity_path() -> io::Result<PathBuf> {
             .or_else(|| var("HOME").map(|h| h.join(".local/share")))
             .map(|d| d.join("primordial-engine"))
     };
-    dir.map(|d| d.join("identity.seed")).ok_or_else(|| {
+    dir.ok_or_else(|| {
         io::Error::other("no per-user data folder (LOCALAPPDATA, HOME or XDG_DATA_HOME): pass --identity")
     })
 }
@@ -685,6 +696,8 @@ pub struct CutJoin {
     pub me: MemberKey,
     /// The session's members as the welcome named them (B's own fold's present set takes over from its image).
     pub members: Vec<MemberKey>,
+    /// Whether those are the ones the invite was made for.
+    pub as_invited: bool,
     pub handle: NetHandle,
     /// What arrived before agreement existed, in order: the simulation takes it before the network's own
     /// ([`transport_with`]). A reliable lane delivers each message once, so none may be dropped.
@@ -1425,6 +1438,7 @@ impl Endpoint {
         // Every member takes joins, by address and as an admin, as the machine that started the session does: the
         // session stays joinable through any member, and while anyone is in it (the user, 11-30: "there is no host").
         let epoch = invite.pin.map_or(0, |p| p.epoch);
+        let as_invited = invite.pin.is_some_and(|p| members_hash(record.line(), epoch, &members).0 == p.members);
         let pin = Pin { epoch, members: members_hash(record.line(), epoch, &members).0 };
         let invite = match self.invite(JOINER_INVITE_VALID, Some(pin)) {
             Ok(i) => i,
@@ -1443,6 +1457,7 @@ impl Endpoint {
         Ok(CutJoin {
             me: self.me,
             members,
+            as_invited,
             handle: self.handle,
             pending,
             hook,
@@ -1959,7 +1974,8 @@ pub struct MemberHook {
     /// and whoever was just let in.
     met: Met,
     /// The peers whose link came up since this hook started. A link that drops stays here: pe-net redials an
-    /// established link itself (transport.md 6.5), so the mesh's dials are only for links that never came up.
+    /// established link itself (transport.md 6.5), so the mesh's dials are only for links that never came up, and for those that it gave up
+    /// or that one of the two refused after that.
     linked: BTreeSet<MemberKey>,
     /// The peers whose link is up, as far as this hook has heard: one up before it started is missing here, and pe-net
     /// skips the dials to it.
@@ -2911,6 +2927,7 @@ impl NetHook for MemberHook {
             (pairs.iter())
                 .any(|p| (p.a == k || p.b == k) && !matches!(p.state, Unknown | CatchingUp { last_in_step: None }))
         };
+        i.have_stated(&|k| agree.newest_stated(k));
         i.backup_tick(&agree.present(), &signed, &|k| agree.last_heard(k), present, rate_hz, now);
         let members = agree.present();
         self.act(&members);
@@ -3064,6 +3081,10 @@ impl NetHook for MemberHook {
                     self.split_steps(steps);
                 }
                 _ => {}
+            }
+            // Nobody redials that one, and the mesh does so sooner than [`UNLINKED_GAP`] (case 26, batch 522).
+            if let Lifecycle::Refused { peer, .. } | Lifecycle::Lost { peer } = &l {
+                self.linked.remove(peer);
             }
             if let Lifecycle::Refused { peer, refusal, by_me: false } = &l
                 && refusal.code == CloseCode::NotAdmitted
@@ -4471,6 +4492,7 @@ mod tests {
                     stamp: pe_seams::Frame(stamp),
                     class: pe_seams::Class::Protocol,
                     payload,
+                    places: Vec::new(),
                 };
                 entry.sign(id)
             };
@@ -4579,6 +4601,7 @@ mod tests {
             stamp: pe_seams::Frame(640),
             class: pe_seams::Class::Protocol,
             payload: pe_seams::Admit::new(b.me, 1).encode(),
+            places: Vec::new(),
         };
         let wire = pe_agree::codec::encode(&pe_agree::codec::Wire::Entries(vec![admit.sign(&id_a)]));
         node.receive(a, pe_seams::Lane::Action, &bytes::Bytes::from(wire), host()).expect("taken");
@@ -4708,6 +4731,7 @@ mod tests {
                     stamp: pe_seams::Frame(base + 40),
                     class: pe_seams::Class::Protocol,
                     payload: bytes::Bytes::from_static(pe_seams::LEAVE),
+                    places: Vec::new(),
                 };
                 let wire = pe_agree::codec::encode(&pe_agree::codec::Wire::Entries(vec![leave.sign(&id_a)]));
                 let wire = bytes::Bytes::from(wire);
@@ -4908,7 +4932,9 @@ mod tests {
         assert!(notices.contains(&joining(me_b)), "A's console says B is joining: {notices:?}");
         let v = slot.newest().expect("a view");
         let hands = v.objects.iter().filter(|o| o.hand_of.is_some_and(|h| h.0 == me_b)).count();
-        assert_eq!(hands, 2, "A's world holds B's hands: the Admit's world side");
+        // Where players have bodies an `Admit` only records them: the body and its hands come by an entry of B's own.
+        let bodies = sim.world().expect("A's world").has_bodies();
+        assert_eq!(hands, if bodies { 0 } else { 2 }, "A's world holds B's hands: the Admit's world side");
         assert_eq!((sim.stats().hook_entries, sim.stats().hook_entries_refused), (1, 0), "one Admit, written");
         CutPair { host, sim, notices, cj, me_a, me_b }
     }
@@ -5509,6 +5535,12 @@ B's console {notices_b:?}",
         for (who, s) in [("A", &sim), ("B", &sim_b)] {
             let c = s.diverge_counters().expect("pe-diverge");
             assert!(c.desyncs == 0 && c.episodes == 0, "{who}: {c:?}");
+        }
+        for (who, s) in [("A", &sim), ("B", &sim_b)] {
+            assert!(
+                s.world().expect("a world").body_of(me_b).is_some(),
+                "{who} has B's body, which came by B's own entry"
+            );
         }
         let on_a = head(&sim.published().expect("A's view")).expect("A's head");
         let on_b = head(&slot_b.newest().expect("B's view")).expect("A's head on B");

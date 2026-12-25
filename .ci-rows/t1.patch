@@ -1,0 +1,1207 @@
+diff --git a/crates/pe-app/src/folders.rs b/crates/pe-app/src/folders.rs
+index 16c50e889af3ffe6dde45e035d5b387a3de109fe..1cefb5872dcf9bcec364e66dacdf77f4341c94cb 100644
+--- a/crates/pe-app/src/folders.rs
++++ b/crates/pe-app/src/folders.rs
+@@ -107,9 +107,9 @@ pub fn shown(path: &Path) -> String {
+     }
+ }
+ 
+-/// Where a resolved `path` stands, given the resolved data folders and allowed folders.
+-fn judged(path: &Path, data: &[PathBuf], allowed: &[PathBuf]) -> Standing {
+-    if data.iter().any(|d| path.starts_with(d)) {
++/// Where a resolved `path` stands, given the resolved data folder and allowed folders.
++fn judged(path: &Path, data: &Path, allowed: &[PathBuf]) -> Standing {
++    if path.starts_with(data) {
+         Standing::Never
+     } else if allowed.iter().any(|a| a == path) {
+         Standing::Allowed
+@@ -195,10 +195,7 @@ impl Folders {
+ 
+     /// Judges resolved paths, the list itself resolved once.
+     fn judge(&self) -> impl Fn(&Path) -> Standing {
+-        // A trial build's own folder is a copy of the player's real one, which has the same identity key.
+-        let mut data = crate::trial::theirs(&self.data);
+-        data.push(self.data.clone());
+-        let data: Vec<PathBuf> = data.iter().map(|d| real(d)).collect();
++        let data = real(&self.data);
+         let allowed: Vec<PathBuf> = self.list().iter().map(|p| real(p)).collect();
+         move |path| judged(path, &data, &allowed)
+     }
+@@ -474,25 +471,6 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&d);
+     }
+ 
+-    /// A trial build has a copy of the player's data: the folder it came from has the same key, and stays as closed as its own.
+-    #[test]
+-    fn a_trial_build_never_opens_the_real_data_folder_either() {
+-        let (d, _) = pc("trial");
+-        let theirs = d.join("data");
+-        let own = crate::trial::folder(&theirs);
+-        std::fs::create_dir_all(&own).unwrap();
+-        std::fs::write(own.join("identity.seed"), b"secret").unwrap();
+-        let mut f = Folders::load_with(&own, Some(&d.join("Documents")));
+-        // The folder that both lie in, as `AppData` would be.
+-        f.allowed.push(d.clone());
+-        assert_eq!(f.standing(&d.join("other/deep/cat.png")), Standing::Inside);
+-        for secret in [&theirs, &own] {
+-            assert_eq!(f.standing(secret), Standing::Never, "{}", secret.display());
+-            assert!(f.open(&secret.join("identity.seed")).is_err(), "{}", secret.display());
+-        }
+-        let _ = std::fs::remove_dir_all(&d);
+-    }
+-
+     /// An identity file named without a folder keeps its data in the current one, not everywhere.
+     #[test]
+     fn a_bare_identity_file_leaves_the_rest_of_the_pc_open() {
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index 90f7049ed8da5261ea7a8d4eefc4dea12e2a2ed8..184020fbe330298be32519e390eb1b3574314dd1 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -218,15 +218,6 @@ impl Settings {
+         s
+     }
+ 
+-    /// (The test version of regions, [`crate::trial`]) These, in a home that has no range yet or all of it: it gets the one that a new home begins with, or there would be
+-    /// no regions in it.
+-    fn with_range(mut self, new: u32) -> Settings {
+-        if self.range == 0 {
+-            self.range = new;
+-        }
+-        self
+-    }
+-
+     /// Reads [`Settings::encode`]'s lines; a line it can't read is skipped, a missing key keeps its default.
+     pub fn decode(text: &str) -> Settings {
+         let (mut s, mut private, mut friends) = (Settings::default(), true, false);
+@@ -634,9 +625,11 @@ impl Store {
+             _ => None,
+         };
+         let mut settings = match fs::read_to_string(self.dir.join(SETTINGS)) {
+-            Ok(t) => Settings::decode(&t).with_range(self.new_range),
++            Ok(t) => Settings::decode(&t),
+             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+-                let s = Settings::default().with_range(self.new_range);
++                // Only a home that begins now. One that lost this file, or comes from an older version, keeps all of it there.
++                let range = if matches!(pick, Pick::New) { self.new_range } else { 0 };
++                let s = Settings { range, ..Settings::default() };
+                 if write {
+                     self.save_settings(&s)?;
+                 }
+@@ -1079,8 +1072,8 @@ impl Store {
+     /// replace its keys with the defaults.
+     pub fn read_settings(&self) -> io::Result<Settings> {
+         match fs::read_to_string(self.dir.join(SETTINGS)) {
+-            Ok(t) => Ok(Settings::decode(&t).with_range(self.new_range)),
+-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default().with_range(self.new_range)),
++            Ok(t) => Ok(Settings::decode(&t)),
++            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+             Err(e) => Err(e),
+         }
+     }
+@@ -1943,27 +1936,27 @@ pub(crate) mod tests {
+         let _ = fs::remove_dir_all(dir);
+     }
+ 
+-    /// (Regions, the test version) A new home starts with things there only so far, and so do one from before there was a range, one that lost its settings, and one whose
+-    /// settings say all of it. "Everything" chosen while it ran stays that at the next opening.
++    /// (Regions) A new home starts with things there only so far; one from before there was a range, one that lost its settings, and
++    /// one whose player chose all of it open whole. "Everything" chosen while it ran is all of it at the next opening.
+     #[test]
+-    fn a_new_home_starts_near_and_so_does_an_old_one() {
++    fn a_new_home_starts_near_and_an_old_one_stays_whole() {
+         assert_eq!([true, false].map(crate::genesis::range_of_new), [2, 0]);
+         let dir = temp("new-range");
+         let store = || Store { new_range: 2, ..Store::at(dir.clone()) };
+         assert_eq!(store().load().unwrap().settings.range, 2);
+         assert_eq!(store().load().unwrap().settings.range, 2, "written down");
+-        for (chosen, next) in [(4, 4), (pe_world::components::SimRange::WIDEST, 8), (0, 2)] {
++        for (chosen, next) in [(4, 4), (pe_world::components::SimRange::WIDEST, 0), (0, 0)] {
+             let mut s = store().read_settings().unwrap();
+             s.range = chosen;
+             store().save_settings(&s).unwrap();
+             assert_eq!(store().load().unwrap().settings.range, next, "{chosen}");
+         }
+         fs::remove_file(dir.join(SETTINGS)).unwrap();
+-        assert_eq!(store().load().unwrap().settings.range, 2, "a home that lost its settings");
++        assert_eq!(store().load().unwrap().settings.range, 0, "a home without its settings isn't a new one");
+         let old = temp("old-range");
+         given(old.clone());
+         let store = Store { new_range: 2, ..Store::at(old.clone()) };
+-        assert_eq!(store.load().unwrap().settings.range, 2, "saved before there was one");
++        assert_eq!(store.load().unwrap().settings.range, 0, "saved before there was one");
+         let _ = (fs::remove_dir_all(dir), fs::remove_dir_all(old));
+     }
+ 
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index aec3ebae707eeab13ff887af3bd09360a7cf77b9..d4bbc13318ef336279efcf9daae7ad13ee9914c7 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -2773,11 +2773,12 @@ mod tests {
+     fn whoever_is_kept_out_is_refused_before_a_welcome() {
+         use pe_world::components::Visibility;
+         let pal = MemberKey([1; 32]);
+-        let (_, _, me) = by_address_of(42);
++        // A key of its own: the lists of friends are kept by key for the whole process, and tests run beside each other.
++        let (_, _, me) = by_address_of(43);
+         let _listed = Listed::new(me, &[pal], &[]);
+         for lets_in in [LetsIn::Anyone, LetsIn::Friends] {
+             for by_address in [true, false] {
+-                let (mut inv, ticket, _) = by_address_of(42);
++                let (mut inv, ticket, _) = by_address_of(43);
+                 inv.set_lets_in(lets_in, &[me]);
+                 // As the hook reads it from the agreed world once a second.
+                 let world = crate::address::WorldAccess {
+@@ -2801,7 +2802,7 @@ mod tests {
+             }
+         }
+         // A reply code: its own console says why.
+-        let (mut inv, _, _) = by_address_of(42);
++        let (mut inv, _, _) = by_address_of(43);
+         inv.set_lets_in(LetsIn::Anyone, &[me]);
+         inv.note_kept_out(vec![pal]);
+         inv.invite.key = me.0;
+diff --git a/crates/pe-app/src/lib.rs b/crates/pe-app/src/lib.rs
+index 2ddb68454bd2de57a1e6bd9ccd9d8e6f366e128c..077008ac4feb0f6934325f8e8c76e209c6818f57 100644
+--- a/crates/pe-app/src/lib.rs
++++ b/crates/pe-app/src/lib.rs
+@@ -153,7 +153,6 @@ pub mod through;
+ pub mod tower;
+ pub mod trace;
+ pub mod traffic;
+-pub mod trial;
+ pub mod unlinked;
+ pub mod vr;
+ pub mod waking;
+diff --git a/crates/pe-app/src/main.rs b/crates/pe-app/src/main.rs
+index 2bd65374c02cc89da746771c5991afba343c9fe2..22b187f655e74ba2ac3cc6a98fa2cbcbc3c737f1 100644
+--- a/crates/pe-app/src/main.rs
++++ b/crates/pe-app/src/main.rs
+@@ -270,8 +270,7 @@ struct Options {
+     /// `genesis::MAX_INPUT_DELAY_FRAMES`, 0 by default. A joiner takes the record's.
+     input_delay: u8,
+     /// `--range <cells>` (regions, for tests): how far things are there in a preset world this machine opens; 0 for all of
+-    /// it, and without it as in any new domain. A home has it in its settings. Whoever joins such a world needs regions on, as they
+-    /// are by themselves.
++    /// it, and without it as in any new domain. A home has it in its settings. Whoever joins such a world needs `PE_REGIONS=1`.
+     range: Option<u32>,
+     /// `--preset home|ball-pit|plane|tower|gym|mercaz`, for headless runs and the gym only ([`preset_refusal`]): the world an
+     /// `--open` session starts (genesis.rs `HOME`, `PRESET`, `PLANE`, `TOWER`, `GYM`). When not given: My Domain in VR or in
+@@ -852,27 +851,6 @@ fn main() {
+     // opens at once and says why, and nothing is tried again (pe-xr's guard; @coordinator-opus).
+     let vr_refused = if options.vr { Guard::from_env(true).check().err() } else { None };
+     options.vr &= vr_refused.is_none();
+-    // This build is a trial (pe_app::trial): before anything of the player's is read, it gets a data folder of its own.
+-    // Only for a player: a tool's run on the same PC would copy the player's data long before they start this build themselves, and then they'd get that old copy.
+-    let first = player || std::env::var(pe_app::trial::AS_PLAYER).is_ok_and(|v| v.trim() == "1");
+-    if options.identity.is_none() && !first {
+-        fail("a run of this test build without a player needs --identity");
+-    }
+-    let began =
+-        options.identity.is_none().then(|| net::real_data_folder().and_then(|real| pe_app::trial::begin(&real)));
+-    let began = began.transpose().unwrap_or_else(|e| {
+-        pe_app::err!("{}", pe_app::trial::name());
+-        pe_app::err!("pe-app: {e}");
+-        // The console may close with the game, and nothing else has said it.
+-        if player {
+-            pe_app::err!("Press Enter to close this.");
+-            // Without anybody to press it, half a minute.
+-            if !std::io::stdin().read_line(&mut String::new()).is_ok_and(|n| n > 0) {
+-                std::thread::sleep(Duration::from_secs(30));
+-            }
+-        }
+-        std::process::exit(2)
+-    });
+     // The run's log (`--log`, pe-app's `log`), before anything else prints: it never overwrites a file. pe-xr's,
+     // pe-mcp's and Box3D's lines come through it too, with or without a log. Neither starts a thread.
+     if let Some(path) = &options.log {
+@@ -892,16 +870,6 @@ fn main() {
+             Err(e) => pe_app::err!("pe-app: this run keeps no log: {e}"),
+         }
+     }
+-    pe_app::out!("{}", pe_app::trial::name());
+-    match began {
+-        Some(pe_app::trial::Began::Copied { files, bytes }) => {
+-            pe_app::out!(
+-                "a trial build: it copied {files} files ({bytes} bytes) into a data folder of its own, and leaves the player's as it is"
+-            );
+-        }
+-        Some(_) => pe_app::out!("a trial build: it has a data folder of its own"),
+-        None => {}
+-    }
+     pe_xr::diag::set_sink(pe_app::log::err_line);
+     pe_mcp::host::set_line_sink(pe_app::log::err_line);
+     pe_physics::set_warning_sink(pe_app::log::err_line);
+@@ -962,19 +930,20 @@ fn main() {
+             pe_app::world::arm_cost_probe(probe);
+         }
+     }
+-    // (Regions) On by itself: this game states its parts of a domain with a range, members send each other only what concerns the
+-    // other, and whoever comes back does so by place (pe_app::genesis::set_parts_only). For tests, `PE_REGIONS=0` leaves all of it off,
+-    // and `PE_REGIONS=1` the second and third. Everybody in a domain needs the same, or is refused as another build.
+-    match regions_on(std::env::var("PE_REGIONS").ok().as_deref(), options.range) {
+-        Regions::On => {
++    // (Regions) `PE_REGIONS=1`: this game states its parts of a domain with a range (pe_app::genesis::set_states_parts). With `--range` it's on
++    // by itself. `PE_REGIONS=2`: members then also send each other only what concerns the other, and whoever comes back does so by place
++    // (set_parts_only). Everybody in a domain needs the same, or is refused as another build.
++    let regions = std::env::var("PE_REGIONS").ok();
++    match regions.as_deref().map(str::trim) {
++        Some("2") => {
+             pe_app::genesis::set_parts_only();
+-            pe_app::out!("regions: on");
++            pe_app::out!("regions: parts are stated, and actions go only to whom they concern (PE_REGIONS=2)");
+         }
+-        Regions::Parts => {
++        at if at == Some("1") || options.range.is_some_and(|n| n > 0) => {
+             pe_app::genesis::set_states_parts(true);
+-            pe_app::out!("regions: parts of a domain with a range are stated, no more (PE_REGIONS=1 or --range)");
++            pe_app::out!("regions: parts of a domain with a range are stated (PE_REGIONS=1 or --range)");
+         }
+-        Regions::Off => pe_app::out!("regions: off (PE_REGIONS=0)"),
++        _ => {}
+     }
+     // `PE_PHYSICS_WORKERS=<n>`: physics worker threads for every replica (pe_app::genesis::set_physics_workers; the
+     // re-solve ladder's E2 trial), set before any replica is made. 1 by default; it changes no result.
+@@ -1548,7 +1517,7 @@ fn main() {
+         return;
+     }
+     let cfg = DesktopConfig {
+-        title: pe_app::trial::name(),
++        title: "Primordial Engine".into(),
+         size: [1280, 720],
+         present_mode: pe_render::wgpu::PresentMode::Fifo,
+         vertical_fov: 1.0,
+@@ -1700,24 +1669,6 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
+     }
+ }
+ 
+-/// (Regions) How much of regions this game uses.
+-#[derive(Debug, PartialEq, Eq)]
+-enum Regions {
+-    Off,
+-    /// It states its parts of a domain with a range, without which nobody can join there.
+-    Parts,
+-    On,
+-}
+-
+-/// All of it unless `PE_REGIONS` says less. Whoever opens a world with `--range` states parts in any case.
+-fn regions_on(told: Option<&str>, range: Option<u32>) -> Regions {
+-    match told.map(str::trim) {
+-        Some("0") if range.is_none_or(|n| n == 0) => Regions::Off,
+-        Some("0" | "1") => Regions::Parts,
+-        _ => Regions::On,
+-    }
+-}
+-
+ /// Why `--preset` is refused, if it is: only headless runs (tests and tools) choose a world with it. A player opens the
+ /// others from the menu (the user, 2026-12-22: "no more separate launch options for launching into those worlds"). The
+ /// home is what a player's run opens anyway, so naming it is no error. The gym, the physics-based player's test world, is
+@@ -1777,22 +1728,7 @@ fn fail(msg: &str) -> ! {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{Regions, harness_name, preset_refusal, regions_on};
+-
+-    /// Players set nothing, and have regions.
+-    #[test]
+-    fn regions_are_on_unless_a_test_says_otherwise() {
+-        for told in [None, Some(""), Some("2"), Some(" 2 ")] {
+-            assert_eq!(regions_on(told, None), Regions::On, "{told:?}");
+-        }
+-        assert_eq!(regions_on(Some("1"), None), Regions::Parts);
+-        assert_eq!((regions_on(Some("0"), None), regions_on(Some("0"), Some(0))), (Regions::Off, Regions::Off));
+-        assert_eq!(
+-            regions_on(Some("0"), Some(2)),
+-            Regions::Parts,
+-            "whoever opens a world with a range states its parts"
+-        );
+-    }
++    use super::{harness_name, preset_refusal};
+ 
+     /// A player's run never starts in another world than the home; a headless one still chooses.
+     #[test]
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index b968270902046745f8f85a9bbde76aeb5d49bbc8..6e98282a02d2392229f1b7388aa25ab8f67b5cac 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -108,22 +108,17 @@ pub fn source_part() -> &'static str {
+     &env!("PE_SOURCE_HASH")[..12]
+ }
+ 
+-/// The start of the commit the build came from, for a person.
+-pub fn source_commit() -> &'static str {
+-    let commit = env!("PE_SOURCE_COMMIT");
+-    &commit[..commit.len().min(12)]
+-}
+-
+ /// The console's first line (app.md 4, "The build id"): pe-app's version, the source part, and the commit the build
+ /// came from with whether its sources differed from it, as git said when the build script last ran. It's for a person
+ /// reading the console only: the commit isn't part of the build id.
+ pub fn source_line() -> String {
++    let commit = env!("PE_SOURCE_COMMIT");
+     let changes = match env!("PE_SOURCE_DIRTY") {
+         "no" => "",
+         "yes" => ", with local changes",
+         _ => ", local changes unknown",
+     };
+-    let commit = source_commit();
++    let commit = &commit[..commit.len().min(12)];
+     format!("pe-app {}, sources {} (commit {commit}{changes})", env!("CARGO_PKG_VERSION"), source_part())
+ }
+ 
+@@ -422,13 +417,7 @@ fn with_spill(node: Node) -> Node {
+ /// (`%LOCALAPPDATA%\Primordial Engine` on Windows, per machine, never the roaming profile, which could carry one
+ /// identity to two machines; `~/Library/Application Support/Primordial Engine` on macOS, the XDG
+ /// data folder elsewhere), never the working directory, where a checkout could commit it (@engine-architect's L3).
+-/// This build is a trial and has a folder of its own beside that one ([`crate::trial`]).
+ pub fn default_identity_path() -> io::Result<PathBuf> {
+-    Ok(crate::trial::folder(&real_data_folder()?).join("identity.seed"))
+-}
+-
+-/// The per-user data folder of the game that isn't a trial.
+-pub fn real_data_folder() -> io::Result<PathBuf> {
+     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+     let dir = if cfg!(windows) {
+         var("LOCALAPPDATA").map(|d| d.join("Primordial Engine"))
+@@ -439,7 +428,7 @@ pub fn real_data_folder() -> io::Result<PathBuf> {
+             .or_else(|| var("HOME").map(|h| h.join(".local/share")))
+             .map(|d| d.join("primordial-engine"))
+     };
+-    dir.ok_or_else(|| {
++    dir.map(|d| d.join("identity.seed")).ok_or_else(|| {
+         io::Error::other("no per-user data folder (LOCALAPPDATA, HOME or XDG_DATA_HOME): pass --identity")
+     })
+ }
+diff --git a/crates/pe-app/src/sessions_page.rs b/crates/pe-app/src/sessions_page.rs
+index e57cf595de7f12795afa487fb1df85e756a4df2f..6c12c3bfc3b2f1f83f04d8971920735fd7021558 100644
+--- a/crates/pe-app/src/sessions_page.rs
++++ b/crates/pe-app/src/sessions_page.rs
+@@ -172,7 +172,7 @@ pub fn range_says(cells: u32) -> String {
+         (_, 0) => "The whole domain is always there. Good for small domains, slow for large ones.".into(),
+         (Some(Distance::Near), _) => "Most things are there within about 60 m, large ones farther. Past that you don't see them, and where nobody is, time stands still.".into(),
+         (Some(Distance::Far), _) => "Most things are there within about 120 m, large ones farther. Slower PCs may struggle.".into(),
+-        (_, SimRange::WIDEST) => "Most things are there within about 250 m, large ones farther. Slower PCs will struggle.".into(),
++        (_, SimRange::WIDEST) => "Most things are there within about 250 m, large ones farther. The whole domain is there once everybody has left and it's opened again.".into(),
+         (_, n) => format!("Most things are there within about {} m, large ones farther.", n * 32 - 4),
+     }
+ }
+diff --git a/crates/pe-app/src/trial.rs b/crates/pe-app/src/trial.rs
+deleted file mode 100644
+index 55fb8dd041aef99025ff7b3fda4f2adfd22899aa..0000000000000000000000000000000000000000
+--- a/crates/pe-app/src/trial.rs
++++ /dev/null
+@@ -1,239 +0,0 @@
+-//! This build is for the user's own test of regions, and may not touch what they really play with. It has a data folder of its own
+-//! beside theirs ([`folder`]), and copies theirs there at its first start ([`begin`]). Whatever it does, their folder stays as it is,
+-//! to the byte: from it, it only reads.
+-//!
+-//! - **Everything the game keeps for a player lies beside the identity file,** so one place decides
+-//!   ([`crate::net::default_identity_path`]). `--identity` still names another, and then nothing is copied.
+-//! - **Copied, never linked:** saves are written on at their end, and a link would write into theirs.
+-//! - **Left out** is what each game makes anew ([`ANEW`]).
+-//! - **Not while their game runs,** which could be saving just then: this one says so and ends. It holds that game's lock as long as
+-//!   it copies, without writing to it.
+-//! - **All of it or nothing:** it copies to a folder of another name first, which gets its own once all of it is there.
+-
+-use std::fs::{self, File, TryLockError};
+-use std::io;
+-use std::path::{Path, PathBuf};
+-use std::time::{Duration, Instant};
+-
+-/// What the name of this build's folder has behind that of the real one.
+-const OWN: &str = " (regions test 2)";
+-/// The same while it's being copied.
+-const PART: &str = " (regions test 2, being copied)";
+-/// The folder of the test build before this one. Nothing is taken from it, since what is in it is older than what the player has now.
+-const EARLIER: &str = " (regions test)";
+-/// What isn't copied: the logs of earlier runs, what a session left on disk for itself, and what the script builds keep to be faster.
+-const ANEW: [&str; 4] = ["logs", "spill", "identity.seed.b/target", "identity.seed.lock"];
+-/// `PE_TRIAL_AS_PLAYER=1`: a run without a window counts as a player's here, for the test of the first start. It has to set where the data folder is as well.
+-pub const AS_PLAYER: &str = "PE_TRIAL_AS_PLAYER";
+-/// For so long the finished copy is tried to be given its name again: a virus scanner may still have one of the new files open.
+-const NAMED_WITHIN: Duration = Duration::from_secs(10);
+-/// How deep folders may lie in each other: a link to a folder above itself would never end.
+-const DEEPEST: u32 = 40;
+-
+-/// What the window's title and the console say this build is, with the commit it came from.
+-pub fn name() -> String {
+-    format!("Primordial Engine: test version of regions, {}", crate::net::source_commit())
+-}
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub enum Began {
+-    /// This build has started before: nothing is copied any more.
+-    Before,
+-    /// There is no data of a player on this PC.
+-    New,
+-    Copied {
+-        files: u64,
+-        bytes: u64,
+-    },
+-}
+-
+-fn beside(real: &Path, more: &str) -> PathBuf {
+-    let mut name = real.file_name().unwrap_or_default().to_owned();
+-    name.push(more);
+-    real.with_file_name(name)
+-}
+-
+-/// This build's own data folder, for the real one.
+-pub fn folder(real: &Path) -> PathBuf {
+-    beside(real, OWN)
+-}
+-
+-/// The folders beside this build's own one that have the same identity key in them: the real one, a copy that was cut off, and that of the test build before. The
+-/// file browser keeps them as closed as its own. None for a folder that `--identity` named.
+-pub fn theirs(own: &Path) -> Vec<PathBuf> {
+-    let name = own.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+-    let Some(real) = name.strip_suffix(OWN).filter(|n| !n.is_empty()) else { return Vec::new() };
+-    let real = own.with_file_name(real);
+-    vec![beside(&real, PART), beside(&real, EARLIER), real]
+-}
+-
+-/// Before anything else reads or writes a player's data: gives this build its own folder, the first time with a copy of `real`.
+-pub fn begin(real: &Path) -> io::Result<Began> {
+-    let own = folder(real);
+-    if own.try_exists()? {
+-        return Ok(Began::Before);
+-    }
+-    if !real.try_exists()? {
+-        return Ok(Began::New);
+-    }
+-    let _held = hold(real)?;
+-    let part = beside(real, PART);
+-    // From a start that ended while it was copying.
+-    if part.try_exists()? {
+-        fs::remove_dir_all(&part)?;
+-    }
+-    crate::out!("Copying your domains for this test version. This can take a while.");
+-    let mut done = (0, 0);
+-    copy(real, &part, real, 0, &mut done)?;
+-    let until = Instant::now() + NAMED_WITHIN;
+-    while let Err(e) = fs::rename(&part, &own) {
+-        if Instant::now() >= until {
+-            return Err(io::Error::new(e.kind(), format!("{} couldn't get its name: {e}", part.display())));
+-        }
+-        std::thread::sleep(Duration::from_millis(200));
+-    }
+-    Ok(Began::Copied { files: done.0, bytes: done.1 })
+-}
+-
+-/// The lock that their game has while it runs (`net::hold_identity`), opened to read alone. `None` where no game has ever made one.
+-fn hold(real: &Path) -> io::Result<Option<File>> {
+-    let f = match File::open(real.join("identity.seed.lock")) {
+-        Ok(f) => f,
+-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+-        Err(e) => return Err(e),
+-    };
+-    match f.try_lock() {
+-        Ok(()) => Ok(Some(f)),
+-        Err(TryLockError::WouldBlock) => Err(io::Error::other(
+-            "Primordial Engine is running. Close it first: this test build copies your domains at its first start.",
+-        )),
+-        Err(TryLockError::Error(e)) => Err(e),
+-    }
+-}
+-
+-fn copy(from: &Path, to: &Path, real: &Path, depth: u32, done: &mut (u64, u64)) -> io::Result<()> {
+-    let said = |p: &Path, e: io::Error| io::Error::new(e.kind(), format!("{} couldn't be copied: {e}", p.display()));
+-    if depth > DEEPEST {
+-        return Err(io::Error::other(format!("{}: too many folders in each other", from.display())));
+-    }
+-    fs::create_dir_all(to).map_err(|e| said(to, e))?;
+-    for entry in fs::read_dir(from).map_err(|e| said(from, e))? {
+-        let entry = entry.map_err(|e| said(from, e))?;
+-        let (path, target) = (entry.path(), to.join(entry.file_name()));
+-        if path.strip_prefix(real).is_ok_and(|p| ANEW.iter().any(|a| p == Path::new(a))) {
+-            continue;
+-        }
+-        // Follows a link: a home may lie on another drive, and its files are read from there.
+-        let is = fs::metadata(&path).map_err(|e| said(&path, e))?;
+-        if is.is_dir() {
+-            copy(&path, &target, real, depth + 1, done)?;
+-        } else {
+-            done.1 += fs::copy(&path, &target).map_err(|e| said(&path, e))?;
+-            done.0 += 1;
+-        }
+-    }
+-    Ok(())
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use std::collections::BTreeMap;
+-    use std::io::Write;
+-    use std::time::SystemTime;
+-
+-    use super::*;
+-
+-    /// A player's folder, named as this test.
+-    fn player(name: &str) -> PathBuf {
+-        let d = std::env::temp_dir().join(format!("pe-trial-{name}-{}", std::process::id()));
+-        let _ = fs::remove_dir_all(&d);
+-        let real = d.join("Primordial Engine");
+-        for (file, text) in [
+-            ("identity.seed", "seed"),
+-            ("identity.seed.lock", ""),
+-            ("identity.seed.b/modules/a.wasm", "module"),
+-            ("identity.seed.b/target/huge", "made anew"),
+-            ("settings.txt", "voice.volume = 200\n"),
+-            ("domains/home/domain.toml", "name = \"Home\"\n"),
+-            ("domains/home/content.pehome", "piece 1\n"),
+-            ("domains/home/older/content.1", "piece 0\n"),
+-            ("logs/pe-app-1.log", "old"),
+-            ("spill/1", "a session's"),
+-        ] {
+-            let f = real.join(file);
+-            fs::create_dir_all(f.parent().unwrap()).unwrap();
+-            fs::write(f, text).unwrap();
+-        }
+-        real
+-    }
+-
+-    /// Every file and folder below `d`: what is in it, and when it was last written.
+-    fn all(d: &Path) -> BTreeMap<PathBuf, (Option<Vec<u8>>, SystemTime)> {
+-        let mut out = BTreeMap::new();
+-        for e in fs::read_dir(d).unwrap() {
+-            let p = e.unwrap().path();
+-            let (m, dir) = (fs::metadata(&p).unwrap(), p.is_dir());
+-            out.insert(p.clone(), ((!dir).then(|| fs::read(&p).unwrap()), m.modified().unwrap()));
+-            if dir {
+-                out.extend(all(&p));
+-            }
+-        }
+-        out
+-    }
+-
+-    /// Red if it links instead of copying, or plays in the real folder.
+-    #[test]
+-    fn what_the_test_build_does_leaves_the_real_folder_as_it_was_to_the_byte() {
+-        let real = player("byte");
+-        let before = all(&real);
+-        assert_eq!(begin(&real).unwrap(), Began::Copied { files: 6, bytes: 4 + 6 + 19 + 14 + 8 + 8 });
+-        let own = folder(&real);
+-        assert!(own != real && own.parent() == real.parent());
+-        for left_out in ANEW {
+-            assert!(real.join(left_out).exists() && !own.join(left_out).exists(), "{left_out}");
+-        }
+-        // As the game does: a save written on at its end, one replaced, one deleted, and new files.
+-        let home = own.join("domains/home");
+-        let mut save = fs::OpenOptions::new().append(true).open(home.join("content.pehome")).unwrap();
+-        save.write_all(b"piece 2\n").unwrap();
+-        drop(save);
+-        fs::write(home.join("domain.toml"), "range = 2\n").unwrap();
+-        fs::remove_file(home.join("older/content.1")).unwrap();
+-        fs::create_dir_all(own.join("logs")).unwrap();
+-        fs::write(own.join("logs/new.log"), "new").unwrap();
+-        assert_eq!(fs::read(home.join("content.pehome")).unwrap(), b"piece 1\npiece 2\n");
+-        // The next start goes on with that, and copies nothing.
+-        assert_eq!(begin(&real).unwrap(), Began::Before);
+-        assert_eq!(fs::read(home.join("content.pehome")).unwrap(), b"piece 1\npiece 2\n");
+-        assert!(all(&real) == before, "the real folder is the same");
+-        let _ = fs::remove_dir_all(real.parent().unwrap());
+-    }
+-
+-    #[test]
+-    fn a_copy_that_was_cut_off_begins_again_and_a_new_player_begins_without_one() {
+-        let real = player("again");
+-        let part = beside(&real, PART);
+-        fs::create_dir_all(part.join("domains")).unwrap();
+-        fs::write(part.join("domains/half"), "half").unwrap();
+-        assert!(matches!(begin(&real).unwrap(), Began::Copied { files: 6, .. }));
+-        assert!(!part.exists() && !folder(&real).join("domains/half").exists());
+-        let nobody = real.with_file_name("Nobody");
+-        assert_eq!(begin(&nobody).unwrap(), Began::New);
+-        assert!(!nobody.exists() && !folder(&nobody).exists());
+-        let _ = fs::remove_dir_all(real.parent().unwrap());
+-    }
+-
+-    /// Red without the lock: a save that is being written just then would be copied in halves.
+-    #[test]
+-    fn nothing_is_copied_while_the_real_game_runs() {
+-        let real = player("runs");
+-        let running = crate::net::hold_identity(&real.join("identity.seed"), std::time::Duration::ZERO).unwrap();
+-        assert!(running.is_some());
+-        let e = begin(&real).unwrap_err().to_string();
+-        assert!(e.contains("Close it first"), "{e}");
+-        assert!(!folder(&real).exists() && !beside(&real, PART).exists());
+-        drop(running);
+-        assert!(matches!(begin(&real).unwrap(), Began::Copied { .. }));
+-        let _ = fs::remove_dir_all(real.parent().unwrap());
+-    }
+-}
+diff --git a/crates/pe-diverge/tests/again.rs b/crates/pe-diverge/tests/again.rs
+index 64fa586c1c47f52105a879322469d24e73a93f67..d3135d987c68edc7c0ae541dbe45a35bf4ae4444 100644
+--- a/crates/pe-diverge/tests/again.rs
++++ b/crates/pe-diverge/tests/again.rs
+@@ -745,7 +745,8 @@ fn what_two_sides_did_apart_comes_out_as_if_they_had_never_been() {
+     let tally = run(1..61, None, How::Whole);
+     assert!(tally.wrong.is_empty(), "{}", tally.wrong.join("\n"));
+     assert!(tally.failed.is_empty(), "{:?}", tally.failed);
+-    assert!(tally.again > 20 && tally.taken > 20 && tally.new > 20 && tally.joined > 20);
++    // Fewer are taken over since a cell that was empty on both sides all the time isn't any more (14 of these worlds' cells are left).
++    assert!(tally.again > 20 && tally.taken > 10 && tally.new > 20 && tally.joined > 20);
+     assert!(tally.turned > 10 && tally.clears > 10, "{} and {}", tally.turned, tally.clears);
+ }
+ 
+diff --git a/crates/pe-harness/tests/regions_cases.rs b/crates/pe-harness/tests/regions_cases.rs
+index 5a6a8f5097769f98b629c53183a3a4eec1d35f02..6cc9bee97705739ae2163928a4b882796a9e76fd 100644
+--- a/crates/pe-harness/tests/regions_cases.rs
++++ b/crates/pe-harness/tests/regions_cases.rs
+@@ -81,6 +81,307 @@ fn the_first_cases_with_a_range() {
+     assert_eq!(good, [true; 2], "with a range of 2, and of 1: the red cases are above");
+ }
+ 
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_1_2() {
++    assert!(run(&["1", "--range", "2"], Some("2")), "case 1 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_2_2() {
++    assert!(run(&["2", "--range", "2"], Some("2")), "case 2 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_3_2() {
++    assert!(run(&["3", "--range", "2"], Some("2")), "case 3 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_4_2() {
++    assert!(run(&["4", "--range", "2"], Some("2")), "case 4 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_5_2() {
++    assert!(run(&["5", "--range", "2"], Some("2")), "case 5 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_6_2() {
++    assert!(run(&["6", "--range", "2"], Some("2")), "case 6 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_7_2() {
++    assert!(run(&["7", "--range", "2"], Some("2")), "case 7 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_8_2() {
++    assert!(run(&["8", "--range", "2"], Some("2")), "case 8 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_9_2() {
++    assert!(run(&["9", "--range", "2"], Some("2")), "case 9 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_10_2() {
++    assert!(run(&["10", "--range", "2"], Some("2")), "case 10 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_11_2() {
++    assert!(run(&["11", "--range", "2"], Some("2")), "case 11 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_12_2() {
++    assert!(run(&["12", "--range", "2"], Some("2")), "case 12 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_13_2() {
++    assert!(run(&["13", "--range", "2"], Some("2")), "case 13 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_14_2() {
++    assert!(run(&["14", "--range", "2"], Some("2")), "case 14 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_15_2() {
++    assert!(run(&["15", "--range", "2"], Some("2")), "case 15 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_16_2() {
++    assert!(run(&["16", "--range", "2"], Some("2")), "case 16 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_17_2() {
++    assert!(run(&["17", "--range", "2"], Some("2")), "case 17 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_18_2() {
++    assert!(run(&["18", "--range", "2"], Some("2")), "case 18 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_19_2() {
++    assert!(run(&["19", "--range", "2"], Some("2")), "case 19 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_20_2() {
++    assert!(run(&["20", "--range", "2"], Some("2")), "case 20 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_21_2() {
++    assert!(run(&["21", "--range", "2"], Some("2")), "case 21 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_22_2() {
++    assert!(run(&["22", "--range", "2"], Some("2")), "case 22 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_23_2() {
++    assert!(run(&["23", "--range", "2"], Some("2")), "case 23 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_24_2() {
++    assert!(run(&["24", "--range", "2"], Some("2")), "case 24 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_25_2() {
++    assert!(run(&["25", "--range", "2"], Some("2")), "case 25 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_26_2() {
++    assert!(run(&["26", "--range", "2"], Some("2")), "case 26 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_27_2() {
++    assert!(run(&["27", "--range", "2"], Some("2")), "case 27 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_28_2() {
++    assert!(run(&["28", "--range", "2"], Some("2")), "case 28 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_29_2() {
++    assert!(run(&["29", "--range", "2"], Some("2")), "case 29 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_30_2() {
++    assert!(run(&["30", "--range", "2"], Some("2")), "case 30 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_31_2() {
++    assert!(run(&["31", "--range", "2"], Some("2")), "case 31 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_32_2() {
++    assert!(run(&["32", "--range", "2"], Some("2")), "case 32 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_33_2() {
++    assert!(run(&["33", "--range", "2"], Some("2")), "case 33 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_34_2() {
++    assert!(run(&["34", "--range", "2"], Some("2")), "case 34 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_35_2() {
++    assert!(run(&["35", "--range", "2"], Some("2")), "case 35 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_36_2() {
++    assert!(run(&["36", "--range", "2"], Some("2")), "case 36 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_37_2() {
++    assert!(run(&["37", "--range", "2"], Some("2")), "case 37 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_38_2() {
++    assert!(run(&["38", "--range", "2"], Some("2")), "case 38 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_39_2() {
++    assert!(run(&["39", "--range", "2"], Some("2")), "case 39 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_40_2() {
++    assert!(run(&["40", "--range", "2"], Some("2")), "case 40 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_41_2() {
++    assert!(run(&["41", "--range", "2"], Some("2")), "case 41 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_42_2() {
++    assert!(run(&["42", "--range", "2"], Some("2")), "case 42 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_43_2() {
++    assert!(run(&["43", "--range", "2"], Some("2")), "case 43 is red");
++}
++
+ macro_rules! cases {
+     ($($name:ident = $case:literal,)*) => {$(
+         #[test]
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 0210786ab5d8ecae9809923544da23f560e97a2b..9ec498ab580d0e313cd0372537962973916cf6ff 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -430,18 +430,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// here. Whoever says so can't know of it yet: something that this player pushed there would be put back to where it was then, with every answer until there is a newer one.
+     ///
+     /// What hangs together or lies against each other stays only if all of it was the same, or a pile would come apart. Nothing if that state isn't kept any more.
+-    fn no_news(&self, a: &GoesIn, came: &World, w: &World, ids: &BTreeSet<ObjectId>) -> BTreeSet<ObjectId> {
+-        let Some((then, _)) = self.state_of(a.at) else { return BTreeSet::new() };
++    ///
++    /// A guess that was one at that frame already and rests on nothing later was right, if they have it for certain just like that. So it is certain now, but it stays where it has got to since then:
++    /// two crates of a pile that was still being pushed were put back 9 m, and lay there against the box that pushed them, at one player only (the game with the 2 km box). If it lies against
++    /// something that is still a guess, the next step makes it one again, for that reason and as of then, as after any answer: if it just stayed one, a pile that waits for it would never end.
++    fn no_news(&self, a: &GoesIn, came: &World, w: &World, ids: &BTreeSet<ObjectId>) -> NoNews {
++        let Some((then, _)) = self.state_of(a.at) else { return NoNews::default() };
+         let places = w.places();
+-        // One that was a guess at that frame already and rests on nothing later is right with this answer, so that goes in.
+-        let ends = |x: &ObjectId| {
+-            let since = w.open().things.get(x);
+-            since.is_some_and(|f| *f <= a.at) && w.leans(*x).is_none_or(|on| on.last() <= a.at)
+-        };
+         let is_same = |x: &ObjectId| {
+             (w.store().exists(*x) && then.store().exists(*x) && !w.was_put_in_since(*x, a.at))
+                 && !self.came_as_of(a.at, places.cell(*x))
+-                && !ends(x)
+                 && came.same_but_digest(then, *x)
+         };
+         let top = |mut x: ObjectId| {
+@@ -459,11 +457,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             other = more.collect();
+             same.retain(|x| !other.contains(x));
+         }
+-        same
++        let was_right = |x: &ObjectId| {
++            let since = w.open().things.get(x);
++            since.is_some_and(|f| *f <= a.at)
++                && w.leans(*x).is_none_or(|on| on.last() <= a.at)
++                && !came.open().things.contains_key(x)
++                && a.right_as_of(*x, came.places().cell(*x)) == a.at
++        };
++        let certain = same.iter().copied().filter(was_right).collect();
++        NoNews { same, certain }
+     }
+ 
+     /// What becomes of it and the edits since, if it goes in now, and what it says nothing new of ([`Self::no_news`]).
+-    fn judge(&self, a: &GoesIn) -> Result<(Again, BTreeSet<ObjectId>), PhysicsError> {
++    fn judge(&self, a: &GoesIn) -> Result<(Again, NoNews), PhysicsError> {
+         let w = self.world.part_world().ok_or(PhysicsError::InvalidValue("a whole world"))?;
+         let now = Now::of(w, self.cells.arrivals.me().ok_or(PhysicsError::InvalidValue("nobody's world"))?);
+         let ours = |x: ObjectId| self.is_ours(w, &now, x);
+@@ -503,8 +509,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 }
+             }
+         };
+-        let no_news = self.no_news(a, came, w, &ids);
+-        let ids = ids.difference(&no_news).copied().collect();
++        let mut no_news = self.no_news(a, came, w, &ids);
++        let ids = ids.difference(&no_news.same).copied().collect();
+         let mut out = w
+             .judge_again(came, ids, a.at, &a.log, &ours)
+             .map_err(|_| PhysicsError::InvalidValue("a part of another registry"))?;
+@@ -538,7 +544,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 left.extend(out.world.with_all_below([x]).into_iter().filter(|y| *y != x && out.ids.contains(y)));
+             }
+         }
+-        let no_news = no_news.difference(&out.ids).copied().collect();
++        // An edit since then may have changed one of them all the same, and what that makes of it goes in.
++        no_news.same.retain(|x| !out.ids.contains(x));
++        no_news.certain.retain(|x| !out.ids.contains(x));
+         Ok((out, no_news))
+     }
+ 
+@@ -615,7 +623,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let mut rows: BTreeMap<Frame, Vec<ObjectId>> = BTreeMap::new();
+         let came = a.brings.as_ref().map(|b| (b.world.places(), &b.world));
+         let of_answer = named.iter().filter(|x| (!edited.contains(x) || theirs(x)) && !along.contains(x));
+-        for x in of_answer.chain(&no_news) {
++        for x in of_answer.chain(&no_news.same) {
+             let lies = came.as_ref().and_then(|(places, w)| places.cell(*x).or_else(|| w.went_from(*x)));
+             rows.entry(a.right_as_of(*x, lies)).or_default().push(*x);
+         }
+@@ -648,13 +656,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         w.are_astray(astray, a.at);
+         self.cells.wakes_swapped |= !waking.is_empty() || !comes.is_empty();
+         self.telling.just_came.extend(&named);
+-        w.are_handed_on(&handed);
++        w.are_certain(no_news.certain.iter().copied());
++        w.are_handed_on(&handed.into_iter().filter(|x| !no_news.certain.contains(x)).collect::<Vec<_>>());
+         // It is too late to step that edit again: whoever has these for certain says so, as with any guess.
+         if let Some(back) = back_to {
+             w.mark_open(ours.iter().copied(), back);
+             w.were_changed_late(ours);
+         }
+-        w.came_certain(&named.difference(&guessed).copied().collect());
++        w.came_certain(&named.difference(&guessed).chain(&no_news.certain).copied().collect());
+         if a.since.is_some() {
+             w.word_is_in(a.from, a.at, &me);
+         }
+@@ -725,6 +734,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     }
+ }
+ 
++/// What an answer says nothing new of: it stays as it is here.
++#[derive(Default)]
++struct NoNews {
++    same: BTreeSet<ObjectId>,
++    /// Those of them that were a guess and are none any more: how they were at its frame was right.
++    certain: BTreeSet<ObjectId>,
++}
++
+ impl GoesIn {
+     /// As of which frame this says how `x` is, which lies in `c` for whoever says so, or did here: the answer's own, but for what lies in a place that it only guesses. That is no more right
+     /// than what the place rests on, however new the answer is: a guess that was decided here since then would be undone by it (@chunks-reviewer, @vdw-physics). And what is a guess itself is right
+@@ -824,7 +841,11 @@ mod tests {
+     /// for the first time how they were at 50:
+     /// - just as they were here at that frame: that says nothing new, and what was worked out here since stays;
+     /// - the box elsewhere, or only the crate: both go in as they say, since a pile would come apart;
+-    /// - as they were here, but by now an older answer of somebody else has put them elsewhere: then it does count.
++    /// - as they were here, but by now an older answer of somebody else has put them elsewhere: then it does count;
++    /// - the same, but what was put in was just as they are here by now: that changed nothing, so they stay. Red with all that was put in counted.
++    ///
++    /// Both were a guess since 40, and somebody has them for certain. If it is as it was here, they stay where they have got to and are certain. If only the box was one, the same. If the crate is a guess
++    /// since 55, it says nothing of that, so only the box is certain, until the next step. Red with a guess put in as of the answer's frame: it goes back 30 cm, and the crate it lies against stays.
+     ///
+     /// The rows are as of 50 each time, or it would be asked for again and again. Red with everything put in that an answer has, with each thing looked at by itself, and with what was put in since
+     /// passed over.
+@@ -855,11 +876,16 @@ mod tests {
+             r
+         };
+         let is = |r: &ReplicaImpl<PeWorld>| both.map(|x| lies(r, x));
+-        for (what, off, put_in, counts) in [
+-            ("as it was here", [0.0, 0.0], false, false),
+-            ("the box elsewhere", [-0.05, 0.0], false, true),
+-            ("only the crate elsewhere", [0.0, 0.1], false, true),
+-            ("put in since", [0.0, 0.0], true, true),
++        for (what, off, put_in, counts, guess, left) in [
++            ("as it was here", [0.0, 0.0], None, false, [None, None], [false, false]),
++            ("the box elsewhere", [-0.05, 0.0], None, true, [None, None], [false, false]),
++            ("only the crate elsewhere", [0.0, 0.1], None, true, [None, None], [false, false]),
++            ("put in since", [0.0, 0.0], Some([0.6, 0.6]), true, [None, None], [false, false]),
++            ("both a guess", [0.0, 0.0], None, false, [Some(40), Some(40)], [false, false]),
++            ("only the box a guess", [0.0, 0.0], None, false, [Some(40), None], [false, false]),
++            ("a guess, and elsewhere", [-0.05, 0.0], None, true, [Some(40), Some(40)], [false, false]),
++            ("the crate a guess since then", [0.0, 0.0], None, false, [Some(40), Some(55)], [false, true]),
++            ("the same put in since", [0.0, 0.0], Some([0.3, 0.3]), false, [None, None], [false, false]),
+         ] {
+             let (mut r, giver) = (scene([0.0, 0.0]), scene(off));
+             let (was, theirs) = (is(&r), is(&giver));
+@@ -881,15 +907,22 @@ mod tests {
+             r.tell_others(keys.key(0), 60);
+             assert!(r.state_of(Frame(50)).is_some(), "{what}: the state is gone");
+             r.world.part_world_mut().expect("a part").set_others(Some(Arc::new(NobodyNear)));
+-            if put_in {
++            if let Some(by) = put_in {
+                 // As an older answer of somebody else does.
+-                let came = scene([0.6, 0.6]).things_at(Frame(50), both).expect("it is kept");
+-                r.world.part_world_mut().expect("a part").put_in(&came.world, &both.into()).expect("the same registry");
++                let mut other = scene([0.0, 0.0]);
++                both.into_iter().zip(by).for_each(|(x, by)| push(&mut other, x, by));
++                let came = part(&other).clone();
++                r.world.part_world_mut().expect("a part").put_in(&came, &both.into()).expect("the same registry");
++                assert_eq!(is(&r), is(&other), "{what}: it is in");
++            }
++            for (x, since) in both.into_iter().zip(guess).filter_map(|(x, f)| Some((x, f?))) {
++                r.world.part_world_mut().expect("a part").mark_open([x], Frame(since));
+             }
+             let had = is(&r);
+             assert!(had[0] != theirs[0] && had[1] != theirs[1], "{what}: it tests nothing: {had:?}, {theirs:?}");
+             r.answer_goes_in(&Arc::new(a), Frame(50)).expect("it goes in");
+             assert_eq!(is(&r), if counts { theirs } else { had }, "{what}");
++            assert_eq!(both.map(|x| part(&r).open().things.contains_key(&x)), left, "{what}: a guess");
+             assert_eq!(both.map(|x| part(&r).row_as_of(x)), [Some(Frame(50)); 2], "{what}");
+         }
+     }
+diff --git a/crates/pe-world/src/components.rs b/crates/pe-world/src/components.rs
+index 18e13a8ecfd6527deaac98e38d4ba2aa6c69c748..643da67db1004f2ce87e2bab14dc0fdf20c7326a 100644
+--- a/crates/pe-world/src/components.rs
++++ b/crates/pe-world/src/components.rs
+@@ -1368,7 +1368,7 @@ impl crate::World {
+ ///
+ /// **Once it isn't, it can't be again while the domain runs:** each machine has its part, and nobody fetches the rest. So an
+ /// edit from a number of cells to 0 is refused, and so is one that takes the row away. "Everything" is the widest range then
+-/// ([`SimRange::WIDEST`]), also when the domain is next opened ([`SimRange::next_time`]).
++/// ([`SimRange::WIDEST`]), and all of it when the domain is next opened ([`SimRange::next_time`]).
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+ #[repr(C)]
+ pub struct SimRange {
+@@ -1383,9 +1383,9 @@ impl SimRange {
+     /// "Everything", chosen while not everybody has everything.
+     pub const WIDEST: u32 = pe_seams::presence::Reach::MOST as u32;
+ 
+-    /// What a domain with this setting is opened with the next time. (The test version of regions: the same. All of it would be without regions.)
++    /// What a domain with this setting is opened with the next time.
+     pub fn next_time(cells: u32) -> u32 {
+-        cells
++        if cells == SimRange::WIDEST { 0 } else { cells }
+     }
+ 
+     /// The setting; `None` for a number there is none for.
+diff --git a/crates/pe-world/src/far.rs b/crates/pe-world/src/far.rs
+index b6d769278de1745fc0f3ce9291c73eac2ac3c424..7e0c050f4059d9b28806e82372183204280baa7d 100644
+--- a/crates/pe-world/src/far.rs
++++ b/crates/pe-world/src/far.rs
+@@ -437,7 +437,7 @@ impl World {
+         }
+     }
+ 
+-    /// Whether `x` was put in at the start of `at` or later as somebody else has it. If not, all that became of it since then was worked out here.
++    /// Whether `x` was put in at the start of `at` or later as somebody else has it, and that was another than here. If not, all that became of it since then was worked out here.
+     pub fn was_put_in_since(&self, x: ObjectId, at: Frame) -> bool {
+         self.old.put_in.get(&x).is_some_and(|f| *f >= at)
+     }
+diff --git a/crates/pe-world/src/part.rs b/crates/pe-world/src/part.rs
+index c6bfa6fb4ccf9e0d0f43df0e68909817197bfb5a..f50417fd8bdea82fa07bab12a1862b10f3aa9c93 100644
+--- a/crates/pe-world/src/part.rs
++++ b/crates/pe-world/src/part.rs
+@@ -219,7 +219,9 @@ impl World {
+         let late = from.old.late.iter().filter(|x| from.open.things.contains_key(x) && ids.binary_search(x).is_ok());
+         w.were_changed_late(late.copied());
+         w.follow_alone(self, from, &ids);
+-        w.were_put_in(&ids);
++        // What came just as it is here changes nothing: all that became of it was worked out here all the same.
++        let other: Vec<ObjectId> = ids.iter().copied().filter(|x| !self.same_but_digest(&w, *x)).collect();
++        w.were_put_in(&other);
+         *self = w;
+         Ok(())
+     }
+diff --git a/crates/pe-world/tests/apply.rs b/crates/pe-world/tests/apply.rs
+index 7cc46646794b8cea19d1da46227f425c6a5bc686..8e5a255a81c1b1b1a80c552c14cf40f3070fa0bb 100644
+--- a/crates/pe-world/tests/apply.rs
++++ b/crates/pe-world/tests/apply.rs
+@@ -1653,7 +1653,7 @@ fn with_settings() -> (Fx, ObjectId) {
+ 
+ /// (Regions) An admin sets how far things are there, also where nothing said so before; nobody else, and no number there is
+ /// none for. Once not everybody has everything it never goes back to all of it, by whatever edit: each machine would take its part
+-/// for the whole. The widest range stands for that, also when the domain opens the next time. Red with the setting checked as
++/// for the whole. The widest range stands for that, and the domain opens whole the next time. Red with the setting checked as
+ /// any other number.
+ #[test]
+ fn a_range_is_an_admin_s_and_never_goes_back_to_all_of_it() {
+@@ -1668,7 +1668,7 @@ fn a_range_is_an_admin_s_and_never_goes_back_to_all_of_it() {
+     // All of it is what it has already.
+     assert!(matches!(act(&mut f.w, vec![set(0)]), Outcome::Applied { .. }));
+     assert_eq!((f.w.sim_range(), f.w.home_access().range), (Reach::Everything, 0));
+-    for (n, next) in [(2, 2), (4, 4), (2, 2), (SimRange::WIDEST, SimRange::WIDEST), (3, 3)] {
++    for (n, next) in [(2, 2), (4, 4), (2, 2), (SimRange::WIDEST, 0), (3, 3)] {
+         assert!(matches!(act(&mut f.w, vec![set(n)]), Outcome::Applied { .. }), "{n}");
+         assert_eq!((f.w.sim_range(), f.w.home_access().range), (Reach::Cells(n as u8), next));
+         // Before the frame is over, and after it.
