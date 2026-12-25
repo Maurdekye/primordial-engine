@@ -189,8 +189,9 @@ pub struct WorldImage {
     /// of it puts the log back instead of seeding it. `None` for any other save. Not part of the bytes, nor of
     /// equality.
     pub(crate) couplings: Option<std::sync::Arc<crate::coupling::CouplingState>>,
-    /// The lists of whom each object waits for ([`crate::Wait`]), when on. Not part of the bytes, nor of equality.
-    pub(crate) waits: Option<crate::waits::WaitState>,
+    /// The lists of whom each object waits for ([`crate::Wait`]), when on. Not part of the bytes, nor of equality. Boxed:
+    /// an image is moved about by value.
+    pub(crate) waits: Option<Box<crate::waits::WaitState>>,
     /// The saving world's keyframe-sharing bookkeeping then (E10's write marks, [`crate::grouped::Marks`]), put back
     /// by a restore in that world; `None` for a transfer's image. Not part of the bytes, not compared.
     marks: Option<std::sync::Arc<crate::grouped::Marks>>,
@@ -576,7 +577,7 @@ impl PhysicsWorld {
             // as its bytes decoded would be (@engine-architect's rule (b) on L3).
             statics_gen: if registry.is_some() { self.statics_gen } else { 0 },
             couplings: None,
-            waits: self.waits.as_ref().map(|w| w.now.clone()),
+            waits: self.waits.as_ref().map(|w| Box::new(w.now.clone())),
             marks: registry.is_some().then(|| {
                 std::sync::Arc::new(crate::grouped::Marks {
                     world: self.world_gen,
@@ -639,7 +640,7 @@ impl PhysicsWorld {
         self.after_restore(log, restored.is_ok(), image.couplings.as_ref().filter(|_| own));
         if restored.is_ok() {
             self.restart_moves();
-            self.put_waits(image.waits.as_ref());
+            self.put_waits(image.waits.as_deref());
         }
         restored
     }
@@ -856,7 +857,7 @@ impl PhysicsWorld {
         if pw.world.canonical_contact_order {
             pw.set_canonical_keys();
         }
-        pw.put_waits(image.waits.as_ref());
+        pw.put_waits(image.waits.as_deref());
         Ok(pw)
     }
 

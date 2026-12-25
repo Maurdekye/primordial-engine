@@ -283,6 +283,58 @@ fn whoever_goes_hands_on_what_was_given_just_now() {
     assert_eq!(pw.waits_of(stack[2].0), [A]);
 }
 
+/// Two that parted stay one island until one of them has rested for a while. What the one is given goes to the other until
+/// then, also in the very step that splits them, and no longer.
+#[test]
+fn what_parted_is_one_until_its_island_is_split() {
+    let (low, high) = (id(10), id(11));
+    let after = |steps: usize| {
+        let mut pw = floor();
+        pw.add_body(low, &cube([0.0, 0.405, 0.0])).unwrap();
+        pw.add_body(high, &cube([0.0, 1.21, 0.0])).unwrap();
+        (0..10).for_each(|_| pw.step(DT).unwrap());
+        let by = pw.mass(high).unwrap();
+        pw.push(high, Push::Impulse([3.0 * by, 4.0 * by, 0.0])).unwrap();
+        (0..steps).for_each(|_| pw.step(DT).unwrap());
+        pw
+    };
+    let one = |pw: &PhysicsWorld| {
+        let island = |m| pw.raw().bodies[(pw.body_id(m).unwrap().index1 - 1) as usize].island_id;
+        island(low) == island(high)
+    };
+    let given = |steps: usize| {
+        let mut pw = after(steps);
+        assert!(pw.pose(high).unwrap().position[1] > 1.5, "well above the other after {steps}");
+        pw.add_waits(high, &[A]).unwrap();
+        pw.step(DT).unwrap();
+        (one(&pw), pw.waits_of(low).to_vec())
+    };
+    let split = (1..60).find(|&n| !one(&after(n))).expect("they are split in the end");
+    assert_eq!(given(split - 5), (true, vec![A]), "they only share an island");
+    assert_eq!(given(split - 1), (false, vec![A]), "the step that splits them");
+    assert_eq!(given(split), (false, vec![]), "after it");
+}
+
+/// What a player gets only in this step, from what they touch, goes on to what their hand pushes, though that was looked at
+/// before.
+#[test]
+fn what_a_player_gets_goes_on_to_what_their_hand_pushes() {
+    let mut pw = floor();
+    let (me, hand, pushed, near) = (id(30), id(31), id(32), id(33));
+    pw.add_legged_player(me, [0.0; 3], &pe_physics::PLAYER).unwrap();
+    pw.add_body(hand, &boxed(BodyKind::Kinematic, [2.0, 0.5, 0.0], [0.1; 3])).unwrap();
+    pw.add_body(pushed, &cube([2.505, 0.405, 0.0])).unwrap();
+    pw.add_body(near, &cube([-0.63, 0.405, 0.0])).unwrap();
+    let step = |pw: &mut PhysicsWorld| pw.step_carrying(DT, &[], &[], &[Rider { hand, player: me }]).unwrap();
+    (0..5).for_each(|_| step(&mut pw));
+    pw.add_waits(pushed, &[B]).unwrap();
+    pw.add_waits(near, &[A]).unwrap();
+    step(&mut pw);
+    let of = |m| pw.waits_of(m).to_vec();
+    assert_eq!((of(near), of(me)), (vec![A], vec![A]), "the player touches it, and gets nothing from their hand");
+    assert_eq!((of(hand), of(pushed)), (vec![B, A], vec![B, A]));
+}
+
 /// The hand of a player with legs goes where the player goes, and what it pushes with them.
 #[test]
 fn a_carried_hand_waits_with_its_player() {
