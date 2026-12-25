@@ -1,0 +1,145 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "871babaf6f17b36513fb90e40b412f98adba1d8a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_somebody_did_who",
+    "whoever_joins_after_somebody_left",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "871babaf6f17b36513fb90e40b412f98adba1d8a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "871babaf6f17b36513fb90e40b412f98adba1d8a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "871babaf6f17b36513fb90e40b412f98adba1d8a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "clocks::",
+    "leap::",
+    "way_out::",
+    "standstill::",
+    "apart",
+    "cut_off",
+    "comes_back"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0a134339a7fb1c75d3aa5f26b719628ba0524d89",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_joins_after_somebody_left",
+    "--nocapture"
+   ],
+   "fails": [
+    "whoever_joins_after_somebody_left_while_cut_off_has_it_all_for_certain"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0a134339a7fb1c75d3aa5f26b719628ba0524d89",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_leaves_right_after",
+    "whoever_left_while_apart"
+   ],
+   "fails": [
+    "whoever_leaves_right_after_their_return_is_apart_from_nobody_any_more",
+    "whoever_left_while_apart_counts_as_heard_again_for_good"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1c5ba744efea0ddef96ad4e5d60a136d9ec54478",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "way_out::"
+   ],
+   "fails": [
+    "nobody_goes_to_the_world_of_somebody_who_has_left"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
