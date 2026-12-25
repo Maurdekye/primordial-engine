@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index a4a8abff5f72e94200f86f24e5744249a498dd33..2b75f1680cda2c843892f6a8b8abd0e7616fe6ba 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -431,7 +431,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     ///
+     /// What hangs together or lies against each other stays only if all of it was the same, or a pile would come apart. Nothing if that state isn't kept any more.
+     fn no_news(&self, a: &GoesIn, came: &World, w: &World, ids: &BTreeSet<ObjectId>) -> BTreeSet<ObjectId> {
+-        let Some((then, _)) = self.state_of(a.at) else { return BTreeSet::new() };
++        let Some((then, _)) = self.state_of(a.at).filter(|_| false) else { return BTreeSet::new() };
+         let places = w.places();
+         // One that was a guess at that frame already and rests on nothing later is right with this answer, so that goes in.
+         let ends = |x: &ObjectId| {

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/leaning.rs b/crates/pe-replica/src/replica/leaning.rs
+index eba9709aebf742bbf33eb2ce46d8a8db21f65f31..347389af191b6c5311ba676f3234109845c50507 100644
+--- a/crates/pe-replica/src/replica/leaning.rs
++++ b/crates/pe-replica/src/replica/leaning.rs
+@@ -282,7 +282,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let guesses = |pile: &Ending, touched: BTreeSet<ObjectId>| -> BTreeSet<ObjectId> {
+             let above =
+                 pile.iter().flat_map(|(y, _)| std::iter::successors(w.store().parent(*y), |p| w.store().parent(*p)));
+-            touched.into_iter().chain(above).filter(|y| w.open().things.contains_key(y)).collect()
++            touched.into_iter().chain(above.take(0)).filter(|y| w.open().things.contains_key(y)).collect()
+         };
+         let mut left = leaning;
+         while let Some(&x) = left.keys().next() {
