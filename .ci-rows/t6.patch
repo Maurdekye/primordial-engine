@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index c4fe68b9cc8a78998e4be294a69c635ee9269b45..5295be2597e8d3b32036e7ba977c4258a82a8fa8 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -1302,7 +1302,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 same && at(&now, *x) == at(&before, *x)
+             };
+             let certain: Vec<ObjectId> = loose.into_iter().filter(stays).collect();
+-            w.are_certain(certain);
++            drop(certain);
+         }
+         w.close_cells(&came);
+         w.follow_open();

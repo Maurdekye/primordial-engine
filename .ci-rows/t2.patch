@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 13263ea361a4342ec029f1b94a11a20e55656f16..382790c8926c0fccbb2e60d4fa965eab34b21228 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -389,7 +389,7 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+     let own_places = w.places();
+     let stays: BTreeSet<ObjectId> = {
+         let taken = |x: &ObjectId| old.ids.contains(x) || worked.absent.contains(x);
+-        let kept = |x: &ObjectId| {
++        let kept = |x: &ObjectId| false && {
+             let c = own_places.cell(*x);
+             !old.world.store().exists(*x) && (fetched(c) || taken(x) && c.is_some_and(|c| away(&c)))
+         };
