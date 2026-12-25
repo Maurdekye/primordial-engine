@@ -207,11 +207,11 @@ pub fn drive(pw: &mut PhysicsWorld, f: usize) {
 pub fn drive_led(pw: &mut PhysicsWorld, f: usize, turn: f32) {
     let there = if (f / 90).is_multiple_of(2) { 1.0 } else { -1.0 };
     for (m, v) in [(LIFT, [there, 0.0, 0.0]), (HAND, [0.0, 0.0, 2.0 * there])] {
-        if f.is_multiple_of(90) && pw.has_body(m) {
+        if f.is_multiple_of(90) && pw.has_body(m) && !pw.stands(m) {
             pw.set_velocity(m, v, [0.0; 3]).unwrap();
         }
     }
-    for walker in [WALKER, LEGGED].into_iter().filter(|&w| pw.has_body(w)).collect::<Vec<_>>() {
+    for walker in [WALKER, LEGGED].into_iter().filter(|&w| pw.has_body(w) && !pw.stands(w)).collect::<Vec<_>>() {
         let turn = if walker == LEGGED { turn } else { 0.0 };
         let (sin, cos) = pe_core::dmath::sin_cos(f as f32 * 0.03 + turn);
         let input = MoverInput { walk: [3.0 * cos, 3.0 * sin], jump: f % 50 == 49, ..Default::default() };
