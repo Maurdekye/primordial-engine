@@ -56,14 +56,12 @@ fn a_group_inserted_into_a_fresh_world_keeps_its_names_its_shape_order_and_the_s
     body_def.position = pos(0.0, 0.6, 0.0);
     body_def.name = "dumbbell".to_string();
     let b = create_body(&mut saved, &body_def);
-    let mut key = 2u128;
-    for (name, x) in [("left", -0.6f32), ("right", 0.6)] {
+    for (key, (name, x)) in (2u128..).zip([("left", -0.6f32), ("right", 0.6)]) {
         let mut shape_def = default_shape_def();
         shape_def.name = name.to_string();
         let hull = make_offset_box_hull(0.25, 0.25, 0.25, Vec3::new(x, 0.0, 0.0));
         let s = create_hull_shape(&mut saved, b, &shape_def, &hull.base);
         saved.shapes[(s.index1 - 1) as usize].canonical_key = (key, 1);
-        key += 1;
     }
     for _ in 0..37 {
         saved.step(1.0 / 60.0, 4);
