@@ -1,0 +1,48 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c1c568b5c45e48efdef4d3b7fcf3a2220e31b77e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_46_2_stays_on"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c1c568b5c45e48efdef4d3b7fcf3a2220e31b77e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_46_2_stays_on"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

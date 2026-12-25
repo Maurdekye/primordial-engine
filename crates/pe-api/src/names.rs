@@ -17,6 +17,7 @@
 //!   the component out on that object.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pe_sim::ComponentId;
 use pe_world::WorldSnapshot;
@@ -86,7 +87,8 @@ impl NameError {
                 format!("{name:?} names more than one component here; name one: {}.", all.join(", "))
             }
             NameError::NotAttached(all) => format!(
-                "No script attached to the object declares {name:?}; attach the script first ({}).",
+                "No script attached to the object declares {name:?}; attach the script first, or for a shader's inputs set \
+                 Material.shader ({}).",
                 all.join(", ")
             ),
             NameError::Prefix(all) if all.is_empty() => {
@@ -114,6 +116,21 @@ fn split(name: &str) -> (&str, Qualifier<'_>) {
     }
 }
 
+/// Whether the game can have domains that aren't there whole for everybody ([`offer_range`]).
+static RANGES: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// [`offer_range`] for one test alone.
+    pub(crate) static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From here on every domain with settings shows `SimRange`, how far things are there, also one that never had it: whoever sets it
+/// brings it in. Without this only a domain that has it does, since nobody could join one that got it.
+pub fn offer_range(on: bool) {
+    RANGES.store(on, Ordering::Relaxed);
+}
+
 /// One snapshot's visible component types and their names. Owned, so a view can keep it.
 #[derive(Clone, Debug, Default)]
 pub struct Names {
@@ -125,10 +142,17 @@ pub struct Names {
     script_of: BTreeMap<ComponentId, AssetId>,
     /// Each active version's or idle entry's tag, by script.
     tags: BTreeMap<AssetId, ComponentId>,
+    /// Each player's shader's component: a shader has no tag (world-model.md 7.9c).
+    shaders: BTreeMap<AssetId, ComponentId>,
 }
 
 impl Names {
     pub fn new(snap: &WorldSnapshot) -> Names {
+        #[cfg(test)]
+        let here = HERE.get();
+        #[cfg(not(test))]
+        let here = false;
+        let ranges = here || RANGES.load(Ordering::Relaxed);
         let mut n = Names::default();
         let mut active: BTreeMap<ComponentId, AssetId> = BTreeMap::new();
         // A script without a running version shows its idle entry's: they can be on objects already (logic.md 6.2c).
@@ -138,6 +162,8 @@ impl Names {
                 active.insert(*c, *a);
             }
         }
+        let shaders = snap.idle_scripts().iter().filter(|(_, i)| i.kind == pe_world::script::Kind::Shader);
+        n.shaders = shaders.filter_map(|(a, i)| Some((*a, *i.components.first()?))).collect();
         for d in snap.schema() {
             let id = d.id();
             let visible = if id.0 < SCRIPT_ID_FLOOR {
@@ -159,6 +185,11 @@ impl Names {
                 n.name_of.insert(id, d.name().to_string());
                 n.by_name.entry(d.name().to_string()).or_default().push(id);
             }
+        }
+        let range = pe_world::components::ids::SIM_RANGE;
+        if let Some(d) = snap.component_desc(range).filter(|_| ranges && !n.visible(range)) {
+            n.name_of.insert(range, d.name().to_string());
+            n.by_name.entry(d.name().to_string()).or_default().push(range);
         }
         n
     }
@@ -199,9 +230,17 @@ impl Names {
         self.tags.iter()
     }
 
-    /// The scripts attached to `obj`: those whose active version's tag it carries.
+    /// The scripts attached to `obj`: those whose active version's tag it carries, and the shaders its `Material` names or
+    /// whose inputs it has.
     pub fn attached(&self, snap: &WorldSnapshot, obj: pe_core::ObjectId) -> Vec<AssetId> {
-        self.tags.iter().filter(|(_, t)| snap.row_tag_of(obj, **t).is_some()).map(|(a, _)| *a).collect()
+        let named = || {
+            let m = snap.raw_row(obj, pe_world::components::ids::MATERIAL)?;
+            m.first_chunk::<32>().copied()
+        };
+        let named = if self.shaders.is_empty() { None } else { named() };
+        let on = |c: &ComponentId| snap.row_tag_of(obj, *c).is_some();
+        let shaders = self.shaders.iter().filter(|(a, c)| named == Some(**a) || on(c)).map(|(a, _)| *a);
+        self.tags.iter().filter(|(_, t)| on(t)).map(|(a, _)| *a).chain(shaders).collect()
     }
 
     /// The visible components `obj` has a row of, in registry order.
@@ -217,7 +256,7 @@ impl Names {
         }
         let hex = hex.to_ascii_lowercase();
         let hex = hex.as_str();
-        let mut found = self.tags.keys().filter(|a| asset_text(a)[2..].starts_with(hex));
+        let mut found = self.tags.keys().chain(self.shaders.keys()).filter(|a| asset_text(a)[2..].starts_with(hex));
         match (found.next(), found.next()) {
             (Some(a), None) => Ok(*a),
             (None, _) => Err(NameError::Unknown),
