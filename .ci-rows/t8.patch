@@ -1,0 +1,22 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 8a5692a9aa88266ff85890ee857e77761348dcd7..16e6a5827c24c47a5acc715ec699efafbf27f81e 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -377,7 +377,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 let ids = b.ids.iter().copied().filter(is_named).filter(is_newer).filter(|x| !went(x));
+                 let mut ids: BTreeSet<ObjectId> = ids.filter(|x| !is_known(*x) && !ours(*x)).collect();
+                 // Nor does the body of somebody who left since then, or came in anew, come back.
+-                match w.without_old_bodies(&b.world, &b.ids) {
++                match w.without_old_bodies(&b.world, &b.ids).filter(|_| false) {
+                     None => (&b.world, ids),
+                     Some((without, gone)) => {
+                         other = without;
+@@ -391,7 +391,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             .judge_again(came, ids, a.at, &a.log, &ours)
+             .map_err(|_| PhysicsError::InvalidValue("a part of another registry"))?;
+         // An edit from before they left had it still. What it hung on that body lies by itself since.
+-        if out.judged > 0
++        if false
+             && let Some((without, gone)) = w.without_old_bodies(&out.world, &out.ids)
+         {
+             out.world = without;

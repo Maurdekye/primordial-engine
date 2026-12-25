@@ -1,0 +1,443 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5080104936a80a631e06c2574a533e39bd335875",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--features",
+    "test-util",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "telling",
+    "--",
+    "the_body_of_somebody_who_left",
+    "a_new_body_in_an_answer",
+    "whoever_walks_in_keeps"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5e911c4ffbe853ede0bc9237770f446f751341cb",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5e911c4ffbe853ede0bc9237770f446f751341cb",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_joins_while_somebody_does_something_there_gets_in",
+    "whoever_joins_late_waits_no_longer_than_whoever_joins_soon"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "90f17999d443388f9d90404d8bb5fbe172cc2799",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_falls_far_away_lies_there",
+    "who_opens_a_thing_from_afar",
+    "what_a_player_who_crashed_did",
+    "what_a_kicked_player_still_tells",
+    "whoever_had_the_newest_word_of_a_crashed_player",
+    "the_last_answer_of_a_crashed_player"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a9542db65f76fd0e15107c09bbb34ddfafa287b6",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_12_2"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a9542db65f76fd0e15107c09bbb34ddfafa287b6",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_12_2"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7227781777b95e16535bfe172cdd8e27e642bece",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_loses_everybody_right_after_joining_is_put_together_with_them"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a2e5f6604d665a6f4633cb282d3321906012ce27",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "since_when_a_place_stands_still",
+    "what_comes_along",
+    "a_place_that",
+    "whoever_walks_in_keeps",
+    "the_body_of_somebody"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 9",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6380d3cce10b467b600c30c6f071369327625fc7",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--features",
+    "test-util",
+    "--test",
+    "telling",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "pass 10",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6380d3cce10b467b600c30c6f071369327625fc7",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "old::"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "pass 11",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "96095d23b3af8be850ed11b9c34bcfe358537c75",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "sim::tests::a_box_of_two_kilometres_pushes_what_nobody_sees",
+    "--exact",
+    "--nocapture"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "pass 12",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "96095d23b3af8be850ed11b9c34bcfe358537c75",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "sim::tests::a_box_that_never_rests_holds_nothing_up",
+    "--exact",
+    "--nocapture"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "pass 13",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "96095d23b3af8be850ed11b9c34bcfe358537c75",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "sim::tests::a_top_that_spins_for_good_holds_nothing_up",
+    "--exact",
+    "--nocapture"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "pass 14",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "96095d23b3af8be850ed11b9c34bcfe358537c75",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "sim::tests::a_top_left_behind_holds_nothing_up",
+    "--exact",
+    "--nocapture"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9ffc5b6ab9db095206b134ecaee6a7a40fcdc72d",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--features",
+    "test-util",
+    "--release",
+    "--locked",
+    "--test",
+    "telling",
+    "the_body_of_somebody_who_left_does_not_come_back_with_an_old_answer"
+   ],
+   "fails": [
+    "the_body_of_somebody_who_left_does_not_come_back_with_an_old_answer"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "51f6d1492bd0e2fe8c5dc4e12075063bcf3e6400",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "whoever_joins_gets_only_what_was_for_everybody"
+   ],
+   "fails": [
+    "whoever_joins_gets_only_what_was_for_everybody"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "020c245ef09253f267d5108cbc565fd007fdbc34",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "whoever_joins_gets_only_what_was_for_everybody"
+   ],
+   "fails": [
+    "whoever_joins_gets_only_what_was_for_everybody"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "51f6d1492bd0e2fe8c5dc4e12075063bcf3e6400",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_joins_late_waits_no_longer_than_whoever_joins_soon"
+   ],
+   "fails": [
+    "whoever_joins_late_waits_no_longer_than_whoever_joins_soon"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7171ba426c9005ef206bfa628d1e181c66b1d879",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_loses_everybody_right_after_joining_is_put_together_with_them"
+   ],
+   "fails": [
+    "whoever_loses_everybody_right_after_joining_is_put_together_with_them"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "19b9794968ca7ab58ff06eb4e015da42d7b504f0",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "since_when_a_place_stands_still"
+   ],
+   "fails": [
+    "since_when_a_place_stands_still_comes_with_it_in_a_home_that_was_played_before"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b495e45a4dda4680dce900ebdae900561fbba7a0",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--features",
+    "test-util",
+    "--test",
+    "telling",
+    "--locked",
+    "--",
+    "nobody_goes_by_what_is_only_a_copy"
+   ],
+   "fails": [
+    "nobody_goes_by_what_is_only_a_copy"
+   ],
+   "patch": "t13.patch"
+  }
+ ]
+}
