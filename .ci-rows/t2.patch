@@ -1,0 +1,14 @@
+diff --git a/crates/pe-agree/src/statements.rs b/crates/pe-agree/src/statements.rs
+index d2f2bbd1956a45fb857246b0df7fe5a9e7cd6758..f7533edf26bd2d35a07a44cc0a898b218afec27c 100644
+--- a/crates/pe-agree/src/statements.rs
++++ b/crates/pe-agree/src/statements.rs
+@@ -805,7 +805,8 @@ impl Statements {
+             of.range((Excluded(h.number), Included(last_of_game(h.number)))).any(|(_, to)| f < *to)
+         };
+         let is_over = |first: Frame| self.ends.of(who).iter().any(|g| f <= g.last && g.last <= first);
+-        self.begins.is_some_and(is_over) || self.done_to.get(who).is_some_and(later)
++        let _ = is_over;
++        self.done_to.get(who).is_some_and(later)
+     }
+ 
+     /// Whether two of `all` stated of `f` what isn't the same, though nothing is on its way between them, and either may still state it
