@@ -167,6 +167,18 @@ jobs:
             echo "pe-app pins the libopus built here ($PE_LIBOPUS_SHA256)"
           fi
           if [ -s "$s/steam-audio.log" ]; then echo "Steam Audio wrote its metrics log"; else echo "no Steam Audio log (no audio device on the runner?)"; fi
+      - name: The kit's pe-shader-read reads shaders in its sandbox, when the commit has it
+        run: |
+          set -euo pipefail
+          [ -e crates/pe-shader/src/bin/pe-shader-read.rs ] || { echo "no pe-shader-read at this commit"; exit 0; }
+          # A D:/a/... path on Windows, which bash and the test both read.
+          t=$(cygpath -m "$RUNNER_TEMP" 2> /dev/null || printf %s "$RUNNER_TEMP")
+          if [ "$RUNNER_OS" = Windows ]; then
+            reader=$(ls "$t"/kit/pe-friend-win-*/pe-shader-read.exe)
+          else
+            reader=$(ls "$t"/smoke/pe-friend-kit-*/pe-shader-read)
+          fi
+          PE_SHADER_READ="$reader" cargo test --release --locked -p pe-shader --features host --test apart
       - name: Scan the kit before it is uploaded (the artifact is visible to signed-in GitHub users)
         run: |
           set -euo pipefail
