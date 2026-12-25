@@ -1,0 +1,54 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 792ed1f0f31729d289c9fba5ee3984ef69d4f65a..231bcedb2b16136f9e05ddb846dfd2637ac38e70 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -23780,7 +23780,7 @@ pub(crate) mod tests {
+                 (0, GoesAndComes { out: 15.0 + 12.0, back: 1_000.0, secs: 24.0, again: None, turned: false }),
+                 (2, GoesAndComes { out: 1.0, back: 15.0 + 48.0, secs: 20.0, again, turned: true }),
+             ],
+-            (130, None),
++            (600, None),
+             &mut |f, sims| {
+                 if f == 22 * hz {
+                     let body = RigidBody {
+@@ -23805,6 +23805,40 @@ pub(crate) mod tests {
+                     let has = made.is_some_and(|x| w.store().exists(x));
+                     while_apart.push((f / hz, there, w.open().cells.contains_key(&cell), has));
+                 }
++                if f > back && f.is_multiple_of(10 * hz) {
++                    let who: Vec<_> = sims.iter().map(|s| s.local_member().map_or(0, |m| m.0[0])).collect();
++                    for (i, s) in sims.iter_mut().enumerate() {
++                        let settled = s.agree.stating().and_then(|t| t.settled()).map_or(0, |f| f.0);
++                        let held: Vec<_> = (s.agree.holds_back().map(|h| h.held_back()).unwrap_or_default().iter())
++                            .map(|h| (h.who.0[0], h.again, h.anew, h.count, h.first))
++                            .collect();
++                        let there = snap(s)
++                            .ranges()
++                            .and_then(|all| all.range(&s.local_member()?)?.centres().and_then(|c| c.at(-5)));
++                        println!(
++                            "STATE {} s, player {i} ({:02x}): settled {settled} of {f}, holds back {held:?}, joined {}, in {there:?}",
++                            f / hz,
++                            who[i],
++                            s.returned().joined
++                        );
++                        // The two places that came out otherwise in the logs of batches 750 and 754, as each has them now.
++                        let (w, v) = (snap(s), s.replica.view());
++                        for z in [-4, 0] {
++                            let c = pe_seams::CellKey { level: -5, c: [0, 0, z] };
++                            let things: Vec<_> = (w.things_in(&[(c, false)]).into_iter())
++                                .map(|x| (x, v.objects.get(x).map(|o| (o.pos - Pos::ORIGIN).0)))
++                                .collect();
++                            println!(
++                                "PLACE {} s, player {i}, 0,0,{z}: here {}, guess {}, right as of {:?}, hash {:?}, {things:?}",
++                                f / hz,
++                                w.has_cell(&c),
++                                w.open().cells.contains_key(&c),
++                                w.cell_since(&c),
++                                &w.hash_alone(&c).0[..6]
++                            );
++                        }
++                    }
++                }
+                 if f > back + 10 * hz {
+                     let v = sims[2].replica.view();
+                     heads.extend(v.heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[1]));

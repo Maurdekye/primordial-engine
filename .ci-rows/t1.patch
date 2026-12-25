@@ -1,0 +1,355 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 792ed1f0f31729d289c9fba5ee3984ef69d4f65a..231bcedb2b16136f9e05ddb846dfd2637ac38e70 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -23780,7 +23780,7 @@ pub(crate) mod tests {
+                 (0, GoesAndComes { out: 15.0 + 12.0, back: 1_000.0, secs: 24.0, again: None, turned: false }),
+                 (2, GoesAndComes { out: 1.0, back: 15.0 + 48.0, secs: 20.0, again, turned: true }),
+             ],
+-            (130, None),
++            (600, None),
+             &mut |f, sims| {
+                 if f == 22 * hz {
+                     let body = RigidBody {
+@@ -23805,6 +23805,40 @@ pub(crate) mod tests {
+                     let has = made.is_some_and(|x| w.store().exists(x));
+                     while_apart.push((f / hz, there, w.open().cells.contains_key(&cell), has));
+                 }
++                if f > back && f.is_multiple_of(10 * hz) {
++                    let who: Vec<_> = sims.iter().map(|s| s.local_member().map_or(0, |m| m.0[0])).collect();
++                    for (i, s) in sims.iter_mut().enumerate() {
++                        let settled = s.agree.stating().and_then(|t| t.settled()).map_or(0, |f| f.0);
++                        let held: Vec<_> = (s.agree.holds_back().map(|h| h.held_back()).unwrap_or_default().iter())
++                            .map(|h| (h.who.0[0], h.again, h.anew, h.count, h.first))
++                            .collect();
++                        let there = snap(s)
++                            .ranges()
++                            .and_then(|all| all.range(&s.local_member()?)?.centres().and_then(|c| c.at(-5)));
++                        println!(
++                            "STATE {} s, player {i} ({:02x}): settled {settled} of {f}, holds back {held:?}, joined {}, in {there:?}",
++                            f / hz,
++                            who[i],
++                            s.returned().joined
++                        );
++                        // The two places that came out otherwise in the logs of batches 750 and 754, as each has them now.
++                        let (w, v) = (snap(s), s.replica.view());
++                        for z in [-4, 0] {
++                            let c = pe_seams::CellKey { level: -5, c: [0, 0, z] };
++                            let things: Vec<_> = (w.things_in(&[(c, false)]).into_iter())
++                                .map(|x| (x, v.objects.get(x).map(|o| (o.pos - Pos::ORIGIN).0)))
++                                .collect();
++                            println!(
++                                "PLACE {} s, player {i}, 0,0,{z}: here {}, guess {}, right as of {:?}, hash {:?}, {things:?}",
++                                f / hz,
++                                w.has_cell(&c),
++                                w.open().cells.contains_key(&c),
++                                w.cell_since(&c),
++                                &w.hash_alone(&c).0[..6]
++                            );
++                        }
++                    }
++                }
+                 if f > back + 10 * hz {
+                     let v = sims[2].replica.view();
+                     heads.extend(v.heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[1]));
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c3d8ee5e2edc92d6d51ba223bef3a4c20d3beb8..9ee06227025055b724a174d086eaea7f709a273d 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -1210,7 +1210,7 @@ enum Began {
+     Otherwise,
+     /// What every part has, and no place.
+     Empty,
+-    /// Everything, as one player had it ([`starting`]).
++    /// Everything, as one player had it ([`starting`]), or as a return put it together.
+     Whole,
+ }
+ 
+@@ -2262,6 +2262,8 @@ pub struct ReplicaImpl<W: WorldModel> {
+     /// ([`joined`]).
+     before: Option<joined::Before>,
+     joins_before: Option<(Hash, joined::Before)>,
++    /// Who is where at the base of the joined world with this root, until it is in ([`Self::began_with`]).
++    joins_with: Option<(Hash, pe_seams::presence::Presences)>,
+     /// This machine's own side as it was before the last joining went in as of that frame, and the same of one that is on its way in.
+     was_apart: Option<(Frame, joined::Was)>,
+     /// What this machine's own world had in places that are on their way since a joining ([`ReplicaImpl::keep_own`]), the last joining last.
+@@ -2489,6 +2491,10 @@ pub struct ReplicaImpl<W: WorldModel> {
+     lacked: BTreeSet<(ChainId, u64, Frame)>,
+     /// With what this world began ([`Replica::start_in_part`]).
+     began: Began,
++    /// Who was where in the state it began with, if that was the whole domain: what somebody did before that and comes only now goes by it ([`walking::acted_in`]).
++    began_with: pe_seams::presence::Presences,
++    /// This player, if that state is one that their return put together ([`Self::leave_out_places`]).
++    began_back: Option<MemberKey>,
+     /// Why frames were to be stepped again, and how things stood as one of them couldn't be ([`RerunStatus::lost_why`](pe_seams::RerunStatus)).
+     whys: BTreeMap<Frame, &'static str>,
+     lost_why: Option<pe_seams::WhyLost>,
+@@ -3107,6 +3113,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             may_leave: None,
+             before: None,
+             joins_before: None,
++            joins_with: None,
+             was_apart: None,
+             own_before: Vec::new(),
+             together_at: None,
+@@ -3197,6 +3204,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             sig_roots: sig_thread::SigRoots::new(),
+             lacked: BTreeSet::new(),
+             began: Began::Otherwise,
++            began_with: Default::default(),
++            began_back: None,
+             whys: BTreeMap::new(),
+             lost_why: None,
+             served: Vec::new(),
+@@ -4047,6 +4056,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                     // line it replaced had it (@neon-reviewer). It may bring in a branch the source has left since the
+                     // job was fed it: no report noted that, as the live line hadn't stepped it.
+                     self.full_hold |= self.followup_members || self.left_path(source);
++                    self.leave_out_places(source);
+                     self.read_lacked_members(source);
+                     self.start_followup();
+                 }
+@@ -4918,10 +4928,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.diff_pin = None;
+         if let Some(h) = &history {
+             self.part_swapped_in(h.root);
+-            self.joined_swapped_in(h.root);
++            let joined = self.joined_swapped_in(h.root);
+             self.imported = Some((h.at, h.root));
+             self.import_at = Some(h.base);
+-            self.began = Began::Otherwise;
++            // Of a return this machine knows what the others noted. What somebody did elsewhere before that nobody sent here, and it may come only now, as they get near each other. The world isn't wrong
++            // for that: the place it is about is old here from now on, and is asked for ([`Self::leave_out_places`]).
++            self.began = if joined.is_some() { Began::Whole } else { Began::Otherwise };
++            self.began_back = self.telling.me.filter(|_| joined.is_some());
++            self.began_with = joined.unwrap_or_default();
+             self.let_be.clear();
+             self.asked = Default::default();
+             self.import_heads = h.heads.iter().map(|x| (x.chain, x.seq)).collect();
+@@ -5533,21 +5547,28 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     ///
+     /// Nor is it missing from a world that began with the whole domain. But there its places are here already, without it: from now on they are old, and are asked for again.
+     ///
++    /// Which place that is goes by where its author was in the state this world began with, not by where they are now: by the time it comes they may have gone far. If that can't be told, it is missing
++    /// all the same: a place taken for right without it would be wrong for good, and nobody would know (@engine-architect).
++    ///
+     /// Its place in its chain is no gap from then on ([`let_be`]).
+     fn leave_out_places(&mut self, source: &dyn EntrySource) {
+         if self.began == Began::Otherwise {
+             return;
+         }
+         let spilled = &self.spill_reads;
+-        let mut named: Vec<(MemberKey, Frame, u32)> = Vec::new();
++        let mut named: BTreeSet<pe_seams::CellKey> = BTreeSet::new();
++        let stood = (self.began == Began::Whole).then_some((&self.began_with, self.began_back.as_ref()));
+         let let_be = &mut self.let_be;
+         self.lacked.retain(|(chain, seq, at)| {
+             let mut names = |es: &[SignedEntry]| {
+                 let is =
+                     |e: &&SignedEntry| e.entry.chain == *chain && e.entry.seq == *seq && !e.entry.places.is_empty();
+                 let Some(e) = es.iter().find(is) else { return false };
+-                named.extend(e.entry.places.iter().map(|b| (e.entry.author, e.entry.stamp, b.place)));
+-                true
++                let Some(stood) = stood else { return true };
++                let cells = walking::acted_in(&e.entry, stood.0, stood.1);
++                let is_known = cells.is_some();
++                named.extend(cells.into_iter().flatten());
++                is_known
+             };
+             // From before the source's own start it has only what came after that.
+             let kept = entries_kept(source, *at, spilled);
+@@ -5561,7 +5582,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             !is_out
+         });
+         if let (Began::Whole, Some(at)) = (self.began, self.import_at) {
+-            self.are_old(&named, at);
++            self.are_old(named, at);
+         }
+     }
+ 
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index c21c1bc0e2640778a8c3a140aed46a503d255f01..314a0d984f74d6548ecb329051c91d904363f125 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -196,10 +196,12 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+         let Joined { base, at, acted, before, was, own, own_before } = j;
+         let folds = self.telling.me.map(|me| folds(&me, &base.world.presences(), reached)).unwrap_or_default();
+         self.keep_own(own_before, &base.world.here().coming());
++        let with = base.world.presences();
+         let cut = CutRef { line: LineId::origin(), height: u64::MAX, frame: at };
+         let root = self.run_history(at, base.root, (cut, heads), HistoryBase::Portion(base), source)?;
+         // What is stated of the actions goes by what the running world was stepped with, and that is still the old one.
+         self.telling.joins = Some((root, at, acted, folds));
++        self.joins_with = Some((root, with));
+         self.joins_was = was.map(|past| (root, at, Was { past, at: own }));
+         self.joins_before = before.map(|b| (root, b));
+         Ok(root)
+@@ -226,8 +228,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.own_before.iter().rev().find(has).filter(|_| cells.iter().all(waits))
+     }
+ 
+-    /// The world with this root at its base takes the running one's place.
+-    pub(super) fn joined_swapped_in(&mut self, root: Hash) {
++    /// The world with this root at its base takes the running one's place. If it is one of a return: who was where at its base.
++    pub(super) fn joined_swapped_in(&mut self, root: Hash) -> Option<Presences> {
++        let with = self.joins_with.take().filter(|(of, _)| *of == root).map(|(_, with)| with);
+         // Whatever comes from here on goes into the running world alone.
+         self.joins_out = None;
+         if let Some((_, at, acted, folds)) = self.telling.joins.take().filter(|(of, ..)| *of == root) {
+@@ -258,6 +261,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             self.own_before.clear();
+             self.forget_before();
+         }
++        with
+     }
+ 
+     /// [`pe_seams::returning::Returns::forget_before`].
+diff --git a/crates/pe-replica/src/replica/starting.rs b/crates/pe-replica/src/replica/starting.rs
+index b7b16b4b3ea4d89debefa966a51a304745308c1a..86a0b5fc566a9efa7610d744675252ad936c16fd 100644
+--- a/crates/pe-replica/src/replica/starting.rs
++++ b/crates/pe-replica/src/replica/starting.rs
+@@ -292,6 +292,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let base = r.world.save();
+         self.go_on_from(&cut, root, &base, handed, source).map_err(|_| physics())?;
+         self.began = if heard.is_some() { Began::Whole } else { Began::Empty };
++        self.began_back = None;
++        self.began_with = self.world.part_world().map(|w| w.presences()).unwrap_or_default();
+         self.leave_out_places(source);
+         self.read_lacked_members(source);
+         Ok(Started { at, heads: cut.heads, apart, heard })
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 4dc14872956ca4a58c07391e601b72731425907a..27ab56c3434f2af41561e2f8659560815982ccb1 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -545,12 +545,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.world.part_world_mut().into_iter().for_each(&mut write);
+     }
+ 
+-    /// Actions from before `at`, with which this world began, aren't in it: by whom, when, and the places they name ([`pe_seams::Before::place`]). Whatever of those
+-    /// hasn't come anew since is old, in every state that is kept and in the present.
+-    /// Which places those are: [`acted_in`].
+-    pub(super) fn are_old(&mut self, named: &[(MemberKey, Frame, u32)], at: Frame) {
++    /// Actions from before `at`, with which this world began, aren't in it, and `cells` are where they acted ([`acted_in`]). Whatever of those hasn't come anew since is old, in every state that is
++    /// kept and in the present.
++    pub(super) fn are_old(&mut self, cells: BTreeSet<CellKey>, at: Frame) {
+         let Some(w) = self.world.part_world() else { return };
+-        let (here, cells) = (w.here(), acted_in(named, &w.presences()));
++        let here = w.here();
+         let before = Frame(at.0.saturating_sub(1));
+         let is =
+             |c: &CellKey| here.known(c).filter(|k| pe_world::walk::since(k).is_some_and(|s| s <= at && s > before));
+@@ -1027,23 +1026,20 @@ impl Going<'_> {
+     }
+ }
+ 
+-/// The places in which actions acted: of each its author, its stamp and the number of a place it names ([`pe_seams::Before::place`]).
++/// The cells in which `e` acts, which names some. `with`: who was where in the state this world began with, which doesn't have it. `None` if they can't be told.
+ ///
+-/// The numbers go by where the author was then. If they have signed another place since, that isn't known here any more, but it was near: then the cells beside count
+-/// too. Time may have ended because of them by now: where they were last is known all the same.
+-fn acted_in(named: &[(MemberKey, Frame, u32)], all: &Presences) -> BTreeSet<CellKey> {
+-    let mut cells: BTreeSet<CellKey> = BTreeSet::new();
+-    for (who, stamp, place) in named {
+-        let Some(range) = all.last_range(who) else { continue };
+-        let Some(c) = range.centres().and_then(|of| of.numbered(*place)) else { continue };
+-        let n = i128::from(range.signed_at() > *stamp);
+-        let one = move |a: usize| c.c[a] - n..=c.c[a] + n;
+-        cells.extend(
+-            one(0)
+-                .flat_map(|x| one(1).flat_map(move |y| one(2).map(move |z| CellKey { level: c.level, c: [x, y, z] }))),
+-        );
+-    }
+-    cells
++/// Its numbers go by its author's last place before it ([`pe_seams::Before::place`]). That is the one in `with`: whatever of the same chain comes after what that state has is missing like this one,
++/// and a place somebody signs goes to everybody and is waited for. Time may have ended because of them by then: where they were last is known all the same.
++///
++/// `back`: this player, if that state is one that their return put together. A start is old in all that was right only up to before it, whoever was there. After a return a place is asked for again only if
++/// somebody else had it since, while this player didn't ([`pe_seams::presence::Trail::is_old`]). So if its author's time had ended by then, or this player had it themselves, it would stay as it is without
++/// the action for good: then that one is missing all the same (@chunks-reviewer).
++pub(super) fn acted_in(e: &pe_seams::Entry, with: &Presences, back: Option<&MemberKey>) -> Option<BTreeSet<CellKey>> {
++    let range = if back.is_some() { with.range(&e.author) } else { with.last_range(&e.author) };
++    let centres = range?.centres()?;
++    let cells: BTreeSet<CellKey> = e.places.iter().map(|b| centres.numbered(b.place)).collect::<Option<_>>()?;
++    let is_asked_for = |me: &MemberKey| !cells.iter().any(|c| with.has(me, c));
++    back.is_none_or(is_asked_for).then_some(cells)
+ }
+ 
+ #[cfg(test)]
+@@ -1111,27 +1107,42 @@ mod tests {
+         }
+     }
+ 
+-    /// Somebody has joined, and an old action of a player comes whose time has ended by now. Its place is old here all the same, or the newcomer would take for right what it was like
+-    /// before. With another place signed since, the cells beside are too. Red with only those asked because of whom time runs.
++    /// Somebody has joined, and an old action of a player comes whose time had ended by then. Its place is known all the same, or the newcomer would take for right what it was like before. If one
++    /// can't be told, none of them is. Red with only those asked because of whom time runs, and with a place that isn't there passed over.
++    ///
++    /// (@chunks-reviewer) After a return it is left out only if the place is asked for again. Red with its author's end, or this player's being there, not looked at.
+     #[test]
+-    fn what_somebody_did_before_their_end_makes_its_places_old() {
+-        let who = TestKeys::new(5, 1).key(0);
++    fn where_somebody_acted_is_known_after_their_end() {
++        let keys = TestKeys::new(5, 1);
++        let who = keys.key(0);
+         let stand = |x: f64| {
+             let at = Pos::ORIGIN.checked_add(Offset([x, 1.0, 1.0])).expect("in range");
+             Centres::of(at, ORDINARY).expect("a place")
+         };
+         let mut all = Presences::default();
+         all.set_reach(Reach::Cells(2), [], Frame(0));
+-        all.sign(who, stand(0.0), false, Frame(10), 60).expect("the first");
+         let cell = stand(40.0).at(ORDINARY).expect("a level there is");
+         let place = stand(0.0).number(&cell).expect("near");
++        let mut b = pe_seams::test_util::EntryBuilder::new(&keys, 0);
++        let mut acts = |places: &[u32]| {
++            let mut e = b.next_unsigned(pe_seams::Class::Edit, Frame(11), bytes::Bytes::new());
++            e.places = places.iter().map(|p| pe_seams::Before { place: *p, last: 0 }).collect();
++            e
++        };
++        assert_eq!(acted_in(&acts(&[place]), &all, None), None, "nobody knows where they were");
++        all.sign(who, stand(0.0), false, Frame(10), 60).expect("the first");
++        all.sign(keys.key(1), stand(4_000.0), false, Frame(10), 60).expect("far away");
++        all.sign(keys.key(2), stand(40.0), false, Frame(10), 60).expect("right there");
+         for ended in [false, true] {
+             if ended {
+                 all.end(who);
+             }
+-            assert_eq!(acted_in(&[(who, Frame(11), place)], &all), [cell].into(), "ended: {ended}");
+-            let beside = acted_in(&[(who, Frame(9), place)], &all);
+-            assert!(beside.len() == 27 && beside.contains(&cell), "ended: {ended}, {beside:?}");
++            assert_eq!(acted_in(&acts(&[place]), &all, None), Some([cell].into()), "ended: {ended}");
++            // After a return nobody would ask for the place again then. Nor if this player had it themselves.
++            let (far, near) = (keys.key(1), keys.key(2));
++            let back = |me| acted_in(&acts(&[place]), &all, Some(me));
++            assert_eq!([back(&far), back(&near)], [(!ended).then(|| [cell].into()), None], "ended: {ended}");
++            assert_eq!(acted_in(&acts(&[place, u32::MAX]), &all, None), None, "ended: {ended}");
+         }
+     }
+ }
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index 2d2de9ddbb6dfee8f0b4e79ae41a950d95bfe2d0..35a1e1c817cd19a844eb456577afd7cfa854b45d 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -2221,6 +2221,21 @@ fn somebody_starts_with_the_whole_domain() {
+     assert!(is.0.is_some() && is != still, "the late one isn't in: {is:?}");
+     let now = new.r.rerun_status();
+     assert_eq!((now.followups, new.r.lacks_from_before()), (status.followups, false), "{now:?}");
++
++    // (@engine-architect) By now its author has gone far, and only then another of the old ones comes. The place it is about goes by where they were back then. Red with where they are now: then it stays
++    // as it was, without what was done there, and nobody knows.
++    let goes = Input::Present { centres: stand(1), jumps: true };
++    new.source.add(two.b[GIVER].next(Class::Input, Frame(401), Bytes::from(goes.encode())));
++    (401..=420).for_each(|f| new.to(f));
++    let was = old(&new);
++    let number = stand(6).number(&place(5)).expect("beside them");
++    let named = vec![pe_seams::Before { place: number, last: 0 }];
++    let e = third.next_at(Class::Input, Frame(gave.at.0 - 1), Bytes::from_static(b"older"), named);
++    new.source.add(third.sign(e));
++    new.to(420);
++    assert!(!new.r.lacks_from_before(), "{:?}", new.r.rerun_status());
++    let is = old(&new);
++    assert!(!was.contains(&5) && is.contains(&5) && is.len() == was.len() + 1, "{was:?}, then {is:?}");
+ }
+ 
+ /// (Case 27, @engine-architect) The walker leaves and is let in again at once. Whoever gives them the start may not know yet how far their part went, or knows it only since after

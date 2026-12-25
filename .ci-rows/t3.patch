@@ -1,0 +1,1435 @@
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index 4277a4ff9960fefa0ed4d6fe52cd69c6d56d6839..3c292c5595d3ad1eedf7432aa59ad3b6f0c468ee 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
+ use pe_seams::acting::ActAt;
+ use pe_seams::agree::ChainHead;
+ use pe_seams::holding::{HeldBack, HeldRun, Holds, HoldsBack, TAKE_OVER_S};
+-use pe_seams::{ChainId, EntryRef, Frame, MemberKey, SignedEntry};
++use pe_seams::{ChainId, EntryRef, Frame, Hash, MemberKey, SignedEntry};
+ 
+ use super::pruned::Pruned;
+ use super::{AWAY_NS, ChainKey, Node, SeqRanges};
+@@ -703,9 +703,11 @@ impl HoldsBack for Node {
+         from: Frame,
+         to: Frame,
+         runs: &[(ChainId, u64, u64)],
++        given: &[SignedEntry],
+     ) -> Option<BTreeMap<Frame, Vec<SignedEntry>>> {
+         let mut fold = self.fold.clone();
+         let mut more: BTreeMap<Frame, Vec<SignedEntry>> = BTreeMap::new();
++        given.iter().for_each(|e| more.entry(e.entry.stamp).or_default().push(e.clone()));
+         for (m, a) in &self.holding.by {
+             for (chain, c) in &a.chains {
+                 let key = ChainKey { author: *m, chain: *chain };
+@@ -741,6 +743,22 @@ impl HoldsBack for Node {
+         Some(out)
+     }
+ 
++    fn acts(&self, which: &[(Frame, Hash)]) -> Vec<SignedEntry> {
++        let mut by: BTreeMap<Frame, Vec<Hash>> = BTreeMap::new();
++        which.iter().for_each(|(f, named)| by.entry(*f).or_default().push(*named));
++        let mut out = Vec::new();
++        for (f, named) in by {
++            let on_disk = if f < self.kept_from { self.spilled_final(f) } else { None };
++            let all =
++                self.with_pending(f, on_disk.or_else(|| self.final_by_frame.get(&f).cloned()).unwrap_or_default());
++            out.extend(all.into_iter().filter(|e| {
++                let id = e.id();
++                named.iter().any(|n| pe_seams::noted::names_act(n, &id))
++            }));
++        }
++        out
++    }
++
+     fn all_here(&self, below: Frame) -> bool {
+         // What is held back is linked, so it counts as here.
+         // Also what somebody did whom the other side let in: nobody else would notice that some of it is missing.
+diff --git a/crates/pe-agree/src/node_tests/holding.rs b/crates/pe-agree/src/node_tests/holding.rs
+index 82540e0d3b51cfe5769acc64f79305a6dcae4855..02278de1485b28dc25abca51862aa99a1a69044c 100644
+--- a/crates/pe-agree/src/node_tests/holding.rs
++++ b/crates/pe-agree/src/node_tests/holding.rs
+@@ -1020,7 +1020,7 @@ fn both_sides_actions_come_as_if_all_were_in() {
+         let whose: Vec<MemberKey> = n.held_back().iter().map(|h| h.who).collect();
+         let chains = whose.iter().flat_map(|w| n.chains_of(w));
+         let runs: Vec<_> = chains.map(|(chain, last)| (chain, 1, last)).collect();
+-        n.both_sides(from, to, &runs).expect("it is in memory")
++        n.both_sides(from, to, &runs, &[]).expect("it is in memory")
+     };
+     let before = served(&s, 0, 2);
+     let all = both(&s, 0);
+@@ -1040,6 +1040,40 @@ fn both_sides_actions_come_as_if_all_were_in() {
+     assert_eq!(now.iter().map(|e| e.id()).collect::<Vec<_>>(), ids(&all), "as it is once all are in");
+ }
+ 
++/// (@domain-eng, case 4 in 721) Nothing of what member 2 did apart is in what member 0 would step. By their frames and by the beginning of their names member 2 gives all of them, also those that have left its
++/// memory, and with these member 0 has what member 2 has, though its own log goes on without them. Red with only what is in memory given, and with what is given left out.
++#[test]
++fn what_was_never_sent_is_given_by_its_name_and_goes_along() {
++    use pe_seams::noted::named_short;
++    let mut s = with_little_memory(9719);
++    s.partition = Some((2, 3_000, 9_000));
++    s.run(11_500);
++    let two = s.keys.key(2);
++    let (from, to) = (frame(4_000), frame(8_000));
++    let runs = |s: &Sim, i: usize| -> Vec<_> {
++        let all = s.nodes[i].chains_of(&two).into_iter().filter(|_| i == 2);
++        all.map(|(chain, last)| (chain, 1, last)).collect()
++    };
++    let both = |s: &Sim, i: usize, more: &[SignedEntry]| -> Vec<SignedEntry> {
++        let all = s.nodes[i].both_sides(from, to, &runs(s, i), more).expect("it is known");
++        all.into_values().flatten().filter(|e| e.entry.author == two).collect()
++    };
++    let (theirs, mine) = (both(&s, 2, &[]), both(&s, 0, &[]));
++    assert!(
++        theirs.len() > 60 && mine.len() < theirs.len() / 10,
++        "it tests nothing: {} of {}",
++        mine.len(),
++        theirs.len()
++    );
++    let all: Vec<(Frame, Hash)> = theirs.iter().map(|e| (e.entry.stamp, named_short(&e.id().0))).collect();
++    let mut given = s.nodes[2].acts(&all);
++    given.sort_by_key(|e| e.entry.seq);
++    assert_eq!(given, theirs);
++    assert_eq!(s.nodes[2].acts(&[(all[0].0.next(), all[0].1)]), [], "none of that name at that frame");
++    assert_eq!(both(&s, 0, &given), theirs, "each once");
++    assert_eq!(both(&s, 0, &[]), mine);
++}
++
+ /// Members 0 and 1 don't hear member 2 for over a minute. It goes on for as long, then its game ends, and somebody lets it in anew. What it did
+ /// last lies less than ten seconds back, and its new game says that it has that. Nothing of it goes in: an admin has to agree first. That stays
+ /// so however little of it is named, also once some of it is in. Red if what is near goes in as anything late, and if the parting counts
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index ae92d8fb53290389df3e1bd0d7a9b273a88a2b9b..8cfd1ce50aef380ed1fab9aca5461f6fdd68271e 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -17,7 +17,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+ use std::time::Duration;
+ 
+ use bytes::Bytes;
+-use pe_diverge::apart::{MAX_CUBES, signed_bytes};
++use pe_diverge::apart::{MAX_CUBES, acts_to_bytes, signed_bytes};
+ use pe_diverge::course::{Answer, Config, Here, Starts, Whose};
+ use pe_diverge::returned::{Base, Side};
+ use pe_diverge::{ApartAsk, ApartEvent, ApartOf, ApartPlayers, Course, Did, Do, Job, MAX_COPIES, Offered, Said, Word};
+@@ -28,12 +28,13 @@ use pe_seams::returning::{
+     Begins, Cube, Failed, GivesPast, LeavesOut, Newest, Own, Ran, Returns, ToWorkOut, Together, Version, WorksOut,
+ };
+ use pe_seams::statement::Ends;
+-use pe_seams::{Agreement, CellKey, Frame, Hash, HostTime, MemberKey, Replica, Signature};
++use pe_seams::{Agreement, CellKey, Frame, Hash, HostTime, MemberKey, Replica, Signature, SignedEntry};
+ use pe_world::presence::{Copied, Started};
+ 
+ use crate::their_world::{SOON, Theirs};
+ use crate::walking::{Guessed, Join, OnceMore, Step, Walking, has_since};
+ 
++mod acts;
+ mod alike;
+ pub mod card;
+ mod copies;
+@@ -272,7 +273,7 @@ impl Doing {
+     fn is_at(&self, replica: &dyn Replica) -> String {
+         let short = |m: &MemberKey| m.0[..4].iter().map(|b| format!("{b:02x}")).collect::<String>();
+         match &self.stage {
+-            Stage::Waits => "it waits to be worked out until nothing is stepped again here".to_string(),
++            Stage::Waits => "it waits to be worked out until nothing is stepped again here, or for actions that were never sent here".to_string(),
+             Stage::Working { needs, .. } if !needs.is_empty() => {
+                 let of: BTreeSet<String> = needs.iter().map(|n| short(&n.what.of)).collect();
+                 format!("it is worked out up to step {} and waits for {} answers of {of:?}", self.at.0, needs.len())
+@@ -411,6 +412,8 @@ pub struct Returning {
+     real: Vec<(copies::Which, Frame)>,
+     /// Histories that others asked for and that are being gathered.
+     giving: giving::Giving,
++    /// What was never sent here of what a return needs.
++    acts: acts::Acts,
+ }
+ 
+ /// What a return goes by, beside the walk's ([`Step`]).
+@@ -773,6 +776,7 @@ impl Returning {
+                 r.together();
+             }
+             self.long = None;
++            self.acts = acts::Acts::default();
+             self.wrong.clear();
+             self.heard.clear();
+             // What reached a place here may still come to light, and others may still ask.
+@@ -968,7 +972,11 @@ impl Returning {
+     ) {
+         self.is_planned(&job, now.step.me, &replica.ends());
+         let present = replica.frame();
+-        if replica.returns().is_some_and(|r| !self.has_history(r, &job, present)) {
++        self.acts.are_for(&job, agree.holds_back().map(|h| &*h));
++        if let Some(line) = self.acts.are_lacking() {
++            self.said.push(line);
++        }
++        if !self.acts.are_here() || replica.returns().is_some_and(|r| !self.has_history(r, &job, present)) {
+             let since = now.step.now;
+             let stage = Stage::Waits;
+             self.doing = Some(Doing { job, since, told: 0, at: Frame(0), ahead: None, waits: None, stage });
+@@ -994,7 +1002,7 @@ impl Returning {
+             let (r, until) = (self.has_history(r, &job, present).then_some(r)?, job.as_of?);
+             let apart = r.apart().map_or(job.apart, |f| f.min(job.apart));
+             let from = r.kept_before(apart)?;
+-            let entries = agree.holds_back()?.both_sides(from, until, &job.take.runs)?;
++            let entries = agree.holds_back()?.both_sides(from, until, &job.take.runs, &self.acts.of(&job))?;
+             let what = ToWorkOut {
+                 me: s.me,
+                 apart,
+@@ -1140,6 +1148,16 @@ impl Returning {
+             self.leave_out_those_who_leave(&mut d.stage, &ends, s.now);
+         }
+         if matches!(d.stage, Stage::Waits) {
++            self.acts.ask(s, apart);
++            if !self.acts.are_here() {
++                self.doing = Some(d);
++                return;
++            }
++            // Only from here on it waits for this machine's own history.
++            if self.acts.have_come() {
++                d.since = s.now;
++                self.said.extend(self.acts.are_missing());
++            }
+             let present = replica.frame();
+             let has = replica.returns().is_none_or(|r| self.has_history(r, &d.job, present));
+             // Whoever is so far behind that it never can be had is told that it came to nothing.
+@@ -1262,7 +1280,7 @@ impl Returning {
+                         let kept = agree.kept_from();
+                         let mut entries = agree
+                             .holds_back()
+-                            .and_then(|log| log.both_sides(d.job.apart, to.min(kept), &[]))
++                            .and_then(|log| log.both_sides(d.job.apart, to.min(kept), &[], &[]))
+                             .unwrap_or_default();
+                         entries.retain(|_, all| !all.is_empty());
+                         let j = Join { theirs: &theirs, from: d.job.apart, to, entries: &entries };
+@@ -1441,6 +1459,17 @@ impl Returning {
+                     ApartAsk::Past { .. } => newest(s.me, trail, gone(now.members, replica.ends())),
+                     _ => Newest::default(),
+                 };
++                if let ApartAsk::Acts { acts } = &what.ask {
++                    // The log says it, whatever this world holds or is about to take in.
++                    let bytes = match agree.holds_back() {
++                        Some(log) if what.of == s.me && what.old.is_none() => Some(acts_to_bytes(&log.acts(acts))),
++                        _ => None,
++                    };
++                    let mut sign = |words: &[u8]| agree.carries()?.sign_given(words);
++                    let (word, bytes) = said(s.line, &what, Holds::default(), bytes, &mut sign);
++                    apart.give(s.line, (asker, re), word, bytes);
++                    return;
++                }
+                 let r = replica.returns().map(|r| &*r);
+                 // Not in the tick, or everything stands still here for as long as it takes.
+                 if matches!(what.ask, ApartAsk::Past { .. })
+@@ -1485,6 +1514,15 @@ impl Returning {
+                         }
+                         None => self.counts.wrong += u64::from(signed),
+                     },
++                    // Each is signed by its author.
++                    ApartAsk::Acts { .. } => {
++                        self.counts.bytes += bytes.len() as u64;
++                        let mut is_signed = |e: &SignedEntry| {
++                            agree.carries().is_some_and(|c| c.is_signed(&e.entry.author, &e.signed_words(), &e.sig))
++                        };
++                        self.counts.wrong += self.acts.came(by, &what, (s.line, &bytes), &mut is_signed);
++                        self.moved = Some(s.now);
++                    }
+                     // Its hash says whether it is the right one, whoever signed it.
+                     ApartAsk::Copy { cell, hash } => {
+                         self.counts.bytes += bytes.len() as u64;
+@@ -1521,6 +1559,7 @@ impl Returning {
+                     }
+                 }
+                 ApartAsk::Past { .. } => self.past(&what, None, later, s.now),
++                ApartAsk::Acts { .. } => self.acts.didnt_come(by, &what),
+                 ApartAsk::Copy { cell, hash } => {
+                     if let Some(which) = self.copies.named(&cell, what.from.0, &hash) {
+                         self.copies.didnt_come(by, &which, later, s.now);
+@@ -1610,7 +1649,7 @@ impl Returning {
+                 None if self.doing.is_some() || self.course.is_some() => return not(Word::NotYet),
+                 all => all,
+             },
+-            ApartAsk::Copy { .. } => None,
++            ApartAsk::Copy { .. } | ApartAsk::Acts { .. } => None,
+         };
+         said(s.line, what, holds, bytes, sign)
+     }
+@@ -1670,7 +1709,7 @@ impl Returning {
+         let up_to = match &what.ask {
+             ApartAsk::Noted => what.from,
+             ApartAsk::Past { to, .. } => what.from.max(*to),
+-            ApartAsk::Worked | ApartAsk::Copy { .. } => Frame(0),
++            ApartAsk::Worked | ApartAsk::Copy { .. } | ApartAsk::Acts { .. } => Frame(0),
+         };
+         if up_to > reaches { Err(Word::NotYet) } else { Ok((r, holds, reaches)) }
+     }
+@@ -1790,7 +1829,7 @@ mod tests {
+         Whose { old: None, who }
+     }
+ 
+-    fn step<'a>(now: HostTime, linked: &'a [MemberKey], all: &'a Presences) -> Step<'a> {
++    pub(super) fn step<'a>(now: HostTime, linked: &'a [MemberKey], all: &'a Presences) -> Step<'a> {
+         let line = LineId(Hash([7; 32]));
+         Step {
+             me: A,
+@@ -2007,6 +2046,7 @@ mod tests {
+             _: Frame,
+             _: Frame,
+             _: &[(ChainId, u64, u64)],
++            _: &[SignedEntry],
+         ) -> Option<BTreeMap<Frame, Vec<SignedEntry>>> {
+             unreachable!()
+         }
+diff --git a/crates/pe-app/src/returning/acts.rs b/crates/pe-app/src/returning/acts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6fa5ed5f495fd368f9e4407981edf8b0601dbce8
+--- /dev/null
++++ b/crates/pe-app/src/returning/acts.rs
+@@ -0,0 +1,345 @@
++//! (Regions, step 4; divergence.md 4.5k) What a return needs of what others did and was never sent here ([`pe_diverge::course::Named`]).
++//!
++//! Two who don't hear each other don't know where the other one went, so what one did somewhere was for nobody else as far as they knew. If the other one came there too, both work that place out, and each needs
++//! what the other one did there. The notes name it. Whatever of it isn't in what the small world would step is asked for first, of whoever's notes name it.
++//!
++//! - **Nobody is waited for for good:** each is asked once for each action. What nobody gives is left out, as it was before, but not without a word.
++//! - **It doesn't go into the log.** There it stays what was for others only: this world has it as of the frame at which the return goes in, like everybody's.
++
++use std::collections::{BTreeMap, BTreeSet};
++
++use pe_diverge::MAX_NAMED_ACTS;
++use pe_diverge::apart::acts_from_bytes;
++use pe_seams::noted::names_act;
++use pe_seams::{Class, EntryRef, LineId};
++
++use super::*;
++
++/// An action as somebody's notes name it.
++type Name = (Frame, Hash);
++
++#[derive(Default)]
++pub(super) struct Acts {
++    got: BTreeMap<EntryRef, SignedEntry>,
++    /// What is still lacking, each with who may be asked for it.
++    lacks: BTreeMap<Name, BTreeSet<MemberKey>>,
++    under_way: BTreeMap<MemberKey, ApartOf>,
++    /// How many nobody gave, and the first and the last frame of them.
++    missing: Option<(usize, Frame, Frame)>,
++    waited: bool,
++}
++
++impl Acts {
++    /// What `job` needs beside what the log has for it.
++    pub(super) fn are_for(&mut self, job: &Job, log: Option<&dyn HoldsBack>) {
++        (self.lacks, self.missing) = (BTreeMap::new(), None);
++        self.under_way.clear();
++        let named: Vec<_> = job.named.iter().filter(|n| n.cells.iter().any(|c| job.work.contains_key(c))).collect();
++        // By frame. No further than that: the log is gone through for it in one tick.
++        let (Some(first), Some(last)) = (named.first(), named.last()) else { return };
++        let (from, until) = (first.at, last.at.next());
++        let Some(here) = log.and_then(|l| l.both_sides(from, until, &job.take.runs, &self.of(job))) else {
++            return;
++        };
++        for n in named {
++            let there = here.get(&n.at).is_some_and(|all| all.iter().any(|e| names_act(&n.act, &e.id())));
++            if !there {
++                self.lacks.insert((n.at, n.act), n.by.iter().copied().collect());
++            }
++        }
++        self.waited = !self.lacks.is_empty();
++    }
++
++    pub(super) fn are_here(&self) -> bool {
++        self.lacks.is_empty()
++    }
++
++    /// Whether they were waited for since this was last asked.
++    pub(super) fn have_come(&mut self) -> bool {
++        std::mem::take(&mut self.waited)
++    }
++
++    /// For the console, as they begin to be asked for.
++    pub(super) fn are_lacking(&self) -> Option<String> {
++        let ((first, _), (last, _)) = (self.lacks.first_key_value()?.0, self.lacks.last_key_value()?.0);
++        Some(format!(
++            "regions: a return: {} actions of steps {} to {} were never sent here, in places that are worked out here: they are asked for",
++            self.lacks.len(),
++            first.0,
++            last.0
++        ))
++    }
++
++    /// For the console, once nothing more comes.
++    pub(super) fn are_missing(&mut self) -> Option<String> {
++        let (many, first, last) = self.missing.take()?;
++        Some(format!(
++            "regions: a return goes on without {many} actions of steps {} to {} that somebody's notes name and nobody gave: what they did in places that are worked out here is missing",
++            first.0, last.0
++        ))
++    }
++
++    /// Those that came, for `job`.
++    pub(super) fn of(&self, job: &Job) -> Vec<SignedEntry> {
++        let mut named: BTreeMap<Frame, Vec<&Hash>> = BTreeMap::new();
++        job.named.iter().for_each(|n| named.entry(n.at).or_default().push(&n.act));
++        let is = |(id, e): &(&EntryRef, &SignedEntry)| {
++            named.get(&e.entry.stamp).is_some_and(|all| all.iter().any(|n| names_act(n, id)))
++        };
++        self.got.iter().filter(is).map(|(_, e)| e.clone()).collect()
++    }
++
++    /// Asks for what isn't under way yet: of one after the other, one lot at a time of each.
++    pub(super) fn ask(&mut self, s: &Step<'_>, apart: &mut ApartPlayers) {
++        let gone: BTreeSet<MemberKey> =
++            self.lacks.values().flatten().filter(|m| !s.linked.contains(m)).copied().collect();
++        for who in gone {
++            let all: Vec<Name> = self.lacks.keys().copied().collect();
++            self.under_way.remove(&who);
++            self.gives_none(&who, &all);
++        }
++        for who in s.linked.iter().filter(|m| !self.under_way.contains_key(*m)).copied().collect::<Vec<_>>() {
++            let first = |by: &BTreeSet<MemberKey>| by.first() == Some(&who);
++            let acts: Vec<Name> =
++                self.lacks.iter().filter(|(_, by)| first(by)).map(|(n, _)| *n).take(MAX_NAMED_ACTS).collect();
++            let Some((from, _)) = acts.first().copied() else { continue };
++            let what = ApartOf { of: who, old: None, from, ask: ApartAsk::Acts { acts } };
++            if apart.ask(s.line, who, what.clone(), s.now) {
++                self.under_way.insert(who, what);
++            }
++        }
++    }
++
++    /// `by` hasn't got these: the next one is asked, if there is one.
++    fn gives_none(&mut self, by: &MemberKey, which: &[Name]) {
++        for n in which {
++            let Some(others) = self.lacks.get_mut(n) else { continue };
++            others.remove(by);
++            if others.is_empty() {
++                self.lacks.remove(n);
++                let (many, first, last) = self.missing.unwrap_or((0, n.0, n.0));
++                self.missing = Some((many + 1, first.min(n.0), last.max(n.0)));
++            }
++        }
++    }
++
++    pub(super) fn didnt_come(&mut self, by: MemberKey, what: &ApartOf) {
++        if self.under_way.get(&by) == Some(what)
++            && let ApartAsk::Acts { acts } = &what.ask
++        {
++            self.under_way.remove(&by);
++            self.gives_none(&by, acts);
++        }
++    }
++
++    /// An answer. How much of it was wrong.
++    pub(super) fn came(
++        &mut self,
++        by: MemberKey,
++        what: &ApartOf,
++        (line, bytes): (LineId, &[u8]),
++        is_signed: &mut dyn FnMut(&SignedEntry) -> bool,
++    ) -> u64 {
++        let ApartAsk::Acts { acts } = &what.ask else { return 0 };
++        if self.under_way.get(&by) != Some(what) {
++            return 0;
++        }
++        self.under_way.remove(&by);
++        let all = acts_from_bytes(bytes);
++        let mut wrong = u64::from(all.is_none());
++        for e in all.unwrap_or_default() {
++            let id = e.id();
++            let asked = acts.iter().find(|(at, act)| *at == e.entry.stamp && names_act(act, &id));
++            // Nothing that says who is a member comes this way.
++            let fits = e.entry.line == line && matches!(e.entry.class, Class::Input | Class::Edit);
++            match asked.filter(|_| fits && is_signed(&e)) {
++                Some(n) => {
++                    self.lacks.remove(n);
++                    self.got.insert(id, e);
++                }
++                None => wrong += 1,
++            }
++        }
++        self.gives_none(&by, acts);
++        wrong
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use pe_diverge::apart::acts_to_bytes;
++    use pe_diverge::course::Named;
++    use pe_seams::ChainId;
++    use pe_seams::test_util::TestKeys;
++
++    use super::*;
++
++    const A: MemberKey = MemberKey([1; 32]);
++    const B: MemberKey = MemberKey([2; 32]);
++    const C: MemberKey = MemberKey([3; 32]);
++
++    /// What a log has: these.
++    struct Log(Vec<SignedEntry>);
++
++    impl HoldsBack for Log {
++        fn held_back(&self) -> Vec<pe_seams::holding::HeldBack> {
++            Vec::new()
++        }
++
++        fn is_held_back(&self, _: &pe_seams::acting::ActAt) -> bool {
++            false
++        }
++
++        fn holds(&self) -> Option<Holds> {
++            None
++        }
++
++        fn holds_below(&self, _: Frame) -> Holds {
++            Holds::default()
++        }
++
++        fn take_over(&mut self, _: &MemberKey, _: &[pe_seams::acting::ActAt]) -> bool {
++            false
++        }
++
++        fn take_in(&mut self, _: &[MemberKey], _: &[(ChainId, u64, u64)], _: Option<Frame>) {}
++
++        fn members_with_all(&self) -> Vec<MemberKey> {
++            Vec::new()
++        }
++
++        fn held_of(&self, _: &MemberKey, _: Option<Frame>) -> Vec<SignedEntry> {
++            Vec::new()
++        }
++
++        fn both_sides(
++            &self,
++            from: Frame,
++            to: Frame,
++            _: &[(ChainId, u64, u64)],
++            more: &[SignedEntry],
++        ) -> Option<BTreeMap<Frame, Vec<SignedEntry>>> {
++            let mut out: BTreeMap<Frame, Vec<SignedEntry>> = BTreeMap::new();
++            for e in self.0.iter().chain(more).filter(|e| (from..to).contains(&e.entry.stamp)) {
++                out.entry(e.entry.stamp).or_default().push(e.clone());
++            }
++            Some(out)
++        }
++
++        fn all_here(&self, _: Frame) -> bool {
++            true
++        }
++
++        fn chains_of(&self, _: &MemberKey) -> Vec<(ChainId, u64)> {
++            Vec::new()
++        }
++
++        fn last_place(&self, _: &ChainId, _: u64, _: Frame) -> Option<u64> {
++            None
++        }
++
++        fn stamp_from(&self, _: &ChainId, _: u64) -> Option<Frame> {
++            None
++        }
++    }
++
++    fn cell(x: i128) -> CellKey {
++        CellKey { level: 0, c: [x, 0, 0] }
++    }
++
++    /// Six actions, one every ten frames from 100 on.
++    fn six() -> Vec<SignedEntry> {
++        let keys = TestKeys::new(9, 1);
++        let mut b = pe_seams::test_util::EntryBuilder::new(&keys, 0);
++        (0..6).map(|n| b.next(Class::Input, Frame(100 + 10 * n), Bytes::from_static(b"go"))).collect()
++    }
++
++    /// A job that works out cell 1, in which B and C name all but the last of `all`; that one lies in cell 2.
++    fn job(all: &[SignedEntry]) -> Job {
++        let mut job = Job::of(Frame(100), Some(Frame(200)));
++        job.work.insert(cell(1), (Frame(100), Base::Common));
++        let name = |(i, e): (usize, &SignedEntry)| Named {
++            at: e.entry.stamp,
++            act: pe_seams::noted::named_short(&e.id().0),
++            cells: [cell(if i == 5 { 2 } else { 1 })].into(),
++            by: [B, C].into(),
++        };
++        job.named = std::sync::Arc::new(all.iter().enumerate().map(name).collect());
++        job
++    }
++
++    fn step<'a>(linked: &'a [MemberKey], all: &'a Presences) -> Step<'a> {
++        super::super::tests::step(HostTime(1), linked, all)
++    }
++
++    /// Hands what was asked for to `answer`, which says what comes of it. How often each was asked.
++    fn answers(
++        a: &mut Acts,
++        linked: &[MemberKey],
++        answer: &dyn Fn(MemberKey, &[Name]) -> Option<Vec<SignedEntry>>,
++    ) -> Vec<MemberKey> {
++        let (all, mut apart, mut asked) = (Presences::default(), ApartPlayers::default(), Vec::new());
++        while !a.are_here() {
++            a.ask(&step(linked, &all), &mut apart);
++            let under: Vec<_> = a.under_way.iter().map(|(m, w)| (*m, w.clone())).collect();
++            assert!(!under.is_empty() || a.are_here(), "nobody is asked, and it still waits");
++            for (who, what) in under {
++                asked.push(who);
++                let ApartAsk::Acts { acts } = &what.ask else { panic!("{what:?}") };
++                match answer(who, acts) {
++                    Some(e) => _ = a.came(who, &what, (LineId::origin(), &acts_to_bytes(&e)), &mut |_| true),
++                    None => a.didnt_come(who, &what),
++                }
++                apart = ApartPlayers::default();
++            }
++        }
++        asked
++    }
++
++    /// (@domain-eng, case 4 in 721) Only what is lacking in a place that is worked out here is asked for: not what the log has, nor what was done elsewhere. What one hasn't got the next one is asked for, and
++    /// all that came goes along with the job. Red with nothing asked for, as it was.
++    #[test]
++    fn what_was_never_sent_here_is_asked_for_of_whoever_names_it() {
++        let all = six();
++        let (job, log) = (job(&all), Log(all[..2].to_vec()));
++        let mut a = Acts::default();
++        a.are_for(&job, Some(&log));
++        assert_eq!(a.lacks.keys().map(|(f, _)| f.0).collect::<Vec<_>>(), [120, 130, 140]);
++        assert!(a.are_lacking().is_some_and(|l| l.contains("3 actions of steps 120 to 140")), "{:?}", a.are_lacking());
++        let asked = answers(&mut a, &[B, C], &|who, acts| {
++            let has = |e: &&SignedEntry| acts.iter().any(|(f, _)| *f == e.entry.stamp);
++            // B has the first of them only.
++            Some(all.iter().filter(has).filter(|e| who == C || e.entry.stamp == Frame(120)).cloned().collect())
++        });
++        assert_eq!(asked, [B, C]);
++        assert_eq!(a.are_missing(), None);
++        let of: Vec<u64> = a.of(&job).iter().map(|e| e.entry.stamp.0).collect();
++        assert_eq!((of.len(), of.iter().min(), of.iter().max()), (3, Some(&120), Some(&140)));
++        // Once more nothing is asked for: all of it is here.
++        a.are_for(&job, Some(&log));
++        assert!(a.are_here());
++    }
++
++    /// Whoever doesn't answer is asked once, and whoever has gone isn't waited for. Then it goes on, and says how many are missing. What nobody signed counts as missing, and as wrong. Red if it goes on without a word.
++    #[test]
++    fn what_nobody_gives_is_missing_and_said_to_be() {
++        let all = six();
++        let (job, log) = (job(&all), Log(Vec::new()));
++        for linked in [&[B, C][..], &[C], &[A], &[]] {
++            let mut a = Acts::default();
++            a.are_for(&job, Some(&log));
++            let there: Vec<MemberKey> = [B, C].into_iter().filter(|m| linked.contains(m)).collect();
++            assert_eq!(answers(&mut a, linked, &|_, _| None), there);
++            assert!(a.are_missing().is_some_and(|l| l.contains("without 5 actions of steps 100 to 140")), "{linked:?}");
++            assert_eq!((a.are_missing(), a.of(&job).len()), (None, 0));
++        }
++        let mut a = Acts::default();
++        a.are_for(&job, Some(&log));
++        let (none, mut apart) = (Presences::default(), ApartPlayers::default());
++        a.ask(&step(&[B], &none), &mut apart);
++        let what = a.under_way[&B].clone();
++        assert_eq!(a.came(B, &what, (LineId::origin(), &acts_to_bytes(&all[..5])), &mut |_| false), 5);
++        assert_eq!((a.are_here(), a.of(&job).len()), (true, 0));
++        assert!(a.are_missing().is_some());
++    }
++}
+diff --git a/crates/pe-app/src/returning/card.rs b/crates/pe-app/src/returning/card.rs
+index df6649345fee897d34d4645ac3f2af05ac44ec00..46ccd2024bc4366eaea0902af7c8a54693022277 100644
+--- a/crates/pe-app/src/returning/card.rs
++++ b/crates/pe-app/src/returning/card.rs
+@@ -369,7 +369,7 @@ fn alone(
+         let turn = (pe_seams::tie_rank(line, e.stamp, &e.author), e.author);
+         (e.stamp, turn, e.chain, e.seq) as (Frame, (u64, MemberKey), ChainId, u64)
+     });
+-    let mut entries = log.both_sides(from, a.apart, &[])?;
++    let mut entries = log.both_sides(from, a.apart, &[], &[])?;
+     acts.iter().for_each(|e| entries.entry(e.entry.stamp).or_default().push(e.clone()));
+     let mut cells: BTreeMap<CellKey, Frame> = a.cells.iter().map(|c| (*c, a.apart)).collect();
+     for who in a.theirs.iter().map(|w| w.who).collect::<BTreeSet<_>>() {
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 792ed1f0f31729d289c9fba5ee3984ef69d4f65a..231bcedb2b16136f9e05ddb846dfd2637ac38e70 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -23780,7 +23780,7 @@ pub(crate) mod tests {
+                 (0, GoesAndComes { out: 15.0 + 12.0, back: 1_000.0, secs: 24.0, again: None, turned: false }),
+                 (2, GoesAndComes { out: 1.0, back: 15.0 + 48.0, secs: 20.0, again, turned: true }),
+             ],
+-            (130, None),
++            (600, None),
+             &mut |f, sims| {
+                 if f == 22 * hz {
+                     let body = RigidBody {
+@@ -23805,6 +23805,40 @@ pub(crate) mod tests {
+                     let has = made.is_some_and(|x| w.store().exists(x));
+                     while_apart.push((f / hz, there, w.open().cells.contains_key(&cell), has));
+                 }
++                if f > back && f.is_multiple_of(10 * hz) {
++                    let who: Vec<_> = sims.iter().map(|s| s.local_member().map_or(0, |m| m.0[0])).collect();
++                    for (i, s) in sims.iter_mut().enumerate() {
++                        let settled = s.agree.stating().and_then(|t| t.settled()).map_or(0, |f| f.0);
++                        let held: Vec<_> = (s.agree.holds_back().map(|h| h.held_back()).unwrap_or_default().iter())
++                            .map(|h| (h.who.0[0], h.again, h.anew, h.count, h.first))
++                            .collect();
++                        let there = snap(s)
++                            .ranges()
++                            .and_then(|all| all.range(&s.local_member()?)?.centres().and_then(|c| c.at(-5)));
++                        println!(
++                            "STATE {} s, player {i} ({:02x}): settled {settled} of {f}, holds back {held:?}, joined {}, in {there:?}",
++                            f / hz,
++                            who[i],
++                            s.returned().joined
++                        );
++                        // The two places that came out otherwise in the logs of batches 750 and 754, as each has them now.
++                        let (w, v) = (snap(s), s.replica.view());
++                        for z in [-4, 0] {
++                            let c = pe_seams::CellKey { level: -5, c: [0, 0, z] };
++                            let things: Vec<_> = (w.things_in(&[(c, false)]).into_iter())
++                                .map(|x| (x, v.objects.get(x).map(|o| (o.pos - Pos::ORIGIN).0)))
++                                .collect();
++                            println!(
++                                "PLACE {} s, player {i}, 0,0,{z}: here {}, guess {}, right as of {:?}, hash {:?}, {things:?}",
++                                f / hz,
++                                w.has_cell(&c),
++                                w.open().cells.contains_key(&c),
++                                w.cell_since(&c),
++                                &w.hash_alone(&c).0[..6]
++                            );
++                        }
++                    }
++                }
+                 if f > back + 10 * hz {
+                     let v = sims[2].replica.view();
+                     heads.extend(v.heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[1]));
+diff --git a/crates/pe-diverge/src/apart.rs b/crates/pe-diverge/src/apart.rs
+index 7fdfc8e68283c49d431936aaa49a87f50d265ae0..f828d1e90f25aef34494ddd345e9e984dd395dad 100644
+--- a/crates/pe-diverge/src/apart.rs
++++ b/crates/pe-diverge/src/apart.rs
+@@ -16,7 +16,7 @@ use std::time::Duration;
+ use bytes::{Bytes, BytesMut};
+ use pe_seams::holding::Holds;
+ use pe_seams::returning::{Kept, Reached};
+-use pe_seams::{CellKey, Frame, Hash, Hasher, HostTime, LineId, MemberKey};
++use pe_seams::{CellKey, Frame, Hash, Hasher, HostTime, LineId, MemberKey, SignedEntry};
+ 
+ use crate::cells::{ANSWER_PIECE, FLIGHTS, MAX_ANSWER, SILENT, pieces};
+ use crate::ladder::Diverge;
+@@ -52,6 +52,39 @@ pub enum ApartAsk {
+     /// The state of a cell that somebody has after it was used without it, by the hash of its bytes; `from` is the step of the domain that it is of. `of` is whoever is
+     /// asked: anybody who has it gives it as their own.
+     Copy { cell: CellKey, hash: Hash },
++    /// These actions, each stamped at that frame, as somebody's notes name them ([`pe_seams::noted::names_act`]): they did something in a place that both have to work out, and were never sent to whoever asks,
++    /// since it was far away as far as their author knew. The answer is [`acts_to_bytes`].
++    Acts { acts: Vec<(Frame, Hash)> },
++}
++
++/// The most actions in one [`ApartAsk::Acts`]: what is older than a few seconds whoever answers reads from the disk, a frame each, in the tick.
++pub const MAX_NAMED_ACTS: usize = 128;
++
++/// The answer to [`ApartAsk::Acts`].
++pub fn acts_to_bytes(acts: &[SignedEntry]) -> Vec<u8> {
++    let mut out = Vec::new();
++    for e in acts {
++        let b = e.encode();
++        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
++        out.extend_from_slice(&b);
++    }
++    out
++}
++
++/// [`acts_to_bytes`] back, and no more than were asked for. Their signatures aren't checked. `None`: it isn't one.
++pub fn acts_from_bytes(mut bytes: &[u8]) -> Option<Vec<SignedEntry>> {
++    let mut out = Vec::new();
++    while !bytes.is_empty() {
++        let (len, rest) = bytes.split_first_chunk::<4>()?;
++        let len = u32::from_le_bytes(*len) as usize;
++        if len > rest.len() || out.len() == MAX_NAMED_ACTS {
++            return None;
++        }
++        let (one, rest) = rest.split_at(len);
++        out.push(SignedEntry::decode(one).ok()?);
++        bytes = rest;
++    }
++    Some(out)
+ }
+ 
+ /// Which: `ask`, of `of`'s game, from `from` on.
+@@ -101,6 +134,10 @@ pub fn signed_bytes(line: LineId, what: &ApartOf, holds: &Holds, bytes: &[u8]) -
+             });
+             h.write_hash(hash);
+         }
++        ApartAsk::Acts { acts } => {
++            h.write_u8(4).write_u64(acts.len() as u64);
++            acts.iter().for_each(|(f, named)| _ = h.write_u64(f.0).write_hash(named));
++        }
+         ApartAsk::Past { to, cubes } => {
+             h.write_u8(1).write_u64(to.0).write_u64(cubes.len() as u64);
+             for (cell, within) in cubes {
+@@ -211,7 +248,9 @@ impl ApartPlayers {
+     pub fn ask(&mut self, line: LineId, to: MemberKey, what: ApartOf, now: HostTime) -> bool {
+         let with_them = || self.flights.values().filter(|f| f.to == to);
+         let cubes = if let ApartAsk::Past { cubes, .. } = &what.ask { cubes.len() } else { 0 };
+-        if with_them().any(|f| f.what == what) || with_them().count() >= FLIGHTS || cubes > MAX_CUBES {
++        let acts = if let ApartAsk::Acts { acts } = &what.ask { acts.len() } else { 0 };
++        let many = cubes > MAX_CUBES || acts > MAX_NAMED_ACTS;
++        if with_them().any(|f| f.what == what) || with_them().count() >= FLIGHTS || many {
+             return false;
+         }
+         self.last_re = self.last_re.wrapping_add(1);
+@@ -342,7 +381,7 @@ impl ApartPlayers {
+         // What was asked of them before comes first on the line: as long as that comes, so may the rest.
+         let last = |f: &Flight| self.heard.get(&f.to).map_or(f.asked, |h| f.asked.max(*h));
+         let quiet = |f: &Flight| match f.what.ask {
+-            ApartAsk::Noted => NOTES,
++            ApartAsk::Noted | ApartAsk::Acts { .. } => NOTES,
+             ApartAsk::Past { .. } => HISTORY,
+             ApartAsk::Worked | ApartAsk::Copy { .. } => SILENT + A_PIECE,
+         };
+@@ -760,6 +799,21 @@ mod tests {
+             of(&ApartOf { ask: ApartAsk::Copy { cell: cubes[0].0, hash: Hash([1; 32]) }, ..noted(B) }, &holds, b"past"),
+             of(&ApartOf { ask: ApartAsk::Copy { cell: cubes[0].0, hash: Hash([2; 32]) }, ..noted(B) }, &holds, b"past"),
+             of(&ApartOf { ask: ApartAsk::Copy { cell: cubes[1].0, hash: Hash([1; 32]) }, ..noted(B) }, &holds, b"past"),
++            of(
++                &ApartOf { ask: ApartAsk::Acts { acts: vec![(Frame(481), Hash([1; 32]))] }, ..noted(B) },
++                &holds,
++                b"past",
++            ),
++            of(
++                &ApartOf { ask: ApartAsk::Acts { acts: vec![(Frame(482), Hash([1; 32]))] }, ..noted(B) },
++                &holds,
++                b"past",
++            ),
++            of(
++                &ApartOf { ask: ApartAsk::Acts { acts: vec![(Frame(481), Hash([2; 32]))] }, ..noted(B) },
++                &holds,
++                b"past",
++            ),
+             of(&ApartOf { of: C, ..what.clone() }, &holds, b"past"),
+             of(&ApartOf { from: Frame(481), ..what.clone() }, &holds, b"past"),
+             of(&ApartOf { old: Some(Frame(0)), ..what.clone() }, &holds, b"past"),
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index c2bb63f497bf48d6a2d3c6b06d57892475331654..308c3ed7bdc0e9514338f05a724b345bf4d3b355 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -36,7 +36,7 @@ use pe_seams::holding::{HeldBack, Holds, HoldsBack, UNASKED_S, UNHEARD_S};
+ use pe_seams::noted::{HowNew, Made, Noted, made_on_both};
+ use pe_seams::presence::KnownBefore;
+ use pe_seams::returning::{Copied, Kept, LATE_S, Reached};
+-use pe_seams::{CellKey, ChainId, EntryRef, Frame, HostTime, MemberKey, ObjectId};
++use pe_seams::{CellKey, ChainId, EntryRef, Frame, Hash, HostTime, MemberKey, ObjectId};
+ 
+ use crate::apart::{ApartAsk, ApartOf};
+ use crate::returned::{Base, Side, Verdict, not_idle, sort};
+@@ -244,6 +244,23 @@ pub struct Job {
+     /// The same by whoever had joined the two already, and gives what is fetched. That is what counts for the two then, and not what this machine finds in what little it works out itself: nobody would add that
+     /// to a joining that is in, and the two would count as unlike for two minutes.
+     pub given: Option<Vec<Reached>>,
++    /// What was done in its places, as everybody's notes name it. What of it this machine hasn't got it asks for before it begins ([`Named`]).
++    pub named: Arc<Vec<Named>>,
++}
++
++/// An action that somebody's notes name in a place that both sides did something in.
++///
++/// Its author sent it only to whoever it concerned, as far as they knew then. Of two who didn't hear each other neither knew where the other one went, so the one had to work out what the other one did in the
++/// same place without having it, and left it out without a word: a player's body stopped halfway, since 14 s of their walking were missing (@domain-eng), and what they pushed there wasn't pushed. Never an
++/// edit: those go to everybody.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Named {
++    pub at: Frame,
++    /// As the notes have it ([`pe_seams::noted::names_act`]).
++    pub act: Hash,
++    pub cells: Vec<CellKey>,
++    /// Whose notes name it, by key: they have it.
++    pub by: Vec<MemberKey>,
+ }
+ 
+ /// What goes along with a job for a place. Two are the same only if they are one.
+@@ -313,6 +330,7 @@ impl Job {
+             again_here: BTreeSet::new(),
+             reached: Vec::new(),
+             given: None,
++            named: Arc::default(),
+         }
+     }
+ 
+@@ -2013,6 +2031,7 @@ impl Course {
+         self.with_one_version(&mut job, both, answer);
+         self.follow(&mut job, here);
+         self.give_up(&mut job, done, here);
++        job.named = Arc::new(self.named_in(&job, [&ours, &theirs], r));
+         // Whoever only fetches it took no state to begin from.
+         if done.is_none() {
+             let starts = Starts::of([&ours, &theirs], r, here.steps_before());
+@@ -2023,6 +2042,32 @@ impl Course {
+         self.work_out(Box::new(job), answer);
+     }
+ 
++    /// [`Job::named`]: what is stamped from the parting on and below `r`, by frame.
++    fn named_in(&self, job: &Job, sides: [&Group; 2], r: Frame) -> Vec<Named> {
++        let mut out: BTreeMap<(Frame, Hash), Named> = BTreeMap::new();
++        for (w, s) in &self.sources {
++            let Got::Here(given) = &s.got else { continue };
++            if w.old.is_some() || w.who == self.cfg.me || !sides.iter().any(|g| g.who.contains(w)) {
++                continue;
++            }
++            // What a script did there has no author to be asked.
++            let acts: BTreeSet<Hash> = given.noted.aimed.iter().map(|(.., act)| *act).collect();
++            for (cell, at, act) in &given.noted.happened {
++                if *at >= job.apart && *at < r && job.disputed.contains_key(cell) && acts.contains(act) {
++                    let new = || Named { at: *at, act: *act, cells: Vec::new(), by: Vec::new() };
++                    let n = out.entry((*at, *act)).or_insert_with(new);
++                    if !n.cells.contains(cell) {
++                        n.cells.push(*cell);
++                    }
++                    if n.by.last() != Some(&w.who) {
++                        n.by.push(w.who);
++                    }
++                }
++            }
++        }
++        out.into_values().collect()
++    }
++
+     /// The places in which nothing lies on the side of `g`, and nothing happened since before `r`. Each of those whose world is no mixture says so only of the places in which they were as of that frame, by their
+     /// signed actions, and nobody who was there says otherwise: whoever wasn't may have an old copy without what somebody of their side has put there (@chunks-reviewer).
+     fn empty_there(&self, g: &Group, r: Frame, here: &dyn Here) -> BTreeSet<CellKey> {
+diff --git a/crates/pe-diverge/src/course/tests.rs b/crates/pe-diverge/src/course/tests.rs
+index 1e770009e8a329a98bb49dab5a8a536be5298403..e7ea6afca95090657c9128feb1ec8433d7ecd8c0 100644
+--- a/crates/pe-diverge/src/course/tests.rs
++++ b/crates/pe-diverge/src/course/tests.rs
+@@ -249,7 +249,13 @@ impl HoldsBack for Pc {
+         unreachable!()
+     }
+ 
+-    fn both_sides(&self, _: Frame, _: Frame, _: &[(ChainId, u64, u64)]) -> Option<BTreeMap<Frame, Vec<SignedEntry>>> {
++    fn both_sides(
++        &self,
++        _: Frame,
++        _: Frame,
++        _: &[(ChainId, u64, u64)],
++        _: &[SignedEntry],
++    ) -> Option<BTreeMap<Frame, Vec<SignedEntry>>> {
+         unreachable!()
+     }
+ 
+@@ -473,6 +479,24 @@ fn two_sides_become_one_up_to_the_first_end() {
+     }
+ }
+ 
++/// (@domain-eng, case 4 in 721) The job names what the other one did in the place that both have to work out, by their notes: whoever works it out may never have been sent it. Not what they did where only they
++/// were, nor before the two parted or once they were heard again, nor what a script did, which has no author to be asked. Red with none of it named: it was left out without a word.
++#[test]
++fn a_job_names_what_others_did_in_its_places() {
++    let (a, mut b) = a_minute_apart();
++    let (thing, act) = (ObjectId::from_u128(9), |n: u8| Hash([n; 32]));
++    for (n, x, f) in [(11, 5, 120.0), (12, 2, 121.0), (13, 5, 99.0), (14, 5, 159.0), (11, 6, 120.0)] {
++        b.noted.happened.push((cell(x), s(f), act(n)));
++        b.noted.aimed.push((thing, s(f), act(n)));
++    }
++    b.noted.happened.push((cell(5), s(122.0), act(17)));
++    let j = job(&go(&mut course(A), &a, &[A, B], (0.0, 2.0), &|_| b.gives()));
++    assert!(j.work.contains_key(&cell(5)) && !j.disputed.contains_key(&cell(2)), "it tests nothing: {j:?}");
++    let named: Vec<_> = j.named.iter().map(|n| (n.at, n.act, n.by.clone())).collect();
++    assert_eq!(named, [(s(120.0), act(11), vec![B])]);
++    assert!(j.named[0].cells.contains(&cell(5)));
++}
++
+ /// (@chunks-reviewer) Each of the two threw something into cell 7, where nobody was. It's worked out from the first frame on at which
+ /// something came in, by whoever it is up to, and whoever only has it fetches it; and everybody counts it among the disputed ones. Red
+ /// with it left as it is on each side.
+diff --git a/crates/pe-diverge/src/lib.rs b/crates/pe-diverge/src/lib.rs
+index 26cc549346476b731b9ac050b8c66f7d42e2cd52..dfbd886b4739d14ead84ad030430fb1dc91a9a0f 100644
+--- a/crates/pe-diverge/src/lib.rs
++++ b/crates/pe-diverge/src/lib.rs
+@@ -30,7 +30,7 @@ pub mod msg;
+ pub mod returned;
+ pub mod storing;
+ 
+-pub use apart::{ApartAsk, ApartEvent, ApartOf, ApartPlayers, MAX_COPIES, Offered, Said, Word};
++pub use apart::{ApartAsk, ApartEvent, ApartOf, ApartPlayers, MAX_COPIES, MAX_NAMED_ACTS, Offered, Said, Word};
+ pub use bundle::{DiffKind, FaultBundle};
+ pub use cells::{CellAsk, CellEvent, Cells, CellsProof, Says, Want};
+ pub use counters::Counters;
+diff --git a/crates/pe-diverge/src/msg.rs b/crates/pe-diverge/src/msg.rs
+index b712ff23c12538d8ff46ecd64d1b8ed60d3238f2..62befc34e362ca46b22bd8453b6d98083f23c065 100644
+--- a/crates/pe-diverge/src/msg.rs
++++ b/crates/pe-diverge/src/msg.rs
+@@ -19,7 +19,7 @@ use pe_seams::{
+     Nibbles, Node, ObjectId, PhysicsImage, Placed, Pos, Record, SignedEntry, TreePath,
+ };
+ 
+-use crate::apart::{ApartAsk, MAX_CUBES, Offered, Said, Word};
++use crate::apart::{ApartAsk, MAX_CUBES, MAX_NAMED_ACTS, Offered, Said, Word};
+ use crate::cells::{ANSWER_PIECE, CellAsk, CellsProof, MAX_ACTS, MAX_CELLS, Says};
+ use crate::ended::{End, MOST};
+ use crate::image::{ImageRefusal, MAX_SIG, Nonce};
+@@ -753,6 +753,17 @@ impl Msg {
+                         put_cube(&mut w, cell);
+                         w.extend_from_slice(&hash.0);
+                     }
++                    ApartAsk::Acts { acts } => {
++                        if acts.len() > MAX_NAMED_ACTS {
++                            return Err(EncodeError::TooMany);
++                        }
++                        w.push(4);
++                        put_count(&mut w, acts.len())?;
++                        for (f, named) in acts {
++                            w.extend_from_slice(&f.0.to_le_bytes());
++                            w.extend_from_slice(&named.0);
++                        }
++                    }
+                     ApartAsk::Past { to, cubes } => {
+                         if cubes.len() > MAX_CUBES {
+                             return Err(EncodeError::TooMany);
+@@ -1066,6 +1077,14 @@ impl Msg {
+                     0 => ApartAsk::Noted,
+                     2 => ApartAsk::Worked,
+                     3 => ApartAsk::Copy { cell: r.cube()?, hash: r.hash()? },
++                    4 => {
++                        let n = r.count(8 + 32)?;
++                        if n > MAX_NAMED_ACTS {
++                            return Err(DecodeError::TooMany);
++                        }
++                        let all = (0..n).map(|_| Ok((Frame(r.u64()?), r.hash()?)));
++                        ApartAsk::Acts { acts: all.collect::<Result<_, _>>()? }
++                    }
+                     1 => {
+                         let (to, n) = (Frame(r.u64()?), r.count(50)?); // a cell, and whether with all in it
+                         if to < at.frame {
+@@ -2410,6 +2429,14 @@ mod tests {
+                 old: None,
+                 ask: ApartAsk::Copy { cell: CellKey { level: -5, c: [7, -1, 0] }, hash: Hash([9; 32]) },
+             },
++            Msg::ApartRequest {
++                at: at(),
++                root: Hash::ZERO,
++                re: 6,
++                of: MemberKey([8; 32]),
++                old: None,
++                ask: ApartAsk::Acts { acts: vec![(Frame(7), Hash([9; 32])), (Frame(9), Hash([1; 32]))] },
++            },
+             Msg::ApartRequest {
+                 at: at(),
+                 root: Hash::ZERO,
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c3d8ee5e2edc92d6d51ba223bef3a4c20d3beb8..9ee06227025055b724a174d086eaea7f709a273d 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -1210,7 +1210,7 @@ enum Began {
+     Otherwise,
+     /// What every part has, and no place.
+     Empty,
+-    /// Everything, as one player had it ([`starting`]).
++    /// Everything, as one player had it ([`starting`]), or as a return put it together.
+     Whole,
+ }
+ 
+@@ -2262,6 +2262,8 @@ pub struct ReplicaImpl<W: WorldModel> {
+     /// ([`joined`]).
+     before: Option<joined::Before>,
+     joins_before: Option<(Hash, joined::Before)>,
++    /// Who is where at the base of the joined world with this root, until it is in ([`Self::began_with`]).
++    joins_with: Option<(Hash, pe_seams::presence::Presences)>,
+     /// This machine's own side as it was before the last joining went in as of that frame, and the same of one that is on its way in.
+     was_apart: Option<(Frame, joined::Was)>,
+     /// What this machine's own world had in places that are on their way since a joining ([`ReplicaImpl::keep_own`]), the last joining last.
+@@ -2489,6 +2491,10 @@ pub struct ReplicaImpl<W: WorldModel> {
+     lacked: BTreeSet<(ChainId, u64, Frame)>,
+     /// With what this world began ([`Replica::start_in_part`]).
+     began: Began,
++    /// Who was where in the state it began with, if that was the whole domain: what somebody did before that and comes only now goes by it ([`walking::acted_in`]).
++    began_with: pe_seams::presence::Presences,
++    /// This player, if that state is one that their return put together ([`Self::leave_out_places`]).
++    began_back: Option<MemberKey>,
+     /// Why frames were to be stepped again, and how things stood as one of them couldn't be ([`RerunStatus::lost_why`](pe_seams::RerunStatus)).
+     whys: BTreeMap<Frame, &'static str>,
+     lost_why: Option<pe_seams::WhyLost>,
+@@ -3107,6 +3113,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             may_leave: None,
+             before: None,
+             joins_before: None,
++            joins_with: None,
+             was_apart: None,
+             own_before: Vec::new(),
+             together_at: None,
+@@ -3197,6 +3204,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             sig_roots: sig_thread::SigRoots::new(),
+             lacked: BTreeSet::new(),
+             began: Began::Otherwise,
++            began_with: Default::default(),
++            began_back: None,
+             whys: BTreeMap::new(),
+             lost_why: None,
+             served: Vec::new(),
+@@ -4047,6 +4056,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                     // line it replaced had it (@neon-reviewer). It may bring in a branch the source has left since the
+                     // job was fed it: no report noted that, as the live line hadn't stepped it.
+                     self.full_hold |= self.followup_members || self.left_path(source);
++                    self.leave_out_places(source);
+                     self.read_lacked_members(source);
+                     self.start_followup();
+                 }
+@@ -4918,10 +4928,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.diff_pin = None;
+         if let Some(h) = &history {
+             self.part_swapped_in(h.root);
+-            self.joined_swapped_in(h.root);
++            let joined = self.joined_swapped_in(h.root);
+             self.imported = Some((h.at, h.root));
+             self.import_at = Some(h.base);
+-            self.began = Began::Otherwise;
++            // Of a return this machine knows what the others noted. What somebody did elsewhere before that nobody sent here, and it may come only now, as they get near each other. The world isn't wrong
++            // for that: the place it is about is old here from now on, and is asked for ([`Self::leave_out_places`]).
++            self.began = if joined.is_some() { Began::Whole } else { Began::Otherwise };
++            self.began_back = self.telling.me.filter(|_| joined.is_some());
++            self.began_with = joined.unwrap_or_default();
+             self.let_be.clear();
+             self.asked = Default::default();
+             self.import_heads = h.heads.iter().map(|x| (x.chain, x.seq)).collect();
+@@ -5533,21 +5547,28 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     ///
+     /// Nor is it missing from a world that began with the whole domain. But there its places are here already, without it: from now on they are old, and are asked for again.
+     ///
++    /// Which place that is goes by where its author was in the state this world began with, not by where they are now: by the time it comes they may have gone far. If that can't be told, it is missing
++    /// all the same: a place taken for right without it would be wrong for good, and nobody would know (@engine-architect).
++    ///
+     /// Its place in its chain is no gap from then on ([`let_be`]).
+     fn leave_out_places(&mut self, source: &dyn EntrySource) {
+         if self.began == Began::Otherwise {
+             return;
+         }
+         let spilled = &self.spill_reads;
+-        let mut named: Vec<(MemberKey, Frame, u32)> = Vec::new();
++        let mut named: BTreeSet<pe_seams::CellKey> = BTreeSet::new();
++        let stood = (self.began == Began::Whole).then_some((&self.began_with, self.began_back.as_ref()));
+         let let_be = &mut self.let_be;
+         self.lacked.retain(|(chain, seq, at)| {
+             let mut names = |es: &[SignedEntry]| {
+                 let is =
+                     |e: &&SignedEntry| e.entry.chain == *chain && e.entry.seq == *seq && !e.entry.places.is_empty();
+                 let Some(e) = es.iter().find(is) else { return false };
+-                named.extend(e.entry.places.iter().map(|b| (e.entry.author, e.entry.stamp, b.place)));
+-                true
++                let Some(stood) = stood else { return true };
++                let cells = walking::acted_in(&e.entry, stood.0, stood.1);
++                let is_known = cells.is_some();
++                named.extend(cells.into_iter().flatten());
++                is_known
+             };
+             // From before the source's own start it has only what came after that.
+             let kept = entries_kept(source, *at, spilled);
+@@ -5561,7 +5582,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             !is_out
+         });
+         if let (Began::Whole, Some(at)) = (self.began, self.import_at) {
+-            self.are_old(&named, at);
++            self.are_old(named, at);
+         }
+     }
+ 
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index c21c1bc0e2640778a8c3a140aed46a503d255f01..314a0d984f74d6548ecb329051c91d904363f125 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -196,10 +196,12 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+         let Joined { base, at, acted, before, was, own, own_before } = j;
+         let folds = self.telling.me.map(|me| folds(&me, &base.world.presences(), reached)).unwrap_or_default();
+         self.keep_own(own_before, &base.world.here().coming());
++        let with = base.world.presences();
+         let cut = CutRef { line: LineId::origin(), height: u64::MAX, frame: at };
+         let root = self.run_history(at, base.root, (cut, heads), HistoryBase::Portion(base), source)?;
+         // What is stated of the actions goes by what the running world was stepped with, and that is still the old one.
+         self.telling.joins = Some((root, at, acted, folds));
++        self.joins_with = Some((root, with));
+         self.joins_was = was.map(|past| (root, at, Was { past, at: own }));
+         self.joins_before = before.map(|b| (root, b));
+         Ok(root)
+@@ -226,8 +228,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.own_before.iter().rev().find(has).filter(|_| cells.iter().all(waits))
+     }
+ 
+-    /// The world with this root at its base takes the running one's place.
+-    pub(super) fn joined_swapped_in(&mut self, root: Hash) {
++    /// The world with this root at its base takes the running one's place. If it is one of a return: who was where at its base.
++    pub(super) fn joined_swapped_in(&mut self, root: Hash) -> Option<Presences> {
++        let with = self.joins_with.take().filter(|(of, _)| *of == root).map(|(_, with)| with);
+         // Whatever comes from here on goes into the running world alone.
+         self.joins_out = None;
+         if let Some((_, at, acted, folds)) = self.telling.joins.take().filter(|(of, ..)| *of == root) {
+@@ -258,6 +261,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             self.own_before.clear();
+             self.forget_before();
+         }
++        with
+     }
+ 
+     /// [`pe_seams::returning::Returns::forget_before`].
+diff --git a/crates/pe-replica/src/replica/starting.rs b/crates/pe-replica/src/replica/starting.rs
+index b7b16b4b3ea4d89debefa966a51a304745308c1a..86a0b5fc566a9efa7610d744675252ad936c16fd 100644
+--- a/crates/pe-replica/src/replica/starting.rs
++++ b/crates/pe-replica/src/replica/starting.rs
+@@ -292,6 +292,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let base = r.world.save();
+         self.go_on_from(&cut, root, &base, handed, source).map_err(|_| physics())?;
+         self.began = if heard.is_some() { Began::Whole } else { Began::Empty };
++        self.began_back = None;
++        self.began_with = self.world.part_world().map(|w| w.presences()).unwrap_or_default();
+         self.leave_out_places(source);
+         self.read_lacked_members(source);
+         Ok(Started { at, heads: cut.heads, apart, heard })
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 4dc14872956ca4a58c07391e601b72731425907a..27ab56c3434f2af41561e2f8659560815982ccb1 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -545,12 +545,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.world.part_world_mut().into_iter().for_each(&mut write);
+     }
+ 
+-    /// Actions from before `at`, with which this world began, aren't in it: by whom, when, and the places they name ([`pe_seams::Before::place`]). Whatever of those
+-    /// hasn't come anew since is old, in every state that is kept and in the present.
+-    /// Which places those are: [`acted_in`].
+-    pub(super) fn are_old(&mut self, named: &[(MemberKey, Frame, u32)], at: Frame) {
++    /// Actions from before `at`, with which this world began, aren't in it, and `cells` are where they acted ([`acted_in`]). Whatever of those hasn't come anew since is old, in every state that is
++    /// kept and in the present.
++    pub(super) fn are_old(&mut self, cells: BTreeSet<CellKey>, at: Frame) {
+         let Some(w) = self.world.part_world() else { return };
+-        let (here, cells) = (w.here(), acted_in(named, &w.presences()));
++        let here = w.here();
+         let before = Frame(at.0.saturating_sub(1));
+         let is =
+             |c: &CellKey| here.known(c).filter(|k| pe_world::walk::since(k).is_some_and(|s| s <= at && s > before));
+@@ -1027,23 +1026,20 @@ impl Going<'_> {
+     }
+ }
+ 
+-/// The places in which actions acted: of each its author, its stamp and the number of a place it names ([`pe_seams::Before::place`]).
++/// The cells in which `e` acts, which names some. `with`: who was where in the state this world began with, which doesn't have it. `None` if they can't be told.
+ ///
+-/// The numbers go by where the author was then. If they have signed another place since, that isn't known here any more, but it was near: then the cells beside count
+-/// too. Time may have ended because of them by now: where they were last is known all the same.
+-fn acted_in(named: &[(MemberKey, Frame, u32)], all: &Presences) -> BTreeSet<CellKey> {
+-    let mut cells: BTreeSet<CellKey> = BTreeSet::new();
+-    for (who, stamp, place) in named {
+-        let Some(range) = all.last_range(who) else { continue };
+-        let Some(c) = range.centres().and_then(|of| of.numbered(*place)) else { continue };
+-        let n = i128::from(range.signed_at() > *stamp);
+-        let one = move |a: usize| c.c[a] - n..=c.c[a] + n;
+-        cells.extend(
+-            one(0)
+-                .flat_map(|x| one(1).flat_map(move |y| one(2).map(move |z| CellKey { level: c.level, c: [x, y, z] }))),
+-        );
+-    }
+-    cells
++/// Its numbers go by its author's last place before it ([`pe_seams::Before::place`]). That is the one in `with`: whatever of the same chain comes after what that state has is missing like this one,
++/// and a place somebody signs goes to everybody and is waited for. Time may have ended because of them by then: where they were last is known all the same.
++///
++/// `back`: this player, if that state is one that their return put together. A start is old in all that was right only up to before it, whoever was there. After a return a place is asked for again only if
++/// somebody else had it since, while this player didn't ([`pe_seams::presence::Trail::is_old`]). So if its author's time had ended by then, or this player had it themselves, it would stay as it is without
++/// the action for good: then that one is missing all the same (@chunks-reviewer).
++pub(super) fn acted_in(e: &pe_seams::Entry, with: &Presences, back: Option<&MemberKey>) -> Option<BTreeSet<CellKey>> {
++    let range = if back.is_some() { with.range(&e.author) } else { with.last_range(&e.author) };
++    let centres = range?.centres()?;
++    let cells: BTreeSet<CellKey> = e.places.iter().map(|b| centres.numbered(b.place)).collect::<Option<_>>()?;
++    let is_asked_for = |me: &MemberKey| !cells.iter().any(|c| with.has(me, c));
++    back.is_none_or(is_asked_for).then_some(cells)
+ }
+ 
+ #[cfg(test)]
+@@ -1111,27 +1107,42 @@ mod tests {
+         }
+     }
+ 
+-    /// Somebody has joined, and an old action of a player comes whose time has ended by now. Its place is old here all the same, or the newcomer would take for right what it was like
+-    /// before. With another place signed since, the cells beside are too. Red with only those asked because of whom time runs.
++    /// Somebody has joined, and an old action of a player comes whose time had ended by then. Its place is known all the same, or the newcomer would take for right what it was like before. If one
++    /// can't be told, none of them is. Red with only those asked because of whom time runs, and with a place that isn't there passed over.
++    ///
++    /// (@chunks-reviewer) After a return it is left out only if the place is asked for again. Red with its author's end, or this player's being there, not looked at.
+     #[test]
+-    fn what_somebody_did_before_their_end_makes_its_places_old() {
+-        let who = TestKeys::new(5, 1).key(0);
++    fn where_somebody_acted_is_known_after_their_end() {
++        let keys = TestKeys::new(5, 1);
++        let who = keys.key(0);
+         let stand = |x: f64| {
+             let at = Pos::ORIGIN.checked_add(Offset([x, 1.0, 1.0])).expect("in range");
+             Centres::of(at, ORDINARY).expect("a place")
+         };
+         let mut all = Presences::default();
+         all.set_reach(Reach::Cells(2), [], Frame(0));
+-        all.sign(who, stand(0.0), false, Frame(10), 60).expect("the first");
+         let cell = stand(40.0).at(ORDINARY).expect("a level there is");
+         let place = stand(0.0).number(&cell).expect("near");
++        let mut b = pe_seams::test_util::EntryBuilder::new(&keys, 0);
++        let mut acts = |places: &[u32]| {
++            let mut e = b.next_unsigned(pe_seams::Class::Edit, Frame(11), bytes::Bytes::new());
++            e.places = places.iter().map(|p| pe_seams::Before { place: *p, last: 0 }).collect();
++            e
++        };
++        assert_eq!(acted_in(&acts(&[place]), &all, None), None, "nobody knows where they were");
++        all.sign(who, stand(0.0), false, Frame(10), 60).expect("the first");
++        all.sign(keys.key(1), stand(4_000.0), false, Frame(10), 60).expect("far away");
++        all.sign(keys.key(2), stand(40.0), false, Frame(10), 60).expect("right there");
+         for ended in [false, true] {
+             if ended {
+                 all.end(who);
+             }
+-            assert_eq!(acted_in(&[(who, Frame(11), place)], &all), [cell].into(), "ended: {ended}");
+-            let beside = acted_in(&[(who, Frame(9), place)], &all);
+-            assert!(beside.len() == 27 && beside.contains(&cell), "ended: {ended}, {beside:?}");
++            assert_eq!(acted_in(&acts(&[place]), &all, None), Some([cell].into()), "ended: {ended}");
++            // After a return nobody would ask for the place again then. Nor if this player had it themselves.
++            let (far, near) = (keys.key(1), keys.key(2));
++            let back = |me| acted_in(&acts(&[place]), &all, Some(me));
++            assert_eq!([back(&far), back(&near)], [(!ended).then(|| [cell].into()), None], "ended: {ended}");
++            assert_eq!(acted_in(&acts(&[place, u32::MAX]), &all, None), None, "ended: {ended}");
+         }
+     }
+ }
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index 2d2de9ddbb6dfee8f0b4e79ae41a950d95bfe2d0..35a1e1c817cd19a844eb456577afd7cfa854b45d 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -2221,6 +2221,21 @@ fn somebody_starts_with_the_whole_domain() {
+     assert!(is.0.is_some() && is != still, "the late one isn't in: {is:?}");
+     let now = new.r.rerun_status();
+     assert_eq!((now.followups, new.r.lacks_from_before()), (status.followups, false), "{now:?}");
++
++    // (@engine-architect) By now its author has gone far, and only then another of the old ones comes. The place it is about goes by where they were back then. Red with where they are now: then it stays
++    // as it was, without what was done there, and nobody knows.
++    let goes = Input::Present { centres: stand(1), jumps: true };
++    new.source.add(two.b[GIVER].next(Class::Input, Frame(401), Bytes::from(goes.encode())));
++    (401..=420).for_each(|f| new.to(f));
++    let was = old(&new);
++    let number = stand(6).number(&place(5)).expect("beside them");
++    let named = vec![pe_seams::Before { place: number, last: 0 }];
++    let e = third.next_at(Class::Input, Frame(gave.at.0 - 1), Bytes::from_static(b"older"), named);
++    new.source.add(third.sign(e));
++    new.to(420);
++    assert!(!new.r.lacks_from_before(), "{:?}", new.r.rerun_status());
++    let is = old(&new);
++    assert!(!was.contains(&5) && is.contains(&5) && is.len() == was.len() + 1, "{was:?}, then {is:?}");
+ }
+ 
+ /// (Case 27, @engine-architect) The walker leaves and is let in again at once. Whoever gives them the start may not know yet how far their part went, or knows it only since after
+diff --git a/crates/pe-seams/src/entry.rs b/crates/pe-seams/src/entry.rs
+index eb21e822e250e1baaf86a38fbf2842a3b8a43c9e..bcc99006c74b0b5274013436862ff3565b9f6b41 100644
+--- a/crates/pe-seams/src/entry.rs
++++ b/crates/pe-seams/src/entry.rs
+@@ -253,9 +253,14 @@ impl SignedEntry {
+     /// Whether the signature is the author's over the signing bytes. Strict verification: a small-order key, such
+     /// as world logic's all-zero key, never verifies.
+     pub fn verify_itself(&self, verifier: &dyn Verifier) -> bool {
++        verifier.verify(&self.entry.author, &self.signed_words(), &self.sig)
++    }
++
++    /// What the author signed.
++    pub fn signed_words(&self) -> Vec<u8> {
+         let mut msg = SIGNING_PREFIX.to_vec();
+         msg.extend_from_slice(&self.entry.signing_bytes());
+-        verifier.verify(&self.entry.author, &msg, &self.sig)
++        msg
+     }
+ 
+     /// The wire and storage form: the signing bytes, then the 64-byte signature.
+diff --git a/crates/pe-seams/src/holding.rs b/crates/pe-seams/src/holding.rs
+index 04d2948116023b4fb6fa18e579999f56a703e1bd..155d2f723db60102592d9bc04480bf3fb296b888 100644
+--- a/crates/pe-seams/src/holding.rs
++++ b/crates/pe-seams/src/holding.rs
+@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
+ 
+ use crate::acting::ActAt;
+ use crate::agree::ChainHead;
+-use crate::{ChainId, Frame, MemberKey, SignedEntry};
++use crate::{ChainId, Frame, Hash, MemberKey, SignedEntry};
+ 
+ /// How far back what somebody else on this side has in their world still goes in as an entry that came late, in seconds
+ /// ([`HoldsBack::take_over`]). What lies further back is worked out beside the game.
+@@ -128,13 +128,19 @@ pub trait HoldsBack {
+     /// What of `who`'s is held back, in the order of their chains, and with `before` only what is stamped below that: their old game's.
+     fn held_of(&self, who: &MemberKey, before: Option<Frame>) -> Vec<SignedEntry>;
+     /// The entries from `from` on and before `to`, by frame and in the agreed order, as they would have an effect if these places of chains
+-    /// were in as well: a kick among them counts, and so does a kick here for them. `None` if some are no longer kept.
++    /// were in as well: a kick among them counts, and so does a kick here for them. `None` if some are no longer kept. `more`: what somebody gave besides, since it was never sent here, each with its author's
++    /// signature ([`Self::acts`]).
+     fn both_sides(
+         &self,
+         from: Frame,
+         to: Frame,
+         runs: &[(ChainId, u64, u64)],
++        more: &[SignedEntry],
+     ) -> Option<BTreeMap<Frame, Vec<SignedEntry>>>;
++    /// Those of these actions that have an effect here, each by its frame and by what somebody's notes call it ([`crate::noted::names_act`]), also from long ago.
++    fn acts(&self, _: &[(Frame, Hash)]) -> Vec<SignedEntry> {
++        Vec::new()
++    }
+     /// Whether everything is here, with an effect or held back, that those who are heard stamped below `below`.
+     fn all_here(&self, below: Frame) -> bool;
+     /// Up to which frame, not with it, everything is here and in effect that this side did: those who aren't silent, and with whom this world isn't yet to be put
+@@ -155,7 +161,6 @@ pub trait HoldsBack {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::Hash;
+ 
+     fn holds(heads: &[(u8, u64)], but: &[(u8, u64, u64, u64)]) -> Holds {
+         let chain = |c: u8| ChainId(Hash([c; 32]));
+diff --git a/crates/pe-seams/src/noted.rs b/crates/pe-seams/src/noted.rs
+index 3e52af4c6265142ad594b06c3b91150cfec8d669..df5451bab6e7a707cb2151f0f32815a871c8de1d 100644
+--- a/crates/pe-seams/src/noted.rs
++++ b/crates/pe-seams/src/noted.rs
+@@ -4,7 +4,7 @@
+ use std::cmp::Reverse;
+ use std::collections::{BTreeMap, BTreeSet};
+ 
+-use crate::{CellKey, Frame, Hash, MemberKey, ObjectId, Offset, Pos};
++use crate::{CellKey, EntryRef, Frame, Hash, MemberKey, ObjectId, Offset, Pos};
+ 
+ mod sent;
+ 
+@@ -170,6 +170,18 @@ pub struct Noted {
+     pub guests: Vec<Made>,
+ }
+ 
++/// Whether `named` stands for the action `id` in somebody's notes: only the beginning of it goes over the line.
++pub fn names_act(named: &Hash, id: &EntryRef) -> bool {
++    named.0[..sent::SHORT] == id.0.0[..sent::SHORT]
++}
++
++/// `named` as it goes over the line.
++pub fn named_short(named: &Hash) -> Hash {
++    let mut out = [0; 32];
++    out[..sent::SHORT].copy_from_slice(&named.0[..sent::SHORT]);
++    Hash(out)
++}
++
+ impl Noted {
+     /// [`Noted::since`] of somebody who never missed anybody, and so wrote nothing down.
+     pub const NEVER: Frame = Frame(u64::MAX);
+diff --git a/crates/pe-seams/src/noted/sent.rs b/crates/pe-seams/src/noted/sent.rs
+index 018e4b37147ef66793b9d815174c92b2d97cc416..38b5c374159ddb8b34d342a51955f57777ecec06 100644
+--- a/crates/pe-seams/src/noted/sent.rs
++++ b/crates/pe-seams/src/noted/sent.rs
+@@ -14,7 +14,7 @@ use crate::presence::{read_cell, read_varint, write_cell, write_varint};
+ 
+ const VERSION: u8 = 4;
+ /// How much of a hash goes.
+-const SHORT: usize = 12;
++pub(super) const SHORT: usize = 12;
+ /// The level whose cells are an eighth of a metre wide, and how many of them a chunk has on an axis.
+ const FINE: i32 = -13;
+ const FINE_IN_A_CHUNK: i128 = 1 << 13;
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 61e34e0203eb5efc00fac4bb2feb314804454aa1..c8c5e6abb662dc6427130aabc677372e6662b0b6 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1440,6 +1440,13 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
+   - **The same goes for what they say that their world holds,** which comes with the notes. Somebody is asked as soon as anything of theirs comes, some frames before they
+     notice that they hear the others again. Joined by that answer as of a later frame, each side left out the other one's last actions, and the two came to something
+     else (seen in a trace). [not run yet: `what_was_said_just_before_they_heard_each_other_is_asked_for_again`, `nobody_says_more_than_what_is_here_of_their_own_side`]
++- **What was never sent is asked for** (`Job::named`, `pe-app/returning/acts.rs`; @domain-eng, @engine-architect). An author sends a movement or a push only to those whom it concerns, as far as they know, and of two who
++  don't hear each other neither knows where the other one is. If both were in the same place, each has to work out what the other one did there without ever having got it. It was left out without a word: a player's body stopped halfway
++  (case 4). So before the small world begins, whatever the notes name in the places that are worked out here, and isn't among what would be stepped, is asked for by its frame and the beginning of its name (`ApartAsk::Acts`), of whoever's
++  notes name it, 128 at a time, and it goes along with each side's own. Each is asked once, so nobody is waited for for good; how many nobody gave a console line says. It doesn't go into the log: there it stays what was for others only.
++  An edit is never among them, since those go to everybody. *Known gaps* (@chunks-reviewer): only what was done in disputed places is named. If something from a place where only the other one was gets into the small world, or a place joins
++  it only on the way, what they did later there is left out as before, without a word. [not run yet: `a_job_names_what_others_did_in_its_places`, `what_was_never_sent_is_given_by_its_name_and_goes_along`,
++  `what_was_never_sent_here_is_asked_for_of_whoever_names_it`, `what_nobody_gives_is_missing_and_said_to_be`]
+ - **From which frame the sides are compared:** the first action that one of the histories holds and another one doesn't, also if that lies before anybody was
+   apart from this machine: somebody may never have got to join what this side joined back then. By that frame (`Job::parted`) every machine sorts the
+   places alike. Each works them out only from where its own world has everything that anybody did up to then (`Job::apart`), and has its states from.

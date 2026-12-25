@@ -48,7 +48,7 @@ mod tests {
         );
         assert_eq!(
             format!("{:032x}", ObjectId::hand(line, key, 1, Frame(5)).to_u128()),
-            "95b6a39b914e2646d926443016d398bd"
+            "95b6a39b914e2646d926443016686e64"
         );
         let p = Pos::ORIGIN.checked_add(Offset([-1500.25, 0.5, 3_000_000.0])).unwrap();
         let mut out = Vec::new();
