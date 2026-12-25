@@ -1,0 +1,73 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "072576381e6fde79cce44a22304c321dd23ad507",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_joins_a_world_without_bodies",
+    "whoever_still_loads_holds_nobody_up",
+    "whoever_loads_on_a_slow_line",
+    "whoever_joins_and_never_settles",
+    "two_who_load_",
+    "a_player_joins_with_the_whole_domain",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8fc935d188b5d5359a8a12ef9d82ba0e3a2ca3fd",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_joins_a_world_without_bodies",
+    "--nocapture"
+   ],
+   "fails": [
+    "whoever_joins_a_world_without_bodies_is_in_all_the_same"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "81f32950b1f2417521d188e152204aeec19e1fb4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
