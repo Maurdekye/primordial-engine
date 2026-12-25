@@ -1,0 +1,130 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ab332e2e6913c6c23e57cfc2d8f2eafce04fa650",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_can_t_build_a_script_that_is_put_in_at_once_changes_nothing_for_the_others"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c77b92331e8072aa887e9712ef60847c82ed7bec",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_can_t_build_a_script_that_is_put_in_at_once_changes_nothing_for_the_others"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8daeab9d596b813b46728c4573f671289ec28a44",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_can_t_build_a_script_that_is_put_in_at_once_changes_nothing_for_the_others"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "555a7318227bc3d151028b849f9aaceb09dcf682",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_can_t_build_a_script_that_is_put_in_at_once_changes_nothing_for_the_others"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "867802b0706fa9eaf2a709338957eac1b2235846",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_can_t_build_a_script_that_is_put_in_at_once_changes_nothing_for_the_others"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f5ef9c796fde4f4cd3ac5e86e10d287ccd832927",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_can_t_build_a_script_that_is_put_in_at_once_changes_nothing_for_the_others"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}
