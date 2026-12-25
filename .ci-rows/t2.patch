@@ -1,0 +1,20 @@
+diff --git a/crates/pe-world/src/far.rs b/crates/pe-world/src/far.rs
+index 727a9328fbf998ce4a394352cef3b89eef52bb5c..949da7f12e3c40ad4ce391e337c71ee591d10803 100644
+--- a/crates/pe-world/src/far.rs
++++ b/crates/pe-world/src/far.rs
+@@ -332,10 +332,12 @@ impl World {
+     }
+ 
+     /// The frame that what is here of `c` is right as of ([`Self::right_up_to`]), unless somebody else has been there since. `None` for a place that isn't here.
++    /// Where everything is here, one of which nothing is known by itself is as right as all the rest: else an older answer that comes late would take the place of something newer there.
+     pub fn as_of(&self, c: &CellKey) -> Option<Frame> {
+-        match self.here().known(c)?.state {
+-            CellState::Whole { .. } | CellState::Started { .. } => Some(self.right_up_to(c)),
+-            CellState::Coming => None,
++        match self.here().known(c).map(|k| k.state) {
++            Some(CellState::Whole { .. } | CellState::Started { .. }) => Some(self.right_up_to(c)),
++            None if self.holds_all().is_some() => Some(self.right_up_to(c)).filter(|f| *f > Frame(0)),
++            _ => None,
+         }
+     }
+ 
