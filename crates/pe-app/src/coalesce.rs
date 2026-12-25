@@ -91,6 +91,8 @@ pub struct Coalesce {
     members: Option<Frame>,
     /// Let the held go at the next filter ([`Coalesce::flush`]).
     flush: bool,
+    /// The lowest change handed on since it was last asked for ([`Coalesce::take_handed_on`]).
+    handed_on: Option<Frame>,
     pub stats: CoalesceStats,
     /// Mark (b): the misplacement the held `Move`s leave, summed since the last release, in full-stick frames (a
     /// full stick's change for one frame late is one), and the limit in the same units ([`MOVE_MARK_M`] at this
@@ -120,6 +122,7 @@ impl Coalesce {
             held: None,
             members: None,
             flush: false,
+            handed_on: None,
             stats: CoalesceStats::default(),
             mark_err: 0.0,
             mark_limit: mark_limit(60),
@@ -156,6 +159,11 @@ impl Coalesce {
     /// The frame held, if any.
     pub fn held(&self) -> Option<Frame> {
         self.held.map(|(f, _)| f)
+    }
+
+    /// The lowest change of frames stepped already that the replica was given since the last call.
+    pub fn take_handed_on(&mut self) -> Option<Frame> {
+        self.handed_on.take()
     }
 
     /// Lets what is held go at the next [`Coalesce::filter`], as an urgent change would: this member's own grasp edge.
@@ -417,7 +425,10 @@ impl EntrySource for Coalesced<'_> {
         if members.is_some_and(|m| m < self.stepped && changed.is_some_and(|f| f <= m)) {
             self.coalesce.flush();
         }
-        self.coalesce.filter(changed, self.stepped, &*self.inner)
+        let now = self.coalesce.filter(changed, self.stepped, &*self.inner);
+        let past = now.filter(|f| *f < self.stepped);
+        self.coalesce.handed_on = self.coalesce.handed_on.into_iter().chain(past).min();
+        now
     }
     // With the change it came with: a source that can't tell answers the first frame with every one, held ones too.
     fn take_members_from(&mut self) -> Option<Frame> {
