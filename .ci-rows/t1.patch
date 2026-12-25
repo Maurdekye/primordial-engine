@@ -1,0 +1,197 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 34bd43ce3ac056bcc398670d28130a68cfb308c2..31aedcb5cbf6749697a3233c93b59a6ea9154faa 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -22988,6 +22988,26 @@ pub(crate) mod tests {
+                     s.tick(now).expect("ticked");
+                     *lacked |= s.walking.lacks_some();
+                 }
++                if f >= 1190 && f.is_multiple_of(60) {
++                    let at = |s: &Sim, n: i32| s.replica.view().objects.get(crate_at(n)).map(|o| (o.pos - Pos::ORIGIN).0);
++                    let other: Vec<_> = (-CRATES..=CRATES)
++                        .filter(|n| at(&sims[0], *n) != at(&sims[1], *n))
++                        .map(|n| (n, at(&sims[0], n).map(|p| p[0]), at(&sims[1], n).map(|p| p[0])))
++                        .collect();
++                    println!("TRACE at {f}: crates that differ {other:?}");
++                    for (i, s) in sims.iter_mut().enumerate() {
++                        let (settled, next) = s.agree.stating().map_or((None, 0), |a| (a.settled().map(|f| f.0), a.every()));
++                        println!(
++                            "TRACE at {f}, game {i}: at {}, settled {settled:?}, every {next}, lacks {}, asks {:?}, gave {:?}, {:?}, {:?}",
++                            s.replica.frame().0,
++                            s.walking.lacks_some(),
++                            s.walking.still_asks_for(),
++                            s.walking.tally,
++                            s.driver.lacked(),
++                            s.walk_counts()
++                        );
++                    }
++                }
+             }
+             lacked
+         };
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 68e75fd3c128f137c8bb115da00edef1e8b86bca..d558d17c6c21a79ecc6233cdd88c7498fa71bcc2 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -431,6 +431,8 @@ struct OwnPut {
+ 
+ #[derive(Default)]
+ pub struct Walking {
++    /// TRACE: what this machine answered.
++    pub(crate) tally: BTreeMap<&'static str, u64>,
+     aim: Option<Aim>,
+     /// Whether something around the player wasn't here at the last look, or may be old.
+     lacks: bool,
+@@ -1564,6 +1566,14 @@ impl Walking {
+                 CellEvent::Nobody { cell, silent, .. }
+                     if self.stays_own(s, cell, silent && self.may_come(s, cells, &cell), replica) => {}
+                 CellEvent::Nobody { cell, at, silent } => {
++                    eprintln!(
++                        "TRACE nobody {}: at {}, as of {}, {:?}, silent {silent}, not one {}",
++                        s.me.0[0],
++                        replica.frame().0,
++                        at.0,
++                        (cell.level, cell.c),
++                        s.apart.len()
++                    );
+                     // Nobody has all of it. Somebody may have a part.
+                     let alone = self.take_apart(cell, s.now);
+                     self.counts.nobody += u64::from(alone);
+@@ -1573,7 +1583,8 @@ impl Walking {
+                         continue;
+                     }
+                     // What somebody who has been silent for long may have counts once they say so.
+-                    let sure = !(silent && self.may_come(s, cells, &cell)) && s.apart.is_empty();
++                    let silent = silent && self.may_come(s, cells, &cell);
++                    let sure = !silent && s.apart.is_empty();
+                     if alone && self.nobody_has_newer(cell, sure) {
+                         self.next = None;
+                         continue;
+@@ -1866,6 +1877,18 @@ impl Walking {
+         let own = own.filter(|_| newest.is_some()).map(|n| (looks(&n), n));
+         if newest.is_some() {
+             self.lacks = own.as_ref().is_some_and(|(lacks, _)| !lacks.is_empty());
++            if let Some((lacks, _)) = own.as_ref().filter(|(lacks, _)| !lacks.is_empty() && present.0 >= 1200) {
++                let most = |c: &CellKey| (c.level, c.c, self.doubt.contains(c), self.mine.contains_key(c), self.later.contains(c));
++                let first: Vec<_> = lacks.iter().take(10).map(|a| (most(&a.cell), a.within, a.have.is_some())).collect();
++                eprintln!(
++                    "TRACE lacks {}: at {}, as of {newest:?}, {} of them, {} apart, {} in doubt: {first:?}",
++                    s.me.0[0],
++                    present.0,
++                    lacks.len(),
++                    self.apart.len(),
++                    self.doubt.len()
++                );
++            }
+         }
+         let theirs = aim.filter(|_| from.is_some()).map(|n| (looks(&n), n));
+         // However much is still lacking further off.
+@@ -1991,6 +2014,21 @@ impl Walking {
+             }
+         }
+         self.begin_old(&begin, s.steps_before);
++        for says in &gave.says {
++            let kind = match says {
++                Says::Here(_) => "Here",
++                Says::Same => "Same",
++                Says::Guess(_) => "Guess",
++                Says::NotWhole => "NotWhole",
++                Says::NotKept => "NotKept",
++                Says::NotYet => "NotYet",
++                Says::NoRoom => "NoRoom",
++                Says::TooMuch => "TooMuch",
++                Says::Older(_) => "Older",
++            };
++            *self.tally.entry(kind).or_default() += 1;
++        }
++        *self.tally.entry("answers").or_default() += 1;
+         let there = self.hand(s, wanted, re, gave, replica, agree, cells);
+         if !wanted.only_hashes && agree.stating().is_some_and(|t| t.sends_parts()) {
+             self.gave.asked(&wanted.asker, wanted.cells);
+diff --git a/crates/pe-diverge/src/cells.rs b/crates/pe-diverge/src/cells.rs
+index d6e12d64f8d20842117a1dcd77a4ae0fc9a3eb9b..9162a021875e74015528a2125fb0f2f86ca317ef 100644
+--- a/crates/pe-diverge/src/cells.rs
++++ b/crates/pe-diverge/src/cells.rs
+@@ -193,7 +193,7 @@ pub enum CellEvent {
+         arrival: Bytes,
+     },
+     /// Nobody of those to ask for it has it, as of the frame `at`. `silent`: one of them may have it all the same, since they didn't
+-    /// answer, or only "not yet".
++    /// answer, or only "not yet", or no longer keep that frame.
+     Nobody { cell: CellKey, at: Frame, silent: bool },
+     /// Somebody has all of this cube, and it is more than one answer may bring: it is to be asked for in parts ([`Says::TooMuch`]).
+     TooMuch { cell: CellKey },
+@@ -458,6 +458,9 @@ impl Cells {
+         self.not_of.retain(|_, (until, _)| now < *until);
+         let late: Vec<u32> =
+             self.flights.iter().filter(|(_, f)| now > f.last.plus(f.patience)).map(|(re, _)| *re).collect();
++        if !late.is_empty() {
++            eprintln!("TRACE late: {} requests, now {}", late.len(), now.0);
++        }
+         for re in late {
+             let Some(f) = self.flights.remove(&re) else { continue };
+             if f.what != For::Here {
+@@ -705,8 +708,11 @@ impl Cells {
+             match s {
+                 // What had no room is asked for with the next request.
+                 Says::Here(_) | Says::Same | Says::NoRoom => {}
+-                Says::NotWhole | Says::NotKept | Says::Older(_) | Says::Guess(_) => {
+-                    self.cant((c.cell, at), from, (AGAIN, false), now)
++                Says::NotWhole | Says::Older(_) | Says::Guess(_) => self.cant((c.cell, at), from, (AGAIN, false), now),
++                // Only of that frame. A machine that works something out again asks as of an old one, and they may well have it as it is now.
++                Says::NotKept => {
++                    self.silent.insert((c.cell, from), now);
++                    self.cant((c.cell, at), from, (AGAIN, false), now);
+                 }
+                 // Not asked for as it is any more: the driver names its parts next. A cell alone has none, and always comes: whoever says that of one is wrong.
+                 Says::TooMuch if !c.within => self.cant((c.cell, at), from, (AGAIN, false), now),
+@@ -924,7 +930,7 @@ mod tests {
+         c.tick(LINE, s(0.0));
+         assert!(answer(&mut c, A, 1, vec![Says::NotWhole, Says::Here(hash(2))], 10, s(0.1)));
+         assert_eq!(asked(&c.tick(LINE, s(0.2))), [(B, 2, F, vec![1])]);
+-        assert!(answer(&mut c, B, 2, vec![Says::NotKept], 0, s(0.3)));
++        assert!(answer(&mut c, B, 2, vec![Says::NotWhole], 0, s(0.3)));
+         c.events();
+         assert!(c.tick(LINE, s(0.4)).is_empty());
+         assert_eq!(c.events(), [CellEvent::Nobody { cell: cell(1), at: F, silent: false }]);
+@@ -955,6 +961,26 @@ mod tests {
+         assert_eq!(asked(&c.tick(LINE, s(0.3))), [(A, 2, F, vec![1])]);
+     }
+ 
++    /// Whoever only keeps no state of that frame any more may have the cell as it is now. So nobody is said to have none for sure, and they
++    /// are asked again, as of a newer frame. Red with their answer taken for a no: somebody whose machine works something out again asks as of
++    /// an old frame, and would begin places anew, or from an old copy, that the other one has.
++    #[test]
++    fn whoever_keeps_no_state_of_that_frame_may_have_it() {
++        let mut c = Cells::default();
++        c.want(F, near(), vec![want(1, &[A])], Vec::new(), s(0.0));
++        c.tick(LINE, s(0.0));
++        assert!(answer(&mut c, A, 1, vec![Says::NotKept], 0, s(0.1)));
++        assert!(c.tick(LINE, s(0.2)).is_empty(), "not at once again");
++        assert_eq!(c.events(), [CellEvent::Nobody { cell: cell(1), at: F, silent: true }]);
++        assert!(c.may_come(&cell(1), &|m, since| *m == A && since == s(0.1)));
++        let newer = Frame(F.0 + 120);
++        c.want(newer, near(), vec![want(1, &[A])], Vec::new(), s(2.0));
++        assert_eq!(asked(&c.tick(LINE, s(2.2))), [(A, 2, newer, vec![1])]);
++        assert!(answer(&mut c, A, 2, vec![Says::NotWhole], 0, s(2.3)));
++        c.tick(LINE, s(2.4));
++        assert_eq!(c.events(), [CellEvent::Nobody { cell: cell(1), at: newer, silent: false }], "now it is a no");
++    }
++
+     /// Somebody who says nothing, or "not yet", may have the cell: that nobody has it isn't said for sure until they have answered. Red with
+     /// silence taken for a no: whoever goes on alone would keep an old version though somebody has a newer one; and with the silence
+     /// of somebody who has left still counted.
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 83f51ae97ec3f6f7d532df74f78e5c41f0d736fb..2f363cfd2e3d736fd4fbc0b9fddb339a306e5354 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -977,7 +977,8 @@ answers, and the replica says what is lacking, gives and takes in (replica.md 6.
+   arrival with all that is given. No tree is walked, so neither side looks at anything outside the cubes.
+ - **The words:** *here*, with a hash; *the same* as the asker's copy, whose hash was in the request; *not whole*; *not kept* any more;
+   *not yet*. After one of the last three the next member is asked, and that one for this cube again after 2 s (0.1 s for *not
+-  yet*). If none of them has a cube whole, its cells are asked for one by one.
++  yet*). If none of them has a cube whole, its cells are asked for one by one. Whoever says *not kept* may have it all the same, as
++  whoever says nothing may: a machine that works something out again asks as of an old frame. So it isn't taken for certain that nobody has it.
+ - **`F` is a frame the asker stated** (agreement.md 3b). Every action from before it is there on both sides, so the hashes of two
+   who are right are equal. It may be older than the asker's presence.
+ - **When a cell that is here is asked for again** (`Trail::is_old`; @engine-architect, @chunks-reviewer): each has the frame it was known to
