@@ -1,0 +1,45 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1d3b2c6fbb91a07b6bc2c5115bb485a6b26c2e86",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "an_empty_older_copy_sends_nobody_back"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "069cc8c3fbb7ac8c7c35456f40767a528095500d",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "an_empty_older_copy_sends_nobody_back"
+   ],
+   "fails": [
+    "sim::tests::an_empty_older_copy_sends_nobody_back"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
