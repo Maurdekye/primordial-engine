@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index a187b27440efc6871425ff6e1c4a5c29e10f0d5a..f69d2e3d533c39b983094e00a737af6a595944a9 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -2984,7 +2984,7 @@ impl Walking {
+         self.lack.retain(|_, asked| s.now < asked.plus(ASKED));
+         let alone = asks.iter().filter(|a| !a.within && a.cell != EVERYTHING).map(|a| a.cell);
+         // Also if they are in it: whoever has a place that they ask for says as what ([`Walks::with_own`]).
+-        let lacks = |a: &&CellAsk| !a.within && a.have.is_none();
++        let lacks = |a: &&CellAsk| !a.within && a.have.is_none() && s.all.present(&asker, &a.cell).is_none();
+         self.lack.extend(asks.iter().filter(lacks).map(|a| ((a.cell, asker), s.now)));
+         for cell in self.owes(s, alone) {
+             let within = self.doubts_all_in(&cell);
