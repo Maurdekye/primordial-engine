@@ -1,0 +1,26 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "871babaf6f17b36513fb90e40b412f98adba1d8a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "two_pairs_that_were_apart_don_t_wait_for_each_other_for_good",
+    "what_somebody_did_in_a_time_apart_isn_t_replaced_by_what_was_there_before"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

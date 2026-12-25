@@ -24,11 +24,15 @@ struct SkinOut {
     @location(4) emit: vec4<f32>,
     // `shadow_skip` (lit.wgsl).
     @location(5) skip: f32,
+    // Where on the fox this is, as its mesh was made, and how much of it is there while it fades (1: all).
+    @location(6) on: vec3<f32>,
+    @location(7) @interpolate(flat) share: f32,
 };
 
 // Each joint's skinning matrix (anchor-relative model x inverse bind), avatar after avatar.
 @group(2) @binding(0) var<storage, read> skin_joints: array<mat4x4<f32>>;
-// Per avatar: its first joint in `skin_joints` and its palette's first slot in `skin_colors`.
+// Per avatar: its first joint in `skin_joints`, its palette's first slot in `skin_colors`, and how much of it is there (an
+// f32's bits).
 @group(2) @binding(1) var<storage, read> skin_avatars: array<vec4<u32>>;
 // Each palette's material per slot, palette after palette, two vec4s per slot: base RGB (linear) and metalness, then
 // emissive RGB (linear) and roughness.
@@ -57,6 +61,8 @@ fn vs_skin(v: SkinIn, @builtin(instance_index) inst: u32/*VIEW*/) -> SkinOut {
     o.emit = skin_colors[at + 1u];
     // The own fox's collar and neck lie under where the whole fox has them, whose shadow is the one drawn (skin.rs).
     o.skip = f32(v.slot.y) * 0.01;
+    o.on = v.pos;
+    o.share = bitcast<f32>(skin_avatars[inst].z);
     return o;
 }
 
@@ -65,8 +71,27 @@ fn vs_skin_shadow(v: SkinIn, @builtin(instance_index) inst: u32) -> @builtin(pos
     return g.light_vp * (skin_of(v, inst) * vec4<f32>(v.pos, 1.0));
 }
 
+// The shadow of one that fades thins out with it, in the grain of the scene's (scene.wgsl).
+struct SkinShadow {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) on: vec3<f32>,
+    @location(1) @interpolate(flat) share: f32,
+};
+
+@vertex
+fn vs_skin_fading_shadow(v: SkinIn, @builtin(instance_index) inst: u32) -> SkinShadow {
+    let clip = g.light_vp * (skin_of(v, inst) * vec4<f32>(v.pos, 1.0));
+    return SkinShadow(clip, v.pos, bitcast<f32>(skin_avatars[inst].z));
+}
+
+@fragment
+fn fs_skin_fading_shadow(i: SkinShadow) {
+    if left_out(i.on, 8.0, i.share) { discard; }
+}
+
 @fragment
 fn fs_skin(i: SkinOut) -> @location(0) vec4<f32> {
+    if i.share < 1.0 && left_out(i.on, length(i.world), i.share) { discard; }
     shadow_skip = i.skip;
     let c = shade_at(i.world, i.normal, i.eye, i.base.rgb, i.emit.rgb, i.emit.a, i.base.a);
     return vec4<f32>(finish(c, i.world, i.eye), 1.0);
