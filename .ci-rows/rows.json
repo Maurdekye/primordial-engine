@@ -1,0 +1,67 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dd5301dbede0506746a1991ffc3fdbfeb9d71ab0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "far_uncut_somebody_stands_there_and_stays",
+    "far_uncut_somebody_stands_there_and_leaves",
+    "--nocapture",
+    "--test-threads=4"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dd5301dbede0506746a1991ffc3fdbfeb9d71ab0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "far_uncut_somebody_stands_there_and_walks_home",
+    "--nocapture",
+    "--test-threads=4"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dd5301dbede0506746a1991ffc3fdbfeb9d71ab0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "far_uncut_a_version",
+    "far_e7_",
+    "far_e5_real",
+    "--nocapture",
+    "--test-threads=3"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
