@@ -3,7 +3,7 @@
 //! the re-point follow-up. Pure functions over pe-world's payload; the state machine is in [`crate::changes`].
 //!
 //! - **Slots** are read from the schema when `apply` submits the change, so preparing a re-send on the simulation
-//!   thread needs no schema.
+//!   thread needs no schema. So are the objects each `Copy` takes, from the world it was resolved in: it carries only their mark.
 //! - **The map** takes every object an earlier change created, and every version it wrote, from the entry that
 //!   carried it before to the entry carrying it now: ids derive from the chain, the seq and the index k (api.md 4.3),
 //!   versions from the entry and the op.
@@ -15,7 +15,7 @@ use std::time::Duration;
 use pe_core::{ChainId, EntryRef, LineId, MemberKey, ObjectId};
 use pe_seams::Version;
 use pe_sim::{ComponentDesc, ComponentId, FieldKind};
-use pe_world::edit::{Op, Precondition, Row, Target, Transaction};
+use pe_world::edit::{Op, Precondition, Row, Target, Transaction, copied_mark};
 
 /// The one-minute bound: automatic re-sends stop this long after the change's first submission (api.md 9.4;
 /// coordinator (a)).
@@ -44,19 +44,33 @@ pub struct RefSlot {
 /// The bytes of one `ObjectRef` element.
 const REF: usize = 16;
 
-/// What pe-api reads of a transaction from the schema at submission.
+/// What pe-api reads of a transaction from the schema and the world at submission.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Slots {
     pub refs: Vec<RefSlot>,
     /// Per op: a `SetField`'s or `SetLink`'s field's place in its row (offset, length), to patch a later value into a
     /// whole row.
     pub field_at: Vec<Option<(u32, u32)>>,
+    /// The objects a `Copy` takes, by its op: those its mark (`Copy.of`) was made of, in their order.
+    pub copied: Vec<(u32, Vec<ObjectId>)>,
 }
 
-/// The slots of `tx` under `schema`. A component the schema doesn't know has none.
-pub fn slots<'a>(tx: &Transaction, schema: impl Iterator<Item = &'a ComponentDesc>) -> Slots {
+impl Slots {
+    /// A rough size of what is copied, for the memory cap on kept transactions.
+    pub fn bytes(&self) -> usize {
+        self.copied.iter().map(|(_, ids)| ids.len() * size_of::<ObjectId>() + 32).sum()
+    }
+}
+
+/// The slots of `tx` under `schema`. A component the schema doesn't know has none. `copied_with`: what a copy of an object takes
+/// in the world `tx` was resolved in, at most so many (`WorldSnapshot::copied_with`).
+pub fn slots<'a>(
+    tx: &Transaction,
+    schema: impl Iterator<Item = &'a ComponentDesc>,
+    copied_with: impl Fn(ObjectId, usize) -> Vec<ObjectId>,
+) -> Slots {
     let descs: HashMap<ComponentId, &ComponentDesc> = schema.map(|d| (d.id(), d)).collect();
-    let mut s = Slots { refs: vec![], field_at: vec![None; tx.ops.len()] };
+    let mut s = Slots { refs: vec![], field_at: vec![None; tx.ops.len()], copied: vec![] };
     let row_refs = |s: &mut Slots, op: u32, ri: u32, row: &Row| {
         if let Some(d) = descs.get(&row.component) {
             for (fi, f) in d.fields().iter().enumerate().filter(|(_, f)| f.kind == FieldKind::ObjectRef) {
@@ -69,7 +83,7 @@ pub fn slots<'a>(tx: &Transaction, schema: impl Iterator<Item = &'a ComponentDes
     for (i, op) in tx.ops.iter().enumerate() {
         let i = i as u32;
         match op {
-            Op::Create { rows, .. } => {
+            Op::Create { rows, .. } | Op::Bring { rows, .. } => {
                 for (ri, r) in rows.iter().enumerate() {
                     row_refs(&mut s, i, ri as u32, r);
                 }
@@ -89,6 +103,12 @@ pub fn slots<'a>(tx: &Transaction, schema: impl Iterator<Item = &'a ComponentDes
             Op::SetLink { component, field, .. } => {
                 if let Some(f) = descs.get(component).and_then(|d| d.fields().get(usize::from(*field))) {
                     s.field_at[i as usize] = Some((f.offset, f.kind.size() * f.count));
+                }
+            }
+            Op::Copy { source: Target::Existing(x), size, of, .. } => {
+                let ids = copied_with(*x, *size as usize + 1);
+                if copied_mark(&ids) == *of {
+                    s.copied.push((i, ids));
                 }
             }
             _ => {}
@@ -115,7 +135,7 @@ fn put_id(bytes: &mut [u8], at: usize, id: ObjectId) {
 fn slot_ref<'a>(ops: &'a [Op], s: &RefSlot) -> Option<&'a [u8]> {
     match (ops.get(s.op as usize)?, s.row) {
         (Op::SetField { value, .. }, VALUE) => Some(value),
-        (Op::Create { rows, .. }, r) => rows.get(r as usize).map(|r| &r.bytes[..]),
+        (Op::Create { rows, .. } | Op::Bring { rows, .. }, r) => rows.get(r as usize).map(|r| &r.bytes[..]),
         (Op::SetRow { row, .. }, 0) => Some(&row.bytes),
         _ => None,
     }
@@ -125,7 +145,7 @@ fn slot_ref<'a>(ops: &'a [Op], s: &RefSlot) -> Option<&'a [u8]> {
 fn slot_bytes<'a>(ops: &'a mut [Op], s: &RefSlot) -> Option<&'a mut Vec<u8>> {
     match (ops.get_mut(s.op as usize)?, s.row) {
         (Op::SetField { value, .. }, VALUE) => Some(value),
-        (Op::Create { rows, .. }, r) => rows.get_mut(r as usize).map(|r| &mut r.bytes),
+        (Op::Create { rows, .. } | Op::Bring { rows, .. }, r) => rows.get_mut(r as usize).map(|r| &mut r.bytes),
         (Op::SetRow { row, .. }, 0) => Some(&mut row.bytes),
         _ => None,
     }
@@ -147,6 +167,7 @@ pub fn is_code(tx: &Transaction) -> bool {
             op,
             Op::Register { .. }
                 | Op::CommitScript { .. }
+                | Op::CommitShader { .. }
                 | Op::RemoveScript { .. }
                 | Op::AttestBuild { .. }
                 | Op::BuildFailed { .. }
@@ -157,10 +178,10 @@ pub fn is_code(tx: &Transaction) -> bool {
 /// A rough size, for the memory cap on kept transactions.
 pub fn bytes(tx: &Transaction) -> usize {
     let op = |op: &Op| match op {
-        Op::Create { rows, .. } => rows.iter().map(|r| r.bytes.len() + 24).sum(),
+        Op::Create { rows, .. } | Op::Bring { rows, .. } => rows.iter().map(|r| r.bytes.len() + 24).sum(),
         Op::SetRow { row, .. } => row.bytes.len(),
         Op::SetField { value, .. } => value.len(),
-        Op::CommitScript { archive, .. } => archive.len(),
+        Op::CommitScript { archive, .. } | Op::CommitShader { archive, .. } => archive.len(),
         Op::Register { components, .. } => components.len() * 256,
         _ => 0,
     } + 48;
@@ -256,7 +277,7 @@ impl Map {
     }
 }
 
-/// How `tx` names what `m` maps: `Some(true)` in a target, a precondition, an `Undelete` or a script's base;
+/// How `tx` names what `m` maps: `Some(true)` in a target, a precondition, an `Undelete`, a script's base or what it copies;
 /// `Some(false)` only in `ObjectRef` fields and as a `SetLink`'s target (a linked object isn't an edited one); `None`
 /// not at all.
 pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
@@ -266,7 +287,10 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
         Precondition::Version { id: o, is, .. } | Precondition::ObjectVersion { id: o, is } => {
             id(o) || m.entries.contains_key(&is.entry)
         }
-        Precondition::Exists(o) | Precondition::Absent(o) | Precondition::Content { id: o, .. } => id(o),
+        Precondition::Exists(o)
+        | Precondition::Absent(o)
+        | Precondition::Content { id: o, .. }
+        | Precondition::Children { id: o, .. } => id(o),
     });
     let op = tx.ops.iter().any(|op| match op {
         Op::Create { parent, .. } => tgt(parent),
@@ -274,6 +298,7 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
         | Op::SetRow { id: t, .. }
         | Op::SetField { id: t, .. }
         | Op::SetLink { id: t, .. }
+        | Op::SetAsset { id: t, .. }
         | Op::RemoveRow { id: t, .. }
         | Op::SetFieldIn { id: t, .. }
         | Op::SetFieldMode { id: t, .. } => tgt(t),
@@ -281,11 +306,14 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
         Op::Reparent { id: t, parent, .. } => tgt(t) || tgt(parent),
         Op::Copy { source, parent, .. } => tgt(source) || tgt(parent),
         Op::Undelete { id: o } => id(o),
-        Op::CommitScript { base, .. } => base.is_some_and(|b| m.entries.contains_key(&b.entry)),
+        Op::Bring { id: o, parent, .. } => id(o) || tgt(parent),
+        Op::CommitScript { base, .. } | Op::CommitShader { base, .. } => {
+            base.is_some_and(|b| m.entries.contains_key(&b.entry))
+        }
         Op::RemoveScript { base, .. } => m.entries.contains_key(&base.entry),
         Op::Register { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } | Op::SetCycleBreak { .. } => false,
     });
-    if pre || op {
+    if pre || op || slots.copied.iter().any(|(_, ids)| ids.iter().any(id)) {
         return Some(true);
     }
     let linked = tx.ops.iter().any(|op| matches!(op, Op::SetLink { to, .. } if tgt(to)));
@@ -295,7 +323,8 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
     (linked || held()).then_some(false)
 }
 
-/// `tx` rewritten through `m`: targets, preconditions, `Undelete`s, a script's base, `ObjectRef` fields and links.
+/// `tx` rewritten through `m`: targets, preconditions, `Undelete`s, a script's base, `ObjectRef` fields and links, and the mark of
+/// what it copies.
 pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
     let mut out = tx.clone();
     if m.is_empty() {
@@ -307,7 +336,10 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
                 *id = m.id(*id);
                 *is = m.version(*is);
             }
-            Precondition::Exists(id) | Precondition::Absent(id) | Precondition::Content { id, .. } => *id = m.id(*id),
+            Precondition::Exists(id)
+            | Precondition::Absent(id)
+            | Precondition::Content { id, .. }
+            | Precondition::Children { id, .. } => *id = m.id(*id),
         }
     }
     for op in &mut out.ops {
@@ -316,6 +348,7 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
             Op::Delete { id }
             | Op::SetRow { id, .. }
             | Op::SetField { id, .. }
+            | Op::SetAsset { id, .. }
             | Op::RemoveRow { id, .. }
             | Op::SetFieldIn { id, .. }
             | Op::SetFieldMode { id, .. } => *id = m.target(*id),
@@ -333,7 +366,11 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
                 *parent = m.target(*parent);
             }
             Op::Undelete { id } => *id = m.id(*id),
-            Op::CommitScript { base, .. } => *base = base.map(|b| m.version(b)),
+            Op::Bring { id, parent, .. } => {
+                *id = m.id(*id);
+                *parent = m.target(*parent);
+            }
+            Op::CommitScript { base, .. } | Op::CommitShader { base, .. } => *base = base.map(|b| m.version(b)),
             Op::RemoveScript { base, .. } => *base = m.version(*base),
             Op::Register { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } | Op::SetCycleBreak { .. } => {}
         }
@@ -344,6 +381,13 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
             && let Some(n) = m.ids.get(&o)
         {
             put_id(b, s.at as usize, *n);
+        }
+    }
+    for (i, ids) in &slots.copied {
+        if ids.iter().any(|o| m.ids.contains_key(o))
+            && let Some(Op::Copy { of, .. }) = out.ops.get_mut(*i as usize)
+        {
+            *of = copied_mark(&ids.iter().map(|o| m.id(*o)).collect::<Vec<_>>());
         }
     }
     out
@@ -645,7 +689,10 @@ mod tests {
     #[test]
     fn rewrite_moves_ids_versions_and_object_refs_to_the_new_carrier() {
         let (old, new) = (carrier(1, 4), carrier(2, 9));
-        let a = tx(vec![Op::Copy { source: Target::Root, new: 0, parent: Target::Root, index: None, size: 2 }], vec![]);
+        let a = tx(
+            vec![Op::Copy { source: Target::Root, new: 0, parent: Target::Root, index: None, size: 2, of: 0 }],
+            vec![],
+        );
         let mut m = Map::default();
         m.carry((LINE, ME, &a), &old, None, &new, None);
         let x = |c: &Carrier, k| ObjectId::created(LINE, ME, c.chain, c.seq, k);
@@ -663,8 +710,7 @@ mod tests {
             ],
             vec![Precondition::ObjectVersion { id: x(&old, 0), is: Version { entry: old.entry, op: 0 } }],
         );
-        let slots =
-            Slots { refs: vec![RefSlot { op: 0, row: 0, at: 8, field: 1, element: 0 }], field_at: vec![None, None] };
+        let slots = Slots { refs: vec![RefSlot { op: 0, row: 0, at: 8, field: 1, element: 0 }], ..Default::default() };
         assert_eq!(names(&b, &slots, &m), Some(true));
         let r = rewrite(&b, &slots, &m);
         let Op::SetRow { id, row } = &r.ops[0] else { panic!() };
@@ -696,6 +742,40 @@ mod tests {
         assert_eq!(names(&tx(vec![], vec![]), &slots, &m), None);
     }
 
+    /// A box made by a change that is sent again gets another id, and so does a cup it put on a table that was there before. A
+    /// change after it that copies the box, or the table with the cup, names what it copies by a mark: that is made anew from
+    /// the ids they have now, in the same order. The second one names the cup nowhere else, and still waits for it. Red with the
+    /// mark left as it was, and with only a copy's source looked at.
+    #[test]
+    fn a_copy_of_what_was_sent_again_means_the_same_things() {
+        let (old, new) = (carrier(1, 4), carrier(2, 9));
+        let a = tx(vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] }], vec![]);
+        let mut m = Map::default();
+        m.carry((LINE, ME, &a), &old, None, &new, None);
+        let x = |c: &Carrier| ObjectId::created(LINE, ME, c.chain, c.seq, 0);
+        let [table, plate, chair] = [11, 12, 13].map(ObjectId::from_u128);
+        let copy = |ids: &[ObjectId]| {
+            let (source, size) = (Target::Existing(ids[0]), ids.len() as u32);
+            Op::Copy { source, new: 0, parent: Target::Root, index: None, size, of: copied_mark(ids) }
+        };
+        let again = |ids: &[ObjectId], now: &[ObjectId], how: Option<bool>| {
+            let b = tx(vec![link(chair, 1, 0, Target::Root), copy(ids)], vec![]);
+            let slots = slots(&b, [].into_iter(), |top, most| {
+                assert_eq!(top, ids[0]);
+                ids.iter().copied().take(most).collect()
+            });
+            assert_eq!(slots.copied, [(1, ids.to_vec())]);
+            assert_eq!(names(&b, &slots, &m), how);
+            assert_eq!(rewrite(&b, &slots, &m).ops, [b.ops[0].clone(), copy(now)]);
+        };
+        again(&[x(&old)], &[x(&new)], Some(true));
+        again(&[table, x(&old), plate], &[table, x(&new), plate], Some(true));
+        again(&[table, plate], &[table, plate], None);
+        // What is there has changed since the copy was made out: it is refused as it is.
+        let b = tx(vec![copy(&[table, plate])], vec![]);
+        assert_eq!(slots(&b, [].into_iter(), |_, _| vec![table, plate, chair]).copied, []);
+    }
+
     #[test]
     fn a_later_field_is_patched_into_a_whole_row_and_preconditions_move_only_to_the_authors_version() {
         let o = ObjectId::from_u128(42);
@@ -704,7 +784,7 @@ mod tests {
             vec![],
         );
         let mut later = Later::default();
-        later.add(&later_tx, &Slots { refs: vec![], field_at: vec![Some((4, 4))] }, none);
+        later.add(&later_tx, &Slots { field_at: vec![Some((4, 4))], ..Default::default() }, none);
         let row = Row { component: C, instance: 0, bytes: vec![1; 12] };
         let a = tx(
             vec![Op::SetRow { id: Target::Existing(o), row }],
@@ -771,7 +851,7 @@ mod tests {
                 RefSlot { op: 0, row: 0, at: 8, field: 1, element: 0 },
                 RefSlot { op: 0, row: 0, at: 24, field: 1, element: 1 },
             ],
-            field_at: vec![None],
+            ..Default::default()
         };
         let f = follow_up(&d, &slots, &m, |_| lamp, &Later::default()).expect("a follow-up");
         assert_eq!(
@@ -837,7 +917,7 @@ mod tests {
         let after = |ops: Vec<Op>| {
             let mut l = Later::default();
             let field_at = vec![Some((8, 32)); ops.len()];
-            l.add(&tx(ops, vec![]), &Slots { refs: vec![], field_at }, |_| made);
+            l.add(&tx(ops, vec![]), &Slots { field_at, ..Default::default() }, |_| made);
             l
         };
         let left = |op: Op, l: &Later| supersede(&tx(vec![op], vec![]), l).map(|(t, _)| t.ops);

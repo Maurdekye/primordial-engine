@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, TryLockError};
 
-use glam::Vec3 as Direction;
+use glam::{DVec3, Vec3 as Direction};
 use pe_render::pose::{WorldPose, offset_vec};
 use pe_seams::{MemberKey, Pos};
 use pe_voice::ring::Consumer;
@@ -32,11 +32,34 @@ const FULL_M: f32 = 1.5;
 /// The user's ruling C5: proximity, fading out by about 40 m.
 const FADE_FROM_M: f32 = 30.0;
 const CUTOFF_M: f32 = 40.0;
-/// A speaker without a head in the view plays centred at this level (ruling C7).
+/// A speaker without a head in the view plays centred at this level (ruling C7), unless they may just be far away ([`Around::part`]).
 const CENTRED_GAIN: f32 = 0.7;
 
-/// Each other player's mouth in the world, from the newest view (events.rs), for the callback.
-pub(crate) type Mouths = Arc<Mutex<Vec<(MemberKey, Pos)>>>;
+/// Where the voices come from, from the newest view (events.rs), for the callback.
+#[derive(Default)]
+pub(crate) struct Around {
+    /// Each other player's mouth.
+    pub(crate) mouths: Vec<(MemberKey, Pos)>,
+    /// (Regions) Only what is near this player is here. Who has no head in it is farther away than any voice is heard, and so is
+    /// silent.
+    pub(crate) part: bool,
+}
+
+impl Around {
+    /// As `view` shows them: about 8 cm ahead of and 7 cm below each head's centre.
+    pub(crate) fn see(&mut self, view: &pe_seams::FrameView) {
+        self.mouths.clear();
+        self.part = view.places.as_ref().is_some_and(|p| p.ranged);
+        for head in view.heads.iter().filter(|h| !h.own).take(MAX_MOUTHS) {
+            let offset = pe_render::pose::quat(head.rotation) * DVec3::new(0.0, -0.07, -0.08);
+            if let Ok(at) = head.pos.checked_add(pe_seams::Offset(offset.to_array())) {
+                self.mouths.push((head.member, at));
+            }
+        }
+    }
+}
+
+pub(crate) type Mouths = Arc<Mutex<Around>>;
 
 /// A block of a speaker's voice counts as speech in [`Level`]'s means above this peak (-60 dBFS): the silence between
 /// talkspurts would only dilute them.
@@ -145,6 +168,8 @@ pub(crate) struct VoiceBus {
     mouths: Mouths,
     local: [(MemberKey, Pos); MAX_MOUTHS],
     local_len: usize,
+    /// The newest [`Around::part`].
+    part: bool,
     /// The voice-volume setting, as f32 bits.
     bus_gain: Arc<AtomicU32>,
     mono: [f32; BLOCK],
@@ -167,6 +192,7 @@ impl VoiceBus {
             mouths,
             local: [(MemberKey([0; 32]), Pos::ORIGIN); MAX_MOUTHS],
             local_len: 0,
+            part: false,
             bus_gain,
             mono: [0.0; BLOCK],
             wet: [0.0; BLOCK * 2],
@@ -204,8 +230,9 @@ impl VoiceBus {
         }
         match self.mouths.try_lock() {
             Ok(m) => {
-                self.local_len = m.len().min(MAX_MOUTHS);
-                self.local[..self.local_len].copy_from_slice(&m[..self.local_len]);
+                self.local_len = m.mouths.len().min(MAX_MOUTHS);
+                self.local[..self.local_len].copy_from_slice(&m.mouths[..self.local_len]);
+                self.part = m.part;
             }
             Err(TryLockError::WouldBlock) => {} // keep last block's mouths
             Err(TryLockError::Poisoned(_)) => {}
@@ -249,6 +276,7 @@ impl VoiceBus {
                         *out += *w;
                     }
                 }
+                None if self.part && mouth.is_none() => slot.level.note(&self.mono, 0.0, CUTOFF_M),
                 None => {
                     let g = gain * CENTRED_GAIN;
                     slot.level.note(&self.mono, g, f32::NAN);
@@ -308,6 +336,64 @@ mod tests {
         assert!(out.iter().all(|&x| (x - 0.5 * CENTRED_GAIN).abs() < 1e-6), "{:?}", &out[..4]);
         assert_eq!(level.distance_m(), None);
         assert!(bus.slots[0].as_ref().unwrap().fresh, "its binaural effect is still to be reset");
+    }
+
+    /// In a domain with a range, who has no head in the view is far away: silent, and not in the middle of this player's head. With
+    /// the whole world here, or on its way, they are only still coming in, and are heard as before.
+    #[test]
+    fn a_far_player_s_voice_is_silent() {
+        let place = |member, pos| pe_seams::view::HeadView {
+            member,
+            body: pe_seams::ObjectId::from_u128(1),
+            pos,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            own: false,
+            away: false,
+        };
+        let places = pe_seams::ViewPlaces {
+            me: Pos::ORIGIN,
+            ranged: true,
+            around: 2,
+            cells: Default::default(),
+            with_place: Default::default(),
+        };
+        let nothing = pe_seams::FrameView {
+            frame: pe_seams::Frame(1),
+            domain: pe_seams::DomainId(0),
+            sim_time: pe_seams::HostTime(0),
+            final_frame: None,
+            health: pe_seams::Health::Agreed,
+            local_rig: pe_seams::RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
+            objects: Default::default(),
+            effects: vec![],
+            retracted: vec![],
+            counters: Default::default(),
+            changes: vec![],
+            activations: vec![],
+            activations_retracted: vec![],
+            hits: vec![],
+            hits_from: None,
+            unlisted_corrections: None,
+            heads: vec![],
+            places: None,
+        };
+        let coming = pe_seams::ViewPlaces { ranged: false, ..places.clone() };
+        let near = Some(MemberKey([7; 32]));
+        for (part, head, heard) in
+            [(Some(&places), None, false), (Some(&coming), None, true), (None, None, true), (Some(&places), near, true)]
+        {
+            let (mut bus, level, _tx, _returned) = speaking(1.0);
+            let view = pe_seams::FrameView {
+                heads: head.map(|m| place(m, Pos::ORIGIN)).into_iter().collect(),
+                places: part.cloned(),
+                ..nothing.clone()
+            };
+            bus.mouths.lock().unwrap().see(&view);
+            let mut out = [0.0; BLOCK * 2];
+            bus.render_unplaced(&mut out);
+            assert_eq!(out.iter().any(|&x| x != 0.0), heard, "part {part:?}, head {head:?}");
+            assert_eq!(level.audible(), heard);
+        }
     }
 
     #[test]
