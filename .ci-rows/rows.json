@@ -1,0 +1,47 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c5446949fa861877db5900859998bcceddcd0e53",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_one_of_three_never_got_to_join_isn_t_lost",
+    "who_plans_without_somebody_s_notes"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e7a24f46897e7124d6d43aca204d175aae22ad84",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_one_of_three_never_got_to_join_isn_t_lost"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
