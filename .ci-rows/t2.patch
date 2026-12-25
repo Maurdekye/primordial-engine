@@ -1,0 +1,17 @@
+diff --git a/crates/pe-replica/src/replica/again.rs b/crates/pe-replica/src/replica/again.rs
+index 726d91b5b0312b1a989dad48309bbdead43caeca..b0b73ad127b269dfd8dcd5581ab5b13171b7a696 100644
+--- a/crates/pe-replica/src/replica/again.rs
++++ b/crates/pe-replica/src/replica/again.rs
+@@ -980,7 +980,11 @@ impl<W: WorldModel<Saved = World> + Clone> Again<W> {
+             };
+             let (here, origin) = (self.world().here().clone(), self.r.origin);
+             let around = here.with_around(lo, hi, pe_world::arrive::LEAST, f);
+-            self.r.world.part_world_mut().ok_or(Failed::Refused)?.set_here(around);
++            self.r.world.part_world_mut().ok_or(Failed::Refused)?.set_here(if f == Frame(u64::MAX) {
++                around
++            } else {
++                here.clone()
++            });
+             self.r.apply_one(&mut acc, e, false);
+             self.r.world.part_world_mut().ok_or(Failed::Refused)?.set_here(here);
+             let area = Area { lo: (lo - origin).0, hi: (hi - origin).0 };
