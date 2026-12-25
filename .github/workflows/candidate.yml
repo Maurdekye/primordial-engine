@@ -63,6 +63,7 @@ jobs:
           python3 -I scripts/release/test_assetscan.py
           bash scripts/test_publish_allow.sh
           bash scripts/test_range_games.sh
+          bash scripts/test_tests_ran.sh
           bash scripts/test_ci_render_driver.sh
       - name: ALSA's development files, to compile pe-app as the kits do, and valgrind, for the test that counts instructions
         if: runner.os == 'Linux' && matrix.part == 'app'

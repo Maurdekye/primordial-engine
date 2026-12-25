@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use pe_seams::{
-    Class, DomainId, Frame, FrameClock, Hash, Hasher, HostTime, ImportError, LeafKey, Mismatch, Node, ObjectId, Offset,
-    Outcome, Pos, Reason, Record, SignedEntry, SimRate, Tree, TreePath,
+    CellKey, Class, DomainId, Frame, FrameClock, Hash, Hasher, HostTime, ImportError, LeafKey, MemberKey, Mismatch,
+    Node, ObjectId, Offset, Outcome, Pos, Reason, Record, SignedEntry, SimRate, Tree, TreePath,
 };
 
 use crate::world::{
@@ -236,6 +236,42 @@ pub struct MockWorld {
     glitch: Arc<Mutex<Option<Frame>>>,
     /// A frame whose every step reports one repaired transform (a fault, 3.1), for the fault counts' tests.
     transform_fault: Option<Frame>,
+    /// Everybody states a part of it ([`MockWorld::with_parts`]).
+    in_parts: bool,
+}
+
+/// What a statement of a mock state takes: its root, for a test to see of which state it is.
+#[derive(Clone, Copy, Debug)]
+pub struct MockPart(pub Hash);
+
+impl pe_seams::Part for MockPart {
+    fn common(&self) -> Hash {
+        self.0
+    }
+    fn lacks(&self, _: &MemberKey) -> Vec<pe_seams::Lack> {
+        Vec::new()
+    }
+    fn open(&self) -> Vec<(ObjectId, Option<CellKey>)> {
+        Vec::new()
+    }
+    fn knows(&self, _: ObjectId) -> bool {
+        false
+    }
+    fn cells(&self, _: &MemberKey, _: &MemberKey, _: &[pe_seams::Lack]) -> Vec<pe_seams::SharedCell> {
+        Vec::new()
+    }
+    fn shares(&self, _: &MemberKey, _: &MemberKey, _: &CellKey, _: &[pe_seams::Lack]) -> bool {
+        false
+    }
+    fn thing(&self, _: ObjectId) -> Option<(CellKey, Hash)> {
+        None
+    }
+    fn alone(&self, _: &MemberKey, _: &CellKey) -> bool {
+        false
+    }
+    fn has_all(&self, _: &MemberKey, _: &MemberKey, _: &pe_seams::Lack) -> bool {
+        true
+    }
 }
 
 impl MockWorld {
@@ -249,7 +285,14 @@ impl MockWorld {
             global: Hash::ZERO,
             glitch: Arc::new(Mutex::new(None)),
             transform_fault: None,
+            in_parts: false,
         }
+    }
+
+    /// As in a world of which everybody has a part and states that ([`WorldModel::part`]).
+    pub fn with_parts(mut self) -> MockWorld {
+        self.in_parts = true;
+        self
     }
 
     /// This world with `gravity` and `origin`. They are genesis settings, like pe-world's trusted setters: no mock
@@ -490,6 +533,14 @@ impl WorldModel for MockWorld {
         }
         h.write_hash(&self.global);
         h.finish()
+    }
+
+    fn in_parts(&self) -> bool {
+        self.in_parts
+    }
+
+    fn part(&self) -> Option<Arc<dyn pe_seams::Part>> {
+        self.in_parts.then(|| Arc::new(MockPart(self.root())) as Arc<dyn pe_seams::Part>)
     }
 
     fn save(&self) -> MockWorld {

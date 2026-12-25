@@ -45,12 +45,14 @@ const KNOCKS_AND_MAKES: u32 = 8;
 const CLOCKS: u32 = 9;
 const ASKS: u32 = 10;
 const ASKS_AND_PANICS: u32 = 11;
+const LOCKS_UP: u32 = 12;
 /// `Pressed.result`.
 const GONE: u32 = 1;
 const NO_METHOD: u32 = 2;
 const STOPPED: u32 = 3;
 const BUSY: u32 = 4;
 const CIRCLE: u32 = 5;
+const OFF: u32 = 7;
 const OPENED: u32 = 100;
 const NOT_OPENED: u32 = 101;
 
@@ -144,8 +146,8 @@ fn runner(scripts: &[(Hash, &'static str, Hash, u64)], store: &SimStore, setting
         let own: Vec<ComponentId> =
             m.components.iter().filter(|c| manifest::is_own(&c.name)).map(|c| id(key, &c.name)).collect();
         let table = [
-            EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
-            EngineComponent { name: "door.Door", id: id(DOOR, "Door"), scripts_may_write: true },
+            EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None },
+            EngineComponent { name: "door.Door", id: id(DOOR, "Door"), scripts_may_write: true, tag: Some(tag(DOOR)) },
         ];
         let l = Loaded::bind(key, script, m, &own, tag(key), &table, store.registry());
         let mut l = l.unwrap_or_else(|e| panic!("{e}"));
@@ -333,6 +335,57 @@ fn a_call_that_cant_run_is_an_error_for_its_caller() {
     });
 }
 
+/// The method of a door that is switched off, whose script or lock is, or that lies in a folder doesn't run, whoever calls it,
+/// and its caller hears why. What the door holds can be read all the same. (User, 2026-12-24: "if its on the door, it stays
+/// closed. if its on the button, it opens".) Red: a method that asks only for the rows it binds.
+#[test]
+fn a_door_that_is_off_runs_no_method() {
+    use pe_world::components::{Active, Folder, register_folder};
+    big_stack(|| {
+        let mut m = Machine::new(door_and_button());
+        register_folder(&mut m.store);
+        let [on, off, unmarked, lockless, inside] = [1, 2, 3, 4, 5].map(|n| m.door(n, OPEN));
+        let folder = ObjectId::from_u128(6);
+        m.store.create(folder).unwrap();
+        m.store.insert(folder, Folder::default()).unwrap();
+        m.store.set_parent(inside, Some(folder), None).unwrap();
+        m.store.insert(off, Active { on: 0, ..Active::default() }).unwrap();
+        for (o, c) in [(unmarked, tag(DOOR)), (lockless, id(DOOR, "Lock"))] {
+            m.store.insert(o, Active::default().listing([c]).unwrap()).unwrap();
+        }
+        let doors = [on, off, unmarked, lockless, inside];
+        let buttons = [10, 11, 12, 13, 14].map(|n| m.button(n, BUTTON, doors[n as usize - 10], OPENS, 1.0));
+        assert_eq!(faults(&m.step(0)), []);
+        assert_eq!(buttons.map(|b| m.result(BUTTON, b)), [OPENED, OFF, OFF, OFF, OFF]);
+        assert_eq!(buttons.map(|b| m.float(BUTTON, "Pressed", b, 2)), [1.0, 0.0, 0.0, 0.0, 0.0], "each angle is read");
+        assert_eq!(doors.map(|d| m.angle(d).1), [1, 0, 0, 0, 0]);
+    });
+}
+
+/// A method sets fields of other objects with the rights of the object it was called on (logic.md 3.3b; world-model.md 7.8a),
+/// whoever calls it: a guest's door can't shut the lock of what an admin made, though the admin's button asks it to.
+#[test]
+fn a_method_sets_with_the_rights_of_the_object_it_is_on() {
+    use pe_core::MemberKey;
+    big_stack(|| {
+        let mut m = Machine::new(door_and_button());
+        let doors = [m.door(1, OPEN), m.door(2, OPEN)];
+        let buttons = [10, 11].map(|n| m.button(n, BUTTON, doors[n as usize - 10], LOCKS_UP, 0.0));
+        for b in buttons {
+            m.store.insert_raw(tag(DOOR), b, &[]).unwrap();
+            m.lock(b, OPEN);
+        }
+        let mut n = m.store.node(doors[1]);
+        n.creator = MemberKey([7; 32]);
+        m.store.set_node_record(doors[1], &n);
+        pe_world::components::register_made(&mut m.store);
+        let made = pe_world::components::Made { cube: [0; 3], thing: 1, _pad: [0; 7] };
+        m.store.insert(doors[1], made).unwrap();
+        assert_eq!(faults(&m.step(0)), []);
+        assert_eq!(buttons.map(|b| (m.result(BUTTON, b), m.word(DOOR, "Lock", b, 0))), [(OPENED, SHUT), (4, OPEN)]);
+    });
+}
+
 /// A method whose signature isn't the one its caller expects isn't that method.
 #[test]
 fn a_method_with_another_signature_is_no_method() {
@@ -343,7 +396,8 @@ fn a_method_with_another_signature_is_no_method() {
         let (script, mut changed) = load("door");
         changed.systems.iter_mut().find(|s| s.name == "open").unwrap().results.clear();
         let own = ["Door", "Lock", "Seen", "Knock", "pe.stopped"].map(|n| id(DOOR, n));
-        let table = [EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
+        let table =
+            [EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None }];
         let l = Loaded::bind(DOOR, script, changed, &own, tag(DOOR), &table, m.store.registry()).unwrap();
         m.logic.insert(l);
         assert_eq!(faults(&m.step(0)), []);
