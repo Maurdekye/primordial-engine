@@ -1,0 +1,215 @@
+//! Entries numbered for each receiver, and how each knows that it has all it was sent (regions, step 5).
+
+use super::*;
+use crate::codec::{Counts, Pair, Wire, encode};
+use pe_log::ChainKey;
+use pe_seams::Before;
+use pe_seams::acting::ActAt;
+use pe_seams::told::Carries;
+
+fn sim(n: u32, seed: u64) -> Sim {
+    let mut s = Sim::with(n, seed, |c| c.state_every = 18);
+    s.every_ms = vec![40; n as usize];
+    s
+}
+
+fn missing(s: &Sim, i: usize, author: usize) -> u64 {
+    s.nodes[i].missing_from(&s.keys.key(author)).into_iter().map(|r| r.end() - r.start() + 1).sum()
+}
+
+/// Whether `i` holds every entry that `author` stamped below the frame up to which it says so.
+fn holds_what_it_says(s: &Sim, i: usize, author: usize) -> Option<Frame> {
+    let whole = s.nodes[i].whole_from(&s.keys.key(author))?;
+    for (k, seq, stamp) in s.nodes[author].own_entries() {
+        assert!(stamp >= whole || s.nodes[i].has_at(&k, seq), "{i} lacks {seq} of {author}'s");
+    }
+    Some(whole)
+}
+
+/// With nothing lost each has what the others sent up to the last count, a quarter of a second ago and a trip.
+#[test]
+fn everybody_knows_that_they_have_everything() {
+    let mut s = sim(3, 61);
+    s.run(5_000);
+    let present = s.clock.frame_at(HostTime(s.now)).expect("it runs");
+    for (i, a) in (0..3).flat_map(|i| (0..3).map(move |a| (i, a))).filter(|(i, a)| i != a) {
+        let whole = holds_what_it_says(&s, i, a).expect("counted");
+        assert!(whole.0 + 60 > present.0, "{i} of {a}: {whole:?} at {present:?}");
+    }
+}
+
+/// A third of what goes to one member is lost for good. It never says that it has what it lacks, and asks for all of it: once
+/// nothing is lost any more it has everything. While all goes to everybody, no number is missing where the chains have no gap.
+#[test]
+fn what_got_lost_is_missed_and_asked_for() {
+    let mut s = sim(3, 62);
+    s.run(2_000);
+    s.loss = Some((2, 330));
+    let mut lacked = 0;
+    for t in 1..=40 {
+        s.run(2_000 + 100 * t);
+        for a in 0..2 {
+            holds_what_it_says(&s, 2, a);
+            lacked = lacked.max(missing(&s, 2, a));
+        }
+    }
+    assert!(lacked > 0, "nothing was ever missing");
+    s.loss = None;
+    s.every_ms = vec![0; 3];
+    s.run(14_000);
+    for a in 0..2 {
+        assert_eq!(missing(&s, 2, a), 0);
+        for (k, seq, _) in s.nodes[a].own_entries() {
+            assert!(s.nodes[2].linked_seq(&k) >= seq, "a gap in {a}'s chain before {seq}");
+        }
+    }
+    s.assert_same_final_log();
+}
+
+/// Between two who don't reach each other a third one passes on the counts and the numbers, so both still know what they have.
+#[test]
+fn over_a_dead_link_a_third_one_passes_the_numbers_on() {
+    let mut s = sim(3, 63);
+    s.links_down = vec![(0, 1, 2_000, 60_000), (1, 0, 2_000, 60_000)];
+    s.run(12_000);
+    let present = s.clock.frame_at(HostTime(s.now)).expect("it runs");
+    for (i, a) in [(0, 1), (1, 0)] {
+        let whole = holds_what_it_says(&s, i, a).expect("counted");
+        assert!(whole.0 + 120 > present.0, "{i} of {a}: {whole:?} at {present:?}");
+        assert_eq!(missing(&s, i, a), 0);
+    }
+}
+
+/// Only an author counts its own, and whoever was asked to pass it on: a count that is false, or that somebody else brings,
+/// changes nothing. One for this member's game before counts no more.
+#[test]
+fn nobody_counts_for_somebody_else() {
+    let mut s = sim(3, 64);
+    s.run(3_000);
+    let (zero, one, me) = (s.keys.key(0), s.keys.key(1), s.keys.key(2));
+    let at = HostTime(s.now);
+    let before = s.nodes[2].whole_from(&zero);
+    let far = Frame(1 << 30);
+    // As the first would sign it, brought by the second.
+    let c = s.nodes[0].own_counts(far);
+    assert_eq!(s.nodes[2].receive(one, Lane::Protocol, &encode(&Wire::Counts(c.clone())), at), Ok(()));
+    assert_eq!(s.nodes[2].whole_from(&zero), before);
+    let more = Counts { sent: vec![(me, Frame(0), 1)], ..c };
+    let r = s.nodes[2].receive(zero, Lane::Protocol, &encode(&Wire::Counts(more)), at);
+    assert!(matches!(r, Err(ref f) if f.kind == pe_seams::FaultKind::BadSignature), "{r:?}");
+    assert_eq!(s.nodes[2].whole_from(&zero), before);
+    // An ask for the numbers between two other games is answered with nothing.
+    let queued = s.nodes[0].queued();
+    let old = Wire::FetchNumbers {
+        author: zero,
+        by: me,
+        pair: Pair { author: Frame(9), to: Frame(0) },
+        ranges: vec![(1, 5)],
+    };
+    assert_eq!(s.nodes[0].receive(me, Lane::Protocol, &encode(&old), at), Ok(()));
+    assert_eq!(s.nodes[0].queued(), queued);
+}
+
+/// A number counts once its entry is here and checked, not when it comes in: one that is refused is still missing, and counts
+/// when the true one comes.
+#[test]
+fn a_refused_entry_does_not_count_as_here() {
+    let mut s = sim(3, 65);
+    s.run(2_000);
+    s.loss = Some((2, 1_000));
+    s.run(2_300);
+    let (zero, me, at) = (s.keys.key(0), s.keys.key(2), HostTime(s.now));
+    let (pair, n, e) = s.nodes[0].last_given(&me);
+    let key = ChainKey { author: zero, chain: e.entry.chain };
+    let has = |s: &Sim| s.nodes[2].has_at(&key, e.entry.seq);
+    let lacks = |s: &Sim| s.nodes[2].missing_from(&zero).iter().any(|r| r.contains(&n));
+    let brings =
+        |e: SignedEntry| encode(&Wire::Numbered { author: zero, to: me, pair, entries: vec![(n, e)], named: vec![] });
+    let mut spoilt = e.clone();
+    spoilt.sig.0[5] ^= 1;
+    // Whether it is refused at once or on the next tick is no matter here.
+    let _ = s.nodes[2].receive(zero, Lane::Action, &brings(spoilt), at);
+    let counts = s.nodes[0].own_counts(Frame(1 << 20));
+    assert_eq!(s.nodes[2].receive(zero, Lane::Protocol, &encode(&Wire::Counts(counts)), at), Ok(()));
+    s.run(2_400);
+    assert!(!has(&s) && lacks(&s));
+    let at = HostTime(s.now);
+    assert_eq!(s.nodes[2].receive(zero, Lane::Action, &brings(e.clone()), at), Ok(()));
+    assert!(has(&s) && !lacks(&s));
+}
+
+/// Members send each other only what concerns them. An entry that names where it acts goes to nobody until it is said who needs it, then to
+/// those alone, each once, and to whoever is named later on too. One that names no place goes to everybody at once, as a
+/// chain's first does. Nobody misses anything that wasn't for them. Red with such an entry sent to all, and with whoever is named
+/// later on left out.
+#[test]
+fn an_entry_that_names_a_place_goes_only_to_those_it_is_said_to_concern() {
+    let mut s = Sim::with(3, 66, |c| (c.state_every, c.parts_only) = (18, true));
+    s.every_ms = vec![0; 3];
+    s.run(2_000);
+    let act = |s: &mut Sim, places: &[u32]| {
+        let stamp = s.clock.frame_at(HostTime(s.now)).expect("it runs");
+        let places = places.iter().map(|p| Before { place: *p, last: 0 }).collect();
+        let e = s.builders[0].next_at(Class::Input, stamp, Bytes::from_static(b"act"), places);
+        let e = s.nodes[0].submit(e).expect("its own").entry;
+        ActAt { author: e.author, chain: e.chain, seq: e.seq }
+    };
+    let on = |s: &mut Sim| {
+        let now = s.now / MS;
+        s.run(now + 400);
+    };
+    let has = |s: &Sim, at: &ActAt| [1, 2].map(|i| s.nodes[i].has_act(at));
+    let [first, here, none] = [act(&mut s, &[3]), act(&mut s, &[3]), act(&mut s, &[])];
+    on(&mut s);
+    assert_eq!([first, here, none].map(|a| has(&s, &a)), [[true; 2], [false; 2], [true; 2]]);
+    let (me, one, two) = (s.keys.key(0), s.keys.key(1), s.keys.key(2));
+    s.nodes[0].send_act(&here, &[one, me]);
+    on(&mut s);
+    assert_eq!(has(&s, &here), [true, false]);
+    // Once is enough, and nobody sends what is somebody else's.
+    let queued = [0, 1].map(|i: usize| s.nodes[i].queued());
+    s.nodes[0].send_act(&here, &[one]);
+    s.nodes[1].send_act(&here, &[two]);
+    assert_eq!([0, 1].map(|i: usize| s.nodes[i].queued()), queued);
+    s.nodes[0].send_act(&here, &[one, two]);
+    on(&mut s);
+    assert_eq!(has(&s, &here), [true; 2]);
+    on(&mut s);
+    assert_eq!([missing(&s, 1, 0), missing(&s, 2, 0)], [0, 0]);
+}
+
+/// To whom an entry goes that names a place is said some frames after its own, once that frame is stepped. Until then nobody hears that all from before a later frame was sent
+/// to them: whoever puts two sides together waits for that, and would do it without the last frames. Once it is said, it goes on, also for somebody whom the entry
+/// doesn't concern. Red with the counts going up to the next frame to be stamped.
+#[test]
+fn nobody_says_that_all_was_sent_before_it_is_known_to_whom_it_goes() {
+    let mut s = Sim::with(3, 67, |c| (c.state_every, c.parts_only) = (18, true));
+    s.every_ms = vec![0; 3];
+    s.run(2_000);
+    let (zero, one, two) = (s.keys.key(0), s.keys.key(1), s.keys.key(2));
+    let now = |s: &Sim| s.clock.frame_at(HostTime(s.now)).expect("it runs");
+    let act = |s: &mut Sim| {
+        let at = now(s);
+        let e = s.builders[0].next_at(Class::Input, at, Bytes::from_static(b"act"), vec![Before { place: 3, last: 0 }]);
+        let e = s.nodes[0].submit(e).expect("its own").entry;
+        (e.stamp, ActAt { author: e.author, chain: e.chain, seq: e.seq })
+    };
+    let first = act(&mut s).0;
+    Carries::said_whom_below(&mut s.nodes[0], first.next());
+    let on = |s: &mut Sim| {
+        let now = s.now / MS;
+        s.run(now + 1_000);
+    };
+    on(&mut s);
+    let (stamp, at) = act(&mut s);
+    assert!(stamp > first);
+    on(&mut s);
+    let whole = |s: &Sim| [1, 2].map(|i: usize| s.nodes[i].whole_from(&zero).expect("counted"));
+    assert_eq!(whole(&s), [stamp; 2], "up to the one of which nobody said anything yet");
+    s.nodes[0].send_act(&at, &[one]);
+    let said = now(&s);
+    Carries::said_whom_below(&mut s.nodes[0], said);
+    on(&mut s);
+    assert_eq!([1, 2].map(|i: usize| s.nodes[i].has_act(&at)), [true, false]);
+    assert!(whole(&s).iter().all(|f| *f > stamp), "{:?}, {two:?} isn't concerned", whole(&s));
+}
