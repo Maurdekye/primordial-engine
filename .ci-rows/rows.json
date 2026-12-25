@@ -1,0 +1,100 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5490bef70724c478516ca43dc9205cf838100341",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_both_did",
+    "what_goes_where_only_one",
+    "what_two_did_apart",
+    "one_who_comes_back_to_two"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5490bef70724c478516ca43dc9205cf838100341",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_slow_player_in_a_domain_of_cells",
+    "whoever_stays_in_their_world",
+    "whoever_is_left_alone",
+    "whoever_lost_something",
+    "whoever_notices_last",
+    "of_three_who_lack",
+    "what_only_they_had_stays"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4e99fbc91a1ce3971643ca4a9932032638c60779",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_a_guest_left_stands",
+    "only_what_is_stored_goes",
+    "a_place_is_stored_by_somebody",
+    "whoever_kept_an_old_copy",
+    "what_a_friend_does_far_away"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4e99fbc91a1ce3971643ca4a9932032638c60779",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "walking::",
+    "a_home_opens_with_what_is_near_and_keeps_the_rest",
+    "what_moves_while_something_goes_wrong",
+    "what_a_friend_does_right_after_the_first_table_is_written"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

@@ -1,0 +1,1985 @@
+//! (Regions, step 3c; replica.md 6.5) A player walks along a row of towers with only what is near them, and gets each place they come
+//! to from somebody who has it: in all of it, checked, and exactly as it is there. A failing version for each rule is named at its
+//! test.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use pe_core::coords::CellKey;
+use pe_replica::mock::MockClock;
+use pe_replica::{KeptPolicy, PeWorld, ReplicaConfig, ReplicaImpl};
+use pe_seams::cubes::EVERYTHING;
+use pe_seams::far::Answer;
+use pe_seams::presence::walking::{Came, CellAsk, Gave, Left, MayBeOld, Newly, NotTaken, Says, Sees, Walks, Wanted};
+use pe_seams::presence::{Centres, ORDINARY, Zone};
+use pe_seams::test_util::{EntryBuilder, TestKeys};
+use pe_seams::{
+    Class, DomainId, EntrySource, Frame, GoesOn, HostTime, MemberKey, ObjectId, Offset, Pos, Replica, SignedEntry,
+};
+use pe_sim::Transform;
+use pe_world::components::{Access, Collider, RigidBody, body_kind, shape_kind};
+use pe_world::edit::{Actor, Op, Row, Target, Transaction};
+use pe_world::here::CellState;
+use pe_world::{BlobStore, GENESIS, Input, InputSettings, World, perm};
+
+const SITES: u128 = 12;
+const HIGH: u128 = 4;
+/// A frame is stated every so many.
+const EVERY: u64 = 12;
+/// No action comes later than this many frames.
+const BEHIND: u64 = 10;
+/// The walker, and somebody who has all of the world.
+const WALKER: usize = 0;
+const GIVER: usize = 1;
+
+fn oid(n: u128) -> ObjectId {
+    ObjectId::from_u128(n)
+}
+
+fn brick(site: u128, k: u128) -> ObjectId {
+    oid(100 * (site + 1) + k)
+}
+
+fn pos(x: f64, y: f64, z: f64) -> Pos {
+    Pos::ORIGIN.checked_add(Offset([x, y, z])).expect("in range")
+}
+
+fn middle(site: u128) -> f64 {
+    32.0 * site as f64 + 16.0
+}
+
+/// A row of towers, one in each cell of 32 m, and a pebble beside each, in a smaller cell.
+fn genesis(keys: &TestKeys) -> World {
+    let mut w = World::new(1, BlobStore::default());
+    let k = keys.key(0);
+    for m in 0..2 {
+        w.set_member(keys.key(m), perm::EDITOR | perm::ADMIN);
+    }
+    w.create(oid(8), None, k, GENESIS).expect("made");
+    w.set_access(oid(8), Access::default()).expect("the settings");
+    let settings = InputSettings { push_budget: 1_000_000, ..w.input_settings() };
+    w.set_input_settings(settings).expect("within what is allowed");
+    w.set_sim_range(1).expect("a range");
+    let mut make = |id: ObjectId, at: Pos, kind: u32, half: [f32; 3]| {
+        w.create(id, None, k, GENESIS).expect("made");
+        w.insert(id, Transform::at(at)).expect("placed");
+        let body = RigidBody {
+            kind,
+            friction: 0.6,
+            gravity_scale: 1.0,
+            may_sleep: 1,
+            grabbable: 1,
+            density: 500.0,
+            ..RigidBody::DYNAMIC_DEFAULT
+        };
+        w.insert(id, body).expect("a body");
+        let shape = Collider { kind: shape_kind::BOX, size: half, ..Collider::default() };
+        w.insert(id, shape).expect("a shape");
+    };
+    make(oid(1), pos(16.0 * SITES as f64, -0.5, 16.0), body_kind::STATIC, [16.0 * SITES as f32 + 20.0, 0.5, 20.0]);
+    for site in 0..SITES {
+        for n in 0..HIGH {
+            let off = 0.05 * ((n * 7 + site * 3) % 5) as f64;
+            let at = pos(middle(site) + off, 0.25 + 0.5 * n as f64, 16.0 - off);
+            make(brick(site, n), at, body_kind::DYNAMIC, [0.25; 3]);
+        }
+        make(brick(site, HIGH), pos(middle(site) + 3.0, 0.03, 18.0), body_kind::DYNAMIC, [0.03; 3]);
+    }
+    w
+}
+
+/// What somebody at a site signs: they take part in things as small as the pebbles.
+fn stand(site: u128) -> Centres {
+    Centres::of(pos(middle(site), 1.0, 16.0), ORDINARY - 5).expect("a place")
+}
+
+fn zone(site: u128, cells: u8) -> Zone {
+    Zone { centres: stand(site), cells }
+}
+
+#[derive(Default)]
+struct Source {
+    entries: BTreeMap<Frame, Vec<SignedEntry>>,
+    changed: Option<Frame>,
+    horizon: Option<Frame>,
+}
+
+impl Source {
+    fn add(&mut self, e: SignedEntry) {
+        let f = e.entry.stamp;
+        let at = self.entries.entry(f).or_default();
+        at.push(e);
+        at.sort_by_key(|e| (e.entry.chain, e.entry.seq));
+        self.changed = Some(self.changed.map_or(f, |c| c.min(f)));
+    }
+}
+
+impl EntrySource for Source {
+    fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+        Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
+    }
+    fn kept_from(&self) -> Frame {
+        Frame(0)
+    }
+    fn take_changed_from(&mut self) -> Option<Frame> {
+        self.changed.take()
+    }
+    fn horizon(&self) -> Option<Frame> {
+        self.horizon
+    }
+}
+
+const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_234_567_891) };
+
+struct Machine {
+    r: ReplicaImpl<PeWorld>,
+    source: Source,
+    /// No action comes later here than this many frames.
+    behind: u64,
+}
+
+impl Machine {
+    fn new(w: World, me: MemberKey) -> Machine {
+        Machine::keeping(w, me, KeptPolicy::at(pe_seams::SimRate::DEFAULT))
+    }
+
+    fn keeping(w: World, me: MemberKey, kept: KeptPolicy) -> Machine {
+        Machine::built(w, me, kept, true)
+    }
+
+    /// `beside`: whether a copy steps what comes too late for the live line.
+    fn built(w: World, me: MemberKey, kept: KeptPolicy, beside: bool) -> Machine {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.kept = kept;
+        // A frame can be asked for once nothing changes it any more.
+        config.on_loop_cap = BEHIND;
+        config.cut_every = 4;
+        config.sig_every = EVERY;
+        config.state_every = EVERY;
+        config.skip_unsigned_roots = true;
+        let r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica");
+        let r = if beside { r.with_reruns().with_swaps(15) } else { r };
+        let mut r = r.with_places().with_sig_thread_inline();
+        r.tell_others(me, EVERY);
+        r.ask_who_tells(Arc::new(|_, _, _| true));
+        Machine { r, source: Source::default(), behind: BEHIND }
+    }
+
+    fn to(&mut self, f: u64) {
+        self.source.horizon = f.checked_sub(self.behind).map(Frame);
+        self.r.advance(Frame(f), &mut self.source);
+        // What came in from further back is stepped beside the live line: the present waits for it. So it does for places that wake.
+        for turn in 0.. {
+            let s = self.r.rerun_status();
+            // One that has come in counts as under way until nothing goes back to before it any more.
+            let done = s.job.is_none() && (!s.under_way || s.replaced.is_some());
+            // It leaves the present where it had come to.
+            if done && self.r.frame() == Frame(f) && !self.wake() {
+                break;
+            }
+            assert!(turn < 1_000, "frame {f}: {s:?}");
+            self.r.advance(Frame(f), &mut self.source);
+        }
+        let _ = self.r.sig_points_due(self.source.horizon, 8, &self.source);
+        if let Some(b) = self.r.beside() {
+            let _ = b.sig_points_due(self.source.horizon, 8, &self.source);
+        }
+        assert_eq!((self.r.frame(), self.r.faults()), (Frame(f), 0));
+    }
+
+    fn world(&self) -> &World {
+        self.r.world().world()
+    }
+
+    /// Each place here that is to wake gets its minute, and what comes of it goes in. Whether there was any.
+    fn wake(&mut self) -> bool {
+        let places = self.r.places().expect("with places");
+        let jobs = places.wake_here(64);
+        let any = !jobs.is_empty();
+        for job in jobs {
+            places.put_in(job().expect("stepped")).expect("it goes in");
+        }
+        any
+    }
+
+    fn walks(&mut self) -> &mut dyn Walks {
+        self.r.walks().expect("a world of which everybody has a part")
+    }
+}
+
+/// What the walker wants: one cell more than their range, and `doubts` once more.
+struct Wants {
+    zone: Zone,
+    doubts: Vec<CellKey>,
+    apart: Vec<CellKey>,
+}
+
+impl Wants {
+    fn at(site: u128) -> Wants {
+        Wants { zone: zone(site, 2), doubts: Vec::new(), apart: Vec::new() }
+    }
+}
+
+fn lies_in(inner: &CellKey, outer: &CellKey) -> bool {
+    let up = outer.level - inner.level;
+    up >= 0 && (0..3).all(|a| inner.c[a] >> up == outer.c[a])
+}
+
+impl Sees for Wants {
+    fn wants(&self, cell: &CellKey) -> bool {
+        self.zone.holds(cell)
+    }
+    fn zone(&self) -> &Zone {
+        &self.zone
+    }
+    fn doubts(&self, cell: &CellKey, _: Frame) -> bool {
+        self.doubts.contains(cell)
+    }
+    fn doubts_in(&self, cube: &CellKey, _: Frame) -> bool {
+        self.doubts.iter().any(|c| lies_in(c, cube))
+    }
+    fn apart(&self, cube: &CellKey) -> bool {
+        self.apart.contains(cube)
+    }
+}
+
+/// A request and its answer, on their way.
+struct Asked {
+    at: Frame,
+    zone: Zone,
+    asks: Vec<CellAsk>,
+    gave: Gave,
+}
+
+impl Asked {
+    /// The walker asks for what they lack at `site`, and the giver answers at once. `None` if nothing is lacking.
+    fn ask(walker: &mut Machine, giver: &mut Machine, wants: &Wants, me: MemberKey) -> Option<Asked> {
+        Asked::ask_for(walker.walks(), giver, wants, me)
+    }
+
+    fn ask_for(walks: &dyn Walks, giver: &mut Machine, wants: &Wants, me: MemberKey) -> Option<Asked> {
+        let at = walks.asks_as_of()?;
+        let asks = walks.with_own(at, &wants.zone, walks.lacks(wants, 512));
+        if asks.is_empty() {
+            return None;
+        }
+        let guessed = walks.guesses(at, &wants.zone, &asks);
+        let wanted = Wanted {
+            asker: me,
+            at,
+            cells: &asks,
+            zone: &wants.zone,
+            guessed: &guessed,
+            only_hashes: false,
+            alone: false,
+            most: 0,
+        };
+        let gave = giver.walks().give(&wanted, &|_, _| true);
+        Some(Asked { at, zone: wants.zone.clone(), asks, gave })
+    }
+
+    fn take(&self, walker: &mut Machine) -> Result<usize, NotTaken> {
+        self.take_in(walker.walks())
+    }
+
+    fn take_in(&self, walks: &mut dyn Walks) -> Result<usize, NotTaken> {
+        let cells: Vec<(CellAsk, Says)> = self.asks.iter().copied().zip(self.gave.says.iter().copied()).collect();
+        let (rest, bytes) = (self.gave.rest, &self.gave.bytes[..]);
+        walks.take(&Came { at: self.at, cells: &cells, zone: &self.zone, rest, bytes })
+    }
+}
+
+type Seen = (Option<pe_physics::Pose>, Option<([f32; 3], [f32; 3])>, Option<Transform>);
+
+fn seen(m: &Machine, x: ObjectId) -> Seen {
+    let ph = m.r.physics();
+    (ph.pose(x).ok(), ph.velocity(x).ok(), m.world().store().get::<Transform>(x).copied())
+}
+
+fn push(b: &mut EntryBuilder, f: u64, object: ObjectId, impulse: [f32; 3]) -> SignedEntry {
+    b.next(Class::Input, Frame(f), Bytes::from(Input::Push { object, impulse, at: None }.encode()))
+}
+
+struct Two {
+    keys: TestKeys,
+    b: Vec<EntryBuilder>,
+    walker: Machine,
+    giver: Machine,
+}
+
+impl Two {
+    /// Both have all of the world, and the walker stands at site 1.
+    fn new() -> Two {
+        Two::keeping(KeptPolicy::at(pe_seams::SimRate::DEFAULT))
+    }
+
+    fn keeping(kept: KeptPolicy) -> Two {
+        let keys = TestKeys::new(5, 2);
+        let w = genesis(&keys);
+        Two::of(keys, w, kept)
+    }
+
+    fn of(keys: TestKeys, w: World, kept: KeptPolicy) -> Two {
+        let b = vec![EntryBuilder::new(&keys, WALKER), EntryBuilder::new(&keys, GIVER)];
+        let machine = |m: usize| Machine::keeping(w.clone(), keys.key(m), kept);
+        let (walker, giver) = (machine(WALKER), machine(GIVER));
+        let mut two = Two { keys, b, walker, giver };
+        two.goes(2, 1);
+        let stands = Input::Present { centres: stand(SITES - 1), jumps: false };
+        let e = two.b[GIVER].next(Class::Input, Frame(2), Bytes::from(stands.encode()));
+        two.add(e);
+        two
+    }
+
+    fn add(&mut self, e: SignedEntry) {
+        self.walker.source.add(e.clone());
+        self.giver.source.add(e);
+    }
+
+    /// The walker signs to be at a site.
+    fn goes(&mut self, f: u64, site: u128) {
+        let present = Input::Present { centres: stand(site), jumps: true };
+        let e = self.b[WALKER].next(Class::Input, Frame(f), Bytes::from(present.encode()));
+        self.add(e);
+    }
+
+    fn to(&mut self, f: u64) {
+        self.giver.to(f);
+        self.walker.to(f);
+    }
+
+    /// The walker lets everything go that is more than three cells away from `site`.
+    fn drops(&mut self, site: u128) {
+        let keep = zone(site, 3);
+        if self.walker.walks().is_whole() {
+            self.walker.walks().become_part();
+        }
+        self.walker.walks().drop_unkept(&|c| keep.holds(c), &|c| keep.meets(c), 64);
+    }
+
+    /// Everything in the cells next to `site` is the same for both.
+    fn same(&self, what: &str, site: u128) {
+        for s in site.saturating_sub(1)..=(site + 1).min(SITES - 1) {
+            for n in 0..=HIGH {
+                let (a, b) = (seen(&self.walker, brick(s, n)), seen(&self.giver, brick(s, n)));
+                assert!(b.0.is_some() && a == b, "{what}: brick {n} of site {s}: {a:?}, not {b:?}");
+            }
+        }
+    }
+}
+
+/// They walk from one end to the other, with bricks pushed about on the way, before a place comes, while it does and after. Each
+/// place is there before they reach it, is what the other one has, and goes again behind them. Red with the cells taken as they
+/// come but not stepped on from their own frame, with smaller cells left out of an answer, and with the world's first
+/// state always counted among those that something may be stepped from.
+#[test]
+fn whoever_walks_has_every_place_they_come_to() {
+    // States are kept for four seconds here, not for ten minutes: what went is remembered as long as one is kept that has it.
+    let kept = KeptPolicy { every: 60, window: 240, ..KeptPolicy::at(pe_seams::SimRate::DEFAULT) };
+    let mut two = Two::keeping(kept);
+    let me = two.keys.key(WALKER);
+    let mut site = 1;
+    let mut on_way: Option<(u64, Asked)> = None;
+    let (mut came, mut bytes, mut most_here) = (0, 0, 0);
+    for f in 1..=1_400u64 {
+        if f % 120 == 0 && site + 2 < SITES {
+            site += 1;
+            two.goes(f, site);
+        }
+        if f % 35 == 0 {
+            // Some of these are past, some near, some ahead of the walker. Only who is in range of a brick can push it.
+            let of = u128::from(f / 35 * 5) % SITES;
+            let who = if of.abs_diff(site) <= 1 { WALKER } else { GIVER };
+            let e = push(&mut two.b[who], f - f % 4, brick(of, u128::from(f) % HIGH), [30.0, 60.0, -20.0]);
+            two.add(e);
+        }
+        two.to(f);
+        if f < 30 {
+            continue;
+        }
+        if f % 15 == 0 {
+            two.drops(site);
+        }
+        match &on_way {
+            Some((at, asked)) if *at <= f => {
+                // What they let go a moment ago is still in their older state.
+                let here = |s: &Says| matches!(s, Says::Here(_) | Says::Same);
+                assert!(asked.gave.says.iter().all(here), "{f}: {:?}", asked.gave.says);
+                came += asked.take(&mut two.walker).unwrap_or_else(|e| panic!("frame {f}: {e:?}"));
+                bytes += asked.gave.bytes.len();
+                on_way = None;
+            }
+            Some(_) => {}
+            None => {
+                let asked = Asked::ask(&mut two.walker, &mut two.giver, &Wants::at(site), me);
+                on_way = asked.map(|a| (f + 9, a));
+            }
+        }
+        if f > 200 && f % 120 > 60 {
+            two.same(&format!("frame {f}"), site);
+            let here = (0..SITES).filter(|&s| two.walker.world().store().exists(brick(s, 0))).count();
+            most_here = most_here.max(here);
+        }
+    }
+    let open = two.walker.world().open();
+    assert!(open.things.is_empty(), "{open:?}");
+    println!("{came} things came, in {bytes} bytes; {most_here} of {SITES} sites here at most");
+    let since = two.walker.r.unwanted_since().unwrap_or(Frame(1_400));
+    assert!(since > Frame(1_000), "what went long ago is forgotten: {since:?}");
+    assert!(came > 5 * 6 && most_here <= 8, "{came}, {most_here}");
+}
+
+/// The walker stands somewhere with a part of the world and `f` frames on the clock, and lacks the place beyond.
+fn lacking() -> (Two, u64, Wants) {
+    let keys = TestKeys::new(5, 2);
+    let w = genesis(&keys);
+    lacking_of(keys, w)
+}
+
+fn lacking_of(keys: TestKeys, w: World) -> (Two, u64, Wants) {
+    let mut two = Two::of(keys, w, KeptPolicy::at(pe_seams::SimRate::DEFAULT));
+    for f in 1..=100 {
+        two.to(f);
+        if f > 30 {
+            two.drops(1);
+        }
+    }
+    assert!(!two.walker.world().store().exists(brick(9, 0)), "it has gone");
+    two.goes(101, 6);
+    (101..=140).for_each(|f| two.to(f));
+    (two, 140, Wants::at(6))
+}
+
+/// A giver who leaves something out, sends something else than they say, or says that nothing smaller lies in a cell though there
+/// does, is found out, and nothing of it goes in. Red with any of the checks left out.
+#[test]
+fn what_isn_t_as_its_giver_says_doesn_t_come_in() {
+    let (mut two, _, wants) = lacking();
+    let me = two.keys.key(WALKER);
+    let good = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("something is lacking");
+    let before = two.walker.world().clone();
+    let mut refused = |what: &str, a: &Asked| {
+        let r = a.take(&mut two.walker);
+        assert!(matches!(r, Err(NotTaken::Wrong(_))), "{what}: {r:?}");
+        println!("{what}: {r:?}");
+    };
+    let full = |a: &Asked| a.gave.says.iter().position(|s| matches!(s, Says::Here(_))).expect("one that is here");
+    let with = |change: &dyn Fn(&mut Asked)| {
+        let Asked { at, zone, asks, gave } = &good;
+        let mut a = Asked { at: *at, zone: zone.clone(), asks: asks.clone(), gave: gave.clone() };
+        change(&mut a);
+        a
+    };
+    refused(
+        "another hash",
+        &with(&|a| {
+            let i = full(a);
+            a.gave.says[i] = Says::Here(pe_seams::Hash([7; 32]));
+        }),
+    );
+    refused("another frame", &with(&|a| a.at = Frame(a.at.0 - EVERY)));
+    refused("something that came along", &with(&|a| a.gave.rest = pe_seams::Hash([7; 32])));
+    refused("nothing sent", &with(&|a| a.gave.bytes.clear()));
+    refused(
+        "bytes missing",
+        &with(&|a| {
+            a.gave.bytes.pop();
+        }),
+    );
+    refused("the same as nothing", &with(&|a| a.gave.says.iter_mut().for_each(|s| *s = Says::Same)));
+    refused(
+        "more than was asked for",
+        &with(&|a| {
+            let i = full(a);
+            a.asks.remove(i);
+            a.gave.says.remove(i);
+        }),
+    );
+    // A brick or a pebble that the giver hasn't got, and says nothing of.
+    for n in [1, HIGH] {
+        let mut w = genesis(&two.keys);
+        w.insert(brick(6, n), Transform::at(pos(middle(6), 0.25, 3_000.0))).expect("far away");
+        let mut liar = Machine::new(w, two.keys.key(GIVER));
+        liar.source.entries = two.giver.source.entries.clone();
+        (1..=140).for_each(|f| liar.to(f));
+        let mut a = Asked::ask(&mut two.walker, &mut liar, &wants, me).expect("something is lacking");
+        a.gave.says = good.gave.says.clone();
+        let r = a.take(&mut two.walker);
+        assert!(matches!(r, Err(NotTaken::Wrong(_))), "brick {n}: {r:?}");
+    }
+    assert!(two.walker.world().here().is_same(before.here()), "nothing went in");
+    good.take(&mut two.walker).expect("as it is");
+    (141..=160).for_each(|f| two.to(f));
+    two.same("after it all", 6);
+}
+
+/// A place somebody was in meanwhile is asked for again: where nothing changed the answer is one word, and nothing is stepped again; else
+/// the new state takes the place of the old. Red if what is here is never replaced, and with the ground asked for along with it.
+#[test]
+fn a_place_that_may_have_changed_is_asked_for_by_its_hash() {
+    let (mut two, mut f, mut wants) = lacking();
+    let me = two.keys.key(WALKER);
+    Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking").take(&mut two.walker).expect("right");
+    let run = |two: &mut Two, f: &mut u64, n: u64| {
+        for _ in 0..n {
+            *f += 1;
+            two.to(*f);
+        }
+    };
+    run(&mut two, &mut f, 40);
+    assert_eq!(two.walker.walks().lacks(&wants, 512), []);
+    let place = |s: u128| CellKey { level: ORDINARY, c: [s as i128, 0, 0] };
+    wants.doubts = vec![place(5), place(6)];
+    let again = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("in doubt");
+    assert_eq!(again.asks.iter().map(|a| a.cell).collect::<Vec<_>>(), [place(5), place(6)]);
+    assert!(again.asks.iter().all(|a| a.have.is_some()));
+    assert_eq!(again.gave.says, [Says::Same; 2]);
+    let put_in = two.walker.r.cell_counts().put_in;
+    assert_eq!(again.take(&mut two.walker), Ok(0));
+    run(&mut two, &mut f, 20);
+    assert_eq!(two.walker.r.cell_counts().put_in, put_in, "nothing is stepped again");
+    let since = |two: &Two, c| two.walker.world().here().known(c).and_then(|k| pe_world::walk::since(&k));
+    assert_eq!(since(&two, &place(6)), Some(again.at));
+
+    // The giver knows of a push that never reached the walker's machine. It is by the walker, since only they are in range.
+    let e = push(&mut two.b[WALKER], f + 1, brick(6, HIGH - 1), [60.0, 0.0, 10.0]);
+    two.giver.source.add(e);
+    run(&mut two, &mut f, 150);
+    assert_ne!(seen(&two.walker, brick(6, HIGH - 1)), seen(&two.giver, brick(6, HIGH - 1)));
+    let again = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("in doubt");
+    assert!(matches!(again.gave.says[..], [Says::Same, Says::Here(_)]), "{:?}", again.gave.says);
+    assert!(again.take(&mut two.walker).expect("right") > 0);
+    // Until it is stepped in, the older copy is still here. It isn't asked for once more meanwhile (@chunks-reviewer). Red where that goes only for a place of
+    // which there is none.
+    let walks = two.walker.walks();
+    let next = walks.with_own(again.at, &wants.zone, walks.lacks(&wants, 512));
+    assert!(next.iter().all(|a| a.cell != place(6)), "{next:?}");
+    // The state it came as of is still the one to ask by and to give from: all but this place is as it was stated. Red with none of it given any more, and with
+    // the place given as it was before.
+    assert_eq!(two.walker.walks().asks_as_of(), Some(again.at));
+    let says = |m: &mut Machine| [5, 6].map(|s| gives(m, me, again.at, place(s), 6).says[0]);
+    let theirs = says(&mut two.giver);
+    assert_eq!(says(&mut two.walker), [theirs[0], Says::NotYet]);
+    run(&mut two, &mut f, 20);
+    two.same("replaced", 6);
+}
+
+/// (@engine-architect) With an answer comes what the player needs from elsewhere, or named as a guess. If that is here just as it came, nothing is stepped
+/// again for it, however often it comes; if it is another, it goes in as before. Red with everything that comes along taken for new: a newcomer stepped the
+/// same frames again twelve times a second, and had no frame left to ask as of.
+#[test]
+fn what_comes_along_and_is_here_already_is_nothing_new() {
+    let (mut two, mut f, mut wants) = lacking();
+    let me = two.keys.key(WALKER);
+    Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking").take(&mut two.walker).expect("right");
+    let run = |two: &mut Two, f: &mut u64, n: u64| {
+        for _ in 0..n {
+            *f += 1;
+            two.to(*f);
+        }
+    };
+    run(&mut two, &mut f, 40);
+    let place = |s: u128| CellKey { level: ORDINARY, c: [s as i128, 0, 0] };
+    wants.doubts = vec![place(6)];
+    // The tower next door comes along each time.
+    let ask = |two: &mut Two| {
+        let mut a = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("in doubt");
+        let guessed: Vec<ObjectId> = (0..HIGH).map(|n| brick(5, n)).collect();
+        let wanted = Wanted {
+            asker: me,
+            at: a.at,
+            cells: &a.asks,
+            zone: &a.zone,
+            guessed: &guessed,
+            only_hashes: false,
+            alone: false,
+            most: 0,
+        };
+        a.gave = two.giver.walks().give(&wanted, &|_, _| true);
+        assert_eq!(a.gave.says, [Says::Same]);
+        assert!(!a.gave.bytes.is_empty(), "something comes along");
+        a
+    };
+    let put_in = two.walker.r.cell_counts().put_in;
+    for _ in 0..3 {
+        let a = ask(&mut two);
+        assert_eq!(a.take(&mut two.walker), Ok(0));
+        assert_eq!(two.walker.walks().asks_as_of(), Some(a.at));
+        run(&mut two, &mut f, 20);
+        let known = two.walker.world().here().known(&place(6));
+        assert_eq!(known.and_then(|k| pe_world::walk::since(&k)), Some(a.at), "and it counts as right as of then");
+    }
+    assert_eq!(two.walker.r.cell_counts().put_in, put_in, "nothing is stepped again");
+    // A push that never reached the walker's machine.
+    let e = push(&mut two.b[WALKER], f + 1, brick(5, HIGH - 1), [60.0, 0.0, 10.0]);
+    two.giver.source.add(e);
+    run(&mut two, &mut f, 150);
+    assert_ne!(seen(&two.walker, brick(5, HIGH - 1)), seen(&two.giver, brick(5, HIGH - 1)));
+    assert!(ask(&mut two).take(&mut two.walker).expect("right") > 0, "a real difference isn't left out");
+    run(&mut two, &mut f, 20);
+    assert!(two.walker.r.cell_counts().put_in > put_in);
+}
+
+/// What `m` gives `asker` of `cell` as of `at`, for somebody who stands at `site` and needs nothing else.
+fn gives(m: &mut Machine, asker: MemberKey, at: Frame, cell: CellKey, site: u128) -> Gave {
+    let (cells, zone) = ([CellAsk { cell, within: false, have: None }], zone(site, 2));
+    let wanted =
+        Wanted { asker, at, cells: &cells, zone: &zone, guessed: &[], only_hashes: false, alone: true, most: 0 };
+    m.walks().give(&wanted, &|_, _| true)
+}
+
+/// Whoever walks takes places in as of their newest stated frame all the time. That frame still counts: they ask by it, and give everything of it that
+/// was here then, just as before. The new place they give as of the next one. Red with the whole state spoiled by it, and with the place said not to be had.
+/// Red too with the next one given and asked by before others have it.
+#[test]
+fn whoever_takes_a_place_in_goes_on_giving_the_others() {
+    let (mut two, f, wants) = lacking();
+    let me = two.keys.key(WALKER);
+    let place = |s: u128| CellKey { level: ORDINARY, c: [s as i128, 0, 0] };
+    let asked = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking");
+    let before = gives(&mut two.walker, me, asked.at, place(2), 2);
+    assert!(matches!(before.says[..], [Says::Here(_)]), "{:?}", before.says);
+    asked.take(&mut two.walker).expect("right");
+    assert_eq!(two.walker.walks().asks_as_of(), Some(asked.at));
+    assert_eq!(gives(&mut two.walker, me, asked.at, place(2), 2), before);
+    assert_eq!(gives(&mut two.walker, me, asked.at, place(6), 6).says, [Says::NotYet]);
+    two.to(f + 1);
+    assert_eq!(two.walker.walks().asks_as_of(), Some(asked.at), "stepped again");
+    assert_eq!(gives(&mut two.walker, me, asked.at, place(2), 2), before);
+    (f + 2..=f + 30).for_each(|f| two.to(f));
+    let next = two.walker.walks().asks_as_of().expect("stated");
+    assert!(next > asked.at);
+    let theirs = gives(&mut two.giver, me, next, place(6), 6);
+    assert!(matches!(theirs.says[..], [Says::Here(_)]), "{:?}", theirs.says);
+    assert_eq!(gives(&mut two.walker, me, next, place(6), 6).says, theirs.says);
+}
+
+/// A place that was asked for as of an older frame comes in as of that, and all since is stepped again beside the game. The frames stated meanwhile can
+/// be given again right after that, now with the place. Red with only those given that are stated from then on.
+#[test]
+fn whoever_takes_a_place_in_late_gives_the_frames_since_too() {
+    let (mut two, f, wants) = lacking();
+    let me = two.keys.key(WALKER);
+    let place = |s: u128| CellKey { level: ORDINARY, c: [s as i128, 0, 0] };
+    let asked = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking");
+    (f + 1..=f + 40).for_each(|f| two.to(f));
+    let newest = two.walker.walks().asks_as_of().expect("stated");
+    assert!(newest.0 >= asked.at.0 + 2 * EVERY, "{newest:?}, {:?}", asked.at);
+    asked.take(&mut two.walker).expect("right");
+    two.to(f + 41);
+    assert!(two.walker.walks().asks_as_of() >= Some(newest), "{:?}", two.walker.walks().asks_as_of());
+    for at in (asked.at.0 + EVERY..=newest.0).step_by(EVERY as usize).map(Frame) {
+        for s in [2, 6] {
+            let (mine, theirs) =
+                (gives(&mut two.walker, me, at, place(s), s), gives(&mut two.giver, me, at, place(s), s));
+            assert!(matches!(theirs.says[..], [Says::Here(_)]), "{at:?}: {:?}", theirs.says);
+            assert_eq!(mine.says, theirs.says, "site {s} at {at:?}");
+        }
+    }
+}
+
+/// Whoever knows by who was where that their copy of a place is still right says so to the world without asking anybody. It is
+/// right as of that frame then, that cell alone, and nothing is stepped again for it, also while something elsewhere is a guess. One
+/// that is a guess itself is left out, and that is said. Red if nothing is written, if every cell is, if only cells with something in
+/// them are, and if they go in like something that came.
+#[test]
+fn a_place_that_nobody_was_in_is_right_as_of_later_without_a_question() {
+    let (mut two, mut f, wants) = lacking();
+    let me = two.keys.key(WALKER);
+    Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking").take(&mut two.walker).expect("right");
+    (0..40).for_each(|_| {
+        f += 1;
+        two.to(f);
+    });
+    let place = |s: u128| CellKey { level: ORDINARY, c: [s as i128, 0, 0] };
+    let since = |two: &Two, c: CellKey| two.walker.world().here().known(&c).and_then(|k| pe_world::walk::since(&k));
+    // Something flies to where nothing is known, and nobody answers for that: it is a guess, and stays one. The walker can push what is one
+    // place away, so the place behind that one goes.
+    two.walker.r.ask_who_tells(Arc::new(|_, _, _| false));
+    let edge = 7;
+    let stays = |c: &CellKey| {
+        let up = c.level - ORDINARY;
+        (if up > 0 { c.c[0] << up } else { c.c[0] >> -up }) <= edge as i128
+    };
+    two.walker.walks().drop_unkept(&stays, &stays, 64);
+    (0..2).for_each(|_| {
+        f += 1;
+        two.to(f);
+    });
+    let has = |two: &Two, s: u128| two.walker.world().here().has(&place(s));
+    assert!(has(&two, edge) && !has(&two, edge + 1), "something is lacking");
+    for _ in 0..60 {
+        if !two.walker.world().open().things.is_empty() {
+            break;
+        }
+        let e = push(&mut two.b[WALKER], f + 1, brick(edge, HIGH - 1), [200.0, 60.0, 0.0]);
+        two.walker.source.add(e.clone());
+        two.giver.source.add(e);
+        (0..10).for_each(|_| {
+            f += 1;
+            two.to(f);
+        });
+    }
+    let w = two.walker.world();
+    let lies = w.places().cell(brick(edge, HIGH - 1));
+    assert!(!w.open().things.is_empty(), "a brick from {edge} is a guess: it lies in {lies:?} at {f}, {:?}", w.open());
+    let was = [5, 6].map(|s| since(&two, place(s)).expect("it is here"));
+    let (at, put_in) = (two.walker.walks().asks_as_of().expect("stated"), two.walker.r.cell_counts().put_in);
+    assert!(was.iter().all(|s| *s < at), "{was:?}, {at:?}");
+    // The air above it has nothing in it, and whoever is to say so has to be sure of that too.
+    let air = CellKey { level: ORDINARY, c: [6, 1, 0] };
+    let right = |c: &CellKey, s: Frame, _: bool| *c == place(6) && s == was[1] || *c == air;
+    assert_eq!(two.walker.walks().renew(at, &wants.zone, &Newly::Any(&|_, _| true), &right), (2, true));
+    assert_eq!([place(5), place(6), air].map(|c| since(&two, c)), [Some(was[0]), Some(at), Some(at)]);
+    assert_eq!(two.walker.walks().renew(at, &wants.zone, &Newly::Any(&|_, _| true), &right), (0, true), "once");
+    (0..20).for_each(|_| {
+        f += 1;
+        two.to(f);
+    });
+    assert_eq!(two.walker.r.cell_counts().put_in, put_in, "nothing is stepped again");
+    assert_eq!(since(&two, place(6)), Some(at), "and it stays so");
+    for x in (5..=6).flat_map(|s| (0..=HIGH).map(move |n| brick(s, n))) {
+        let theirs = seen(&two.giver, x);
+        assert!(theirs.0.is_some() && seen(&two.walker, x) == theirs, "{x:?}");
+    }
+}
+
+/// (@chunks-reviewer) A place beside the walker's that nobody had stands in empty, and they push a brick in there. Then somebody gives the real one,
+/// and knows nothing of the brick: the tower is there then, and the brick stays, and is no guess. Red with what the place held gone.
+#[test]
+fn what_was_thrown_into_a_place_that_stands_in_stays_when_the_real_one_comes() {
+    let (mut two, mut f, mut wants) = lacking();
+    let me = two.keys.key(WALKER);
+    Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking").take(&mut two.walker).expect("right");
+    let mut go = |two: &mut Two, frames: u64| {
+        (0..frames).for_each(|_| {
+            f += 1;
+            two.to(f);
+        });
+        f
+    };
+    go(&mut two, 40);
+    let (edge, beyond) = (7, CellKey { level: ORDINARY, c: [8, 0, 0] });
+    let stays = |c: &CellKey| {
+        let up = c.level - ORDINARY;
+        (if up > 0 { c.c[0] << up } else { c.c[0] >> -up }) <= edge as i128
+    };
+    two.walker.walks().drop_unkept(&stays, &stays, 64);
+    go(&mut two, 2);
+    assert!(!two.walker.world().here().has(&beyond), "it has gone");
+    let at = two.walker.walks().asks_as_of().expect("stated");
+    assert!(two.walker.walks().stands_empty(&[beyond], at));
+    go(&mut two, 30);
+    let came = |two: &mut Two| !two.walker.r.places().expect("with places").came_into(&[beyond].into()).is_empty();
+    assert!(two.walker.world().here().has(&beyond) && !came(&mut two), "it stands in");
+    let thrown = brick(edge, HIGH - 1);
+    let mut now = go(&mut two, 1);
+    for _ in 0..60 {
+        if came(&mut two) {
+            break;
+        }
+        let e = push(&mut two.b[WALKER], now + 1, thrown, [200.0, 60.0, 0.0]);
+        two.walker.source.add(e);
+        now = go(&mut two, 10);
+    }
+    assert!(came(&mut two), "a brick from {edge} is in it");
+    go(&mut two, 40);
+    let stood = seen(&two.walker, thrown);
+    wants.doubts = vec![beyond];
+    let asked = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("it is in doubt");
+    assert!(asked.take(&mut two.walker).expect("right") > 0);
+    go(&mut two, 20);
+    for x in (0..HIGH).map(|n| brick(edge + 1, n)) {
+        let theirs = seen(&two.giver, x);
+        assert!(theirs.0.is_some() && seen(&two.walker, x) == theirs, "{x:?}");
+    }
+    assert_eq!(seen(&two.walker, thrown), stood, "it stays where it was");
+    assert_eq!(two.walker.world().places().cell(thrown), Some(beyond));
+    assert!(!two.walker.world().open().things.contains_key(&thrown), "and is no guess");
+}
+
+/// Whoever has a place since the beginning, plays in it and goes one cell on knows how it is there better than anybody. Time has stopped
+/// there since their copy was right, so they are sure of it only once that has moved on; and they stay unsure if somebody else may have been
+/// there after them. Red with only those places looked at that came into the ring since (@chunks-reviewer).
+#[test]
+fn whoever_has_just_left_a_place_is_sure_of_it() {
+    let mut two = Two::new();
+    let me = two.keys.key(WALKER);
+    for f in 1..=100 {
+        two.to(f);
+        if f > 30 {
+            two.drops(1);
+        }
+    }
+    let place = CellKey { level: ORDINARY, c: [0; 3] };
+    assert!(two.walker.world().has_surely(&me, brick(0, 0)), "they are there");
+    two.goes(101, 2);
+    (101..=160).for_each(|f| two.to(f));
+    let stopped = two.walker.world().cell_stands(&place);
+    assert!(stopped.is_some_and(|s| s >= 101), "nobody is there any more: {stopped:?}");
+    assert!(!two.walker.world().has_surely(&me, brick(0, 0)), "the copy is from before that");
+    let at = two.walker.walks().asks_as_of().expect("stated");
+    let none = Newly::Any(&|_, _| false);
+    assert_eq!(two.walker.walks().renew(at, &zone(2, 2), &none, &|_, _, _| false).0, 0, "somebody may have been there");
+    assert!(!two.walker.world().has_surely(&me, brick(0, 0)));
+    assert!(two.walker.walks().renew(at, &zone(2, 2), &none, &|_, _, _| true).0 > 0);
+    assert!(two.walker.world().has_surely(&me, brick(0, 0)), "nobody was");
+    (161..=180).for_each(|f| two.to(f));
+    assert!(two.walker.world().has_surely(&me, brick(0, 0)), "and it stays so");
+}
+
+/// A large cell in which nothing lies stands in the map for all that is smaller in it. To renew it says nothing of a smaller one outside the
+/// zone, in which somebody may have been: that keeps its frame, unless it is known of all of them. One that was let go of meanwhile
+/// stays missing. Red with all in it renewed along with it (@chunks-reviewer).
+#[test]
+fn renewing_a_large_cell_says_nothing_of_the_small_ones_in_it() {
+    for (all, goes) in [(false, false), (true, false), (true, true)] {
+        let (mut two, mut f, wants) = lacking();
+        let me = two.keys.key(WALKER);
+        Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking").take(&mut two.walker).expect("right");
+        (0..40).for_each(|_| {
+            f += 1;
+            two.to(f);
+        });
+        let known = |two: &Two, c: &CellKey| two.walker.world().here().known(c);
+        let since = |two: &Two, c: &CellKey| known(two, c).as_ref().and_then(pe_world::walk::since);
+        let first = |c: &CellKey| CellKey { level: ORDINARY, c: c.c.map(|x| x << (c.level - ORDINARY)) };
+        let empty = |two: &Two, c: &CellKey| known(two, c).is_some_and(|k| k.within) && !wants.zone.holds(&first(c));
+        let mut cells = (ORDINARY + 1..ORDINARY + 4).flat_map(|level| wants.zone.on(level));
+        let large = cells.find(|c| empty(&two, c)).expect("a large one with nothing in it");
+        let small = first(&large);
+        let was = since(&two, &small).expect("it is here with the large one");
+        if goes {
+            two.walker.r.let_go([(small, false)]);
+            (0..2).for_each(|_| {
+                f += 1;
+                two.to(f);
+            });
+            assert_eq!(known(&two, &small), None);
+        }
+        let at = two.walker.walks().asks_as_of().expect("stated");
+        let right = |c: &CellKey, _: Frame, within: bool| *c == large && (all || !within);
+        assert_eq!(two.walker.walks().renew(at, &wants.zone, &Newly::Any(&|_, _| true), &right), (1, true));
+        assert_eq!(since(&two, &large), Some(at));
+        assert_eq!(since(&two, &small), if goes { None } else { Some(if all { at } else { was }) }, "{all} {goes}");
+    }
+}
+
+/// The air above the place comes back alone, with nothing in it: it stays. Red with what costs no step left on the list of what is to
+/// go.
+#[test]
+fn an_empty_place_that_comes_back_stays() {
+    let (mut two, mut f, wants) = lacking();
+    let me = two.keys.key(WALKER);
+    let at = two.walker.walks().asks_as_of().expect("it has stated some");
+    let holds = |a: &CellAsk| !two.giver.world().things_in(&[(a.cell, true)]).is_empty();
+    let lacks = two.walker.walks().lacks(&wants, 512);
+    let asks: Vec<CellAsk> = lacks.into_iter().filter(|a| a.within && !holds(a)).collect();
+    let air: Vec<CellKey> = asks.iter().map(|a| a.cell).collect();
+    assert!(!air.is_empty(), "the air above site 6 went");
+    let wanted = Wanted {
+        asker: me,
+        at,
+        cells: &asks,
+        zone: &wants.zone,
+        guessed: &[],
+        only_hashes: false,
+        alone: false,
+        most: 0,
+    };
+    let gave = two.giver.walks().give(&wanted, &|_, _| true);
+    let put_in = two.walker.r.cell_counts().put_in;
+    assert!(gave.says.iter().all(|s| matches!(s, Says::Here(_))), "{:?} of {asks:?}", gave.says);
+    let asked = Asked { at, zone: wants.zone.clone(), asks, gave };
+    asked.take(&mut two.walker).expect("right");
+    for _ in 0..30 {
+        f += 1;
+        two.to(f);
+        let here = two.walker.world().here();
+        assert!(air.iter().all(|c| here.has(c)), "frame {f}");
+    }
+    assert_eq!(two.walker.r.cell_counts().put_in, put_in, "it cost no step");
+}
+
+/// The walker has a box far away from the house it hangs on, and of the house what is above the box. Its gate is moved closer, which they
+/// don't hear of: they haven't got it. Then the cell comes in alone that the house lay in, with nothing in it. So the house
+/// doesn't count in it here either, and they state of that place what everybody does. Red with such a cell written into the map
+/// alone.
+#[test]
+fn a_place_comes_in_without_the_house_that_lay_in_it() {
+    let keys = TestKeys::new(5, 2);
+    let mut w = genesis(&keys);
+    let (house, gate, box_) = (oid(50), oid(51), oid(52));
+    let fixed = RigidBody { kind: body_kind::STATIC, ..RigidBody::DYNAMIC_DEFAULT };
+    let shape = |half| Collider { kind: shape_kind::BOX, size: [half; 3], ..Collider::default() };
+    let out = |z| Transform::local([0.0, 0.0, z]);
+    for (id, parent, at) in [
+        (house, None, Transform::at(pos(middle(10), 0.25, 26.0))),
+        (gate, Some(house), out(1.5)),
+        (box_, Some(house), Transform::local([middle(1) - middle(10), -0.15, 0.0])),
+    ] {
+        w.create(id, parent, keys.key(0), GENESIS).expect("made");
+        w.insert(id, at).expect("placed");
+        w.insert(id, shape(if id == box_ { 0.1 } else { 0.25 })).expect("a shape");
+    }
+    w.insert(house, fixed).expect("a body");
+    w.insert(box_, RigidBody::DYNAMIC_DEFAULT).expect("a body");
+    w.settle_apart_anew();
+    let mut two = Two::of(keys, w, KeptPolicy::at(pe_seams::SimRate::DEFAULT));
+    for f in 1..=100 {
+        two.to(f);
+        if f > 30 {
+            two.drops(1);
+        }
+    }
+    let lies = |m: &Machine| m.world().places().cell(house).expect("a cell");
+    let (lay, here) = (lies(&two.giver), two.walker.world());
+    assert!(here.store().exists(box_) && !here.store().exists(gate) && here.is_alone(house));
+    assert!(lies(&two.walker) == lay && !here.here().has(&lay));
+
+    let row = Row {
+        component: <Transform as pe_sim::Component>::ID,
+        instance: 0,
+        bytes: bytemuck::bytes_of(&out(0.3)).to_vec(),
+    };
+    let ops = vec![Op::SetRow { id: Target::Existing(gate), row }];
+    let (actor, label, preconditions) = (Actor::Person, None, vec![]);
+    let tx = Transaction { actor, label, preconditions, ops, blobs: vec![], inline: vec![] };
+    let e = two.b[GIVER].next(Class::Edit, Frame(101), Bytes::from(tx.encode()));
+    two.add(e);
+    (101..=150).for_each(|f| two.to(f));
+    assert!(lies(&two.giver) != lay && lies(&two.walker) == lay, "they don't know");
+
+    let at = two.walker.walks().asks_as_of().expect("it has stated some");
+    let (asks, zone) = (vec![CellAsk { cell: lay, within: false, have: None }], zone(1, 3));
+    let me = two.keys.key(WALKER);
+    let wanted =
+        Wanted { asker: me, at, cells: &asks, zone: &zone, guessed: &[], only_hashes: false, alone: false, most: 0 };
+    let gave = two.giver.walks().give(&wanted, &|_, _| true);
+    let asked = Asked { at, zone: zone.clone(), asks, gave };
+    assert_eq!(asked.take(&mut two.walker), Ok(0), "there is nothing in it");
+    (151..=180).for_each(|f| two.to(f));
+    let (mine, theirs) = (two.walker.world(), two.giver.world());
+    assert!(mine.here().has(&lay) && mine.is_alone(house));
+    assert_eq!(mine.cell_hash(&lay), theirs.cell_hash(&lay), "{:?}", mine.open());
+}
+
+/// A place that was wrong here is replaced as of a frame from before some that are stated already. Those are stated anew, but the
+/// states kept for others are the old ones: nothing is given from them. Red with only the actions compared.
+#[test]
+fn nothing_is_given_from_before_a_place_was_put_right() {
+    let (mut two, mut f, mut wants) = lacking();
+    let me = two.keys.key(WALKER);
+    Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking").take(&mut two.walker).expect("right");
+    let run = |two: &mut Two, f: &mut u64, n: u64| {
+        for _ in 0..n {
+            *f += 1;
+            two.to(*f);
+        }
+    };
+    run(&mut two, &mut f, 40);
+    // The giver's machine alone knows of a push. It is by the walker, since only they are in range.
+    let e = push(&mut two.b[WALKER], f + 1, brick(6, HIGH - 1), [60.0, 0.0, 10.0]);
+    two.giver.source.add(e);
+    run(&mut two, &mut f, 60);
+    let cell = CellKey { level: ORDINARY, c: [6, 0, 0] };
+    wants.doubts = vec![cell];
+    let again = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("in doubt");
+    run(&mut two, &mut f, 3 * EVERY);
+    let old = two.walker.walks().asks_as_of().expect("stated");
+    assert!(old > again.at);
+    assert!(again.take(&mut two.walker).expect("right") > 0);
+    two.giver.walks().become_part();
+    let (mut given, mut said) = (0, Vec::new());
+    for _ in 0..4 * EVERY {
+        run(&mut two, &mut f, 1);
+        // The other way round.
+        let who = two.keys.key(GIVER);
+        let Some(asked) = Asked::ask(&mut two.giver, &mut two.walker, &wants, who) else { continue };
+        // The giver lacks other cells too, now that it has only a part, and the walker hasn't all of them.
+        let of = |(a, says): (&CellAsk, &Says)| a.cell == cell && matches!(says, Says::Here(_) | Says::Same);
+        given += u32::from(asked.asks.iter().zip(&asked.gave.says).any(of));
+        said.push((f, asked.at, asked.asks.len(), asked.gave.says.first().copied()));
+        let r = asked.take(&mut two.giver);
+        assert!(!matches!(r, Err(NotTaken::Wrong(_))), "frame {f}, as of {:?}: {r:?}", asked.at);
+        // Of one who has nothing to compare it with, all of it comes.
+        let asks = [CellAsk { cell, within: false, have: None }];
+        let wanted = Wanted {
+            asker: who,
+            at: asked.at,
+            cells: &asks,
+            zone: &asked.zone,
+            guessed: &[],
+            only_hashes: false,
+            alone: false,
+            most: 0,
+        };
+        let gave = two.walker.walks().give(&wanted, &|_, _| true);
+        let r = Asked { asks: asks.to_vec(), gave, ..asked }.take(&mut two.giver);
+        assert!(!matches!(r, Err(NotTaken::Wrong(_))), "frame {f}, all of it: {r:?}");
+    }
+    assert!(given > 0, "it gives again once it has stated a new frame: {said:?}");
+}
+
+/// Whoever isn't sure of a cell, lacks it, or never stated the frame says so.
+#[test]
+fn nobody_gives_what_they_aren_t_sure_of() {
+    let (mut two, _, wants) = lacking();
+    let me = two.keys.key(WALKER);
+    let good = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("something is lacking");
+    let ask = |m: &mut Machine, at: Frame, sure: &dyn Fn(&CellKey, Frame) -> bool| {
+        let w = Wanted {
+            asker: me,
+            at,
+            cells: &good.asks,
+            zone: &good.zone,
+            guessed: &[],
+            only_hashes: false,
+            alone: false,
+            most: 0,
+        };
+        m.walks().give(&w, sure)
+    };
+    let all = ask(&mut two.giver, good.at, &|_, _| true);
+    assert!(all.says.iter().all(|s| matches!(s, Says::Here(_))), "{:?}", all.says);
+    let none = ask(&mut two.giver, good.at, &|_, _| false);
+    assert!(none.says.iter().all(|s| *s == Says::NotWhole) && none.bytes.is_empty(), "{:?}", none.says);
+    assert!(ask(&mut two.giver, Frame(good.at.0 - 1), &|_, _| true).says.iter().all(|s| *s == Says::NotKept));
+    assert!(ask(&mut two.giver, Frame(10_000), &|_, _| true).says.iter().all(|s| *s == Says::NotYet));
+    let own = ask(&mut two.walker, good.at, &|_, _| true);
+    assert!(own.says.iter().all(|s| *s == Says::NotWhole), "{:?}", own.says);
+}
+
+/// Whoever stores a place that they aren't in gets its cells as of the newest state there is, whichever that is, and exactly what the state
+/// says of them; what the giver isn't sure of, they don't. Red with the frame that they name asked for: they can't know one.
+#[test]
+fn whoever_stores_a_place_gets_the_newest_there_is() {
+    let (mut two, _, wants) = lacking();
+    let me = two.keys.key(WALKER);
+    let at = two.giver.walks().asks_as_of().expect("stated");
+    let cells = [6, 5].map(|x| CellAsk { cell: CellKey { level: ORDINARY, c: [x, 0, 0] }, within: false, have: None });
+    let gave = two.giver.walks().give_to_store((me, Frame(u64::MAX)), &cells, &wants.zone, &|_, _| true);
+    let (_, part) = two.giver.r.part_at(at).expect("a part");
+    let says: Vec<Says> = cells.iter().map(|a| Says::Here(part.asked(a, &wants.zone))).collect();
+    assert_eq!((gave.at, &gave.says, gave.rest), (at, &says, pe_seams::Hash::ZERO), "and nothing beside them");
+    assert!(!gave.bytes.is_empty());
+    // Each cell that holds anything is named once, with the hash of what lies in it, as whoever stores it will work it out.
+    let all = part.changed(None);
+    assert!(cells.iter().all(|a| all.iter().any(|c| c.cell == a.cell && c.sure)), "{all:?}");
+    // Whoever stores them has the same hashes for them, once it is checked that they are what they were said to be.
+    let named: Vec<_> = cells.iter().copied().zip(gave.says.iter().copied()).collect();
+    let came = Came { at: gave.at, cells: &named, zone: &wants.zone, rest: gave.rest, bytes: &gave.bytes };
+    let far = two.walker.walks().for_the_disk(&came).expect("a part")().expect("as it was said");
+    let far = far.downcast::<pe_world::savelog::FromFar>().expect("for the file");
+    let hashes = far.world.hash_of_each(&cells.iter().map(|a| a.cell).collect());
+    let of = |c: &CellAsk| all.iter().find(|x| x.cell == c.cell).map(|x| x.hash);
+    assert!(cells.iter().all(|c| of(c) == hashes.get(&c.cell).copied()), "{hashes:?}");
+    let lie = [(named[0].0, Says::Here(pe_seams::Hash([7; 32]))), named[1]];
+    assert!(two.walker.walks().for_the_disk(&Came { cells: &lie, ..came }).expect("a part")().is_err());
+    let none = two.giver.walks().give_to_store((me, Frame(u64::MAX)), &cells, &wants.zone, &|c, _| c.c[0] != 6);
+    assert_eq!((none.says[0], none.says[1]), (Says::NotWhole, says[1]));
+}
+
+/// An action comes too late to be stepped. From there on this machine states nothing and gives nothing. Once nobody is left who has it
+/// otherwise, its world counts as it is, though the action is still missing from it, and it goes on with both. Until something else is lost. Red
+/// with the loss forgotten instead: the states wait for the action for good.
+#[test]
+fn a_world_that_lost_something_can_count_as_it_is() {
+    let keys = TestKeys::new(5, 2);
+    let mut b = EntryBuilder::new(&keys, WALKER);
+    let mut m = Machine::built(genesis(&keys), keys.key(WALKER), KeptPolicy::at(pe_seams::SimRate::DEFAULT), false);
+    let present = Input::Present { centres: stand(1), jumps: true };
+    m.source.add(b.next(Class::Input, Frame(2), Bytes::from(present.encode())));
+    (1..=100).for_each(|f| m.to(f));
+    let stated = |m: &Machine| m.r.parts_held().last().map_or(0, |(f, _)| f.0);
+    let lost = |m: &Machine| m.r.rerun_status().lost;
+    assert!(stated(&m) > 80 && lost(&m).is_none() && !m.r.lacks_from_before());
+    m.source.add(push(&mut b, 80, brick(1, HIGH - 1), [40.0, 0.0, 0.0]));
+    (101..=200).for_each(|f| m.to(f));
+    assert_eq!((lost(&m), m.r.lacks_from_before()), (Some(Frame(80)), true));
+    let given = m.walks().asks_as_of().expect("what is from before it").0;
+    assert!(stated(&m) <= 80 && given <= 80, "{}, {given}", stated(&m));
+    // Whoever comes in and wants its word as of a later frame is told that it can't tell. Red with "not yet", which they wait for.
+    let says = |m: &mut Machine, at: u64| {
+        let (cells, near) = ([CellAsk { cell: EVERYTHING, within: false, have: None }], zone(1, 2));
+        let (asker, at) = (keys.key(WALKER + 1), Frame(at));
+        let w =
+            Wanted { asker, at, cells: &cells, zone: &near, guessed: &[], only_hashes: true, alone: false, most: 0 };
+        let gave = m.walks().give(&w, &|_, _| true);
+        assert_eq!(gave.at, at);
+        gave.says[0]
+    };
+    assert_eq!(says(&mut m, 190), Says::NotWhole);
+    assert!(m.r.let_loss_be() && !m.r.let_loss_be());
+    let s = m.r.rerun_status();
+    assert_eq!((s.lost, s.lost_since, s.unapplied_from), (None, None, None), "nobody takes this world for a wrong one");
+    (201..=300).for_each(|f| m.to(f));
+    let given = m.walks().asks_as_of().expect("a new one").0;
+    assert!(stated(&m) > 260 && given > 260 && !m.r.lacks_from_before(), "{}, {given}", stated(&m));
+    assert_eq!(says(&mut m, 1_000), Says::NotYet, "it isn't that far");
+    m.source.add(push(&mut b, 281, brick(1, HIGH - 1), [40.0, 0.0, 0.0]));
+    (301..=320).for_each(|f| m.to(f));
+    assert!(m.r.lacks_from_before() && stated(&m) <= 281, "something else is lost: {}", stated(&m));
+}
+
+/// On a slow line, whoever comes asks for one cell after the other as of the same frame. Each of them is still to be had seconds later,
+/// when no roll-back reaches that frame any more. Red with who was near what forgotten before the state is.
+#[test]
+fn a_frame_is_given_from_for_as_long_as_its_state_is_kept() {
+    let (mut two, mut f, wants) = lacking();
+    // Then the oldest state to step from is the one at 600: those are ten seconds apart.
+    while f < 590 {
+        f += 1;
+        two.to(f);
+    }
+    let me = two.keys.key(WALKER);
+    let first = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("something is lacking");
+    let w = Wanted {
+        asker: me,
+        at: first.at,
+        cells: &first.asks,
+        zone: &first.zone,
+        guessed: &[],
+        only_hashes: false,
+        alone: false,
+        most: 0,
+    };
+    for _ in 0..11 {
+        let gave = two.giver.walks().give(&w, &|_, _| true);
+        assert!(gave.says.iter().all(|s| matches!(s, Says::Here(_))), "at {f}, as of {:?}: {:?}", first.at, gave.says);
+        assert_eq!((&gave.says, gave.set), (&first.gave.says, first.gave.set), "at {f}");
+        for _ in 0..EVERY {
+            f += 1;
+            two.to(f);
+        }
+    }
+    (0..3 * EVERY).for_each(|n| two.to(f + 1 + n));
+    let gave = two.giver.walks().give(&w, &|_, _| true);
+    assert!(gave.says.iter().all(|s| *s == Says::NotKept), "not for good: {:?}", gave.says);
+}
+
+/// What was asked for goes in at its frame when it comes seconds later, though no state from before that would be kept any more: it is, for what is on its way.
+/// But not for good. Red without anything kept for it: it is thrown away.
+#[test]
+fn what_is_on_its_way_goes_in_at_its_frame_though_it_took_long() {
+    for (kept, takes) in [(true, 10 * EVERY), (false, 10 * EVERY), (true, 40 * EVERY)] {
+        let (mut two, mut f, wants) = lacking();
+        // Then the oldest state to step from is the one at 600: those are ten seconds apart.
+        while f < 590 {
+            f += 1;
+            two.to(f);
+        }
+        let me = two.keys.key(WALKER);
+        let asked = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("something is lacking");
+        assert!(two.walker.walks().goes_in_at(asked.at), "as of {:?}", asked.at);
+        // Beside one that is too old already.
+        two.walker.walks().keep_since(kept.then_some([Frame(0), asked.at]).into_iter().flatten().collect());
+        for _ in 0..takes {
+            f += 1;
+            two.to(f);
+        }
+        let right = kept && takes < 12 * EVERY;
+        assert_eq!(two.walker.walks().goes_in_at(asked.at), right, "kept {kept}, after {takes}");
+        match asked.take(&mut two.walker) {
+            Ok(things) => assert!(right && things > 0, "kept {kept}, after {takes}: {things}"),
+            Err(e) => assert!(!right && e == NotTaken::TooOld, "kept {kept}, after {takes}: {e:?}"),
+        }
+        if right {
+            (f + 1..=f + 30).for_each(|f| two.to(f));
+            two.same("it came late", 6);
+        }
+    }
+}
+
+/// Asks as of one frame until nothing is lacking: the bytes of each answer.
+fn fetch(two: &mut Two, wants: &mut Wants, f: &mut u64, most: usize) -> Vec<usize> {
+    let me = two.keys.key(WALKER);
+    let mut sizes = Vec::new();
+    for round in 0.. {
+        assert!(round < 60, "{sizes:?}");
+        let walks = two.walker.walks();
+        let Some(at) = walks.asks_as_of() else { panic!("nothing can be asked for") };
+        let asks = walks.with_own(at, &wants.zone, walks.lacks(wants, 512));
+        if asks.is_empty() {
+            break;
+        }
+        let guessed = walks.guesses(at, &wants.zone, &asks);
+        let w = Wanted {
+            asker: me,
+            at,
+            cells: &asks,
+            zone: &wants.zone,
+            guessed: &guessed,
+            only_hashes: false,
+            alone: false,
+            most,
+        };
+        let gave = two.giver.walks().give(&w, &|_, _| true);
+        wants.apart.extend(asks.iter().zip(&gave.says).filter(|(_, s)| **s == Says::TooMuch).map(|(a, _)| a.cell));
+        let right: BTreeSet<CellKey> = asks
+            .iter()
+            .zip(&gave.says)
+            .filter(|(_, s)| matches!(s, Says::Here(_) | Says::Same))
+            .map(|(a, _)| a.cell)
+            .collect();
+        wants.doubts.retain(|c| !right.contains(c) && !right.iter().any(|r| lies_in(c, r)));
+        let asked = Asked { at, zone: wants.zone.clone(), asks, gave };
+        sizes.push(asked.gave.bytes.len());
+        if right.is_empty() {
+            continue;
+        }
+        asked.take(&mut two.walker).expect("it goes in");
+        // Before it is stepped in, it isn't asked for once more.
+        let walks = two.walker.walks();
+        let again = walks.with_own(at, &wants.zone, walks.lacks(wants, 512));
+        assert!(again.iter().all(|a| !right.contains(&a.cell) || a.have.is_some()), "{again:?}");
+        // Until it is stated with that.
+        for _ in 0..2 * EVERY {
+            *f += 1;
+            two.to(*f);
+        }
+    }
+    sizes
+}
+
+/// An answer brings about as much as whoever asks says, and one name stands for all that is near them in a cube of 16 km. What is too much is said to be that,
+/// and asked for in parts; what has no more room comes next. In the end all of it is there, and is the same. Of a place that is here already only
+/// the part comes in which something is another now. And what came and is still to be stepped in isn't asked for again. Red with all of it in one answer.
+#[test]
+fn a_large_place_comes_in_parts() {
+    let (mut two, mut f, mut wants) = lacking();
+    let whole = fetch(&mut two, &mut wants, &mut f, 0);
+    two.same("in one answer", 6);
+
+    let (mut two, mut f, mut wants) = lacking();
+    let most = whole.iter().max().expect("it came") / 3;
+    let parts = fetch(&mut two, &mut wants, &mut f, most);
+    assert!(parts.iter().filter(|n| **n > 0).count() > 2, "it tests nothing: {parts:?}, {whole:?}");
+    // What comes along beside the cells isn't counted, and one cell comes however much it is.
+    assert!(parts.iter().all(|n| *n < 2 * most), "{parts:?}, {most}");
+    two.same("in parts", 6);
+}
+
+/// (@chunks-reviewer) Things that touch go together, wherever they lie. A row of bricks over three cells is in one answer, once, and counts once: if it is
+/// more than one answer may bring by itself, and if it is less. All that lies in those cells besides finds room beside it. Red with each cell counted
+/// with all that touches something in it: then it came once for each. And with only the bodies counted for the row: most of it are parts of the bricks.
+#[test]
+fn a_pile_over_several_cells_comes_once() {
+    const LONG: u128 = 100;
+    let row = |n: u128| oid(50_000 + n);
+    let keys = TestKeys::new(5, 2);
+    let mut w = genesis(&keys);
+    for n in 0..LONG {
+        w.create(row(n), None, keys.key(0), GENESIS).expect("made");
+        w.insert(row(n), Transform::at(pos(183.0 + 0.5 * n as f64, 0.25, 10.0))).expect("placed");
+        w.insert(row(n), RigidBody { density: 500.0, ..RigidBody::DYNAMIC_DEFAULT }).expect("a body");
+        w.insert(row(n), Collider { kind: shape_kind::BOX, size: [0.25; 3], ..Collider::default() }).expect("a shape");
+        for part in 1..=3 {
+            let id = oid(50_000 + 1_000 * part + n);
+            w.create(id, Some(row(n)), keys.key(0), GENESIS).expect("made");
+            w.insert(id, Transform::at(pos(0.0, 0.01 * part as f64, 0.0))).expect("placed");
+        }
+    }
+    let (mut two, mut f, mut wants) = lacking_of(keys, w);
+    assert!((0..LONG).all(|n| !two.walker.world().store().exists(row(n))), "it has gone");
+    let places = two.giver.world().places();
+    let cells: BTreeSet<CellKey> = (0..LONG).filter_map(|n| places.cell(row(n))).collect();
+    assert_eq!(cells.len(), 3, "{cells:?}");
+    let (me, at) = (two.keys.key(WALKER), two.walker.walks().asks_as_of().expect("a frame"));
+    let asks: Vec<CellAsk> = cells.iter().map(|&cell| CellAsk { cell, within: false, have: None }).collect();
+    let mut give = |most: usize| {
+        let (zone, guessed) = (&wants.zone, &[][..]);
+        let w = Wanted { asker: me, at, cells: &asks, zone, guessed, only_hashes: false, alone: false, most };
+        two.giver.walks().give(&w, &|_, _| true)
+    };
+    let all = give(0).bytes.len();
+    assert!(all > 20_000, "{all} bytes are no pile");
+    for most in [all / 2, all * 5 / 4] {
+        let gave = give(most);
+        assert!(gave.says.iter().all(|s| matches!(s, Says::Here(_))), "{most} of {all}: {:?}", gave.says);
+        assert_eq!(gave.bytes.len(), all);
+    }
+
+    let sizes = fetch(&mut two, &mut wants, &mut f, all / 2);
+    assert_eq!(sizes.iter().filter(|n| **n > all / 2).count(), 1, "{sizes:?}, {all}");
+    two.same("with the pile", 6);
+    for n in 0..LONG {
+        let (a, b) = (seen(&two.walker, row(n)), seen(&two.giver, row(n)));
+        assert!(b.0.is_some() && a == b, "brick {n} of the row: {a:?}, not {b:?}");
+    }
+}
+
+/// Somebody comes who has nothing, and nobody is asked for the whole world: they start with what every part has, of which two others
+/// say the same, and then get the place around them. After that they have it exactly as those who were there all along. Whatever
+/// isn't what its giver said starts nothing. Red with a push from before the start left out of the giver's state, and with any of
+/// the checks left out.
+#[test]
+fn somebody_starts_with_what_every_part_has() {
+    let mut two = Two::new();
+    two.goes(30, 6);
+    (1..=60).for_each(|f| two.to(f));
+    // The other one comes to the next tower.
+    let stands = Input::Present { centres: stand(7), jumps: true };
+    let e = two.b[GIVER].next(Class::Input, Frame(61), Bytes::from(stands.encode()));
+    two.add(e);
+    let e = push(&mut two.b[WALKER], 61, brick(6, HIGH - 1), [40.0, 0.0, 0.0]);
+    two.add(e);
+    (61..=100).for_each(|f| two.to(f));
+    let (me, near) = (two.keys.key(WALKER), zone(6, 2));
+    let ask = [CellAsk { cell: EVERYTHING, within: false, have: None }];
+    let give = |m: &mut Machine, at: Frame, only_hashes: bool| {
+        m.walks().give(
+            &Wanted { asker: me, at, cells: &ask, zone: &near, guessed: &[], only_hashes, alone: false, most: 0 },
+            &|_, _| true,
+        )
+    };
+    let gave = give(&mut two.giver, Frame(0), false);
+    let word = give(&mut two.walker, gave.at, true);
+    assert_eq!((gave.at.0 % EVERY, &gave.says, gave.set, gave.rest), (0, &word.says, word.set, word.rest));
+    assert!(matches!(gave.says[..], [Says::Here(_)]) && gave.bytes.starts_with(&word.bytes) && word.bytes.len() == 160);
+    println!("{} bytes as of frame {}", gave.bytes.len(), gave.at.0);
+    // Also a no names the frame asked for: else it isn't taken for the answer (`Cells::on_reply`).
+    for (at, word) in [(Frame(1), Says::NotKept), (Frame(1_000), Says::NotYet)] {
+        let no = give(&mut two.giver, at, true);
+        assert_eq!((no.at, &no.says[..]), (at, &[word][..]));
+    }
+
+    let mut empty = World::new(0, BlobStore::default());
+    empty.go_by_cell(two.giver.world().goes_by_cell());
+    let line = two.giver.world().line();
+    let mut new = Machine::new(empty.clone(), me);
+    let start = |new: &mut Machine, g: &Gave, set: pe_seams::Hash| {
+        let cells = [(ask[0], g.says[0])];
+        let came = Came { at: g.at, cells: &cells, zone: &near, rest: g.rest, bytes: &g.bytes };
+        new.r.start_in_part(&came, (line, set), &mut new.source)
+    };
+    let mut wrong = |what: &str, change: &dyn Fn(&mut Gave), set: pe_seams::Hash| {
+        let mut g = gave.clone();
+        change(&mut g);
+        let r = start(&mut new, &g, set);
+        assert!(matches!(r, Err(NotTaken::Wrong(_))), "{what}: {r:?}");
+        println!("{what}: {r:?}");
+    };
+    let other = pe_seams::Hash([7; 32]);
+    wrong("other actions", &|_| {}, other);
+    wrong("another hash", &|g| g.says[0] = Says::Here(other), gave.set);
+    wrong("other scripts", &|g| g.rest = other, gave.set);
+    wrong("another table than its hash says", &|g| g.bytes[70] ^= 1, gave.set);
+    wrong("another frame", &|g| g.at = Frame(g.at.0 + EVERY), gave.set);
+    wrong("cut short", &|g| g.bytes.truncate(400), gave.set);
+    wrong("something behind it", &|g| g.bytes.push(0), gave.set);
+
+    let started = start(&mut new, &gave, gave.set).expect("as it is");
+    assert_eq!((started.at, new.r.frame()), (gave.at, gave.at));
+    // As in the game: nothing settles after the start until the others go on without whoever is away, so all since then can be stepped again.
+    pe_seams::Replica::states_as(&mut new.r, me, EVERY, Some(gave.at));
+    new.source.entries = two.giver.source.entries.clone();
+    for f in gave.at.0 + 1..=140 {
+        if f > 100 {
+            two.to(f);
+        }
+        new.to(f);
+    }
+    assert!(!new.world().here().is_all() && new.world().in_parts());
+    let has = |m: &Machine, x| m.world().store().exists(x);
+    assert!((0..SITES).all(|s| !has(&new, brick(s, 0))), "no place is here");
+    assert!(has(&new, oid(8)), "the settings are");
+    assert_eq!(new.world().common_hash(), two.giver.world().common_hash());
+
+    let wants = Wants::at(6);
+    let asked = Asked::ask(&mut new, &mut two.giver, &wants, me).expect("everything there is lacking");
+    assert!(asked.take(&mut new).expect("as it is") > 0);
+    for f in 141..=200 {
+        two.to(f);
+        new.to(f);
+    }
+    assert_eq!(new.walks().lacks(&wants, 512), []);
+    for s in 5..=7 {
+        for n in 0..=HIGH {
+            let (a, b) = (seen(&new, brick(s, n)), seen(&two.giver, brick(s, n)));
+            assert!(b.0.is_some() && a == b, "brick {n} of site {s}: {a:?}, not {b:?}");
+        }
+    }
+    assert_eq!(seen(&new, oid(1)), seen(&two.giver, oid(1)), "the ground");
+
+    // (@provenance-eng) Whoever gave the start needn't have heard of what somebody did in a place before it. That comes with the place, and nothing is missing here. Red with it
+    // counted as missing: then nothing of this world is stated or given any more, and it begins anew. What names no place is still missing.
+    let late = |new: &mut Machine, places: Vec<pe_seams::Before>| {
+        let mut other = EntryBuilder::restarted(&two.keys, GIVER, 1 + u32::from(places.is_empty()));
+        let e = other.next_at(Class::Input, Frame(gave.at.0 - 2), Bytes::from_static(b"late"), places);
+        new.source.add(other.sign(e));
+        new.to(200);
+        new.r.lacks_from_before()
+    };
+    assert!(!late(&mut new, vec![pe_seams::Before { place: 3, last: 0 }]), "{:?}", new.r.rerun_status());
+    let mut strict = Machine::new(empty, me);
+    start(&mut strict, &gave, gave.set).expect("as it is");
+    pe_seams::Replica::states_as(&mut strict.r, me, EVERY, Some(gave.at));
+    strict.source.entries = two.giver.source.entries.clone();
+    assert!(late(&mut strict, vec![]), "it names no place");
+
+    // Nobody hears from the other player, and of them nothing is known since long before this world began: it goes on, and what moves in their
+    // places is open. Red with it stepped again from there: it can't, so that counts as lost, and it begins anew each time.
+    let other = two.keys.key(GIVER);
+    let known = |to: u64| [pe_seams::statement::Silent { who: other, acts: Frame(to), fits: Frame(to) }];
+    new.source.add(push(&mut two.b[WALKER], 205, brick(7, HIGH - 1), [40.0, 0.0, 0.0]));
+    let mut f = 200;
+    // Long after that more is known of them, and then less, all of it from before this world: nothing is stepped again for that, and what is open
+    // stays so, though it has come to rest. Red with the frames themselves compared, and with the marks gone under a new number.
+    for to in [50, 70, 30] {
+        new.r.go_on_without(&known(to));
+        assert!(to == 50 || !pe_seams::returning::Returns::steps_again(&new.r), "known up to {to}");
+        for _ in 0..400 {
+            f += 1;
+            new.to(f);
+        }
+        assert!(!new.r.lacks_from_before(), "known up to {to}: {:?}", new.r.rerun_status());
+        let open = new.r.open_parts().expect("they are waited for");
+        assert_eq!((open.silent.len(), open.cells.is_empty()), (1, false), "known up to {to}: {:?}", open.cells);
+    }
+}
+
+/// Somebody comes who has nothing, and one answer has the whole domain in it, as its giver has it at one frame: everything is there at once, near and far, and where they
+/// are it goes on exactly as for the one who was there all along. A place that may be old at the giver's is old here as well, and all others are right as of the start.
+/// An action from before it that comes late and names a place isn't missing: that place is old from then on. And what of others' words is in the state that is given, that
+/// goes along, not what came to its giver since (@chunks-reviewer): else nobody would ever name what those brought. Red with the giver's word on old places left out, with a
+/// place of the late action taken for right, with a byte of the answer changed on its way, and with the words of the giver's newest state.
+#[test]
+fn somebody_starts_with_the_whole_domain() {
+    let mut two = Two::new();
+    // It has all of the world, and a map of it from here on.
+    two.giver.r.hold_everything();
+    let word = |two: &mut Two, at: u64| {
+        let (from, since) = (two.keys.key(WALKER), Some(Frame(0)));
+        let all = Answer { from, at: Frame(at), since, places: Vec::new(), also: Vec::new(), bytes: Vec::new() };
+        two.giver.walks().take_answer(&all).expect("it brings nothing");
+    };
+    two.goes(30, 6);
+    (1..=50).for_each(|f| two.to(f));
+    word(&mut two, 36);
+    (51..=60).for_each(|f| two.to(f));
+    let stands = Input::Present { centres: stand(7), jumps: true };
+    let e = two.b[GIVER].next(Class::Input, Frame(61), Bytes::from(stands.encode()));
+    two.add(e);
+    let e = push(&mut two.b[WALKER], 61, brick(6, HIGH - 1), [40.0, 0.0, 0.0]);
+    two.add(e);
+    (61..=100).for_each(|f| two.to(f));
+    word(&mut two, 60);
+    let (me, near) = (two.keys.key(WALKER), zone(6, 2));
+    let place = |site: u128| pos(middle(site), 0.25, 16.0).cell(ORDINARY).expect("a place");
+    let own = (two.keys.key(GIVER), Frame(48));
+    let words = BTreeMap::from([own, (me, Frame(36))]);
+    let heard = GoesOn { words, news: [place(3), place(9)].into() };
+    let gave = {
+        let is = |c: &CellKey, _: Frame| *c == place(2);
+        let are_in = |c: &CellKey, _: Frame| lies_in(&place(2), c);
+        let old = MayBeOld { cell: &is, cube: &are_in, before: Frame(0), floor: ORDINARY };
+        let ask = [CellAsk::ALL];
+        let wanted = Wanted {
+            asker: me,
+            at: Frame(0),
+            cells: &ask,
+            zone: &near,
+            guessed: &[],
+            only_hashes: false,
+            alone: true,
+            most: 0,
+        };
+        let no = two.giver.walks().give_all(&Wanted { at: Frame(1), ..wanted }, old, own, heard.news.clone()).err();
+        assert_eq!(no.map(|g| (g.at, g.says)), Some((Frame(1), vec![Says::NotKept])));
+        two.giver.walks().give_all(&wanted, old, own, heard.news.clone()).unwrap_or_else(|no| panic!("{no:?}"))()
+    };
+    assert!(matches!(gave.says[..], [Says::Here(_)]) && gave.at.0 % EVERY == 0 && gave.at.0 > 61, "{:?}", gave.says);
+    println!("{} bytes as of frame {}", gave.bytes.len(), gave.at.0);
+
+    let mut empty = World::new(0, BlobStore::default());
+    empty.go_by_cell(two.giver.world().goes_by_cell());
+    let line = two.giver.world().line();
+    let mut new = Machine::new(empty, me);
+    let start = |new: &mut Machine, g: &Gave| {
+        let cells = [(CellAsk::ALL, g.says[0])];
+        let came = Came { at: g.at, cells: &cells, zone: &near, rest: g.rest, bytes: &g.bytes };
+        new.r.start_in_part(&came, (line, g.set), &mut new.source)
+    };
+    for n in (0..gave.bytes.len()).step_by(gave.bytes.len() / 40 + 1) {
+        let mut g = gave.clone();
+        g.bytes[n] ^= 1;
+        assert!(matches!(start(&mut new, &g), Err(NotTaken::Wrong(_))), "byte {n}");
+    }
+    let mut g = gave.clone();
+    g.set = pe_seams::Hash([7; 32]);
+    assert!(matches!(start(&mut new, &g), Err(NotTaken::Wrong(_))), "other actions");
+
+    let started = start(&mut new, &gave).expect("as it is");
+    assert_eq!((started.at, new.r.frame(), started.heard), (gave.at, gave.at, Some(heard)));
+    let has = |m: &Machine, x| m.world().store().exists(x);
+    let all = || (0..SITES).flat_map(|s| (0..=HIGH).map(move |n| (s, n)));
+    assert!(all().all(|(s, n)| has(&new, brick(s, n))) && has(&new, oid(1)) && has(&new, oid(8)), "all of it");
+    let since = |m: &Machine, site| match m.world().here().known(&place(site)).expect("it is here").state {
+        CellState::Whole { since } => since,
+        other => panic!("{other:?}"),
+    };
+    let old = |m: &Machine| (0..SITES).filter(|s| since(m, *s) < gave.at).collect::<Vec<_>>();
+    assert_eq!((old(&new), new.world().holds_all()), (vec![2], Some(gave.at)));
+    assert_eq!(new.world().common_hash(), two.giver.r.world().world().common_hash());
+
+    pe_seams::Replica::states_as(&mut new.r, me, EVERY, Some(gave.at));
+    new.source.entries = two.giver.source.entries.clone();
+    for f in gave.at.0 + 1..=200 {
+        if f > 100 {
+            two.to(f);
+        }
+        new.to(f);
+    }
+    assert_eq!(new.walks().lacks(&Wants::at(6), 512), [], "nothing is missing");
+    for (s, n) in all() {
+        let (a, b) = (seen(&new, brick(s, n)), seen(&two.giver, brick(s, n)));
+        assert!(b.0.is_some() && a == b, "brick {n} of site {s}: {a:?}, not {b:?}");
+    }
+    assert_eq!(seen(&new, oid(1)), seen(&two.giver, oid(1)), "the ground");
+
+    let was = old(&new);
+    let number = stand(7).number(&place(8)).expect("beside them");
+    let mut other = EntryBuilder::restarted(&two.keys, GIVER, 1);
+    let named = vec![pe_seams::Before { place: number, last: 0 }];
+    let e = other.next_at(Class::Input, Frame(gave.at.0 - 2), Bytes::from_static(b"late"), named);
+    new.source.add(other.sign(e));
+    new.to(200);
+    assert!(!new.r.lacks_from_before(), "{:?}", new.r.rerun_status());
+    let is = old(&new);
+    assert!(!was.contains(&8) && is.contains(&8) && is.len() == was.len() + 1, "{was:?}, then {is:?}");
+}
+
+/// Somebody can't keep up. The others' part begins beside their own world, which goes on as if nothing were; the place they go to comes
+/// into it, and it takes the first one's place with all it has. What only they had goes in as it was at their last frame, though much
+/// has happened there since in their old world, and goes on from there. Red with the entries' changes kept from the second world, with
+/// the old world's newest state taken for the last one, and with the place put in where the others have one.
+#[test]
+fn whoever_can_t_keep_up_goes_on_beside_their_own_world() {
+    const LAST: u64 = 120;
+    let mut two = Two::new();
+    let (me, line) = (two.keys.key(WALKER), two.giver.world().line());
+    let do_push = |two: &mut Two, f: u64, site: u128, by: f32| {
+        // The walker is at site 1, and the giver at the last one.
+        let who = if site == 1 { WALKER } else { GIVER };
+        let e = push(&mut two.b[who], f, brick(site, HIGH - 1), [by, 0.0, 0.0]);
+        two.add(e);
+    };
+    do_push(&mut two, LAST - 6, 1, 40.0);
+    two.walker.r.keep_stated_from(Some(Frame(LAST)));
+    (1..=LAST).for_each(|f| two.to(f));
+    let at_last = seen(&two.walker, brick(1, HIGH - 1));
+    assert!(at_last.1.expect("a body").0[0].abs() > 0.01, "it is on its way: {at_last:?}");
+    for f in LAST + 1..=300 {
+        if f == 200 {
+            do_push(&mut two, f, 1, -60.0);
+        }
+        two.to(f);
+    }
+
+    let ask = [CellAsk { cell: EVERYTHING, within: false, have: None }];
+    let near = zone(10, 2);
+    let wanted = Wanted {
+        asker: me,
+        at: Frame(0),
+        cells: &ask,
+        zone: &near,
+        guessed: &[],
+        only_hashes: false,
+        alone: false,
+        most: 0,
+    };
+    let gave = two.giver.walks().give(&wanted, &|_, _| true);
+    let cells = [(ask[0], gave.says[0])];
+    let came = Came { at: gave.at, cells: &cells, zone: &near, rest: gave.rest, bytes: &gave.bytes };
+    let w = &mut two.walker;
+    let started = w.r.start_beside(&came, (line, gave.set), &mut w.source).expect("as it is");
+    assert!(
+        started.at < Frame(300) && w.r.frame() == Frame(300) && w.r.beside().is_some_and(|b| !b.lacks_from_before())
+    );
+    w.r.beside().and_then(|b| b.tells()).expect("a part").tell_as(me, EVERY);
+    // Another action comes late, to the place that comes in.
+    let mut asked = None;
+    for f in 301..=340 {
+        if f == 312 {
+            do_push(&mut two, 306, 10, 40.0);
+        }
+        two.to(f);
+        two.same("beside", 1);
+        let b = two.walker.r.beside().expect("still there");
+        assert_eq!(b.frame(), Frame(f), "it keeps up");
+        if asked.is_none() {
+            let walks = b.walks().expect("a part");
+            asked = Asked::ask_for(walks, &mut two.giver, &Wants::at(10), me);
+            let b = two.walker.r.beside().expect("still there");
+            if let Some(a) = &asked {
+                assert!(a.take_in(b.walks().expect("a part")).expect("as it is") > 0);
+            }
+        }
+    }
+    assert!(asked.is_some(), "a stated frame came by");
+    assert!(two.walker.r.go_over_beside() && two.walker.r.beside().is_none());
+    assert!(!two.walker.world().here().is_all());
+    let has = |two: &Two, s: u128| two.walker.world().store().exists(brick(s, 0));
+    assert!(has(&two, 10) && !has(&two, 1) && !has(&two, 5));
+
+    let on = 350;
+    two.walker.r.places().expect("with places").keep_state(Frame(on));
+    (341..=on + 5).for_each(|f| two.to(f));
+    for s in 9..=11 {
+        for n in 0..=HIGH {
+            let (a, b) = (seen(&two.walker, brick(s, n)), seen(&two.giver, brick(s, n)));
+            assert!(b.0.is_some() && a == b, "brick {n} of site {s}: {a:?}, not {b:?}");
+        }
+    }
+    let own = zone(1, 1);
+    let there = two.giver.world().places().cell(brick(1, 0));
+    let of = |c: &CellKey, within: bool, _: Frame| match (own.holds(c), within && own.meets(c)) {
+        (_, true) => Left::Parts,
+        (true, _) => Left::Runs,
+        _ => Left::Theirs,
+    };
+    let places = two.walker.r.places().expect("with places");
+    // Of a frame that isn't kept the newest one before it counts.
+    let kept = [LAST - 1, LAST, LAST + 1].map(|f| places.kept_behind(Frame(f)).map(|k| k.0));
+    assert!(kept[0].is_none_or(|k| k < LAST) && kept[1..] == [Some(LAST); 2], "{kept:?}");
+    let left = places.left_behind(Frame(LAST), Frame(on), &of).expect("kept");
+    assert!(places.kept_behind(Frame(LAST)).is_none(), "that world is gone");
+    assert!(left.stands.is_none());
+    // Of each of their cells there is a copy for others, whose hash anybody can work out.
+    let kept = left.kept.as_ref().expect("the same, as it was");
+    let c = there.expect("a cell");
+    let copy = places.copy_in(kept, &c).expect("the tower's");
+    assert_eq!((copy.at, places.copy_hash(&c, &copy.bytes)), (Frame(LAST), Some(copy.hash)));
+    let next = CellKey { c: [c.c[0] + 1, c.c[1], c.c[2]], ..c };
+    assert_eq!(places.copy_hash(&next, &copy.bytes), None, "of another cell");
+    assert!(places.copy_in(kept, &CellKey { c: [c.c[0] + 1_000, c.c[1], c.c[2]], ..c }).is_none(), "not theirs");
+    // The whole of it is what somebody else would have to give: a brick that stands elsewhere is another state.
+    assert!(places.copy_hash(&c, &copy.bytes[..copy.bytes.len() - 1]).is_none(), "cut off");
+    let woken = places.wake_at_once(&left.runs.expect("their own"), Frame(on)).expect("a state of that frame");
+    assert!(places.put_in(woken().expect("steps nothing")).expect("goes in") > 0);
+    assert!(places.left_behind(Frame(LAST), Frame(on), &of).is_none(), "once");
+    // One step on from where it was.
+    two.to(on + 6);
+    let mut alone = Two::new();
+    let e = push(&mut alone.b[WALKER], LAST - 6, brick(1, HIGH - 1), [40.0, 0.0, 0.0]);
+    alone.add(e);
+    (1..=LAST + 6).for_each(|f| alone.to(f));
+    for n in 0..=HIGH {
+        let (a, b) = (seen(&two.walker, brick(1, n)), seen(&alone.giver, brick(1, n)));
+        assert_eq!(a, b, "brick {n} is where it is six steps after their last frame");
+    }
+}
+
+/// (Every player holds the whole domain; `regions/95`, piece 4b; @engine-architect) Whoever goes over finds an older copy of the place that only
+/// they had. What they say of it names what differs there and nothing else. It goes by thing: a brick that they knocked into the next cell,
+/// where somebody has come since, is named by itself, or it would lie in both places. Where the others were, nothing of theirs is named. Red with
+/// `also` left out, and with every place that they had named.
+#[test]
+fn what_only_somebody_slow_had_is_an_answer_by_thing() {
+    const LAST: u64 = 180;
+    const NOW: u64 = 300;
+    let top = brick(1, HIGH - 1);
+    let mut two = Two::new();
+    let (me, line) = (two.keys.key(WALKER), two.giver.world().line());
+    // Only the walker hears of it: to the giver the tower stands as it did. It comes to lie some 24 m away, in the next cell.
+    let e = push(&mut two.b[WALKER], 20, top, [750.0, 200.0, 0.0]);
+    two.walker.source.add(e);
+    two.walker.r.keep_stated_from(Some(Frame(LAST)));
+    (1..=NOW).for_each(|f| two.to(f));
+
+    let ask = [CellAsk { cell: EVERYTHING, within: false, have: None }];
+    let near = zone(1, 2);
+    let wanted = Wanted {
+        asker: me,
+        at: Frame(0),
+        cells: &ask,
+        zone: &near,
+        guessed: &[],
+        only_hashes: false,
+        alone: false,
+        most: 0,
+    };
+    let gave = two.giver.walks().give(&wanted, &|_, _| true);
+    let cells = [(ask[0], gave.says[0])];
+    let came = Came { at: gave.at, cells: &cells, zone: &near, rest: gave.rest, bytes: &gave.bytes };
+    let w = &mut two.walker;
+    w.r.start_beside(&came, (line, gave.set), &mut w.source).expect("as it is");
+    w.r.beside().and_then(|b| b.tells()).expect("a part").tell_as(me, EVERY);
+    let mut has = false;
+    for f in NOW + 1..=NOW + 60 {
+        two.to(f);
+        let b = two.walker.r.beside().expect("still there");
+        let walks = b.walks().expect("a part");
+        if !has && let Some(a) = Asked::ask_for(walks, &mut two.giver, &Wants::at(1), me) {
+            has = a.take_in(two.walker.r.beside().expect("there").walks().expect("a part")).expect("as it is") > 0;
+        }
+    }
+    let old = two.walker.world().places();
+    let lies = |x: ObjectId| old.cell(x).expect("a cell");
+    let (flew, pebble) = (lies(top), lies(brick(1, HIGH)));
+    assert!(has && two.walker.r.go_over_beside(), "the giver's copy of the tower is here");
+    let now = two.walker.world().places();
+    let was = now.cell(top).expect("in the copy");
+    assert!(was != flew, "it tests nothing: it still lies in {flew:?}");
+
+    // Somebody has come since to where it flew, and was at the pebble's all the time.
+    let of = |c: &CellKey, _: Frame| if *c == flew || *c == pebble { Left::Theirs } else { Left::Runs };
+    let places = two.walker.r.places().expect("with places");
+    let own = places.own_behind(me, Frame(LAST), &of).expect("kept");
+    assert!(places.own_behind(me, Frame(LAST), &of).is_none(), "once");
+    assert!(own.is_well_formed() && (own.from, own.at) == (me, Frame(LAST)), "{own:?}");
+    let named: BTreeSet<CellKey> = own.places.iter().map(|(c, _)| *c).collect();
+    assert!(named.contains(&was) && !named.contains(&flew) && !named.contains(&pebble), "{named:?}");
+    assert!(own.also.contains(&top), "{:?}", own.also);
+    // Nobody touched the towers beside.
+    assert!([0, 2].iter().all(|s| !named.contains(&lies(brick(*s, 0)))), "as they are for everybody: {named:?}");
+}
+
+/// A player who has everything flies far away from all there is and builds a box there. Then they go on with the others' part, and
+/// the box is among what they had to themselves; and in another try they fly back, and it is let go like any other place. Red
+/// with only the entries of the map gone through: nothing out there has one.
+#[test]
+fn what_was_built_far_away_comes_along_and_can_go() {
+    // They jump at 2, at 70 and after this: only one jump in a second counts.
+    const LAST: u64 = 180;
+    const FAR: f64 = 100_000.0;
+    let there = |cells| Zone { centres: Centres::of(pos(FAR, 1.0, 16.0), ORDINARY - 5).expect("a place"), cells };
+    let built = || {
+        let mut two = Two::new();
+        two.walker.r.keep_stated_from(Some(Frame(LAST)));
+        (1..=30).for_each(|f| two.to(f));
+        two.walker.walks().become_part();
+        let flies = Input::Present { centres: there(0).centres, jumps: true };
+        let e = two.b[WALKER].next(Class::Input, Frame(70), Bytes::from(flies.encode()));
+        two.add(e);
+        let row = |component, bytes: &[u8]| Row { component, instance: 0, bytes: bytes.to_vec() };
+        let body = RigidBody { kind: body_kind::STATIC, ..RigidBody::DYNAMIC_DEFAULT };
+        let shape = Collider { kind: shape_kind::BOX, size: [0.25; 3], ..Collider::default() };
+        let rows = vec![
+            row(<Transform as pe_sim::Component>::ID, bytemuck::bytes_of(&Transform::at(pos(FAR, 1.0, 16.0)))),
+            row(<RigidBody as pe_sim::Component>::ID, bytemuck::bytes_of(&body)),
+            row(<Collider as pe_sim::Component>::ID, bytemuck::bytes_of(&shape)),
+        ];
+        let ops = vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }];
+        let (actor, label, preconditions) = (Actor::Person, None, vec![]);
+        let tx = Transaction { actor, label, preconditions, ops, blobs: vec![], inline: vec![] };
+        let e = two.b[WALKER].next(Class::Edit, Frame(90), Bytes::from(tx.encode()));
+        let id = e.id();
+        two.add(e);
+        (31..=LAST).for_each(|f| two.to(f));
+        let made = match two.walker.r.outcome(&id) {
+            Some((_, pe_seams::Outcome::Applied { created, .. })) => created[0],
+            other => panic!("it isn't there: {other:?}"),
+        };
+        let cell = two.walker.world().places().cell(made).expect("a cell");
+        let level = pe_world::walk::ALL_FROM - 1;
+        let top = CellKey { level, c: cell.c.map(|c| c >> (level - cell.level)) };
+        assert!(two.walker.world().here().is_beyond(&top), "it has no entry");
+        (two, made)
+    };
+    let has = |two: &Two, x: ObjectId| two.walker.world().store().exists(x);
+
+    let (mut two, made) = built();
+    two.goes(LAST + 1, 1);
+    for f in LAST + 1..=LAST + 60 {
+        two.to(f);
+        if f % 10 == 0 {
+            two.drops(1);
+        }
+    }
+    assert!(!has(&two, made) && has(&two, brick(1, 0)), "nobody is there any more");
+    assert!(two.giver.world().store().exists(made), "whoever has all of it has that, too");
+
+    let (mut two, made) = built();
+    let (me, line) = (two.keys.key(WALKER), two.giver.world().line());
+    (LAST + 1..=300).for_each(|f| two.to(f));
+    let ask = [CellAsk { cell: EVERYTHING, within: false, have: None }];
+    let near = zone(10, 2);
+    let wanted = Wanted {
+        asker: me,
+        at: Frame(0),
+        cells: &ask,
+        zone: &near,
+        guessed: &[],
+        only_hashes: false,
+        alone: false,
+        most: 0,
+    };
+    let gave = two.giver.walks().give(&wanted, &|_, _| true);
+    let cells = [(ask[0], gave.says[0])];
+    let came = Came { at: gave.at, cells: &cells, zone: &near, rest: gave.rest, bytes: &gave.bytes };
+    let w = &mut two.walker;
+    w.r.start_beside(&came, (line, gave.set), &mut w.source).expect("as it is");
+    (301..=340).for_each(|f| two.to(f));
+    assert!(two.walker.r.go_over_beside() && !has(&two, made), "the others' part hasn't got it");
+    let on = 350;
+    two.walker.r.places().expect("with places").keep_state(Frame(on));
+    (341..=on + 5).for_each(|f| two.to(f));
+    let own = there(1);
+    let of = |c: &CellKey, within: bool, _: Frame| match (own.holds(c), within && own.meets(c)) {
+        (_, true) => Left::Parts,
+        (true, _) => Left::Runs,
+        _ => Left::Theirs,
+    };
+    let places = two.walker.r.places().expect("with places");
+    let left = places.left_behind(Frame(LAST), Frame(on), &of).expect("kept");
+    let woken = places.wake_at_once(&left.runs.expect("their own"), Frame(on)).expect("a state of that frame");
+    assert!(places.put_in(woken().expect("steps nothing")).expect("goes in") > 0);
+    two.to(on + 6);
+    assert!(has(&two, made), "what they built is there again");
+}
+
+/// Somebody was away and pushed a tower that the others never saw move. They look at the others' world, begun beside their own: there it
+/// stands, theirs goes on, and an action of their own from before it began changes nothing in it, though it comes late. It never
+/// takes their world's place. Red with that action told of to the world beside, with the running world as the one looked at, and
+/// with the one looked at put in place of the running one.
+#[test]
+fn whoever_comes_back_looks_at_the_others_world_beside_their_own() {
+    const APART: u64 = 120;
+    let mut two = Two::new();
+    let (me, line) = (two.keys.key(WALKER), two.giver.world().line());
+    let alone = |two: &mut Two, f: u64, site: u128| {
+        let e = push(&mut two.b[WALKER], f, brick(site, HIGH - 1), [60.0, 0.0, 0.0]);
+        two.walker.source.add(e);
+    };
+    two.walker.behind = 30;
+    for f in 1..=300 {
+        // They go there first, which the others don't hear of either: time stands still where nobody is.
+        if f == APART - 20 {
+            let there = Input::Present { centres: stand(3), jumps: true };
+            let e = two.b[WALKER].next(Class::Input, Frame(f), Bytes::from(there.encode()));
+            two.walker.source.add(e);
+        }
+        if f == APART {
+            alone(&mut two, f, 3);
+        }
+        two.to(f);
+    }
+    let top = brick(3, HIGH - 1);
+    assert_ne!(seen(&two.walker, top).0, seen(&two.giver, top).0, "they pushed it alone");
+
+    let ask = [CellAsk { cell: EVERYTHING, within: false, have: None }];
+    let near = zone(3, 2);
+    let wanted = Wanted {
+        asker: me,
+        at: Frame(0),
+        cells: &ask,
+        zone: &near,
+        guessed: &[],
+        only_hashes: false,
+        alone: false,
+        most: 0,
+    };
+    let gave = two.giver.walks().give(&wanted, &|_, _| true);
+    let cells = [(ask[0], gave.says[0])];
+    let came = Came { at: gave.at, cells: &cells, zone: &near, rest: gave.rest, bytes: &gave.bytes };
+    let w = &mut two.walker;
+    let started = w.r.start_to_look(&came, (line, gave.set), &mut w.source).expect("as it is");
+    assert!(started.at < Frame(300) && w.r.looked_at().is_none(), "nothing is seen of it yet");
+    w.r.beside().and_then(|b| b.tells()).expect("a part").tell_as(me, EVERY);
+    let mut asked = None;
+    for f in 301..=340 {
+        if f == 306 {
+            alone(&mut two, started.at.0 - 5, 4);
+        }
+        two.to(f);
+        let b = two.walker.r.beside().expect("still there");
+        assert!(b.frame() == Frame(f) && !b.lacks_from_before(), "at frame {f}");
+        if asked.is_none() {
+            asked = Asked::ask_for(b.walks().expect("a part"), &mut two.giver, &Wants::at(3), me);
+            let b = two.walker.r.beside().expect("still there");
+            if let Some(a) = &asked {
+                assert!(a.take_in(b.walks().expect("a part")).expect("as it is") > 0);
+            }
+        }
+    }
+    assert!(asked.is_some(), "a stated frame came by");
+
+    let at = |r: &dyn Replica, x| r.view().objects.get(x).map(|o| o.pos);
+    let own = at(&two.walker.r, top);
+    two.walker.r.look_beside(true);
+    let there = two.walker.r.looked_at().expect("they are in it");
+    assert!(at(there, top).is_some() && at(there, top) == at(&two.giver.r, top), "it stands as with the others");
+    assert_eq!(at(there, brick(4, HIGH - 1)), at(&two.giver.r, brick(4, HIGH - 1)), "what came late isn't in it");
+    assert!(at(&two.walker.r, top) == own && own != at(&two.giver.r, top), "their own world goes on as it was");
+
+    assert!(!two.walker.r.go_over_beside(), "it lacks what they did");
+    assert!(two.walker.r.looked_at().is_some());
+    two.walker.r.leave_beside();
+    assert!(two.walker.r.looked_at().is_none() && two.walker.r.beside().is_none());
+}
+
+/// Something goes wrong once in the walker's own part, though both have the same actions. Worked out again from the last frame that both
+/// stated alike (`Replica::recheck`), it is right, everything else is as it was, and the frames after it are stated anew. So it is
+/// too with what came in since then, where the walker went on to another place meanwhile. Red without the recheck.
+#[cfg(feature = "test-util")]
+#[test]
+fn a_fault_in_ones_own_part_is_put_right_by_ones_own_history() {
+    for walks_on in [false, true] {
+        let mut two = Two::new();
+        let me = two.keys.key(WALKER);
+        for f in 1..=126 {
+            two.to(f);
+            if f > 30 && f % 10 == 0 {
+                two.drops(1);
+            }
+        }
+        let has = |two: &Two, site| two.walker.world().store().exists(brick(site, 0));
+        assert!(has(&two, 1) && !has(&two, 5) && !has(&two, 9), "only a part is here");
+        let top = brick(1, HIGH - 1);
+        let e = push(&mut two.b[WALKER], 128, top, [30.0, 60.0, -20.0]);
+        two.add(e);
+        (127..=130).for_each(|f| two.to(f));
+        assert_eq!(seen(&two.walker, top), seen(&two.giver, top), "until then both have the same");
+        assert!(two.walker.r.damage_body(top, [0.5, 0.0, 0.3]), "it moves");
+        let mut came = 0;
+        for f in 131..=170u64 {
+            if walks_on && f == 134 {
+                two.goes(f, 3);
+            }
+            if f == 150 {
+                let e = push(&mut two.b[WALKER], f, brick(2, HIGH - 1), [-20.0, 40.0, 10.0]);
+                two.add(e);
+            }
+            two.to(f);
+            if walks_on && f > 140 && f % 5 == 0 {
+                let asked = Asked::ask(&mut two.walker, &mut two.giver, &Wants::at(3), me);
+                came += asked.map_or(0, |a| a.take(&mut two.walker).expect("it comes in"));
+            }
+        }
+        assert_eq!((came > 0, has(&two, 5)), (walks_on, walks_on), "{came} things came");
+        assert_ne!(seen(&two.walker, top), seen(&two.giver, top), "it went wrong");
+
+        let Machine { r, source, .. } = &mut two.walker;
+        r.recheck(Frame(120), source).expect("a state from then");
+        (171..=230).for_each(|f| two.to(f));
+        let s = two.walker.r.rerun_status().recheck.expect("asked");
+        println!("walks on {walks_on}: {s:?}");
+        assert!(s.done && !s.failed, "{s:?}");
+        two.same("worked out again", if walks_on { 3 } else { 1 });
+        assert_eq!(seen(&two.walker, top), seen(&two.giver, top), "walks on {walks_on}");
+        assert!(s.changed, "it says that something was wrong: {s:?}");
+        assert!(two.walker.world().open().things.is_empty(), "{:?}", two.walker.world().open());
+
+        // Both say the same of that place, as of a frame after the swap.
+        let cell = two.giver.world().places().cell(top).expect("a cell");
+        let at = two.walker.walks().asks_as_of().expect("stated").min(two.giver.walks().asks_as_of().expect("stated"));
+        assert!(at > Frame(200), "{at:?}");
+        let (cells, zone) = ([CellAsk { cell, within: false, have: None }], zone(2, 2));
+        let wanted = Wanted {
+            asker: me,
+            at,
+            cells: &cells,
+            zone: &zone,
+            guessed: &[],
+            only_hashes: true,
+            alone: false,
+            most: 0,
+        };
+        let [a, b] = [&mut two.walker, &mut two.giver].map(|m| m.walks().give(&wanted, &|_, _| true).says);
+        assert!(matches!(a[..], [Says::Here(_)]) && a == b, "{a:?}, not {b:?}");
+    }
+}
