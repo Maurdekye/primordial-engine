@@ -1,0 +1,214 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2726d555371080cd855c36230bb42fe82b1f0564",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6307e2379e797c595297138e920ef74ccf46a177",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6307e2379e797c595297138e920ef74ccf46a177",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "somebody_late_is_named_again_only_after_a_while"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1b1119da0d1551fea5fb0cbba5d8da142be2a97c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_nobody_has_of_a_game_that_ended_is_given_up"
+   ],
+   "fails": [
+    "what_nobody_has_of_a_game_that_ended_is_given_up_though_its_player_is_back"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6662ae8abf0113054e8081b6b02b026dfc836191",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_was_here_often_hears"
+   ],
+   "fails": [
+    "whoever_was_here_often_hears_that_they_left_the_last_time_too"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e2f85381a8d8e6d32c30eb2dd67f110ffcabad35",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a047d524db65bb13552aa89c8523e53e66d44b67",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--",
+    "a_guess_that_comes_in_from_outside_stops_it_at_once"
+   ],
+   "fails": [
+    "a_guess_that_comes_in_from_outside_stops_it_at_once"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "59ff4965213f8c60114352ca959b9a1c1fafe563",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_return_that_twice_doesn_t_go_in_for_the_same_guess_is_given_up"
+   ],
+   "fails": [
+    "a_return_that_twice_doesn_t_go_in_for_the_same_guess_is_given_up"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e2f85381a8d8e6d32c30eb2dd67f110ffcabad35",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e2f85381a8d8e6d32c30eb2dd67f110ffcabad35",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "again::",
+    "returning::"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e1c09d208f55a931e379f411ae2e8da9dec45799",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib"
+   ],
+   "patch": "t8.patch"
+  }
+ ]
+}
