@@ -1,0 +1,71 @@
+diff --git a/crates/pe-replica/src/replica/past.rs b/crates/pe-replica/src/replica/past.rs
+index e3b84f2b823395bbf6140ea36bfb2cf49cd4a484..ad778b57e83742154b84067f7f902ea67e6916b5 100644
+--- a/crates/pe-replica/src/replica/past.rs
++++ b/crates/pe-replica/src/replica/past.rs
+@@ -96,6 +96,22 @@ fn outdated(world: &World, image: &GroupedImage, now: &Arrival) -> Option<BTreeS
+     }
+ }
+ 
++/// A state with `now`, a newer copy of some of it, in place of what it had of that, and without `old`. `None` if the two don't go together so.
++fn with_newer(
++    (world, image): (&World, &GroupedImage),
++    now: &Arrival,
++    old: &BTreeSet<ObjectId>,
++) -> Option<(World, GroupedImage)> {
++    let held: Vec<ObjectId> = now.ids.iter().chain(old).copied().filter(|&x| image.holds(x)).collect();
++    let image = image.replaced(&now.image, &held).ok()?;
++    let mut world = world.clone();
++    if !old.is_empty() {
++        world.unload(old.iter().copied()).ok()?;
++    }
++    world.put_in(&now.world, &now.ids).ok()?;
++    Some((world, image))
++}
++
+ /// The space of a cube.
+ fn space_of(c: &CellKey, origin: Pos) -> Option<Area> {
+     let edge = cell_size(c.level)?;
+@@ -195,30 +211,34 @@ impl Past {
+             let now = step.on(all.take()).ok_or(PastError::Unlike)?;
+             let f = now.at;
+             if let Some((world, key)) = states.get(&f).or(like.states.get(&f)) {
+-                let (mut world, image) = match states.contains_key(&f) {
++                let (world, image) = match states.contains_key(&f) {
+                     true => (world.clone(), groups_of(key).ok_or(PastError::Unlike)?.clone()),
+                     false => nothing_of(world, key).ok_or(PastError::Unlike)?,
+                 };
+-                let old = outdated(&world, &image, &now).ok_or(PastError::Unlike)?;
++                // If they don't go together without all of that, what is outdated stays, but for what the newer copy names. Then the places don't count as given.
++                let old = outdated(&world, &image, &now);
++                let without = old.and_then(|old| Some((with_newer((&world, &image), &now, &old)?, old)));
++                let fits = without.is_some();
++                let (with, old) = match without {
++                    Some((with, old)) => (Some(with), old),
++                    None => (with_newer((&world, &image), &now, &BTreeSet::new()), BTreeSet::new()),
++                };
+                 let lay: BTreeSet<CellKey> = if old.is_empty() {
+                     BTreeSet::new()
+                 } else {
+                     let places = world.places();
+                     old.iter().filter_map(|x| places.cell(*x)).collect()
+                 };
+-                let held: Vec<ObjectId> = now.ids.iter().chain(&old).copied().filter(|&x| image.holds(x)).collect();
+-                let image = image.replaced(&now.image, &held).map_err(|_| PastError::Unlike)?;
+-                if !old.is_empty() {
+-                    world.unload(old).map_err(|_| PastError::Unlike)?;
+-                }
+-                world.put_in(&now.world, &now.ids).map_err(|_| PastError::Unlike)?;
++                let (mut world, image) = with.ok_or(PastError::Unlike)?;
+                 let mut here = world.here().clone();
+                 // The largest are here in any world.
+                 let small = here.all_from().unwrap_or(i32::MAX);
+                 // Where something was taken out that isn't among what came, it is to be asked for.
+                 lay.into_iter().filter(|c| c.level < small).for_each(|c| here.forget(c, false));
+                 now.cells.iter().filter(|(c, _)| c.level < small).for_each(|&(c, known)| here.set(c, known));
+-                given.entry(f).or_default().extend(now.cells.iter().map(|&(c, known)| (c, known.within)));
++                if fits {
++                    given.entry(f).or_default().extend(now.cells.iter().map(|&(c, known)| (c, known.within)));
++                }
+                 world.set_here(here);
+                 world.sizes_were_wrong(&now.cells.iter().map(|&(c, known)| (c, known.within)).collect());
+                 states.insert(f, (world, Arc::new(Keyframe::Grouped(image))));

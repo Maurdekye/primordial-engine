@@ -1,0 +1,78 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b23611cf89fd231b0b563da3ad2a18fc1d642c8f",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "again",
+    "--locked",
+    "--",
+    "what_the_other_side_did_can_come_over_the_line"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1e501393a78982b3f2f8ab79142fcfffb00ebf25",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "again",
+    "--locked"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1e501393a78982b3f2f8ab79142fcfffb00ebf25",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "joined",
+    "--locked",
+    "--",
+    "a_box_that",
+    "a_lamp"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f146c6634759ad279f1ab5fe947efa2e02c2b915",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "again",
+    "--locked",
+    "--",
+    "what_the_other_side_did_can_come_over_the_line"
+   ],
+   "fails": [
+    "what_the_other_side_did_can_come_over_the_line"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

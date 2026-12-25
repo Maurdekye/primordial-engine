@@ -1,0 +1,18 @@
+diff --git a/crates/pe-replica/src/replica/past.rs b/crates/pe-replica/src/replica/past.rs
+index e3b84f2b823395bbf6140ea36bfb2cf49cd4a484..231bd5dd5996f98c1dbff941a6b651d1c6d13496 100644
+--- a/crates/pe-replica/src/replica/past.rs
++++ b/crates/pe-replica/src/replica/past.rs
+@@ -74,13 +74,9 @@ pub(super) fn is_among(cubes: &BTreeSet<Cube>, (c, within): &Cube) -> bool {
+ 
+ /// What `world` has in the places of `now`, a newer copy of them of the same frame, and what isn't there any more by that one: it lies elsewhere by now, or is
+ /// gone. With it goes what it touches here, wherever that lies, since that is as old.
+-///
+-/// Not what is here only since something leans on it or hangs on it ([`World::is_alone`]): how large it is isn't known here then, so where it lies says nothing. A wall of 2 m counted as in
+-/// the largest place of all, and an answer about that one, which didn't name it, would have taken it from under what stands there.
+ fn outdated(world: &World, image: &GroupedImage, now: &Arrival) -> Option<BTreeSet<ObjectId>> {
+     let of: Vec<Cube> = now.cells.iter().map(|(c, known)| (*c, known.within)).collect();
+     let mut more = world.things_in(&of);
+-    more.retain(|x| !world.is_alone(*x));
+     more.extend(world.gone_in(&of));
+     let mut out = BTreeSet::new();
+     loop {
