@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use pe_sdk::component::MemberKey;
-use pe_sdk::engine::Light;
+use pe_sdk::engine::{Light, Renderer};
 use pe_sdk::prelude::*;
 
 pe_sdk::component! {
@@ -110,7 +110,32 @@ pe_sdk::system! {
     }
 }
 
+pe_sdk::component! {
+    /// `hide` switches the object's drawing for this player. `runs` counts where the object has one, and `sees` is whether that
+    /// is on.
+    pub struct Tint { show: u32, #[desynchronized] runs: u32, #[desynchronized] sees: u32 }
+}
+
+pe_sdk::system! {
+    fn hide(stage: Frame, read: [t: Tint { show }], write: [r: Renderer { mut active }]) |_ctx, me| {
+        me.r.active = me.t.show != 0;
+    }
+}
+
+pe_sdk::system! {
+    fn tint(stage: Frame, read: [_r: Renderer { shadows }], write: [t: Tint { mut runs }]) |_ctx, me| {
+        me.t.runs += 1;
+    }
+}
+
+pe_sdk::system! {
+    fn glance(stage: Frame, read: [], write: [t: Tint { mut sees }], reads: [Renderer]) |ctx, me| {
+        let id = ctx.me();
+        me.t.sees = ctx.has_on::<Renderer>(id) as u32;
+    }
+}
+
 pe_sdk::script!(
-    components: [Dial, Trouble, Light, Crowd, Stage, Clock],
-    systems: [turn, show, step, trouble, crowd, place, place_again, clock]
+    components: [Dial, Trouble, Light, Crowd, Stage, Clock, Renderer, Tint],
+    systems: [turn, show, step, trouble, crowd, place, place_again, clock, hide, tint, glance]
 );

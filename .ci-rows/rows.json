@@ -1,0 +1,135 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f6b6a5923386116dde832c3b96493014c36abf50",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-replica"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "87d8d3830c04e10da0cb0baa60d4b3c890d67725",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_lets_go_of_their_part_had_it_until_then"
+   ],
+   "fails": [
+    "whoever_lets_go_of_their_part_had_it_until_then"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "87d8d3830c04e10da0cb0baa60d4b3c890d67725",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "--nocapture",
+    "somebody_who_let_go_of_their_part_had_it_until_then"
+   ],
+   "fails": [
+    "somebody_who_let_go_of_their_part_had_it_until_then"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "733244803a49ee0a4b22fd5bec9e696d94dec5f0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_lets_go_of_their_part_had_it_until_then"
+   ],
+   "fails": [
+    "whoever_lets_go_of_their_part_had_it_until_then"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "51ff2d1c127a9c342240fca5e4bcc4fca7d6c69b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_lets_go_of_their_part_is_named_with_that_word_of_theirs"
+   ],
+   "fails": [
+    "whoever_lets_go_of_their_part_is_named_with_that_word_of_theirs"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9908d48aef920ad7d52ae3114f4762f165195e01",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_lets_go_of_their_part_is_named_with_that_word_of_theirs"
+   ],
+   "fails": [
+    "whoever_lets_go_of_their_part_is_named_with_that_word_of_theirs"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
