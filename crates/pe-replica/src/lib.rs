@@ -3,6 +3,7 @@
 //!
 //! Specification: docs/spec/replica.md. The seams it implements or uses are in `pe_seams`.
 //!
+//! - [`arriving`]: what comes and goes with its place enters and leaves the view a portion a step.
 //! - [`drive`]: the S2/S3 glue of each simulation tick (pe-seams ruling 3; app.md 3), against the seam traits only.
 //! - [`world`]: what the replica needs from the world model (replica.md 8.1), and
 //!   [`apply_order`], the one order in which a frame's entries apply (by [`Phase`], then agreed order).
@@ -17,15 +18,19 @@
 //! - [`peworld`]: pe-world's `World` as the replica's [`WorldModel`], [`PeWorld`].
 //! - [`costs`]: what this machine's replays cost, for a driver that attaches a probe (never agreed state).
 
+pub mod arriving;
 mod blobs;
 pub mod bodies;
+mod by_place;
 pub mod costs;
 pub mod drive;
+pub mod follows;
 pub mod hands;
 mod kept_view;
 pub mod l4dry;
 pub mod l4log;
 pub mod l4mask;
+pub mod lacks;
 pub mod local_values;
 pub mod logic;
 pub mod mock;
