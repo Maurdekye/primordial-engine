@@ -1,0 +1,26 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "adbab200738af218b531454180b21eba0c5dd7e3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_two_did_comes_side_by_side",
+    "--nocapture"
+   ],
+   "fails": [
+    "what_two_did_comes_side_by_side"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
