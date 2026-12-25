@@ -92,6 +92,11 @@ impl When {
         Due { runs: runs.into_iter().map(|d| d.1).collect(), quiet }
     }
 
+    /// Where its mark is in the script's row of marks.
+    pub(super) fn mark_at(&self) -> usize {
+        self.mark
+    }
+
     /// Whether the system is at rest on `object`, for `Look::check`.
     pub(super) fn rests(
         &self,
