@@ -80,6 +80,9 @@ const MAX_PLANES: usize = 16;
 const SLIDE_PASSES: usize = 5;
 /// A slide pass that would move less than this, m, ends the slide.
 const SLIDE_TOLERANCE: f32 = 1.0e-4;
+/// How deep a player may stand in what is solid and still fit there, m: Box3D's mover rests up to a linear slop (5 mm)
+/// inside what it touches, so a player at a wall stands in it by that much.
+const FITS_WITHIN: f32 = 6.0e-3;
 
 /// The tuning of the mover, lengths in metres, times in seconds. A constant of the physics version ([`PLAYER`]),
 /// passed into every move so that a later world row can carry its own (the pattern of the swept-bullet budget).
@@ -398,6 +401,14 @@ pub fn walk(params: &PlayerParams, state: &PlayerState, ground: Option<&Ground>,
     Walk { velocity, grounded: on_ground, state: PlayerState { velocity, grounded: on_ground, coyote, buffer } }
 }
 
+/// Whether players' capsules with their feet at `a` and `b` overlap, and if so the across-floor offset and its length.
+fn overlap(a: Pos, b: Pos, params: &PlayerParams) -> Option<(Vec3, f32)> {
+    let (d, reach) = (sub_pos(a, b), 2.0 * params.radius);
+    // Both capsules span the same heights over their feet: they meet in height if the feet are within it.
+    let across = d.x * d.x + d.z * d.z;
+    (d.y.abs() < params.height - params.ride && across < reach * reach).then(|| (d, across.sqrt()))
+}
+
 /// The query filter of a player's queries. Players' own shapes have an empty mask, so no query sees them.
 pub(crate) fn player_query_filter() -> QueryFilter {
     QueryFilter { mask_bits: !PLAYER_CATEGORY, ..default_query_filter() }
@@ -523,6 +534,60 @@ impl PhysicsWorld {
     /// Whether `id`'s body is a player.
     pub fn is_player(&self, id: ObjectId) -> bool {
         self.players.contains_key(&id)
+    }
+
+    /// The first of `places`, each where the feet go, in which a player fits and which it gets to; `None` if there is none.
+    /// It changes nothing. `ignore` as in [`Self::move_player`].
+    ///
+    /// - **It fits** where its capsule stands in nothing solid to it by more than [`FITS_WITHIN`]. Light bodies aren't solid: the
+    ///   player shoves them aside. The ground is no matter: the capsule floats a ride above it, and a place in the air is one.
+    ///   Nor does it stand in another player, whom no query finds.
+    /// - **It gets there** from `from`, if given, when the capsule goes there in a straight line without meeting anything
+    ///   solid. So nobody is put behind a wall by the way, however thin it is, and nobody gets anywhere from inside something.
+    ///   A cast passes over what it touches at its start, so what the player leans on there is asked by itself.
+    pub fn first_place(
+        &self,
+        from: Option<[f64; 3]>,
+        places: &[[f64; 3]],
+        ignore: &[ObjectId],
+        params: &PlayerParams,
+    ) -> Result<Option<usize>, PhysicsError> {
+        self.usable()?;
+        params.validate()?;
+        for p in from.iter().chain(places) {
+            position(p, "player position")?;
+        }
+        let ignored: BTreeSet<i32> = ignore.iter().filter_map(|o| self.bodies.get(o)).map(|b| b.index1).collect();
+        let solid = Solid { heavy_mass: params.heavy_mass, ignored: &ignored };
+        let capsule = params.capsule();
+        let touched = |at: Pos| self.planes_at(at, &capsule, &solid, (params.min_ground_normal, false));
+        let fits = |planes: &[CollisionPlane]| planes.iter().all(|p| p.plane.offset <= FITS_WITHIN);
+        let others: Vec<Pos> = (self.players.keys().filter(|id| !ignore.contains(id)))
+            .filter_map(|id| Some(body_get_transform(&self.world, *self.bodies.get(id)?).p))
+            .collect();
+        let near = 2.0 * params.radius - FITS_WITHIN;
+        let taken = |at: Pos| others.iter().any(|&o| overlap(at, o, params).is_some_and(|(_, far)| far < near));
+        let start = from.map(|f| (pos(f), touched(pos(f))));
+        if start.as_ref().is_some_and(|(_, leans)| !fits(leans)) {
+            return Ok(None);
+        }
+        let filter = player_query_filter();
+        let gets_to = |to: Pos| {
+            let Some((at, leans)) = &start else { return true };
+            let way = sub_pos(to, *at);
+            let far = length_squared(way).sqrt();
+            if far <= FITS_WITHIN {
+                return true;
+            }
+            // Into what it leans on: by more than along it, or a hair off a wall's line would count.
+            if leans.iter().any(|p| dot(p.plane.normal, way) < -FITS_WITHIN) {
+                return false;
+            }
+            let mut keep = |shape: ShapeId| solid.shape(&self.world, shape);
+            let t = world_cast_mover(&self.world, *at, &capsule, way, &filter, Some(&mut keep));
+            (1.0 - t) * far <= FITS_WITHIN
+        };
+        Ok(places.iter().position(|&p| !taken(pos(p)) && fits(&touched(pos(p))) && gets_to(pos(p))))
     }
 
     /// The state `id`'s latest move left. Refused while poisoned.
@@ -671,13 +736,6 @@ impl PhysicsWorld {
     /// Also returns the players it found overlapping in any pass (its reads, for [`PhysicsWorld::couplings_changed`]).
     fn apart(&self, me: ObjectId, start: Pos, feet: Pos, params: &PlayerParams) -> (Vec3, Vec<ObjectId>) {
         let reach = 2.0 * params.radius;
-        // Whether capsules with feet at `a` and `b` overlap, and if so the across-floor offset and its length.
-        let overlap = |a: Pos, b: Pos| {
-            let d = sub_pos(a, b);
-            // Both capsules span the same heights over their feet: they meet in height if the feet are within it.
-            let across = d.x * d.x + d.z * d.z;
-            (d.y.abs() < params.height - params.ride && across < reach * reach).then(|| (d, across.sqrt()))
-        };
         let mut out = VEC3_ZERO;
         let mut met = Vec::new();
         // Up to three passes, so a step out of one player that lands in another is looked at again
@@ -690,13 +748,13 @@ impl PhysicsWorld {
                 }
                 let Some(&body) = self.bodies.get(&other) else { continue };
                 let there = body_get_transform(&self.world, body).p;
-                let Some((d, len)) = overlap(offset_pos(feet, out), there) else { continue };
+                let Some((d, len)) = overlap(offset_pos(feet, out), there, params) else { continue };
                 met.push(other);
                 // An overlap already there at the frame's start is one both players see, and each takes half of it:
                 // this player aims to stand half that overlap further off, measured from the other's frame-start pose,
                 // the same on every pass (@vdw-physics's M2; @chunks-reviewer on 3bd6f768: a share applied per pass
                 // compounds). One this move made (walking into a standing player) is this player's alone.
-                let target = overlap(start, there).map_or(reach, |(_, ls)| 0.5 * (reach + ls));
+                let target = overlap(start, there, params).map_or(reach, |(_, ls)| 0.5 * (reach + ls));
                 if len >= target {
                     continue;
                 }
