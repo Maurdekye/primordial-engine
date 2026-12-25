@@ -1,0 +1,25 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "391c2f353c1b261eefe637918e060006afa57727",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins_while_a_return_waits"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
