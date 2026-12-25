@@ -4,13 +4,17 @@
 //! The floating-point work here runs only on the author's machine. Every peer steps the encoded, signed input, so
 //! determinism needs nothing from it (xr.md 5.2).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use pe_seams::acting::{ActAt, Acting};
+use pe_seams::agree::SubmitError;
+use pe_seams::presence::Centres;
 use pe_seams::{
-    Agreement, ChainId, Class, DomainId, Entry, EntryRef, Frame, FrameView, Hand, HandFeed, HandInput, HandSource,
-    HostTime, LineId, MemberKey, MoveFeed, MoveInput, ObjectId, Offset, Pos, RigTransform, SignedEntry,
+    Agreement, Before, ChainId, Class, DomainId, Entry, EntryRef, Frame, FrameView, Hand, HandFeed, HandInput,
+    HandSource, HostTime, LineId, MemberKey, MoveFeed, MoveInput, ObjectId, Offset, Pos, RigTransform, SignedEntry,
 };
 use pe_world::input::{HandPose, Input};
 use pe_world::{BodyHandPose, MoveSample};
@@ -155,11 +159,26 @@ pub struct Chain {
     /// The stamp of the last entry agreement took: an entry stamped ahead never steps below it (stamp-ahead). Before a
     /// following chain's first entry, the lowest stamp agreement takes there ([`Chain::following`]).
     last: Option<Frame>,
+    /// (Regions, D2) Where its entries act, who named the cells last, and the world as it is now, where that matters.
+    acting: Acting,
+    stands: Option<Centres>,
+    world: Option<Arc<pe_world::WorldSnapshot>>,
 }
 
 impl Chain {
     pub fn new(line: LineId, me: MemberKey, nonce: [u8; 32]) -> Chain {
-        Chain { line, me, nonce, id: ChainId::new(line, me, nonce), next: 1, prev: None, last: None }
+        Chain {
+            line,
+            me,
+            nonce,
+            id: ChainId::new(line, me, nonce),
+            next: 1,
+            prev: None,
+            last: None,
+            acting: Acting::default(),
+            stands: None,
+            world: None,
+        }
     }
 
     /// (M3 A8, 1c-2) The chain this member goes on on once agreement closed this one (`Agreement::start_chain`): its nonce
@@ -175,6 +194,29 @@ impl Chain {
         self.me
     }
 
+    /// Where its author stands, as its last entry about that says.
+    #[cfg(test)]
+    pub(crate) fn stands(&self) -> Option<&Centres> {
+        self.stands.as_ref()
+    }
+
+    /// The world as this member sees it from now on, if it is one of which everybody has a part: then its entries name where
+    /// they act (agreement.md 4.0). `None` where everybody gets everything anyway.
+    pub fn sees(&mut self, world: Option<Arc<pe_world::WorldSnapshot>>) {
+        self.world = world;
+    }
+
+    /// Where an entry with this payload acts, and this chain's last one there. None if everybody is to get it.
+    fn places(&self, class: Class, payload: &[u8]) -> Vec<Before> {
+        let draft = pe_world::Draft { author: self.me, line: self.line, chain: self.id, seq: self.next };
+        let cells = self.world.as_ref().and_then(|w| match class {
+            Class::Edit => w.edit_acts_in(&draft, payload),
+            _ => w.acts_in(class, payload),
+        });
+        let named = self.stands.as_ref().zip(cells).and_then(|(at, cells)| self.acting.before(at, cells));
+        named.unwrap_or_default()
+    }
+
     /// The chain's id, and the seq of the last entry agreement took (0 before the first).
     pub fn head(&self) -> (ChainId, u64) {
         (self.id, self.next - 1)
@@ -182,6 +224,7 @@ impl Chain {
 
     /// The chain's next entry, unsigned: `Agreement::submit` signs it.
     pub fn entry(&self, domain: DomainId, stamp: Frame, class: Class, payload: Vec<u8>) -> Entry {
+        let places = self.places(class, &payload);
         Entry {
             line: self.line,
             author: self.me,
@@ -193,7 +236,35 @@ impl Chain {
             stamp,
             class,
             payload: payload.into(),
+            places,
         }
+    }
+
+    /// Agreement signs `entry`, this chain's next ([`Chain::entry`]), and sends it. One that names where it acts goes at once to whoever has
+    /// one of those places, as this player sees it; who else needs it the replica says once it has stepped its frame
+    /// ([`pe_seams::told::Tells::to_send`]). As long as everybody gets everything, that changes nothing.
+    pub fn submit(&mut self, agree: &mut dyn Agreement, entry: Entry) -> Result<SignedEntry, SubmitError> {
+        let who = self.who_has(&entry);
+        let signed = agree.submit(entry)?;
+        if let Some(carries) = agree.carries().filter(|_| !who.is_empty()) {
+            let e = &signed.entry;
+            carries.send_act(&ActAt { author: e.author, chain: e.chain, seq: e.seq }, &who);
+        }
+        self.took(&signed);
+        Ok(signed)
+    }
+
+    /// The others who have one of the places that `e` names.
+    fn who_has(&self, e: &Entry) -> Vec<MemberKey> {
+        if e.places.is_empty() {
+            return Vec::new();
+        }
+        let Some((at, all)) = self.stands.as_ref().zip(self.world.as_ref().and_then(|w| w.ranges())) else {
+            return Vec::new();
+        };
+        let cells = e.places.iter().filter_map(|b| at.numbered(b.place));
+        let who: BTreeSet<MemberKey> = cells.flat_map(|c| all.holding(&c).map(|h| h.who).collect::<Vec<_>>()).collect();
+        who.into_iter().filter(|m| *m != self.me).collect()
     }
 
     /// Agreement took `e`, this chain's next entry.
@@ -201,6 +272,13 @@ impl Chain {
         self.next += 1;
         self.prev = Some(e.id());
         self.last = Some(e.entry.stamp);
+        if let Some(at) = &self.stands {
+            // They were named by the same places a moment ago.
+            let _ = self.acting.take(at, (e.entry.seq, e.entry.stamp), &e.entry.places);
+        }
+        if let Some(at) = pe_world::presence::stands_in(&e.entry) {
+            self.stands = Some(at);
+        }
     }
 
     /// The lowest stamp this chain's next entry may have: that of the last entry agreement took, or the frame after the
@@ -445,9 +523,9 @@ pub fn submit_hands(
             },
             None => Input::Hand { hand, poses: vec![pose], hold: 0 }.encode(),
         };
-        match agree.submit(chain.entry(domain, p, Class::Input, payload)) {
-            Ok(signed) => {
-                chain.took(&signed);
+        let entry = chain.entry(domain, p, Class::Input, payload);
+        match chain.submit(agree, entry) {
+            Ok(_) => {
                 out.took += 1;
                 grasp.fingers_sent[i] = signed_fingers;
             }
@@ -607,6 +685,17 @@ pub fn away(
     send_input(chain, agree, domain, p, &Input::Away { body })
 }
 
+/// Sends this player's arrival at stamp `p` (world-model.md 8.2a). Its entry's id if agreement took it.
+pub fn arrive(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    arrive: pe_world::arrive::Arrive,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Arrive(arrive))
+}
+
 /// (The Private item) Sends `Invite { key }` (`on`) or `Uninvite { key }` at stamp `p`: the world applies it only from
 /// an admin. `None` if agreement didn't take it.
 pub fn invite(
@@ -621,6 +710,90 @@ pub fn invite(
     send_input(chain, agree, domain, p, &input)
 }
 
+/// (Regions) Signs that everything `maker` made goes, in the whole domain (world-model.md 7.8b): the world applies it only from an
+/// admin. Its entry's id if agreement took it.
+pub fn clear(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    maker: MemberKey,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Clear { maker })
+}
+
+/// (Regions, step 3d) Sends what this member knows of the end of `who` that `began` then. Its entry's id if agreement took it.
+pub fn gone(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    (who, began): (MemberKey, Frame),
+    parted: &pe_seams::Parted,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Gone(pe_world::presence::Gone::of(who, began, parted)))
+}
+
+/// (Regions, step 4) Signs an admin's answer about two histories ([`crate::joining`]). Its entry's id if agreement took it.
+pub fn agrees(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    a: pe_world::agreed::Agrees,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Agrees(a))
+}
+
+/// (Regions, step 4) Signs an edit that this machine worked out itself. Its entry's id if agreement took it.
+pub fn edits(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    tx: &pe_world::edit::Transaction,
+) -> Option<EntryRef> {
+    let entry = chain.entry(domain, p, Class::Edit, tx.encode());
+    chain.submit(agree, entry).ok().map(|signed| signed.id())
+}
+
+/// (Regions, step 4) Signs a portion of a place that is put back: the edit that brings it, and right behind it the call that takes
+/// it out everywhere else (world-model.md 7.8c). The edit; or, if agreement didn't take the call behind it, that call. Without the edit
+/// there is none.
+pub fn brings(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    portion: pe_world::back::Portion,
+) -> Result<EntryRef, Option<pe_world::called::Calls>> {
+    let by = edits(chain, agree, domain, p, &portion.edit).ok_or(None)?;
+    let c = pe_world::called::Calls { by, cells: portion.cells, ids: portion.ids };
+    calls(chain, agree, domain, p, &c).map(|_| by).ok_or(Some(c))
+}
+
+/// (Regions, step 4) Signs a call whose edit is signed already.
+pub fn calls(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    c: &pe_world::called::Calls,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Calls(c.clone()))
+}
+
+/// (Regions, step R) Signs that what `reader` refers to is nowhere, or that it is here after all (world-model.md 3.5c).
+pub fn looked(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    looked: pe_world::sought::Looked,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Looked(looked))
+}
+
 /// Sends the player's own value of a per-player field (logic.md 7.4). Its entry's id if agreement took it.
 pub fn publish(
     chain: &mut Chain,
@@ -632,6 +805,69 @@ pub fn publish(
 ) -> Option<EntryRef> {
     let input = Input::Publish { object: at.object, component: at.component, field: at.field, value };
     send_input(chain, agree, domain, p, &input)
+}
+
+/// Says that this player is in `centres` from stamp `p` on, by a jump if `jumps` (world-model.md 3.5b). Its entry's id if
+/// agreement took it.
+pub fn present(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    centres: pe_seams::presence::Centres,
+    jumps: bool,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Present { centres, jumps })
+}
+
+/// Says that this player's part ends with their statement `until` (world-model.md 3.5b). Its entry's id if agreement took it.
+pub fn part_ends(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    until: u64,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Parts { until })
+}
+
+/// Says that this player goes on from stamp `p` with the others' part (world-model.md 3.5b). Its entry's id if agreement took it.
+pub fn goes_on(chain: &mut Chain, agree: &mut dyn Agreement, domain: DomainId, p: Frame) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::GoesOn)
+}
+
+/// Says which cells this player is linked to from stamp `p` on, in order (world-model.md 3.5b). Its entry's id if agreement took it.
+pub fn link(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    cells: Vec<pe_seams::CellKey>,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Linked { cells })
+}
+
+/// Says that these places began without their real state from stamp `p` on (world-model.md 3.5b). Its entry's id if agreement
+/// took it.
+pub fn started(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    starts: Vec<pe_world::presence::Start>,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Started(pe_world::presence::Started::From(starts)))
+}
+
+/// Says that this player has the real state of a cell that was used without it ([`pe_world::presence::Started::Here`]; world-model.md 3.5b). Its entry's id if agreement took it.
+pub fn has_real(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    what: pe_world::presence::Started,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Started(what))
 }
 
 /// (A1) Sends `SetName { body, name }` at stamp `p`: this player's body goes by `name` (world-model.md 8.2). `None` if
@@ -655,9 +891,8 @@ fn send_input(
     p: Frame,
     input: &Input,
 ) -> Option<EntryRef> {
-    let signed = agree.submit(chain.entry(domain, p, Class::Input, input.encode())).ok()?;
-    chain.took(&signed);
-    Some(signed.id())
+    let entry = chain.entry(domain, p, Class::Input, input.encode());
+    chain.submit(agree, entry).ok().map(|signed| signed.id())
 }
 
 /// What a `Throw` of `object` from `hand` carries, measured at the real present `now` (world-model.md 8.1): the
@@ -1000,6 +1235,7 @@ mod tests {
             hits_from: None,
             unlisted_corrections: None,
             heads: vec![],
+            places: None,
         }
     }
 
