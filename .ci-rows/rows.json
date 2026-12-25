@@ -1,0 +1,61 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "df29aafbcc3de2ffa498fc314181a5e17d5c7409",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0e3b8285df9446dad9b470d12e8d02cf2eb5b986",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_has_gone_before_what_they_did_has_come_has_not_gone_with_all"
+   ],
+   "fails": [
+    "whoever_has_gone_before_what_they_did_has_come_has_not_gone_with_all"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "375e29fb4583ccc7f6ffcc05e3cee05f6fe2989d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_has_gone_with_all_has_even_if_an_old_game_of_theirs_waits"
+   ],
+   "fails": [
+    "whoever_has_gone_with_all_has_even_if_an_old_game_of_theirs_waits"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
