@@ -1,0 +1,120 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7158a20a242bd8727e8b880f9458a10e2a98bb7c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7158a20a242bd8727e8b880f9458a10e2a98bb7c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7158a20a242bd8727e8b880f9458a10e2a98bb7c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "clocks::",
+    "leap::",
+    "way_out::",
+    "apart",
+    "cut_off"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "891c3d1a6993de27c78c135007b6f7f92c9a3a9f",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_left_while_apart"
+   ],
+   "fails": [
+    "whoever_left_while_apart_counts_as_heard_again_for_good"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8720642428db5d304595852c00aa009d9757fd25",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "what_somebody_did_who_has_left"
+   ],
+   "fails": [
+    "what_somebody_did_who_has_left_goes_in_without_them"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d0a696fe330f61bc3e084594e0e91c73977b84e0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "what_somebody_did_who_has_left"
+   ],
+   "fails": [
+    "what_somebody_did_who_has_left_goes_in_without_them"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
