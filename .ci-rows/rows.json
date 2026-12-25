@@ -1,0 +1,87 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b9095f3c5b226287d667c42209314e2708b517bc",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins_while_a_return_waits",
+    "whoever_is_let_in_between"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b9095f3c5b226287d667c42209314e2708b517bc",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "returning::",
+    "whoever_joins_and_never",
+    "whoever_joins_as_somebody",
+    "whoever_loses_everybody_right_after_joining",
+    "who_comes_back_after_somebody_else_joined",
+    "two_go_on_while_a_third"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b9095f3c5b226287d667c42209314e2708b517bc",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2feb64652bfe36d8843a4860aa0c9289e8955944",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins_while_a_return_waits_settles_with_the_others"
+   ],
+   "fails": [
+    "whoever_joins_while_a_return_waits_settles_with_the_others"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
