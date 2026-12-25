@@ -1,0 +1,155 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bebb0af5744efa9081c44eb14cee2de474810d7e",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bebb0af5744efa9081c44eb14cee2de474810d7e",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_place_is_stored_by_somebody_who_isn_t_there",
+    "what_a_guest_left_stands_beside",
+    "what_a_friend_does_far_away_is_saved",
+    "nothing_goes_when_how_far_things_are_there_changes",
+    "exchange::",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b7f6f6b917abc25a344f103a4fdd84c2f4692311",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_place_that_was_asked_for_goes_in"
+   ],
+   "fails": [
+    "a_place_that_was_asked_for_goes_in",
+    "a_place_that_was_asked_for_goes_in"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b7f6f6b917abc25a344f103a4fdd84c2f4692311",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "what_only_somebody_slow_had_is_an_answer_by_thing"
+   ],
+   "fails": [
+    "what_only_somebody_slow_had_is_an_answer_by_thing",
+    "what_only_somebody_slow_had_is_an_answer_by_thing"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1fedec5b2eb127fea33c96f0937d0acf7f42a759",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--locked",
+    "--",
+    "a_place_that_was_asked_for_goes_in"
+   ],
+   "fails": [
+    "a_place_that_was_asked_for_goes_in"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "05705d91bac83c387c891c4dc48b0fb227d5bb3a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--locked",
+    "--",
+    "what_only_somebody_slow_had_is_an_answer_by_thing"
+   ],
+   "fails": [
+    "what_only_somebody_slow_had_is_an_answer_by_thing"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "71df860b521b9ccc986892e3cc5fda4afdf5757a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--locked",
+    "--",
+    "what_comes_for_a_place_on_its_way_is_there_whatever_was_said_before"
+   ],
+   "fails": [
+    "what_comes_for_a_place_on_its_way_is_there_whatever_was_said_before"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}

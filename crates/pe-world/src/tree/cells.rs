@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! objects  = cells, a tree of cubes ([`Cubes`]) ‖ what has no place, a trie by id
-//! cell     = its things, a trie by id
+//! cell     = its things, a trie by id ‖ the marks of what went in it, a trie by id
 //! thing    = its own leaf ‖ what it has from above it, worked out ‖ its parts, a trie by id
 //! a leaf   = the object's record, with the rows of the world's tables that name it
 //! ```
@@ -29,11 +29,31 @@ use crate::places::{Places, Thing};
 use crate::world::World;
 
 /// The tables whose rows are hashed with the object they name, and with nothing else: what players hold and do with it and
-/// what each of them sees of it. A tombstone names an object that is gone, so those stay a table. And with them the hashes of
-/// its bodies: its own if it's static, and that of the group it is the least member of. So a cell's hash covers its bodies,
-/// and a thing that crosses a border takes its own along.
-pub(crate) const WITH_OBJECT: [u8; 7] =
-    [table::CLAIMS, table::COOLDOWNS, table::HAND_PACKS, table::FIELD_MODES, table::FEED, STATICS, GROUPS];
+/// what each of them sees of it. And with them the hashes of its bodies: its own if it's static, and that of the group it is
+/// the least member of. So a cell's hash covers its bodies, and a thing that crosses a border takes its own along. A tombstone
+/// names an object that is gone, and hangs in the cell where that lay.
+/// Ascending, or no root has a hash ([`Node::hash`]).
+pub(crate) const WITH_OBJECT: [u8; 11] = [
+    table::CLAIMS,
+    table::COOLDOWNS,
+    table::TOMBSTONES,
+    table::HAND_PACKS,
+    table::FIELD_MODES,
+    table::FEED,
+    table::HAPPENED,
+    table::SOUGHT,
+    table::STOPS,
+    STATICS,
+    GROUPS,
+];
+
+const _: () = {
+    let mut i = 1;
+    while i < WITH_OBJECT.len() {
+        assert!(WITH_OBJECT[i - 1] < WITH_OBJECT[i], "the tables are in order");
+        i += 1;
+    }
+};
 
 /// A thing's branch.
 #[derive(Debug)]
@@ -69,9 +89,11 @@ impl ThingNode {
 
 /// What lies in a cell.
 #[derive(Clone, Debug)]
-struct Within {
+pub(super) struct Within {
     things: Option<Arc<Trie>>,
-    hash: Hash,
+    /// The tombstones of what went in it.
+    gone: Option<Arc<Trie>>,
+    pub(super) hash: Hash,
 }
 
 impl Content for Within {
@@ -82,25 +104,33 @@ impl Content for Within {
 
 impl Within {
     /// `None` for a cell with nothing in it.
-    fn new(things: Option<Arc<Trie>>) -> Option<Within> {
-        let hash = Within::node(things.as_ref()?).hash().expect("every cell has one");
-        Some(Within { things, hash })
+    fn new(things: Option<Arc<Trie>>, gone: Option<Arc<Trie>>) -> Option<Within> {
+        if things.is_none() && gone.is_none() {
+            return None;
+        }
+        let mut within = Within { things, gone, hash: Hash::ZERO };
+        within.hash = within.node().hash().expect("every cell has one");
+        Some(within)
     }
 
-    fn node(things: &Trie) -> Node {
-        Node::Cell { things: things.hash() }
+    pub(super) fn has_gone(&self) -> bool {
+        self.gone.is_some()
+    }
+
+    fn node(&self) -> Node {
+        Node::Cell { things: Trie::root_hash(self.things.as_ref()), gone: Trie::root_hash(self.gone.as_ref()) }
     }
 }
 
 /// The tree by cell of one state.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Cells {
-    places: Places,
+    pub(super) places: Places,
     things: IdMap<Arc<ThingNode>>,
-    cells: Option<Arc<Cubes<Within>>>,
+    pub(super) cells: Option<Arc<Cubes<Within>>>,
     /// What has no place in the world: settings, what only groups others somewhere outside it, and the templates.
-    nowhere: Option<Arc<Trie>>,
-    /// Of each of [`WITH_OBJECT`], the rows that name no object there is, so that no row is in no hash.
+    pub(super) nowhere: Option<Arc<Trie>>,
+    /// Of each of [`WITH_OBJECT`], the rows that name no object there is and hang in no cell, so that no row is in no hash.
     left: [Option<Arc<Trie>>; WITH_OBJECT.len()],
 }
 
@@ -119,13 +149,13 @@ fn leaf(own: Option<Hash>, tables: &ObjectTables<'_>, x: ObjectId) -> Option<Has
 }
 
 /// An object's record with the rows that name it, as [`leaf`] hashes them; `None` for no such object.
-pub(super) fn record(w: &World, x: ObjectId) -> Option<Vec<u8>> {
+pub(crate) fn record(w: &World, x: ObjectId) -> Option<Vec<u8>> {
     let rows = |t: u8| Some((t, rows_record(w, t, x)?));
     Some(pe_seams::placed::record(&w.object_record(x)?, &WITH_OBJECT.into_iter().filter_map(rows).collect::<Vec<_>>()))
 }
 
 /// The record of table `t`'s rows that name `x`, or none at all for the zero id; `None` if there are none.
-pub(super) fn rows_record(w: &World, t: u8, x: ObjectId) -> Option<Vec<u8>> {
+pub(crate) fn rows_record(w: &World, t: u8, x: ObjectId) -> Option<Vec<u8>> {
     let rows = WITH_OBJECT.contains(&t).then(|| w.object_tables().leaf_rows(t, x)).filter(|r| !r.is_empty())?;
     Some(super::table_record(&rows))
 }
@@ -142,21 +172,25 @@ pub(super) struct At {
     nowhere: Option<ObjectId>,
     /// Of which thing, after which part.
     part: (Option<ObjectId>, Option<ObjectId>),
-    /// In which cell, after which thing.
+    /// In which cell, after which thing, and after which tombstone.
     cell: (Option<CellKey>, Option<ObjectId>),
+    gone: (Option<CellKey>, Option<ObjectId>),
 }
 
 impl Cells {
     /// `w`'s, with every node made anew, each object's record hashed by `hash`.
     pub fn new(w: &World, hash: impl Fn(ObjectId) -> Option<Hash>) -> Cells {
         let tables = w.object_tables();
+        // In a part: the tree of what is here.
         let mut all: BTreeSet<ObjectId> = w.store.objects().collect();
         for t in WITH_OBJECT {
             all.extend(tables.rows(t).iter().filter_map(|(key, _)| super::row_object(t, key)));
         }
         // A whole component's modes name no object.
         all.insert(ObjectId::NONE);
-        Cells::default().changed(w, all, hash)
+        let mut places = Places::default();
+        places.follow(w);
+        Cells::default().changed(w, places, all, |_| None, hash)
     }
 
     /// `w`'s, made from these, which are `before`'s with `kept` as its tables. Any state may come after any other.
@@ -166,13 +200,22 @@ impl Cells {
         for t in WITH_OBJECT {
             written.extend(now.leaves_changed(before_tables, t));
         }
-        self.changed(w, written, |x| w.object_hash(x))
+        // As a copy of this world may have them already: a place that came in isn't worked out twice.
+        let places = w.places_aside();
+        self.changed(w, places, written, |x| before_tables.tombstones.cell_of(&x), |x| w.object_hash(x))
     }
 
-    /// `w`'s, where only `written` have another leaf than here, or none, or no longer any row that named them.
-    fn changed(&self, w: &World, mut written: BTreeSet<ObjectId>, hash: impl Fn(ObjectId) -> Option<Hash>) -> Cells {
-        let mut now = self.clone();
-        now.places.follow(w);
+    /// `w`'s, where everything belongs as `places` has it and only `written` have another leaf than here, or none, or no longer any
+    /// row that named them. `went` gives the cell a tombstone here was in.
+    fn changed(
+        &self,
+        w: &World,
+        places: Places,
+        mut written: BTreeSet<ObjectId>,
+        went: impl Fn(ObjectId) -> Option<CellKey>,
+        hash: impl Fn(ObjectId) -> Option<Hash>,
+    ) -> Cells {
+        let mut now = Cells { places, ..self.clone() };
         let (homes, things) = now.places.differ(&self.places);
         written.extend(homes);
 
@@ -181,6 +224,7 @@ impl Cells {
         let mut parts: BTreeMap<ObjectId, Changes> = BTreeMap::new();
         let mut nowhere = Changes::new();
         let mut left: [Changes; WITH_OBJECT.len()] = Default::default();
+        let mut gone: BTreeMap<CellKey, Changes> = BTreeMap::new();
         // Where an object hangs: in a thing's branch, or where nothing has a place.
         let branch = |p: &Places, x: ObjectId| p.home(x).map(|h| h.thing);
         for x in written {
@@ -199,9 +243,19 @@ impl Cells {
                 (Some(None), leaf) => drop(nowhere.insert(x, leaf)),
                 (None, _) => {}
             }
+            let to = if is.is_none() { tables.tombstones.cell_of(&x) } else { None };
+            if let Some(from) = went(x).filter(|from| was.is_none() && Some(*from) != to) {
+                gone.entry(from).or_default().insert(x, None);
+            }
             for (t, left) in WITH_OBJECT.into_iter().zip(&mut left) {
                 let rows = if is.is_none() { rows_leaf(t, &tables.leaf_rows(t, x)) } else { None };
-                left.insert(x, rows);
+                match to.filter(|_| t == table::TOMBSTONES) {
+                    Some(cell) => {
+                        gone.entry(cell).or_default().insert(x, rows);
+                        left.insert(x, None);
+                    }
+                    None => drop(left.insert(x, rows)),
+                }
             }
         }
         now.nowhere = with(self.nowhere.as_ref(), nowhere);
@@ -236,9 +290,12 @@ impl Cells {
             }
         }
         now.things.insert_all(nodes);
-        let cells = cells.into_iter().map(|(cell, things)| {
-            let was = Cubes::get(self.cells.as_ref(), &cell).and_then(|w| w.things.as_ref());
-            (cell, Within::new(with(was, things)))
+        let at: BTreeSet<CellKey> = cells.keys().chain(gone.keys()).copied().collect();
+        let cells = at.into_iter().map(|cell| {
+            let was = Cubes::get(self.cells.as_ref(), &cell);
+            let things = with(was.and_then(|w| w.things.as_ref()), cells.remove(&cell).unwrap_or_default());
+            let gone = with(was.and_then(|w| w.gone.as_ref()), gone.remove(&cell).unwrap_or_default());
+            (cell, Within::new(things, gone))
         });
         now.cells = Cubes::with(self.cells.as_ref(), cells.collect());
         now
@@ -249,6 +306,7 @@ impl Cells {
     /// costs the same whatever the world holds.
     pub fn check(&self, w: &World, at: &mut At, found: &mut KeptCheck) {
         let (s, tables) = (&w.store, w.object_tables());
+        // In a part: the tree of what is here.
         let after = |at| s.rows_after(ComponentId::NODE, at).map(|(id, _)| id).take(ROUND).collect();
         found.go(&mut at.live, after, |x| {
             let leaf = leaf(leaf_in(s, x), &tables, x);
@@ -265,24 +323,34 @@ impl Cells {
         found.go(&mut at.nowhere, |at| Trie::ids_after(self.nowhere.as_ref(), at, ROUND), unplaced);
         for ((t, trie), [named, leaves]) in WITH_OBJECT.into_iter().zip(&self.left).zip(&mut at.left) {
             let (trie, rows) = (trie.as_ref(), |x| rows_leaf(t, &tables.leaf_rows(t, x)));
-            found.go(named, |at| tables.leaves_after(t, at, ROUND), |x| s.exists(x) || Trie::holds(trie, x, rows(x)));
-            found.go(leaves, |at| Trie::ids_after(trie, at, ROUND), |x| !s.exists(x) && rows(x).is_some());
+            let cell = |x| if t == table::TOMBSTONES { w.tombstones.cell_of(&x) } else { None };
+            let hangs = |x| match cell(x) {
+                Some(c) => self.cell_holds(&c, |c| Trie::holds(c.gone.as_ref(), x, rows(x))),
+                None => Trie::holds(trie, x, rows(x)),
+            };
+            found.go(named, |at| tables.leaves_after(t, at, ROUND), |x| s.exists(x) || hangs(x));
+            let belongs = |x| !s.exists(x) && cell(x).is_none() && rows(x).is_some();
+            found.go(leaves, |at| Trie::ids_after(trie, at, ROUND), belongs);
         }
         self.check_parts(&mut at.part, found);
-        self.check_cells(&mut at.cell, found);
+        self.check_cells(&mut at.cell, |c| c.things.as_ref(), |x| self.places.thing(x).map(|t| t.cell), found);
+        let went = |x| if s.exists(x) { None } else { w.tombstones.cell_of(&x) };
+        self.check_cells(&mut at.gone, |c| c.gone.as_ref(), went, found);
     }
 
     /// Whether the thing `t` has `own` as its leaf, its node is what its parts say, and its cell has it.
     fn holds(&self, t: ObjectId, own: Hash) -> bool {
         let (Some(node), Some(thing)) = (self.things.get(&t), self.places.thing(t)) else { return false };
-        let within = Cubes::get(self.cells.as_ref(), &thing.cell);
         node.own == own
             && node.hash == ThingNode::new(t, thing, own, node.parts.clone()).hash
-            && within.is_some_and(|c| {
-                Trie::holds(c.things.as_ref(), t, Some(node.hash))
-                    && Within::new(c.things.clone()).is_some_and(|anew| anew.hash == c.hash)
-                    && Cubes::holds(self.cells.as_ref(), &thing.cell, Some(c.hash))
-            })
+            && self.cell_holds(&thing.cell, |c| Trie::holds(c.things.as_ref(), t, Some(node.hash)))
+    }
+
+    /// Whether there is this cell, `it` holds for it, and its hash and those of the cubes around it are right.
+    fn cell_holds(&self, cell: &CellKey, it: impl Fn(&Within) -> bool) -> bool {
+        Cubes::get(self.cells.as_ref(), cell).is_some_and(|c| {
+            it(c) && c.node().hash() == Some(c.hash) && Cubes::holds(self.cells.as_ref(), cell, Some(c.hash))
+        })
     }
 
     /// Whether the parts in each thing's branch belong there, and a small thing counts them right.
@@ -311,8 +379,14 @@ impl Cells {
         }
     }
 
-    /// Whether what lies in each cell belongs there.
-    fn check_cells(&self, (cell, thing): &mut (Option<CellKey>, Option<ObjectId>), found: &mut KeptCheck) {
+    /// Whether what `of` gives of each cell belongs there, by the cell that `lies` gives for each.
+    fn check_cells(
+        &self,
+        (cell, thing): &mut (Option<CellKey>, Option<ObjectId>),
+        of: impl Fn(&Within) -> Option<&Arc<Trie>>,
+        lies: impl Fn(ObjectId) -> Option<CellKey>,
+        found: &mut KeptCheck,
+    ) {
         let mut left = ROUND;
         while left > 0 {
             let here = cell.filter(|_| thing.is_some());
@@ -321,13 +395,72 @@ impl Cells {
                 (*cell, *thing) = (None, None);
                 return;
             };
-            let within = Cubes::get(self.cells.as_ref(), &at).and_then(|c| c.things.as_ref());
+            let within = Cubes::get(self.cells.as_ref(), &at).and_then(&of);
             let things = Trie::ids_after(within, *thing, left);
             found.compared += things.len();
-            found.wrong += things.iter().filter(|t| self.places.thing(**t).is_none_or(|t| t.cell != at)).count();
+            found.wrong += things.iter().filter(|x| lies(**x) != Some(at)).count();
             (*cell, *thing) = (Some(at), things.last().copied().filter(|_| things.len() == left));
             left -= things.len().max(1);
         }
+    }
+
+    #[cfg(test)]
+    fn cells_with_marks(&self) -> Vec<CellKey> {
+        let all = Cubes::cells_after(self.cells.as_ref(), None, usize::MAX);
+        all.into_iter().filter(|c| Cubes::get(self.cells.as_ref(), c).is_some_and(|w| w.gone.is_some())).collect()
+    }
+
+    pub fn places(&self) -> &Places {
+        &self.places
+    }
+
+    /// The things in this cell, and if `within`, in all smaller ones in it.
+    pub fn things_of(&self, cell: &CellKey, within: bool) -> Vec<ObjectId> {
+        self.all_in(cell, within, |c| c.things.as_ref())
+    }
+
+    /// Whether anything lies in this very cell, not only marks of what went.
+    pub fn holds_things(&self, cell: &CellKey) -> bool {
+        Cubes::get(self.cells.as_ref(), cell).is_some_and(|c| c.things.is_some())
+    }
+
+    /// Whether this very cell has the tombstone of anything.
+    pub fn has_gone(&self, cell: &CellKey) -> bool {
+        Cubes::get(self.cells.as_ref(), cell).is_some_and(|c| c.gone.is_some())
+    }
+
+    /// The objects whose tombstones are in this cell, and if `within`, in all smaller ones in it.
+    pub fn gone_of(&self, cell: &CellKey, within: bool) -> Vec<ObjectId> {
+        self.all_in(cell, within, |c| c.gone.as_ref())
+    }
+
+    /// Those whose tombstones are in none.
+    pub fn gone_from_nowhere(&self) -> Vec<ObjectId> {
+        Trie::ids_after(self.left_of(table::TOMBSTONES), None, usize::MAX)
+    }
+
+    fn all_in(
+        &self,
+        cell: &CellKey,
+        within: bool,
+        trie: impl for<'a> Fn(&'a Within) -> Option<&'a Arc<Trie>>,
+    ) -> Vec<ObjectId> {
+        let mut cells = BTreeSet::from([*cell]);
+        if within && let Some(all) = self.cells.as_ref().and_then(|t| t.covering(cell, &mut Vec::new())) {
+            all.cells(&mut cells);
+        }
+        let of = |c| Cubes::get(self.cells.as_ref(), c).and_then(&trie);
+        cells.iter().flat_map(|c| Trie::ids_after(of(c), None, usize::MAX)).collect()
+    }
+
+    /// The thing `t` with all its parts, hashed; `None` if there is no such thing.
+    pub fn thing_hash(&self, t: ObjectId) -> Option<Hash> {
+        self.things.get(&t).map(|t| t.hash)
+    }
+
+    /// What this cell holds, hashed; `None` for nothing.
+    pub fn hash_of(&self, cell: &CellKey) -> Option<Hash> {
+        Cubes::get(self.cells.as_ref(), cell).map(|c| c.hash)
     }
 
     pub fn root(&self) -> Hash {
@@ -344,15 +477,16 @@ impl Cells {
 
     /// The node there, as it goes to another player.
     pub fn node(&self, at: &Placed) -> Node {
-        let within = |cell| Cubes::get(self.cells.as_ref(), cell).and_then(|c| c.things.as_ref());
+        let within = |cell| Cubes::get(self.cells.as_ref(), cell);
         match at {
             Placed::Root => self.root_node(),
             Placed::Cubes(cube) => {
                 let node = self.cells.as_ref().and_then(|t| t.covering(cube, &mut Vec::new()));
                 node.map_or(Node::Empty, |t| Node::Cube(t.node()))
             }
-            Placed::Cell(cell) => within(cell).map_or(Node::Empty, |things| Within::node(things)),
-            Placed::Things { cell, prefix } => Trie::node_at(within(cell), prefix),
+            Placed::Cell(cell) => within(cell).map_or(Node::Empty, Within::node),
+            Placed::Things { cell, prefix } => Trie::node_at(within(cell).and_then(|c| c.things.as_ref()), prefix),
+            Placed::Gone { cell, prefix } => Trie::node_at(within(cell).and_then(|c| c.gone.as_ref()), prefix),
             Placed::Thing(t) => match (self.things.get(t), self.places.thing(*t)) {
                 (Some(node), Some(thing)) => node.node(*t, thing),
                 _ => Node::Empty,
@@ -369,8 +503,8 @@ impl Cells {
         self.left[WITH_OBJECT.iter().position(|t| *t == table)?].as_ref()
     }
 
-    /// The nodes from the root down to the one above this record; `None` if there's no such record.
-    pub fn proof(&self, key: &LeafKey) -> Option<Vec<Arc<Node>>> {
+    /// The nodes from the root down to the one above this record of `w`, whose tree this is; `None` if there's no such record.
+    pub fn proof(&self, key: &LeafKey, w: &World) -> Option<Vec<Arc<Node>>> {
         let mut proof = vec![self.root_node()];
         // Down a trie, to the node above the leaf of `id`, and that leaf.
         fn down(trie: Option<&Arc<Trie>>, id: ObjectId, proof: &mut Vec<Node>) -> Option<Node> {
@@ -379,18 +513,30 @@ impl Cells {
             proof.extend(path.iter().map(|t| t.node()));
             Some(leaf.node())
         }
+        // To a cell, with its own node.
+        let to = |cell: &CellKey, proof: &mut Vec<Node>| {
+            let mut path = Vec::new();
+            let cube = self.cells.as_ref()?.covering(cell, &mut path)?;
+            proof.extend(path.iter().chain([&cube]).map(|c| Node::Cube(c.node())));
+            let within = Cubes::get(self.cells.as_ref(), cell)?;
+            proof.push(within.node());
+            Some(within)
+        };
+        let went = |id| if w.store.exists(id) { None } else { w.tombstones.cell_of(&id) };
         match *key {
-            LeafKey::Rows { table, id } => drop(down(self.left_of(table), id, &mut proof)?),
+            LeafKey::Rows { table, id } => {
+                let trie = match went(id).filter(|_| table == table::TOMBSTONES) {
+                    Some(cell) => to(&cell, &mut proof)?.gone.as_ref(),
+                    None => self.left_of(table),
+                };
+                drop(down(trie, id, &mut proof)?);
+            }
             LeafKey::Placed(id) => match self.places.home(id)?.thing {
                 None => drop(down(self.nowhere.as_ref(), id, &mut proof)?),
                 Some(t) => {
                     let (node, thing) = (self.things.get(&t)?, self.places.thing(t)?);
-                    let mut path = Vec::new();
-                    let cube = self.cells.as_ref()?.covering(&thing.cell, &mut path)?;
-                    proof.extend(path.iter().chain([&cube]).map(|c| Node::Cube(c.node())));
-                    let things = Cubes::get(self.cells.as_ref(), &thing.cell)?.things.as_ref()?;
-                    proof.push(Within::node(things));
-                    let leaf = down(Some(things), t, &mut proof)?;
+                    let things = to(&thing.cell, &mut proof)?.things.as_ref();
+                    let leaf = down(things, t, &mut proof)?;
                     proof.extend([leaf, node.node(t, thing)]);
                     if id != t {
                         down(node.parts.as_ref(), id, &mut proof)?;
@@ -486,7 +632,10 @@ mod tests {
                     5 if there && next(2) == 0 => w.insert(id, Folder::default()).expect("a folder"),
                     5 => drop(w.store.remove::<Folder>(id)),
                     6 if there => w.insert(id, Protection { owner: ME }).expect("protected"),
-                    7 if there => w.store.destroy(id).expect("removed"),
+                    7 if there && next(3) == 0 => w.store.destroy(id).expect("removed"),
+                    7 if there => w.delete_for_test(id, Frame(next(3))),
+                    // A mark ends.
+                    7 => drop(Arc::make_mut(&mut w.tombstones).remove(&id)),
                     8 | 9 => {
                         // A row that names the object, there or not: how long somebody may not grab it.
                         let of = (MemberKey([next(2) as u8; 32]), id);
@@ -546,10 +695,21 @@ mod tests {
             put(c, at.cell, Some(hash));
         };
         fn put(c: &mut Cells, cell: CellKey, thing: Option<Hash>) {
-            let was = Cubes::get(c.cells.as_ref(), &cell).and_then(|w| w.things.as_ref());
-            let within = Within::new(Trie::with(was, &[(oid(7), thing)]));
+            let was = Cubes::get(c.cells.as_ref(), &cell).cloned().unwrap_or(Within {
+                things: None,
+                gone: None,
+                hash: Hash::ZERO,
+            });
+            let within = Within::new(Trie::with(was.things.as_ref(), &[(oid(7), thing)]), was.gone);
             c.cells = Cubes::with(c.cells.as_ref(), vec![(cell, within)]);
         }
+        // The mark of one that went, in the cell where it lay.
+        let mark = |c: &mut Cells, x: u128, to: Option<Hash>| {
+            let at = c.cells_with_marks()[0];
+            let was = Cubes::get(c.cells.as_ref(), &at).cloned().expect("kept");
+            let within = Within::new(was.things, Trie::with(was.gone.as_ref(), &[(oid(x), to)]));
+            c.cells = Cubes::with(c.cells.as_ref(), vec![(at, within)]);
+        };
         let cell = |c: &Cells, t| c.places.thing(t).expect("placed").cell;
         type Spoil<'a> = Box<dyn Fn(&mut Cells) + 'a>;
         fn case<'a>(what: &'static str, how: impl Fn(&mut Cells) + 'a) -> (&'static str, Spoil<'a>) {
@@ -573,6 +733,10 @@ mod tests {
             case("one without a place is missing", |c| {
                 c.nowhere = Trie::with(c.nowhere.as_ref(), &[(oid(2_003), None)]);
             }),
+            case("the mark of one that went", |c| mark(c, 4_003, BAD)),
+            case("the mark of one that went is missing", |c| mark(c, 4_003, None)),
+            case("the mark of one that is there", |c| mark(c, 7, BAD)),
+            case("the mark of nobody", |c| mark(c, 5_555, BAD)),
             case("a thing among them", |c| c.nowhere = Trie::with(c.nowhere.as_ref(), &[(thing, BAD)])),
             case("nobody among them", |c| c.nowhere = Trie::with(c.nowhere.as_ref(), &[(oid(5_555), BAD)])),
         ];
@@ -602,7 +766,13 @@ mod tests {
                     w.bodies.set(t, gone, Some(Hash([5; 32])));
                 }
             }
+            for n in 0..40 {
+                w.create(oid(4_000 + n), None, ME, GENESIS).expect("made");
+                w.insert(oid(4_000 + n), at(3.0, 0.0)).expect("placed");
+                w.delete_for_test(oid(4_000 + n), Frame(9));
+            }
             let kept = anew(&w);
+            assert_eq!(kept.cells_with_marks().len(), 1);
             assert!(Trie::get(kept.things.get(&thing).expect("a thing").parts.as_ref(), part).is_some());
             assert!(Trie::get(kept.nowhere.as_ref(), oid(2_003)).is_some());
             assert!(kept.left.iter().all(|left| Trie::get(left.as_ref(), oid(3_003)).is_some()));
@@ -775,6 +945,36 @@ mod tests {
         assert_eq!(without.into_tree(D).node(&path(&Placed::Root)), None, "that tree isn't kept");
     }
 
+    /// Of two states, one of which has one thing more, just that one is named, either way round: a thing that is alone in its cell or among
+    /// those without a place without it, two beside each other that it stands apart from, and the same among the parts of a thing. Red with
+    /// what is the same in both named because one of the two walks comes to it by another way, or doesn't get that far (@chunks-reviewer).
+    #[test]
+    fn what_gets_a_neighbour_is_not_named_as_different() {
+        const D: DomainId = DomainId(0);
+        let (x, y, z) = (0x11, 0x12, 0x2000);
+        for with in [&[x][..], &[x, y]] {
+            for (parent, placed) in [(None, false), (None, true), (Some(oid(1)), false)] {
+                let mut w = world(0);
+                w.go_by_cell(true);
+                w.create(oid(1), None, ME, GENESIS).expect("made");
+                w.insert(oid(1), at(5_000.0, 0.0)).expect("placed elsewhere");
+                let make = |w: &mut World, id: u128| {
+                    w.create(oid(id), parent, ME, GENESIS).expect("made");
+                    if placed {
+                        w.insert(oid(id), at(0.0, 0.0)).expect("placed");
+                    }
+                };
+                with.iter().for_each(|id| make(&mut w, *id));
+                let mut more = w.clone();
+                make(&mut more, z);
+                for (a, b) in [(&w, &more), (&more, &w)] {
+                    let named = pe_seams::placed::differing(&a.tree(D), &b.tree(D), D);
+                    assert_eq!(named, [LeafKey::Placed(oid(z))].into(), "{with:?}, {parent:?}, {placed}");
+                }
+            }
+        }
+    }
+
     /// A bare world that takes all records of the tree by cell is that state, the rows of players' tables with it; and a record
     /// with one byte changed, or one that claims to be another object's, is refused.
     #[test]
@@ -789,6 +989,9 @@ mod tests {
         for (n, x) in [3, 100, 900, 77_777].into_iter().enumerate() {
             Arc::make_mut(&mut w.inputs).cooldowns.insert((ME, oid(x)), Frame(n as u64));
         }
+        // Two that went, one from a cell and one from no place.
+        w.create(oid(901), None, ME, GENESIS).expect("without a place");
+        [5, 901].into_iter().for_each(|x| w.delete_for_test(oid(x), Frame(9)));
         let tree = w.tree(D);
         let mut keys = vec![LeafKey::Config];
         let Some(Node::Tables(tables)) = tree.node(&pe_seams::TreePath::Tables) else { panic!("tables") };
@@ -822,6 +1025,7 @@ mod tests {
         let taken = bare.import(D, &import).expect("taken");
         assert_eq!(taken.root_hash(D), root);
         assert_eq!(taken.inputs.cooldowns, w.inputs.cooldowns);
+        assert!(taken.tombstones.iter().eq(w.tombstones.iter()) && w.tombstones.len() == 2);
 
         let of = |key| import.records.iter().position(|r| r.key == key).expect("among them");
         let bad = |change: &dyn Fn(&mut pe_seams::Record), i: usize| {
@@ -835,7 +1039,10 @@ mod tests {
             r.bytes = bytes.into();
         };
         let rows = LeafKey::Rows { table: table::COOLDOWNS, id: oid(77_777) };
-        for key in [LeafKey::Placed(oid(3)), LeafKey::Placed(oid(100)), LeafKey::Placed(oid(900)), rows] {
+        let mark = |x| LeafKey::Rows { table: table::TOMBSTONES, id: oid(x) };
+        for key in
+            [LeafKey::Placed(oid(3)), LeafKey::Placed(oid(100)), LeafKey::Placed(oid(900)), rows, mark(5), mark(901)]
+        {
             assert!(bad(&flip, of(key)), "{key:?}: a byte changed");
         }
         assert!(bad(&|r| r.key = LeafKey::Placed(oid(4)), of(LeafKey::Placed(oid(3)))), "another's");

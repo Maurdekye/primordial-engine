@@ -1,0 +1,40 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index b41ea520069db5f4f66b24de7970c8b40b938674..87784b3bcad47c685b3f4d7d20e1a2e1e14fae28 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -553,14 +553,13 @@ fn holds_its_word(a: &Answer, b: &Arrival) -> Result<(), &'static str> {
+         return Err("a state of another frame");
+     }
+     // With what the physics has of the bodies, as every statement hashes them: what comes has that beside its rows.
+-    let w = super::walking::hashed(b).ok_or("physics that can't be read")?;
++    let w = &b.world;
+     let now = w.cells_now();
+     for (c, is) in &a.places {
+         let (PlaceIs::Here(said) | PlaceIs::Guess(said)) = is else { continue };
+         // Whoever was asked for the place says its hash as an answer to a question ([`pe_seams::Part::asked`]), whoever tells it by themselves as a statement has it.
+         let is_said = |h: Hash| h == *said || now.hash_alone(c) == *said;
+-        // Whatever this machine has there itself: it may be waiting for that very place.
+-        match now.hash_sent(c) {
++        match now.hash(c) {
+             CellHash::Is(h) if is_said(h) => {}
+             CellHash::Empty if is_said(Hash::ZERO) => {}
+             CellHash::Open(_) if matches!(is, PlaceIs::Guess(_)) => {}
+diff --git a/crates/pe-world/src/walk.rs b/crates/pe-world/src/walk.rs
+index e12317ce77189732fa16da8e64207fac18ee3d84..91789cd319cca17e6ae6d7caa7da86ccee3934ac 100644
+--- a/crates/pe-world/src/walk.rs
++++ b/crates/pe-world/src/walk.rs
+@@ -305,11 +305,9 @@ impl CellsNow<'_> {
+ 
+     /// [`World::cell_hash`].
+     pub fn hash(&self, cell: &CellKey) -> CellHash {
+-        if self.world.here().has(cell) { self.hash_sent(cell) } else { CellHash::NotHere }
+-    }
+-
+-    /// The same of a world that somebody sent, which has the map of whoever read it: a place that is still on its way there is here in this one ([`World::from_records`]).
+-    pub fn hash_sent(&self, cell: &CellKey) -> CellHash {
++        if !self.world.here().has(cell) {
++            return CellHash::NotHere;
++        }
+         if let Some(&since) = self.world.open().cells.get(cell) {
+             return CellHash::Open(since);
+         }
