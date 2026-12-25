@@ -1,0 +1,138 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9a7a22de16c630c6f8645b6c04ae68e2fa0b04d8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_somebody_has_for_certain_is_given_as_no_older_copy",
+    "two_pairs_that_were",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9a7a22de16c630c6f8645b6c04ae68e2fa0b04d8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "walking::",
+    "handed::",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9a7a22de16c630c6f8645b6c04ae68e2fa0b04d8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "guess",
+    "older_copy",
+    "older_copies",
+    "nobody_gives",
+    "nobody_has",
+    "goes_on",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9a7a22de16c630c6f8645b6c04ae68e2fa0b04d8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "apart",
+    "cut_off",
+    "comes_back",
+    "comes_in",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b484fa4da71a1a955464e433b51468fcff53b7dd",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_somebody_has_for_certain_is_given_as_no_older_copy",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "what_somebody_has_for_certain_is_given_as_no_older_copy"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b484fa4da71a1a955464e433b51468fcff53b7dd",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_somebody_has_for_certain_is_given_as_no_older_copy",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "what_somebody_has_for_certain_is_given_as_no_older_copy"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
