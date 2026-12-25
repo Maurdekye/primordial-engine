@@ -1,0 +1,105 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "745c5272838f5a95fac2c7040d83ad1e1f769fe8",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "745c5272838f5a95fac2c7040d83ad1e1f769fe8",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_one_of_three_never_got",
+    "one_who_is_away_longer_comes_back",
+    "who_plans_without_somebody_s_notes",
+    "one_who_comes_back_to_two_others",
+    "a_push_that_was_refused_while_apart",
+    "whoever_isn_t_put_together_yet_gives"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "98b3c34d8b5c1f6a6f8e76eb1adc0996d8b16996",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_one_of_three_never_got"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "669b462ce9e304dd3edbd8feef9e3a4349eaeaf7",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_one_of_three_never_got_to_join_isn_t_lost_when_they_drop_out"
+   ],
+   "fails": [
+    "what_one_of_three_never_got_to_join_isn_t_lost_when_they_drop_out"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b64c5991ebc0f604f959465672ab60f2267c9730",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_one_of_three_never_got_to_join_isn_t_lost_when_they_drop_out"
+   ],
+   "fails": [
+    "what_one_of_three_never_got_to_join_isn_t_lost_when_they_drop_out"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
