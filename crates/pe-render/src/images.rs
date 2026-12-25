@@ -59,6 +59,8 @@ pub struct Has {
 pub enum Waits {
     /// Not for the source: it has given what it has.
     No,
+    /// It is ready, and there for the asking in the next frame.
+    Here,
     /// It is being read, or others are read before it.
     InLine,
     /// It isn't even in line yet, since images are read again too often: others can go first.
@@ -68,6 +70,10 @@ pub enum Waits {
 /// Where the images come from. Asked for the images that are drawn, on the render thread, so it never blocks: in every frame
 /// for one that isn't here as it should be, and for the others now and then.
 pub trait ImageSource: Send + Sync {
+    /// A new frame: what is asked for from now on is drawn in it. So a source can tell an image that is left alone from one
+    /// that is drawn in every frame, however long a frame takes.
+    fn frame(&self) {}
+
     /// `key`'s image, with a number that changes when what it shows does. It holds the level of at most `side` pixels a side
     /// ([`fitted`]), and may hold larger ones. `None` if `has` is that level already, or while it isn't made yet: it is then
     /// made for a later frame.
@@ -435,6 +441,7 @@ impl Images {
 
     /// Takes in what is new, within the limit, and uploads up to [`UPLOAD_PER_FRAME`]: first what looks largest.
     pub fn settle(&mut self, ctx: &GpuContext, source: &dyn ImageSource) {
+        source.frame();
         let largest = LARGEST.min(ctx.device.limits().max_texture_dimension_2d);
         let turn = |i: usize| (i as u64 + self.frame).is_multiple_of(ASKED_EVERY);
         let asked = self.wanted().filter(|(i, h)| h.open(largest) || turn(*i));
@@ -527,6 +534,12 @@ impl Images {
         self.wanted().any(|(_, h)| h.coming.is_some())
     }
 
+    /// Whether one that is drawn is still to come from `source`.
+    pub fn waits(&self, ctx: &GpuContext, source: &dyn ImageSource) -> bool {
+        let largest = LARGEST.min(ctx.device.limits().max_texture_dimension_2d);
+        self.wanted().any(|(_, h)| h.open(largest) && source.waits(&h.key) != Waits::No)
+    }
+
     /// Drops the image at `place` to half its size.
     fn halve(&mut self, ctx: &GpuContext, place: usize, halvings: &mut Halvings) {
         halvings.left = halvings.left.saturating_sub(1);
@@ -558,7 +571,7 @@ impl Images {
             let Some(since) = h.grows else { continue };
             // The frames are counted from when the source has nothing more to do for it.
             match source.waits(&h.key) {
-                Waits::No => {}
+                Waits::No | Waits::Here => {}
                 Waits::InLine => {
                     h.grows = Some(frame);
                     return;
@@ -843,10 +856,17 @@ mod tests {
         held_back: Vec<ImageKey>,
         /// Those that are still to be read.
         in_line: Vec<ImageKey>,
+        /// Those that are ready since the last frame.
+        ready: Vec<ImageKey>,
         asked: std::sync::atomic::AtomicUsize,
+        frames: std::sync::atomic::AtomicU64,
     }
 
     impl ImageSource for Files {
+        fn frame(&self) {
+            self.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
         fn image(&self, key: &ImageKey, side: u32, has: Option<Has>) -> Option<(u64, Arc<FaceImage>)> {
             self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let full = *self.sides.get(key)?;
@@ -866,6 +886,7 @@ mod tests {
             match key {
                 k if self.held_back.contains(k) => Waits::HeldBack,
                 k if self.in_line.contains(k) => Waits::InLine,
+                k if self.ready.contains(k) => Waits::Here,
                 _ => Waits::No,
             }
         }
@@ -1085,6 +1106,31 @@ mod tests {
             assert!(frames <= ASKED_EVERY + 1, "it still shows the old one");
         }
         assert!(frames >= 2, "drawn before it was whole");
+    }
+
+    /// What a picture is taken of waits for the images that are still to be read, also for those held back: but not for one
+    /// that is as it should be, nor for one that isn't here.
+    #[test]
+    fn an_image_that_is_still_to_be_read_is_waited_for() {
+        let Some(mut s) = Store::new(64.0, &[256]) else { return };
+        let waits = |s: &Store| s.images.waits(s.on.context(), &s.files);
+        s.run(3, &[(0, 500.0), (9, 500.0)]);
+        assert!(!waits(&s), "one is whole, and the other isn't here");
+        s.files.held_back = vec![key(0), key(9)];
+        assert!(waits(&s));
+        s.files.held_back = vec![key(0)];
+        assert!(!waits(&s), "that one is whole");
+        s.files.in_line = vec![key(9)];
+        assert!(waits(&s));
+        // It is read while the frame is still being drawn: the picture lacks it, and the next ones bring it.
+        (s.files.in_line, s.files.ready) = (vec![], vec![key(9)]);
+        assert!(waits(&s));
+        s.files.sides.insert(key(9), 128);
+        s.run(2, &[(0, 500.0), (9, 500.0)]);
+        assert_eq!((waits(&s), s.images.get(&key(9)).map(|t| t.side)), (false, Some(128)));
+        s.run(1, &[(0, 500.0)]);
+        assert!(!waits(&s), "it isn't drawn any more");
+        assert_eq!(s.files.frames.load(std::sync::atomic::Ordering::Relaxed), s.frame, "its source counts the frames");
     }
 
     /// Images that are as they should be cost their source next to nothing: each is asked for in its turn.
