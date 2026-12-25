@@ -203,6 +203,10 @@ pub trait MenuHost: Send {
     fn open_shipped(&mut self, _w: crate::shipped::Shipped) -> bool {
         false
     }
+    /// Leave this session for a saved version of a domain (crate::home::versions); `false` with no manager.
+    fn open_saved(&mut self, _v: crate::home::versions::Version) -> bool {
+        false
+    }
     /// Open the home, or reopen it, with its scripts held back (crate::held); `false` with no manager.
     fn open_without_scripts(&mut self) -> bool {
         false
@@ -242,6 +246,12 @@ pub trait MenuHost: Send {
     fn set_browsable(&mut self, _on: bool) {}
     /// (The Private item) Who may join or browse the world (an admin's edit).
     fn set_who(&mut self, _who: pe_world::components::Who) {}
+    /// (Regions) Whether this game has domains that aren't there whole for everybody.
+    fn has_ranges(&self) -> bool {
+        false
+    }
+    /// (Regions) How far things are there (an admin's edit).
+    fn set_range(&mut self, _to: crate::address::Distance) {}
     /// The agreed table of roles, for the pages that show it.
     fn gov(&self) -> Option<crate::people_page::Gov> {
         None
@@ -301,6 +311,11 @@ pub trait MenuHost: Send {
     fn desync_choice(&self) -> Option<crate::desync_choice::DesyncChoice> {
         None
     }
+    /// The admins' question before two histories are joined (crate::joining): Domains shows it, and the dial marks Domains
+    /// while it waits for this player.
+    fn joining(&self) -> Option<crate::joining::Question> {
+        None
+    }
 }
 
 /// Button ids.
@@ -356,6 +371,8 @@ pub mod id {
     pub const AGENTS: u32 = 115;
     pub const DISPLAY: u32 = 116;
     pub const SYSTEM: u32 = 117;
+    /// Players' shaders on or off (crate::player_shaders).
+    pub const SHADERS: u32 = 118;
     /// The VR program: the system's default, then one for each on this PC (`launch::MAX_PROGRAMS`).
     pub const RUNTIME: u32 = 120;
 }
@@ -476,6 +493,19 @@ fn others_in(view: &pe_seams::view::FrameView) -> Vec<pe_seams::MemberKey> {
     others.sort();
     others.dedup();
     others
+}
+
+/// (Regions) Of the `others` in this domain those whom `view` doesn't show, being too far away, beside the `near` ones it does. With the
+/// whole world here or on its way, who isn't shown has no body yet, and is listed once they do.
+fn far_from(
+    view: &pe_seams::view::FrameView,
+    near: &[pe_seams::MemberKey],
+    others: Vec<pe_seams::MemberKey>,
+) -> Vec<pe_seams::MemberKey> {
+    if !view.places.as_ref().is_some_and(|p| p.ranged) {
+        return Vec::new();
+    }
+    others.into_iter().filter(|k| !near.contains(k)).collect()
 }
 
 impl Menu {
@@ -604,6 +634,7 @@ fn button_name(b: u32) -> String {
         id::SOUND_SWITCH => "Game sound".into(),
         id::LOGS => "Open the logs folder".into(),
         id::AGENTS => "Agent access".into(),
+        id::SHADERS => "Players' shaders".into(),
         b if crate::launch::is_runtime(b) => format!("VR program {}", b - id::RUNTIME),
         id::SETTINGS_BACK => "Back to Configuration".into(),
         b if (id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32).contains(&b) => {
@@ -790,6 +821,8 @@ impl Menu {
                     listing: listing.as_ref(),
                     access,
                     access_status,
+                    ranges: self.host.has_ranges(),
+                    coming: view.as_ref().is_some_and(|v| v.coming),
                     home: self.host.in_home(),
                     in_safe: self.host.in_safe_courtyard(),
                     own_reach: self.host.own_reach(),
@@ -806,6 +839,7 @@ impl Menu {
                     unlinked: view.as_ref().map(|v| v.unlinked.clone()).unwrap_or_default(),
                     here_line: here_line.map(|l| l.0.0),
                     shipped: view.as_ref().and_then(|v| v.shipped),
+                    version: view.as_ref().and_then(|v| v.version),
                     install,
                     held: view.as_ref().map(|v| v.scripts.1).unwrap_or_default(),
                     answers: crate::serve::answers(),
@@ -820,6 +854,8 @@ impl Menu {
                             Default::default()
                         }
                     }),
+                    joins: self.host.joining().map(|j| j.texts(now_unix)).unwrap_or_default(),
+                    back: self.host.joining().and_then(|j| j.back()),
                     mine: match (self.host.desk(), &gov) {
                         (Some(d), Some((t, me, _))) => d.asking().mine(t, me),
                         _ => Default::default(),
@@ -847,8 +883,8 @@ impl Menu {
                 if let Some(said) = self.host.cleared_of() {
                     self.people_page.note(said);
                 }
-                if let Some((who, n)) = self.host.counted_of() {
-                    self.people_page.counted(who, n);
+                if let Some((who, n, reach)) = self.host.counted_of() {
+                    self.people_page.counted(who, n, reach);
                 }
                 let now = std::time::Instant::now();
                 if self.people_page.kin_due(now)
@@ -1055,6 +1091,38 @@ impl Menu {
                     "Opening another world needs the in-game sessions".into()
                 }
             }
+            Action::OpenSaved(v) => {
+                if self.host.open_saved(v) {
+                    "Opening the saved version…".into()
+                } else {
+                    "Opening a saved version needs the in-game sessions".into()
+                }
+            }
+            Action::DeleteSaved(v) => match &browser {
+                Some(br) => {
+                    br.delete_saved(v);
+                    "Deleting it…".into()
+                }
+                None => String::new(),
+            },
+            Action::PutBack(v) => {
+                if let Some(j) = self.host.joining() {
+                    j.ask(crate::put_back::Ask::Look(v));
+                }
+                String::new()
+            }
+            Action::StopPutBack(v) => {
+                if let Some(j) = self.host.joining() {
+                    j.ask(crate::put_back::Ask::Stop(v));
+                }
+                String::new()
+            }
+            Action::Joining(matter, press) => {
+                if let Some(j) = self.host.joining() {
+                    j.press(matter, press);
+                }
+                String::new()
+            }
             Action::StayHere => {
                 if self.host.cancel() {
                     "You're staying here".into()
@@ -1085,6 +1153,10 @@ impl Menu {
             Action::SetWho(who) => {
                 self.host.set_who(who);
                 format!("Visibility: setting {}…", who.label())
+            }
+            Action::SetRange(to) => {
+                self.host.set_range(to);
+                format!("{}: setting {}…", crate::address::RANGE_ROW, to.label())
             }
             Action::Invite(k) => {
                 crate::invite::ask(k, true);
@@ -1307,6 +1379,7 @@ impl Menu {
             nodes,
             selected: Some(self.section.primary().node()),
             alert: self.standing_alert().then_some(Section::People.node()),
+            waits: self.host.joining().is_some_and(|j| j.waits()).then_some(Section::Sessions.node()),
         }
     }
 
@@ -1390,30 +1463,30 @@ impl Menu {
         PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines }
     }
 
-    /// Take their world (crate::desync_choice) fires only once held for [`HOLD_S`](crate::desync_choice::HOLD_S),
-    /// like a lever: `held` is the page button a pointer holds down this frame. The button fills as the hold goes; let
-    /// go early and nothing is taken.
+    /// What can't be called back fires only once held for [`HOLD_S`](crate::desync_choice::HOLD_S), like a lever: Take their
+    /// world (crate::desync_choice), and an admin's answer about two histories (crate::joining). `held` is the page button a
+    /// pointer holds down this frame. The button fills as the hold goes; let go early and nothing happens.
     fn hold_take(&mut self, held: Option<u32>, now: pe_seams::HostTime) {
-        let take = held.filter(|b| self.section == Section::People && crate::people_page::is_held(*b));
+        let take = held.filter(|b| match self.section {
+            Section::People => crate::people_page::is_held(*b),
+            Section::Sessions => self.sessions_page.held(*b).is_some(),
+            _ => false,
+        });
         match (take, self.take_hold) {
             (Some(b), Some((h, start, fired))) if h == b => {
                 if !fired && now.secs_since(start) >= crate::desync_choice::HOLD_S {
                     self.take_hold = Some((b, start, true));
-                    if let Some(act) = self.people_page.confide_of(b) {
-                        self.do_kin(act);
-                    }
-                    if let (Some(who), Some(choice)) = (self.people_page.take_of(b), self.host.desync_choice()) {
-                        choice.press(who);
-                        let them = crate::people_page::name(&who).replacen("Player", "player", 1);
-                        self.host.log(&format!("menu: people: take their world: {them}"));
-                        self.people_page.note(format!("Taking {them}'s world…"));
-                    }
+                    self.held_through(b);
                 }
             }
             (Some(b), _) => self.take_hold = Some((b, now, false)),
-            (None, Some((_, _, false))) => {
+            (None, Some((b, _, false))) => {
                 self.take_hold = None;
-                self.people_page.note("Hold it until it fills; nothing was changed.".into());
+                if crate::sessions_page::owns(b) {
+                    self.sessions_page.say("Hold it until it fills; nothing was done.");
+                } else {
+                    self.people_page.note("Hold it until it fills; nothing was changed.".into());
+                }
             }
             (None, _) => self.take_hold = None,
         }
@@ -1423,6 +1496,28 @@ impl Menu {
             (b, ((part * 20.0).floor() as u8) * 5)
         });
         self.people_page.set_fill(fill);
+        self.sessions_page.set_fill(fill);
+    }
+
+    /// The hold of `b` is full.
+    fn held_through(&mut self, b: u32) {
+        use crate::sessions_page::Filled;
+        if let (Some(held), Some(j)) = (self.sessions_page.held(b), self.host.joining()) {
+            self.host.log(&format!("menu: sessions: held through: {held:?}"));
+            match held {
+                Filled::Answer(all, answer) => {
+                    all.into_iter().for_each(|m| j.press(m, crate::joining::Press::Says(answer)));
+                }
+                Filled::Back(v) => j.ask(crate::put_back::Ask::Go(v)),
+            }
+        } else if let Some(act) = self.people_page.confide_of(b) {
+            self.do_kin(act);
+        } else if let (Some(who), Some(choice)) = (self.people_page.take_of(b), self.host.desync_choice()) {
+            choice.press(who);
+            let them = crate::people_page::name(&who).replacen("Player", "player", 1);
+            self.host.log(&format!("menu: people: take their world: {them}"));
+            self.people_page.note(format!("Taking {them}'s world…"));
+        }
     }
 
     /// Press button `b`.
@@ -1850,6 +1945,10 @@ impl Ui for Menu {
             && let Some(view) = &input.view
         {
             self.others = others_in(view);
+            let far = far_from(view, &self.others, crate::player_name::others());
+            self.others.extend(&far);
+            self.others.sort();
+            self.people_page.set_far(far);
             self.media = crate::hidden::media_of(view);
         }
         let poses = self.host.dash_poses();
@@ -2264,6 +2363,8 @@ pub struct AppHost {
     dash_poses: Option<crate::dash_pose::DashPoses>,
     /// A standing desync (crate::desync_choice).
     desync_choice: Option<crate::desync_choice::DesyncChoice>,
+    /// The admins' question (crate::joining).
+    joining: Option<crate::joining::Question>,
 }
 
 impl AppHost {
@@ -2279,6 +2380,7 @@ impl AppHost {
             launch: None,
             dash_poses: None,
             desync_choice: None,
+            joining: None,
         }
     }
 
@@ -2300,6 +2402,13 @@ impl AppHost {
     /// the session's simulation reads and writes.
     pub fn with_desync_choice(mut self, choice: crate::desync_choice::DesyncChoice) -> AppHost {
         self.desync_choice = Some(choice);
+        self
+    }
+
+    /// Domains shows the admins' question and takes their answer through `joining`, which the session's simulation reads and
+    /// writes.
+    pub fn with_joining(mut self, joining: crate::joining::Question) -> AppHost {
+        self.joining = Some(joining);
         self
     }
 
@@ -2404,12 +2513,20 @@ impl MenuHost for AppHost {
         self.desync_choice.clone()
     }
 
+    fn joining(&self) -> Option<crate::joining::Question> {
+        self.joining.clone()
+    }
+
     fn join_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::TravelAddress(addr, pinned)))
     }
 
     fn open_shipped(&mut self, w: crate::shipped::Shipped) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Shipped(w)))
+    }
+
+    fn open_saved(&mut self, v: crate::home::versions::Version) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::OpenSaved(v)))
     }
 
     fn open_without_scripts(&mut self) -> bool {
@@ -2468,6 +2585,16 @@ impl MenuHost for AppHost {
     fn set_who(&mut self, who: pe_world::components::Who) {
         if let Some(a) = crate::address::access() {
             a.set_who(who);
+        }
+    }
+
+    fn has_ranges(&self) -> bool {
+        crate::address::access().is_some_and(|a| a.has_ranges())
+    }
+
+    fn set_range(&mut self, to: crate::address::Distance) {
+        if let Some(a) = crate::address::access() {
+            a.set_range(to);
         }
     }
 
@@ -2901,7 +3028,11 @@ mod tests {
                     joinable: true,
                     browsable: false,
                     who: who.get(),
+                    // Of the three the longest sentence, so the render check sees it.
+                    range: Some(pe_world::components::SimRange::WIDEST),
                 }),
+                ranges: true,
+                coming: false,
                 access_status: Default::default(),
                 // The home's longer Browsable words, so the render check sees them.
                 home: true,
@@ -2936,12 +3067,15 @@ mod tests {
                 connect_room: false,
                 here_line: None,
                 shipped: None,
+                version: None,
                 install: None,
                 held: crate::held::Held::No,
                 answers: true,
                 served: (Vec::new(), 0),
                 invited: Vec::new(),
                 scripts: None,
+                joins: Vec::new(),
+                back: None,
                 gov: roles.borrow().0.clone(),
                 mine: roles.borrow().1,
             };
@@ -3177,6 +3311,7 @@ mod tests {
             agents: false,
             access: Default::default(),
             sound: false,
+            shaders: false,
         });
         let host = AppHost::new(Default::default(), crate::console::Quit::new()).with_launch(launch.clone());
         let mut m = Menu::new(Role::Opener, Box::new(host));
@@ -3268,6 +3403,7 @@ mod tests {
             agents: true,
             access: Default::default(),
             sound: true,
+            shaders: true,
         });
         launch.set_headset(true);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3834,6 +3970,27 @@ mod tests {
         assert_eq!(others_in(&v), vec![a, b]);
     }
 
+    /// In a domain with a range Kin has everybody who is in it, also who is too far away to be in the view.
+    #[test]
+    fn people_lists_who_is_far_away_too() {
+        let [a, b] = [2, 3].map(|n| pe_seams::MemberKey([n; 32]));
+        let whole =
+            pe_seams::view::FrameView { objects: vec![hand_object(2, b, false, Pos::ORIGIN)].into(), ..bare_view() };
+        assert_eq!(far_from(&whole, &others_in(&whole), vec![a, b]), vec![]);
+        let places = pe_seams::ViewPlaces {
+            me: Pos::ORIGIN,
+            ranged: true,
+            around: 2,
+            cells: Default::default(),
+            with_place: Default::default(),
+        };
+        let part = pe_seams::view::FrameView { places: Some(places), ..whole };
+        assert_eq!(far_from(&part, &others_in(&part), vec![a, b]), vec![a]);
+        let mut coming = part;
+        coming.places.as_mut().unwrap().ranged = false;
+        assert_eq!(far_from(&coming, &others_in(&coming), vec![a, b]), vec![], "the rest is on its way");
+    }
+
     /// A hand of `of`'s at `pos`, this player's own if `own`.
     fn hand_object(n: u128, of: pe_seams::MemberKey, own: bool, pos: Pos) -> pe_seams::ViewObject {
         use pe_seams::{Hand, ObjectId, ViewFlags, ViewObject};
@@ -3882,6 +4039,7 @@ mod tests {
             hits_from: None,
             unlisted_corrections: None,
             heads: vec![],
+            places: None,
         }
     }
 
