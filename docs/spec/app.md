@@ -1203,7 +1203,8 @@ with @fable-reviewer's refinements, and):
    compares the signatures it holds, pair by pair (agreement.md, frame signatures). A pair is in step when a digest
    matched with equal roots, catching up when none matched for a few signature periods (one of them lacks actions,
    not a fault), and desynced when a digest matched and the roots differed, until a later frame matches with equal
-   roots. Every tick the simulation thread drains the signature events, and once a second it reads the pairs. Each
+   roots. Every tick the simulation thread drains the signature events, and once a second it reads the pairs, and
+   at once where this machine knows why it parts from the others: a repair may take less than a second. Each
    machine shows only what it compared itself, and two machines may see a pair differently for a while. Nothing is
    refused or repaired here (that is F7, note 4.3).
    - **Who sees a pair:** its two members, and every admin (C1), meaning a machine whose own member is an admin in

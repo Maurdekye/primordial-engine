@@ -4082,7 +4082,7 @@ impl Sim {
              it as out of sync from frame {}",
             since.0
         );
-        self.desync.set_reason(Some(LOST_GAVE_UP.to_string()));
+        self.parts_since(LOST_GAVE_UP);
         self.agree.give_up_hole(since);
         // The replica says so too, but not while a re-run is under way, and a slow machine may start one after another.
         if let Some(d) = self.diverge.as_mut() {
@@ -4486,7 +4486,7 @@ impl Sim {
             );
             // (F5 owed row 3, @engine-architect's ruling) No keeper is any desync: the pairs read Desynced from the
             // hole, and the player is told so, with why.
-            self.desync.set_reason(Some(crate::join::NO_HISTORY_KEEPER.to_string()));
+            self.parts_since(crate::join::NO_HISTORY_KEEPER);
             self.arriving.given_up();
             if let Some(low) = low {
                 self.agree.give_up_hole(low);
@@ -5163,9 +5163,17 @@ impl Sim {
         }
     }
 
+    /// This machine knows `why` its world parts from the others' now. The pairs are read with the next tick, not only when the second
+    /// is over: a repair may be done by then, and the player would never hear what moved their world.
+    fn parts_since(&mut self, why: &str) {
+        self.desync.set_reason(Some(why.to_string()));
+        self.desync_due = None;
+    }
+
     /// Pairs out of sync by frame signatures (crate::desync; M2 F2): every tick the signature events are drained (so
     /// pe-agree's bound is never reached between readings), and once a second the pair states are read into the
-    /// status line, the console, the notices, the lag readout's rows and pe-api's session (S6 v1.18). Admin is this
+    /// status line, the console, the notices, the lag readout's rows and pe-api's session (S6 v1.18). At once where this machine
+    /// knows why it goes out of sync ([`Self::parts_since`]). Admin is this
     /// machine's member's role in the agreed world (C2), as `access` reads it.
     fn watch_desync(&mut self, p: Frame, host_now: HostTime) {
         let events = self.agree.sig_events();
@@ -18410,6 +18418,57 @@ pub(crate) mod tests {
             }
             assert!(s.status_desync.as_deref().is_some_and(|l| l.to_lowercase().contains("out of sync")), "member {i}");
         }
+    }
+
+    /// B knows why its world parts from A's, and a repair may take less than a second: it's told with the next tick, though the pairs
+    /// were read only just now. Red with the next reading waited for: B hears nothing of it.
+    #[test]
+    fn why_the_worlds_part_is_told_at_once() {
+        use pe_agree::Node;
+        use pe_seams::test_util::TestKeys;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(12, 2);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let mut sims: Vec<Sim> = (0..2)
+            .map(|i| {
+                let me = keys.key(i);
+                let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+                let config = crate::genesis::world_node(line, members.clone(), genesis);
+                let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+                let world =
+                    pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+                let replica =
+                    crate::world::ball_pit_replica_with(world, &members, me, RATE, clock.clone(), runner(), None)
+                        .expect("a replica");
+                Sim::new(Box::new(node), Box::new(replica), clock.clone(), Arc::new(FrameSlot::new()), steady())
+                    .with_local(me, keys.nonce(i, 0), Arc::new(StillHands([0.5 * i as f32, 1.0, 0.4])))
+                    .with_transport(Box::new(Port::new(me, hub.clone())), None)
+            })
+            .collect();
+        let to = |sims: &mut [Sim], frames: std::ops::RangeInclusive<u64>| {
+            for f in frames {
+                let now = clock.host_time_of(Frame(f));
+                hub.now.store(now.0, Ordering::SeqCst);
+                for s in sims.iter_mut() {
+                    s.tick(now).expect("ticked");
+                }
+            }
+        };
+        to(&mut sims[..], 1..=60);
+        let _ = sims[1].take_notices();
+        sims[1].desync_due = Some(Instant::now() + Duration::from_secs(3_600));
+        sims[1].parts_since(LOST_GAVE_UP);
+        sims[1].agree.give_up_hole(Frame(40));
+        to(&mut sims[..], 61..=61);
+        let told = sims[1].take_notices();
+        let why = crate::leave::capitalized(LOST_GAVE_UP.to_string());
+        assert!(told.iter().any(|n| n.starts_with("Out of sync") && n.contains(&why)), "{told:?}");
+        assert!(
+            sims[1].desync_due.is_some_and(|d| d < Instant::now() + Duration::from_secs(2)),
+            "and then every second"
+        );
     }
 
     /// @item:primordial-engine/at-n-2-a-root-split-s-first-rung-2-repair-fails-t's acceptance (@coordinator-opus), on
