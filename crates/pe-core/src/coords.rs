@@ -356,21 +356,28 @@ impl CellKey {
         CellKey { level: self.level + 1, c: [self.c[0] >> 1, self.c[1] >> 1, self.c[2] >> 1] }
     }
 
-    /// The minimum corner, for levels 0..=[`MAX_LEVEL`] (whole chunks, exact). `None` if it is out of range, including
-    /// a hand-made key whose shift would lose bits.
+    /// The minimum corner, exact on every level: a whole chunk's from level 0 on, below it a place in one. `None` if it is out
+    /// of range, including a hand-made key whose corner no [`Pos`] names exactly.
     pub fn min_corner(&self) -> Option<Pos> {
-        if !(0..=MAX_LEVEL).contains(&self.level) {
-            return None;
-        }
-        let mut chunk = [0i64; 3];
+        let size = self.size()?;
+        let (mut chunk, mut local) = ([0i64; 3], [0.0; 3]);
         for a in 0..3 {
+            if self.level < 0 {
+                let within = self.c[a] & ((1i128 << -self.level) - 1);
+                if within as f64 as i128 != within {
+                    return None;
+                }
+                chunk[a] = valid_chunk(self.c[a] >> -self.level)?;
+                local[a] = within as f64 * size; // exact: a power of two
+                continue;
+            }
             let v = self.c[a].checked_shl(self.level as u32)?;
             if v >> self.level != self.c[a] {
                 return None;
             }
             chunk[a] = valid_chunk(v)?;
         }
-        Some(Pos { chunk, local: [0.0; 3] })
+        Some(Pos { chunk, local })
     }
 }
 
@@ -489,6 +496,24 @@ mod tests {
         assert_eq!(c.min_corner().unwrap().cell(2), Some(c));
         // A hand-made key whose shift would lose bits has no corner (no wrap into the range).
         assert_eq!(CellKey { level: 2, c: [i128::MAX / 2, 0, 0] }.min_corner(), None);
+        assert_eq!(CellKey { level: MIN_LEVEL, c: [(1 << 60) - 1, 0, 0] }.min_corner(), None);
+    }
+
+    /// A cell of any size has a corner: also one smaller than a chunk, as those that things lie in mostly are. Red where only
+    /// whole chunks have one.
+    #[test]
+    fn a_cell_begins_at_its_corner() {
+        assert_eq!(CellKey { level: -7, c: [-1, 6, 128] }.min_corner(), Some(p([-1, 0, 1], [1016.0, 48.0, 0.0])));
+        for q in [p([-3, 7, i64::MAX / 2], [1.5, 1023.999, 0.0]), p([i64::MIN / 2, -1, 0], [0.000001, 512.0, 999.0])] {
+            for level in MIN_LEVEL..62 {
+                let c = q.cell(level).unwrap();
+                let corner = c.min_corner().unwrap_or_else(|| panic!("level {level}: no corner"));
+                assert_eq!(corner.cell(level), Some(c), "level {level}");
+                let size = c.size().unwrap();
+                // Farther off, a distance is no longer told to the metre.
+                assert!(level > 40 || (q - corner).0.iter().all(|d| (0.0..size).contains(d)), "level {level}");
+            }
+        }
     }
 
     #[test]

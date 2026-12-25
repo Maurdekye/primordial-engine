@@ -895,7 +895,7 @@ impl<L: Line> WHalf<L> {
         witnessed: bool,
     ) -> Result<Outcome, MergeError> {
         let (ow, r_w, trial) = self.line.try_apply(&it.body, &rec.outcome)?;
-        if ow == rec.outcome {
+        if ow.agrees(&rec.outcome) {
             self.line.keep(trial);
             return Ok(ow);
         }
@@ -908,7 +908,7 @@ impl<L: Line> WHalf<L> {
             &rec.outcome,
             &self.carry.w_only,
         )?;
-        if again != rec.outcome {
+        if !again.agrees(&rec.outcome) {
             return Err(MergeError::Engine(format!("after a put-back at frame {}, W's outcome is not O's", f.0)));
         }
         let sum = L::summary(&pb);
@@ -931,7 +931,7 @@ impl<L: Line> WHalf<L> {
     fn settle_returning(&mut self, input: &Input<L>, it: &Item<L::Entry>, t_index: usize, outcome: &Outcome) {
         let r = returning_of(outcome);
         if let Some(t) = input.t_outcomes.get(&it.id)
-            && t != outcome
+            && !t.agrees(outcome)
         {
             self.report.changed.push((it.id, t.clone(), r.clone()));
         }

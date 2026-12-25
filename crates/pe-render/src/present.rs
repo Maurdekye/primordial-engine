@@ -270,6 +270,7 @@ pub struct Presenter {
     /// Where local scripts place objects in the picture (crate::placements).
     placements: Option<crate::placements::PlacementsSource>,
     face_source: Option<Arc<dyn crate::faces::FaceSource>>,
+    custom_source: Option<Arc<dyn crate::custom::CustomSource>>,
     /// The players' foxes (render.md 8.5), when the app draws them ([`Presenter::set_avatars`]).
     avatars: Option<crate::avatars::Avatars>,
     #[cfg(feature = "audio-trial")]
@@ -344,6 +345,7 @@ impl Presenter {
             own_looks: None,
             placements: None,
             face_source: None,
+            custom_source: None,
             #[cfg(feature = "audio-trial")]
             audio_observer: None,
         }
@@ -403,6 +405,15 @@ impl Presenter {
     /// Where the images on objects come from (faces.rs), handed on as [`Presenter::set_mesh_source`]'s is.
     pub fn set_face_source(&mut self, source: Arc<dyn crate::faces::FaceSource>) {
         self.face_source = Some(source);
+    }
+
+    /// Where players' shaders come from (custom.rs), handed on as [`Presenter::set_mesh_source`]'s is.
+    pub fn set_custom_source(&mut self, source: Arc<dyn crate::custom::CustomSource>) {
+        self.custom_source = Some(source);
+    }
+
+    pub fn custom_source(&self) -> Option<Arc<dyn crate::custom::CustomSource>> {
+        self.custom_source.clone()
     }
 
     pub fn face_source(&self) -> Option<Arc<dyn crate::faces::FaceSource>> {
@@ -706,6 +717,7 @@ impl Presenter {
         let notices = self.notices.as_mut().map(|n| n.lines(now)).unwrap_or_default();
         let own = self.own_looks.map(|f| f()).unwrap_or_default();
         let placed = self.placements.map(|f| f()).unwrap_or_default();
+        self.keeper.set_edge(crate::edge::Edge::of(newest));
         let mut scene = self.keeper.picture(newest, &display, &own, &placed);
         let missed = std::mem::take(&mut self.keeper.missed);
         self.counters.looked_round(std::mem::take(&mut self.keeper.compared), missed);
@@ -790,7 +802,22 @@ mod tests {
             hits_from: None,
             unlisted_corrections: None,
             heads: Vec::new(),
+            places: None,
         })
+    }
+
+    /// What the newest view says of the places around the player is in its picture, and nothing of an earlier one's.
+    #[test]
+    fn a_picture_goes_by_the_places_of_its_view() {
+        let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
+        let me = Pos::at_chunk([3, 0, 0]).expect("a chunk");
+        let places =
+            pe_seams::ViewPlaces { me, ranged: true, around: 4, cells: Arc::default(), with_place: Arc::default() };
+        let part = Arc::new(FrameView { places: Some(places), ..(*view(1)).clone() });
+        let local = LocalPresentation { display_time: HostTime::from_millis(100), hands: [None, None] };
+        let edge = p.frame(&part, &local, &[]).scene.edge;
+        assert_eq!((edge.is_one, edge.me, edge.around), (true, me, 4));
+        assert!(!p.frame(&view(2), &local, &[]).scene.edge.is_one);
     }
 
     #[test]

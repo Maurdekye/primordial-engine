@@ -1,0 +1,23 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a8de7482f977f4cfa47152bcac258308e8fa79c0",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "sim::tests::a_box_of_two_kilometres_pushes_what_nobody_sees",
+    "--nocapture"
+   ],
+   "patch": null
+  }
+ ]
+}
