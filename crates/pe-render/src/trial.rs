@@ -6,9 +6,10 @@
 //!
 //! - **What is drawn:** a plate over the whole picture, with the shader's own defaults, in the key light and that of four
 //!   lamps, once for each way a material can be drawn: solid, with holes, see-through. Those are different pipelines.
-//! - **In steps,** 16, 64 and 256 pixels wide. When the next would take longer than [`Limits::step`], it isn't drawn: a
-//!   card works on one thing at a time, so while it is at a picture of the trial's, the game's waits. After each it pauses
-//!   for [`PAUSE`], and the game gets its turn.
+//! - **In steps,** 16, 64 and 256 pixels wide, and a small one for both eyes. One that would take longer than
+//!   [`Limits::step`] isn't drawn, or for both eyes a smaller one is; only the smallest is drawn in any case. A card works
+//!   on one thing at a time, so while it is at a picture of the trial's, the game's waits. After each it pauses for
+//!   [`PAUSE`], and the game gets its turn.
 //! - **Nothing fails for being slow,** neither to compile nor to draw. What fails is what the driver refuses or breaks on,
 //!   and what loses the card.
 
@@ -92,6 +93,12 @@ pub fn try_out(ctx: GpuContext, shader: CustomShader, words: &[u32], limits: Lim
     Ok(took)
 }
 
+/// How wide the picture for both eyes is: the second step, or the first where that would take longer than `limits` lets it.
+fn both_eyes(per_pixel: f32, limits: &Limits) -> u32 {
+    let ms = per_pixel * (2 * STEPS[1] * STEPS[1]) as f32;
+    if ms > limits.step { STEPS[0] } else { STEPS[1] }
+}
+
 struct Trying {
     r: Renderer,
     only: Arc<Only>,
@@ -113,7 +120,7 @@ impl Trying {
                 view_formats: &[],
             })
         };
-        let mut whole = 0.0;
+        let mut per_pixel = 0.0;
         for (k, side) in STEPS.into_iter().enumerate() {
             let t = texture(&self.r, side, 1);
             let color = t.create_view(&Default::default());
@@ -122,18 +129,18 @@ impl Trying {
                 self.settle(|r| r.render_views(scene, &eye).gpu_ms)?;
             }
             let ms = self.time(|r| r.render_views(scene, &eye).gpu_ms)?;
-            let per_pixel = ms / (side * side) as f32;
-            whole = per_pixel * HEADSET;
+            per_pixel = ms / (side * side) as f32;
             if STEPS.get(k + 1).is_some_and(|n| per_pixel * (n * n) as f32 > self.limits.step) {
                 break;
             }
         }
         if self.r.multiview_available(RenderSettings::default().msaa) {
-            let t = texture(&self.r, STEPS[1], 2);
-            let target = StereoTarget { color: &t, depth: None, extent: [STEPS[1]; 2] };
+            let side = both_eyes(per_pixel, &self.limits);
+            let t = texture(&self.r, side, 2);
+            let target = StereoTarget { color: &t, depth: None, extent: [side; 2] };
             self.settle(|r| r.render_stereo(scene, [ahead(); 2], &target).gpu_ms)?;
         }
-        Ok(whole)
+        Ok(per_pixel * HEADSET)
     }
 
     /// Draws until every pipeline is there, and once more with them.
@@ -211,4 +218,23 @@ fn scene(custom: Custom, blend: Blend) -> Scene {
         light: Light { kind: LightKind::Point, color: [1.0; 3], intensity: 1.0, range: 10.0 },
     };
     Scene { items: vec![plate], lights: (0..4).map(lamp).collect(), ..Scene::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where the second step was too slow to draw, the picture for both eyes isn't drawn that wide either. Red: always as wide
+    /// as the second step.
+    #[test]
+    fn a_slow_shader_s_picture_for_both_eyes_is_the_smallest() {
+        let limits = Limits { step: 50.0 };
+        // What a pixel may take so that `side` x `side` of them, `eyes` times, take `ms`.
+        let pixel = |ms: f32, side: u32, eyes: u32| ms / (side * side * eyes) as f32;
+        assert_eq!(both_eyes(pixel(1.0, 64, 2), &limits), 64);
+        assert_eq!(both_eyes(pixel(49.0, 64, 2), &limits), 64);
+        assert_eq!(both_eyes(pixel(49.0, 64, 1), &limits), 16, "drawn for one eye, and too slow for two");
+        assert_eq!(both_eyes(pixel(51.0, 64, 1), &limits), 16, "not drawn for one eye");
+        assert_eq!(both_eyes(pixel(1e4, 16, 1), &limits), 16);
+    }
 }

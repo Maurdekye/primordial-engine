@@ -170,7 +170,7 @@ impl PlayerShaders {
     }
 
     /// The game closes by itself: what is still on trial isn't to blame for its end. A trial under way is ended, and nothing is
-    /// noted any more.
+    /// noted any more. The next game may have the notes from here on, however long this one still takes to end.
     pub fn close(&self) {
         {
             let mut s = lock(&self.0.state);
@@ -179,6 +179,7 @@ impl PlayerShaders {
             s.notes.closed = true;
         }
         self.0.flush();
+        *lock(&self.0.file) = NoteFile::default();
     }
 
     /// Hands `job` to the thread, started by the first. False if there is none.
@@ -558,7 +559,7 @@ struct Notes {
 #[derive(Default)]
 struct NoteFile {
     at: Option<PathBuf>,
-    /// Kept locked while this game runs. A second one would take this one's trials for ones that ended a game.
+    /// Kept locked until this game closes. A second one would take this one's trials for ones that ended a game.
     _locked: Option<File>,
 }
 
@@ -1022,6 +1023,23 @@ mod tests {
         over(s);
         let (s, _) = with(std::slice::from_ref(&b), Some(at.0.clone()));
         assert_eq!(lock(&s.0.state).notes.word(&v[0]), Word::Late, "that game ended over it");
+    }
+
+    /// A game started while the one before is still ending has the notes for itself. Red: `close` keeps the file.
+    #[test]
+    fn the_next_game_has_the_notes_once_this_one_closed() {
+        let at = file("next");
+        let blocks: Vec<Vec<u8>> = (0..2).map(|k| block(&format!("{LEAST}// {k}"), vec![])).collect();
+        let (s, v) = with(&blocks, Some(at.0.clone()));
+        s.committed(&blocks[0]);
+        s.close();
+        let (t, _) = with(&blocks, Some(at.0.clone()));
+        t.committed(&blocks[1]);
+        t.0.flush();
+        let (n, _) = Notes::load(Some(at.0.clone()));
+        assert_eq!(v.iter().map(|v| n.ours(v)).collect::<Vec<_>>(), [true, true], "what both committed is known");
+        over(t);
+        over(s);
     }
 
     /// A trial that was cut off, or took too long, is had once more in a later run and no more than that.

@@ -669,10 +669,12 @@ first, and what breaks is that process.
 - **Turned down is** what the driver fails on and what loses the card. Nothing is for being slow, neither to draw nor to
   compile. But a driver's compiler may never end over a text, and the others wait for their turn, so a trial that isn't done
   10 minutes after it has the card counts as one that failed [I]. What goes wrong before that isn't put down to the shader.
-- **Turning them all off, closing the game or changing to another card ends a trial.** It counts as if it hadn't begun. One that wasn't done, that lost the card or gave no answer, or during whose trial the
+- **Turning them all off, closing the game or changing to another card ends a trial.**
+  It counts as if it hadn't begun. One that wasn't done, that lost the card or gave no answer, or during whose trial the
   game ended, gets one more in a later run.
 - **The game's own pictures wait** while the card is at one of the trial's. So a step that would take longer than 50 ms isn't
-  drawn [I], and the shader passes without it. Between two pictures the trial pauses for about one of the game's.
+  drawn [I], and the shader passes without it. The picture for both eyes is 64 pixels wide, or 16 where that would take
+  longer. Between two pictures the trial pauses for about one of the game's.
 - **It has limits on memory, processors and time, but no walls:** a graphics driver can't be reached from inside the sandbox.
   Its text has been through `pe-shader-read` and the game's checks, and the same driver would compile it in the game next.
 - **Once for each card, driver and version of the game,** whose text is around the player's. On Windows the window (DX12) and
@@ -698,9 +700,9 @@ driver has seen the text by then and keeps what it made of it; on D3D12 what Win
 - **The text is read by `pe-shader-read`** beside the game, in the sandbox, one at a time, with 512 MiB and 10 s. Its list of
   inputs has to be the one the shader was committed with, and the authors' helpers this game's version.
 - **`shaders.txt`** beside the settings says which shaders were committed on this machine and how each did on each card. The
-  thread that has them tried writes it, never the one that draws. A second game on the same computer only reads it. A line
-  is written before a shader's trial, and another when the renderer gets it. One whose trial failed isn't tried again until
-  it is committed anew.
+  thread that has them tried writes it, never the one that draws. A second game on the same computer only reads it, until
+  the first has closed and it is started anew. A line is written before a shader's trial, and another when the renderer
+  gets it. One whose trial failed isn't tried again until it is committed anew.
 
 ## 7. Time: interpolation, the drawn time (X8) and rates
 

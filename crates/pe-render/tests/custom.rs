@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use glam::DQuat;
@@ -15,7 +15,7 @@ use pe_render::gpu::AdapterChoice;
 use pe_render::kept::KeptObject;
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, EyeView, LightItem, RenderSettings, Renderer, Scene};
-use pe_render::testing::{OneImage, TestRenderer};
+use pe_render::testing::{self, OneImage, TestRenderer};
 use pe_render::wgpu;
 use pe_seams::{
     Appearance, Blend, BlobRef, Custom, Face, Hash, Light, LightKind, Material, MemberKey, ObjectId, Offset, Pos,
@@ -841,6 +841,34 @@ fn a_compile_that_ends_with_the_card_lost_is_no_refusal() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(shaders.failed.lock().unwrap().is_empty(), "{:?}", shaders.failed.lock().unwrap());
+}
+
+/// A renderer that may leave its compiles doesn't wait for one as it goes, and the end of the program does. Red: without
+/// [`Renderer::leave_compiles`].
+#[test]
+fn a_renderer_that_goes_leaves_its_compile() {
+    let _one = testing::one_device_at_a_time();
+    let Some(ctx) = testing::software_device() else { return };
+    let mut r = Renderer::new(ctx, RenderSettings::default());
+    let shaders = Arc::new(Shaders::default());
+    r.set_custom_source(shaders.clone());
+    [1, 2].into_iter().for_each(|k| shaders.put(k, &plain("vec3<f32>(1.0, 0.0, 0.0)", "")));
+    settled(&mut r, &square(2, &[]));
+    r.leave_compiles();
+    // A slow driver: the compile waits for this lock. It comes free in the end either way, so that a failure is told.
+    let ((held, holds), (go, going)) = (mpsc::channel(), mpsc::channel());
+    let driver = std::thread::spawn(move || {
+        let _compiling = pe_render::gpu::creation_lock();
+        held.send(()).unwrap();
+        going.recv_timeout(Duration::from_secs(20)).is_ok()
+    });
+    holds.recv().unwrap();
+    once(&mut r, &square(1, &[]));
+    assert!(!r.at_rest(), "it is being compiled");
+    drop(r);
+    let _ = go.send(());
+    assert!(driver.join().unwrap(), "it was gone before the driver was done");
+    pe_render::custom::finish_left();
 }
 
 /// One that couldn't be made is asked for again only once somebody has committed it anew.
