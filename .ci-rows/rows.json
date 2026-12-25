@@ -1,0 +1,51 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8d4b57a705d8a1f56ac51ec4b8ab13ae4f9286c7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins_while_a_return_waits"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "82d34883009846c87b73c623a2bdd01ceb3d82f3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins_while_a_return_waits"
+   ],
+   "fails": [
+    "sim::tests::whoever_joins_while_a_return_waits_settles_with_the_others",
+    "sim::tests::whoever_joins_while_a_return_waits_asks_at_once_for_what_was_done",
+    "sim::tests::whoever_joins_while_a_return_waits_learns_where_somebody_walked_meanwhile"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
