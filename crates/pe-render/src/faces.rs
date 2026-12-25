@@ -57,6 +57,9 @@ pub struct FaceItem {
     pub front: bool,
 }
 
+/// A face with its thing's fade (instances.rs, `Instance::params`' third).
+pub(crate) type Fading<'a> = (&'a FaceItem, f32);
+
 /// The faces `o` shows, drawn at `pose` and `scale`: a picture's one, a card's front and back.
 pub fn faces_of(o: &ViewObject, pose: WorldPose, scale: [f32; 3], front: bool, out: &mut Vec<FaceItem>) {
     let Some(face) = &o.face else { return };
@@ -126,18 +129,18 @@ impl FaceGpu {
     pub(crate) fn want<'a>(
         &self,
         images: &mut Images,
-        faces: impl Iterator<Item = &'a FaceItem>,
+        faces: impl Iterator<Item = Fading<'a>>,
         px: impl Fn(&FaceItem) -> f32,
-    ) -> Vec<([Option<usize>; 2], &'a FaceItem)> {
+    ) -> Vec<([Option<usize>; 2], Fading<'a>)> {
         let Some(source) = &self.source else { return Vec::new() };
         let mut out = Vec::new();
-        for f in faces {
+        for (f, fades) in faces {
             let Some(image) = source.face(&f.face) else { continue };
             let px = px(f);
             let image = images.want(&image, px);
             let missing = images.whole(image).is_none();
             let until = missing.then(|| source.until(&f.face)).flatten().map(|k| images.want(&k, px));
-            out.push(([Some(image), until], f));
+            out.push(([Some(image), until], (f, fades)));
         }
         out
     }
@@ -147,8 +150,8 @@ impl FaceGpu {
         &self,
         device: &wgpu::Device,
         images: &Images,
-        faces: Vec<([Option<usize>; 2], &'a FaceItem)>,
-    ) -> Vec<(usize, &'a FaceItem)> {
+        faces: Vec<([Option<usize>; 2], Fading<'a>)>,
+    ) -> Vec<(usize, Fading<'a>)> {
         let drawn = faces.into_iter().filter_map(|(places, f)| {
             let (place, t) = places.into_iter().flatten().find_map(|p| Some((p, images.whole(p)?)))?;
             t.face.get_or_init(|| self.binding(device, t));
