@@ -1,0 +1,43 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9e485cc3db896300e4fe391ae9aabd55575f30d3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "walking::tests::a_look_ends_for_whoever_is_everywhere"
+   ],
+   "fails": [
+    "walking::tests::a_look_ends_for_whoever_is_everywhere"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5df08ab659c323a8aa67ba88a92cf8d58388d82a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "walking::"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
