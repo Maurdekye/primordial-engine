@@ -138,6 +138,14 @@ pub struct LightItem {
     pub light: pe_seams::Light,
 }
 
+/// [`Scene::time`] for a picture of the world `ahead` seconds after `frame` begins, at `hz` frames a second. It is the world's
+/// own time, so that what a shader moves is in the same place for everyone who sees the same moment of the world.
+pub(crate) fn shader_time(frame: pe_seams::Frame, ahead: f64, hz: u32) -> f32 {
+    const HOUR: u64 = 3_600;
+    let hz = u64::from(hz.max(1));
+    ((frame.0 % (HOUR * hz)) as f64 / hz as f64 + ahead).rem_euclid(HOUR as f64) as f32
+}
+
 /// What one frame draws: built from a frame view (simulated poses: the capture) or from the display layer's frame.
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
@@ -157,7 +165,7 @@ pub struct Scene {
     pub faces: Vec<crate::faces::FaceItem>,
     /// The players' foxes (render.md 8.5): skinned, lit, shadowed and depth-tested like `items`.
     pub avatars: Vec<crate::skin::AvatarItem>,
-    /// The time that players' shaders see, seconds: from 0 to an hour, then from 0 again.
+    /// The time that players' shaders see, seconds: from 0 to an hour, then from 0 again ([`shader_time`]).
     pub time: f32,
     /// Which part of the world is there: lights go out towards its edge (edge.rs).
     pub edge: crate::edge::Edge,
@@ -289,7 +297,9 @@ impl Scene {
 
     /// The view at its simulated poses, the display layer bypassed: what the world holds (render.md 11).
     pub fn simulated(view: &FrameView) -> Scene {
-        let mut s = Scene::default();
+        // Every world the game opens runs at this rate.
+        let time = shader_time(view.frame, 0.0, pe_seams::SimRate::DEFAULT.hz());
+        let mut s = Scene { time, ..Scene::default() };
         for o in view.objects.iter().filter(|o| !own_body(o)) {
             let pose = WorldPose::of(o);
             if let Some(l) = o.light {
@@ -1631,7 +1641,6 @@ impl Renderer {
         let targets: Vec<Target> =
             views.iter().map(|v| Target { format: v.format, samples, multiview: false, fades: false }).collect();
         self.map_step(&p, &targets);
-        self.note_customs(&p, timed.then_some(fresh));
 
         let passes = p.shadows as usize + views.len();
         let mut enc =
@@ -1724,7 +1733,6 @@ impl Renderer {
         let pipelines = Target { format, samples, multiview, fades: false };
         self.shaders.ensure(&self.ctx.device, &self.layouts, pipelines);
         self.map_step(&p, &[pipelines]);
-        self.note_customs(&p, Some(fresh));
         let depth_format = xr_depth.map(|d| d.format());
         if let (true, Some(f)) = (copy_depth, depth_format) {
             self.shaders.ensure_depth(&self.ctx.device, &self.layouts, (f, samples > 1));
@@ -1792,27 +1800,10 @@ impl Renderer {
         self.finish(enc, timing, fresh, t0, stats)
     }
 
-    /// Players' shaders in this picture, and if it is `timed` how long an earlier one took, if that is known: one that is too
-    /// slow is turned off (watch.rs).
-    fn note_customs(&mut self, p: &Prepared, timed: Option<Option<f64>>) {
-        let shader = |l: &u32| self.materials.shader(*l, self.faces.source.as_deref()).map(|(shader, _)| *shader);
-        let here = p.custom.iter().filter_map(shader).filter(|s| self.customs.get(s).is_some()).collect();
-        if let Some(ms) = timed {
-            self.customs.timed(&here, ms);
-        }
-        self.customs.drew(&here, timed.is_some());
-    }
-
-    /// How long the display shows one picture, ms: players' shaders that make pictures take much longer are turned off.
-    pub fn set_picture_period(&mut self, ms: f32) {
-        self.customs.watch.set_period(ms);
-    }
-
-    /// For tests: a picture that the card times counts as if it had taken a millisecond, and `ms` more for each player's
-    /// shader it was drawn with. How long a software adapter takes says more about what else the machine is doing.
-    #[doc(hidden)]
-    pub fn pretend_a_shader_takes(&mut self, ms: f64) {
-        self.customs.pretend = Some(ms);
+    /// When this renderer goes, a pipeline of a player's shader that is being made then goes on by itself, instead of being
+    /// waited for: [`crate::custom::finish_left`] waits for it. Only for a renderer on a device of its own.
+    pub fn leave_compiles(&mut self) {
+        self.customs.leaves = true;
     }
 
     /// The pipelines for a picture with materials, made beside the frames. Until they are there it shows plain colours.

@@ -1,0 +1,63 @@
+{
+ "rows": [
+  {
+   "name": "check 1",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "123e442eec8bc06b4abf15f748a3b897efc5545f",
+   "crates": [
+    "pe-app",
+    "pe-api",
+    "pe-world",
+    "pe-replica",
+    "pe-seams",
+    "pe-diverge",
+    "pe-agree",
+    "pe-core",
+    "pe-logic"
+   ],
+   "features": [
+    "steam-audio-trial",
+    "aac"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "check 2",
+   "kind": "check",
+   "platform": "windows-x64",
+   "tree": "123e442eec8bc06b4abf15f748a3b897efc5545f",
+   "crates": [
+    "pe-app",
+    "pe-api",
+    "pe-world",
+    "pe-replica",
+    "pe-seams",
+    "pe-diverge",
+    "pe-agree",
+    "pe-core",
+    "pe-logic"
+   ],
+   "features": [
+    "steam-audio-trial",
+    "aac"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "check 3",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "8284cfce35fea03a2493ea70ac0e94935ba053f0",
+   "crates": [
+    "pe-app",
+    "pe-harness",
+    "pe-world",
+    "pe-replica",
+    "pe-agree"
+   ],
+   "features": [],
+   "patch": "t2.patch"
+  }
+ ]
+}
