@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/acted.rs b/crates/pe-replica/src/replica/acted.rs
+index 166eb7a7eda81c677952dd67cc7affcc64999f79..91d716a9a2eff533b014ae3071babf104cb783ae 100644
+--- a/crates/pe-replica/src/replica/acted.rs
++++ b/crates/pe-replica/src/replica/acted.rs
+@@ -68,7 +68,7 @@ impl Acted {
+         let mut stands: BTreeMap<ChainId, &Centres> = BTreeMap::new();
+         let mut out = BTreeMap::new();
+         for e in entries {
+-            let at = stands.get(&e.chain).copied().or_else(|| self.before.signed(&e.author));
++            let at = stands.get(&e.chain).copied().or_else(|| self.before.range(&e.author)?.centres());
+             let cells: Option<Vec<CellKey>> = e.places.iter().map(|n| at?.numbered(*n)).collect();
+             if let Some(cells) = cells.filter(|c| !c.is_empty()) {
+                 out.insert(e.id, cells);
