@@ -1,0 +1,215 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "db087bced8894bddd511a03262eb5647a53b5ead",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "31ad75f3a46768277b5d7f90736be5b9dba2c7a6",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::what_all_have_guessed_for_long_ends_without_somebody_who_has_just_come_in"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "32d47c3319c2edbd1ca2b91f50b540dd7cfc2737",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::what_all_have_guessed_for_long_ends_without_somebody_who_has_just_come_in",
+    "statements_tests::what_a_newcomer_may_have_for_certain_waits_for_them",
+    "node_tests::stating::whoever_was_just_let_in_and_says_nothing_holds_up_no_old_guess",
+    "statements_tests::a_newcomer_s_own_body_stays_theirs"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b5afe9818f9d156c23d4e8f2aaf14ffb7af21573",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::what_a_newcomer_may_have_for_certain_waits_for_them"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0a7b39c3e7e4f9d0da61f1e010ce165281fc94ec",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::what_a_newcomer_may_have_for_certain_waits_for_them"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d9f313069bb25d43a8acc49c6043020a613abf1a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "node_tests::stating::whoever_was_just_let_in_and_says_nothing_holds_up_no_old_guess"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8432666c51f232161f7e7a7f388d64304e9c4ff3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::a_newcomer_s_own_body_stays_theirs"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5aa9a55bc72e43dcb15a8334489a2c53be3df826",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::a_newcomer_s_own_body_stays_theirs",
+    "statements_tests::of_a_player_s_own_body_theirs_counts"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1ce76fcefcbff19063c6a9b12a1b903bc74ede8a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::a_newcomer_s_own_body_stays_theirs",
+    "statements_tests::of_a_player_s_own_body_theirs_counts"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4e9c4b5f589ba65e033b8cd0b7605ee13ca2728b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::of_a_player_s_own_body_theirs_counts"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2d1cfc5d355d7373a7218f69e9d5f88ad65ef79a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::of_a_player_s_own_body_theirs_counts"
+   ],
+   "patch": "t11.patch"
+  }
+ ]
+}
