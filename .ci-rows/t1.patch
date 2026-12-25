@@ -1,0 +1,210 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index eed7436dfe8047b30b9f02d95cbccc49854947e1..e7270e1ccda2eca663dd5ce1a6e9b0763653e64b 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -56,6 +56,9 @@ use handed::{At, Else, Handed, Own};
+ 
+ /// How long between two looks at what is lacking.
+ pub const ROUND: Duration = Duration::from_millis(250);
++
++/// If what came takes longer than this to go in, places that the player is about to stand on are asked for all the same ([`pe_seams::presence::walking::Walks::put_off`]).
++const GOES_IN_LONG: Duration = Duration::from_secs(2);
+ /// How many cells of the range's border are wanted with it, and kept, on every side.
+ pub(crate) const WANTED: u8 = pe_seams::presence::RING;
+ const KEPT: u8 = 2;
+@@ -510,6 +513,8 @@ pub struct Walking {
+     were: BTreeSet<MemberKey>,
+     reach: Reach,
+     next: Option<HostTime>,
++    /// Since when something that came goes in while more is asked for.
++    goes_in_since: Option<HostTime>,
+     way: VecDeque<(HostTime, Pos)>,
+     apart: BTreeMap<CellKey, HostTime>,
+     /// Cells that somebody had otherwise, each with all that lies in it ([`Walking::may_be_old`]).
+@@ -1997,8 +2002,16 @@ impl Walking {
+         let there = theirs.filter(|(lacks, _)| !lacks.is_empty());
+         let wait = there.is_none();
+         let own = own.filter(|(lacks, n)| wait || near(n, lacks)).zip(newest);
++        let is_own = own.is_some();
+         let Some(((lacks, sees), frame)) = own.or(there.zip(from)) else { return };
+-        let asks = walks.with_own(frame, &sees.zone, lacks);
++        let mut asks = walks.with_own(frame, &sees.zone, lacks);
++        if is_own {
++            // What was asked for already goes on coming. If it takes long, so does what this player is about to stand on: not all that others are in around them.
++            let is_long = self.goes_in_since.is_some_and(|since| s.now >= since.plus(GOES_IN_LONG));
++            let ahead = |c: &CellKey| is_long && s.all.present(&s.me, c).is_none() && sees.loading.is_near(c);
++            let still = walks.put_off(&mut asks, &sees.zone, &|a| cells.is_wanted(&a.cell) || ahead(&a.cell));
++            self.goes_in_since = still.then(|| self.goes_in_since.unwrap_or(s.now));
++        }
+         let guesses = walks.guesses(frame, &sees.zone, &asks);
+         let mut by_cube: BTreeMap<CellKey, CellAsk> = asks.into_iter().map(|a| (a.cell, a)).collect();
+         // Large ones and near ones first.
+diff --git a/crates/pe-diverge/src/cells.rs b/crates/pe-diverge/src/cells.rs
+index dbcd515448fb6c6b1a214c796cf6f5f5883bbc39..7c75bb662731931839b1b3cffb7c09a2d4395c3c 100644
+--- a/crates/pe-diverge/src/cells.rs
++++ b/crates/pe-diverge/src/cells.rs
+@@ -363,6 +363,11 @@ impl Cells {
+         self.wants = wants;
+     }
+ 
++    /// Whether this cell is wanted already, and hasn't come.
++    pub fn is_wanted(&self, cell: &CellKey) -> bool {
++        self.wants.iter().any(|w| w.ask.cell == *cell)
++    }
++
+     /// The cells under way, each with the frame it was asked of.
+     pub fn under_way(&self) -> BTreeMap<CellKey, Frame> {
+         let of = |f: &Flight| f.cells.iter().map(|c| (c.cell, f.at)).collect::<Vec<_>>();
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 5a7fe2577e3a6f6f5d4a1d1b8a74d94980d88559..f5a3feefea25a46109beac7e40318190facf7182 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -574,6 +574,14 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+         self.given.contains_key(&at) && self.may_begin_at(at).is_ok()
+     }
+ 
++    fn put_off(&self, asks: &mut Vec<CellAsk>, zone: &Zone, passes: &dyn Fn(&CellAsk) -> bool) -> bool {
++        let Some(w) = self.world.part_world().filter(|_| !self.not_in_yet().is_empty()) else { return false };
++        let now = w.cells_now();
++        // What is missing never waits: nobody is to stand before a gap.
++        asks.retain(|a| passes(a) || now.asked_to_store(a, zone, &|_, _| true).is_none());
++        true
++    }
++
+     fn keep_since(&mut self, at: Vec<Frame>) {
+         self.cells.on_its_way = at;
+     }
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index e6163cdbc19091eafaffd724d00832b6951f5f42..14902faca359f86802320d0bfa85bdd838067ea5 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -460,6 +460,111 @@ fn whoever_walks_has_every_place_they_come_to() {
+     assert!(came > 5 * 6 && most_here <= 8, "{came}, {most_here}");
+ }
+ 
++/// (Case 12; @engine-architect, @chunks-reviewer) Somebody who has the whole world, and others go on in every place around them: some of it always may be old. The first answer comes two
++/// seconds late. All since is stepped again beside the game, which takes a while, and meanwhile they'd ask for the next place as of the same old frame. What may be old waits until that is in,
++/// as in the game: from then on they ask as of a new frame, and little is ever stepped again. Red with nothing put off: they are held at that frame, and more is stepped again each time.
++///
++/// What is missing altogether never waits. Red with that put off too.
++#[test]
++fn whoever_always_lacks_something_isnt_held_at_an_old_frame() {
++    let mut two = Two::beside_all();
++    let me = two.keys.key(WALKER);
++    two.walker.r.hold_everything();
++    (1..=140).for_each(|f| two.to(f));
++    let gap = CellKey { level: ORDINARY, c: [1, 0, 0] };
++    let (mut on_way, mut asked, mut oldest, mut waited, mut longest): (Option<(u64, Asked)>, _, _, _, _) =
++        (None, 0, 0, 0, 0);
++    for f in 141..=900u64 {
++        if f % 4 == 0 {
++            let of = 3 + u128::from(f / 4) % 4;
++            let e = push(&mut two.b[GIVER], f, brick(of, u128::from(f / 16) % HIGH), [20.0, 40.0, -10.0]);
++            two.add(e);
++        }
++        two.giver.to(f);
++        // The present waits for nothing here: a copy steps eight frames while one goes by.
++        let m = &mut two.walker;
++        m.source.horizon = Some(Frame(f - BEHIND));
++        m.r.advance(Frame(f), &mut m.source);
++        let _ = m.r.sig_points_due(m.source.horizon, 8, &m.source);
++        assert_eq!(m.r.faults(), 0, "frame {f}");
++        longest = longest.max(m.r.rerun_status().job.map_or(0, |j| j.gap));
++        if let Some((_, a)) = on_way.take_if(|(at, _)| *at <= f) {
++            a.take(&mut two.walker).unwrap_or_else(|e| panic!("frame {f}: {e:?}"));
++            two.walker.walks().keep_since(Vec::new());
++        }
++        if on_way.is_some() {
++            continue;
++        }
++        let wants = Wants { zone: zone(4, 2), ..Wants::also_old(&two.walker, 4) };
++        let walks = two.walker.walks();
++        let Some(at) = walks.asks_as_of() else { continue };
++        let mut asks = walks.with_own(at, &wants.zone, walks.lacks(&wants, 512));
++        let missing = CellAsk { cell: gap, within: false, have: None };
++        if walks.put_off(&mut asks, &wants.zone, &|_| false) {
++            waited += 1;
++            assert!(asks.is_empty(), "nothing is missing: {asks:?}");
++            let mut it = vec![missing];
++            walks.put_off(&mut it, &wants.zone, &|a| a.cell == gap);
++            assert_eq!(it, [missing], "what passes doesn't wait");
++        }
++        // One place at a time.
++        asks.truncate(1);
++        if asks.is_empty() {
++            continue;
++        }
++        let guessed = walks.guesses(at, &wants.zone, &asks);
++        walks.keep_since(vec![at]);
++        let (cells, zone) = (&asks[..], &wants.zone);
++        let wanted =
++            Wanted { asker: me, at, cells, zone, guessed: &guessed, only_hashes: false, alone: false, most: 0 };
++        let gave = two.giver.walks().give(&wanted, &|_, _| true);
++        on_way = Some((f + if asked == 0 { 120 } else { 9 }, Asked { at, zone: wants.zone.clone(), asks, gave }));
++        asked += 1;
++        if f > 400 {
++            oldest = oldest.max(f - at.0);
++        }
++    }
++    println!(
++        "asked {asked} times, waited {waited}; later as of {oldest} frames before at most; {longest} stepped again"
++    );
++    assert!(asked > 20 && waited > 0, "it tests nothing: {asked}, {waited}");
++    assert!(oldest < 100, "asked as of {oldest} frames before");
++}
++
++/// (@chunks-reviewer) While something that came still goes in, a place that isn't here at all is asked for all the same, and one that is here and may be old isn't.
++#[test]
++fn what_is_missing_never_waits_for_what_still_goes_in() {
++    let (mut two, mut f, mut wants) = lacking();
++    let me = two.keys.key(WALKER);
++    let place = |s: u128| CellKey { level: ORDINARY, c: [s as i128, 0, 0] };
++    let mut asks = two.walker.walks().lacks(&wants, 512);
++    let all = asks.clone();
++    assert!(!two.walker.walks().put_off(&mut asks, &wants.zone, &|_| false) && asks == all, "nothing goes in");
++    // One of the places comes, and the others are still missing.
++    let mut a = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking");
++    let of_5 = a.asks.iter().position(|a| lies_in(&place(5), &a.cell)).expect("asked for");
++    let asks = vec![a.asks[of_5]];
++    let guessed = two.walker.walks().guesses(a.at, &wants.zone, &asks);
++    let (cells, zone) = (&asks[..], &wants.zone);
++    let wanted =
++        Wanted { asker: me, at: a.at, cells, zone, guessed: &guessed, only_hashes: false, alone: false, most: 0 };
++    a.gave = two.giver.walks().give(&wanted, &|_, _| true);
++    a.asks = asks;
++    a.take(&mut two.walker).expect("right");
++    wants.doubts = vec![place(1)];
++    let mut asks = two.walker.walks().lacks(&wants, 512);
++    asks.retain(|x| x.cell != a.asks[0].cell);
++    let old = CellAsk { cell: place(1), within: false, have: None };
++    let missing: Vec<CellAsk> = asks.iter().copied().filter(|x| x.cell != place(1)).collect();
++    let mut asks = missing.clone();
++    asks.push(old);
++    assert!(two.walker.walks().put_off(&mut asks, &wants.zone, &|_| false), "it still goes in");
++    assert_eq!(asks, missing);
++    f += 1;
++    two.to(f);
++    assert!(!two.walker.walks().put_off(&mut vec![old], &wants.zone, &|_| false), "it is in");
++}
++
+ /// The walker stands somewhere with a part of the world and `f` frames on the clock, and lacks the place beyond.
+ fn lacking() -> (Two, u64, Wants) {
+     let keys = TestKeys::new(5, 2);
+diff --git a/crates/pe-seams/src/presence/walking.rs b/crates/pe-seams/src/presence/walking.rs
+index e5f5728a4f5a9dc7637ba8092a383a8f59b35f89..fb0547869c0875225797ba0ac65847f9bb61fca7 100644
+--- a/crates/pe-seams/src/presence/walking.rs
++++ b/crates/pe-seams/src/presence/walking.rs
+@@ -288,6 +288,13 @@ pub trait Walks {
+     }
+     /// Whether more may be asked for as of `at`: this machine keeps its state of that frame, and what comes can still go in there.
+     fn goes_in_at(&self, at: Frame) -> bool;
++
++    /// While a place that came still goes in, since the frames from its own on are stepped again, [`Self::asks_as_of`] stays where it was: whatever is asked
++    /// for meanwhile goes in as of that same old frame, and all since is stepped once more for it. Somebody who always lacks something would never get past it. So
++    /// of `asks` those wait that are here with all in them and only may be old, but for those that `passes` holds for. Whether anything still goes in.
++    fn put_off(&self, _asks: &mut Vec<CellAsk>, _zone: &Zone, _passes: &dyn Fn(&CellAsk) -> bool) -> bool {
++        false
++    }
+     /// Something is on its way here as of each of these frames: what is needed to put it in there is kept until this is called without them, but no
+     /// longer than others keep their states to give ([`Self::give`]).
+     fn keep_since(&mut self, at: Vec<Frame>);
