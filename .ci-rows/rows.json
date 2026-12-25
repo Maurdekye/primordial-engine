@@ -1,0 +1,49 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "938ea0f9ba6ae3c46cc9a5fef32ac8a898f9e1fd",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "part_start",
+    "whoever_joins",
+    "a_joiner"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e898b911090e261e544a423afdbc476e0631a006",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_joins_waits_while",
+    "whoever_joins_at_a_standstill"
+   ],
+   "fails": [
+    "part_start::tests::whoever_joins_waits_while_nobody_can_tell",
+    "sim::tests::whoever_joins_at_a_standstill_waits_and_begins_with_the_others"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

@@ -181,6 +181,9 @@ struct Sim {
     /// (author, receiver or every member, from ms, until ms): every `Wire::Entries` message that author sends holding
     /// only its own entries in that window is lost (a lost tail, or a hole one member sees past).
     lose_own: Option<(usize, Option<usize>, i64, i64)>,
+    /// (Sender, receiver, message): whether this one is lost.
+    #[allow(clippy::type_complexity)]
+    drop_if: Option<Box<dyn Fn(usize, usize, &crate::codec::Wire) -> bool>>,
 }
 
 /// Impairments on every link (v0.1.3 design note, test 1: random order, 5 % duplicates, 10 % loss).
@@ -301,6 +304,7 @@ impl Sim {
             impair: Impair::default(),
             let_in: vec![None; n as usize],
             lose_own: None,
+            drop_if: None,
             seq: 0,
             now: 0,
             rng: Rng(seed),
@@ -376,6 +380,11 @@ impl Sim {
                 && self.now < until * MS
                 && let Ok(crate::codec::Wire::Entries(es)) = crate::codec::decode(&o.bytes)
                 && es.iter().all(|e| e.entry.author == self.keys.key(a))
+            {
+                continue;
+            }
+            if let Some(lost) = &self.drop_if
+                && crate::codec::decode(&o.bytes).is_ok_and(|w| lost(i, j, &w))
             {
                 continue;
             }
@@ -571,6 +580,7 @@ impl Sim {
                             stamp,
                             class,
                             payload: Bytes::from(vec![i as u8; self.payload_bytes]),
+                            places: Vec::new(),
                         };
                         *prev = Some(e.id());
                         let e = self.builders[i].sign(e);
@@ -1272,6 +1282,8 @@ fn the_consensus_hash_covers_exactly_the_must_match_settings() {
         ("merge_window_s", Box::new(|c| c.merge_window_s = 60.0)),
         ("history_budget_bytes", Box::new(|c| c.history_budget_bytes += 1)),
         ("sig_every", Box::new(|c| c.sig_every = 60)),
+        ("state_every", Box::new(|c| c.state_every = 18)),
+        ("parts_only", Box::new(|c| c.parts_only = true)),
         ("cadence", Box::new(|c| c.timing.cadence_ns += 1)),
         ("min timeout", Box::new(|c| c.timing.min_timeout_ns += 1)),
         ("max timeout", Box::new(|c| c.timing.max_timeout_ns += 1)),
@@ -1841,6 +1853,7 @@ fn new_action_behind_a_flush(ingest_budget_ns: i64) {
         stamp: Frame(36_000),
         class: Class::Input,
         payload: Bytes::from_static(b"now"),
+        places: Vec::new(),
     }
     .sign(&keys.signer(1));
     let late = old.next(Class::Input, Frame(36_000), Bytes::from_static(b"old chain"));
@@ -1895,6 +1908,7 @@ fn a_new_action_goes_ahead_of_a_backlog_past_the_allowance() {
             stamp: Frame(2_400),
             class: Class::Input,
             payload: Bytes::from_static(b"now"),
+            places: Vec::new(),
         })
         .find(|e| e.chain > made[0].entry.chain)
         .expect("a chain id that sorts after the old one's")
@@ -3978,6 +3992,16 @@ mod remove;
 mod returns;
 // v0.1.3 part 2, P2-1: no entry is late.
 mod stamps;
+// Regions, step 3d: statements about parts of a world.
+mod stating;
+// Regions, step 5: entries numbered for each receiver.
+mod numbers;
+// Regions, step 5: chains of which a member gets only what concerns it.
+mod gaps;
+// Regions, step 4: what somebody did apart from the others.
+mod holding;
+// Regions, step 3: what members tell each other of things that come near them.
+mod telling;
 // M2 F5 piece B: the announcements a joiner picks its donor by.
 mod donor;
 // v0.1.3 part 2, P2-2: admission never drops.
