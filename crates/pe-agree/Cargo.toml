@@ -27,4 +27,6 @@ mutants = []
 test-util = []
 
 [dev-dependencies]
+# How two histories are put together (`Course`), over real nodes. pe-diverge doesn't depend on this crate.
+pe-diverge = { path = "../pe-diverge" }
 pe-seams = { path = "../pe-seams", features = ["test-util"] }
