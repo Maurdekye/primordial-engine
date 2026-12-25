@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index 47063071ec3540604644dffc30b3af2dcfb21ae2..f4c4bec53a128906a63e68e744c4be30cd265e70 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -723,7 +723,7 @@ impl HoldsBack for Node {
+         which.iter().for_each(|(f, named)| by.entry(*f).or_default().push(*named));
+         let mut out = Vec::new();
+         for (f, named) in by {
+-            let on_disk = if f < self.kept_from { self.spilled_final(f) } else { None };
++            let on_disk = None;
+             let all =
+                 self.with_pending(f, on_disk.or_else(|| self.final_by_frame.get(&f).cloned()).unwrap_or_default());
+             out.extend(all.into_iter().filter(|e| {

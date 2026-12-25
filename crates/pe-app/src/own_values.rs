@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use pe_logic::manifest::Manifest;
 use pe_replica::local_values::{Field, Publisher, SharedValues, Versions, Wiring, lock};
 use pe_seams::replica::OrderInputs;
 use pe_seams::{HostTime, MemberKey};
@@ -28,20 +29,28 @@ pub struct OwnValues {
     pub also_read: BTreeSet<ComponentId>,
 }
 
-/// The components the bound shared scripts read: those a system binds, or names in `reads_other`. A script binds a
-/// component to write it too, but its call sees the row, so that counts as a read.
+/// The components the bound shared scripts read: those a system binds, or names in `reads_other` or `sets`. A script
+/// binds a component to write it too, or sets it on another object, but its call sees the row, so that counts as a read.
 pub fn readers(inputs: &OrderInputs) -> BTreeSet<ComponentId> {
     let mut out = BTreeSet::new();
     for s in &inputs.scripts {
         // The runner bound this manifest, so it decodes; one that didn't would read nothing.
         let Ok(m) = pe_logic::manifest::decode(&s.manifest) else { continue };
-        let named: BTreeSet<&str> = (m.systems.iter())
-            .flat_map(|y| y.bound.iter().map(|(n, _)| n.as_str()).chain(y.reads_other.iter().map(String::as_str)))
-            .collect();
-        let ids = m.components.iter().zip(&s.ids);
-        out.extend(ids.filter(|(c, _)| named.contains(c.name.as_str())).map(|(_, &id)| ComponentId(id)));
+        out.extend(read_by(&m, &s.ids));
     }
     out
+}
+
+/// The components a script with manifest `m` reads, whose components are bound as `ids`.
+fn read_by(m: &Manifest, ids: &[u128]) -> BTreeSet<ComponentId> {
+    let mut named: BTreeSet<&str> = BTreeSet::new();
+    for y in &m.systems {
+        named.extend(y.bound.iter().map(|(n, _)| n.as_str()));
+        named.extend(y.reads_other.iter().map(String::as_str));
+        named.extend(y.sets.iter().map(|(n, _)| n.as_str()));
+    }
+    let ids = m.components.iter().zip(ids);
+    ids.filter(|(c, _)| named.contains(c.name.as_str())).map(|(_, &id)| ComponentId(id)).collect()
 }
 
 fn decoupled(world: &WorldSnapshot, at: &Field) -> bool {
@@ -146,5 +155,35 @@ impl OwnValues {
         }
         drop(values);
         self.publisher.forget(|f| !decoupled(world, f) && !decoupled(agreed, f));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pe_logic::manifest::{Access, Component, Fields, Grain, System};
+
+    /// A player's own value goes out if a script only sets the component on other objects: `ctx.set` shows it the row.
+    #[test]
+    fn a_script_reads_what_it_sets_on_others() {
+        let component = |name: &str| Component { name: name.into(), size: 4, align: 4, fields: Vec::new() };
+        let grain = Grain { reads: Fields::none(), writes: Fields::All, prev: Fields::none() };
+        let m = Manifest {
+            abi: 1,
+            sdk: 6,
+            batch_addr: 0,
+            batch_cap: 256,
+            uses: Vec::new(),
+            components: ["Button", "Lamp", "Door", "Score"].map(component).to_vec(),
+            systems: vec![System {
+                bound: vec![("Button".into(), Access::Read)],
+                reads_other: vec!["Lamp".into()],
+                sets: vec![("Door".into(), grain)],
+                ..System::default()
+            }],
+            modes: Vec::new(),
+            bytes: Arc::from([]),
+        };
+        assert_eq!(read_by(&m, &[1, 2, 3, 4]), [1, 2, 3].map(ComponentId).into());
     }
 }
