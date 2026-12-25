@@ -7,7 +7,7 @@ use pe_render::gpu::{Card, GpuContext};
 use pe_render::testing;
 use pe_render::trial::{Limits, try_out};
 
-const WIDE: Limits = Limits { picture: 1e9, step: 1e9, wait: 1e9 };
+const WIDE: Limits = Limits { step: 1e9 };
 
 fn finished(text: &str) -> CustomShader {
     let f = pe_shader::finish(text).unwrap_or_else(|e| panic!("{e}"));
@@ -40,10 +40,10 @@ fn moved(v: Vertex) -> vec3<f32> { return v.place + vec3<f32>(0.0, 0.01, 0.0); }
     assert!(took.iter().all(|ms| ms.is_finite() && *ms > 0.0), "{took:?}");
 }
 
-/// One that takes too long is told how long. When the small pictures say that a large one would hold up the card, the
-/// large one isn't drawn at all.
+/// One that is slow passes with its times, however small the picture is that already holds up the card: only the larger ones
+/// aren't drawn then. Red: with a limit on what a headset picture may take.
 #[test]
-fn a_slow_shader_is_turned_down_before_it_holds_up_the_card() {
+fn a_slow_shader_passes() {
     let text = "fn surface(p: Pixel) -> Surface {
     var s = surface_default(p);
     var x = p.uv.x;
@@ -51,14 +51,9 @@ fn a_slow_shader_is_turned_down_before_it_holds_up_the_card() {
     s.color = vec3<f32>(x);
     return s;
 }";
-    let Some(all) = tried(text, &[], Limits { picture: 1.0, ..WIDE }) else { return };
-    let why = all.expect_err("a millisecond for nine million pixels");
-    assert!(why.contains("headset picture"), "{why}");
-    let why = tried(text, &[], Limits { step: 1e-3, ..WIDE }).expect("the adapter is there").unwrap_err();
-    assert!(why.contains("for 16 x 16 pixels, so 64 x 64 weren't tried"), "{why}");
-    // One that keeps the card busy already at the smallest size isn't drawn over and over.
-    let why = tried(text, &[], Limits { wait: 0.0, ..WIDE }).expect("the adapter is there").unwrap_err();
-    assert!(why.contains("keeps the graphics card busy"), "{why}");
+    let Some(took) = tried(text, &[], Limits { step: 1e-3 }) else { return };
+    let took = took.expect("it is slow, and nothing else");
+    assert!(took.iter().all(|ms| ms.is_finite() && *ms > 500.0), "nine million pixels of it: {took:?}");
 }
 
 /// What the renderer's compiler refuses comes back with its reason. (No text that `finish` writes should come to this.)
@@ -68,7 +63,7 @@ fn a_text_that_doesn_t_compile_comes_back_with_the_reason() {
     let Some(ctx) = testing::timing_device() else { return };
     let broken = CustomShader { text: "fn u_surface(".into(), words: 0, images: vec![], light: None, moves: false };
     let why = try_out(ctx, broken, &[], WIDE).expect_err("it isn't a text");
-    assert!(!why.is_empty() && !why.contains("too slow"), "{why}");
+    assert!(!why.is_empty(), "{why}");
 }
 
 /// The card the game draws with is found again by its text.

@@ -18,7 +18,7 @@
 //!   u32::MAX`, and full limits break it [V M0]).
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -29,11 +29,24 @@ use std::time::{Duration, Instant};
 /// for [`GpuContext::desktop`] (pe-app's window) or pe-xr's runtime-made context: make those one at a time too.
 /// Creation is rare, so the lock costs nothing.
 static CREATE: Mutex<()> = Mutex::new(());
+/// How many wait for it.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
 
 /// The process-wide creation lock. pe-xr and pe-app take it around any instance, adapter, device or pipeline
 /// they make themselves (app.md: every context is made on the main thread, one at a time, XR's first).
 pub fn creation_lock() -> std::sync::MutexGuard<'static, ()> {
-    CREATE.lock().unwrap_or_else(|e| e.into_inner())
+    WAITING.fetch_add(1, Ordering::Relaxed);
+    let lock = CREATE.lock().unwrap_or_else(|e| e.into_inner());
+    WAITING.fetch_sub(1, Ordering::Relaxed);
+    lock
+}
+
+/// Lets those who wait for the [`creation_lock`] have it first. For a thread that just gave it back and wants it again: the
+/// lock itself goes to whoever is quickest, and that is the one that is awake.
+pub(crate) fn others_first() {
+    while WAITING.load(Ordering::Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// The device pe-render draws with. In VR mode pe-xr builds it through the runtime and hands it in.
