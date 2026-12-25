@@ -41,8 +41,11 @@ fn a_module_committed_below_the_joiner_s_image_runs_on_the_joiner_too() {
     let until = Instant::now() + LIMIT;
 
     let at = free_address();
-    let (mut a, _a_in, a_out) = start(&dir, "a", "unbuilt_agent", "idle", &["--open", "--listen", &at]);
+    let (mut a, mut a_in, a_out) =
+        start(&dir, "a", "unbuilt_agent", "idle", &["--open", "--arm-kick", "--listen", &at]);
     line_with(&a_out, ": open, this machine ", until, &dir);
+    // C attaches a script to the Lamp, which came with the domain.
+    strangers_are_admins(&mut a_in, &a_out, until, &dir);
     let (mut c, _c_in, _c_out) = start(&dir, "c", "unbuilt_agent", "author", &["--join", &at]);
     line_with(&a_out, " joined the session.", until, &dir);
     publish(&dir, "c-joined", "");
@@ -135,8 +138,11 @@ fn a_joiner_that_can_t_build_the_module_ends_out_of_sync_not_catching_up() {
     let until = Instant::now() + LIMIT;
 
     let at = free_address();
-    let (mut a, _a_in, a_out) = start(&dir, "a", "unbuilt_agent", "idle", &["--open", "--listen", &at]);
+    let (mut a, mut a_in, a_out) =
+        start(&dir, "a", "unbuilt_agent", "idle", &["--open", "--arm-kick", "--listen", &at]);
     line_with(&a_out, ": open, this machine ", until, &dir);
+    // C attaches a script to the Lamp, which came with the domain.
+    strangers_are_admins(&mut a_in, &a_out, until, &dir);
     let (mut c, _c_in, _c_out) = start(&dir, "c", "unbuilt_agent", "author", &["--join", &at]);
     line_with(&a_out, " joined the session.", until, &dir);
     publish(&dir, "c-joined", "");

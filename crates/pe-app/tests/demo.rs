@@ -55,8 +55,8 @@ fn an_agent_on_a_edits_the_lamp_and_b_sees_it_at_the_agreed_frame() {
     let at = free_address();
     let (mut a, mut a_in, a_out) = start(&dir, "a", "author", &["--open", "--check-replay", "--listen", &at]);
     line_with(&a_out, ": open, this machine ", until, &dir);
-    // B joins by A's address alone (the user's ruling, 11-29: no invites), and as an admin. A's console names the
-    // join as it starts.
+    // B joins by A's address alone (the user's ruling, 11-29: no invites), as a guest, who only watches here. A's console
+    // names the join as it starts.
     let (mut b, _b_in, _b_out) = start(&dir, "b", "observer", &["--join", &at]);
     line_with(&a_out, " is joining by your address…", until, &dir);
     // A's agent commits a script only once the join has ended (app.md 4, "A world with scripts: an M1 limit"): a

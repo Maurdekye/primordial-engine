@@ -266,6 +266,13 @@ pub fn line_with(rx: &mpsc::Receiver<String>, text: &str, until: Instant, dir: &
     }
 }
 
+/// Makes whoever comes into A's domain an admin, also a stranger, who by default is a guest and can change nothing that came with it.
+/// Before anybody joins; A was started with `--arm-kick`.
+pub fn strangers_are_admins(a_in: &mut ChildStdin, a_out: &mpsc::Receiver<String>, until: Instant, dir: &Path) {
+    writeln!(a_in, "row 4 admin").and_then(|()| a_in.flush()).expect("A reads `row`");
+    line_with(a_out, "row: wrote the role of whoever comes in by Stranger", until, dir);
+}
+
 /// The agent's result for `role`, failing as soon as it fails or either pe-app ends.
 pub fn result(dir: &Path, role: &str, procs: &mut [&mut Proc], until: Instant) -> Value {
     loop {
