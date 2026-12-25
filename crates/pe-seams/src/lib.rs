@@ -30,22 +30,33 @@
 //! `world/core-v1`, main 486ecf04), under the same paths (`pe_seams::Hash`, ...). An [`ObjectId`]'s words are private:
 //! build one with `ObjectId::from_u128`, and read it with `to_u128`.
 
+pub mod acting;
 pub mod agree;
 pub mod cubes;
 pub mod entry;
+pub mod far;
 pub mod frames;
 pub mod gov;
+pub mod holding;
 pub mod ids;
 pub mod membership;
+pub mod noted;
 pub mod placed;
+pub mod presence;
+pub mod quick;
 pub mod replica;
+pub mod returning;
+pub mod statement;
 pub mod table;
+pub mod tie;
 pub mod time;
+pub mod told;
 pub mod trace;
 pub mod transport;
 pub mod trie;
 pub mod view;
 pub mod view_objects;
+pub mod who_needs;
 
 #[cfg(feature = "world-api")]
 pub mod world_api;
@@ -58,11 +69,14 @@ pub use agree::{
     FaultKind, KnownMembership, LEAVE, LatenessReport, LogNote, MAX_LEAVE_ENDS, NotHeard, Outgoing, Rebased, SelfTest,
     StoreIo, SubmitError, VoidReason, is_leave, leave_ends, leave_payload, quorum,
 };
-pub use cubes::{Content, CubeNode, Cubes};
-pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
+pub use cubes::{Content, CubeNode, Cubes, Near};
+pub use entry::{
+    Before, Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank,
+};
+pub use far::{Answer, PlaceIs, WentIn};
 pub use frames::{
-    CATCHING_UP_PERIODS, OwnFeet, PairState, PairView, SigCounts, SigEvent, SigPoint, is_sig_frame, set_digest,
-    sig_interval,
+    CATCHING_UP_PERIODS, OwnFeet, PairState, PairView, SigCounts, SigEvent, SigPoint, common_interval, is_sig_frame,
+    set_digest, sig_interval,
 };
 pub use gov::{
     ADMIT, Admit, BackRequest, GovReport, GovState, MATRIX, MAX_MEMBERS, RELATION, REMOVE, RETURN, RETURN_VERSION,
@@ -75,12 +89,17 @@ pub use membership::{Act, Asked, Given, GivenTo, GovOp, GovPlace, Membership, Op
 pub use pe_core::idmap;
 pub use placed::{Placed, all_keys};
 pub use replica::{
-    Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, GroupsTaken, GuestLimit, HistoryJob,
-    HoldAt, ImportError, Lacking, LateChange, LeafKey, LiveLine, LookCheck, MadeState, MaskCheck, MaskCheckFailed,
-    Mismatch, Nibbles, Node, Note, OBJECT_CONTEXT, Outcome, PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage,
-    PullBase, Reason, Recheck, Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning,
-    RootDrops, RootError, RunnerIdentity, ScriptTook, Stage, StartOverRefused, StartedOver, StateMakings, Tree,
-    TreeJob, TreePath, Version, module_wait, object_hash,
+    Advance, BuildPlace, CellCopy, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GoesOn, GroupSel, GroupsTaken,
+    GuestLimit, HistoryJob, HoldAt, ImportError, Lacking, LateChange, LeafKey, LeftBehind, LiveLine, LookCheck,
+    MadeState, MaskCheck, MaskCheckFailed, Mismatch, Needs, Nibbles, Node, NotPutIn, Note, OBJECT_CONTEXT, Outcome,
+    PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage, Places, Portion, PortionState, PullBase, Reason, Recheck,
+    Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops, RootError,
+    RunnerIdentity, ScriptTook, Sealed, Stage, StartOverRefused, Started, StartedOver, StateMakings, StateToSave, Tree,
+    TreeJob, TreePath, Version, WakePlace, WhyLost, module_wait, object_hash,
+};
+pub use statement::{
+    CellIs, Ending, Ends, Gap, Heard, Lack, OpenParts, Part, Parted, Passed, Ranges, SettledParts, SharedCell, Short,
+    Silent, SilentPart, Stated, Stating, Unlike, With,
 };
 pub use table::{
     ADMIN_RIGHTS, ADMIN_ROLE, GUEST_RIGHTS, GUEST_ROLE, GovTable, Held, JOINS_A_HOME_AS, JOINS_AS, JoinsAs, KeptOut,
@@ -93,9 +112,77 @@ pub use transport::{FrameClock, Lane, LinkState, LinkStats, NetEvent, PeerGame, 
 pub use trie::Trie;
 pub use view::{
     Activation, ActivationKey, ActivationOutcome, Appearance, BREAK_AWAY, BREAK_BACK, Blend, BlobRef, BuildFailure,
-    CarriedFile, Drawn, Effect, EffectCause, EffectKey, EffectKind, Face, FileKind, FrameView, Hand, HandFeed,
+    CarriedFile, Custom, Drawn, Effect, EffectCause, EffectKey, EffectKind, Face, FileKind, FrameView, Hand, HandFeed,
     HandInput, HandSource, HeadView, Health, Hit, Holder, Light, LightKind, Maps, Material, MoveFeed, MoveInput,
     ObjectClass, RigPose, RigTransform, Shape, Shows, Sound, SoundClips, SoundGenerator, StepRecord,
-    UnlistedCorrections, ViewCounters, ViewFlags, ViewObject, VoidedWhy,
+    UnlistedCorrections, ViewCounters, ViewFlags, ViewObject, ViewPlaces, VoidedWhy,
 };
 pub use view_objects::{Differs, Shared, ViewHas, ViewObjects};
+
+/// (Diagnosis, never lands) Clocks for parts of a tick, counted from the start on.
+pub mod clocks {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub const NAMES: [&str; 19] = ["take", "let_come", "write_known", "own_again", "is_as_here", "sweep", "api_log", "api_snapshot", "api_watch", "api_keep", "api_around", "api_agreed", "api_news", "api_edits", "api_place", "drive_before", "drive_itself", "drive_watch", "drive_cutlog"];
+    static NS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+    static TIMES: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+    /// How many of this player's own changes are open in the log.
+    pub static OPEN: AtomicU64 = AtomicU64::new(0);
+    /// What holds old states, and how much there is (@api-eng): frames are how many ticks they lie back, `held_by` is the place in
+    /// `trim_arrivals`' list (0 ring, 1 derived, 2 re-run states, 3 first, 4 tail, 5 re-run, 6 given, 7 last joining, 8 a copy beside), and
+    /// `tail_by` that in `tail`'s (0 pending, 1 follow-up, 2 feeding, 3 module, 4 check, 5 recheck, 6 part, 7 open, 8 comes, 9 back, 99 none).
+    pub const HELD: [&str; 14] = ["back_oldest", "held_by", "back_tail", "tail_by", "back_open", "back_horizon", "arrivals", "came_at", "ring", "derived", "given", "waiting", "back_waiting", "waiting_frame"];
+    pub static HAS: [AtomicU64; HELD.len()] = [const { AtomicU64::new(0) }; HELD.len()];
+
+    pub fn has(of: usize, n: u64) {
+        HAS[of].store(n, Relaxed);
+    }
+
+    /// Of all calls of write_known: cells, those without an entry like it, those that lie in another one, and states.
+    pub const WROTE: [&str; 4] = ["cells", "left", "inside", "states"];
+    pub static HAS_WRITTEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    pub fn wrote(n: [usize; 4]) {
+        HAS_WRITTEN.iter().zip(n).for_each(|(all, n)| _ = all.fetch_add(n as u64, Relaxed));
+    }
+
+    fn add(of: usize, from: Instant) {
+        NS[of].fetch_add(u64::try_from(from.elapsed().as_nanos()).unwrap_or(0), Relaxed);
+        TIMES[of].fetch_add(1, Relaxed);
+    }
+
+    /// The time until it goes.
+    pub struct Clock(usize, Instant);
+
+    impl Clock {
+        pub fn new(of: usize) -> Clock {
+            Clock(of, Instant::now())
+        }
+    }
+
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            add(self.0, self.1);
+        }
+    }
+
+    /// The time from one mark to the next.
+    pub struct Laps(Instant);
+
+    impl Laps {
+        pub fn start() -> Laps {
+            Laps(Instant::now())
+        }
+
+        pub fn to(&mut self, of: usize) {
+            add(of, self.0);
+            self.0 = Instant::now();
+        }
+    }
+
+    /// The name, microseconds and times of each.
+    pub fn all() -> impl Iterator<Item = (&'static str, u64, u64)> {
+        NAMES.iter().zip(NS.iter().zip(&TIMES)).map(|(name, (ns, n))| (*name, ns.load(Relaxed) / 1000, n.load(Relaxed)))
+    }
+}
