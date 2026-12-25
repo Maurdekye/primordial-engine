@@ -1,0 +1,103 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3c0ab5a81af77b8985530b4c7fdc39dd0fe29e37",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "part_start::",
+    "last_admin::",
+    "whoever_has_just_come_as_everybody_leaves",
+    "whoever_still_loads_as_everybody_leaves",
+    "two_who_join_",
+    "a_player_joins_a_domain_of_cells",
+    "the_session_ends_for_guests",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3250c26fab3e4a30a3bd312bb54b8b6361ee861e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_lacks_what_was_done_since",
+    "whoever_has_just_come_as_everybody_leaves",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "fails": [
+    "whoever_has_just_come_as_everybody_leaves_has_all_of_it_or_is_told"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5a41b813cba1205865018b0af65aa56501769946",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_lacks_what_was_done_since"
+   ],
+   "fails": [
+    "whoever_lacks_what_was_done_since_can_t_stay_alone"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "71d32d84ca38eaff7e3fe4a359de4bdbd89d0389",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_lacks_what_was_done_since",
+    "whoever_has_just_come_as_everybody_leaves",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "fails": [
+    "whoever_lacks_what_was_done_since_can_t_stay_alone",
+    "whoever_has_just_come_as_everybody_leaves_has_all_of_it_or_is_told"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
