@@ -1,0 +1,76 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "745ba905a3da2e511c723544ab0fb7629d29c1ff",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "what_is_drawn_in_a_place_reaches_whoever_comes_there",
+    "a_file_is_asked_of_whoever_named_it",
+    "what_is_drawn_far_away_is_in_the_domain_s_file",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "745ba905a3da2e511c723544ab0fb7629d29c1ff",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "blobs::tests::",
+    "a_place_is_stored_by_somebody_who_isn_t_there",
+    "whoever_stores_asks_once_more_before_they_leave",
+    "what_a_friend_does_far_away_is_saved_though_nobody_lets_go_of_anything",
+    "whoever_walks_far_has_each_place_when_they_come_to_it",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "745ba905a3da2e511c723544ab0fb7629d29c1ff",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-blobs"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "745ba905a3da2e511c723544ab0fb7629d29c1ff",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "saved_in_part"
+   ],
+   "patch": null
+  }
+ ]
+}

@@ -41,7 +41,8 @@ impl From<PhysicsError> for OffLoopError {
 
 /// One stepping copy of the world, off the live loop.
 pub struct OffLoop<W: WorldModel + Clone> {
-    r: ReplicaImpl<W>,
+    /// On the heap: jobs hand their copies on by value, which took 1.5 MB of stack in a debug build with the copies in them.
+    r: Box<ReplicaImpl<W>>,
     /// The frame being stepped, once its first entry is applied.
     open: Option<FrameStep>,
     /// The root of the latest cut frame reached, with that frame.
@@ -61,12 +62,13 @@ impl<W: WorldModel + Clone> OffLoop<W> {
     /// A copy of `live`'s present, at its frame, stepping its scripts with `runner` (a fork of the live runner over
     /// the same modules, pe-replica's `LogicRunner::fork`; `None` for a world without scripts).
     pub fn of_present(live: &ReplicaImpl<W>, runner: Option<Box<dyn ScriptRunner>>) -> Result<Self, OffLoopError> {
-        let r = live.copy_present(runner)?;
+        let r = Box::new(live.copy_present(runner)?);
         Ok(OffLoop { r, open: None, root: None, records: None, acts: BTreeMap::new(), records_from: Frame(0) })
     }
 
     /// A copy over `r`, a replica built off the live history ([`ReplicaImpl::rerun_copy`]; P3).
     pub(crate) fn of_replica(r: ReplicaImpl<W>) -> Self {
+        let r = Box::new(r);
         OffLoop { r, open: None, root: None, records: None, acts: BTreeMap::new(), records_from: Frame(0) }
     }
 
@@ -96,11 +98,21 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         std::mem::take(&mut self.acts)
     }
 
+    /// What it found of what comes near whom, taken ([`crate::replica::telling`]).
+    pub(crate) fn take_telling(&mut self) -> Option<crate::replica::telling::Telling> {
+        self.r.take_telling()
+    }
+
+    /// It goes back to no state before `oldest`.
+    pub(crate) fn keep_near_from(&mut self, oldest: Frame) {
+        self.r.keep_near_from(oldest);
+    }
+
     /// A second copy at the same frame (`O` and `W` from one restore). Only between frames.
     pub fn fork(&self, runner: Option<Box<dyn ScriptRunner>>) -> Result<Self, OffLoopError> {
         assert!(self.open.is_none(), "fork between frames only");
         Ok(OffLoop {
-            r: self.r.copy_present(runner)?,
+            r: Box::new(self.r.copy_present(runner)?),
             open: None,
             root: self.root,
             records: None,
@@ -117,6 +129,12 @@ impl<W: WorldModel + Clone> OffLoop<W> {
     /// An entry's phase: entries of a frame apply by phase, then in agreed order.
     pub fn phase(e: &SignedEntry) -> Phase {
         W::phase(e)
+    }
+
+    /// The entries of the frame it steps next, before the first of them: what one of them may move far away is told as it was before
+    /// ([`crate::replica::telling`]).
+    pub(crate) fn steps_next<'e>(&mut self, entries: impl IntoIterator<Item = &'e SignedEntry>) {
+        self.r.note_moves(entries, false);
     }
 
     /// Applies one entry in the current frame, after the frame's earlier ones (apply order), with its physics effects.
@@ -174,6 +192,13 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         let at = self.r.next_frame();
         self.root = self.r.take_root_at(at).map(|root| (at, root));
         self.root
+    }
+
+    /// Its state between two frames gets what the next step begins with ([`ReplicaImpl::begin_state`]), and its root is taken
+    /// anew if that changed it.
+    pub(crate) fn begin_state(&mut self) -> Option<Hash> {
+        let at = self.frame();
+        (self.open.is_none() && self.r.begin_state(at)).then(|| self.take_root().map(|(_, root)| root)).flatten()
     }
 
     /// The root of the latest cut frame this copy reached, with that frame.
