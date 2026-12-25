@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 5d6d87a27fea287a9f0c44352bf2db817736e86b..77ed95e94d10b7a89d2223556257937de7cdff9c 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -5541,7 +5541,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 None => source.entries_held(*at).is_some_and(|es| names(&es)),
+             };
+             if is_out {
+-                let_be.insert(*chain, *seq);
++                let _ = &let_be;
+             }
+             !is_out
+         });

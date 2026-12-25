@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use pe_core::coords::{CellKey, MAX_LEVEL};
 use pe_core::{EntryRef, Frame, Hash, LineId, MemberKey, ObjectId, Pos};
 use pe_seams::placed::{GROUPS, STATICS};
 use pe_seams::{CutImport, DomainId, ImportError, LeafKey, Nibbles, Node, Record, SimRate};
@@ -12,6 +13,7 @@ use pe_sim::{ComponentDesc, ComponentId, FieldKind, RowVersion, WorldTransform};
 use crate::components::ids;
 use crate::input::{HandPose, InputSettings, Pack};
 use crate::script::AssetId;
+use crate::stones::Trace;
 use crate::tree::{TABLE_SIDES, TableSide, WITH_OBJECT, row_object, schema_hash, table, table_hash};
 use crate::world::{Claim, Tombstone, World};
 
@@ -60,6 +62,12 @@ impl<'a> Rd<'a> {
     fn id(&mut self) -> Option<ObjectId> {
         Some(ObjectId::from_u128(self.u128()?))
     }
+    /// One of the cells there are.
+    fn cell(&mut self) -> Option<CellKey> {
+        let level = i32::from_le_bytes(self.arr()?);
+        let c = [self.arr()?, self.arr()?, self.arr()?].map(i128::from_le_bytes);
+        Some(CellKey { level, c }).filter(|c| level <= MAX_LEVEL && pe_seams::cubes::is_cube(c))
+    }
     fn opt_id(&mut self) -> Option<Option<ObjectId>> {
         match self.u8()? {
             0 => Some(None),
@@ -73,22 +81,16 @@ impl<'a> Rd<'a> {
 }
 
 fn read_node(r: &mut Rd) -> Option<pe_sim::Node> {
-    let [parent, first_child, last_child, prev_sibling, next_sibling] = [(); 5].map(|_| r.id());
-    let n = pe_sim::Node {
-        parent: parent?,
-        first_child: first_child?,
-        last_child: last_child?,
-        prev_sibling: prev_sibling?,
-        next_sibling: next_sibling?,
+    Some(pe_sim::Node {
+        parent: r.id()?,
+        place: pe_sim::Place::from_u128(r.u128()?),
         creator: MemberKey(r.arr()?),
         version_entry: r.arr()?,
-        structural_entry: r.arr()?,
         version_op: r.u32()?,
-        structural_op: r.u32()?,
-        born_on: r.u32()?,
+        made: r.u32()?,
+        apart: r.u32().filter(|a| *a <= 1)?,
         _pad: 0,
-    };
-    (r.u32()? == 0).then_some(n)
+    })
 }
 
 fn read_version(r: &mut Rd) -> Option<RowVersion> {
@@ -293,7 +295,9 @@ fn mismatch() -> ImportError {
 }
 
 /// A registry of exactly `descs` (the built-ins among them, as every world registers them).
-fn registry_of(descs: impl IntoIterator<Item = pe_sim::ComponentDesc>) -> Result<pe_sim::Registry, ImportError> {
+pub(crate) fn registry_of(
+    descs: impl IntoIterator<Item = pe_sim::ComponentDesc>,
+) -> Result<pe_sim::Registry, ImportError> {
     let mut r = pe_sim::Registry::new();
     for d in descs {
         r.register_engine(d).map_err(|_| mismatch())?;
@@ -321,8 +325,10 @@ pub(crate) fn decode_desc(id: ComponentId, bytes: &[u8]) -> Option<pe_sim::Compo
         f.color = color;
         fields.push(f);
     }
-    r.end()?;
-    let d = pe_sim::ComponentDesc::new(id, &name, fields).ok()?;
+    let mut d = pe_sim::ComponentDesc::new(id, &name, fields).ok()?;
+    if !r.0.is_empty() {
+        d = d.with_default(r.0).ok()?;
+    }
     (d.size() == size as usize && crate::tree::desc_bytes(&d) == bytes).then_some(d)
 }
 
@@ -442,6 +448,73 @@ impl World {
     /// bare `World::new` (engine registry, default settings). The caller (pe-replica) compares the patched root with
     /// the target, which also covers a config that was not imported.
     pub fn import(&self, domain: DomainId, import: &CutImport) -> Result<World, ImportError> {
+        // A whole world lacks nothing.
+        self.import_as(domain, import, false, true)
+            .map(|w| w.unwrap_or_else(|_| unreachable!("only a part is asked for more")))
+    }
+
+    /// (Regions, step 2) [`World::import`] of a part of a world into this one, which is empty: every record is checked as
+    /// there, and the root isn't, since the rest is missing. `Ok(Err(ids))`: objects that these hang below and that aren't
+    /// among them, which an honest world always has. They are to come too.
+    ///
+    /// Each object's record has its place among its siblings, so those that aren't here leave the order of the others as it is. It
+    /// is a world to step, never one to sign or to give to anybody, and the whole is imported anew from all of the records.
+    pub fn import_part(
+        &self,
+        domain: DomainId,
+        import: &CutImport,
+    ) -> Result<Result<World, Vec<ObjectId>>, ImportError> {
+        self.import_as(domain, import, true, true)
+    }
+
+    /// (Regions) The settings and tables of [`World::common_bytes`] into this world, which is empty. No root proves them.
+    pub(crate) fn import_common(&self, import: &CutImport) -> Result<World, ImportError> {
+        self.import_as(DomainId(0), import, true, false)?.map_err(|_| ImportError::BadProof(0))
+    }
+
+    /// (Regions, step 2) Whether this is only a part of a world ([`World::import_part`]). What goes over all of it, or over all
+    /// that hangs under something, can't be done yet: the lists go on over what isn't here, so it would be taken for all there is
+    /// (@engine-architect).
+    pub fn is_part(&self) -> bool {
+        self.part
+    }
+
+    /// For tests: a world that something is missing from.
+    #[doc(hidden)]
+    pub fn set_part(&mut self, part: bool) {
+        self.part = part;
+    }
+
+    /// Whether the physics that came with a part of a world, `statics` and `groups` by their hashes, are the ones its records
+    /// name: the bodies that are still to come, or `PhysicsCheck` if one that is here is another.
+    pub fn bodies_to_come(
+        &self,
+        statics: Option<&Arc<pe_seams::Trie>>,
+        groups: Option<&Arc<pe_seams::Trie>>,
+    ) -> Result<Vec<ObjectId>, ImportError> {
+        let mut to_come = Vec::new();
+        for (t, came) in [(STATICS, statics), (GROUPS, groups)] {
+            let named = self.bodies.of(t);
+            let mut ids = std::collections::BTreeSet::new();
+            named.iter().for_each(|n| n.ids(&mut ids));
+            for id in ids {
+                match pe_seams::Trie::get(came, id) {
+                    None => to_come.push(id),
+                    here if here == pe_seams::Trie::get(named, id) => {}
+                    Some(_) => return Err(ImportError::PhysicsCheck),
+                }
+            }
+        }
+        Ok(to_come)
+    }
+
+    fn import_as(
+        &self,
+        domain: DomainId,
+        import: &CutImport,
+        part: bool,
+        proven: bool,
+    ) -> Result<Result<World, Vec<ObjectId>>, ImportError> {
         let target = import.target_root;
         let mut raw_objects = Vec::new();
         let mut tables: Vec<(u8, &Record)> = Vec::new();
@@ -492,11 +565,15 @@ impl World {
                     rows_now.entry(table).or_default().insert(id, now);
                 }
                 LeafKey::Table(t) if (t as usize) < table::COUNT => {
-                    check_table(target, t, &rec.bytes, &rec.proof).ok_or(ImportError::BadProof(i))?;
+                    if proven {
+                        check_table(target, t, &rec.bytes, &rec.proof).ok_or(ImportError::BadProof(i))?;
+                    }
                     tables.push((t, rec));
                 }
                 LeafKey::Config => {
-                    check_config(target, &rec.bytes, &rec.proof).ok_or(ImportError::BadProof(i))?;
+                    if proven {
+                        check_config(target, &rec.bytes, &rec.proof).ok_or(ImportError::BadProof(i))?;
+                    }
                     let c = decode_config(&rec.bytes).ok_or(ImportError::BadProof(i))?;
                     // M1 runs a world at one rate (6.6): a checked config naming another rate is a fault to
                     // report, never a rate to adopt.
@@ -520,6 +597,7 @@ impl World {
         let mut base = self.clone();
         // The rows come from the target, not from this world's last cut.
         (base.motion_at, base.rows_of, base.brought_back) = (None, None, Arc::default());
+        base.part = part;
         if let Some(entries) = &target_registry {
             let mut merged: BTreeMap<ComponentId, pe_sim::ComponentDesc> =
                 self.store.registry().iter().map(|d| (d.id(), d.clone())).collect();
@@ -540,8 +618,16 @@ impl World {
             let o = decode_object(&base, bytes).filter(|o| o.id == id).ok_or(ImportError::BadProof(i))?;
             objects.push((i, o));
         }
+        if part {
+            let here: std::collections::BTreeSet<ObjectId> = objects.iter().map(|(_, o)| o.id).collect();
+            let above: std::collections::BTreeSet<ObjectId> =
+                objects.iter().filter_map(|(_, o)| o.node.parent.some()).filter(|p| !here.contains(p)).collect();
+            if !above.is_empty() {
+                return Ok(Err(above.into_iter().collect()));
+            }
+        }
         let has_body = |w: &World, id| w.store.get_raw(ids::RIGID_BODY, id).is_some();
-        if import.physics.is_none() {
+        if import.physics.is_none() && !part {
             for (_, o) in &objects {
                 if o.rows.iter().any(|r| r.0 == ids::RIGID_BODY) || has_body(self, o.id) {
                     return Err(ImportError::NeedsPhysicsImage(o.id));
@@ -589,7 +675,6 @@ impl World {
             let rows: Vec<_> = o.rows.iter().map(|(c, b, v)| (*c, b.as_slice(), *v)).collect();
             w.store.import_object(o.id, &o.node, &rows).map_err(|_| ImportError::BadProof(*i))?;
         }
-        w.store.settle_places();
         let tables_imported: Vec<u8> = tables.iter().map(|(t, _)| *t).collect();
         for (t, rec) in tables {
             if t == table::REGISTRY {
@@ -623,7 +708,11 @@ impl World {
         // blob the rows need must arrive or be here already. A simulation blob, or this machine could step
         // differently; a display blob (a name), since nothing fetches inline blobs later (phase 3b, now that
         // pe-diverge's fetch carries the donor's `export_blobs`).
-        let ids: Vec<ObjectId> = objects.iter().map(|(_, o)| o.id).collect();
+        let mut ids: Vec<ObjectId> = objects.iter().map(|(_, o)| o.id).collect();
+        ids.extend(import.records.iter().filter_map(|r| match r.key {
+            LeafKey::Rows { table: table::TOMBSTONES, id } => Some(id),
+            _ => None,
+        }));
         let tombstones = tables_imported.contains(&table::TOMBSTONES);
         let mut refs = crate::inline::state_refs(&w, &ids, tombstones);
         // The source archives, when the modules table is imported (logic.md 4.1a): this machine builds every version
@@ -650,42 +739,26 @@ impl World {
         w.store.set_frame(import.cut.at.frame);
         // An imported world starts a history of its own: its first cut lists every row (L4 (b) ruling E).
         w.cut_base = None;
-        Ok(w)
+        Ok(Ok(w))
     }
 
     /// Re-solve step 4, L4's handover at P0: each of `ids` becomes `from`'s object, its record as `from` holds it, or
     /// gone if `from` has none; nothing else changes (tables, config, other objects). Both worlds must be states of
     /// one session under one registry (a masked job's copy and the live history's keyframe): refused, with this world
-    /// unchanged, for another registry (`RootMismatch`) or a record that doesn't decode here (`BadProof`, its index in
-    /// `ids`). Nothing is proven: `from` is this machine's own state.
+    /// unchanged, for another registry (`RootMismatch`). Nothing is proven: `from` is this machine's own state.
+    /// The rows are taken as they are, not written as a record and read again.
     pub fn copy_objects_from(&mut self, from: &World, ids: &[ObjectId]) -> Result<(), ImportError> {
         if self.store.registry().iter().map(|d| d.id()).ne(from.store.registry().iter().map(|d| d.id())) {
             return Err(mismatch());
         }
-        let mut objects = Vec::with_capacity(ids.len());
-        for (i, &id) in ids.iter().enumerate() {
-            let o = match from.object_record(id) {
-                Some(bytes) => {
-                    Some(decode_object(self, &bytes).filter(|o| o.id == id).ok_or(ImportError::BadProof(i))?)
-                }
-                None => None,
-            };
-            objects.push((i, id, o));
+        let same = |(a, b): (&pe_sim::ComponentDesc, &pe_sim::ComponentDesc)| schema_hash(a) == schema_hash(b);
+        if !self.store.registry().iter().zip(from.store.registry().iter()).all(same) {
+            return Err(mismatch());
         }
         let mut w = self.clone();
-        for (i, id, o) in objects {
-            match o {
-                Some(o) => {
-                    let rows: Vec<_> = o.rows.iter().map(|(c, b, v)| (*c, b.as_slice(), *v)).collect();
-                    w.store.import_object(id, &o.node, &rows).map_err(|_| ImportError::BadProof(i))?;
-                }
-                None => {
-                    w.store.import_remove(id);
-                }
-            }
-        }
-        w.store.settle_places();
-        w.settle_guests(&self.store, ids.iter().copied());
+        w.store.import_from(&from.store, ids);
+        debug_assert!(ids.iter().all(|&id| w.object_record(id) == from.object_record(id)));
+        w.settle_guests(self, ids.iter().copied());
         *self = w;
         Ok(())
     }
@@ -713,6 +786,64 @@ impl World {
         Ok(())
     }
 
+    /// The records of `ids`, each with the table rows that name it (6.6), as a part goes over the network, and the blobs that
+    /// travel with them, by rising hash. One that is gone has its mark, under an empty record of its own. Ids of which nothing
+    /// is here are left out.
+    pub fn records_of(&self, ids: impl IntoIterator<Item = ObjectId>) -> (Vec<Vec<u8>>, Vec<Arc<[u8]>>) {
+        let ids: Vec<ObjectId> = ids.into_iter().collect();
+        let refs = crate::inline::state_refs(self, &ids, false);
+        let gone = |x| {
+            let stone = crate::tree::cells::rows_record(self, table::TOMBSTONES, x)?;
+            Some(pe_seams::placed::record(&[], &[(table::TOMBSTONES, stone)]))
+        };
+        let records = ids.iter().filter_map(|&x| crate::tree::cells::record(self, x).or_else(|| gone(x))).collect();
+        (records, refs.keys().filter_map(|r| self.blobs().get(r)).collect())
+    }
+
+    /// A world with the objects of these [`Self::records_of`], of a state of this session at `frame`, and what belongs to no
+    /// object as this one has it: to put them in from ([`World::put_in`]). Nothing here is proven: whoever asks for them
+    /// compares their hashes with signed ones, or marks them as told. Refused are records that don't decode, or two of one
+    /// object, a blob nobody asked for, and records whose blobs are neither among `blobs` nor here.
+    pub fn from_records(&self, frame: Frame, records: &[&[u8]], blobs: &[&[u8]]) -> Result<World, ImportError> {
+        let mut w = self.bare();
+        w.store.set_frame(frame);
+        let mut ids = std::collections::BTreeSet::new();
+        for (i, bytes) in records.iter().enumerate() {
+            let bad = ImportError::BadProof(i);
+            let (own, rows) = pe_seams::placed::read_record(bytes).ok_or(bad.clone())?;
+            if let ([], [(table::TOMBSTONES, stone)]) = (own, &rows[..]) {
+                let entries = table_entries(stone).ok_or(bad.clone())?;
+                let id =
+                    entries.first().and_then(|(k, _)| row_object(table::TOMBSTONES, k)).filter(|id| ids.insert(*id));
+                let id = id.filter(|_| entries.len() == 1).ok_or(bad.clone())?;
+                w.set_rows(table::TOMBSTONES, id, &entries).ok_or(bad)?;
+                continue;
+            }
+            let o = decode_object(&w, own).filter(|o| ids.insert(o.id)).ok_or(bad.clone())?;
+            let own: Vec<_> = o.rows.iter().map(|(c, b, v)| (*c, b.as_slice(), *v)).collect();
+            w.store.import_object(o.id, &o.node, &own).map_err(|_| bad.clone())?;
+            for (t, rows) in rows {
+                let rows = rows_of_one(t, o.id, rows).ok_or(bad.clone())?;
+                w.set_rows(t, o.id, &rows).ok_or(bad.clone())?;
+            }
+        }
+        let refs = crate::inline::state_refs(&w, &ids.into_iter().collect::<Vec<_>>(), false);
+        let mut given = std::collections::BTreeSet::new();
+        for (i, b) in blobs.iter().enumerate() {
+            let r = crate::components::BlobRef::of(b);
+            if !refs.contains_key(&r) || !given.insert(r) {
+                return Err(ImportError::BadBlob(i));
+            }
+        }
+        if let Some(r) = refs.keys().find(|r| !given.contains(*r) && self.blobs().get(r).is_none()) {
+            return Err(ImportError::MissingBlob(Hash(r.hash)));
+        }
+        for b in blobs {
+            w.blobs().put(b);
+        }
+        Ok(w)
+    }
+
     fn clear_table(&mut self, t: u8) {
         match t {
             table::GOVERNANCE => {
@@ -737,6 +868,16 @@ impl World {
             table::FEED => Arc::make_mut(&mut self.per_player).feed = Default::default(),
             table::CYCLE_PINS => self.cycle_pins = Arc::default(),
             table::GUESTS => self.guests = Arc::default(),
+            table::CLEARED => self.cleared = Arc::default(),
+            table::ARRIVED => self.arrivals = Arc::default(),
+            table::AGREED => self.agreed = Arc::default(),
+            table::CALLED => self.called = Default::default(),
+            table::FREED => self.freed = Default::default(),
+            table::PRESENCE => self.present.clear(),
+            table::STARTED => self.present.clear_started(),
+            table::HAPPENED => self.happened = Default::default(),
+            table::STOPS => self.stops = Default::default(),
+            table::SOUGHT => self.sought = Default::default(),
             _ => {}
         }
     }
@@ -777,6 +918,9 @@ impl World {
                 Arc::make_mut(&mut self.per_player).modes.drop_of((id != ObjectId::NONE).then_some(id))
             }
             table::FEED => Arc::make_mut(&mut self.per_player).feed.drop_object(id),
+            table::HAPPENED => drop(self.happened.remove(&id)),
+            table::STOPS => drop(self.stops.remove(&id)),
+            table::SOUGHT => drop(self.sought.remove(&id)),
             STATICS | GROUPS => self.bodies.set(t, id, None),
             _ => {}
         }
@@ -812,8 +956,12 @@ impl World {
             table::TOMBSTONES => {
                 for (k, v) in rows {
                     let id = key_id(k)?;
-                    let stone = self.read_tombstone(id, v)?;
-                    Arc::make_mut(&mut self.tombstones).insert(id, stone);
+                    let mark = self.read_mark(id, v)?;
+                    let t = Arc::make_mut(&mut self.tombstones);
+                    match mark {
+                        Mark::Stone(s) => t.insert(id, *s),
+                        Mark::Trace(s) => t.leave(id, s),
+                    }
                 }
             }
             table::HAND_PACKS => {
@@ -827,6 +975,27 @@ impl World {
             table::FEED => {
                 let rows = crate::per_player::Tables::feed_from(rows)?;
                 Arc::make_mut(&mut self.per_player).feed.add(rows);
+            }
+            table::HAPPENED => {
+                for (k, v) in rows {
+                    let trace = crate::happened::Trace(pe_seams::Short((*v).try_into().ok()?));
+                    self.happened.insert(key_id(k)?, trace);
+                }
+            }
+            table::STOPS => {
+                for (k, v) in rows {
+                    let since = crate::still::Since(u64::from_le_bytes((*v).try_into().ok()?));
+                    self.stops.insert(key_id(k)?, since);
+                }
+            }
+            table::SOUGHT => {
+                for (k, v) in rows {
+                    let (reader, what) = k.split_at_checked(16)?;
+                    let since = Frame(u64::from_le_bytes((*v).try_into().ok()?));
+                    let mut of = self.sought.get(&key_id(reader)?).cloned().unwrap_or_default();
+                    Arc::make_mut(&mut of).insert(key_id(what)?, since);
+                    self.sought.insert(key_id(reader)?, of);
+                }
             }
             STATICS | GROUPS => {
                 for (k, v) in rows {
@@ -850,6 +1019,13 @@ impl World {
             table::LINES => self.branch = Arc::new(crate::branch::BranchTable::from_entries(&entries)?),
             table::CYCLE_PINS => self.cycle_pins = Arc::new(crate::cycle_pins::from_entries(&entries)?),
             table::GUESTS => self.guests = Arc::new(crate::guests::Guests::from_entries(&entries)?),
+            table::CLEARED => self.cleared = Arc::new(crate::cleared::from_entries(&entries)?),
+            table::ARRIVED => self.arrivals = Arc::new(crate::arrive::from_entries(&entries)?),
+            table::AGREED => self.agreed = Arc::new(crate::agreed::from_entries(&entries)?),
+            table::CALLED => self.called = crate::called::from_entries(&entries)?,
+            table::FREED => self.freed = crate::freed::from_entries(&entries)?,
+            table::PRESENCE => self.present.set_entries(&entries)?,
+            table::STARTED => self.present.set_started(&entries)?,
             table::MODULES => {
                 let (mut m, mut i, mut p) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
                 for (k, v) in entries {
@@ -895,18 +1071,37 @@ impl World {
                 }
                 Arc::make_mut(&mut self.inputs).pushes = m;
             }
+            // A number that no table has yet ([`table::UNUSED`]).
+            _ if entries.is_empty() => {}
             _ => return None,
         }
         Some(Ok(()))
     }
 
-    fn read_tombstone(&self, id: ObjectId, v: &[u8]) -> Option<Tombstone> {
+    fn read_mark(&self, id: ObjectId, v: &[u8]) -> Option<Mark> {
         let mut r = Rd(v);
         let by = EntryRef(Hash(r.arr()?));
         let frame = Frame(r.u64()?);
         let expires = Frame(r.u64()?);
+        let cell = match r.u8()? {
+            0 => None,
+            1 => Some(r.cell()?),
+            _ => return None,
+        };
+        if r.0.is_empty() {
+            return Some(Mark::Trace(Trace { by, frame, ends: expires, cell }));
+        }
+        let mut elsewhere: Vec<CellKey> = Vec::new();
+        for _ in 0..r.u32()? {
+            // In order, so none comes twice and no count makes room for more than there is.
+            elsewhere.push(r.cell().filter(|c| elsewhere.last().is_none_or(|last| last < c))?);
+        }
         let parent = r.opt_id()?;
-        let place = r.u32()?;
+        let owner = match r.u8()? {
+            0 => None,
+            1 => Some(MemberKey(r.arr()?)),
+            _ => return None,
+        };
         let world = match r.u8()? {
             0 => None,
             1 => {
@@ -945,8 +1140,15 @@ impl World {
             }
         }
         r.end()?;
-        Some(Tombstone { by, frame, expires, parent, place, world, node, rows, modes })
+        let stone = Tombstone { by, frame, expires, cell, elsewhere, parent, owner, world, node, rows, modes };
+        Some(Mark::Stone(Box::new(stone)))
     }
+}
+
+/// A row of the tombstones table, read.
+enum Mark {
+    Stone(Box<Tombstone>),
+    Trace(Trace),
 }
 
 #[cfg(test)]
@@ -974,8 +1176,10 @@ mod tests {
             by: EntryRef(Hash([1; 32])),
             frame: Frame(1),
             expires: Frame(100),
+            cell: None,
+            elsewhere: Vec::new(),
             parent: None,
-            place: 0,
+            owner: None,
             world: None,
             node: Default::default(),
             rows: Vec::new(),
