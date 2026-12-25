@@ -519,13 +519,27 @@ metrics: the outage probe (6.5) opens quinn's send gate during an outage, but ne
     datagram only when `send_buffer_space()` has room for it [S `connection/datagrams.rs`], so quinn never drops
     an old datagram to make room.
   - **Streams:** `send_window` (bytes accepted from the application across all streams [S
-    `config/transport.rs`]) is set to `W_send`. pe-net writes Repair and Bulk messages in chunks of at most
-    `L_chunk`, each gated by the budget, and a write that quinn blocks waits in pe-net's queue. So a 1 MiB
-    message never lands in quinn's buffer at once.
+    `config/transport.rs`]) starts at `W_send` and follows the line (below). pe-net writes Repair and Bulk messages in
+    chunks of at most `L_chunk`, each gated by the budget, and a write that quinn blocks waits in pe-net's queue.
   - **Inside a packet,** quinn-proto writes DATAGRAM frames before STREAM frames [S `connection/mod.rs`,
     `populate_packet`]. So Protocol, Action and Pose datagrams already handed to quinn go out ahead of any stream
     data it holds.
   - **Between Repair and Bulk,** quinn's stream priority decides.
+- **The stream window follows the line** (`pe-net/src/window.rs`). quinn counts all that the peer hasn't acknowledged in
+  `send_window`, so a fixed one lets no more than itself through in a round trip: 64 KiB made joining a large world take 7 s at 2 ms
+  there and back and 28 s at 120 ms [V, @harness-eng, The Mercaz]. On a link between players, at each `drive`:
+  - it doubles each round trip in which stream bytes waited for room, until the delay guard (4.3) shuts for the first time;
+  - a shut guard (srtt's, or the fast queue signal of 4.5 at `D_guard`) or a silent link (6.5) takes it back to `W_send`
+    in the same step. Cubic's own window is no help there: it gives way to loss alone, and a deep buffer loses nothing;
+  - from then on it grows by a quarter each round trip. Opened to Cubic's window at once, it would fill the router's buffer again
+    each time, since the guard sees a queue only a round trip after it began (@design-reviewer);
+  - it is never more than `W_send` past `cwnd`, so no more than `W_send` waits unsent in quinn, nor more than `W_send_most`. Unused for 2 s,
+    it starts at `W_send` again.
+
+  Tests, not run yet: `window.rs`, and in `pe-net/tests/core.rs` `a_world_comes_as_fast_as_a_long_line_carries_it`,
+  `a_world_on_its_way_leaves_the_actions_their_time_on_a_thin_line`, `two_who_give_a_world_at_once_share_a_thin_line`,
+  `a_queue_that_counts_as_the_line_s_own_delay_does_not_grow`, `after_a_break_a_world_does_not_go_out_all_at_once`
+  and `a_wide_window_puts_no_more_into_an_outage`. Browse connections and the standing ones (6.12) keep a fixed window.
 - **The ride gate:** rides (3.3) are optional bytes, so they need a sign that the link has room. `cwnd / srtt`
   alone isn't one: quinn's Cubic doesn't grow the window while the sender is application-limited (quinn-proto
   0.11.19 `cubic.rs`, `on_ack`), and even its 2,400-byte minimum over an 80 ms srtt reads 30,000 B/s, fifteen
@@ -564,7 +578,7 @@ metrics: the outage probe (6.5) opens quinn's send gate during an outage, but ne
   each way and 40-120 ms with jitter], and Wi-Fi-like jitter swings `srtt - base_rtt` past `D_guard` on and off
   (4.2). The cost: a large repair or join import (the join's state goes on Repair too) can add queueing delay to
   actions while it streams; pe-diverge's serving budget per peer (`B_serve`, `R_serve`, divergence.md 4.2) bounds
-  its rate. Bulk carries the blob transport's fetches (W7, blobs.md), so the guard holds them, the lowest of the
+  its rate, and a queue takes the stream window back to `W_send` (4.2), so that no more than that of it is on its way. Bulk carries the blob transport's fetches (W7, blobs.md), so the guard holds them, the lowest of the
   app's traffic, behind every other lane. A guard rebuilt for
   `n > 2` (a short-window RTT minimum, a rise counted only with low-lane bytes in flight, small messages always
   passing) is a backlogged follow-up.
@@ -581,7 +595,9 @@ metrics: the outage probe (6.5) opens quinn's send gate during an outage, but ne
   (`repair_out`), both from 0 on each new connection, and those the peer hasn't acknowledged whole (`repair_owed`). They
   tell a pull and its donor that a large reply, which arrives only whole, is on its way (divergence.md 4.2). So too
   `answers_owed`: the bytes of the Action lane's large messages, the answers with missed entries, that the peer
-  hasn't acknowledged whole, by which pe-agree gives a player no more than its link soon carries (agreement.md).
+  hasn't acknowledged whole, by which pe-agree gives a player no more than its link soon carries (agreement.md). And
+  `protocol_owed`: the bytes of all of the Protocol lane's messages that the peer hasn't acknowledged whole. That lane goes
+  before the actions, so what can wait is held back by it before it's given to the lane (world-model.md 3.5b).
 - **`LinkSaturated`** fires when the oldest unacknowledged Action message is older than `T_saturated`; `LinkOk`
   fires when that clears.
 - **pe-net only reports.** It removes and demotes nobody, so what to do with a slow member is pe-agree's and
@@ -1002,7 +1018,7 @@ its frame this way (seam S3).
     too, and the link sends into that queue until an acknowledgement comes back; the budget (4.2) still bounds
     what pe-net hands quinn, since it reads the inner window. Stream bytes already inside quinn when the silence
     began (Repair or Bulk written before it) can still go out into the outage when the window opens, at most
-    `W_send` (64 KiB) once per outage (@design-reviewer's N1). And an outage longer than `T_idle` sends the
+    `W_send` (64 KiB) once per outage (@design-reviewer's N1), since the stream window is never more than that past `cwnd` (4.2). And an outage longer than `T_idle` sends the
     per-tick traffic into a dead path all the way to the close: about 25 kB/s per peer at 60 Hz with hands
     moving [V, the test above: 98 kB in 4 s];
   - **the fallback**, if two machines show the probe isn't enough: a vendored quinn-proto with the probe wait
@@ -1202,7 +1218,8 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
     (2 s), it dials each member on its list whose link
     hasn't come up, with no token, as the welcome's dials are (pe-net's `Command::Connect`), at the addresses it lists and
     at those it was introduced at while this machine joined. pe-net skips a member
-    whose connection is live, held or being dialled. This covers a first dial refused before that member knew of
+    whose connection is live or held, and each address at which it is being dialled already, but not the others: one that
+    answers nobody is dialled for `T_idle` (30 s) [V: `a_dial_that_nobody_answers_holds_up_none_at_the_other_addresses`]. This covers a first dial refused before that member knew of
     the join: its hold ran out first. The member then takes it as a member's dial, or holds it until it is one.
   - **Every member keeps dialling a present member it has no link to** (1.21), for as long as the session runs: once it
     has been without one for `UNLINKED_GAP` (15 s), and again each such gap. The redial (6.5) covers a link that dropped,
@@ -1333,7 +1350,7 @@ Built in `pe_net::browse` and the Core [V `pe-net/tests/browse.rs`].
 - **A reply** starts with its kind, the request id and its declared length, checked against the kind's bound before a
   byte more is read: a `List` at most `L_browse_list` (at most `N_browse_list` roots), an `Object` (the copy's
   `Content::encode`, opaque to pe-net) at most `L_browse_copy`, a refusal one byte (`Unavailable`, `Protected`,
-  `Unknown`, `TooLarge`, `Busy`, `Files`). Then exactly that many bytes: an oversized declared length, a short stream, bytes
+  `Unknown`, `TooLarge`, `Busy`, `Files`, `NotHere`). Then exactly that many bytes: an oversized declared length, a short stream, bytes
   left over, a count over the cap, unknown flags, or a reply to nothing asked is a fault [V, a row each]. A list's root
   is its id, its name (at most 128 B), its map place in whole centimetres, its glyph, and flags: protected, placeable, and holding a file.
   A reply the app builds over its bound goes as `TooLarge`.
@@ -1723,7 +1740,8 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `K_redundant` | 4 | Budget over reliable send rate (both in wire bytes) below which rides stop |
 | `T_rto_min` | 20 ms | Floor of the retransmission timeout's variance term |
 | `N_dgram_buf` | 4 | quinn's datagram send buffer, in datagrams |
-| `W_send` | 64 KiB | quinn's `send_window`: stream bytes it may hold |
+| `W_send` | 64 KiB | quinn's `send_window`, the least it is on a link between players: stream bytes it may hold, unacknowledged ones among them |
+| `W_send_most` | 8 MiB | The most it is there (4.2) |
 | `L_chunk` | 16 KiB | Largest Repair or Bulk write handed to quinn at once |
 | `W_base` | 30 s | Window of `base_rtt` for the delay guard |
 | `L_msg` | 2 MiB | Largest Protocol or Action message: an entry of `MAX_PAYLOAD` (1 MiB + 4 KiB) with its envelope, or a fetch answer pe-agree caps below it (v0.1.3 transport audit, L5: at 1 MiB, the largest entry couldn't be sent, nor an answer holding it) [V `lanes::tests::the_largest_entry_fits_one_action_message`] |
