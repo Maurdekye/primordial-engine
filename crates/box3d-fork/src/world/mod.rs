@@ -302,6 +302,16 @@ pub struct World {
     /// [`crate::solver_set::destroy_solver_set`]. Local: in no image or hash, and no step reads it.
     pub sleep_order: std::collections::BTreeSet<(u64, i32)>,
 
+    /// Primordial Engine fork (regions): the sleeping sets that stand still, with what they keep (`solver_set/stand.rs`). In a
+    /// group's image as what it was when it stopped; a snapshot can't hold one.
+    pub stood: std::collections::BTreeMap<i32, crate::solver_set::Stood>,
+    /// Each island that stood still and went on, until they are asked for, and with `notes_wakes` each that woke. Local, read by
+    /// no step.
+    pub went_on: Vec<Vec<i32>>,
+    /// The shapes of those that went on during a step which get their moved mark back at its end. `None` between steps.
+    pub(crate) marks_due: Option<Vec<i32>>,
+    pub notes_wakes: bool,
+
     /// Re-solve step 4 (not in the image): the coupling log, when on ([`crate::coupling`]).
     pub couplings: Option<Box<crate::coupling::CouplingLog>>,
 
@@ -539,6 +549,10 @@ impl World {
             mover_of: Vec::new(),
             quiet_contacts: Vec::new(),
             sleep_order: Default::default(),
+            stood: Default::default(),
+            went_on: Vec::new(),
+            marks_due: None,
+            notes_wakes: false,
             couplings: None,
             moves: None,
             step_log: None,
