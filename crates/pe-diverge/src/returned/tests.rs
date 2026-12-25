@@ -1,0 +1,330 @@
+//! The cases by hand. The random worlds are in [`line`].
+
+mod line;
+
+use pe_seams::MemberKey;
+
+use super::*;
+
+const LEVEL: i32 = -6;
+/// A cell's width, m.
+const WIDE: i64 = 16;
+/// A touch, and twice the farthest that a ball moves in a frame.
+const STRIP: f64 = 3.0;
+
+fn cell(n: i64) -> CellKey {
+    CellKey { level: LEVEL, c: [i128::from(n), 0, 0] }
+}
+
+fn pos(x: i64) -> Pos {
+    Pos::ORIGIN.checked_add(Offset([x as f64, 1.0, 1.0])).expect("in range")
+}
+
+fn oid(n: u64) -> ObjectId {
+    ObjectId::from_u128(u128::from(n) + 1)
+}
+
+fn key(m: u8) -> MemberKey {
+    MemberKey([m; 32])
+}
+
+fn span(from: u64, to: impl Into<Option<u64>>) -> Span {
+    Span::new(Frame(from), to.into().map(Frame))
+}
+
+/// What two sides noted by hand, each with all it has in the cells it names: the same on both where nothing else is said.
+fn sort_by_hand(without: Option<Rule>, sides: [&Noted; 2]) -> BTreeMap<CellKey, Verdict> {
+    let said = sides.map(|n| {
+        let of = n.present.iter().map(|(c, _)| *c).chain(n.groups.iter().flat_map(|(cells, _)| cells.iter().copied()));
+        let mut n = n.clone();
+        for c in of.chain(n.happened.iter().map(|h| h.0)).collect::<Vec<_>>() {
+            n.now.entry(c).or_insert(Hash([0; 32]));
+        }
+        n
+    });
+    sort_without(without, Frame(10), STRIP, [&said[0], &said[1]])
+}
+
+fn sorted(a: &Noted, b: &Noted) -> BTreeMap<i64, Verdict> {
+    sort_by_hand(None, [a, b]).into_iter().map(|(c, v)| (c.c[0] as i64, v)).collect()
+}
+
+/// From which frame on something the other side did counts, left aside that one side alone was there before that: these cells are
+/// then worked out from there in any case ([`where_both_were_from_the_first_thing_one_lacks`]).
+fn by_what_they_did(a: &Noted, b: &Noted) -> BTreeMap<i64, Verdict> {
+    sort_by_hand(Some(Rule::Presence), [a, b]).into_iter().map(|(c, v)| (c.c[0] as i64, v)).collect()
+}
+
+fn again(from: u64) -> Verdict {
+    Verdict::Again { from: Frame(from), base: Base::Common }
+}
+
+fn wall(id: u64, x: i64, at: u64) -> Change {
+    Change { id: oid(id), from: Frame(at), lo: pos(x), hi: pos(x) }
+}
+
+#[test]
+fn where_only_one_side_was_it_is_right() {
+    let a = Noted { present: vec![(cell(1), span(10, None)), (cell(3), span(20, 30))], ..Noted::default() };
+    let b = Noted { present: vec![(cell(2), span(12, None)), (cell(3), span(25, 40))], ..Noted::default() };
+    let want = [(1, Verdict::From(Side::A)), (2, Verdict::From(Side::B)), (3, again(20))];
+    assert_eq!(sorted(&a, &b), want.into());
+    let want = [(1, Verdict::From(Side::B)), (2, Verdict::From(Side::A)), (3, again(20))];
+    assert_eq!(sorted(&b, &a), want.into(), "the other way round, the same");
+}
+
+/// Both were there all the time: right up to the first thing that only one of them did, and if there's none, the same.
+#[test]
+fn where_both_were_from_the_first_thing_one_lacks() {
+    let both = |happened| Noted { present: vec![(cell(1), span(10, None))], happened, ..Noted::default() };
+    let seen = (cell(1), Frame(12), Hash([1; 32]));
+    let (a, b) = (both(vec![seen]), both(vec![seen, (cell(1), Frame(33), Hash([2; 32]))]));
+    assert_eq!(sorted(&a, &b), [(1, again(33))].into());
+    assert_eq!(sorted(&a, &a), [(1, Verdict::Same)].into());
+    // They differ, and nothing says why: from the start.
+    let other = Noted { now: [(cell(1), Hash([9; 32]))].into(), ..a.clone() };
+    assert_eq!(sorted(&a, &other), [(1, again(10))].into());
+}
+
+#[test]
+fn a_place_into_which_both_threw_something_is_worked_out() {
+    let thrown = |n: u8, at: u64| {
+        let hash = Hash([n; 32]);
+        Noted { happened: vec![(cell(4), Frame(at), hash)], now: [(cell(4), hash)].into(), ..Noted::default() }
+    };
+    let (ball, later) = (|n: u8| thrown(n, 20), thrown(2, 35));
+    assert_eq!(sorted(&ball(1), &ball(2)), [(4, again(20))].into());
+    assert_eq!(
+        [sorted(&ball(1), &later), sorted(&later, &ball(1))],
+        [[(4, again(20))].into(), [(4, again(20))].into()]
+    );
+    // It came into it before they parted, and both have the same: nothing to work out.
+    let has = |n: u8, now: u8| Noted { now: [(cell(4), Hash([now; 32]))].into(), ..ball(n) };
+    assert_eq!(sorted(&has(1, 9), &has(1, 9)), [(4, Verdict::Same)].into());
+    assert!(matches!(sorted(&has(1, 9), &has(1, 8))[&4], Verdict::Again { .. }), "they differ, and nothing says why");
+    assert_eq!(sorted(&ball(1), &Noted::default()), [(4, Verdict::From(Side::A))].into());
+    // Time ran there on the other side: from the frame the ball came in.
+    let there = Noted { present: vec![(cell(4), span(10, None))], ..Noted::default() };
+    assert_eq!(sorted(&ball(1), &there), [(4, again(10))].into(), "time stood on the one side from the start");
+    let too = Noted { present: vec![(cell(4), span(10, None))], ..ball(1) };
+    assert_eq!(sorted(&too, &there), [(4, again(20))].into());
+}
+
+/// A was cut off beside a place that they had never loaded, and threw a ball into it. The others have that place, and something may lie there.
+/// So it is worked out from theirs with the ball, whether they noted anything of it or not, and nobody takes A's version of it for the right
+/// one. Red with the place's being missing not looked at: then A's counts, with nothing in it but the ball.
+#[test]
+fn a_place_that_whoever_threw_something_into_it_never_had_is_worked_out_from_the_others() {
+    let ball = Noted { happened: vec![(cell(4), Frame(20), Hash([1; 32]))], ..Noted::default() };
+    let a = Noted { lacks: [cell(4)].into(), ..ball.clone() };
+    let from = |base| Verdict::Again { from: Frame(20), base };
+    let sorted = |a: &Noted, b: &Noted| sort(Frame(10), STRIP, [a, b])[&cell(4)];
+    let nothing = Noted::default();
+    assert_eq!(sorted(&ball, &nothing), Verdict::From(Side::A), "they have it");
+    assert_eq!([sorted(&a, &nothing), sorted(&nothing, &a)], [from(Base::Real(Side::B)), from(Base::Real(Side::A))]);
+    // Each threw one, and the others have the place.
+    let theirs = Noted { happened: vec![(cell(4), Frame(35), Hash([2; 32]))], ..Noted::default() };
+    assert_eq!(sorted(&a, &theirs), from(Base::Real(Side::B)));
+    // Neither has it: there is nothing to work it out from but what the two threw.
+    let neither = Noted { lacks: [cell(4)].into(), ..theirs };
+    assert_eq!(sorted(&a, &neither), from(Base::Nobody));
+}
+
+/// A heap over a border, one side at each half: they were in both cells.
+#[test]
+fn a_group_brings_both_sides_together() {
+    let lay = |n: i64| Noted {
+        present: vec![(cell(n), span(10, None))],
+        groups: vec![(vec![cell(1), cell(2)], span(15, 40))],
+        happened: vec![(cell(n), Frame(18 + n as u64), Hash([n as u8; 32]))],
+        ..Noted::default()
+    };
+    // Each cell ran on one side alone until the heap lay in both.
+    assert_eq!(sorted(&lay(1), &lay(2)), [(1, again(10)), (2, again(10))].into());
+    let lay = |n| Noted { groups: vec![(vec![cell(1), cell(2)], span(10, None))], ..lay(n) };
+    assert_eq!(sorted(&lay(1), &lay(2)), [(1, again(19)), (2, again(19))].into(), "it lay so all the time");
+}
+
+/// (@chunks-reviewer) The same heap on both sides, whose players are at its one end. Nothing says what lies in the cell of the other
+/// end, so nobody knows whether that's the same. Red where a cell that neither side names is taken for equal.
+#[test]
+fn what_neither_side_says_is_not_the_same() {
+    let heap = |now: &[(i64, u8)]| Noted {
+        present: vec![(cell(1), span(10, None))],
+        groups: vec![(vec![cell(1), cell(2)], span(10, None))],
+        now: now.iter().map(|(n, h)| (cell(*n), Hash([*h; 32]))).collect(),
+        ..Noted::default()
+    };
+    let of = |a: &Noted, b: &Noted| sort(Frame(10), STRIP, [a, b]);
+    let (whole, half) = (heap(&[(1, 1), (2, 2)]), heap(&[(1, 1)]));
+    assert_eq!(of(&whole, &whole), [(cell(1), Verdict::Same), (cell(2), Verdict::Same)].into());
+    assert_eq!(of(&half, &half), [(cell(1), Verdict::Same), (cell(2), again(10))].into());
+    assert_eq!(of(&whole, &heap(&[(1, 1), (2, 3)])), [(cell(1), Verdict::Same), (cell(2), again(10))].into());
+}
+
+#[test]
+fn a_wall_across_the_border_counts_where_time_ran() {
+    let b = Noted { present: vec![(cell(2), span(10, None))], changed: vec![wall(7, 33, 20)], ..Noted::default() };
+    let there = |s: Span| Noted { present: vec![(cell(1), s)], ..Noted::default() };
+    assert_eq!(by_what_they_did(&there(span(10, None)), &b)[&1], again(20));
+    assert_eq!(sorted(&there(span(10, None)), &b)[&1], again(10), "from the last state both had: only one was there");
+    assert_eq!(sorted(&there(span(25, None)), &b)[&1], again(25));
+    assert_eq!(sorted(&there(span(12, 20)), &b)[&1], Verdict::From(Side::A), "time stood when it was built");
+    let far = Noted { changed: vec![wall(7, 40, 20)], ..b };
+    assert_eq!(sorted(&there(span(10, None)), &far)[&1], Verdict::From(Side::A));
+}
+
+/// A push from afar goes to where its ball lay then, which the other side had brought elsewhere.
+#[test]
+fn what_comes_from_afar_follows_its_object() {
+    let push = |n: u8| (oid(7), Frame(30), Hash([n; 32]));
+    let a = Noted { happened: vec![(cell(1), Frame(30), Hash([1; 32]))], aimed: vec![push(1)], ..Noted::default() };
+    let went = |f: u64, c: i64| (Frame(f), Some(cell(c)));
+    let lay: BTreeMap<_, _> = [(oid(7), vec![went(20, 6), went(31, 7), (Frame(40), None)])].into();
+    let b = Noted { present: vec![(cell(6), span(10, None))], lay: lay.clone(), ..Noted::default() };
+    assert_eq!(sorted(&a, &b), [(1, Verdict::From(Side::A)), (6, again(10))].into());
+    let too = Noted { present: vec![(cell(6), span(10, None))], ..a.clone() };
+    assert_eq!(sorted(&too, &b)[&6], again(30), "both were there");
+    let knew = Noted { aimed: vec![push(1)], ..b.clone() };
+    assert_eq!(sorted(&too, &knew)[&6], Verdict::Same, "it had the push too");
+    let within = Noted { lay: [(oid(7), vec![went(20, 6), went(30, 7)])].into(), ..b.clone() };
+    assert_eq!(sorted(&too, &within)[&7], Verdict::From(Side::A), "it may have been moved first");
+    let gone = Noted { lay: [(oid(7), vec![went(20, 6), (Frame(29), None)])].into(), ..b.clone() };
+    assert_eq!(sorted(&too, &gone)[&6], Verdict::Same, "it met nothing");
+    let left_out = sort_by_hand(Some(Rule::Aimed), [&too, &b]);
+    assert_eq!(left_out[&cell(6)], Verdict::Same);
+}
+
+#[test]
+fn what_was_read_searched_or_counted_elsewhere_counts() {
+    let b = Noted { changed: vec![wall(7, 500, 20)], counts: vec![(key(9), Frame(22))], ..Noted::default() };
+    let a = Noted {
+        present: (1..=6).map(|n| (cell(n), span(10, None))).collect(),
+        reads: vec![
+            (cell(1), oid(7), span(12, None)),
+            (cell(2), oid(7), span(12, 20)),
+            (cell(2), oid(8), span(12, None)),
+        ],
+        searched: vec![(cell(3), pos(400), pos(600), span(30, None)), (cell(4), pos(400), pos(499), span(30, None))],
+        counted: vec![(cell(5), key(9), Frame(25)), (cell(6), key(9), Frame(21)), (cell(6), key(8), Frame(25))],
+        ..Noted::default()
+    };
+    let mine = Verdict::From(Side::A);
+    let want = [(1, again(20)), (2, mine), (3, again(30)), (4, mine), (5, again(25)), (6, mine)];
+    assert_eq!(by_what_they_did(&a, &b), want.into());
+}
+
+/// What was done to something counts where anything hangs on it, though it left no way where it was done. Red with only what moved looked at.
+#[test]
+fn what_hangs_on_something_elsewhere_counts() {
+    let b = Noted {
+        happened: vec![(cell(9), Frame(20), Hash([1; 32]))],
+        aimed: vec![(oid(7), Frame(20), Hash([1; 32]))],
+        ..Noted::default()
+    };
+    let a = Noted {
+        present: vec![(cell(1), span(10, None)), (cell(2), span(10, None))],
+        reads: vec![(cell(1), oid(7), span(10, None)), (cell(2), oid(8), span(10, None))],
+        ..Noted::default()
+    };
+    let other = Verdict::From(Side::B);
+    assert_eq!(by_what_they_did(&a, &b), [(1, again(20)), (2, Verdict::From(Side::A)), (9, other)].into());
+    let knew = Noted { aimed: b.aimed.clone(), ..a };
+    assert_eq!(by_what_they_did(&knew, &b)[&1], Verdict::From(Side::A), "it had that too");
+}
+
+#[test]
+fn a_common_entry_counts_where_it_can_change_something() {
+    let all = |what| Noted { common: vec![(what, Frame(20))], ..Noted::default() };
+    let a = Noted {
+        present: (1..=5).map(|n| (cell(n), span(10, None))).collect(),
+        acted: vec![(cell(1), key(3), span(12, 40))],
+        moving: vec![(cell(2), span(25, 30))],
+        scripts: vec![(cell(3), [5; 32], span(10, None))],
+        made: vec![(cell(4), key(3), span(10, None)), (cell(5), key(3), span(10, 15))],
+        ..Noted::default()
+    };
+    let which = |what| -> Vec<(i64, Verdict)> {
+        by_what_they_did(&a, &all(what)).into_iter().filter(|(_, v)| *v != Verdict::From(Side::A)).collect()
+    };
+    assert_eq!(which(Common::Of(key(3))), [(1, again(20)), (4, again(20))], "where they acted, and where theirs lies");
+    assert_eq!(which(Common::Of(key(4))), []);
+    assert_eq!(which(Common::Moving), [(2, again(25))]);
+    assert_eq!(which(Common::Script([5; 32])), [(3, again(20))]);
+    assert_eq!(which(Common::MadeBy(key(3))), [(4, again(20))]);
+    assert_eq!(which(Common::Anywhere).len(), 5);
+    // Both have it: nothing.
+    let both = Noted { common: vec![(Common::Anywhere, Frame(20))], ..a.clone() };
+    assert!(sorted(&both, &all(Common::Anywhere)).values().all(|v| *v == Verdict::From(Side::A)));
+}
+
+/// The real state of a place counts, from the first who came there on, however much later the other one is.
+#[test]
+fn a_place_used_without_its_real_state_starts_again_from_that() {
+    let began = [(cell(1), HowNew::Empty)].into();
+    let a = Noted { present: vec![(cell(1), span(50, None))], started: began, ..Noted::default() };
+    let b = Noted { real: [(cell(1), HowNew::kept(7))].into(), ..Noted::default() };
+    let want = Verdict::Again { from: Frame(50), base: Base::Real(Side::B) };
+    assert_eq!(sorted(&a, &b), [(1, want)].into());
+    let left_out = sort_without(Some(Rule::Real), Frame(10), STRIP, [&a, &b]);
+    assert_eq!(left_out[&cell(1)], Verdict::From(Side::A), "its later frame would win");
+    // Nobody has the real one: it's as good as any place.
+    assert_eq!(sorted(&a, &Noted::default()), [(1, Verdict::From(Side::A))].into());
+}
+
+/// (@engine-architect, @chunks-reviewer) Of all that both have of a place that began without its real state the newest counts: whoever was
+/// there when they parted, then what lies in memory or was begun from, by its step, and nothing at all last. Red with any real state
+/// counting however old it is, and with the state both have taken where they have none.
+#[test]
+fn a_place_begins_from_the_newest_state_there_is() {
+    let copy = |step: u64, n: u8| HowNew::of(step, Hash([n; 32]));
+    let was_there = |f: u64| vec![(cell(1), span(f, None))];
+    let began =
+        |new: HowNew, f: u64| Noted { present: was_there(f), started: [(cell(1), new)].into(), ..Noted::default() };
+    let of = |a: &Noted, b: &Noted| {
+        let (one, other) = (sorted(a, b)[&1], sorted(b, a)[&1]);
+        let turn = |s: Side| if s == Side::A { Side::B } else { Side::A };
+        let turned = match other {
+            Verdict::From(s) => Verdict::From(turn(s)),
+            Verdict::Again { from, base: Base::Real(s) } => Verdict::Again { from, base: Base::Real(turn(s)) },
+            Verdict::Again { from, base: Base::Begun(s) } => Verdict::Again { from, base: Base::Begun(turn(s)) },
+            v => v,
+        };
+        assert_eq!(one, turned, "the same on both machines");
+        one
+    };
+    let again = |from: u64, base: Base| Verdict::Again { from: Frame(from), base };
+    let kept = |step: u64| Noted { real: [(cell(1), HowNew::kept(step))].into(), ..Noted::default() };
+    let a = began(copy(500, 3), 50);
+    // In memory from later than the copy, or as of the same step; from before it.
+    for step in [501, 500] {
+        assert_eq!(of(&a, &kept(step)), again(50, Base::Real(Side::B)), "{step}");
+    }
+    assert_eq!(of(&a, &kept(499)), Verdict::From(Side::A));
+    // The other one was there all the time.
+    let there = Noted { present: was_there(10), ..kept(900) };
+    assert_eq!(of(&a, &there), again(10, Base::Real(Side::B)));
+    // Both began it. All of both goes on top, from the first one on.
+    assert_eq!(of(&a, &began(copy(400, 1), 30)), again(30, Base::Begun(Side::A)));
+    assert_eq!(of(&a, &began(HowNew::Empty, 70)), again(50, Base::Begun(Side::A)));
+    assert_eq!(of(&a, &began(copy(500, 2), 70)), again(50, Base::Begun(Side::B)), "the lower hash");
+    assert_eq!(of(&began(HowNew::Empty, 50), &began(HowNew::Empty, 70)), again(50, Base::Empty));
+}
+
+/// Small cells and large ones are asked at their own level, and a change larger than all there is costs what there is.
+#[test]
+fn a_change_is_looked_up_at_every_level() {
+    let small = CellKey { level: -10, c: [30, 1, 1] };
+    let large = CellKey { level: 0, c: [0; 3] };
+    let a = Noted { present: vec![(small, span(10, None)), (large, span(10, None))], ..Noted::default() };
+    let far = |x: f64| Pos::ORIGIN.checked_add(Offset([x; 3])).expect("in range");
+    let of = |lo: f64, hi: f64| {
+        let c = Change { id: oid(1), from: Frame(20), lo: far(lo), hi: far(hi) };
+        let b = Noted { changed: vec![c], ..Noted::default() };
+        sort_without(Some(Rule::Presence), Frame(10), STRIP, [&a, &b])
+    };
+    let mine = Verdict::From(Side::A);
+    assert_eq!(of(100.0, 101.0), [(small, mine), (large, again(20))].into());
+    assert_eq!(of(-1e9, 1e9), [(small, again(20)), (large, again(20))].into());
+    assert_eq!(of(3e3, 4e3), [(small, mine), (large, mine)].into());
+}

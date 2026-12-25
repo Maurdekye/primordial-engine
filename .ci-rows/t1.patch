@@ -1,0 +1,165 @@
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index c754f40ad158054aae78e1f5ef8e537bfe48e212..62c72eb5c6473b24ed32572c68fb1fad954b5947 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -1178,6 +1178,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             now.filter(|((x, _), k)| counts(x, k)).map(|((x, _), k)| (*x, k.right)).collect()
+         });
+         let any = !clear.is_empty();
++        self.telling.just_came.extend(clear.iter().map(|(x, _)| *x));
+         for (x, right) in clear {
+             if !right {
+                 self.faults += u64::from(self.take_thing_out(x, f).is_err());
+@@ -1216,6 +1217,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// first of all; whoever reads the state between two steps has to do it too.
+     pub(crate) fn let_in(&mut self, f: Frame) -> bool {
+         let all = self.cells.arrivals.at(f);
++        self.telling.just_came.clear();
+         let mut any = self.as_it_became_clear(f);
+         // What came with a place that woke at this very frame.
+         let mut woke: BTreeSet<ObjectId> = BTreeSet::new();
+@@ -1331,6 +1333,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         if let Some(w) = self.world.part_world_mut() {
+             w.have_come(&a.ids);
+         }
++        self.telling.just_came.extend(&a.ids);
+         let known;
+         let (a, for_certain) = match self.as_known_here(a)? {
+             KnownHere::Nothing => return Ok(0),
+@@ -1506,7 +1509,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             self.physics.look_anew(missed.into_iter().chain(left))?;
+             return Ok(0);
+         }
+-        w.mark_open(w.with_all_below(missed.into_iter().chain(left)), a.at);
++        // A copy that stays needs no mark: whoever reads it knows that it is one, and nothing would end that guess.
++        // But not what was told in this very frame, which isn't in what that goes by yet (@chunks-reviewer).
++        let came = &self.telling.just_came;
++        let is_copy = |x: &ObjectId| w.holds_all().is_some() && !ids.contains(x) && !came.contains(x) && w.is_copy(*x);
++        let marked: Vec<ObjectId> = missed.into_iter().chain(left).filter(|x| !is_copy(x)).collect();
++        w.mark_open(w.with_all_below(marked), a.at);
+         Ok(put.missed.len() as u64)
+     }
+ 
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 578f4ca4ccfe5eceb9642c768ede2edc24810fb4..a21a8334d00f117aee734e4ca94696eace89ac8a 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -489,6 +489,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let of_answer = named.iter().copied().filter(|x| (!edited.contains(x) || theirs(x)) && !along.contains(x));
+         w.rows_are_as_of(of_answer.collect::<Vec<_>>(), a.from, a.at);
+         w.are_astray(astray, a.at);
++        self.telling.just_came.extend(&named);
+         w.are_handed_on(&handed);
+         // It is too late to step that edit again: whoever has these for certain says so, as with any guess.
+         if let Some(back) = back_to {
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index 5a09a6be0deff77eb9c0b0cab6da6d61e8d3218c..d6d39ac108cf6600c79273af27dd295cd94f9881 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -442,6 +442,8 @@ pub(crate) struct Telling {
+     pub(super) also: Vec<Tell>,
+     /// What others told of the frame that begins.
+     pub(super) just_told: BTreeSet<ObjectId>,
++    /// All that somebody said for the frame that is about to be stepped, in whatever way it came: how it is here is no old copy, also where it is just as it was.
++    pub(super) just_came: BTreeSet<ObjectId>,
+     /// What stopped or came to rest in the last step ([`ReplicaImpl::stops_here`]).
+     pub(super) stopped: BTreeSet<ObjectId>,
+     /// What [`ReplicaImpl::take_tells`] gave out: to whom, and which state.
+@@ -2452,9 +2454,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// others there already.
+     pub(super) fn look_again(&mut self, f: Frame) {
+         let told = std::mem::take(&mut self.telling.just_told);
++        let came = std::mem::take(&mut self.telling.just_came);
+         let Some(mut now) = self.telling.near.get(&f).cloned() else { return };
+         let Some(world) = self.world.pe_world() else { return };
+         told.into_iter().for_each(|x| _ = now.right.insert(x, RightAt(f)));
++        let before = now.clone();
+         // Somebody's time may have ended with this frame.
+         now.present = world.presences();
+         let was = std::mem::replace(&mut now.places, world.places());
+@@ -2464,13 +2468,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             self.telling.counts.lost += 1;
+             return;
+         };
++        let me = self.telling.me.and_then(|me| roll.place(&me)).filter(|_| now.whole);
++        let mut came_near: Vec<ObjectId> = Vec::new();
+         for (ids, fixed) in sets.sets.into_iter().filter(|(ids, _)| !ids.is_empty()) {
+             let bunch = self.bunch_of(&now.places, &ids, STRIP, 0.0);
+             let (by, ran) = (&Signed { now: &now.present, roll: &roll, since: None }, self.that_run(&ids));
+             let has = if ran.is_empty() { bunch.needed(by) } else { bunch.near(by) };
+             let guess = self.as_guess(&ran, &self.copies_of(&ran));
++            // What came lies against a copy that is too far from this machine's player by itself, and was before: it is near them only with that, and stays the copy it was. What ran into it
++            // would be certain otherwise, wherever that thing really is by now. But what somebody said lies where it is, also if that is where it lay (@chunks-reviewer).
++            if let Some(me) = me.filter(|me| bunch.near(by).has(*me)) {
++                let alone = |x: ObjectId| self.bunch_of(&now.places, &[x].into(), STRIP, 0.0).near(by).has(me);
++                let was = |x: &ObjectId| before.of.get(x).is_some_and(|t| t.bunch.near(by).has(me));
++                let copies = self.copies_of(&ids).into_iter();
++                came_near.extend(copies.filter(|x| !came.contains(x) && !was(x) && !alone(*x)));
++            }
+             now.put(f, ids, fixed, bunch, [has, Players::NONE], [ran, guess]);
+         }
++        if let Some(w) = self.world.part_world_mut().filter(|w| w.holds_all().is_some()) {
++            w.come_near(came_near, f);
++        }
+         now.copies = self.world.part_world().map(|w| w.near_and_told().0).unwrap_or_default();
+         self.telling.near.insert(f, now);
+     }
+diff --git a/crates/pe-replica/tests/telling.rs b/crates/pe-replica/tests/telling.rs
+index fca03cb7f0feae0f36b2465237c5bea8a0754ea5..a3a08aec8fa82fa5487f36d619b9c006d090d321 100644
+--- a/crates/pe-replica/tests/telling.rs
++++ b/crates/pe-replica/tests/telling.rs
+@@ -1661,6 +1661,54 @@ fn what_comes_for_a_place_on_its_way_is_there_whatever_was_said_before() {
+     }
+ }
+ 
++/// (Box 400, @engine-architect, @chunks-reviewer) Player 0's strip ends in player 1's places. There lies an old copy of a box, and another box slides past the end of the strip right against it: player 0 is told
++/// of that one for certain.
++/// - **The first box is long gone:** its copy stays one, though it is near player 0 now together with the other, and what ran into it is a guess, until player 1 says how it is. Red with a copy that counts as
++///   right by the thing that came to lie against it.
++/// - **It really lies there,** and player 1 tells of both: then it is no copy, though it lies just where it lay. Red with everything that didn't move taken for a copy.
++#[test]
++fn an_old_copy_that_something_told_lies_against_stays_one() {
++    let keys = TestKeys::new(5, PLAYERS as u32);
++    let (old, comes) = (oid(5_300), oid(5_301));
++    // As far as somebody at site 1 is told, for the middle of a box.
++    let edge = 96.0 + STRIP + 0.25;
++    for gone in [true, false] {
++        let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
++        let mut w = genesis(&keys, false);
++        let lies = if gone { edge - 0.25 } else { edge + 0.15 };
++        for (id, x, z) in [(old, lies, 12.0), (comes, edge + 3.25, if gone { 12.1 } else { 12.51 })] {
++            w.create(id, None, keys.key(0), GENESIS).expect("made");
++            w.insert(id, Transform::at(pos(x, 0.25, z))).expect("placed");
++            // Nothing brakes them.
++            w.insert(id, RigidBody { friction: 0.0, ..free(body_kind::DYNAMIC, DENSITY) }).expect("a body");
++            w.insert(id, cuboid([0.25; 3])).expect("a shape");
++        }
++        let mut net = Net::whole(w, false, 2, &keys, &mut b, [0, 1, 2].map(first));
++        if gone {
++            net.add(&push(&mut b[1], 10, old, [50.0, 0.0, -25.0]));
++        }
++        net.add(&push(&mut b[1], 60, comes, [-37.5, 0.0, 0.0]));
++        let mut told = None;
++        for f in 1..=200 {
++            net.to(f);
++            let w = net.parts[0].r.world().world();
++            let is_guess = w.open().things.contains_key(&comes);
++            if f == 80 {
++                assert!(w.is_copy(old) && w.is_copy(comes), "gone {gone}");
++                let [is, really] = [&net.parts[0], &net.whole].map(|m| row_at(m, old).root_pos().expect("in range"));
++                assert_eq!((is - really).length() > 0.01, gone, "{is:?}, {really:?}");
++            }
++            if told.is_none() && f > 80 && !w.is_copy(comes) {
++                told = Some(f);
++                assert_eq!((w.is_copy(old), is_guess), (gone, gone), "gone {gone}, told at {f}");
++            }
++        }
++        assert!(told.is_some(), "gone {gone}: it tests nothing");
++        assert_eq!(seen(&net.parts[0], comes), seen(&net.whole, comes), "gone {gone}");
++        assert!(!net.parts[0].r.world().world().open().things.contains_key(&comes), "gone {gone}");
++    }
++}
++
+ /// (Everybody holds the whole domain) Boxes fall about where only player 2 is, 96 m from player 0. What player 2 says of the place goes in at player 0's without a
+ /// frame being stepped again, and is there as they said, with bodies where the rows say. Somebody painted one of the boxes in the very frame of the answer, and
+ /// another one a little later, and both of that comes late: then player 0 steps again past the answer, and has it all the same, with both edits on
