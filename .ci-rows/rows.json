@@ -1,0 +1,43 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "caf74e084076c56da48b0a642ba7a3ec52533fc6",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "whoever_lost_something_keeps_what_only_they_had"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "13f238b8c63b1197ce331ea9285cbf924a058bad",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "silent",
+    "who_is_known_further_after_a_long_silence_loses_nobody_their_world"
+   ],
+   "fails": [
+    "who_is_known_further_after_a_long_silence_loses_nobody_their_world"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
