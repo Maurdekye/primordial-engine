@@ -393,7 +393,7 @@ fn a_box_for_a_missing_mesh_never_stands_before_the_eyes() {
             [0, 1].map(|layer| read(&r, &color, layer))
         })
     };
-    let (bare, street) = (draw(&[floor.clone()], 0.0), draw(&[floor.clone(), cup.clone()], 0.0));
+    let (bare, street) = (draw(std::slice::from_ref(&floor), 0.0), draw(&[floor.clone(), cup.clone()], 0.0));
     let all = [floor.clone(), cup.clone(), building];
     let (near, far) = (draw(&all, 0.0), draw(&all, 3.0));
     let far_street = draw(&[floor, cup], 3.0);
