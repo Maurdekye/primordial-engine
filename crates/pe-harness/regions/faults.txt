@@ -1,0 +1,11 @@
+# Pieces of the lines with which a game says on its console that something is wrong, one line each, " ... " for what varies.
+desync: ... desynced at frame
+desync: ... signed two roots for frame
+desync: ... signed frame ... differently
+divergence: the physics self-test ... failed
+divergence: fault bundle
+split: proof against
+net: fault from
+net: clock fault
+didn't finish joining and is being removed
+a bug, please report it

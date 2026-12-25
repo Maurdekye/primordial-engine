@@ -22,6 +22,9 @@
 //! - **Somebody is still loading the domain, and nobody else here has all of it**: their join ends with this player
 //!   (@engine-architect, @diverge-eng). They lose more than touch, so the menu says that instead ([`Unlinked::loading`]).
 //!
+//! Neither can somebody who is still loading go on once the last player who has all of the world leaves: they are in, but only
+//! with what lies around them ([`crate::entering`]), and the rest is nowhere else (regions, step 2; @engine-architect).
+//!
 //! It only informs. A second press of the same button always leaves, and nothing here waits for anybody.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,6 +56,8 @@ pub struct Unlinked {
     pub cut_off: Vec<MemberKey>,
     /// Those who are still loading the domain, and can get the rest only from this player. They aren't in `who` too.
     pub loading: Vec<MemberKey>,
+    /// They load only what is near them, as everybody has it (a domain with a range): nobody here has all of it.
+    pub by_place: bool,
     /// What this player did while they were cut off themselves hasn't reached anybody here.
     pub own: bool,
 }
@@ -65,6 +70,7 @@ impl Unlinked {
     /// With those of another domain that would be left too.
     pub fn and(mut self, other: Unlinked) -> Unlinked {
         self.own |= other.own;
+        self.by_place |= other.by_place;
         let lists =
             [(&mut self.who, other.who), (&mut self.cut_off, other.cut_off), (&mut self.loading, other.loading)];
         for (mine, theirs) in lists {
@@ -114,6 +120,8 @@ pub struct Seen<'a> {
     pub passed_on: &'a [(MemberKey, MemberKey)],
     /// This player's own world is all here: not while they join.
     pub whole: bool,
+    /// Everybody has only what is near them of this domain.
+    pub by_place: bool,
     /// Who hasn't signed anything since they were let in (`Joining::unsigned`).
     pub loading: BTreeSet<MemberKey>,
     pub present: &'a [MemberKey],
@@ -190,6 +198,7 @@ impl Watch {
         let next = Unlinked {
             who: named.keys().copied().filter(|k| !loading.contains(k)).collect(),
             cut_off: self.cut_off(&others, seen, now),
+            by_place: seen.by_place && !loading.is_empty(),
             loading,
             own,
         };
@@ -284,9 +293,8 @@ pub fn warning(u: &Unlinked) -> Option<String> {
     });
     let loading = named(&u.loading).map(|(names, are, they)| {
         let are = if are == "isn't" { "is" } else { "are" };
-        format!(
-            "{names} {are} still loading the domain, and only you have all of it. If you leave now, {they} can't stay in it."
-        )
+        let why = if u.by_place { "nobody else here has what they need" } else { "only you have all of it" };
+        format!("{names} {are} still loading the domain, and {why}. If you leave now, {they} can't stay in it.")
     });
     let all: Vec<String> = own.into_iter().chain(loading).chain(who).chain(cut_off).collect();
     (!all.is_empty()).then(|| all.join(" "))
@@ -346,6 +354,7 @@ mod tests {
             reporters: BTreeSet::new(),
             passed_on: &[],
             whole: true,
+            by_place: false,
             loading: BTreeSet::new(),
             present: &ALL,
             linked: &ALL,
@@ -582,6 +591,8 @@ mod tests {
             first(c.clone())
         );
         assert_eq!(loads, says_loads);
+        let by_place = warning(&Unlinked { loading: vec![C], by_place: true, ..Default::default() }).unwrap();
+        assert_eq!(by_place, says_loads.replace("only you have all of it", "nobody else here has what they need"));
         let both = warning(&Unlinked { own: true, cut_off: vec![C, X], ..Default::default() }).unwrap();
         assert!(
             both.starts_with("What you did while you were cut off") && both.contains(" are cut off and may"),
