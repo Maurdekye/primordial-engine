@@ -1,0 +1,133 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4a95241ab3c17eeb1c24ae71d4efed98d7168014",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_4_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4a95241ab3c17eeb1c24ae71d4efed98d7168014",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_4_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4a95241ab3c17eeb1c24ae71d4efed98d7168014",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_4_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2eb2876bac7896070ac978fd490eaaa3454bb57d",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "again",
+    "--test",
+    "joined",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4a4d1e282cc07342f40c49fb160f62b490a74a25",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "again",
+    "--locked",
+    "--",
+    "--nocapture",
+    "what_went_long_ago_doesn_t_come_back"
+   ],
+   "fails": [
+    "what_went_long_ago_doesn_t_come_back"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b8c30f6680325eb23428c47f5e8ae01629ca7b22",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "again",
+    "--locked",
+    "--",
+    "--nocapture",
+    "what_went_long_ago_doesn_t_come_back"
+   ],
+   "fails": [
+    "what_went_long_ago_doesn_t_come_back"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
