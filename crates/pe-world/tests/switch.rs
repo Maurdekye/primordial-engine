@@ -11,6 +11,7 @@ use pe_world::components::{
 };
 use pe_world::content::Content;
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
+use pe_world::script::LogicReport;
 use pe_world::switch::get_on;
 use pe_world::{BlobStore, Claim, Footprint, GENESIS, Read, World, perm};
 
@@ -217,7 +218,14 @@ fn holds_and_what_can_t_be_switched_off() {
     assert!(matches!(f.edit(1, vec![under]).0, Outcome::Refused { reason: Reason::Invalid { .. }, .. }));
     // Someone else's protection stops a copy, not this, as it stops no delete (7.8); and it holds while the object is off.
     f.w.insert(oid(5), Protection { owner: keys().key(1) }).unwrap();
-    let copy = |new| Op::Copy { source: Target::Existing(oid(5)), new, parent: Target::Root, index: None, size: 1 };
+    let copy = |new| Op::Copy {
+        source: Target::Existing(oid(5)),
+        new,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[oid(5)]),
+    };
     for v in [Active::default(), off()] {
         f.set(1, 5, v);
         assert!(matches!(f.edit(1, vec![copy(0)]).0, Outcome::Refused { reason: Reason::Protected { .. }, .. }));
@@ -278,6 +286,24 @@ fn a_song_goes_on_from_where_it_was_switched_off() {
     }
 }
 
+/// The same when a script destroys what is off above a song and leaves the song behind: it is on again, and goes on from
+/// where it was.
+#[test]
+fn a_song_that_a_script_leaves_behind_goes_on_from_there_too() {
+    let at = |s: u64| s * 60;
+    let mut f = fx();
+    f.set(at(20), 1, off());
+    let left = [oid(2), oid(3)];
+    f.w.logic_stage(|store, _, _, _, _| {
+        left.iter().for_each(|&x| store.set_parent_keep_world(x, None, None).unwrap());
+        store.destroy(oid(1)).unwrap();
+    });
+    let report = LogicReport { removed: vec![oid(1)], orphaned: left.to_vec(), ..LogicReport::default() };
+    let fp = f.w.after_logic(Frame(at(40)), &report);
+    assert!(!f.w.off(oid(2)) && fp.rows.contains(&(oid(2), ids::PLAYBACK)));
+    assert_eq!(f.position(2), (20 * S, at(40)));
+}
+
 /// An object keeps its name, its colliders count and it is saved while it is off, still off.
 #[test]
 fn what_is_off_is_saved_and_copied_off() {
@@ -291,7 +317,14 @@ fn what_is_off_is_saved_and_copied_off() {
     let h = pe_world::preset::home::home_on(line, 1, BlobStore::default(), Pos::ORIGIN, &c).unwrap();
     let tray = pe_world::preset::find(&h.world, "Tray").unwrap();
     assert!(h.left.whole() && h.world.off(tray));
-    let copy = Op::Copy { source: Target::Existing(oid(1)), new: 0, parent: Target::Root, index: None, size: 4 };
+    let copy = Op::Copy {
+        source: Target::Existing(oid(1)),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 4,
+        of: pe_world::edit::copied_mark(&f.w.copied_with(oid(1), 4)),
+    };
     let (o, fp) = f.edit(2, vec![copy]);
     assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
     assert!(f.w.off(fp.created[0]));
