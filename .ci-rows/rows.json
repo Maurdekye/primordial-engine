@@ -1,0 +1,26 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "20ceb34e323e18a529ebb326e561fd8cc1d52e31",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_a_player_told_only_one_other_counts",
+    "an_old_copy_doesn_t_pull"
+   ],
+   "patch": null
+  }
+ ]
+}
