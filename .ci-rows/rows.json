@@ -1,0 +1,87 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ed98014b35bd786b95aa48ba556918be0a09fdb0",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_place_that_was_asked_for_goes_in",
+    "whoever_stores_a_place_gets",
+    "a_place_isnt_given",
+    "a_kept_state_is_as_right"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e5e407273ab18d71504984b17368f78bd3dc0ccf",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_place_that_was_asked_for_goes_in"
+   ],
+   "fails": [
+    "a_place_that_was_asked_for_goes_in"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e5e407273ab18d71504984b17368f78bd3dc0ccf",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_place_isnt_given_while_something_that_went_from_it_is_looked_for"
+   ],
+   "fails": [
+    "a_place_isnt_given_while_something_that_went_from_it_is_looked_for"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6c1001f98e5aea6ccca0afba4948f1845123092e",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--locked",
+    "--",
+    "a_kept_state_is_as_right"
+   ],
+   "fails": [
+    "a_kept_state_is_as_right_as_the_words_in_it"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

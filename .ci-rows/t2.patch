@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 0c2634ec14f551e9db98afb8d3e28444f7d78666..e11f15b5dc856f9508e2a9a38dfab1cf84ceeb27 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -221,7 +221,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // more hold up what all others did (@chunks-reviewer).
+         let by_itself = to_store && world.holds_all().is_some();
+         let sure = &|c: &CellKey, since: Frame| match by_itself {
+-            true => sure(c, world.right_up_to(c)) && !part.is_old(c) || shared(c),
++            true => sure(c, since) && !part.is_old(c) || shared(c),
+             false => sure(c, since.max(least)) || shared(c),
+         };
+         let now = world.cells_now();
