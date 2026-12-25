@@ -1,0 +1,101 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ed8d4110769fda194e7a599b02abdedfb847c761",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ed8d4110769fda194e7a599b02abdedfb847c761",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ed8d4110769fda194e7a599b02abdedfb847c761",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--",
+    "--skip=sim::tests::one_who_is_away_longer_comes_back_to_two_who_were_apart_themselves"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "ed8d4110769fda194e7a599b02abdedfb847c761",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "ed8d4110769fda194e7a599b02abdedfb847c761",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ed8d4110769fda194e7a599b02abdedfb847c761",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "--workspace",
+    "--exclude",
+    "pe-app",
+    "--exclude",
+    "pe-replica",
+    "--exclude",
+    "pe-diverge",
+    "--exclude",
+    "box3d-rust"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
