@@ -23,15 +23,17 @@
 //! version (`CommitScript.base`) as its precondition; the snapshot port has no script lookup yet, so such an `id`
 //! is `not_found` today. That comes with the logic increment.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use pe_seams::world_api::{
-    ComponentValues, Json, Keep, ObjRef, ObjectBrief, ObjectId, Op, Refusal, RefusalCode, Target, Transaction, Version,
+    ComponentValues, Json, Keep, ObjRef, ObjectBrief, ObjectId, Op, Partial, Refusal, RefusalCode, Target, Transaction,
+    Version,
 };
 use serde_json::json;
 
-use crate::ports::Snapshot;
-use crate::query::{Budget, EXAMINE_MAX, Named, resolve_in, select_in};
+use crate::ports::{LinkOn, Snapshot};
+use crate::query::{Budget, EXAMINE_MAX, Named, resolve_in, select_told};
+use crate::reach::Is;
 
 /// pe-world's per-transaction op limit (world-model.md 7.1).
 pub const OPS_MAX: usize = pe_world::edit::MAX_OPS;
@@ -100,8 +102,18 @@ pub enum ROp {
         source: Obj,
         new: u32,
         parent: Obj,
-        /// The source subtree's size as resolved (pe-world refuses a mismatch as `Stale` with `OWN_CHECK`).
+        /// How many objects it makes ([`Snapshot::copied_with`]) as resolved (pe-world refuses a mismatch as `Stale` with
+        /// `OWN_CHECK`).
         size: u32,
+        /// Which they are, in their order ([`pe_world::edit::copied_mark`]), so that a number names the object that was meant.
+        /// 0 for a source that the change makes itself.
+        of: u128,
+    },
+    /// Points a link of an object that this change copied at another one that it copied with it.
+    Link {
+        target: Obj,
+        link: LinkOn,
+        to: Obj,
     },
     Delete {
         target: Obj,
@@ -114,6 +126,13 @@ pub enum ROp {
         source: String,
         /// The caller agreed that the commit may turn a shared script local (logic.md 7.1 point 5).
         confirm_local: bool,
+    },
+    /// A commit of a player's shader (api.md 7).
+    Shader {
+        script: Script,
+        if_version: Option<Version>,
+        name: Option<String>,
+        source: String,
     },
     /// Add (`on`) or remove a script's tag on one object (api.md 7's attach and detach).
     Tag {
@@ -166,6 +185,9 @@ pub struct Resolved {
     pub ops: Vec<ROp>,
     /// `ObjectVersion` preconditions, one per object, in first-use order.
     pub preconditions: Vec<(ObjectId, Version)>,
+    /// The objects a `delete` names, but for plain writes: each goes only with the children its author knows of, whose mark
+    /// is filled in from what this connection saw ([`crate::children`]).
+    pub deletes: Vec<(ObjectId, u128)>,
     /// `$ref` -> its new index.
     pub refs: BTreeMap<String, u32>,
     /// A new script's `$ref` -> its index among the change's new scripts (pe-world's `AssetTarget::New`).
@@ -176,6 +198,8 @@ pub struct Resolved {
     pub count: u64,
     /// For each op in `ops`, the index of the transaction's op it came from (a `where` expands one into many).
     pub op_of: Vec<u32>,
+    /// Set when what it names may be more than what is here ([`crate::reach`]).
+    pub partial: Option<Partial>,
 }
 
 fn refusal(code: RefusalCode, op: usize, message: impl Into<String>) -> Box<Refusal> {
@@ -227,6 +251,30 @@ fn too_many_new(op: usize) -> Box<Refusal> {
     f
 }
 
+/// One `Copy` of what a duplicate takes.
+struct Piece {
+    source: Obj,
+    size: u32,
+    of: u128,
+    /// What it goes below: a piece before it, and which of that one's objects, by the order of the copies. The first one goes
+    /// where the duplicate does.
+    under: Option<(usize, u32)>,
+}
+
+/// What a duplicate of one object takes: the object with its parts, and each loose thing on it by itself
+/// ([`Ctx::pieces_of`]).
+#[derive(Default)]
+struct Pieces {
+    all: Vec<Piece>,
+    /// The links from one piece to another, each end by its piece and which of that one's objects. The world points those
+    /// within a piece at the copies.
+    #[allow(clippy::type_complexity)]
+    links: Vec<((usize, u32), LinkOn, (usize, u32))>,
+    /// Each object that is copied: its piece, and which one of that it is. Empty for a source that the change makes itself.
+    at: BTreeMap<ObjectId, (usize, u32)>,
+    said: Vec<String>,
+}
+
 struct Ctx<'a> {
     snap: &'a dyn Snapshot,
     seen: &'a dyn Fn(ObjectId) -> Option<Version>,
@@ -245,16 +293,44 @@ struct Ctx<'a> {
     selected: BTreeMap<String, Vec<ObjectId>>,
     /// Every object any walk of this change visits: selectors, paths in ids, parents, attachments, templates (M3).
     budget: Budget,
+    /// How what the change names by `where`, or as a group's members, stands.
+    is: Is,
+    /// What a delete of a group did, for the outcome.
+    said: Vec<String>,
     /// Objects whose children an earlier op grew (create, copy into them).
     grown: BTreeSet<Obj>,
     /// Objects whose children an earlier op moved or removed (reparent in or out, delete). Moving or deleting the
     /// source itself doesn't change its size (a deleted source is refused by pe-world as gone).
     moved: BTreeSet<Obj>,
+    /// Objects on which an earlier op wrote a link.
+    relinked: BTreeSet<Obj>,
+    /// Objects on which an earlier op changed something that decides what comes along with what ([`decides_parts`]).
+    reshaped: BTreeSet<Obj>,
+    /// An earlier op commits a script, whose components the domain renames with that.
+    coded: bool,
     /// Parents changed by an earlier reparent of an existing object.
     reparented: BTreeMap<ObjectId, Obj>,
 }
 
 impl Ctx<'_> {
+    /// The script or shader that op `i` commits to. One commit per change: pe-world takes one per entry (world-model.md
+    /// 7.9).
+    fn commits(&mut self, i: usize, id: &pe_seams::world_api::ScriptRef) -> Result<Script, Box<Refusal>> {
+        if self.ops.iter().any(|o| matches!(o, ROp::Code { .. } | ROp::Shader { .. })) {
+            return Err(refusal(RefusalCode::Invalid, i, "A change commits at most one script or shader; split it."));
+        }
+        if !id.0.starts_with('$') {
+            return Ok(Script::Existing(script_id(i, &id.0)?));
+        }
+        // A new one: a $ref this op introduces; its id is derived from the entry (api.md 7).
+        if id.0.len() < 2 || self.refs.contains_key(&id.0) || self.scripts.contains_key(&id.0) {
+            return Err(refusal(RefusalCode::InChange, i, format!("{} is already used in this change.", id.0)));
+        }
+        let k = self.scripts.len() as u32;
+        self.scripts.insert(id.0.clone(), k);
+        Ok(Script::New(k))
+    }
+
     fn obj(&self, i: usize, r: &ObjRef) -> Result<Obj, Box<Refusal>> {
         if let Some(name) = r.0.strip_prefix('$') {
             if self.scripts.contains_key(&r.0) {
@@ -279,7 +355,16 @@ impl Ctx<'_> {
         }
         match named {
             Named::One(id) => Ok(Obj::Existing(id)),
-            Named::None => Err(refusal(RefusalCode::NotFound, i, format!("{:?} names no object.", r.0))),
+            Named::None => Err(match self.snap.reach().filter(|_| !self.budget.missed().is_empty()) {
+                None => refusal(RefusalCode::NotFound, i, format!("{:?} names no object.", r.0)),
+                Some(reach) => {
+                    let (code, message, next) = crate::reach::refused(reach, r);
+                    let mut f = refusal(code, i, message);
+                    f.object = ObjectId::parse(&r.0).map(|id| ObjectBrief { id, name: String::new() });
+                    f.next = next;
+                    f
+                }
+            }),
             Named::Me => {
                 Err(refusal(RefusalCode::Invalid, i, "\"me\" is a frame for positions, not an object you can edit."))
             }
@@ -338,7 +423,8 @@ impl Ctx<'_> {
         if let Some(ids) = key.as_ref().and_then(|k| self.selected.get(k)) {
             return Ok(ids.clone());
         }
-        let ids = select_in(self.snap, s, disabled, &self.budget);
+        let (ids, is) = select_told(self.snap, s, disabled, &self.budget);
+        self.is = self.is.max(is);
         if self.budget.over() {
             return Err(too_much_examined(i));
         }
@@ -346,6 +432,135 @@ impl Ctx<'_> {
             self.selected.insert(k, ids.clone());
         }
         Ok(ids)
+    }
+
+    /// Whether `o` would go off or come on with an `Active` that has this `on` (`None`: the default). One that only lists other
+    /// components reaches nothing below it.
+    fn switches(&self, o: Obj, on: Option<&Json>) -> bool {
+        let Obj::Existing(id) = o else { return false };
+        let is = self.snap.fields(id, "Active", &ObjRef("world_origin".into()));
+        let is = is.and_then(|a| a.get("on")?.as_bool()).unwrap_or(true);
+        is != on.and_then(Json::as_bool).unwrap_or(true)
+    }
+
+    /// Whether `o` has objects below it of which some may not be here.
+    fn is_group(&self, o: Obj) -> bool {
+        matches!((o, self.snap.reach()), (Obj::Existing(id), Some(r)) if !r.whole(id))
+    }
+
+    /// Refuses what would reach all members of a group, some of which may not be here: nobody could say what it does.
+    fn needs_all_of(&self, i: usize, o: Obj, cant: &str) -> Result<(), Box<Refusal>> {
+        let Obj::Existing(id) = o else { return Ok(()) };
+        if !self.is_group(o) {
+            return Ok(());
+        }
+        let name = self.snap.info(id).map(|x| x.name).unwrap_or_default();
+        let mut f = refusal(RefusalCode::NotHere, i, format!("Some of {name:?} may be far away, so {cant}."));
+        f.object = Some(ObjectBrief { id, name });
+        f.next = Some("Name the things you mean, each by its id.".into());
+        Err(f)
+    }
+
+    /// What is here of the things that hang on `group` and come by themselves, through all that is below it: a delete lets go
+    /// of those, so whoever means them too names them. Those on another one come before it. And the names of those that are here
+    /// and stay.
+    fn loose_on(&self, i: usize, group: Obj) -> Result<(Vec<Obj>, Vec<String>), Box<Refusal>> {
+        let (Obj::Existing(id), Some(r)) = (group, self.snap.reach()) else { return Ok((vec![], vec![])) };
+        let (mut out, mut stay, mut stack) = (vec![], vec![], vec![id]);
+        while let Some(x) = stack.pop() {
+            let children = self.snap.children(x);
+            if !self.budget.charge(children.len()) {
+                return Err(too_much_examined(i));
+            }
+            for c in children {
+                // Not a car of which something is out of range: it would go with all of it or not at all.
+                if r.by_itself(c) && r.lies_in_range(c) {
+                    if r.whole(c) || r.lets_go(c) {
+                        out.push(Obj::Existing(c));
+                    } else {
+                        stay.push(self.snap.info(c).map(|x| x.name).unwrap_or_default());
+                    }
+                }
+                // Something whole takes along all there is on it.
+                if !r.whole(c) {
+                    stack.push(c);
+                }
+            }
+        }
+        out.reverse();
+        Ok((out, stay))
+    }
+
+    /// What a copy of `src` takes. Most things are one piece with all there is below them. Of what others may have put things on
+    /// that aren't here, only its parts are sure to come along; so each loose thing on it that is here is a piece of its own, below
+    /// the copy of what it hangs on, and so on through all that hangs on those.
+    fn pieces_of(&self, i: usize, src: Obj) -> Result<Pieces, Box<Refusal>> {
+        let mut out = Pieces::default();
+        let Obj::Existing(id) = src else {
+            // Whatever a change puts below something it makes itself is copied along with that.
+            out.all.push(Piece { source: src, size: self.subtree_size(i, src)?, of: 0, under: None });
+            return Ok(out);
+        };
+        let reach = self.snap.reach();
+        // A car whose crate is out of range is copied with all of it or not at all, and a house out of range isn't known here.
+        if reach.is_some_and(|r| !r.lets_go(id) || !r.lies_in_range(id)) {
+            self.needs_all_of(i, src, "it can't be copied as a whole")?;
+        }
+        let room = (NEW_MAX - self.next_new) as usize;
+        let mut at: BTreeMap<ObjectId, (usize, u32)> = BTreeMap::new();
+        let (mut stay, mut next) = (vec![], VecDeque::from([(id, None)]));
+        while let Some((x, under)) = next.pop_front() {
+            let left = room.saturating_sub(at.len());
+            let taken = self.snap.copied_with(x, left + 1);
+            if taken.len() > left {
+                return Err(too_many_new(i));
+            }
+            let piece = out.all.len();
+            let ids: Vec<pe_core::ObjectId> = taken.iter().map(|a| (*a).into()).collect();
+            let of = pe_world::edit::copied_mark(&ids);
+            out.all.push(Piece { source: Obj::Existing(x), size: taken.len() as u32, of, under });
+            at.extend(taken.iter().zip(0..).map(|(a, n)| (*a, (piece, n))));
+            for (a, n) in taken.iter().zip(0..) {
+                let children = self.snap.children(*a);
+                if !self.budget.charge(children.len()) {
+                    return Err(too_much_examined(i));
+                }
+                for c in children.into_iter().filter(|c| !at.contains_key(c)) {
+                    match reach {
+                        Some(r) if !r.lies_in_range(c) => {}
+                        Some(r) if !r.whole(c) && !r.lets_go(c) => stay.push(self.name_of(c)),
+                        _ => next.push_back((c, Some((piece, n)))),
+                    }
+                }
+            }
+        }
+        if out.all.len() == 1 && !self.is_group(src) {
+            out.at = at;
+            return Ok(out);
+        }
+        let mut outside = BTreeSet::new();
+        for (a, from) in &at {
+            for l in self.snap.links(*a) {
+                match at.get(&l.to) {
+                    Some(to) if to.0 != from.0 => out.links.push((*from, l.on, *to)),
+                    Some(_) => {}
+                    // Things share their material on purpose.
+                    None if l.shared => {}
+                    None => {
+                        outside.insert(l.to);
+                    }
+                }
+            }
+        }
+        out.said.push(crate::reach::says::copied_of(out.all.len() - 1, &self.name_of(id)));
+        out.said.extend(crate::reach::says::not_copied(&stay));
+        out.said.extend(crate::reach::says::linked_outside(outside.len()));
+        out.at = at;
+        Ok(out)
+    }
+
+    fn name_of(&self, id: ObjectId) -> String {
+        self.snap.info(id).map(|x| x.name).unwrap_or_default()
     }
 
     /// The objects an op targets: one by `id` (with its precondition), or many by `where` (plain writes).
@@ -507,6 +722,44 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// In a part of a world, what a copy takes and where its links lead is read from the base ([`Self::pieces_of`]), but copied as
+    /// the ops before left it. So a duplicate is refused, as in [`Self::check_copy_source`], if one of those changed that.
+    fn check_pieces(&self, i: usize, src: Obj, pieces: usize) -> Result<(), Box<Refusal>> {
+        let (Obj::Existing(id), Some(_)) = (src, self.snap.reach()) else { return Ok(()) };
+        let in_it = |of: &BTreeSet<Obj>| of.iter().any(|t| self.inside(*t, src));
+        // What comes along with something goes by all that is above it, too.
+        let above = || self.reshaped.iter().any(|t| self.inside(src, *t));
+        let hit = in_it(&self.reshaped)
+            || !self.reshaped.is_empty() && above()
+            || pieces > 1 && (self.coded || in_it(&self.relinked));
+        if self.budget.over() {
+            return Err(too_much_examined(i));
+        }
+        if !hit {
+            return Ok(());
+        }
+        let mut f = refusal(
+            RefusalCode::Invalid,
+            i,
+            format!(
+                "Op {i} copies something whose parts or links an earlier op in this change alters; copy it first, or in a \
+                 change of its own."
+            ),
+        );
+        f.object = self.snap.info(id).map(|o| ObjectBrief { id, name: o.name });
+        Err(f)
+    }
+
+    /// Notes for [`Self::check_pieces`] that an op writes `field` (`Component.field`) of `o`.
+    fn wrote(&mut self, o: Obj, field: &str) {
+        if decides_parts(field) {
+            self.reshaped.insert(o);
+        }
+        if self.snap.is_link(field) {
+            self.relinked.insert(o);
+        }
+    }
+
     fn push(&mut self, i: usize, op: ROp) -> Result<(), Box<Refusal>> {
         self.ops.push(op);
         self.op_of.push(i as u32);
@@ -566,6 +819,26 @@ fn check_root_position(snap: &dyn Snapshot, i: usize, o: Obj, field: &str, v: &J
     Ok(())
 }
 
+/// Whether a component, or a `Component.field`, reaches everything below its object: where it is, and whether it is a folder,
+/// in which nothing moves. So does whether it is on ([`Ctx::switches`]). A protection does too, but whoever comes to have more of
+/// it finds it protected, so nobody needs all of it for that.
+fn reaches_members(name: &str) -> bool {
+    ["Transform", "Folder"].contains(&component_of(name))
+}
+
+fn component_of(name: &str) -> &str {
+    let name = name.split(['.', '#']).next().unwrap_or(name);
+    name.strip_suffix("@engine").unwrap_or(name)
+}
+
+/// Whether a field of the component `name` names decides what is a part of what, and so comes along with it (pe-world's
+/// `together`): whether something moves, is a folder, is the sun, or is switched off. That a component is there at all does
+/// too, whichever it is. Left out is `Name`: that of a templates' folder decides as well, but nobody renames that one and copies
+/// something in it in one change. The copy is then refused as stale.
+fn decides_parts(name: &str) -> bool {
+    ["Active", "Body", "Folder", "Light", "Player"].contains(&component_of(name))
+}
+
 /// Resolves `tx` against `snap`. `seen` gives this connection's last-seen version of an object (api.md 4.2).
 pub fn resolve_tx(
     snap: &dyn Snapshot,
@@ -593,10 +866,16 @@ pub fn resolve_tx(
         scripts: BTreeMap::new(),
         selected: BTreeMap::new(),
         budget: Budget::default(),
+        is: Is::Here,
+        said: vec![],
         grown: BTreeSet::new(),
         moved: BTreeSet::new(),
+        relinked: BTreeSet::new(),
+        reshaped: BTreeSet::new(),
+        coded: false,
         reparented: BTreeMap::new(),
     };
+    let mut deletes = vec![];
     for (i, op) in tx.ops.iter().enumerate() {
         match op {
             Op::Create { as_ref, parent, name, template, components } => {
@@ -695,13 +974,22 @@ pub fn resolve_tx(
                 for o in c.targets(i, target, true)? {
                     for (f, v) in &fs {
                         check_root_position(snap, i, o, f, v)?;
+                        if reaches_members(f) || f == "Active.on" && c.switches(o, Some(v)) {
+                            c.needs_all_of(i, o, "it can't be changed as a whole")?;
+                        }
                     }
+                    fs.keys().for_each(|f| c.wrote(o, f));
                     c.count += 1;
                     c.push(i, ROp::Set { target: o, fields: fs.clone() })?;
                 }
             }
             Op::Add { target, component, fields, replace } => {
                 for o in c.targets(i, target, true)? {
+                    let on = fields.get("on");
+                    if reaches_members(component) || component_of(component) == "Active" && c.switches(o, on) {
+                        c.needs_all_of(i, o, "it can't be changed as a whole")?;
+                    }
+                    c.reshaped.insert(o);
                     c.count += 1;
                     let (component, fields) = (component.clone(), fields.clone());
                     c.push(i, ROp::Add { target: o, component, fields, replace: *replace })?;
@@ -709,6 +997,10 @@ pub fn resolve_tx(
             }
             Op::Remove { target, component } => {
                 for o in c.targets(i, target, true)? {
+                    if reaches_members(component) || component_of(component) == "Active" && c.switches(o, None) {
+                        c.needs_all_of(i, o, "it can't be changed as a whole")?;
+                    }
+                    c.reshaped.insert(o);
                     c.count += 1;
                     c.push(i, ROp::Remove { target: o, component: component.clone() })?;
                 }
@@ -717,7 +1009,20 @@ pub fn resolve_tx(
                 let t = c.targets(i, target, false)?[0];
                 // The reparented object keeps its precondition (from `targets`); the new parent gets none (M2 (a)).
                 let p = c.obj(i, parent)?;
+                c.needs_all_of(i, t, "it can't be moved as a whole")?;
+                if index.is_some() {
+                    c.needs_all_of(i, p, "nothing can be put at a place among its things").map_err(|mut f| {
+                        f.next = Some("Leave out `index`.".into());
+                        f
+                    })?;
+                }
                 if let Some(old) = c.parent_of(t) {
+                    // Out of a folder, or off something that moves, it no longer brings along what is loose on it.
+                    if let (Obj::Existing(id), Some(r)) = (old, c.snap.reach())
+                        && !r.lets_go(id)
+                    {
+                        c.reshaped.insert(t);
+                    }
                     c.moved.insert(old);
                 }
                 c.moved.insert(p);
@@ -797,12 +1102,45 @@ pub fn resolve_tx(
                         }
                     };
                     c.check_copy_source(i, src)?;
-                    let size = c.subtree_size(i, src)?;
+                    let pieces = c.pieces_of(i, src)?;
+                    c.check_pieces(i, src, pieces.all.len())?;
+                    // The first copy would make larger what is still to be copied, and no longer of the size counted here.
+                    let into = match parent {
+                        Obj::Existing(p) => pieces.at.get(&p).map(|(piece, _)| *piece),
+                        Obj::New(_) => c.inside(parent, src).then_some(0),
+                    };
+                    if into.is_some_and(|piece| piece > 0 || count > 1) {
+                        return Err(refusal(
+                            RefusalCode::Invalid,
+                            i,
+                            format!(
+                                "Op {i} puts a copy into something that it has yet to copy; put the copies elsewhere, and \
+                                 move them there in a change of its own."
+                            ),
+                        ));
+                    }
+                    if c.is_group(src) {
+                        c.is = c.is.max(Is::Elsewhere);
+                        c.said.extend(pieces.said);
+                    }
                     for k in 1..=count {
-                        let new = c.new_ref(i, as_ref.as_ref(), parent, size)?;
+                        let mut tops: Vec<u32> = Vec::with_capacity(pieces.all.len());
+                        for p in &pieces.all {
+                            let (parent, as_ref) = match p.under {
+                                None => (parent, as_ref.as_ref()),
+                                Some((on, n)) => (Obj::New(tops[on] + n), None),
+                            };
+                            let new = c.new_ref(i, as_ref, parent, p.size)?;
+                            c.count += u64::from(p.size);
+                            c.push(i, ROp::Copy { source: p.source, new, parent, size: p.size, of: p.of })?;
+                            tops.push(new);
+                        }
                         c.grown.insert(parent);
-                        c.count += size as u64;
-                        c.push(i, ROp::Copy { source: src, new, parent, size })?;
+                        let copy = |(piece, n): (usize, u32)| Obj::New(tops[piece] + n);
+                        for (from, link, to) in &pieces.links {
+                            c.push(i, ROp::Link { target: copy(*from), link: *link, to: copy(*to) })?;
+                        }
+                        let new = tops[0];
                         if let Some((frame, at, s)) = &place {
                             let f = f64::from(k);
                             let offset = [at[0] + f * s[0], at[1] + f * s[1], at[2] + f * s[2]];
@@ -814,42 +1152,72 @@ pub fn resolve_tx(
                 }
             }
             Op::Delete { target } => {
-                for o in c.targets(i, target, true)? {
-                    if let Some(old) = c.parent_of(o) {
-                        c.moved.insert(old);
+                let plain = target.id.is_none() || target.if_version.as_ref().is_some_and(|v| v.is_any());
+                for group in c.targets(i, target, true)? {
+                    let mut each = vec![group];
+                    if c.is_group(group) {
+                        c.is = c.is.max(Is::Elsewhere);
+                        let stay;
+                        (each, stay) = c.loose_on(i, group)?;
+                        let (name, itself, lets_go) = match (group, snap.reach()) {
+                            (Obj::Existing(id), Some(r)) => {
+                                let name = snap.info(id).map(|x| x.name).unwrap_or_default();
+                                (name, r.lies_in_range(id), r.lets_go(id))
+                            }
+                            _ => (String::new(), true, true),
+                        };
+                        if !lets_go || !itself && each.is_empty() {
+                            c.needs_all_of(i, group, "it can't be deleted as a whole")?;
+                        }
+                        c.said.push(crate::reach::says::deleted_of(each.len(), &name, itself));
+                        c.said.extend(crate::reach::says::stays(&stay));
+                        if itself {
+                            each.push(group);
+                        }
                     }
-                    c.count += 1;
-                    c.push(i, ROp::Delete { target: o })?;
+                    for o in each {
+                        if let (Obj::Existing(id), true) = (o, o != group) {
+                            c.precondition(i, id, None)?;
+                        }
+                        if let Some(old) = c.parent_of(o) {
+                            c.moved.insert(old);
+                        }
+                        // Not of what may have more below it than is here: it lets go of that, and nobody knows all of it.
+                        if let (Obj::Existing(id), false) = (o, plain)
+                            && snap.reach().is_none_or(|r| r.whole(id))
+                        {
+                            deletes.push((id, snap.children_mark(id)));
+                        }
+                        c.count += 1;
+                        c.push(i, ROp::Delete { target: o })?;
+                    }
                 }
             }
             Op::Code { id, if_version, source, attach, confirm_local } => {
-                // One commit per change: pe-world takes one `CommitScript` per entry (world-model.md 7.9).
-                if c.ops.iter().any(|o| matches!(o, ROp::Code { .. })) {
-                    return Err(refusal(RefusalCode::Invalid, i, "A change commits at most one script; split it."));
-                }
-                let script = if id.0.starts_with('$') {
-                    // A new script: a $ref this op introduces; its id is derived from the entry (api.md 7).
-                    if id.0.len() < 2 || c.refs.contains_key(&id.0) || c.scripts.contains_key(&id.0) {
-                        return Err(refusal(
-                            RefusalCode::InChange,
-                            i,
-                            format!("{} is already used in this change.", id.0),
-                        ));
-                    }
-                    let k = c.scripts.len() as u32;
-                    c.scripts.insert(id.0.clone(), k);
-                    Script::New(k)
-                } else {
-                    Script::Existing(script_id(i, &id.0)?)
-                };
+                let script = c.commits(i, id)?;
                 let if_version = if_version.clone().filter(|v| !v.is_any());
                 c.count += 1;
                 c.push(i, ROp::Code { script, if_version, source: source.clone(), confirm_local: *confirm_local })?;
+                c.coded = true;
                 for r in attach {
                     let target = c.obj(i, r)?;
                     c.count += 1;
+                    c.reshaped.insert(target);
                     c.push(i, ROp::Tag { script, target, on: true })?;
                 }
+            }
+            Op::Shader { id, if_version, name, source } => {
+                let script = c.commits(i, id)?;
+                if matches!(script, Script::New(_)) && name.is_none() {
+                    return Err(refusal(
+                        RefusalCode::Invalid,
+                        i,
+                        "Give a new shader a name: its inputs are set by it.",
+                    ));
+                }
+                let if_version = if_version.clone().filter(|v| !v.is_any());
+                c.count += 1;
+                c.push(i, ROp::Shader { script, if_version, name: name.clone(), source: source.clone() })?;
             }
             Op::Attach { script, to, mode: _ } | Op::Detach { script, from: to } => {
                 let on = matches!(op, Op::Attach { .. });
@@ -863,6 +1231,7 @@ pub fn resolve_tx(
                 for r in to {
                     let target = c.obj(i, r)?;
                     c.count += 1;
+                    c.reshaped.insert(target);
                     c.push(i, ROp::Tag { script, target, on })?;
                 }
             }
@@ -888,10 +1257,19 @@ pub fn resolve_tx(
             }
         }
     }
+    // What a `where` named and isn't here: anything else that isn't refused the change.
+    let is = if c.budget.missed().is_empty() { c.is } else { c.is.max(Is::Elsewhere) };
     Ok(Resolved {
+        partial: snap.reach().and_then(|r| crate::reach::partial(r, is)).map(|mut p| {
+            if !c.said.is_empty() {
+                p.message = c.said.join(" ");
+            }
+            p
+        }),
         label: tx.label.clone(),
         ops: c.ops,
         preconditions: c.pre.into_iter().map(|(id, v, _)| (id, v)).collect(),
+        deletes,
         refs: c.refs,
         script_refs: c.scripts,
         new_count: c.next_new,
@@ -903,6 +1281,7 @@ pub fn resolve_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::Link;
     use crate::query::mem::*;
     use pe_seams::world_api::{At, Selector};
     use serde_json::json;
@@ -922,6 +1301,303 @@ mod tests {
         m.add(52, "lamp", Some(50), &["Transform"], [0.0; 3]);
         m.add(53, "bulb", Some(52), &["Light"], [0.0; 3]);
         m
+    }
+
+    /// (api.md 5.3, "A part of the world") A change to something that isn't here is refused as that, and never as something
+    /// that doesn't exist; one that needs all members of a group is refused too. Red with the refusals of a whole world.
+    #[test]
+    fn what_isnt_here_cant_be_changed() {
+        let mut m = Mem::part_of_a_town();
+        m.add(20, "Dark", None, &["Transform", "Active"], [0.0; 3]);
+        m.objs.last_mut().unwrap().1.insert("Active".into(), BTreeMap::from([("on".into(), json!(false))]));
+        let id = |n: u8| oid(n).to_string();
+        for (ops, code, says) in [
+            (json!({"op": "delete", "id": id(90)}), RefusalCode::NotHere, "That isn't here"),
+            (json!({"op": "delete", "id": id(99)}), RefusalCode::NotHere, "That isn't here"),
+            (json!({"op": "delete", "id": id(91)}), RefusalCode::NotHere, "still arriving"),
+            (json!({"op": "delete", "id": id(92)}), RefusalCode::NotFound, "was deleted"),
+            (json!({"op": "delete", "id": "/Port/Crane"}), RefusalCode::NotHere, "has that path"),
+            (json!({"op": "create", "parent": id(90), "name": "x"}), RefusalCode::NotHere, "That isn't here"),
+            (json!({"op": "reparent", "id": "/Table", "parent": id(90)}), RefusalCode::NotHere, "That isn't here"),
+            (json!({"op": "reparent", "id": "/Town", "parent": "/Table"}), RefusalCode::NotHere, "moved as a whole"),
+            (
+                json!({"op": "reparent", "id": "/Table", "parent": "/Town", "index": 0}),
+                RefusalCode::NotHere,
+                "at a place among",
+            ),
+            (
+                json!({"op": "set", "id": "/Town", "field": "Transform.scale", "value": 2}),
+                RefusalCode::NotHere,
+                "changed as a whole",
+            ),
+            (
+                json!({"op": "add", "id": "/Town", "component": "Active", "fields": {"on": false}}),
+                RefusalCode::NotHere,
+                "changed as a whole",
+            ),
+            (
+                json!({"op": "set", "id": "/Town", "field": "Active.on", "value": false}),
+                RefusalCode::NotHere,
+                "changed as a whole",
+            ),
+            (json!({"op": "remove", "id": "/Dark", "component": "Active"}), RefusalCode::NotHere, "changed as a whole"),
+            (
+                json!({"op": "add", "id": "/Dark", "component": "Active", "replace": true}),
+                RefusalCode::NotHere,
+                "changed as a whole",
+            ),
+            (json!({"op": "add", "id": "/Town", "component": "Folder"}), RefusalCode::NotHere, "changed as a whole"),
+        ] {
+            let f = resolve_tx(&m, &tx(json!([ops])), &none).expect_err(&ops.to_string());
+            assert_eq!((f.code, f.op), (code, Some(0)), "{ops}: {}", f.message);
+            assert!(f.message.contains(says), "{ops}: {}", f.message);
+        }
+        // What needs none of the others goes on: a name, a new member, a member of its own, a protection,
+        // one of its components switched off.
+        for ops in [
+            json!({"op": "set", "id": "/Town", "field": "Name.text", "value": "City"}),
+            json!({"op": "create", "parent": "/Town", "name": "x"}),
+            json!({"op": "add", "id": "/Town", "component": "Protection"}),
+            json!({"op": "remove", "id": "/Town", "component": "Protection"}),
+            json!({"op": "add", "id": "/Town", "component": "Active", "fields": {"off": ["Light"]}}),
+            json!({"op": "set", "id": "/Dark", "field": "Active.on", "value": false}),
+            json!({"op": "set", "id": "/Town/Lamp", "field": "Active.on", "value": false}),
+            json!({"op": "reparent", "id": "/Table", "parent": "/Town"}),
+            json!({"op": "duplicate", "id": "/Town/Lamp"}),
+            json!({"op": "set", "id": "/Table", "field": "Transform.scale", "value": 2}),
+        ] {
+            let r = resolve_tx(&m, &tx(json!([ops])), &none).unwrap_or_else(|f| panic!("{ops}: {}", f.message));
+            assert_eq!(r.partial, None, "{ops}");
+        }
+    }
+
+    /// Deleting a group takes it and the loose things of it that are here, each named in the change; the outcome says that there
+    /// may be more, and so does that of a change by a `where` that something elsewhere could match. A group that lies far away
+    /// stays, and a car with a crate far away is left as it is. Red with the walls named too, and with the group left out.
+    #[test]
+    fn a_change_of_many_takes_what_is_here_and_says_so() {
+        let mut m = Mem::part_of_a_town();
+        m.add(20, "Street", Some(7), &["Transform"], [0.0; 3]);
+        m.add(21, "Bench", Some(20), &["Transform", "Shape"], [0.0; 3]);
+        m.add(22, "Seat", Some(21), &["Transform", "Shape"], [0.0; 3]);
+        m.add(23, "Bin", Some(7), &["Transform", "Shape"], [0.0; 3]);
+        m.add(30, "House", Some(7), &["Transform", "Shape"], [0.0; 3]);
+        m.add(31, "Wall", Some(30), &["Transform", "Shape"], [0.0; 3]);
+        m.add(32, "Shelf", Some(30), &["Transform", "Shape"], [0.0; 3]);
+        m.add(33, "Cup", Some(32), &["Transform", "Shape"], [0.0; 3]);
+        let part = m.part.as_mut().unwrap();
+        part.things.extend([21, 22, 23, 31, 33].map(oid));
+        part.along.extend([22, 31, 32].map(oid));
+        // What a delete of `path` names, in order, and what is said of it.
+        let gone = |m: &Mem, path: &str| {
+            let r = resolve_tx(m, &tx(json!([{"op": "delete", "id": path}])), &none).unwrap();
+            let named = |o: &ROp| if let ROp::Delete { target: Obj::Existing(x) } = o { *x } else { panic!() };
+            let named: Vec<ObjectId> = r.ops.iter().map(named).collect();
+            assert_eq!(r.count, named.len() as u64);
+            assert!(named.iter().all(|x| r.preconditions.iter().any(|(id, _)| id == x)), "each as it was read");
+            (named, r.partial.unwrap().message)
+        };
+        let after = |v: &[ObjectId], first: u8, then: u8| {
+            let at = |n: u8| v.iter().position(|x| *x == oid(n)).unwrap();
+            at(first) < at(then)
+        };
+        let (named, said) = gone(&m, "/Town/House");
+        assert_eq!(named, [33, 30].map(oid), "the wall and the shelf go with it");
+        assert_eq!(
+            said,
+            "Deleted \"House\" and the loose thing on it that is here. Anything farther away stays where it is."
+        );
+        let (named, said) = gone(&m, "/Town");
+        assert!(after(&named, 33, 30) && after(&named, 21, 20) && after(&named, 20, 7) && after(&named, 30, 7));
+        let mut each = named;
+        each.sort();
+        assert_eq!(each, [7, 8, 20, 21, 23, 30, 33].map(oid), "the seat goes with its bench");
+        assert!(said.starts_with("Deleted \"Town\" and the 6 loose things on it that are here."), "{said}");
+        // A car with a crate out of range.
+        m.add(40, "Car", Some(7), &["Transform", "Shape"], [0.0; 3]);
+        m.part.as_mut().unwrap().cars.insert(oid(40));
+        let (named, said) = gone(&m, "/Town");
+        assert!(!named.contains(&oid(40)));
+        assert!(said.ends_with(" \"Car\" stays too, since a part of it is out of range."), "{said}");
+        let f = resolve_tx(&m, &tx(json!([{"op": "delete", "id": "/Town/Car"}])), &none).unwrap_err();
+        assert_eq!((f.code, f.message.contains("deleted as a whole")), (RefusalCode::NotHere, true));
+        // Where the town itself lies nothing may be done, nor where the street does.
+        m.part.as_mut().unwrap().far.extend([7, 20].map(oid));
+        let (mut each, said) = gone(&m, "/Town");
+        each.sort();
+        assert_eq!(each, [8, 21, 23, 30, 33].map(oid));
+        assert_eq!(
+            said,
+            "Deleted the 5 things of \"Town\" that are here. The rest stays, since more of it may be farther away. \
+             \"Car\" stays too, since a part of it is out of range."
+        );
+        let wide = json!([{"op": "set", "where": {"has": "Shape"}, "max": 9, "field": "Shape.a", "value": 1}]);
+        assert!(resolve_tx(&m, &tx(wide.clone()), &none).unwrap().partial.is_some());
+        let named = json!([{"op": "delete", "where": {"ids": [oid(90).to_string(), "/Table"]}, "max": 9}]);
+        assert!(resolve_tx(&m, &tx(named), &none).unwrap().partial.is_some(), "one of the two isn't here");
+        let near = json!([{"op": "delete", "where": {"all": [{"has": "Ball"}, {"near": {"of": "me", "within_m": 9}}]}, "max": 9}]);
+        assert_eq!(resolve_tx(&m, &tx(near), &none).unwrap().partial, None);
+        // A group with nothing here in it goes all the same, and what may be in it elsewhere is let go.
+        m.add(24, "Empty", None, &["Transform"], [0.0; 3]);
+        let (named, said) = gone(&m, "/Empty");
+        assert_eq!(
+            (&named[..], &said[..]),
+            (&[oid(24)][..], "Deleted \"Empty\". Anything loose on it farther away stays where it is.")
+        );
+        // In a whole world all of this is as ever.
+        m.part = None;
+        let r = resolve_tx(&m, &tx(json!([{"op": "delete", "id": "/Town"}])), &none).unwrap();
+        assert_eq!((r.ops, r.partial), (vec![ROp::Delete { target: Obj::Existing(oid(7)) }], None));
+        assert_eq!(resolve_tx(&m, &tx(wide), &none).unwrap().partial, None);
+    }
+
+    /// A copy of a house takes its walls along, and each loose thing on it that is here is copied by itself, below the copy of what
+    /// it hangs on: a cup on the shelf that is a part of the house, a chair of which others may have hung something too, and
+    /// the cup on that. A link from one copied thing to another leads to its copy in either direction, once for each copy; one to
+    /// something else stays, and the answer says so. A car with a crate out of range is left out, and by itself refused. Red
+    /// without the links, with every loose thing put on the house itself, and with the house alone copied.
+    #[test]
+    fn a_copy_of_a_house_brings_what_is_loose_in_it() {
+        let mut m = Mem::part_of_a_town();
+        for (n, name, on) in [
+            (30, "House", 7),
+            (31, "Button", 30),
+            (32, "Shelf", 30),
+            (33, "Cup", 32),
+            (34, "Chair", 30),
+            (35, "Seat", 34),
+            (36, "Cat", 35),
+        ] {
+            m.add(n, name, Some(on), &["Transform", "Shape"], [0.0; 3]);
+        }
+        let part = m.part.as_mut().unwrap();
+        part.things.extend([31, 33, 36].map(oid));
+        part.along.extend([31, 32, 35].map(oid));
+        let on = |field| LinkOn { component: pe_sim::ComponentId(9), field, element: 0 };
+        let link = |from, field, to| (oid(from), Link { on: on(field), to: oid(to), shared: field == 3 });
+        m.links = vec![
+            link(31, 0, 34), // the button works the chair,
+            link(36, 0, 32), // the cat watches the shelf,
+            link(31, 1, 32), // which the button is a part of the same house as,
+            link(31, 2, 8),  // and a lamp in town,
+            link(33, 3, 10), // in a material somebody else has too,
+            link(34, 1, 92), // and one that is gone.
+        ];
+        let copies = |m: &Mem, op: Json| {
+            let r = resolve_tx(m, &tx(json!([op])), &none).unwrap_or_else(|f| panic!("{}", f.message));
+            let (mut made, mut links) = (vec![], vec![]);
+            for o in &r.ops {
+                match o {
+                    ROp::Copy { source: Obj::Existing(x), new, parent, size, of } => {
+                        let ids: Vec<_> =
+                            m.copied_with(*x, usize::MAX).into_iter().map(pe_core::ObjectId::from).collect();
+                        assert_eq!(*of, pe_world::edit::copied_mark(&ids), "what was counted is what is meant");
+                        made.push((x.0[15], *new, *parent, *size))
+                    }
+                    ROp::Link { target: Obj::New(a), link, to: Obj::New(b) } => links.push((*a, link.field, *b)),
+                    o => panic!("{o:?}"),
+                }
+            }
+            assert_eq!((r.new_count, r.count), (made.iter().map(|c| c.3).sum(), u64::from(r.new_count)));
+            links.sort();
+            (made, links, r.partial.map(|p| p.message))
+        };
+        let table = Obj::Existing(oid(1));
+        let twice = json!({"op": "duplicate", "id": "/Town/House", "parent": "/Table", "count": 2});
+        let (made, links, said) = copies(&m, twice);
+        // The house, button and shelf are 0, 1 and 2, the chair 3 and its seat 4, the cup 5 and the cat 6.
+        let of = |k: u32| {
+            [
+                (30, k, table, 3),
+                (34, k + 3, Obj::New(k), 2),
+                (33, k + 5, Obj::New(k + 2), 1),
+                (36, k + 6, Obj::New(k + 4), 1),
+            ]
+        };
+        assert_eq!(made, [of(0), of(7)].concat());
+        assert_eq!(links, [(1, 0, 3), (6, 0, 2), (8, 0, 10), (13, 0, 9)]);
+        assert_eq!(
+            said.unwrap(),
+            "Copied \"House\" and the 3 loose things on it that are here. Anything farther away isn't copied. The copy \
+             is still linked to one thing that wasn't copied."
+        );
+        // Into a part of itself it goes once; into the chair, which is copied after it, or twice, it would change its own source.
+        let into = |to: &str, count: u32| json!({"op": "duplicate", "id": "/Town/House", "parent": to, "count": count});
+        assert_eq!(copies(&m, into("/Town/House/Shelf", 1)).0[0], (30, 0, Obj::Existing(oid(32)), 3));
+        for op in [into("/Town/House/Chair", 1), into("/Town/House/Shelf", 2)] {
+            let f = resolve_tx(&m, &tx(json!([op])), &none).unwrap_err();
+            assert_eq!(f.code, RefusalCode::Invalid, "{}", f.message);
+            assert!(f.message.contains("yet to copy"), "{}", f.message);
+        }
+        // Farther away than the range, and with it what is on it; and a car that isn't all here.
+        m.add(37, "Car", Some(30), &["Transform", "Shape"], [0.0; 3]);
+        let part = m.part.as_mut().unwrap();
+        part.cars.insert(oid(37));
+        part.far.insert(oid(34));
+        m.links.clear();
+        let one = |id: &str| json!({"op": "duplicate", "id": id, "parent": "/Table"});
+        let (made, _, said) = copies(&m, one("/Town/House"));
+        assert_eq!(made, [(30, 0, table, 3), (33, 3, Obj::New(2), 1)]);
+        assert_eq!(
+            said.unwrap(),
+            "Copied \"House\" and the loose thing on it that is here. Anything farther away isn't copied. \"Car\" isn't \
+             copied, since a part of it is out of range."
+        );
+        for id in ["/Town/House/Car", "/Town/House/Chair"] {
+            let f = resolve_tx(&m, &tx(json!([one(id)])), &none).unwrap_err();
+            assert_eq!(f.code, RefusalCode::NotHere, "{id}");
+            assert!(f.message.contains("copied as a whole"), "{id}: {}", f.message);
+        }
+        for (n, name, on) in [(40, "Cart", None), (41, "Hutch", Some(40)), (42, "Rabbit", Some(41))] {
+            m.add(n, name, on, &["Transform", "Shape"], [0.0; 3]);
+            m.part.as_mut().unwrap().things.insert(oid(n));
+        }
+        // An op before it that alters its parts or links: what is copied would be another thing than what was read here.
+        let house = |id: &str| json!({"op": "duplicate", "id": id, "parent": "/Table"});
+        let after = |op: Json, id: &str| resolve_tx(&m, &tx(json!([op, house(id)])), &none);
+        let set = |id: &str, field: &str| json!({"op": "set", "id": id, "field": field, "value": null});
+        for op in [
+            set("/Town/House/Button", "Button.target"),
+            set("/Town/House/Shelf/Cup", "Body.kind"),
+            set("/Town/House/Button", "Light@engine.kind"),
+            set("/Town", "Body.kind"),
+            json!({"op": "add", "id": "/Town/House/Shelf", "component": "Light"}),
+            json!({"op": "remove", "id": "/Town/House/Shelf", "component": "Shape"}),
+        ] {
+            let f = after(op.clone(), "/Town/House").expect_err(&op.to_string());
+            assert_eq!((f.code, f.op), (RefusalCode::Invalid, Some(1)), "{op}: {}", f.message);
+            assert!(f.message.contains("copy it first"), "{op}: {}", f.message);
+        }
+        for op in [set("/Town/House/Button", "Shape.color"), set("/Table", "Body.kind"), set("/Table", "Button.target")]
+        {
+            assert!(after(op.clone(), "/Town/House").is_ok(), "{op}");
+        }
+        // Of one piece, a link is copied as it is by then.
+        assert!(after(set("/Town/House/Shelf/Cup", "Button.target"), "/Town/House/Shelf/Cup").is_ok());
+        assert!(after(set("/Town/House/Shelf/Cup", "Body.kind"), "/Town/House/Shelf/Cup").is_err());
+        // Taken off something that brings along all that is on it, a thing doesn't bring its own along any more.
+        let off = |id: &str| json!({"op": "reparent", "id": id, "parent": "/Table"});
+        for id in ["/Cart/Hutch", "/Cart/Hutch/Rabbit"] {
+            let f = after(off("/Cart/Hutch"), id).expect_err(id);
+            assert_eq!((f.code, f.op), (RefusalCode::Invalid, Some(1)), "{id}: {}", f.message);
+            assert!(f.message.contains("copy it first"), "{id}: {}", f.message);
+        }
+        assert!(after(off("/Cart/Hutch"), "/Cart").is_err() && after(off("/Cart/Hutch"), "/Town/House").is_ok());
+        assert!(
+            after(off("/Town/House/Shelf/Cup"), "/Town/House/Shelf/Cup").is_ok(),
+            "the house brings no loose thing"
+        );
+        // Nothing of the copy is a group yet, so a copy of it in the same change takes all of it.
+        let again = json!([
+            {"op": "duplicate", "id": "/Town/House", "parent": "/Table", "as": "$h"},
+            {"op": "duplicate", "id": "$h", "as": "$h2"},
+        ]);
+        let r = resolve_tx(&m, &tx(again), &none).unwrap();
+        assert_eq!(r.ops[2], ROp::Copy { source: Obj::New(0), new: 4, parent: table, size: 4, of: 0 });
+        // In a whole world it's one copy with everything, as ever.
+        m.part = None;
+        let (made, _, said) = copies(&m, one("/Town/House"));
+        assert_eq!((made, said), (vec![(30, 0, table, 8)], None));
     }
 
     #[test]
@@ -944,7 +1620,10 @@ mod tests {
         assert_eq!(r.new_count, 2);
         assert_eq!(r.ops.len(), 1 + 3 + 1 + 1 + 1);
         assert!(matches!(r.ops[0], ROp::Create { new: 0, template: Some(_), parent: Obj::Existing(_), .. }));
-        assert!(matches!(r.ops[4], ROp::Copy { source: Obj::New(0), new: 1, parent: Obj::Existing(_), size: 1 }));
+        assert!(matches!(
+            r.ops[4],
+            ROp::Copy { source: Obj::New(0), new: 1, parent: Obj::Existing(_), size: 1, of: 0 }
+        ));
         // Preconditions: only the deleted lamp. The table is the create's parent (none, M2 (a)); the balls are plain
         // writes.
         assert_eq!(r.preconditions.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [oid(2)]);
@@ -1052,7 +1731,7 @@ mod tests {
 
     #[test]
     fn the_op_limit_counts_expanded_ops() {
-        let mut m = Mem { frame: 1, objs: vec![] };
+        let mut m = Mem { frame: 1, ..Mem::default() };
         for i in 0..200u8 {
             m.add(i, &format!("b{i}"), None, &["Ball"], [0.0; 3]);
         }
@@ -1315,8 +1994,15 @@ mod tests {
                 ROp::Tag { script: s, target: Obj::Existing(oid(10)), on: true },
             ]
         );
-        let two = json!([{"op": "code", "id": "$a", "source": ""}, {"op": "code", "id": "$b", "source": ""}]);
-        assert_eq!(resolve_tx(&m, &tx(two), &none).unwrap_err().op, Some(1));
+        let code = |id: &str| json!({"op": "code", "id": id, "source": ""});
+        let shader = |id: &str| json!({"op": "shader", "id": id, "name": "Water", "source": ""});
+        for two in [[code("$a"), code("$b")], [code("$a"), shader("$b")], [shader("$a"), shader("$b")]] {
+            assert_eq!(resolve_tx(&m, &tx(json!(two)), &none).unwrap_err().op, Some(1));
+        }
+        let unnamed = json!([{"op": "shader", "id": "$a", "source": ""}]);
+        assert_eq!(resolve_tx(&m, &tx(unnamed), &none).unwrap_err().code, RefusalCode::Invalid);
+        let later = resolve_tx(&m, &tx(json!([{"op": "shader", "id": a, "source": ""}])), &none).unwrap();
+        assert!(matches!(&later.ops[0], ROp::Shader { script: Script::Existing(_), name: None, .. }));
         // A mode is required.
         assert!(
             serde_json::from_value::<Transaction>(

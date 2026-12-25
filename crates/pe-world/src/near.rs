@@ -240,6 +240,7 @@ impl Grid {
     /// Brings the grid to `w`'s state.
     fn follow(&mut self, w: &World) {
         let again: Vec<ObjectId> = match &self.kept {
+            // In a part: for the author alone, among what they have.
             None => w.store.iter::<RigidBody>().map(|(id, _)| id).collect(),
             Some(kept) => changed_bodies(&w.store, kept).into_iter().collect(),
         };
