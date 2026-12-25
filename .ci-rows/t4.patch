@@ -1,0 +1,1061 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 86899d90031b6a0aeb4b8c26e21837e1534e6837..14ad5fff32ea1d3e6d6fe072bde6b7289cc3a32d 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -31,7 +31,6 @@ use pe_seams::presence::walking::{
+ use pe_seams::presence::{
+     Centres, Event, GROUND, Going, Lack as Lacking, Loading, ORDINARY, Presences, Range, Reach, Trail, Untold, Whom,
+ };
+-use pe_seams::quick::QuickMap;
+ use pe_seams::statement::{Lack, Part};
+ use pe_seams::told::Carries;
+ use pe_seams::{
+@@ -759,14 +758,9 @@ struct Now<'a> {
+     doubt: &'a Doubts<'a>,
+     /// What others did there without this player having been told, gone through once and not for each cube.
+     untold: Untold<'a>,
+-    /// What came of each question about a cell, or with `true` about a cube with all in it, by its frame. A look goes over the same ones two to five times, first
+-    /// around the player and then further out, and nothing that these answers go by changes while it does. It is gone with the look.
+-    asked: Asked,
+     own: Option<ByItself<'a>>,
+ }
+ 
+-type Asked = std::cell::RefCell<QuickMap<(CellKey, Frame, bool), bool>>;
+-
+ impl Now<'_> {
+     /// Whether what was right at `since` is as new as it can be, or nearly so ([`Place::fresh`]): nobody can be asked for anything
+     /// newer yet. Going by the present, a cell beside the range in which somebody else is would be asked for again with every look,
+@@ -774,18 +768,6 @@ impl Now<'_> {
+     fn is_new(&self, since: Frame) -> bool {
+         since.0 + self.fresh >= self.as_of.0
+     }
+-
+-    /// [`Self::asked`], or what `is` says of it.
+-    fn once(&self, of: (CellKey, Frame, bool), is: impl FnOnce() -> bool) -> bool {
+-        if let Some(is) = self.asked.borrow().get(&of) {
+-            return *is;
+-        }
+-        let clock = pe_seams::clocks::Clock::new(if of.2 { 65 } else { 64 });
+-        let is = is();
+-        drop(clock);
+-        self.asked.borrow_mut().insert(of, is);
+-        is
+-    }
+ }
+ 
+ impl Sees for Now<'_> {
+@@ -801,15 +783,12 @@ impl Sees for Now<'_> {
+         let _clock = pe_seams::clocks::Clock::new(36);
+         self.doubt.has(cell)
+             || !self.is_new(since)
+-                && self.once((*cell, since, false), || {
+-                    self.trail.is_old(cell, &self.loading.who, self.loading.presences, (since, self.present))
+-                })
++                && self.trail.is_old(cell, &self.loading.who, self.loading.presences, (since, self.present))
+     }
+ 
+     fn doubts_in(&self, cube: &CellKey, since: Frame) -> bool {
+         let _clock = pe_seams::clocks::Clock::new(37);
+-        self.doubt.are_in(cube)
+-            || !self.is_new(since) && self.once((*cube, since, true), || self.untold.is_old_in(cube, since))
++        self.doubt.are_in(cube) || !self.is_new(since) && self.untold.is_old_in(cube, since)
+     }
+ 
+     fn apart(&self, cube: &CellKey) -> bool {
+@@ -939,8 +918,7 @@ impl Place {
+         let (at, velocity, presences) = (self.at, self.velocity, &self.all);
+         let loading = Loading { who: me, at, velocity, takes, frame: present, presences, trail, far, alone };
+         let untold = trail.untold(&me, presences, present);
+-        let (fresh, asked) = (self.fresh, Asked::default());
+-        Some(Now { loading, zone, trail, present, fresh, as_of, apart, doubt, untold, asked, own })
++        Some(Now { loading, zone, trail, present, fresh: self.fresh, as_of, apart, doubt, untold, own })
+     }
+ }
+ 
+@@ -4472,52 +4450,6 @@ mod tests {
+         assert_eq!(doubts_at(&about_to_be, 699, 820), (true, true, false));
+     }
+ 
+-    /// A look goes over the same places several times. Each question is worked out once, and the answer is the one that it has by itself, in whatever order they are
+-    /// asked: of a cell alone, of a cube with all in it, and by which frame. Red with the frame, or whether all in it is meant, left out of what is kept.
+-    #[test]
+-    fn a_look_works_each_question_out_once() {
+-        let t = trail(&[(ME, 10, 8.5 * 32.0), (A, 10, 2.5 * 32.0), (ME, 500, 16.0), (A, 700, 5.5 * 32.0)]);
+-        let (present, none, doubt) = (Frame(900), BTreeMap::new(), BTreeSet::new());
+-        let place = Place { at: at(16.0), velocity: Offset([0.0; 3]), all: t.at(present), fresh: 0 };
+-        let (apart, doubt) = (&none, &Doubts::of(&doubt));
+-        let by = By {
+-            me: ME,
+-            takes: 0.1,
+-            present,
+-            as_of: present,
+-            trail: &t,
+-            far: &[],
+-            alone: &[],
+-            apart,
+-            doubt,
+-            own: None,
+-        };
+-        let cubes = (-3..3).flat_map(|up| (-2..9).map(move |x| CellKey { level: ORDINARY + up, c: [x, 0, 0] }));
+-        let mut all: Vec<(CellKey, Frame, bool)> = cubes
+-            .flat_map(|c| [450, 650, 850].map(|f| [false, true].map(|within| (c, Frame(f), within))))
+-            .flatten()
+-            .collect();
+-        let alone = |(c, f, within): &(CellKey, Frame, bool)| {
+-            let untold = t.untold(&ME, &place.all, present);
+-            if *within { untold.is_old_in(c, *f) } else { t.is_old(c, &ME, &place.all, (*f, present)) }
+-        };
+-        for order in ["as they are", "from the back"] {
+-            let now = place.now(&by).expect("I am somewhere");
+-            let ask = |(c, f, within): &(CellKey, Frame, bool)| {
+-                if *within { now.doubts_in(c, *f) } else { now.doubts(c, *f) }
+-            };
+-            for _ in 0..3 {
+-                all.iter().for_each(|of| assert_eq!(ask(of), alone(of), "{order}: {of:?}"));
+-            }
+-            assert_eq!(now.asked.borrow().len(), all.len(), "{order}");
+-            all.reverse();
+-        }
+-        // Or it tests nothing.
+-        let is: BTreeMap<_, bool> = all.iter().map(|of| (*of, alone(of))).collect();
+-        assert!(is.iter().any(|((c, f, within), old)| !within && is[&(*c, *f, true)] != *old));
+-        assert!(is.iter().any(|((c, f, within), old)| *f == Frame(450) && is[&(*c, Frame(850), *within)] != *old));
+-    }
+-
+     /// Somebody who never answers is waited for ten seconds from when they first said nothing (@chunks-reviewer), and for as long as they are
+     /// there themselves. Whoever is known to be over isn't waited for. Red with no end to the wait: then a place that nobody has never begins; and
+     /// red with those who are in it no longer waited for either: they have what is there.
+diff --git a/crates/pe-harness/regions/cases.py b/crates/pe-harness/regions/cases.py
+index 18bbbbc00d25a76c69a701338ec6f335087f0ff2..173565612c6ec2f699c74155f32160efecb0525b 100644
+--- a/crates/pe-harness/regions/cases.py
++++ b/crates/pe-harness/regions/cases.py
+@@ -275,9 +275,17 @@ def ticks(p):
+ 
+ 
+ def consists(p):
++    """(Diagnosis, never lands) The same for each time that this player's game was started: `X-1` is the first, `X` the last."""
++    old = sorted((f for f in os.listdir(p.home) if re.fullmatch(r"ticks-\d+\.txt", f)), key=lambda f: int(f[6:-4]))
++    for k, f in enumerate(old):
++        consists_of(f"{p.name}-{k + 1}", p.home, f)
++    consists_of(p.name, p.home, "ticks.txt")
++
++
++def consists_of(name, home, file):
+     """(Diagnosis, never lands) What this game's longest ticks and each of its seconds consist of, in ms, by the clocks in the game."""
+     rows, before = [], {}
+-    with open(os.path.join(p.home, "ticks.txt"), encoding="utf-8") as f:
++    with open(os.path.join(home, file), encoding="utf-8") as f:
+         for l in f:
+             if l.startswith("long "):
+                 d = {k: float(v) for k, v in re.findall(r"(\w+)=(-?[\d.]+)(?= |$)", l.rstrip())}
+@@ -289,16 +297,16 @@ def consists(p):
+     whole = lambda d: " ".join(f"{k[:-3]}={d.get(k, 0):.0f}" for k in ("tick_ms", "cpu_ms", "diverge_ms", "advance_ms", "ingest_ms", "agree_ms", "publish_ms"))
+     # The whole trace is too long to print with all the clocks in it: every tick's time, and what of it was walking and exchanging.
+     over = [d for d, _, _ in rows if d["tick_ms"] > 50]
+-    print(f"PARTS {p.name}: {len(over)} of {len(rows)} ticks over 50 ms, {sum(d['t'] > 12 for d in over)} of them after the first 12 s")
+-    short = os.path.join(p.home, "ticks-short.txt")
++    print(f"PARTS {name}: {len(over)} of {len(rows)} ticks over 50 ms, {sum(d['t'] > 12 for d in over)} of them after the first 12 s")
++    short = os.path.join(home, f"short-{name}.txt")
+     with open(short, "w", encoding="utf-8") as f:
+         f.writelines(f"long t={d['t']:.3f} p={d.get('p', 0):.0f} tick_ms={d['tick_ms']} diverge_ms={d.get('diverge_ms', 0)} advance_ms={d.get('advance_ms', 0)} resim={d.get('resim', 0):.0f}"+chr(10) for d, _, _ in rows)
+-    as_text(f"short ticks of {p.name}", short)
+-    print(f"PARTS {p.name}: the 25 longest ticks")
++    as_text(f"short ticks of {name}", short)
++    print(f"PARTS {name}: the 25 longest ticks")
+     for d, parts, times in sorted(sorted(rows, key=lambda r: -r[0]["tick_ms"])[:25], key=lambda r: r[0]["t"]):
+         wrote = " ".join(f"{k[3:]}={v:.0f}" for k, v in times.items() if k.startswith("wk_") and v)
+-        print(f"PARTS {p.name} {d['t']:7.2f} s {whole(d)} | {big(parts, times, 1)} | write_known: {wrote or 'nothing'}")
+-    print(f"PARTS {p.name}: each second")
++        print(f"PARTS {name} {d['t']:7.2f} s {whole(d)} | {big(parts, times, 1)} | write_known: {wrote or 'nothing'}")
++    print(f"PARTS {name}: each second")
+     seconds = {}
+     for d, parts, times in rows:
+         n, a, b, c = seconds.setdefault(int(d["t"]), (Counter(), Counter(), Counter(), Counter()))
+@@ -307,9 +315,12 @@ def consists(p):
+         a.update({k: v for k, v in d.items() if k.endswith("_ms")})
+         b.update(parts)
+         c.update(times)
++    whole_ones = sorted(seconds)[1:-1]
++    few = [(at, seconds[at][0]["ticks"], round(seconds[at][1]["tick_ms"])) for at in whole_ones if seconds[at][0]["ticks"] < 30] + [(at, 0, 0) for at in range(whole_ones[0], whole_ones[-1]) if at not in seconds] if whole_ones else []
++    print(f"PARTS {name}: {len(few)} of {len(whole_ones)} seconds with fewer than 30 ticks (second, ticks, ms of work): {sorted(few)}")
+     for at, (n, a, b, c) in sorted(seconds.items()):
+         if a["tick_ms"] >= 100:
+-            print(f"PARTS {p.name} {at:4} s {n['ticks']} ticks, {n['resim']} again, {whole(a)} | {big(b, c, 5)}")
++            print(f"PARTS {name} {at:4} s {n['ticks']} ticks, {n['resim']} again, {whole(a)} | {big(b, c, 5)}")
+ 
+ 
+ def counted(p):
+@@ -1658,12 +1669,13 @@ def comes_back_at_once_among_three(s, check):
+     ends_well(s, check)
+ 
+ 
+-def keeps_busy(s, n, home, over, trouble):
+-    """Until `over`, this player walks to and fro by `home`, waves a hand, and lets one of ten boxes fall every three seconds."""
++def keeps_busy(s, n, home, over, trouble, does=("walks", "waves", "drops")):
++    """Until `over`, this player walks to and fro by `home`, waves a hand, and lets one of ten boxes fall every three seconds, or only
++    some of that."""
+     x, z = home
+     side = [(x + 2.5, STEP / 2 + 0.01, z - 1 - 0.7 * i) for i in range(10)]
+-    got = s[n].make(*[box(f"$b{i}", f"Busy {n} {i}", at) for i, at in enumerate(side)], label=f"{n}'s boxes")
+-    boxes, again_at, k = [got[f"$b{i}"] for i in range(10)], 0.0, 0
++    got = s[n].make(*[box(f"$b{i}", f"Busy {n} {i}", at) for i, at in enumerate(side)], label=f"{n}'s boxes") if "drops" in does else {}
++    boxes, again_at, k = list(got.values()), 0.0, 0
+     there, back = 1.6, "body turn 180 1"
+     while not over.is_set():
+         try:
+@@ -1673,20 +1685,38 @@ def keeps_busy(s, n, home, over, trouble):
+                 off = (0, 0) if at == NOWHERE else (x - at[0], z - at[2])
+                 right = [f"body walk {math.copysign(1, d):g} 0 {abs(d) / WALK:.2f}" for d in off[:1] if abs(d) > 0.2]
+                 along = [f"body walk 0 {math.copysign(1, -d):g} {abs(d) / WALK:.2f}" for d in off[1:] if abs(d) > 0.2]
+-                to_and_fro = [f"body walk 0 1 {there}", back, f"body walk 0 1 {there}", back] * 5
+-                s[n].play("right rest 0.5", *["right swing 0.6 0.3 0 0.6", "right swing -0.6 -0.3 0 0.6", "right wait 0.8"] * 13, *right, *along, *to_and_fro)
++                to_and_fro = [f"body walk 0 1 {there}", back, f"body walk 0 1 {there}", back] * 5 if "walks" in does else ["body wait 26"]
++                waves = ["right swing 0.6 0.3 0 0.6", "right swing -0.6 -0.3 0 0.6", "right wait 0.8"] * 13 if "waves" in does else []
++                s[n].play("right rest 0.5", *waves, *right, *along, *to_and_fro)
+                 again_at = s.now() + (abs(off[0]) + abs(off[1])) / WALK + 5 * 2 * (there + 1) + 0.5
+             i = k % 10
+             k += 1
+-            s[n].make({"op": "set", "id": boxes[i], "field": "Transform.position", "value": offset((side[i][0] + 0.4 * (k // 10 % 3), 1.2, side[i][2]))}, label=f"{n} lets a box fall")
++            if boxes:
++                s[n].make({"op": "set", "id": boxes[i], "field": "Transform.position", "value": offset((side[i][0] + 0.4 * (k // 10 % 3), 1.2, side[i][2]))}, label=f"{n} lets a box fall")
+         except Refused as e:
+             trouble.append(f"{n} at {s.now():.0f} s: {str(e)[:200]}")
+         over.wait(3)
+ 
+ 
++# A game says each second what waits on its lines, and one made for measuring also what came of whom (`CAME at`).
++OFTEN = {"PE_LINES": "1"}
+ CAME = re.compile(r"; of (\w{8}) came (\d+) entries (\d+) B, (\d+) of them late (\d+) B, frames (\d+) to (\d+)")
+ 
+ 
++def stood_still(s, n, since, until_):
++    """For how long the frame up to which this player's game says all is settled stayed the same, at the longest, and how far behind it was."""
++    said, still, first = [x for x in (s[n].settling() or [[]])[-1] if since <= x[0] <= until_], (0.0, None), None
++    for x in said:
++        if first is None or x[2] != first[2]:
++            first = x
++        still = max(still, (x[0] - first[0], x), key=lambda a: a[0])
++    if not said:
++        return f"{n}'s settling says nothing"
++    most = max(said, key=lambda x: x[1])
++    return (f"{n}'s settling stood still for {still[0]:.1f} s at the longest" + (f" (at frame {still[1][2]}, waiting for {still[1][3]})" if still[1] else "")
++            + f", and was at most {most[1]:.1f} s behind (at {most[0] - since:.0f} s, waiting for {most[3]})")
++
++
+ def how_joining_went(s, who, began, inside, stated, until_):
+     """Says what it took until `who` was in and said something of the world, and what that did to the others."""
+     since = lambda t: "never" if t is None else f"{t - began:.1f} s after the start"
+@@ -1694,16 +1724,7 @@ def how_joining_went(s, who, began, inside, stated, until_):
+     settled = next((t for t, behind, frame, _ in (s[who].settling() or [[]])[-1] if stated and t >= stated and frame and behind <= SETTLED_WITHIN), None)
+     s.say(f"JOINED {who}: what the players state is settled within {SETTLED_WITHIN:g} s for {who} {since(settled)}")
+     for n in (n for n in s.names if n != who and s[n].running()):
+-        said = [x for x in (s[n].settling() or [[]])[-1] if began - 2 <= x[0] <= until_]
+-        # The longest time in which the frame that is settled stayed the same.
+-        still, first = (0.0, None), None
+-        for x in said:
+-            if first is None or x[2] != first[2]:
+-                first = x
+-            still = max(still, (x[0] - first[0], x), key=lambda a: a[0])
+-        most = max(said, key=lambda x: x[1], default=None)
+-        s.say(f"JOINED {who}: {n}'s settling " + (f"stood still for {still[0]:.1f} s at the longest" + (f" (at frame {still[1][2]}, waiting for {still[1][3]})" if still[1] else "")
+-              + f", and was at most {most[1]:.1f} s behind (at {most[0] - began:.0f} s, waiting for {most[3]})" if most else "says nothing"))
++        s.say(f"JOINED {who}: {stood_still(s, n, began, until_)}")
+     # Only a game made for measuring says this (`CAME at`).
+     lines = [(t, l) for t, l in s[who].lines if l.startswith("CAME at") and t >= began]
+     names = {s[n].key(): n for n in s.names if s[n].key()}
+@@ -1720,21 +1741,54 @@ def how_joining_went(s, who, began, inside, stated, until_):
+             s.say(f"JOINED {who}: {n}'s ticks: {ticks(s[n])}")
+ 
+ 
+-def joins_later(s, check, alone, far=140.0, most=300.0):
+-    """W and B play far from each other for `alone` seconds, and go on while C joins beside W."""
+-    # By the origin, where W stands anyway.
+-    ground(s["W"], "Field", (0, 0, -far / 2), (20, 0.5, far / 2 + 20))
+-    arrive(s, "B", (0, 0, -far))
+-    over, trouble, homes = threading.Event(), [], {"W": (0, 0), "B": (0, -far)}
+-    busy = [threading.Thread(target=keeps_busy, args=(s, n, at, over, trouble), daemon=True) for n, at in homes.items()]
++def both_busy(s, far, x=0.0, z=0.0, **does):
++    """W by the origin, where they stand anyway, or by `x`, `z`, and B `far` from there do something until the event is set. Gives back
++    that, what went wrong, and the two threads."""
++    ground(s["W"], "Field", (x, 0, z - far / 2), (20 + abs(x), 0.5, far / 2 + 20 + abs(z)))
++    arrive(s, "B", (x, 0, z - far))
++    over, trouble, homes = threading.Event(), [], {"W": (x, z), "B": (x, z - far)}
++    busy = [threading.Thread(target=keeps_busy, args=(s, n, at, over, trouble), kwargs=does, daemon=True) for n, at in homes.items()]
+     for b in busy:
+         b.start()
++    return over, trouble, busy
++
++
++def holds_far_away(s, far=2000.0, x=14.0, z=14.0, long=1500):
++    """W plays as ever. B stands in one place on the other side of the origin, 2 km away, and moves something in the hand all the while: each
++    of those actions names where it is, so W hears nothing of B, not even that they walked somewhere else."""
++    ground(s["W"], "Field", (x, 0, z), (30, 0.5, 40))
++    ground(s["W"], "Far field", (x, 0, z - far), (8, 0.5, 8))
++    arrive(s, "B", (x, 0, z - far))
++    held = s["B"].make(box("$h", "Held", (x + 0.25, 0.1, z - far - 0.45)))["$h"]
++    time.sleep(1.5)
++    # All in one: a hand lets go when its next steps begin.
++    s["B"].play("right reach first 0.8", "right wait 0.2", "right close", "right wait 0.4", "right lift 0.5 0.6",
++                *["right swing 0.3 0.1 0 0.5", "right swing -0.3 -0.1 0 0.5", "left swing -0.3 0.1 0 0.5", "left swing 0.3 -0.1 0 0.5"] * long)
++    if not soon(8, lambda: holder(s["B"], held) == member(s["B"])):
++        raise Failed("B didn't get hold of the box")
++    over, trouble = threading.Event(), []
++    busy = [threading.Thread(target=keeps_busy, args=(s, "W", (x, z), over, trouble), daemon=True)]
++    busy[0].start()
++    return over, trouble, busy
++
++
++def last_heard(s, n, of):
++    """How old the newest action is that this player's game has of another one, if it says so."""
++    line = next((l for _, l in reversed(s[n].lines) if l.startswith("CAME at")), "")
++    newest = next((int(m[-1]) for m in CAME.findall(line) if m[0] == s[of].key()), None)
++    return f"{n} doesn't say what they heard of {of}" if newest is None else f"the newest action of {of} that {n} has is {(s[n].info()['frame'] - newest) / 60:.0f} s old"
++
++
++def joins_later(s, check, alone, begin=lambda s: both_busy(s, 140.0), beside=(-4, 0, -4), most=300.0, within=None):
++    """W and B play far from each other for `alone` seconds, and go on while C joins beside W, `within` so many seconds."""
++    over, trouble, busy = begin(s)
+     time.sleep(alone)
++    s.say(f"JOINED C: just before, {last_heard(s, 'W', 'B')}")
+     s.say(f"C joins now; W stands at {stands_at(s['W'])}, B at {stands_at(s['B'])}")
+     began, inside, stated = s.now(), None, None
+     first = lambda: next((t for t, l in s["C"].lines if t >= began and re.match(r"CAME at \d+: stated \d", l)), None)
+     try:
+-        arrive(s, "C", (-4, 0, -4), within=most)
++        arrive(s, "C", beside, within=most)
+         inside = s.now()
+         if s["C"].said("CAME at", 0) or soon(5, lambda: s["C"].said("CAME at", 0)):
+             soon(most, first)
+@@ -1745,20 +1799,76 @@ def joins_later(s, check, alone, far=140.0, most=300.0):
+         for b in busy:
+             b.join(30)
+         how_joining_went(s, "C", began, inside, stated, s.now())
++    if within:
++        # An ordinary game doesn't say when it first said something of the world.
++        last = stated if s["C"].said("CAME at", 0) else inside
++        check(f"C was in within {within:g} s", last and last - began <= within,
++              f"{inside - began:.1f} s, the first statement {'not known' if stated is None else f'after {stated - began:.1f} s'}")
+     check("W and B could act all the while", len(trouble) <= 2, trouble[:6] or "")
+     ends_well(s, check, within=120)
+ 
+ 
+-@case(31, "Two play far apart for a minute, and a friend joins beside one of them", "WBC", env={"PE_LINES": "1"})
++@case(31, "Two play far apart for a minute, and a friend joins beside one of them", "WBC", env=OFTEN)
+ def joins_after_a_minute(s, check):
+     joins_later(s, check, 60.0)
+ 
+ 
+-@case(32, "Two play far apart for ten minutes, and a friend joins beside one of them", "WBC", env={"PE_LINES": "1"})
++@case(32, "Two play far apart for ten minutes, and a friend joins beside one of them", "WBC", env=OFTEN)
+ def joins_after_ten_minutes(s, check):
+     joins_later(s, check, 600.0)
+ 
+ 
++@case(39, "One plays for ten minutes, another stands 2 km away with something in the hand, and a friend joins the first", "WBC", env=OFTEN)
++def joins_while_one_is_very_far(s, check):
++    # Whoever joins needs all that the far one did since the last thing the near one heard of them (@engine-architect, @diverge-eng).
++    joins_later(s, check, 600.0, holds_far_away, (10, 0, 10), within=10.0)
++
++
++def only(s, check, *does, x=0.0, z=0.0, far=140.0, play=60.0):
++    # In case 31 nothing settled for a hundred seconds, while two walked, waved and let boxes fall so far from each other (2026-12-26).
++    over, trouble, busy = both_busy(s, far, x, z, does=does)
++    began = s.now()
++    time.sleep(play)
++    over.set()
++    for b in busy:
++        b.join(30)
++    ended, what, keys = s.now(), f"BUSY {', '.join(does)}, W by x = {x:g}, z = {z:g} m", {s[n].key(): n for n in "WB"}
++    for n in "WB":
++        s.say(f"{what}: {stood_still(s, n, began, ended)}")
++        came = [(t, {keys.get(k, k): int(many) for k, many, *_ in CAME.findall(l)}) for t, l in s[n].lines if l.startswith("CAME at") and began + 10 <= t <= ended - 5]
++        if len(came) > 1:
++            (t0, a), (t1, b) = came[0], came[-1]
++            s.say(f"{what}: {n} got " + ", ".join(f"{(b[m] - a.get(m, 0)) / (t1 - t0):.0f} actions a second of {m}" for m in b if m != n))
++    check("W and B could act all the while", len(trouble) <= 2, trouble[:6] or "")
++    ends_well(s, check, within=120)
++
++
++@case(34, "Two are far apart for a minute, and only walk", "WB", env=OFTEN)
++def only_walk(s, check):
++    only(s, check, "walks")
++
++
++@case(35, "Two are far apart for a minute, stand still and only wave a hand", "WB", env=OFTEN)
++def only_wave(s, check):
++    only(s, check, "waves")
++
++
++@case(36, "Two are far apart for a minute, stand still and only let boxes fall", "WB", env=OFTEN)
++def only_drop(s, check):
++    only(s, check, "drops")
++
++
++# At the origin the borders of the places of all sizes meet, and whoever walks across it is in other places of every size at once.
++@case(37, "Two are far apart for a minute, walk, wave and let boxes fall, both on the same side of the world's origin", "WB", env=OFTEN)
++def beside_the_origin(s, check):
++    only(s, check, "walks", "waves", "drops", x=14.0, z=-10.0)
++
++
++@case(38, "Two are far apart for a minute, walk, wave and let boxes fall, one on each side of the world's origin", "WB", env=OFTEN)
++def the_origin_between(s, check):
++    only(s, check, "walks", "waves", "drops", x=14.0, z=14.0, far=150.0)
++
++
+ @case(33, "As case 27, but B reaches only W directly, for the whole game, and A comes back to B twice", "WAB")
+ def reaches_only_one(s, check, far=120.0, gone=3.0):
+     # Two friends behind home routers may never see each other directly (@engine-architect).
+diff --git a/crates/pe-harness/tests/regions_cases.rs b/crates/pe-harness/tests/regions_cases.rs
+index caaa492910909a85d8833b7002d5ea6f1feb7c9a..7c8be38922cbbf7d21f59fa2dd63b02f69aa939f 100644
+--- a/crates/pe-harness/tests/regions_cases.rs
++++ b/crates/pe-harness/tests/regions_cases.rs
+@@ -84,8 +84,8 @@ fn the_first_cases_with_a_range() {
+ /// Never lands: this case, with the clocks in the game.
+ #[test]
+ #[ignore = "diagnosis"]
+-fn one_27_clocks() {
+-    assert!(run(&["27", "--range", "2"], Some("2")), "case 27 is red");
++fn one_26_clocks() {
++    assert!(run(&["26", "--range", "2"], Some("2")), "case 26 is red");
+ }
+ 
+ macro_rules! cases {
+@@ -132,6 +132,12 @@ cases! {
+     a_friend_joins_after_a_minute = 31,
+     a_friend_joins_after_ten_minutes = 32,
+     reaches_only_one_of_the_others = 33,
++    two_far_apart_only_walk = 34,
++    two_far_apart_only_wave = 35,
++    two_far_apart_only_drop_boxes = 36,
++    two_far_apart_beside_the_origin = 37,
++    two_far_apart_with_the_origin_between = 38,
++    a_friend_joins_while_one_is_very_far = 39,
+ }
+ 
+ /// The cases read a game's faults from its console, by `regions/faults.txt`. A line that the game no longer says would make them
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 5e59aabc2a5f28838237f7933cc1d9684b500de7..5251487d1f9ffc189dbaf80af6a255df9af6f011 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -382,71 +382,12 @@ impl<'a> Parts<'a> {
+     }
+ }
+ 
+-/// What came in, by its frame, and the same by its cells.
+-#[derive(Clone, Debug, Default)]
+-struct ByFrame {
+-    by: BTreeMap<Frame, Vec<Arc<Arrival>>>,
+-    /// When each cell came in, and whether with all in it: from the first question on, and kept up with every change. Whoever walks among others asks it of single
+-    /// cells hundreds of times a second, and what came in is hundreds of answers of hundreds of cells each: to go through them took up to 27 ms for each question.
+-    cells: std::sync::OnceLock<CameIn>,
+-}
+-
+-type CameIn = std::collections::HashMap<CellKey, Vec<(Frame, bool)>>;
+-
+-impl ByFrame {
+-    fn add(&mut self, a: Arrival) {
+-        if let Some(cells) = self.cells.get_mut() {
+-            a.cells.iter().for_each(|(c, known)| cells.entry(*c).or_default().push((a.at, known.within)));
+-        }
+-        self.by.entry(a.at).or_default().push(Arc::new(a));
+-    }
+-
+-    fn cells(&self) -> &CameIn {
+-        self.cells.get_or_init(|| {
+-            let mut cells = CameIn::default();
+-            for (f, a) in self.by.iter().flat_map(|(f, all)| all.iter().map(move |a| (*f, a))) {
+-                a.cells.iter().for_each(|(c, known)| cells.entry(*c).or_default().push((f, known.within)));
+-            }
+-            cells
+-        })
+-    }
+-
+-    /// Of those of `f` only the ones that are to be kept. Whether that takes any out.
+-    fn keep(&mut self, f: Frame, keeps: impl Fn(&Arrival) -> bool) -> bool {
+-        let Some(at) = self.by.get_mut(&f) else { return false };
+-        let (left, out): (Vec<_>, Vec<_>) = std::mem::take(at).into_iter().partition(|a| keeps(a));
+-        *at = left;
+-        self.is_out(f, &out);
+-        !out.is_empty()
+-    }
+-
+-    fn is_out(&mut self, f: Frame, out: &[Arc<Arrival>]) {
+-        let Some(cells) = self.cells.get_mut() else { return };
+-        for (c, known) in out.iter().flat_map(|a| &a.cells) {
+-            let Some(at) = cells.get_mut(c) else { continue };
+-            if let Some(i) = at.iter().position(|is| *is == (f, known.within)) {
+-                at.swap_remove(i);
+-            }
+-            if at.is_empty() {
+-                cells.remove(c);
+-            }
+-        }
+-    }
+-
+-    fn forget_below(&mut self, f: Frame) {
+-        while let Some(first) = self.by.first_entry().filter(|e| *e.key() < f) {
+-            let (at, out) = first.remove_entry();
+-            self.is_out(at, &out);
+-        }
+-    }
+-}
+-
+ /// The arrivals by their frames, for every step of them: one list for the live replica and each copy that steps beside it. A
+ /// copy looks a frame up when it steps it, as its entries are read when it gets there, so what comes in meanwhile is in it if
+ /// it hasn't been there yet; else the change is behind it, like a late entry's.
+ #[derive(Clone, Default)]
+ pub(super) struct Arrivals(
+-    Arc<std::sync::RwLock<ByFrame>>,
++    Arc<std::sync::RwLock<BTreeMap<Frame, Vec<Arc<Arrival>>>>>,
+     Arc<std::sync::RwLock<Option<Told>>>,
+     /// This machine's player, once others tell it what comes near ([`super::telling`]).
+     Arc<std::sync::RwLock<Option<MemberKey>>>,
+@@ -584,47 +525,51 @@ impl Arrivals {
+     }
+ 
+     pub(super) fn add(&self, a: Arrival) {
+-        self.0.write().unwrap_or_else(|e| e.into_inner()).add(a);
++        let mut by = self.0.write().unwrap_or_else(|e| e.into_inner());
++        by.entry(a.at).or_default().push(Arc::new(a));
+     }
+ 
+     /// What came in at `f` by that name.
+     pub(super) fn named(&self, f: Frame, what: ObjectId) -> Option<Arc<Arrival>> {
+         let by = self.0.read().unwrap_or_else(|e| e.into_inner());
+-        by.by.get(&f)?.iter().find(|a| a.cells.is_empty() && a.named == Some(what)).cloned()
++        by.get(&f)?.iter().find(|a| a.cells.is_empty() && a.named == Some(what)).cloned()
+     }
+ 
+     /// Takes out the group, or the single thing, that came in at `f` without a cell and is named by its least id, `what`.
+     fn remove(&self, f: Frame, what: ObjectId) -> bool {
+         let mut by = self.0.write().unwrap_or_else(|e| e.into_inner());
+-        by.keep(f, |a| !a.cells.is_empty() || a.named != Some(what))
++        let Some(at) = by.get_mut(&f) else { return false };
++        let before = at.len();
++        at.retain(|a| !a.cells.is_empty() || a.named != Some(what));
++        at.len() < before
+     }
+ 
+     /// Takes out what this machine woke itself of `cell` at `f`. Whether there was any.
+     pub(super) fn remove_own(&self, f: Frame, cell: &CellKey) -> bool {
+         let mut by = self.0.write().unwrap_or_else(|e| e.into_inner());
+-        by.keep(f, |a| a.own.is_none() || a.cells.iter().all(|(c, _)| c != cell))
++        let Some(at) = by.get_mut(&f) else { return false };
++        let before = at.len();
++        at.retain(|a| a.own.is_none() || a.cells.iter().all(|(c, _)| c != cell));
++        at.len() < before
+     }
+ 
+     /// Takes out every place that woke at `f`, in a small world, where all of them are its own ([`super::again`]).
+     pub(super) fn remove_woken(&self, f: Frame) {
+         let mut by = self.0.write().unwrap_or_else(|e| e.into_inner());
+-        by.keep(f, |a| !a.woke);
++        by.get_mut(&f).into_iter().for_each(|at| at.retain(|a| !a.woke));
+     }
+ 
+     /// Takes out what is only this cell, at whatever frame.
+     pub(super) fn remove_place(&self, cell: &CellKey) {
+         let mut by = self.0.write().unwrap_or_else(|e| e.into_inner());
+-        let frames: Vec<Frame> = by.by.keys().copied().collect();
+-        frames.into_iter().for_each(|f| _ = by.keep(f, |a| a.cells.len() != 1 || a.cells[0].0 != *cell));
++        by.values_mut().for_each(|at| at.retain(|a| a.cells.len() != 1 || a.cells[0].0 != *cell));
+     }
+ 
+     /// What came in from others at `from` or later says nothing of `cells` any more. What came of another place that is `here` at `from`
+     /// takes the place of what is in it by then. What this machine woke itself stays.
+     pub(super) fn leave_out(&self, from: Frame, cells: &BTreeSet<CellKey>, here: impl Fn(&CellKey) -> bool) {
+         let mut by = self.0.write().unwrap_or_else(|e| e.into_inner());
+-        // It happens once as somebody goes over to the others', and may change any of them.
+-        by.cells.take();
+-        for all in by.by.range_mut(from..).map(|(_, all)| all) {
++        for all in by.range_mut(from..).map(|(_, all)| all) {
+             let was = std::mem::take(all);
+             all.extend(was.into_iter().filter_map(|a| {
+                 if a.own.is_some() || a.cells.is_empty() {
+@@ -640,15 +585,19 @@ impl Arrivals {
+         }
+     }
+ 
+-    /// Whether this very cell came in at a frame that `is`, and if so, whether with all in it. It costs how often it came.
+-    pub(super) fn came_in(&self, cell: &CellKey, is: impl Fn(Frame) -> bool) -> Option<bool> {
++    /// The cells that came in, each marked `true` with all in it, but for those of which `has` something from their frame or later.
++    pub(super) fn cells_but(&self, has: impl Fn(&CellKey, Frame) -> bool) -> BTreeMap<CellKey, bool> {
+         let by = self.0.read().unwrap_or_else(|e| e.into_inner());
+-        let at = by.cells().get(cell)?.iter().filter(|(f, _)| is(*f)).map(|(_, within)| *within);
+-        at.reduce(|a, b| a | b)
++        let mut out = BTreeMap::new();
++        let all = by.iter().flat_map(|(f, all)| all.iter().flat_map(|a| &a.cells).map(move |c| (*f, c)));
++        for (_, (c, known)) in all.filter(|(f, (c, _))| !has(c, *f)) {
++            *out.entry(*c).or_default() |= known.within;
++        }
++        out
+     }
+ 
+     fn has_own(&self, f: Frame) -> bool {
+-        self.0.read().unwrap_or_else(|e| e.into_inner()).by.get(&f).is_some_and(|at| at.iter().any(|a| a.own.is_some()))
++        self.0.read().unwrap_or_else(|e| e.into_inner()).get(&f).is_some_and(|at| at.iter().any(|a| a.own.is_some()))
+     }
+ 
+     /// Something that is in place already counts from the start of `f` on, or no longer does.
+@@ -681,7 +630,7 @@ impl Arrivals {
+     }
+ 
+     fn at(&self, f: Frame) -> Vec<Arc<Arrival>> {
+-        self.0.read().unwrap_or_else(|e| e.into_inner()).by.get(&f).cloned().unwrap_or_default()
++        self.0.read().unwrap_or_else(|e| e.into_inner()).get(&f).cloned().unwrap_or_default()
+     }
+ 
+     /// The same list for a copy that steps from the start of `f` on, whatever the live line forgets meanwhile.
+@@ -697,7 +646,10 @@ impl Arrivals {
+ 
+     fn forget_below(&self, f: Frame) {
+         let f = self.9.oldest().map_or(f, |held| held.min(f));
+-        self.0.write().unwrap_or_else(|e| e.into_inner()).forget_below(f);
++        let mut by = self.0.write().unwrap_or_else(|e| e.into_inner());
++        if by.first_key_value().is_some_and(|(at, _)| *at < f) {
++            *by = by.split_off(&f);
++        }
+         self.5.forget_below(f);
+         self.returns(|r| r.of.retain(|(_, word), _| *word >= f));
+         let mut c = self.6.write().unwrap_or_else(|e| e.into_inner());
+@@ -2216,11 +2168,9 @@ fn waiting(w: &World, a: &Arrival, woke: &BTreeSet<ObjectId>) -> (BTreeSet<Objec
+     let mut waits: Vec<ObjectId> = waits.map(|(x, _)| *x).collect();
+     let mut begins: Vec<ObjectId> = waits.clone();
+     begins.retain(|x| places.cell(*x).is_some_and(|c| stands_in(&c) || was_thrown(x, &c)));
+-    // It costs what lies in those cells, and one look at where everything is.
+-    let now = std::cell::OnceCell::new();
++    // It costs what lies in those cells.
+     for (c, lay) in older.into_iter().flatten().filter(|(c, _)| covers(&came, c) && goes_over(c)) {
+-        let lies = now.get_or_init(|| w.cells_now()).things_in(&[(*c, false)]);
+-        let new = lies.into_iter().filter(|x| !lay.contains(x) && !comes(x));
++        let new = w.things_in(&[(*c, false)]).into_iter().filter(|x| !lay.contains(x) && !comes(x));
+         let new: Vec<ObjectId> = new.filter(|x| w.store().exists(*x)).collect();
+         waits.extend(&new);
+         begins.extend(new);
+@@ -2325,72 +2275,6 @@ mod tests {
+         assert_ne!(live.came_before(Frame(10)), 0, "and a state from after it still counts it");
+     }
+ 
+-    /// What is known of each cell that came in is the same as if everything that came were gone through, whatever comes in, is taken out again, is left out as somebody goes
+-    /// over, or is forgotten. Red with anything of that not told to the list by cells.
+-    #[test]
+-    fn a_cell_is_found_as_if_everything_that_came_were_gone_through() {
+-        let place = |i: u64| CellKey { level: 1 + (i % 3) as i32, c: [(i / 3 % 7).into(), 0, 0] };
+-        let arrival = |at: u64, i: u64, n: u64| Arrival {
+-            at: Frame(at),
+-            cells: (0..n)
+-                .map(|k| (place(i + 5 * k), Known { state: CellState::Coming, within: (i + k).is_multiple_of(2) }))
+-                .collect(),
+-            world: World::new(1, pe_world::BlobStore::default()),
+-            ids: BTreeSet::new(),
+-            named: None,
+-            tellers: Vec::new(),
+-            image: GroupedImage::default(),
+-            replaces: false,
+-            woke: i.is_multiple_of(5),
+-            own: None,
+-            older: None,
+-        };
+-        let live = Arrivals::default();
+-        let mut found = 0;
+-        let mut same = |step: &str| {
+-            for (i, from) in (0..21).flat_map(|i| [0, 20, 45].map(|f| (i, Frame(f)))) {
+-                let c = place(i);
+-                let by = live.0.read().expect("no panic");
+-                let all = by.by.range(from..).flat_map(|(_, all)| all).flat_map(|a| &a.cells);
+-                let is = all.filter(|(d, _)| *d == c).map(|(_, known)| known.within).reduce(|a, b| a | b);
+-                drop(by);
+-                assert_eq!(live.came_in(&c, |f| f >= from), is, "{step}: {c:?} from {from:?}");
+-                found += usize::from(is.is_some());
+-            }
+-        };
+-        same("empty");
+-        for i in 0..150_u64 {
+-            live.add(arrival(i * 7 % 60, i, 1 + i % 4));
+-            same("came");
+-            if i.is_multiple_of(11) {
+-                live.remove_woken(Frame(i * 7 % 60));
+-                same("taken out by its frame");
+-            }
+-            if i.is_multiple_of(13) {
+-                live.remove_place(&place(i));
+-                same("taken out by its place");
+-            }
+-            if i.is_multiple_of(41) {
+-                live.leave_out(Frame(30), &[place(i), place(i + 1)].into(), |_| false);
+-                same("left out");
+-            }
+-            if i.is_multiple_of(29) {
+-                live.forget_below(Frame(i / 4));
+-                same("forgotten");
+-            }
+-        }
+-        assert!(found > 1_000, "it tests nothing: {found}");
+-        live.forget_below(Frame(u64::MAX));
+-        assert!(live.0.read().expect("no panic").cells().is_empty(), "nothing is left of what is forgotten");
+-        // As in a long session: hundreds of answers with hundreds of places each.
+-        for i in 0..500 {
+-            live.add(arrival(i, i, 200));
+-        }
+-        let begun = std::time::Instant::now();
+-        let n = (0..1_000).filter(|i| live.came_in(&place(*i), |f| f == Frame(1)).is_some()).count();
+-        println!("1,000 questions about what came in, {n} of them in: {:?}", begun.elapsed());
+-    }
+-
+     /// The sum of a state is that over all frames before it, in whatever order things came in, twice at one frame too, and it stays
+     /// when old frames are forgotten.
+     #[test]
+diff --git a/crates/pe-replica/src/replica/from_file.rs b/crates/pe-replica/src/replica/from_file.rs
+index 6a609ccf667deff8a9424d326090a0480445d58d..6cea834362cf525418692ce81ee661d6781e6ec5 100644
+--- a/crates/pe-replica/src/replica/from_file.rs
++++ b/crates/pe-replica/src/replica/from_file.rs
+@@ -57,18 +57,13 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Places for ReplicaImpl<W> {
+     fn uses_older(&mut self, cells: &BTreeMap<CellKey, Frame>) {
+         self.cells.older.retain(|c, _| cells.contains_key(c));
+         let Some(now) = self.world.part_world() else { return };
+-        // Each state is looked up once, however many places lie in it: every look compares it with the one before.
+-        let mut looked_up: BTreeMap<Option<Frame>, pe_world::walk::CellsNow<'_>> = BTreeMap::new();
+         for (c, from) in cells {
+             if self.cells.older.contains_key(c) || !now.here().has(c) {
+                 continue;
+             }
+             // Before anything can have come there because of them. If that is too long ago, the first state after it that is still kept.
+-            let kept = self.ring.frames().find(|f| f >= from);
+-            let then = looked_up.entry(kept).or_insert_with(|| {
+-                let state = kept.and_then(|f| self.ring.get(f)).and_then(|k| W::saved_world(&k.world));
+-                state.unwrap_or(now).cells_now()
+-            });
++            let kept = self.ring.frames().find(|f| f >= from).and_then(|f| self.ring.get(f));
++            let then = kept.and_then(|k| W::saved_world(&k.world)).unwrap_or(now);
+             self.cells.older.insert(*c, then.things_in(&[(*c, false)]));
+         }
+     }
+@@ -76,10 +71,10 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Places for ReplicaImpl<W> {
+     fn came_into(&self, cells: &BTreeSet<CellKey>) -> BTreeSet<CellKey> {
+         let Some(now) = self.world.part_world() else { return BTreeSet::new() };
+         let is_new = |x: &ObjectId, lay: &BTreeSet<ObjectId>| !lay.contains(x) && !now.open().things.contains_key(x);
+-        // Once for all of them: to look up where everything is costs a millisecond or more, whatever is asked.
+-        let there = std::cell::OnceCell::new();
+-        let lies = |c: &CellKey| there.get_or_init(|| now.cells_now()).things_in(&[(*c, false)]);
+-        let came = |c: &&CellKey| self.cells.older.get(c).is_some_and(|lay| lies(c).iter().any(|x| is_new(x, lay)));
++        let came = |c: &&CellKey| {
++            let lay = self.cells.older.get(c);
++            lay.is_some_and(|lay| now.things_in(&[(**c, false)]).iter().any(|x| is_new(x, lay)))
++        };
+         cells.iter().filter(came).copied().collect()
+     }
+ 
+@@ -90,14 +85,11 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Places for ReplicaImpl<W> {
+         };
+         let things = a.ids.len();
+         // Of what stands in it is remembered from here on.
+-        let stands = !a.woke && a.older.is_some();
+-        let lay: Vec<_> = if stands {
+-            let its = a.world.cells_now();
+-            let lies = |c: &CellKey| its.things_in(&[(*c, false)]).intersection(&a.ids).copied().collect();
+-            a.cells.iter().map(|(c, _)| (*c, lies(c))).collect()
+-        } else {
+-            Vec::new()
++        let lies = |c: &CellKey| -> BTreeSet<ObjectId> {
++            a.world.things_in(&[(*c, false)]).intersection(&a.ids).copied().collect()
+         };
++        let stands = !a.woke && a.older.is_some();
++        let lay: Vec<_> = a.cells.iter().filter(|_| stands).map(|(c, _)| (*c, lies(c))).collect();
+         self.arrive(*a).map_err(|e| match e {
+             ArriveError::Whole => NotPutIn::Whole,
+             ArriveError::Ahead | ArriveError::TooOld { .. } => NotPutIn::When,
+@@ -150,10 +142,7 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Places for ReplicaImpl<W> {
+         let a = super::cells::things_of(at, W::saved_world(&key.world), &key.image, [])?;
+         let known = |since: Frame| Known { state: CellState::Started { since }, within: false };
+         let of = |since: Frame| cells.iter().map(|c| (*c, known(since))).collect::<Vec<_>>();
+-        let waits = |w: &World| {
+-            let missing: Vec<_> = cells.iter().filter(|c| !w.here().has(c)).map(|c| (*c, false)).collect();
+-            !missing.is_empty() && !w.things_in(&missing).is_empty()
+-        };
++        let waits = |w: &World| cells.iter().any(|c| !w.here().has(c) && !w.things_in(&[(*c, false)]).is_empty());
+         if !self.world.part_world().is_some_and(waits) {
+             return Some(Box::new(Arrival { cells: of(at), ..a }));
+         }
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index a013afa8a3bce61b7303196278cd22298b6aac49..102e717a7fbeebf3f85083d8a8e1d19bc1fdb1d3 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -91,8 +91,8 @@ fn all_in(now: &CellsNow<'_>, cells: impl IntoIterator<Item = (CellKey, Known)>)
+ 
+ /// Whether `cell`, with `within` also all in it that `zone` holds, is among what came. An answer names each cell by itself, and one of them stands
+ /// for all in it only where that is nothing.
+-fn has_come(came: &dyn Fn(&CellKey) -> Option<bool>, cell: &CellKey, within: bool, zone: &Zone) -> bool {
+-    let Some(all) = came(cell) else { return false };
++fn has_come(came: &BTreeMap<CellKey, bool>, cell: &CellKey, within: bool, zone: &Zone) -> bool {
++    let Some(&all) = came.get(cell) else { return false };
+     let smaller = |n: i128| CellKey {
+         level: cell.level - 1,
+         c: [2 * cell.c[0] + (n & 1), 2 * cell.c[1] + (n >> 1 & 1), 2 * cell.c[2] + (n >> 2)],
+@@ -158,21 +158,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.cells.on_its_way.iter().copied().filter(|f| f.0 >= oldest).min()
+     }
+ 
+-    /// Which cells came in and aren't in the running world yet, since the frames from theirs on are still to be stepped again: also where an older
+-    /// copy is. For any of those `true` if it came with all in it.
+-    fn not_in_yet(&self) -> impl Fn(&CellKey) -> Option<bool> + '_ {
+-        let all_in = self.vector.came() == self.cells.arrivals.came_before(self.frame);
+-        let here = self.world.part_world().map(World::here);
+-        move |c| {
+-            if all_in {
+-                return None;
+-            }
+-            let since = here.and_then(|h| h.known(c)).and_then(|k| match k.state {
+-                CellState::Whole { since } | CellState::Started { since } => Some(since),
+-                CellState::Coming => None,
+-            });
+-            self.cells.arrivals.came_in(c, |came| since.is_none_or(|since| since < came))
++    /// The cells that came in and aren't in the running world yet, since the frames from theirs on are still to be stepped again: also where an older
++    /// copy is.
++    fn not_in_yet(&self) -> BTreeMap<CellKey, bool> {
++        if self.vector.came() == self.cells.arrivals.came_before(self.frame) {
++            return BTreeMap::new();
+         }
++        let here = self.world.part_world().map(World::here);
++        self.cells.arrivals.cells_but(|c, came| {
++            let known = here.and_then(|h| h.known(c));
++            known.is_some_and(|k| match k.state {
++                CellState::Whole { since } | CellState::Started { since } => since >= came,
++                CellState::Coming => false,
++            })
++        })
+     }
+ 
+     /// How much `ids` add to an answer as of `at`, whole groups as they go. With `most`, whether all but the largest group is more than that. It costs
+@@ -397,8 +396,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let was = comes.iter().copied().filter(|x| world.store().exists(*x));
+         let mut goes: BTreeSet<ObjectId> = was.collect();
+         if takes_out {
+-            // By what is looked up of that state already: a place at a time goes in, and as somebody leaves there are dozens.
+-            let named = goes.iter().copied().chain(self.cells_then(a.at)?.things_in(&of));
++            let named = goes.iter().copied().chain(world.things_in(&of));
+             // The ground under them is as it was.
+             let with = self.things_then(a.at, named)?.ids.into_iter().filter(|x| groups.group_of(*x).is_some());
+             goes.extend(with);
+@@ -638,7 +636,7 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+         asks.retain(|a| !has_come(&came, &a.cell, a.within, zone));
+         // What came as of this very frame can only be had newer as of the next one.
+         if let Some(g) = self.given.get(&at) {
+-            asks.retain(|a| !has_come(&|c| g.anew.get(c).copied(), &a.cell, a.within, zone));
++            asks.retain(|a| !has_come(&g.anew, &a.cell, a.within, zone));
+         }
+         if asks.is_empty() {
+             return asks;
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index 01502991e0c5a3a0573bf10f335255f8125656e4..ff18aa54aa6062d0ff2422e987b00bb2de6a9710 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -783,36 +783,6 @@ fn a_place_that_nobody_was_in_is_right_as_of_later_without_a_question() {
+     }
+ }
+ 
+-/// Many places stand in, and it is asked in which of them something lies that didn't come with them: the world is looked up once for all of them. Red with
+-/// one look for each place, which took a tick of 60 ms and more as somebody left (case 27).
+-#[test]
+-fn many_places_that_stand_in_are_looked_up_once() {
+-    let (mut two, mut f, _) = lacking();
+-    let mut go = |two: &mut Two, frames: u64| {
+-        (0..frames).for_each(|_| {
+-            f += 1;
+-            two.to(f);
+-        });
+-    };
+-    go(&mut two, 40);
+-    let cells = (20..30).flat_map(|x| (0..4).map(move |y| CellKey { level: ORDINARY, c: [x, y, 0] }));
+-    let cells: Vec<CellKey> = cells.filter(|c| !two.walker.world().here().has(c)).collect();
+-    assert!(cells.len() > 20, "{}", cells.len());
+-    let at = two.walker.walks().asks_as_of().expect("stated");
+-    assert!(two.walker.walks().stands_empty(&cells, at));
+-    go(&mut two, 30);
+-    let places = two.walker.r.places().expect("with places");
+-    let before = pe_world::tree::taken();
+-    assert!(places.came_into(&cells.iter().copied().collect()).is_empty(), "nobody was there");
+-    let came = pe_world::tree::taken() - before;
+-    // Anew, as of a frame of which there is a state.
+-    places.uses_older(&BTreeMap::new());
+-    places.uses_older(&cells.iter().map(|c| (*c, at)).collect());
+-    let used = pe_world::tree::taken() - before - came;
+-    println!("{} places: looked up {came} times for what came, {used} times as they are used", cells.len());
+-    assert!(came <= 1 && used <= 1, "{came}, {used}");
+-}
+-
+ /// (@chunks-reviewer) A place beside the walker's that nobody had stands in empty, and they push a brick in there. Then somebody gives the real one,
+ /// and knows nothing of the brick: the tower is there then, and the brick stays, and is no guess. Red with what the place held gone.
+ #[test]
+diff --git a/crates/pe-seams/src/lib.rs b/crates/pe-seams/src/lib.rs
+index 5a5ca4dc80f3120b314b9a2410216113e6d1bc56..33ae6ce5ea2e2e6e5c8cea741ea457b5e9d6540c 100644
+--- a/crates/pe-seams/src/lib.rs
++++ b/crates/pe-seams/src/lib.rs
+@@ -43,7 +43,6 @@ pub mod membership;
+ pub mod noted;
+ pub mod placed;
+ pub mod presence;
+-pub mod quick;
+ pub mod replica;
+ pub mod returning;
+ pub mod statement;
+@@ -124,7 +123,7 @@ pub mod clocks {
+     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+     use std::time::Instant;
+ 
+-    pub const NAMES: [&str; 66] = ["take", "let_come", "write_known", "own_again", "is_as_here", "sweep", "api_log", "api_snapshot", "api_watch", "api_keep", "api_around", "api_agreed", "api_news", "api_edits", "api_place", "drive_before", "drive_itself", "drive_watch", "drive_cutlog", "w_follow", "w_give_made", "w_wanted", "w_came", "w_old_look", "w_use_older", "w_handed", "w_newer", "w_mend", "w_due", "w_bring", "w_file", "l_drop", "l_lacks", "l_own", "l_guesses", "l_whom", "o_is_old", "o_is_old_in", "r_is_old", "r_is_old_in", "l_start", "w_ends", "w_hashes", "w_changed", "w_nobody", "w_others", "w_events", "w_own_due", "w_came_into", "w_tell", "w_keep_since", "w_stand_in", "w_complete", "n_as_of", "n_own", "n_not_in", "n_same", "n_rest", "b_stands", "b_put_in", "b_changes", "h_give", "h_take", "h_look", "o_work", "o_work_in"];
++    pub const NAMES: [&str; 64] = ["take", "let_come", "write_known", "own_again", "is_as_here", "sweep", "api_log", "api_snapshot", "api_watch", "api_keep", "api_around", "api_agreed", "api_news", "api_edits", "api_place", "drive_before", "drive_itself", "drive_watch", "drive_cutlog", "w_follow", "w_give_made", "w_wanted", "w_came", "w_old_look", "w_use_older", "w_handed", "w_newer", "w_mend", "w_due", "w_bring", "w_file", "l_drop", "l_lacks", "l_own", "l_guesses", "l_whom", "o_is_old", "o_is_old_in", "r_is_old", "r_is_old_in", "l_start", "w_ends", "w_hashes", "w_changed", "w_nobody", "w_others", "w_events", "w_own_due", "w_came_into", "w_tell", "w_keep_since", "w_stand_in", "w_complete", "n_as_of", "n_own", "n_not_in", "n_same", "n_rest", "b_stands", "b_put_in", "b_changes", "h_give", "h_take", "h_look"];
+     static NS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+     static TIMES: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+     /// How many of this player's own changes are open in the log.
+diff --git a/crates/pe-seams/src/presence/untold.rs b/crates/pe-seams/src/presence/untold.rs
+index 402160c759bbe7afc928f83f4e690ca1f0bb6123..8115e3a346304798a0599676e00ed3b060c71421 100644
+--- a/crates/pe-seams/src/presence/untold.rs
++++ b/crates/pe-seams/src/presence/untold.rs
+@@ -1,14 +1,13 @@
+ //! Where the others were without one player having been told of it ([`Untold`]): found once, for as many places as are asked about.
+ 
+ use std::cell::{OnceCell, RefCell};
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashMap};
+ 
+ use pe_core::coords::{CellKey, MAX_LEVEL, MIN_LEVEL};
+ 
+ use super::way::Way;
+ use super::{Had, Kind, Presences, Range, Trail, Zone};
+ use crate::ids::{Frame, MemberKey};
+-use crate::quick::QuickMap;
+ 
+ /// What is no longer right as of an earlier frame in the copies that one player has, for a look that asks it of thousands of cubes.
+ ///
+@@ -31,7 +30,7 @@ struct Seen {
+     /// The first of their stays that is in; all after it are.
+     first: Option<usize>,
+     /// Up to when a copy of each cell they had can be from and still lack what they did there, and the same of each cube around one.
+-    cells: QuickMap<CellKey, Frame>,
++    cells: HashMap<CellKey, Frame>,
+     /// The same of all there are, from when everybody was everywhere.
+     all: Option<Frame>,
+     /// The highest of `cells`.
+diff --git a/crates/pe-seams/src/presence/way.rs b/crates/pe-seams/src/presence/way.rs
+index 0bb82b7f87ade8ca4e7d6941d5e5b8ea7c41a321..b95047c323a255f8d2bb9a23c5c085d95e045eaf 100644
+--- a/crates/pe-seams/src/presence/way.rs
++++ b/crates/pe-seams/src/presence/way.rs
+@@ -4,14 +4,13 @@
+ //! While a player walks, most of the cells they are in stay the same: on a larger level for minutes or hours. So for each level
+ //! there is one [`Run`] for as long as its centre stays, and they are kept by pieces of space of [`PIECE`] cells a side.
+ 
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashMap};
+ use std::ops::{Deref, RangeInclusive};
+ 
+ use pe_core::coords::{CellKey, MAX_LEVEL};
+ 
+ use super::{Had, Stay};
+ use crate::ids::Frame;
+-use crate::quick::QuickMap;
+ 
+ /// As a power of two, how many cells of its level a piece has along a side.
+ const PIECE: u32 = 3;
+@@ -62,7 +61,7 @@ pub(super) struct Way {
+     /// By their first stay.
+     runs: Vec<Run>,
+     /// Which runs there are in each, in order.
+-    pieces: QuickMap<Piece, Vec<u32>>,
++    pieces: HashMap<Piece, Vec<u32>>,
+     open: BTreeMap<Slot, u32>,
+     /// Which stay began a run (true) or ended one: what comes late is worked out again, and then it is undone from the back.
+     done: Vec<(u32, u32, bool)>,
+diff --git a/crates/pe-seams/src/quick.rs b/crates/pe-seams/src/quick.rs
+deleted file mode 100644
+index bfe2176064f8e17acb61bac5939b287a4d55ee6f..0000000000000000000000000000000000000000
+--- a/crates/pe-seams/src/quick.rs
++++ /dev/null
+@@ -1,88 +0,0 @@
+-//! Tables by place that are looked into thousands of times in one tick ([`QuickMap`]).
+-
+-use std::collections::HashMap;
+-use std::hash::{BuildHasherDefault, Hasher};
+-
+-/// A table for keys that nobody can choose freely, such as the cells around a place: its hash takes a few nanoseconds where the ordinary one, which holds out
+-/// against chosen keys, takes most of the time of a look.
+-pub type QuickMap<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
+-
+-/// Each eight bytes are added and multiplied in.
+-#[derive(Clone, Copy, Debug, Default)]
+-pub struct Quick(u64);
+-
+-impl Quick {
+-    fn add(&mut self, x: u64) {
+-        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+-    }
+-}
+-
+-impl Hasher for Quick {
+-    fn write(&mut self, bytes: &[u8]) {
+-        let mut eights = bytes.chunks_exact(8);
+-        for x in &mut eights {
+-            self.add(u64::from_le_bytes(x.try_into().expect("eight bytes")));
+-        }
+-        let rest = eights.remainder();
+-        if !rest.is_empty() {
+-            let mut last = [0; 8];
+-            last[..rest.len()].copy_from_slice(rest);
+-            self.add(u64::from_le_bytes(last));
+-        }
+-    }
+-
+-    fn write_u8(&mut self, x: u8) {
+-        self.add(x.into());
+-    }
+-
+-    fn write_u32(&mut self, x: u32) {
+-        self.add(x.into());
+-    }
+-
+-    fn write_u64(&mut self, x: u64) {
+-        self.add(x);
+-    }
+-
+-    fn write_usize(&mut self, x: usize) {
+-        self.add(x as u64);
+-    }
+-
+-    fn finish(&self) -> u64 {
+-        // The best mixed bits are the highest; the table goes by the lowest ones too.
+-        self.0 ^ self.0 >> 32
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use std::collections::BTreeSet;
+-    use std::hash::{BuildHasher, BuildHasherDefault};
+-
+-    use pe_core::coords::CellKey;
+-
+-    use super::*;
+-
+-    /// Cells that lie side by side, on both sides of the origin and on every level, spread over the table: hardly more of them share a
+-    /// slot than if they had been thrown in. Red with the highest bits left out of the lowest.
+-    #[test]
+-    fn cells_side_by_side_are_spread_over_the_table() {
+-        let quick = BuildHasherDefault::<Quick>::default();
+-        for far in [0, 1 << 40] {
+-            let cells = (-3..13).flat_map(|level| {
+-                (-8..8).flat_map(move |x| {
+-                    (-8..8).flat_map(move |y| (-8..8).map(move |z| CellKey { level, c: [x + far, y - far, z] }))
+-                })
+-            });
+-            let hashes: Vec<u64> = cells.map(|c| quick.hash_one(c)).collect();
+-            let n = hashes.len();
+-            assert_eq!(n, 1 << 16);
+-            assert_eq!(hashes.iter().collect::<BTreeSet<_>>().len(), n, "no two are the same");
+-            // Thrown in, 63 % of the slots have at least one.
+-            let slots = hashes.iter().map(|h| h & (n as u64 - 1)).collect::<BTreeSet<_>>().len();
+-            assert!(slots > n * 55 / 100, "{far}: {slots} slots of {n}");
+-            // The table's first look at a slot goes by the highest seven.
+-            let tops = hashes.iter().map(|h| h >> 57).collect::<BTreeSet<_>>().len();
+-            assert_eq!(tops, 128);
+-        }
+-    }
+-}

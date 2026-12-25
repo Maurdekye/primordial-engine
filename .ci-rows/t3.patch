@@ -1,0 +1,308 @@
+diff --git a/crates/pe-harness/regions/cases.py b/crates/pe-harness/regions/cases.py
+index 18bbbbc00d25a76c69a701338ec6f335087f0ff2..173565612c6ec2f699c74155f32160efecb0525b 100644
+--- a/crates/pe-harness/regions/cases.py
++++ b/crates/pe-harness/regions/cases.py
+@@ -275,9 +275,17 @@ def ticks(p):
+ 
+ 
+ def consists(p):
++    """(Diagnosis, never lands) The same for each time that this player's game was started: `X-1` is the first, `X` the last."""
++    old = sorted((f for f in os.listdir(p.home) if re.fullmatch(r"ticks-\d+\.txt", f)), key=lambda f: int(f[6:-4]))
++    for k, f in enumerate(old):
++        consists_of(f"{p.name}-{k + 1}", p.home, f)
++    consists_of(p.name, p.home, "ticks.txt")
++
++
++def consists_of(name, home, file):
+     """(Diagnosis, never lands) What this game's longest ticks and each of its seconds consist of, in ms, by the clocks in the game."""
+     rows, before = [], {}
+-    with open(os.path.join(p.home, "ticks.txt"), encoding="utf-8") as f:
++    with open(os.path.join(home, file), encoding="utf-8") as f:
+         for l in f:
+             if l.startswith("long "):
+                 d = {k: float(v) for k, v in re.findall(r"(\w+)=(-?[\d.]+)(?= |$)", l.rstrip())}
+@@ -289,16 +297,16 @@ def consists(p):
+     whole = lambda d: " ".join(f"{k[:-3]}={d.get(k, 0):.0f}" for k in ("tick_ms", "cpu_ms", "diverge_ms", "advance_ms", "ingest_ms", "agree_ms", "publish_ms"))
+     # The whole trace is too long to print with all the clocks in it: every tick's time, and what of it was walking and exchanging.
+     over = [d for d, _, _ in rows if d["tick_ms"] > 50]
+-    print(f"PARTS {p.name}: {len(over)} of {len(rows)} ticks over 50 ms, {sum(d['t'] > 12 for d in over)} of them after the first 12 s")
+-    short = os.path.join(p.home, "ticks-short.txt")
++    print(f"PARTS {name}: {len(over)} of {len(rows)} ticks over 50 ms, {sum(d['t'] > 12 for d in over)} of them after the first 12 s")
++    short = os.path.join(home, f"short-{name}.txt")
+     with open(short, "w", encoding="utf-8") as f:
+         f.writelines(f"long t={d['t']:.3f} p={d.get('p', 0):.0f} tick_ms={d['tick_ms']} diverge_ms={d.get('diverge_ms', 0)} advance_ms={d.get('advance_ms', 0)} resim={d.get('resim', 0):.0f}"+chr(10) for d, _, _ in rows)
+-    as_text(f"short ticks of {p.name}", short)
+-    print(f"PARTS {p.name}: the 25 longest ticks")
++    as_text(f"short ticks of {name}", short)
++    print(f"PARTS {name}: the 25 longest ticks")
+     for d, parts, times in sorted(sorted(rows, key=lambda r: -r[0]["tick_ms"])[:25], key=lambda r: r[0]["t"]):
+         wrote = " ".join(f"{k[3:]}={v:.0f}" for k, v in times.items() if k.startswith("wk_") and v)
+-        print(f"PARTS {p.name} {d['t']:7.2f} s {whole(d)} | {big(parts, times, 1)} | write_known: {wrote or 'nothing'}")
+-    print(f"PARTS {p.name}: each second")
++        print(f"PARTS {name} {d['t']:7.2f} s {whole(d)} | {big(parts, times, 1)} | write_known: {wrote or 'nothing'}")
++    print(f"PARTS {name}: each second")
+     seconds = {}
+     for d, parts, times in rows:
+         n, a, b, c = seconds.setdefault(int(d["t"]), (Counter(), Counter(), Counter(), Counter()))
+@@ -307,9 +315,12 @@ def consists(p):
+         a.update({k: v for k, v in d.items() if k.endswith("_ms")})
+         b.update(parts)
+         c.update(times)
++    whole_ones = sorted(seconds)[1:-1]
++    few = [(at, seconds[at][0]["ticks"], round(seconds[at][1]["tick_ms"])) for at in whole_ones if seconds[at][0]["ticks"] < 30] + [(at, 0, 0) for at in range(whole_ones[0], whole_ones[-1]) if at not in seconds] if whole_ones else []
++    print(f"PARTS {name}: {len(few)} of {len(whole_ones)} seconds with fewer than 30 ticks (second, ticks, ms of work): {sorted(few)}")
+     for at, (n, a, b, c) in sorted(seconds.items()):
+         if a["tick_ms"] >= 100:
+-            print(f"PARTS {p.name} {at:4} s {n['ticks']} ticks, {n['resim']} again, {whole(a)} | {big(b, c, 5)}")
++            print(f"PARTS {name} {at:4} s {n['ticks']} ticks, {n['resim']} again, {whole(a)} | {big(b, c, 5)}")
+ 
+ 
+ def counted(p):
+@@ -1658,12 +1669,13 @@ def comes_back_at_once_among_three(s, check):
+     ends_well(s, check)
+ 
+ 
+-def keeps_busy(s, n, home, over, trouble):
+-    """Until `over`, this player walks to and fro by `home`, waves a hand, and lets one of ten boxes fall every three seconds."""
++def keeps_busy(s, n, home, over, trouble, does=("walks", "waves", "drops")):
++    """Until `over`, this player walks to and fro by `home`, waves a hand, and lets one of ten boxes fall every three seconds, or only
++    some of that."""
+     x, z = home
+     side = [(x + 2.5, STEP / 2 + 0.01, z - 1 - 0.7 * i) for i in range(10)]
+-    got = s[n].make(*[box(f"$b{i}", f"Busy {n} {i}", at) for i, at in enumerate(side)], label=f"{n}'s boxes")
+-    boxes, again_at, k = [got[f"$b{i}"] for i in range(10)], 0.0, 0
++    got = s[n].make(*[box(f"$b{i}", f"Busy {n} {i}", at) for i, at in enumerate(side)], label=f"{n}'s boxes") if "drops" in does else {}
++    boxes, again_at, k = list(got.values()), 0.0, 0
+     there, back = 1.6, "body turn 180 1"
+     while not over.is_set():
+         try:
+@@ -1673,20 +1685,38 @@ def keeps_busy(s, n, home, over, trouble):
+                 off = (0, 0) if at == NOWHERE else (x - at[0], z - at[2])
+                 right = [f"body walk {math.copysign(1, d):g} 0 {abs(d) / WALK:.2f}" for d in off[:1] if abs(d) > 0.2]
+                 along = [f"body walk 0 {math.copysign(1, -d):g} {abs(d) / WALK:.2f}" for d in off[1:] if abs(d) > 0.2]
+-                to_and_fro = [f"body walk 0 1 {there}", back, f"body walk 0 1 {there}", back] * 5
+-                s[n].play("right rest 0.5", *["right swing 0.6 0.3 0 0.6", "right swing -0.6 -0.3 0 0.6", "right wait 0.8"] * 13, *right, *along, *to_and_fro)
++                to_and_fro = [f"body walk 0 1 {there}", back, f"body walk 0 1 {there}", back] * 5 if "walks" in does else ["body wait 26"]
++                waves = ["right swing 0.6 0.3 0 0.6", "right swing -0.6 -0.3 0 0.6", "right wait 0.8"] * 13 if "waves" in does else []
++                s[n].play("right rest 0.5", *waves, *right, *along, *to_and_fro)
+                 again_at = s.now() + (abs(off[0]) + abs(off[1])) / WALK + 5 * 2 * (there + 1) + 0.5
+             i = k % 10
+             k += 1
+-            s[n].make({"op": "set", "id": boxes[i], "field": "Transform.position", "value": offset((side[i][0] + 0.4 * (k // 10 % 3), 1.2, side[i][2]))}, label=f"{n} lets a box fall")
++            if boxes:
++                s[n].make({"op": "set", "id": boxes[i], "field": "Transform.position", "value": offset((side[i][0] + 0.4 * (k // 10 % 3), 1.2, side[i][2]))}, label=f"{n} lets a box fall")
+         except Refused as e:
+             trouble.append(f"{n} at {s.now():.0f} s: {str(e)[:200]}")
+         over.wait(3)
+ 
+ 
++# A game says each second what waits on its lines, and one made for measuring also what came of whom (`CAME at`).
++OFTEN = {"PE_LINES": "1"}
+ CAME = re.compile(r"; of (\w{8}) came (\d+) entries (\d+) B, (\d+) of them late (\d+) B, frames (\d+) to (\d+)")
+ 
+ 
++def stood_still(s, n, since, until_):
++    """For how long the frame up to which this player's game says all is settled stayed the same, at the longest, and how far behind it was."""
++    said, still, first = [x for x in (s[n].settling() or [[]])[-1] if since <= x[0] <= until_], (0.0, None), None
++    for x in said:
++        if first is None or x[2] != first[2]:
++            first = x
++        still = max(still, (x[0] - first[0], x), key=lambda a: a[0])
++    if not said:
++        return f"{n}'s settling says nothing"
++    most = max(said, key=lambda x: x[1])
++    return (f"{n}'s settling stood still for {still[0]:.1f} s at the longest" + (f" (at frame {still[1][2]}, waiting for {still[1][3]})" if still[1] else "")
++            + f", and was at most {most[1]:.1f} s behind (at {most[0] - since:.0f} s, waiting for {most[3]})")
++
++
+ def how_joining_went(s, who, began, inside, stated, until_):
+     """Says what it took until `who` was in and said something of the world, and what that did to the others."""
+     since = lambda t: "never" if t is None else f"{t - began:.1f} s after the start"
+@@ -1694,16 +1724,7 @@ def how_joining_went(s, who, began, inside, stated, until_):
+     settled = next((t for t, behind, frame, _ in (s[who].settling() or [[]])[-1] if stated and t >= stated and frame and behind <= SETTLED_WITHIN), None)
+     s.say(f"JOINED {who}: what the players state is settled within {SETTLED_WITHIN:g} s for {who} {since(settled)}")
+     for n in (n for n in s.names if n != who and s[n].running()):
+-        said = [x for x in (s[n].settling() or [[]])[-1] if began - 2 <= x[0] <= until_]
+-        # The longest time in which the frame that is settled stayed the same.
+-        still, first = (0.0, None), None
+-        for x in said:
+-            if first is None or x[2] != first[2]:
+-                first = x
+-            still = max(still, (x[0] - first[0], x), key=lambda a: a[0])
+-        most = max(said, key=lambda x: x[1], default=None)
+-        s.say(f"JOINED {who}: {n}'s settling " + (f"stood still for {still[0]:.1f} s at the longest" + (f" (at frame {still[1][2]}, waiting for {still[1][3]})" if still[1] else "")
+-              + f", and was at most {most[1]:.1f} s behind (at {most[0] - began:.0f} s, waiting for {most[3]})" if most else "says nothing"))
++        s.say(f"JOINED {who}: {stood_still(s, n, began, until_)}")
+     # Only a game made for measuring says this (`CAME at`).
+     lines = [(t, l) for t, l in s[who].lines if l.startswith("CAME at") and t >= began]
+     names = {s[n].key(): n for n in s.names if s[n].key()}
+@@ -1720,21 +1741,54 @@ def how_joining_went(s, who, began, inside, stated, until_):
+             s.say(f"JOINED {who}: {n}'s ticks: {ticks(s[n])}")
+ 
+ 
+-def joins_later(s, check, alone, far=140.0, most=300.0):
+-    """W and B play far from each other for `alone` seconds, and go on while C joins beside W."""
+-    # By the origin, where W stands anyway.
+-    ground(s["W"], "Field", (0, 0, -far / 2), (20, 0.5, far / 2 + 20))
+-    arrive(s, "B", (0, 0, -far))
+-    over, trouble, homes = threading.Event(), [], {"W": (0, 0), "B": (0, -far)}
+-    busy = [threading.Thread(target=keeps_busy, args=(s, n, at, over, trouble), daemon=True) for n, at in homes.items()]
++def both_busy(s, far, x=0.0, z=0.0, **does):
++    """W by the origin, where they stand anyway, or by `x`, `z`, and B `far` from there do something until the event is set. Gives back
++    that, what went wrong, and the two threads."""
++    ground(s["W"], "Field", (x, 0, z - far / 2), (20 + abs(x), 0.5, far / 2 + 20 + abs(z)))
++    arrive(s, "B", (x, 0, z - far))
++    over, trouble, homes = threading.Event(), [], {"W": (x, z), "B": (x, z - far)}
++    busy = [threading.Thread(target=keeps_busy, args=(s, n, at, over, trouble), kwargs=does, daemon=True) for n, at in homes.items()]
+     for b in busy:
+         b.start()
++    return over, trouble, busy
++
++
++def holds_far_away(s, far=2000.0, x=14.0, z=14.0, long=1500):
++    """W plays as ever. B stands in one place on the other side of the origin, 2 km away, and moves something in the hand all the while: each
++    of those actions names where it is, so W hears nothing of B, not even that they walked somewhere else."""
++    ground(s["W"], "Field", (x, 0, z), (30, 0.5, 40))
++    ground(s["W"], "Far field", (x, 0, z - far), (8, 0.5, 8))
++    arrive(s, "B", (x, 0, z - far))
++    held = s["B"].make(box("$h", "Held", (x + 0.25, 0.1, z - far - 0.45)))["$h"]
++    time.sleep(1.5)
++    # All in one: a hand lets go when its next steps begin.
++    s["B"].play("right reach first 0.8", "right wait 0.2", "right close", "right wait 0.4", "right lift 0.5 0.6",
++                *["right swing 0.3 0.1 0 0.5", "right swing -0.3 -0.1 0 0.5", "left swing -0.3 0.1 0 0.5", "left swing 0.3 -0.1 0 0.5"] * long)
++    if not soon(8, lambda: holder(s["B"], held) == member(s["B"])):
++        raise Failed("B didn't get hold of the box")
++    over, trouble = threading.Event(), []
++    busy = [threading.Thread(target=keeps_busy, args=(s, "W", (x, z), over, trouble), daemon=True)]
++    busy[0].start()
++    return over, trouble, busy
++
++
++def last_heard(s, n, of):
++    """How old the newest action is that this player's game has of another one, if it says so."""
++    line = next((l for _, l in reversed(s[n].lines) if l.startswith("CAME at")), "")
++    newest = next((int(m[-1]) for m in CAME.findall(line) if m[0] == s[of].key()), None)
++    return f"{n} doesn't say what they heard of {of}" if newest is None else f"the newest action of {of} that {n} has is {(s[n].info()['frame'] - newest) / 60:.0f} s old"
++
++
++def joins_later(s, check, alone, begin=lambda s: both_busy(s, 140.0), beside=(-4, 0, -4), most=300.0, within=None):
++    """W and B play far from each other for `alone` seconds, and go on while C joins beside W, `within` so many seconds."""
++    over, trouble, busy = begin(s)
+     time.sleep(alone)
++    s.say(f"JOINED C: just before, {last_heard(s, 'W', 'B')}")
+     s.say(f"C joins now; W stands at {stands_at(s['W'])}, B at {stands_at(s['B'])}")
+     began, inside, stated = s.now(), None, None
+     first = lambda: next((t for t, l in s["C"].lines if t >= began and re.match(r"CAME at \d+: stated \d", l)), None)
+     try:
+-        arrive(s, "C", (-4, 0, -4), within=most)
++        arrive(s, "C", beside, within=most)
+         inside = s.now()
+         if s["C"].said("CAME at", 0) or soon(5, lambda: s["C"].said("CAME at", 0)):
+             soon(most, first)
+@@ -1745,20 +1799,76 @@ def joins_later(s, check, alone, far=140.0, most=300.0):
+         for b in busy:
+             b.join(30)
+         how_joining_went(s, "C", began, inside, stated, s.now())
++    if within:
++        # An ordinary game doesn't say when it first said something of the world.
++        last = stated if s["C"].said("CAME at", 0) else inside
++        check(f"C was in within {within:g} s", last and last - began <= within,
++              f"{inside - began:.1f} s, the first statement {'not known' if stated is None else f'after {stated - began:.1f} s'}")
+     check("W and B could act all the while", len(trouble) <= 2, trouble[:6] or "")
+     ends_well(s, check, within=120)
+ 
+ 
+-@case(31, "Two play far apart for a minute, and a friend joins beside one of them", "WBC", env={"PE_LINES": "1"})
++@case(31, "Two play far apart for a minute, and a friend joins beside one of them", "WBC", env=OFTEN)
+ def joins_after_a_minute(s, check):
+     joins_later(s, check, 60.0)
+ 
+ 
+-@case(32, "Two play far apart for ten minutes, and a friend joins beside one of them", "WBC", env={"PE_LINES": "1"})
++@case(32, "Two play far apart for ten minutes, and a friend joins beside one of them", "WBC", env=OFTEN)
+ def joins_after_ten_minutes(s, check):
+     joins_later(s, check, 600.0)
+ 
+ 
++@case(39, "One plays for ten minutes, another stands 2 km away with something in the hand, and a friend joins the first", "WBC", env=OFTEN)
++def joins_while_one_is_very_far(s, check):
++    # Whoever joins needs all that the far one did since the last thing the near one heard of them (@engine-architect, @diverge-eng).
++    joins_later(s, check, 600.0, holds_far_away, (10, 0, 10), within=10.0)
++
++
++def only(s, check, *does, x=0.0, z=0.0, far=140.0, play=60.0):
++    # In case 31 nothing settled for a hundred seconds, while two walked, waved and let boxes fall so far from each other (2026-12-26).
++    over, trouble, busy = both_busy(s, far, x, z, does=does)
++    began = s.now()
++    time.sleep(play)
++    over.set()
++    for b in busy:
++        b.join(30)
++    ended, what, keys = s.now(), f"BUSY {', '.join(does)}, W by x = {x:g}, z = {z:g} m", {s[n].key(): n for n in "WB"}
++    for n in "WB":
++        s.say(f"{what}: {stood_still(s, n, began, ended)}")
++        came = [(t, {keys.get(k, k): int(many) for k, many, *_ in CAME.findall(l)}) for t, l in s[n].lines if l.startswith("CAME at") and began + 10 <= t <= ended - 5]
++        if len(came) > 1:
++            (t0, a), (t1, b) = came[0], came[-1]
++            s.say(f"{what}: {n} got " + ", ".join(f"{(b[m] - a.get(m, 0)) / (t1 - t0):.0f} actions a second of {m}" for m in b if m != n))
++    check("W and B could act all the while", len(trouble) <= 2, trouble[:6] or "")
++    ends_well(s, check, within=120)
++
++
++@case(34, "Two are far apart for a minute, and only walk", "WB", env=OFTEN)
++def only_walk(s, check):
++    only(s, check, "walks")
++
++
++@case(35, "Two are far apart for a minute, stand still and only wave a hand", "WB", env=OFTEN)
++def only_wave(s, check):
++    only(s, check, "waves")
++
++
++@case(36, "Two are far apart for a minute, stand still and only let boxes fall", "WB", env=OFTEN)
++def only_drop(s, check):
++    only(s, check, "drops")
++
++
++# At the origin the borders of the places of all sizes meet, and whoever walks across it is in other places of every size at once.
++@case(37, "Two are far apart for a minute, walk, wave and let boxes fall, both on the same side of the world's origin", "WB", env=OFTEN)
++def beside_the_origin(s, check):
++    only(s, check, "walks", "waves", "drops", x=14.0, z=-10.0)
++
++
++@case(38, "Two are far apart for a minute, walk, wave and let boxes fall, one on each side of the world's origin", "WB", env=OFTEN)
++def the_origin_between(s, check):
++    only(s, check, "walks", "waves", "drops", x=14.0, z=14.0, far=150.0)
++
++
+ @case(33, "As case 27, but B reaches only W directly, for the whole game, and A comes back to B twice", "WAB")
+ def reaches_only_one(s, check, far=120.0, gone=3.0):
+     # Two friends behind home routers may never see each other directly (@engine-architect).
+diff --git a/crates/pe-harness/tests/regions_cases.rs b/crates/pe-harness/tests/regions_cases.rs
+index caaa492910909a85d8833b7002d5ea6f1feb7c9a..7c8be38922cbbf7d21f59fa2dd63b02f69aa939f 100644
+--- a/crates/pe-harness/tests/regions_cases.rs
++++ b/crates/pe-harness/tests/regions_cases.rs
+@@ -84,8 +84,8 @@ fn the_first_cases_with_a_range() {
+ /// Never lands: this case, with the clocks in the game.
+ #[test]
+ #[ignore = "diagnosis"]
+-fn one_27_clocks() {
+-    assert!(run(&["27", "--range", "2"], Some("2")), "case 27 is red");
++fn one_26_clocks() {
++    assert!(run(&["26", "--range", "2"], Some("2")), "case 26 is red");
+ }
+ 
+ macro_rules! cases {
+@@ -132,6 +132,12 @@ cases! {
+     a_friend_joins_after_a_minute = 31,
+     a_friend_joins_after_ten_minutes = 32,
+     reaches_only_one_of_the_others = 33,
++    two_far_apart_only_walk = 34,
++    two_far_apart_only_wave = 35,
++    two_far_apart_only_drop_boxes = 36,
++    two_far_apart_beside_the_origin = 37,
++    two_far_apart_with_the_origin_between = 38,
++    a_friend_joins_while_one_is_very_far = 39,
+ }
+ 
+ /// The cases read a game's faults from its console, by `regions/faults.txt`. A line that the game no longer says would make them
