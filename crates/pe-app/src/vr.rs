@@ -531,7 +531,6 @@ impl FrameSink for VrSink {
         let Some(target) = self.targets.stereo(frame.image, frame.depth_image, self.extent) else {
             return false;
         };
-        self.renderer.set_picture_period(frame.timing.predicted_display_period_ns as f32 / 1e6);
         let stats = self.renderer.render_stereo(&presented.scene, cameras, &target);
         let total = batch.views.last().map(|v| v.counters.frames_resimulated);
         let display = self.presenter.display().counters();
