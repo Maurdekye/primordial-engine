@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 0210786ab5d8ecae9809923544da23f560e97a2b..336fa7e30e9b3df40fc5cade42f78f015df12c35 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -451,7 +451,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             x
+         };
+         let (mut same, mut other): (BTreeSet<_>, BTreeSet<_>) = ids.iter().copied().partition(is_same);
+-        while !same.is_empty() && !other.is_empty() {
++        while false && !same.is_empty() && !other.is_empty() {
+             let tops: BTreeSet<ObjectId> = other.iter().map(|x| top(*x)).collect();
+             let beside: BTreeSet<ObjectId> =
+                 other.iter().filter(|x| self.physics.has_body(**x)).flat_map(|x| self.physics.island_of(*x)).collect();
