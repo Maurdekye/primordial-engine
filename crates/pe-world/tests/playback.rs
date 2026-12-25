@@ -250,8 +250,14 @@ fn a_song_in_a_folder_takes_no_time() {
     assert!(f.w.inert(stored));
     let hour = 1_200 + 60 * 3_600;
     f.w.set_frame(Frame(hour));
-    let copy =
-        |source| Op::Copy { source: Target::Existing(source), new: 0, parent: Target::Root, index: None, size: 1 };
+    let copy = |source| Op::Copy {
+        source: Target::Existing(source),
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[source]),
+    };
     let o = f.by_a(hour, vec![copy(stored)]);
     let Outcome::Applied { created, .. } = &o else { panic!("{o:?}") };
     let p = *f.w.store().get::<Playback>(created[0]).unwrap();

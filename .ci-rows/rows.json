@@ -1,0 +1,101 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b31deb9490238dbcad1b13e81ad67b5ad001de83",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_is_back_before_their_leaving_was_whole_is_counted_for_anew"
+   ],
+   "fails": [
+    "whoever_is_back_before_their_leaving_was_whole_is_counted_for_anew"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "066f47a02814e156f05734699eaca39f524896a7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "eb9bad1937153fde823e898f0415c8fb9139307b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_comes_in_over_a_bad_line_lacks_nothing_for_good",
+    "what_somebody_did_before_they_left_counts"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "eb9bad1937153fde823e898f0415c8fb9139307b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--ignored",
+    "a_thousand_joins_over_a_bad_line"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "eb9bad1937153fde823e898f0415c8fb9139307b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--ignored",
+    "two_thousand_other_joins_over_a_bad_line"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
