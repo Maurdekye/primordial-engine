@@ -155,7 +155,8 @@ impl AudioTrial {
         // message taken off `slot_rx`, and between two drains of `return_rx` the voice thread sends at most one
         // release and one assign per slot (voicemix.rs, `RETURNS`).
         let (return_tx, return_rx) = mpsc::sync_channel(voicemix::RETURNS);
-        let mouths: voicemix::Mouths = Arc::new(std::sync::Mutex::new(Vec::with_capacity(voicemix::MAX_MOUTHS)));
+        let around = voicemix::Around { mouths: Vec::with_capacity(voicemix::MAX_MOUTHS), part: false };
+        let mouths: voicemix::Mouths = Arc::new(std::sync::Mutex::new(around));
         let bus_gain = Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits()));
         let bus = voicemix::VoiceBus::new(slot_rx, return_tx, mouths.clone(), bus_gain.clone());
         let voice = VoiceSink { slots: slot_tx, returns: return_rx, bus_gain };
