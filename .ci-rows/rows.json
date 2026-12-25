@@ -1,0 +1,44 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7c19510137b20ced7ab0549d6566a73892b2ef5c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "sim::tests::ten_times_two_who_come_back_together"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f1b609e59bbfddc2bb4c51802ec7991b7bb5082",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "sim::tests::ten_times_two_who_come_back_together"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
