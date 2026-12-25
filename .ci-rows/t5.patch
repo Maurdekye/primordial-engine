@@ -1,0 +1,161 @@
+diff --git a/crates/pe-agree/src/statements.rs b/crates/pe-agree/src/statements.rs
+index e090abf2fa21347cc69e68365ab02cf79d36c9f2..7e26337ffd6af82d73bb9adfe07aef5ee64b3d43 100644
+--- a/crates/pe-agree/src/statements.rs
++++ b/crates/pe-agree/src/statements.rs
+@@ -855,9 +855,7 @@ impl Statements {
+                 }
+                 false => BTreeSet::new(),
+             };
+-            // Nor can anybody say any more that they had what somebody else lacked there.
+-            let all_kept = all.len() == then.len();
+-            let fits = last_with.is_empty() || self.fits_but_for_final(*e, &all, all_kept, &counts(*e), ranges);
++            let fits = last_with.is_empty() || self.fits_with(&last_with, *e, &all, &counts(*e));
+             if !fits || self.some_differ(*e, &all) && !*fits_again {
+                 return false;
+             }
+@@ -866,26 +864,29 @@ impl Statements {
+         true
+     }
+ 
+-    /// Whether what `all` stated of `f` fits, but for what [stays as it is](Self::is_final). What one of them lacks or guesses counts only if
+-    /// `all_kept`: that is all who stated it.
+-    fn fits_but_for_final(
++    /// Whether what `gone`, who have left or were away since, stated of `f` fits with what everybody else of `all` stated there, but for what [stays as it is](Self::is_final).
++    ///
++    /// Only that would never be compared again. What there is between two who are still there has to fit at the later frame that is to settle, and so has what one of them lacked: nobody states `f` anew for
++    /// something that came only later, so nothing would ever settle again (case 44: somebody new came and left while another one waited for a place). Nor does it count that one of `gone` holds
++    /// other things than somebody else, if either lacked or guessed something ([`differ`]).
++    fn fits_with(
+         &self,
++        gone: &BTreeSet<MemberKey>,
+         f: Frame,
+         all: &[(MemberKey, &Held)],
+-        all_kept: bool,
+         counts: &[MemberKey],
+-        ranges: &dyn Ranges,
+     ) -> bool {
+-        let stated: Vec<_> = all.iter().map(|(m, h)| (*m, &*h.stated)).collect();
+         let open: Vec<_> = all.iter().filter(|(m, h)| !self.is_final(m, f, h)).map(|(m, h)| (*m, &*h.stated)).collect();
+-        let mut waits = Vec::new();
+-        for (i, a) in open.iter().enumerate() {
+-            open[i + 1..].iter().for_each(|b| pair(*a, *b, &mut waits));
+-            if all_kept {
+-                missing(f, *a, &stated, ranges, &mut waits);
++        let fit = |a: (MemberKey, &Stated), b: (MemberKey, &Stated)| {
++            let mut waits = Vec::new();
++            if gone.contains(&a.0) || gone.contains(&b.0) || a.0 != b.0 {
++                pair(a, b, &mut waits);
+             }
+-        }
+-        waits.is_empty() && open.iter().all(|a| a.1.with.iter().all(|w| counts.contains(&w.member)))
++            let all_there = a.1.is_whole() && b.1.is_whole();
++            waits.iter().all(|w| matches!(w, Wait::Differ(..)) && !all_there)
++        };
++        open.iter().enumerate().all(|(i, a)| open[i + 1..].iter().all(|b| fit(*a, *b)))
++            && open.iter().all(|a| a.1.with.iter().all(|w| counts.contains(&w.member)))
+     }
+ 
+     /// All that `frame` waits for, in order; nothing if it fits.
+diff --git a/crates/pe-agree/src/statements_tests.rs b/crates/pe-agree/src/statements_tests.rs
+index aed8f153d6835447018516273a9219be02c5de78..23249214c56f0f1bd9306e59ea8ac39b381bc8d5 100644
+--- a/crates/pe-agree/src/statements_tests.rs
++++ b/crates/pe-agree/src/statements_tests.rs
+@@ -876,8 +876,7 @@ fn an_old_word_of_another_s_doesn_t_hide_what_one_who_is_gone_told() {
+ }
+ 
+ /// C is gone after 2 G, and B lacks so many places from there on that its statement of 2 G isn't kept any more. What A and C had there still has to
+-/// fit: nobody else would notice. If C lacked something there that only B had, nobody can say so any more, and it holds nothing up. Red with that
+-/// looked at all the same: nothing would ever settle again.
++/// fit: nobody else would notice. If C lacked something there that only B had, it holds nothing up. Red with that looked at: nothing would ever settle again.
+ #[test]
+ fn what_isn_t_kept_of_another_doesn_t_hide_what_one_who_is_gone_told() {
+     for (told, lacked) in [(true, false), (false, false), (true, true)] {
+@@ -936,6 +935,72 @@ fn a_frame_after_somebody_s_end_waits_for_the_last_one_with_them() {
+     assert_eq!(s.settle(Frame(3 * G), counts, &none(), &Away::default()), Some(Frame(3 * G)));
+ }
+ 
++/// (Case 44) C comes and leaves while B lacks a place, or only guesses something. B gets it later, and states what came before that no more. What B lacked there says nothing of C, so it holds nothing up; what C told B still
++/// has to have come. The same for what was between A and B there, who are both still here: that B hadn't put in all of A's yet, or that the two counted from different frames. Red with what B lacked
++/// counted (nothing would ever settle again), with A and B compared there, with what B and C both have compared all the same, and with nothing compared at all.
++#[test]
++fn what_somebody_lacked_as_another_one_left_holds_nothing_up_once_they_have_it() {
++    type Change = fn(&mut Stated);
++    let nothing: Change = |_| {};
++    let lacks: Change = |x| x.lacks = vec![lack(1, false)];
++    let guesses: Change = |x| x.open = vec![ObjectId::from_u128(7)];
++    // C had gone before they had heard that B lacks it, and left out nothing.
++    let not_heard: Change = |x| (x.lacks, x.with[1].both) = (vec![lack(1, false)], Short([0; 16]));
++    let not_come: Change = |x| (x.lacks, x.with[1].got) = (vec![lack(1, false)], Short([0; 16]));
++    let otherwise: Change = |x| x.with[1].both = Short([0; 16]);
++    let other_actions: Change = |x| x.with[0].acts = Short([0; 16]);
++    let anew: Change = |x| x.with[0].since = Frame(7);
++    for (what, change, goes_on) in [
++        ("nothing", nothing, true),
++        ("lacks", lacks, true),
++        ("guesses", guesses, true),
++        ("not heard", not_heard, true),
++        ("not come", not_come, false),
++        ("otherwise", otherwise, false),
++        ("other actions", other_actions, true),
++        ("anew", anew, true),
++    ] {
++        // C leaves after 2 G, or is back at 4 G and leaves again after 5 G, as in that game.
++        for twice in [false, true] {
++            let with_c = |f: u64| f <= 2 || twice && (4..=5).contains(&f);
++            let counts = |f: Frame| if with_c(f.0 / G) { ALL.to_vec() } else { vec![A, B] };
++            let settle =
++                |s: &mut Statements, f| s.settle(Frame(f * G), counts, &none(), &Away(vec![A, C])).map(|f| f.0 / G);
++            let of = |m, f: u64| {
++                let mut x = fine(m, f * G);
++                x.with.retain(|w| w.member != C || with_c(f));
++                x
++            };
++            let (mut s, back) = (all_at(&[G, 2 * G]), if twice { 6 } else { 3 });
++            for f in 2..=12 {
++                let mut of_b = of(B, f);
++                if with_c(f) {
++                    change(&mut of_b);
++                } else if f <= back {
++                    // B still lacks it there: whatever C did, that waits.
++                    of_b.lacks = vec![lack(1, false)];
++                }
++                s.own(of(A, f), Heard::default(), Frame(f * G));
++                s.take(&said(B, 10 + f, of_b), Frame(f * G));
++                if with_c(f) {
++                    s.take(&said(C, 10 + f, of(C, f)), Frame(f * G));
++                }
++                if f == back {
++                    let last = if what != "nothing" {
++                        1
++                    } else if twice {
++                        5
++                    } else {
++                        2
++                    };
++                    assert_eq!(settle(&mut s, f), Some(last), "{what}, twice {twice}");
++                }
++            }
++            assert_eq!(settle(&mut s, 12), goes_on.then_some(12), "{what}, twice {twice}");
++        }
++    }
++}
++
+ /// When it becomes known where the time of somebody gone ended, everybody has stated later frames already, with them in it, and all of
+ /// that fits together. None of it counts any more: each has to be stated again without them. Found in the model of settling (seed 85).
+ /// Red without a look at whom a statement reckons with.
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index 3951a9a09c9465151de67877a88df6950ea46896..ccdd3156e93e73d23a4d63d43b6015d803f8f107 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -1403,7 +1403,10 @@ each part).
+ 
+ - **Who counts at a frame:** its members there by the fold, silent or not, but for those whose time ended before it; and whoever
+   is no member any more and has no end yet. Once they have one, the last frame that all have stated with them has to fit
+-  before anything after it does (`Statements::passes`).
++  before anything after it does (`Statements::passes`). **Only as far as it is about them:** what they and each of the others
++  stated there (`fits_with`). What those who are still there lacked or guessed at it, or had different among themselves, doesn't count:
++  the later frame has to fit in all of that by itself, and nobody states the old one anew for what comes later. Without this nothing ever settled
++  again once somebody new had come and left while another one waited for a place (case 44, `l44-750a`).
+ - **It is said of stated frames only,** and one that fits settles all before it: what a statement names runs since the
+   beginning. What differed between two stated frames and is equal again shows in a cell's running hash if anything
+   happened in it.

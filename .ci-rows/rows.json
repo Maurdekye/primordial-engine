@@ -1,0 +1,103 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "53b24bb06e5e2382c627f1c936fa387b753407e2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8c88bcb1ea49401f0c9033ca95ba518538ce7f95",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_somebody_lacked_as_another_one_left_holds_nothing_up_once_they_have_it"
+   ],
+   "fails": [
+    "what_somebody_lacked_as_another_one_left_holds_nothing_up_once_they_have_it"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "095efd9b2bf51adff7a399320cea2b99b309d313",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_somebody_lacked_as_another_one_left_holds_nothing_up_once_they_have_it"
+   ],
+   "fails": [
+    "what_somebody_lacked_as_another_one_left_holds_nothing_up_once_they_have_it"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1715d03207452797db360e4e645aa16f3c3e6f31",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_somebody_lacked_as_another_one_left_holds_nothing_up_once_they_have_it"
+   ],
+   "fails": [
+    "what_somebody_lacked_as_another_one_left_holds_nothing_up_once_they_have_it"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bfb771a7f5a56725aaebf88611e1197b3406f194",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_somebody_lacked_as_another_one_left_holds_nothing_up_once_they_have_it"
+   ],
+   "fails": [
+    "what_somebody_lacked_as_another_one_left_holds_nothing_up_once_they_have_it"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
