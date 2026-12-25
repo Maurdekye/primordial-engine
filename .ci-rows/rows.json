@@ -1,0 +1,110 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9865c93a8f249384e2480846d5894326d99d0a30",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "net::",
+    "join::",
+    "whoever_leaves_and_comes_back_at_once",
+    "a_join_by_address",
+    "whoever_was_apart_for_too_long_joins_the_others_again"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "992fce2cfac9d6cf47935a592d7a3024ef993fe9",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "fails": [
+    "whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a69551f8c8ad62e314059102f6d19a54067065aa",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "fails": [
+    "whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e25c142a16a67fd1f6ea047195ce16c2fb27e57c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "fails": [
+    "whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "588b101928c0add87234a3298f4549e00243a50d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "fails": [
+    "whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
