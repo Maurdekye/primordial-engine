@@ -1,0 +1,102 @@
+diff --git a/crates/pe-app/src/exchange.rs b/crates/pe-app/src/exchange.rs
+index ec44ecb0763e269e2b4b264965bd7f0fbc853988..e56afcd7e1020afb8907991c721d0e0484ed8573 100644
+--- a/crates/pe-app/src/exchange.rs
++++ b/crates/pe-app/src/exchange.rs
+@@ -442,7 +442,9 @@ impl Exchanging {
+         }
+         let any = !says.cells.is_empty();
+         o.on = says.cells.last().filter(|_| says.more).map(|c| (says.at, c.cell));
+-        o.next = match (o.on, any) {
++        // A list from before this player was anywhere says nothing of what the others have done beside them since: until one does, all that looks around itself there is a guess.
++        let too_early = n.all.range(&n.me).is_some_and(|r| says.at < r.told_since());
++        o.next = match (o.on, any || too_early) {
+             (Some(_), _) => n.now,
+             (None, true) => o.asked.plus(BUSY),
+             (None, false) => o.asked.plus(IDLE),
+@@ -976,6 +978,24 @@ mod tests {
+         todo.iter().flat_map(of).collect()
+     }
+ 
++    /// Whoever has only just come is told soon what the others did since then, also if nothing had changed anywhere before: until then a door beside them that looks around itself is a guess. Red with
++    /// the next question half a minute later.
++    #[test]
++    fn whoever_has_just_come_asks_again_soon() {
++        for (at, next) in [(100, BUSY), (300, IDLE)] {
++            let mut g = Game::new();
++            g.all = present_at(&[(ANA, 3200.0), (BEN, 6400.0)]);
++            let here = Pos::ORIGIN.checked_add(pe_seams::Offset([1.0; 3])).expect("in range");
++            g.all.sign(ME, Centres::of(here, ORDINARY).expect("a place"), true, Frame(200), 60).expect("there");
++            let asked = (1..=8).map(|n| 0.25 * f64::from(n)).find(|t| asks(&g.next(*t), ANA).is_some());
++            let asked = asked.expect("she is asked");
++            let _ = g.says(asked, ANA, at, false, &[]);
++            let again = (1..=70).map(|n| asked + 0.5 * f64::from(n)).find(|t| asks(&g.next(*t), ANA).is_some());
++            let after = again.expect("she is asked again") - asked;
++            assert!((after - next.as_secs_f64()).abs() <= 1.0, "as of {at}: {after} s");
++        }
++    }
++
+     /// (@chunks-reviewer, @shader-reviewer) Ana changed something in a place and left, and this player is in it by the time her list comes, which names it: they came after the frame of the list,
+     /// or before and still have the old copy. It is fetched, and her word isn't in before that; so too if nothing is left there and she tells all there is. Of a place whose state they have
+     /// followed she has nothing to say. Red with every place left out that this player is in, and with only one of the two looked at.
+diff --git a/crates/pe-replica/src/replica/as_it_was.rs b/crates/pe-replica/src/replica/as_it_was.rs
+index 32b5ff599172b2e5da983b103769f84cadf6d32b..c682513148c3ec7a30b395e54d7eba6fc8a21637 100644
+--- a/crates/pe-replica/src/replica/as_it_was.rs
++++ b/crates/pe-replica/src/replica/as_it_was.rs
+@@ -1210,7 +1210,7 @@ mod tests {
+         };
+         assert_eq!(named(&d, 4), (false, 0), "they are everywhere themselves, so they were told of all since then");
+         let looked = |f: u64| {
+-            let is = d.at(f);
++            let is = AsItWas { begun: Some(Frame(0)), ..d.at(f) };
+             let _ = is.around(door, 10.0);
+             is.old.into_inner().expect("one thread").len()
+         };
+diff --git a/crates/pe-world/src/leans.rs b/crates/pe-world/src/leans.rs
+index 9564fbcea42197caf7c3afad7d541dd55582f73e..bd3054d26c9d9d37df8679f090463e448dd8182d 100644
+--- a/crates/pe-world/src/leans.rs
++++ b/crates/pe-world/src/leans.rs
+@@ -204,7 +204,11 @@ impl World {
+             Some(on)
+         };
+         for (x, since) in by {
+-            let mut on = self.goes_by_places(since.places.clone(), at);
++            // Whoever looks around itself finds itself, and is a guess for that in every step for as long as it is one. That is no news: it would lean on the newest step for good, and never end.
++            let mut on = match since.places.is_empty() {
++                true => LeansOn::default(),
++                false => self.goes_by_places(since.places.clone(), at),
++            };
+             let known = since.things.iter().all(|t| match of(t) {
+                 Some(o) if !o.is_nothing() => {
+                     on.join(&o);
+@@ -426,6 +430,31 @@ mod tests {
+         assert!(w.open().wants.is_empty(), "{:?}", w.open().wants);
+     }
+ 
++    /// A door that looks around itself in every step finds itself. Once it was a guess for something old nearby, that is all it goes on being one for: up to the step in which it last went by it.
++    /// So too two of them that find each other. Red with what goes by no place leaning on the step it was looked at in: then it never ends (the games at a door).
++    #[test]
++    fn what_finds_only_itself_leans_on_nothing_new() {
++        let (mut w, [door, other, _]) = world();
++        w.register_folders();
++        let mut steps = |f: u64, places: &[i128]| {
++            w.logic_stage(|_, _, _, _, _| ());
++            let places: BTreeSet<CellKey> = places.iter().map(|x| cell(*x)).collect();
++            let since = |places| Since { things: [door, other].into(), places };
++            let report = crate::script::LogicReport {
++                open: [door, other].into(),
++                open_by: [(door, since(places)), (other, since(BTreeSet::new()))].into(),
++                ..Default::default()
++            };
++            w.after_logic(Frame(f), &report);
++            [door, other].map(|x| w.leans(x).map(LeansOn::last))
++        };
++        assert_eq!(steps(5, &[7]), [Some(Frame(5)); 2]);
++        assert_eq!(steps(6, &[7]), [Some(Frame(6)); 2], "it went by it again");
++        for f in 7..20 {
++            assert_eq!(steps(f, &[]), [Some(Frame(6)); 2], "step {f}");
++        }
++    }
++
+     struct OneOld(ObjectId);
+ 
+     impl Others for OneOld {
