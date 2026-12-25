@@ -1,0 +1,107 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "00bcb878c6f9a5c90b5f1d8bb5ee3ca280c9ce9e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_walks_up_to_a_door_beside_somebody_whose_line_dropped_settles_on"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "33959711df71cb6fa25ab6ccbd0597531ed00226",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_can_t_build_a_script_changes_nothing_for_the_only_one_beside_them"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f49bd2381c39c67ff85d9f4eaa742ec75775096",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_can_t_build_a_script_that_is_put_in_at_once_changes_nothing_for_the_others"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f49bd2381c39c67ff85d9f4eaa742ec75775096",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_can_t_build_a_script_that_is_put_in_later_changes_nothing_for_the_others",
+    "sim::tests::whoever_can_t_build_a_script_that_is_put_in_later_changes_nothing_for_the_only_one_beside_them"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9769587f755cd3a3b720e76528c25c90385c41de",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_is_alone_as_their_build_fails_settles_and_waits_for_the_next_script"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
