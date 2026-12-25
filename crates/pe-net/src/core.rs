@@ -66,6 +66,7 @@ use crate::lifecycle::{
 use crate::presence::{Handshake, LinkAction, LinkView, Presence};
 use crate::voice_tier::TierChoice;
 pub use crate::voice_tier::VoiceTier;
+use crate::window::{Line, Window};
 
 const ALPN: &[u8] = b"pe/1";
 /// Stream kinds past the lanes (0-4): the lifecycle records.
@@ -112,8 +113,10 @@ pub struct Config {
     pub n_streams_in: u32,
     /// `N_dgram_buf`: quinn's datagram send buffer, in datagrams.
     pub n_dgram_buf: usize,
-    /// `W_send`: quinn's `send_window`.
+    /// `W_send`: quinn's `send_window`, and on a link between players the least it is ([`crate::window`]).
     pub w_send: u64,
+    /// `W_send_most`: the most it is there. The same as `w_send`, it stays fixed.
+    pub w_send_most: u64,
     /// The randomness for keys, connection ids and tokens: the OS's, or a seeded one in the harness (8).
     pub random: &'static dyn Random,
     /// (Q6) The limits a browse server keeps (6.9).
@@ -146,6 +149,7 @@ impl Config {
             n_streams_in: 64,
             n_dgram_buf: 4,
             w_send: 64 * 1024,
+            w_send_most: 8 << 20,
             random: pe_net_crypto::random::os(),
             browse: browse::Limits::default(),
             mux: None,
@@ -372,6 +376,8 @@ struct Conn {
     state: LinkState,
     link: Link,
     budget: Budget,
+    /// How many stream bytes quinn may hold, once the link carries a player's lanes.
+    window: Option<Window>,
     /// Which encoding of the voice this link carries (voice_tier.rs).
     voice_tier: TierChoice,
     /// `link.first_sent_wire` already given to the budget.
@@ -1177,18 +1183,22 @@ impl Core {
 
     /// Dial `peer` at `addrs` with no token, as the welcome's mesh does (6.7): a new member connects to any member it
     /// was missing, such as one that refused its first dial before it knew of the join. Skipped while a connection to
-    /// it is live or a dial to it is pending.
+    /// it is live, or an attempt of its redial is out, and at each address where it is being dialled already: one of those that it
+    /// lists may answer nobody, and such a dial goes on for `t_idle`. It must not keep the others from being tried again.
     /// (One endpoint) `peer`'s session in this domain has `tag`: a dial to it names it from now on.
     pub fn note_tag(&mut self, peer: PeerId, tag: pe_net_crypto::quinn::Tag) {
         self.tags.insert(peer, tag);
     }
 
     pub fn dial_member(&mut self, now: HostTime, peer: PeerId, addrs: &[SocketAddr]) {
-        if peer == self.me() || self.live(&peer) || self.dialling(&peer) || self.presence.is_removed(&peer) {
+        let redials = self.redials.contains_key(&peer) && self.dialling(&peer);
+        if peer == self.me() || self.live(&peer) || redials || self.presence.is_removed(&peer) {
             return;
         }
         for a in addrs {
-            self.dials.push((now, *a, peer, Vec::new()));
+            if !self.dialling_at(&peer, *a) {
+                self.dials.push((now, *a, peer, Vec::new()));
+            }
         }
         self.drive(now);
     }
@@ -2318,6 +2328,14 @@ impl Core {
         let silent = self.cfg.t_trip.is_some_and(|t| now >= c.heard_at.plus(t.max(st.rtt * 3)));
         // The delay guard (4.3), for Bulk.
         let low = c.budget.low_lanes_may_send() && !silent;
+        // How many stream bytes quinn may hold (4.2): more while they wait for room and no queue stands. The fast signal
+        // (4.5) sees one before srtt does.
+        if c.open_send {
+            let fast = c.link.fast_queue(now).is_none_or(|q| q < self.cfg.budget.d_guard);
+            let line = Line { srtt: st.rtt, cwnd, open: low && fast, full: !c.outbound.is_empty() };
+            let window = c.window.get_or_insert_with(|| Window::new(self.cfg.w_send, self.cfg.w_send_most));
+            c.q.set_send_window(window.step(now, line));
+        }
         // Streams that waited for the peer's credit first (3.5).
         open_waiting(c);
         // Lanes out: datagrams while quinn has room (4.2), then streams.
@@ -3087,6 +3105,7 @@ impl Conn {
             state: LinkState::Connecting,
             link,
             budget: Budget::new(budget),
+            window: None,
             voice_tier: TierChoice::new(HostTime(i64::MIN), 0),
             first_sent_seen: 0,
             hello,
@@ -3468,7 +3487,10 @@ impl Transport for Core {
             oldest_unacked_ns: oldest.map(|d| d.as_nanos() as u64),
             repair_in: c.repair_in,
             repair_out: c.repair_out,
+            line_in: s.udp_rx.bytes,
+            line_out: s.udp_tx.bytes,
             repair_owed: queued[Lane::Repair as usize] + on_streams(Lane::Repair),
+            protocol_owed: queued[Lane::Protocol as usize] + on_streams(Lane::Protocol),
             answers_owed: c.link.waiting_for_streams(Lane::Action) + on_streams(Lane::Action),
         }
     }

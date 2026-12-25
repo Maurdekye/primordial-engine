@@ -1,0 +1,1748 @@
+diff --git a/crates/pe-api/src/changes.rs b/crates/pe-api/src/changes.rs
+index 82d55fd4a03103a65f404776d18c36d8827a7610..c56477e286d7897ec05697ae1806d9f1f66e175a 100644
+--- a/crates/pe-api/src/changes.rs
++++ b/crates/pe-api/src/changes.rs
+@@ -637,6 +637,10 @@ impl ChangeLog {
+         if steps.len() < g.waiting.len() {
+             g.waiting = steps.iter().map(|s| TxId::from(s.entry)).collect();
+         }
++        let first = steps.iter().map(|s| s.frame.0).min();
++        pe_seams::clocks::has(11, steps.len() as u64);
++        pe_seams::clocks::has(12, first.map_or(0, |f| g.final_frame.unwrap_or(0).saturating_sub(f)));
++        pe_seams::clocks::has(13, first.unwrap_or(0));
+         steps
+     }
+ 
+@@ -1467,6 +1471,8 @@ impl Inner {
+     /// After every record and cut: dependents found by content join, accepted ones that stored a reference get
+     /// their follow-up, and a change whose newest carrier reached its end gets its one notice.
+     fn sweep(&mut self, now: Instant, items: &mut Vec<FeedItem>) {
++        let _clock = pe_seams::clocks::Clock::new(5);
++        pe_seams::clocks::OPEN.store(self.open_count as u64, std::sync::atomic::Ordering::Relaxed);
+         if self.open_count == 0 {
+             self.open_batch = None;
+             if self.batches.is_empty() {
+diff --git a/crates/pe-app/src/blobs.rs b/crates/pe-app/src/blobs.rs
+index d7dd2dbb175951944892695e37b6e3e75e264a1a..444c71a11d6e2595e59a89a4280cc129fc86337f 100644
+--- a/crates/pe-app/src/blobs.rs
++++ b/crates/pe-app/src/blobs.rs
+@@ -95,6 +95,7 @@ impl BlobLoop {
+     /// after a repair that replaced the state (an `Unknown` record), which costs the rows it changed. (Regions) In a part of a world
+     /// also those that came with a place, whatever way it came in: every [`LOOKS`], for what differs since the last time.
+     pub(crate) fn on_view(&mut self, view: &FrameView, replica: &dyn Replica, agree: &dyn Agreement, now: HostTime) {
++        let _span = crate::phases::spans::Span::new(7);
+         let Some(own) = crate::api::snapshot_of(replica) else { return };
+         // The world beside this one, while the player is in that.
+         let beside = replica.looked_at().and_then(crate::api::snapshot_of);
+@@ -162,6 +163,7 @@ impl BlobLoop {
+     /// End of the tick: the Bulk messages to send. First, when a want has gone a full round unanswered (at most
+     /// once a `retry`), the wanted set is checked against the state ([`BlobLoop::recheck`]).
+     pub(crate) fn poll(&mut self, now: HostTime, replica: &dyn Replica) -> Vec<(PeerId, Bytes)> {
++        let _span = crate::phases::spans::Span::new(8);
+         if self.fetcher.recheck_due(now) {
+             self.recheck(replica, now);
+         }
+diff --git a/crates/pe-app/src/exchange.rs b/crates/pe-app/src/exchange.rs
+index ae20c984e6b18b64cce689bb72db88a8a5789183..2f70a8e43ada02bc26b16f5b3a21c4b64eb1aa8a 100644
+--- a/crates/pe-app/src/exchange.rs
++++ b/crates/pe-app/src/exchange.rs
+@@ -242,6 +242,8 @@ impl Exchanging {
+         d: &mut Diverge,
+         r: &mut dyn Replica,
+     ) {
++        let _span = crate::phases::spans::Span::new(4);
++        crate::phases::spans::exchanged(&self.counts);
+         let stated = r.walks().map_or(0, |w| w.stated_every());
+         let every = pe_seams::common_interval(stated, t.hz);
+         let common = |f: &Frame| pe_seams::is_sig_frame(*f, every) || t.leaves.is_some_and(|l| *f > l);
+@@ -485,6 +487,7 @@ impl Exchanging {
+             NotTaken::Whole => (3, "this world isn't one that takes answers"),
+         };
+         self.counts.refused[i] += 1;
++        crate::phases::spans::refused(a.places.is_empty());
+         if self.said.insert(what) {
+             let (who, place) = (crate::leave::player(a.from), a.places.first().map(|p| p.0));
+             let n = a.places.len();
+diff --git a/crates/pe-app/src/folders.rs b/crates/pe-app/src/folders.rs
+index 1cefb5872dcf9bcec364e66dacdf77f4341c94cb..16c50e889af3ffe6dde45e035d5b387a3de109fe 100644
+--- a/crates/pe-app/src/folders.rs
++++ b/crates/pe-app/src/folders.rs
+@@ -107,9 +107,9 @@ pub fn shown(path: &Path) -> String {
+     }
+ }
+ 
+-/// Where a resolved `path` stands, given the resolved data folder and allowed folders.
+-fn judged(path: &Path, data: &Path, allowed: &[PathBuf]) -> Standing {
+-    if path.starts_with(data) {
++/// Where a resolved `path` stands, given the resolved data folders and allowed folders.
++fn judged(path: &Path, data: &[PathBuf], allowed: &[PathBuf]) -> Standing {
++    if data.iter().any(|d| path.starts_with(d)) {
+         Standing::Never
+     } else if allowed.iter().any(|a| a == path) {
+         Standing::Allowed
+@@ -195,7 +195,10 @@ impl Folders {
+ 
+     /// Judges resolved paths, the list itself resolved once.
+     fn judge(&self) -> impl Fn(&Path) -> Standing {
+-        let data = real(&self.data);
++        // A trial build's own folder is a copy of the player's real one, which has the same identity key.
++        let mut data = crate::trial::theirs(&self.data);
++        data.push(self.data.clone());
++        let data: Vec<PathBuf> = data.iter().map(|d| real(d)).collect();
+         let allowed: Vec<PathBuf> = self.list().iter().map(|p| real(p)).collect();
+         move |path| judged(path, &data, &allowed)
+     }
+@@ -471,6 +474,25 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&d);
+     }
+ 
++    /// A trial build has a copy of the player's data: the folder it came from has the same key, and stays as closed as its own.
++    #[test]
++    fn a_trial_build_never_opens_the_real_data_folder_either() {
++        let (d, _) = pc("trial");
++        let theirs = d.join("data");
++        let own = crate::trial::folder(&theirs);
++        std::fs::create_dir_all(&own).unwrap();
++        std::fs::write(own.join("identity.seed"), b"secret").unwrap();
++        let mut f = Folders::load_with(&own, Some(&d.join("Documents")));
++        // The folder that both lie in, as `AppData` would be.
++        f.allowed.push(d.clone());
++        assert_eq!(f.standing(&d.join("other/deep/cat.png")), Standing::Inside);
++        for secret in [&theirs, &own] {
++            assert_eq!(f.standing(secret), Standing::Never, "{}", secret.display());
++            assert!(f.open(&secret.join("identity.seed")).is_err(), "{}", secret.display());
++        }
++        let _ = std::fs::remove_dir_all(&d);
++    }
++
+     /// An identity file named without a folder keeps its data in the current one, not everywhere.
+     #[test]
+     fn a_bare_identity_file_leaves_the_rest_of_the_pc_open() {
+diff --git a/crates/pe-app/src/heap.rs b/crates/pe-app/src/heap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..883b67616cc2f11b88c24b2414c70190e839dfe9
+--- /dev/null
++++ b/crates/pe-app/src/heap.rs
+@@ -0,0 +1,182 @@
++//! (Diagnosis, never lands) What the memory is held by: one in so many bytes allocated is noted with its stack, for as long as it lives.
++#![allow(unsafe_code, missing_docs)]
++
++use std::alloc::{GlobalAlloc, Layout, System};
++use std::backtrace::Backtrace;
++use std::cell::Cell;
++use std::collections::{BTreeMap, HashMap};
++use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
++use std::sync::{Arc, Mutex};
++
++pub struct Heap;
++
++const STEP: usize = 512 << 10;
++const SLOTS: usize = 1 << 20;
++
++static LIVE: AtomicUsize = AtomicUsize::new(0);
++static BLOCKS: AtomicUsize = AtomicUsize::new(0);
++/// How many noted blocks have an address of each hash: mostly none, so that freeing costs one look.
++static MAY: [AtomicU16; SLOTS] = [const { AtomicU16::new(0) }; SLOTS];
++static NOTED: Mutex<Option<HashMap<usize, (usize, Arc<Backtrace>)>>> = Mutex::new(None);
++
++thread_local! {
++    static LEFT: Cell<usize> = const { Cell::new(STEP) };
++    static INSIDE: Cell<bool> = const { Cell::new(false) };
++}
++
++fn slot(p: usize) -> usize {
++    (p >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 44
++}
++
++/// Whatever is allocated in `f` isn't noted.
++fn aside<T>(f: impl FnOnce() -> T) -> Option<T> {
++    let free = INSIDE.try_with(|i| !i.replace(true)).unwrap_or(false);
++    free.then(|| {
++        let out = f();
++        let _ = INSIDE.try_with(|i| i.set(false));
++        out
++    })
++}
++
++fn came(p: usize, size: usize) {
++    LIVE.fetch_add(size, Relaxed);
++    BLOCKS.fetch_add(1, Relaxed);
++    let due = LEFT.try_with(|l| {
++        let left = l.get();
++        l.set(if left > size { left - size } else { STEP });
++        left <= size
++    });
++    if due == Ok(true) {
++        aside(|| {
++            let stack = Arc::new(Backtrace::force_capture());
++            let mut all = NOTED.lock().unwrap_or_else(|e| e.into_inner());
++            if all.get_or_insert_default().insert(p, (size.max(STEP), stack)).is_none() {
++                MAY[slot(p)].fetch_add(1, Relaxed);
++            }
++        });
++    }
++}
++
++fn went(p: usize, size: usize) {
++    LIVE.fetch_sub(size, Relaxed);
++    BLOCKS.fetch_sub(1, Relaxed);
++    if MAY[slot(p)].load(Relaxed) > 0 {
++        aside(|| {
++            let was = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|all| all.remove(&p));
++            if was.is_some() {
++                MAY[slot(p)].fetch_sub(1, Relaxed);
++            }
++        });
++    }
++}
++
++// SAFETY: all of it is the system's allocator; beside it only numbers are kept.
++unsafe impl GlobalAlloc for Heap {
++    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
++        let p = unsafe { System.alloc(l) };
++        if !p.is_null() {
++            came(p as usize, l.size());
++        }
++        p
++    }
++
++    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
++        let p = unsafe { System.alloc_zeroed(l) };
++        if !p.is_null() {
++            came(p as usize, l.size());
++        }
++        p
++    }
++
++    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
++        // Before it is free: another thread may get the same address at once.
++        went(p as usize, l.size());
++        unsafe { System.dealloc(p, l) }
++    }
++
++    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
++        went(p as usize, l.size());
++        let q = unsafe { System.realloc(p, l, new) };
++        match q.is_null() {
++            true => came(p as usize, l.size()),
++            false => came(q as usize, new),
++        }
++        q
++    }
++}
++
++/// The functions of ours in a stack, the innermost first, but for this file's.
++fn ours(b: &Backtrace) -> Vec<String> {
++    let text = b.to_string();
++    let names = text.lines().filter_map(|l| l.trim().split_once(": ")).filter(|(n, _)| n.parse::<u32>().is_ok());
++    let mut out: Vec<String> = Vec::new();
++    for (_, name) in names {
++        let name = name.trim();
++        if name.contains("pe_app::heap") || !name.contains("pe_") {
++            continue;
++        }
++        // Without the hash at the end.
++        let name = name.rsplit_once("::h").filter(|(_, h)| h.len() == 16).map_or(name, |(n, _)| n).to_string();
++        if out.last() != Some(&name) {
++            out.push(name);
++        }
++    }
++    out
++}
++
++/// What is held, by the stacks it was allocated in, the largest first.
++pub fn report(title: &str) {
++    aside(|| {
++        let all: Vec<(usize, Arc<Backtrace>)> = {
++            let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
++            noted.iter().flat_map(|m| m.values()).cloned().collect()
++        };
++        let mut by: BTreeMap<Vec<String>, (usize, usize)> = BTreeMap::new();
++        let mut near: BTreeMap<String, (usize, usize)> = BTreeMap::new();
++        for (size, stack) in &all {
++            let names = ours(stack);
++            for n in [
++                by.entry(names.iter().take(9).cloned().collect()).or_default(),
++                near.entry(names.first().cloned().unwrap_or_default()).or_default(),
++            ] {
++                n.0 += *size;
++                n.1 += 1;
++            }
++        }
++        let mb = |n: usize| n as f64 / 1e6;
++        eprintln!(
++            "HEAP {title}: {:.0} MB held in {} blocks, {:.0} MB of them noted in {}",
++            mb(LIVE.load(Relaxed)),
++            BLOCKS.load(Relaxed),
++            mb(all.iter().map(|a| a.0).sum()),
++            all.len()
++        );
++        let mut near: Vec<_> = near.into_iter().collect();
++        near.sort_by_key(|(_, n)| std::cmp::Reverse(n.0));
++        near.iter().take(20).for_each(|(s, n)| eprintln!("HEAP {title}   {:7.1} MB {:5} in {s}", mb(n.0), n.1));
++        let mut by: Vec<_> = by.into_iter().collect();
++        by.sort_by_key(|(_, n)| std::cmp::Reverse(n.0));
++        by.iter()
++            .take(14)
++            .for_each(|(s, n)| eprintln!("HEAP {title}   {:7.1} MB {:5} by {}", mb(n.0), n.1, s.join(" < ")));
++    });
++}
++
++/// In MB, as far as it went through this.
++pub fn held() -> f64 {
++    LIVE.load(Relaxed) as f64 / 1e6
++}
++
++/// Says it every `secs` seconds, from a thread of its own, if `PE_HEAP` is set to that number.
++pub fn watch() {
++    let Some(secs) = std::env::var("PE_HEAP").ok().and_then(|s| s.parse::<u64>().ok()).filter(|s| *s > 0) else {
++        return;
++    };
++    let from = std::time::Instant::now();
++    let _ = std::thread::Builder::new().name("pe-heap".into()).spawn(move || {
++        loop {
++            std::thread::sleep(std::time::Duration::from_secs(secs));
++            report(&format!("{} s", from.elapsed().as_secs()));
++        }
++    });
++}
+diff --git a/crates/pe-app/src/lib.rs b/crates/pe-app/src/lib.rs
+index 50b71764806fd26da4a76e7cbe29765e547f7b63..ec34e1a7b66a34d21c8698ce048dac8440e38dbe 100644
+--- a/crates/pe-app/src/lib.rs
++++ b/crates/pe-app/src/lib.rs
+@@ -18,6 +18,10 @@
+ //! The binary (`src/main.rs`) runs a world alone on the desktop. The network, VR, MCP, configuration and invites join
+ //! as their crates land.
+ 
++#[cfg(test)]
++#[global_allocator]
++static HEAP: heap::Heap = heap::Heap;
++
+ pub mod address;
+ #[cfg(test)]
+ mod agent_demo;
+@@ -61,6 +65,7 @@ pub mod gave;
+ pub mod genesis;
+ pub mod gov_desk;
+ pub mod handfeel;
++pub mod heap;
+ pub mod held;
+ pub mod hidden;
+ pub mod home;
+@@ -152,6 +157,7 @@ pub mod their_world;
+ pub mod tower;
+ pub mod trace;
+ pub mod traffic;
++pub mod trial;
+ pub mod unlinked;
+ pub mod vr;
+ pub mod waking;
+diff --git a/crates/pe-app/src/main.rs b/crates/pe-app/src/main.rs
+index 22b187f655e74ba2ac3cc6a98fa2cbcbc3c737f1..b81a7631c6e5b94f9f80a40f319baf6c16e6a734 100644
+--- a/crates/pe-app/src/main.rs
++++ b/crates/pe-app/src/main.rs
+@@ -270,7 +270,8 @@ struct Options {
+     /// `genesis::MAX_INPUT_DELAY_FRAMES`, 0 by default. A joiner takes the record's.
+     input_delay: u8,
+     /// `--range <cells>` (regions, for tests): how far things are there in a preset world this machine opens; 0 for all of
+-    /// it, and without it as in any new domain. A home has it in its settings. Whoever joins such a world needs `PE_REGIONS=1`.
++    /// it, and without it as in any new domain. A home has it in its settings. Whoever joins such a world needs regions on, as they
++    /// are by themselves.
+     range: Option<u32>,
+     /// `--preset home|ball-pit|plane|tower|gym|mercaz`, for headless runs and the gym only ([`preset_refusal`]): the world an
+     /// `--open` session starts (genesis.rs `HOME`, `PRESET`, `PLANE`, `TOWER`, `GYM`). When not given: My Domain in VR or in
+@@ -819,7 +820,11 @@ fn load_settings() -> pe_app::settings::Settings {
+     }
+ }
+ 
++#[global_allocator]
++static HEAP: pe_app::heap::Heap = pe_app::heap::Heap;
++
+ fn main() {
++    pe_app::heap::watch();
+     // Not a game at all: the trial of a player's shader, which the game starts (pe_app::shader_trial).
+     let mut args = std::env::args().skip(1);
+     if args.next().as_deref() == Some(pe_app::shader_trial::FLAG) {
+@@ -851,6 +856,10 @@ fn main() {
+     // opens at once and says why, and nothing is tried again (pe-xr's guard; @coordinator-opus).
+     let vr_refused = if options.vr { Guard::from_env(true).check().err() } else { None };
+     options.vr &= vr_refused.is_none();
++    // This build is a trial (pe_app::trial): before anything of the player's is read, it gets a data folder of its own.
++    let began =
++        options.identity.is_none().then(|| net::real_data_folder().and_then(|real| pe_app::trial::begin(&real)));
++    let began = began.transpose().unwrap_or_else(|e| fail(&e.to_string()));
+     // The run's log (`--log`, pe-app's `log`), before anything else prints: it never overwrites a file. pe-xr's,
+     // pe-mcp's and Box3D's lines come through it too, with or without a log. Neither starts a thread.
+     if let Some(path) = &options.log {
+@@ -870,6 +879,15 @@ fn main() {
+             Err(e) => pe_app::err!("pe-app: this run keeps no log: {e}"),
+         }
+     }
++    match began {
++        Some(pe_app::trial::Began::Copied { files, bytes }) => {
++            pe_app::out!(
++                "a trial build: it copied {files} files ({bytes} bytes) into a data folder of its own, and leaves the player's as it is"
++            );
++        }
++        Some(_) => pe_app::out!("a trial build: it has a data folder of its own"),
++        None => {}
++    }
+     pe_xr::diag::set_sink(pe_app::log::err_line);
+     pe_mcp::host::set_line_sink(pe_app::log::err_line);
+     pe_physics::set_warning_sink(pe_app::log::err_line);
+@@ -930,20 +948,19 @@ fn main() {
+             pe_app::world::arm_cost_probe(probe);
+         }
+     }
+-    // (Regions) `PE_REGIONS=1`: this game states its parts of a domain with a range (pe_app::genesis::set_states_parts). With `--range` it's on
+-    // by itself. `PE_REGIONS=2`: members then also send each other only what concerns the other, and whoever comes back does so by place
+-    // (set_parts_only). Everybody in a domain needs the same, or is refused as another build.
+-    let regions = std::env::var("PE_REGIONS").ok();
+-    match regions.as_deref().map(str::trim) {
+-        Some("2") => {
++    // (Regions) On by itself: this game states its parts of a domain with a range, members send each other only what concerns the
++    // other, and whoever comes back does so by place (pe_app::genesis::set_parts_only). For tests, `PE_REGIONS=0` leaves all of it off,
++    // and `PE_REGIONS=1` the second and third. Everybody in a domain needs the same, or is refused as another build.
++    match regions_on(std::env::var("PE_REGIONS").ok().as_deref(), options.range) {
++        Regions::On => {
+             pe_app::genesis::set_parts_only();
+-            pe_app::out!("regions: parts are stated, and actions go only to whom they concern (PE_REGIONS=2)");
++            pe_app::out!("regions: on");
+         }
+-        at if at == Some("1") || options.range.is_some_and(|n| n > 0) => {
++        Regions::Parts => {
+             pe_app::genesis::set_states_parts(true);
+-            pe_app::out!("regions: parts of a domain with a range are stated (PE_REGIONS=1 or --range)");
++            pe_app::out!("regions: parts of a domain with a range are stated, no more (PE_REGIONS=1 or --range)");
+         }
+-        _ => {}
++        Regions::Off => pe_app::out!("regions: off (PE_REGIONS=0)"),
+     }
+     // `PE_PHYSICS_WORKERS=<n>`: physics worker threads for every replica (pe_app::genesis::set_physics_workers; the
+     // re-solve ladder's E2 trial), set before any replica is made. 1 by default; it changes no result.
+@@ -1669,6 +1686,24 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
+     }
+ }
+ 
++/// (Regions) How much of regions this game uses.
++#[derive(Debug, PartialEq, Eq)]
++enum Regions {
++    Off,
++    /// It states its parts of a domain with a range, without which nobody can join there.
++    Parts,
++    On,
++}
++
++/// All of it unless `PE_REGIONS` says less. Whoever opens a world with `--range` states parts in any case.
++fn regions_on(told: Option<&str>, range: Option<u32>) -> Regions {
++    match told.map(str::trim) {
++        Some("0") if range.is_none_or(|n| n == 0) => Regions::Off,
++        Some("0" | "1") => Regions::Parts,
++        _ => Regions::On,
++    }
++}
++
+ /// Why `--preset` is refused, if it is: only headless runs (tests and tools) choose a world with it. A player opens the
+ /// others from the menu (the user, 2026-12-22: "no more separate launch options for launching into those worlds"). The
+ /// home is what a player's run opens anyway, so naming it is no error. The gym, the physics-based player's test world, is
+@@ -1728,7 +1763,22 @@ fn fail(msg: &str) -> ! {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{harness_name, preset_refusal};
++    use super::{Regions, harness_name, preset_refusal, regions_on};
++
++    /// Players set nothing, and have regions.
++    #[test]
++    fn regions_are_on_unless_a_test_says_otherwise() {
++        for told in [None, Some(""), Some("2"), Some(" 2 ")] {
++            assert_eq!(regions_on(told, None), Regions::On, "{told:?}");
++        }
++        assert_eq!(regions_on(Some("1"), None), Regions::Parts);
++        assert_eq!((regions_on(Some("0"), None), regions_on(Some("0"), Some(0))), (Regions::Off, Regions::Off));
++        assert_eq!(
++            regions_on(Some("0"), Some(2)),
++            Regions::Parts,
++            "whoever opens a world with a range states its parts"
++        );
++    }
+ 
+     /// A player's run never starts in another world than the home; a headless one still chooses.
+     #[test]
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index d77351757b8e4a7194e91869e44a308208373af6..80a75d34e977023767e59ba990939671aecc2816 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -417,7 +417,13 @@ fn with_spill(node: Node) -> Node {
+ /// (`%LOCALAPPDATA%\Primordial Engine` on Windows, per machine, never the roaming profile, which could carry one
+ /// identity to two machines; `~/Library/Application Support/Primordial Engine` on macOS, the XDG
+ /// data folder elsewhere), never the working directory, where a checkout could commit it (@engine-architect's L3).
++/// This build is a trial and has a folder of its own beside that one ([`crate::trial`]).
+ pub fn default_identity_path() -> io::Result<PathBuf> {
++    Ok(crate::trial::folder(&real_data_folder()?).join("identity.seed"))
++}
++
++/// The per-user data folder of the game that isn't a trial.
++pub fn real_data_folder() -> io::Result<PathBuf> {
+     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+     let dir = if cfg!(windows) {
+         var("LOCALAPPDATA").map(|d| d.join("Primordial Engine"))
+@@ -428,7 +434,7 @@ pub fn default_identity_path() -> io::Result<PathBuf> {
+             .or_else(|| var("HOME").map(|h| h.join(".local/share")))
+             .map(|d| d.join("primordial-engine"))
+     };
+-    dir.map(|d| d.join("identity.seed")).ok_or_else(|| {
++    dir.ok_or_else(|| {
+         io::Error::other("no per-user data folder (LOCALAPPDATA, HOME or XDG_DATA_HOME): pass --identity")
+     })
+ }
+diff --git a/crates/pe-app/src/own_changes.rs b/crates/pe-app/src/own_changes.rs
+index 2d44ecded020f01b2cba0aa133b320c6289e51a9..8b45e73172666caaa4a1c7a85ec4c850f26e179a 100644
+--- a/crates/pe-app/src/own_changes.rs
++++ b/crates/pe-app/src/own_changes.rs
+@@ -73,6 +73,8 @@ pub struct OwnChanges {
+     fresh: bool,
+     /// Who was in a cell when a change of this player's was left behind there, whoever had been there longest first.
+     were: BTreeMap<CellKey, Vec<MemberKey>>,
++    /// (Diagnosis, never lands) Those that were told to wait for long, and those that nobody can place.
++    said: BTreeSet<EntryRef>,
+ }
+ 
+ /// Who is in `cell`, but for `me`, whoever has been there longest first: they are likeliest to know what happened there.
+@@ -83,6 +85,35 @@ fn in_cell(all: &Presences, cell: &CellKey, me: MemberKey) -> Vec<MemberKey> {
+ }
+ 
+ impl OwnChanges {
++    /// (Diagnosis, never lands; @api-eng) Says once of each change that has waited for ten seconds why it does.
++    pub fn say_why(&mut self, now: &WorldSnapshot, news: &News, mine: &BTreeSet<EntryRef>, withheld: Option<Frame>) {
++        let here = now.here();
++        for e in news.lost.iter().filter(|e| mine.contains(e)) {
++            if self.said.len() < 60 && self.said.insert(*e) {
++                crate::out!("WAITS {e:?}: my own, its frame isn't kept any more and nobody knows where it acted");
++            }
++        }
++        for (e, (step, of)) in &self.acted {
++            let age = now.frame().0.saturating_sub(step.frame.0);
++            if age < 600 || self.said.len() >= 60 || !self.said.insert(*e) {
++                continue;
++            }
++            let whose = if mine.contains(e) { "my own" } else { "somebody asks" };
++            let parts = self.parts.as_ref().map(|(p, _)| p);
++            let cells: Vec<String> = (of.cells.iter())
++                .map(|c| format!("{c:?} is {:?}, settled to {:?}", here.cell(c), parts.map(|p| p.of(c).0)))
++                .collect();
++            crate::out!(
++                "WAITS {e:?}: {whose}, stepped at {} ({age} frames ago), all settled to {:?}, silent {:?}, withheld from {withheld:?}, common {},                  {:?}, cells {cells:?}",
++                step.frame.0,
++                parts.map(|p| p.all.0),
++                parts.and_then(|p| p.open.as_ref()).map(|o| o.silent.len()),
++                of.common,
++                step.outcome,
++            );
++        }
++    }
++
+     /// Nothing waited at the last look, and nobody is asked.
+     pub fn is_idle(&self) -> bool {
+         self.acted.is_empty() && self.were.is_empty()
+diff --git a/crates/pe-app/src/phases.rs b/crates/pe-app/src/phases.rs
+index 76902f8efee98c73b48f66b19870854016296821..f05c282add83305ad4db6c6c6d73ce0497cf70d1 100644
+--- a/crates/pe-app/src/phases.rs
++++ b/crates/pe-app/src/phases.rs
+@@ -550,3 +550,84 @@ mod tests {
+         assert_eq!(timed.physics_groups(), direct);
+     }
+ }
++
++/// (Diagnosis, never lands) How long some parts of a tick took, counted from the start on.
++pub mod spans {
++    use std::fmt::Write;
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    use std::time::Instant;
++
++    const NAMES: [&str; 10] = ["walk", "walk_step", "look", "give_own", "exchange", "feed_api", "settle_own", "on_view", "blobs_poll", "renew"];
++    static NS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
++    static TIMES: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
++
++    const COUNTS: [&str; 8] = ["asked", "named", "same", "fetched", "bytes", "not_had", "wrong", "turned_down"];
++    static HAS: [AtomicU64; COUNTS.len()] = [const { AtomicU64::new(0) }; COUNTS.len()];
++    static WHY: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
++        std::sync::Mutex::new(std::collections::BTreeMap::new());
++
++    pub fn exchanged(c: &crate::exchange::ExchangeCounts) {
++        for (n, is) in HAS.iter().zip([c.asked, c.named, c.same, c.fetched, c.bytes, c.not_had, c.wrong]) {
++            n.store(is, Relaxed);
++        }
++        HAS[COUNTS.len() - 1].store(c.refused.iter().sum(), Relaxed);
++    }
++
++    /// The first time for each reason, and then at 10, 100 and so on, it is in the console.
++    pub fn turned_down(why: &str, a: &pe_seams::far::Answer) {
++        HAS[COUNTS.len() - 1].fetch_add(1, Relaxed);
++        let mut all = WHY.lock().expect("nobody panics with it");
++        let n = all.entry(why.to_owned()).or_default();
++        *n += 1;
++        if (0..9).any(|e| 10u64.pow(e) == *n) {
++            let (of, at, places, first) = (a.from, a.at.0, a.places.len(), a.places.first());
++            eprintln!("exchange: turned down {n} times: {why}; from {of:?} as of frame {at}, {places} places, the first {first:?}");
++        }
++    }
++
++    /// A word that names no place, turned down: the one before said the same already (@engine-architect).
++    static EMPTY: AtomicU64 = AtomicU64::new(0);
++
++    pub fn refused(empty: bool) {
++        EMPTY.fetch_add(u64::from(empty), Relaxed);
++    }
++
++    pub struct Span(usize, Instant);
++
++    impl Span {
++        pub fn new(of: usize) -> Span {
++            Span(of, Instant::now())
++        }
++    }
++
++    impl Drop for Span {
++        fn drop(&mut self) {
++            NS[self.0].fetch_add(super::since(self.1), Relaxed);
++            TIMES[self.0].fetch_add(1, Relaxed);
++        }
++    }
++
++    pub fn line() -> String {
++        let mut out = String::new();
++        for (i, name) in NAMES.iter().enumerate() {
++            let (us, n) = (NS[i].load(Relaxed) / 1000, TIMES[i].load(Relaxed));
++            write!(out, " u_{name}={us} n_{name}={n}").expect("a string takes it");
++        }
++        for (name, us, n) in pe_seams::clocks::all() {
++            write!(out, " u_{name}={us} n_{name}={n}").expect("a string takes it");
++        }
++        for (name, n) in pe_seams::clocks::WROTE.iter().zip(&pe_seams::clocks::HAS_WRITTEN) {
++            write!(out, " n_wk_{name}={}", n.load(Relaxed)).expect("a string takes it");
++        }
++        write!(out, " x_open={}", pe_seams::clocks::OPEN.load(Relaxed)).expect("a string takes it");
++        for (name, n) in pe_seams::clocks::HELD.iter().zip(&pe_seams::clocks::HAS) {
++            write!(out, " x_{name}={}", n.load(Relaxed)).expect("a string takes it");
++        }
++        for (name, n) in COUNTS.iter().zip(&HAS) {
++            write!(out, " x_{name}={}", n.load(Relaxed)).expect("a string takes it");
++        }
++        write!(out, " x_without_places={}", EMPTY.load(Relaxed)).expect("a string takes it");
++        write!(out, " g_right={}", pe_replica::RIGHT_AS_OF.load(Relaxed)).expect("a string takes it");
++        out
++    }
++}
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index efd86db37238dadd762f616cb782ac7359354052..ca728ee6e750f002360f6e28e767a96b3357af81 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3222,6 +3222,7 @@ impl Sim {
+     /// (Regions, step 3c) Fetches the cells the player comes to, and gives others theirs. While they are on their way to the others'
+     /// part, those come into the world beside theirs.
+     fn walk(&mut self, now: HostTime) {
++        let _span = crate::phases::spans::Span::new(0);
+         if !self.replica.in_parts() || self.importing() {
+             return;
+         }
+@@ -7437,6 +7438,38 @@ impl Sim {
+         }
+     }
+ 
++    /// For tests (`PE_LINES`, in seconds; the region cases ask for it): every so often the console says how far behind this game is, as the
++    /// status line has it, and what waits for each player: all bytes given for them that they don't have yet, and of which lane. A full
++    /// line makes others' games step again from far back, and nothing else says that it is full.
++    fn say_lines(&self, now: HostTime, lag_s: f64) {
++        use std::sync::OnceLock;
++        use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
++        static EVERY_S: OnceLock<Option<i64>> = OnceLock::new();
++        static NEXT: AtomicI64 = AtomicI64::new(i64::MIN);
++        let every = EVERY_S.get_or_init(|| std::env::var("PE_LINES").ok()?.parse::<i64>().ok().filter(|s| *s > 0));
++        let Some(every) = *every else { return };
++        if !self.present || now.0 < NEXT.load(Relaxed) {
++            return;
++        }
++        NEXT.store(now.0.saturating_add(every.saturating_mul(1_000_000_000)), Relaxed);
++        let mut line = format!("lines: behind {lag_s:.1} s");
++        if let Some(net) = &self.net {
++            for m in self.links_now() {
++                let l = net.link(m);
++                let [protocol, actions, _, _, files] = l.queued;
++                let actions = actions.max(l.answers_owed);
++                line += &format!(
++                    "; to {} {} B (protocol {protocol}, actions {actions}, states {}, files {files}), oldest {} ms",
++                    crate::leave::player(m),
++                    protocol + actions + l.repair_owed + files,
++                    l.repair_owed,
++                    l.oldest_unacked_ns.into_iter().max().unwrap_or(0) / 1_000_000,
++                );
++            }
++        }
++        crate::out!("{line}");
++    }
++
+     fn watch_lag(&mut self, p: Frame, now: HostTime) {
+         use crate::slow::Verdict;
+         let rate = f64::from(self.clock.rate_hz().max(1));
+@@ -7459,6 +7492,7 @@ impl Sim {
+         let applying = job_gap.max(reruns.history.map_or(0, |h| h.behind));
+         let lag_s = shown.max(applying) as f64 / rate;
+         let verdict = self.slow.observe(now, lag_s);
++        self.say_lines(now, lag_s);
+         // (Q10) The figure as the indicator shows it (up from `SHOW_S`, down after `HIDE_AFTER_S` under it; none while
+         // a join catches up), and whether the member has been slow long enough for the present domain's line to say so.
+         self.shown_behind_s = (!self.catching_up && self.slow.shown()).then_some(lag_s).filter(|b| *b >= 0.05);
+@@ -8572,6 +8606,7 @@ impl Sim {
+         self.check_taken_members(p, now);
+         self.stats.phases.agree_ns += lap(&mut mark);
+         self.beat().enter(stall::sim_phase::DRIVE);
++        let mut laps = pe_seams::clocks::Laps::start();
+         // 4. The replica, through pe-replica's driver. `present` is exclusive, so frame `p` is simulated. First the
+         // budget's keep-up floor: what the last call needed to reach its present, rollback included, plus the frames
+         // `p` advanced since the previous tick, plus one, capped (`Budget`). A joiner's replica is empty until its import
+@@ -8586,8 +8621,10 @@ impl Sim {
+         // The trace's `others_*`, before drive: its finalize lets agreement trim the frames below the agreed cut.
+         let (others, others_late_max_ns) =
+             if traced.is_some() && !self.importing() { self.others_due(p) } else { ([0; 4], None) };
++        laps.to(15);
+         self.coalesce.set_now(now);
+         let report = if self.importing() { DriveReport::default() } else { self.drive(ps) };
++        laps.to(16);
+         // A join's line comes down on time even while nothing else touches the status line (catching up, frozen;
+         // @design-reviewer's L1 on e7dff1eb).
+         if self.status_flash.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
+@@ -8598,6 +8635,7 @@ impl Sim {
+             self.watch_responding();
+             self.watch_desync(p, now);
+         }
++        laps.to(17);
+         // `PE_CUT_LOG` (crate::cutlog): the frame signatures, the settled frame and the pair states. The poll flushes
+         // within a second even when nothing else is written.
+         #[cfg(test)]
+@@ -8642,6 +8680,7 @@ impl Sim {
+             }
+             log.poll(now);
+         }
++        laps.to(18);
+         self.stats.phases.drive_ns += lap(&mut mark);
+         self.beat().enter(stall::sim_phase::EVENTS);
+         if let Some(line) = self.fault.as_ref().and_then(|f| f.take_announcement()) {
+@@ -9251,7 +9290,9 @@ impl Sim {
+     /// Step 6 for pe-api (app.md 3.1): the view's change records, the present world, the world at `Cv`, and the
+     /// transactions of the edit entries the records name, each decoded once.
+     fn feed_api(&self, api: &ApiLoop, view: &FrameView) {
++        let _span = crate::phases::spans::Span::new(5);
+         let shared = &api.ports.shared;
++        let mut laps = pe_seams::clocks::Laps::start();
+         // Activations first: the publication's final frame then tells those it passes (api.md 7).
+         api.ports.log.activations(&view.activations, &view.activations_retracted);
+         // (The outcomes floor) A repair below the replica's outcome floor: told coarsely first (api.md 5.4, 9.1).
+@@ -9260,8 +9301,10 @@ impl Sim {
+         }
+         api.ports.log.in_cells(self.replica.in_parts());
+         api.ports.log.publish(&view.changes, view.final_frame.map(|f| f.0), view.health);
++        laps.to(6);
+         if let Some(s) = crate::api::snapshot_of(looked_at(&*self.replica)) {
+             // What each active script does here, logged on a change and given to pe-api (crate::scripts, F5).
++        laps.to(7);
+             let mut watch = self.scripts.borrow_mut();
+             let notes = self.replica.script_notes();
+             // The order's cycles and the world's pins, for the console's `cycles` (crate::cycles).
+@@ -9278,16 +9321,28 @@ impl Sim {
+             }
+             shared.runner_not_running(watch.not_running());
+             shared.order_inputs(notes.order);
++        laps.to(8);
++            // (Diagnosis, never lands) Twice a minute what has been a guess for more than ten seconds.
++            if s.frame().0.is_multiple_of(1_800) {
++                let (n, first) = s.old_guesses(shared.me().as_ref(), 600, 4);
++                if n > 0 {
++                    crate::out!("GUESSES at {}: {n} for more than ten seconds; {first:#?}", s.frame().0);
++                }
++            }
+             shared.keep(s.clone());
++        laps.to(9);
+             // After it is kept: whoever is told that something came finds it.
+             api.ports.log.look_around(&s, shared.me(), std::time::Instant::now());
++        laps.to(10);
+         }
+         if let Some(s) = crate::api::agreed_of(&*self.replica) {
+             shared.agreed(s);
+         }
++        laps.to(11);
+         for e in shared.session_news(std::time::Instant::now()) {
+             api.ports.log.session_event(e);
+         }
++        laps.to(12);
+         for r in view.changes.iter().filter(|r| r.class == Class::Edit && !shared.has_edit(&r.entry)) {
+             let signed = self.agree.entries_at(r.frame).and_then(|es| es.iter().find(|e| e.id() == r.entry));
+             if let Some(e) = signed
+@@ -9296,14 +9351,17 @@ impl Sim {
+                 shared.index_edit(r.entry, Arc::new(tx), e.entry.payload.len());
+             }
+         }
++        laps.to(13);
+         use pe_api::api::WorldSource;
+         let source = crate::api::ApiWorld(shared.clone());
+         api.ports.log.place(&source.latest(), &|e| source.edit(e));
++        laps.to(14);
+     }
+ 
+     /// (Regions, step 4a; api.md 5.3.2b) After pe-api has the publication's records: which of this machine's changes have settled
+     /// in the cells they acted in.
+     fn settle_own_changes(&mut self, now: HostTime) {
++        let _span = crate::phases::spans::Span::new(6);
+         use crate::own_changes::Stands;
+         use pe_api::api::WorldSource;
+         use std::collections::BTreeSet;
+@@ -9343,6 +9401,7 @@ impl Sim {
+         let source = crate::api::ApiWorld(shared.clone());
+         let (at, newest) = (|f: Frame| source.at(f.0), shared.newest());
+         let mut news = own.look(waiting, &newest, &at, &order, self.replica.first_withheld());
++        own.say_why(&newest, &news, &mine, self.replica.first_withheld());
+ 
+         let (settled, theirs): (Vec<_>, Vec<_>) = news.settled.iter().copied().partition(|(e, _)| mine.contains(e));
+         let (dropped, their_dropped): (Vec<_>, Vec<_>) =
+@@ -24365,6 +24424,58 @@ pub(crate) mod tests {
+         panic!("they never got there: {}", z(&sims[1]));
+     }
+ 
++    /// (Diagnosis) To and fro between the middle and 200 m from it, from this second on.
++    struct Paces(f64);
++
++    impl pe_seams::MoveFeed for Paces {
++        fn move_at(&self, at: HostTime) -> Option<MoveInput> {
++            let since = at.secs_since(HostTime(0)) - self.0;
++            let stick = if since < 0.0 { 0.0 } else if since % 100.0 < 50.0 { 1.0 } else { -1.0 };
++            Strolls(stick, f64::INFINITY).move_at(at)
++        }
++    }
++
++    /// (Diagnosis) What the memory of two games is held by after 9 minutes: one stands still, the other walks to and fro and moves a crate now and
++    /// then.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only")]
++    fn what_memory_is_held_by() {
++        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
++        let (keys, hub) = (pe_seams::test_util::TestKeys::new(12, 2), Hub::default());
++        let members: Vec<_> = keys.sorted_keys().into_iter().map(|k| (k, 0.0)).collect();
++        let world = a_row_of_crates(pe_world::preset::m1_line(), &members);
++        let game = |i: usize| a_game_at(Budget::new(RATE), i, &world, &keys, (&hub, &clock), Strolls(0.0, 0.0), true);
++        let mut sims = [game(0), game(1).with_moves(Arc::new(Paces(20.0)))].map(|s| s.with_letting_go(Box::new(|_| true)));
++        let hz = u64::from(RATE.hz());
++        for f in 1..=540 * hz {
++            let now = clock.host_time_of(Frame(f));
++            hub.now.store(now.0, Ordering::SeqCst);
++            sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
++            if f % (7 * hz) == 0 {
++                let n = (f / (7 * hz) % 5) as i32 - 2;
++                puts_crate(&mut sims[0], n, [6.0 + (f / hz % 3) as f64 * 0.5, 0.5, 8.0 * f64::from(n) + 4.0]);
++            }
++            if f % (30 * hz) == 0 {
++                let of = |s: &mut Sim| {
++                    let w = crate::api::snapshot_of(&*s.replica).expect("a world");
++                    let settled = s.agree.stating().and_then(|s| s.settled()).map_or(0, |f| f.0);
++                    let held = Replica::parts_held(&*s.replica).len();
++                    (w.cells_here().count(), w.store().objects().count(), held, (f - settled.min(f)) / hz)
++                };
++                let both = sims.each_mut().map(of);
++                println!("MEM {} s: {:.0} MB; cells here, objects, parts, settled ago: {both:?}", f / hz, crate::heap::held());
++            }
++            if f % (180 * hz) == 0 {
++                crate::heap::report(&format!("{} s", f / hz));
++            }
++        }
++        let [one, other] = sims;
++        drop(one);
++        println!("MEM without the first: {:.0} MB", crate::heap::held());
++        drop(other);
++        println!("MEM without both: {:.0} MB", crate::heap::held());
++    }
++
+     /// Every crate of the row lies on a floor, and comes to rest there. Red with the preset's floor alone: 73 of the 81 fell on and
+     /// on, out of everybody's range.
+     #[test]
+diff --git a/crates/pe-app/src/trace.rs b/crates/pe-app/src/trace.rs
+index 347d9d420e7baa9c15263f10eefb8c6b5d37fa00..bf4c315783ea0811ccfe4f48356d623fce3c8fc6 100644
+--- a/crates/pe-app/src/trace.rs
++++ b/crates/pe-app/src/trace.rs
+@@ -459,7 +459,8 @@ fn phases_line(out: &mut impl Write, d: &PhaseTimes) -> std::io::Result<()> {
+         d.resimulated,
+         d.rollbacks,
+         d.roots,
+-    )
++    )?;
++    write!(out, "{}", crate::phases::spans::line())
+ }
+ 
+ /// `after - before`, field by field (the counters only grow).
+diff --git a/crates/pe-app/src/trial.rs b/crates/pe-app/src/trial.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..48c951a0e3667d4c33dd581fcba928b0e8685435
+--- /dev/null
++++ b/crates/pe-app/src/trial.rs
+@@ -0,0 +1,220 @@
++//! This build is for the user's own test of regions, and may not touch what they really play with. It has a data folder of its own
++//! beside theirs ([`folder`]), and copies theirs there at its first start ([`begin`]). Whatever it does, their folder stays as it is,
++//! to the byte: from it, it only reads.
++//!
++//! - **Everything the game keeps for a player lies beside the identity file,** so one place decides
++//!   ([`crate::net::default_identity_path`]). `--identity` still names another, and then nothing is copied.
++//! - **Copied, never linked:** saves are written on at their end, and a link would write into theirs.
++//! - **Left out** is what each game makes anew ([`ANEW`]).
++//! - **Not while their game runs,** which could be saving just then: this one says so and ends. It holds that game's lock as long as
++//!   it copies, without writing to it.
++//! - **All of it or nothing:** it copies to a folder of another name first, which gets its own once all of it is there.
++
++use std::fs::{self, File, TryLockError};
++use std::io;
++use std::path::{Path, PathBuf};
++
++/// What the name of this build's folder has behind that of the real one.
++const OWN: &str = " (regions test)";
++/// The same while it's being copied.
++const PART: &str = " (regions test, being copied)";
++/// What isn't copied: the logs of earlier runs, what a session left on disk for itself, and what the script builds keep to be faster.
++const ANEW: [&str; 4] = ["logs", "spill", "identity.seed.b/target", "identity.seed.lock"];
++/// How deep folders may lie in each other: a link to a folder above itself would never end.
++const DEEPEST: u32 = 40;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Began {
++    /// This build has started before: nothing is copied any more.
++    Before,
++    /// There is no data of a player on this PC.
++    New,
++    Copied {
++        files: u64,
++        bytes: u64,
++    },
++}
++
++fn beside(real: &Path, more: &str) -> PathBuf {
++    let mut name = real.file_name().unwrap_or_default().to_owned();
++    name.push(more);
++    real.with_file_name(name)
++}
++
++/// This build's own data folder, for the real one.
++pub fn folder(real: &Path) -> PathBuf {
++    beside(real, OWN)
++}
++
++/// The folders beside this build's own one that have the same identity key in them: the real one, and a copy that was cut off. The
++/// file browser keeps them as closed as its own. None for a folder that `--identity` named.
++pub fn theirs(own: &Path) -> Vec<PathBuf> {
++    let name = own.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
++    let Some(real) = name.strip_suffix(OWN).filter(|n| !n.is_empty()) else { return Vec::new() };
++    let real = own.with_file_name(real);
++    vec![beside(&real, PART), real]
++}
++
++/// Before anything else reads or writes a player's data: gives this build its own folder, the first time with a copy of `real`.
++pub fn begin(real: &Path) -> io::Result<Began> {
++    let own = folder(real);
++    if own.try_exists()? {
++        return Ok(Began::Before);
++    }
++    if !real.try_exists()? {
++        return Ok(Began::New);
++    }
++    let _held = hold(real)?;
++    let part = beside(real, PART);
++    // From a start that ended while it was copying.
++    if part.try_exists()? {
++        fs::remove_dir_all(&part)?;
++    }
++    let mut done = (0, 0);
++    copy(real, &part, real, 0, &mut done)?;
++    fs::rename(&part, &own)?;
++    Ok(Began::Copied { files: done.0, bytes: done.1 })
++}
++
++/// The lock that their game has while it runs (`net::hold_identity`), opened to read alone. `None` where no game has ever made one.
++fn hold(real: &Path) -> io::Result<Option<File>> {
++    let f = match File::open(real.join("identity.seed.lock")) {
++        Ok(f) => f,
++        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
++        Err(e) => return Err(e),
++    };
++    match f.try_lock() {
++        Ok(()) => Ok(Some(f)),
++        Err(TryLockError::WouldBlock) => Err(io::Error::other(
++            "Primordial Engine is running. Close it first: this test build copies your domains at its first start.",
++        )),
++        Err(TryLockError::Error(e)) => Err(e),
++    }
++}
++
++fn copy(from: &Path, to: &Path, real: &Path, depth: u32, done: &mut (u64, u64)) -> io::Result<()> {
++    let said = |p: &Path, e: io::Error| io::Error::new(e.kind(), format!("{} couldn't be copied: {e}", p.display()));
++    if depth > DEEPEST {
++        return Err(io::Error::other(format!("{}: too many folders in each other", from.display())));
++    }
++    fs::create_dir_all(to).map_err(|e| said(to, e))?;
++    for entry in fs::read_dir(from).map_err(|e| said(from, e))? {
++        let entry = entry.map_err(|e| said(from, e))?;
++        let (path, target) = (entry.path(), to.join(entry.file_name()));
++        if path.strip_prefix(real).is_ok_and(|p| ANEW.iter().any(|a| p == Path::new(a))) {
++            continue;
++        }
++        // Follows a link: a home may lie on another drive, and its files are read from there.
++        let is = fs::metadata(&path).map_err(|e| said(&path, e))?;
++        if is.is_dir() {
++            copy(&path, &target, real, depth + 1, done)?;
++        } else {
++            done.1 += fs::copy(&path, &target).map_err(|e| said(&path, e))?;
++            done.0 += 1;
++        }
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use std::collections::BTreeMap;
++    use std::io::Write;
++    use std::time::SystemTime;
++
++    use super::*;
++
++    /// A player's folder, named as this test.
++    fn player(name: &str) -> PathBuf {
++        let d = std::env::temp_dir().join(format!("pe-trial-{name}-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&d);
++        let real = d.join("Primordial Engine");
++        for (file, text) in [
++            ("identity.seed", "seed"),
++            ("identity.seed.lock", ""),
++            ("identity.seed.b/modules/a.wasm", "module"),
++            ("identity.seed.b/target/huge", "made anew"),
++            ("settings.txt", "voice.volume = 200\n"),
++            ("domains/home/domain.toml", "name = \"Home\"\n"),
++            ("domains/home/content.pehome", "piece 1\n"),
++            ("domains/home/older/content.1", "piece 0\n"),
++            ("logs/pe-app-1.log", "old"),
++            ("spill/1", "a session's"),
++        ] {
++            let f = real.join(file);
++            fs::create_dir_all(f.parent().unwrap()).unwrap();
++            fs::write(f, text).unwrap();
++        }
++        real
++    }
++
++    /// Every file and folder below `d`: what is in it, and when it was last written.
++    fn all(d: &Path) -> BTreeMap<PathBuf, (Option<Vec<u8>>, SystemTime)> {
++        let mut out = BTreeMap::new();
++        for e in fs::read_dir(d).unwrap() {
++            let p = e.unwrap().path();
++            let (m, dir) = (fs::metadata(&p).unwrap(), p.is_dir());
++            out.insert(p.clone(), ((!dir).then(|| fs::read(&p).unwrap()), m.modified().unwrap()));
++            if dir {
++                out.extend(all(&p));
++            }
++        }
++        out
++    }
++
++    /// Red if it links instead of copying, or plays in the real folder.
++    #[test]
++    fn what_the_test_build_does_leaves_the_real_folder_as_it_was_to_the_byte() {
++        let real = player("byte");
++        let before = all(&real);
++        assert_eq!(begin(&real).unwrap(), Began::Copied { files: 6, bytes: 4 + 6 + 19 + 14 + 8 + 8 });
++        let own = folder(&real);
++        assert!(own != real && own.parent() == real.parent());
++        for left_out in ANEW {
++            assert!(real.join(left_out).exists() && !own.join(left_out).exists(), "{left_out}");
++        }
++        // As the game does: a save written on at its end, one replaced, one deleted, and new files.
++        let home = own.join("domains/home");
++        let mut save = fs::OpenOptions::new().append(true).open(home.join("content.pehome")).unwrap();
++        save.write_all(b"piece 2\n").unwrap();
++        drop(save);
++        fs::write(home.join("domain.toml"), "range = 2\n").unwrap();
++        fs::remove_file(home.join("older/content.1")).unwrap();
++        fs::create_dir_all(own.join("logs")).unwrap();
++        fs::write(own.join("logs/new.log"), "new").unwrap();
++        assert_eq!(fs::read(home.join("content.pehome")).unwrap(), b"piece 1\npiece 2\n");
++        // The next start goes on with that, and copies nothing.
++        assert_eq!(begin(&real).unwrap(), Began::Before);
++        assert_eq!(fs::read(home.join("content.pehome")).unwrap(), b"piece 1\npiece 2\n");
++        assert!(all(&real) == before, "the real folder is the same");
++        let _ = fs::remove_dir_all(real.parent().unwrap());
++    }
++
++    #[test]
++    fn a_copy_that_was_cut_off_begins_again_and_a_new_player_begins_without_one() {
++        let real = player("again");
++        let part = beside(&real, PART);
++        fs::create_dir_all(part.join("domains")).unwrap();
++        fs::write(part.join("domains/half"), "half").unwrap();
++        assert!(matches!(begin(&real).unwrap(), Began::Copied { files: 6, .. }));
++        assert!(!part.exists() && !folder(&real).join("domains/half").exists());
++        let nobody = real.with_file_name("Nobody");
++        assert_eq!(begin(&nobody).unwrap(), Began::New);
++        assert!(!nobody.exists() && !folder(&nobody).exists());
++        let _ = fs::remove_dir_all(real.parent().unwrap());
++    }
++
++    /// Red without the lock: a save that is being written just then would be copied in halves.
++    #[test]
++    fn nothing_is_copied_while_the_real_game_runs() {
++        let real = player("runs");
++        let running = crate::net::hold_identity(&real.join("identity.seed"), std::time::Duration::ZERO).unwrap();
++        assert!(running.is_some());
++        let e = begin(&real).unwrap_err().to_string();
++        assert!(e.contains("Close it first"), "{e}");
++        assert!(!folder(&real).exists() && !beside(&real, PART).exists());
++        drop(running);
++        assert!(matches!(begin(&real).unwrap(), Began::Copied { .. }));
++        let _ = fs::remove_dir_all(real.parent().unwrap());
++    }
++}
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 6c96330ed5431fc5030c3150034b2f89296296c0..fe7c80a09a0fa8a82670265471742ca852bc2adb 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -1569,6 +1569,7 @@ impl Walking {
+ 
+     /// One tick: answers what is wanted of this machine, takes in what came, and asks for what is lacking.
+     pub fn step(&mut self, s: &Step<'_>, replica: &mut dyn Replica, agree: &mut dyn Agreement, cells: &mut Cells) {
++        let _span = crate::phases::spans::Span::new(1);
+         if s.all.reach() == Reach::Everything {
+             // Everything comes, or is here.
+             self.aim.iter_mut().for_each(|a| (a.ready, a.whole) = (true, true));
+@@ -1889,6 +1890,7 @@ impl Walking {
+ 
+     /// What is lacking is asked for, and what isn't kept goes.
+     fn look(&mut self, s: &Step<'_>, replica: &mut dyn Replica, cells: &mut Cells) {
++        let _span = crate::phases::spans::Span::new(2);
+         self.apart.retain(|_, until| s.now < *until);
+         self.shunned.retain(|_, until| s.now < *until);
+         self.words.retain(|w| s.now < w.until);
+@@ -1977,7 +1979,9 @@ impl Walking {
+                 }
+                 !doubt.has(c) && !trail.is_old(c, &s.me, s.all, (since, frame))
+             };
++            let span = crate::phases::spans::Span::new(9);
+             let (moved, all) = walks.renew(frame, &n.zone, &Newly::Ring(range), &right);
++            drop(span);
+             self.counts.renewed += moved as u64;
+             // With a guess left out it is looked again, once for each frame that is stated.
+             self.renewed = range.centres().map(|at| (at.clone(), frame, all));
+@@ -2331,6 +2335,7 @@ impl Walking {
+     /// (Regions, step 4b) What others asked for of this player's own part, which has ended ([`Step::ended`]). `own` is the world they had
+     /// it in, whichever is fetched beside it now, and it answers as of that frame: since then time has stood still there.
+     pub fn give_own(&mut self, s: &Step<'_>, own: &mut dyn Replica, agree: &mut dyn Agreement, cells: &mut Cells) {
++        let _span = crate::phases::spans::Span::new(3);
+         #[cfg(test)]
+         if self.mute {
+             return self.of_own.clear();
+diff --git a/crates/pe-harness/regions/long.py b/crates/pe-harness/regions/long.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..92a6010224e3c08bc03271589e537feb7a420744
+--- /dev/null
++++ b/crates/pe-harness/regions/long.py
+@@ -0,0 +1,263 @@
++"""long.py <pe-app> <folder> [--minutes 62] [--world home|mercaz] [--range 2] [--ports 28800]
++One long session with two real games, without a window: W opens the world and stays put, B joins after a
++minute, walks through it, moves things now and then and comes back, over and over. Every 30 s, for each game: private memory, how far back
++settling is, the ticks' length, and what its data folder holds. In the home, which is saved: at the end both quit, the home is opened once
++more, as it is and then without a range, and what it holds is compared with what was there before.
++Written as it goes: <folder>/every-30-s.csv, <folder>/said.txt (what the script says); at the end <folder>/end.json."""
++import argparse, csv, json, math, os, re, shutil, statistics, sys, threading, time, traceback
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import psutil
++import cases
++from build import STEP, WALK, box, hangs, position, offset
++from session import Failed, Refused, Session, until
++
++a = argparse.ArgumentParser(); a.add_argument("exe"); a.add_argument("out"); a.add_argument("--minutes", type=float, default=62)
++a.add_argument("--world", default="home"); a.add_argument("--range", type=int, default=2); a.add_argument("--ports", type=int, default=28800)
++a.add_argument("--far", type=float); a.add_argument("--alone", type=float, default=60); a = a.parse_args()
++# On a machine of its own: at the ordinary priority.
++HOME = a.world == "home"
++# Where the walk goes: in the home on the flat ground outside the court, in The Mercaz along its free street. (x, first z, last z, metres between two stops)
++X, Z0, Z1, EVERY = (250.0, 0.0, -400.0, 50.0) if HOME else (1.0, 0.0, 100.0, 25.0)
++if a.far: Z1 = Z0 + math.copysign(a.far, Z1 - Z0)
++MINE = {"console.txt", "ticks.txt", "agent.json"}
++# From then on nothing the player does far away reaches the file (@domain-eng: rerun_status().lost). The game says it once for each earlier frame, and not when it's over.
++LOST = "couldn't be stepped again"
++PHASES = ("tick_ms", "cpu_ms", "ingest_ms", "inputs_ms", "agree_ms", "advance_ms", "drive_ms", "roots_ms", "finalize_ms", "events_ms", "diverge_ms", "publish_ms", "disk_ms")
++over = threading.Event()
++
++
++def files(p):
++    """What the game's folder holds, in MB by its topmost parts, without what this script and the trace put there."""
++    by = {}
++    for at, _, names in os.walk(p.home):
++        for n in names:
++            if n in MINE or n.startswith(("steps-", "ticks-", "settling")): continue
++            try: size = os.path.getsize(os.path.join(at, n))
++            except OSError: continue
++            part = "/".join(os.path.relpath(os.path.join(at, n), p.home).replace("\\", "/").split("/")[:2])
++            by[part] = by.get(part, 0) + size
++    return {k: round(v / 1e6, 2) for k, v in by.items()}
++
++
++FETCHED = {}  # What each game's exchange had brought in last.
++
++
++class Ticks:
++    """The ticks a game wrote since the last question."""
++    def __init__(self, p): self.f, self.at, self.rest, self.before = os.path.join(p.home, "ticks.txt"), 0, "", {}
++    def new(self):
++        try:
++            with open(self.f, encoding="utf-8", errors="replace") as f:
++                if os.path.getsize(self.f) < self.at: self.at, self.rest, self.before = 0, "", {}  # A game that starts again begins the file anew.
++                f.seek(self.at); text = self.rest + f.read(); self.at = f.tell()
++        except OSError: return []
++        whole, _, self.rest = text.rpartition("\n")
++        # The line of a whole second has the sum of its ticks under the same name.
++        got = [dict(re.findall(r"(\w+)=([\d.]+)", l)) for l in whole.split("\n") if l.startswith("long ")]
++        # u_look and n_look and the like count from the game's start on (microseconds, times): here what is this tick's.
++        for t in got:
++            now = {k: int(v) for k, v in t.items() if k.startswith(("u_", "n_"))}
++            t["parts"] = {k: v - self.before.get(k, 0) for k, v in now.items() if v > self.before.get(k, 0)}; self.before = now
++        return got
++
++
++def watch(s, table):
++    told = {}
++    ticks, cpu = {n: Ticks(s[n]) for n in s.names}, {}
++    while not over.wait(30 - (s.now() % 30)):
++        for n in s.names:
++            p = s[n]
++            if not p.running(): continue
++            row = {"at_s": round(s.now()), "who": n}
++            try:
++                q = psutil.Process(p.process.pid); row["private_mb"] = round((getattr(q.memory_info(), 'private', 0) or q.memory_full_info().uss) / 1e6); row["handles"] = q.num_handles() if os.name == 'nt' else q.num_fds()
++                t = sum(q.cpu_times()[:2]); was = cpu.get(n, (q.pid, s.now() - 30, 0)); row["cpu_percent"] = round(100 * (t - was[2]) / max(s.now() - was[1], 1)) if was[0] == q.pid else ""
++                cpu[n] = (q.pid, s.now(), t)
++            except psutil.Error as e: row["why"] = str(e)
++            try:
++                i = p.info(); row["frame"], row["settled_frame"] = i["frame"], i.get("settled_frame")
++                row["settled_s_ago"] = round((i["frame"] - (i.get("settled_frame") or 0)) / i["tick_hz"], 1)
++            except (Refused, KeyError) as e: row["why"] = str(e)[:200]
++            all_ticks = ticks[n].new(); ms = [float(t["tick_ms"]) for t in all_ticks]
++            if ms: row["phases"] = json.dumps({k: round(sum(float(t.get(k, 0)) for t in all_ticks)) for k in PHASES} | {"stepped": sum(int(t.get("stepped", 0)) for t in all_ticks), "resim": sum(int(t.get("resim", 0)) for t in all_ticks)})
++            if any(t["parts"] for t in all_ticks): row["parts"] = json.dumps({k: sum(t["parts"].get(k, 0) for t in all_ticks) for k in all_ticks[-1] if k.startswith(("u_", "n_"))})
++            # What the exchange brought in since the game's start, and how many seconds everybody's last word is behind (g_right).
++            if all_ticks and "x_fetched" in all_ticks[-1]:
++                l = all_ticks[-1]; right = int(l.get("g_right", 0))
++                row["exchange"] = json.dumps({**{k[2:]: int(v) for k, v in l.items() if k.startswith("x_")}, "right_s_ago": round((int(l["frame"]) - right) / 60, 1) if right else None}); FETCHED[n] = row["exchange"]
++            for t in sorted((t for t in all_ticks if float(t["tick_ms"]) >= 50), key=lambda t: -float(t["tick_ms"]))[:6]:
++                slow.write(f"{row['at_s']} {n} " + " ".join(f"{k}={t[k]}" for k in (*PHASES, "stepped", "resim", "rollbacks", "frame", "lag") if t.get(k) not in (None, "0", "0.0")) + "".join(f" {k}={v}" for k, v in t["parts"].items() if k[0] == "n" or v >= 500) + "\n"); slow.flush()
++            if ms: row.update(ticks=len(ms), tick_median_ms=round(statistics.median(ms), 2), tick_longest_ms=round(max(ms), 1), ticks_over_1s=sum(m > 1000 for m in ms))
++            lost = [(t, l) for t, l in p.lines if LOST in l]; row["lost"] = len(lost)
++            if len(lost) > told.get(n, 0): s.say(f"{n} has lost an action: " + "; ".join(f"at {t:.0f} s: {l[:200]}" for t, l in lost[told.get(n, 0):][:4])); told[n] = len(lost)
++            row["files_mb"] = round(sum((f := files(p)).values()), 2); row["files"] = json.dumps(f)
++            try: row["z"] = round(position(p.body())[2])
++            except (Refused, KeyError): row["z"] = "no body"
++            table.writerow(row); out.flush()
++
++
++def at_now(p):
++    try: return position(p.body())
++    except (Refused, KeyError): return None
++
++
++def go(s, p, z):
++    """Walks along the way to this z; a walk goes by the clock, so whoever is late walks the rest."""
++    for _ in range(5):
++        at = at_now(p)
++        if not at:
++            began = s.now(); s.say(f"{p.name} has no body"); at = until(f"{p.name} has a body again", 180, lambda: at_now(p)); s.say(f"{p.name} has a body again after {s.now() - began:.0f} s, at {[round(v) for v in at]}")
++        across, along = X - at[0], z - at[2]
++        if abs(along) < 2 and abs(across) < 2: return True
++        does = [f"body walk {1 if across > 0 else -1} 0 {abs(across) / WALK:.2f}"] if abs(across) > 0.3 else []
++        if along > 0: does.append("body turn 180 1")
++        p.play("right rest 0.5", *does, f"body walk 0 1 {abs(along) / WALK:.2f}", "body wait 1"); time.sleep((abs(across) + abs(along)) / WALK + 3)
++    if (at := at_now(p)) and abs(z - at[2]) < 3: return True
++    s.say(f"{p.name} didn't get to z = {z:g}, but to {at_now(p)}"); return False
++
++
++def there(p, ids):
++    return {o["id"]: position(o) for i in range(0, len(ids), 10) for o in p.query({"ids": ids[i:i + 10]})}
++
++
++def play(s):
++    w, b = s["W"], s["B"]
++    stops, places, moved, trouble = {}, {}, {}, 0
++    def stack(p, name, z):
++        ops = [box(f"$b{i}", f"{name} {i}", (X + 3, STEP / 2 + 0.01 + i * STEP, z), parent=hangs(p)) for i in range(10)]
++        got = p.make(*ops, label=name); ids = [got.get(f"$b{i}") for i in range(10)]
++        if all(ids): return ids
++        # A game that is slow just then says neither what it made nor that it refused. Then its world says it.
++        s.say(f"{p.name}'s game didn't say what it made of {name}: {got}")
++        def made():
++            here = {o["name"]: o["id"] for o in p.query({"name_like": name.lower() + " "}, fields=("Name",))}
++            return len(here) == 10 and here
++        here = until(f"{name} is there", 60, made)
++        for n, i in here.items(): s.made.things[i] = (n, None, p.name, s.now())
++        return [here[f"{name} {i}"] for i in range(10)]
++    s.hanger(); mine = stack(w, "Stack W", Z0 - 6 if HOME else Z0 + 6); began = s.now()
++    time.sleep(max(0, a.alone - (s.now() - began))); s.join("B", within=300); start = s.now()
++    zs = [Z0 + (1 if Z1 > Z0 else -1) * EVERY * k for k in range(1, int(abs(Z1 - Z0) / EVERY) + 1)]
++    lap = 0
++    last = False
++    while not last:
++        # The last round only looks, so everything has lain still for a while when both quit.
++        last = lap > 0 and s.now() - start > 60 * a.minutes; lap += 1
++        for k, z in [*enumerate(zs), *reversed([*enumerate(zs)][:-1])]:
++            try:
++                if not b.running(): s.say(f"B's game ended with {b.process.returncode}; it joins again"); s.join("B", within=300)
++                go(s, b, z)
++                if k not in stops: stops[k] = stack(b, f"Stack {k}", z); time.sleep(3)
++                elif (lap + k) % 2 and not last:
++                    # The topmost box that hasn't been moved, or from the eleventh time on an earlier one, is let fall beside the stack.
++                    n = moved.get(k, 0); moved[k] = n + 1; which = stops[k][9 - n % 10]
++                    b.make({"op": "set", "id": which, "field": "Transform.position", "value": offset((X + 4 + 0.5 * (n % 4), 1.5, z + 0.5 * (n // 4 % 4)))}, label="moves a box"); time.sleep(4)
++                places.update(there(b, stops[k]))
++                if k == len(zs) - 1 and not last:
++                    # While B is farthest away: this one B can only have from W, by fetching it.
++                    w.make({"op": "set", "id": mine[(lap + 5) % 10], "field": "Transform.position", "value": offset((X + 7, 1.5, (Z0 - 6 if HOME else Z0 + 6) + 0.4 * (lap % 8)))}, label="W moves a box while B is far away")
++            except Exception as e:
++                trouble += 1; s.say(f"at the stop z = {z:g}: {type(e).__name__}: {str(e)[:400]}"); time.sleep(5)
++        go(s, b, Z0)
++        if last: break
++        try:
++            w.make({"op": "set", "id": mine[lap % 10], "field": "Transform.position", "value": offset((X + 5, 1.5, (Z0 - 6 if HOME else Z0 + 6) + 0.4 * (lap % 8)))}, label="W moves a box")
++        except Exception as e: trouble += 1; s.say(f"W: {str(e)[:300]}")
++        s.say(f"round {lap} ended, {trouble} times something was refused or missing so far")
++    time.sleep(5); places.update(there(w, mine))
++    want = [*mine, *(i for v in stops.values() for i in v)]
++    in_games = {n: there(s[n], want) for n in s.names}
++    for n, has in in_games.items():
++        off = [s.made.things[i][0] for i in want if i in has and i in places and math.dist(has[i], places[i]) > 0.05]
++        s.say(f"{n}'s game has {len(has)} of {len(want)} boxes, {len(off)} of them elsewhere than B last saw them: {off[:12]}")
++    return {"rounds": lap, "trouble": trouble, "made": len(want), "seen": len(places), "places": places, "in_games": in_games, "names": {i: s.made.things[i][0] for i in want}}
++
++
++def quit_of(s, n):
++    """How long the game takes to end. Nobody is killed before ten minutes, since it may be writing."""
++    p, began = s[n], s.now()
++    if not p.running(): return f"had ended with {p.process.returncode}"
++    p.tell("quit")
++    try: p.process.wait(600)
++    except Exception: p.process.kill(); return "killed after 600 s"
++    s.say(f"{n}'s game ended with {p.process.returncode} after {s.now() - began:.1f} s"); return {"code": p.process.returncode, "seconds": round(s.now() - began, 1)}
++
++
++def compare(s, end, what):
++    """What of it is in W's world now."""
++    ids = list(end["names"]); time.sleep(10); got = there(s["W"], ids); before = end["places"]; end["in_games"][what] = got
++    gone = [end["names"][i] for i in ids if i not in got]
++    off = {end["names"][i]: round(math.dist(got[i], before[i]), 2) for i in got if i in before and math.dist(got[i], before[i]) > 0.05}
++    s.say(f"{what}: {len(got)} of {len(ids)} things are there, {len(off)} of them elsewhere than last seen; missing: {gone[:12]}; elsewhere: {dict(list(off.items())[:12])}")
++    return {"there": len(got), "of": len(ids), "missing": gone, "elsewhere": off}
++
++
++end = {}
++os.makedirs(a.out, exist_ok=True)
++s = Session(a.exe, os.path.join(a.out, "games"), "WB", later="B", preset="home" if HOME else "mercaz", range=a.range, base=a.ports)
++out = open(os.path.join(a.out, "every-30-s.csv"), "w", encoding="utf-8", newline="")
++said = open(os.path.join(a.out, "said.txt"), "w", encoding="utf-8"); say = s.say
++slow = open(os.path.join(a.out, "long-ticks.txt"), "w", encoding="utf-8")  # The longest ticks of each 30 s, with where their time went.
++s.say = lambda t: (say(t), said.write(f"{s.now():7.1f} {t}\n"), said.flush())
++table = csv.DictWriter(out, ["at_s", "who", "z", "private_mb", "settled_s_ago", "ticks", "tick_median_ms", "tick_longest_ms", "ticks_over_1s", "lost", "files_mb", "cpu_percent", "handles", "frame", "settled_frame", "files", "phases", "parts", "exchange", "why"]); table.writeheader()
++with s:
++    eye = threading.Thread(target=watch, args=(s, table), daemon=True)
++    try:
++        if HOME:
++            # A new home is there as a whole and private; the arrival spot lies outside, on the flat ground.
++            cases.reopens(s, private="false", range=a.range); s.hanger(); s.arrive_at((X, 0, Z0)); time.sleep(3); cases.reopens(s)
++            s.say(f"W stands at {[round(v, 1) for v in s['W'].place_of(s['W'].body()['id'])]}")
++        eye.start(); end = play(s)
++        s.say(f"before quitting: {end['seen']} of {end['made']} things seen")
++        for n in s.names:
++            x = json.loads(FETCHED.get(n, "{}"))
++            # A word without places that was turned down says only what the one before said (@engine-architect).
++            bad = x.get("turned_down", 0) - x.get("without_places", 0); good = x.get("fetched", 0) > 0 and bad <= x["fetched"] / 100
++            s.say(f"{n}'s exchange, {'as it should be' if good else 'NOT AS IT SHOULD BE (nothing fetched, or answers with places turned down)'}, {bad} with places turned down: {x}")
++        over.set(); eye.join(60); end["quit_B"] = quit_of(s, "B"); end["quit_W"] = quit_of(s, "W"); end["files_W"], end["files_B"] = files(s["W"]), files(s["B"])
++        if HOME:
++            shutil.copytree(s["W"].home, os.path.join(a.out, "W-as-it-was-left"), ignore=shutil.ignore_patterns("ticks*.txt"))
++            s["W"].start(); until("W opens the home again", 300, lambda: s._up(s["W"])); end["again_near"] = compare(s, end, f"opened again with a range of {a.range}, before walking")
++            cases.reopens(s, range=0); s.range = 0; end["again_all"] = compare(s, end, "opened again without a range")
++    except Exception as e:
++        end["why"] = f"{type(e).__name__}: {e}"; s.say(end["why"]); traceback.print_exc()
++    over.set()
++    end["faults"] = [f"{n} at {t:.1f} s: {l[:300]}" for n in s.names for t, l in s[n].lines if cases.FAULT.search(l) and not cases.HARMLESS.search(l)][:40]
++    s.say(f"faults on the consoles: {end['faults'][:5]}")
++    # Places that differ between the players, which the game finds by itself from piece 7 on (@world-chunks).
++    end["mistakes"] = [f"{n} at {t:.1f} s: {l[:300]}" for n in s.names for t, l in s[n].lines if l.startswith("mistake:")]
++    reads = sum(any(x in l for x in ("couldn't be fetched from the file", "can't be read", "couldn't be read")) for n in s.names for _, l in s[n].lines)
++    s.say(f"reads from the home's file that failed: {reads}{'' if not reads else ', NOT AS IT SHOULD BE from 53dcdc898 on'}")
++    s.say(f"places that differed between the players: {len(end['mistakes'])} lines, the first: {end['mistakes'][:4]}")
++    # Up to where the players' statements had settled, about once a second, by each game's own word, and whom that waits for.
++    with open(os.path.join(a.out, "settling.csv"), "w", encoding="utf-8", newline="") as f:
++        rows = csv.writer(f); rows.writerow(["who", "start", "at_s", "behind_s", "frame", "waits_for"])
++        for n in s.names:
++            for k, said in enumerate(s[n].settling()):
++                rows.writerows([n, k, f"{t:.0f}", f"{b:.1f}", frame, waits] for t, b, frame, waits in said)
++                if said: s.say(f"what the players state, {n}, start {k + 1}: settled at most {max(b for _, b, _, _ in said):.0f} s behind, in the end {said[-1][1]:.0f} s, waiting for {said[-1][3]}")
++    if "in_games" in end:
++        # Every box: where B saw it last, where each game had it as both quit, and where the saved home has it.
++        by = {"last seen": end["places"], **end["in_games"]}; at = lambda p: " ".join(f"{v:.2f}" for v in p) if p else "-"
++        with open(os.path.join(a.out, "boxes.csv"), "w", encoding="utf-8", newline="") as f:
++            boxes = csv.writer(f); boxes.writerow(["box", *by]); boxes.writerows([name, *(at(w.get(i)) for w in by.values())] for i, name in end["names"].items())
++    json.dump(end, open(os.path.join(a.out, "end.json"), "w", encoding="utf-8"), indent=1)
++    for n in s.names:
++        try: s[n].quit()
++        except Exception as e: s.say(str(e))
++print("ENDED", "badly: " + end["why"] if end.get("why") else "as planned")
++
++for name in ("every-30-s.csv", "said.txt", "boxes.csv", "settling.csv", "long-ticks.txt", "end.json"):
++    at = os.path.join(a.out, name)
++    if os.path.exists(at):
++        print(f"LONG FILE {name}", flush=True)
++        for line in open(at, encoding="utf-8", errors="replace"): print("LONG|" + line.rstrip()[:4000])
++for n in ("W", "B"):
++    at = os.path.join(a.out, "games", n, "console.txt")
++    print(f"LONG CONSOLE {n} {at}", flush=True)
++    if os.path.exists(at):
++        last, times = None, 0
++        for line in open(at, encoding="utf-8", errors="replace"):
++            t = line.rstrip()[:600]
++            if "status:" in t or "gui:" in t: continue
++            print(f"LONG{n}|" + t)
+diff --git a/crates/pe-harness/tests/regions_cases.rs b/crates/pe-harness/tests/regions_cases.rs
+index 010510aa50960836295e5420a1ea3d498d375df7..5c4ab83303fb0caa7fd5798d59cc93529409e848 100644
+--- a/crates/pe-harness/tests/regions_cases.rs
++++ b/crates/pe-harness/tests/regions_cases.rs
+@@ -81,46 +81,27 @@ fn the_first_cases_with_a_range() {
+     assert_eq!(good, [true; 2], "with a range of 2, and of 1: the red cases are above");
+ }
+ 
+-/// Diagnosis, never lands.
++/// Never lands: one long session with two games, by @harness-eng's long.py.
+ #[test]
+-#[ignore = "diagnosis"]
+-fn one_12_2() {
+-    assert!(run(&["12", "--range", "2"], Some("2")), "case 12 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_26_2() {
+-    assert!(run(&["26", "--range", "2"], Some("2")), "case 26 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_27_2() {
+-    assert!(run(&["27", "--range", "2"], Some("2")), "case 27 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_28_2() {
+-    assert!(run(&["28", "--range", "2"], Some("2")), "case 28 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_29_2() {
+-    assert!(run(&["29", "--range", "2"], Some("2")), "case 29 is red");
+-}
+-
+-/// Diagnosis, never lands.
+-#[test]
+-#[ignore = "diagnosis"]
+-fn one_30_2() {
+-    assert!(run(&["30", "--range", "2"], Some("2")), "case 30 is red");
++#[ignore = "half an hour"]
++fn long_session() {
++    let game = game();
++    let python = if cfg!(windows) { "python" } else { "python3" };
++    let has = Command::new(python).args(["-m", "pip", "install", "--break-system-packages", "psutil"]).status().expect("Python 3 runs");
++    println!("psutil: {has}");
++    let ended = Command::new(python)
++        .arg("-u")
++        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("regions").join("long.py"))
++        .arg(game)
++        .arg(target().join("long"))
++        .args(["--minutes", "27"])
++        .env("PE_HEAP", "60")
++        .env("PE_REGIONS", "2")
++        .env("PYTHONDONTWRITEBYTECODE", "1")
++        .env("PYTHONUTF8", "1")
++        .status()
++        .expect("Python 3 runs");
++    println!("long.py: {ended}");
+ }
+ 
+ macro_rules! cases {
+diff --git a/crates/pe-replica/src/lib.rs b/crates/pe-replica/src/lib.rs
+index a69c53f0261c6d1bbfc647255d3896095b92df31..0b1b7f8244d7e3cf5f046fab0e7c96fee19a52de 100644
+--- a/crates/pe-replica/src/lib.rs
++++ b/crates/pe-replica/src/lib.rs
+@@ -51,6 +51,9 @@ pub mod runs;
+ pub mod vector;
+ pub mod world;
+ 
++/// (Diagnosis, never lands) As of when everything was right at the last look.
++pub static RIGHT_AS_OF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
+ pub use costs::{CostProbe, ReplayCostSummary, ReplayCosts};
+ pub use drive::{DriveReport, Driver};
+ pub use logic::{ScriptRunner, Waited, event_kind};
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index de88ac1d9231d3af7bd4bf7d5c37e90149bbac96..8884c3d0a7bb169d8fede3b1982ae16017810f5f 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -3475,6 +3475,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             comes,
+             back,
+         ];
++        let by = waiting.iter().enumerate().filter_map(|(i, w)| w.map(|w| (w, i))).min().filter(|(w, _)| *w < h);
++        pe_seams::clocks::has(3, by.map_or(99, |(_, i)| i as u64));
+         let waiting = waiting.into_iter().flatten().min();
+         let h = waiting.map_or(h, |w| h.min(w)).min(floor);
+         // The tail's state is always a valid base for what the source holds (v0.1.3's cliff, the 40 s row's member 1;
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 444f80e8b294c9d20e035821136e94157719559c..6f01246b17b4c433f876afdda8198a8e353d6727 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -899,6 +899,24 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             // The last joining may go in once more, and then all is stepped from there (@chunks-reviewer).
+             self.was_apart.as_ref().map(|(at, _)| *at),
+         ];
++        {
++            use pe_seams::clocks::has;
++            let back = |f: Option<Frame>| f.map_or(0, |f| self.frame.0.saturating_sub(f.0));
++            let least = kept.iter().enumerate().filter_map(|(i, f)| f.map(|f| (f, i))).min();
++            let beside = self.cells.arrivals.9.oldest().filter(|b| least.is_some_and(|(f, _)| *b < f)).map(|b| (b, 8));
++            if let Some((f, by)) = beside.or(least) {
++                has(0, back(Some(f)));
++                has(1, by as u64);
++            }
++            has(2, back(Some(self.tail())));
++            has(4, back(self.open_since));
++            has(5, back(self.horizon));
++            has(6, self.cells.arrivals.0.read().unwrap_or_else(|e| e.into_inner()).values().map(|a| a.len() as u64).sum());
++            has(7, self.cells.arrivals.6.read().unwrap_or_else(|e| e.into_inner()).by.len() as u64);
++            has(8, self.ring.frames().count() as u64);
++            has(9, self.derived.len() as u64);
++            has(10, self.given.len() as u64);
++        }
+         if let Some(oldest) = kept.into_iter().flatten().min() {
+             self.cells.arrivals.forget_below(oldest);
+             self.forget_unwanted(oldest);
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 5a7fe2577e3a6f6f5d4a1d1b8a74d94980d88559..4b8ca33ef16c308182ed51d4ca868ca56f7550ae 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -432,6 +432,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// from elsewhere comes along with every answer, as with "the same", so mostly it is here already. Taken for new, all frames since would be
+     /// stepped again for each such answer.
+     fn is_as_here(&self, a: &mut Arrival) -> bool {
++        let _clock = pe_seams::clocks::Clock::new(4);
+         if a.replaces {
+             return false;
+         }
+@@ -468,6 +469,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// `a` comes in, at no step if nothing in it is new to a world without guesses. That something here should lie in one of its cells
+     /// and isn't in it is new: it has another size by now ([`World::sizes_were_wrong`]).
+     fn let_come(&mut self, a: Arrival, new: bool) -> Result<(), NotTaken> {
++        let _clock = pe_seams::clocks::Clock::new(1);
+         let other = |w: &World| {
+             let came: BTreeMap<CellKey, bool> = a.cells.iter().map(|&(c, known)| (c, known.within)).collect();
+             let open = w.open();
+@@ -492,6 +494,27 @@ impl<W: WorldModel> ReplicaImpl<W> {
+ 
+     /// This is known of these cells from `at` on, in every state that is kept and in the present. No step is made for it.
+     fn write_known(&mut self, at: Frame, cells: &[(CellKey, Known)]) {
++        {
++            let has: BTreeMap<CellKey, bool> = self
++                .world
++                .part_world()
++                .into_iter()
++                .flat_map(|w| w.here().entries())
++                .map(|(c, k)| (c, k.within))
++                .collect();
++            let whole: BTreeSet<CellKey> = cells.iter().filter(|(_, k)| k.within).map(|(c, _)| *c).collect();
++            let levels: BTreeSet<i32> = whole.iter().map(|c| c.level).collect();
++            let inside = |c: &CellKey| {
++                levels.range(c.level + 1..).any(|&level| {
++                    whole.contains(&CellKey { level, c: c.c.map(|x| x >> (level - c.level)) })
++                })
++            };
++            let left = cells.iter().filter(|(c, k)| has.get(c) != Some(&k.within)).count();
++            let inside = cells.iter().filter(|(c, _)| inside(c)).count();
++            let states = self.ring.from_mut(at).into_iter().count();
++            pe_seams::clocks::wrote([cells.len(), left, inside, states]);
++        }
++        let _clock = pe_seams::clocks::Clock::new(2);
+         let mut sets = Sets::new(cells);
+         let mut write = |w: &mut World| {
+             let mut here = w.here().clone();
+@@ -538,6 +561,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// The cells of `asks` as this machine has them at `at`, now known to be right there; those that changed since they were asked
+     /// for are left out.
+     fn own_again(&self, at: Frame, zone: &Zone, asks: &[CellAsk]) -> Option<Arrival> {
++        let _clock = pe_seams::clocks::Clock::new(3);
+         let (world, _) = self.state_of(at)?;
+         let part = self.sig_heads.get(&at)?.part.as_ref()?;
+         let mut cells: BTreeMap<CellKey, Known> = BTreeMap::new();
+@@ -731,6 +755,7 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+         let now = world.cells_now();
+         // What that state had of everybody's words by then, not what this machine has by now ([`World::lacks`]).
+         let least = world.everything_right_as_of();
++        crate::RIGHT_AS_OF.store(least.0, std::sync::atomic::Ordering::Relaxed);
+         let right = |c: &CellKey, since: Frame, within: bool| right(c, since.max(least), within);
+         let since = pe_world::walk::since;
+         // By what is known by now: the states kept for others don't hear of it. Empty ones too: whoever says that nothing lies there has to
+@@ -787,6 +812,7 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+     }
+ 
+     fn take(&mut self, c: &Came<'_>) -> Result<usize, NotTaken> {
++        let _clock = pe_seams::clocks::Clock::new(0);
+         if self.world.part_world().is_none() {
+             return Err(NotTaken::Whole);
+         }
+diff --git a/crates/pe-seams/src/lib.rs b/crates/pe-seams/src/lib.rs
+index e88f564e42398175c7e3bfeb889a540472a68e64..f296db9751190d107bf31169f6baa70ceea01097 100644
+--- a/crates/pe-seams/src/lib.rs
++++ b/crates/pe-seams/src/lib.rs
+@@ -117,3 +117,71 @@ pub use view::{
+     UnlistedCorrections, ViewCounters, ViewFlags, ViewObject, ViewPlaces, VoidedWhy,
+ };
+ pub use view_objects::{Differs, Shared, ViewHas, ViewObjects};
++
++/// (Diagnosis, never lands) Clocks for parts of a tick, counted from the start on.
++pub mod clocks {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    use std::time::Instant;
++
++    pub const NAMES: [&str; 19] = ["take", "let_come", "write_known", "own_again", "is_as_here", "sweep", "api_log", "api_snapshot", "api_watch", "api_keep", "api_around", "api_agreed", "api_news", "api_edits", "api_place", "drive_before", "drive_itself", "drive_watch", "drive_cutlog"];
++    static NS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
++    static TIMES: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
++    /// How many of this player's own changes are open in the log.
++    pub static OPEN: AtomicU64 = AtomicU64::new(0);
++    /// What holds old states, and how much there is (@api-eng): frames are how many ticks they lie back, `held_by` is the place in
++    /// `trim_arrivals`' list (0 ring, 1 derived, 2 re-run states, 3 first, 4 tail, 5 re-run, 6 given, 7 last joining, 8 a copy beside), and
++    /// `tail_by` that in `tail`'s (0 pending, 1 follow-up, 2 feeding, 3 module, 4 check, 5 recheck, 6 part, 7 open, 8 comes, 9 back, 99 none).
++    pub const HELD: [&str; 14] = ["back_oldest", "held_by", "back_tail", "tail_by", "back_open", "back_horizon", "arrivals", "came_at", "ring", "derived", "given", "waiting", "back_waiting", "waiting_frame"];
++    pub static HAS: [AtomicU64; HELD.len()] = [const { AtomicU64::new(0) }; HELD.len()];
++
++    pub fn has(of: usize, n: u64) {
++        HAS[of].store(n, Relaxed);
++    }
++
++    /// Of all calls of write_known: cells, those without an entry like it, those that lie in another one, and states.
++    pub const WROTE: [&str; 4] = ["cells", "left", "inside", "states"];
++    pub static HAS_WRITTEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++    pub fn wrote(n: [usize; 4]) {
++        HAS_WRITTEN.iter().zip(n).for_each(|(all, n)| _ = all.fetch_add(n as u64, Relaxed));
++    }
++
++    fn add(of: usize, from: Instant) {
++        NS[of].fetch_add(u64::try_from(from.elapsed().as_nanos()).unwrap_or(0), Relaxed);
++        TIMES[of].fetch_add(1, Relaxed);
++    }
++
++    /// The time until it goes.
++    pub struct Clock(usize, Instant);
++
++    impl Clock {
++        pub fn new(of: usize) -> Clock {
++            Clock(of, Instant::now())
++        }
++    }
++
++    impl Drop for Clock {
++        fn drop(&mut self) {
++            add(self.0, self.1);
++        }
++    }
++
++    /// The time from one mark to the next.
++    pub struct Laps(Instant);
++
++    impl Laps {
++        pub fn start() -> Laps {
++            Laps(Instant::now())
++        }
++
++        pub fn to(&mut self, of: usize) {
++            add(of, self.0);
++            self.0 = Instant::now();
++        }
++    }
++
++    /// The name, microseconds and times of each.
++    pub fn all() -> impl Iterator<Item = (&'static str, u64, u64)> {
++        NAMES.iter().zip(NS.iter().zip(&TIMES)).map(|(name, (ns, n))| (*name, ns.load(Relaxed) / 1000, n.load(Relaxed)))
++    }
++}
+diff --git a/crates/pe-world/src/leans.rs b/crates/pe-world/src/leans.rs
+index 3e25ba4c2be29972879c262821e517df32dda8ad..edc2703af6dfd5acaddad161e0767fc34dce70ae 100644
+--- a/crates/pe-world/src/leans.rs
++++ b/crates/pe-world/src/leans.rs
+@@ -45,6 +45,11 @@ impl LeansOn {
+         self.at
+     }
+ 
++    /// (Diagnosis, never lands) Where the copies lie, each with who was there.
++    pub fn on(&self) -> &BTreeMap<CellKey, BTreeSet<MemberKey>> {
++        &self.places
++    }
++
+     pub fn is_nothing(&self) -> bool {
+         self.places.is_empty()
+     }
+diff --git a/crates/pe-world/src/read.rs b/crates/pe-world/src/read.rs
+index c3baeac70bac4840b27471b6f066dcb54843fff5..5aa646a190cbd2afb09e8861700f3a1381315103 100644
+--- a/crates/pe-world/src/read.rs
++++ b/crates/pe-world/src/read.rs
+@@ -275,6 +275,40 @@ impl WorldSnapshot {
+         self.world.unit_of(x) == x
+     }
+ 
++    /// (Diagnosis, never lands; @api-eng) How many things have been a guess for more than `older` frames, and of the `most` oldest where they lie, who is
++    /// there and what they lean on.
++    pub fn old_guesses(&self, me: Option<&pe_core::MemberKey>, older: u64, most: usize) -> (usize, Vec<String>) {
++        let (w, places, there) = (&self.world, self.world.places(), self.world.presences());
++        let now = self.frame().0;
++        let old = w.open().things.iter().filter(|(_, f)| now.saturating_sub(f.0) > older);
++        let mut old: Vec<(Frame, ObjectId)> = old.map(|(x, f)| (*f, *x)).collect();
++        old.sort_unstable();
++        let say = |(f, x): &(Frame, ObjectId)| {
++            let c = places.cell(*x);
++            let who: Vec<String> =
++                c.iter().flat_map(|c| there.in_cell(c)).map(|(m, _)| format!("{:02x}{:02x}", m.0[0], m.0[1])).collect();
++            let on = w.leans(*x).map(|on| {
++                let place = |(c, who): (&pe_core::coords::CellKey, &std::collections::BTreeSet<pe_core::MemberKey>)| {
++                    let who: Vec<String> = who.iter().map(|m| format!("{:02x}{:02x}", m.0[0], m.0[1])).collect();
++                    let (as_of, comes) = (w.as_of(c).map(|f| f.0), w.here().known(c).map(|k| k.state));
++                    format!("{c:?} old {} right as of {as_of:?} ({comes:?}), were there {who:?}", w.is_old(c))
++                };
++                let places: Vec<String> = on.on().iter().take(6).map(place).collect();
++                let said = me.map(|me| w.is_all_said(on, me));
++                format!("last touch {}, all said {said:?}, {} places: {places:?}", on.last().0, on.on().len())
++            });
++            format!(
++                "{x:?} since {}, in {c:?}, there {who:?}, place old {:?} and right as of {:?}, away {}, silent {}, leans: {on:?}",
++                f.0,
++                c.as_ref().map(|c| w.is_old(c)),
++                c.as_ref().and_then(|c| w.as_of(c)).map(|f| f.0),
++                w.open().away.contains(x),
++                w.open().silent.contains(x),
++            )
++        };
++        (old.len(), old.iter().take(most).map(say).collect())
++    }
++
+     /// What of it is a guess.
+     pub fn open(&self) -> &crate::open::Open {
+         self.world.open()

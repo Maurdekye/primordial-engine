@@ -118,6 +118,9 @@ impl EntrySource for Witness {
     fn held_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
         if *chain == self.entry.entry.chain { 200 + through.saturating_sub(after) } else { 0 }
     }
+    fn places_back(&self) -> Option<u64> {
+        Some(300)
+    }
 }
 
 /// The read-only methods on which `wrapped` (a wrapper around a [`Witness::new`]) answers otherwise than a witness
@@ -154,6 +157,7 @@ pub fn differences(wrapped: &dyn EntrySource) -> Vec<&'static str> {
     let chain = heads[0].chain;
     check("voided_on", wrapped.voided_on(&chain, 2, 5) == w.voided_on(&chain, 2, 5));
     check("held_on", wrapped.held_on(&chain, 2, 5) == w.held_on(&chain, 2, 5));
+    check("places_back", wrapped.places_back() == w.places_back());
     out
 }
 

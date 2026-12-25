@@ -151,6 +151,8 @@ fn a_cut_that_leaves_a_previewed_late_pose_out_roots_as_a_plain_replay() {
     }
     let (previewed, from) = set.previewed_poses();
     assert!(previewed > 0 && from.is_some(), "the late poses were previewed: {previewed}, from {from:?}");
+    // Nothing from there on settles, in a world of cells neither.
+    assert_eq!((Replica::first_withheld(&set), Replica::first_withheld(&plain)), (from, None));
     assert_ne!(hand(&set), hand(&plain), "the preview moved the hand");
 
     let cut = cut_at(&on_time, 1, 40);
@@ -169,6 +171,7 @@ fn a_cut_that_leaves_a_previewed_late_pose_out_roots_as_a_plain_replay() {
         plain.advance(Frame(f), &mut s_plain);
     }
     assert_eq!(set.previewed_poses().1, None, "the rollback that stepped them ended the preview");
+    assert_eq!(Replica::first_withheld(&set), None);
     assert_eq!(hand(&set), hand(&plain));
     let all: Vec<SignedEntry> = on_time.iter().chain(&late).cloned().collect();
     let cut = cut_at(&all, 2, 48);
