@@ -1,0 +1,205 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f9ebf289e7f237aca4f5b8d7cdd00a63449a5937",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "a_place_that_differs_where_two_stand",
+    "a_place_that_came_out_otherwise",
+    "whoever_comes_to_a_slow_player_s_place",
+    "mending",
+    "walking::differ",
+    "one_against_one",
+    "games_that_go_wrong",
+    "whoever_went_wrong"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f9ebf289e7f237aca4f5b8d7cdd00a63449a5937",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-world",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0cbfa2c783d20f0c2e62670bd3d0a07c1914d1b8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "a_place_that_differs_where_two_stand"
+   ],
+   "fails": [
+    "sim::tests::a_place_that_differs_where_two_stand_is_put_right"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0cbfa2c783d20f0c2e62670bd3d0a07c1914d1b8",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_that_differs_goes_by_the_vote"
+   ],
+   "fails": [
+    "replica::joined::tests::a_place_that_differs_goes_by_the_vote_for_whoever_stands_in_it"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "893fd82da288d46d367930fbbf9814cc361cc74d",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_that_differs_goes_by_the_vote"
+   ],
+   "fails": [
+    "replica::joined::tests::a_place_that_differs_goes_by_the_vote_for_whoever_stands_in_it"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9054f44ae87654896e5584dcd0084948baf36322",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_that_differs_goes_by_the_vote"
+   ],
+   "fails": [
+    "replica::joined::tests::a_place_that_differs_goes_by_the_vote_for_whoever_stands_in_it"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "99a9349ccac943f6d8f48f92f81aea3aef58c1b9",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_that_differs_goes_by_the_vote"
+   ],
+   "fails": [
+    "replica::joined::tests::a_place_that_differs_goes_by_the_vote_for_whoever_stands_in_it"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1f4d290aec5475f00266db85efac074456197a50",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_that_differs_goes_by_the_vote"
+   ],
+   "fails": [
+    "replica::joined::tests::a_place_that_differs_goes_by_the_vote_for_whoever_stands_in_it"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f9ebf289e7f237aca4f5b8d7cdd00a63449a5937",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "walking::",
+    "mending"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1a29d7198354909d450d5ee2e94e629cacf8bbe8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "cells_that_differ_go_by_the_more_of_a_kind"
+   ],
+   "fails": [
+    "walking::tests::cells_that_differ_go_by_the_more_of_a_kind"
+   ],
+   "patch": "t7.patch"
+  }
+ ]
+}
