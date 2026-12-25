@@ -1,0 +1,375 @@
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index 3e4fef4a1869450d6c2cc4e5e09a4461ec431e7a..7ac68f558bc22fef48b3e39cace76ce1ccdac519 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -429,7 +429,12 @@ impl Node {
+ 
+     /// Those who were apart and can be compared with this member, but don't count like anybody yet.
+     pub(super) fn joined(&self) -> impl Iterator<Item = MemberKey> + '_ {
+-        self.holding.by.iter().filter(|(m, a)| self.joined_from(m, a).is_some()).map(|(m, _)| *m)
++        self.joined_since().map(|(m, _)| m)
++    }
++
++    /// The same, each with the frame from which on their statements may fit.
++    pub(super) fn joined_since(&self) -> impl Iterator<Item = (MemberKey, Frame)> + '_ {
++        self.holding.by.iter().filter_map(|(m, a)| Some((*m, self.joined_from(m, a)?)))
+     }
+ 
+     /// Whoever's statement fits this member's, with all they did apart in both, counts like anybody again.
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index 5305e48d074865dca9208bb6598b3c15a29162a9..3c6652d4944481c234bd86535e782c1d40ef5b8a 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -380,6 +380,13 @@ impl Node {
+         out
+     }
+ 
++    /// [`pe_seams::statement::Stating::put_together`].
++    pub fn put_together(&self, upto: Frame) -> Vec<MemberKey> {
++        let Some(s) = &self.stating else { return Vec::new() };
++        let same = |m: &MemberKey, from: Frame| s.statements.count_the_same(&self.me, m, from, upto);
++        self.joined_since().filter(|(m, from)| same(m, *from)).map(|(m, _)| m).collect()
++    }
++
+     /// Whom settling waits for, each with a word for what, at frames below `before`. Empty if it waits for nobody.
+     pub fn held_up_by(&self, before: Frame, ranges: &dyn Ranges) -> Vec<(MemberKey, &'static str)> {
+         let Some(s) = &self.stating else { return Vec::new() };
+@@ -743,4 +750,8 @@ impl pe_seams::Stating for Node {
+     fn apart(&self, upto: Frame) -> Vec<(MemberKey, MemberKey)> {
+         self.parts_apart(upto)
+     }
++
++    fn put_together(&self, upto: Frame) -> Vec<MemberKey> {
++        Node::put_together(self, upto)
++    }
+ }
+diff --git a/crates/pe-agree/src/statements.rs b/crates/pe-agree/src/statements.rs
+index 8094333646d78e0bb6df54c5cf6aec8ec4e29d8d..362b766c516f0253bcb81ac2213e23293f2e5214 100644
+--- a/crates/pe-agree/src/statements.rs
++++ b/crates/pe-agree/src/statements.rs
+@@ -1056,6 +1056,19 @@ impl Statements {
+         last.is_some_and(|(of_a, of_b)| differ((*a, &*of_a), (*b, &*of_b)))
+     }
+ 
++    /// Whether these two count the same actions at the newest frame up to `upto` that both have stated, and nothing that they told each other is on its way, whatever they lack, guess, or have of the
++    /// places. Only by a frame from `from` on: before that they were apart, and that their actions were the same then says nothing (@chunks-reviewer).
++    pub fn count_the_same(&self, a: &MemberKey, b: &MemberKey, from: Frame, upto: Frame) -> bool {
++        let both =
++            |of: &BTreeMap<MemberKey, Held>| Some((Arc::clone(&of.get(a)?.stated), Arc::clone(&of.get(b)?.stated)));
++        let mut of_now = self.held.range(..=upto).rev().take(UNTOLD).take_while(|(f, _)| **f >= from);
++        of_now.find_map(|(_, of)| both(of)).is_some_and(|(of_a, of_b)| {
++            let mut waits = Vec::new();
++            pair((*a, &*of_a), (*b, &*of_b), &mut waits);
++            waits.iter().all(|w| matches!(w, Wait::Differ(..)))
++        })
++    }
++
+     /// What this member answers about `gone`, once it holds all statements and actions of theirs that anybody has: up to where
+     /// its own fits with theirs, and theirs with those of `others`, who are gone too and count there. `ends`: whose time has
+     /// ended in this member's world. `until`: the highest number of a statement that counts, if they are still here and only
+diff --git a/crates/pe-agree/src/statements_tests.rs b/crates/pe-agree/src/statements_tests.rs
+index 45221b4186042fc014d35ab874c0458d9f4f7da9..251921715a84909bb78db9a1882dcb1efd0525c1 100644
+--- a/crates/pe-agree/src/statements_tests.rs
++++ b/crates/pe-agree/src/statements_tests.rs
+@@ -261,6 +261,32 @@ fn a_wrong_result_shows_only_when_nothing_else_is_left() {
+     assert_eq!(apart(&s), []);
+ }
+ 
++/// Two who were away from each other have put their worlds together, and each lacks a place that the other one has. One place came out otherwise. They count the same actions, so
++/// they ask each other. Red where that is asked only of whom nothing is missing: then neither asks, neither ever gets it, and the two are never one again. And red with what they stated before
++/// they were apart counted.
++#[test]
++fn two_who_count_the_same_actions_ask_each_other_though_they_lack_places() {
++    let with = |change: &dyn Fn(&mut Stated)| {
++        let mut s = all_at(&[G]);
++        s.own(Stated { lacks: vec![lack(1, false)], ..fine(A, G) }, Heard::default(), Frame(G));
++        let mut theirs = Stated { lacks: vec![lack(2, false)], ..fine(B, G) };
++        theirs.with[0].both = Short([0; 16]);
++        change(&mut theirs);
++        s.take(&said(B, 5, theirs), Frame(G));
++        assert!(!s.differ_at_last(&A, &B, Frame(G)), "it tests nothing");
++        s.count_the_same(&A, &B, Frame(G), Frame(G))
++    };
++    assert!(with(&|_| ()));
++    // They haven't got all of it in yet, what was told is on its way, or it is another world.
++    assert!(!with(&|s| s.with[0].got = Short([0; 16])));
++    assert!(!with(&|s| s.with[0].acts = Short([0; 16])));
++    assert!(!with(&|s| s.with[0].since = Frame(G)));
++    assert!(!with(&|s| s.common = Short([0; 16])));
++    // What both stated before they were apart says nothing.
++    let s = all_at(&[G]);
++    assert!(s.count_the_same(&A, &B, Frame(G), Frame(9 * G)) && !s.count_the_same(&A, &B, Frame(2 * G), Frame(9 * G)));
++}
++
+ /// A statement comes a while after its frame. Until then the two are compared by the last one that both have made, and a third one who says
+ /// nothing for long, or has other actions, holds nothing up between them. Red with the newest frame alone looked at, and with one that all
+ /// have stated asked for.
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index 2835a4d1a4dc4fd912cc90ca813cb965b506f0a5..aeea7c4517da6d9e7566a80aa282335b48d9ba1b 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -239,7 +239,8 @@ enum Stage {
+ struct Doing {
+     job: Job,
+     since: HostTime,
+-    told: bool,
++    /// How often it was told of, since it takes long.
++    told: u32,
+     /// How far the small world is.
+     at: Frame,
+     /// Since when the log is ahead of the world.
+@@ -249,6 +250,33 @@ struct Doing {
+     stage: Stage,
+ }
+ 
++impl Doing {
++    /// What it is at, for the log.
++    fn is_at(&self, replica: &dyn Replica) -> String {
++        let short = |m: &MemberKey| m.0[..4].iter().map(|b| format!("{b:02x}")).collect::<String>();
++        match &self.stage {
++            Stage::Working { needs, .. } if !needs.is_empty() => {
++                let of: BTreeSet<String> = needs.iter().map(|n| short(&n.what.of)).collect();
++                format!("it is worked out up to step {} and waits for {} answers of {of:?}", self.at.0, needs.len())
++            }
++            Stage::Working { .. } => format!("it is worked out, up to step {} so far", self.at.0),
++            Stage::There { .. } => "it is worked out, and waits to be put into this player's world".to_string(),
++            Stage::Joining { .. } => "it is being put into this player's world".to_string(),
++            Stage::GoingOn { .. } | Stage::Late(_) => {
++                let now = replica.rerun_status();
++                format!(
++                    "it is in, and stepped up to the present: {:?}, lacking from {:?}, lost {:?}, not vouched for from {:?} of {}",
++                    now.job,
++                    now.lacking_from,
++                    now.lost,
++                    replica.first_unvouched().map(|f| f.0),
++                    replica.frame().0
++                )
++            }
++        }
++    }
++}
++
+ /// How often what happened, for the log and the harness.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct ReturnCounts {
+@@ -719,7 +747,7 @@ impl Returning {
+                         self.doing = Some(Doing {
+                             job: *job,
+                             since: s.now,
+-                            told: false,
++                            told: 0,
+                             at: present,
+                             ahead: Some(s.now),
+                             waits: None,
+@@ -808,7 +836,7 @@ impl Returning {
+         ));
+         self.long = if job.back { self.long.or(Some(s.now)) } else { None };
+         let stage = Stage::Working { task, needs, waits: true };
+-        self.doing = Some(Doing { job, since: s.now, told: false, at: Frame(0), ahead: None, waits: None, stage });
++        self.doing = Some(Doing { job, since: s.now, told: 0, at: Frame(0), ahead: None, waits: None, stage });
+     }
+ 
+     fn not_asked(&self, me: MemberKey) -> BTreeSet<MemberKey> {
+@@ -840,9 +868,10 @@ impl Returning {
+     ) {
+         let s = now.step;
+         let Some(mut d) = self.doing.take() else { return };
+-        if !d.told && s.now > d.since.plus(LONG) {
+-            d.told = true;
+-            self.said.push(format!("regions: a return has been under way for {} s", LONG.as_secs()));
++        if s.now > d.since.plus(LONG * (d.told + 1)) {
++            d.told += 1;
++            let (secs, at) = (LONG.as_secs() * u64::from(d.told), d.is_at(&*replica));
++            self.said.push(format!("regions: a return has been under way for {secs} s: {at}"));
+         }
+         let id = d.job.id;
+         let theirs: BTreeSet<MemberKey> = d.job.theirs.iter().map(|w| w.who).collect();
+@@ -1517,8 +1546,7 @@ mod tests {
+         w.steps = false;
+         let job = Job { id: 1, ..Job::of(Frame(65), None) };
+         let stage = Stage::Late(Frame(100));
+-        r.doing =
+-            Some(Doing { job, since: at(0.0), told: false, at: Frame(0), ahead: Some(at(0.0)), waits: None, stage });
++        r.doing = Some(Doing { job, since: at(0.0), told: 0, at: Frame(0), ahead: Some(at(0.0)), waits: None, stage });
+         for ask in [ApartAsk::Noted, past()] {
+             let what = of(A, None, ask);
+             assert_eq!(say(&r, &w, Some(holds.clone()), what), (Word::NotYet, Bytes::new()), "its log is ahead");
+@@ -1758,7 +1786,7 @@ mod tests {
+             let needs = needs_of(&job, places, &r.not_asked(A), at(0.0));
+             let task = Task::new(Box::new(small), (!on_a_thread).then_some(CHUNK_INLINE)).expect("a thread");
+             let stage = Stage::Working { task, needs, waits: true };
+-            r.doing = Some(Doing { job, since: at(0.0), told: false, at: Frame(0), ahead: None, waits: None, stage });
++            r.doing = Some(Doing { job, since: at(0.0), told: 0, at: Frame(0), ahead: None, waits: None, stage });
+             let tick = |r: &mut Returning, now: f64, apart: &mut ApartPlayers, linked: &[MemberKey]| {
+                 let mut d = r.doing.take().expect("it is under way");
+                 let there = r.work_on(&mut d, &step(at(now), linked, &all), apart);
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 314ef09f3ffbb838604d224bb20a5cc478e4981f..5813e35f5b8904c1bdc6545db67a8f6f1695f639 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3286,12 +3286,12 @@ impl Sim {
+             None => Vec::new(),
+         };
+         // Whoever has all that both sides did, and differs only in some places, is asked for them like anybody: that is how those are
+-        // put right (divergence.md 4.5h), and until they are, the two aren't one again.
++        // put right (divergence.md 4.5h), and until they are, the two aren't one again. Also if one of them lacks places still: each may have what the other one is to fetch, and nobody else does.
+         if !apart.is_empty()
+             && let Some((newest, _)) = self.replica.parts_held().last()
+         {
+-            let pairs = self.agree.stating().map(|t| t.apart(*newest)).unwrap_or_default();
+-            apart.retain(|m| !pairs.contains(&(*m.min(&me), *m.max(&me))));
++            let together = self.agree.stating().map(|t| t.put_together(*newest)).unwrap_or_default();
++            apart.retain(|m| !together.contains(m));
+         }
+         // Whoever comes to a place that only this player had is given it as it was then.
+         let ended = self.leap.is_some() && self.arrives_since.is_none();
+@@ -18452,6 +18452,13 @@ pub(crate) mod tests {
+         }
+         let failed: Vec<_> = sims.iter().map(|s| s.returned().failed).collect();
+         assert_eq!(failed, [0, 0, 0], "it came to nothing, and was tried again");
++        // Whoever got an action in time and whoever got it seconds later have the same.
++        let lies: Vec<_> =
++            sims.iter().map(|s| s.replica.view().objects.get(crate_at(1)).map(|o| (o.pos, o.rotation))).collect();
++        assert!(
++            lies[0].is_some() && lies.iter().all(|l| *l == lies[0]),
++            "the crate that was pushed all along: {lies:?}"
++        );
+         nothing_is_lost(&sims);
+     }
+ 
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index d2a8a9a4d6caaa0f5268c0c44793fcee86723fb7..0f1d4438c440fa4add5435580ce373d79970d49c 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -3470,6 +3470,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let open = self.open_since.filter(|_| self.world.in_parts()).map(|f| Frame(f.0.saturating_sub(1)));
+         // And what is on its way here goes in at the frame it was asked for as of.
+         let comes = self.on_its_way_since();
++        // And the frame from which on somebody who had been away is heard again, until the two are one again.
++        let heard = self.heard_again_from().map(|f| Frame(f.0.saturating_sub(1)));
+         // And the frame from which the next advance is to step again: what it begins with mustn't go before that.
+         let back = self.steps_again_from();
+         let waiting = [
+@@ -3482,6 +3484,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             self.part_from,
+             open,
+             comes,
++            heard,
+             back,
+         ];
+         let waiting = waiting.into_iter().flatten().min();
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index d18e510602651e440efc90dbe270beb9f11cb5d8..8f7e2eabef68c782d71f42ed25652979df4d7650 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -1813,6 +1813,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         }
+     }
+ 
++    /// From which frame on what somebody who had been away does goes in at once, while they aren't one with this side again. The others settle without them until then, so an action of theirs may come after
++    /// its frame has settled: they send only what concerns this player, and learn only by and by what does. From before the oldest state it would count as lost, and this player would go over to the
++    /// others' world, though nothing is wrong in theirs. No more than ten seconds back, as what is taken over from others ([`pe_seams::holding::TAKE_OVER_S`]): two may stay apart for long.
++    pub(super) fn heard_again_from(&self) -> Option<Frame> {
++        self.apart?;
++        let from = self.telling.apart_from.values().map(|(from, _)| *from).min()?;
++        let back = (pe_seams::holding::TAKE_OVER_S * f64::from(self.rate.hz())).ceil() as u64;
++        Some(from.max(Frame(self.frame.0.saturating_sub(back))))
++    }
++
+     /// This world and `who`'s are put together, and all from the frame on that was given then has been stepped again.
+     pub fn is_together(&mut self, who: &MemberKey) {
+         if let Some(heard) = self.telling.apart_from.get_mut(who) {
+diff --git a/crates/pe-replica/tests/silent.rs b/crates/pe-replica/tests/silent.rs
+index 358b06961ed0ae1e6eb001fc972376eede236ae7..584b64c8e9269f1b046abd0a48d00830056424ce 100644
+--- a/crates/pe-replica/tests/silent.rs
++++ b/crates/pe-replica/tests/silent.rs
+@@ -13,7 +13,7 @@ use pe_seams::returning::Returns;
+ use pe_seams::statement::{OpenParts, Silent};
+ use pe_seams::test_util::{EntryBuilder, TestKeys};
+ use pe_seams::{
+-    Class, DomainId, EntryRef, EntrySource, Frame, Hash, HostTime, MemberKey, ObjectId, Offset, Pos, Replica,
++    Class, DomainId, EntryRef, EntrySource, Frame, Hash, HostTime, MemberKey, ObjectId, Offset, Outcome, Pos, Replica,
+     SignedEntry, SimRate,
+ };
+ use pe_sim::{Component, Transform};
+@@ -367,6 +367,35 @@ fn who_is_known_further_after_a_long_silence_loses_nobody_their_world() {
+     }
+ }
+ 
++/// (The first game about returns with three players, @provenance-eng) Somebody who had been away is heard again. What they do from then on goes in at once, but the two aren't one yet, so all goes on settling
++/// without them. Six seconds later one of their actions from that time comes. It goes in, and nothing is lost for it. Red with nothing kept for it: it was from before the oldest state by then, and this
++/// player went over to the others' world, with nothing wrong in theirs.
++#[test]
++fn what_somebody_heard_again_did_since_then_loses_nobody_their_world() {
++    const AGAIN: u64 = 501;
++    let mut g = Game::on();
++    for f in FALLS_SILENT + 1..=900 {
++        let silent = g.silent(380, 380);
++        g.r.go_on_without(&[silent]);
++        if f >= AGAIN {
++            let who = g.away;
++            Returns::is_heard_again(&mut g.r, who, Frame(AGAIN));
++        }
++        g.settles(f, (f / 60 * 60 - 60).max(SETTLED));
++    }
++    g.lost_nothing("before it comes");
++    let push = Input::Push { object: oid(INSIDE), impulse: [5.0 * MASS, 0.0, 0.0], at: None };
++    let late = g.other.next(Class::Input, Frame(540), Bytes::from(push.encode()));
++    let id = late.id();
++    g.source.add(late);
++    let silent = g.silent(380, 380);
++    g.r.go_on_without(&[silent]);
++    g.settles(901, 840);
++    g.lost_nothing("it came six seconds late");
++    let came = g.r.outcome(&id);
++    assert!(matches!(came, Some((Frame(540), Outcome::Applied { .. }))), "it counts, at its own frame: {came:?}");
++}
++
+ /// Somebody was let in and loads. They have never said where they are, and say nothing for a while, again and again. Nothing is stepped once more for that, nor written down:
+ /// in a large world whoever has it would come to nothing else, and never give them any of it. Red with everybody silent taken alike.
+ #[test]
+diff --git a/crates/pe-seams/src/statement.rs b/crates/pe-seams/src/statement.rs
+index 0085e3390c16eba2553f9e7f85eb7b604473186e..cfd13feb2e4c1fcb53b2260a4c6ce552da09ec9c 100644
+--- a/crates/pe-seams/src/statement.rs
++++ b/crates/pe-seams/src/statement.rs
+@@ -727,6 +727,12 @@ pub trait Stating {
+     /// The pairs of members who differ though nothing else is left between them, each by the newest frame up to `upto` that both have stated: one of
+     /// the two computes wrongly. With them whoever was apart from this member and has the same actions by now.
+     fn apart(&self, upto: Frame) -> Vec<(MemberKey, MemberKey)>;
++    /// Those who were apart from this member, aren't one with it again, and count the same actions as it does by the newest frame up to `upto` that both have stated since: they and this member have put the two
++    /// worlds together. What one of them lacks since, the other one may have, and nobody else.
++    fn put_together(&self, upto: Frame) -> Vec<MemberKey> {
++        let _ = upto;
++        Vec::new()
++    }
+ }
+ 
+ /// A running hash over what happens frame by frame: `next = H(last ‖ frame ‖ what)`. A frame at which nothing happens leaves
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 3c7afb47f07a8ceccbe14642d227e6ba2b3b1787..25e290a67b5bb80876e3a808f588f3615f6fb313 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1098,7 +1098,8 @@ With regions nobody signs a root, so the ladder's steps 2 and 3 (4.2, 4.3) go by
+ 
+ - **When:** the statements say that two members differ at a frame though nothing is left to wait for there (`Stating::apart`): each two
+   by the newest frame that both have stated, whatever a third one has yet to say. With somebody who was apart it is so as soon as all of theirs is in here and their actions count as the same,
+-  though settling still goes on without them: else they never would count again. They have to have said so for 5 s, counted from when neither an answer
++  though settling still goes on without them: else they never would count again. From then on each of the two asks the other one for the places that it lacks since, too, whatever else one of them still lacks
++  or guesses (`Stating::put_together`): the other one may be the only one who has them, and as long as places are missing the two can't be compared. They have to have said so for 5 s, counted from when neither an answer
+   about missing actions nor one of these is waited for any more (agreement.md 4.0).
+ - **Which cells:** one asks the other for the hashes of a few large cubes that hold all cells in its range, by tag 24. Where they are as
+   its own, nothing below is looked at. Where not, the cell itself and the eight cubes in it are next, down to single cells. A cube the
+diff --git a/docs/spec/replica.md b/docs/spec/replica.md
+index aea7af860143d88c90b2ce6eb63c910de05091f8..d3a296e3206f7e3936822e1b7a11d8f01092733b 100644
+--- a/docs/spec/replica.md
++++ b/docs/spec/replica.md
+@@ -1261,6 +1261,9 @@ additions (`crate::replica::cells`). With the whole world here none of them runs
+ - **The tail stays at the last settled frame** while the world goes by places (`Replica::states_as`): that all actions of a frame are
+   here says nothing of what others tell of it, which may still come or change until it has settled. The state one frame before counts,
+   since what is taken back begins there [V: `what_is_told_too_late_never_counts_as_got`].
++- **And at the frame from which on somebody who had been away is heard again,** until the two are one again, but no more than ten seconds back (`heard_again_from`). Everybody settles without them
++  until then, and what they do goes in at once. An action of theirs may come seconds after its frame has settled, since they learn only by and by what concerns this player. From before the tail it
++  was lost, and this player went over to the others' world, with nothing wrong in theirs.
+ - **What can't be stepped all the same** is lost, as a late entry is: the word doesn't count as got, this machine states nothing from
+   there on, and whoever joined starts anew (`Replica::lacks_from_before`). A word about a frame before this machine's world began,
+   or one that has settled, is no loss. A word about an edit that nobody here knows any more, since its frame is that old, doesn't

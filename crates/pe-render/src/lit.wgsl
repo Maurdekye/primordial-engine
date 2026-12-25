@@ -18,7 +18,7 @@ struct Globals {
     key_dir: vec4<f32>,     // the direction the key light travels, shadow on (1) or off (0)
     key_color: vec4<f32>,
     ambient: vec4<f32>,
-    counts: vec4<u32>,      // number of lights besides the key, encode sRGB in the shader (1: the target is not an sRGB format)
+    counts: vec4<u32>,      // number of lights besides the key, encode sRGB in the shader (1: the target is not an sRGB format), the world's time and the fades' clock (f32)
     lights: array<GpuLight, 16>,        // the view's lights, when it has no grid
     // The light grid (light_grid.rs), for a view shaded through one.
     grid: array<vec4<f32>, 3>,          // rows over (position, 1): column x depth, row x depth, depth
@@ -266,4 +266,20 @@ fn fog_amount(world: vec3<f32>, eye: vec3<f32>) -> f32 {
 // target. Every lit pipeline ends with this, so the fog matches across them.
 fn finish(c: vec3<f32>, world: vec3<f32>, eye: vec3<f32>) -> vec3<f32> {
     return encode(mix(tone_map(c), g.fog.rgb, fog_amount(world, eye)));
+}
+
+// Whether this pixel of a thing isn't there. `away`: from the anchor, metres, which both eyes share, so the same grains are
+// gone for both. A grain is about two to three pixels of a headset wide, in steps of two, so it doesn't swim as one comes closer.
+fn left_out(on: vec3<f32>, away: f32, share: f32) -> bool {
+    let grain = exp2(floor(log2(max(away, 0.1) * 0.003)));
+    // Not on a round number, or a flat side would lie between two grains.
+    var k = bitcast<vec3<u32>>(vec3<i32>(floor(on / grain + vec3<f32>(0.37))));
+    // pcg3d (Jarzynski and Olano 2020).
+    k = k * 1664525u + 1013904223u;
+    k.x += k.y * k.z;
+    k.y += k.z * k.x;
+    k.z += k.x * k.y;
+    k ^= k >> vec3<u32>(16u);
+    k.x += k.y * k.z;
+    return f32(k.x >> 8u) / 16777216.0 >= share;
 }

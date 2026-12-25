@@ -10,7 +10,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use box3d_rust::id_free::read_world_record;
+use box3d_rust::body::body_set_awake;
+use box3d_rust::core::NULL_INDEX;
+use box3d_rust::id_free::{read_world_record, world_record_as_of};
 use box3d_rust::solver_set::{FIRST_SLEEPING_SET, set_slept_at};
 use box3d_rust::step_log::missed_pairs;
 use pe_core::ids::ObjectId;
@@ -54,7 +56,10 @@ impl GroupedImage {
         let named: BTreeSet<ObjectId> = ids.iter().copied().collect();
         let came = groups.iter().flat_map(|g| &g.members).chain(statics.keys());
         let along: BTreeSet<ObjectId> = came.copied().filter(|m| *m != ANCHOR && !named.contains(m)).collect();
+        let all = groups.iter().flat_map(|g| &g.members).chain(statics.keys());
+        let waits = self.waits.as_ref().map(|w| w.only(all));
         let part = GroupedImage {
+            waits,
             statics_gen: fresh_gen(),
             bodies_gen: fresh_gen(),
             statics,
@@ -66,6 +71,28 @@ impl GroupedImage {
         Ok((part, along.into_iter().collect()))
     }
 
+    /// This state without those of `fixed` that it holds as static bodies. A group that leans on one of them still names it: so it is only
+    /// for putting together with a state that has them ([`Self::with`], [`Self::with_part`]).
+    pub fn without_fixed(&self, fixed: impl IntoIterator<Item = ObjectId>) -> GroupedImage {
+        let mut statics = self.statics.clone();
+        fixed.into_iter().filter(|x| *x != ANCHOR).for_each(|x| drop(statics.remove(&x)));
+        GroupedImage { statics, statics_gen: fresh_gen(), ..self.clone() }
+    }
+
+    /// Its static bodies alone.
+    pub fn only_fixed(&self) -> GroupedImage {
+        let waits = self.waits.as_ref().map(|w| w.only(self.statics.keys()));
+        let groups = Default::default();
+        GroupedImage {
+            groups,
+            waits,
+            couplings: None,
+            bodies_gen: fresh_gen(),
+            last_tree: Default::default(),
+            ..self.clone()
+        }
+    }
+
     /// Whether it holds `id`.
     pub fn holds(&self, id: ObjectId) -> bool {
         self.groups.least_of(id).is_some() || self.statics.contains_key(&id)
@@ -74,6 +101,12 @@ impl GroupedImage {
     /// Whether it holds `id` as a static body.
     pub fn has_static(&self, id: ObjectId) -> bool {
         id != ANCHOR && self.statics.contains_key(&id)
+    }
+
+    /// Whether both hold `id` as a static body, and the same one.
+    pub fn same_static(&self, other: &GroupedImage, id: ObjectId) -> bool {
+        let (a, b) = (self.statics.get(&id), other.statics.get(&id));
+        a.zip(b).is_some_and(|(a, b)| a.digest(id) == b.digest(id))
     }
 
     /// The objects it holds, moving then static, each in id order.
@@ -136,12 +169,15 @@ impl GroupedImage {
         }
         // Over every group, but only when a wall goes.
         went.retain(|id| !statics.contains_key(id));
-        let leans = |g: &SavedGroup| g.group.statics.iter().any(|s| went.contains(s));
+        went.sort_unstable();
+        let leans = |g: &SavedGroup| g.group.statics.iter().any(|s| went.binary_search(s).is_ok());
         if !went.is_empty()
             && let Some((&least, _)) = self.groups.iter().find(|(l, g)| !gone.contains(l) && leans(g))
         {
             return Err(PhysicsError::ReachNotClosed(least));
         }
+        let out = gone.iter().flat_map(|l| &self.groups[l].members).chain(&ids);
+        let waits = super::both_waits(self.waits.as_ref(), out, other.waits.as_ref());
         let mut groups = self.groups.clone();
         groups.replace(&gone, other.groups.values().cloned().collect());
         // It keeps `bodies_gen`: that says since when a world's own log of what came and went counts, and what differs from
@@ -150,6 +186,7 @@ impl GroupedImage {
             statics_gen: if same { self.statics_gen } else { fresh_gen() },
             statics,
             groups,
+            waits,
             couplings: None,
             ..self.clone()
         })
@@ -183,6 +220,11 @@ impl GroupedImage {
         if before & 1 == 1 {
             then.end_events = 1 - then.end_events;
         }
+        // What is put in later on goes by the world's own record, which says the step as well.
+        if let Some(record) = &then.world {
+            let as_of = world_record_as_of(record, then.step, then.end_events);
+            then.world = Some(as_of.ok_or(PhysicsError::InvalidValue("no record of a world"))?);
+        }
         Ok(then)
     }
 }
@@ -198,6 +240,43 @@ impl PhysicsWorld {
         let (mut image, counts) = self.save_grouped(prev)?;
         image.couplings = self.coupling_state();
         Ok((Keyframe::Grouped(image), counts))
+    }
+
+    /// What `image` holds, as it is, at this world's frame ([`GroupedImage::at_frame_of`]): to be put in here though it is of an earlier one.
+    pub fn as_of_now(&self, image: &GroupedImage) -> Result<GroupedImage, PhysicsError> {
+        let now = GroupedImage {
+            step: self.world.step_index,
+            inv_h: self.world.inv_h,
+            inv_dt: self.world.inv_dt,
+            end_events: self.world.end_event_array_index,
+            world: self.world_part(),
+            groups: Default::default(),
+            statics: Default::default(),
+            couplings: None,
+            waits: None,
+            ..image.clone()
+        };
+        image.at_frame_of(&now)
+    }
+
+    /// `image`, a state of this world's settings, without the moving bodies `ids`: what they touched goes on without them. `None` if one that
+    /// stays has a joint with one of them. It costs `image`.
+    pub fn without(&self, image: &GroupedImage, ids: &[ObjectId]) -> Result<Option<GroupedImage>, PhysicsError> {
+        let key = Keyframe::Grouped(image.clone());
+        let mut w = PhysicsWorld::from_keyframe_with(*self.config(), &key, &self.registry_snapshot())?;
+        for &x in ids {
+            let body = *w.bodies.get(&x).ok_or(PhysicsError::NotBound(x))?;
+            let stays = |o: Option<ObjectId>| o.is_some_and(|o| o != ANCHOR && !ids.contains(&o) && !w.is_static(o));
+            let mut joints = w.joints_on(body.index1 - 1).into_iter();
+            if joints.any(|j| w.joint_objects(j).is_some_and(|(a, b)| stays(a) || stays(b))) {
+                return Ok(None);
+            }
+            w.remove_body(x)?;
+        }
+        Ok(match w.save_by_group(None)?.0 {
+            Keyframe::Grouped(image) => Some(image),
+            Keyframe::Whole { .. } => None,
+        })
     }
 
     /// Puts `part`, a state of this frame, into the running world. Everything else stays untouched. A static body both have
@@ -238,6 +317,7 @@ impl PhysicsWorld {
             self.statics_gen = fresh_gen();
         }
         self.marks_with(part, &fresh);
+        self.add_waits_of(part);
         self.restart_moves();
         let index = |id: &ObjectId| self.static_body(*id).unwrap_or_else(|| self.bodies[id].index1 - 1);
         let bodies: Vec<i32> = part.groups.least.keys().chain(&fresh).map(index).collect();
@@ -250,7 +330,31 @@ impl PhysicsWorld {
         Ok(PutIn { boxes, missed })
     }
 
-    /// Takes `ids`, moving and static, out of the running world as if they had never been in it. Everything else stays
+    /// Those of `ids` that move look for all they touch in the next step, awake: things put in beside something they lie in, which
+    /// the next step wouldn't find by itself ([`PutIn::missed`]).
+    pub fn look_anew(&mut self, ids: impl IntoIterator<Item = ObjectId>) -> Result<(), PhysicsError> {
+        for id in ids {
+            if self.is_static(id) {
+                continue;
+            }
+            let body = self.body_id(id).ok_or(PhysicsError::NotBound(id))?;
+            body_set_awake(&mut self.world, body, true);
+            let mut s = self.world.bodies[(body.index1 - 1) as usize].head_shape_id;
+            while s != NULL_INDEX {
+                let shape = &self.world.shapes[s as usize];
+                let (key, next) = (shape.proxy_key, shape.next_shape_id);
+                if key != NULL_INDEX {
+                    self.world.broad_phase.mark_proxy_moved_serial(key);
+                }
+                s = next;
+            }
+            self.wrote(id);
+        }
+        Ok(())
+    }
+
+    /// Takes `ids`, moving and static, out of the running world as if they had never been in it, with their lists of whom
+    /// they wait for ([`crate::Wait`]). Everything else stays
     /// untouched. Refused, with nothing changed, if one isn't here ([`PhysicsError::NotBound`]), or if one that isn't named
     /// has a contact or a joint with one that is ([`PhysicsError::ReachNotClosed`], naming it): a group goes whole.
     pub fn take_out(&mut self, ids: &[ObjectId]) -> Result<(), PhysicsError> {
