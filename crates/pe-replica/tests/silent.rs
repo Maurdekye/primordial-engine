@@ -1,0 +1,538 @@
+//! (Regions, step 4a) What somebody nobody hears from may have changed is open, wherever it has gone since; all the rest isn't.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use pe_replica::mock::MockClock;
+use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
+use pe_seams::noted::Noted;
+use pe_seams::presence::{Centres, ORDINARY};
+use pe_seams::returning::Returns;
+use pe_seams::statement::{OpenParts, Silent};
+use pe_seams::test_util::{EntryBuilder, TestKeys};
+use pe_seams::{
+    Class, DomainId, EntryRef, EntrySource, Frame, Hash, HostTime, MemberKey, ObjectId, Offset, Pos, Replica,
+    SignedEntry, SimRate,
+};
+use pe_sim::{Component, Transform};
+use pe_world::components::{Access, Collider, Light, RigidBody, shape_kind};
+use pe_world::edit::{Actor, Op, Row, Target, Transaction};
+use pe_world::{BlobStore, GENESIS, Input, InputSettings, World, perm};
+
+/// Slides out of the silent player's places and hits [`HIT`].
+const SLIDES: u128 = 20;
+/// Flies, and is outside after the first frame of which nobody knows what that player did.
+const FLIES: u128 = 21;
+const HIT: u128 = 22;
+/// Rests in that player's places.
+const INSIDE: u128 = 23;
+const FAR: u128 = 24;
+/// Has no body.
+const LAMP: u128 = 25;
+/// The first frame of which that player's actions aren't known.
+const FROM: u64 = 6;
+/// As light as this, the pushes are no more than a player may do in a second.
+const MASS: f32 = 10.0;
+
+fn oid(n: u128) -> ObjectId {
+    ObjectId::from_u128(n)
+}
+
+fn pos(x: f64, y: f64) -> Pos {
+    Pos::ORIGIN.checked_add(Offset([x, y, 16.0])).expect("in range")
+}
+
+/// With the other player a member from the start, and so everywhere until they sign a place, or `new` to a world that has places
+/// already, and so nowhere.
+fn genesis(keys: &TestKeys, new: bool) -> World {
+    let mut w = World::new(1, BlobStore::default());
+    let k = keys.key(0);
+    let rights = perm::EDITOR | perm::ADMIN;
+    w.set_member(k, rights);
+    if !new {
+        w.set_member(keys.key(1), rights);
+    }
+    w.create(oid(8), None, k, GENESIS).expect("made");
+    w.set_access(oid(8), Access::default()).expect("the settings");
+    w.set_sim_range(1).expect("a range");
+    let settings = InputSettings { push_budget: 1_000_000, ..w.input_settings() };
+    w.set_input_settings(settings).expect("within what is allowed");
+    let mut make = |id: u128, at: Pos, body: RigidBody, half: [f32; 3]| {
+        let id = oid(id);
+        w.create(id, None, k, GENESIS).expect("made");
+        w.insert(id, Transform::at(at)).expect("placed");
+        w.insert(id, body).expect("a body");
+        w.insert(id, Collider { kind: shape_kind::BOX, size: half, ..Collider::default() }).expect("a shape");
+    };
+    make(1, pos(144.0, -0.5), RigidBody::STATIC_DEFAULT, [200.0, 0.5, 20.0]);
+    // It is pushed at frame 3, so it moves from the start of frame 4 on.
+    let step = 60.0 / f64::from(SimRate::DEFAULT.hz());
+    let flies = pos(96.0 - (FROM as f64 - 3.0 + 0.5) * step, 10.0);
+    for (id, at) in [
+        (SLIDES, pos(90.0, 0.25)),
+        (FLIES, flies),
+        (HIT, pos(100.0, 0.25)),
+        (INSIDE, pos(50.0, 0.25)),
+        (FAR, pos(180.0, 0.25)),
+    ] {
+        make(id, at, RigidBody { density: MASS / 0.125, ..RigidBody::default() }, [0.25; 3]);
+    }
+    w.create(oid(LAMP), None, k, GENESIS).expect("made");
+    w.insert(oid(LAMP), Transform::at(pos(150.0, 3.0))).expect("placed");
+    w.insert(oid(LAMP), Light::default()).expect("a light");
+    if new {
+        w.end_frame(Frame(0));
+        w.set_member(keys.key(1), rights);
+    }
+    w
+}
+
+#[derive(Default)]
+struct Source {
+    entries: BTreeMap<Frame, Vec<SignedEntry>>,
+    changed: Option<Frame>,
+    /// Up to where every action is here.
+    known: u64,
+}
+
+impl Source {
+    fn add(&mut self, e: SignedEntry) {
+        let f = e.entry.stamp;
+        self.entries.entry(f).or_default().push(e);
+        self.changed = Some(self.changed.map_or(f, |c| c.min(f)));
+    }
+}
+
+impl EntrySource for Source {
+    fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+        Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
+    }
+    fn kept_from(&self) -> Frame {
+        Frame(0)
+    }
+    fn take_changed_from(&mut self) -> Option<Frame> {
+        self.changed.take()
+    }
+    fn horizon(&self) -> Option<Frame> {
+        // As in the game: states are kept for long.
+        Some(Frame(self.known))
+    }
+}
+
+const CLOCK: MockClock = MockClock { rate: SimRate::DEFAULT, start: HostTime(1_234_567_891) };
+
+struct Game {
+    r: ReplicaImpl<PeWorld>,
+    source: Source,
+    by: EntryBuilder,
+    other: EntryBuilder,
+    /// Stands at 48 m, so everything from 0 to 96 m is in range.
+    away: MemberKey,
+    /// Stands at 144 m.
+    me: MemberKey,
+}
+
+impl Game {
+    fn new() -> Game {
+        Game::with(48.0, false)
+    }
+
+    /// The other player signs in frame 2 that they are at `x` metres, `new` or there from the start ([`genesis`]), and pushes what is
+    /// to move: only somebody near it may.
+    fn with(x: f64, new: bool) -> Game {
+        Game::made(x, new, u64::MAX)
+    }
+
+    /// `cap`: how far back the live line itself goes. What comes from before that is stepped again beside it, as in the game.
+    fn made(x: f64, new: bool, cap: u64) -> Game {
+        let keys = TestKeys::new(41, 2);
+        let mut config = ReplicaConfig::new(SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        (config.on_loop_cap, config.cut_every) = (cap, if cap == u64::MAX { config.cut_every } else { 6 });
+        let r = ReplicaImpl::new(PeWorld::new(genesis(&keys, new), DomainId(0)), config).expect("a replica");
+        let r = if cap == u64::MAX { r } else { r.with_reruns().with_swaps(15) };
+        let [by, other] = [0, 1].map(|n| EntryBuilder::new(&keys, n));
+        let mut g = Game { r, source: Source::default(), by, other, away: keys.key(1), me: keys.key(0) };
+        let stands = |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false };
+        // From 96 to 192 m, so somebody is everywhere.
+        g.add(2, stands(144.0));
+        g.source.add(g.other.next(Class::Input, Frame(2), Bytes::from(stands(x).encode())));
+        for (id, v) in [(SLIDES, 20.0), (FLIES, 60.0)] {
+            let push = Input::Push { object: oid(id), impulse: [v * MASS, 0.0, 0.0], at: None };
+            g.source.add(g.other.next(Class::Input, Frame(3), Bytes::from(push.encode())));
+        }
+        g
+    }
+
+    fn add(&mut self, f: u64, input: Input) {
+        self.source.add(self.by.next(Class::Input, Frame(f), Bytes::from(input.encode())));
+    }
+
+    fn to(&mut self, f: u64) {
+        self.r.advance(Frame(f), &mut self.source);
+        assert_eq!((self.r.frame(), self.r.faults()), (Frame(f), 0));
+    }
+
+    fn silent(&self, acts: u64, fits: u64) -> Silent {
+        Silent { who: self.away, acts: Frame(acts), fits: Frame(fits) }
+    }
+
+    fn open(&self) -> Option<OpenParts> {
+        self.r.open_parts()
+    }
+
+    /// From when on the place where it lies is open. Nothing is while nobody who was somewhere is silent.
+    fn since(&self, id: u128) -> Option<u64> {
+        let cell = self.r.world().world().places().cell(oid(id)).expect("it is somewhere");
+        self.open()?.since(&cell).map(|f| f.0)
+    }
+
+    fn poses(&self) -> Vec<Option<Transform>> {
+        let store = self.r.world().world().store();
+        [SLIDES, FLIES, HIT, INSIDE, FAR].map(|x| store.get::<Transform>(oid(x)).copied()).to_vec()
+    }
+}
+
+/// Red with only what lies in the places of the silent one open, with the marks made at the end of a step only (what flies is
+/// gone by then), and with them made only from the last known action on.
+#[test]
+fn what_a_silent_one_may_have_changed_is_open_wherever_it_went() {
+    let (mut g, mut same) = (Game::new(), Game::new());
+    [&mut g, &mut same].into_iter().for_each(|g| g.to(60));
+    let hit = g.r.world().world().store().world_transform(oid(HIT)).expect("placed").pos;
+    assert!((hit - pos(100.0, 0.25)).0[0] > 0.5, "it was hit");
+    assert!(g.open().is_none());
+    // Their actions are known for longer than their statements fit: what was computed there in between, nobody compared.
+    let silent = g.silent(40, FROM - 1);
+    g.r.go_on_without(&[silent]);
+    g.to(61);
+    same.to(61);
+    assert_eq!([SLIDES, FLIES, HIT, INSIDE].map(|x| g.since(x)), [Some(FROM); 4]);
+    assert_eq!(g.since(FAR), None);
+    assert_eq!(g.poses(), same.poses(), "marks change nothing");
+    // A late entry far away steps it all again, with the marks.
+    for g in [&mut g, &mut same] {
+        g.add(50, Input::Push { object: oid(FAR), impulse: [0.0, 40.0, 0.0], at: None });
+        g.to(70);
+    }
+    assert_eq!([SLIDES, FLIES, HIT, INSIDE].map(|x| g.since(x)), [Some(FROM); 4]);
+    assert_eq!(g.since(FAR), None);
+    assert_eq!(g.poses(), same.poses());
+    // They are back.
+    g.r.go_on_without(&[]);
+    g.to(80);
+    assert!(g.open().is_none());
+    assert_eq!(g.r.physics().waiting().count(), 0);
+}
+
+/// Somebody falls silent again while another one has been gone all along, and then turns out to be known for less than was thought.
+/// Each time what left their place is open as it was the first time. Red with one number for each person.
+#[test]
+fn who_falls_silent_again_is_waited_for_again() {
+    let mut g = Game::new();
+    g.to(60);
+    let gone = Silent { who: TestKeys::new(42, 1).key(0), acts: Frame(20), fits: Frame(20) };
+    let away = g.silent(40, FROM - 1);
+    let left = [SLIDES, FLIES, HIT];
+    for (f, silent, open) in [
+        (61, vec![gone, away], true),
+        (62, vec![gone], false),
+        (63, vec![gone, away], true),
+        (64, vec![gone], false),
+        (65, vec![gone, g.silent(58, 58)], false),
+        (66, vec![gone, away], true),
+    ] {
+        g.r.go_on_without(&silent);
+        g.to(f);
+        assert_eq!(left.map(|x| g.since(x)), [open.then_some(FROM); 3], "frame {f}");
+    }
+}
+
+/// The last settled frame in [`Game::on`], and the frame that game has come to when somebody falls silent.
+const SETTLED: u64 = 360;
+const FALLS_SILENT: u64 = 400;
+
+impl Game {
+    /// A game in which what is late is stepped again beside it and only what may still change is kept, at [`FALLS_SILENT`].
+    fn on() -> Game {
+        let mut g = Game::made(48.0, false, 12);
+        (1..=FALLS_SILENT).for_each(|f| g.settles(f, (f / 60 * 60).min(SETTLED)));
+        assert!(g.r.rerun_status().lost.is_none());
+        g
+    }
+
+    /// To `f`, with all in that is stepped again beside it. `settled`: up to where all has settled.
+    fn settles(&mut self, f: u64, settled: u64) {
+        pe_seams::Replica::states_as(&mut self.r, self.me, 60, Some(Frame(settled)));
+        self.source.known = f.saturating_sub(20);
+        for _ in 0..1_000 {
+            self.r.advance(Frame(f), &mut self.source);
+            let s = self.r.rerun_status();
+            let is_in = s.job.is_none() && (!s.under_way || s.replaced.is_some() || s.lost.is_some());
+            if self.r.frame() == Frame(f) && is_in {
+                return;
+            }
+        }
+        panic!("frame {f}: {:?}", self.r.rerun_status());
+    }
+
+    fn lost_nothing(&self, what: &str) {
+        let status = self.r.rerun_status();
+        let why = status.lost_why.map(|w| w.to_string());
+        assert_eq!((status.lost, self.r.lacks_from_before()), (None, false), "{what}: {why:?}");
+    }
+}
+
+/// (@engine-architect, @light-bounce, @chunks-reviewer) Somebody falls silent who is known only up to a frame that nobody can step again any more: they have just come in or come
+/// back and nothing of theirs could be compared yet, or what had settled has gone back because something came late, or not all that they did is here. What is theirs is open from
+/// the oldest frame that is still kept, and nobody loses their world for it. Once they are back, what they did meanwhile goes in. Red with it stepped again from where they were
+/// known last: that was lost, and with it all that this machine had to say. The second one also with it open from the last settled frame.
+#[test]
+fn who_was_last_heard_before_all_that_is_kept_loses_nobody_their_world() {
+    for (what, acts, fits, settled) in [
+        ("nothing compared yet", 380, 60, SETTLED),
+        ("what had settled went back", 380, 300, 300),
+        ("not all they did is here", 44, 300, SETTLED),
+    ] {
+        let mut g = Game::on();
+        let silent = [g.silent(acts, fits)];
+        for f in FALLS_SILENT + 1..=430 {
+            g.r.go_on_without(&silent);
+            g.settles(f, settled);
+        }
+        g.lost_nothing(what);
+        let apart = Returns::apart(&g.r).expect("somebody is silent");
+        assert!((SETTLED - 60..=SETTLED).contains(&apart.0), "{what}: {apart:?}");
+        assert!(g.open().is_some_and(|o| o.silent.len() == 1), "{what}");
+
+        // They are back, with what they did while nobody heard them.
+        let x = |g: &Game| {
+            (g.r.world().world().store().world_transform(oid(INSIDE)).expect("placed").pos - Pos::ORIGIN).0[0]
+        };
+        let was = x(&g);
+        g.r.go_on_without(&[]);
+        let push = Input::Push { object: oid(INSIDE), impulse: [5.0 * MASS, 0.0, 0.0], at: None };
+        g.source.add(g.other.next(Class::Input, Frame(410), Bytes::from(push.encode())));
+        (431..=500).for_each(|f| g.settles(f, settled));
+        g.lost_nothing(what);
+        assert!(x(&g) > was + 0.5, "{what}: {was} and {}", x(&g));
+        assert!(g.open().is_none(), "{what}");
+    }
+}
+
+/// (@chunks-reviewer) Somebody is silent, and then turns out to be known only up to a frame from before all that is kept. Then all that can still be stepped again is open, not
+/// only what was open before. Red with that kept as it was.
+#[test]
+fn of_whom_less_is_known_than_was_thought_all_that_is_kept_is_open() {
+    let mut g = Game::on();
+    for (f, fits, open) in [(401, 380, 380..=380), (402, 60, SETTLED - 60..=SETTLED), (403, 50, SETTLED - 60..=SETTLED)]
+    {
+        let silent = g.silent(380, fits);
+        g.r.go_on_without(&[silent]);
+        g.settles(f, SETTLED);
+        g.lost_nothing("known for less");
+        let apart = Returns::apart(&g.r).expect("somebody is silent");
+        assert!(open.contains(&apart.0), "frame {f}: {apart:?}");
+    }
+}
+
+/// Somebody was let in and loads. They have never said where they are, and say nothing for a while, again and again. Nothing is stepped once more for that, nor written down:
+/// in a large world whoever has it would come to nothing else, and never give them any of it. Red with everybody silent taken alike.
+#[test]
+fn whoever_is_still_on_their_way_in_changes_nothing() {
+    let mut g = Game::new();
+    g.to(60);
+    let coming = Silent { who: TestKeys::new(42, 1).key(0), acts: Frame(20), fits: Frame(20) };
+    for f in 61..70 {
+        g.r.go_on_without(if f % 2 == 1 { std::slice::from_ref(&coming) } else { &[] });
+        assert!(!Returns::steps_again(&g.r) && Returns::apart(&g.r).is_none(), "frame {f}");
+        g.to(f);
+    }
+    // Somebody who was somewhere is another matter, also beside them.
+    let away = g.silent(40, FROM - 1);
+    g.r.go_on_without(&[coming, away]);
+    assert!(Returns::steps_again(&g.r) && Returns::apart(&g.r) == Some(Frame(FROM)));
+}
+
+/// All that happened before is known, so nothing that left by then is open.
+#[test]
+fn what_left_before_isnt_open() {
+    let mut g = Game::new();
+    g.to(60);
+    let silent = g.silent(55, 54);
+    g.r.go_on_without(&[silent]);
+    g.to(61);
+    assert_eq!([SLIDES, FLIES, HIT, FAR].map(|x| g.since(x)), [None; 4]);
+    assert_eq!(g.since(INSIDE), Some(55));
+}
+
+/// Somebody comes in frame 2 and is gone before that has settled for anybody. By the time they are taken out it's known that they
+/// were never there: the world is as if they had come to a place far from everything. Red with their time ended only at the start of
+/// the step at which it ends, since their entry comes after that. Somebody who was everywhere before wouldn't show it: their time
+/// ends there all the same.
+#[test]
+fn whoever_is_gone_before_their_coming_settled_was_never_there() {
+    let (mut g, mut never) = (Game::with(48.0, true), Game::with(5_000.0, true));
+    for g in [&mut g, &mut never] {
+        g.source.add(g.other.next(Class::Protocol, Frame(40), Bytes::from_static(pe_seams::LEAVE)));
+        g.to(44);
+    }
+    let x = |g: &Game| g.r.world().world().store().world_transform(oid(SLIDES)).expect("it is there").pos;
+    assert!((x(&g) - x(&never)).0[0].abs() > 0.1, "time ran because of them");
+    let said = pe_world::presence::Gone {
+        who: g.away,
+        began: Frame(40),
+        fits: Frame(1),
+        statement: 1,
+        settled: Frame(1),
+        last: (Frame(3), 1, EntryRef(Hash([1; 32]))),
+        reckons_with: Vec::new(),
+        silent: Vec::new(),
+        word: Default::default(),
+        late: None,
+    };
+    g.add(45, Input::Gone(said));
+    for g in [&mut g, &mut never] {
+        g.to(47);
+        g.to(50);
+    }
+    assert_eq!(g.r.world().world().ends().end(&g.away, Frame(40)), Some(Frame(1)));
+    assert_eq!(g.poses(), never.poses());
+}
+
+/// Somebody's time ended at frame 33, and an edit of that frame that moves something comes in with that word. The state kept for the
+/// start of the frame is the last that they have part in, and is so with the edit as without, also if the edit comes only once that is
+/// known. Red with it kept once their time is over.
+#[test]
+fn a_state_kept_for_an_edit_is_from_before_an_end() {
+    let kept = |moves: bool, late: bool| {
+        let mut g = Game::new();
+        g.r.tell_others(g.me, 5);
+        g.source.add(g.other.next(Class::Protocol, Frame(40), Bytes::from_static(pe_seams::LEAVE)));
+        g.to(44);
+        assert!(g.r.ring_world(Frame(33)).is_none(), "none is kept there by itself");
+        let edit = |g: &mut Game| {
+            let row = Row::of(&Transform::at(pos(181.0, 0.25)));
+            let ops = vec![Op::SetRow { id: Target::Existing(oid(FAR)), row }];
+            let (inline, preconditions, blobs) = (vec![], vec![], vec![]);
+            let tx = Transaction { inline, actor: Actor::Person, label: None, preconditions, ops, blobs };
+            g.source.add(g.by.next(Class::Edit, Frame(33), Bytes::from(tx.encode())));
+        };
+        if moves && !late {
+            edit(&mut g);
+        }
+        let said = pe_world::presence::Gone {
+            who: g.away,
+            began: Frame(40),
+            fits: Frame(33),
+            statement: 1,
+            settled: Frame(33),
+            last: (Frame(3), 1, EntryRef(Hash([1; 32]))),
+            reckons_with: Vec::new(),
+            silent: Vec::new(),
+            word: Default::default(),
+            late: None,
+        };
+        g.add(45, Input::Gone(said));
+        g.to(47);
+        if moves && late {
+            assert!(g.r.ring_world(Frame(33)).is_none(), "nor is it by that word");
+            edit(&mut g);
+        }
+        // Such a state stays for 16 frames.
+        g.to(49);
+        let w = g.r.world().world();
+        assert_eq!(w.ends().end(&g.away, Frame(40)), Some(Frame(33)));
+        (g.r.ring_world(Frame(33)), g.away)
+    };
+    for late in [false, true] {
+        let (Some(state), away) = kept(true, late) else { panic!("it is kept for the edit: {late}") };
+        let theirs = pos(48.0, 1.0).cell(ORDINARY).expect("a cell");
+        assert!(state.presences().present(&away, &theirs).is_some(), "they have part in it: {late}");
+        if let (Some(without), _) = kept(false, late) {
+            assert_eq!(state.common_hash(), without.common_hash());
+        }
+    }
+}
+
+/// That somebody has fallen silent shows only later. What happened since they were last heard is written down all the same, and
+/// goes on being so until both sides are together again. Red with notes from the moment on in which it shows, and with everybody's
+/// places instead of this side's.
+#[test]
+fn what_happens_meanwhile_is_written_down_from_where_they_were_last_heard() {
+    let mut g = Game::new();
+    g.to(60);
+    assert!(g.r.past().is_none() && g.r.apart().is_none(), "nobody is silent, and nothing is written down");
+    let silent = g.silent(40, FROM - 1);
+    g.r.go_on_without(&[silent]);
+    let me = [g.me].into();
+    assert!(g.r.past().is_none() && g.r.noted(Frame(FROM), &me).is_none(), "it isn't stepped again yet");
+    g.to(61);
+    assert_eq!(g.r.apart(), Some(Frame(FROM)));
+    let past = g.r.past().expect("written down");
+    let states: Vec<u64> = past.states.keys().map(|f| f.0).collect();
+    assert!(past.notes.whole_from() <= Frame(FROM), "{:?}", past.notes.whole_from());
+    assert!(states[0] <= FROM, "{states:?}");
+    let noted = g.r.noted(Frame(FROM), &me).expect("written down");
+    assert_eq!(noted.reaches, g.r.frame(), "it can't say what comes after that");
+    // Whoever asks from before that gets the same: until then nobody was apart. Red with nothing said to them.
+    let earlier = g.r.noted(Frame(0), &me).expect("until then all sides have the same");
+    assert_eq!(earlier.to_bytes(), noted.to_bytes());
+    assert!([SLIDES, FLIES, HIT].iter().all(|x| noted.changed.iter().any(|c| c.id == oid(*x))));
+    assert!(noted.changed.iter().all(|c| ![INSIDE, FAR].map(oid).contains(&c.id)), "those rest");
+    let level = noted.present.iter().map(|(c, _)| c.level).min().expect("I'm somewhere");
+    let present = |x: f64| noted.present.iter().any(|(c, _)| Some(*c) == pos(x, 1.0).cell(level));
+    assert!(present(144.0) && !present(48.0), "where I am, and not where they are");
+    // They are heard again, but what both did isn't worked out yet.
+    g.r.go_on_without(&[]);
+    g.to(80);
+    assert!(g.r.past().is_some());
+    // From when they fell silent on all of it is named.
+    let mine = |g: &Game| Returns::noted(&g.r, Frame(0), &[g.me].into()).expect("it can say");
+    assert_eq!(mine(&g).since, Frame(FROM), "what was done before isn't, and somebody may lack it");
+    g.r.together();
+    g.to(81);
+    assert!(g.r.past().is_none() && g.r.apart().is_none());
+    // (@chunks-reviewer) What was noted of that time has gone. Somebody else who was away then as well has to hear that, and not that nothing was
+    // done: now, and once somebody falls silent again. Red with nothing said of it, and with only the notes since the second time.
+    assert_eq!((mine(&g).since, mine(&g).present), (Noted::NEVER, vec![]));
+    assert_eq!(mine(&g).reaches, g.r.frame());
+    let again = Silent { acts: Frame(90), fits: Frame(69), ..silent };
+    g.to(100);
+    g.r.go_on_without(&[again]);
+    g.to(101);
+    let noted = mine(&g);
+    assert!(noted.since == Frame(80) && !noted.present.is_empty(), "{noted:?}");
+}
+
+/// (@chunks-reviewer) A thing without a body leaves no trail. What is done to it is written down all the same, once for several frames in
+/// a row, since something in another place may read it. Red with the trails alone.
+#[test]
+fn what_is_done_to_a_thing_without_a_body_is_written_down_too() {
+    let mut g = Game::new();
+    for (n, f) in [30, 31, 32, 40].into_iter().enumerate() {
+        let light = Light { intensity: 2.0 + n as f32, ..Light::default() };
+        let row = Row { component: Light::ID, instance: 0, bytes: bytemuck::bytes_of(&light).to_vec() };
+        let ops = vec![Op::SetRow { id: Target::Existing(oid(LAMP)), row }];
+        let t = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs: vec![],
+        };
+        g.source.add(g.by.next(Class::Edit, Frame(f), Bytes::from(t.encode())));
+    }
+    g.to(60);
+    let silent = g.silent(40, FROM - 1);
+    g.r.go_on_without(&[silent]);
+    g.to(61);
+    let light = g.r.world().world().store().get::<Light>(oid(LAMP)).expect("it shines");
+    assert_eq!(light.intensity, 5.0, "all four count");
+    let noted = g.r.noted(Frame(FROM), &[g.me].into()).expect("written down");
+    let of: Vec<_> = noted.changed.iter().filter(|c| c.id == oid(LAMP)).map(|c| (c.from.0, c.lo, c.hi)).collect();
+    let at = pos(150.0, 3.0);
+    assert_eq!(of, [(30, at, at), (40, at, at)]);
+}

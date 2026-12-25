@@ -78,14 +78,15 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use pe_physics::{
-    BodyDigest, GROUPED_MIN_RESTING, Keyframe, PhysicsConfig, PhysicsError, PhysicsWorld, Pose, Transfer, WorldImage,
+    BodyDigest, GROUPED_MIN_RESTING, GroupedCounts, Keyframe, PhysicsConfig, PhysicsError, PhysicsWorld, PileRefusal,
+    PileRows, Pose, Transfer, WorldImage,
 };
 use pe_seams::{
     Activation, ActivationKey, Advance, ChainHead, ChainId, Cut, CutImport, CutRef, DomainId, Effect, EffectCause,
     EffectKey, EffectKind, EntryRef, EntrySource, Frame, FrameClock, FrameView, Hash, Health, Hit, HoldAt, HostTime,
     ImportError, Lacking, MadeState, MemberKey, ObjectId, Offset, Outcome, PhysicsImage, Pos, Replica, RigTransform,
-    RootError, RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StartOverRefused, StateMakings, StepRecord, Tree,
-    ViewCounters, ViewFlags, ViewObject, ViewObjects, frames_ceil, set_digest,
+    RootError, RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StartOverRefused, StateMakings, StateToSave,
+    StepRecord, Tree, ViewCounters, ViewFlags, ViewObject, ViewObjects, frames_ceil, set_digest,
 };
 use pe_world::RowsOf;
 
@@ -98,6 +99,7 @@ use crate::players;
 use crate::reach_probe::{self, ReachProbe};
 use crate::rerun::{Job, RerunCounts, RerunDone};
 use crate::ring::{Policy, Ring};
+use crate::runs::{Runs, SeenRuns};
 use crate::vector::{Stepped, Vector};
 use crate::world::{
     BodyStateRow, HandRow, OwnedTree, PhysicsPart, PhysicsSettings, PlayerRow, SavedBodies, ShapePart, ShapeRow,
@@ -202,6 +204,8 @@ pub struct ReplicaConfig {
     /// written only where a body may have changed ([`ReplicaImpl::write_motion`]) are compared with ones built anew, and the
     /// first difference panics. For tests: it costs the whole build besides. On by default only in debug builds.
     pub check_kept_view: bool,
+    /// (Regions) How much of what comes or goes with its place a view takes ([`crate::arriving`]); `None`: all of it at once.
+    pub view_portion: Option<crate::arriving::Portion>,
     /// The final cuts kept for a merge's restore at an old final cut (S7 row 4b, piece 2; [`KeptPolicy`]).
     pub kept: KeptPolicy,
     /// The resting share at or above which a ring keyframe is grouped (E10, L3; [`PhysicsWorld::save_keyframe`]),
@@ -212,6 +216,9 @@ pub struct ReplicaConfig {
     /// ([`pe_seams::sig_interval`]), for the frame signatures ([`ReplicaImpl::sig_heads`]). pe-agree's `sig_every`, a
     /// world setting.
     pub sig_every: u64,
+    /// (Regions, step 3d) The same while everybody has only a part of the world ([`WorldModel::in_parts`]), so members state
+    /// their parts more often than they would sign a whole: pe-agree's `state_every`. 0, the default: as `sig_every`.
+    pub state_every: u64,
     /// (M2 F6, piece E; replica.md 14.2) D_cap, in frames: how deep an inline rollback may go, so the longest pause a
     /// late entry can cause on the live line. The floor trails the present by `min(D_on, D_cap)`, D_on being the
     /// source's [`EntrySource::on_loop_lag`]; with no D_on (a fresh node, a member alone) by D_cap. An entry stamped
@@ -281,9 +288,11 @@ impl ReplicaConfig {
             check_active_passes: cfg!(debug_assertions),
             keep_view: true,
             check_kept_view: cfg!(debug_assertions),
+            view_portion: Some(crate::arriving::PORTION),
             kept: KeptPolicy::at(rate),
             keyframe_min_resting: GROUPED_MIN_RESTING,
             sig_every: 120,
+            state_every: 0,
             on_loop_cap: u64::from(rate.hz()),
             outcomes_window: (pe_seams::agree::OUTCOMES_WINDOW_S * f64::from(rate.hz())).ceil() as u64,
         }
@@ -294,6 +303,16 @@ impl ReplicaConfig {
 fn whole_key(mut image: WorldImage, physics: &PhysicsWorld) -> Arc<Keyframe> {
     image.forget_marks();
     Arc::new(Keyframe::Whole { image: Arc::new(image), step: physics.raw().step_index })
+}
+
+/// The canonical transfer of `physics`, for whoever asks for this state whole. `None` where something stands still because nobody is
+/// with it (regions, step 4): no whole copy holds that, and in such a domain places are given one by one ([`walking`]).
+fn transfer_of(physics: &PhysicsWorld) -> Result<Option<Bytes>, PhysicsError> {
+    match physics.save_transfer() {
+        Ok(t) => Ok(Some(Bytes::from(t.to_bytes()))),
+        Err(_) if !physics.standing().is_empty() => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The bytes of `keys` for the kept policy's cap (L3): each key's own ([`Keyframe::bytes`]: shared groups counted in
@@ -392,6 +411,12 @@ pub(crate) struct FrameStep {
     shadowing: bool,
     /// With masked jobs on, a live step logs each entry ([`LiveEntryLog`]) as the observer sees it.
     log_entries: bool,
+    /// The entries as two members compare them, where that is asked ([`acted`]).
+    acted: Option<acted::Acted>,
+    /// (Regions) Who was present before the frame's entries ([`still`]).
+    present: Option<pe_seams::presence::Presences>,
+    /// What each entry is about, where it is asked who needs what ([`sending`]).
+    acts: Vec<sending::Act>,
     /// Each entry's identity, outcome and touched bodies, with the author whose hands and player it adds.
     seen: Vec<(reach_probe::Seen, Option<MemberKey>)>,
     /// The shadow's operations, as the physics takes them.
@@ -728,7 +753,7 @@ pub struct UnreadableRoots {
 }
 
 /// (M2 F1) Signature frames whose heads the live history keeps: 300 signature frames, pe-agree's window.
-const SIG_HEADS_KEPT: usize = 300;
+pub(crate) const SIG_HEADS_KEPT: usize = 300;
 
 /// (M2 F1) [`ReplicaImpl::sig_counts`], now S2's (v1.22).
 pub use pe_seams::SigCounts;
@@ -749,12 +774,26 @@ struct SigState {
     /// The job that takes its root off the step ([`sig_thread`]), and the root the check expects of it.
     job: Option<u64>,
     expect: Option<sig_thread::Expected>,
+    /// (Regions, step 3d) What a statement of the state takes, from where its root was.
+    part: Option<Arc<dyn pe_seams::Part>>,
+    /// Its frame can't be stated any more, and the part has only what is asked of it since ([`ReplicaImpl::lean_parts`]).
+    lean: bool,
 }
 
 impl SigState {
     fn new(heads: Vec<ChainHead>, root: Option<Hash>) -> SigState {
         let digest = digest_of(&heads);
-        SigState { heads, root, digest, holes: Vec::new(), vector: None, job: None, expect: None }
+        SigState {
+            heads,
+            root,
+            digest,
+            holes: Vec::new(),
+            vector: None,
+            job: None,
+            expect: None,
+            part: None,
+            lean: false,
+        }
     }
 
     /// Its root is being taken off the step: it isn't due yet.
@@ -765,16 +804,20 @@ impl SigState {
 
 /// (M2 F6 E, @engine-architect's row 5 window) A chain whose stepped entries fall short of its head: `count` stepped
 /// of the seqs in `from + 1..=seq` (`from`: the import's head on the chain, else 0). A head's seq names every seq below
-/// it, so heads over a hole name a set the state doesn't hold. `missing`: exactly the seqs it left out, as inclusive
-/// ranges (the vector's gaps, and those below its first stepped entry).
+/// it, so heads over a hole name a set the state doesn't hold. Exactly the seqs it left out, as inclusive ranges: `lead`, those
+/// below its first stepped entry, and `gaps`, the vector's, as far as they are past `from`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Hole {
     chain: ChainId,
     from: u64,
     seq: u64,
     count: u64,
-    missing: Vec<(u64, u64)>,
+    lead: Option<(u64, u64)>,
+    gaps: Runs<(u64, u64)>,
 }
+
+/// Which parts of the lists of gaps [`Hole::filled`] has asked the source about, by chain and where they count from.
+type Asked = BTreeMap<(ChainId, u64), SeenRuns<(u64, u64)>>;
 
 impl Hole {
     /// Whether every missing seq is one the source doesn't serve on purpose: declared void
@@ -783,15 +826,21 @@ impl Hole {
     /// each missing range is checked on its own, so a void or hold elsewhere on the chain never stands in for an
     /// entry that is missing (a void and a hold are never the same place). A hole whose places aren't known (none
     /// listed) falls back to the count.
-    fn filled(&self, source: &dyn EntrySource) -> bool {
+    ///
+    /// `asked`: what the records of one line share is asked about once, as long as the source stays as it is. Each of the three hundred
+    /// that are kept has all gaps since its world began, so that would else grow with the time a game has gone on, for each of them.
+    fn filled(&self, source: &dyn EntrySource, asked: &mut Asked) -> bool {
         let skipped = |after: u64, through: u64| {
             source.voided_on(&self.chain, after, through) + source.held_on(&self.chain, after, through)
         };
-        if self.missing.is_empty() {
+        let past = |(a, b): (u64, u64)| (b > self.from).then(|| (a.max(self.from + 1), b));
+        if self.lead.is_none() && self.gaps.last().is_none_or(|g| past(*g).is_none()) {
             return self.count + source.voided_on(&self.chain, self.from, self.seq)
                 >= self.seq.saturating_sub(self.from);
         }
-        self.missing.iter().all(|&(a, b)| skipped(a - 1, b) > b - a)
+        let is = |(a, b): (u64, u64)| skipped(a - 1, b) > b - a;
+        let seen = asked.entry((self.chain, self.from)).or_default();
+        self.lead.is_none_or(is) && self.gaps.all(seen, |g| past(*g).is_none_or(is))
     }
 }
 
@@ -1011,10 +1060,41 @@ fn catchup_sample(samples: &mut VecDeque<(Frame, u64)>, present: Frame, gap: u64
     Some(gap > window && gained * 4 < present.0 - then.0)
 }
 
+mod acted;
+pub mod again;
+pub mod all_again;
+mod as_it_was;
+mod beside;
+mod boxes;
 mod by_group;
+pub mod cells;
+mod counted;
+mod far;
+pub mod finding;
+pub mod from_file;
+pub mod joined;
+mod leaning;
+pub mod linking;
 mod live_check;
+mod noted;
+pub mod notes;
+pub mod past;
+mod portions;
+mod returning;
+mod runs;
+pub mod sending;
 mod sig_thread;
+mod silent;
 mod spare;
+mod starting;
+mod still;
+pub mod stood;
+pub mod telling;
+mod wakes;
+mod walking;
+pub mod without;
+
+pub(crate) use walking::GIVEN;
 
 /// How a replica starts a re-run job from its state at a frame ([`ReplicaImpl::with_reruns`]).
 type StartJob<W> = fn(&ReplicaImpl<W>, Frame) -> Option<crate::rerun::Seed>;
@@ -1031,6 +1111,7 @@ where
     // (a base below the import, after a history fetch; @engine-architect, 2026-12-10).
     let notes_from = r.notes_from;
     let dry = r.pending_dry.clone();
+    let close = r.close_states();
     let t = std::time::Instant::now();
     let mask = dry.as_ref().map(|d| r.mask_start(k, d));
     let mask_start_ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1063,6 +1144,7 @@ where
         let job = crate::rerun::RerunJob::new(offloop(from.build(cancel)?), every, RERUN_STATES)
             .with_dry(dry)
             .with_mask_refused(k, refused)
+            .with_close(close)
             .with_setup(started, mask_start_ns);
         Some(Box::new(job) as Box<dyn Job>)
     }))
@@ -1107,6 +1189,17 @@ where
     r.install(*s)
 }
 
+/// What of the domain a world began with ([`Replica::start_in_part`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Began {
+    /// It is the domain's from the start, or came whole as an image.
+    Otherwise,
+    /// What every part has, and no place.
+    Empty,
+    /// Everything, as one player had it ([`starting`]).
+    Whole,
+}
+
 /// The kind of state a re-run job starts from ([`ReplicaImpl::base_kind`], counted in [`RerunCounts`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BaseKind {
@@ -1144,7 +1237,7 @@ struct HistoryCell<S> {
     checked: AtomicBool,
     mismatch: AtomicBool,
     got: std::sync::Mutex<Option<Hash>>,
-    base: std::sync::Mutex<Option<(S, Bytes, Hash)>>,
+    base: std::sync::Mutex<Option<(S, Option<Bytes>, Hash)>>,
     /// That state as a key of the copy's physics world, which the swap hands over.
     key: std::sync::Mutex<Option<Arc<Keyframe>>>,
     snapshot: std::sync::Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
@@ -1228,12 +1321,21 @@ struct Aside<W: WorldModel> {
     compare: fn(&ReplicaImpl<W>, OwnState<W::Saved>, W::Saved, Arc<OnceLock<pe_seams::DiffAt>>),
     /// Another player's world at a signed frame put together for [`Replica::import_signed`] ([`start_import`]).
     import: fn(&ReplicaImpl<W>, Frame, Hash, CutImport, Arc<ImportCell<W::Saved>>),
+    /// (Regions, step 2) A portion of such a world put together, and the job that steps it up to the present ([`portions`]).
+    portion: fn(&ReplicaImpl<W>, portions::Work, Arc<portions::MadeCell<W::Saved>>),
+    portion_seed:
+        fn(&ReplicaImpl<W>, Frame, portions::Base<W::Saved>, Arc<HistoryCell<W::Saved>>) -> Option<crate::rerun::Seed>,
+    /// (Regions) A part of a world put together from what every part has ([`starting`]).
+    prepare: starting::Prepare<W>,
+    /// (Regions, step 4) A replica set up as this one, with nothing in it yet ([`beside`]).
+    empty: beside::Empty<W>,
     /// Frees states nobody wants any more ([`aside_drop`]).
     free: fn(&ReplicaImpl<W>, Old<W::Saved>),
 }
 
 /// States nobody wants any more, each a whole world to free: [`ReplicaImpl::let_go`] does that beside the driver's thread.
 #[allow(dead_code)] // Only ever dropped.
+#[allow(clippy::large_enum_variant)]
 enum Old<S> {
     Import(ImportRun<S>),
     Base(OwnBase<S>),
@@ -1250,6 +1352,10 @@ where
         tree: start_tree::<W>,
         compare: start_compare::<W>,
         import: start_import::<W>,
+        portion: portions::start_make::<W>,
+        portion_seed: portions::seed_of::<W>,
+        prepare: starting::prepare::<W>,
+        empty: beside::empty::<W>,
         free: aside_drop::<W, Old<W::Saved>>,
     };
 }
@@ -1332,7 +1438,10 @@ fn with_rows<W: WorldModel + Clone>(world: &W, config: ReplicaConfig, own: OwnSt
         return Some(rooted.world);
     }
     let copy = CopyFrom {
+        arrivals: Default::default(),
+        telling: Default::default(),
         logs: (false, false),
+        notes: false,
         // The one standing by is for a job that steps.
         spare: spare::Spare::default(),
         world: world.clone(),
@@ -1472,6 +1581,15 @@ fn signed_copy<W: WorldModel>(
     }
 }
 
+/// What a history's job starts from.
+#[allow(clippy::large_enum_variant)]
+enum HistoryBase<S> {
+    /// An image at a signed frame, onto nothing or onto a state of mine: put together and checked by the job.
+    Import(CutImport, Option<Onto<S>>),
+    /// (Regions, step 2) A portion of one with all before it, which is both already ([`portions`]).
+    Portion(portions::Base<S>),
+}
+
 /// (M2 A4) The seed of a history fetch's job: on the job's thread, the image's state is built and its root checked
 /// (@engine-architect: nothing of it on the driver's thread), then the copy steps from there as any job's.
 fn start_history<W: WorldModel + Clone + 'static>(
@@ -1532,7 +1650,7 @@ fn history_copy<W: WorldModel>(
         None => (world.empty(), None),
     };
     let physics = physics.as_deref().map(|key| (key, registry));
-    let mut r = match signed_copy(world, config, rate, g, root, import, &base, physics) {
+    let r = match signed_copy(world, config, rate, g, root, import, &base, physics) {
         Ok(r) => r,
         // A record that doesn't check against the signed root is the image's fault, as a root that differs is.
         Err(e) => {
@@ -1544,13 +1662,31 @@ fn history_copy<W: WorldModel>(
             return None;
         }
     };
-    let transfer = r.physics.save_transfer().ok()?;
+    history_ready(r, g, root, cell, runner, cancel)
+}
+
+/// A history's copy `r` at its base `g`, whose root there is `root` and right: `cell` gets the state and what goes with it, and
+/// the copy is set to step on by itself.
+fn history_ready<W: WorldModel>(
+    mut r: ReplicaImpl<W>,
+    g: Frame,
+    root: Hash,
+    cell: &HistoryCell<W::Saved>,
+    runner: Option<Box<dyn ScriptRunner>>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Option<ReplicaImpl<W>> {
+    let transfer = transfer_of(&r.physics).ok()?;
     let global = Hash(r.physics.physics_hash().ok()?);
     let saved = r.world.save();
-    let image = r.physics.save_image().ok()?;
-    *cell.key.lock().unwrap_or_else(|e| e.into_inner()) = Some(whole_key(image, &r.physics));
+    let key = match transfer.is_some() {
+        // By group in a world of places, as every other state: nothing could be joined to it else.
+        _ if r.saves_by_group() => Arc::new(r.physics.save_by_group(None).ok()?.0),
+        true => whole_key(r.physics.save_image().ok()?, &r.physics),
+        false => Arc::new(r.physics.save_keyframe(None, r.config.keyframe_min_resting).ok()?.0),
+    };
+    *cell.key.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
     *cell.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = W::snapshot_of(&saved, g);
-    *cell.base.lock().unwrap_or_else(|e| e.into_inner()) = Some((saved, Bytes::from(transfer.to_bytes()), global));
+    *cell.base.lock().unwrap_or_else(|e| e.into_inner()) = Some((saved, transfer, global));
     cell.checked.store(true, Ordering::SeqCst);
     // Off the live history for good, as every copy is.
     r.world.set_scratch(true);
@@ -1577,8 +1713,14 @@ struct CopyFrom<W: WorldModel> {
     vector: Vector,
     /// [`ReplicaImpl::handed_logs`].
     logs: (bool, bool),
+    /// Whether it writes down what happens ([`notes`]), for the live line once it swaps in.
+    notes: bool,
     /// A fork of the live runner (P4b), when the live replica has one.
     runner: Option<Box<dyn ScriptRunner>>,
+    /// What came in from other cells, the live replica's own list ([`cells`]).
+    arrivals: cells::Arrivals,
+    /// What comes near whom at its base ([`telling`]); off where nobody asks.
+    telling: telling::Telling,
     /// (Tests) A physics read of the copy's that fails, once: its base's rows, or the read under a root.
     #[cfg(test)]
     fault: Option<Frame>,
@@ -1605,6 +1747,7 @@ impl<W: WorldModel> CopyFrom<W> {
         r.copy_base = Some((self.frame, base.clone()));
         r.world.set_scratch(true);
         r.handed_logs = self.logs;
+        r.take_notes(self.notes);
         r.frame = self.frame;
         r.reached = self.frame;
         r.stale_rows = self.stale;
@@ -1629,6 +1772,8 @@ impl<W: WorldModel> CopyFrom<W> {
             r.stale_rows = None;
         }
         r.last_kept = Some(base);
+        r.cells.arrivals = self.arrivals;
+        r.telling = self.telling;
         r.vector = self.vector;
         if self.runner.is_some() {
             r.runner = self.runner;
@@ -1767,9 +1912,12 @@ fn has_row(physics: &PhysicsWorld, hands: &[HandRow], id: ObjectId) -> bool {
     !(hands::is_hand(hands, id) || physics.is_player(id))
 }
 
+/// The row of a bound body as a root has it. One that stands still where nobody is counts as awake, as it was when it stopped: so has
+/// every saved state it (pe-physics' `still.rs`), and that it stands is kept beside.
 fn body_row(physics: &PhysicsWorld, id: ObjectId, digest: [u8; 32]) -> Result<BodyStateRow, PhysicsError> {
     let (linear, angular) = physics.velocity(id)?;
-    Ok(BodyStateRow { linear, angular, awake: physics.is_awake(id)?, sleep_time: sleep_time_of(physics, id), digest })
+    let awake = physics.is_awake(id)? || physics.stands(id);
+    Ok(BodyStateRow { linear, angular, awake, sleep_time: sleep_time_of(physics, id), digest })
 }
 
 /// The body's sleep timer, read from Box3D's body (pe-physics has no accessor yet; the digest covers it too).
@@ -1930,7 +2078,7 @@ impl<W: WorldModel> MaskStart<W> {
         });
         let k_equal = k_state.as_ref().zip(twin.as_ref()).map(|((_, _, vector), t)| {
             let hash = |p: &PhysicsWorld| p.physics_hash().ok();
-            hash(&base).is_some() && hash(&base) == hash(&t.physics) && *vector == t.vector
+            hash(&base).is_some() && hash(&base) == hash(&t.physics) && vector.same_history(&t.vector)
         });
         Ok((r, twin, base, counts, tail, (k_state, k_equal)))
     }
@@ -2080,6 +2228,34 @@ pub struct ReplicaImpl<W: WorldModel> {
     reached: Frame,
     /// Where [`Self::check_a_resting_body`] stopped.
     resting_at: Option<ObjectId>,
+    /// What of the world came and is to go ([`cells`]).
+    cells: cells::Cells,
+    cell_counts: cells::CellCounts,
+    /// What happened in each frame, while it is written down ([`notes`]).
+    diary: Option<Box<notes::Notes>>,
+    /// The first frame that this side doesn't share with somebody who fell silent ([`ReplicaImpl::apart`]).
+    apart: Option<Frame>,
+    /// Each frame from which on somebody fell silent since then ([`notes::Close`]).
+    partings: BTreeSet<Frame>,
+    /// Since when places here are used without their real state ([`ReplicaImpl::used_since`]).
+    /// The frame that was named, and the one from which on it is written down.
+    used: Option<(Frame, Frame)>,
+    /// The same of the first edit that may still be refused for everybody ([`ReplicaImpl::may_leave_out_from`]).
+    may_leave: Option<(Frame, Frame)>,
+    /// The time before the last joining as both sides' history, for whoever is still away, and that of the one that is on its way in
+    /// ([`joined`]).
+    before: Option<joined::Before>,
+    joins_before: Option<(Hash, joined::Before)>,
+    /// This machine's own side as it was before the last joining went in as of that frame, and the same of one that is on its way in.
+    was_apart: Option<(Frame, joined::Was)>,
+    /// The frame at which nobody was apart from here any more, the last time ([`Self::together`]): of what was done before there are no notes left.
+    together_at: Option<Frame>,
+    joins_was: Option<(Hash, Frame, joined::Was)>,
+    /// (Regions, step 4a) Who is silent, as the physics here knows it ([`silent`]).
+    silence_seen: Option<Arc<silent::Silence>>,
+    telling: telling::Telling,
+    finding: finding::Finding,
+    linking: linking::Linking,
     /// Where [`Self::check_motion_rows`] stopped.
     motion_rows_at: [Option<ObjectId>; 2],
     /// Whether the step under way wrote the body rows of the state it ends in: its keyframe is noted as what they are from.
@@ -2231,6 +2407,13 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// newest cut asked of me that includes one (the trait's refresh call, gone in F6's cut retirement). Such a cut
     /// gets no root of mine until an import at or past it brings them (never a wrong root, never a fault).
     import_at: Option<Frame>,
+    /// (Regions) The frame at which this world began with what somebody else gave, for a player who wasn't in it before. Not where the
+    /// history was put together anew, or fetched, for somebody who was: `import_at` is that frame too.
+    began_at: Option<Frame>,
+    /// (Tests) At this frame, once, something from that many frames before can't be stepped again ([`Self::losing_at`]).
+    loses: Option<(Frame, u64)>,
+    /// (Tests) [`Self::lacking_at`].
+    lacks_then: Vec<(Frame, u64, (ChainId, u64))>,
     import_heads: BTreeMap<ChainId, u64>,
     /// (M2 F1) The last import's heads with their entry ids: the base a state's absolute heads build on (design note
     /// 2.2, "it must be absolute").
@@ -2261,12 +2444,32 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// [`SIG_HEADS_KEPT`] kept, with the root where a re-run's copy took it. A re-step through the frame, or a re-run
     /// that passed it, records it again.
     sig_heads: BTreeMap<Frame, SigState>,
+    /// What the source has said of the gaps in them, as of its [`EntrySource::places_back`] ([`Hole::filled`]).
+    asked: (Option<u64>, Asked),
+    /// The stated frame at which [`ReplicaImpl::lean_parts`] last looked, by its number.
+    leaned: u64,
+    /// (Regions, step 3c) The states of the newest frames this machine stated its part of, for the cells it gives and asks for
+    /// ([`walking`]): the ring keeps few that old, and each machine others.
+    ///
+    given: BTreeMap<Frame, walking::ForOthers<W::Saved>>,
+    /// (Regions, step 4) From where on all of those are kept ([`Replica::keep_stated_from`]).
+    given_from: Option<Frame>,
+    /// The world begun beside this one, and the one this one took the place of ([`beside`]).
+    beside: Option<Box<ReplicaImpl<W>>>,
+    /// Set if that one is only looked at.
+    look: Option<beside::Look>,
+    behind: Option<Box<ReplicaImpl<W>>>,
     /// (M2 F1) The set digest this member last signed at each signature frame, and the root it signed there (M2 F6: a
     /// root that changed under the same digest, after a recheck's or a late module's replay, is signed again).
     sig_signed: BTreeMap<Frame, (Hash, Hash)>,
     /// Signature frames' roots taken off the step ([`sig_thread`]).
     sig_roots: sig_thread::SigRoots<W>,
     lacked: BTreeSet<(ChainId, u64, Frame)>,
+    /// With what this world began ([`Replica::start_in_part`]).
+    began: Began,
+    /// Why frames were to be stepped again, and how things stood as one of them couldn't be ([`RerunStatus::lost_why`](pe_seams::RerunStatus)).
+    whys: BTreeMap<Frame, &'static str>,
+    lost_why: Option<pe_seams::WhyLost>,
     /// The roots pe-diverge is serving to a resync or a join (`Replica::set_served`, S2 v1.9): each one's snapshot
     /// stays held, whatever `release` would thin, until a later call leaves it out.
     served: Vec<Hash>,
@@ -2306,7 +2509,11 @@ pub struct ReplicaImpl<W: WorldModel> {
     view: Arc<FrameView>,
     /// What the last publications left for the next one's list.
     kept_view: crate::kept_view::KeptView,
+    /// (Regions) What of it came or left with its place.
+    pub(crate) by_place: crate::by_place::ByPlace,
     counters: ViewCounters,
+    /// How many of the saved piles didn't fit ([`Self::opened`]), and why the first.
+    refused_piles: (usize, Option<PileRefusal>),
     /// Refused physics calls, requests below the floor, and other faults that 3.1 reports instead of panicking.
     faults: u64,
     /// Cut roots refused because the physics read under them failed ([`ReplicaImpl::unreadable_roots`]).
@@ -2364,10 +2571,22 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// a pull compares with ([`Replica::pull_base`]); and whether the last history built on one was refused, so that the
     /// next is fetched whole.
     aside: Option<Aside<W>>,
+    /// Itself as what puts two sides together ([`Self::with_returns`]).
+    returns: Option<fn(&mut ReplicaImpl<W>) -> &mut dyn pe_seams::returning::Returns>,
+    /// What it does with places from the domain's file ([`Self::with_places`]).
+    places: Option<fn(&mut Self) -> &mut dyn pe_seams::Places>,
     own_base: Option<OwnBase<W::Saved>>,
     own_root: Option<OwnRoot<W::Saved>>,
     import_run: Option<ImportRun<W::Saved>>,
     own_base_refused: bool,
+    /// (Regions, step 2) The world that is coming in portions, and the signed frame from which on this machine's own misses
+    /// something of it: nothing from there on is vouched for ([`portions`]).
+    portions: Option<portions::Portions<W::Saved>>,
+    part_from: Option<Frame>,
+    /// (Regions, step 3) The last settled frame, where members state their parts: what others tell of a later one may still come, or change.
+    open_since: Option<Frame>,
+    /// The last frame that has ever settled in this world. `open_since` goes back when something comes late.
+    had_settled: Option<Frame>,
     /// (S2 v1.35, the bundle-only diff) The last history job's base frame g, and what its swap found of my own state
     /// at g against its image there ([`ReplicaImpl::note_history_diff`]): the leaves they differ in, sets that differ,
     /// or unknown (`Gone`). Kept until the next history job starts, for [`Replica::differing_at`].
@@ -2489,6 +2708,12 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// starts from a base at or below it, or an import or a replay cancels the re-run's state: meanwhile the covered
     /// cuts go to rung 2 ([`Self::rerun_root`]).
     rerun_lost: Option<Frame>,
+    /// (Regions) That stands, but this world counts all the same: nobody has another version ([`Replica::let_loss_be`]). And the lowest frame lost
+    /// since then.
+    loss_let: bool,
+    loss_anew: Option<Frame>,
+    /// (Regions) The same for actions from before this world began: those of `lacked` that nobody waits for any more.
+    lacked_let: BTreeSet<(ChainId, u64, Frame)>,
     /// M2 F5: the states [`Self::hold_at`] held for a serve, released once no serve names them.
     image_held: BTreeSet<Hash>,
     /// (M2 F6 E) The activation of a module that arrived after the floor passed it: frame signatures hold from here
@@ -2617,10 +2842,16 @@ pub struct ReplicaImpl<W: WorldModel> {
     shadow: Option<(Arc<PhysicsShadow>, usize)>,
     /// The frame's script touches, for the observer (both logic stages; filled only while observing).
     stage_scripts: Vec<crate::world::ScriptTouch>,
+    /// What scripts ran in this step, to tell others ([`runs`]).
+    ran: crate::logic::Ran,
+    /// A copy's state at the start of the step under way, where something may be told as it was then ([`telling`]).
+    before_step: Option<(Frame, W::Saved, Arc<Keyframe>)>,
     /// The frame's logic stages' reconciles, for the observer's shadow (filled only while it shadows).
     shadow_logic: Vec<reach_probe::ShadowOp>,
     /// What the hand sync's active passes keep from step to step (`ReplicaConfig::active_passes`).
     passes: hands::Passes,
+    /// (Regions) Where time runs in the present step ([`still`]).
+    running: still::Running,
     /// The frame the live history stopped at for want of a runner, so that each stop counts one fault; cleared once a
     /// live step passes it (@engine-architect's Low 2 on 4ac9019f).
     refused_at: Option<Frame>,
@@ -2762,13 +2993,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// A replica of `world` at frame 0: a body for each of its physical objects, in id order, in a physics world with
     /// the world's gravity, origin and rate. Each physical object the world model cannot build, or whose body the
     /// physics refuses, gets no body and counts a fault (2.1); one whose blob this machine lacks is counted apart
-    /// ([`AbsentBlobs`]).
+    /// ([`AbsentBlobs`]). In a part of a world, a body whose other parts aren't here gets none either, and is a guess
+    /// ([`World::is_alone`](pe_world::World::is_alone)).
     pub fn new(world: W, config: ReplicaConfig) -> Result<ReplicaImpl<W>, PhysicsError> {
+        Self::opened(world, config, &[])
+    }
+
+    /// [`Self::new`] of a saved domain: `piles` go on their things as they were saved, before anything is made of frame 0.
+    /// One that doesn't fit is left out, and its things start awake and at rest ([`Self::refused_piles`]).
+    pub fn opened(world: W, config: ReplicaConfig, piles: &[PileRows]) -> Result<ReplicaImpl<W>, PhysicsError> {
         let settings = world.settings();
         let mut physics = PhysicsWorld::new(physics_config(config.physics, &settings, settings.rate)?)?;
         let mut unbuilt = 0;
         let mut absent = AbsentBlobs::default();
+        let mut alone = BTreeSet::new();
         for id in world.physical() {
+            if world.part_world().is_some_and(|w| w.is_alone(id)) {
+                alone.insert(id);
+                continue;
+            }
             match world.body(id) {
                 Ok(Some(row)) => {
                     unbuilt += u64::from(physics.add_body(id, &bodies::desc(&row, settings.origin)).is_err())
@@ -2777,8 +3020,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 Ok(None) | Err(_) => unbuilt += 1,
             }
         }
+        let put = if piles.is_empty() { Vec::new() } else { physics.put_piles(piles)? };
         let mut r = ReplicaImpl::over(world, config, physics);
         (r.faults, r.absent) = (unbuilt, absent);
+        r.guess_around(Frame(0), &alone);
+        r.refused_piles = (put.iter().filter(|p| p.is_err()).count(), put.into_iter().find_map(|p| p.err()));
         let root = if r.is_cut_frame(Frame(0)) { r.take_root() } else { None };
         r.keyframe(Frame(0));
         if let Some(root) = root {
@@ -2804,6 +3050,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             hands::Passes::full()
         };
         let mask_check_s = config.mask_check_s;
+        let by_place = crate::by_place::ByPlace::new(config.view_portion);
         ReplicaImpl {
             world,
             physics,
@@ -2815,6 +3062,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
             frame: Frame(0),
             reached: Frame(0),
             resting_at: None,
+            cells: Default::default(),
+            silence_seen: None,
+            running: Default::default(),
+            telling: Default::default(),
+            finding: Default::default(),
+            linking: Default::default(),
+            cell_counts: Default::default(),
+            diary: None,
+            apart: None,
+            partings: BTreeSet::new(),
+            used: None,
+            may_leave: None,
+            before: None,
+            joins_before: None,
+            was_apart: None,
+            together_at: None,
+            joins_was: None,
             motion_rows_at: [None; 2],
             rows_fresh: false,
             vector: Vector::default(),
@@ -2876,6 +3140,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             split_cuts: BTreeSet::new(),
             imported: None,
             import_at: None,
+            began_at: None,
+            loses: None,
+            lacks_then: Vec::new(),
             import_heads: BTreeMap::new(),
             import_chain_heads: Vec::new(),
             lacked_read: BTreeMap::new(),
@@ -2886,9 +3153,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
             own_feet: Default::default(),
             stale_holes: Vec::new(),
             sig_heads: BTreeMap::new(),
+            asked: Default::default(),
+            leaned: 0,
+            given: BTreeMap::new(),
+            given_from: None,
+            beside: None,
+            look: None,
+            behind: None,
             sig_signed: BTreeMap::new(),
             sig_roots: sig_thread::SigRoots::new(),
             lacked: BTreeSet::new(),
+            began: Began::Otherwise,
+            whys: BTreeMap::new(),
+            lost_why: None,
             served: Vec::new(),
             epoch: 0,
             lineage: 0,
@@ -2903,8 +3180,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             budget: u64::MAX,
             view: Arc::new(empty_view(domain)),
             kept_view: crate::kept_view::KeptView::default(),
+            by_place,
             counters: ViewCounters::default(),
             faults: 0,
+            refused_piles: (0, None),
             unreadable: UnreadableRoots::default(),
             #[cfg(test)]
             read_fault: None,
@@ -2934,6 +3213,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             l4log: None,
             shadow: None,
             stage_scripts: Vec::new(),
+            ran: Default::default(),
+            before_step: None,
             shadow_logic: Vec::new(),
             passes,
             refused_at: None,
@@ -2959,10 +3240,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_start: None,
             history_seed: None,
             aside: None,
+            returns: None,
+            places: None,
             own_base: None,
             own_root: None,
             import_run: None,
             own_base_refused: false,
+            portions: None,
+            part_from: None,
+            open_since: None,
+            had_settled: None,
             history: None,
             history_diff: None,
             diff_pin: None,
@@ -3011,6 +3298,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             last_rerun: None,
             rerun_late: false,
             rerun_lost: None,
+            loss_let: false,
+            loss_anew: None,
+            lacked_let: BTreeSet::new(),
             image_held: BTreeSet::new(),
             late_module_from: None,
             rerun_base_vector: Vector::default(),
@@ -3057,6 +3347,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// The physics world, for reads (tests, diagnostics).
     pub fn physics(&self) -> &PhysicsWorld {
         &self.physics
+    }
+
+    /// How many of the piles the domain was opened with didn't fit, and why the first ([`Self::opened`]).
+    pub fn refused_piles(&self) -> (usize, Option<PileRefusal>) {
+        self.refused_piles
+    }
+
+    /// [`WorldModel::pushed_out`].
+    pub fn pushed_out(&self) -> u64 {
+        self.world.pushed_out()
     }
 
     /// Faults counted so far.
@@ -3136,7 +3436,30 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // And a recheck's frame until it ends: the states above it may be the wrong line's, which go if it finds my state
         // wrong ([`Self::drop_wrong_line`]), and the tail never goes back. A state at or below it is kept (`recheck`).
         let recheck = self.recheck.as_ref().filter(|r| !r.status.done).map(|r| r.at);
-        let waiting = [self.rerun_pending, self.rerun_followup, feeding, module, check, recheck];
+        // And the frame that a world still coming in portions is stepped up from (regions, step 2): the next one's job reads
+        // every entry since.
+        // And in a world that goes by places the last settled frame: until a frame has settled, what others tell of it may still come or
+        // change, however long all actions of it have been here. What was told as it was before a step went in one frame earlier, and the
+        // state there has it: so one more.
+        let open = self.open_since.filter(|_| self.world.in_parts()).map(|f| Frame(f.0.saturating_sub(1)));
+        // And what is on its way here goes in at the frame it was asked for as of.
+        let comes = self.on_its_way_since();
+        // And the frame from which the next advance is to step again: what it begins with mustn't go before that.
+        let back = self.steps_again_from();
+        let waiting = [
+            self.rerun_pending,
+            self.rerun_followup,
+            feeding,
+            module,
+            check,
+            recheck,
+            self.part_from,
+            open,
+            comes,
+            back,
+        ];
+        let by = waiting.iter().enumerate().filter_map(|(i, w)| w.map(|w| (w, i))).min().filter(|(w, _)| *w < h);
+        pe_seams::clocks::has(3, by.map_or(99, |(_, i)| i as u64));
         let waiting = waiting.into_iter().flatten().min();
         let h = waiting.map_or(h, |w| h.min(w)).min(floor);
         // The tail's state is always a valid base for what the source holds (v0.1.3's cliff, the 40 s row's member 1;
@@ -3178,7 +3501,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// as a change below one drops it; a kept final cut's from its birth, [`Self::move_floor`], until a change below
     /// it).
     fn tail_valid(&self, k: Frame, vector: &Vector, flag: bool) -> bool {
-        self.fold_marks.get(&k).map_or(flag, |m| m == vector)
+        self.fold_marks.get(&k).map_or(flag, |m| self.has_all(k, vector, m))
     }
 
     /// Keyframes the ring's trim let go (P2): while the horizon is `Some`, one per [`KeptPolicy`] slot from the tail
@@ -3197,16 +3520,36 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let every = self.config.kept.every.max(1);
         let tail = self.tail();
+        let since = self.states_since();
+        let close = self.close_states();
         for (k, key) in dropped {
             // A stale key is a base only where its stale frame is its own grid frame: the job writes those physics rows
             // from the key's own physics at its start ([`CopyFrom::build`]), which is what an in-order history wrote
             // there. A key stale from an earlier grid frame can't recompute that frame's rows (M2 F6 E,
             // replica.md 14.2).
-            if k < tail || key.stale.is_some_and(|c| c != k) || !self.key_current(k, &key) {
+            //
+            // (Regions, step 4) In a world of parts the states are kept at the same frames on every machine: at the first of
+            // each slot, where there is one. Two that were apart work out what both did from a frame of which both have
+            // theirs. The one there may be let go after newer ones, once the tail is past it.
+            let parts = self.world.in_parts();
+            if k < tail && !parts || key.stale.is_some_and(|c| c != k) || !self.key_current(k, &key) {
                 continue;
             }
-            let slot = Frame(k.0 / every * every)..Frame(k.0 / every * every + every);
-            if self.derived.range(slot).next().is_some() {
+            let slot = Frame(k.0 / every * every);
+            // One from before something came in is none any more.
+            let there = self.derived.get(&k).is_some_and(|d| self.derived_current(k, d));
+            let taken = match parts && k == slot {
+                // It is the one that every machine keeps, whatever else is kept in its slot.
+                true => there,
+                false => {
+                    self.derived.range(slot..Frame(slot.0 + every)).next().is_some()
+                        || parts && self.ring.get(slot).is_some()
+                }
+            };
+            // But the last one from before a parting is kept whatever its slot has, or whoever plays on for longer would have thinned away
+            // the one that the other side still has (@physics-2): what both did is worked out from there. [`Self::trim_derived`] holds it.
+            let last_before = since.is_some_and(|a| k <= a && self.derived.range(k..=a).next().is_none());
+            if taken && !(parts && (last_before || close.keeps(k) && !there)) {
                 continue;
             }
             // Kept for long, it holds no second keyframe: what starts from it writes its rows itself.
@@ -3221,23 +3564,45 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// Whether the live line's key at `k` still holds what the set has below `k`, by what happened since it was saved:
     /// the rules a derived state is born under ([`Self::derive`]), and the settled state's for a ring key
     /// ([`Self::settled_key`]). Not under my own predicted code (C4) or a late pose's preview (`set`); not above a
-    /// late entry whose re-run hasn't swapped in, nor in a standing swap's replaced interval (the old line's keys).
+    /// late entry whose re-run hasn't swapped in, nor in a standing swap's replaced interval (the old line's keys). Nor
+    /// without a cell that came in since, or whatever else counts from before it.
     fn key_current(&self, k: Frame, key: &Key<W::Saved>) -> bool {
         !(self.preview_at_or_below(k) || key.set || (self.rerun_late && k > self.rerun_low) || self.replaced_at(k))
+            && key.vector.came() == self.cells.arrivals.came_before(k)
+    }
+
+    /// [`Self::key_current`] of a derived state. In a standing swap's replaced interval those of the old line went with the change, or lack
+    /// what came in since; the others are the copy's own, which came with the swap ([`crate::rerun::Swap::close`]).
+    fn derived_current(&self, k: Frame, key: &Key<W::Saved>) -> bool {
+        !(self.preview_at_or_below(k) || key.set || (self.rerun_late && k > self.rerun_low))
+            && key.vector.came() == self.cells.arrivals.came_before(k)
     }
 
     /// The kept policy's window, from the present, and its byte cap, applied to the derived states; the one at the
     /// tail stays.
     fn trim_derived(&mut self) {
         let policy = self.config.kept;
-        let tail = self.tail();
-        let oldest = Frame(self.frame.0.saturating_sub(policy.window));
-        let old: Vec<Frame> = self.derived.keys().copied().filter(|&k| k != tail && k < oldest).collect();
+        let (tail, now) = (self.tail(), self.frame);
+        let oldest = Frame(now.0.saturating_sub(policy.window));
+        // While somebody can't be heard, the newest from before that stays, and those since then further and further apart: what
+        // both did meanwhile is worked out from there.
+        let since = self.states_since();
+        let hold = since.and_then(|a| self.derived.range(..=a).next_back().map(|(k, _)| *k));
+        let every = policy.every.max(1);
+        let thin = Policy { spacing: every, dense: policy.window / every };
+        let stays = |k: Frame| k == tail || Some(k) == hold;
+        let close = self.close_states();
+        let apart = |k: Frame| since.is_some_and(|a| k >= a) && thin.keeps(k, now) || close.keeps(k);
+        let old: Vec<Frame> = self.derived.keys().copied().filter(|&k| !stays(k) && k < oldest && !apart(k)).collect();
         for k in old {
             self.drop_derived(k);
         }
+        if let (Some(b), Some(a)) = (&mut self.before, since) {
+            let hold = b.states.range(..=a).next_back().map(|(k, _)| *k);
+            b.states.retain(|k, _| Some(*k) == hold || *k >= a && thin.keeps(*k, now) || close.keeps(*k));
+        }
         while self.derived_bytes > policy.max_bytes {
-            let Some(k) = self.derived.keys().copied().find(|&k| k != tail) else { break };
+            let Some(k) = self.derived.keys().copied().find(|&k| !stays(k)) else { break };
             self.drop_derived(k);
         }
     }
@@ -3370,7 +3735,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn end_recheck(&mut self, changed: bool, failed: bool) {
         self.recheck_only = false;
         let root = self.own_root.take();
-        self.let_go(root.map(Old::Root));
+        self.free_beside(root.map(Old::Root));
         if let Some(r) = self.recheck.as_mut().filter(|r| !r.status.done) {
             r.status.done = true;
             r.status.changed = changed;
@@ -3386,7 +3751,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             run.unasked += 1;
             if run.unasked > IMPORT_UNASKED {
                 let run = self.import_run.take();
-                self.let_go(run.map(Old::Import));
+                self.free_beside(run.map(Old::Import));
             }
         }
         self.count_unknown_diff();
@@ -3896,6 +4261,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 if self.rerun_lost.is_some_and(|l| k <= l) {
                     self.rerun_lost = None;
                 }
+                self.loss_anew = self.loss_anew.filter(|l| *l < k);
                 self.rerun = Some(job);
                 self.rerun_mask = None;
                 self.catchup.clear();
@@ -4014,7 +4380,48 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// A change at `f` no job will re-run for now: the lowest such is kept (`rerun_lost`).
     fn lose_rerun(&mut self, f: Frame) {
+        if self.rerun_lost.is_none_or(|l| f < l) {
+            let kept = self.candidate_frames(f).first().copied();
+            self.lost_why = Some(pe_seams::WhyLost {
+                why: self.whys.get(&f).copied().unwrap_or("a change of its own"),
+                at: self.frame,
+                floor: self.floor_frame(),
+                read_from: self.reported_tail,
+                settled: self.open_since,
+                kept,
+            });
+        }
+        if self.rerun_lost.is_none() {
+            (self.loss_let, self.loss_anew) = (false, None);
+        }
+        if self.loss_let {
+            self.loss_anew = Some(self.loss_anew.map_or(f, |l| l.min(f)));
+        }
         self.rerun_lost = Some(self.rerun_lost.map_or(f, |l| l.min(f)));
+        // What is there from before stays for as long as nothing new comes, and nobody is given anything from after it. The state at the last
+        // settled frame stays in any case: the player's own places go on from there.
+        let last = self.open_since.map_or(f, |s| s.max(f));
+        self.given.retain(|at, _| *at <= last);
+    }
+
+    /// Something from `f` on is to be stepped again, since `why`. The newest reasons are kept, for the log.
+    pub(super) fn note_why(&mut self, f: Frame, why: &'static str) {
+        if f < self.frame {
+            self.whys.insert(f, why);
+            if self.whys.len() > 64 {
+                self.whys.pop_first();
+            }
+        }
+    }
+
+    /// The frame of a lost change from which on this world is wrong, unless it counts as it is ([`Replica::let_loss_be`]).
+    fn open_loss(&self) -> Option<Frame> {
+        if self.loss_let { self.loss_anew.filter(|_| self.rerun_lost.is_some()) } else { self.rerun_lost }
+    }
+
+    /// Whether an action from before this world's start is missing from it, and this world doesn't count as it is all the same.
+    pub(crate) fn lacks_an_action(&self) -> bool {
+        self.import_at.is_some() && self.lacked.iter().any(|l| !self.lacked_let.contains(l))
     }
 
     /// R2: the job that was to bring a deferred change in won't (it failed, found no base, or its swap was refused), so
@@ -4208,6 +4615,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub(crate) fn install(&mut self, mut swap: crate::rerun::Swap<W::Saved>) -> Installed {
         let mut physics = std::mem::replace(&mut swap.physics, SwapPhysics::Gone);
         let installed = self.install_from(swap, &mut physics);
+        self.cells.wakes_swapped |= matches!(installed, Installed::Done);
         if let SwapPhysics::Handed(refused) = physics {
             self.leaving = Some(Box::new(refused));
         }
@@ -4223,12 +4631,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if !self.config.check_handed {
             return true;
         }
+        let Some(transfer) = &h.transfer else { return true };
         self.reruns.handed_checked += 1;
-        let built = Transfer::from_bytes(&h.transfer)
+        let built = Transfer::from_bytes(transfer)
             .and_then(|tr| PhysicsWorld::from_transfer_hashed(*h.physics.config(), &tr, &h.global.0));
         let now = h.physics.save_transfer().map(|tr| tr.to_bytes());
         built.is_ok()
-            && now.is_ok_and(|now| now[..] == h.transfer[..])
+            && now.is_ok_and(|now| now[..] == transfer[..])
             && h.physics.physics_hash().is_ok_and(|g| Hash(g) == h.global)
     }
 
@@ -4242,7 +4651,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub(crate) fn hand_over(&mut self, root: Hash) -> Option<Handed> {
         let taken = self.taken.as_ref().filter(|k| k.frame == self.frame && k.root == root).map(|k| k.global);
         let global = taken.map_or_else(|| self.physics.physics_hash().ok().map(Hash), Some)?;
-        let transfer = Bytes::from(self.physics.save_transfer().ok()?.to_bytes());
+        let transfer = transfer_of(&self.physics).ok()?;
         // On before the save, so that its key holds their state: switched on later they go over the world.
         let (couplings, moves) = self.handed_logs;
         if couplings && !self.physics.couplings_on() {
@@ -4313,9 +4722,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             Some(run) => {
                 let (saved, bytes, _) = run.cell.base.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
                 self.world.restore(&saved);
-                self.physics.restore_transfer(&Transfer::from_bytes(&bytes).ok()?).ok()?;
-                let image = whole_key(self.physics.save_image().ok()?, &self.physics);
-                let vector = Vector::based_on(run.root);
+                self.physics.restore_transfer(&Transfer::from_bytes(&bytes?).ok()?).ok()?;
+                // By group in a world of places, as every other state: nothing could be joined to it else.
+                let image = match self.saves_by_group() {
+                    true => Arc::new(self.physics.save_by_group(None).ok()?.0),
+                    false => whole_key(self.physics.save_image().ok()?, &self.physics),
+                };
+                let vector = Vector::based_on(run.root).with_came(self.cells.arrivals.came_before(run.base));
                 Some((run.base, Key { world: saved, vector, image, stale: None, set: false }))
             }
         };
@@ -4385,7 +4798,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 let first = self.history.as_ref().map(|run| {
                     let base = run.cell.base.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
                     let image = run.cell.key.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-                    let vector = Vector::based_on(run.root);
+                    let vector = Vector::based_on(run.root).with_came(self.cells.arrivals.came_before(run.base));
                     Some((run.base, Key { world: base.0, vector, image, stale: None, set: false }))
                 });
                 if first.as_ref().is_some_and(Option::is_none) || !self.handed_checks(&h, t, swap.root) {
@@ -4450,8 +4863,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let history = self.history.take();
         self.diff_pin = None;
         if let Some(h) = &history {
+            self.part_swapped_in(h.root);
+            self.joined_swapped_in(h.root);
             self.imported = Some((h.at, h.root));
             self.import_at = Some(h.base);
+            self.began = Began::Otherwise;
             self.import_heads = h.heads.iter().map(|x| (x.chain, x.seq)).collect();
             self.import_chain_heads = h.heads.clone();
             self.reset_lacked_read();
@@ -4503,7 +4919,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     Some(heads) => {
                         let holes = self.sig_holes(*f, v);
                         let vector = Some(v.clone());
-                        self.sig_heads.insert(*f, SigState { holes, vector, ..SigState::new(heads, Some(*root)) });
+                        let part = swap.parts.get(f).cloned();
+                        let state = SigState { holes, vector, part, ..SigState::new(heads, Some(*root)) };
+                        self.sig_heads.insert(*f, state);
                     }
                     // (@fable-reviewer's Low 1 on F1b's fixes) The old record there goes too: the floor's fill would
                     // pair its heads with this pass's root.
@@ -4527,6 +4945,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         self.vector = swap.vector.clone();
+        self.telling.take_over(self.rerun_base, swap.telling);
         self.late_module_swapped();
         // C1 (@engine-architect): the live entry log is exactly the history it replaced. Below T that's now the
         // copy's re-step from the job's base, so the copy's log goes in there; a copy that kept none leaves the log
@@ -4544,6 +4963,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 None => {
                     self.phys_log_from = self.phys_log_from.max(t);
                     self.phys_log_unspliced += 1;
+                }
+            }
+        }
+        // What is written down of each frame likewise ([`notes`]).
+        if let Some(notes) = self.diary.as_deref_mut() {
+            match swap.notes.as_ref() {
+                Some(copy) => notes.replace(self.rerun_base, t, copy),
+                None => {
+                    notes.lack_below(t);
+                    // It began before they were wanted: once more, with them.
+                    if let Some(from) = self.states_since().filter(|a| *a < t) {
+                        self.write_down_from(from);
+                        self.go_back_to(from, "a copy that took over had nothing written down");
+                    }
                 }
             }
         }
@@ -4583,8 +5016,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.live.insert(t, root);
                 let (world, vector) = (self.world.save(), swap.vector.clone());
                 let (epoch, tree) = (self.epoch, tree.into());
-                let held = Held { frame: t, world, vector, transfer, global, epoch, tree, by_group };
-                self.held.insert(root, held);
+                if let Some(transfer) = transfer {
+                    let held = Held { frame: t, world, vector, transfer, global, epoch, tree, by_group };
+                    self.held.insert(root, held);
+                }
             }
             None => {
                 self.keyframe(t);
@@ -4618,6 +5053,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.reruns.history_swaps += 1;
             self.own_base_refused = false;
         }
+        // (Regions, step 3c) And those of the frames it stated: the floor has passed them, so nothing else keeps them for others again.
+        self.keep_for_others(t, swap.stated);
         // P6: the copy's saved states below T become bases for a follow-up (its vectors decide where they serve). A
         // state an earlier copy saved at the same frame gives way (newest wins, as for `rerun_passed`).
         let tail = self.tail();
@@ -4634,6 +5071,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let pins = [below(self.rerun_followup), below(self.horizon)];
         let every = u64::from(self.rate.hz()).max(1);
         crate::rerun::thin_states(&mut self.rerun_states, t, every, RERUN_STATES, pins, |s| &s.image);
+        // (Regions, step 4) What stays for whoever fell silent. What was kept at the same frame is the old line's.
+        // One past a change that waits for the follow-up lacks it, and the follow-up makes it anew (@engine-architect).
+        let whole = |f: Frame| f >= tail && self.rerun_followup.is_none_or(|late| f <= late);
+        let close: Vec<_> = swap.close.into_iter().filter(|(f, ..)| whole(*f)).collect();
+        for (f, world, image, vector) in close {
+            self.derived.insert(f, Key { world, vector, image, stale: None, set: false });
+        }
+        self.derived_bytes = capped_bytes(self.derived.values().map(|k| &*k.image));
+        self.trim_derived();
         // The fold marks a state's frame only as it passes it: wind it back below the handed-over states, so the
         // follow-up's base search can take them (else it starts below the earlier job's late entries, and the spans
         // compound). The marks below stay: the set there is unchanged.
@@ -4646,7 +5092,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // the covered cuts' vectors at T1 go with it: `rerun_root` folds each cut's set again, to T.
         self.swap_exact = (self.rerun_floor.is_none() || self.swap_exact) && job_low >= self.floor_frame();
         self.rerun_floor = Some((t, root));
-        self.note_replaced(job_low, t);
+        // Below the base of a history nothing of the old line is left, and the state there is the new one's.
+        self.note_replaced(history.as_ref().map_or(job_low, |h| h.base), t);
         // (ii): T's key is pinned from the install on, replacing an earlier T's pin.
         self.pin_floor(self.floor_frame());
         self.cut_vectors.clear();
@@ -4945,6 +5392,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.ring.get(k).map(|key| &key.vector)
     }
 
+    /// Whether the state at `k` that stepped `v` has all that a step up to there would put in now: `set`'s entries, and whatever
+    /// else counts from before it. Every question whether a kept state still holds goes through here, since `==` says nothing
+    /// of the second.
+    fn has_all(&self, k: Frame, v: &Vector, set: &Vector) -> bool {
+        v == set && v.came() == self.cells.arrivals.came_before(k)
+    }
+
     /// The base rule (v0.1.3 design note 2.1): whether a state this replica keeps at `k` is a valid base for
     /// computing the world from an entry set whose entries a step would apply below `k` have the vector `set`. Either
     /// the ring's keyframe at `k`, unless the live history ran my own predicted code commit at or below `k` (C4: that
@@ -4954,13 +5408,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// base for a set without the late entry. So `set` must be the vector of what a step would apply below `k`, not of what the
     /// source holds there (@engine-architect).
     pub fn valid_base(&self, k: Frame, set: &Vector) -> bool {
+        let fits = |v: &Vector| self.has_all(k, v, set);
         let live = |key: Option<&Key<W::Saved>>| {
-            !self.preview_at_or_below(k) && key.is_some_and(|s| !s.set && s.vector == *set)
+            !self.preview_at_or_below(k) && key.is_some_and(|s| !s.set && fits(&s.vector))
         };
         live(self.ring.get(k))
             || live(self.derived.get(&k))
-            || self.rerun_states.get(&k).is_some_and(|s| s.vector == *set)
-            || self.first.as_ref().is_some_and(|(f, s)| *f == k && s.vector == *set)
+            || self.rerun_states.get(&k).is_some_and(|s| fits(&s.vector))
+            || self.first.as_ref().is_some_and(|(f, s)| *f == k && fits(&s.vector))
     }
 
     /// Row B: a change reported at `f`, below my last import's frame j. The imported state holds exactly its cut's
@@ -4981,6 +5436,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // frame in [f, j) again. Each change below the import used to re-read those frames, most from the log on disk:
         // a joiner's history fetch reports one at its linking frontier every tick (the 3-min row, ~27 million frames).
         if self.read_lacked_by_chain(j, source) {
+            self.leave_out_places(source);
             return true;
         }
         let mut found = Vec::new();
@@ -5011,7 +5467,39 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         self.lacked.extend(found);
+        self.leave_out_places(source);
         true
+    }
+
+    /// (@provenance-eng, @engine-architect) An action from before this world's start that names where it acts isn't missing from a world that began with no place
+    /// in it. Whoever gave the start may never have heard of it, as they weren't there, and each place comes as of a frame no earlier than the start, from
+    /// somebody who was: what the action did is in it. One that names no place (who is a member, settings, rights) was sent to everybody and is still missing.
+    ///
+    /// Nor is it missing from a world that began with the whole domain. But there its places are here already, without it: from now on they are old, and are asked for again.
+    fn leave_out_places(&mut self, source: &dyn EntrySource) {
+        if self.began == Began::Otherwise {
+            return;
+        }
+        let spilled = &self.spill_reads;
+        let mut named: Vec<(MemberKey, Frame, u32)> = Vec::new();
+        self.lacked.retain(|(chain, seq, at)| {
+            let mut names = |es: &[SignedEntry]| {
+                let is =
+                    |e: &&SignedEntry| e.entry.chain == *chain && e.entry.seq == *seq && !e.entry.places.is_empty();
+                let Some(e) = es.iter().find(is) else { return false };
+                named.extend(e.entry.places.iter().map(|b| (e.entry.author, e.entry.stamp, b.place)));
+                true
+            };
+            // From before the source's own start it has only what came after that.
+            let kept = entries_kept(source, *at, spilled);
+            !match kept {
+                Some(es) => names(&es),
+                None => source.entries_held(*at).is_some_and(|es| names(&es)),
+            }
+        });
+        if let (Began::Whole, Some(at)) = (self.began, self.import_at) {
+            self.are_old(&named, at);
+        }
     }
 
     /// (S2 v1.33) The by-chain reads start again at the last import's heads, with nothing found past them yet.
@@ -5117,7 +5605,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// derived state, the first state, a ring keyframe.
     fn base_kind(&self, k: Frame) -> Option<BaseKind> {
         let set = self.fold_marks.get(&k);
-        let fits = |v: &Vector| set.is_none_or(|s| s == v);
+        let fits = |v: &Vector| set.is_none_or(|s| self.has_all(k, v, s));
         if self.rerun_states.get(&k).is_some_and(|s| fits(&s.vector)) {
             return Some(BaseKind::Swapped);
         }
@@ -5524,8 +6012,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 let physics = SeedPhysics::Copy(state.image.clone(), state.registry.clone());
                 let (saved, vector) = (state.world.clone(), state.vector.clone());
                 return Some(CopyFrom {
+                    arrivals: self.cells.arrivals.clone(),
+                    telling: self.telling.for_copy(k),
                     spare: self.spare.clone(),
                     logs: self.logs_on(),
+                    notes: self.diary.is_some(),
                     world,
                     config,
                     saved,
@@ -5545,8 +6036,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let physics = SeedPhysics::Key(key.image.clone(), Arc::new(self.physics.registry_snapshot()));
         let (saved, stale, vector) = (key.world.clone(), key.stale, key.vector.clone());
         Some(CopyFrom {
+            arrivals: self.cells.arrivals.clone(),
+            telling: self.telling.for_copy(k),
             spare: self.spare.clone(),
             logs: self.logs_on(),
+            notes: self.diary.is_some(),
             world,
             config,
             saved,
@@ -5603,12 +6097,29 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// This state's world save and physics keyframe, for a re-run copy's own kept states (P3). What rested since the state
     /// kept before it, or since the copy's base, is shared with that one: a state costs what moved.
     pub(crate) fn save_state(&mut self) -> Option<(W::Saved, Arc<Keyframe>)> {
-        let key = self.physics.save_keyframe(self.last_kept.as_deref(), self.config.keyframe_min_resting).ok()?.0;
+        let key = self.save_physics(self.last_kept.clone().as_deref()).ok()?.0;
         let key = Arc::new(key);
         self.last_kept = Some(key.clone());
         let mut world = self.world.save();
         forget_other_rows::<W>(&mut world, &key);
         Some((world, key))
+    }
+
+    /// This state as it stands, saved on the one before it, for a copy that tells others something of it.
+    fn whole_state(&mut self) -> Option<(W::Saved, Arc<Keyframe>)> {
+        let key = Arc::new(self.save_physics(self.last_kept.clone().as_deref()).ok()?.0);
+        self.last_kept = Some(key.clone());
+        Some((self.world.save(), key))
+    }
+
+    /// This copy goes back to no state before `oldest`.
+    pub(crate) fn keep_near_from(&mut self, oldest: Frame) {
+        self.telling.keep_from(oldest);
+    }
+
+    /// What a copy found of what comes near whom ([`telling`]), taken. `None` where nobody asked.
+    pub(crate) fn take_telling(&mut self) -> Option<telling::Telling> {
+        Some(std::mem::take(&mut self.telling)).filter(telling::Telling::on)
     }
 
     /// Back to a state of this replica's own physics world, saved at `k` with `vector` ([`Self::save_state`]): a
@@ -5625,6 +6136,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.physics.restore_keyframe(image)?;
         self.last_kept = Some(image.clone());
         self.world.restore(world);
+        self.telling.forget_after(k);
         self.frame = k;
         self.vector = vector.clone();
         self.stale_rows = None;
@@ -5667,6 +6179,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_start = Some(start_rerun::<W>);
         self.history_seed = Some(start_history::<W>);
         self.aside = Some(Aside::NEW);
+        self
+    }
+
+    /// It can put two sides together that were apart ([`Replica::returns`]).
+    pub fn with_returns(mut self) -> Self
+    where
+        W: WorldModel<Saved = pe_world::World> + Clone + 'static,
+    {
+        self.returns = Some(returning::of::<W>);
         self
     }
 
@@ -6174,7 +6695,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// Frees states nobody wants any more beside this thread, where jobs have threads.
-    fn let_go(&self, old: Option<Old<W::Saved>>) {
+    fn free_beside(&self, old: Option<Old<W::Saved>>) {
         if let Some((aside, old)) = self.aside.zip(old) {
             (aside.free)(self, old);
         }
@@ -6213,7 +6734,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let made = Arc::new(OnceLock::new());
             (aside.tree)(self, own, made.clone());
             let old = self.own_root.replace(OwnRoot { at: t, key, made });
-            self.let_go(old.map(Old::Root));
+            self.free_beside(old.map(Old::Root));
         }
         self.own_root_at(t).is_some_and(|o| matches!(in_cell(&o.made), Err(true)))
     }
@@ -6244,7 +6765,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return Some(root);
         }
         self.reruns.key_roots += 1;
-        let live = (self.world.save(), self.physics.save_image().ok()?, self.frame, self.taken.take(), self.stale_rows);
+        let live = (self.world.save(), self.physics.set_aside().ok()?, self.frame, self.taken.take(), self.stale_rows);
         // A scratch region: the coupling log stays out of it and goes back as it was (L4's (a)).
         let log = self.physics.suspend_couplings();
         self.world.restore(&key.world);
@@ -6272,7 +6793,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         self.world.restore(&live.0);
         // The live image goes back whatever the keyframe's restore did (@design-reviewer's L1 on 096fc0f2).
-        let back = self.physics.restore_image(&live.1).is_ok();
+        let back = self.physics.put_back(&live.1).is_ok();
         self.physics.resume_couplings(log);
         if !restored || !back {
             self.faults += 1;
@@ -6306,9 +6827,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         state
     }
 
-    /// (M2 F1, 4d) The signature interval: `sig_every` rounded to the cut grid ([`pe_seams::sig_interval`]).
+    /// (M2 F1, 4d) The signature interval: `sig_every` rounded to the cut grid ([`pe_seams::sig_interval`]), or in a world of
+    /// which everybody states a part, `state_every`.
     pub(crate) fn sig_interval(&self) -> u64 {
-        pe_seams::sig_interval(self.config.sig_every, self.config.cut_every)
+        let c = &self.config;
+        let every = if c.state_every > 0 && self.world.in_parts() { c.state_every } else { c.sig_every };
+        pe_seams::sig_interval(every, c.cut_every)
     }
 
     /// (M3 A8, 1c-1) Whether record `s`, at or above a pending late entry, may be signed: its state is the set its heads
@@ -6334,7 +6858,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         for ((chain, missing), (since, h)) in first {
-            let counted = self.stale_holes.iter().any(|s| s.0 == chain && s.1.saturating_sub(s.2) == missing + h.from);
+            // What is kept has the import's entries in its count, so the difference is the gap, wherever the chain begins.
+            let counted = self.stale_holes.iter().any(|s| s.0 == chain && s.1.saturating_sub(s.2) == missing);
             if self.frame.0.saturating_sub(since.0) >= t_join && !counted {
                 self.stale_holes.push((chain, h.seq, h.count + h.from, since));
                 self.sig_counts.stale_holes += 1;
@@ -6360,16 +6885,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 };
                 (m.count < m.seq.saturating_sub(from)).then(|| {
                     // The places left out above the import's head: below the first stepped entry, then between.
-                    let mut missing: Vec<(u64, u64)> = Vec::new();
-                    if m.first > from + 1 {
-                        missing.push((from + 1, m.first - 1));
-                    }
-                    for &(a, b) in v.gaps(chain) {
-                        if b > from {
-                            missing.push((a.max(from + 1), b));
-                        }
-                    }
-                    Hole { chain: *chain, from, seq: m.seq, count: m.count, missing }
+                    let lead = (m.first > from + 1).then(|| (from + 1, m.first - 1));
+                    Hole { chain: *chain, from, seq: m.seq, count: m.count, lead, gaps: v.gap_runs(chain) }
                 })
             })
             .collect()
@@ -6420,9 +6937,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             m.linked
                 && m.first > from
                 && on_path(m.seq, m.entry)
-                && v.ends(chain).iter().all(|(seq, id)| on_path(*seq, *id))
+                && v.ends(chain).all(|(seq, id)| on_path(seq, id))
                 && base.is_none_or(|h| on_path(h.seq, h.entry) && (m.first > from + 1 || m.first_prev == Some(h.entry)))
-                && lead.iter().chain(v.gaps(chain)).all(|&(a, b)| out(a - 1, b) == b - a + 1)
+                && lead.into_iter().chain(v.gaps(chain)).all(|(a, b)| out(a - 1, b) == b - a + 1)
                 && m.count + out(from, m.seq) == m.seq.saturating_sub(from)
         })
     }
@@ -6445,7 +6962,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         base.into_iter().any(|h| left(&h.chain, &h.author, h.seq, h.entry))
             || self.vector.chains().any(|(chain, m)| {
                 let Some(author) = self.chain_authors.get(chain) else { return false };
-                let mut ends = self.vector.ends(chain).iter().copied().chain([(m.seq, m.entry)]);
+                let mut ends = self.vector.ends(chain).chain([(m.seq, m.entry)]);
                 ends.any(|(seq, id)| left(chain, author, seq, id))
             })
     }
@@ -6477,7 +6994,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         let holes = self.sig_holes(at, &self.vector);
         let vector = Some(self.vector.clone());
-        self.sig_heads.insert(at, SigState { holes, vector, ..SigState::new(heads, root) });
+        let part = root.and_then(|_| self.world.part());
+        self.sig_heads.insert(at, SigState { holes, vector, part, ..SigState::new(heads, root) });
         self.trim_sig_heads();
     }
 
@@ -6493,6 +7011,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return Vec::new();
         }
         self.holes(v)
+    }
+
+    /// Of the frames that can't be stated any more, since it isn't known where things were then, only that is kept of their parts which can still
+    /// be asked: who had what in range, and what lay there. Else three hundred frames each had a map of all places that were here. Once for each
+    /// frame that is stated.
+    fn lean_parts(&mut self) {
+        use pe_seams::Passed;
+        let now = self.frame.0 / self.sig_interval();
+        if now == self.leaned {
+            return;
+        }
+        self.leaned = now;
+        let full = |s: &SigState| s.part.is_some() && !s.lean;
+        let old: Vec<Frame> =
+            self.sig_heads.iter().filter(|(f, s)| full(s) && self.forgot(**f)).map(|(f, _)| *f).collect();
+        for f in old {
+            let Some(s) = self.sig_heads.get_mut(&f) else { continue };
+            s.lean = true;
+            s.part = s.part.take().map(|p| p.for_looking_back().unwrap_or(p));
+        }
     }
 
     /// (M2 F1) The newest [`SIG_HEADS_KEPT`] records stay, and what was signed below the oldest goes.
@@ -6511,6 +7049,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// note 2.2, M1b).
     pub fn sig_heads(&self, through: Frame) -> impl Iterator<Item = (Frame, &[ChainHead])> {
         self.sig_heads.range(..=through).map(|(f, s)| (*f, s.heads.as_slice()))
+    }
+
+    /// (Regions, step 3d) What a statement of the state at `at` takes, where this copy stands now, its root just taken; `None`
+    /// off the signature grid.
+    pub(crate) fn part_now(&self, at: Frame) -> Option<Arc<dyn pe_seams::Part>> {
+        at.0.is_multiple_of(self.sig_interval()).then(|| self.world.part()).flatten()
     }
 
     /// (M2 F1) The heads and set digest of the state recorded at signature frame `at` (@api-eng's second call for F5).
@@ -6673,20 +7217,35 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.full_hold &= late.is_some();
         // Nor above a change of who is a member that my world lacks below its import.
         let lacked = self.lacked_members.first().copied().into_iter().chain(self.told_members).min();
-        let held_from = [self.module_holds().0, self.full_hold_from(), lacked].into_iter().flatten().min();
+        // Nor from where my world misses something of the one I came into (regions, step 2).
+        let held_from = [self.module_holds().0, self.full_hold_from(), lacked, self.part_from];
+        let held_from = held_from.into_iter().flatten().min();
         let window_low = held_from.map_or(window_low, |h| window_low.min(h));
         // A record over a hole the source hasn't declared void waits: the swap of the re-run that brings the entry in
         // records the frame again, or the source declares it void later. One standing past `T_join` counts once.
-        let open = |s: &SigState| s.holes.iter().any(|h| !h.filled(source));
+        // What it left out before it still does, as long as none came back.
+        let back = source.places_back();
+        let mut asked = match std::mem::take(&mut self.asked) {
+            (of, asked) if of.is_some() && of == back => asked,
+            _ => Asked::new(),
+        };
+        let mut unfilled =
+            |s: &SigState| s.holes.iter().filter(|h| !h.filled(source, &mut asked)).cloned().collect::<Vec<Hole>>();
+        let open: BTreeMap<Frame, Vec<Hole>> = (self.sig_heads.range(..window_low))
+            .map(|(f, s)| (*f, unfilled(s)))
+            .filter(|(_, holes)| !holes.is_empty())
+            .collect();
+        if back.is_some() {
+            asked.values_mut().for_each(SeenRuns::keep_what_held);
+            self.asked = (back, asked);
+        }
         // One at or above a pending late entry isn't stale: the re-run under way is what fills it.
         let settling = late.map_or(window_low, |l| window_low.min(l));
-        let waiting: Vec<(Frame, Hole)> = (self.sig_heads.range(..settling))
-            .filter(|(_, s)| open(s))
-            .flat_map(|(f, s)| s.holes.iter().filter(|h| !h.filled(source)).map(|h| (*f, h.clone())))
-            .collect();
+        let waiting: Vec<(Frame, Hole)> =
+            open.range(..settling).flat_map(|(f, holes)| holes.iter().map(|h| (*f, h.clone()))).collect();
         self.note_stale_holes(&waiting);
         let mut due: Vec<Frame> = (self.sig_heads.range(..window_low))
-            .filter(|(_, s)| !open(s) && !s.under_way())
+            .filter(|(f, s)| !open.contains_key(*f) && !s.under_way())
             .filter(|(f, _)| {
                 let tenth = f.0.is_multiple_of(10 * n);
                 match self.sig_signed.get(f) {
@@ -6835,7 +7394,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let at_ref = CutRef { line: pe_seams::LineId::origin(), height: u64::MAX, frame: at };
         let cut = Cut { at: at_ref, heads: heads.to_vec() };
         let set = SetSource(source);
-        let starts: Vec<Start> = if at < self.base_frame() {
+        // Right after another history came in, the ring begins at the swap's frame, above the base: at the base itself only
+        // the first state is kept, and no key lies at or below it.
+        let starts: Vec<Start> = if at < self.base_frame() || !reuse && self.ring.at_or_before(at).is_none() {
             // (M2 F6 E) Below the time floor, where every signed frame is (a donor's `hold_at`): a re-step from the
             // kept states at or below `at`, newest first. One whose set below its frame isn't this one's fails the
             // check below, and the next older one is tried (@engine-architect: a donor never serves a state re-stepped
@@ -6845,7 +7406,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // Nor one whose entries the source let go: there is nothing to step it with.
             let kept: Vec<Frame> = (self.kept_keys(at).into_iter())
                 .filter(|(k, _)| *k == at || source.keeps(*k))
-                .filter(|(k, key)| self.set_at(*k, source).is_some_and(|set| set == key.vector))
+                .filter(|(k, key)| self.set_at(*k, source).is_some_and(|set| self.has_all(*k, &key.vector, &set)))
                 .map(|(k, _)| k)
                 .take(BASE_TRIES)
                 .collect();
@@ -6985,7 +7546,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let image = whole_key(image, &self.physics);
         let transfer = Bytes::from(transfer.to_bytes());
         let held = Held::new(c, self.world.save(), Vector::based_on(root), transfer, Hash(global), self.epoch + 1);
-        self.start_from_import(&cut, root, image, held, source);
+        self.start_from_import(&cut, root, image, Some(held), source);
         Ok(root)
     }
 
@@ -7020,7 +7581,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let (cut, cell) = (import.cut.clone(), Arc::new(ImportCell::default()));
         (aside.import)(self, c, root, import, cell.clone());
         let old = self.import_run.replace(ImportRun { cut, root, cell, unasked: 0 });
-        self.let_go(old.map(Old::Import));
+        self.free_beside(old.map(Old::Import));
         Err(ImportError::Pending)
     }
 
@@ -7038,6 +7599,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let ImportRun { cut, .. } = self.import_run.take().expect("the one just read");
         // Neither an answer nor a thread: it couldn't start, or it panicked.
         let ImportMade { world, handed } = made.unwrap_or(Err(ImportError::PhysicsCheck))?;
+        self.go_on_from(&cut, root, &world, handed, source)?;
+        Ok(root)
+    }
+
+    /// The live world goes on from `world`, the state of `cut`'s set at its frame, whose root there is `root`, with the physics
+    /// `handed` over: a new history starts there.
+    fn go_on_from(
+        &mut self,
+        cut: &Cut,
+        root: Hash,
+        world: &W::Saved,
+        handed: Handed,
+        source: &dyn EntrySource,
+    ) -> Result<(), ImportError> {
+        let c = cut.at.frame;
         if !self.handed_checks(&handed, c, root) {
             return Err(ImportError::PhysicsCheck);
         }
@@ -7046,16 +7622,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
         physics.take_place_of(&mut self.physics);
         let old = std::mem::replace(&mut self.physics, physics);
         aside_drop(self, old);
-        self.world.restore(&world);
+        self.world.restore(world);
         self.origin = self.world.settings().origin;
         self.stale_rows = None;
         self.last_global = Some(global);
         self.taken = Some(Taken { frame: c, root, global });
         let (vector, epoch) = (Vector::based_on(root), self.epoch + 1);
         let (tree, by_group) = (tree.into(), Some(key.clone()));
-        let held = Held { frame: c, world, vector, transfer, global, epoch, tree, by_group };
-        self.start_from_import(&cut, root, key, held, source);
-        Ok(root)
+        let world = world.clone();
+        let held = transfer.map(|transfer| Held { frame: c, world, vector, transfer, global, epoch, tree, by_group });
+        self.start_from_import(cut, root, key, held, source);
+        Ok(())
     }
 
     /// ([`Replica::start_over`]) The live state becomes the start of a new history, as an import's does
@@ -7069,6 +7646,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub fn start_over(&mut self, source: &dyn EntrySource) -> Result<pe_seams::StartedOver, StartOverRefused> {
         let later = |why| StartOverRefused { why, later: true };
         let never = |why| StartOverRefused { why, later: false };
+        // It is for whoever asks for the world whole, and what stands still where nobody is can't be given so.
+        if self.world.in_parts() {
+            return Err(never("everybody has a part of this world, and nobody is given all of it"));
+        }
+        // What isn't here yet would be named as gone, and given on as that.
+        if self.part_from.is_some() {
+            return Err(later("the rest of this world is still on its way"));
+        }
         // `import_at`, not `imported`: that one is cleared once the floor has passed the import, seconds after it.
         if self.import_at.is_none() {
             return Err(never("this world has had its whole history since the domain began"));
@@ -7152,7 +7737,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             Cut { at: CutRef { line: pe_seams::LineId::origin(), height: u64::MAX, frame: c }, heads: heads.clone() };
         // What was played and shown until now was this history's: none of it is taken back.
         let (played, acts) = (self.retract.len(), self.acts_retract.len());
-        self.start_from_import(&cut, root, image, held, source);
+        self.start_from_import(&cut, root, image, Some(held), source);
         self.retract.truncate(played);
         self.acts_retract.truncate(acts);
         self.told_members = None;
@@ -7161,13 +7746,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// The live world and physics are the import's at `cut`, whose root is `root`: a new history starts there. `held` is
-    /// that state for who asks for it, in the epoch that starts here.
+    /// that state for who asks for it, in the epoch that starts here, if it can be had whole ([`transfer_of`]).
     fn start_from_import(
         &mut self,
         cut: &Cut,
         root: Hash,
         image: Arc<Keyframe>,
-        held: Held<W::Saved>,
+        held: Option<Held<W::Saved>>,
         source: &dyn EntrySource,
     ) {
         let c = cut.at.frame;
@@ -7179,7 +7764,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         (self.set_from, self.previewed_low) = (None, None);
         self.body_targets.clear();
         self.reached = self.reached.max(c);
-        self.vector = Vector::based_on(root);
+        self.vector = Vector::based_on(root).with_came(self.cells.arrivals.came_before(c));
         if let Some(active) = self.reach_restore()
             && let Some(o) = self.reach.as_deref_mut()
         {
@@ -7195,12 +7780,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         let (ring, first) = (std::mem::take(&mut self.ring), self.first.replace((c, key.clone())));
         let (derived, states) = (std::mem::take(&mut self.derived), std::mem::take(&mut self.rerun_states));
-        self.let_go(Some(Old::Line(ring, first, derived, states)));
+        self.free_beside(Some(Old::Line(ring, first, derived, states)));
         self.notes_from = c;
         // (Outcomes floor) The history below `c` isn't this member's to tell, and above it the import's line tells
         // afresh: the floor starts there.
         self.outcomes_floor = c;
         self.cancel_rerun();
+        // A whole world, but for a portion's first ([`portions`]), which says so afterwards.
+        (self.part_from, self.portions) = (None, None);
         // My own states are the import's from here on, not those a history couldn't be patched onto.
         self.own_base_refused = false;
         (self.fold, self.fold_marks) = (None, BTreeMap::new());
@@ -7237,7 +7824,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.phys_log_from = c;
         }
         self.lineage += 1;
-        self.held.insert(root, held);
+        self.held.extend(held.map(|h| (root, h)));
         // Below `c`, the imported history replaced mine: what the views carried there is retracted (Low 3).
         let kept = self.played.split_off(&c);
         let replaced = std::mem::replace(&mut self.played, kept);
@@ -7261,7 +7848,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // What was checked of the entry log on disk was for the replaced history's floor (H2).
         self.spill_checked_to = Frame(0);
         // Row B: what this import holds, by chain; the entries it lacked before are held now if the set includes them.
-        self.import_at = Some(c);
+        (self.import_at, self.began_at) = (Some(c), Some(c));
+        self.had_settled = None;
+        self.began = Began::Otherwise;
+        self.lacked_let.clear();
         self.kept_line = None;
         self.reset_swap_kept();
         self.import_heads = cut.heads.iter().map(|h| (h.chain, h.seq)).collect();
@@ -7271,8 +7861,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // (L1) Every record was the replaced history's: the live step records the frames above `c` again, and a
         // signature frame at `c` is the import's own state there.
         self.sig_heads.clear();
+        self.ends_from_import();
         if c.0.is_multiple_of(self.sig_interval()) {
-            self.sig_heads.insert(c, SigState::new(cut.heads.clone(), Some(root)));
+            let part = self.world.part();
+            self.sig_heads.insert(c, SigState { part, ..SigState::new(cut.heads.clone(), Some(root)) });
         }
         // (@engine-architect's L2) What it doesn't hold but is stamped at or past its frame, I step live after it.
         let heads = &self.import_heads;
@@ -7330,13 +7922,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
         onto: Option<Onto<W::Saved>>,
         source: &dyn EntrySource,
     ) -> Result<Hash, ImportError> {
-        let onto_own = onto.is_some();
-        let Some(start) = self.history_seed else { return Err(ImportError::NotKept) };
-        // The member's old base: the driver re-bases agreement to `g` only once the job is checked.
-        let gap_top = source.kept_from().max(g);
         import.cut.at.frame = g;
         import.target_root = root;
-        let (heads, import_at) = (import.cut.heads.clone(), import.cut.at);
+        let set = (import.cut.at, import.cut.heads.clone());
+        self.run_history(g, root, set, HistoryBase::Import(import, onto), source)
+    }
+
+    /// Starts the job that steps `base`, the world at `g` whose root there is `root`, up to the present and puts it in the live
+    /// world's place. `at` and `heads`: the signed set it holds.
+    fn run_history(
+        &mut self,
+        g: Frame,
+        root: Hash,
+        (at, heads): (CutRef, Vec<ChainHead>),
+        base: HistoryBase<W::Saved>,
+        source: &dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        let onto_own = matches!(&base, HistoryBase::Import(_, Some(_)));
+        let (Some(start), Some(aside)) = (self.history_seed, self.aside) else { return Err(ImportError::NotKept) };
+        // The member's old base: the driver re-bases agreement to `g` only once the job is checked.
+        let gap_top = source.kept_from().max(g);
         // A job under way, waiting or queued covers less than this one: it goes, kept to put back if this one ends
         // without its swap. A running one is counted, never done (@api-eng).
         self.reruns.history_superseded += u64::from(self.rerun.is_some());
@@ -7359,7 +7964,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_lost = None;
         let cell = Arc::new(HistoryCell::default());
         let stack = self.runner.as_deref().and_then(|r| r.stack_size());
-        let job = start(self, g, root, import, onto, cell.clone()).and_then(|seed| match self.rerun_thread {
+        let seed = match base {
+            HistoryBase::Import(import, onto) => start(self, g, root, import, onto, cell.clone()),
+            HistoryBase::Portion(base) => (aside.portion_seed)(self, g, base, cell.clone()),
+        };
+        let job = seed.and_then(|seed| match self.rerun_thread {
             Some(on_start) => crate::rerun::ThreadedJob::spawn(seed, g, on_start, stack).ok().map(|j| {
                 self.reruns.history_threaded += 1;
                 Box::new(j.with_reaper(self.reaper.clone())) as Box<dyn Job>
@@ -7399,7 +8008,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_low = g;
         self.reruns.started += 1;
         self.reruns.history_started += 1;
-        let at = import_at;
         self.history_diff = None;
         if self.diff_pin.as_ref().is_none_or(|(at, _)| *at != g) {
             self.pin_diff_base(g);
@@ -7641,6 +8249,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut candidates: Vec<(Frame, Option<Hash>, Vector)> = (self.held.iter())
             .filter(|(_, h)| h.epoch == epoch && h.frame <= bound && !self.replaced_at(h.frame))
             .filter(|(_, h)| self.is_cut_frame(h.frame))
+            // One of the line before another history came in is still held while it is being served: nobody else is given it, even
+            // where both lines have the same actions (@chunks-reviewer).
+            .filter(|(_, h)| h.vector.base() == self.import_root)
             .map(|(root, h)| (h.frame, Some(*root), h.vector.clone()))
             .collect();
         let mut at = Some(bound);
@@ -7750,7 +8361,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let Some(late) = self.pending_late_low().filter(long) else { return Vec::new() };
         let (pending, gone) = self.module_holds();
         let lacked = self.lacked.iter().map(|(_, _, stamp)| *stamp).chain(self.told_members).min();
-        let other = [pending, gone, self.unvouched_preview_from(), self.rerun_lost, lacked].into_iter().flatten().min();
+        let other =
+            [pending, gone, self.unvouched_preview_from(), self.open_loss(), lacked].into_iter().flatten().min();
         let bound = at_or_below.min(self.frame).min(other.map_or(self.frame, |f| Frame(f.0.saturating_sub(1))));
         let low = late.max(self.base_frame()).max(at_least.unwrap_or(Frame(0)));
         let mut found = Vec::new();
@@ -7772,7 +8384,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// or below `g`, or a live kept state at or below it outside the span, whose vector is the set's below its frame.
     /// Whether the source still keeps the entries from there up is the seed's to find.
     fn swapped_base(&self, g: Frame, source: &dyn EntrySource) -> bool {
-        let fits = |k: Frame, v: &Vector| self.set_at(k, source).is_some_and(|set| set == *v);
+        let fits = |k: Frame, v: &Vector| self.set_at(k, source).is_some_and(|set| self.has_all(k, v, &set));
         // As `hold_seed` takes them (fable's Low 2): any copy state that fits, else a live one below the span.
         self.rerun_states.range(..=g).any(|(k, s)| fits(*k, &s.vector))
             || (self.kept_keys(g).into_iter())
@@ -8045,11 +8657,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return None;
         }
         let first = self.first.as_ref().filter(|(k, _)| *k == f).map(|(_, key)| key);
-        let key =
-            self.ring.get(f).or_else(|| self.derived.get(&f)).or(first).filter(|key| !key.set && key.vector == *set)?;
+        let key = self.ring.get(f).or_else(|| self.derived.get(&f)).or(first);
+        let key = key.filter(|key| !key.set && self.has_all(f, &key.vector, set))?;
         let base = CopyFrom {
+            arrivals: self.cells.arrivals.held_from(f),
+            telling: Default::default(),
             spare: self.spare.clone(),
             logs: self.logs_on(),
+            notes: self.diary.is_some(),
             world: self.world.clone(),
             config: self.config.clone(),
             saved: key.world.clone(),
@@ -8100,12 +8715,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 if bases.len() >= BASE_TRIES {
                     break;
                 }
-                if self.set_at(k, source).is_none_or(|v| v != state.vector) {
+                if self.set_at(k, source).is_none_or(|v| !self.has_all(k, &state.vector, &v)) {
                     continue;
                 }
                 bases.push(CopyFrom {
+                    arrivals: self.cells.arrivals.held_from(k),
+                    telling: Default::default(),
                     spare: self.spare.clone(),
                     logs: self.logs_on(),
+                    notes: self.diary.is_some(),
                     world: self.world.clone(),
                     config: self.config.clone(),
                     saved: state.world.clone(),
@@ -8126,12 +8744,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
             if !live_bases || bases.len() >= BASE_TRIES || k >= g || (swapped && self.replaced_at(k)) {
                 continue;
             }
-            if !source.keeps(k) || self.set_at(k, source).is_none_or(|v| v != key.vector) {
+            if !source.keeps(k) || self.set_at(k, source).is_none_or(|v| !self.has_all(k, &key.vector, &v)) {
                 continue;
             }
             bases.push(CopyFrom {
+                arrivals: self.cells.arrivals.held_from(k),
+                telling: Default::default(),
                 spare: self.spare.clone(),
                 logs: self.logs_on(),
+                notes: self.diary.is_some(),
                 world: self.world.clone(),
                 config: self.config.clone(),
                 saved: key.world.clone(),
@@ -8167,7 +8788,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 entries.insert(f, set_source.entries_of_set(&cut, f)?);
             }
         }
-        let expect = (self.rerun_passed.get(&g).filter(|(v, _)| swapped && *v == set)).map(|(_, root)| *root);
+        let expect =
+            (self.rerun_passed.get(&g).filter(|(v, _)| swapped && self.has_all(g, v, &set))).map(|(_, root)| *root);
         let checks = swapped.then(|| self.swapped_checks.clone());
         Some(HoldSeed { bases, entries, target: g, set, expect, checks })
     }
@@ -8337,7 +8959,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn lacking(&self) -> Option<(Frame, Lacking)> {
         let entries = self.lacked.iter().map(|(_, _, stamp)| *stamp).chain(self.told_members).min();
         let entries = entries.map(|f| (f, Lacking::Entries));
-        let lost = self.rerun_lost.map(|f| (f, Lacking::LostRerun));
+        let lost = self.open_loss().map(|f| (f, Lacking::LostRerun));
         let gone = self.module_holds().1.map(|f| (f, Lacking::ModuleGone));
         [entries, lost, gone].into_iter().flatten().min_by_key(|(f, _)| *f)
     }
@@ -8345,7 +8967,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// The lowest late entry the live line lacks: one a re-run will bring in ([`Self::pending_late_low`]), or one a
     /// lost re-run left out (@neon-reviewer's 1). `None` when the live line lacks none.
     fn late_low(&self) -> Option<Frame> {
-        [self.pending_late_low(), self.rerun_lost].into_iter().flatten().min()
+        [self.pending_late_low(), self.open_loss()].into_iter().flatten().min()
     }
 
     /// The lowest late entry the live line lacks until a re-run's swap brings it in: a job's, a late change no job has
@@ -8430,7 +9052,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let preview = if preview { self.unvouched_preview_from() } else { None };
         let (pending, gone) = self.module_holds();
         let module = if lost { [pending, gone].into_iter().flatten().min() } else { pending };
-        [module, preview, late].into_iter().flatten().min()
+        // Whatever the caller leaves out, a world that isn't all here is no state of anybody's (regions, step 2).
+        [module, preview, late, self.part_from].into_iter().flatten().min()
     }
 
     /// (M2 F6, replica.md 14.1) The rung-1 low: the oldest frame rung 1 may start a re-run from, the oldest derived or
@@ -8446,6 +9069,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
     #[doc(hidden)]
     pub fn set_on_loop_cap(&mut self, frames: u64) {
         self.config.on_loop_cap = frames;
+    }
+
+    /// (Regions, test hook) At frame `at` this world counts as begun `back` frames before, unless it does already, and an action turns up from two
+    /// frames before its start: number `seq` of `chain`. Can be said several times, in order.
+    #[doc(hidden)]
+    pub fn lacking_at(mut self, at: Frame, back: u64, (chain, seq): (ChainId, u64)) -> Self {
+        self.lacks_then.push((at, back, (chain, seq)));
+        self
+    }
+
+    /// (Regions, test hook) At frame `at` something from `back` frames before turns out not to be steppable any more: a machine whose part of
+    /// the world is wrong from there on.
+    #[doc(hidden)]
+    pub fn losing_at(mut self, at: Frame, back: u64) -> Self {
+        self.loses = Some((at, back));
+        self
     }
 
     /// (M2 F6, replica.md 14.2) W, the on-loop window in frames: `min(D_on, D_cap)`, D_on from the source, or D_cap
@@ -8550,9 +9189,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.settled_key().map(|(f, key)| (f, &key.world))
     }
 
-    /// The kept state [`Self::agreed_state`] names, whole.
+    /// The kept state [`Self::agreed_state`] names, whole: the first of [`Self::settled_keys`]. It is asked for in every tick, so
+    /// the older ones aren't looked at.
     fn settled_key(&self) -> Option<(Frame, &Key<W::Saved>)> {
-        self.settled_keys().into_iter().next()
+        let (mut ring, mut derived, first) = self.kept_lists(self.records_settled());
+        // Of two at one frame `max_by_key` takes the last: the ring's, as the sort there does.
+        [first, derived.next(), ring.next()].into_iter().flatten().max_by_key(|(f, _)| *f)
     }
 
     /// The kept states that may be the settled state, newest first ([`Self::agreed_state`]'s rules).
@@ -8567,17 +9209,32 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// frame's, so the settled state would otherwise trail by seconds, and a donor's bases by more
     /// (@design-reviewer).
     fn kept_keys(&self, at: Frame) -> Vec<(Frame, &Key<W::Saved>)> {
-        let tail = self.tail();
-        let own = self.config.skip_unsigned_roots;
-        let ready = |f: Frame, key: &Key<W::Saved>| if own { key.rows_ready(f) } else { key.handed() };
-        let ring = (self.ring.newest_at_or_before(at))
-            .take_while(|(f, _)| *f >= tail)
-            .filter(|(f, key)| ready(*f, key) && self.key_current(*f, key));
-        let derived = self.derived.range(..=at).rev().map(|(f, key)| (*f, key)).filter(|(f, key)| ready(*f, key));
-        let first = self.first.as_ref().map(|(f, key)| (*f, key)).filter(|(f, key)| *f <= at && ready(*f, key));
+        let (ring, derived, first) = self.kept_lists(at);
         let mut keys: Vec<(Frame, &Key<W::Saved>)> = ring.chain(derived).chain(first).collect();
         keys.sort_by_key(|(f, _)| std::cmp::Reverse(*f));
         keys
+    }
+
+    /// [`Self::kept_keys`] by where they are kept, each newest first: the ring's, the derived ones, the first state. Each is checked
+    /// only once it is asked for.
+    #[allow(clippy::type_complexity)]
+    fn kept_lists(
+        &self,
+        at: Frame,
+    ) -> (
+        impl Iterator<Item = (Frame, &Key<W::Saved>)>,
+        impl Iterator<Item = (Frame, &Key<W::Saved>)>,
+        Option<(Frame, &Key<W::Saved>)>,
+    ) {
+        let tail = self.tail();
+        let own = self.config.skip_unsigned_roots;
+        let ready = move |f: Frame, key: &Key<W::Saved>| if own { key.rows_ready(f) } else { key.handed() };
+        let ring = (self.ring.newest_at_or_before(at))
+            .take_while(move |(f, _)| *f >= tail)
+            .filter(move |(f, key)| ready(*f, key) && self.key_current(*f, key));
+        let derived = self.derived.range(..=at).rev().map(|(f, key)| (*f, key)).filter(move |(f, key)| ready(*f, key));
+        let first = self.first.as_ref().map(|(f, key)| (*f, key)).filter(|(f, key)| *f <= at && ready(*f, key));
+        (ring, derived, first)
     }
 
     /// (M2 F6 E, @engine-architect's ruling on the donor's tick) Folds the set cursor forward, at most
@@ -8789,7 +9446,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if low < floor {
             return None;
         }
-        let fits = |k: Frame, v: &Vector| self.set_at(k, source).is_some_and(|set| set == *v);
+        let fits = |k: Frame, v: &Vector| self.set_at(k, source).is_some_and(|set| self.has_all(k, v, &set));
         let k = (self.rerun_states.range(floor..=low).rev()).find(|(k, st)| fits(**k, &st.vector)).map(|(k, _)| *k)?;
         // (Rule (a)) The live line re-steps from k to where it had reached: about the change's lateness plus the gap to
         // the copy's state, 36-54 frames in the rows and the timed join rows. Not when a swap costs less here: the
@@ -8892,6 +9549,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         self.replaced.retain(|(a, b)| a < b);
         (self.frame, self.vector, self.stale_rows) = (k, vector, None);
+        self.telling.forget_after(k);
+        self.telling.swapped();
         // k's key from the copy's state, grouped on the newest key below k where the statics allow, as the install's
         // `keyframe(T)` after its restore is: a key below k is the live line's or an older line's, and grouping only
         // shares what is equal (@engine-architect).
@@ -9002,6 +9661,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// the ids they stepped, their roots and keyframes; a scratch frame (a root at a cut computed off the live
     /// history) records nothing. Returns the root if the next frame is a cut frame.
     fn step(&mut self, entries: &[&SignedEntry], live: bool) -> Option<Hash> {
+        self.note_moves(entries.iter().copied(), live);
+        if live {
+            self.keep_for_wakes(entries);
+        }
         let mut acc = self.begin_frame(live)?;
         for e in apply_order(entries.iter().copied(), W::phase) {
             self.apply_one(&mut acc, e, live);
@@ -9080,10 +9743,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
         for reset in [!pe_core::fpenv::check_and_reset(), self.physics.take_mode_reset()] {
             self.counters.fp_resets += u32::from(reset);
         }
+        let present = self.present_before();
+        self.begin_part(f, live);
+        self.begin_telling(live);
+        self.ask_what_is_old(f);
+        self.note_begin();
         // Track R's observer: each entry's identity, outcome and touched bodies (the authors' hands and players are
         // added once the frame's hand rows are read).
         let observe = self.reach.is_some() && live;
         let shadowing = observe && self.reach.as_ref().is_some_and(|o| o.shadowing());
+        let tells = self.telling.asks(live);
         Some(FrameStep {
             f,
             resimulated,
@@ -9099,6 +9768,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             digest_ns: 0,
             t_entries,
             ids: Vec::new(),
+            // Also where nothing is told: who has what decides which counts are this machine's to work out ([`counted`]).
+            acted: (self.world.pe_world())
+                .filter(|w| w.has_ranges() && (tells || self.cells.arrivals.me().is_some()))
+                .map(|w| acted::Acted::new(w.presences(), w.counted().len())),
+            present,
+            acts: Vec::new(),
             heads: Vec::new(),
             mine: Vec::new(),
             observe,
@@ -9130,10 +9805,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // it (ruling C (3)), so it keeps the world as it was: the model's copy-on-write save (pe-world's tables and
             // pe-sim's columns are `Arc`s), the same clone `PeWorld::apply_entry` already takes of every entry's
             // world, so a masked entry takes two instead of one.
-            let recording = self.masked.is_some() && self.world.begin_reads();
+            let noting = self.diary.is_some();
+            let recording = (self.masked.is_some() || noting) && self.world.begin_reads();
             let pre = self.masked.is_some().then(|| self.world.save());
+            if let Some(ask) = self.world.asks_physics(f, e) {
+                let found = players::first_place(&self.physics, &ask, self.origin);
+                self.world.physics_said(found);
+            }
+            let before_edit = self.before_edit(e);
             let (outcome, fx) = self.world.apply(f, e);
+            if let Some(before) = before_edit {
+                self.keep_edit(f, e, before);
+            }
             let reads = if recording { self.world.end_reads() } else { None };
+            if noting {
+                self.note_act(e, reads.as_ref().map_or_else(Vec::new, |r| r.keyed.clone()), &outcome, &fx);
+            }
             between(&mut self.world, &self.physics);
             if acc.observe || acc.log_entries {
                 let mut touched: Vec<ObjectId> = fx.changed.iter().map(|c| c.0).collect();
@@ -9159,6 +9846,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 acc.mine.extend(fx.pushes.iter().map(|p| p.object));
                 acc.mine.extend(fx.throws.iter().map(|t| t.object));
                 acc.mine.extend(&fx.grabs);
+            }
+            if self.telling.asks(live) && self.world.pe_world().is_some_and(|w| w.has_ranges()) {
+                let by_old = e.entry.class == pe_seams::Class::Edit
+                    && self.world.pe_world().is_some_and(|w| w.holds_all().is_some() && w.went_by_old());
+                acc.acts.push(sending::Act::of(e, &outcome, by_old));
+            }
+            if let Some(acted) = &mut acc.acted {
+                acted.take(e, self.world.pe_world().map_or(0, |w| w.counted().len()));
             }
             let id = e.id();
             let returned = outcome.clone();
@@ -9232,7 +9927,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 None => true,
             };
             if !fx.is_empty() && apply_fx {
-                let done = bodies::reconcile(&self.world, &mut self.physics, self.origin, &fx.changed);
+                let done = self.reconcile(f, &fx.changed);
                 self.reconciled(f, live, done);
                 for p in &fx.pushes {
                     self.faults += u64::from(bodies::push(&mut self.physics, self.origin, p).is_err());
@@ -9264,6 +9959,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             mut digest_ns,
             t_entries,
             ids,
+            acted,
+            present,
+            acts: about,
             heads,
             mine,
             observe,
@@ -9272,6 +9970,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             mut seen,
             mut shadow_ops,
         } = acc;
+        self.stay_ended(f);
+        let was = present.clone();
+        self.stand_still(present);
+        let moved = |w: &pe_world::World| was.as_ref().is_some_and(|was| w.presences() != *was);
+        let moved = self.world.pe_world().is_some_and(moved);
+        self.note_wakes(f, moved, live);
         self.rows_fresh = false;
         let shadow_skip: Option<reach_probe::ShadowSkip> = None;
         let at = || probe.then(std::time::Instant::now);
@@ -9286,7 +9990,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.catch_up_rows();
         }
         self.stage_scripts.clear();
+        self.ran = Default::default();
         self.shadow_logic.clear();
+        self.put_answers(f);
         self.logic(f, Stage::LogicPrePhysics, live, &mut events);
         shadow_ops.append(&mut self.shadow_logic);
         stage.logic = t_logic.map_or(0, costs::since);
@@ -9301,7 +10007,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             digest_ns += costs::since(t);
         }
         // The shadow's record of what the move reads (step 3a of the L4 build).
-        let shadow_before = shadowing.then(|| (self.world.players(), self.world.hands(), self.world.respawn_point()));
+        let shadow_before = shadowing.then(|| {
+            let players = self.world.players();
+            let guesses = self.guessed(&players);
+            (players, self.world.hands(), self.world.respawn_point(), guesses)
+        });
         // L4's default-on piece 3: the world as the entries and the pre-physics logic left it (a copy-on-write save),
         // so the frame's other writers can be checked against what a masked chase serves from the replaced history.
         let non_entry_from = self.masked.is_some().then(|| self.world.save());
@@ -9350,10 +10060,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             digest_ns += costs::since(t);
         }
         // And of what the hands' sync reads.
-        let shadow_scene = shadow_before.map(|(players, hands_before, respawn)| reach_probe::ShadowScene {
+        let shadow_scene = shadow_before.map(|(players, hands_before, respawn, guesses)| reach_probe::ShadowScene {
             players,
             hands_before,
             respawn,
+            guesses,
             hands: hands.clone(),
             inputs: hands::SyncInputs {
                 owners: if self.world.physical_players() {
@@ -9367,6 +10078,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             },
         });
         let grab_ns = probe.then_some(&mut scan_ns);
+        self.passes.still = self.still_hands(&hands);
         let (faults, holds) =
             hands::sync(&self.world, &mut self.physics, &hands, self.origin, self.rate, f, grab_ns, &mut self.passes);
         self.faults += faults;
@@ -9443,6 +10155,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.faults += u64::from(self.physics.set_velocity(hand, v, [0.0; 3]).is_err());
             }
         }
+        self.after_standing();
+        self.mark_unheard(f, false);
+        self.mark_looks(f);
         physics_ns += t.map_or(0, costs::since);
         let t_hits = at();
         let hits = self.step_hits(f, resimulated, &hands);
@@ -9473,11 +10188,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let end_from = self.masked.is_some().then(|| self.world.save());
         let mut w2 = t_w2.map_or(0, |t| t.elapsed().as_nanos());
         let acts = self.world.end_frame(f);
+        self.mark_unheard(f, true);
+        self.end_part();
+        self.note_end(f);
+        self.mark_what_moved(f);
         if let Some(before) = end_from {
             let t = std::time::Instant::now();
             self.check_end_frame_writes(f, &before);
             w2 += t.elapsed().as_nanos();
         }
+        self.stops_here();
         self.nonentry_ns[1] += u64::try_from(w2).unwrap_or(u64::MAX);
         stage.end = t_end.map_or(0, costs::since);
         // The step's couplings and moves, drained once for every log that reads them (the physics log, step 0's
@@ -9557,6 +10277,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         let next = Frame(f.0 + 1);
+        self.count_in(f, acted.as_ref(), live);
         self.vector.fold_frame(f, heads);
         self.frame = next;
         // E3 (re-solve step 2; diverge-eng/resolve-e3-design.md): a re-step takes no root on the
@@ -9670,22 +10391,42 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let root = root.filter(|_| !self.preview_at_or_below(next));
             self.record_sig_heads(next, root);
         }
+        let mut about = about;
+        if let Some(a) = &acted {
+            sending::name_cells(&mut about, a);
+        }
+        // Its end may be where the world begins to go by places: then who is near what is noted from this very frame on, which may be
+        // one that is stated.
+        self.begin_telling(live);
+        self.telling.note_acted(next, acted);
         if !live {
             self.scratch_events.insert(f, events);
             self.scratch_acts.insert(f, acts);
             if !hits.is_empty() {
                 self.scratch_hits.insert(f, hits);
             }
+            if self.telling.asks(live) && self.masked.is_none() {
+                let due = self.note_near(next, &about);
+                self.note_whom(f, &about);
+                let runs = self.note_runs(next);
+                self.make_tells(next, due, runs);
+            }
         } else {
             self.note_events(f, events, resimulated);
             self.note_acts(f, acts);
             self.note_hits(f, hits);
             self.stepped.insert(f, ids);
-            if self.config.policy.takes(next) || self.is_cut_frame(next) {
+            let due = self.note_near(next, &about);
+            self.note_whom(f, &about);
+            let runs = self.note_runs(next);
+            self.keep_to_tell(next);
+            let kept = self.config.policy.takes(next) || self.is_cut_frame(next) || self.ring.is_asked(next);
+            if kept || !due.is_empty() {
                 let t = probe.then(std::time::Instant::now);
                 self.keyframe(next);
                 keyframe_ns += t.map_or(0, costs::since);
             }
+            self.make_tells(next, due, runs);
             // (The bundle-only diff) My line's state at a running history job's base, as it now stands.
             if self.diff_pin.as_ref().is_some_and(|(at, _)| *at == next) {
                 let mine = self.own_state(next);
@@ -9766,6 +10507,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     fn logic(&mut self, f: Frame, stage: Stage, live: bool, events: &mut Vec<(ScriptEvent, Pos)>) {
+        let said = self.said_of(f);
         let Some(runner) = self.runner.as_deref_mut() else { return };
         if !self.world.scripted() {
             if live {
@@ -9773,8 +10515,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             return;
         }
-        self.world.report_touches(self.reach.is_some());
+        let tells = self.telling.asks(live) && self.world.pe_world().is_some_and(|w| w.has_ranges());
+        self.world.report_touches(self.reach.is_some() || self.diary.is_some() || tells);
+        self.world.set_elsewhere(said);
         let mut out = self.world.logic_stage(f, stage, runner);
+        self.ran.runs.append(&mut out.ran.runs);
+        self.ran.onward.append(&mut out.ran.onward);
+        self.ran.room = self.ran.room.into_iter().chain(out.ran.room).min();
+        self.linking.lacks(std::mem::take(&mut out.ran.lacks));
+        self.telling.counts.refused += u64::from(out.ran.refused);
+        self.telling.counts.differs += u64::from(out.ran.differs);
+        self.note_scripts(&out.scripts);
+        if tells {
+            self.telling.note_scripted(&out.scripts);
+        }
         if self.reach.is_some() {
             self.stage_scripts.append(&mut out.scripts);
         }
@@ -9805,7 +10559,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 let op = self.shadow_reconcile(changed);
                 self.shadow_logic.push(op);
             }
-            let done = bodies::reconcile(&self.world, &mut self.physics, self.origin, changed);
+            let done = self.reconcile(f, changed);
             self.reconciled(f, live, done);
         }
         self.counters.fp_resets += out.fp_resets;
@@ -9962,6 +10716,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// the hand's place in the body. The step then carries each body to that pose, and the write-back writes it again.
     /// A body whose feet the move leaves more than [`players::VOID_DEPTH`] below the origin has fallen into the void:
     /// it is put back at the world's respawn point, at rest ([`players::respawn`]), in the same step on every replica.
+    /// Whoever only falls here for want of the floor falls on ([`players::Back`]).
     /// Returns the faults: refused physics calls and poses out of range.
     fn move_players(&mut self) -> u64 {
         let mut rows = self.world.players();
@@ -9969,6 +10724,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.physics.parked().is_some() {
             rows.retain(|r| !self.physics.is_parked(r.body));
         }
+        // Asked before anything moves: a player whose time stands still stays, and isn't gone.
+        let running = self.who_run(rows.clone());
         let physical = self.world.physical_players();
         // A masked chase follows holds by their hand's body, and a physics-based player's are on its own: such a world's
         // jobs run whole until the reach follows them (A4's piece P4).
@@ -9981,12 +10738,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let (hands, claims) = (self.world.hands(), self.world.claims());
         let world = &self.world;
-        let respawn = || world.respawn_point();
-        let moved = players::move_all(&mut self.physics, &rows, &hands, &claims, self.origin, self.dt, &respawn);
+        let back = players::Back { to: &|| world.respawn_point(), guesses: &self.guessed(&running) };
+        let moved = players::move_all(&mut self.physics, &running, &hands, &claims, self.origin, self.dt, &back);
         faults += moved.faults;
         self.world.write_grounds(&moved.grounds);
         let poses = moved.poses;
-        faults + self.world.write_poses(&poses).len() as u64
+        faults += self.world.write_poses(&poses).len() as u64;
+        faults + self.let_fallen_go(&moved.fell)
+    }
+
+    /// Those of these players' bodies that are a guess here.
+    fn guessed(&self, players: &[PlayerRow]) -> Vec<ObjectId> {
+        let Some(open) = self.world.part_world().map(pe_world::World::open) else { return Vec::new() };
+        players.iter().map(|r| r.body).filter(|b| open.things.contains_key(b)).collect()
     }
 
     /// The awake bodies of world objects: hand bodies are the replica's own (3.3).
@@ -10325,7 +11089,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 return;
             }
         }
-        let Ok(image) = self.physics.save_image() else {
+        let Ok(aside) = self.physics.set_aside() else {
             self.faults += 1;
             return;
         };
@@ -10336,7 +11100,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if rows.is_some() {
             self.shadow_note(c);
         }
-        let restored = self.physics.restore_image(&image).is_ok();
+        let restored = self.physics.put_back(&aside).is_ok();
         self.physics.resume_couplings(log);
         self.world.restore(&world);
         match rows {
@@ -10766,6 +11530,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// A key saved with no late pose's preview live is never grouped on one saved under it (`set`): a swap clears the
     /// mark but keeps the ring below T, so a flagged key can still be the newest before it. Such a key is saved
     /// whole (@engine-architect's merge-order point on L3).
+    /// The physics' state, `prev` one before it. In a world of places always by group: one saved whole can't be taken apart, and whoever
+    /// has all of it now may have to give a part of it.
+    fn save_physics(&mut self, prev: Option<&Keyframe>) -> Result<(Keyframe, GroupedCounts), PhysicsError> {
+        match self.saves_by_group() {
+            true => self.physics.save_by_group(prev),
+            false => self.physics.save_keyframe(prev, self.config.keyframe_min_resting),
+        }
+    }
+
+    fn saves_by_group(&self) -> bool {
+        let ranged = |w: &pe_world::World| w.in_parts() || w.sim_range() != pe_seams::presence::Reach::Everything;
+        self.world.part_world().is_some() || self.world.pe_world().is_some_and(ranged) || self.telling.on()
+    }
+
     fn keyframe(&mut self, at: Frame) {
         let set = self.set_from.is_some();
         let prev =
@@ -10774,7 +11552,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 .filter(|(_, k)| set || !k.set)
                 .map(|(_, k)| Arc::clone(&k.image));
         let t = std::time::Instant::now();
-        match self.physics.save_keyframe(prev.as_deref(), self.config.keyframe_min_resting) {
+        match self.save_physics(prev.as_deref()) {
             Ok((image, _)) => {
                 if let Some(r) = self.l4log.as_deref_mut() {
                     let grouped = matches!(image, Keyframe::Grouped(_));
@@ -10962,6 +11740,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.live.retain(|f, _| *f <= k);
         self.stepped.retain(|f, _| *f < k);
         self.outcomes.forget_from(k);
+        self.telling.forget_after(k);
     }
 
     /// Step the live history toward `present` within `budget` frames, continuing a replay first.
@@ -11253,7 +12032,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         start: Start,
         source: &dyn EntrySource,
     ) -> Result<(Hash, Held<W::Saved>), RootError> {
-        let live = (self.world.save(), self.physics.save_image().map_err(|_| RootError::Damaged)?, self.frame);
+        let live = (self.world.save(), self.physics.set_aside().map_err(|_| RootError::Damaged)?, self.frame);
         let log = self.physics.suspend_couplings();
         let (stale, vector) = (self.stale_rows, self.vector.clone());
         let tally = (self.faults, self.stopped, self.counters.fp_resets);
@@ -11281,7 +12060,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         (self.faults, self.stopped, self.counters.fp_resets) = tally;
         self.faults += live_faults;
         self.world.restore(&live.0);
-        if self.physics.restore_image(&live.1).is_err() {
+        if self.physics.put_back(&live.1).is_err() {
             self.faults += 1;
         }
         self.physics.resume_couplings(log);
@@ -11627,7 +12406,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         for o in objects.iter_mut() {
             // A body's parts move with its player (S5 v1.12): the body's velocities, so they extrapolate with it.
             let moves_as = o.body_of.and_then(|m| rows.iter().find(|r| r.owner == m)).map_or(o.id, |r| r.body);
-            if let Ok((linear, angular)) = self.physics.velocity(moves_as) {
+            // What stands still where nobody is keeps its speed for later, and is drawn where it is.
+            if let Ok((linear, angular)) = self.physics.velocity(moves_as)
+                && !self.physics.stands(moves_as)
+            {
                 o.linear_velocity = linear;
                 o.angular_velocity = angular;
             }
@@ -11676,26 +12458,35 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// The objects the world model's part of the view may have otherwise than the last publication. `None`: build them
-    /// all, since nothing is kept or so much moves that looking for the rest gains nothing.
-    fn changed_since_view(&self) -> Option<ViewChanged> {
-        let mark = self.kept_view.mark.as_ref()?;
+    /// all, since nothing is kept or so much moves that looking for the rest gains nothing. What came or left with its place is in
+    /// it once its turn has come ([`crate::by_place`]).
+    fn changed_since_view(&self, by_place: &mut crate::by_place::ByPlace) -> Option<ViewChanged> {
+        let (mut changed, most) = self.changed_or_all();
+        let (now, awake) = ((self.frame, self.rate.hz()), || self.physics.awake_objects());
+        let turns = by_place.sort(&self.world, changed.as_mut(), awake, now)?;
+        // Building a portion of a place costs less than building the world it came to.
+        changed.filter(|c| c.any.len() + c.moved.len() <= most + turns)
+    }
+
+    /// What the world has otherwise than at the last publication; `None` where that isn't known or much is awake. And up to how
+    /// many of them it is worth to go by it.
+    fn changed_or_all(&self) -> (Option<ViewChanged>, usize) {
         // A small world's are always looked for: it costs nothing, and every test that steps one checks it.
         let most = (self.view.objects.len() / 2).max(64);
-        if self.awake_count() as usize > most {
-            return None;
-        }
-        self.world.view_changed(mark).filter(|c| c.any.len() + c.moved.len() <= most)
+        let few = self.awake_count() as usize <= most;
+        (self.kept_view.mark.as_ref().filter(|_| few).and_then(|mark| self.world.view_changed(mark)), most)
     }
 
     /// The objects this publication builds again, in id order: those that changed, and those whose velocity or flags the
     /// last one gave or this one may. And what changed.
-    fn built_again(&self) -> Option<(Vec<ObjectId>, ViewChanged)> {
-        let changed = self.changed_since_view()?;
+    fn built_again(&self, by_place: &mut crate::by_place::ByPlace) -> Option<(Vec<ObjectId>, ViewChanged)> {
+        let changed = self.changed_since_view(by_place)?;
         let mut again = [&changed.any[..], &changed.moved].concat();
-        // A sleeping body has no velocity.
+        // A sleeping body has no velocity, and one that stands still shows none.
         again.extend(self.physics.awake_objects());
         again.extend_from_slice(&self.kept_view.restless);
         again.extend(&self.corrected);
+        again.retain(|x| !by_place.waits(*x));
         again.sort_unstable();
         again.dedup();
         Some((again, changed))
@@ -11713,15 +12504,38 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.view = Arc::new(view);
     }
 
+    /// For a test: views as for a player who stands at `eye`.
+    #[doc(hidden)]
+    pub fn look_from(&mut self, eye: Pos) {
+        self.by_place.eye.at = Some(eye);
+    }
+
+    /// For a test: whoever stands there holds these.
+    #[doc(hidden)]
+    pub fn look_with(&mut self, holds: Vec<ObjectId>) {
+        self.by_place.eye.own = holds;
+    }
+
+    /// (Regions) The most things that ever waited for their turn to come into the view or to leave it ([`crate::arriving`]).
+    pub fn most_waited(&self) -> usize {
+        self.by_place.most
+    }
+
     /// How many views had every object built, the first among them; the others kept what hadn't changed.
     #[doc(hidden)]
     pub fn whole_views(&self) -> u64 {
         self.kept_view.wholes
     }
 
-    /// The whole list, built anew, and what it leaves for the next publication.
-    fn whole_list(&self, rows: &[PlayerRow]) -> (Vec<ViewObject>, Dressed) {
-        let mut objects = self.world.view_objects();
+    /// How many objects the last view had built.
+    #[doc(hidden)]
+    pub fn built(&self) -> usize {
+        self.kept_view.built
+    }
+
+    /// The whole list, or of `near` (in id order) alone, built anew, and what it leaves for the next publication.
+    fn whole_list(&self, rows: &[PlayerRow], near: Option<&[ObjectId]>) -> (Vec<ViewObject>, Dressed) {
+        let mut objects = near.map_or_else(|| self.world.view_objects(), |near| self.world.view_some(near));
         let dressed = self.dress(rows, &mut objects);
         (objects, dressed)
     }
@@ -11730,13 +12544,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // What the model draws, with what only the replica knows: the velocities and the local member's hands. Only
         // what changed since the last publication is built (`crate::kept_view`).
         let rows = self.world.players();
-        let mut again = self.built_again();
+        let own = rows.iter().find(|r| Some(r.owner) == self.config.local);
+        let mut by_place = std::mem::take(&mut self.by_place);
+        if let Some((body, (at, _, scale))) = own.and_then(|r| Some((r.body, self.world.place_in_view(r.body)?))) {
+            by_place.eye.at = Some(at);
+            by_place.eye.scale = f64::from(scale[1]);
+            let held = self.world.claims().into_iter().filter(|c| Some(c.member) == self.config.local);
+            by_place.eye.own = held.map(|c| c.object).chain([body]).collect();
+        } else if by_place.eye.at.is_none() && self.config.local.is_some() {
+            // Who is still on their way in is shown what is near where they will stand.
+            by_place.eye.at = self.world.respawn_point();
+        }
+        let mut again = self.built_again(&mut by_place);
         let whole = again.is_none();
+        let all_near = if whole { by_place.all(&self.world) } else { None };
         // A few more are looked at in turn, in every build of the game.
         let (mut looked, mut moving) = (Vec::new(), Vec::new());
         if let Some((again, changed)) = &mut again {
             looked = self.kept_view.round(&self.view.objects, |n| self.world.view_placed(n));
-            looked.retain(|id| changed.any.binary_search(id).is_err());
+            looked.retain(|id| changed.any.binary_search(id).is_err() && !by_place.waits(*id));
             // One that moves in every view would otherwise never be built from its rows.
             moving = looked.iter().copied().filter(|id| again.binary_search(id).is_ok()).collect();
             again.extend_from_slice(&looked);
@@ -11747,19 +12573,29 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // Before anything is built: a file's name that comes in between is then built again by the next publication.
         let mut mark = if self.config.keep_view {
-            self.world.view_mark(again.as_ref().map(|(again, _)| &again[..]))
+            // What is far away is built as it comes near, so nothing has to be known of it.
+            self.world.view_mark(again.as_ref().map(|(again, _)| &again[..]).or(all_near.as_deref()))
         } else {
             None
         };
-        let anew = (self.config.check_kept_view && !whole).then(|| self.whole_list(&rows).0);
+        let all = || by_place.as_shown(self.whole_list(&rows, None).0, &self.view.objects);
+        let anew = (self.config.check_kept_view && (!whole || all_near.is_some())).then(all);
+        let count;
         let (objects, dressed) = match again {
             None => {
-                let (list, dressed) = self.whole_list(&rows);
+                let (list, dressed) = self.whole_list(&rows, all_near.as_deref());
+                count = list.len();
+                let list = by_place.as_shown(list, &self.view.objects);
+                by_place.all_cells(&list);
                 (list.into(), dressed)
             }
             Some((again, changed)) => {
-                let mut fresh = crate::kept_view::build(&self.world, &self.view.objects, &again, &changed, &looked);
+                // What is too far away is left out, as what is gone.
+                let near: Vec<ObjectId> = again.iter().copied().filter(|x| by_place.shows(*x)).collect();
+                let mut fresh = crate::kept_view::build(&self.world, &self.view.objects, &near, &changed, &looked);
                 let dressed = self.dress(&rows, &mut fresh);
+                count = near.len();
+                by_place.cells_of(&again, &fresh);
                 (crate::kept_view::put(&self.view.objects, &again, fresh), dressed)
             }
         };
@@ -11792,9 +12628,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         if let Some(anew) = anew {
-            check_list(self.frame, &objects, &anew, || self.whole_list(&rows).0);
-            check_diff(self.frame, &objects, &self.view.objects);
+            let after = || by_place.as_shown(self.whole_list(&rows, None).0, &self.view.objects);
+            check_list(self.frame, &objects, &anew, after);
+            if !whole {
+                check_diff(self.frame, &objects, &self.view.objects);
+            }
         }
+        self.kept_view.built = count;
         self.corrected.clear();
         self.away = dressed.away;
         self.blocked = dressed.blocked;
@@ -11816,6 +12656,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             view.local_rig = rig;
         }
         view.heads = players::heads(&rows, self.config.local);
+        view.heads.retain(|h| h.own || by_place.shows(h.body));
+        view.places = by_place.told();
+        self.by_place = by_place;
         (view.effects, view.retracted) = self.frame_effects();
         (view.activations, view.activations_retracted) = self.frame_activations();
         // The frames below the view's. One at or above it was stepped before a rollback and not yet stepped again:
@@ -11897,6 +12740,7 @@ pub(crate) fn empty_view(domain: DomainId) -> FrameView {
         hits_from: None,
         unlisted_corrections: None,
         heads: Vec::new(),
+        places: None,
     }
 }
 
@@ -11972,14 +12816,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// `CORRECTED` (S5). The re-simulation is deterministic, so an unchanged object compares equal bit for bit. An
     /// object new since the publication is not a correction. A rung-2 import at a cut at or past the last published
     /// frame re-simulates nothing below it, so its changes are not marked and the display snaps; imports are at a
-    /// final cut below the present, so this is rare (@vdw-physics's note).
+    /// final cut below the present, so this is rare (@vdw-physics's note). What waits for its turn to come or to go
+    /// ([`crate::by_place`]) isn't one either: the view has it as it was on purpose.
     fn note_corrections(&mut self) {
+        let waits = |id: ObjectId| self.by_place.waits(id);
         let moved = |now: Vec<ViewObject>| -> BTreeSet<ObjectId> {
             let shown =
                 |o: &ViewObject| self.view.object(o.id).is_some_and(|s| (s.pos, s.rotation) != (o.pos, o.rotation));
-            now.iter().filter(|o| shown(o)).map(|o| o.id).collect()
+            now.iter().filter(|o| shown(o) && !waits(o.id)).map(|o| o.id).collect()
         };
-        let changed = self.changed_since_view();
+        let (mut changed, most) = self.changed_or_all();
+        if let Some(c) = &mut changed {
+            // Of a place that has just come, nothing is.
+            let shown = |id: &ObjectId| self.view.object(*id).is_some() && !waits(*id);
+            c.any.retain(shown);
+            c.moved.retain(shown);
+        }
+        let changed = changed.filter(|c| c.any.len() + c.moved.len() <= most);
         let found = match &changed {
             Some(changed) => {
                 let mut found = moved(self.world.view_some(&changed.any));
@@ -11989,7 +12842,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 }));
                 found
             }
-            None => moved(self.world.view_objects()),
+            // Only what the last view has can be one, and that may be far less than there is.
+            None => moved(self.world.view_some(&self.view.objects.iter().map(|o| o.id).collect::<Vec<_>>())),
         };
         if self.config.check_kept_view && changed.is_some() {
             assert_eq!(found, moved(self.world.view_objects()), "the corrections at {:?}", self.frame);
@@ -12095,6 +12949,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // jumped from 178 to 663, so the tail went to 606 and the change counted as below it, never re-run).
         let changed = source.take_changed_from();
         if let Some(f) = changed {
+            self.note_why(f, "an action came late");
+            self.unsure_of_ends(f);
             self.play.changed(f);
             self.drop_set_marks_above(f);
             // Whatever takes the change in: one that is rolled back directly goes to no re-run, and marks left above it
@@ -12102,6 +12958,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             self.drop_fold_above(f);
         }
         let members = source.take_members_from().filter(|_| changed.is_some());
+        budget = self.step_beside(present, source, (changed, members), budget);
         // The history horizon (P2): clamped to the largest given, a lower one counted; never above this advance's
         // change.
         let given = source.horizon();
@@ -12229,6 +13086,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 }
             }
         }
+        // Cells that came in are stepped from their own frame on.
+        if let Some(k) = self.go_back_for_arrivals(&*source) {
+            out.rolled_back_to = Some(out.rolled_back_to.map_or(k, |r| r.min(k)));
+            self.note_rollback_depth(k);
+        }
         // (M3 A8, 1c-1) After the change is routed, so one an inline roll-back took holds nothing. Who is a member changed
         // below where the live line now steps from: it goes on without the change, which shows in no state's heads (what
         // a late kick keeps out counts as held places, @engine-architect). Or the source left a branch it still holds.
@@ -12286,6 +13148,16 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             self.run(present, &*source, &mut budget, &mut out);
         }
         self.live_check_tick(&*source);
+        if self.lacks_then.first().is_some_and(|(at, ..)| self.frame >= *at) {
+            let (_, back, (chain, seq)) = self.lacks_then.remove(0);
+            let began = *self.import_at.get_or_insert(Frame(self.frame.0.saturating_sub(back)));
+            self.lacked.insert((chain, seq, Frame(began.0.saturating_sub(2))));
+        }
+        if let Some((_, back)) = self.loses.take_if(|(at, _)| self.frame >= *at) {
+            self.lose_rerun(Frame(self.frame.0.saturating_sub(back)));
+        }
+        self.look_for_ends();
+        self.look_for_answers();
         // A late pose the coalescer holds back is previewed on the live state (pe-app's coalescer).
         // A previewed hand's body target lasts one advance (@fable-reviewer's condition 3).
         self.body_targets.clear();
@@ -12313,6 +13185,25 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.trim_entry_log(tail);
         let dropped = self.ring.trim(self.config.policy, self.frame, self.floor_frame(), tail);
         self.derive(dropped);
+        self.trim_arrivals();
+        self.tree_ahead();
+        let oldest = self.ring.frames().next();
+        if let Some(oldest) = oldest {
+            let (floor, first) = (self.rollback_floor(), self.first.as_ref().map(|(f, _)| *f));
+            let has = |f: Frame| {
+                self.ring.get(f).is_some()
+                    || self.derived.contains_key(&f)
+                    || self.given.contains_key(&f)
+                    || first == Some(f)
+            };
+            self.telling.trim(oldest.min(tail), floor, &self.cells.arrivals.ends(), has);
+            self.lean_parts();
+        }
+        self.leave_cells();
+        let floor = self.rollback_floor();
+        if let Some(notes) = self.diary.as_deref_mut() {
+            notes.fold(floor, notes::SLACK);
+        }
         source.rerun_reads_from(self.log_reads_low());
         if self.horizon.is_some() {
             let tail = self.tail();
@@ -12486,7 +13377,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     fn pull_base(&mut self, at: Option<Frame>) -> pe_seams::PullBase {
         if self.own_base.as_ref().is_some_and(|b| Some(b.at) != at) {
             let old = self.own_base.take();
-            self.let_go(old.map(Old::Base));
+            self.free_beside(old.map(Old::Base));
         }
         let Some(g) = at else { return pe_seams::PullBase::None };
         if self.own_base.is_none() {
@@ -12538,6 +13429,99 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         ReplicaImpl::rerun_onto_own(self, frame, root, import, source)
     }
 
+    fn take_portion(&mut self, portion: pe_seams::Portion, _source: &mut dyn EntrySource) {
+        self.portion_in(portion)
+    }
+
+    fn portion(&mut self, source: &mut dyn EntrySource) -> pe_seams::PortionState {
+        self.portion_now(source)
+    }
+
+    fn is_part(&self) -> bool {
+        self.part_from.is_some()
+    }
+
+    fn start_in_part(
+        &mut self,
+        came: &pe_seams::presence::walking::Came<'_>,
+        of: (pe_seams::LineId, Hash),
+        source: &mut dyn EntrySource,
+    ) -> Result<pe_seams::Started, pe_seams::presence::walking::NotTaken> {
+        self.start_common(came, of, source)
+    }
+
+    fn start_beside(
+        &mut self,
+        came: &pe_seams::presence::walking::Came<'_>,
+        of: (pe_seams::LineId, Hash),
+        source: &mut dyn EntrySource,
+    ) -> Result<pe_seams::Started, pe_seams::presence::walking::NotTaken> {
+        self.begin_beside(came, of, source, false)
+    }
+
+    fn start_to_look(
+        &mut self,
+        came: &pe_seams::presence::walking::Came<'_>,
+        of: (pe_seams::LineId, Hash),
+        source: &mut dyn EntrySource,
+    ) -> Result<pe_seams::Started, pe_seams::presence::walking::NotTaken> {
+        self.begin_beside(came, of, source, true)
+    }
+
+    fn look_beside(&mut self, on: bool) {
+        self.look.iter_mut().for_each(|l| l.on = on);
+    }
+
+    fn looked_at(&self) -> Option<&dyn Replica> {
+        self.look.as_ref().filter(|l| l.on)?;
+        self.beside.as_deref().map(|b| b as &dyn Replica)
+    }
+
+    fn beside(&mut self) -> Option<&mut dyn Replica> {
+        self.beside.as_deref_mut().map(|b| b as &mut dyn Replica)
+    }
+
+    fn lacks_from_before(&self) -> bool {
+        // A job that begins before it clears it as it starts. One that waits to begin there may still bring it in, and no other does.
+        let lost = self.open_loss().is_some_and(|l| self.rerun_pending.is_none_or(|p| p > l));
+        let other = self.told_members.is_some() || self.module_holds().1.is_some();
+        self.world.in_parts() && (lost || self.lacks_an_action() || self.import_at.is_some() && other)
+    }
+
+    fn let_loss_be(&mut self) -> bool {
+        if !self.world.in_parts() {
+            return false;
+        }
+        // The change stays lost: no state here has it, and none is to wait for it.
+        let lost = self.open_loss().is_some();
+        if lost {
+            (self.loss_let, self.loss_anew) = (true, None);
+        }
+        // Nor for an action from before this world began. But for one by which somebody comes or goes: who is a member can't differ from what
+        // everybody has signed.
+        let lacks = self.lacks_an_action() && !self.lacks_a_member_change();
+        if lacks {
+            self.lacked_let = self.lacked.clone();
+        }
+        lost || lacks
+    }
+
+    fn lacks_a_member_change(&self) -> bool {
+        !self.lacked_members.is_empty() && self.lacks_an_action()
+    }
+
+    fn leave_beside(&mut self) {
+        self.give_up_beside();
+    }
+
+    fn go_over_beside(&mut self) -> bool {
+        self.become_beside()
+    }
+
+    fn keep_stated_from(&mut self, from: Option<Frame>) {
+        self.given_from = from;
+    }
+
     /// (S2 v1.35) The diff the last history job's swap took at its base ([`ReplicaImpl::note_history_diff`]).
     fn differing_at(&self, frame: Frame) -> pe_seams::DiffAt {
         match &self.history_diff {
@@ -12579,6 +13563,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
 
     fn first_unvouched(&self) -> Option<Frame> {
         ReplicaImpl::first_unvouched(self, true, true)
+    }
+
+    fn first_withheld(&self) -> Option<Frame> {
+        let to_tell = self.notes.iter().filter_map(NoteBatch::next_frame).min();
+        [ReplicaImpl::first_unvouched(self, true, true), to_tell].into_iter().flatten().min()
     }
 
     /// M2 F5: a donor's image at the signed frame, against the signed root ([`ReplicaImpl::import_signed`]).
@@ -12637,6 +13626,18 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.world.snapshot(self.settled())
     }
 
+    fn state_to_save(&mut self) -> Option<StateToSave> {
+        let world = self.world.snapshot(self.settled())?;
+        let last = self.ring.at_or_before(self.frame).map(|(_, k)| Arc::clone(&k.image));
+        let physics = self.save_by_group(last.as_deref());
+        Some(StateToSave { world, physics: physics.map(|p| p as Arc<dyn std::any::Any + Send + Sync>) })
+    }
+
+    fn places(&mut self) -> Option<&mut dyn pe_seams::Places> {
+        let as_places = self.places?;
+        Some(as_places(self))
+    }
+
     fn agreed_snapshot(&self) -> Option<(Frame, Arc<dyn std::any::Any + Send + Sync>)> {
         let (frame, saved) = self.agreed_state()?;
         W::snapshot_of(saved, frame).map(|s| (frame, s))
@@ -12662,6 +13663,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             // `Cv` stays put, so a held frame raised to a final cut below T has no floor state to rebase on, the same
             // failure as during the job. `rerun_late` covers that stretch today; this term keeps it covered.
             under_way: self.rerun_late || !self.rerun_idle() || self.rerun_floor.is_some(),
+            lacking_from: self.pending_late_low(),
             horizon_violations: self.horizon_violations,
             parked_waits: self.reruns.parked_waits,
             parked_wait_max: (self.reruns.parked_wait_max).max(
@@ -12676,9 +13678,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             spill_reads: self.spill_reads.load(Ordering::Relaxed),
             lost_refused: self.lost_refused,
             // While it holds: a lost re-run with nothing running (the state that refuses covered cuts).
-            lost_since: self.rerun_lost.filter(|_| self.rerun_idle()),
-            lost: self.rerun_lost,
-            unapplied_from: [self.rerun_lost.filter(|_| self.rerun_idle())]
+            lost_since: self.open_loss().filter(|_| self.rerun_idle()),
+            lost: self.open_loss(),
+            lost_why: self.lost_why.filter(|_| self.open_loss().is_some()),
+            unapplied_from: [self.open_loss().filter(|_| self.rerun_idle())]
                 .into_iter()
                 .chain(self.late_gone_modules().into_iter().map(|(_, f)| Some(f)))
                 .flatten()
@@ -12737,6 +13740,81 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         ReplicaImpl::sig_counts(self)
     }
 
+    fn pushed_out(&self) -> u64 {
+        ReplicaImpl::pushed_out(self)
+    }
+
+    fn go_on_without(&mut self, silent: &[pe_seams::Silent]) {
+        ReplicaImpl::go_on_without(self, silent)
+    }
+
+    fn open_parts(&self) -> Option<pe_seams::OpenParts> {
+        ReplicaImpl::open_parts(self)
+    }
+
+    fn ends(&self) -> pe_seams::statement::Ends {
+        self.world.ends()
+    }
+
+    fn part_ends(&self, me: &MemberKey) -> bool {
+        let left = self.world.pe_world().and_then(|w| w.left(me));
+        left.is_some_and(|l| l.until.is_some() && l.on.is_none())
+    }
+
+    fn part_ended_at(&self, who: &MemberKey) -> Option<Frame> {
+        self.world.pe_world()?.left(who).filter(|l| l.on.is_none()).map(|l| l.at)
+    }
+
+    fn has_of(&self, who: &MemberKey, begun: Frame) -> Option<pe_seams::statement::Words> {
+        ReplicaImpl::has_of(self, who, begun)
+    }
+
+    fn asked_of(&self, me: &MemberKey) -> Vec<pe_seams::statement::Asked> {
+        self.world.pe_world().map(|w| w.asked_of(me)).unwrap_or_default()
+    }
+
+    fn in_parts(&self) -> bool {
+        self.world.in_parts()
+    }
+
+    fn walks(&mut self) -> Option<&mut dyn pe_seams::presence::walking::Walks> {
+        self.world.in_parts().then_some(self as &mut dyn pe_seams::presence::walking::Walks)
+    }
+
+    fn states_as(&mut self, me: MemberKey, every: u64, settled: Option<Frame>) {
+        self.telling.begins_as = Some((me, every));
+        self.open_since = Some(settled.unwrap_or_default());
+        self.had_settled = self.had_settled.max(self.open_since);
+    }
+
+    fn tells(&mut self) -> Option<&mut dyn pe_seams::told::Tells> {
+        self.world.in_parts().then_some(self as &mut dyn pe_seams::told::Tells)
+    }
+
+    fn returns(&mut self) -> Option<&mut dyn pe_seams::returning::Returns> {
+        let of = self.returns.filter(|_| self.world.in_parts())?;
+        Some(of(self))
+    }
+
+    fn passed(&self) -> Option<&dyn pe_seams::Passed> {
+        self.telling.on().then_some(self as &dyn pe_seams::Passed)
+    }
+
+    fn parts_held(&self) -> Vec<(Frame, Hash)> {
+        // A late entry changes everything from its frame on, once the re-run brings it in. What none will bring in any more leaves a wrong
+        // world from there on.
+        let end = self.late_low().unwrap_or(Frame(u64::MAX));
+        let held = self.sig_signed.iter().take_while(|(f, _)| **f <= end).filter(|(f, (digest, root))| {
+            (self.sig_heads.get(f)).is_some_and(|s| s.part.is_some() && s.digest == *digest && s.root == Some(*root))
+        });
+        held.map(|(f, (_, root))| (*f, *root)).collect()
+    }
+
+    fn part_at(&self, frame: Frame) -> Option<(Hash, Arc<dyn pe_seams::Part>)> {
+        let s = self.sig_heads.get(&frame)?;
+        Some((s.digest, s.part.clone()?))
+    }
+
     fn physical_players(&self) -> bool {
         self.world.physical_players()
     }
@@ -12763,7 +13841,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             let left_out = |(a, b): &(u64, u64)| {
                 source.voided_on(chain, a - 1, *b) + source.held_on(chain, a - 1, *b) == b - a + 1
             };
-            let hole = lead.into_iter().chain(self.vector.gaps(chain).iter().copied()).find(|g| !left_out(g));
+            let hole = lead.into_iter().chain(self.vector.gaps(chain)).find(|g| !left_out(g));
             heads.insert(*chain, hole.map_or(m.seq, |(a, _)| a - 1));
         }
         let job = self.rerun.is_some() && !self.recheck_only;
@@ -12777,7 +13855,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             pending: late.is_some(),
             left: first + self.rerun_followup.filter(|_| job).map_or(0, back),
             restarts: u32::try_from(restarts).unwrap_or(u32::MAX),
-            lost: self.rerun_lost.is_some(),
+            lost: self.open_loss().is_some(),
         })
     }
 
@@ -13065,6 +14143,9 @@ mod differing_trees_tests {
         let d = DomainId(0);
         let mut base = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
         base.go_by_cell(by_cell);
+        // What a guest makes is counted in a leaf of its own.
+        let maker = MemberKey([7; 32]);
+        base.set_member(maker, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
         let of = if by_cell { pe_seams::LeafKey::Placed } else { pe_seams::LeafKey::Object };
         let leaves = |a: &pe_world::World, b: &pe_world::World| differing_trees(&a.tree(d), &b.tree(d)).expect("read");
         assert_eq!(leaves(&base, &base.clone()), Vec::new(), "a state against itself");
@@ -13078,13 +14159,8 @@ mod differing_trees_tests {
         assert_eq!(leaves(&base, &gone), vec![of(ball)], "in another cell, and named once");
         let extra = ObjectId::from_u128(0xd1ff);
         let mut more = base.clone();
-        more.create(
-            extra,
-            None,
-            MemberKey([7; 32]),
-            pe_seams::Version { entry: pe_seams::EntryRef(Hash::ZERO), op: 0 },
-        )
-        .expect("an object");
+        more.create(extra, None, maker, pe_seams::Version { entry: pe_seams::EntryRef(Hash::ZERO), op: 0 })
+            .expect("an object");
         assert_eq!(leaves(&base, &more), vec![of(extra)], "the object one side has");
     }
 }
@@ -13265,6 +14341,9 @@ mod f6e_tests {
         let c = good.frame();
         assert!(c > Frame(8) && c <= Frame(40), "the settled state at or below h: {c:?}");
         assert_eq!(live.agreed_state().map(|a| a.0), Some(c));
+        // Looked for without the older ones, it is the same one, also where two are kept at one frame.
+        let (one, all) = (live.settled_key().expect("a state"), live.settled_keys());
+        assert!(one.0 == all[0].0 && std::ptr::eq(one.1, all[0].1));
         // Damage the vector of every kept state at `c` (the ring's, a derived state's, the first state's).
         if let Some(key) = live.ring.get_mut(c) {
             key.vector = Vector::default();
@@ -15153,6 +16232,56 @@ mod f6e_tests {
         assert_eq!(r.faults(), 0);
     }
 
+    /// (Regions, step 3d) What this machine can state is of just the frames it gave out as signed, each with the part of the
+    /// very state whose root that is, whether a thread, the step or a re-run's copy took it. With a late entry on its way
+    /// nothing above it can be stated; once it is in, those frames come back with their new roots. Red with the late entry
+    /// left out of it, and with a swap that takes no parts along.
+    #[test]
+    fn what_can_be_stated_of_a_frame_goes_with_its_root() {
+        for inline in [true, false] {
+            let mut s = long_source(2_000);
+            s.horizon = Some(Frame(5_000));
+            let mut r = off_step(inline).with_reruns().with_swaps(15);
+            let n = r.sig_interval();
+            (r.world, r.config.state_every) = (r.world.clone().with_parts(), n / 2);
+            // Rounded up to a frame of which a root is taken.
+            let often = r.sig_interval();
+            assert!((n / 2..n).contains(&often), "more often than a whole world is signed: {often} of {n}");
+            r.config.state_every = n;
+            let held = |r: &ReplicaImpl<MockWorld>| {
+                let held = Replica::parts_held(r);
+                for (f, root) in &held {
+                    let (digest, part) = Replica::part_at(r, *f).expect("held");
+                    assert_eq!((part.common(), digest), (*root, r.sig_heads[f].digest), "at {f:?}, inline: {inline}");
+                }
+                held.into_iter().map(|(f, root)| (f.0, root)).collect::<BTreeMap<_, _>>()
+            };
+            let roots = |signed: &BTreeMap<u64, pe_seams::SigPoint>| {
+                signed.iter().map(|(f, q)| (*f, q.root)).collect::<BTreeMap<_, _>>()
+            };
+            let before = roots(&sign_to(&mut r, &mut s, 3 * n + 60, true));
+            assert_eq!((before.len(), held(&r)), (3, before.clone()), "inline: {inline}");
+
+            late_ball(&mut s, &mut EntryBuilder::new(&TestKeys::new(7, 2), 1), 0, 2 * n - 20);
+            while r.reruns().swaps == 0 {
+                r.advance(Frame(r.frame.0 + 1), &mut s);
+                if r.reruns().swaps == 0 {
+                    assert_eq!(held(&r).into_keys().collect::<Vec<_>>(), [n], "at {}", r.frame.0);
+                }
+                assert!(r.frame.0 < 5 * n, "the swap comes: {:?}", r.reruns());
+            }
+            // As the driver asks: what is settled and has changed is signed again.
+            while r.frame.0 < 6 * n + 60 {
+                r.advance(Frame(r.frame.0 + 1), &mut s);
+                r.finish_sig_roots();
+                let _ = Replica::sig_points_due(&mut r, s.horizon, 10, &s);
+            }
+            let want = roots(&sign_to(&mut session_like(), &mut s, 6 * n + 60, false));
+            assert_eq!(held(&r), want, "inline: {inline}");
+            assert!(before[&n] == want[&n] && before[&(2 * n)] != want[&(2 * n)]);
+        }
+    }
+
     /// The floor passes a signature frame a preview reaches: no job takes its root. Once the preview has ended, one does,
     /// from the state kept there, unless a preview wrote that state: then the record goes. Red with a job made under the
     /// preview, or from its state.
@@ -15687,9 +16816,16 @@ mod exact_tests {
         also_held: Option<ChainId>,
         /// The membership entries it holds.
         members: BTreeSet<(ChainId, u64)>,
+        /// It leaves out every place with an even seq, but for this one, and says how often one came back.
+        evens: Option<(u64, u64)>,
+        /// How often it was asked what it leaves out.
+        asked: std::cell::Cell<u64>,
     }
 
     impl EntrySource for Paths {
+        fn places_back(&self) -> Option<u64> {
+            self.evens.map(|(_, back)| back)
+        }
         fn entries_at(&self, _: Frame) -> Option<&[SignedEntry]> {
             Some(&[])
         }
@@ -15705,7 +16841,9 @@ mod exact_tests {
         fn held_on(&self, on: &ChainId, after: u64, through: u64) -> u64 {
             let held: u64 =
                 self.held.iter().map(|(a, b)| (through.min(*b) + 1).saturating_sub((after + 1).max(*a))).sum();
-            held + u64::from(self.also_held == Some(*on) && after == 0 && through >= 1)
+            self.asked.set(self.asked.get() + 1);
+            let evens = |(but, _)| through / 2 - after / 2 - u64::from((after + 1..=through).contains(&but));
+            held + u64::from(self.also_held == Some(*on) && after == 0 && through >= 1) + self.evens.map_or(0, evens)
         }
         fn path_id(&self, chain: &ChainId, _: &MemberKey, seq: u64) -> PathAt {
             if self.blind {
@@ -15820,6 +16958,29 @@ mod exact_tests {
         assert!(!live.exact(&v, &source), "1 is held too");
     }
 
+    /// (@harness-eng, the first long run of the new way) Whoever joined has chains that begin above 0. A hole in one of them is counted once too, however
+    /// often it is looked at and however long the chain grows, and another one by itself. Red with where the chain begins added to the gap: then every tick
+    /// noted it anew and went through all that was noted before, and after half an hour that took most of the tick.
+    #[test]
+    fn a_stale_hole_in_a_chain_that_begins_above_0_is_counted_once() {
+        for from in [0, 500] {
+            let mut live = replica();
+            live.frame = Frame(50_000);
+            let hole = |at: u64, missing: u64| {
+                let gaps = Runs::default();
+                let h = Hole { chain: chain(1), from, seq: from + at, count: at - missing, lead: None, gaps };
+                (Frame(at), h)
+            };
+            (0..100).for_each(|_| live.note_stale_holes(&[hole(20, 2)]));
+            let noted = (live.stale_holes().len(), live.sig_counts().stale_holes, live.faults());
+            assert_eq!(noted, (1, 1, 1), "from {from}");
+            (21..=60).for_each(|at| live.note_stale_holes(&[hole(20, 2), hole(at, 2)]));
+            assert_eq!(live.stale_holes().len(), 1, "from {from}: the chain went on");
+            (0..100).for_each(|_| live.note_stale_holes(&[hole(20, 2), hole(60, 5)]));
+            assert_eq!(live.stale_holes().len(), 2, "from {from}: another one");
+        }
+    }
+
     /// What an import costs more for picking out the changes of who is a member from what it lacks (@engine-architect:
     /// at most 5 ms): ten minutes of one player's own entries past the image, 36,000 of them, and 200 membership
     /// entries at the source, one of them lacked.
@@ -15840,6 +17001,58 @@ mod exact_tests {
             .collect();
         took.sort();
         println!("lacked changes of members, 36000 entries lacked: median {:?}, longest {:?}", took[50], took[100]);
+    }
+
+    /// (Regions, step 5) What concerns only others isn't sent, so a chain has ever more gaps, and each of the three hundred records has all of
+    /// them. A tick asks nothing about them that is known already, and a new record only about what is new in it, however long the game
+    /// has gone on. What the source leaves out no more is a hole again at once, and none once it does. Red if each record is asked about by
+    /// itself (then a game of an hour has ticks of a second), if nothing is kept from tick to tick, and if what came back isn't noticed.
+    #[test]
+    fn a_tick_costs_the_same_however_many_gaps_there_are() {
+        let asked_in_a_game_with = |gaps: u64| {
+            let mut live = replica();
+            let n = live.sig_interval();
+            live.chain_authors.insert(chain(1), MemberKey([1; 32]));
+            let (mut v, mut seq) = (Vector::default(), 1);
+            v.fold_frame(Frame(1), vec![step(1, seq)]);
+            let mut one_more = |v: &mut Vector| {
+                seq += 2;
+                v.fold_frame(Frame(seq), vec![step(1, seq)]);
+            };
+            (300..gaps).for_each(|_| one_more(&mut v));
+            let root = Hash([3; 32]);
+            let mut state = |live: &mut ReplicaImpl<MockWorld>, i: u64| {
+                one_more(&mut v);
+                let holes = live.holes(&v);
+                assert_eq!(holes.len(), 1, "it has gaps");
+                let heads = live.absolute_heads(&v).expect("absolute");
+                live.sig_heads.insert(Frame(i * n), SigState { holes, ..SigState::new(heads, Some(root)) });
+                live.frame = Frame(i * n + 1);
+            };
+            (1..=300).for_each(|i| state(&mut live, i));
+            let mut source = Paths { evens: Some((0, 0)), ..Paths::default() };
+            let tick = |live: &mut ReplicaImpl<MockWorld>, source: &Paths| {
+                source.asked.set(0);
+                let signed = live.sig_points(Frame(1_000 * n), None, 1_000, source);
+                (signed.last().map(|p| p.frame), source.asked.get())
+            };
+            let first = tick(&mut live, &source);
+            assert!(first.0 == Some(Frame(300 * n)) && first.1 >= gaps, "{first:?}");
+            let still = tick(&mut live, &source);
+            state(&mut live, 301);
+            let new = tick(&mut live, &source);
+            assert_eq!((still.0, new.0), (None, Some(Frame(301 * n))));
+            // The first gap's entry came after all, and isn't in any of these states.
+            source.evens = Some((2, 1));
+            state(&mut live, 302);
+            assert_eq!(tick(&mut live, &source).0, None, "it is a hole now");
+            source.evens = Some((0, 1));
+            assert_eq!(tick(&mut live, &source).0, Some(Frame(302 * n)), "left out once more");
+            (still.1, new.1)
+        };
+        let (few, many) = (asked_in_a_game_with(320), asked_in_a_game_with(20_000));
+        assert_eq!(few, many);
+        assert!(few.0 == 0 && few.1 <= 16, "{few:?}");
     }
 
     /// What the check costs over an hour's absence at 8 players (@engine-architect's ask): 300 records kept (10 min of
