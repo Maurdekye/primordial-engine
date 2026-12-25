@@ -1,0 +1,55 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "b4f8abea5282cad81d5f98f9c957b82f52454e7d",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::a_box_of_two_kilometres_pushes_what_nobody_sees",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "one 2",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "f2fc40561c65b1b1fa3126dc20fe0103f3f03d8c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::what_anybody_changes_settles_soon_however_often_a_friend_comes_back"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "one 3",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "3ff6c11d3384937e6fa563aa8ecb2c78b64ba104",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "archive::tests::in_the_window_the_panel_is_pressed_while_the_archive_is_held",
+    "--exact"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

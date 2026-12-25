@@ -48,6 +48,11 @@ pub mod ids {
     /// The rows a domain's settings root holds (`World settings`: [`LIMITS`], [`ACCESS`]). A domain has one root
     /// with them; it isn't content (`World::content_roots`), and no insert brings one.
     pub const SETTINGS: [ComponentId; 2] = [LIMITS, ACCESS];
+    /// Every row that says something of the whole domain. An object at the top that has one lies in no cell, so everybody has
+    /// it, whatever part of the domain they have (3.5).
+    pub const OF_THE_DOMAIN: [ComponentId; 5] = [LIMITS, ACCESS, INVITED, SCRIPTS_HELD, SIM_RANGE];
+    /// The rows that such an object can't have: what they belong to moves about, or is in play, and that has a cell.
+    pub const NOT_OF_THE_DOMAIN: [ComponentId; 4] = [RIGID_BODY, FOLDER, PLAYER, HAND];
     /// Registered only in worlds whose preset holds folders ([`register_folder`]; the home domain).
     pub const FOLDER: ComponentId = ComponentId(14);
     /// Registered only in worlds whose preset holds the starter set ([`register_folder`] registers it too).
@@ -81,11 +86,15 @@ pub mod ids {
     pub const SCRIPTS_HELD: ComponentId = ComponentId(34);
     /// Registered when a guest first makes something ([`Made`](super::Made)).
     pub const MADE: ComponentId = ComponentId(35);
+    /// Whatever is below it is one thing ([`OneThing`](super::OneThing)).
+    pub const ONE_THING: ComponentId = ComponentId(36);
+    /// Registered when a domain first says how far things are there ([`SimRange`](super::SimRange)).
+    pub const SIM_RANGE: ComponentId = ComponentId(37);
     /// Ids that named a component once and name none now, and that no save holds ([`super::old`] has those a save may).
     /// The list only grows: such an id is never given to anything else (3.2; `tests/saved_layouts.rs` checks it).
     pub const RETIRED: [ComponentId; 0] = [];
     /// The highest engine component id: move it when adding one.
-    pub const LAST: ComponentId = MADE;
+    pub const LAST: ComponentId = SIM_RANGE;
     /// Ids below [`LAST`] given to components that haven't landed yet; each leaves the list as it lands.
     pub const RESERVED: &[ComponentId] = &[ComponentId(22), ComponentId(25), ComponentId(31)];
 }
@@ -770,6 +779,25 @@ impl Component for Folder {
     }
 }
 
+/// Everything below an object with this row is a part of it, but for what moves freely by itself: they lie in one cell and
+/// are moved as one (3.5, `places`). For an import with several fixed bodies, such as a house of walls, which would be
+/// as many things otherwise ([`crate::content::Content::make_one`]). Taking the row off takes it apart. It changes nothing
+/// else: each body stays the body it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct OneThing {
+    /// Reserved, as [`Folder::flags`]: always 0.
+    pub flags: u32,
+}
+
+impl Component for OneThing {
+    const ID: ComponentId = ids::ONE_THING;
+    const NAME: &'static str = "OneThing";
+    fn fields() -> Vec<FieldDesc> {
+        fields![OneThing; "flags": flags, U32, 1;]
+    }
+}
+
 /// Which built-in an object was copied from (design domain-eng d1): a label only. Nothing in play reads it, a copy
 /// keeps it, and nothing follows a built-in's later versions through it (the user's ruling, 11-28).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -1088,6 +1116,7 @@ impl crate::World {
     /// `apply`).
     pub fn access(&self) -> Option<Access> {
         self.store.registry().get(ids::ACCESS)?;
+        // In a part: a settings row is in every one.
         self.store.iter::<Access>().min_by_key(|(id, _)| *id).map(|(_, a)| *a).filter(Access::valid)
     }
 
@@ -1115,6 +1144,7 @@ impl crate::World {
     /// The object carrying the world's [`Access`] row (the `World settings` root), which carries [`Invited`] too.
     pub(crate) fn settings_object(&self) -> Option<pe_core::ObjectId> {
         self.store.registry().get(ids::ACCESS)?;
+        // In a part: a settings row is in every one.
         self.store.iter::<Access>().map(|(id, _)| id).min()
     }
 
@@ -1143,6 +1173,10 @@ impl crate::World {
             invited: self.invited(),
             by_name: self.invited_by_name(),
             hold_scripts: false,
+            range: match self.sim_range() {
+                pe_seams::presence::Reach::Everything => 0,
+                pe_seams::presence::Reach::Cells(n) => n.into(),
+            },
         }
     }
 
@@ -1222,6 +1256,9 @@ impl crate::World {
         for &k in by_name.iter().filter(|k| on.contains(k)) {
             self.invite_by_name(k)?;
         }
+        if to.range > 0 {
+            self.set_sim_range(to.range).map_err(|_| pe_seams::Reason::Invalid { field: None })?;
+        }
         Ok(())
     }
 
@@ -1262,7 +1299,62 @@ impl crate::World {
     /// The object whose [`ScriptsHeld`] row holds the scripts back; `None` when they may run.
     pub fn scripts_held(&self) -> Option<pe_core::ObjectId> {
         self.store.registry().get(ids::SCRIPTS_HELD)?;
+        // In a part: a settings row is in every one.
         self.store.iter::<ScriptsHeld>().map(|(id, _)| id).next()
+    }
+}
+
+/// How far from a player the things of this domain are there (world-model.md 3.5b): a setting, on the object that carries
+/// [`Access`]. Only an admin changes it. Without it the whole domain is there for everybody.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct SimRange {
+    /// How many cells on every side of the one a player is in; 0 for the whole domain.
+    pub cells: u32,
+}
+
+impl SimRange {
+    /// The setting; `None` for a number there is none for.
+    pub fn reach(&self) -> Option<pe_seams::presence::Reach> {
+        use pe_seams::presence::Reach;
+        match u8::try_from(self.cells).ok()? {
+            0 => Some(Reach::Everything),
+            n => Some(Reach::Cells(n)).filter(|r| r.valid()),
+        }
+    }
+}
+
+impl Component for SimRange {
+    const ID: ComponentId = ids::SIM_RANGE;
+    const NAME: &'static str = "SimRange";
+    fn fields() -> Vec<FieldDesc> {
+        fields![SimRange; "cells": cells, U32, 1;]
+    }
+}
+
+/// Registers [`SimRange`] in `store`'s registry, and with it whatever is registered elsewhere only once somebody needs it. In a
+/// domain with a range two who can't hear each other go on in different places, and what each has is put together afterwards.
+/// That takes the same registry on both sides, though a guest made the first thing on only one of them.
+pub(crate) fn register_sim_range(store: &mut pe_sim::SimStore) {
+    store.register_engine(SimRange::desc()).expect("the engine's SimRange description");
+    register_made(store);
+    register_player_name(store);
+    register_invited(store);
+}
+
+impl crate::World {
+    /// Sets how far things are there, as world logic does at genesis.
+    pub fn set_sim_range(&mut self, cells: u32) -> Result<(), crate::WorldError> {
+        let id = self.settings_object().ok_or(crate::WorldError::UnknownObject(pe_core::ObjectId::NONE))?;
+        register_sim_range(&mut self.store);
+        self.insert(id, SimRange { cells })
+    }
+
+    /// How far things are there; the whole domain without a [`SimRange`] row, or with one that says nothing.
+    pub fn sim_range(&self) -> pe_seams::presence::Reach {
+        // In a part: everybody has the object with the settings.
+        let row = self.store.registry().get(ids::SIM_RANGE).and_then(|_| self.store.iter::<SimRange>().next());
+        row.and_then(|(_, r)| r.reach()).unwrap_or_default()
     }
 }
 
@@ -1546,6 +1638,7 @@ pub fn engine_registry() -> Registry {
     r.register_type::<Material>().expect("engine component");
     r.register_type::<Standard>().expect("engine component");
     r.register_type::<Active>().expect("engine component");
+    r.register_type::<OneThing>().expect("engine component");
     r
 }
 
@@ -1561,7 +1654,7 @@ mod tests {
         assert_eq!(
             sizes,
             [
-                ("Node", 192),
+                ("Node", 112),
                 ("Transform", 80),
                 ("Name", 40),
                 ("BodyState", 64),
@@ -1579,6 +1672,7 @@ mod tests {
                 ("Standard", 312),
                 ("File", 56),
                 ("Active", 264),
+                ("OneThing", 4),
             ]
         );
     }

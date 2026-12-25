@@ -1,0 +1,860 @@
+diff --git a/crates/pe-app/src/archive.rs b/crates/pe-app/src/archive.rs
+index 0381d8b9de658c1b1e88d7e52e0d603bd9359271..06b3685d9118e151a74b207a60de8bd5e41bb0b4 100644
+--- a/crates/pe-app/src/archive.rs
++++ b/crates/pe-app/src/archive.rs
+@@ -6,7 +6,8 @@
+ //!   taken out or added to My Domain like any of them. Any object of its name is an Archive, as any named `Index` is an
+ //!   Index ([`crate::index`]).
+ //! - **While a local hand holds it** ([`crate::artifact::held`]), its panel floats beside that hand, facing the head,
+-//!   and the OTHER hand's pointer clicks it (in the window, the mouse). It lists the places to start, then folders and
++//!   and the OTHER hand's pointer clicks it. In the window the mouse does, so there it stays in the hand without the button,
++//!   and a click beside the panel puts it down ([`UiOutput::stays`]). It lists the places to start, then folders and
+ //!   the files something in the game can use, a page at a time ([`pe_import::browse`]).
+ //! - **Files only in folders the player allowed** ([`crate::folders`]). Anywhere else it shows folder names alone, with
+ //!   "Allow this folder"; an allowed folder has "Stop allowing".
+@@ -1196,6 +1197,9 @@ impl Worker {
+     }
+ }
+ 
++/// The panel's last line in the window, where the button that took the Archive presses its panel too.
++const PUT_DOWN: &str = "To put it down, click beside this panel";
++
+ /// The menu (or nothing) with the Archive: its panel, clicked by the other hand, while a local hand holds one.
+ pub struct ArchiveUi {
+     inner: Option<Box<dyn Ui>>,
+@@ -1216,15 +1220,30 @@ impl Ui for ArchiveUi {
+             self.panel = None;
+             return out;
+         };
+-        let Some((held, hand)) = crate::artifact::held(view, &archive.archives(view)) else {
++        let Some(held) = crate::artifact::held(view, &archive.archives(view)) else {
+             self.panel = None;
+             return out;
+         };
++        self.held(&archive, held, view, input, &mut out);
++        out
++    }
++}
++
++impl ArchiveUi {
++    /// The panel of the Archive `held` by the hand with the pointer `hand`.
++    fn held(
++        &mut self,
++        archive: &Archive,
++        (held, hand): (ObjectId, usize),
++        view: &FrameView,
++        input: &UiInput,
++        out: &mut UiOutput,
++    ) {
+         // The holding hand's place: its own pointer's origin, or (in the window) the mouse's.
+         let of = |p: usize| input.rays.iter().find(|r| r.pointer == p);
+-        let Some(own) = of(hand).or_else(|| of(2)) else { return out };
++        let Some(own) = of(hand).or_else(|| of(2)) else { return };
++        out.stays |= !input.draw_rays;
+         let aside = if hand == 0 { -ASIDE } else { ASIDE };
+-        let pose = crate::artifact::beside_hand(own.origin, &input.head, ABOVE_HAND, aside, input.scale);
+         // Just taken, or held as the player arrived in this domain.
+         if self.panel.is_none() || !archive.opened.load(Ordering::Relaxed) {
+             archive.open();
+@@ -1233,20 +1252,30 @@ impl Ui for ArchiveUi {
+         if !shown.brings.is_empty() && !May::here(crate::mydomain::installed().and_then(|s| s.me())).bring {
+             shown.not_here();
+         }
++        if !input.draw_rays {
++            shown.spec.lines.push(PUT_DOWN.into());
++        }
+         let scale = PANEL_SCALE * input.scale;
+-        let p = self.panel.get_or_insert_with(|| MenuPanel::new(shown.spec.clone(), pose, scale));
+-        (p.spec, p.pose, p.scale) = (shown.spec, pose, scale);
++        let p = self.panel.get_or_insert_with(|| MenuPanel::new(shown.spec.clone(), input.head, scale));
++        (p.spec, p.scale) = (shown.spec, scale);
++        crate::artifact::place(p, own.origin, input, ABOVE_HAND, aside);
+         // The clicking pointer: the other hand in VR, the mouse in the window. A press the menu took isn't the panel's.
+         let clicker = if input.draw_rays { of(1 - hand) } else { of(2) };
+         let mut hover = None;
++        let clicker = clicker.filter(|r| !out.took[r.pointer]);
++        // The whole panel takes its presses, also between its buttons, and nothing behind it is pointed at.
++        let on_panel = clicker.filter(|r| p.hit(r.origin, r.dir).is_some());
++        if let Some(r) = on_panel {
++            out.took[r.pointer] = r.clicks > 0 || r.pressed;
++            out.over |= !input.draw_rays;
++        }
+         // What it points at: a button, or, while the panel waits for one, the nearest object.
+-        let aimed = clicker.filter(|r| !out.took[r.pointer]).and_then(|r| {
++        let aimed = clicker.and_then(|r| {
+             let button = p.aimed(r.origin, r.dir).map(|(id, hit)| (r, On::Button(id), hit.distance));
+             button.or_else(|| {
+                 let reach = crate::index::REACH * input.scale;
+                 let markers = pe_render::markers::shown().load(Ordering::Relaxed);
+-                let hit = shown
+-                    .picking
++                let hit = (shown.picking && on_panel.is_none())
+                     .then(|| crate::index::pick(&mut self.near, view, r.origin, r.dir, reach, held, markers))?;
+                 hit.map(|(id, at)| (r, On::Object(id), at))
+             })
+@@ -1274,7 +1303,6 @@ impl Ui for ArchiveUi {
+             }
+         }
+         out.overlays.push(p.overlay(hover, None));
+-        out
+     }
+ }
+ 
+@@ -1656,9 +1684,8 @@ f 5 6 12 11\nf 6 1 7 12\n";
+         assert_eq!(object_name(Path::new("/x/.obj")), ".obj");
+     }
+ 
+-    /// A click made on a panel that has changed since does nothing: its button may stand for another file by now.
+-    #[test]
+-    fn a_click_on_an_older_panel_is_dropped() {
++    /// The worker over the plane's world, that world's ports, and the test's folder.
++    fn started(tag: &str) -> (Arc<Archive>, crate::api::Ports, PathBuf) {
+         let snap = crate::serve::tests::plane();
+         let me = MemberKey([1; 32]);
+         let facts = crate::api::Facts {
+@@ -1667,11 +1694,86 @@ f 5 6 12 11\nf 6 1 7 12\n";
+             rate: pe_seams::SimRate::DEFAULT,
+             me: Some(me),
+         };
+-        let d = scratch("stale");
++        let d = scratch(tag);
+         let ports = crate::api::Ports::new(snap, facts, || {});
+         let domain = Service::new(false, crate::home::Store::at(d.clone()), ports.shared.clone(), Vec::new(), Some(me));
+         let folders = Arc::new(Mutex::new(Folders::load(&d)));
+-        let a = Archive::start(ports.api(), me, Arc::new(domain), folders, Vec::new()).expect("started");
++        (Archive::start(ports.api(), me, Arc::new(domain), folders, Vec::new()).expect("started"), ports, d)
++    }
++
++    /// In the window the Archive is taken with the button that presses its panel: it stays in the hand as the button goes up
++    /// and as the pointer crosses the panel, a click on a button presses it, and one beside the panel puts it down.
++    #[test]
++    fn in_the_window_the_panel_is_pressed_while_the_archive_is_held() {
++        let (a, _ports, d) = started("window");
++        let until = Instant::now() + Duration::from_secs(20);
++        let version = |past: u64| {
++            while a.shown().version <= past {
++                assert!(Instant::now() < until, "{:?}", a.shown());
++                std::thread::sleep(Duration::from_millis(10));
++            }
++            a.shown().version
++        };
++        let unopened = version(0);
++        let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
++        let view = crate::index::tests::view(Vec::new());
++        let (mut ui, mut grip) = (ArchiveUi::new(None), pe_render::desktop_hand::MouseGrip::default());
++        // One frame with the button `left`, `clicks` times pressed since the last one: whether the hand is closed.
++        let mut frame = |ui: &mut ArchiveUi, dir: glam::DVec3, left: bool, clicks: u32| {
++            let ray = pe_render::menu::UiRay { pointer: 2, origin: head.pos, dir, pressed: left, clicks };
++            let input = UiInput {
++                parent: head,
++                camera_parent: true,
++                now: pe_seams::HostTime(0),
++                head,
++                scale: 1.0,
++                rays: vec![ray],
++                toggled: false,
++                wrist: None,
++                draw_rays: false,
++                view: None,
++                turns: 0,
++                typed: Vec::new(),
++                keyboard: true,
++            };
++            let mut out = UiOutput::default();
++            ui.held(&a, (ObjectId::from_u128(5), 1), &view, &input, &mut out);
++            // The hand stays where it was while the pointer is on the panel, or what it holds would lie over the buttons.
++            assert_eq!(out.over, ui.panel.as_ref().is_some_and(|p| p.hit(head.pos, dir).is_some()));
++            grip.closed(left, clicks, Some(&out))
++        };
++        let ahead = glam::DVec3::NEG_Z;
++        // Just taken, which opens it.
++        assert!(frame(&mut ui, ahead, true, 0));
++        let first = version(unopened);
++        assert!(frame(&mut ui, ahead, true, 0));
++        let panel = ui.panel.as_ref().expect("its panel");
++        assert_eq!(panel.spec.lines.last().map(String::as_str), Some(PUT_DOWN));
++        let at = |k: i32| f64::from(k) * 0.01;
++        let mut rays =
++            (-150..150).flat_map(|x| (-150..150).map(move |y| glam::DVec3::new(at(x), at(y), -1.0).normalize()));
++        let aimed = |d: &glam::DVec3| panel.aimed(head.pos, *d).map(|(id, _)| id);
++        let save = rays.clone().find(|d| aimed(d) == Some(SAVE)).expect("the button can be aimed at");
++        let between = rays.clone().find(|d| aimed(d).is_none() && panel.hit(head.pos, *d).is_some()).expect("its edge");
++        let beside = rays.find(|d| panel.hit(head.pos, *d).is_none()).expect("somewhere beside it");
++        assert!(frame(&mut ui, save, true, 0), "the pointer crosses the panel");
++        assert!(frame(&mut ui, save, false, 0), "the button goes up");
++        assert!(!a.shown().picking, "nothing was pressed yet");
++        assert!(frame(&mut ui, between, true, 1), "a click between its buttons");
++        assert!(frame(&mut ui, save, false, 0));
++        assert!(frame(&mut ui, save, true, 1), "a click on the panel");
++        version(first);
++        assert!(a.shown().picking, "\"Save an object\" was pressed: {:?}", a.shown());
++        assert!(frame(&mut ui, beside, false, 0));
++        assert!(!frame(&mut ui, beside, true, 1), "a click beside it puts it down");
++        assert!(a.stop(Duration::from_secs(5)));
++        let _ = std::fs::remove_dir_all(&d);
++    }
++
++    /// A click made on a panel that has changed since does nothing: its button may stand for another file by now.
++    #[test]
++    fn a_click_on_an_older_panel_is_dropped() {
++        let (a, _ports, d) = started("stale");
+         let until = Instant::now() + Duration::from_secs(20);
+         let wait = |want: &dyn Fn(&Shown) -> bool| {
+             while !want(&a.shown()) {
+diff --git a/crates/pe-app/src/artifact.rs b/crates/pe-app/src/artifact.rs
+index 8bf8802b9c322a2fcea104081177a6fd7ac67322..d5459772b557efc5a9c0c068446dacc492d2647f 100644
+--- a/crates/pe-app/src/artifact.rs
++++ b/crates/pe-app/src/artifact.rs
+@@ -5,14 +5,15 @@
+ //! - [`held`]: which artifact a local hand holds in the frame view, and with which hand.
+ //! - [`Named`]: whether what a local hand holds has the artifact's name. Only what is held is asked for, so nothing goes
+ //!   over the world's objects.
+-//! - [`above_hand`]: a panel's place over the holding hand, facing the head. Which rays aim at it is the artifact's
+-//!   own business.
++//! - [`place`]: a panel's place, by the holding hand in VR and in the picture in the window. Which rays aim at it is the
++//!   artifact's own business.
+ //! - Spawning one is [`crate::spawn::copy_tx`]: a copy of a template, renamed, with components set.
+ 
+ use std::collections::HashSet;
+ use std::sync::Mutex;
+ 
+ use glam::{DQuat, DVec3};
++use pe_render::menu::{MenuPanel, UiInput};
+ use pe_render::pose::{WorldPose, offset_vec};
+ use pe_seams::view::{FrameView, Hand, ViewFlags};
+ use pe_seams::world_api::{Caller, ObjRef, Query, Selector, WorldApi};
+@@ -78,6 +79,32 @@ fn is_named(api: &dyn WorldApi, c: &Caller, id: ObjectId, name: &str) -> bool {
+     api.query(c, &q).is_ok_and(|r| r.objects.iter().any(|o| o.name == name))
+ }
+ 
++/// Puts `panel`, whose content and scale are set, where the player reads it: in VR by the `hand` that holds the artifact
++/// ([`beside_hand`]), in the window in the picture ([`in_view`]), since the mouse's ray starts at the camera itself.
++pub fn place(panel: &mut MenuPanel, hand: Pos, input: &UiInput, above: f64, aside: f64) {
++    panel.pose = if input.draw_rays {
++        beside_hand(hand, &input.head, above, aside, input.scale)
++    } else {
++        in_view(&input.head, panel.size()[1], input.scale)
++    };
++}
++
++/// A panel's pose in the window's picture: flat to it, to the right of the middle, going with the camera so that the mouse
++/// can reach it. As near as `height` (metres) lets it be seen whole.
++fn in_view(camera: &WorldPose, height: f64, scale: f64) -> WorldPose {
++    let ahead = (height / 2.0 / (IN_PICTURE * HALF_PICTURE)).max(NEAREST * scale);
++    camera.moved(camera.rot * DVec3::new(ahead * RIGHT, 0.0, -ahead)).with_rot(camera.rot)
++}
++
++/// Half the window's picture, up from its middle, a metre ahead: its field of view is 1 radian high.
++const HALF_PICTURE: f64 = 0.546;
++/// How much of that height a panel takes at most.
++const IN_PICTURE: f64 = 0.85;
++/// The nearest a panel comes to the camera, m at scale 1.
++const NEAREST: f64 = 0.45;
++/// How far to the right of the middle it is, against its distance.
++const RIGHT: f64 = 0.5;
++
+ /// A panel's pose by `hand`, upright, facing `head`: `above` it and `aside` to the right as the head sees it (negative:
+ /// the left), both in metres at a rig scale of 1. An artifact's panel goes to its hand's outer side, so what the hand
+ /// points at stays in view.
+@@ -90,3 +117,35 @@ pub fn beside_hand(hand: Pos, head: &WorldPose, above: f64, aside: f64, scale: f
+     let level = DVec3::new(to.x, 0.0, to.z).try_normalize().unwrap_or(DVec3::NEG_Z);
+     WorldPose { pos: at.pos, rot: DQuat::from_rotation_arc(DVec3::NEG_Z, level) }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// In the window a panel is whole in the picture, however tall it is and wherever the player looks.
++    #[test]
++    fn in_the_window_a_panel_is_whole_in_the_picture() {
++        for scale in [0.5, 1.0, 3.0] {
++            for (yaw, pitch) in [(0.0, 0.0), (1.6, 0.4), (3.1, -1.2), (-1.5, 1.4)] {
++                let rot = DQuat::from_rotation_y(yaw) * DQuat::from_rotation_x(pitch);
++                let camera = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY }.moved(DVec3::new(900.0, 2.0, -7.0));
++                let camera = camera.with_rot(rot);
++                for size in [[0.2, 0.05], [0.2, 0.6], [0.2, 0.9]].map(|s| s.map(|m| m * scale)) {
++                    let p = in_view(&camera, size[1], scale);
++                    for (x, y) in [(-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5)] {
++                        let corner = p.moved(p.rot * DVec3::new(x * size[0], y * size[1], 0.0)).pos;
++                        let seen = rot.inverse() * offset_vec(corner - camera.pos);
++                        let (across, up) = (seen.x / -seen.z, seen.y / -seen.z);
++                        // Also in a picture of 4 to 3.
++                        let half = (0.5f64).tan();
++                        assert!(
++                            seen.z < 0.0 && up.abs() < half && across.abs() < half * 4.0 / 3.0,
++                            "{size:?} {seen:?}"
++                        );
++                        assert!(across > 0.0, "beside the middle, which stays free: {size:?} {seen:?}");
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/pe-app/src/index.rs b/crates/pe-app/src/index.rs
+index 2a8cef223746681667db6443e0cf51ad1c8a4205..b3c00dddae47f0443bc2a1ade42680e8fb2e9ce0 100644
+--- a/crates/pe-app/src/index.rs
++++ b/crates/pe-app/src/index.rs
+@@ -542,9 +542,9 @@ impl Ui for IndexUi {
+         };
+         let scale = PANEL_SCALE * input.scale;
+         let aside = if hand == 0 { -ASIDE } else { ASIDE };
+-        let pose = crate::artifact::beside_hand(ray.origin, &input.head, ABOVE_HAND, aside, input.scale);
+-        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
+-        (p.spec, p.pose, p.scale) = (spec, pose, scale);
++        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), input.head, scale));
++        (p.spec, p.scale) = (spec, scale);
++        crate::artifact::place(p, ray.origin, input, ABOVE_HAND, aside);
+         out.overlays.push(p.overlay(None, None));
+         let eye = input.head.pos;
+         let end = ray.at(hit.map_or(reach, |h| h.1));
+@@ -561,7 +561,7 @@ impl Ui for IndexUi {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
+     use super::*;
+     use glam::DQuat;
+     use pe_render::pose::WorldPose;
+@@ -764,7 +764,7 @@ mod tests {
+         }
+     }
+ 
+-    fn view(objects: Vec<pe_seams::ViewObject>) -> FrameView {
++    pub(crate) fn view(objects: Vec<pe_seams::ViewObject>) -> FrameView {
+         FrameView {
+             frame: pe_seams::Frame(1),
+             domain: pe_seams::DomainId(0),
+diff --git a/crates/pe-app/src/mediaui.rs b/crates/pe-app/src/mediaui.rs
+index 48e1789599bdf182985bfa34a54c8f139cea1b87..2995660297b2ccc62c131627ae34699c4b08b46c 100644
+--- a/crates/pe-app/src/mediaui.rs
++++ b/crates/pe-app/src/mediaui.rs
+@@ -166,9 +166,9 @@ impl MediaUi {
+         let spec = PanelSpec { left: true, title: Some(name.to_string()), buttons: Vec::new(), lines };
+         let scale = PANEL_SCALE * input.scale;
+         let aside = if hand == 0 { -ASIDE } else { ASIDE };
+-        let pose = crate::artifact::beside_hand(ray.origin, &input.head, ABOVE_HAND, aside, input.scale);
+-        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
+-        (p.spec, p.pose, p.scale) = (spec, pose, scale);
++        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), input.head, scale));
++        (p.spec, p.scale) = (spec, scale);
++        crate::artifact::place(p, ray.origin, input, ABOVE_HAND, aside);
+         out.overlays.push(p.overlay(None, None));
+     }
+ }
+diff --git a/crates/pe-render/src/desktop_hand.rs b/crates/pe-render/src/desktop_hand.rs
+index bb35f466785b8491f58821b0e7648b32364db5e6..ccf038463b2f15a4bd70a5f29800807d10c2d59c 100644
+--- a/crates/pe-render/src/desktop_hand.rs
++++ b/crates/pe-render/src/desktop_hand.rs
+@@ -6,6 +6,8 @@
+ //! - **Grab:** the left button closes the hand; while closed the ray's depth is locked at the grab distance, so the
+ //!   held object moves in the plane facing the camera. The wheel changes the depth. Releasing opens the hand; its
+ //!   velocity at release throws.
++//! - **What has a panel with buttons stays in the hand** without the button ([`MouseGrip`]), since the same button presses
++//!   them. A click that no panel took puts it down. While the mouse is on the panel the hand keeps still.
+ //! - **Push** (deliberate, review L3): holding Shift drives the hand along the ray to 10 cm past the surface it
+ //!   hovers over, at about 1 m/s.
+ //! - **Strike** (a device mapping, like mouse look; @coordinator-opus, the pool table's desktop C3):
+@@ -341,6 +343,48 @@ pub fn long_axis(t: &Target, dir: DVec3) -> DVec3 {
+     if a.dot(dir) < 0.0 { -a } else { a }
+ }
+ 
++/// Whether the left button holds the window's hand closed.
++#[derive(Debug, Default)]
++pub struct MouseGrip {
++    /// What is held has a panel, by the last frame.
++    stayed: bool,
++    /// What is held was put down, and the view may still show it held.
++    put_down: bool,
++    /// The press that put it down is still on: it takes nothing else.
++    spent: bool,
++    /// Where the hand last pointed beside the panel, in the camera's own frame.
++    aim: Option<DVec3>,
++}
++
++impl MouseGrip {
++    /// Where the hand points, for a pointer along `dir` in the camera's own frame: over the panel of what it holds, where
++    /// it last pointed beside it.
++    pub fn aims(&mut self, dir: DVec3, ui: Option<&crate::menu::UiOutput>) -> DVec3 {
++        match self.aim {
++            Some(aim) if ui.is_some_and(|ui| ui.over) => aim,
++            _ => *self.aim.insert(dir),
++        }
++    }
++
++    /// For one frame: `left` is down, there were `clicks` since the last one, and `ui` is what the menus and panels gave.
++    pub fn closed(&mut self, left: bool, clicks: u32, ui: Option<&crate::menu::UiOutput>) -> bool {
++        let (took, stays) = ui.map_or((false, false), |ui| (ui.took[2], ui.stays));
++        self.spent &= left;
++        let begins = stays && !self.stayed;
++        self.stayed = stays;
++        if !stays {
++            self.put_down = false;
++            return left && !took && !self.spent;
++        }
++        // The button went up before the view showed what it took: it was let go of like any other thing.
++        self.put_down |= begins && !left;
++        if clicks > 0 && !took {
++            (self.put_down, self.spent) = (true, left);
++        }
++        !self.put_down
++    }
++}
++
+ /// A strike in progress (module doc).
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ enum Strike {
+diff --git a/crates/pe-render/src/menu.rs b/crates/pe-render/src/menu.rs
+index c73d6684ef73a60b9102ce63bc4c6c067c80c88f..17c864365e2a62d9c1ed3fed2697e13adc4a2a61 100644
+--- a/crates/pe-render/src/menu.rs
++++ b/crates/pe-render/src/menu.rs
+@@ -617,6 +617,12 @@ pub struct UiOutput {
+     /// A text field has the keyboard: from the next frame the window sends its keys as [`UiInput::typed`] instead of
+     /// its controls (no walking, flying or shortcuts while the player types; Tab still toggles the menu).
+     pub text: bool,
++    /// What the window's hand holds has a panel that the mouse presses: it stays in the hand without the button, until a
++    /// click that no panel took ([`crate::desktop_hand::MouseGrip`]). In VR the other hand presses, and nothing reads this.
++    pub stays: bool,
++    /// The mouse points at that panel: the window's hand stays where it last pointed beside it, since what it holds is
++    /// drawn over the panel.
++    pub over: bool,
+     /// The menu is open: nothing may stand in front of it.
+     pub menu_open: bool,
+     /// What the left and the right hand feel of the UI in this frame. Each event is in one frame only, however long a
+diff --git a/crates/pe-render/src/window.rs b/crates/pe-render/src/window.rs
+index dbc6d9580223f0ee79cc48e7158bbfbd313a9bd3..7aa805ca87f88711598267444cd9c45ba3275733 100644
+--- a/crates/pe-render/src/window.rs
++++ b/crates/pe-render/src/window.rs
+@@ -201,6 +201,7 @@ struct Pointer {
+     turns: u32,
+     /// Left presses since the last frame.
+     clicks: u32,
++    grip: crate::desktop_hand::MouseGrip,
+     /// The look's drag since the last frame, pixels: the walker's turn and pitch.
+     look: [f64; 2],
+     /// Ctrl is down (Ctrl+V pastes into a text field).
+@@ -212,6 +213,19 @@ struct Pointer {
+     typed: Vec<crate::menu::Typed>,
+ }
+ 
++impl Pointer {
++    fn left_button(&mut self, down: bool) {
++        self.clicks += u32::from(down && !self.left);
++        self.left = down;
++    }
++
++    /// Whether the mouse holds the hand closed in this frame, whose menus gave `ui`. The clicks are used up.
++    fn closes_hand(&mut self, ui: Option<&crate::menu::UiOutput>) -> bool {
++        let clicks = std::mem::take(&mut self.clicks);
++        self.grip.closed(self.left, clicks, ui)
++    }
++}
++
+ /// A movement key's place in [`Pointer::keys`].
+ fn control_index(k: PhysicalKey) -> Option<usize> {
+     Some(match k {
+@@ -720,7 +734,8 @@ impl DesktopView {
+             (x / size[0].max(1) as f64 * 2.0 - 1.0, 1.0 - y / size[1].max(1) as f64 * 2.0)
+         });
+         let (tx, ty) = ((fov.right as f64).tan(), (fov.up as f64).tan());
+-        let dir = camera.pose.rot * DVec3::new(nx * tx, ny * ty, -1.0).normalize();
++        let pointed = DVec3::new(nx * tx, ny * ty, -1.0).normalize();
++        let dir = camera.pose.rot * pointed;
+         let roll = (self.pointer.keys[7] as i32 - self.pointer.keys[6] as i32) as f64;
+         // The menus first: a press that lands on a panel is theirs, and the hand doesn't see it.
+         let ui_out = self.cfg.ui.as_mut().map(|ui| {
+@@ -750,8 +765,8 @@ impl DesktopView {
+                 keyboard: true,
+             })
+         });
+-        self.pointer.clicks = 0;
+-        let ui_took = ui_out.as_ref().is_some_and(|o| o.took[2]);
++        let left = self.pointer.closes_hand(ui_out.as_ref());
++        let dir = camera.pose.rot * self.pointer.grip.aims(pointed, ui_out.as_ref());
+         // A text field took the keyboard: the controls held then let go, so the player stops where they are.
+         let typing = ui_out.as_ref().is_some_and(|o| o.text);
+         if typing && !self.pointer.typing {
+@@ -763,7 +778,7 @@ impl DesktopView {
+             at: now,
+             origin: camera.pose.pos,
+             dir,
+-            left: self.pointer.left && !ui_took,
++            left,
+             shift: self.pointer.shift,
+             wheel: std::mem::take(&mut self.pointer.wheel),
+             roll,
+@@ -970,12 +985,7 @@ impl DesktopView {
+             WindowEvent::MouseInput { state, button, .. } => {
+                 let down = state == ElementState::Pressed;
+                 match button {
+-                    MouseButton::Left => {
+-                        if down && !self.pointer.left {
+-                            self.pointer.clicks += 1;
+-                        }
+-                        self.pointer.left = down;
+-                    }
++                    MouseButton::Left => self.pointer.left_button(down),
+                     MouseButton::Right => {
+                         self.pointer.right = down;
+                         self.pointer.last_drag = if down { self.pointer.pos } else { None };
+@@ -1114,6 +1124,43 @@ pub fn run_desktop(
+ mod tests {
+     use super::*;
+ 
++    /// What has a panel stays in the hand as the button goes up, also while the pointer crosses the panel with it still down;
++    /// a click on the panel or a menu is theirs, and one beside them puts it down, once, and takes nothing. All else is held
++    /// for as long as the button is.
++    #[test]
++    fn what_has_a_panel_stays_in_the_hand_until_a_click_beside_it() {
++        use crate::menu::UiOutput;
++        let ui = |stays, took| UiOutput { stays, took: [false, false, took], ..Default::default() };
++        let mut p = Pointer::default();
++        let mut hand = |button: Option<bool>, stays: bool, took: bool| {
++            button.into_iter().for_each(|down| p.left_button(down));
++            p.closes_hand(Some(&ui(stays, took)))
++        };
++        // A plain thing, and a press that a menu takes.
++        assert!(!hand(None, false, false) && hand(Some(true), false, false) && hand(None, false, false));
++        assert!(!hand(Some(false), false, false) && !hand(Some(true), false, true) && !hand(Some(false), false, false));
++        // One with a panel: the view says so only after a while.
++        assert!(hand(Some(true), false, false) && hand(None, true, false) && hand(None, true, true));
++        assert!(hand(Some(false), true, false) && hand(None, true, false), "without the button");
++        assert!(hand(Some(true), true, true) && hand(Some(false), true, false), "its button is pressed");
++        assert!(!hand(Some(true), true, false), "a click beside it");
++        assert!(!hand(None, true, false) && !hand(None, false, false), "and that press takes nothing");
++        assert!(!hand(Some(false), false, false) && hand(Some(true), false, false), "the next one does");
++        // Let go of before the view shows it held: that stays so once the view does, and after it.
++        assert!(!hand(Some(false), false, false));
++        assert!(
++            (0..3).all(|_| !hand(None, true, false)) && !hand(None, false, false),
++            "a quick click takes and lets go"
++        );
++        assert!(hand(Some(true), false, false) && hand(None, true, false) && hand(Some(false), true, false));
++        // While the pointer is on the panel, the hand points where it last did beside it.
++        let (aside, on, off) = (DVec3::new(-0.1, 0.0, -1.0), DVec3::new(0.3, 0.0, -1.0), DVec3::new(0.9, 0.0, -1.0));
++        let over = UiOutput { stays: true, over: true, ..Default::default() };
++        assert_eq!(p.grip.aims(aside, Some(&ui(true, false))), aside);
++        assert_eq!([on, off].map(|d| p.grip.aims(d, Some(&over))), [aside; 2]);
++        assert_eq!(p.grip.aims(off, Some(&ui(true, false))), off);
++    }
++
+     /// Keys typed into a text field: the layout's characters, Backspace that repeats, one Enter or Escape per press,
+     /// Ctrl+V as paste and nothing else with Ctrl.
+     #[test]
+diff --git a/docs/spec/app.md b/docs/spec/app.md
+index f43644ba5de50e11999696f560555fbe2f8fbd6f..f26ed130a7d1d73ef7082997bb32bb79823ab0fc 100644
+--- a/docs/spec/app.md
++++ b/docs/spec/app.md
+@@ -2062,7 +2062,8 @@ panel sits to the right of the menu's, turned 20 degrees toward the head, and is
+ An artifact (the user's artifacts principle; @coordinator-opus's D1 to D5): a small slab named `Archive` (a placeholder
+ name), one of the built-ins, as the Index is, so it is taken out or added to My Domain like any of them (crate::archive).
+ 
+-- **Its panel** shows beside the hand that holds it, only on this machine. The other hand's trigger clicks it, or the
++- **Its panel** shows beside the hand that holds it, only on this machine; in the window it is in the picture, right of
++  its middle, as is the Index's and a held file's (`artifact::place`). The other hand's trigger clicks it, or the
+   mouse in the window. It starts with the folders the player allowed, then their home folder and drives (`/` on Linux)
+   to look for others, and lists folders and the files something in the game can use, 8 to a page, saying how many
+   others it left out. Hidden files and folders are never listed.
+diff --git a/docs/spec/render.md b/docs/spec/render.md
+index 61c353066c0ee28ee31b8f9e675b467c4322c012..6930694555216d5376241350c97315376f40d2b7 100644
+--- a/docs/spec/render.md
++++ b/docs/spec/render.md
+@@ -1425,6 +1425,8 @@ B has no headset (plan M1, demo step 4: "B's desktop hand, a mouse ray, does the
+ - **Grab:** the left button closes the hand (`closed = true`, `grip = 1`). While closed, the ray's depth is locked at
+   the grab distance, so the held object moves in the plane facing the camera. The wheel changes the depth. Releasing
+   the button opens the hand; the hand's velocity at release throws.
++  **What has a panel with buttons** (the Archive) stays in the hand as the button goes up (`UiOutput::stays`), because the
++  same button presses the panel. A click that neither the panel nor a menu took puts it down.
+ - **Push (deliberate, review L3):** holding Shift drives the hand along the ray, 10 cm past the surface it hovers
+   over, at about 1 m/s, and moving the cursor then sweeps it through what it touches. The hand is a physical body in
+   the simulation, as tracked hands are; only Shift or a grab puts it into contact.
+diff --git a/scripts/ci_rows.py b/scripts/ci_rows.py
+index fafaec862e959df237be6a6ee30d02f4b9755382..6969f97389e4e21c4bc72a5b6c72cc2db7c0185f 100644
+--- a/scripts/ci_rows.py
++++ b/scripts/ci_rows.py
+@@ -131,7 +131,7 @@ def test_args(argv, kind):
+ def check_args(crates, features):
+     if not crates or not all(ZERO_NAME.fullmatch(c) for c in crates + features):
+         raise Bad("a check row names its crates: `crates pe-app pe-world`")
+-    args = ["check", "--locked", "--all-targets", "--keep-going"]
++    args = ["check", "--locked", "--all-targets"]
+     for c in crates:
+         args += ["-p", c]
+     return args + (["--features", ",".join(features)] if features else [])
+diff --git a/scripts/release/README.md b/scripts/release/README.md
+index ad07fd5b5cb6cee3fed7d4652b9d75ad273177c8..4829fa0d4fae79065a70d3688c21339b2dddefda 100644
+--- a/scripts/release/README.md
++++ b/scripts/release/README.md
+@@ -38,7 +38,8 @@ machine, on the downloaded artifact, and scans again with the local term file.
+ profile paths, mail ids, e-mail addresses outside the licence files, and tailnet addresses. It reports the
+ absolute build paths a binary keeps for a person to read. Its `--allow` file accepts hits found to be harmless
+ (a third-party author's address, a byte run in a binary). Like the term file, it stays out of the repository,
+-and so does the scan's output.
++and so does the scan's output. A term of at most three letters that is only the distance of a call or an address
++load in x86-64 machine code doesn't stop it: a NOTE counts these per file, and far more than a handful is worth a look.
+ 
+ Each kit carries the build service's Rust toolchain (`toolchain/`) and pe-sdk, so scripted worlds open and join
+ (`scripts/friend-kit/kit_toolchain.py`). `scripts/friend-kit/toolchain.sha256` lists the toolchain's files as rustup
+diff --git a/scripts/release/assetscan.py b/scripts/release/assetscan.py
+index 22fe0d660d0f8b252a06a78c029e76e9d1226436..94a56d354c348c02b2499e9daa417d4568c4facc 100644
+--- a/scripts/release/assetscan.py
++++ b/scripts/release/assetscan.py
+@@ -7,6 +7,12 @@ It FAILS on (all but the mail ids skip a maker's pinned bytes, --upstream and --
+   - a mail id of the team's (m and 12 hex digits, standing alone);
+   - an e-mail address outside the licence and notice files (where crate authors' addresses belong);
+   - a tailnet address (the shared address space of RFC 6598) or a .ts.net name.
++A word term of at most three letters turns up by chance in every build's machine code, as the distance of a call or
++of an address load. Such a match doesn't fail when all of this holds (`chance_in_code`), and a NOTE counts it:
++  - it lies in the code of an x86-64 program (ELF or PE), in a readable run of at most 5 bytes;
++  - its letters lie within the 4-byte distance of a call (e8, ff 15) or of an address load (48|4c 8d, rip-relative);
++  - that distance leads, for e8, into the program's code, for ff 15 into its table of imported addresses, and for an
++    address load into any of its sections. A matching byte in front can be chance; a target that fits as well hardly is.
+ It NOTES, without failing, the absolute build paths a binary keeps (a drive path, /mnt/<drive>, /var/tmp): cargo
+ records the crate folders it compiled, and a review reads them to confirm they name nothing private.
+ 
+@@ -47,6 +53,7 @@ Exit 0 when nothing fails, 1 when something does, 2 on an error.
+ import hashlib
+ import os
+ import re
++import struct
+ import sys
+ import tarfile
+ import zipfile
+@@ -92,6 +99,57 @@ def show(text):
+     return repr(text.decode("utf-8", "replace"))
+ 
+ 
++def sections(data):
++    """An x86-64 program's sections: (name, file from, file to, address, size in memory, is code). Empty for any other
++    file, and for one whose headers don't read."""
++    try:
++        if data[:5] == b"\x7fELF\x02" and struct.unpack_from("<H", data, 18)[0] == 62:
++            at, = struct.unpack_from("<Q", data, 0x28)
++            size, n, names = struct.unpack_from("<HHH", data, 0x3A)
++            rows = [struct.unpack_from("<IIQQQQ", data, at + i * size) for i in range(n)]
++            text = rows[names][4]
++            # Only what is loaded (flag 2); type 8 has no bytes in the file.
++            return [(data[text + r[0]:data.index(0, text + r[0])].decode(), r[4], r[4] + (0 if r[1] == 8 else r[5]),
++                     r[3], r[5], bool(r[2] & 4)) for r in rows if r[2] & 2]
++        if data[:2] == b"MZ":
++            pe, = struct.unpack_from("<I", data, 0x3C)
++            machine, n = struct.unpack_from("<HH", data, pe + 4)
++            if data[pe:pe + 4] != b"PE\0\0" or machine != 0x8664:
++                return []
++            at, out = pe + 24 + struct.unpack_from("<H", data, pe + 20)[0], []
++            for s in range(at, at + 40 * n, 40):
++                size, va, raw, start = struct.unpack_from("<IIII", data, s + 8)
++                flags, = struct.unpack_from("<I", data, s + 36)
++                out.append((data[s:s + 8].rstrip(b"\0").decode(), start, start + raw, va, max(size, raw), bool(flags & 0x20)))
++            return out
++    except (struct.error, ValueError, IndexError, UnicodeDecodeError):
++        pass
++    return []
++
++
++def chance_in_code(data, parts, m):
++    """Whether the match is only the distance of a call or an address load in the program's code (see the top)."""
++    here = next((p for p in parts if p[1] <= m.start() < p[2]), None)
++    if not here or not here[5] or len(token(data, m)) > 5:
++        return False
++    for d in (m.start(), m.start() - 1):  # where the 4-byte distance may begin
++        if m.end() > d + 4:
++            continue
++        if data[d - 3] in (0x48, 0x4C) and data[d - 2] == 0x8D and data[d - 1] & 0xC7 == 0x05:
++            kind = "load"
++        elif data[d - 2:d] == b"\xff\x15":
++            kind = "table"
++        elif data[d - 1] == 0xE8:
++            kind = "call"
++        else:
++            continue
++        target = here[3] + (d + 4 - here[1]) + struct.unpack_from("<i", data, d)[0]
++        there = next((p for p in parts if p[3] <= target < p[3] + p[4]), None)
++        return bool(there) and (kind == "load" or kind == "call" and there[5]
++                                or kind == "table" and there[0] in (".got", ".got.plt", ".rdata", ".idata"))
++    return False
++
++
+ def load_terms(path):
+     terms = []
+     for line in open(path, encoding="utf-8").read().splitlines():
+@@ -102,7 +160,9 @@ def load_terms(path):
+         if kind not in ("fixed", "word", "start") or not text:
+             die(f"bad line in the term file: {line}")
+         before, after = BOUNDS.get(kind, (b"", b""))
+-        terms.append((f"{kind} term #{len(terms) + 1}", re.compile(before + re.escape(text.encode()) + after, re.I)))
++        # Three letters at most: `chance_in_code` may explain a match.
++        short = ", short" if kind == "word" and len(text) <= 3 and text.isalpha() else ""
++        terms.append((f"{kind} term #{len(terms) + 1}{short}", re.compile(before + re.escape(text.encode()) + after, re.I)))
+     if not terms:
+         die("the term file holds no terms")
+     return terms
+@@ -210,7 +270,7 @@ def main():
+                     die(f"{public_path}: a stem matches the term file ({label}); remove it from the public list")
+     public_hits = Counter()
+ 
+-    failed, notes, files, from_upstream, pinned_terms = 0, defaultdict(Counter), 0, 0, Counter()
++    failed, notes, files, from_upstream, pinned_terms, by_chance = 0, defaultdict(Counter), 0, 0, Counter(), Counter()
+     for archive in archives:
+         for name, data in members(archive):
+             files += 1
+@@ -227,8 +287,14 @@ def main():
+             pins = (upstream.get(rel, set()) if rel else set()) | deps.get(base, set())
+             ours = not (pins and hashlib.sha256(data).hexdigest() in pins)
+             from_upstream += not ours
++            parts = sections(data) if ours else []
+             for label, rx in terms:
+-                found = Counter(token(data, m) for m in rx.finditer(data))
++                ms = list(rx.finditer(data))
++                if parts and label.endswith("short"):
++                    kept = [m for m in ms if not chance_in_code(data, parts, m)]
++                    by_chance[name] += len(ms) - len(kept)
++                    ms = kept
++                found = Counter(token(data, m) for m in ms)
+                 for text, n in found.most_common():
+                     if not ours:
+                         pinned_terms[name] += n
+@@ -286,6 +352,9 @@ def main():
+     # files' matches locally before accepting them.
+     for name, n in sorted(pinned_terms.items()):
+         print(f"NOTE term matches in a maker's pinned file (not a failure): {n} in {name}")
++    for name, n in sorted(by_chance.items()):
++        if n:
++            print(f"NOTE short terms by chance in the machine code (not a failure): {n} in {name}")
+     for stem, n in sorted(public_hits.items()):
+         print(f"assetscan: {n} e-mail match(es) hold the public stem {stem} ({os.path.basename(public_path)})")
+     if upstream_path or deps_path:
+diff --git a/scripts/release/test_assetscan.py b/scripts/release/test_assetscan.py
+index 3f7bb79e6cac4d31a1dfc6c46b14ebece26f2f22..d966e868038defdc930ecefab141c5ea5bf4a413 100644
+--- a/scripts/release/test_assetscan.py
++++ b/scripts/release/test_assetscan.py
+@@ -1,4 +1,5 @@
+-"""Tests of assetscan.py's public stems: what lies beside one of our own names in a program file is still scanned.
++"""Tests of assetscan.py: what lies beside one of our own public names in a program file is still scanned, and a short
++term is let go only where it is the distance of a call or an address load in a program's code.
+ 
+     python scripts/release/test_assetscan.py
+ """
+@@ -16,13 +17,17 @@ REAL = b"somebody" + b"@" + b"example.com"
+ TILT = struct.pack("<d", 34.38)  # ends in `0A@`
+ 
+ 
+-def scan(data):
+-    """assetscan's exit code and output for a kit whose program file holds `data`."""
++def scan(data, terms=None):
++    """assetscan's exit code and output for a kit whose program file holds `data`. With `terms`, `data` is the whole file."""
+     with tempfile.TemporaryDirectory() as d:
+-        kit = os.path.join(d, "kit.zip")
+-        with zipfile.ZipFile(kit, "w") as z:
+-            z.writestr("kit/pe-app", b"\0" * 16 + data + b"\0" * 16)
+-        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "assetscan.py"), "--no-terms",
++        kit, how = os.path.join(d, "kit.zip"), ["--no-terms"]
++        if terms:
++            how = ["--terms", os.path.join(d, "terms")]
++            with open(how[1], "w", encoding="utf-8") as f:
++                f.write(terms)
++        with zipfile.ZipFile(kit, "w", zipfile.ZIP_DEFLATED) as z:
++            z.writestr("kit/pe-app", data if terms else b"\0" * 16 + data + b"\0" * 16)
++        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "assetscan.py"), *how,
+                             "--public", os.path.join(HERE, "assetscan-public.txt"), kit],
+                            capture_output=True, text=True, encoding="utf-8")
+         return r.returncode, r.stdout + r.stderr
+@@ -62,5 +67,87 @@ class PublicStems(unittest.TestCase):
+         self.finds(TILT + b"other.bin", b"0A@other.bin")
+ 
+ 
++# A made-up term, and the distance its letters spell: 0x0078717a, about 7.9 million bytes on.
++SHORT, AWAY = b"zqx", struct.unpack("<i", b"zqx\0")[0]
++CODE_AT, TEXT_AT = 0x1000, 0x1400  # with that distance, both lead to the far section, at CODE_AT + AWAY
++
++
++def elf(code, text=b"", machine=62, far=b".fini", away=AWAY):
++    """A small x86-64 program: `code` in .text, `text` in .rodata, and the section `far` where the distance `away` leads.
++    .fini is code, .got the table of imported addresses, .bss has no bytes in the file."""
++    names = b"\0.text\0.rodata\0.names\0" + far + b"\0"
++    body = [(b"\x90" * 64 + code).ljust(512, b"\x90"), b"\0" * 16 + text + b"\0" * 16, names, b"\x90" * 4096]
++    at, starts = 64, []
++    for part in body:
++        starts.append(at)
++        at += len(part)
++
++    def row(i, name, kind, flags, address):
++        return struct.pack("<IIQQQQIIQQ", names.index(b"\0" + name + b"\0") + 1, kind, flags, address, starts[i], len(body[i]), 0, 0, 1, 0)
++
++    rows = [b"\0" * 64, row(0, b".text", 1, 6, CODE_AT), row(1, b".rodata", 1, 2, TEXT_AT), row(2, b".names", 3, 0, 0),
++            row(3, far, 8 if far == b".bss" else 1, 6 if far == b".fini" else 3, CODE_AT + away)]
++    head = b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + struct.pack("<HHIQQQIHHHHHH", 3, machine, 1, 0, 0, at, 0, 64, 0, 0, 64, len(rows), 3)
++    return head + b"".join(body) + b"".join(rows)
++
++
++def pe(code, text=b"", far=b".text2"):
++    """The same for Windows."""
++    body = [(b"\x90" * 64 + code).ljust(512, b"\x90"), b"\0" * 16 + text + b"\0" * 16, b"\x90" * 4096]
++    head = b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 0x40) + b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, 3, 0, 0, 0, 0, 0)
++    at, rows = len(head) + 120, []
++    for part, name, address, flags in zip(body, (b".text", b".rsrc", far), (CODE_AT, TEXT_AT, CODE_AT + AWAY),
++                                          (0x6000_0020, 0x4000_0040, 0x6000_0020 if far == b".text2" else 0x4000_0040)):
++        rows.append(struct.pack("<8sIIIIIIHHI", name, len(part), address, len(part), at, 0, 0, 0, 0, flags))
++        at += len(part)
++    return head + b"".join(rows) + b"".join(body)
++
++
++class ShortTerms(unittest.TestCase):
++    TERMS = f"word {SHORT.decode()}\nword {SHORT.decode()}w\n"
++    CALL, LOAD, TABLE = b"\xe8" + SHORT + b"\0", b"\x48\x8d\x3d" + SHORT + b"\0", b"\xff\x15" + SHORT + b"\0"
++
++    def let_go(self, program, n=1):
++        rc, out = scan(program, self.TERMS)
++        self.assertEqual(rc, 0, out)
++        self.assertIn(f"by chance in the machine code (not a failure): {n} in kit/pe-app", out)
++
++    def stops(self, program):
++        rc, out = scan(program, self.TERMS)
++        self.assertEqual(rc, 1, out)
++        self.assertIn("term #", out)
++
++    def test_the_distance_of_a_call_or_a_load_is_let_go(self):
++        self.let_go(elf(self.CALL))
++        self.let_go(pe(self.CALL))
++        self.let_go(elf(self.LOAD + b"\x90" + b"\x4c\x8d\x15" + SHORT + b"\0"), 2)
++        self.let_go(elf(self.TABLE, far=b".got"))
++        self.let_go(pe(self.TABLE, far=b".rdata"))
++
++    def test_real_text_stops_the_scan(self):
++        self.stops(elf(b"", b" our " + SHORT + b" sale "))
++        self.stops(pe(b"", b" our " + SHORT + b" sale "))
++        self.stops(elf(self.CALL, SHORT))  # beside one by chance
++        self.stops(elf(b"", self.CALL))  # the bytes of a call, but not in code
++        self.stops(pe(b"", self.CALL))
++        self.stops(b"\0" * 64 + self.CALL + b"\0" * 64)  # no program at all
++
++    def test_letters_in_code_that_are_no_distance_stop_the_scan(self):
++        self.stops(elf(b"\x90" + SHORT + b"\0"))
++        self.stops(elf(b"\xb8" + SHORT + b"\0"))  # loaded as a value, as a comparison with a short text is
++        self.stops(elf(b"\xe8" + b"\0" * 4 + SHORT + b"\0"))  # after a call's distance
++        self.stops(elf(b"some-text\x48\x8d\x3d" + b"-" + SHORT))
++
++    def test_a_distance_that_leads_nowhere_stops_the_scan(self):
++        self.stops(elf(b"\x48\x8d\x3d" + SHORT + b"\x7f"))
++        self.stops(elf(self.TABLE))  # into code, not the imported addresses
++        self.stops(elf(self.CALL, far=b".bss"))  # a call to where no code is
++        self.stops(pe(self.CALL, far=b".rdata"))
++
++    def test_a_longer_term_and_another_machine_stop_the_scan(self):
++        self.stops(elf(b"\x48\x8d\x3d" + SHORT + b"w", away=struct.unpack("<i", SHORT + b"w")[0]))
++        self.stops(elf(self.CALL, machine=183))
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/scripts/tier2_explained.txt b/scripts/tier2_explained.txt
+index 36a9b9dbf21a00054294ae53a7672192e8d1c941..ba68b22e18c3aae1aff0f729a66d5f9853950272 100644
+--- a/scripts/tier2_explained.txt
++++ b/scripts/tier2_explained.txt
+@@ -29,3 +29,4 @@
+ 51319131093 -- not a test result: the push run of main c4cb3d737 (public 0f5af20dc), cancelled by hand with 51306588069 for the same reason, before any of its jobs had started. Its commit is an ancestor of the landing that adds this line, whose own push run tests it on all four platforms.
+ 51595627558 tests=pe-app::router::tests::a_lasting_opening_is_noted_until_the_router_says_it_is_gone,pe-app::router::tests::an_opening_a_crash_left_is_closed_at_the_next_start,pe-app::router::tests::the_opening_there_is_now_isnt_taken_for_one_left_behind,pe-app::router::tests::the_page_says_when_an_opening_won_t_help,pe-app::router::tests::the_port_is_open_while_the_game_runs_and_both_switches_are_on,pe-app::router::tests::what_comes_from_the_router_never_counts_as_local,pe-app::router::wire::tests::a_hostile_answer_ends_in_its_time_and_opens_nothing,pe-app::router::wire::tests::a_port_the_router_says_nothing_about_is_left_alone,pe-app::router::wire::tests::a_router_opens_the_port_by_its_small_protocols,pe-app::router::wire::tests::a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs,pe-app::router::wire::tests::a_router_that_says_nothing_is_silent_and_a_quit_isn_t_kept_waiting,pe-app::router::wire::tests::an_answer_that_points_to_another_machine_is_not_followed,pe-app::router::wire::tests::an_opening_under_another_name_is_still_this_game_s -- main's own push (public dc7b920129), on macos-arm64 only: all 13 tests that use the pretend router, added by 608d46c43, stop at its first bind (router/wire/tests.rs:90, os error 49, "Can't assign requested address"). It sits on 127.0.0.77, and macOS has only 127.0.0.1 of the loopback addresses. A fault of the test's surroundings, not of the game: the same tests pass on the other platforms, and nothing else failed on macOS. The landing that adds this line also adds the address in gate.yml's macOS job.
+ 51772060411 -- not a test result: only the job "native audit and secret scan" is red, because several cargo calls downloaded the pinned toolchain at once and took the same file from each other; the landing that adds this line installs it first
++51806194120 -- main's own push (public 429448c61b): only the comparison job is red, "0 of windows-x64's line(s) missing, 80 line(s) not in it". All four platforms' jobs passed, but on windows-x64 the step others-debug ran no test at all, so its 80 lines were never written there; no platform calculated anything differently [measured in the job's log]. On Windows, PowerShell's -File cuts an argument like --skip=sim::tests at its first colon, and the rest was taken for a filter that no test matches. The landing that adds this line reads the process's own command line instead, and makes a `cargo test` that ran no test fail.
