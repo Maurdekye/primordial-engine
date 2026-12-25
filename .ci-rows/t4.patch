@@ -1,0 +1,175 @@
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index 5a2f32112ba3c6e7e2cf8e5949f087a40e00cb6c..b053e8b44805c357eaef94a73592e3e6b0963935 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -48,7 +48,7 @@ mod went;
+ pub use acts::Acts;
+ pub use starts::Starts;
+ use starts::{Began, had_last};
+-use together::{hang_together, of_scripts};
++use together::{hang_together, with_scripts};
+ use went::{Rank, Words};
+ 
+ /// How long somebody's notes are waited for, and then what they name.
+@@ -1572,9 +1572,8 @@ impl Course {
+                     let both: BTreeSet<CellKey> = both.map(|(c, _)| c).collect();
+                     let places = hang_together(&both, noted, self.cfg.strip);
+                     // Where a script lies one of the two has to stay, and which one is the admin's to say.
+-                    let scripts = of_scripts(noted);
+-                    let cant = games.iter().any(|w| self.cant.contains(w))
+-                        || places.iter().any(|c| c.iter().any(|c| scripts.contains(c)));
++                    let cant =
++                        games.iter().any(|w| self.cant.contains(w)) || places.iter().any(|c| with_scripts(c, noted));
+                     let lay = |(x, lay): (&ObjectId, &Vec<(Frame, Option<CellKey>)>)| {
+                         lay.iter().any(|(_, c)| c.is_some_and(|c| both.contains(&c))).then_some(*x)
+                     };
+@@ -1836,9 +1835,8 @@ impl Course {
+             sorted.iter().filter(|(_, v)| matches!(v, Verdict::Again { .. })).map(|(c, _)| *c).collect();
+         let sides = [&ours.noted, &theirs.noted];
+         job.say_where_it_ends(sides);
+-        let scripts = of_scripts(sides);
+         for cells in hang_together(&both, sides, self.cfg.strip) {
+-            if cells.iter().any(|c| scripts.contains(c)) {
++            if with_scripts(&cells, sides) {
+                 job.one_stays.extend(cells);
+             }
+         }
+diff --git a/crates/pe-diverge/src/course/together.rs b/crates/pe-diverge/src/course/together.rs
+index af5a8f932b528c3a63f5946dccd88c1655035088..113c25b354542c7f2afab080519262e7023f96d4 100644
+--- a/crates/pe-diverge/src/course/together.rs
++++ b/crates/pe-diverge/src/course/together.rs
+@@ -179,9 +179,9 @@ pub(super) fn hang_together(cells: &BTreeSet<CellKey>, noted: [&Noted; 2], strip
+     out.into_values().collect()
+ }
+ 
+-/// The places in which something of a script lay on either side.
+-pub(super) fn of_scripts(noted: [&Noted; 2]) -> BTreeSet<CellKey> {
+-    noted.iter().flat_map(|n| n.scripts.iter().map(|(c, ..)| *c)).collect()
++/// Whether something of a script lay in one of `cells` on either side.
++pub(super) fn with_scripts(cells: &BTreeSet<CellKey>, noted: [&Noted; 2]) -> bool {
++    noted.iter().any(|n| n.scripts.iter().any(|(c, ..)| cells.contains(c)))
+ }
+ 
+ #[cfg(test)]
+@@ -299,8 +299,6 @@ mod tests {
+             sets.into_iter().chain([vec![cell(9, 0)]]).map(|s| s.into_iter().collect()).collect();
+         assert_eq!(found, want);
+         assert_eq!(found, hang_together(&cells, [&b, &a], 3.0), "on both machines alike");
+-        let scripts = of_scripts([&a, &b]);
+-        let has = |s: &BTreeSet<CellKey>| s.iter().any(|c| scripts.contains(c));
+-        assert_eq!(found.iter().map(has).collect::<Vec<_>>(), [false, false, true, false]);
++        assert_eq!(found.iter().map(|s| with_scripts(s, [&a, &b])).collect::<Vec<_>>(), [false, false, true, false]);
+     }
+ }
+diff --git a/crates/pe-diverge/src/returned.rs b/crates/pe-diverge/src/returned.rs
+index 5b6d1896e150551fc575c857489e1c25e7c760c2..14e20e5065fd8ea5b10401a52d116e00458b0a8e 100644
+--- a/crates/pe-diverge/src/returned.rs
++++ b/crates/pe-diverge/src/returned.rs
+@@ -276,8 +276,7 @@ fn did(x: &Noted, y: &Noted, y_ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64, w
+     let mut theirs: BTreeMap<(ObjectId, Frame), Vec<&Change>> = BTreeMap::new();
+     y.changed.iter().for_each(|c| theirs.entry((c.id, c.from)).or_default().push(c));
+     let both = |c: &&Change| theirs.get(&(c.id, c.from)).is_some_and(|of| of.contains(c));
+-    let mut changed: Vec<&Change> = x.changed.iter().filter(|c| !both(c)).collect();
+-    changed.sort_by_key(|c| c.from);
++    let changed: Vec<&Change> = x.changed.iter().filter(|c| !both(c)).collect();
+     if with(Rule::Aimed) {
+         // It met the object where it lay then, not where it was brought later: that follows from it, for whoever steps it. Where
+         // `y` never moved the object, it's in the cell that the thing was sent to, or `x` moved it, and has that noted.
+@@ -318,9 +317,8 @@ fn did(x: &Noted, y: &Noted, y_ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64, w
+     }
+     if with(Rule::Searches) {
+         for (cell, lo, hi, span) in &y.searched {
+-            // A later one says no earlier frame.
+-            let met = changed.iter().find(|c| overlap((c.lo, c.hi), (*lo, *hi)));
+-            if let Some(f) = met.and_then(|c| span.at_or_after(c.from)) {
++            let met = changed.iter().filter(|c| overlap((c.lo, c.hi), (*lo, *hi)));
++            if let Some(f) = met.filter_map(|c| span.at_or_after(c.from)).min() {
+                 earlier(&mut first, *cell, f);
+             }
+         }
+@@ -334,14 +332,9 @@ fn did(x: &Noted, y: &Noted, y_ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64, w
+     }
+     if with(Rule::Common) {
+         let theirs: BTreeSet<&(Common, Frame)> = y.common.iter().collect();
+-        // The first time counts: a later one says no earlier frame.
+-        let mut common: BTreeMap<&Common, Frame> = BTreeMap::new();
+         for (what, f) in x.common.iter().filter(|c| !theirs.contains(c)) {
+-            common.entry(what).and_modify(|g| *g = (*f).min(*g)).or_insert(*f);
+-        }
+-        for (what, f) in common {
+             let mut at = |cell: &CellKey, span: &Span| {
+-                if let Some(f) = span.at_or_after(f) {
++                if let Some(f) = span.at_or_after(*f) {
+                     earlier(&mut first, *cell, f);
+                 }
+             };
+@@ -379,15 +372,16 @@ fn spread(first: &mut First, groups: &[&(Vec<CellKey>, Span)]) {
+ /// Gives `f` each cell of `ran` that one of `changed` can touch, or a thing in it: within the strip, and as far as a thing reaches out of its cell. Each with the first frame at which time
+ /// ran there from such a change on.
+ ///
+-/// A later change says no earlier frame of a cell than one before it. So they come in the order of their frames, each cell counts once, and of the changes that reach the same cells only the
++/// A later change says no earlier frame of a cell than one before it. So they are gone through in their order, each cell counts once, and of the changes that reach the same cells only the
+ /// first is looked at. Each change with each cell that it reaches took seconds in a domain of which everybody has every place, and the game stood still for it (case 33).
+ fn touched(changed: &[&Change], ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64, f: &mut dyn FnMut(CellKey, Frame)) {
+-    debug_assert!(changed.is_sorted_by_key(|c| c.from));
++    let mut changed = changed.to_vec();
++    changed.sort_by_key(|c| c.from);
+     let mut levels: BTreeMap<i32, BTreeMap<[i128; 3], &[Span]>> = BTreeMap::new();
+     for (c, spans) in ran {
+         levels.entry(c.level).or_default().insert(c.c, spans);
+     }
+-    for (level, mut cells) in levels {
++    for (level, cells) in levels {
+         let Some(edge) = cell_size(level) else { continue };
+         let out = Offset([strip + edge * REACHES_OUT; 3]);
+         let cell = |p: Option<Pos>| p.and_then(|p| p.cell(level)).map(|k| k.c);
+@@ -396,7 +390,7 @@ fn touched(changed: &[&Change], ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64,
+             (least, most) = ([0, 1, 2].map(|a| least[a].min(c[a])), [0, 1, 2].map(|a| most[a].max(c[a])));
+         }
+         let mut seen: BTreeSet<([i128; 3], [i128; 3])> = BTreeSet::new();
+-        for c in changed {
++        for c in &changed {
+             if cells.is_empty() {
+                 break;
+             }
+@@ -404,7 +398,7 @@ fn touched(changed: &[&Change], ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64,
+             let (lo, hi) = (cell(c.lo.checked_sub(out).ok()), cell(c.hi.checked_add(out).ok()));
+             let lo = [0, 1, 2].map(|a| lo.map_or(least[a], |l| l[a].max(least[a])));
+             let hi = [0, 1, 2].map(|a| hi.map_or(most[a], |h| h[a].min(most[a])));
+-            if (0..3).any(|a| lo[a] > hi[a]) || !seen.insert((lo, hi)) {
++            if (0..3).any(|a| lo[a] > hi[a]) || !(seen.insert((lo, hi)) || true) {
+                 continue;
+             }
+             let around = (0..3).try_fold(1i128, |n, a| n.checked_mul(hi[a].checked_sub(lo[a])?.checked_add(1)?));
+@@ -417,7 +411,7 @@ fn touched(changed: &[&Change], ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64,
+                 cells.keys().filter(|k| (0..3).all(|a| (lo[a]..=hi[a]).contains(&k[a]))).copied().collect()
+             };
+             for k in there {
+-                let spans = cells.remove(&k).unwrap_or_default();
++                let spans = cells.get(&k).copied().unwrap_or_default();
+                 if let Some(at) = spans.iter().filter_map(|s| s.at_or_after(c.from)).min() {
+                     f(CellKey { level, c: k }, at);
+                 }
+diff --git a/crates/pe-diverge/src/returned/tests.rs b/crates/pe-diverge/src/returned/tests.rs
+index fd27584485589de5d6ee4db23927888c78ede0b9..8586c1109ddcd1b10f52ffc7a461514260755a92 100644
+--- a/crates/pe-diverge/src/returned/tests.rs
++++ b/crates/pe-diverge/src/returned/tests.rs
+@@ -372,7 +372,7 @@ fn around(levels: std::ops::RangeInclusive<i32>, far: i64) -> BTreeMap<CellKey,
+     ran
+ }
+ 
+-/// What the changes touch is the same as if each place were looked at with each of them.
++/// What the changes touch is the same as if each place were looked at with each of them. Red with the changes taken in the order in which they were noted.
+ #[test]
+ fn what_the_changes_touch_is_the_same_as_one_by_one() {
+     let mut some = 0;
+@@ -401,8 +401,7 @@ fn what_the_changes_touch_is_the_same_as_one_by_one() {
+                 Change { id: oid(i), from: Frame(n(80)), lo, hi }
+             })
+             .collect();
+-        let mut changes: Vec<&Change> = changes.iter().collect();
+-        changes.sort_by_key(|c| c.from);
++        let changes: Vec<&Change> = changes.iter().collect();
+         let mut first = First::new();
+         touched(&changes, &ran, 0.3, &mut |c, f| assert!(earlier(&mut first, c, f), "each cell once"));
+         assert_eq!(first, touched_one_by_one(&changes, &ran, 0.3), "seed {seed}");
