@@ -1,0 +1,106 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "714c1ebb8e49a94bb1e43237bb744d95e203de4f",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "46931aa063b456016fc72e03d3464ef91ec9c970",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_came_in_while_this_one_still_loaded"
+   ],
+   "fails": [
+    "whoever_came_in_while_this_one_still_loaded_was_never_apart"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "714c1ebb8e49a94bb1e43237bb744d95e203de4f",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_who_load_at_the_same_time_and_the_others",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "46931aa063b456016fc72e03d3464ef91ec9c970",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_who_load_at_the_same_time_and_the_others",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "fails": [
+    "two_who_load_at_the_same_time_and_the_others_all_settle"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ab7da41f0d6831ef972c9bf454c1d0c9c7b46ce5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_came_in_while_this_one_still_loaded"
+   ],
+   "fails": [
+    "whoever_came_in_while_this_one_still_loaded_was_never_apart"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
