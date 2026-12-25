@@ -1,0 +1,306 @@
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index 6ff2cdb9933170bed9b29e38a5f88e7fea1889b8..184020fbe330298be32519e390eb1b3574314dd1 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -3048,69 +3048,6 @@ pub(crate) mod tests {
+         let _ = fs::remove_dir_all(dir);
+     }
+ 
+-    /// (Case 43, @provenance-eng) A home that v0.3.0 saved, with a range and two players in it, 250 m from its court. A box hangs on the court's sound, which has a light that everybody has, and both
+-    /// were saved since the table of contents was written. A place reads from the file by itself, an empty one too: whatever was saved since then comes along with each.
+-    #[test]
+-    fn a_place_of_a_real_home_reads_by_itself_while_others_are_in_it() {
+-        use pe_seams::{MemberKey, ObjectId, Pos};
+-        use pe_world::components::{Light, light_kind};
+-        const SAVED: &[u8] = include_bytes!("../../pe-world/tests/data/home-v0.3.0.bin");
+-        let line = pe_seams::LineId(pe_seams::Hash([4; 32]));
+-        let exclude = pe_world::preset::home::scenery_ids().to_vec();
+-        let dir = temp("real-place");
+-        let store = given(dir.clone()).with_tables();
+-        fs::write(dir.join(CONTENT), SAVED).unwrap();
+-        fs::write(dir.join(FROM), "none").unwrap();
+-        let l = store.load().unwrap();
+-        let blobs = pe_world::BlobStore::default();
+-        let mut w = pe_world::preset::home::home_on(line, 0, blobs, Pos::ORIGIN, &l.content).unwrap().world;
+-        let mut r = growing::Running::open(&store, &l.content, (line, 0), exclude.clone()).unwrap();
+-        let at = |x: f64| Pos::ORIGIN.checked_add(pe_seams::Offset([x, 0.2, 0.0])).expect("in range");
+-        let [me, friend] = [MemberKey([1; 32]), MemberKey([2; 32])];
+-        let mut wrong = Vec::new();
+-        let mut step = |w: &mut pe_world::World, what: &str| {
+-            w.set_frame(pe_seams::Frame(w.frame().0 + 60));
+-            let snap = w.snapshot(w.frame());
+-            r.save(&store, &snap, None, false).unwrap();
+-            // Where the two stand, and an empty one beside them, small as a finger; and a box's own.
+-            let cells = [(at(252.2), -13), (at(251.5), -12), (at(252.0), -5), (at(1.0), -5)];
+-            for (p, level) in cells {
+-                let cell = p.cell(level).expect("a cell");
+-                for within in [false, true] {
+-                    if let Err(e) = r.place(&snap, &[(cell, within)], &|_| true) {
+-                        wrong.push(format!("{what}, {cell:?} within {within}: {e}"));
+-                    }
+-                }
+-            }
+-        };
+-        step(&mut w, "as it was");
+-        w.set_sim_range(2).expect("its settings");
+-        w.set_member(me, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
+-        w.set_member(friend, pe_world::perm::EDITOR);
+-        pe_world::test_util::stand_at(&mut w, 2, &[(me, at(251.5)), (friend, at(252.2))], pe_seams::Frame(70));
+-        step(&mut w, "with a range and two players");
+-        w.hold_all(pe_seams::Frame(80));
+-        step(&mut w, "with all of it here");
+-        let snap = w.snapshot(w.frame());
+-        let sound = w.content_roots(&exclude).into_iter().find(|x| snap.name(*x).is_some_and(|n| n.ends_with("ambience")));
+-        let sound = sound.expect("the court's sound");
+-        let sun = Light { kind: light_kind::DIRECTIONAL, intensity: 0.0, ..Light::default() };
+-        w.insert(sound, sun).unwrap();
+-        step(&mut w, "the sound has a light");
+-        for (k, by) in [me, friend].into_iter().enumerate() {
+-            let x = ObjectId::from_u128(77_000 + k as u128);
+-            w.create(x, Some(sound), by, pe_world::GENESIS).unwrap();
+-            w.insert(x, pe_sim::Transform::at(at(250.0 + k as f64))).unwrap();
+-            step(&mut w, &format!("a box by {k}"));
+-            let mut t = *w.store().get::<pe_sim::Transform>(x).unwrap();
+-            t.pos[0] += 3.0;
+-            w.insert(x, t).unwrap();
+-            step(&mut w, &format!("and moved, by {k}"));
+-        }
+-        assert!(wrong.is_empty(), "{wrong:#?}");
+-        let _ = fs::remove_dir_all(dir);
+-    }
+-
+     /// A home in which things are there only so far opens with what is near the place where its player arrives. What they do goes
+     /// into the file, which keeps the rest; what comes to them from elsewhere is known by its number there; and the next
+     /// session finds all of it. Red with the content of a part taken for all there is, and with what comes numbered anew.
+diff --git a/crates/pe-app/src/home/places.rs b/crates/pe-app/src/home/places.rs
+index ed9feb3f2230a393d6d26ca07dab30232f1cf7e4..824d5408fc5f0a4c9c3ccb1154fde70c8cac4e7c 100644
+--- a/crates/pe-app/src/home/places.rs
++++ b/crates/pe-app/src/home/places.rs
+@@ -733,11 +733,7 @@ impl Fetches {
+             return;
+         }
+         self.counts.failed += 1;
+-        let first = u.cells.first().map(|(c, _)| c);
+-        self.said.push(format!(
+-            "home: {} cells couldn't be fetched from the file, the first {first:?}: {why}",
+-            u.cells.len()
+-        ));
++        self.said.push(format!("home: {} cells couldn't be fetched from the file: {why}", u.cells.len()));
+         self.left_alone.extend(u.cells.iter().map(|(c, _)| (*c, now.plus(LEFT_ALONE))));
+     }
+ }
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 413c61183df0a9ceaac69b54ecc656a97e614acf..99f65300e552089c867b2d4df45535ee3ddbf75f 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -28295,7 +28295,8 @@ pub(crate) mod tests {
+ 
+         // On chains that nobody plays on.
+         let line = pe_world::preset::m1_line();
+-        let [mut by, mut voter] = [0, 1].map(|i| EntryBuilder::on_chain(keys, i, line, 7));
++        let another = keys.sorted_keys().len().min(2) - 1;
++        let [mut by, mut voter] = [(0, 7), (another, 8)].map(|(i, n)| EntryBuilder::on_chain(keys, i, line, n));
+         let mut does = |by: &mut EntryBuilder, ops: Vec<Op>| {
+             let (inline, preconditions, blobs) = (vec![], vec![], vec![]);
+             let t = Transaction { inline, actor: Actor::Person, label: None, preconditions, ops, blobs };
+@@ -28370,6 +28371,80 @@ pub(crate) mod tests {
+         at_a_door(AtDoor { stand: [0.0, 4.0], cup: 3.2, reach: 2.5, pushes: [-6.0, 8.0], together: true });
+     }
+ 
++    /// (@engine-architect) A script that has to run in every step does so, for somebody alone in a domain and for two beside each other: the cup lies in the door's reach from the start, and the
++    /// door counts for how many steps it has been open. After twenty seconds that is about all of them, the same number for both, and it is a guess for nobody.
++    #[test]
++    #[cfg_attr(
++        debug_assertions,
++        ignore = "release only: twenty seconds of three games on scripted time (run with --release)"
++    )]
++    fn a_script_counts_in_every_step_alone_and_with_a_friend() {
++        let stack = crate::replay::MIN_STACK.max(crate::net::runner_settings().0.thread_stack());
++        let all = || [1, 2].into_iter().for_each(|n| counts_in_every_step(n, false));
++        let all = std::thread::Builder::new().stack_size(stack).spawn(all).expect("a thread");
++        all.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
++    }
++
++    /// (@engine-architect) The same with a friend who walks up to it from 60 m away, and stops 4 m from the other one: they too have it counting in every step soon after they are there. Red with
++    /// a script that waits for good for how things were as they came.
++    #[test]
++    #[cfg_attr(
++        debug_assertions,
++        ignore = "release only: forty seconds of two games on scripted time (run with --release)"
++    )]
++    fn a_script_counts_in_every_step_for_whoever_walks_up_to_it() {
++        let stack = crate::replay::MIN_STACK.max(crate::net::runner_settings().0.thread_stack());
++        let all = std::thread::Builder::new().stack_size(stack).spawn(|| counts_in_every_step(2, true));
++        all.expect("a thread").join().unwrap_or_else(|e| std::panic::resume_unwind(e));
++    }
++
++    /// `walks`: the second one comes from far away.
++    fn counts_in_every_step(players: usize, walks: bool) {
++        use pe_seams::test_util::TestKeys;
++        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
++        let (keys, hub) = (TestKeys::new(12, players as u32), Hub::default());
++        let members: Vec<(MemberKey, f64)> =
++            (0..players).map(|i| (keys.key(i), if walks { 60.0 } else { 4.0 } * i as f64)).collect();
++        let (world, wasm, script) = a_door_and_a_cup(&keys, &members, [-2.0, 0.03, 1.0], 2.5);
++        let game = |i: usize| {
++            let made = |config| -> Box<dyn Replica> {
++                let world = pe_replica::PeWorld::new(world.clone(), pe_seams::DomainId(0));
++                let world = crate::fault::FaultWorld::new(world, None);
++                let replica = pe_replica::ReplicaImpl::new(world, config).expect("a replica");
++                let (settings, run) = crate::net::runner_settings();
++                let mut runner = pe_replica::logic::LogicRunner::new(settings, run).expect("a runner");
++                runner.insert(&wasm).expect("it loads");
++                Box::new(crate::world::with_reruns(replica).with_runner(Box::new(runner)))
++            };
++            a_game_on(made, Budget::new(RATE), i, &keys, (&hub, &clock), Strolls(0.0, 0.0), true)
++        };
++        // At 5 m/s.
++        let comes = |(i, s): (usize, Sim)| match walks && i > 0 {
++            true => s.with_moves(Arc::new(SetsOff(1.0, [5.0, 16.2]))),
++            false => s,
++        };
++        let mut sims: Vec<Sim> = (0..players).map(game).enumerate().map(comes).collect();
++        let count = |s: &Sim| -> (u32, bool) {
++            let w = crate::api::snapshot_of(&*s.replica).expect("a world");
++            let row = w.store().get_raw(door_component(&script, "Door"), DOOR).expect("a door");
++            (u32::from_le_bytes(row[12..16].try_into().expect("four bytes")), w.open().things.contains_key(&DOOR))
++        };
++        let end = if walks { 40 } else { 20 };
++        let mut counted = Vec::new();
++        for f in (0..end).step_by(4) {
++            run_games(&mut sims, (&clock, &hub), f, f + 4);
++            counted = sims.iter().map(count).collect::<Vec<_>>();
++            let heads = sims.iter().map(|s| {
++                let head = s.replica.view().heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[2]);
++                head.unwrap_or(f64::NAN)
++            });
++            println!("{players} players at {:.1?}: counted {counted:?} in {} s", heads.collect::<Vec<_>>(), f + 4);
++        }
++        let most = end as u32 * RATE.hz();
++        assert!(counted.iter().all(|(n, guess)| (most - 10..=most + 10).contains(n) && !guess), "{counted:?}");
++        assert!(counted.iter().all(|c| c == &counted[0]), "{counted:?}");
++    }
++
+     /// Two at a door in the middle, along the row: where they stand, where the cup lies at first, how far the door looks, and how fast the second one pushes the cup, there and back.
+     #[derive(Clone, Copy)]
+     struct AtDoor {
+diff --git a/crates/pe-replica/tests/telling.rs b/crates/pe-replica/tests/telling.rs
+index 56e9891cc07c4f7839f36de28edadadc36bf0c32..145136d7a21bd7208837b6cd38b721c6c0c93215 100644
+--- a/crates/pe-replica/tests/telling.rs
++++ b/crates/pe-replica/tests/telling.rs
+@@ -6328,9 +6328,8 @@ mod scripts {
+         set(id, of(button, "Button"), row)
+     }
+ 
+-    /// (@engine-architect) Two at one place on new ground, one stands and one runs past, and a script there counts in every step what is within 3 m of it. A
+-    /// pebble lies there that only whoever stands takes part in. Both have the same number as the whole world, and it is a guess for neither once nothing is
+-    /// on its way: whoever runs hears it from the other one. Red with every small place asked for, whoever has it: for whoever stood there it was a guess for good.
++    /// (@engine-architect) Two at one place, one stands and one runs past, and a script there counts in every step what is within 3 m of it. A pebble lies there that only whoever stands takes
++    /// part in. Both have the domain whole, so both count it in every step, and in the end it is a guess for neither. Red with a door that keeps its own guess alive.
+     #[test]
+     fn what_a_script_counts_around_it_is_the_same_for_whoever_stands_and_whoever_runs() {
+         const COUNTS: u128 = 6_000;
+@@ -6382,25 +6381,11 @@ mod scripts {
+                 beside: m.beside,
+                 again: 0,
+             };
++            // Each has the whole domain, as in the game.
+             let parts = (0..PLAYERS).map(|p| {
+-                let near = |s: &u128| s.abs_diff(stands[p]) <= 1;
+-                let ids = (0..SITES).filter(near).flat_map(|s| (0..HIGH).map(move |n| brick(s, n))).chain([oid(1)]);
+-                let ids = ids.chain((p < 2).then_some(oid(COUNTS))).chain((p == 0).then_some(oid(PEBBLE)));
+-                let mut part = w.part(ids).expect("the same registry");
+-                let others: Vec<u128> = (0..PLAYERS).filter(|q| *q != p).map(|q| stands[q]).collect();
+-                let mut here = here_at(stands[p], &others);
+-                if p < 2 {
+-                    // New ground: of what is smaller they only have what is in their ring.
+-                    for level in floors[p]..=SITE {
+-                        let c = signs(p).at(level).expect("a level there is").c;
+-                        let row = |x| (-2..=2).flat_map(move |y| (-2..=2).map(move |z| [x, y, z]));
+-                        for by in (-2..=2).flat_map(row) {
+-                            here.set(CellKey { level, c: std::array::from_fn(|a| c[a] + by[a]) }, known(false));
+-                        }
+-                    }
+-                }
+-                part.set_here(here);
+-                machine(Machine::of(part, keys.key(p), false))
++                let mut m = machine(Machine::of(w.clone(), keys.key(p), false));
++                m.r.hold_everything();
++                m
+             });
+             let parts = parts.collect();
+             let mut net = Net::among(machine(Machine::new(w, false)), parts, stands.to_vec(), 3, &keys, &mut b);
+@@ -6408,8 +6393,7 @@ mod scripts {
+                 let here = Input::Present { centres: signs(p), jumps: false };
+                 net.add(&b[p].next(Class::Input, Frame(SIGNED + 1), Bytes::from(here.encode())));
+             }
+-            net.ask_every = Some(20);
+-            net.guesses = true;
++            (net.ask_every, net.words, net.guesses) = (Some(20), Some(20), true);
+             let count = |m: &Machine| {
+                 let w = m.r.world().world();
+                 let row = w.store().get_raw(of(&busy, "Seek"), oid(COUNTS)).expect("it is here");
+@@ -6419,14 +6403,13 @@ mod scripts {
+                 )
+             };
+             (1..=300).for_each(|f| drop(net.to(f)));
+-            let whole = count(&net.whole);
+             let theirs = [0, 1].map(|p| count(&net.parts[p]));
+-            println!("counted {whole:?} in the whole world, {theirs:?}");
+-            assert!(whole.0 >= 2 * 290, "{whole:?}: the pebble is among them");
+-            assert_eq!(theirs[0], whole, "whoever stands there");
+-            // What the other one did in the last few steps is still on its way.
+-            let late = whole.0 - theirs[1].0;
+-            assert!(late <= 2 * 10, "{late} behind, whoever runs past");
++            println!("counted {theirs:?}");
++            assert_eq!(
++                theirs,
++                [(2 * 300, false); 2],
++                "itself and the pebble in every step, for whoever stands there and whoever runs past"
++            );
+         });
+     }
+ 
+diff --git a/crates/pe-world/src/savelog/as_world.rs b/crates/pe-world/src/savelog/as_world.rs
+index 7c898028044b0c899992fa5ff7895a2ea56bf461..6c5cf413797534371e98cab1039307f9f212f7f1 100644
+--- a/crates/pe-world/src/savelog/as_world.rs
++++ b/crates/pe-world/src/savelog/as_world.rs
+@@ -20,14 +20,14 @@ use crate::walk::ALL_FROM;
+ use crate::world::perm;
+ 
+ /// Why a place can't be taken from the file by itself.
+-#[derive(Clone, Debug, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Unfit {
+     /// One of its objects never had an id: no session has had the home open since it was put in. It has to be opened whole once.
+     NoId,
+     /// A script holds data in it, in the layout of another version than the one that runs. Nothing of it may get lost.
+     Script,
+-    /// The world refuses something in it: what, and why.
+-    Refused(String),
++    /// The world refuses something in it.
++    Refused,
+ }
+ 
+ /// A place from the file, before time goes on there.
+@@ -122,7 +122,7 @@ impl Part {
+         w.set_frame(Frame(0));
+         // The pieces of a pile may lean on the floor.
+         let scenery = now.with_all_below(home::scenery_ids().into_iter().filter(|x| now.store().exists(*x)));
+-        w.put_in(now, &scenery).map_err(|e| Unfit::Refused(format!("the scenery: {e:?}")))?;
++        w.put_in(now, &scenery).map_err(|_| Unfit::Refused)?;
+ 
+         let members = w.members.clone();
+         w.set_member(MemberKey::LOGIC, perm::EDITOR);
+@@ -132,10 +132,7 @@ impl Part {
+         let (placed, ids) = content.put_in(&mut w, Frame(0), pe_core::Pos::ORIGIN, &draft);
+         w.members = members;
+         if !placed.whole() {
+-            let what = |l: &crate::content::LeftOut| (ids.get(l.item as usize).copied(), l.why.clone());
+-            let first: Vec<_> = placed.left.iter().take(3).map(what).collect();
+-            let (left, all) = (placed.left.len(), content.items.len());
+-            return Err(Unfit::Refused(format!("{left} of {all} objects, the first {first:?}; scripts {:?}", placed.refused)));
++            return Err(Unfit::Refused);
+         }
+         let descs: BTreeMap<_, ComponentDesc> = w.store().registry().iter().map(|d| (d.id(), d.clone())).collect();
+         if scripts.rows.iter().any(|(_, c, row)| descs.get(c).is_none_or(|d| !row_fits(d, row))) {
