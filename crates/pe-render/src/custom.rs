@@ -180,6 +180,8 @@ pub(crate) struct Customs {
     making: Option<Making>,
     /// Which of them are too slow to be drawn.
     pub watch: Watch,
+    /// For tests: a picture counts as if it had taken a millisecond, and this many more for each player's shader in it.
+    pub pretend: Option<f64>,
     /// How the four samplers of pe-shader's helpers read: smooth or sharp, repeated or clamped.
     pub samplers: [wgpu::Sampler; 4],
 }
@@ -215,6 +217,7 @@ impl Customs {
             with: None,
             making: None,
             watch: Watch::default(),
+            pretend: None,
             samplers,
         }
     }
@@ -317,6 +320,8 @@ impl Customs {
     /// known: the one that makes pictures too slow is drawn no more, and the source is told.
     pub fn timed(&mut self, here: &BTreeSet<Hash>, ms: Option<f64>) {
         let ms = ms.filter(|_| !self.source.as_ref().is_some_and(|s| s.trying()));
+        let in_the_last = self.drawn.back().map_or(0, BTreeSet::len) as f64;
+        let ms = ms.map(|ms| self.pretend.map_or(ms, |each| 1.0 + each * in_the_last));
         if let Some((id, cost)) = self.watch.picture(here, ms.map(|ms| ms as f32))
             && let Some(source) = &self.source
         {

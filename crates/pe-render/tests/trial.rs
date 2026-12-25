@@ -3,10 +3,9 @@
 
 use pe_render::custom::CustomShader;
 use pe_render::faces::Read;
-use pe_render::gpu::{AdapterChoice, Card, GpuContext};
-use pe_render::testing::{self, Need};
+use pe_render::gpu::{Card, GpuContext};
+use pe_render::testing;
 use pe_render::trial::{Limits, try_out};
-use pe_render::wgpu;
 
 const WIDE: Limits = Limits { picture: 1e9, step: 1e9, wait: 1e9 };
 
@@ -20,15 +19,7 @@ fn finished(text: &str) -> CustomShader {
 #[track_caller]
 fn tried(text: &str, words: &[u32], limits: Limits) -> Option<Result<[f32; 3], String>> {
     let _one = testing::one_device_at_a_time();
-    if !testing::has_software_adapter() {
-        return None;
-    }
-    let ctx = GpuContext::headless(AdapterChoice::SoftwareOnly).expect("it was there");
-    if !ctx.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-        testing::skip(Need::Timestamps, "the software adapter has no timestamps");
-        return None;
-    }
-    Some(try_out(ctx, finished(text), words, limits))
+    Some(try_out(testing::timing_device()?, finished(text), words, limits))
 }
 
 /// One with everything a shader can have is drawn in all three ways, and its times are told.
@@ -74,13 +65,7 @@ fn a_slow_shader_is_turned_down_before_it_holds_up_the_card() {
 #[test]
 fn a_text_that_doesn_t_compile_comes_back_with_the_reason() {
     let _one = testing::one_device_at_a_time();
-    if !testing::has_software_adapter() {
-        return;
-    }
-    let ctx = GpuContext::headless(AdapterChoice::SoftwareOnly).expect("it was there");
-    if !ctx.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-        return testing::skip(Need::Timestamps, "the software adapter has no timestamps");
-    }
+    let Some(ctx) = testing::timing_device() else { return };
     let broken = CustomShader { text: "fn u_surface(".into(), words: 0, images: vec![], light: None, moves: false };
     let why = try_out(ctx, broken, &[], WIDE).expect_err("it isn't a text");
     assert!(!why.is_empty() && !why.contains("too slow"), "{why}");
@@ -90,10 +75,7 @@ fn a_text_that_doesn_t_compile_comes_back_with_the_reason() {
 #[test]
 fn the_same_card_is_found_again() {
     let _one = testing::one_device_at_a_time();
-    if !testing::has_software_adapter() {
-        return;
-    }
-    let card = Card::of(&GpuContext::headless(AdapterChoice::SoftwareOnly).expect("it was there").adapter.get_info());
+    let Some(card) = testing::software_device().map(|ctx| Card::of(&ctx.adapter.get_info())) else { return };
     let again = GpuContext::on_card(card.to_string().parse().expect("its own text")).expect("the same card");
     assert_eq!(Card::of(&again.adapter.get_info()), card);
     assert!(GpuContext::on_card(Card { device: 0xffff_fff0, ..card }).is_err());

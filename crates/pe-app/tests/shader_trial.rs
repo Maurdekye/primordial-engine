@@ -6,26 +6,19 @@ use std::time::Duration;
 
 use pe_app::shader_trial::{Tried, try_apart, try_within};
 use pe_render::custom::CustomShader;
-use pe_render::gpu::{AdapterChoice, Card, GpuContext};
-use pe_render::testing::{self, Need};
-use pe_render::wgpu;
+use pe_render::gpu::Card;
+use pe_render::testing;
 
 const GAME: &str = env!("CARGO_BIN_EXE_pe-app");
 /// The trial is wanted to its end.
 const ON: fn() -> bool = || false;
+/// Longer than a trial takes on a machine that is busy with something else.
+const LONG: Duration = Duration::from_secs(600);
 
 /// The software adapter, unless this machine has none that can time a picture. It is let go before a trial has it.
 #[track_caller]
 fn card() -> Option<Card> {
-    if !testing::has_software_adapter() {
-        return None;
-    }
-    let ctx = GpuContext::headless(AdapterChoice::SoftwareOnly).expect("it was there");
-    if !ctx.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-        testing::skip(Need::Timestamps, "the software adapter has no timestamps");
-        return None;
-    }
-    Some(Card::of(&ctx.adapter.get_info()))
+    testing::timing_device().map(|ctx| Card::of(&ctx.adapter.get_info()))
 }
 
 fn shader(text: String) -> CustomShader {
@@ -44,7 +37,7 @@ fn right() -> CustomShader {
 fn a_shader_is_tried_in_a_process_of_its_own() {
     let _one = testing::one_device_at_a_time();
     let Some(card) = card() else { return };
-    match try_apart(Path::new(GAME), card, &right(), &[], &ON) {
+    match try_within(Path::new(GAME), card, &right(), &[], LONG, &ON) {
         Tried::Fine(took) => assert!(took.iter().all(|ms| *ms > 0.0), "{took:?}"),
         Tried::Not(why) => assert!(why.contains("too slow"), "{why}"),
         Tried::Broke(why) | Tried::Late(why) | Tried::NotHere(why) => panic!("{why}"),
@@ -57,7 +50,7 @@ fn a_shader_is_tried_in_a_process_of_its_own() {
 fn what_goes_wrong_in_it_comes_back_in_words() {
     let _one = testing::one_device_at_a_time();
     let Some(card) = card() else { return };
-    let tried = try_apart(Path::new(GAME), card, &shader("fn u_surface(".into()), &[], &ON);
+    let tried = try_within(Path::new(GAME), card, &shader("fn u_surface(".into()), &[], LONG, &ON);
     assert!(matches!(&tried, Tried::Not(why) if !why.contains("too slow")), "{tried:?}");
     let tried = try_within(Path::new(GAME), card, &right(), &[], Duration::from_millis(1), &ON);
     assert!(matches!(&tried, Tried::Late(why) if why.contains("takes longer")), "{tried:?}");

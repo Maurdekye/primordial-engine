@@ -1797,6 +1797,13 @@ impl Renderer {
         self.customs.watch.set_period(ms);
     }
 
+    /// For tests: a picture that the card times counts as if it had taken a millisecond, and `ms` more for each player's
+    /// shader it was drawn with. How long a software adapter takes says more about what else the machine is doing.
+    #[doc(hidden)]
+    pub fn pretend_a_shader_takes(&mut self, ms: f64) {
+        self.customs.pretend = Some(ms);
+    }
+
     /// The pipelines for a picture with materials, made beside the frames. Until they are there it shows plain colours.
     fn map_step(&mut self, p: &Prepared, all_targets: &[Target]) {
         // Where a player's shader can't be drawn, a material without maps is.
