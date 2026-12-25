@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index f010e14d5ccf9780d14d65549375506945ee98da..cc6dd7da778746acb34797ea744bdf99a7407708 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -1936,7 +1936,8 @@ impl Walking {
+                     || stand_ins.are_in(c)
+                     || alone.iter().any(|(a, _)| a == c || lies_in(a, c))
+             };
+-            let went = if self.may_go { walks.drop_unkept(&keeps, &meets, GO_AT_ONCE) } else { Vec::new() };
++            let red = true;
++            let went = if self.may_go || red { walks.drop_unkept(&keeps, &meets, GO_AT_ONCE) } else { Vec::new() };
+             if !went.is_empty() {
+                 let is_in = |c: &CellKey| went.iter().any(|(w, within)| w == c || *within && lies_in(c, w));
+                 self.old_copies.retain(|c, _| !is_in(c));
