@@ -1,0 +1,67 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "11eb50f25d6ef69aa4a43804266f1c8411de7c89",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::how_old_far_places_are_beside_somebody_slow_who_only_stands_there"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "11eb50f25d6ef69aa4a43804266f1c8411de7c89",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::how_old_far_places_are_beside_somebody_slow"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "11eb50f25d6ef69aa4a43804266f1c8411de7c89",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::how_old_far_places_are_beside_somebody_very_slow"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
