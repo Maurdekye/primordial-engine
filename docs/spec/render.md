@@ -644,7 +644,9 @@ file never changes once a build has shipped with it.
   range, and a normal of no length is the surface's own. So one bad pixel doesn't spread.
 - **`moved` moves a corner by at most 10 cm,** and the shadow with it. The thing counts as that much larger when what is in
   view is picked.
-- **The time** it sees is the drawn time in seconds, from 0 again every hour.
+- **The time** it sees is the world's own: the frame that is drawn, and how far it is on to the next one, in seconds, from 0
+  again every hour. So everyone who sees the same moment of the world sees what a shader moves in the same place, also after
+  joining late or a rewind, and where the world stands still its shaders do.
 - **A lamp that doesn't reach a pixel** isn't given to `light` there. The key light always is.
 - **The plain values show,** with both sides and without light if the material says so, until its pipelines are made,
   on a thread and only those that a picture needs; where it doesn't compile; and for a player who hides who made the

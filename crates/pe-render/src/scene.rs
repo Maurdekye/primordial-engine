@@ -138,6 +138,14 @@ pub struct LightItem {
     pub light: pe_seams::Light,
 }
 
+/// [`Scene::time`] for a picture of the world `ahead` seconds after `frame` begins, at `hz` frames a second. It is the world's
+/// own time, so that what a shader moves is in the same place for everyone who sees the same moment of the world.
+pub(crate) fn shader_time(frame: pe_seams::Frame, ahead: f64, hz: u32) -> f32 {
+    const HOUR: u64 = 3_600;
+    let hz = u64::from(hz.max(1));
+    ((frame.0 % (HOUR * hz)) as f64 / hz as f64 + ahead).rem_euclid(HOUR as f64) as f32
+}
+
 /// What one frame draws: built from a frame view (simulated poses: the capture) or from the display layer's frame.
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
@@ -157,7 +165,7 @@ pub struct Scene {
     pub faces: Vec<crate::faces::FaceItem>,
     /// The players' foxes (render.md 8.5): skinned, lit, shadowed and depth-tested like `items`.
     pub avatars: Vec<crate::skin::AvatarItem>,
-    /// The time that players' shaders see, seconds: from 0 to an hour, then from 0 again.
+    /// The time that players' shaders see, seconds: from 0 to an hour, then from 0 again ([`shader_time`]).
     pub time: f32,
     /// Which part of the world is there: lights go out towards its edge (edge.rs).
     pub edge: crate::edge::Edge,

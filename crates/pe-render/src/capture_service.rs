@@ -315,6 +315,8 @@ impl CaptureServer {
         };
         let (camera, target, fov_deg) = aimed;
         let mut scene = Scene::simulated(view);
+        // Every world the game opens runs at this rate.
+        scene.time = crate::scene::shader_time(view.frame, 0.0, pe_seams::SimRate::DEFAULT.hz());
         scene.highlight(&o.highlight);
         let labels = if o.labels.is_empty() { vec![] } else { place_labels(&scene, &camera, o.size, &o.labels) };
         let visible = if o.visible { visible_list(&scene, &camera, o.size) } else { vec![] };

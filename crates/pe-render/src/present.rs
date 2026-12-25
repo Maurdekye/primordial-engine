@@ -772,6 +772,9 @@ impl Presenter {
             }
         }
         scene.environment.veil = veil;
+        // Where the views stop coming, the shaders stop with the things they are on.
+        let ahead = display.t_draw.secs_since(newest.sim_time).min(display.span.max(0.0));
+        scene.time = crate::scene::shader_time(newest.frame, ahead, self.sim_rate_hz);
         let status = self.status.as_ref().and_then(|s| s.get());
         PresentedFrame { scene, display, effects, notices, status }
     }
@@ -811,6 +814,36 @@ mod tests {
         s.publish(view(1));
         s.publish(view(2));
         assert_eq!(s.newest().unwrap().frame, Frame(2));
+    }
+
+    /// (render.md 6.3) Players' shaders see the world's time: the same on every machine for the same moment of the world,
+    /// whatever its clock says, moving on between two views, and standing still with the world.
+    #[test]
+    fn shaders_see_the_time_of_the_world() {
+        let presenter = || {
+            let display = DisplaySettings {
+                drawn_time: DrawnTime::Present { l_max: Duration::from_millis(100) },
+                ..DisplaySettings::default()
+            };
+            Presenter::new(display, EffectSettings::default(), Environment::default(), 60)
+        };
+        // Frame `f`, which began at `began` ms by the machine's own clock, drawn `after` ms later.
+        let time = |p: &mut Presenter, f, began: i64, after: i64| {
+            let v = Arc::new(FrameView { sim_time: HostTime::from_millis(began), ..(*view(f)).clone() });
+            let at = LocalPresentation { display_time: HostTime::from_millis(began + after), hands: [None, None] };
+            p.frame(&v, &at, &[]).scene.time
+        };
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} s, not {b} s");
+        near(time(&mut presenter(), 90, 1_500, 0), 1.5);
+        near(time(&mut presenter(), 90, 987_654_321, 0), 1.5);
+        near(time(&mut presenter(), 90, 1_500, 10), 1.51);
+        near(time(&mut presenter(), 3_600 * 60 + 90, 5_000, 0), 1.5);
+        let p = &mut presenter();
+        near(time(p, 90, 1_500, 0), 1.5);
+        // No further than anything else is drawn past the last view: 0.1 s and a picture's length.
+        let stood = time(p, 90, 1_500, 5_000);
+        assert!((1.6..1.7).contains(&stood), "{stood} s");
+        assert_eq!(time(p, 90, 1_500, 9_000), stood, "it stands still with the world");
     }
 
     /// The white-void entry: the first frame drawn is all veil, which lifts over the reveal's length by the display
