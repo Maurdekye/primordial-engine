@@ -332,9 +332,10 @@ pub struct DisplayLayer {
     history: VecDeque<Arc<FrameView>>,
     /// The views taken into the history so far: the newest one's number.
     taken: u64,
-    /// The objects that aren't at rest: whatever changed within the history, moves, is blended or cued, or is the local
-    /// player's. Every other object has no state here and is drawn where the newest view has it, so a frame costs what
-    /// is in here and a view what changed in it, however many objects rest (Isolation Invariance).
+    /// The objects that aren't at rest: whatever changed within the history, but for what came and lies still, and whatever
+    /// moves, is blended or cued, or is the local player's. Every other object has no state here and is drawn where the
+    /// newest view has it, so a frame costs what is in here and a view what changed in it, however many objects rest
+    /// (Isolation Invariance).
     objects: BTreeMap<ObjectId, ObjState>,
     /// Every object keeps its state ([`DisplayLayer::let_none_rest`]).
     none_rest: bool,
@@ -748,6 +749,12 @@ impl DisplayLayer {
                 && let Some(was) = d.was
             {
                 self.gap_drawn.insert(o.id, (WorldPose::of(was), false));
+            }
+            // New, still, and in no view kept: every rule draws it where it is, so it is at rest from the start. A place
+            // that comes into view is thousands of such things.
+            let quiet = d.was.is_none() && !self.gap_open && !self.none_rest && o.flags == ViewFlags::default();
+            if quiet && ObjState::default().rests(o) && self.history.iter().all(|v| v.object(o.id).is_none()) {
+                return;
             }
             self.objects.entry(o.id).or_default().changed = self.taken;
         });
