@@ -634,8 +634,7 @@ file never changes once a build has shipped with it.
   then those that nothing is nearer than. Both goes have the same depth to the last bit (`@invariant`). So a corner is
   worked out twice for each eye. See-through and cut-out surfaces don't have this, which is why a layer has less to spend.
   Pictures and cards come after them, so that one lying flat on such a wall is seen.
-  - **In the very same place** each of several is worked out, so a stack of plates there costs what all of them do. What
-    makes pictures slow is turned off (below), also when many shaders share the blame (tested with 40 plates and ten).
+  - **In the very same place** each of several is worked out, so a stack of plates there costs what all of them do.
 - **Its inputs** are a run of 32-bit words in one table, a run for each different set of values. Changing one regroups
   nothing. A thing whose number of words or images isn't the shader's shows its plain values. The table takes 64 MB at
   most [I]; whatever finds no room there has zeros for its inputs until there is some. When it is full, all runs are laid
@@ -645,30 +644,22 @@ file never changes once a build has shipped with it.
   range, and a normal of no length is the surface's own. So one bad pixel doesn't spread.
 - **`moved` moves a corner by at most 10 cm,** and the shadow with it. The thing counts as that much larger when what is in
   view is picked.
-- **The time** it sees is the drawn time in seconds, from 0 again every hour.
+- **The time** it sees is the world's own: the frame that is drawn, and how far it is on to the next one, in seconds, from 0
+  again every hour. So everyone who sees the same moment of the world sees what a shader moves in the same place, also after
+  joining late or a rewind, and where the world stands still its shaders do.
 - **A lamp that doesn't reach a pixel** isn't given to `light` there. The key light always is.
 - **The plain values show,** with both sides and without light if the material says so, until its pipelines are made,
   on a thread and only those that a picture needs; where it doesn't compile; and for a player who hides who made the
   material. It is tried once, and the source is told why it failed.
 - **wgpu's own checks stay on** for this text: reads past the end of a list, and loops.
 - **Far away** a stand-in has the plain values. A thing without any is drawn on its own at any distance.
-- **One that makes pictures slow is turned off (`watch.rs`),** for this run of the game, and its things have their plain
-  values. What a shader costs shows only in the picture: how close a thing is, how many lie on each other, how many lamps and
-  shadows there are. So when 15 pictures in a row take the graphics card longer than one and a half of the display's
-  periods (25 ms in a window) [I], no player's shader is drawn for a moment. Then they come back one by one, a dozen pictures
-  each, and when a picture is too long again, the one that costs the most of it goes for good. If pictures are as slow
-  without any, none is to blame, and the next search comes 3,000 pictures later at the earliest. Captures don't count.
-  - **It needs the card's own clock** (`TIMESTAMP_QUERY`). On a card without one the trial (below) turns every shader down.
-  - **It can't stop one picture that takes seconds.** That is what the trial is for, and what follows a reset.
-  - **While one is being tried** (below) no picture counts: the card has other work then too.
-- **When the graphics card resets (4.1), those in the last four pictures aren't drawn again** in this run, nor one that was
-  being compiled: any of them may have done it. Captures count. After a driver update that is unjust to them, until the next start. If one
-  was being tried just then, or its trial went wrong in the last 5 s [I], it takes the blame alone, and
-  gets one more trial in a later run, as one that took too long. A trial's end excuses the others once, and only if it lost
-  the card itself or gave no answer. Their 20 s (below) begin anew. A new commit gives one another chance at once.
+- **None is turned off for being slow** (the user, 2026-12-25: "never turn them off"), nor for a reset of the graphics card
+  (4.1): the next renderer draws them all again at once ("draw them again at once").
 - **A player can turn them all off** in the menu, under Configuration > Display, from the next picture on (setting
   `shaders.players`; the row is there in a run that can draw them). Then none is asked for, read or tried either. Hiding a
   player hides theirs, with their pictures and sounds, and they aren't asked for, tried or compiled either.
+- **Without the menu,** if the card resets before it can be reached: the line `shaders.players = false` in `settings.txt`,
+  before the game is started, turns them all off, and `PE_PLAYER_SHADERS=0` does for one run.
 - **What nobody looks at costs nothing:** only shaders in the picture are asked for, and one that no look has any more is
   forgotten.
 
@@ -677,38 +668,43 @@ once more, without a window or a world, and that process draws the shader's defa
 see-through, 16, 64 and 256 pixels wide, and once for both eyes. The driver's compiler and the card meet the shader there
 first, and what breaks is that process.
 
-- **Turned down is** what would take longer than 500 ms for a headset picture full of it [I], what the driver fails on, and
-  what isn't done 20 s after the trial has the card [I]. What goes wrong before that isn't put down to the shader.
-- **Turning them all off, closing the game or changing to another card ends a trial.** It counts as if it hadn't begun. One that wasn't done, that lost the card or gave no answer, or during whose trial the
+- **Turned down is** what the driver fails on and what loses the card. Nothing is for being slow, neither to draw nor to
+  compile. But a driver's compiler may never end over a text, and the others wait for their turn, so a trial that isn't done
+  10 minutes after it has the card counts as one that failed [I]. What goes wrong before that isn't put down to the shader.
+- **Turning them all off, closing the game or changing to another card ends a trial.**
+  It counts as if it hadn't begun. One that wasn't done, that lost the card or gave no answer, or during whose trial the
   game ended, gets one more in a later run.
 - **The game's own pictures wait** while the card is at one of the trial's. So a step that would take longer than 50 ms isn't
-  drawn [I], and between two pictures the trial pauses for about one of the game's. Of the first and smallest nothing is
-  known beforehand: when two in a row take longer than 200 ms [I], the trial ends there.
+  drawn [I], and the shader passes without it. The picture for both eyes is 64 pixels wide, or 16 where that would take
+  longer. Between two pictures the trial pauses for about one of the game's.
 - **It has limits on memory, processors and time, but no walls:** a graphics driver can't be reached from inside the sandbox.
   Its text has been through `pe-shader-read` and the game's checks, and the same driver would compile it in the game next.
 - **Once for each card, driver and version of the game,** whose text is around the player's. On Windows the window (DX12) and
   the headset (Vulkan) count as two cards. How it went is kept in `shaders.txt` (below), for the last four.
-- **One after the other.** After three of a player's failed, no more of theirs is tried until the next start [I]. That goes
-  by who made the material.
-- **It has seen one case only:** the defaults, four lamps, one layer. The rest is for the budget and for `watch.rs`.
+- **One after the other,** and each, whatever became of the player's others.
+- **It has seen one case only:** the defaults, four lamps, one layer.
 
 **Not measured yet:** how long the game's own pictures take during a trial, and whether a reset of the card in that
-process holds them up. How long the renderer's own compiling takes has no limit: its thread holds the lock under which
-pipelines are made, so meanwhile a new kind of picture (the headset's, as it starts) and quitting wait for it. The
-driver has seen the text by then, and keeps what it made of it.
+process holds them up.
 
-**So the game draws no player's shader yet,** unless it is started with `PE_PLAYER_SHADERS=1`, and then those that were
-committed on that machine, or with `PE_PLAYER_SHADERS=all`, and then everyone's (`crates/pe-app/src/player_shaders.rs`), for
-trying them out. Committing, saving and sending them works everywhere (world-model.md 7.9c, api.md 7), and who doesn't draw
-one sees the material's plain values.
+**The renderer's own compiling has no limit and holds up no picture:** things have their plain values until it is done. Its
+thread makes one pipeline after the other, each under a `creation_lock` of its own (`one_by_one` in shaders.rs). So the
+headset as it starts, a new kind of picture and leaving VR wait for the one it is at, and for no other; whoever waits goes
+first (`others_first` in gpu.rs). Closing the window waits for none: it goes at once and the home is saved, and only then the
+process waits for the pipeline that is left (`custom::finish_left`), since a driver mustn't be at work as it ends. On Vulkan the
+driver has seen the text by then and keeps what it made of it; on D3D12 what Windows' compiler makes of it isn't kept.
+
+**The game draws everyone's shaders,** unless the player turned them off (above) or it was started with
+`PE_PLAYER_SHADERS=1`, and then only those that were committed on that machine, or with `PE_PLAYER_SHADERS=0`, and then none
+(`crates/pe-app/src/player_shaders.rs`). Committing, saving and sending them works everywhere (world-model.md 7.9c, api.md
+7), and who doesn't draw one sees the material's plain values.
 
 - **The text is read by `pe-shader-read`** beside the game, in the sandbox, one at a time, with 512 MiB and 10 s. Its list of
   inputs has to be the one the shader was committed with, and the authors' helpers this game's version.
 - **`shaders.txt`** beside the settings says which shaders were committed on this machine and how each did on each card. The
-  thread that has them tried writes it, never the one that draws. A second game on the same computer only reads it. A line
-  is written before a shader's trial, another before the renderer gets it, and one once the renderer has had it for 20 s, or
-  refused it, or the game closes. If the game ended after the second without a third, the shader isn't tried again until it
-  is committed anew: it may be what ended the game. Nor is one whose trial failed.
+  thread that has them tried writes it, never the one that draws. A second game on the same computer only reads it, until
+  the first has closed and it is started anew. A line is written before a shader's trial, and another when the renderer
+  gets it. One whose trial failed isn't tried again until it is committed anew.
 
 ## 7. Time: interpolation, the drawn time (X8) and rates
 
