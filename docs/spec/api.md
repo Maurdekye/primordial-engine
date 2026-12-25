@@ -1148,6 +1148,10 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
   - **The text is read before anything is submitted** (7.2). What is wrong with it refuses the op as `compile`, with one
     diagnostic of kind `shader` that has the line and the column. There's no check tool of its own: a dry run reads it the
     same way.
+  - **A new version is for every object that uses the shader,** a copy as well as the one it was copied from. For one object
+    alone it's committed as a new shader with a name of its own and set as that object's `Material.shader`; the same change
+    `remove`s the old component there, which would stay without effect. The next change `add`s the new one with its values.
+    A `Material` that several objects name (`Renderer.material`) is theirs together: the one needs its own first.
   - **What a new version takes from objects** is in the outcome's `notes`, dry or live: each input that is gone or has
     another type, if some object had a value there that isn't the default.
   - **The caller's own next edit isn't stale because of it.** A new version changes the version of every object with its
