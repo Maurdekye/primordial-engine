@@ -1,0 +1,24 @@
+diff --git a/crates/pe-replica/src/replica/stood.rs b/crates/pe-replica/src/replica/stood.rs
+index 28b8f0aa7629587b4aeb6fb6b257db7b86345d1a..f1bb440d4ba92972e26f7b533bd65fad63767540 100644
+--- a/crates/pe-replica/src/replica/stood.rs
++++ b/crates/pe-replica/src/replica/stood.rs
+@@ -115,7 +115,7 @@ impl FixedAround {
+         origin: Pos,
+         cells: impl IntoIterator<Item = CellKey>,
+     ) -> BTreeSet<ObjectId> {
+-        let (mut out, now) = (BTreeSet::new(), std::cell::OnceCell::new());
++        let (mut out, now) = (BTreeSet::new(), std::cell::OnceCell::<()>::new());
+         for c in cells {
+             let corners = c.min_corner().zip(cell_size(c.level));
+             let Some((lo, hi)) = corners.and_then(|(lo, edge)| Some((lo, lo.checked_add(Offset([edge; 3])).ok()?)))
+@@ -125,8 +125,8 @@ impl FixedAround {
+             let area = Area { lo: (lo - origin).0, hi: (hi - origin).0 };
+             for d in around(c, lo, hi) {
+                 let fixed = self.cells.entry(d).or_insert_with(|| {
+-                    let now = now.get_or_init(|| world.cells_now());
+-                    let all = world.with_all_below(now.things_in(&[(d, false)]));
++                    let _ = &now;
++                    let all = world.with_all_below(world.things_in(&[(d, false)]));
+                     let fixed = all.into_iter().filter(|x| image.has_static(*x));
+                     fixed.filter_map(|x| Some((x, Area::of_body(world, origin, x)?))).collect()
+                 });
