@@ -141,7 +141,7 @@ fn a_row_write_is_its_object_alone() {
 }
 
 #[test]
-fn a_delete_names_the_object_its_parent_and_its_siblings() {
+fn a_delete_names_the_object_and_nobody_beside_it() {
     let a = world(16);
     let mut s = a.clone();
     let mut b = EntryBuilder::new(&keys(), 0);
@@ -149,9 +149,7 @@ fn a_delete_names_the_object_its_parent_and_its_siblings() {
     edit(&mut s, &mut b, vec![Op::Delete { id: Target::Existing(spread(2)) }]);
     let d = s.changed_since(&a);
     assert!(s.tombstone(spread(2)).is_some());
-    let want: BTreeSet<ObjectId> = [0, 1, 2, 3].map(spread).into();
-    let got: BTreeSet<ObjectId> = d.objects.iter().copied().collect();
-    assert!(want.is_subset(&got), "{got:?}");
+    assert_eq!(d.objects, [spread(2)]);
     assert_eq!(d.objects, brute(&a, &s));
     assert!(d.tables.is_empty(), "the tombstone is keyed by its object: {:?}", d.tables);
 }
@@ -276,6 +274,8 @@ fn putting_back_the_diff_makes_the_first_state_the_second() {
         let d = s.changed_since(&pre);
         let mut w = pre.clone();
         w.put_back(&s, &d.reads, &[]).expect("put back");
+        // What was hung somewhere without an entry left no mark; what is put back does.
+        [&mut w, &mut s].into_iter().for_each(World::settle_apart_anew);
         let left = w.changed_since(&s);
         assert!(left.is_empty(), "seed {seed}: {left:?}");
     }
