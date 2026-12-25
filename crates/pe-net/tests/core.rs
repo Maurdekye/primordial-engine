@@ -2822,11 +2822,13 @@ fn a_link_lost_with_the_connection_that_took_its_place_is_told_down() {
         if join_requests(&net.nodes[y], kx) == 0 || down(&net) > 0 {
             continue;
         }
-        replaced += 1;
         cut_off(&mut net, x);
         net.run(12_000);
         assert_eq!(down(&net), 1, "round {round}: {:?}", net.nodes[y].events);
         assert!(!net.up(y, kx), "round {round}");
+        // Only where Y closed it. Else the old link had won, and was lost to silence.
+        let closed = |l: &Lifecycle| matches!(l, Lifecycle::Refused { peer, by_me: true, .. } if *peer == kx);
+        replaced += usize::from(net.nodes[y].life.iter().any(closed));
         if replaced == 3 {
             break;
         }
