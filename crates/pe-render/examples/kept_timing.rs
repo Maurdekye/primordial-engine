@@ -174,8 +174,8 @@ fn moving(r: &mut Renderer, color: &wgpu::TextureView, size: [u32; 2], frames: u
     println!("4,000 things in view, some move in every picture; ms, median / 95th percentile / longest");
     let mut objects: Vec<KeptObject> = (0..4_000).map(|i| thing(i, Lie::InView)).collect();
     objects.sort_by_key(|o| o.item.as_ref().map(|it| it.id));
-    let mut s = Scene::default();
-    s.kept = objects.iter().map(|o| (o.item.as_ref().unwrap().id, o.clone().into())).collect();
+    let kept = objects.iter().map(|o| (o.item.as_ref().unwrap().id, o.clone().into())).collect();
+    let mut s = Scene { kept, ..Default::default() };
     let rot = DQuat::from_rotation_x(-0.15);
     let aspect = size[0] as f32 / size[1] as f32;
     let camera =
