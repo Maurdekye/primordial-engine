@@ -1,0 +1,94 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "08f52c57a559626ad020edd11d5cd191e86d3a67",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--release"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "08f52c57a559626ad020edd11d5cd191e86d3a67",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--release"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "08f52c57a559626ad020edd11d5cd191e86d3a67",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c885c2376da609a9222829fd28cf02ec2cde7be9",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--release",
+    "--lib",
+    "--",
+    "places::tests"
+   ],
+   "fails": [
+    "the_game_and_a_job_beside_it_dont_pay_for_each_other"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ba1b67f3e3d84de44a58e99351d69ae7b53ed007",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--release",
+    "--lib",
+    "--",
+    "places::tests"
+   ],
+   "fails": [
+    "the_tables_of_threads_that_ended_go"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
