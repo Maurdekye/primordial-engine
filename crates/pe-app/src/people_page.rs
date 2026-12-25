@@ -39,7 +39,7 @@ use crate::settings::{SettingValue, Settings, player_key};
 use crate::talk_page::TalkPage;
 
 /// The page's first button id (the Sessions page's end below, My Domain's 0x100000 above).
-pub const BASE: u32 = 0x3_0000;
+pub const BASE: u32 = 0x3_8000;
 /// Ids per player.
 const PER: u32 = KIN + crate::kin_page::IDS;
 const QUIETER: u32 = 0;
@@ -142,6 +142,8 @@ pub struct PeoplePage {
     fill: Option<(u32, u8)>,
     /// (The Private item) The domain's invited keys while it has an Access row to invite to; `None`: no Invite.
     invited: Option<Vec<MemberKey>>,
+    /// (Regions) Who of the others is in this domain, but too far away to be seen.
+    far: Vec<MemberKey>,
     /// (crate::hidden) Whose pictures, sounds and files are in the world, and the setting that hides them.
     media: Option<(Hidden, Vec<MemberKey>)>,
     /// The agreed table of roles, this machine's member, and whether the domain is saved.
@@ -190,6 +192,7 @@ impl Default for PeoplePage {
             split: Vec::new(),
             fill: None,
             invited: None,
+            far: Vec::new(),
             media: None,
             gov: None,
             kin: None,
@@ -417,9 +420,26 @@ impl PeoplePage {
     }
 
     /// How many things of `who`'s would go: the question, with the button's second press now waited for.
-    pub fn counted(&mut self, who: MemberKey, n: usize) {
+    /// In a domain with a range only what is near could be counted, and more may lie anywhere: the question says so, and is asked also
+    /// where there is nothing near.
+    pub fn counted(&mut self, who: MemberKey, n: usize, reach: crate::spawn::Reach) {
         let Some((_, id, _)) = self.counting.take_if(|c| c.0 == who) else { return };
         let name = name(&who);
+        if reach == crate::spawn::Reach::Near {
+            self.asked = Some((id, std::time::Instant::now() + ASKED));
+            self.message = Some(match n {
+                0 => format!(
+                    "There may be things {name} made, here or farther away. Press again to delete what {name} made in this whole domain. It can't be undone."
+                ),
+                n => {
+                    let things = if n == 1 { "thing" } else { "things" };
+                    format!(
+                        "Press again to delete what {name} made in this whole domain: at least {n} {things}. It can't be undone."
+                    )
+                }
+            });
+            return;
+        }
         self.message = Some(match n {
             0 => format!("Nothing {name} made is here to delete"),
             n => {
@@ -542,6 +562,11 @@ impl PeoplePage {
         self.roles.press(id, &table, Some(self.rights?), fresh)
     }
 
+    /// (Regions) Who of the others is in this domain, but too far away to be seen.
+    pub fn set_far(&mut self, far: Vec<MemberKey>) {
+        self.far = far;
+    }
+
     /// (crate::hidden) Whose pictures, sounds and files are in the world, and the setting that hides them.
     pub fn set_media(&mut self, media: Option<(Hidden, Vec<MemberKey>)>) {
         self.media = media;
@@ -615,11 +640,15 @@ impl PeoplePage {
         let more = |id: u32, k: &MemberKey| {
             invite(id, k).into_iter().chain(held(k).map(|_| Button::new(id + RIGHTS, "Rights")))
         };
+        let far = self.far.clone();
         let rows = others
             .iter()
             .map(|k| {
                 let id = BASE + self.slot(k) * PER;
-                let role = held(k).map(|r| format!("{r} · ")).unwrap_or_default();
+                let mut role = held(k).map(|r| format!("{r} · ")).unwrap_or_default();
+                if far.contains(k) {
+                    role += "far away · ";
+                }
                 let Some(s) = settings else {
                     let buttons = more(id, k).collect();
                     return Row {
@@ -910,9 +939,10 @@ mod tests {
         p.press(delete.id, None);
         assert_eq!((p.take_count(), p.take_clear(), all(&mut p).label.as_str()), (Some(sam), None, "Counting…"));
         p.press(delete.id, None);
-        p.counted(me, 3);
+        use crate::spawn::Reach::{All, Near};
+        p.counted(me, 3, All);
         assert_eq!((p.take_clear(), all(&mut p).enabled), (None, false), "not before it says how many");
-        p.counted(sam, 214);
+        p.counted(sam, 214, All);
         assert!(
             p.message.as_ref().is_some_and(|m| m.starts_with("Press again to delete 214 things ")),
             "{:?}",
@@ -922,8 +952,17 @@ mod tests {
         p.press(delete.id, None);
         assert_eq!((p.take_clear(), p.take_clear()), (Some(sam), None));
         p.press(delete.id, None);
-        p.counted(sam, 0);
+        p.counted(sam, 0, All);
         assert_eq!(all(&mut p).label, "Delete all", "there is nothing to ask about");
+        // With a range the question says that it is about the whole domain, and is asked with nothing near too.
+        for (n, says) in [(214, "in this whole domain: at least 214 things."), (0, "There may be things ")] {
+            p.press(delete.id, None);
+            p.counted(sam, n, Near);
+            assert!(p.message.as_ref().is_some_and(|m| m.contains(says)), "{:?}", p.message);
+            assert_eq!((p.take_clear(), all(&mut p).label.as_str()), (None, "Press again"));
+            p.press(delete.id, None);
+            assert_eq!(p.take_clear(), Some(sam));
+        }
         p.take_count();
         let table = p.gov.clone().unwrap().0;
         p.set_gov(Some((table.clone(), sam, true)));
@@ -1161,6 +1200,19 @@ mod tests {
         assert!(spec.sections[0].rows[1].dim);
         assert_eq!(ids(&spec, 1)[2].1, "Unmute");
         assert_eq!(spec.lines.last().unwrap(), "Player b2b2b2b2 muted, for you only");
+    }
+
+    /// Who is far away can be muted, and given or refused rights, as if they stood beside this player, and their row says where they
+    /// are.
+    #[test]
+    fn a_far_player_s_row_says_so() {
+        let s = Settings::in_memory();
+        let mut p = PeoplePage::default();
+        p.set_far(vec![B]);
+        let spec = p.spec(&[A, B], Some(&s));
+        assert_eq!([0, 1].map(|i| spec.sections[0].rows[i].detail.clone()), ["Voice 100%", "far away · Voice 100%"]);
+        assert_eq!(ids(&spec, 1).len(), 3);
+        assert_eq!(p.spec(&[B], None).sections[0].rows[0].detail, "far away · Voice isn't running");
     }
 
     /// Louder stops at the store's 200 %, Quieter at 0 %, and the button greys out at each end.
