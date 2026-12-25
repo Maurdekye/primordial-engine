@@ -79,7 +79,6 @@ pub mod skin;
 #[doc(hidden)]
 pub mod testing;
 pub mod trial;
-mod watch;
 pub mod window;
 
 pub use pe_seams;
