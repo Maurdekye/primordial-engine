@@ -620,6 +620,9 @@ pub struct UiOutput {
     /// What the window's hand holds has a panel that the mouse presses: it stays in the hand without the button, until a
     /// click that no panel took ([`crate::desktop_hand::MouseGrip`]). In VR the other hand presses, and nothing reads this.
     pub stays: bool,
+    /// The mouse points at that panel: the window's hand stays where it last pointed beside it, since what it holds is
+    /// drawn over the panel.
+    pub over: bool,
     /// The menu is open: nothing may stand in front of it.
     pub menu_open: bool,
     /// What the left and the right hand feel of the UI in this frame. Each event is in one frame only, however long a

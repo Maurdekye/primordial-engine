@@ -736,7 +736,8 @@ impl DesktopView {
             (x / size[0].max(1) as f64 * 2.0 - 1.0, 1.0 - y / size[1].max(1) as f64 * 2.0)
         });
         let (tx, ty) = ((fov.right as f64).tan(), (fov.up as f64).tan());
-        let dir = camera.pose.rot * DVec3::new(nx * tx, ny * ty, -1.0).normalize();
+        let pointed = DVec3::new(nx * tx, ny * ty, -1.0).normalize();
+        let dir = camera.pose.rot * pointed;
         let roll = (self.pointer.keys[7] as i32 - self.pointer.keys[6] as i32) as f64;
         // The menus first: a press that lands on a panel is theirs, and the hand doesn't see it.
         let ui_out = self.cfg.ui.as_mut().map(|ui| {
@@ -767,6 +768,7 @@ impl DesktopView {
             })
         });
         let left = self.pointer.closes_hand(ui_out.as_ref());
+        let dir = camera.pose.rot * self.pointer.grip.aims(pointed, ui_out.as_ref());
         // A text field took the keyboard: the controls held then let go, so the player stops where they are.
         let typing = ui_out.as_ref().is_some_and(|o| o.text);
         if typing && !self.pointer.typing {
@@ -1153,6 +1155,12 @@ mod tests {
             "a quick click takes and lets go"
         );
         assert!(hand(Some(true), false, false) && hand(None, true, false) && hand(Some(false), true, false));
+        // While the pointer is on the panel, the hand points where it last did beside it.
+        let (aside, on, off) = (DVec3::new(-0.1, 0.0, -1.0), DVec3::new(0.3, 0.0, -1.0), DVec3::new(0.9, 0.0, -1.0));
+        let over = UiOutput { stays: true, over: true, ..Default::default() };
+        assert_eq!(p.grip.aims(aside, Some(&ui(true, false))), aside);
+        assert_eq!([on, off].map(|d| p.grip.aims(d, Some(&over))), [aside; 2]);
+        assert_eq!(p.grip.aims(off, Some(&ui(true, false))), off);
     }
 
     /// Keys typed into a text field: the layout's characters, Backspace that repeats, one Enter or Escape per press,

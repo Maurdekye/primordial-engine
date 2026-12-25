@@ -1244,7 +1244,6 @@ impl ArchiveUi {
         let Some(own) = of(hand).or_else(|| of(2)) else { return };
         out.stays |= !input.draw_rays;
         let aside = if hand == 0 { -ASIDE } else { ASIDE };
-        let pose = crate::artifact::beside_hand(own.origin, &input.head, ABOVE_HAND, aside, input.scale);
         // Just taken, or held as the player arrived in this domain.
         if self.panel.is_none() || !archive.opened.load(Ordering::Relaxed) {
             archive.open();
@@ -1257,19 +1256,26 @@ impl ArchiveUi {
             shown.spec.lines.push(PUT_DOWN.into());
         }
         let scale = PANEL_SCALE * input.scale;
-        let p = self.panel.get_or_insert_with(|| MenuPanel::new(shown.spec.clone(), pose, scale));
-        (p.spec, p.pose, p.scale) = (shown.spec, pose, scale);
+        let p = self.panel.get_or_insert_with(|| MenuPanel::new(shown.spec.clone(), input.head, scale));
+        (p.spec, p.scale) = (shown.spec, scale);
+        crate::artifact::place(p, own.origin, input, ABOVE_HAND, aside);
         // The clicking pointer: the other hand in VR, the mouse in the window. A press the menu took isn't the panel's.
         let clicker = if input.draw_rays { of(1 - hand) } else { of(2) };
         let mut hover = None;
+        let clicker = clicker.filter(|r| !out.took[r.pointer]);
+        // The whole panel takes its presses, also between its buttons, and nothing behind it is pointed at.
+        let on_panel = clicker.filter(|r| p.hit(r.origin, r.dir).is_some());
+        if let Some(r) = on_panel {
+            out.took[r.pointer] = r.clicks > 0 || r.pressed;
+            out.over |= !input.draw_rays;
+        }
         // What it points at: a button, or, while the panel waits for one, the nearest object.
-        let aimed = clicker.filter(|r| !out.took[r.pointer]).and_then(|r| {
+        let aimed = clicker.and_then(|r| {
             let button = p.aimed(r.origin, r.dir).map(|(id, hit)| (r, On::Button(id), hit.distance));
             button.or_else(|| {
                 let reach = crate::index::REACH * input.scale;
                 let markers = pe_render::markers::shown().load(Ordering::Relaxed);
-                let hit = shown
-                    .picking
+                let hit = (shown.picking && on_panel.is_none())
                     .then(|| crate::index::pick(&mut self.near, view, r.origin, r.dir, reach, held, markers))?;
                 hit.map(|(id, at)| (r, On::Object(id), at))
             })
@@ -1732,6 +1738,8 @@ f 5 6 12 11\nf 6 1 7 12\n";
             };
             let mut out = UiOutput::default();
             ui.held(&a, (ObjectId::from_u128(5), 1), &view, &input, &mut out);
+            // The hand stays where it was while the pointer is on the panel, or what it holds would lie over the buttons.
+            assert_eq!(out.over, ui.panel.as_ref().is_some_and(|p| p.hit(head.pos, dir).is_some()));
             grip.closed(left, clicks, Some(&out))
         };
         let ahead = glam::DVec3::NEG_Z;
@@ -1746,10 +1754,13 @@ f 5 6 12 11\nf 6 1 7 12\n";
             (-150..150).flat_map(|x| (-150..150).map(move |y| glam::DVec3::new(at(x), at(y), -1.0).normalize()));
         let aimed = |d: &glam::DVec3| panel.aimed(head.pos, *d).map(|(id, _)| id);
         let save = rays.clone().find(|d| aimed(d) == Some(SAVE)).expect("the button can be aimed at");
-        let beside = rays.find(|d| aimed(d).is_none()).expect("somewhere beside it");
+        let between = rays.clone().find(|d| aimed(d).is_none() && panel.hit(head.pos, *d).is_some()).expect("its edge");
+        let beside = rays.find(|d| panel.hit(head.pos, *d).is_none()).expect("somewhere beside it");
         assert!(frame(&mut ui, save, true, 0), "the pointer crosses the panel");
         assert!(frame(&mut ui, save, false, 0), "the button goes up");
         assert!(!a.shown().picking, "nothing was pressed yet");
+        assert!(frame(&mut ui, between, true, 1), "a click between its buttons");
+        assert!(frame(&mut ui, save, false, 0));
         assert!(frame(&mut ui, save, true, 1), "a click on the panel");
         version(first);
         assert!(a.shown().picking, "\"Save an object\" was pressed: {:?}", a.shown());

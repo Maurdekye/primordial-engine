@@ -2062,7 +2062,8 @@ panel sits to the right of the menu's, turned 20 degrees toward the head, and is
 An artifact (the user's artifacts principle; @coordinator-opus's D1 to D5): a small slab named `Archive` (a placeholder
 name), one of the built-ins, as the Index is, so it is taken out or added to My Domain like any of them (crate::archive).
 
-- **Its panel** shows beside the hand that holds it, only on this machine. The other hand's trigger clicks it, or the
+- **Its panel** shows beside the hand that holds it, only on this machine; in the window it is in the picture, right of
+  its middle, as is the Index's and a held file's (`artifact::place`). The other hand's trigger clicks it, or the
   mouse in the window. It starts with the folders the player allowed, then their home folder and drives (`/` on Linux)
   to look for others, and lists folders and the files something in the game can use, 8 to a page, saying how many
   others it left out. Hidden files and folders are never listed.
