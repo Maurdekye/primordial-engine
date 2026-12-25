@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/part.rs b/crates/pe-world/src/part.rs
+index f50417fd8bdea82fa07bab12a1862b10f3aa9c93..23678fb94313708c28c716580405b742c848e61b 100644
+--- a/crates/pe-world/src/part.rs
++++ b/crates/pe-world/src/part.rs
+@@ -221,7 +221,7 @@ impl World {
+         w.follow_alone(self, from, &ids);
+         // What came just as it is here changes nothing: all that became of it was worked out here all the same.
+         let other: Vec<ObjectId> = ids.iter().copied().filter(|x| !self.same_but_digest(&w, *x)).collect();
+-        w.were_put_in(&other);
++        w.were_put_in(if other.is_empty() { &ids } else { &ids });
+         *self = w;
+         Ok(())
+     }
