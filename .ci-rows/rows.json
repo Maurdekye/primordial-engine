@@ -1,0 +1,40 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f7a59bb4edc9a847ab9a97d819f1e1c52ceb56a8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7c64bd9cb2b88ffd1d4bd1390f8701a9d97dd7b9",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "a_word_on_how_far"
+   ],
+   "fails": [
+    "a_word_on_how_far_somebody_has_settled_counts_also_in_a_statement_that_isn_t_kept"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
