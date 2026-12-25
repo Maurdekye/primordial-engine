@@ -1,0 +1,165 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "997fbbb68fbe308ea69ff724cacb9476de1296c3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "a_place_that_differs_where_two_stand",
+    "a_place_that_came_out_otherwise",
+    "whoever_comes_to_a_slow_player_s_place",
+    "mending",
+    "walking::differ",
+    "one_against_one",
+    "games_that_go_wrong",
+    "whoever_went_wrong"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "997fbbb68fbe308ea69ff724cacb9476de1296c3",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-world",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f90b8fdfb7c96d4e0509d70f6133f8bf17a06d63",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "a_place_that_differs_where_two_stand"
+   ],
+   "fails": [
+    "sim::tests::a_place_that_differs_where_two_stand_is_put_right"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f90b8fdfb7c96d4e0509d70f6133f8bf17a06d63",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_that_differs_goes_by_the_vote"
+   ],
+   "fails": [
+    "replica::joined::tests::a_place_that_differs_goes_by_the_vote_for_whoever_stands_in_it"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "48cd46179cdc0af5b8e584f5807beb6eee07b13f",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_that_differs_goes_by_the_vote"
+   ],
+   "fails": [
+    "replica::joined::tests::a_place_that_differs_goes_by_the_vote_for_whoever_stands_in_it"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "47bf4e7907ac7f56c6430dd66aea813688f25dec",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_that_differs_goes_by_the_vote"
+   ],
+   "fails": [
+    "replica::joined::tests::a_place_that_differs_goes_by_the_vote_for_whoever_stands_in_it"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "602c2039bcd6b635834e3220b40e4f79f1f1b41c",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_that_differs_goes_by_the_vote"
+   ],
+   "fails": [
+    "replica::joined::tests::a_place_that_differs_goes_by_the_vote_for_whoever_stands_in_it"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7819558d63f6c4e651c2c839a1dac1950ab95330",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_that_differs_goes_by_the_vote"
+   ],
+   "fails": [
+    "replica::joined::tests::a_place_that_differs_goes_by_the_vote_for_whoever_stands_in_it"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}
