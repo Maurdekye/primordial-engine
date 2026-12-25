@@ -192,8 +192,8 @@ fn solid_radius(c: Option<&Collider>) -> f64 {
     c.map_or(0.0, |c| radius(c.kind, c.size))
 }
 
-/// What is drawn of an object, on or not, as its row says: a stored mesh's bytes aren't everywhere. Nothing refuses a size
-/// that is no number; it draws nothing, so it counts as 0.
+/// What is drawn of an object, on or not, as its row says: a stored mesh's bytes aren't everywhere. A size that is no
+/// number, which no row can have, counts as 0.
 fn drawn_radius(r: Option<&Renderer>) -> f64 {
     let Some(r) = r.filter(|r| !r.mesh.is_none()) else { return 0.0 };
     let size = r.size.map(|v| if v.is_finite() { v } else { 0.0 });
@@ -671,7 +671,7 @@ mod tests {
         assert_eq!(level(&w), MAX_LEVEL);
     }
 
-    /// What is only drawn counts by the size its renderer says, on or off; a size that is no number counts as none.
+    /// What is only drawn counts by the size its renderer says, on or off; a size that is no number is refused.
     #[test]
     fn what_is_only_drawn_counts_by_its_size() {
         let mut w = world();
@@ -686,12 +686,10 @@ mod tests {
         let ball = Renderer { mesh: BuiltinMesh::Sphere.blob(), size: [2.0, 400.0, 400.0], ..stored };
         w.insert(oid(1), ball).expect("drawn");
         assert_eq!(level(&w), -4, "a ball has one size: 2 m");
-        for bad in
-            [Renderer { size: [f32::NAN, 0.1, f32::INFINITY], ..stored }, Renderer { mesh: BlobRef::NONE, ..stored }]
-        {
-            w.insert(oid(1), bad).expect("nothing refuses it");
-            assert_eq!(level(&w), -5);
-        }
+        assert!(w.insert(oid(1), Renderer { size: [f32::NAN, 0.1, f32::INFINITY], ..stored }).is_err());
+        assert_eq!(level(&w), -4, "as it was");
+        w.insert(oid(1), Renderer { mesh: BlobRef::NONE, ..stored }).expect("without a mesh");
+        assert_eq!(level(&w), -5);
     }
 
     /// What is as wide as a person lies in cells of 32 m, so it is loaded within 64 to 96 m (the user's ruling: about 70).
