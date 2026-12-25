@@ -8,6 +8,7 @@
 //!   quinn-proto's own rustls adapter (MIT/Apache-2.0), with RustCrypto in place of ring.
 //! - [`identity`]: Ed25519 keys as TLS raw public keys (RFC 7250), invites and reply codes, the verifiers
 //!   that pin a key, and seam S1's `Signer` and `Verifier` (strict Ed25519 over `SIGNING_PREFIX ‖ bytes`).
+//! - [`sealed`]: what one member sends another through a third one, sealed between the two (transport.md 3.8).
 //! - [`status`]: the signed status card a visible session answers a status query with (transport.md 6.8).
 //!
 //! Every entry point that takes a peer's bytes returns an error rather than panicking (transport.md 2.5).
@@ -24,6 +25,7 @@ mod kx;
 pub mod quic;
 pub mod quinn;
 pub mod random;
+pub mod sealed;
 mod sign;
 pub mod status;
 

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/again.rs b/crates/pe-replica/src/replica/again.rs
+index 1903bf2b1391245aa195a29e65c3b79e135aa783..88076744f86b36346d8ae91d6314f3bd7f3b6bd0 100644
+--- a/crates/pe-replica/src/replica/again.rs
++++ b/crates/pe-replica/src/replica/again.rs
+@@ -625,7 +625,7 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+                 None | Some(Begun::Empty) => Ok((k, None)),
+                 Some(Begun::Of(side)) => {
+                     let had = had(&past[*side..=*side]).or_else(|| had(past));
+-                    Ok(had.map_or((k, Some(*side)), |k| (k, None)))
++                    had.map(|k| (k, None)).ok_or(Failed::NoState)
+                 }
+                 Some(Begun::Any) => Ok((had(past).unwrap_or(k), None)),
+             }
