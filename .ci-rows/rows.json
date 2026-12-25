@@ -1,0 +1,66 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4443c7fc671621eae3733a513de1ba0e1f520c3a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "exchange::",
+    "walking::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0496b915caa1f4753e02cf8f9156d0e57efdca21",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_world_of_before_ends_as_the_new_one_is_in"
+   ],
+   "fails": [
+    "the_world_of_before_ends_as_the_new_one_is_in"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8b9134c4c20302c1c55b4b9fdcc79f7e62482f0e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_world_of_before_ends_as_the_new_one_is_in"
+   ],
+   "fails": [
+    "the_world_of_before_ends_as_the_new_one_is_in"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
