@@ -1,0 +1,84 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5d3b75323c2f450b258268421667df20b7ba545b",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "presence::tests::small_cells_stay_while_somebody_walks",
+    "presence::tests::whoever_had_it_last_is_asked",
+    "presence::walking::tests::a_place_nobody_is_in_is_old_only_if_it_came_into_the_ring_late"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "73a39a584f8f08f8866ae7e381eac3dadc78290e",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "presence::tests::small_cells_stay_while_somebody_walks",
+    "presence::tests::whoever_had_it_last_is_asked",
+    "presence::walking::tests::a_place_nobody_is_in_is_old_only_if_it_came_into_the_ring_late"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8cc95ef4f32d31bcf527263fa51c09652d5cedd3",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "presence::tests::small_cells_stay_while_somebody_walks",
+    "presence::tests::whoever_had_it_last_is_asked",
+    "presence::walking::tests::a_place_nobody_is_in_is_old_only_if_it_came_into_the_ring_late"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0b012c845a645ebacba406cab31614ecbd3a3527",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "presence::tests::small_cells_stay_while_somebody_walks",
+    "presence::tests::whoever_had_it_last_is_asked",
+    "presence::walking::tests::a_place_nobody_is_in_is_old_only_if_it_came_into_the_ring_late"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
