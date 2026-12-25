@@ -346,7 +346,9 @@ pub fn long_axis(t: &Target, dir: DVec3) -> DVec3 {
 /// Whether the left button holds the window's hand closed.
 #[derive(Debug, Default)]
 pub struct MouseGrip {
-    /// What is held was put down by a click, and the view may still show it held.
+    /// What is held has a panel, by the last frame.
+    stayed: bool,
+    /// What is held was put down, and the view may still show it held.
     put_down: bool,
     /// The press that put it down is still on: it takes nothing else.
     spent: bool,
@@ -357,10 +359,14 @@ impl MouseGrip {
     pub fn closed(&mut self, left: bool, clicks: u32, ui: Option<&crate::menu::UiOutput>) -> bool {
         let (took, stays) = ui.map_or((false, false), |ui| (ui.took[2], ui.stays));
         self.spent &= left;
+        let begins = stays && !self.stayed;
+        self.stayed = stays;
         if !stays {
             self.put_down = false;
             return left && !took && !self.spent;
         }
+        // The button went up before the view showed what it took: it was let go of like any other thing.
+        self.put_down |= begins && !left;
         if clicks > 0 && !took {
             (self.put_down, self.spent) = (true, left);
         }

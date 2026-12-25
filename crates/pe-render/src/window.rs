@@ -1146,6 +1146,13 @@ mod tests {
         assert!(!hand(Some(true), true, false), "a click beside it");
         assert!(!hand(None, true, false) && !hand(None, false, false), "and that press takes nothing");
         assert!(!hand(Some(false), false, false) && hand(Some(true), false, false), "the next one does");
+        // Let go of before the view shows it held: that stays so once the view does, and after it.
+        assert!(!hand(Some(false), false, false));
+        assert!(
+            (0..3).all(|_| !hand(None, true, false)) && !hand(None, false, false),
+            "a quick click takes and lets go"
+        );
+        assert!(hand(Some(true), false, false) && hand(None, true, false) && hand(Some(false), true, false));
     }
 
     /// Keys typed into a text field: the layout's characters, Backspace that repeats, one Enter or Escape per press,
