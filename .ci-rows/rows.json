@@ -1,0 +1,70 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "e593cd10c0721a2c84f2e0ffc927d1de90ef200e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::two_slow_players_in_one_place_go_over_with_the_newer_state"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "79cbc96e967d5bae7c45b2108e4a533d01604896",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::two_slow_players_in_one_place_go_over_with_the_newer_state"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "373f7cb7d7388095c9adcf038b25b793fd811648",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "a_module_committed_below_the_joiner_s_image_runs_on_the_joiner_too"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
