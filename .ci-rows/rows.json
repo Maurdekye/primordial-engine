@@ -1,0 +1,46 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c72bc2c8575d421505a7ef1202be0ab18f79dc21",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "far_uncut_somebody_stands_there_and_walks_home",
+    "--nocapture",
+    "--test-threads=4"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c72bc2c8575d421505a7ef1202be0ab18f79dc21",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "far_not_yet_e3_throws_and_leaves_at_home",
+    "far_there_before_long_after_e3_throws_and_leaves_at_home",
+    "far_e3_throws_and_two_go",
+    "--nocapture",
+    "--test-threads=3"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
