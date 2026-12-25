@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 057009ab0417b896d5e97214364ec39a30c08b13..f3e2130e5a833d5b0c1c4dce549ff07b5b3c0c5a 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -1528,7 +1528,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         };
+         // Down to the smallest places that player takes part in. What is smaller nobody ever asks for, and whoever comes to new ground, or sets out and
+         // takes part in less, would stay a guess for good. Whoever is in such a one tells what comes near; where nobody is, time stands still.
+-        let least = present.as_ref().and_then(|(me, p)| p.range(me)).map_or(MIN_LEVEL, |r| r.floor());
++        let least = present.as_ref().and_then(|(me, p)| p.range(me)).map_or(MIN_LEVEL, |_| MIN_LEVEL);
+         let here = |l: &Look| match (at(l.bounds.lower), at(l.bounds.upper)) {
+             (Some(lo), Some(hi)) => {
+                 world.here().around_but(lo, hi, least, &others).is_here() || self.cells.arrivals.told(f, lo, hi)

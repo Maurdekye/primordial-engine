@@ -1,0 +1,93 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7b6e92da5d90045b5bac82147f935a1d3326255b",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "still::",
+    "here::",
+    "walk::",
+    "open::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7b6e92da5d90045b5bac82147f935a1d3326255b",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "cells",
+    "--test",
+    "telling",
+    "--test",
+    "still",
+    "--test",
+    "walking"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b0a69153f186665d128541c1925746ebe1a80f12",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "whoever_runs_onto_new_ground",
+    "whoever_stops_beside_something_small",
+    "a_walk_over_places_that_nobody_has",
+    "whoever_comes_to_a_place_whose_player_left",
+    "settling_catches_up_once_a_newcomer",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ca86b5ffb8c790a537eaa7b2f51df0847a5413e1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "whoever_runs_onto_new_ground",
+    "--nocapture"
+   ],
+   "fails": [
+    "whoever_runs_onto_new_ground_is_no_guess_there"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
