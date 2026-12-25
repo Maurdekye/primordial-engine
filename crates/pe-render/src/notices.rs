@@ -578,10 +578,14 @@ fn plain_reason(r: &Reason) -> Option<&'static str> {
         Reason::Exists(_) => "it already exists",
         Reason::Invalid { .. } => "a value wasn't allowed",
         Reason::OutOfRange => "too far from the world's centre",
+        Reason::TooFar { .. } => "you were too far away when it took effect",
+        Reason::TooWide { .. } => "it would be larger than this domain takes",
+        Reason::MoreBelow => "some of it may be far away, so it can't be changed as a whole",
         Reason::Cycle => "it would put something inside itself",
         Reason::TooDeep { .. } => "it would nest things too deep",
         Reason::TooLarge { .. } => "too many new things at once",
         Reason::TooManyShapes { .. } => "the world can't hold more things",
+        Reason::TooManyShapesHere { .. } => "this place can't hold more things",
         Reason::TooManyScripts { .. } => "the domain can't hold more scripts",
         Reason::ScriptsHeld => "scripts are switched off in this domain for now",
         Reason::NotYourHand => "that isn't your hand",
@@ -874,6 +878,7 @@ mod tests {
             hits_from: None,
             unlisted_corrections: None,
             heads: Vec::new(),
+            places: None,
         }
     }
 
