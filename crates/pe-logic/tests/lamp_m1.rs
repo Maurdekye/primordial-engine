@@ -90,7 +90,7 @@ fn id_of(v: &Hash, c: &Component) -> ComponentId {
 
 fn engine() -> Vec<EngineComponent<'static>> {
     (pe_world::script::ENGINE_COMPONENTS.iter())
-        .map(|e| EngineComponent { name: e.name, id: e.id, scripts_may_write: e.scripts_may_write })
+        .map(|e| EngineComponent { name: e.name, id: e.id, scripts_may_write: e.scripts_may_write, tag: None })
         .collect()
 }
 
