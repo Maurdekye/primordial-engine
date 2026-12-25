@@ -14,6 +14,7 @@ use crate::world::World;
 pub fn merge_solver_sets(world: &mut World, set_id1: i32, set_id2: i32) {
     debug_assert!(set_id1 >= FIRST_SLEEPING_SET);
     debug_assert!(set_id2 >= FIRST_SLEEPING_SET);
+    debug_assert!([set_id1, set_id2].iter().all(|s| !world.stood.contains_key(s)), "what stands still is woken first");
 
     // Move the fewest number of bodies
     let count1 = world.solver_sets[set_id1 as usize].body_sims.len();
@@ -110,6 +111,7 @@ pub fn transfer_body(
     use crate::body::{body_flags, IDENTITY_BODY_STATE};
 
     debug_assert!(world.bodies[body_id as usize].head_contact_key == NULL_INDEX);
+    debug_assert!(!super::stands(world, body_id), "what stands still is woken first");
 
     if target_set_index == source_set_index {
         return;

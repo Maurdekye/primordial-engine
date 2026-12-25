@@ -106,7 +106,7 @@ pub(super) struct Publisher {
     pub impacts: SyncSender<Impact>,
     pub fixture: bool,
     pub report: Arc<super::StreamCounters>,
-    /// The other players' mouths, for voice (voicemix.rs).
+    /// Where voices come from (voicemix.rs).
     pub mouths: super::voicemix::Mouths,
     /// The world's sound sources and the veil, for the world-sound bus (worldsound.rs).
     pub world: super::worldsound::Tap,
@@ -155,16 +155,10 @@ impl Publisher {
             // that means the world stands still (worldsound.rs, `STALLED`), and how long doesn't matter.
             let drawn_after = display.t_draw.secs_since(view.sim_time).clamp(0.0, 1.0);
             let when = super::worldsound::When::now(Duration::from_secs_f64(drawn_after));
-            self.world.publish(sounding.iter().map(|(id, pos, s)| (*id, *pos, s)), listener.pos, veil, when);
-            // Voice comes from each other player's mouth: about 8 cm ahead of and 7 cm below the head's centre.
-            if let Ok(mut mouths) = self.mouths.try_lock() {
-                mouths.clear();
-                for head in view.heads.iter().filter(|h| !h.own).take(super::voicemix::MAX_MOUTHS) {
-                    let offset = pe_render::pose::quat(head.rotation) * DVec3::new(0.0, -0.07, -0.08);
-                    if let Ok(at) = head.pos.checked_add(pe_seams::Offset(offset.to_array())) {
-                        mouths.push((head.member, at));
-                    }
-                }
+            let edge = pe_render::edge::Edge::of(view);
+            self.world.publish(sounding.iter().map(|(id, pos, s)| (*id, *pos, s)), listener.pos, veil, when, &edge);
+            if let Ok(mut around) = self.mouths.try_lock() {
+                around.see(view);
             }
             if let Ok(mut state) = self.listener.try_lock() {
                 *state = Some(listener);

@@ -33,8 +33,8 @@ use wasm_encoder::{
 use wasmparser::{ExternalKind, FuncValidatorAllocations, Operator, Parser, Payload, TypeRef, Validator, WasmFeatures};
 
 /// The version of this pass's output. Pinned under the SDK hash in `CommitScript` (5.2b, rule 3).
-/// 2: slow instructions count as several. 3: the count is written down before an `unreachable`.
-pub const PASS_VERSION: u32 = 3;
+/// 2: slow instructions count as several. 3: the count is written down before an `unreachable`. 4: `mark`.
+pub const PASS_VERSION: u32 = 4;
 
 /// Bytes of a `memory.fill` or `memory.copy` length that cost one unit of fuel, as a power of two: 64 bytes a unit
 /// (a unit is about one operator; a 64-byte memset step costs a few). `memory.grow` costs the same per byte asked.
@@ -149,6 +149,7 @@ pub fn instrument(wasm: &[u8], cfg: Config) -> Result<(Vec<u8>, Report), Refusal
     let mut v = Validator::new_with_features(features(&cfg));
     let mut types: Vec<wasmparser::FuncType> = Vec::new();
     let mut imported_funcs: Vec<u32> = Vec::new(); // type index of each imported function
+    let mut mark = None; // the function index of the import `mark`
     let mut func_types: Vec<u32> = Vec::new(); // defined functions only
     let mut infos: Vec<FuncInfo> = Vec::new();
     let mut n_globals = 0u32;
@@ -195,6 +196,9 @@ pub fn instrument(wasm: &[u8], cfg: Config) -> Result<(Vec<u8>, Report), Refusal
                             RefusalKind::Import,
                             format!("import {:?} has the wrong signature: ABI v0 has {}", imp.name, sig.describe()),
                         );
+                    }
+                    if imp.name == "mark" {
+                        mark = Some(imported_funcs.len() as u32);
                     }
                     imported_funcs.push(ti);
                 }
@@ -400,6 +404,7 @@ pub fn instrument(wasm: &[u8], cfg: Config) -> Result<(Vec<u8>, Report), Refusal
                     depth_g,
                     cfg,
                     &global_types,
+                    mark,
                     &mut report,
                     &perr,
                 )?;
@@ -576,6 +581,7 @@ fn rewrite_body(
     depth_g: u32,
     cfg: Config,
     globals: &[wasmparser::ValType],
+    mark: Option<u32>,
     report: &mut Report,
     perr: &impl Fn(wasmparser::BinaryReaderError) -> Refusal,
 ) -> Result<Function, Refusal> {
@@ -672,6 +678,11 @@ fn rewrite_body(
             Operator::ReturnCall { .. } | Operator::ReturnCallIndirect { .. } | Operator::ReturnCallRef { .. } => {
                 // The validator's feature set already refuses tail calls; this keeps the pass sound on its own.
                 return refuse(RefusalKind::Feature, "tail calls are not allowed");
+            }
+            // Its address is on the stack.
+            Operator::Call { function_index } if Some(function_index) == mark => {
+                f.instruction(&I::LocalGet(fl));
+                f.instruction(&I::I64Store(wasm_encoder::MemArg { offset: 0, align: 3, memory_index: 0 }));
             }
             op => {
                 if opens(&op) {
