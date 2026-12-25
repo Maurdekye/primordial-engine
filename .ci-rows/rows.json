@@ -1,0 +1,58 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "0735e0f33c9028cea53ab256e57a3a623dbbe728",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::again_"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "0735e0f33c9028cea53ab256e57a3a623dbbe728",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::again_"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "0735e0f33c9028cea53ab256e57a3a623dbbe728",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::again_"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
