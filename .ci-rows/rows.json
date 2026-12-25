@@ -1,0 +1,107 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ecde23ac176c51e708b03030c8a1c279586d5e8e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "08561fbd32db98a288faf84f8b4ad4285748081d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_joins_asks_again_what_was_for_everybody"
+   ],
+   "fails": [
+    "whoever_joins_asks_again_what_was_for_everybody"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "000654ac8e4a85f2205c56cf68524236f7748db0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_was_for_everybody_is_said_though_a_lot_is_owed"
+   ],
+   "fails": [
+    "what_was_for_everybody_is_said_though_a_lot_is_owed"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "984037609d58cf0a1baff725324bdda37daa9674",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_ended_a_chain_knows_its_end_after_going_over"
+   ],
+   "fails": [
+    "whoever_ended_a_chain_knows_its_end_after_going_over"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "073c905b5f0e3d62f4d6d4b3c8d44937e47b5ca7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_ended_a_chain_knows_its_end_after_going_over"
+   ],
+   "fails": [
+    "whoever_ended_a_chain_knows_its_end_after_going_over"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
