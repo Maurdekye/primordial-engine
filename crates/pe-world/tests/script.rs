@@ -469,8 +469,6 @@ fn a_scripts_marks_go_where_it_stops_and_where_it_runs_again() {
     let text = |s: &str| bytemuck::bytes_of(&BlobRef::of(s.as_bytes())).to_vec();
     let on = |on: u8| bytemuck::bytes_of(&Active { on, ..Active::default() }).to_vec();
     let off = |c: &[ComponentId]| bytemuck::bytes_of(&Active::default().listing(c.iter().copied()).unwrap()).to_vec();
-    f.w.blobs().put(pe_world::templates::FOLDER.as_bytes());
-    f.w.blobs().put(b"Shelf");
     ok(&run(&mut f.w, &mut f.a, &tx(vec![hang(Some(BOX))])));
     let cases: Vec<(&str, bool, Op, Op)> = vec![
         ("the lamp", true, set(LAMP, ids::ACTIVE, on(0)), set(LAMP, ids::ACTIVE, on(1))),
@@ -491,8 +489,12 @@ fn a_scripts_marks_go_where_it_stops_and_where_it_runs_again() {
         for c in &kept {
             f.w.logic_stage(|store, _, _, _, _| store.insert_raw(c.id(), oid(LAMP), &[7; 16]).unwrap());
         }
-        let r = run(&mut f.w, &mut f.a, &tx(vec![op]));
-        ok(&r);
+        // A name's text comes with the edit that sets it.
+        let words = [pe_world::templates::FOLDER, "Shelf", "Lamp"];
+        let named = words.into_iter().find(|w| matches!(&op, Op::SetRow { row, .. } if row.bytes == text(w)));
+        let inline = named.map(|w| w.as_bytes().to_vec()).into_iter().collect();
+        let r = run(&mut f.w, &mut f.a, &Transaction { inline, ..tx(vec![op]) });
+        assert!(matches!(r.0, Outcome::Applied { .. }), "{what}: {:?}", r.0);
         for c in &kept {
             assert_eq!(row(&f.w, c.id()).is_none(), goes, "{what}: {}", c.name());
             assert_eq!(r.1.rows.contains(&(oid(LAMP), c.id())), goes, "{what}: a replica hears of it");
