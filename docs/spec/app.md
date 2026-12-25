@@ -2884,10 +2884,12 @@ so the same script is the two-process acceptance test.
 **The acceptance test** is `crates/pe-app/tests/demo.rs`: both machines run headless (section 4, step 6) on loopback,
 and each agent is the test binary again, launched by `--agent`. A's agent commits pe-logic's lamp, binds it to the
 preset's Lamp with the script's `Blink` and `Glow` (a period long enough that it stays on), waits for the warm glow,
-then commits a version that glows blue. B's agent reads B's own Lamp through B's MCP and finds the first blue frame
-among the kept ones: it must be `F + 2`, where `F` is the activation frame A's `mine` reports, and `F + 1` warm. The
-new code runs from `F + 1` (logic.md 6.2 step 3), and a snapshot at frame f is the state before f is stepped (3.1),
-so `F + 2` is the first state the new code wrote (@vdw-physics's reading of the first run with the bind fixed).
+then commits a version that glows blue, one brighter at each step. B's agent reads B's own Lamp through B's MCP at
+every kept frame around the change: warm up to `F + 1`, where `F` is the activation frame A's `mine` reports, and blue
+from `F + 2`, at the brightness that says the new code began at `F + 1`. The new code runs from `F + 1` (logic.md 6.2
+step 3), and a snapshot at frame f is the state before f is stepped (3.1), so `F + 2` is the first state the new code wrote (@vdw-physics's reading of the first run with the bind fixed). The
+brightness is there because a machine that steps several frames at once publishes only the last (api.md 9.1): one blue
+frame is enough to tell when the change came, whichever frames were never published.
 Touch isn't in it: headless has no hands, so a person checks touch in the demo itself. Last, A replays its session
 from frame 0 (next paragraph), and the root at every signature frame A signed must be the signed one.
 
