@@ -6,24 +6,28 @@
 //! applies. Protections (7.8) and holds (7.2) are checked at each op, against the state just before it, since an op
 //! may name an object an earlier op of the same transaction created. The reported reason is the first failing op's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use pe_core::coords::CellKey;
 use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId};
 use pe_seams::{Class, FieldPath, Note, Outcome, Reason, ScriptTook, SignedEntry, Version};
-use pe_sim::{ComponentId, Node, RowVersion, Transform};
+use pe_sim::{ComponentId, Node, Place, RowVersion, Transform};
 
 use crate::components::{
-    Active, Collider, File, Folder, Hand, Light, Material, Playback, Player, Playlist, Protection, RigidBody, SimSize,
-    Sound, Standard, ids,
+    Active, Collider, File, Folder, Hand, Light, Material, OneThing, Playback, Player, Playlist, Protection, RigidBody,
+    SimSize, Sound, Standard, ids,
 };
 use crate::edit::{
     Actor, AssetTarget, MAX_NEW_OBJECTS, OWN_CHECK, Op, Precondition, Row, Target, Transaction, content_hash, row_tag,
 };
+use crate::freed::Whose;
+use crate::here::Judge;
 use crate::script::{
     AssetId, BuildFailure, MAX_REKEY_ROWS, MAX_SOURCE_BYTES, ModuleRow, PendingCommit, RekeyReport, VoidKind,
     asset_created, attest_window, check_source,
 };
+use crate::too_far::Touches;
 use crate::world::{DEPTH_LIMIT_MAX, GENESIS, TOMBSTONE_SECONDS, Tombstone, World, WorldError, depth, perm};
 
 /// What an applied entry touched, for the replica's physics effects (9.2) and the caches. Empty for a refusal.
@@ -31,6 +35,9 @@ use crate::world::{DEPTH_LIMIT_MAX, GENESIS, TOMBSTONE_SECONDS, Tombstone, World
 pub struct Footprint {
     /// Created, in op order.
     pub created: Vec<ObjectId>,
+    /// Those of `created` that a `Bring` made (7.8c), whether they were here before or not. What hung on one before was let go, so
+    /// all there is below it now is what this edit put there.
+    pub brought: Vec<ObjectId>,
     /// Deleted (every object of each deleted subtree), in op order.
     pub removed: Vec<ObjectId>,
     /// Rows written or removed by edits, in op order (an object and component may repeat).
@@ -62,13 +69,21 @@ pub struct Footprint {
     pub velocities: Vec<crate::acts::Launch>,
     /// Player bodies a logic stage placed (8.2's `place_player`), in order, each once.
     pub placed: Vec<ObjectId>,
-    /// Objects whose `Node` record an edit wrote, in id order (L4 (b), re-solve step 4): its own objects' version
-    /// stamps, a parent whose versions an op stamped ([`World::touch`]: a create, delete, copy, undelete or reparent
-    /// under it), and every object whose links a hierarchy op rewrote (the moved object's old and new neighbours, its
-    /// old and new parent), as pe-sim's node log lists them. Objects in `created` are left out; any other object may
+    /// Objects whose `Node` record an edit wrote, in id order (L4 (b), re-solve step 4): those whose rows it wrote
+    /// (their version, [`World::touch`]) and those it moved, as pe-sim's node log lists them. Objects in `created` are left out; any other object may
     /// also be in `rows`. Filled by [`World::apply_edit`] only: inputs never change the hierarchy, a leave reports its
-    /// own ([`crate::leave::LeaveReport::touched`]), and put-backs and logic stages leave it empty.
+    /// own ([`crate::leave::LeaveReport::touched`]), and put-backs and logic stages name only what got the mark that something
+    /// below it comes by itself ([`crate::together`]).
     pub touched: Vec<ObjectId>,
+}
+
+impl Footprint {
+    /// Every object of which it changed something, made or removed ones too.
+    pub(crate) fn changed(&self) -> std::collections::BTreeSet<ObjectId> {
+        let of = self.created.iter().chain(&self.removed).chain(&self.hands).chain(&self.players).chain(&self.grabs);
+        let of = of.chain(&self.regrouped).chain(&self.placed).chain(&self.touched).copied();
+        of.chain(self.rows.iter().map(|r| r.0)).chain(self.reparented.iter().map(|r| r.0)).collect()
+    }
 }
 
 /// An applied throw (8.1): the velocity its author's hand gave the object as it let go, in the world frame, `linear`
@@ -92,7 +107,8 @@ pub struct Push {
     pub author: MemberKey,
 }
 
-/// How an edit's count caps are judged (the shape limit, 7.1; the script limit, 7.9): by the world, as always, or, in a merge's re-apply in W,
+/// How an edit's count caps are judged (the shape limit, 7.1; the script limit and what a script's new version may move,
+/// 7.9): by the world, as always, or, in a merge's re-apply in W,
 /// by O's verdict (`crate::putback`). Not world state: [`World::apply_edit_with`] sets it for one entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Caps {
@@ -107,8 +123,9 @@ pub enum Caps {
 
 impl Caps {
     /// The cap verdict O gave an entry, for its attempts in W: `Refuse` with O's reason if O refused it on a count
-    /// (the shape limit, the script limit, a guest's limit, or `TooLarge`, which the tombstones table's size can decide; 9.3), else
-    /// `Exempt`.
+    /// (the shape limit, the script limit, a guest's limit, or `TooLarge`, which the tombstones table's size can decide; 9.3)
+    /// or over what a script's new version would take from protected objects (7.9), which goes over every object that has its
+    /// data; else `Exempt`.
     pub fn of(outcome: &Outcome) -> Caps {
         match outcome {
             Outcome::Refused {
@@ -116,6 +133,7 @@ impl Caps {
                     r @ (Reason::TooManyShapes { .. }
                     | Reason::TooManyScripts { .. }
                     | Reason::GuestLimit { .. }
+                    | Reason::RekeyBlocked { .. }
                     | Reason::TooLarge { .. }),
                 ..
             } => Caps::Refuse(r.clone()),
@@ -154,6 +172,8 @@ struct Source<'a> {
     seq: u64,
     /// The id of each `New(k)`, where it isn't derived ([`World::apply_unsent`]).
     ids: &'a [ObjectId],
+    /// Rows are still to come that the marks go by: whoever puts them in sets those then ([`World::settle_placed`]).
+    unsettled: bool,
 }
 
 /// A target after resolution.
@@ -161,6 +181,17 @@ enum Res {
     Live(ObjectId),
     Gone { id: ObjectId, by: EntryRef },
     Root,
+}
+
+thread_local! {
+    static LOOKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many new ids this thread has gathered to tell what an edit made itself, for a test that this costs what it makes and
+/// not that times how often it copies.
+#[doc(hidden)]
+pub fn gathered() -> u64 {
+    LOOKED.with(std::cell::Cell::get)
 }
 
 /// The entry's facts every op needs, and what the transaction has done so far.
@@ -172,8 +203,9 @@ struct Cx<'a> {
     seq: u64,
     ids: &'a [ObjectId],
     frame: Frame,
-    /// The transaction's `New` indices and the ids they took.
+    /// The transaction's `New` indices and the ids they took, and the same ids by themselves.
     new: BTreeMap<u32, ObjectId>,
+    new_ids: BTreeSet<ObjectId>,
     /// Each `New(k)` a `SetLink` named, with its op: every one must be in `new` after the last op (3.2).
     linked: Vec<(u32, u32)>,
     created: Vec<ObjectId>,
@@ -190,6 +222,8 @@ struct Cx<'a> {
     registered: Option<Vec<pe_sim::ComponentDesc>>,
     /// The per-player modes its `Register` declared (logic.md 7.4).
     declared: Vec<crate::per_player::Declared>,
+    /// How many places at the end the entry has given ([`World::place_for`]).
+    places: u32,
     /// The author may edit ([`perm::EDIT`]); without it, only press Play (7.8a).
     edit: bool,
     /// The author may change what others made ([`perm::OTHERS`]); without it, only what is theirs (7.8a).
@@ -198,7 +232,25 @@ struct Cx<'a> {
     scripts: bool,
 }
 
+/// What [`World::move_to_version`] did: its report, if it moved anything, the live rows it touched, and the version each
+/// live object it touched had before, in object order.
+type Moved = (Option<RekeyReport>, Vec<(ObjectId, ComponentId)>, Vec<(ObjectId, Version)>);
+
 impl Cx<'_> {
+    /// This transaction made `id` as its `New(k)`.
+    fn made(&mut self, k: u32, id: ObjectId) {
+        LOOKED.with(|l| l.set(l.get() + 1));
+        self.new.insert(k, id);
+        self.new_ids.insert(id);
+    }
+
+    /// Notes the objects this commit's re-key moved, each with its version before.
+    fn moved(&mut self, was: Vec<(ObjectId, Version)>) {
+        if !was.is_empty() {
+            self.notes.push(Note::Rekeyed(Arc::new(was)));
+        }
+    }
+
     /// The instance tag of a row op `i` adds (7.6).
     fn tag(&self, i: u32) -> [u8; 16] {
         row_tag(self.line, self.author, self.chain, self.seq, i).to_le_bytes()
@@ -373,6 +425,12 @@ pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
             return Err(invalid_field(c, 0));
         }
     }
+    if c == ids::ONE_THING {
+        let f: OneThing = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
+        if f.flags != 0 {
+            return Err(invalid_field(c, 0));
+        }
+    }
     Ok(())
 }
 
@@ -387,10 +445,31 @@ impl World {
     /// Applies one edit entry at `frame` (its place in the agreed order). Total: any entry gives an outcome, and a
     /// refused one changes nothing.
     pub fn apply_edit(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Footprint) {
-        match self.try_apply(frame, entry) {
-            Ok((outcome, fp)) => (outcome, fp),
-            Err((op, reason)) => (Outcome::Refused { op, reason }, Footprint::default()),
+        let done = self.judged(
+            frame,
+            || crate::here::named_by(entry),
+            Judge::Edit {
+                traced: Some(entry.id()),
+                by: entry.entry.author,
+                touches: &|| crate::branch::decode_edit(entry).map(|(tx, _)| Touches::of(&tx)).unwrap_or_default(),
+            },
+            |w| match w.try_apply(frame, entry) {
+                Ok((outcome, fp)) => (outcome, fp),
+                Err((op, reason)) => (Outcome::Refused { op, reason }, Footprint::default()),
+            },
+        );
+        if matches!(done.0, Outcome::NotHere { .. })
+            && let Some((tx, _)) = crate::branch::decode_edit(entry)
+        {
+            if self.may_move_arrivals(&tx) {
+                self.mark_arrivals(frame);
+            }
+            let missing = |id| matches!(self.find(id), crate::here::Found::NotHere);
+            if tx.ops.iter().any(|op| matches!(op, Op::Undelete { id } if missing(*id))) {
+                self.open_loose_marks(frame);
+            }
         }
+        done
     }
 
     /// [`World::apply_edit`], with the world's count cap (the shape limit, 7.1) judged as `caps` says: the single-pass
@@ -428,20 +507,29 @@ impl World {
             chain: draft.chain,
             seq: draft.seq,
             ids: &[],
+            unsettled: false,
         };
         let mut w = self.clone();
         let outcome = match Transaction::decode(&payload) {
             None => Outcome::Refused { op: None, reason: Reason::Malformed },
-            Some(tx) => match w.apply_tx(frame, &src, &tx) {
-                Ok((outcome, _)) => outcome,
-                Err((op, reason)) => Outcome::Refused { op, reason },
-            },
+            Some(tx) => {
+                let tried = w.judged(
+                    frame,
+                    || tx.changes(),
+                    Judge::Edit { traced: None, by: draft.author, touches: &|| Touches::of(&tx) },
+                    |w| match w.apply_tx(frame, &src, &tx) {
+                        Ok(done) => done,
+                        Err((op, reason)) => (Outcome::Refused { op, reason }, Footprint::default()),
+                    },
+                );
+                tried.0
+            }
         };
         (outcome, w)
     }
 
     /// Applies `tx` as `draft` makes it, on this machine alone: it is never decoded, so no limit of an entry holds. World
-    /// logic's own content at genesis (`crate::content`). `ids` are the ids of its new objects, `New(k)`'s the `k`-th; one
+    /// logic's own content at genesis (`crate::content`), which sets the marks of [`crate::together`] itself. `ids` are the ids of its new objects, `New(k)`'s the `k`-th; one
     /// that has none there gets a derived one, as in any edit. A refused transaction changes nothing.
     pub(crate) fn apply_unsent(
         &mut self,
@@ -457,6 +545,7 @@ impl World {
             chain: draft.chain,
             seq: draft.seq,
             ids,
+            unsettled: true,
         };
         self.apply_tx(frame, &src, tx).map(|_| ())
     }
@@ -485,6 +574,7 @@ impl World {
             chain: origin.chain,
             seq: origin.seq,
             ids: &[],
+            unsettled: false,
         };
         let applied = self.apply_tx(frame, &src, &tx)?;
         // Each original is re-issued once: an applied re-issue takes it out of the record. A refused one changes
@@ -528,41 +618,44 @@ impl World {
         for (i, p) in tx.preconditions.iter().enumerate() {
             self.check(i as u32, p).map_err(|r| (None, r))?;
         }
-        // At most one `CommitScript`, and a `Register` only before it (7.9).
-        let commit = tx.ops.iter().position(|o| matches!(o, Op::CommitScript { .. }));
+        // At most one `CommitScript`, and a `Register` only before it (7.9). A `CommitShader` counts as one and takes no
+        // `Register` (7.9c).
+        let commit = tx.ops.iter().position(|o| o.commits().is_some());
+        let shader = commit.is_some_and(|c| matches!(tx.ops[c], Op::CommitShader { .. }));
         let register = tx.ops.iter().position(|o| matches!(o, Op::Register { .. }));
-        let commits = tx.ops.iter().filter(|o| matches!(o, Op::CommitScript { .. })).count();
+        let commits = tx.ops.iter().filter(|o| o.commits().is_some()).count();
         let registers = tx.ops.iter().filter(|o| matches!(o, Op::Register { .. })).count();
-        if commits > 1 || registers > 1 || register.is_some_and(|r| commit.is_none_or(|c| r > c)) {
+        if commits > 1 || registers > 1 || register.is_some_and(|r| shader || commit.is_none_or(|c| r > c)) {
             return Err((None, invalid()));
         }
         // The asset it commits to: an existing one, or a new one's id derived from this entry (7.9).
-        let script = commit.and_then(|c| match &tx.ops[c] {
-            Op::CommitScript { script, source, .. } => {
-                let asset = match *script {
-                    AssetTarget::Existing(a) => a,
-                    AssetTarget::New(k) => asset_created(src.line, src.author, src.chain, src.seq, k),
-                };
-                Some((asset, Hash(source.hash)))
-            }
-            _ => None,
+        let script = commit.and_then(|c| tx.ops[c].commits()).map(|(script, source, _)| {
+            let asset = match script {
+                AssetTarget::Existing(a) => a,
+                AssetTarget::New(k) => asset_created(src.line, src.author, src.chain, src.seq, k),
+            };
+            (asset, Hash(source.hash))
         });
         // The commit's source before any op, so its `Register` is judged against a valid version (logic.md 4.1a;
         // @coordinator-opus): its size from the length alone, then its form, on the bytes the entry
         // carries. A malformed one is refused, and the old version keeps running.
         if let Some(c) = commit
-            && let Op::CommitScript { script, source, archive, .. } = &tx.ops[c]
+            && let Some((script, source, archive)) = tx.ops[c].commits()
         {
             let c = c as u32;
             if source.len > u64::from(MAX_SOURCE_BYTES) {
                 return Err((Some(c), Reason::TooLarge { limit: MAX_SOURCE_BYTES }));
             }
-            check_source(archive).map_err(|_| (Some(c), invalid()))?;
+            // (A shader's block is read where its op is.)
+            if !shader {
+                check_source(archive).map_err(|_| (Some(c), invalid()))?;
+            }
+            // A script never becomes a shader, or a shader a script, not even one that was removed: others may still name it.
             // A new asset only by `New(k)`; `Existing` names one the world knows (current, pending or removed), never a
             // creation (@coordinator-opus). A removed script comes back under its own id, which other scripts name it by
             // (7.9a). Before the `Register`, by which the world would know any id.
             if let AssetTarget::Existing(a) = script
-                && !self.knows(a)
+                && (!self.knows(&a) || self.was_shader(&a) == Some(!shader))
             {
                 return Err((Some(c), invalid()));
             }
@@ -576,6 +669,7 @@ impl World {
             ids: src.ids,
             frame,
             new: BTreeMap::new(),
+            new_ids: BTreeSet::new(),
             linked: Vec::new(),
             created: Vec::new(),
             overwrote: Vec::new(),
@@ -586,6 +680,7 @@ impl World {
             script,
             registered: None,
             declared: Vec::new(),
+            places: 0,
             edit,
             others: self.may_change_others(src.author),
             scripts: src.author.is_logic() || self.permits(src.author, perm::SCRIPT),
@@ -598,6 +693,22 @@ impl World {
         }
         if let Some(&(i, _)) = cx.linked.iter().find(|(_, k)| !cx.new.contains_key(k)) {
             return Err((Some(i), invalid()));
+        }
+        // What turned, was switched or put in a folder takes along all below it, or no more. In a part of a world, something may hang
+        // there that isn't here and is held, or somebody else's. Before anything below refuses the edit: with the same lists
+        // asked for, everybody gives the same reason.
+        let regrouped = self.regrouped(&work, &cx.fp);
+        if !src.unsettled {
+            // Not what was brought: whatever else hung on it was let go where it was.
+            let stayed = |x: &ObjectId| !cx.fp.brought.contains(x);
+            regrouped.iter().copied().filter(stayed).for_each(|x| self.store.note_asked(x));
+            // By a row that was written, or by what became of something above it.
+            for x in work.turned_since(&self.store).into_iter().filter(stayed) {
+                match cx.fp.rows.iter().any(|r| r.0 == x) {
+                    true => self.store.note_asked(x),
+                    false => self.store.note_list(x),
+                }
+            }
         }
         // The inline blobs against what the ops introduced, with the registry after them (3.4): each one introduced,
         // and each introduced one given, except in world logic's own drafts (genesis), which no machine receives.
@@ -616,12 +727,9 @@ impl World {
         touched.dedup();
         if touched.iter().any(|&id| crate::tree::record_len(&work.store, id).is_some_and(over))
             // The tombstones table's size is a count (9.3): a merge's attempt in W takes O's verdict on it.
-            || (!matches!(self.caps, Caps::Exempt) && !Arc::ptr_eq(&self.tombstones, &work.tombstones) && {
-                let now = crate::tree::tombstones_record_len(&work);
-                // The table before is summed only when the table after is over: rare, and it keeps an edit that
-                // swaps a small tombstone for a large one (an undelete and a delete) from slipping by on the count.
-                over(now) && now > crate::tree::tombstones_record_len(self)
-            })
+            || (!matches!(self.caps, Caps::Exempt)
+                && !Arc::ptr_eq(&self.tombstones, &work.tombstones)
+                && work.stones_past(self, &cx.fp.removed, limit))
         {
             return Err((None, Reason::TooLarge { limit: u32::try_from(limit).unwrap_or(u32::MAX) }));
         }
@@ -636,6 +744,7 @@ impl World {
                 |l: &crate::components::Limits| l.max_shapes == 0 || l.max_shapes > crate::components::SHAPES_CEILING;
             // At most one row, as `Access` below: the first in id order is the one read (`World::shape_limit`), so a
             // second could silently override the settings root's.
+            // In a part: a settings row is in every one.
             if work.store.count(ids::LIMITS) > 1 || work.store.iter::<crate::components::Limits>().any(|(_, l)| bad(l))
             {
                 return Err((None, invalid()));
@@ -652,8 +761,26 @@ impl World {
                 return Err((None, Reason::NoPermission));
             }
             let bad = |a: &crate::components::Access| !a.valid();
+            // In a part: a settings row is in every one.
             if work.store.count(ids::ACCESS) > 1 || work.store.iter::<crate::components::Access>().any(|(_, a)| bad(a))
             {
+                return Err((None, invalid()));
+            }
+        }
+        // How far things are there (`components::SimRange`): an admin's to change, and only on the object with the settings.
+        if work.store.registry().get(ids::SIM_RANGE).is_some() && !work.store.same_rows(&self.store, ids::SIM_RANGE) {
+            if !src.author.is_logic() && !self.permits(src.author, perm::ADMIN) {
+                return Err((None, Reason::NoPermission));
+            }
+            let at = work.settings_object();
+            let good = |(id, r): (ObjectId, &crate::components::SimRange)| Some(id) == at && r.reach().is_some();
+            // In a part: everybody has the object with the settings, and one that isn't here was asked about at its own edit.
+            if !work.store.iter::<crate::components::SimRange>().all(good) {
+                return Err((None, invalid()));
+            }
+            // Where each has a part, nobody has the whole: every machine would take its own part for it.
+            let whole = pe_seams::presence::Reach::Everything;
+            if (self.in_parts() || self.sim_range() != whole) && work.sim_range() == whole {
                 return Err((None, invalid()));
             }
         }
@@ -704,6 +831,7 @@ impl World {
         // that adds shapes. An edit that adds none (a delete, a colour, a move) passes even past it.
         // The limit is the world's after the edit (`shape_limit`), so one edit may raise it and add shapes together.
         // A merge's re-apply in W takes O's verdict on the cap instead ([`Caps`], `crate::putback`).
+        // In a part: fewer than there are, until the limit goes by cell.
         let (had, count, max) = (self.store.count(ids::COLLIDER), work.store.count(ids::COLLIDER), work.shape_limit());
         match &self.caps {
             Caps::Judge if count > max && count > had => {
@@ -719,7 +847,7 @@ impl World {
             work.mark_made(&cx.created);
             cx.fp.rows.extend(cx.created.iter().filter(|&&id| work.store.exists(id)).map(|&id| (id, ids::MADE)));
         }
-        work.settle_made(&self.store, &cx.fp);
+        work.settle_made(self, &cx.fp);
         if !cx.others
             && matches!(self.caps, Caps::Judge)
             && let Some(reason) = work.past_guest_limit(self, src.author, &cx.fp)
@@ -736,8 +864,15 @@ impl World {
             || !cx.fp.removed.is_empty()
             || !cx.fp.created.is_empty()
             || cx.fp.rows.iter().any(|&(_, c)| c == ids::NAME || c == ids::FOLDER || c == ids::ACTIVE);
+        // In a part of a world, only what hangs below something that this edit moved, regrouped or switched counts as read, or one
+        // held thing that is a guess would make a guess of every edit there is (@design-reviewer).
+        let turned = if may_regroup { self.turned_by(&work, &cx.fp) } else { None };
+        let concerns = |x: ObjectId| turned.as_ref().is_none_or(|t| t.contains(&x));
+        // Whether somebody holds one of those may be a guess itself.
+        turned.iter().flatten().filter(|&x| self.open.things.contains_key(x)).for_each(|&x| self.note_claim(x));
         let mut first = None;
-        for (&held, c) in self.claims.iter().filter(|_| may_regroup) {
+        // In a part: those of what is here, and what else hangs below is asked for by its list.
+        for (&held, c) in self.claims.iter().filter(|(x, _)| may_regroup && concerns(**x)) {
             if work.store.exists(held) && self.inert(held) != work.inert(held) {
                 self.note_claim(held);
                 first.get_or_insert(c.member);
@@ -754,9 +889,10 @@ impl World {
         // an object that was there before. Any other edit skips this, and its read set holds no hand or player
         // (@design-reviewer: else a put-back of a new box could bring a player back who has left).
         let may_go_off = !cx.fp.reparented.is_empty() || cx.fp.rows.iter().any(|&(_, c)| c == ids::ACTIVE);
+        // In a part: nothing here goes off by an `Active` that isn't here. What of others does is asked for below.
         if may_go_off && (work.store.count(ids::ACTIVE) > 0 || self.store.recording()) {
             let mut let_go = Vec::new();
-            for (&held, c) in &*self.claims {
+            for (&held, c) in self.claims.iter().filter(|(x, _)| concerns(**x)) {
                 if work.store.exists(held) && !self.off(held) && work.off(held) {
                     self.note_claim(held);
                     if c.member != src.author {
@@ -770,8 +906,10 @@ impl World {
             }
             // Nor does it take a hand or a player's body with it, however far down, as a delete doesn't. There is a handful
             // of them for each player.
+            // In a part: as above.
             let hands = work.store.iter::<Hand>().map(|(id, _)| (id, ids::HAND));
-            for (id, c) in hands.chain(work.store.iter::<Player>().map(|(id, _)| (id, ids::PLAYER))) {
+            let bodies = work.store.iter::<Player>().map(|(id, _)| (id, ids::PLAYER));
+            for (id, c) in hands.chain(bodies).filter(|(x, _)| concerns(*x)) {
                 if self.store.exists(id) && !self.off(id) && work.off(id) {
                     return Err((None, invalid_field(c, u32::MAX)));
                 }
@@ -787,7 +925,7 @@ impl World {
                 return Err((None, Reason::NotYours { object, maker: work.store.node(object).creator }));
             }
         }
-        // A song that went off stays where it had got to, and one that came on goes on from there.
+        // A song that went off stays where it had got to, and one that came on goes on from there. A script starts afresh.
         if may_regroup {
             // While recording, a switch that another edit may put above what this one moved or made is looked at, though
             // the world has none.
@@ -796,27 +934,13 @@ impl World {
                     let _ = (self.off(id), work.off(id));
                 }
             }
-            cx.fp.rows.extend(work.settle_switched(&self.store, cx.frame).into_iter().map(|id| (id, ids::PLAYBACK)));
+            cx.fp.rows.extend(work.settle_switched(&self.store, cx.frame));
         }
-        // A root renamed to or from a template folder's name, an object that gained or lost its `Folder` row, or one that
-        // was switched on or off: its subtree's bodies are affected (a reparent's are already, through its subtree).
-        let mut regrouped: Vec<ObjectId> = cx
-            .fp
-            .rows
-            .iter()
-            .filter(|&&(id, c)| {
-                let marks = c == ids::FOLDER || c == ids::ACTIVE;
-                work.store.exists(id) && (marks || (c == ids::NAME && work.store.parent(id).is_none()))
-            })
-            .map(|&(id, _)| id)
-            .filter(|&id| {
-                let off = |w: &World| crate::switch::marks_off(&w.store, id);
-                self.marks_inert(id) != work.marks_inert(id) || off(self) != off(&work)
-            })
-            .collect();
-        regrouped.sort();
-        regrouped.dedup();
         cx.fp.regrouped = regrouped;
+        if !src.unsettled {
+            work.settle_apart(&self.store);
+        }
+        // The marks are in the log: they are part of what this did.
         let created: std::collections::BTreeSet<ObjectId> = cx.fp.created.iter().copied().collect();
         cx.fp.touched = work.store.take_node_log().into_iter().filter(|id| !created.contains(id)).collect();
         *self = work;
@@ -829,7 +953,7 @@ impl World {
         // build the version (5.3; @coordinator-opus). A refused edit stores nothing; what a rollback,
         // or a dry run on the author's machine, leaves behind is store garbage, pruned with the store.
         if let Some(c) = commit
-            && let Op::CommitScript { archive, .. } = &tx.ops[c]
+            && let Some((.., archive)) = tx.ops[c].commits()
         {
             self.blobs().put(archive);
         }
@@ -862,6 +986,25 @@ impl World {
         Ok((outcome, cx.fp))
     }
 
+    /// The place the op gives: the author's own between two others, or the next at the end, which follows from the entry
+    /// alone (3.3). One of a later step than the entry's would stay behind whatever comes until then, so it is refused.
+    fn place_for(&self, cx: &mut Cx, given: Option<Place>) -> Result<Place, Reason> {
+        let step = self.steps_before().saturating_add(cx.frame.0);
+        match given {
+            Some(p) if p == Place::NONE || p.step() > step => Err(invalid()),
+            Some(p) => Ok(p),
+            None => {
+                cx.places += 1;
+                Ok(Place::last(step, cx.author.0[0], cx.seq, cx.places - 1))
+            }
+        }
+    }
+
+    /// [`pe_sim::Node::made`] of what the entry makes.
+    fn made_now(&self, cx: &Cx) -> u32 {
+        pe_sim::Node::made_at(self.steps_before().saturating_add(cx.frame.0))
+    }
+
     // ---- preconditions -------------------------------------------------------------------------------------------
 
     /// Why `id` cannot be used: deleted (with a live tombstone) or unknown.
@@ -892,6 +1035,17 @@ impl World {
                 let current = node_version(&self.store.node(id));
                 if current != is {
                     return Err(stale(current));
+                }
+            }
+            Precondition::Children { id, is } => {
+                if !self.store.exists(id) {
+                    return Err(self.missing(id));
+                }
+                // Asked for by name: it counts though the edit deletes `id`, which puts its list aside.
+                self.store.note_asked(id);
+                // No single edit is the winner, as for a copy whose size is another now.
+                if self.store.children_mark(id) != is {
+                    return Err(stale(GENESIS));
                 }
             }
             Precondition::Version { id, component, instance, is } => {
@@ -995,9 +1149,12 @@ impl World {
     fn op(&mut self, cx: &mut Cx, i: u32, op: &Op) -> Result<(), Reason> {
         match op {
             Op::Create { new, parent, index, rows } => self.op_create(cx, i, *new, *parent, *index, rows),
-            Op::Delete { id } => self.op_delete(cx, i, *id),
+            Op::Delete { id } => self.op_delete(cx, *id),
             Op::SetRow { id, row } => {
                 let id = self.live(cx, *id)?;
+                if row.component == ids::SIM_RANGE {
+                    crate::components::register_sim_range(&mut self.store);
+                }
                 self.write_row(cx, i, id, row.component, row.instance, &row.bytes, false)
             }
             Op::SetField { id, component, instance, field, value } => {
@@ -1012,6 +1169,19 @@ impl World {
                 let id = self.live(cx, *id)?;
                 self.op_set_link(cx, i, id, *component, *instance, *field, *element, *to)
             }
+            Op::SetAsset { id, component, instance, field, to } => {
+                let id = self.live(cx, *id)?;
+                let desc = self.store.registry().get(*component).ok_or_else(invalid)?;
+                let takes = desc.fields().get(usize::from(*field)).and_then(|f| f.link);
+                let asset = match *to {
+                    AssetTarget::Existing(a) => Some(a),
+                    AssetTarget::New(k) => Some(asset_created(cx.line, cx.author, cx.chain, cx.seq, k))
+                        .filter(|a| cx.script.is_some_and(|(s, _)| s == *a)),
+                };
+                let asset = asset.filter(|_| takes == Some(pe_sim::LinkType::Shader));
+                let asset = asset.ok_or_else(|| invalid_field(*component, u32::from(*field)))?;
+                self.set_field(cx, i, id, *component, *instance, *field, &asset, crate::edit::Scope::ByMode)
+            }
             Op::RestoreFeed { id, component, field, member, row } => {
                 self.op_restore_feed(cx, *id, *component, *field, *member, row.as_ref())
             }
@@ -1025,8 +1195,13 @@ impl World {
                 self.theirs(cx, id)?;
                 self.op_reparent(cx, i, id, *parent, *index, *keep_world)
             }
-            Op::Copy { source, new, parent, index, size } => self.op_copy(cx, i, *source, *new, *parent, *index, *size),
+            Op::Copy { source, new, parent, index, size, of } => {
+                self.op_copy(cx, i, *source, *new, *parent, *index, (*size, *of))
+            }
             Op::Undelete { id } => self.op_undelete(cx, i, *id),
+            Op::Bring { id, parent, index, creator, made, rows } => {
+                self.op_bring(cx, i, *id, *parent, *index, (*creator, *made), rows)
+            }
             Op::SetFieldMode { id, component, field, mode } => {
                 let id = self.live(cx, *id)?;
                 self.theirs(cx, id)?;
@@ -1042,7 +1217,7 @@ impl World {
                 if !crate::script::declared_fit(components, modes) {
                     return Err(invalid());
                 }
-                self.register_script(&asset, &v, components)?;
+                self.register_script(&asset, &v, components, crate::script::Kind::Shared)?;
                 cx.registered = Some(components.clone());
                 cx.declared = modes.clone();
                 Ok(())
@@ -1068,6 +1243,7 @@ impl World {
                 self.op_commit(cx, i, asset, *base, row)
             }
             Op::RemoveScript { script, base } => self.op_remove_script(cx, i, *script, *base),
+            Op::CommitShader { base, source, archive, .. } => self.op_commit_shader(cx, i, *base, *source, archive),
             Op::AttestBuild { script, version, module } => self.op_attest(cx, *script, *version, *module),
             Op::BuildFailed { script, version, reason, module, .. } => {
                 self.op_build_failed(cx, *script, *version, *reason, *module)
@@ -1155,11 +1331,21 @@ impl World {
             activated: std::mem::take(&mut self.local_commits),
             voided: std::mem::take(&mut self.removed_commits),
         };
+        let own = self.end_due(frame, |_, _| true);
+        out.activated.extend(own.activated);
+        out.voided.extend(own.voided);
+        out
+    }
+
+    /// Activates or voids each pending commit that is `of` those meant and whose time has come, in asset order.
+    fn end_due(&mut self, frame: Frame, of: impl Fn(&AssetId, &PendingCommit) -> bool) -> FrameEnd {
+        let mut out = FrameEnd::default();
         let due: Vec<AssetId> = self
             .pending
             .iter()
-            .filter(|(_, p)| {
+            .filter(|(a, p)| {
                 p.void.is_none()
+                    && of(a, p)
                     && (p.attested_by_quorum()
                         || p.quorum_unreachable(|k| self.members.contains_key(k))
                         || frame >= p.deadline)
@@ -1182,13 +1368,19 @@ impl World {
                     out.activated.push((a, p.version, report));
                 }
                 Err((kind, blocked)) => {
-                    Arc::make_mut(&mut self.pending).get_mut(&a).expect("present").void = Some((frame, kind));
-                    self.drop_unused_idle(&a);
-                    out.voided.push(Voided { asset: a, version: p.version, kind, blocked, failed: p.failures() });
+                    let v = Voided { asset: a, version: p.version, kind, blocked, failed: p.failures() };
+                    self.void(frame, v, &mut out);
                 }
             }
         }
         out
+    }
+
+    /// Voids the pending commit that `v` names at the end of `frame`, and reports it in `out`.
+    fn void(&mut self, frame: Frame, v: Voided, out: &mut FrameEnd) {
+        Arc::make_mut(&mut self.pending).get_mut(&v.asset).expect("present").void = Some((frame, v.kind));
+        self.drop_unused_idle(&v.asset);
+        out.voided.push(v);
     }
 
     /// Makes `p` asset `a`'s current version at the end of `frame` (`F`): the re-key of 7.9, judged again now for
@@ -1202,7 +1394,12 @@ impl World {
         if !self.permits(p.author, rights) {
             return Err((VoidKind::AuthorRevokedAtActivation, None));
         }
-        let (report, _) = self.move_to_version(&a, p.v(), &p.components, &p.modes, p.author, p.version)?;
+        self.make_current(a, p, frame)
+    }
+
+    /// [`World::activate`], without asking whether the author may.
+    fn make_current(&mut self, a: AssetId, p: &PendingCommit, frame: Frame) -> ActivationResult {
+        let (report, _, _) = self.move_to_version(&a, p.v(), &p.components, &p.modes, p.author, p.version)?;
         let activate_at = Frame(frame.0 + 1);
         let crate::script::Ran { born, changed } = self.start_of(&a, p.v(), activate_at);
         let row = ModuleRow {
@@ -1248,9 +1445,8 @@ impl World {
 
     /// Moves asset `a`'s rows from its current version, or its idle entry, to the one with source hash `v` (7.9), whose
     /// `components` are registered: the re-key, the per-player tables and the cycle pins; or only the declared modes when the source is
-    /// the same or `a` has no version yet. Returns the report of a re-key and the live rows it touched. All or nothing.
+    /// the same or `a` has no version yet. All or nothing.
     /// The modules row is the caller's.
-    #[allow(clippy::type_complexity)]
     fn move_to_version(
         &mut self,
         a: &AssetId,
@@ -1259,7 +1455,7 @@ impl World {
         modes: &[crate::per_player::Declared],
         author: MemberKey,
         version: Version,
-    ) -> Result<(Option<RekeyReport>, Vec<(ObjectId, ComponentId)>), (VoidKind, Option<Blocked>)> {
+    ) -> Result<Moved, (VoidKind, Option<Blocked>)> {
         let (had, old_components) = self.data_of(a).map_or((None, Vec::new()), |(v, c)| (Some(v), c));
         if had.is_some_and(|had| had != v) {
             let reg = self.store.registry();
@@ -1268,16 +1464,23 @@ impl World {
             debug_assert!(new.is_some(), "a commit's components are registered");
             let new = new.ok_or((VoidKind::RekeyBlockedAtActivation, None))?;
             let (r, moves) = self.rekey_plan(&old_components, &new, modes, author);
-            if r.rows > MAX_REKEY_ROWS {
-                return Err((VoidKind::RekeyTooLarge, None));
-            }
-            if !r.blocked.is_empty() {
-                return Err((VoidKind::RekeyBlockedAtActivation, Some(Blocked::of(&r.blocked))));
+            match self.judge_rekey(&r) {
+                Ok(()) => {}
+                Err(Reason::TooLarge { .. }) => return Err((VoidKind::RekeyTooLarge, None)),
+                Err(_) => return Err((VoidKind::RekeyBlockedAtActivation, Some(Blocked::of(&r.blocked)))),
             }
             // Unreachable once the plan has passed: its moves name rows it just read. Mapped to a void, not a panic,
             // but debug builds flag it so a future failure is not taken for a block.
-            let rows = moves.iter().flat_map(crate::script::Move::rows).collect();
+            let mut rows: Vec<_> = moves.iter().flat_map(crate::script::Move::rows).collect();
+            let mut live: BTreeSet<ObjectId> = moves.iter().filter_map(crate::script::Move::live).collect();
             let mut w = self.clone();
+            for o in w.relist_off(&old_components, &new) {
+                w.touch(o, version);
+                rows.push((o, ids::ACTIVE));
+                live.insert(o);
+            }
+            // As they were: `self` hasn't changed yet.
+            let was = live.into_iter().map(|o| (o, node_version(&self.store.node(o)))).collect();
             let moved = w.apply_rekey(moves, version.entry, version.op);
             debug_assert!(moved.is_ok(), "a planned re-key applies: {moved:?}");
             moved.map_err(|_| (VoidKind::RekeyBlockedAtActivation, None))?;
@@ -1290,13 +1493,15 @@ impl World {
             if *w.cycle_pins != pins {
                 w.cycle_pins = Arc::new(pins);
             }
+            // An object may have lost the only thing it had, or got one.
+            w.settle_apart(&self.store);
             *self = w;
-            Ok((Some(r), rows))
+            Ok((Some(r), rows, was))
         } else {
             // A first version, or the same source again: no row moves, and the declared modes replace the
             // component-wide rows the asset's components had (the same ones, for the same source).
             self.set_declared(&old_components, modes);
-            Ok((None, Vec::new()))
+            Ok((None, Vec::new(), Vec::new()))
         }
     }
 
@@ -1307,6 +1512,20 @@ impl World {
             Caps::Judge => self.script_room(a, by),
             Caps::Refuse(r @ (Reason::TooManyScripts { .. } | Reason::GuestLimit { which: Scripts, .. })) => {
                 Err(r.clone())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a commit may move what `r` says, or O's verdict on it ([`Caps`]): B's rows in W, on objects that O may not even
+    /// have, never change what became of the others' commit.
+    fn judge_rekey(&self, r: &RekeyReport) -> Result<(), Reason> {
+        match &self.caps {
+            Caps::Judge if r.rows > MAX_REKEY_ROWS => Err(Reason::TooLarge { limit: MAX_REKEY_ROWS }),
+            // The first 16 blocking objects in id order, and how many more (S2 v1.6).
+            Caps::Judge if !r.blocked.is_empty() => Err(rekey_blocked(&r.blocked)),
+            Caps::Refuse(o @ (Reason::RekeyBlocked { .. } | Reason::TooLarge { limit: MAX_REKEY_ROWS })) => {
+                Err(o.clone())
             }
             _ => Ok(()),
         }
@@ -1361,13 +1580,7 @@ impl World {
                 // The re-key's limits now, so the author hears at once; they are judged again at `F`.
                 if let Some((_, old)) = &held {
                     let (report, _) = self.rekey_plan(old, &reg, &cx.declared, cx.author);
-                    if report.rows > MAX_REKEY_ROWS {
-                        return Err(Reason::TooLarge { limit: MAX_REKEY_ROWS });
-                    }
-                    // The first 16 blocking objects in id order, and how many more (S2 v1.6).
-                    if !report.blocked.is_empty() {
-                        return Err(rekey_blocked(&report.blocked));
-                    }
+                    self.judge_rekey(&report)?;
                 }
                 (ids, cx.declared.clone())
             }
@@ -1376,9 +1589,10 @@ impl World {
             // The limits passed above on this very state, so the move can't fail on them.
             let moved = self.move_to_version(&script, new.v(), &components, &modes, cx.author, new.version);
             debug_assert!(moved.is_ok(), "a commit judged fit re-keys: {moved:?}");
-            let (report, rows) = moved.map_err(|_| invalid())?;
+            let (report, rows, was) = moved.map_err(|_| invalid())?;
             cx.fp.rows.extend(rows);
             cx.fp.rekey = report.clone();
+            cx.moved(was);
             self.local_commits.push((script, new.version, report));
             let crate::script::Ran { born, changed } = self.start_of(&script, new.v(), cx.frame);
             self.start_version(script, ModuleRow { components, born, changed, by, ..new });
@@ -1421,12 +1635,61 @@ impl World {
                 source: pending.source,
                 components: pending.components.clone(),
                 ran: None,
-                local: false,
+                kind: crate::script::Kind::Shared,
                 by,
             };
             Arc::make_mut(&mut self.idle).insert(script, entry);
         }
         Arc::make_mut(&mut self.pending).insert(script, pending);
+        Ok(())
+    }
+
+    /// `CommitShader` (7.9c): the base and the block, then the version is the asset's from here on, with the old one's rows
+    /// moved to it. It stays an idle entry, since nothing of it runs.
+    fn op_commit_shader(
+        &mut self,
+        cx: &mut Cx,
+        i: u32,
+        base: Option<Version>,
+        source: crate::components::BlobRef,
+        block: &[u8],
+    ) -> Result<(), Reason> {
+        use crate::script::{Author, IdleScript, Kind};
+        let (asset, v) = cx.script.ok_or_else(invalid)?;
+        self.their_script(cx, &asset)?;
+        if self.scripts_held().is_some() {
+            return Err(Reason::ScriptsHeld);
+        }
+        let shader = crate::shader::Shader::read(block).map_err(|_| invalid())?;
+        let had = self.idle_of(&asset).cloned();
+        if had.as_ref().map(|h| h.version) != base {
+            let current = had.map_or(Version { entry: EntryRef(Hash::ZERO), op: 0 }, |h| h.version);
+            return Err(Reason::Stale { precondition: OWN_CHECK, current, winner: current.entry });
+        }
+        let mine = Author { key: cx.author, guest: !cx.others };
+        self.judge_script_room(Some(&asset), mine)?;
+        // The same block again stays whose it was, as a script's source does.
+        let same = had.as_ref().filter(|h| h.v() == v).map(|h| h.by);
+        let desc = shader.component(&asset, &v);
+        let (components, new) = (vec![desc.id()], [desc]);
+        if same.is_none() {
+            self.register_script(&asset, &v, &new, Kind::Shader)?;
+            if let Some(h) = &had {
+                let (report, _) = self.rekey_plan(&h.components, &new, &[], cx.author);
+                self.judge_rekey(&report)?;
+            }
+        }
+        // The limits passed above on this very state, so the move can't fail on them.
+        let version = version(cx.entry, i);
+        let moved = self.move_to_version(&asset, v, &components, &[], cx.author, version);
+        debug_assert!(moved.is_ok(), "a commit judged fit re-keys: {moved:?}");
+        let (report, rows, was) = moved.map_err(|_| invalid())?;
+        cx.fp.rows.extend(rows);
+        cx.fp.rekey = report.clone();
+        cx.moved(was);
+        self.local_commits.push((asset, version, report));
+        let entry = IdleScript { version, source, components, ran: None, kind: Kind::Shader, by: same.unwrap_or(mine) };
+        Arc::make_mut(&mut self.idle).insert(asset, entry);
         Ok(())
     }
 
@@ -1451,8 +1714,10 @@ impl World {
         }
         let (rows, was) = self.remove_script(&script, &plan, version(cx.entry, i)).map_err(|_| invalid())?;
         let goes = |o: &ObjectId| plan.gone.binary_search(o).is_ok();
+        // Not the list of what is off that no longer names them, and not what the runner kept.
+        let types = |c: ComponentId| c != ids::ACTIVE && !self.is_marks(c);
         let mut lost: Vec<(ObjectId, u128)> =
-            rows.iter().filter(|(o, c)| !self.is_marks(*c) && !goes(o)).map(|(o, c)| (*o, c.0)).collect();
+            rows.iter().filter(|(o, c)| types(*c) && !goes(o)).map(|(o, c)| (*o, c.0)).collect();
         lost.sort_unstable();
         cx.notes.push(Note::ScriptRemoved(Arc::new(ScriptTook { gone: plan.gone.clone(), lost, was })));
         if let Some(p) = pending.filter(|p| p.void.is_none()) {
@@ -1477,7 +1742,7 @@ impl World {
         i: u32,
         new: u32,
         parent: Target,
-        index: Option<u32>,
+        index: Option<Place>,
         rows: &[Row],
     ) -> Result<(), Reason> {
         if cx.new.contains_key(&new) {
@@ -1486,9 +1751,86 @@ impl World {
         within_cap(cx, 1)?;
         let given = cx.ids.get(new as usize).copied();
         let id = given.unwrap_or_else(|| ObjectId::created(cx.line, cx.author, cx.chain, cx.seq, new));
+        self.store.note_new(id);
         if self.store.exists(id) || self.tombstones.contains_key(&id) {
             return Err(Reason::Exists(id));
         }
+        self.make(cx, i, id, parent, index, (cx.author, self.made_now(cx)), rows)?;
+        cx.made(new, id);
+        cx.created.push(id);
+        cx.undo.push(Op::Delete { id: Target::Existing(id) });
+        Ok(())
+    }
+
+    /// The roots that `work`, made of this world with `fp`, renamed to or from a template folder's name, the objects that gained or
+    /// lost their `Folder` row, and those that were switched on or off: the bodies below them are affected (those below what
+    /// hangs elsewhere are already, through that).
+    fn regrouped(&self, work: &World, fp: &Footprint) -> Vec<ObjectId> {
+        let marks = |&&(id, c): &&(ObjectId, ComponentId)| {
+            let marks = c == ids::FOLDER || c == ids::ACTIVE;
+            work.store.exists(id) && (marks || (c == ids::NAME && work.store.parent(id).is_none()))
+        };
+        let other = |&id: &ObjectId| {
+            let off = |w: &World| crate::switch::marks_off(&w.store, id);
+            self.marks_inert(id) != work.marks_inert(id) || off(self) != off(work)
+        };
+        let all: BTreeSet<ObjectId> = fp.rows.iter().filter(marks).map(|&(id, _)| id).filter(other).collect();
+        all.into_iter().collect()
+    }
+
+    /// `Bring` (7.8c): `id` as it was. One that is here goes first, and what hangs on it stays without a parent, unless the entry
+    /// brings that too.
+    #[allow(clippy::too_many_arguments)]
+    fn op_bring(
+        &mut self,
+        cx: &mut Cx,
+        i: u32,
+        id: ObjectId,
+        parent: Target,
+        index: Option<Place>,
+        by: (MemberKey, u32),
+        rows: &[Row],
+    ) -> Result<(), Reason> {
+        if !self.permits(cx.author, perm::ADMIN) {
+            return Err(Reason::NoPermission);
+        }
+        within_cap(cx, 1)?;
+        // That it isn't here is no miss: it may be anywhere.
+        self.store.note_new(id);
+        if !crate::content::is_real(id) || self.placed_by_logic(id).is_some() {
+            return Err(invalid());
+        }
+        let mut fp = std::mem::take(&mut cx.fp);
+        self.take_called(std::iter::once(id), &mut fp);
+        cx.fp = fp;
+        cx.fp.brought.push(id);
+        // Its parts elsewhere were let go too, so how large it is follows from what it gets now.
+        if self.alone.contains_key(&id) {
+            Arc::make_mut(&mut self.alone).remove(&id);
+            Arc::make_mut(&mut self.open).sizes.remove(&id);
+        }
+        self.make(cx, i, id, parent, index, by, rows)?;
+        // It may have been deleted here.
+        Arc::make_mut(&mut self.brought_back).insert(id);
+        if self.tombstones.contains_key(&id) {
+            Arc::make_mut(&mut self.tombstones).remove(&id);
+        }
+        cx.undo.push(Op::Delete { id: Target::Existing(id) });
+        Ok(())
+    }
+
+    /// The object `id` under `parent` with `rows`, for an op that makes it: who made it, and when ([`pe_sim::Node::made`]).
+    #[allow(clippy::too_many_arguments)]
+    fn make(
+        &mut self,
+        cx: &mut Cx,
+        i: u32,
+        id: ObjectId,
+        parent: Target,
+        index: Option<Place>,
+        (creator, made): (MemberKey, u32),
+        rows: &[Row],
+    ) -> Result<(), Reason> {
         // Delete first, add-on second: the add-on becomes a root where its parent last was (7.5).
         let (parent, orphan_base) = match self.resolve(cx, parent)? {
             Res::Root => (None, None),
@@ -1501,7 +1843,8 @@ impl World {
         self.not_into_body(parent)?;
         self.their_place(cx, parent)?;
         let v = version(cx.entry, i);
-        self.create_at(id, parent, index.map(|x| x as usize), cx.author, v).map_err(|e| match e {
+        let place = self.place_for(cx, index)?;
+        self.create_at(id, parent, Some(place), creator, v, made).map_err(|e| match e {
             WorldError::TooDeep { object, limit } => too_deep(object, limit),
             WorldError::Duplicate(id) => Reason::Exists(id),
             WorldError::UnknownObject(id) => Reason::Unknown(id),
@@ -1510,7 +1853,6 @@ impl World {
             | WorldError::NoRole(_)
             | WorldError::LandingSet { .. } => invalid(),
         })?;
-        cx.new.insert(new, id);
         for r in rows {
             if r.component == ComponentId::TRANSFORM
                 && let Some(base) = orphan_base
@@ -1533,18 +1875,11 @@ impl World {
         if !self.store.has::<SimSize>(id) {
             self.store.insert(id, SimSize { metres: 1.0 }).map_err(|_| invalid())?;
         }
-        if let Some(p) = parent {
-            self.touch(p, v, true);
-        }
-        // Creation set the versions; rows written above moved the object version to this same op.
-        self.touch(id, v, true);
-        cx.created.push(id);
         cx.fp.created.push(id);
-        cx.undo.push(Op::Delete { id: Target::Existing(id) });
         Ok(())
     }
 
-    fn op_delete(&mut self, cx: &mut Cx, i: u32, target: Target) -> Result<(), Reason> {
+    fn op_delete(&mut self, cx: &mut Cx, target: Target) -> Result<(), Reason> {
         let o = match self.resolve(cx, target)? {
             Res::Root => return Err(invalid()),
             Res::Gone { id, by } => {
@@ -1553,6 +1888,9 @@ impl World {
             }
             Res::Live(o) => o,
         };
+        if self.falls_apart(o) {
+            return self.delete_apart(cx, o);
+        }
         let doomed = self.store.subtree(o);
         // Hands are made and removed only by logic (`admit`, `leave`), so a subtree holding one is no edit's to delete,
         // as it is no edit's to copy (7.5; @coordinator-opus).
@@ -1574,49 +1912,134 @@ impl World {
                 return Err(Reason::Held { by: c.member });
             }
         }
-        let parent = self.store.parent(o);
-        let expires =
-            Frame(cx.frame.0.saturating_add(self.rate.frames(std::time::Duration::from_secs(TOMBSTONE_SECONDS))));
-        let mut stones = Vec::with_capacity(doomed.len());
-        // `doomed` is depth-first with children in order, so counting per parent gives each child's place.
-        let mut places: BTreeMap<ObjectId, u32> = BTreeMap::new();
-        for &d in &doomed {
-            let up = self.store.parent(d);
-            let place = match up {
-                Some(p) if d == o => self.store.index_in(p, o).unwrap_or(0) as u32,
-                Some(p) => {
-                    let n = places.entry(p).or_insert(0);
-                    *n += 1;
-                    *n - 1
-                }
-                None => 0,
-            };
-            // The tombstone copies the rows and pose as they are; that copy decides no verdict, so it isn't a read
-            // (a put-back for the delete keeps B's paint in W's tombstone; @design-reviewer's L2).
-            let stone = self.store.unrecorded(|| tombstone_of(&self.store, d, cx.entry, cx.frame, expires, up, place));
-            stones.push((d, stone));
-        }
+        let stones = self.stones_of(&doomed, cx.entry, cx.frame);
         self.store.destroy(o).map_err(|_| invalid())?;
-        crate::per_player::bury(&mut self.per_player, &mut stones);
-        let t = Arc::make_mut(&mut self.tombstones);
-        // The edit's check of the table's size asks for it below ([`crate::tree::tombstones_record_len`]).
-        t.keep_len(self.store.registry());
-        for (d, s) in stones {
-            t.insert(d, s);
-        }
+        self.bury(stones, true);
         // Holds on the deleted objects (all the author's, by the check above), and holds by hands that went with the
         // subtree, end with them.
         let gone = |o: &ObjectId, c: &crate::world::Claim| doomed.contains(o) || doomed.contains(&c.hand);
+        // In a part: each row by itself, and those of what is here are.
         if self.claims.iter().any(|(o, c)| gone(o, c)) {
             Arc::make_mut(&mut self.claims).retain(|o, c| !gone(o, c));
-        }
-        if let Some(p) = parent {
-            self.touch(p, version(cx.entry, i), true);
         }
         cx.forget(&doomed);
         cx.undo.push(Op::Undelete { id: o });
         cx.fp.removed.extend_from_slice(&doomed);
         Ok(())
+    }
+
+    /// A delete of `o`, below which more may hang than anybody can tell (7.5a, [`crate::freed`]): it goes with its parts, as far as the
+    /// author may take them and nobody else holds them. All else that hangs there stays where it is, and refuses nothing.
+    fn delete_apart(&mut self, cx: &mut Cx, o: ObjectId) -> Result<(), Reason> {
+        if let Some(c) = self.placed_by_logic(o) {
+            return Err(invalid_field(c, u32::MAX));
+        }
+        self.theirs(cx, o)?;
+        if let Some(c) = self.claim_of(o).filter(|c| c.member != cx.author) {
+            return Err(Reason::Held { by: c.member });
+        }
+        let whose = if cx.others { Whose::Anybodys } else { Whose::Of(cx.author) };
+        let falls = self.falls(o, whose, Some(cx.author));
+        let stones = self.stones_of(&falls.go, cx.entry, cx.frame);
+        // How much room its tombstones find isn't known to all who have some of it, so that refuses nothing either.
+        let keep = self.stones_fit(&stones);
+        self.bury(stones, keep);
+        self.fall(&falls, &mut cx.fp);
+        self.note_freed(o, whose, cx.frame);
+        cx.forget(&falls.go);
+        cx.undo.push(Op::Undelete { id: o });
+        Ok(())
+    }
+
+    /// Whether every cell has room for its part of `stones` below the limit of a record (6.6).
+    pub(crate) fn stones_fit(&self, stones: &[(ObjectId, Tombstone)]) -> bool {
+        let mut lens: BTreeMap<_, usize> = BTreeMap::new();
+        for (_, s) in stones {
+            *lens.entry(s.cell).or_default() += crate::tree::stone_len(self.store.registry(), s);
+        }
+        let by_cell = self.goes_by_cell();
+        lens.iter().all(|(cell, len)| {
+            let there = match by_cell {
+                true => crate::tree::tombstones_record_len_in(self, cell.as_ref()),
+                false => crate::tree::tombstones_record_len(self),
+            };
+            there + len <= crate::tree::record_limit()
+        })
+    }
+
+    /// The tombstones that `doomed`, a whole subtree, leaves when `by` deletes it at `frame` (7.5).
+    pub(crate) fn stones_of(&self, doomed: &[ObjectId], by: EntryRef, frame: Frame) -> Vec<(ObjectId, Tombstone)> {
+        let expires =
+            Frame(frame.0.saturating_add(self.rate.frames(std::time::Duration::from_secs(TOMBSTONE_SECONDS))));
+        // They copy the rows and poses as they are; that copy decides no verdict, so it isn't a read (a put-back for the
+        // delete keeps B's paint in W's tombstone; @design-reviewer's L2).
+        let of = |&d: &ObjectId| (d, self.store.unrecorded(|| tombstone_of(&self.store, d, by, frame, expires)));
+        let mut stones: Vec<_> = doomed.iter().map(of).collect();
+        self.place_stones(&mut stones);
+        stones
+    }
+
+    /// Gives each of `stones`, of objects that go together and are all still here, the cell it lies in, and the others in which
+    /// something lies that goes with it.
+    pub(crate) fn place_stones(&self, stones: &mut [(ObjectId, Tombstone)]) {
+        if stones.is_empty() || !self.goes_by_cell() {
+            return;
+        }
+        let places = self.places();
+        let mut within: BTreeMap<ObjectId, BTreeSet<CellKey>> =
+            stones.iter().map(|(d, _)| (*d, BTreeSet::new())).collect();
+        for (d, _) in stones.iter() {
+            let Some(cell) = places.cell(*d) else { continue };
+            let mut at = Some(*d);
+            // Up to what goes with them, or to one that has this cell already, and so has everything above it.
+            while let Some(a) = at.filter(|a| within.get_mut(a).is_some_and(|cells| cells.insert(cell))) {
+                at = self.store.unrecorded(|| self.store.parent(a));
+            }
+        }
+        for (d, t) in stones {
+            t.cell = places.cell(*d);
+            t.elsewhere = within[d].iter().copied().filter(|c| Some(*c) != t.cell).collect();
+        }
+    }
+
+    /// Whether the tombstones of `removed` took those of some cell past `limit`, which they were not as far past `before`: the
+    /// record of a table with those alone (6.6). By cell, so whoever has the cell judges as everybody does. In a world that goes
+    /// by id, those of the whole table.
+    fn stones_past(&self, before: &World, removed: &[ObjectId], limit: usize) -> bool {
+        // The sum before is taken only when the one after is over: rare, and it keeps an edit that swaps a small tombstone
+        // for a large one (an undelete and a delete) from slipping by on the count.
+        if !self.goes_by_cell() {
+            let now = crate::tree::tombstones_record_len(self);
+            return now > limit && now > crate::tree::tombstones_record_len(before);
+        }
+        let cells: BTreeSet<Option<CellKey>> =
+            removed.iter().filter_map(|x| self.tombstones.get(x)).map(|t| t.cell).collect();
+        cells.iter().any(|c| {
+            let now = crate::tree::tombstones_record_len_in(self, c.as_ref());
+            now > limit && now > crate::tree::tombstones_record_len_in(before, c.as_ref())
+        })
+    }
+
+    /// Takes the rows of deleted objects out of the tables of what players set for themselves and of what happened to each, and
+    /// leaves the tombstones if `keep`, else their traces at least where there are any ([`crate::stones::Trace`]).
+    pub(crate) fn bury(&mut self, mut stones: Vec<(ObjectId, Tombstone)>, keep: bool) {
+        crate::per_player::bury(&mut self.per_player, &mut stones);
+        self.forget_happened(stones.iter().map(|(x, _)| x));
+        self.forget_stops(stones.iter().map(|(x, _)| x));
+        let traces = self.goes_by_cell();
+        if !keep && !traces {
+            return;
+        }
+        let t = Arc::make_mut(&mut self.tombstones);
+        // Whoever deletes asks for the table's size ([`crate::tree::tombstones_record_len`]).
+        t.keep_len(self.store.registry());
+        for (d, s) in stones {
+            if keep {
+                t.insert(d, s);
+            } else {
+                t.leave(d, crate::stones::Trace::of(&s));
+            }
+        }
     }
 
     /// `Copy` (7.1): the subtree, rows and all, as new objects with derived ids, under `parent`. A protected object
@@ -1629,18 +2052,39 @@ impl World {
         source: Target,
         new: u32,
         parent: Target,
-        index: Option<u32>,
-        size: u32,
+        index: Option<Place>,
+        (size, of): (u32, u128),
     ) -> Result<(), Reason> {
         let src = self.live(cx, source)?;
-        if size == 0 {
-            // A subtree always has its root: a size of 0 is a malformed op, not a stale one.
+        let new_one = matches!(source, Target::New(_));
+        if size == 0 || of == 0 && !new_one {
+            // A subtree always has its root: a size of 0 is a malformed op, not a stale one. And whoever copies something that was there
+            // says what they saw of it.
             return Err(invalid());
         }
         // The cap on the size the author declares, before walking the subtree; the walk then confirms it.
         within_cap(cx, size as usize)?;
-        let subtree = self.store.subtree(src);
-        if subtree.len() != size as usize {
+        // What else hangs on something that falls apart isn't copied, so the copy asks for no list. But whoever has it for its place
+        // alone doesn't have its parts.
+        let apart = self.falls_apart(src);
+        // One more than it may be: that settles it, however many there are.
+        let most = (size as usize).saturating_add(1);
+        let subtree = match apart {
+            true => self.store.without_lists(|| self.copied_with(src, most)),
+            false => self.copied_with(src, most),
+        };
+        if apart && self.is_alone(src) {
+            self.store.note_rest(src);
+        }
+        let same = match of {
+            // Something older in it may be another by now than its author saw (@chunks-reviewer).
+            0 => {
+                let own = &cx.new_ids;
+                subtree.iter().all(|x| own.contains(x))
+            }
+            of => crate::edit::copied_mark(&subtree) == of,
+        };
+        if subtree.len() != size as usize || !same {
             // The subtree changed since the author read it. No single edit is the winner (any object in it may have
             // gained or lost children), so `current` and `winner` are zero, as for an absent row (7.6).
             return Err(Reason::Stale { precondition: OWN_CHECK, current: GENESIS, winner: GENESIS.entry });
@@ -1675,10 +2119,16 @@ impl World {
         };
         self.not_into_body(parent)?;
         self.their_place(cx, parent)?;
-        if let Some(p) = parent
-            && depth(&self.store, p) + 1 + self.height(src) > self.depth_limit
-        {
-            return Err(too_deep(src, self.depth_limit));
+        if let Some(p) = parent {
+            // Parents come first.
+            let mut below: BTreeMap<ObjectId, u32> = [(src, 0)].into();
+            for &x in &subtree[1..] {
+                let up = self.store.parent(x).and_then(|q| below.get(&q)).map_or(0, |d| d + 1);
+                below.insert(x, up);
+            }
+            if depth(&self.store, p) + 1 + below.into_values().max().unwrap_or(0) > self.depth_limit {
+                return Err(too_deep(src, self.depth_limit));
+            }
         }
         let v = version(cx.entry, i);
         let rv = RowVersion { entry: v.entry.0.0, op: v.op, tag: cx.tag(i), _pad: 0 };
@@ -1687,21 +2137,23 @@ impl World {
         let made = |k| ObjectId::created(cx.line, cx.author, cx.chain, cx.seq, k);
         let map: BTreeMap<ObjectId, ObjectId> = subtree.iter().copied().zip((new..end).map(made)).collect();
         // A part copied out of its body weighs what it did there (3.2b), unless a body of the same density takes it.
-        let mut weighed = RigidBody::weighed_from_above(&self.store, src);
+        let weighed = || RigidBody::weighed_from_above(&self.store, src);
+        let mut weighed = if apart { self.store.without_lists(weighed) } else { weighed() };
         let there = parent.and_then(|p| RigidBody::density_at(&self.store, p));
         weighed.retain(|_, d| there.map(f32::to_bits) != Some(d.to_bits()));
         for (j, &x) in subtree.iter().enumerate() {
             let k = new + j as u32;
             let id = map[&x];
+            self.store.note_new(id);
             if self.store.exists(id) || self.tombstones.contains_key(&id) {
                 return Err(Reason::Exists(id));
             }
-            let (p, at) = if j == 0 {
-                (parent, index.map(|x| x as usize))
-            } else {
-                (self.store.parent(x).and_then(|q| map.get(&q).copied()), None)
+            let (p, at) = match j {
+                0 => (parent, index),
+                _ => (self.store.parent(x).and_then(|q| map.get(&q).copied()), None),
             };
-            self.create_at(id, p, at, cx.author, v).map_err(|_| invalid())?;
+            let place = self.place_for(cx, at)?;
+            self.create_at(id, p, Some(place), cx.author, v, self.made_now(cx)).map_err(|_| invalid())?;
             let skip = |c| [ComponentId::NODE, ids::BODY_STATE, ids::MADE].contains(&c) || self.is_marks(c);
             let copied: Vec<ComponentId> = registry.iter().map(|d| d.id()).filter(|&c| !skip(c)).collect();
             for c in copied {
@@ -1723,12 +2175,9 @@ impl World {
                 self.store.insert_raw(c, id, &row).map_err(|e| self.store_reason(c, e))?;
                 self.store.set_row_version(c, id, rv);
             }
-            cx.new.insert(k, id);
+            cx.made(k, id);
             cx.created.push(id);
             cx.fp.created.push(id);
-        }
-        if let Some(p) = parent {
-            self.touch(p, v, true);
         }
         cx.undo.push(Op::Delete { id: Target::Existing(map[&src]) });
         Ok(())
@@ -1736,17 +2185,16 @@ impl World {
 
     /// `Undelete` (7.5): the deleted subtree back from its tombstones, with the same ids, rows and row versions, under
     /// its old parent at its old place (or as a root, orphaned, if that parent is gone too). Each restored object's
-    /// object and structural versions move to this op.
+    /// version moves to this op.
     fn op_undelete(&mut self, cx: &mut Cx, i: u32, id: ObjectId) -> Result<(), Reason> {
         if self.store.exists(id) {
             return Err(Reason::Exists(id));
         }
         let root = self.tombstone(id).cloned().ok_or(Reason::Unknown(id))?;
         // The subtree, parents first, children in their old order: the same delete's tombstones below `id`, through
-        // their recorded parents and places, never through sibling links, which may name an object undeleted since
-        // (@design-reviewer's Medium 1). Bounded by the number of tombstones, so corrupt records cannot loop.
+        // their recorded parents and places. Bounded by the number of tombstones, so corrupt records cannot loop.
         let limit = self.tombstones.len();
-        let mut kids: BTreeMap<ObjectId, Vec<(u32, ObjectId)>> = BTreeMap::new();
+        let mut kids: BTreeMap<ObjectId, Vec<(Place, ObjectId)>> = BTreeMap::new();
         for (x, t) in self.tombstones.of_delete(&root.by) {
             if x != id {
                 // The scan's read (9.3, H1): every tombstone of the same delete. One of another delete's can't join
@@ -1757,7 +2205,7 @@ impl World {
             if x != id
                 && let Some(p) = t.parent
             {
-                kids.entry(p).or_default().push((t.place, x));
+                kids.entry(p).or_default().push((t.node.place, x));
             }
         }
         let mut order = Vec::new();
@@ -1772,6 +2220,10 @@ impl World {
                 stack.extend(v.iter().rev().map(|&(_, c)| c));
             }
         }
+        // In a part of a world: what else went with it may lie in cells that aren't here, or are a guess.
+        if root.cell.iter().chain(&root.elsewhere).any(|c| !self.here.has(c) || self.open.cells.contains_key(c)) {
+            self.store.note_rest(id);
+        }
         if !cx.others {
             for x in &order {
                 made_by(cx.author, *x, self.tombstones[x].node.creator)?;
@@ -1783,10 +2235,7 @@ impl World {
             let by = root.parent.and_then(|p| self.tombstone(p)).map_or(root.by, |t| t.by);
             cx.notes.push(Note::Orphaned { object: id, deleted_by: by });
         }
-        let index = parent.map(|p| {
-            let prev = root.node.prev_sibling;
-            self.store.index_in(p, prev).map_or(0, |k| k + 1)
-        });
+        self.comes_back_protected(cx.author, &order, parent)?;
         if let Some(p) = parent {
             let height = order.iter().map(|x| self.stone_depth(id, *x)).max().unwrap_or(0);
             if depth(&self.store, p) + 1 + height > self.depth_limit {
@@ -1800,10 +2249,9 @@ impl World {
         let v = version(cx.entry, i);
         for &x in &order {
             let t = self.tombstones[&x].clone();
-            let (p, at) = if x == id { (parent, index) } else { (t.parent, None) };
-            self.create_at(x, p, at, t.node.creator, v).map_err(|_| invalid())?;
-            let mut n = self.store.node(x);
-            n.born_on = t.node.born_on;
+            let p = if x == id { parent } else { t.parent };
+            self.create_at(x, p, Some(t.node.place), t.node.creator, v, t.node.made).map_err(|_| invalid())?;
+            let n = pe_sim::Node { apart: t.node.apart, ..self.store.node(x) };
             self.store.set_node_record(x, &n);
             for (c, bytes, rv) in &t.rows {
                 let bytes = match root.world {
@@ -1838,12 +2286,38 @@ impl World {
         for x in &order {
             stones.remove(x);
         }
-        if let Some(p) = parent {
-            self.touch(p, v, true);
-        }
         cx.fp.created.extend_from_slice(&order);
         cx.undo.push(Op::Delete { id: Target::Existing(id) });
         Ok(())
+    }
+
+    /// In a part of a world: of what is held, a guess, a hand or a player, those that lie at or below something that `fp` moved,
+    /// switched, or made inert or live, before or after it (`after`). `None` where that isn't asked: in a whole world, and while
+    /// the reads are written down, which are to be all there could be.
+    fn turned_by(&self, after: &World, fp: &Footprint) -> Option<std::collections::BTreeSet<ObjectId>> {
+        if self.here().is_all() || self.store.recording() {
+            return None;
+        }
+        self.store.unrecorded(|| {
+            let turns = |&&(x, c): &&(ObjectId, ComponentId)| {
+                let marks = c == ids::FOLDER || c == ids::ACTIVE;
+                marks || c == ids::NAME && self.marks_inert(x) != after.marks_inert(x)
+            };
+            let tops: std::collections::BTreeSet<ObjectId> =
+                fp.rows.iter().filter(turns).map(|r| r.0).chain(fp.reparented.iter().map(|r| r.0)).collect();
+            if tops.is_empty() {
+                return Some(tops);
+            }
+            let below = |w: &World, x: ObjectId| {
+                w.store.exists(x) && std::iter::successors(Some(x), |&a| w.store.parent(a)).any(|a| tops.contains(&a))
+            };
+            // In a part: those here. What else hangs below one of them is asked for by its list.
+            let hands = self.store.iter::<Hand>().map(|(x, _)| x);
+            // In a part: as above.
+            let some = hands.chain(self.store.iter::<Player>().map(|(x, _)| x));
+            let some = some.chain(self.claims.keys().copied()).chain(self.open.things.keys().copied());
+            Some(some.filter(|&x| below(self, x) || below(after, x)).collect())
+        })
     }
 
     /// How many levels `x` sits below `top` in the tombstones' recorded parents.
@@ -1887,14 +2361,76 @@ impl World {
     /// and runs from `frame + 1`; one at its deadline without a quorum is voided. What happened is returned.
     pub fn end_frame(&mut self, frame: Frame) -> FrameEnd {
         let end = self.end_scripts(frame);
+        self.end_rest(frame);
+        end
+    }
+
+    /// [`World::end_frame`] of W in a merge (divergence.md 9.3), after `o` ended the same frame with `end`: what O's end did
+    /// with a commit is what happens to it in W, whatever W's own objects, rights or attestations would say, as an entry in
+    /// both has O's verdict ([`Caps`]). A commit that only W has is judged as ever. The second list is what `end` names and
+    /// W had not waiting: right only where something in W replaced it.
+    pub fn end_frame_as(&mut self, frame: Frame, end: &FrameEnd, o: &World) -> (FrameEnd, Vec<(AssetId, Version)>) {
+        let mut out = FrameEnd {
+            activated: std::mem::take(&mut self.local_commits),
+            voided: std::mem::take(&mut self.removed_commits),
+        };
+        // Local versions and commits that a removal took are in the list too, and happened in entries.
+        let mut done: BTreeSet<(AssetId, Version)> = out.activated.iter().map(|(a, v, _)| (*a, *v)).collect();
+        done.extend(out.voided.iter().map(|v| (v.asset, v.version)));
+        let mut missing = Vec::new();
+        let theirs = (end.activated.iter().map(|(a, v, _)| (*a, *v, None)))
+            .chain(end.voided.iter().map(|v| (v.asset, v.version, Some(v))));
+        for (a, version, void) in theirs {
+            if done.contains(&(a, version)) {
+                continue;
+            }
+            let Some(p) = self.waiting(&a, version).cloned() else {
+                missing.push((a, version));
+                continue;
+            };
+            match void {
+                None => {
+                    self.caps = Caps::Exempt;
+                    let moved = self.make_current(a, &p, frame);
+                    self.caps = Caps::Judge;
+                    match moved {
+                        Ok(report) => {
+                            Arc::make_mut(&mut self.pending).remove(&a);
+                            out.activated.push((a, version, report));
+                        }
+                        Err(why) => {
+                            debug_assert!(false, "nothing is judged: {why:?}");
+                            missing.push((a, version));
+                        }
+                    }
+                }
+                Some(v) => self.void(frame, v.clone(), &mut out),
+            }
+        }
+        // One that O still waits for waits here too.
+        let own = self.end_due(frame, |a, p| o.waiting(a, p.version).is_none());
+        out.activated.extend(own.activated);
+        out.voided.extend(own.voided);
+        self.end_rest(frame);
+        (out, missing)
+    }
+
+    /// Asset `a`'s commit `version`, if it waits to activate.
+    fn waiting(&self, a: &AssetId, version: Version) -> Option<&PendingCommit> {
+        self.pending.get(a).filter(|p| p.version == version && p.void.is_none())
+    }
+
+    /// What ends with a frame but the scripts' commits.
+    fn end_rest(&mut self, frame: Frame) {
         self.end_frame_inputs(frame);
         self.end_frame_players(frame);
+        self.end_frame_presence(frame);
         self.members_before = None;
         self.script_left = false;
         if self.tombstones.due(frame) {
-            Arc::make_mut(&mut self.tombstones).expire(frame);
+            let traces = self.goes_by_cell();
+            Arc::make_mut(&mut self.tombstones).expire(frame, traces);
         }
-        end
     }
 
     /// The whole row with one field replaced.
@@ -1980,6 +2516,28 @@ impl World {
         }
     }
 
+    /// Refuses an edit that would give `id` a row of `c` where the domain's settings and what has a place in the world would
+    /// come together on one object, or hang the settings below something (`under`): everybody has the settings, whatever part of the
+    /// domain is there for them, so they lie in no cell (3.5).
+    fn keeps_settings_apart(
+        &self,
+        id: ObjectId,
+        c: Option<ComponentId>,
+        under: Option<ObjectId>,
+    ) -> Result<(), Reason> {
+        let one_of = |of: &[ComponentId]| of.iter().copied().find(|&c| self.store.get_raw(c, id).is_some());
+        let clash = match c {
+            Some(c) if ids::OF_THE_DOMAIN.contains(&c) => under.is_some() || one_of(&ids::NOT_OF_THE_DOMAIN).is_some(),
+            Some(c) => ids::NOT_OF_THE_DOMAIN.contains(&c) && one_of(&ids::OF_THE_DOMAIN).is_some(),
+            None => under.is_some() && one_of(&ids::OF_THE_DOMAIN).is_some(),
+        };
+        if clash {
+            let c = c.or_else(|| one_of(&ids::OF_THE_DOMAIN)).expect("a clash has one");
+            return Err(invalid_field(c, u32::MAX));
+        }
+        Ok(())
+    }
+
     /// The owner of the nearest `Protection` at or above `id`. Iterative and bounded (3.3).
     pub(crate) fn protected_by(&self, id: ObjectId) -> Option<MemberKey> {
         protector(&self.store, id)
@@ -2002,6 +2560,8 @@ impl World {
         if hand_only(c) {
             self.not_a_hand(id)?;
         }
+        self.keeps_settings_apart(id, Some(c), self.store.parent(id))?;
+        self.moves_what_is_below(cx, c, id);
         // A superseded version's components take no writes, and no hand or player body takes a tag (7.9, 8.2), so no
         // script may destroy one.
         self.superseded(c)?;
@@ -2028,7 +2588,13 @@ impl World {
         }
         if c == ids::PROTECTION {
             let p: Protection = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
-            self.check_protection_write(cx.author, id, Some(p.owner))?;
+            // What an admin brings back is protected as it was (7.8c): by who made it, and by nobody else.
+            let creator = self.store.node(id).creator;
+            match creating && cx.fp.brought.last() == Some(&id) {
+                true if p.owner == creator => {}
+                true => return Err(Reason::Protected { owner: creator }),
+                false => self.check_protection_write(cx.author, id, Some(p.owner))?,
+            }
         }
         row_rules(c, bytes)?;
         // A `Playback` is anchored at the entry's own frame, whatever anchor the author wrote (3.2).
@@ -2056,7 +2622,7 @@ impl World {
         }
         let v = version(cx.entry, i);
         self.store.set_row_version(c, id, RowVersion { entry: v.entry.0.0, op: v.op, tag, _pad: 0 });
-        self.touch(id, v, false);
+        self.touch(id, v);
         cx.fp.rows.push((id, c));
         Ok(())
     }
@@ -2101,11 +2667,11 @@ impl World {
             }
             (Scope::ByMode | Scope::Mine, Some(Mode::Decoupled)) => {
                 let (frame, author) = (cx.frame, cx.author);
-                let index = if self.input_seq.0 == frame { self.input_seq.1 } else { 0 };
+                let index = self.index_in(frame, cx.line, &author);
                 let key = crate::per_player::FeedKey { object: id, component: c, field, member: author };
                 let prior = self.per_player.feed.get(&key).cloned();
                 self.publish(frame, index, author, id, c, field, value.to_vec())?;
-                self.input_seq = (frame, index.saturating_add(1));
+                self.input_seq = (frame, self.applied_in(frame).saturating_add(1));
                 cx.undo.push(Op::RestoreFeed { id, component: c, field, member: author, row: prior });
                 Ok(())
             }
@@ -2173,7 +2739,7 @@ impl World {
         if let Some(r) = row {
             // The value a publish would take (the field's size and kind, the row's rules), from no later than now.
             self.check_feed_value(id, c, field, &r.value).map_err(|_| invalid_field(c, u32::from(field)))?;
-            let now = (cx.frame, if self.input_seq.0 == cx.frame { self.input_seq.1 } else { 0 });
+            let now = (cx.frame, self.index_in(cx.frame, cx.line, &member));
             if (r.frame, r.index) > now {
                 return Err(invalid_field(c, u32::from(field)));
             }
@@ -2294,6 +2860,15 @@ impl World {
         Ok(())
     }
 
+    /// A write of `id`'s row of `c` that moves what hangs below it: in a part of a world it has no verdict where not all of that
+    /// is here (@engine-architect), as switching it off has none. What lies in a place nobody has would stay where it was, in the
+    /// file and in every state that has it. Not below what this edit brought: there is only what it put there itself.
+    fn moves_what_is_below(&self, cx: &Cx, c: ComponentId, id: ObjectId) {
+        if c == ComponentId::TRANSFORM && !cx.fp.brought.contains(&id) {
+            self.store.note_asked(id);
+        }
+    }
+
     fn op_remove_row(
         &mut self,
         cx: &mut Cx,
@@ -2321,6 +2896,7 @@ impl World {
             no_effect(cx, i);
             return Ok(());
         };
+        self.moves_what_is_below(cx, c, id);
         if held_rows(c)
             && let Some(claim) = self.claim_of(id)
         {
@@ -2362,7 +2938,7 @@ impl World {
         if before.edited() {
             cx.overwrote.push(from_row_version(before));
         }
-        self.touch(id, version(cx.entry, i), false);
+        self.touch(id, version(cx.entry, i));
         cx.fp.rows.push((id, c));
         Ok(())
     }
@@ -2373,7 +2949,7 @@ impl World {
         i: u32,
         id: ObjectId,
         parent: Target,
-        index: Option<u32>,
+        index: Option<Place>,
         keep_world: bool,
     ) -> Result<(), Reason> {
         self.not_a_hand(id)?;
@@ -2390,7 +2966,12 @@ impl World {
             }
         };
         self.not_into_body(parent)?;
+        self.keeps_settings_apart(id, None, parent)?;
         self.their_place(cx, parent)?;
+        if !cx.fp.brought.contains(&id) {
+            self.store.note_asked(id);
+        }
+        self.stays_protected(cx.author, id, parent)?;
         if let Some(p) = parent {
             if self.store.is_ancestor_or_self(id, p) {
                 return Err(Reason::Cycle);
@@ -2400,26 +2981,79 @@ impl World {
             }
         }
         let old = self.store.parent(id);
-        let old_index = old.and_then(|p| self.store.index_in(p, id)).map(|x| x as u32);
+        let old_place = old.map(|_| self.store.node(id).place);
         cx.undo.push(Op::Reparent {
             id: Target::Existing(id),
             parent: old.map_or(Target::Root, Target::Existing),
-            index: old_index,
+            index: old_place,
             keep_world,
         });
-        let index = index.map(|x| x as usize);
+        let place = Some(self.place_for(cx, index)?);
         let r = if keep_world {
-            self.store.set_parent_keep_world(id, parent, index)
+            self.store.set_parent_keep_world(id, parent, place)
         } else {
-            self.store.set_parent(id, parent, index)
+            self.store.set_parent(id, parent, place)
         };
         r.map_err(|e| self.store_reason(ComponentId::TRANSFORM, e))?;
         let v = version(cx.entry, i);
-        self.touch(id, v, true);
-        for p in [old, parent].into_iter().flatten() {
-            self.touch(p, v, true);
-        }
+        self.touch(id, v);
         cx.fp.reparented.push((id, keep_world));
+        Ok(())
+    }
+
+    /// Refuses a move of `id` to under `parent` that takes something out from under somebody else's protection (7.8), unless
+    /// the author made all that loses it.
+    fn stays_protected(&self, author: MemberKey, id: ObjectId, parent: Option<ObjectId>) -> Result<(), Reason> {
+        let own = |x| self.store.get::<Protection>(x).is_some();
+        // Its own goes with it, and covers what is under it.
+        if own(id) {
+            return Ok(());
+        }
+        let Some(owner) = self.protected_by(id).filter(|o| *o != author) else { return Ok(()) };
+        if parent.and_then(|p| self.protected_by(p)) == Some(owner) {
+            return Ok(());
+        }
+        let mut stack = vec![id];
+        while let Some(x) = stack.pop() {
+            if own(x) {
+                continue;
+            }
+            if self.store.node(x).creator != author {
+                return Err(Reason::Protected { owner });
+            }
+            stack.extend(self.store.children(x));
+        }
+        Ok(())
+    }
+
+    /// The same for an undelete of `back`, deleted objects with parents first, whose topmost goes under `parent` (7.8). Each is
+    /// asked for itself whose protection it was under at its delete. The place it comes back to says nothing about that: what
+    /// was above it may have moved meanwhile, and two deletes of one transaction come back together.
+    fn comes_back_protected(
+        &self,
+        author: MemberKey,
+        back: &[ObjectId],
+        parent: Option<ObjectId>,
+    ) -> Result<(), Reason> {
+        let own = |t: &Tombstone| t.rows.iter().any(|r| r.0 == ids::PROTECTION);
+        let anothers = |t: &Tombstone| t.owner.filter(|o| *o != author && t.node.creator != author && !own(t));
+        if back.iter().all(|x| anothers(&self.tombstones[x]).is_none()) {
+            return Ok(());
+        }
+        let above = parent.and_then(|p| self.protected_by(p));
+        let mut now: BTreeMap<ObjectId, Option<MemberKey>> = BTreeMap::new();
+        for (k, x) in back.iter().enumerate() {
+            let t = &self.tombstones[x];
+            let by = match t.parent {
+                _ if own(t) => t.owner,
+                Some(p) if k > 0 => now.get(&p).copied().flatten(),
+                _ => above,
+            };
+            if let Some(owner) = anothers(t).filter(|o| by != Some(*o)) {
+                return Err(Reason::Protected { owner });
+            }
+            now.insert(*x, by);
+        }
         Ok(())
     }
 
@@ -2436,15 +3070,9 @@ impl World {
         max
     }
 
-    /// Moves an object's version to `v`, and its structural version too if `structural` (7.3).
-    pub(crate) fn touch(&mut self, id: ObjectId, v: Version, structural: bool) {
-        let mut n = self.store.node(id);
-        n.version_entry = v.entry.0.0;
-        n.version_op = v.op;
-        if structural {
-            n.structural_entry = v.entry.0.0;
-            n.structural_op = v.op;
-        }
+    /// Moves an object's version to `v` (7.3).
+    pub(crate) fn touch(&mut self, id: ObjectId, v: Version) {
+        let n = Node { version_entry: v.entry.0.0, version_op: v.op, ..self.store.node(id) };
         self.store.set_node_record(id, &n);
     }
 
@@ -2466,7 +3094,10 @@ impl World {
     }
 }
 
-/// A tombstone for `d` as `store` holds it (7.5): its rows, versions, place and last world transform.
+/// A tombstone for `d` as `store` holds it (7.5): its rows, versions, place, last world transform and whose protection it
+/// is under.
+///
+/// Without the cells ([`World::place_stones`]).
 ///
 /// Not its `BodyState`: that row is as of the last cut this machine wrote, and which cuts those are is its own affair (a
 /// re-step roots few of them, a re-run all). A live row is written again before each root and a tombstone never is, so two
@@ -2477,8 +3108,6 @@ pub(crate) fn tombstone_of(
     by: EntryRef,
     frame: Frame,
     expires: Frame,
-    parent: Option<ObjectId>,
-    place: u32,
 ) -> Tombstone {
     let rows = store
         .registry()
@@ -2490,10 +3119,12 @@ pub(crate) fn tombstone_of(
         })
         .collect();
     let modes = Vec::new();
-    Tombstone { by, frame, expires, parent, place, world: store.world_transform(d), node: store.node(d), rows, modes }
+    let node = store.node(d);
+    let (parent, owner, world) = (node.parent.some(), protector(store, d), store.world_transform(d));
+    Tombstone { by, frame, expires, cell: None, elsewhere: Vec::new(), parent, owner, world, node, rows, modes }
 }
 
-fn node_version(n: &Node) -> Version {
+pub(crate) fn node_version(n: &Node) -> Version {
     Version { entry: EntryRef(Hash(n.version_entry)), op: n.version_op }
 }
 

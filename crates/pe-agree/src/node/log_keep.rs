@@ -164,7 +164,7 @@ impl Node {
             let (seq, entry) = (head.map_or(0, |h| h.seq), head.map(|h| h.entry));
             let first = if seq == floor && entry == Some(id) {
                 None
-            } else if seq < floor && self.whole_from(&key) <= from {
+            } else if seq < floor && self.on_disk_from(&key) <= from {
                 let Some(at) = self.first_past(&key, seq, entry, from, &mut read) else { continue };
                 Some((seq + 1, at))
             } else {
@@ -187,7 +187,8 @@ impl Node {
         from: Frame,
         read: &mut BTreeMap<Frame, Vec<SignedEntry>>,
     ) -> Option<Frame> {
-        let start = self.log.low_stamp(key, seq + 1)?.max(from);
+        let (next, _) = self.after_head(key, seq, head)?;
+        let start = self.log.low_stamp(key, next)?.max(from);
         self.pruned_after(key, seq, head, (start, CHECKPOINT_GAP), read).filter(|at| *at >= from)
     }
 
@@ -200,7 +201,7 @@ impl Node {
         frames: (Frame, u64),
         read: &mut BTreeMap<Frame, Vec<SignedEntry>>,
     ) -> Option<Frame> {
-        let next = seq + 1;
+        let (next, head) = self.after_head(key, seq, head)?;
         let links = |e: &SignedEntry| (e.entry.prev == head).then_some(e.entry.stamp);
         // A membership entry, on disk and held.
         match self.log.ids_at(key, next)[..] {
@@ -235,7 +236,7 @@ impl Node {
             let above = self.pred_high.get(key).is_some_and(|high| *high >= from);
             return if above { Err(Moved::Stamps) } else { Ok(PastHead::Short) };
         }
-        if self.whole_from(key) > from {
+        if self.on_disk_from(key) > from {
             return Err(Moved::Unread);
         }
         let floor = self.log.floor(key);
@@ -243,14 +244,16 @@ impl Node {
             // (@world-chunks) What a member did while away can have left memory at once, its stamps being old: the first
             // entry past the head is read from disk, and its link shows that the head is on the path.
             let next = self.first_past(key, seq, entry, from, read).or_else(|| {
-                let low = self.log.low_stamp(key, seq + 1)?;
+                let low = self.log.low_stamp(key, self.after_head(key, seq, entry)?.0)?;
                 self.pruned_after(key, seq, entry, (low, CHECKPOINT_SPAN), read)
             });
-            let at = next.filter(|at| self.log_covers(*at) && self.whole_from(key) <= *at).ok_or(Moved::Unread)?;
+            let at = next.filter(|at| self.log_covers(*at) && self.on_disk_from(key) <= *at).ok_or(Moved::Unread)?;
             return Ok(PastHead::On { lacked: (at < from).then_some(at), read: Some((seq + 1, at)) });
         }
         let at_head = match entry {
             None => None,
+            // Passed over here: the base's word for it.
+            Some(_) if self.gaps.at(key, seq).is_some_and(|(to, _)| to > seq) => entry,
             Some(_) if seq == linked => self.linked_head(key),
             Some(_) if seq == floor => self.log.floor_id(key),
             Some(_) => match self.path_at(key, seq) {
@@ -360,7 +363,8 @@ impl Node {
         self.log_keep.left.get(key).is_none_or(|from| place >= *from)
     }
 
-    fn whole_from(&self, key: &ChainKey) -> Frame {
+    /// The frame the log on disk holds all of `key` from ([`LogKeep::whole_from`]).
+    fn on_disk_from(&self, key: &ChainKey) -> Frame {
         self.log_keep.whole_from.get(key).copied().unwrap_or(Frame(0))
     }
 
@@ -429,7 +433,7 @@ impl Node {
             // Past the base's head all of it is stamped at the base or later, where the log is whole. Else by the
             // stamp kept at or below it, which can be some seconds lower: rather no than a gap nobody can fill.
             let read = (stays && head < next)
-                || self.log.low_stamp(&key, next).is_none_or(|f| self.log_covers(f) && self.whole_from(&key) <= f);
+                || self.log.low_stamp(&key, next).is_none_or(|f| self.log_covers(f) && self.on_disk_from(&key) <= f);
             let whole = stays || head >= floor || floor < next;
             self.linked_seq(&key) >= seq && read && whole
         })

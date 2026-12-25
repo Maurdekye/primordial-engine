@@ -1,0 +1,367 @@
+//! A part of a world as a world of its own (world-model.md 3.5a): what comes and goes together, taking it out of a running
+//! world and putting it in. Whoever steps a part steps it as any world; what isn't in it is told apart by its map
+//! ([`crate::here`]).
+//!
+//! **What belongs together** is more than a thing (3.5): what moves freely below something that can move is kept relative to
+//! it, so the two come and go as one, a *unit* ([`crate::together`]). With it come the objects above it, each alone: they give
+//! it its place, its protection and its path. What moves freely below something fixed or a mere group is a unit by itself, or
+//! a whole town would come with one box.
+//!
+//! **A thing that is here alone:** what comes only because it is above something else has none of its other parts with it, such
+//! as a house's topmost object with a box from its shelf. So nobody could tell here how large the house is. The level of its real
+//! cell comes along ([`World::alone`]), as whoever had all of it knew.
+//!
+//! **What lies in no cell** is in every part: the settings, the templates, the scripts, the members.
+//!
+//! It costs what is taken, whatever the world holds.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use pe_core::ObjectId;
+use pe_core::coords::CellKey;
+use pe_seams::ImportError;
+use pe_sim::{SimStore, Transform};
+
+use crate::components::RigidBody;
+use crate::places::Places;
+use crate::switch::get_own;
+use crate::together;
+use crate::world::World;
+
+impl World {
+    /// The topmost object of the unit `x` belongs to.
+    pub fn unit_of(&self, x: ObjectId) -> ObjectId {
+        together::unit_of(&self.store, x)
+    }
+
+    /// `ids` with all of their units and every object above those: what a part has to have for them. Ids of objects that
+    /// aren't in this world are left out.
+    pub fn units(&self, ids: impl IntoIterator<Item = ObjectId>) -> BTreeSet<ObjectId> {
+        let s = &self.store;
+        let tops: BTreeSet<ObjectId> = ids.into_iter().filter(|&x| s.exists(x)).map(|x| self.unit_of(x)).collect();
+        let mut out = BTreeSet::new();
+        for top in tops {
+            out.extend(together::members(s, top));
+            // Up to one whose chain is here already.
+            let mut up = Some(top);
+            while let Some(a) = up.filter(|&a| a == top || !out.contains(&a)) {
+                out.insert(a);
+                up = s.parent(a);
+            }
+        }
+        out
+    }
+
+    /// The step in which each of `ids` last took part, where `stood` says up to when time ran in each cell: the latest of all in which
+    /// something lies that comes along with it. Whoever is near a trailer has the car and the crate on it, wherever they lie.
+    /// `None` for what lies in no cell, with all of its unit.
+    pub fn took_part(
+        &self,
+        places: &Places,
+        ids: impl IntoIterator<Item = ObjectId>,
+        stood: impl Fn(&CellKey) -> u64,
+    ) -> BTreeMap<ObjectId, Option<u64>> {
+        let units: Vec<(ObjectId, ObjectId)> = ids.into_iter().map(|x| (x, self.unit_of(x))).collect();
+        let mut of: BTreeMap<ObjectId, Option<u64>> = BTreeMap::new();
+        for &(x, unit) in &units {
+            let step = of.entry(unit).or_default();
+            *step = (*step).max(places.cell(x).map(|c| stood(&c)));
+        }
+        units.into_iter().map(|(x, unit)| (x, of[&unit])).collect()
+    }
+
+    /// The things that lie in these cells, and with `true` in all smaller ones in them. What belongs to a thing isn't
+    /// named: a unit has it ([`Self::units`]). It costs what they hold.
+    pub fn things_in(&self, cells: &[(CellKey, bool)]) -> BTreeSet<ObjectId> {
+        self.in_cells(cells)
+    }
+
+    /// The objects that went in these cells, and with `true` in all smaller ones in them, as far as their marks last. A mark
+    /// belongs to its cell as a thing does: it comes and goes with it ([`Self::put_in`], [`Self::unload`]).
+    pub fn gone_in(&self, cells: &[(CellKey, bool)]) -> BTreeSet<ObjectId> {
+        self.gone_from(cells)
+    }
+
+    /// The cell that the mark of `x` lies in, if it is gone and has one.
+    pub fn went_from(&self, x: ObjectId) -> Option<CellKey> {
+        self.tombstones.cell_of(&x)
+    }
+
+    /// Those of `ids` of which only a mark is left here.
+    fn marks_of<'a>(&'a self, ids: &'a BTreeSet<ObjectId>) -> impl Iterator<Item = ObjectId> + 'a {
+        ids.iter().copied().filter(|x| !self.store.exists(*x) && self.tombstones.has(x))
+    }
+
+    /// What marks where members arrive ([`crate::preset::ARRIVAL`]), with its unit: every part has it, or nobody without that
+    /// place could say whether there is one. Where it has a body and its place isn't here, it is a guess.
+    pub fn arrival_objects(&self) -> BTreeSet<ObjectId> {
+        self.units(crate::preset::arrival_marker(self))
+    }
+
+    /// Opens what marks where members arrive if it is here without its place, but for `whole`, and if something moves it.
+    fn open_arrivals(&mut self, whole: &BTreeSet<ObjectId>) {
+        let s = &self.store;
+        let mark = self.arrival_objects();
+        if mark.iter().any(|&x| get_own::<RigidBody>(s, x).is_some()) && !mark.is_subset(whole) {
+            let since = s.frame();
+            self.mark_open(mark, since);
+        }
+    }
+
+    /// The objects that lie in no cell and are in every part: with the domain's settings, under a template folder, or parts of something without a place at or
+    /// above it. It costs those, and what changed since the last time ([`Self::places`]).
+    pub fn placeless(&self) -> Vec<ObjectId> {
+        self.places().nowhere().collect()
+    }
+
+    /// A world with nothing in it but what belongs to no object, for parts of this one.
+    pub(crate) fn bare(&self) -> World {
+        let mut store = SimStore::new(self.store.registry().clone(), self.store.seed());
+        store.set_frame(self.store.frame());
+        let inputs = crate::input::InputTables { pushes: self.inputs.pushes.clone(), ..Default::default() };
+        World {
+            store,
+            claims: Arc::default(),
+            happened: Default::default(),
+            stops: Default::default(),
+            tombstones: Arc::default(),
+            inputs: Arc::new(inputs),
+            per_player: Arc::new(self.per_player.of_no_object()),
+            bodies: Default::default(),
+            rows_of: None,
+            brought_back: Arc::default(),
+            stage_start: None,
+            stage_counts: None,
+            counted: Arc::default(),
+            cut_base: None,
+            last_tree: Default::default(),
+            near: Default::default(),
+            followed: Default::default(),
+            open: Arc::default(),
+            alone: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// The part of this world with [`Self::units`] of `ids`, their table rows, the marks of those that are gone, and what lies in
+    /// no cell. Its map is this one's: whoever makes it says what of it is whole.
+    pub fn part(&self, ids: impl IntoIterator<Item = ObjectId>) -> Result<World, ImportError> {
+        let named: BTreeSet<ObjectId> = ids.into_iter().collect();
+        let mut ids = self.units(named.iter().copied());
+        ids.extend(self.marks_of(&named));
+        self.part_of(&ids)
+    }
+
+    /// [`Self::part`] of exactly the objects `whole`, which [`Self::units`] gave, and the marks of those among them that are gone.
+    /// Asking for the units of units would bring all of what is there for its place alone.
+    pub fn part_of(&self, whole: &BTreeSet<ObjectId>) -> Result<World, ImportError> {
+        let mut ids = whole.clone();
+        ids.extend(self.gone_from_nowhere());
+        ids.extend(self.placeless());
+        ids.extend(self.arrival_objects());
+        let mut part = self.bare();
+        part.put_in(self, &ids)?;
+        part.open_arrivals(whole);
+        if let Some(since) = self.open.arrivals {
+            part.mark_arrivals(since);
+        }
+        Ok(part)
+    }
+
+    /// Gives this world `ids` as `from` has them, with every table row that names one: made, replaced, or taken out where
+    /// `from` has none. `from` is a state of the same world at the same frame. Refused, with this world unchanged, for another
+    /// registry.
+    pub fn put_in(&mut self, from: &World, ids: &BTreeSet<ObjectId>) -> Result<(), ImportError> {
+        let ids: Vec<ObjectId> = ids.iter().copied().collect();
+        let mut w = self.clone();
+        w.copy_objects_from(from, &ids)?;
+        w.copy_table_rows_from(from, &ids)?;
+        // Nothing was made or deleted: the guests' counts are the world's, whatever of it is here (7.8a).
+        (w.guests, w.counted) = (Arc::clone(&self.guests), Arc::clone(&self.counted));
+        // They were written from the bodies of a world that held other things.
+        w.rows_of = None;
+        // What was a guess there is one here, and nothing else of them.
+        w.forget_open(&ids);
+        if !from.open.is_empty() {
+            let things = from.open.things.iter().filter(|(x, _)| ids.binary_search(x).is_ok());
+            let things: std::collections::BTreeMap<_, _> = things.map(|(&x, &since)| (x, since)).collect();
+            let places = from.places();
+            let cells: BTreeSet<_> = ids.iter().filter_map(|&x| places.cell(x)).collect();
+            let cells =
+                from.open.cells.iter().filter(|(c, _)| cells.contains(c)).map(|(&c, &since)| (c, since)).collect();
+            w.open_too(&crate::open::Open { things, cells, ..Default::default() });
+        }
+        w.follow_alone(self, from, &ids);
+        *self = w;
+        Ok(())
+    }
+
+    /// The things of which only what hangs above something else is here ([`Self::units`]), each with the level of the cell it
+    /// really lies in, parts and all. [`Self::places`] goes by it: which cell that is, it tells from where the thing is now.
+    ///
+    /// No state: it follows from what was left behind, so it is neither hashed nor saved. But whoever gives a part on has to give
+    /// it along, or the other would put the thing into a smaller cell than everybody else does.
+    pub fn alone(&self) -> &BTreeMap<ObjectId, i32> {
+        &self.alone
+    }
+
+    /// Whether `x` is part of a thing that is here [`Self::alone`]: others of its parts aren't here.
+    pub fn is_alone(&self, x: ObjectId) -> bool {
+        !self.alone.is_empty()
+            && self.places().home(x).and_then(|h| h.thing).is_some_and(|t| self.alone.contains_key(&t))
+    }
+
+    /// Sets what is here [`Self::alone`], for a part that was read from bytes or from a file.
+    pub fn set_alone(&mut self, alone: BTreeMap<ObjectId, i32>) {
+        self.alone = Arc::new(alone);
+    }
+
+    /// After `ids` were taken from `from` into `was`, which made this: which things are here alone now. A thing is whole where
+    /// it has as many parts as it had there. Of two who have it alone nobody knows better: how large it is is a guess if it is one for
+    /// either, or if they disagree, and then it is the larger of the two (@chunks-reviewer). It costs `ids`.
+    fn follow_alone(&mut self, was: &World, from: &World, ids: &[ObjectId]) {
+        let (had, there) = (was.places(), from.places());
+        let thing = |p: &Places, x: ObjectId| p.home(x).and_then(|h| h.thing);
+        let things: BTreeSet<ObjectId> =
+            ids.iter().flat_map(|&x| [thing(&had, x), thing(&there, x)]).flatten().collect();
+        let mut alone = BTreeMap::clone(&was.alone);
+        let mut sizes = self.open.sizes.clone();
+        let mut guessed = BTreeSet::new();
+        let now = self.places();
+        for t in things {
+            let known = was.alone.get(&t).copied();
+            let whole_before = known.is_none() && had.parts(t) > 0;
+            // As both of them say, where both have it alone and one doesn't know.
+            let both = known
+                .zip(from.alone.get(&t).copied())
+                .filter(|(here, there)| here != there || sizes.contains_key(&t) || from.open.sizes.contains_key(&t));
+            let level = if now.parts(t) == 0 {
+                None
+            } else if let Some((here, there)) = both {
+                if here < there || !sizes.contains_key(&t) {
+                    guessed.insert(t);
+                }
+                Some(here.max(there))
+            } else if let Some(&level) = from.alone.get(&t) {
+                // Whoever has all of it knows better.
+                (!(whole_before && now.parts(t) >= had.parts(t))).then_some(level)
+            } else if there.parts(t) > 0 {
+                there.level_here(t).filter(|_| now.parts(t) < there.parts(t))
+            } else {
+                // Parts of it were taken out here, and what is left hangs above something.
+                known.or_else(|| had.level_here(t).filter(|_| now.parts(t) < had.parts(t)))
+            };
+            // Whether that is a guess is what it is where the level comes from.
+            let size = match () {
+                () if level.is_none() => None,
+                () if both.is_some() => sizes.get(&t).or(from.open.sizes.get(&t)).copied(),
+                () if from.alone.contains_key(&t) => from.open.sizes.get(&t).copied(),
+                () if there.parts(t) > 0 => None,
+                () => sizes.get(&t).copied(),
+            };
+            match level {
+                Some(level) => _ = alone.insert(t, level),
+                None => _ = alone.remove(&t),
+            }
+            match size {
+                Some(size) => _ = sizes.insert(t, size),
+                None => _ = sizes.remove(&t),
+            }
+        }
+        if sizes != self.open.sizes {
+            Arc::make_mut(&mut self.open).sizes = sizes;
+        }
+        if alone != *self.alone {
+            self.alone = Arc::new(alone);
+        }
+        self.guess_sizes(guessed, self.store.frame());
+    }
+
+    /// Takes the units of `ids` out, with every table row that names one, and the marks of those that are gone. An object above something that stays stays too, and so
+    /// does what lies in no cell or marks where members arrive. Gives what went.
+    pub fn unload(&mut self, ids: impl IntoIterator<Item = ObjectId>) -> Result<BTreeSet<ObjectId>, ImportError> {
+        let ids: BTreeSet<ObjectId> = ids.into_iter().collect();
+        let go = self.would_go(ids.iter().copied());
+        let s = &self.store;
+        let mark = self.arrival_objects();
+        let mark_goes = ids.iter().any(|&x| s.exists(x) && mark.contains(&self.unit_of(x)));
+        let bare = self.bare();
+        self.put_in(&bare, &go)?;
+        if mark_goes {
+            self.open_arrivals(&BTreeSet::new());
+        }
+        Ok(go)
+    }
+
+    /// What [`Self::unload`] of `ids` takes out: for whoever has to take the same bodies out of the physics first.
+    pub fn would_go(&self, ids: impl IntoIterator<Item = ObjectId>) -> BTreeSet<ObjectId> {
+        let s = &self.store;
+        let ids: BTreeSet<ObjectId> = ids.into_iter().collect();
+        let tops: BTreeSet<ObjectId> = ids.iter().copied().filter(|&x| s.exists(x)).map(|x| self.unit_of(x)).collect();
+        let placed = |x: ObjectId| s.has::<Transform>(x) || s.frame_of(x).is_some();
+        let mark = self.arrival_objects();
+        let tops = tops.into_iter().filter(|&x| placed(x) && !self.inert(x) && !mark.contains(&x));
+        let all: BTreeSet<ObjectId> = tops.flat_map(|x| together::members(s, x)).collect();
+        // From the lowest up, each once everything below it goes: a floor stays above a box that does.
+        let mut all: Vec<_> = all.into_iter().map(|x| (std::cmp::Reverse(crate::world::depth(s, x)), x)).collect();
+        all.sort_unstable();
+        let mut go = BTreeSet::new();
+        for (_, x) in all {
+            if s.children(x).all(|c| go.contains(&c)) {
+                go.insert(x);
+            }
+        }
+        go.extend(self.marks_of(&ids).filter(|&x| self.went_from(x).is_some()));
+        go
+    }
+
+    /// Whether this world has the same of `x` as `other`: its record and every table row that names it, or neither has it.
+    pub fn same_object(&self, other: &World, x: ObjectId) -> bool {
+        self.object_record(x) == other.object_record(x)
+            && crate::tree::object_tables().all(|t| self.rows_naming(t, x) == other.rows_naming(t, x))
+    }
+
+    /// [`Self::same_object`], but for the row that says how its body moves. That one is written now and then only, and not again when
+    /// frames are stepped again, so two states of one frame can differ in it: for whoever compares the bodies themselves.
+    pub fn same_but_motion(&self, other: &World, x: ObjectId) -> bool {
+        let of = |w: &World| {
+            let rows = w.store.exists(x).then(|| (w.store.node(x), w.store.object_rows(x)));
+            rows.map(|(n, rows)| {
+                let rows = rows.into_iter().filter(|(c, ..)| *c != crate::components::ids::BODY_STATE);
+                (n, rows.map(|(c, row, _)| (c, row.to_vec())).collect::<Vec<_>>())
+            })
+        };
+        of(self) == of(other) && crate::tree::object_tables().all(|t| self.rows_naming(t, x) == other.rows_naming(t, x))
+    }
+}
+
+impl crate::WorldSnapshot {
+    /// This state without what lies in these cells, as if they had never been here: to save what is right of a world in which they are old,
+    /// since others have been there. What hangs on something that stays, stays. Costs what those cells hold. Refused for a state of which
+    /// everything is here: it has no map of its cells, so nothing would say that these aren't.
+    pub fn without(&self, cells: &BTreeSet<CellKey>) -> Result<std::sync::Arc<Self>, ImportError> {
+        if self.world.here().is_all() {
+            return Err(ImportError::NotKept);
+        }
+        let mut w = self.world.clone();
+        let mut here = w.here().clone();
+        let going: Vec<(CellKey, bool)> = cells.iter().filter(|c| here.has(c)).map(|c| (*c, false)).collect();
+        going.iter().for_each(|(c, _)| here.forget(*c, false));
+        let places = w.places();
+        let stays = |x: ObjectId| places.cell(x).is_none_or(|c| here.has(&c));
+        let mut ids: BTreeSet<ObjectId> = w.units(w.things_in(&going)).into_iter().filter(|&x| !stays(x)).collect();
+        // With the marks of what went there.
+        ids.extend(w.gone_in(&going).into_iter().filter(|&x| w.went_from(x).is_some_and(|c| !here.has(&c))));
+        w.unload(ids)?;
+        w.set_here(here);
+        Ok(w.snapshot(self.final_frame()))
+    }
+
+    /// This state as one with all of the domain in it, for whoever knows that it is.
+    pub fn as_whole(&self) -> std::sync::Arc<Self> {
+        let mut w = self.world.clone();
+        w.set_here(crate::here::Here::default());
+        w.snapshot(self.final_frame())
+    }
+}
