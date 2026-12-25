@@ -1,0 +1,24 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "02ad246c3e80f0abb92f28fbb678563f1fecabff",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_a_slow_player_builds",
+    "two_who_come_back_together"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
