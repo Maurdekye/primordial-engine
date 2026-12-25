@@ -132,6 +132,7 @@ step() {  # name, then the command; its output is shown and kept in <out>/<name>
   echo "tier2: --- $name: $*"
   "$@" 2>&1 | tee "$out/$name.log"
   rc=${PIPESTATUS[0]}
+  if [ "$rc" = 0 ]; then bash scripts/tests_ran.sh "$out/$name.log" "$@" 2>&1 | tee -a "$out/$name.log"; rc=${PIPESTATUS[0]}; fi
   dt=$(( $(date +%s) - t0 ))
   if [ "$rc" = 0 ]; then
     echo "tier2: ok   $name ($dt s)"
