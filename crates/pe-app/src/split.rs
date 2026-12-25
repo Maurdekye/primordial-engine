@@ -9,8 +9,7 @@
 //!   unprovable (a fingerprint mismatch, back-dating inside the window, the rate, silence) moves anyone.
 //! - **The removal** is an admin's: this machine's game signs `Remove{X, Split}` once it holds a proof against a
 //!   present member X and its own member is an admin. Every machine applies it as a kick at its stamp; its reason makes
-//!   every machine tell it as a split. A non-admin's game does nothing (version A's limit; every member is an admin by
-//!   default).
+//!   every machine tell it as a split. A guest's game does nothing, though it holds the proof (version A's limit).
 //! - **At 3 members or more** the removal reaches everyone, X included, whose game goes to a session of its own.
 //! - **At exactly 2** (this game's own present set) it is "just a split": each side carries on in its own copy. The
 //!   game holding the proof (H) has pe-net close X's link with code 10 first, which also refuses every later handshake
@@ -42,7 +41,7 @@
 //!   stays a silent member of its copy and settling there waits on it; a modified game that gets code 10 and doesn't
 //!   sign leaves an honest third member with a silent member until a person kicks it (design 34, 14.1); and if H loses
 //!   its admin grant between the close and the signing, its removal waits for the grant while X has already mirrored,
-//!   so H keeps X as a silent member. None of these can happen while every member is an admin, the default.
+//!   so H keeps X as a silent member. All of these can happen where somebody is a guest.
 //! - **The session refuses the key** at the join, for as long as it runs, when this game holds a proof against it, acted
 //!   on it, or saw it split off (`Kicked{key, reason: Split}`), whoever signed it (design 34, 14.2), and only while the
 //!   key is not in this game's own present set (14.3): a present member's reconnect is taken as today, and it leaves

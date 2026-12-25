@@ -4785,7 +4785,57 @@ mod tests {
             }),
             "{change:?}: no answer"
         );
-        assert_eq!(answer, Some(Answer::Took(pe_seams::Verdict::Rules)), "{change:?}");
+        // Some of it may be so from the start.
+        let so = [Answer::Took(pe_seams::Verdict::Rules), Answer::Nothing(pe_seams::Why::NoChange)];
+        assert!(answer.as_ref().is_some_and(|a| so.contains(a)), "{change:?}: {answer:?}");
+    }
+
+    /// (Guest rights) What a domain starts with (the user, 2026-12-23), nobody having changed anything: with A's invitation B
+    /// comes into A's home as a guest, and as an admin into any other domain, where a stranger is a guest. Both machines say
+    /// so. Red with everybody an admin, and with the home like any other domain.
+    #[test]
+    fn whoever_comes_in_has_the_role_the_domain_starts_with() {
+        use pe_seams::{ADMIN_ROLE, GUEST_ROLE};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec_a = spec(248, free_port());
+        spec_a.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec_a.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        std::fs::create_dir_all(store.dir()).unwrap();
+        store.save_settings(&crate::home::Settings { who: Who::Anyone, ..Default::default() }).unwrap();
+        let home = start(&spec_a, &kept(), &Start::Open, &AtomicBool::new(false), 1).expect("A's home");
+        let access = home.access.as_ref().expect("its access");
+        let lan = pe_world::components::Visibility::Lan;
+        let open = || {
+            if access.status().joinable.is_some_and(|s| s.contains("refused")) {
+                access.set(lan);
+            }
+            access.now().is_ok_and(|v| v == lan)
+        };
+        assert!(until(LIVENESS, open), "{:?}", access.status());
+        let (plane, plane_key, at_plane) = visible_opener(249, free_port());
+        for (a, role) in [(home, GUEST_ROLE), (plane, ADMIN_ROLE)] {
+            let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+            let b =
+                start(&spec(244, free_port()), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B");
+            let b_key = b.me.expect("B's key");
+            let has = |r: &Running| until(LIVENESS, || role_at(r, b_key) == Some(role));
+            assert!(has(&a) && has(&b), "invited: {:?} at A's, {:?} at B's", role_at(&a, b_key), role_at(&b, b_key));
+            if role == ADMIN_ROLE {
+                let (spec_c, kept_c) = (spec(245, free_port()), kept());
+                let c = start(&spec_c, &kept_c, &Start::Open, &AtomicBool::new(false), 1).expect("C's own session");
+                let c_key = c.me.expect("C's key");
+                let m = Manager::spawn(spec_c, kept_c, c).expect("C's manager");
+                let came = join_by_address(&m.asker(), at_plane, plane_key);
+                assert_eq!(came, (Some(Role::Joiner { opener: plane_key }), None), "a stranger comes in");
+                assert!(until(LIVENESS, || role_at(&a, c_key) == Some(GUEST_ROLE)), "{:?}", role_at(&a, c_key));
+                m.quit();
+            }
+            for r in [b, a] {
+                let _ = r.stop(&AtomicBool::new(false));
+            }
+        }
+        let _ = std::fs::remove_dir_all(store.dir());
     }
 
     /// (Guest rights; agreement.md 8, `Return`) A, the only admin, crashes with B, a guest, there. A's new game dials B,
@@ -7405,6 +7455,8 @@ pe_sdk::script!(components: [], systems: []);
             "A's card answers, alone and joinable: {:?}",
             access.status()
         );
+        // Only an admin lets others in, and these players know nobody.
+        change_rules(&a, pe_seams::SetMatrix::Cell { row: pe_seams::Row::Stranger, role: pe_seams::ADMIN_ROLE });
         (a, kept_a, port)
     }
 

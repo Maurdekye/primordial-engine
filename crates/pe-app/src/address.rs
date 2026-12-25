@@ -9,7 +9,7 @@
 //!   The card's **ticket** (B6) is the invite id a join by address carries in its hello: a fresh one every
 //!   [`TICKET_EVERY`], each taken for [`TICKET_VALID`], so a card more than 2 minutes old can't start a join.
 //! - **Who is let in** (`crate::join`'s `Inviter`): a hello with a live ticket, from an address the visibility takes
-//!   (`Visibility::admits`, "LAN and VPN" or any), as an admin (the user's ruling, 11-29), at once (C14). A session with
+//!   (`Visibility::admits`, "LAN and VPN" or any), with the role the domain gives them, at once (C14). A session with
 //!   [`MAX_PLAYERS`] says "full" in its card and refuses (B5; two until joins at n >= 3).
 //! - **The joiner's side** ([`query`], [`resolve`]): from the machine's one port ([`crate::way`]; no session needed), up
 //!   to three queries [`RETRY`] apart within [`T_STATUS_WAIT`]; then the card's signature, its build against this one's, its

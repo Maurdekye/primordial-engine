@@ -74,6 +74,9 @@ pub struct NodeConfig {
     /// member an admin. Like `genesis`, it is
     /// only the start: the node keeps the current epoch's state, which each epoch's changes update.
     pub genesis_gov: pe_seams::GovState,
+    /// What the table of roles starts with beside the members: who comes in as what, and what was kept of it. pe-app sets it,
+    /// as the world's own table has it; with [`NodeConfig::new`]'s everybody comes in as an admin.
+    pub genesis_table: GovTable,
     /// The world model's apply phase (M2 F4b, the member filter): whether an entry applies in its frame's first phase,
     /// before every other entry of the frame, as pe-world's hand inputs do. The filter judges such an entry against
     /// the membership table at its frame, and every other entry against the table just before its place, as the
@@ -220,6 +223,7 @@ impl NodeConfig {
         NodeConfig {
             line,
             genesis_gov: pe_seams::GovState::genesis(members.iter().map(|m| (*m, pe_seams::ROLE_ADMIN))),
+            genesis_table: GovTable::default(),
             first_phase: input_class_first,
             members,
             genesis,
@@ -295,6 +299,8 @@ impl NodeConfig {
             non_voters: _,
             genesis: _,
             genesis_gov: _,
+            // In the world's root at frame 0.
+            genesis_table: _,
             // The world model's rule, fixed by the build like the model itself.
             first_phase: _,
             // Must match.
@@ -1973,7 +1979,10 @@ impl Node {
             pred_high: BTreeMap::new(),
             path_high: BTreeMap::new(),
             view_by_frame: BTreeMap::new(),
-            fold: pe_seams::Membership::at(cfg.genesis.at.frame, cfg.genesis_gov.roles()),
+            fold: pe_seams::Membership::on(
+                cfg.genesis.at.frame,
+                cfg.genesis_table.opened(cfg.genesis.at.frame, cfg.genesis_gov.roles()),
+            ),
             gov_at: BTreeMap::new(),
             held_at: BTreeMap::new(),
             horizon_high: std::cell::Cell::new(None),

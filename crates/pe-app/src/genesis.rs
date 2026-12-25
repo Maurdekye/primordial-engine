@@ -22,9 +22,8 @@
 //!   line and epoch with the record's.
 //! - **Admission** goes through `World::admit`, the function a join entry calls (pe-world's `preset::m1_session`).
 //! - **Roles decide permissions** ([`Role::perms`]): every member is admitted `ADMIN | EDITOR | AGENT`, the opener and
-//!   the joiner alike. By the user's default every player in a session is an admin, and a session must be configured
-//!   specially for joiners to get less (@coordinator-opus, replacing the 2026-11-13
-//!   `EDIT | AGENT` joiner). `AGENT` because M1's slice edits through an agent on either machine. The bits are in
+//!   the joiner alike. Whoever comes in later has the role the domain's table gives them, which starts as the user chose
+//!   (`Genesis::table`; app.md 4, "Which role a player gets"). `AGENT` because M1's slice edits through an agent on either machine. The bits are in
 //!   the root, not in the record: every build that passes the build check maps roles the same way.
 //! - **pe-agree's governance table is the world's** (app.md 4): `genesis_gov` is `GovState::genesis` over every
 //!   record member with its role's bits ([`Genesis::node_config`]), so the table that decides who may admit holds
@@ -487,7 +486,16 @@ impl Genesis {
     pub fn node_config(&self) -> NodeConfig {
         let mut node = node_config(self.line(), self.keys(), self.genesis_cut());
         node.genesis_gov = pe_seams::GovState::genesis(self.members.iter().map(|&(k, role)| (k, role.perms())));
+        node.genesis_table = self.table();
         node
+    }
+
+    /// What the table of roles starts with beside the members (guest rights): a player's home, the only world with a
+    /// `home_access`, is stricter with an admin's friends. The world and pe-agree both start from it; a joiner takes the table
+    /// from its cut.
+    fn table(&self) -> pe_seams::GovTable {
+        let home = self.home_access.is_some();
+        pe_seams::GovTable::joining_as(if home { pe_seams::JOINS_A_HOME_AS } else { pe_seams::JOINS_AS })
     }
 
     /// B's side: rebuilds the frame-0 world from the record, refuses it unless its root and then the replica's are the
@@ -758,8 +766,11 @@ impl Genesis {
             agree: self.agree.0.to_vec(),
             members: self.members.iter().map(|&(key, role)| (key, role.perms())).collect(),
         };
-        preset::m1_session_home(&session, BlobStore::default(), self.home.as_deref(), self.home_access.as_ref())
-            .map_err(|e| GenesisError::World(format!("{e:?}")))
+        let (mut w, left) =
+            preset::m1_session_home(&session, BlobStore::default(), self.home.as_deref(), self.home_access.as_ref())
+                .map_err(|e| GenesisError::World(format!("{e:?}")))?;
+        w.set_gov(self.table().opened(Frame(0), self.members.iter().map(|&(key, role)| (key, role.perms()))));
+        Ok((w, left))
     }
 
     /// The replica over `world` with `me` local (none for a replay) and `runner` running its scripts, its root at frame
@@ -1152,6 +1163,15 @@ mod tests {
         assert_eq!((node.line, node.members.clone()), (g.line(), vec![A]));
         let hands = a.view().objects.iter().filter(|o| o.hand_of.is_some_and(|h| h.0 == A)).count();
         assert_eq!(hands, 2, "A's two hands");
+        let home = Params { preset: preset::Preset::Home, home_access: Some(Default::default()), ..alone.clone() };
+        let (home, _, at_home) = Genesis::ball_pit(&home, clock(), runner()).expect("a home");
+        // A confidant of an admin, a friend of one, another player's friend, a stranger (the user, 2026-12-23).
+        for (g, node, wanted) in [(&g, &node, [0, 0, 1, 1]), (&home, &at_home, [0, 1, 1, 1])] {
+            let world = g.world().expect("its world");
+            let joins = pe_seams::Row::ALL.map(|row| world.snapshot(world.frame()).gov().cell(row));
+            let agreed = pe_seams::Row::ALL.map(|row| node.genesis_table.cell(row));
+            assert_eq!((joins, agreed), (wanted, wanted), "who comes in as what, in both tables");
+        }
         let got = Genesis::decode(&g.encode()).expect("a record");
         assert_eq!(got, g);
         got.check_joining(BUILD).expect("a joiner's check");

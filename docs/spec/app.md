@@ -910,7 +910,7 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
     `invite_a_friend_says_the_session_is_full_rather_than_copying_a_dead_invite`.]
   - **Every member takes joins** (the user, 2026-11-30: "there is no host"; @ticket:primordial-engine/any-member-of-a-session-can-be-joined-through-an):
     a member that joined at a cut runs the same inviter as the machine that started the session, with its address
-    side, so any member answers status queries, takes joins by address and admits joiners as an admin, and a session
+    side, so any member answers status queries, takes joins by address and admits joiners, and a session
     stays joinable while anyone is in it, the machine that started it included or not. A hello with no token goes to
     the introductions (above), never to a member's inviter: it is a joiner's dial to the members its welcome named,
     since every build's join carries its invite's id or its address ticket. Joins through one
@@ -1811,8 +1811,8 @@ with its 2-player delta; version A, an admin's game signs. (crates/pe-app/src/sp
   request, and pe-net
   refuses every handshake of a key split at 2 players. A refused dial reads "That session and yours split, so it can't
   take you back: one of you presses New session, and the other joins them by address." Accepted limits: a member
-  admitted after the split holds no proof and, as an admin, could let the key in; a game without the admin grant can't
-  sign (moot while every member is an admin by default).
+  admitted after the split holds no proof and, if they are an admin, could let the key in; a game without the admin grant
+  can't sign, so a guest's game that holds a proof removes nobody.
 - **A split that loses its effect** (a late entry undoes the removal) reads "Player 2b2b is back: the split didn't
   take effect.", and a game still holding the proof acts on it again.
 - **Fallbacks and limits:** if pe-net's command queue is full, the close is dropped and the removal is still signed, so
@@ -2054,8 +2054,8 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
       on it, unlike choosing invite only, or every stranger here as an open domain is narrowed could come back for good.
       The list goes on counting [V: pe-world `making_a_domain_one_for_friends_invites_only_who_chose_it`; pe-app
       `who_opened_a_domain_for_friends_gets_back_into_it_through_a_friend_who_hasn_t_added_them`].
-    - **Everyone who joins is an admin for now,** since every row of a domain's table says so, so whoever joins may let in
-      the players they've added, and the page says so. A home stays invite only until guests exist (@coordinator-opus).
+    - **Whoever joins as an admin** lets in the players they've added too: outside a home that is every friend of an admin
+      ("Which role a player gets", below). The page says "Friends of admins and of some guests". A home starts as invite only.
     - **A player with the right to let in who is no admin** (`ADMIT`; `join::LetsIn::Friends`) lets in the friends on their
       own list alone, while the domain is open to friends or to anyone and joinable, as their machine last read the agreed
       world. No other machine can check that, since only theirs has the list, so their own keeps to it
@@ -2123,7 +2123,7 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   Every preset's record starts at **LAN and VPN, joinable, not browsable** (the user's 2a, 11-29; C10; plane version 6,
   home and tower 2, the ball pit 2, its settings root added last so no ball's id moves). **A new domain is at Anyone from
   its opener's first edit** (the user, 2026-12-22: "Start as "Anyone""), unless its player chose a level ("This machine's
-  choice carries over", below). A stranger who joins one is an admin like any other joiner: guest permissions and the
+  choice carries over", below). A stranger who joins one is a guest ("Which role a player gets", above); the
   other safeguards come before 1.0 (@ticket:primordial-engine/make-anyone-safe-before-new-domains-start-with-i). The home
   isn't a new domain, and stays at LAN and VPN. Any admin changes each with an ordinary
   edit, and every member takes it at that edit's frame; pe-world refuses a non-admin's change, a value a field doesn't
@@ -2161,8 +2161,7 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   visibility that writes the file drops its third word, and the next new domain is then open to anyone. Every session
   this machine opens takes its choice as its first admin edit where the world's settings differ (`address::carry_over`),
   however long this machine is behind at first; a setting its player changes meanwhile is theirs. A member that joins
-  takes the domain's as they are, and applies no carried choice there. A joiner is an admin, so it may change the level
-  too: the change is the domain's, for every member, and, like any change of the level or joinable made on this machine,
+  takes the domain's as they are, and applies no carried choice there. A joiner who is an admin may change the level too: the change is the domain's, for every member, and, like any change of the level or joinable made on this machine,
   it also becomes this machine's carried choice for the domains it opens later (xr-eng's N3: accepted as is). The Sessions
   page says the level on every member's status lines ("Who may join: LAN and VPN (join at this machine's address)"), so
   a closed domain shows.
@@ -2338,6 +2337,19 @@ list. References to the Sessions page below refer to this atlas.
   admins in the session determine the new role they receive"; agreement.md 8 has the table;
   @ticket:primordial-engine/guest-rights-piece-5-which-role-somebody-gets-wh). A game says what a player is to its own
   player, and the table of the domain gives the role.
+  - **What a domain starts with** (the user, 2026-12-23; `Genesis::table`). The highest row that fits counts, and an admin
+    can change every one:
+
+    | Who comes in | A player's home | Any other domain |
+    |---|---|---|
+    | a confidant of an admin | Admin | Admin |
+    | a friend of an admin, or invited by one | Guest | Admin |
+    | a friend of another player | Guest | Guest |
+    | a stranger | Guest | Guest |
+
+    Every opening starts with these again: a domain's file doesn't hold its table yet. The home in safe mode is a home; the
+    built-ins, also where they stand in for a home that can't be opened, are a domain like any other
+    [V: `whoever_comes_in_has_the_role_the_domain_starts_with`, `a_world_opened_alone_names_the_opener_only`].
   - **Who lets somebody in** says in the `Admit`: confidant or friend, by their own list; else friend, if the player came
     with their invitation or an admin invited them by name (world-model.md 8.1, `Invited`); else stranger. Who is on the
     invited list only because they were here when the domain was made invite only may come back, and is nobody's friend

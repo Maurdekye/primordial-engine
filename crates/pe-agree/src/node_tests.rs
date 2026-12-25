@@ -1294,6 +1294,7 @@ fn the_consensus_hash_covers_exactly_the_must_match_settings() {
         ("non_voters", Box::new(|c| c.non_voters = vec![c.members[0]])),
         ("genesis frame", Box::new(|c| c.genesis.at.frame = Frame(5))),
         ("genesis_gov", Box::new(|c| c.genesis_gov = pe_seams::GovState::default())),
+        ("genesis_table", Box::new(|c| c.genesis_table = pe_seams::GovTable::joining_as(pe_seams::JOINS_AS))),
     ];
     for (what, f) in locals {
         let mut c = base.clone();

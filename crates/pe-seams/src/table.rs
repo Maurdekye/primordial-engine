@@ -128,6 +128,13 @@ impl Row {
     }
 }
 
+/// The role each [`Row`] gives, in [`Row::ALL`]'s order.
+pub type JoinsAs = [RoleId; 4];
+/// What a player's home starts with (the user, 2026-12-23): only a confidant of an admin comes in as one.
+pub const JOINS_A_HOME_AS: JoinsAs = [ADMIN_ROLE, GUEST_ROLE, GUEST_ROLE, GUEST_ROLE];
+/// What every other domain starts with: so does a friend of an admin, or who was invited by one.
+pub const JOINS_AS: JoinsAs = [ADMIN_ROLE, ADMIN_ROLE, GUEST_ROLE, GUEST_ROLE];
+
 /// Whether nobody can let a player in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum KeptOut {
@@ -226,13 +233,13 @@ struct Rules {
     /// In order, the highest first; Admin is always at 0.
     roles: Vec<Role>,
     /// By [`Row`].
-    matrix: [RoleId; 4],
+    matrix: JoinsAs,
     /// [`GovTable::stays_open`].
     stays_open: u16,
 }
 
 impl Default for Rules {
-    /// Everybody comes in as an admin.
+    /// Everybody comes in as an admin: a domain says otherwise at its genesis ([`GovTable::joining_as`]).
     fn default() -> Rules {
         let role = |id, rights| Role { id, name: String::new(), rights };
         let roles = vec![role(ADMIN_ROLE, ADMIN_RIGHTS), role(GUEST_ROLE, GUEST_RIGHTS)];
@@ -346,6 +353,26 @@ impl GovTable {
         let members = members.into_iter().filter(|(_, r)| *r != 0).map(row).collect();
         let mut t = GovTable { members, ..GovTable::default() };
         t.mark_named();
+        t
+    }
+
+    /// A table without members in which nobody changed anything, with `matrix` for whoever comes in: what a domain opens with
+    /// ([`GovTable::opened`]).
+    pub fn joining_as(matrix: JoinsAs) -> GovTable {
+        let mut t = GovTable::default();
+        if t.rules.matrix != matrix && matrix.iter().all(|r| t.place(*r).is_some()) {
+            Arc::make_mut(&mut t.rules).matrix = matrix;
+        }
+        t
+    }
+
+    /// This table, which a domain opens with, once `members` are in with exactly these rights, whatever it says of them: nobody
+    /// is locked out of a domain they open. For a genesis.
+    pub fn opened(&self, since: Frame, members: impl IntoIterator<Item = (MemberKey, u32)>) -> GovTable {
+        let mut t = GovTable { rules: Arc::clone(&self.rules), ..GovTable::of_rights(since, members) };
+        for (k, s) in self.standings.iter().filter(|(k, _)| !t.members.contains_key(k)) {
+            Arc::make_mut(&mut t.standings).insert(*k, *s);
+        }
         t
     }
 

@@ -1751,10 +1751,10 @@ World
 - **Governance:** the tables only. M1 stores the member list (keys and roles), the role table (permission bits) and
   the ban list, all hashed. The one permission M1 checks is `EDIT` (section 7.6). Roles follow the user's rulings,
   with no M1 simplification (@coordinator-opus):
-  - **a session** admits every player as an admin by default, and only a session configured for it admits joiners
-    as less [U; @coordinator-opus]. One admin always exists, the last can't give the
+  - **a session** admits each player with the role its table gives them (agreement.md 8; what it starts with: app.md 4,
+    "Which role a player gets") [U]. One admin always exists, the last can't give the
     role up without passing it on, and the session closes when the last admin leaves (the user's rule;
-    app.md 4.1h). M1's joiner is an admin;
+    app.md 4.1h). Who is named in a genesis record is an admin;
   - the templates below are WS-gov's, for a session configured to admit joiners as less:
   - a private world's template gives the admin role to its creator only;
   - others join under the home-world ruling [U]: friends as Guest, a role that has `EDIT` for the

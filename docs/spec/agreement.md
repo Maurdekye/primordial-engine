@@ -2027,8 +2027,8 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
     admin makes. The order alone says which is the higher; rights are never compared. Changed rights count at once for
     whoever has the role;
   - **the matrix**: the role for a confidant of an admin, a friend of one or somebody they invited, a friend of another
-    player, and a stranger. A changed cell counts for whoever comes in or is reported afterwards. Every cell starts as
-    Admin;
+    player, and a stranger. A changed cell counts for whoever comes in or is reported afterwards. The domain
+    says at its genesis what they start as (`NodeConfig::genesis_table`; app.md 4);
   - **a row for each player of whom something is kept**, here or not: the role an admin chose for them, whether they are
     kept out, whether that is kept with the domain, and `named`, that they held `ADMIN` or `ADMIT` here before. At most 256:
     a row with nothing but `named`, of a player who isn't here, makes way for a new one; if there is none, a new choice

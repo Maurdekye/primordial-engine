@@ -83,8 +83,9 @@ pub use replica::{
     TreeJob, TreePath, Version, module_wait, object_hash,
 };
 pub use table::{
-    ADMIN_RIGHTS, ADMIN_ROLE, GUEST_RIGHTS, GUEST_ROLE, GovTable, Held, KeptOut, MAX_ROLES, MAX_STANDINGS, Member,
-    ROLE_ADMIT, RULES_KEY, Relation, Role, RoleId, Row, STAYS_OPEN, SetMatrix, SetStanding, Standing, Verdict, Why,
+    ADMIN_RIGHTS, ADMIN_ROLE, GUEST_RIGHTS, GUEST_ROLE, GovTable, Held, JOINS_A_HOME_AS, JOINS_AS, JoinsAs, KeptOut,
+    MAX_ROLES, MAX_STANDINGS, Member, ROLE_ADMIT, RULES_KEY, Relation, Role, RoleId, Row, STAYS_OPEN, SetMatrix,
+    SetStanding, Standing, Verdict, Why,
 };
 pub use time::{HostTime, SimRate, frames_ceil};
 pub use trace::{DivergeEvent, Rung, TraceEvent};
