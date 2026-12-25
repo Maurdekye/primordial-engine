@@ -814,6 +814,7 @@ impl Mock {
             hits_from: None,
             unlisted_corrections: None,
             heads: Vec::new(),
+            places: None,
         })
     }
 }
@@ -841,6 +842,7 @@ pub fn entry(stamp: u64, n: u8) -> SignedEntry {
             stamp: Frame(stamp),
             class: pe_seams::Class::Input,
             payload: Bytes::from(vec![n; 4]),
+            places: Vec::new(),
         },
         sig: Signature([n; 64]),
     }
@@ -1045,7 +1047,7 @@ impl Net {
                     Self::ask_next(p, now);
                 }
                 ImageEvent::Imported { .. } => p.pulling = None,
-                ImageEvent::JoinerWaits { .. } => {}
+                ImageEvent::JoinerWaits { .. } | ImageEvent::Entered { .. } | ImageEvent::Witness { .. } => {}
             }
             p.images.push(ev);
         }
