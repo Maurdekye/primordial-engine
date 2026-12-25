@@ -1,0 +1,440 @@
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index e0c3e28b38ccf8f549f4f63e719a676007da3b82..4277a4ff9960fefa0ed4d6fe52cd69c6d56d6839 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -113,6 +113,15 @@ impl Holding {
+         self.by.get(who).is_some_and(|a| a.now.is_some())
+     }
+ 
++    /// Whether something that `who` did apart from this member is still held back, or may yet come, that a state at `at` would have in it.
++    pub(super) fn is_not_in_yet(&self, who: &MemberKey, at: Frame) -> bool {
++        self.by.get(who).is_some_and(|a| {
++            a.now.is_some_and(|n| {
++                n.joined.is_none() && n.since <= at || a.first_of_now().is_some_and(|first| first < at)
++            })
++        })
++    }
++
+     /// The frame as of which this member's world was last put together with one that `who` had part in. `None` if they have been away since before that, or there was no such frame.
+     pub(super) fn put_together_at(&self, who: &MemberKey) -> Option<Frame> {
+         self.by.get(who).and_then(|a| a.now).map_or(self.begins, |n| n.as_of)
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index e49d6c9e38c91ab8c2ac6655dde8df785219c359..8854270ce7bf5a1de3149189d9c24ec668d5d4a7 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
+ use bytes::Bytes;
+ use pe_log::ChainKey;
+ use pe_seams::statement::{
+-    Asked, Ends, Heard, KeptAside, NewestCopy, Parted, Ranges, Silent, Stated, ToldUnlike, Unlike,
++    Asked, Ends, Heard, KeptAside, NewestCopy, Parted, Ranges, Silent, Stated, ToldUnlike, Unlike, With,
+ };
+ use pe_seams::{EntryRef, EntrySource, FaultKind, Frame, HostTime, Lane, MemberKey, ObjectId, Outgoing, PeerId};
+ 
+@@ -168,11 +168,16 @@ impl Node {
+     /// Signs and sends this member's statement, made with `heard` ([`Self::heard_at`]) in mind. Nothing goes out if it said
+     /// just that already. With it, it promises to stamp nothing below that frame, as its announcements do. Whether it has said
+     /// that now: not while it waits for its world or may yet stamp something below it.
+-    pub fn state(&mut self, stated: Stated, heard: Heard) -> bool {
++    ///
++    /// Of whom something is still held back it says so ([`With::not_in_yet`]), whatever the replica has counted.
++    pub fn state(&mut self, mut stated: Stated, heard: Heard) -> bool {
+         let present = self.sig_present();
+         if self.awaiting || !self.cfg.members.contains(&self.me) || stated.frame > self.own_next() {
+             return false;
+         }
++        for w in stated.with.iter_mut().filter(|w| self.holding.is_not_in_yet(&w.member, stated.frame)) {
++            w.acts = With::not_in_yet(&self.me);
++        }
+         let Some(s) = &mut self.stating else { return false };
+         let Some(mut own) = s.statements.own(stated, heard, present) else { return true };
+         own.sig = self.signer.sign(&statement_signing_bytes(self.cfg.line, &own));
+diff --git a/crates/pe-agree/src/node_tests/holding.rs b/crates/pe-agree/src/node_tests/holding.rs
+index a70e1c1099e6c364ec650ff7b2ba5f9068918ee5..82540e0d3b51cfe5769acc64f79305a6dcae4855 100644
+--- a/crates/pe-agree/src/node_tests/holding.rs
++++ b/crates/pe-agree/src/node_tests/holding.rs
+@@ -1193,3 +1193,67 @@ fn what_doesn_t_fit_of_somebody_who_was_gone_right_after_a_return_holds_nobody_u
+         }
+     }
+ }
++
++/// (Case 44, `l44-739a`; @chunks-reviewer) Member 2 is cut off from the others and is done with its return first. By what they state it can tell that the others aren't: the two don't count as put together, though
++/// all they count is the same, so it doesn't take their places for right, and nobody counts anew because of it. Once the others are done they do. Red without the mark, and with it taken for other actions
++/// than theirs: then the two begin to count anew every 15 s.
++///
++/// Member 1 leaves while the others weren't done yet. The last frame with it is one with the mark, which nobody states anew, and still all that comes later settles. Red with that frame asked to fit.
++#[test]
++fn whoever_is_done_first_knows_that_the_others_are_not() {
++    let mut s = apart(9751, 3_000, 8_000);
++    let (one, two) = (s.keys.key(1), s.keys.key(2));
++    s.run(1_000);
++    all_state(&mut s, &[0, 1, 2], 2 * G);
++    s.run(1_500);
++    for i in 0..3 {
++        assert_eq!(s.nodes[i].settle_parts(&Everywhere), Some(Frame(2 * G)), "member {i}");
++    }
++    s.run(9_500);
++    let again = |s: &Sim, i: usize| s.nodes[i].held_back()[0].again.flatten().expect("heard again");
++    let at = again(&s, 0).max(again(&s, 1)).max(again(&s, 2));
++    let goes_in = |s: &mut Sim, i: usize| {
++        let all = back(s, i);
++        assert!(!all.is_empty() && held(s, i).iter().any(|h| h.2 > 0), "member {i} holds nothing back");
++        s.nodes[i].take_in(&all, &[], Some(at));
++    };
++    goes_in(&mut s, 2);
++    let first = (at.0 / G + 1) * G;
++    let states = |s: &mut Sim, who: &[usize], f: u64, until: i64| {
++        all_state(s, who, f);
++        s.run(until);
++        let mut there = Stating::put_together(&s.nodes[2], Frame(f));
++        there.sort_unstable();
++        let mut unlike: Vec<MemberKey> =
++            (0..2).flat_map(|i| Stating::told_unlike(&s.nodes[i], 99 * G)).map(|u| u.who).collect();
++        unlike.extend(Stating::told_unlike(&s.nodes[2], 99 * G).iter().map(|u| u.who));
++        (there, unlike)
++    };
++    // Two frames: a word of the first one alone counts for nothing if its signer is gone right after.
++    let last = first + G;
++    for (f, until) in [(first, 9_800), (last, 10_100)] {
++        assert_eq!(states(&mut s, &[0, 1, 2], f, until), (vec![], vec![]), "at {f}: the others hold it back");
++    }
++    // One of them leaves before it is done.
++    remove(&mut s, 0, 1, RemoveReason::Admin);
++    let begun = *s.submitted_at[0].last().expect("the removal");
++    s.run(11_000);
++    goes_in(&mut s, 0);
++    let gap = Gap { begun, last: Frame(last), again: None };
++    for i in [0, 2] {
++        assert!(!Agreement::present(&s.nodes[i]).contains(&one), "it is out for member {i}");
++        s.nodes[i].set_ends([(one, gap)].into_iter().collect::<Ends>());
++    }
++    let next = frame(11_000).0 / G * G;
++    assert!(next > begun.0 && begun.0 > last, "{next}, {begun:?}, {last}");
++    for i in [0, 2] {
++        let mut stated = fine(&s, i, next);
++        stated.with.retain(|w| w.member != one);
++        s.nodes[i].state(stated, Heard::default());
++    }
++    s.run(11_600);
++    assert_eq!(Stating::put_together(&s.nodes[2], Frame(next)), [s.keys.key(0)], "both are done");
++    for i in [0, 2] {
++        assert_eq!(s.nodes[i].settle_parts(&Everywhere), Some(Frame(next)), "member {i}, with {two:?} back");
++    }
++}
+diff --git a/crates/pe-agree/src/statements.rs b/crates/pe-agree/src/statements.rs
+index e090abf2fa21347cc69e68365ab02cf79d36c9f2..eea05e5871930179032d53fbd805afece0a43aa1 100644
+--- a/crates/pe-agree/src/statements.rs
++++ b/crates/pe-agree/src/statements.rs
+@@ -22,7 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
+ use std::ops::Bound::{Excluded, Included, Unbounded};
+ use std::sync::Arc;
+ 
+-use pe_seams::statement::{Ends, Heard, Lack, NewestCopy, Parted, Ranges, Stated, ToldUnlike, Unlike, With};
++use pe_seams::statement::{
++    Ends, Heard, Lack, NewestCopy, Parted, Ranges, Stated, ToldUnlike, Unlike, With, still_apart,
++};
+ use pe_seams::{Frame, MemberKey, ObjectId, Signature};
+ 
+ /// All statements are kept for this many stated frames behind this member's present (a minute and a half at three a second);
+@@ -369,6 +371,12 @@ impl Statements {
+             for w in mine.stated.with.iter().filter(|w| [&self.me, &w.member].iter().all(|m| self.ends.counts(m, *f))) {
+                 let theirs = of.get(&w.member).filter(|_| !done.contains(&w.member));
+                 let Some(t) = theirs.and_then(|h| h.stated.with(&self.me)) else { continue };
++                // As long as one of them is still working out what the other did, what they compare says nothing, and counting it anew would only put off their being one again. Nor does an older frame: the
++                // last ones before a short time apart may name something told that never came (@chunks-reviewer).
++                if w.acts == With::not_in_yet(&self.me) || t.acts == With::not_in_yet(&w.member) {
++                    done.insert(w.member);
++                    continue;
++                }
+                 let (told, got, since) = (w.told != t.got, t.told != w.got, w.since == t.since);
+                 let acts = w.acts != t.acts;
+                 let fits = since && !told && !got && !acts;
+@@ -431,7 +439,9 @@ impl Statements {
+         }
+         let mut waits = Vec::new();
+         pair((self.me, mine), (*m, theirs), &mut waits);
+-        let acts = waits.iter().any(|w| matches!(w, Wait::OtherActions(..)));
++        // Of whoever's world isn't put together with the other's yet nothing has to be asked: it has it here, and is working it out.
++        let apart = still_apart((&self.me, mine), (m, theirs));
++        let acts = !apart && waits.iter().any(|w| matches!(w, Wait::OtherActions(..)));
+         let holds = mine.is_whole() && theirs.is_whole() && matches!(waits[..], [Wait::Differ(..)]);
+         Some(match waits.is_empty() {
+             true => Fit::Fits,
+@@ -855,9 +865,7 @@ impl Statements {
+                 }
+                 false => BTreeSet::new(),
+             };
+-            // Nor can anybody say any more that they had what somebody else lacked there.
+-            let all_kept = all.len() == then.len();
+-            let fits = last_with.is_empty() || self.fits_but_for_final(*e, &all, all_kept, &counts(*e), ranges);
++            let fits = last_with.is_empty() || self.fits_with(&last_with, *e, &all, &counts(*e));
+             if !fits || self.some_differ(*e, &all) && !*fits_again {
+                 return false;
+             }
+@@ -866,26 +874,30 @@ impl Statements {
+         true
+     }
+ 
+-    /// Whether what `all` stated of `f` fits, but for what [stays as it is](Self::is_final). What one of them lacks or guesses counts only if
+-    /// `all_kept`: that is all who stated it.
+-    fn fits_but_for_final(
++    /// Whether what `gone`, who have left or were away since, stated of `f` fits with what everybody else of `all` stated there, but for what [stays as it is](Self::is_final).
++    ///
++    /// Only that would never be compared again. What there is between two who are still there has to fit at the later frame that is to settle, and so has what one of them lacked: nobody states `f` anew for
++    /// something that came only later, so nothing would ever settle again (case 44: somebody new came and left while another one waited for a place). Nor does it count that one of `gone` holds
++    /// other things than somebody else, if either lacked or guessed something ([`differ`]).
++    fn fits_with(
+         &self,
++        gone: &BTreeSet<MemberKey>,
+         f: Frame,
+         all: &[(MemberKey, &Held)],
+-        all_kept: bool,
+         counts: &[MemberKey],
+-        ranges: &dyn Ranges,
+     ) -> bool {
+-        let stated: Vec<_> = all.iter().map(|(m, h)| (*m, &*h.stated)).collect();
+         let open: Vec<_> = all.iter().filter(|(m, h)| !self.is_final(m, f, h)).map(|(m, h)| (*m, &*h.stated)).collect();
+-        let mut waits = Vec::new();
+-        for (i, a) in open.iter().enumerate() {
+-            open[i + 1..].iter().for_each(|b| pair(*a, *b, &mut waits));
+-            if all_kept {
+-                missing(f, *a, &stated, ranges, &mut waits);
++        let fit = |a: (MemberKey, &Stated), b: (MemberKey, &Stated)| {
++            let mut waits = Vec::new();
++            // Nor what one of them hadn't put into its world yet: it doesn't state `f` anew once it has.
++            if (gone.contains(&a.0) || gone.contains(&b.0)) && !still_apart((&a.0, a.1), (&b.0, b.1)) {
++                pair(a, b, &mut waits);
+             }
+-        }
+-        waits.is_empty() && open.iter().all(|a| a.1.with.iter().all(|w| counts.contains(&w.member)))
++            let all_there = a.1.is_whole() && b.1.is_whole();
++            waits.iter().all(|w| matches!(w, Wait::Differ(..)) && !all_there)
++        };
++        open.iter().enumerate().all(|(i, a)| open[i + 1..].iter().all(|b| fit(*a, *b)))
++            && open.iter().all(|a| a.1.with.iter().all(|w| counts.contains(&w.member)))
+     }
+ 
+     /// All that `frame` waits for, in order; nothing if it fits.
+diff --git a/crates/pe-agree/src/statements_tests.rs b/crates/pe-agree/src/statements_tests.rs
+index aed8f153d6835447018516273a9219be02c5de78..be2b9404ad0be65b6c6344c00a4ab8eccd6c1dcf 100644
+--- a/crates/pe-agree/src/statements_tests.rs
++++ b/crates/pe-agree/src/statements_tests.rs
+@@ -282,6 +282,7 @@ fn two_who_count_the_same_actions_ask_each_other_though_they_lack_places() {
+     assert!(!with(&|s| s.with[0].acts = Short([0; 16])));
+     assert!(!with(&|s| s.with[0].since = Frame(G)));
+     assert!(!with(&|s| s.common = Short([0; 16])));
++    assert!(!with(&|s| s.with[0].acts = With::not_in_yet(&B)), "what this one did apart isn't in there yet");
+     // What both stated before they were apart says nothing.
+     let s = all_at(&[G]);
+     assert!(s.count_the_same(&A, &B, Frame(G), Frame(9 * G)) && !s.count_the_same(&A, &B, Frame(2 * G), Frame(9 * G)));
+@@ -876,8 +877,7 @@ fn an_old_word_of_another_s_doesn_t_hide_what_one_who_is_gone_told() {
+ }
+ 
+ /// C is gone after 2 G, and B lacks so many places from there on that its statement of 2 G isn't kept any more. What A and C had there still has to
+-/// fit: nobody else would notice. If C lacked something there that only B had, nobody can say so any more, and it holds nothing up. Red with that
+-/// looked at all the same: nothing would ever settle again.
++/// fit: nobody else would notice. If C lacked something there that only B had, it holds nothing up. Red with that looked at: nothing would ever settle again.
+ #[test]
+ fn what_isn_t_kept_of_another_doesn_t_hide_what_one_who_is_gone_told() {
+     for (told, lacked) in [(true, false), (false, false), (true, true)] {
+@@ -936,6 +936,72 @@ fn a_frame_after_somebody_s_end_waits_for_the_last_one_with_them() {
+     assert_eq!(s.settle(Frame(3 * G), counts, &none(), &Away::default()), Some(Frame(3 * G)));
+ }
+ 
++/// (Case 44) C comes and leaves while B lacks a place, or only guesses something. B gets it later, and states what came before that no more. What B lacked there says nothing of C, so it holds nothing up; what C told B still
++/// has to have come. The same for what was between A and B there, who are both still here: that B hadn't put in all of A's yet, or that the two counted from different frames. Red with what B lacked
++/// counted (nothing would ever settle again), with A and B compared there, with what B and C both have compared all the same, and with nothing compared at all.
++#[test]
++fn what_somebody_lacked_as_another_one_left_holds_nothing_up_once_they_have_it() {
++    type Change = fn(&mut Stated);
++    let nothing: Change = |_| {};
++    let lacks: Change = |x| x.lacks = vec![lack(1, false)];
++    let guesses: Change = |x| x.open = vec![ObjectId::from_u128(7)];
++    // C had gone before they had heard that B lacks it, and left out nothing.
++    let not_heard: Change = |x| (x.lacks, x.with[1].both) = (vec![lack(1, false)], Short([0; 16]));
++    let not_come: Change = |x| (x.lacks, x.with[1].got) = (vec![lack(1, false)], Short([0; 16]));
++    let otherwise: Change = |x| x.with[1].both = Short([0; 16]);
++    let other_actions: Change = |x| x.with[0].acts = Short([0; 16]);
++    let anew: Change = |x| x.with[0].since = Frame(7);
++    for (what, change, goes_on) in [
++        ("nothing", nothing, true),
++        ("lacks", lacks, true),
++        ("guesses", guesses, true),
++        ("not heard", not_heard, true),
++        ("not come", not_come, false),
++        ("otherwise", otherwise, false),
++        ("other actions", other_actions, true),
++        ("anew", anew, true),
++    ] {
++        // C leaves after 2 G, or is back at 4 G and leaves again after 5 G, as in that game.
++        for twice in [false, true] {
++            let with_c = |f: u64| f <= 2 || twice && (4..=5).contains(&f);
++            let counts = |f: Frame| if with_c(f.0 / G) { ALL.to_vec() } else { vec![A, B] };
++            let settle =
++                |s: &mut Statements, f| s.settle(Frame(f * G), counts, &none(), &Away(vec![A, C])).map(|f| f.0 / G);
++            let of = |m, f: u64| {
++                let mut x = fine(m, f * G);
++                x.with.retain(|w| w.member != C || with_c(f));
++                x
++            };
++            let (mut s, back) = (all_at(&[G, 2 * G]), if twice { 6 } else { 3 });
++            for f in 2..=12 {
++                let mut of_b = of(B, f);
++                if with_c(f) {
++                    change(&mut of_b);
++                } else if f <= back {
++                    // B still lacks it there: whatever C did, that waits.
++                    of_b.lacks = vec![lack(1, false)];
++                }
++                s.own(of(A, f), Heard::default(), Frame(f * G));
++                s.take(&said(B, 10 + f, of_b), Frame(f * G));
++                if with_c(f) {
++                    s.take(&said(C, 10 + f, of(C, f)), Frame(f * G));
++                }
++                if f == back {
++                    let last = if what != "nothing" {
++                        1
++                    } else if twice {
++                        5
++                    } else {
++                        2
++                    };
++                    assert_eq!(settle(&mut s, f), Some(last), "{what}, twice {twice}");
++                }
++            }
++            assert_eq!(settle(&mut s, 12), goes_on.then_some(12), "{what}, twice {twice}");
++        }
++    }
++}
++
+ /// When it becomes known where the time of somebody gone ended, everybody has stated later frames already, with them in it, and all of
+ /// that fits together. None of it counts any more: each has to be stated again without them. Found in the model of settling (seed 85).
+ /// Red without a look at whom a statement reckons with.
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index e2c8e14f5806d0f6cb38a472dca55af26a08ad36..a62827c855aba2a87abb4ca915cf86338a4e048a 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -23702,6 +23702,43 @@ pub(crate) mod tests {
+         assert!([0, 1].iter().all(|n| c.after[0][n] > 0.5), "both pushes count: {:?}", c.after);
+     }
+ 
++    /// (Case 44, `l44-739a`; @chunks-reviewer) Two stand in one place and each pushes a crate there while they are cut off from each other. The first one is done with their return 20 s before the second is. Until
++    /// then the second one doesn't count as put together with them, so they ask them for nothing that is still without their push. After that they do, and both have both pushes. Red without
++    /// the second one's word that something is still held back: all that the two count is the same by then.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: minutes of two games on scripted time (run with --release)")]
++    fn whoever_is_done_first_asks_nothing_of_who_is_not() {
++        let hz = u64::from(RATE.hz());
++        let back = (15 + 40) * hz;
++        let held_up = Odd { from: Some(Frame(back + 20 * hz)), ..Odd::default() };
++        let (mut looked, mut together) = (0, Vec::new());
++        let c = apart_and_back_so(
++            2,
++            &[(0, 1, 40)],
++            &[(0, 10, 0, 500.0), (1, 12, 1, 500.0)],
++            [Odd::default(), held_up, Odd::default()],
++            (90, None),
++            &mut |f, sims| {
++                if sims[0].returned().joined == 0 || sims[1].returned().joined > 0 {
++                    return;
++                }
++                // Only what the second one still holds back: once it is in, it says itself that its world is still the old one.
++                let holds = sims[1].agree.holds_back().expect("it holds back").held_back();
++                let Some(&(newest, _)) = sims[0].replica.parts_held().last() else { return };
++                if holds.iter().any(|h| h.count > 0) {
++                    looked += 1;
++                    if !sims[0].agree.stating().expect("it states").put_together(newest).is_empty() {
++                        together.push(f);
++                    }
++                }
++            },
++        );
++        println!("looked at {looked} frames; together at {} of them, the first {:?}", together.len(), together.first());
++        assert!(looked > 5 * hz, "the first one was never done long before the second: it tests nothing");
++        assert!(together.is_empty(), "taken for one whose world is right, though it was that of before");
++        assert!((0..2).all(|i| [0, 1].iter().all(|n| c.after[i][n] > 0.5)), "both pushes count: {:?}", c.after);
++    }
++
+     /// (Case 44; @engine-architect) Two stand in one place, and while they are cut off from each other the first one makes a box there and walks off. The third one, who stayed with the second one, is put
+     /// together with the first long before the second is, and comes to the place 20 s before that. They stand on the floor all the while, and what they are given there is a guess. Once the second one
+     /// is done too it is none any more, though nobody moves: whoever is there has the box, and all settles. The same if the third one walks off again right
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index ba9d01b44d0d3f47679ee0e00842e92bea483ece..ca98357f862113e868cdc7e2d470b7eecb3937e3 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -1122,7 +1122,7 @@ impl Telling {
+ ///
+ /// The entries count from the same frame as what is told (friend's game of batch 700, case 44, @provenance-eng, @engine-architect). What was done before that a return brings in, and a later one may bring something
+ /// from before the frame of the first: an action that somebody hadn't sent, as they didn't know yet that this player was near. Nobody can put that into a hash that has gone on since, so the two would never have
+-/// had the same again, for good, though both have every action. That nothing of theirs is still held back is known by itself, and what came of it all is in what the two have ([`pe_seams::statement::With::both`]).
++/// had the same again, for good, though both have every action. That something of theirs is still held back is stated by itself ([`pe_seams::statement::With::not_in_yet`]), and what came of it all is in what the two have ([`pe_seams::statement::With::both`]).
+ fn since(
+     anew: &BTreeMap<MemberKey, Anew>,
+     ends: &Ends,
+diff --git a/crates/pe-seams/src/statement.rs b/crates/pe-seams/src/statement.rs
+index fcfd6a620e7627238ac286cefde5ee6b980d88bb..79f80ee88a44484c4b51640748ba6870ecb01e09 100644
+--- a/crates/pe-seams/src/statement.rs
++++ b/crates/pe-seams/src/statement.rs
+@@ -63,13 +63,31 @@ pub struct With {
+     pub told: Short,
+     /// Over all it was told by the other.
+     pub got: Short,
+-    /// Over the actions that both were to have: those in a place both had at their frame, and those in none.
++    /// Over the actions that both were to have: those in a place both had at their frame, and those in none. Or [`With::not_in_yet`].
+     pub acts: Short,
+     /// From which frame on `told`, `got` and `acts` count, if the two were apart: neither got then what the other told
+     /// ([`crate::holding`]). The two name the later one of theirs, and until they name the same there is nothing to compare.
+     pub since: Frame,
+ }
+ 
++impl With {
++    /// What `signer` states instead of [`With::acts`] as long as something that the other one did apart from it isn't in its world yet. The actions count only from where the two hear each other again, so by those
++    /// alone nobody else could tell: whoever is done with their own return took the other's places for right, and with them the world of before it (case 44, `l44-739a`; @chunks-reviewer).
++    ///
++    /// Its own for each member: two who both hold something of the other's back don't have the same either.
++    pub fn not_in_yet(signer: &MemberKey) -> Short {
++        let mut s = [0; 16];
++        s.copy_from_slice(&signer.0[..16]);
++        Short(s)
++    }
++}
++
++/// Whether one of the two says that what the other one did apart from it isn't in its world yet ([`With::not_in_yet`]).
++pub fn still_apart(a: (&MemberKey, &Stated), b: (&MemberKey, &Stated)) -> bool {
++    let says = |x: (&MemberKey, &Stated), y: &MemberKey| x.1.with(y).is_some_and(|w| w.acts == With::not_in_yet(x.0));
++    says(a, b.0) || says(b, a.0)
++}
++
+ /// A place that a member should have and in which something is missing.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub struct Lack {
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index 3951a9a09c9465151de67877a88df6950ea46896..214ba40e28e41ac7bf471ce685fee028fcfae879 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -1363,8 +1363,11 @@ grid.
+ - **After a time apart** (3c) what the two told each other meanwhile reached neither. It counts anew from the frame at which each heard the other again,
+   and both name the later one: whoever reads a later frame of the other's than its own takes that (`Tells::named_since`). Until both name the same, two
+   statements aren't compared at all (`Wait::BeginsAnew`), and nobody counts as lacking something. From that frame on all that is told is kept until the
+-  two worlds are put together, since it is stepped, and told, again. The actions' hash never begins anew: an action that is missing from the time
+-  apart still shows.
++  two worlds are put together, since it is stepped, and told, again. The actions' hash counts from that frame too, since a later return may bring in
++  something from before it. So whether all that the other did apart is in shows by nothing that is counted, and it is stated: as long as something
++  of it is held back, a mark of the signer's own stands in place of the hash (`With::not_in_yet`). Until it is gone the two don't count the same
++  actions, neither asks the other for places, and neither begins to count anew because of it. A frame with the mark that somebody who has left
++  stated last holds nobody up: it isn't stated anew.
+ - **Stating a frame is a promise** to stamp nothing below it, as an announcement is.
+ - **When others lack or guess something else there now,** the frame is stated again (`Statements::outdated`), so both leave out
+   the same. So is one whose state has changed; until then it isn't stated (`withdraw`), but for what is settled (3c).
+@@ -1403,7 +1406,10 @@ each part).
+ 
+ - **Who counts at a frame:** its members there by the fold, silent or not, but for those whose time ended before it; and whoever
+   is no member any more and has no end yet. Once they have one, the last frame that all have stated with them has to fit
+-  before anything after it does (`Statements::passes`).
++  before anything after it does (`Statements::passes`). **Only as far as it is about them:** what they and each of the others
++  stated there (`fits_with`). What those who are still there lacked or guessed at it, or had different among themselves, doesn't count:
++  the later frame has to fit in all of that by itself, and nobody states the old one anew for what comes later. Without this nothing ever settled
++  again once somebody new had come and left while another one waited for a place (case 44, `l44-750a`).
+ - **It is said of stated frames only,** and one that fits settles all before it: what a statement names runs since the
+   beginning. What differed between two stated frames and is equal again shows in a cell's running hash if anything
+   happened in it.
