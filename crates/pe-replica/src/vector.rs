@@ -21,6 +21,8 @@ use std::collections::BTreeMap;
 
 use pe_seams::{ChainId, EntryRef, Frame, Hash, Hasher, SignedEntry};
 
+use crate::runs::Runs;
+
 /// The digest's context (pe-core's `Hasher`).
 const VECTOR: &str = "pe-replica.vector";
 
@@ -46,18 +48,31 @@ pub struct ChainMark {
 }
 
 /// What a state contains: per chain, the entries its history stepped from its base ([module docs](self)).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// Two are equal if the entries are. What else its history was stepped with goes along beside that ([`Self::came`]): for whether
+/// one state may stand for another, ask [`Self::same_history`].
+#[derive(Clone, Debug, Default)]
 pub struct Vector {
     base: Option<Hash>,
     chains: BTreeMap<ChainId, ChainMark>,
     /// (The full review's recovery finding 1) Per chain, the seqs skipped between two stepped entries, as inclusive
     /// ranges in seq order: exactly which places a hole leaves out, so the replica can ask the source about each one
-    /// (void, or held by the member filter) rather than trade one place for another by count. Usually empty.
-    gaps: BTreeMap<ChainId, Vec<(u64, u64)>>,
+    /// (void, or held by the member filter) rather than trade one place for another by count. (Regions, step 5) What concerns only
+    /// others isn't sent, so these grow for as long as a world goes on: copies share them.
+    gaps: BTreeMap<ChainId, Runs<(u64, u64)>>,
     /// (M3 A8, 1c-1) Per chain, the last entry stepped before each gap: with the head, one entry of each unbroken run, so
     /// where they lie on the source's path says whether every stepped entry does (a chain is hash-linked).
-    ends: BTreeMap<ChainId, Vec<(u64, EntryRef)>>,
+    ends: BTreeMap<ChainId, Runs<(u64, EntryRef)>>,
+    came: u64,
 }
+
+impl PartialEq for Vector {
+    fn eq(&self, o: &Vector) -> bool {
+        (self.base, &self.chains, &self.gaps, &self.ends) == (o.base, &o.chains, &o.gaps, &o.ends)
+    }
+}
+
+impl Eq for Vector {}
 
 /// An entry as a vector folds it.
 #[derive(Clone, Copy, Debug)]
@@ -81,6 +96,26 @@ impl Vector {
         Vector { base: Some(root), ..Vector::default() }
     }
 
+    /// (Regions) A sum over all else that changed what its history was stepped with, no entry of anybody's: cells and things
+    /// that came in, a member's end, who is silent ([`crate::replica::cells`]). 0 where there is none.
+    pub fn came(&self) -> u64 {
+        self.came
+    }
+
+    /// Whether two states of one frame were stepped with the same: entries, and all else.
+    pub fn same_history(&self, o: &Vector) -> bool {
+        self == o && self.came == o.came
+    }
+
+    /// Puts one more in, or takes it out again.
+    pub(crate) fn add_came(&mut self, tag: u64) {
+        self.came ^= tag;
+    }
+
+    pub(crate) fn with_came(self, came: u64) -> Vector {
+        Vector { came, ..self }
+    }
+
     /// The import root this vector counts from, or `None` from frame 0 of the world.
     pub fn base(&self) -> Option<Hash> {
         self.base
@@ -93,13 +128,18 @@ impl Vector {
 
     /// The seqs skipped between `chain`'s stepped entries, as inclusive ranges in seq order (not those below its first
     /// stepped entry: [`ChainMark::first`]).
-    pub fn gaps(&self, chain: &ChainId) -> &[(u64, u64)] {
-        self.gaps.get(chain).map_or(&[], Vec::as_slice)
+    pub fn gaps(&self, chain: &ChainId) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.gaps.get(chain).into_iter().flat_map(Runs::iter).copied()
+    }
+
+    /// [`Self::gaps`] as a list that shares what is the same with those of other states.
+    pub(crate) fn gap_runs(&self, chain: &ChainId) -> Runs<(u64, u64)> {
+        self.gaps.get(chain).cloned().unwrap_or_default()
     }
 
     /// The last entry stepped before each of `chain`'s gaps, in seq order.
-    pub fn ends(&self, chain: &ChainId) -> &[(u64, EntryRef)] {
-        self.ends.get(chain).map_or(&[], Vec::as_slice)
+    pub fn ends(&self, chain: &ChainId) -> impl Iterator<Item = (u64, EntryRef)> + '_ {
+        self.ends.get(chain).into_iter().flat_map(Runs::iter).copied()
     }
 
     /// Every chain's mark, by chain id.
@@ -176,8 +216,8 @@ mod tests {
         x.fold_frame(Frame(12), steps(&[(a, 8, id(8)), (b, 2, id(10))]));
         let m = x.chain(&a).unwrap();
         assert_eq!((m.first, m.seq, m.count), (2, 8, 4));
-        assert_eq!(x.gaps(&a), &[(4, 5), (7, 7)]);
-        assert!(x.gaps(&b).is_empty());
+        assert!(x.gaps(&a).eq([(4, 5), (7, 7)]));
+        assert_eq!(x.gaps(&b).count(), 0);
     }
 
     /// (M3 A8, 1c-1) A vector knows the run ends that pin its chains' branches: the entry before each gap; and it knows
@@ -188,7 +228,7 @@ mod tests {
         let mut x = Vector::default();
         x.fold_frame(Frame(4), steps(&[(a, 1, id(1)), (a, 2, id(2))]));
         x.fold_frame(Frame(9), steps(&[(a, 5, id(5)), (a, 6, id(6))]));
-        assert_eq!(x.ends(&a), &[(2, id(2))]);
+        assert!(x.ends(&a).eq([(2, id(2))]));
         assert!(x.chain(&a).unwrap().linked);
         // The winning branch's 7 follows another 6 than the one stepped.
         x.fold_frame(Frame(12), vec![Stepped { chain: a, seq: 7, entry: id(7), prev: Some(id(66)) }]);
