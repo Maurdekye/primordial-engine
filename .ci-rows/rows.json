@@ -1,0 +1,131 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "15fd2c3c0e67fbf1d17dafc509ae4ca57e5e9333",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_who_load_",
+    "whoever_has_just_come_as_everybody",
+    "whoever_still_loads_as_everybody_leaves",
+    "with_nobody_left_who_has_it_all",
+    "part_start::",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "15fd2c3c0e67fbf1d17dafc509ae4ca57e5e9333",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_joins_and_never_settles_anything_holds_nobody_up",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "15fd2c3c0e67fbf1d17dafc509ae4ca57e5e9333",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "42117335287bc9112123e2e10b50828eabe5b18a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_who_load_as_everybody_leaves_don_t_wait_for_each_other",
+    "--nocapture"
+   ],
+   "fails": [
+    "two_who_load_as_everybody_leaves_don_t_wait_for_each_other_for_good"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dd314b02d33f246f7c7aa45dbaed1b88a311926b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_who_load_as_everybody_leaves_don_t_wait",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "fails": [
+    "two_who_load_as_everybody_leaves_don_t_wait_for_each_other_for_good",
+    "two_who_load_as_everybody_leaves_don_t_wait_though_one_has_just_got_it"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f6f2bf79bf8cb605e9f44ab63fd467139099f3a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "isolation::regions::cost_beside_what_is_far",
+    "--exact",
+    "--ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
