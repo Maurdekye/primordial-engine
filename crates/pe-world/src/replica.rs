@@ -448,7 +448,7 @@ impl World {
         h.write_u64(self.tombstones.len() as u64);
         for (id, t) in self.tombstones.iter() {
             h.write_u128(id.to_u128()).write_hash(&t.by.0).write_u64(t.frame.0).write_u64(t.expires.0);
-            h.write_u128(t.parent.map_or(0, |p| p.to_u128())).write_u32(t.place);
+            h.write_u128(t.parent.map_or(0, |p| p.to_u128())).write_u128(t.node.place.to_u128());
             match &t.world {
                 None => {
                     h.write_u8(0);
@@ -504,6 +504,10 @@ impl World {
         // What guests made, appended only when there is some.
         if !self.guests.is_empty() {
             h.write_len_prefixed(&crate::tree::table_record(&self.table_entries(crate::tree::table::GUESTS)));
+        }
+        // Whose things went, appended only when somebody's did.
+        if !self.cleared.is_empty() {
+            h.write_len_prefixed(&crate::tree::table_record(&self.table_entries(crate::tree::table::CLEARED)));
         }
         h.finish()
     }

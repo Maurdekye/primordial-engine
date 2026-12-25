@@ -4,12 +4,15 @@
 use std::collections::BTreeSet;
 
 use pe_core::{Frame, LineId, MemberKey, ObjectId, Offset, Pos};
+use pe_seams::test_util::{EntryBuilder, TestKeys};
+use pe_seams::{Class, Outcome};
 use pe_sim::{ComponentId, Transform};
 use pe_world::components::{Hand, Name, RigidBody, body_kind, ids};
 use pe_world::content::{Content, ContentError, Item, KeptBack, LeftOut, MAGIC};
-use pe_world::edit::MAX_EDIT_BYTES;
+use pe_world::edit::{Actor, MAX_EDIT_BYTES, Op, Target, Transaction};
 use pe_world::preset::home::{self, Home, home_on, starter};
 use pe_world::preset::{Preset, Session, find, genesis_line, m1_session_with, plane_names};
+use pe_world::savelog::{At, Changed, State, encode, header, read};
 use pe_world::{BlobStore, World, perm};
 
 fn origin() -> Pos {
@@ -232,6 +235,47 @@ fn a_saved_home_opens_with_its_ids() {
     let both = reopened(&both);
     assert!(both.left.whole());
     assert_eq!(ids_of(&both).1.len(), 2 * saved.items.len(), "an appended copy has ids of its own");
+}
+
+/// A reopened home counts its steps on, though the session begins at frame 0: what is made then comes last and is the newer
+/// one, and what was there was made when it was. So too if the file has lost the count.
+#[test]
+fn what_is_made_in_a_reopened_home_goes_behind_what_was_there() {
+    let keys = TestKeys::new(1, 1);
+    let mut made = EntryBuilder::new(&keys, 0);
+    let mut add = |h: &mut Home, table: ObjectId, frame: u64| {
+        h.world.set_member(keys.key(0), perm::EDITOR);
+        let op = Op::Create { new: 0, parent: Target::Existing(table), index: None, rows: vec![] };
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops: vec![op],
+            blobs: vec![],
+        };
+        let e = made.next(Class::Edit, Frame(frame), tx.encode().into());
+        let Outcome::Applied { created, .. } = h.world.apply_edit(Frame(frame), &e).0 else { panic!("refused") };
+        assert_eq!(h.world.store().children(table).last(), Some(created[0]), "at step {frame}");
+        (created[0], h.world.store().node(created[0]).made)
+    };
+    let mut first = home(&starter());
+    let table = find(&first.world, plane_names::STACK).unwrap();
+    let (one, made) = add(&mut first, table, 500);
+    assert_eq!((first.world.store().node(table).made, made), (0, 7), "in 64 steps");
+    first.world.set_frame(Frame(900));
+    let saved = Content::whole(&first.world, &ids_of(&first).0, origin(), None).unwrap();
+    assert_eq!(saved.steps, 900);
+    let Changed { change, next, .. } = State::default().change_to(&saved);
+    let mut file = header();
+    file.extend(encode(&mut At::first([7; 8]), &change, next, 0, true));
+    let read = read(&file).unwrap().state.content().0;
+    for (steps, now) in [(900, 14), (0, 7)] {
+        let mut again = reopened(&Content { steps, ..read.clone() });
+        assert_eq!(again.world.store().node(one).made, made);
+        assert_eq!(add(&mut again, table, 1).1, now, "{steps} steps saved");
+        assert_eq!(again.world.store().node(table).made, 0, "from the beginning");
+    }
 }
 
 /// A file can say anything: an id that is there twice, a scenery's, the physics' own or none leaves its object with a new

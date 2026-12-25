@@ -5,7 +5,7 @@ use pe_core::{Error, Frame, IdMap, ObjectId};
 
 use crate::column::{Column, RowVersion};
 use crate::hierarchy::Node;
-use crate::order::{Places, Siblings};
+use crate::order::Lists;
 use crate::registry::{Component, ComponentDesc, ComponentId, Registry};
 use crate::transform::{Maintenance, Transform};
 
@@ -26,8 +26,8 @@ pub struct SimStore {
     pub(crate) columns: BTreeMap<ComponentId, Column>,
     /// The objects without a parent: a set that follows from the `Node` rows, kept so nobody looks for them among all.
     pub(crate) roots: IdMap<()>,
-    /// The children's places among their siblings, for the parents that have a list.
-    pub(crate) places: Places,
+    /// Every object's children in their order: it follows from the `Node` rows too.
+    pub(crate) lists: Lists,
     /// Each object's cached hash (world-model.md 6.4), kept beside the rows it describes so a copy or a restore of
     /// the store never pairs rows with another state's hashes.
     pub(crate) hashes: HashCache,
@@ -38,8 +38,9 @@ pub struct SimStore {
     /// A plain clone drops it; [`SimStore::clone_recording`] shares it. Off, the usual case, costs a branch per read.
     pub(crate) reads: Recorder,
     /// The objects whose `Node` row was written since [`SimStore::begin_node_log`] (L4 (b): a record an apply changed
-    /// must be in its footprint), or `None` while off, the usual case. A write to the same value counts too. A hierarchy op rewrites its
-    /// neighbours' links and pe-world stamps versions through [`SimStore::set_node_record`]; both come through here.
+    /// must be in its footprint), or `None` while off, the usual case. A write to the same value counts too. Hierarchy
+    /// ops write the moved object's row and pe-world stamps versions through [`SimStore::set_node_record`]; both come
+    /// through here.
     /// Not state: no hash, save or restore sees it. A clone carries it, so a work copy made while it is on keeps
     /// logging; pe-world turns it on on the work copy and takes it before the copy becomes the world.
     pub(crate) node_log: Option<BTreeSet<ObjectId>>,
@@ -100,7 +101,7 @@ impl SimStore {
             seed,
             columns: BTreeMap::new(),
             roots: IdMap::new(),
-            places: Places::default(),
+            lists: Lists::default(),
             hashes: HashCache::default(),
             maintenance: Maintenance::default(),
             reads: Recorder::default(),
@@ -114,7 +115,7 @@ impl SimStore {
     }
 
     /// The objects whose `Node` row was written since [`SimStore::begin_node_log`], in id order: created objects,
-    /// objects a hierarchy op relinked (the moved object, its old and new parent, its old and new neighbours) and
+    /// objects a hierarchy op moved (no other object's row changes with them) and
     /// objects whose record fields were set. Destroyed objects are left out. Stops the log; empty if it was off.
     pub fn take_node_log(&mut self) -> Vec<ObjectId> {
         let log = self.node_log.take().unwrap_or_default();
@@ -270,8 +271,8 @@ impl SimStore {
             return Err(Error::UnknownObject(id));
         }
         let doomed = self.subtree(id);
-        self.unlink(id);
         for &d in &doomed {
+            self.unlist(d);
             self.touch(d);
         }
         for col in self.columns.values_mut() {
@@ -279,9 +280,6 @@ impl SimStore {
                 col.remove(d);
             }
         }
-        // The rest of them had a parent.
-        self.roots.remove(&id);
-        doomed.iter().for_each(|&d| self.places.forget(d));
         self.trim_stale();
         Ok(())
     }
@@ -295,14 +293,43 @@ impl SimStore {
     /// Inserts or overwrites a row without checks (the caller has validated it).
     pub(crate) fn put_row(&mut self, c: ComponentId, id: ObjectId, row: &[u8]) {
         self.touch(id);
+        if c == ComponentId::NODE {
+            let n: Node = bytemuck::pod_read_unaligned(row);
+            self.list(id, &n);
+        }
         let size = row.len();
         self.columns.entry(c).or_insert_with(|| Column::new(size)).put(id, row);
-        if c == ComponentId::NODE {
-            let root = bytemuck::from_bytes::<Node>(row).parent.is_none();
-            if root && !self.roots.contains_key(&id) {
-                self.roots.insert(id, ());
-            } else if !root {
+    }
+
+    /// `id`'s `Node` row, with no read noted.
+    fn node_quiet(&self, id: ObjectId) -> Option<Node> {
+        self.row_quiet(ComponentId::NODE, id).map(bytemuck::pod_read_unaligned)
+    }
+
+    /// `id`'s `Node` row is about to become `n`: it goes to its new place among the roots or its siblings.
+    fn list(&mut self, id: ObjectId, n: &Node) {
+        let old = self.node_quiet(id);
+        if old.is_some_and(|o| (o.parent, o.place) == (n.parent, n.place)) {
+            return;
+        }
+        if let Some(p) = old.and_then(|o| Some((o.parent.some()?, o.place))) {
+            self.lists.remove(p.0, id, p.1);
+        }
+        match n.parent.some() {
+            Some(p) => {
+                self.lists.insert(p, id, n.place);
                 self.roots.remove(&id);
+            }
+            None => drop(self.roots.insert(id, ())),
+        }
+    }
+
+    /// `id` is about to go: it leaves the roots or its siblings.
+    fn unlist(&mut self, id: ObjectId) {
+        if let Some(n) = self.node_quiet(id) {
+            match n.parent.some() {
+                Some(p) => self.lists.remove(p, id, n.place),
+                None => drop(self.roots.remove(&id)),
             }
         }
     }
@@ -412,7 +439,7 @@ impl SimStore {
     }
 
     /// Import (world-model.md 6.5): sets an object's whole state from a checked record, creating it if absent. Its
-    /// `Node` row becomes `node` as given, links included, and its rows become exactly `rows`, each stored as given
+    /// `Node` row becomes `node` as given, parent and place included, and its rows become exactly `rows`, each stored as given
     /// with its version; rows it had that `rows` lacks go. No hierarchy check: the caller imports a set of records
     /// that is consistent as a whole and checks the result against the agreed root. Refused, with nothing changed,
     /// for `ObjectId::NONE`, a `Node` row in `rows`, an unknown component, a wrong size or an invalid value.
@@ -437,7 +464,6 @@ impl SimStore {
                 return Err(Error::InvalidValue { component: c.0, object: id, field: field.to_string() });
             }
         }
-        self.links_imported(id, Some(node));
         let had: Vec<ComponentId> =
             self.columns.iter().filter(|(c, col)| **c != ComponentId::NODE && col.has(id)).map(|(c, _)| *c).collect();
         for c in had {
@@ -452,44 +478,18 @@ impl SimStore {
         Ok(())
     }
 
-    /// An import is about to set `id`'s links to `node`'s, or to take it out: it leaves its place in its old parent's
-    /// list, and gets one in its new parent's when the import is done ([`SimStore::settle_places`]).
-    fn links_imported(&mut self, id: ObjectId, node: Option<&Node>) {
-        let old = self.row_quiet(ComponentId::NODE, id).map(|b| *bytemuck::from_bytes::<Node>(b));
-        let links = |n: &Node| [n.parent, n.prev_sibling, n.next_sibling];
-        if old.as_ref().map(links) == node.map(links) {
-            return;
-        }
-        let parent = |n: &Node| n.parent.some();
-        self.places.moved(id, old.as_ref().and_then(parent), node.and_then(parent));
-    }
-
-    /// Call it after the last [`SimStore::import_object`] of an import: the children it brought get their places among
-    /// their siblings. Without it the next edit in such a folder walks the folder.
-    pub fn settle_places(&mut self) {
-        let mut places = std::mem::take(&mut self.places);
-        for p in places.unsettled() {
-            places.settle(p, |c| {
-                let n = *bytemuck::from_bytes::<Node>(self.row_quiet(ComponentId::NODE, c)?);
-                Some(Siblings { parent: n.parent.some(), prev: n.prev_sibling.some(), next: n.next_sibling.some() })
-            });
-        }
-        self.places = places;
-    }
-
     /// The objects with a row of `c` that come after `id`, in id order; after [`ObjectId::NONE`] it is all of them. Costs
     /// the depth to begin.
     pub fn ids_after(&self, c: ComponentId, id: ObjectId) -> impl Iterator<Item = ObjectId> + '_ {
         self.columns.get(&c).into_iter().flat_map(move |col| col.rows.iter_after(id)).map(|(id, _)| *id)
     }
 
-    /// Whether what is kept beside the links of `id` agrees with them: it is among the roots exactly if it has no parent,
-    /// its place among its siblings is the one the links say, and the first root and the next one after it are some. If
-    /// not, that is put right here, for this state and those that come of it. For a check that goes round during play: any
-    /// `false` is a fault.
+    /// Whether what is kept beside the `Node` rows agrees with `id`'s: it is among the roots exactly if it has no parent, it
+    /// stands in its parent's list where its row says, and the first root and the next one after it are some, as are the
+    /// first child of its parent and the next one after it. If not, that is put right here, for this state and those that
+    /// come of it. For a check that goes round during play: any `false` is a fault.
     pub fn check_links(&mut self, id: ObjectId) -> bool {
-        let link = |s: &SimStore, id| s.row_quiet(ComponentId::NODE, id).map(|b| *bytemuck::from_bytes::<Node>(b));
-        let is_root = |s: &SimStore, id| link(s, id).is_some_and(|n| n.parent.is_none());
+        let is_root = |s: &SimStore, id| s.node_quiet(id).is_some_and(|n| n.parent.is_none());
         let first = self.roots.keys().next().copied();
         let next = self.roots.iter_after(id).next().map(|(r, _)| *r);
         let mut right = true;
@@ -504,18 +504,26 @@ impl SimStore {
                 }
             }
         }
-        if let Some(n) = link(self, id)
+        if let Some(n) = self.node_quiet(id)
             && let Some(p) = n.parent.some()
         {
-            let s = Siblings { parent: Some(p), prev: n.prev_sibling.some(), next: n.next_sibling.some() };
-            if self.places.has(p) && !self.places.fits(p, id, &s) {
+            let stands = |(c, at)| self.node_quiet(c).is_some_and(|m| (m.parent, m.place) == (p, at));
+            let near = self.lists.near(p, id, n.place).into_iter().flatten().all(stands);
+            if !near || !self.lists.has(p, id, n.place) {
                 right = false;
-                // All of them, not only this one: a child that stands wrongly in it may have lost its mark in the list it
-                // belongs to, which an edit there would look for. Each is made again from the links at its next edit.
-                self.places = Places::default();
+                // All of them, not only this one: a child that stands wrongly in it may be missing where it belongs.
+                self.lists = self.lists_anew();
             }
         }
         right
+    }
+
+    /// [`SimStore::lists`] from the rows alone.
+    fn lists_anew(&self) -> Lists {
+        let col = self.columns.get(&ComponentId::NODE);
+        let nodes =
+            col.into_iter().flat_map(|c| c.rows.iter()).map(|(id, row)| (*id, bytemuck::pod_read_unaligned(row)));
+        Lists::of(nodes.filter_map(|(id, n): (ObjectId, Node)| Some((id, n.parent.some()?, n.place))))
     }
 
     /// Puts `id`, which is no object, among the roots: a fault made on purpose, for tests of [`SimStore::check_links`].
@@ -524,19 +532,17 @@ impl SimStore {
         self.roots.insert(id, ());
     }
 
-    /// Import's removal of an absent leaf (world-model.md 6.5): the object and its rows go, with no hierarchy fixup
-    /// (its neighbours' links come from their own records). Returns whether it existed.
+    /// Import's removal of an absent leaf (world-model.md 6.5): the object and its rows go, and its
+    /// children keep naming it (their own records say where they are). Returns whether it existed.
     pub fn import_remove(&mut self, id: ObjectId) -> bool {
         if !self.live(id) {
             return false;
         }
-        self.links_imported(id, None);
-        self.places.forget(id);
+        self.unlist(id);
         self.touch(id);
         for col in self.columns.values_mut() {
             col.remove(id);
         }
-        self.roots.remove(&id);
         true
     }
 

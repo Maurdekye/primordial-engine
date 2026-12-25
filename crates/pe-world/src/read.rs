@@ -27,8 +27,6 @@ pub struct ObjectInfo {
     pub parent: Option<ObjectId>,
     /// The object version (7.3): the last edit that changed anything about it.
     pub version: Version,
-    /// The structural version (7.3).
-    pub structural: Version,
     pub creator: MemberKey,
     /// The member whose hand holds it (7.2).
     pub held_by: Option<MemberKey>,
@@ -91,6 +89,12 @@ impl WorldSnapshot {
     /// The scripts with data and no running version at this frame ([`World::idle_scripts`]).
     pub fn idle_scripts(&self) -> &BTreeMap<crate::script::AssetId, crate::script::IdleScript> {
         self.world.idle_scripts()
+    }
+
+    /// The commits that took effect in their own entry since the last step, with what each one's re-key did: after a dry run,
+    /// its own.
+    pub fn just_committed(&self) -> &[(crate::script::AssetId, Version, Option<crate::script::RekeyReport>)] {
+        &self.world.local_commits
     }
 
     /// Whether the world has script `a` in any state: running, waiting, idle, or the record of a voided commit.
@@ -177,6 +181,11 @@ impl WorldSnapshot {
         &self.world.per_player
     }
 
+    /// [`WorldSnapshot::idle_scripts`], to keep: the same one means that none came, went or changed.
+    pub fn idle_shared(&self) -> &Arc<BTreeMap<crate::script::AssetId, crate::script::IdleScript>> {
+        &self.world.idle
+    }
+
     pub fn exists(&self, id: ObjectId) -> bool {
         self.store.exists(id)
     }
@@ -189,6 +198,17 @@ impl WorldSnapshot {
     /// Every object, in id order (the order paging follows).
     pub fn all(&self) -> Vec<ObjectId> {
         self.store.objects().collect()
+    }
+
+    /// A mark of which direct children `id` has, for [`crate::edit::Precondition::Children`]; 0 for none. It costs a lookup,
+    /// however many there are.
+    pub fn children_mark(&self, id: ObjectId) -> u128 {
+        self.store.children_mark(id)
+    }
+
+    /// What a deleted object hung under when it was deleted, while this frame still remembers it.
+    pub fn deleted_from(&self, id: ObjectId) -> Option<ObjectId> {
+        self.world.tombstones.get(&id)?.parent
     }
 
     /// Children in their order. Empty for an unknown object.
@@ -378,7 +398,6 @@ impl WorldSnapshot {
             name: self.name(id),
             parent: self.store.parent(id),
             version: Version { entry: EntryRef(Hash(n.version_entry)), op: n.version_op },
-            structural: Version { entry: EntryRef(Hash(n.structural_entry)), op: n.structural_op },
             creator: n.creator,
             held_by: self.claims.get(&id).map(|c| c.member),
             protected_by: self.protected_by(id),

@@ -106,8 +106,12 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
 | A plain write | `"if_version": "any"`, and ops with a `where` selector | The latest in the agreed order wins |
 
 - **An object's version** is pe-world's object version: the entry and op index of the last edit that changed any of
-  its rows, its parent or its children (world-model.md 7.3). The API's default check is pe-world's `ObjectVersion`
-  precondition.
+  its rows, or its parent (world-model.md 7.3). The API's default check is pe-world's `ObjectVersion` precondition.
+- **What hangs under an object isn't part of its version, so a `delete` checks it by itself:** it takes along everything
+  under the object, and is refused as `stale_version` if somebody else has put something directly under it since the
+  caller read it, or taken something out (pe-world's `Children` precondition, a mark of which children there are). The
+  caller's own changes don't count. The rule for which read counts is the default `if_version`'s; `"if_version": "any"`
+  and a `where` make it a plain write, which deletes whatever is there (`crate::children`).
 - **Only edit entries change a version.** Simulation (physics poses, logic systems writing fields) does not, or every
   precondition on a rolling ball would fail (agreed, world-model.md 7.3). An agent that read a ball and recolours it
   while it rolls is not refused. Moving an object by hand (a grab) is an input, not an edit: it does not change the
@@ -116,7 +120,7 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
   pe-world also keeps per-row versions and a `Content` precondition (world-model.md 7.3); the token is opaque
   (`"v:…"`), so a per-row default can come later without changing the surface [gnosarium-ux open point 2].
 - **The caller's own changes update its table.** When the caller's transaction is accepted, the new versions of
-  every object it changed, parents whose children changed included, enter the connection's table, so an agent is
+  every object it changed enter the connection's table, so an agent is
   never refused for a change it made itself. Those versions are read from the first snapshot that holds the
   change's step: a snapshot's frame is the next frame to step, so a change stepped at frame F is first seen in the
   snapshot of F + 1, and a later read of the snapshot of F, which shows the object before the change, doesn't put
@@ -137,7 +141,7 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
   pe-world's own rules decide, so concurrent creates under one parent both succeed, the cycle check still applies,
   and a create or reparent under a parent deleted earlier in the agreed order is orphaned (world-model.md 7.5).
   Protections apply as world-model.md 7.8 defines them: they guard taking, not touching (coordinator, the user's Resonite-style rule). A non-owner with `edit` may add children under a protected
-  object, but not copy it, change its protection, or protect anything inside it. The object being reparented, and a duplicate's source, keep theirs.
+  object, but not copy it, change its protection, protect anything inside it, or take a thing out from under it (10.4). The object being reparented, and a duplicate's source, keep theirs.
   - An orphaned create or reparent says so in its outcome: `orphaned`, with the new root's id and its place.
   - Future, when someone needs it: an opt-in `parent_version` on `create`, `reparent` and `duplicate`.
 - **A player's write is a published write** (the user, 2026-11-24; @fable-reviewer's
@@ -467,14 +471,16 @@ same frame together.
 | `duplicate` | A copy-on-write copy of a subtree, new ids over the same records ("b, 1 always", R11 rulings; file 11, 3.2). Bulk (S6 v1.11): `where` (with `max`) names many sources, `count` makes that many copies of each (default 1, at most 1000), and `step` (metres, in the source's parent's frame) places copy k at the source plus k steps | `protected` for a non-owner (V1). `as` names a single copy only. Without `step`, a copy sits where its source does. Past the world's limits (its shapes, 520 in M1) the whole change is refused as `too_large` |
 | `delete` | An object and its subtree | Plain Delete unlinks a linked script (R11 rulings) |
 | `code` | The logic edit of U1 (section 7) | |
-| `remove_script` | Takes a script and its data out of the domain (section 7) | Alone in its change |
+| `shader` | Commits a player's shader (section 7) | One commit in a change, of a script or a shader |
+| `remove_script` | Takes a script or a shader and its data out of the domain (section 7) | Alone in its change |
 
 How they map onto pe-world's ops (world-model.md 7.1): `create` is `Create`, or with a `template` a `Copy` of the
 template object (templates are objects under a `Templates` root) followed by its `set`s; `set` is `SetField` per
 field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `remove` is `RemoveRow`; `reparent` is `Reparent` with `keep_world` from `keep`;
 `duplicate` is `Copy`; `delete` is `Delete`; `code` is the `Register` and `CommitScript` pe-logic builds (section
 7). Default and explicit `if_version`s become `ObjectVersion` preconditions in the payload's precondition list;
-`$ref`s become `New(k)` targets.
+`$ref`s become `New(k)` targets. `shader` is the `CommitShader` of the block this machine's reader makes (7.2), and a
+`Material.shader` set to its `$name` is a `SetAsset`, since the new id follows from the signed entry.
 
 - **`add` never replaces by surprise** (S6 v1.10; F6 of the M1 redo, coordinator after
   @astra-deliberator and @fable-reviewer). `add` writes a whole row: the fields given, every other field zero, or
@@ -679,7 +685,7 @@ One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry r
 
 | `code` | When | Details |
 |---|---|---|
-| `stale_version` | The object's version is not the one named; or a `duplicate`'s source subtree changed size since the base (pe-world's own size check, `OWN_CHECK`) | `read`, `now`, `field`, `winner` with the winning value. A copy's size check names no winner: the message says the subtree copied changed, so read it again |
+| `stale_version` | The object's version is not the one named; or something was put under an object to delete, or taken out, since it was read (4.2); or a `duplicate`'s source subtree changed size since the base (pe-world's own size check, `OWN_CHECK`) | `read`, `now`, `field`, `winner` with the winning value. A copy's size check names no winner: the message says the subtree copied changed, so read it again |
 | `not_found` | An id, path or `$ref` names nothing | The deleting change as `winner`, when known |
 | `ambiguous` | A path matches several objects | `matches` (at most 10) |
 | `invalid` | A value of the wrong type or out of range; an unknown component or field; a read-only field; a cycle; a `duplicate` of a subtree an earlier op of the same change adds to, moves or deletes from; a push past the world's speed-change cap | `field`, `rule` (from the schema), `given`; for a push, `limit_mm_per_s` |
@@ -983,6 +989,36 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
     - **`watch` and `history`** tell what it took (5.4).
   - **While a domain's scripts are held back** (world-model.md 7.9b), every `code` op is refused as `not_permitted` before
     its build. An admin starts them by removing the `ScriptsHeld` component from `/World settings`.
+- **The `shader` op** (S6 v1.27; world-model.md 7.9c): `{"op": "shader", "id": "$water" | "a:…", "name": "Water",
+  "source": "<WGSL>", "if_version": "v:…"}` commits a player's shader.
+  - **It takes effect with its entry.** Nobody votes, so there's no `activated` to wait for, and the outcome's `scripts`
+    has its id and version. A `code` op's does too. Both follow from the signed entry, so an answer with
+    `wait: "none"`, or whose wait ran out, leaves `scripts` empty; `world_schema` without a type then lists the component
+    with its script's full id (`Water@a:…`). In a dry run they are provisional, as `created` is.
+  - **It doesn't wait for a player who joins,** as a `code` op does: they have nothing to build.
+  - **`name`** is the name of the component its inputs are in, letters, digits and `_`. A new shader needs one; a later
+    version keeps the old one if it's left out.
+  - **An object uses it** through its `Material`: `set` `Material.shader` to its id, or in the same change to its `$name`.
+    A query gives the id in the same form, and `null` is the engine's own. Its inputs are then the fields of its component
+    on that object (`Water.speed`), put there by an `add` after the commit has applied; without one they have their defaults.
+  - **The text is read before anything is submitted** (7.2). What is wrong with it refuses the op as `compile`, with one
+    diagnostic of kind `shader` that has the line and the column. There's no check tool of its own: a dry run reads it the
+    same way.
+  - **What a new version takes from objects** is in the outcome's `notes`, dry or live: each input that is gone or has
+    another type, if some object had a value there that isn't the default.
+  - **The caller's own next edit isn't stale because of it.** A new version changes the version of every object with its
+    inputs. The caller's table takes the new one of each it had read as it was just before, as after a removal (above). A
+    local script's commit does the same.
+  - **How a text is written** is in `world_schema {"type": "Material.shader"}`: that one field, and `guide`, the rules with
+    an example and the authors' helpers (7.2). It isn't in the answer for `Material`, which most ask for to change a
+    colour, and the field's description and the refusals say where it is. It belongs to the build and not to the world, so
+    `since` never makes it `unchanged`. No other `Component.field` is a type.
+  - **`if_version`** is as for `code`. A script can't become a shader, or a shader a script (`invalid`).
+  - **Taking one out** is `remove_script`.
+  - **Whether it is seen here:** an object of a query whose `Material` names a player's shader has `shader_not_drawn` while
+    this machine shows the material's plain values instead, with the reason in a sentence: drawing them is switched off,
+    the shader is still being tried on this graphics card, it failed or was too slow there, or nothing that has it was in
+    view yet. It is this machine's alone, as `scripts_not_running` is, and doesn't say that the player hides its maker.
 - **Compiling is checked once, at submission.** The author's machine compiles and validates before it submits; a
   failure refuses the `code` op as `compile`, with the diagnostics (a margin, 7.1, is named as such), and no entry
   is made. Once the entry exists, its
@@ -1088,6 +1124,21 @@ pub enum BuildRefused {
   otherwise leave a good commit `unattested` at D).
   Step 2 drains it ahead of the backstop's re-sends and fresh changes: an attestation has a deadline, and nothing an
   API change depends on is a machine entry, so moving them up breaks no order.
+
+### 7.2 The shader port
+
+`pe_api::shaders::Shaders`, given at `Api::with_shaders`, is pe-api's handle to the program that reads players' shaders.
+pe-app implements it over pe-shader, whose `pe-shader-read` runs in a sandbox with little memory and time: pe-api and the
+game never read a stranger's text themselves.
+
+- **`read(name, text)`** gives the block a commit carries (world-model.md 7.9c), or `Text { line, column, what }`, which
+  refuses the op as `compile`. It blocks, for well under a second as a rule and 10 s at most.
+  One text is read at a time, so a call waits for those before it too, and the change's `timeout` doesn't count here.
+- **`Unavailable(why)`** says nothing about the text: the program isn't there, or didn't answer in time. The call fails as
+  `unavailable`, never `compile`. So does one on a machine without the port.
+- **`committed(block)`** tells pe-app that a commit of the block was submitted here.
+- **`guide()`** gives the text for `Material.shader` (7), or none where no shader can be read.
+- **`not_drawn(version)`** gives the reason for `shader_not_drawn` (7), or none while the shader is drawn.
 
 ## 8. `view_capture`
 
@@ -1432,8 +1483,13 @@ holds the rule (world-model.md 7.8); the API reports it:
 - for anyone but the owner, `apply` refuses with `protected`: `duplicate` of a protected object or of a subtree
   holding one; `remove` of its `Protection` or `set` of its owner; adding a `Protection` inside someone else's
   protected subtree. From M5 also wearing, saving, exporting and fetching its assets;
-- ordinary editing (moving, recolouring, deleting) stays under the role's permissions, so an admin can still delete
-  a griefing object;
+- **taking a thing out from under somebody else's protection** is refused as `protected` too, or it could be copied
+  afterwards: a `reparent` out of it, also one that ends at the top because its new parent was deleted, and an undelete
+  that brings the thing back without what protected it. Allowed are moves between places the same owner protects, moves of
+  a thing with a protection of its own, and whoever made everything that would lose the protection. An admin has no right
+  to it either;
+- other ordinary editing (moving within the protection, recolouring, deleting) stays under the role's permissions, so an
+  admin can still delete a griefing object;
 - an agent acting for the owner acts as the owner;
 - every machine checks it at the ordered step, since it is world state. Like Resonite's, it stops the engine's own
   paths, not a modified client.
@@ -1551,6 +1607,9 @@ advice):
     `Outcome.notes: Vec<String>`, left out when empty (5.3.2).
   - **S6 v1.26** (the user's ruling on what is switched off, 2026-12-24): `include_disabled` on `Query`, `Target`, `Filter`
     and `HistoryQuery`, and `ObjectView.off` and `.off_components` (5.2).
+  - **S6 v1.27** (players' shaders, @shader-lang; reviewer @api-eng): `Op::Shader { id, if_version, name, source }` and
+    `DiagnosticKind::Shader` (7, 7.2). `Material.shader` is read and set as `"a:…"`, no longer as bare hex.
+    `ObjectView.shader_not_drawn: Option<String>` and `Schema::Type.guide: Option<String>` (7).
 
 ## 12. Open points, and whose they are
 
