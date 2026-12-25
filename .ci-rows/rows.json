@@ -1,0 +1,225 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d211dccb07c47c9e669d45b54ac5049e010d2c0c",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_comes_to_somebody_not_yet"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dcf5f11f3aa3fdedb95e36318bcaa6ef366a99f8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-world"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "433e8b0d91f4485421140cb7193273d2461427be",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "what_made_two_reckon_otherwise_is_over_after_two_minutes"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "58fd9be54c8dd1bf2865e5240b33d4de3e6a1c70",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "walking::",
+    "a_place_that_is_a_guess",
+    "where_everybody_only_guesses",
+    "somebody_comes",
+    "what_somebody_builds_as_they_come"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7aaa15f95d6ffd9c77cf364504e84016da9c0369",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "a_place_that_everybody_has_left_before_its_minute_stands_on"
+   ],
+   "fails": [
+    "a_place_that_everybody_has_left_before_its_minute_stands_on",
+    "a_place_that_everybody_has_left_before_its_minute_stands_on"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7aaa15f95d6ffd9c77cf364504e84016da9c0369",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "a_place_that_stands_on_does_so_anew_when_it_was_another_one"
+   ],
+   "fails": [
+    "a_place_that_stands_on_does_so_anew_when_it_was_another_one",
+    "a_place_that_stands_on_does_so_anew_when_it_was_another_one"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "70d422fed0068f8d5d5f44b7460011a260937d8a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "a_place_on_its_way_gets_no_mark"
+   ],
+   "fails": [
+    "a_place_on_its_way_gets_no_mark",
+    "a_place_on_its_way_gets_no_mark"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "70d422fed0068f8d5d5f44b7460011a260937d8a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "a_place_that_is_fetched_stays_on_its_way_when_somebody_leaves_it"
+   ],
+   "fails": [
+    "a_place_that_is_fetched_stays_on_its_way_when_somebody_leaves_it",
+    "a_place_that_is_fetched_stays_on_its_way_when_somebody_leaves_it"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "db5235a975b31504994fda4d0c5878826dc8e0c5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "a_place_that_everybody_has_left_before_its_minute_stands_on",
+    "a_place_is_tried_to_be_woken_as_long_as_somebody_is_there",
+    "a_place_that_is_fetched_stays_on_its_way_when_somebody_leaves_it",
+    "a_place_that_stands_on_does_so_anew_when_it_was_another_one",
+    "a_place_on_its_way_gets_no_mark"
+   ],
+   "fails": [
+    "a_place_that_stands_on_does_so_anew_when_it_was_another_one"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4c65155dcd5c0067a7b3b86e448c7ef2f80975f4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "a_guess_that_was_to_come_from_somebody_ends_once_nobody_gave_it"
+   ],
+   "fails": [
+    "a_guess_that_was_to_come_from_somebody_ends_once_nobody_gave_it"
+   ],
+   "patch": "t7.patch"
+  }
+ ]
+}
