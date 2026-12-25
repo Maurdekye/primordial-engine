@@ -1,0 +1,274 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e61c0a45930659975b781863a75c36312e762590",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "cd8389ca8bb470659ebf9db07c31c0c53ffb19c2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--test",
+    "old_scripts",
+    "--test",
+    "near_view",
+    "--test",
+    "silent",
+    "--",
+    "--nocapture",
+    "two_where_a_silent_one_was_have_it_as_the_later_word_says",
+    "a_fault_in_ones_own_part_is_put_right_by_ones_own_history",
+    "a_place_that_nobody_was_in_is_right_as_of_later_without_a_question",
+    "what_a_script_sees_around_it_where_somebody_was_is_a_guess_until_they_have_said_how_it_is",
+    "two_who_say_different_things_of_a_push_count_once",
+    "whoever_walks_has_every_place_they_come_to",
+    "whoever_missed_nobody_until_later_says_so",
+    "a_place_comes_into_the_view_and_leaves_it_in_portions",
+    "what_was_before_an_edit_that_was_judged_here_counts_as_got",
+    "goes_to_and_fro_where_somebody_stops_being_near_is_cheap",
+    "which_edits_were_judged_is_known_after_their_frame_is_gone",
+    "whom_only_a_copy_named_in_passing",
+    "what_a_copy_decided_by_old_places"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "cd8389ca8bb470659ebf9db07c31c0c53ffb19c2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--test",
+    "core",
+    "--",
+    "--nocapture",
+    "small_cells_stay_while_somebody_walks",
+    "whoever_had_it_last_is_asked",
+    "a_place_nobody_is_in_is_old_only_as_of",
+    "a_world_comes_as_fast_as_a_long_line",
+    "a_wide_window_puts_no_more_into_an_outage",
+    "a_repair_message_on_its_way_shows"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "cd8389ca8bb470659ebf9db07c31c0c53ffb19c2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "a_script_counts_in_every_step"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3a1fbc47a547f6f499693daddbd4ba4e91d4ec3a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "telling",
+    "--",
+    "--nocapture",
+    "two_where_a_silent_one_was_have_it_as_the_later_word_says"
+   ],
+   "fails": [
+    "two_where_a_silent_one_was_have_it_as_the_later_word_says"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "19ee66cdfb9286649bc3b13ab243f17ce176b0da",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "--nocapture",
+    "which_edits_were_judged_is_known_after_their_frame_is_gone"
+   ],
+   "fails": [
+    "which_edits_were_judged_is_known_after_their_frame_is_gone"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "901924ee0a018f6aa48358fb89bf132822d1d1f9",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--test",
+    "old_scripts",
+    "--",
+    "--nocapture",
+    "a_fault_in_ones_own_part_is_put_right_by_ones_own_history"
+   ],
+   "fails": [
+    "a_fault_in_ones_own_part_is_put_right_by_ones_own_history"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "aa5009952e54dd943dc574e5af10e4fd1a4ec7fd",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--test",
+    "old_scripts",
+    "--",
+    "--nocapture",
+    "a_place_that_nobody_was_in_is_right_as_of_later_without_a_question"
+   ],
+   "fails": [
+    "a_place_that_nobody_was_in_is_right_as_of_later_without_a_question"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cab2b7caaabcef3a40711b6d8dc8ac44fa1ad492",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--test",
+    "old_scripts",
+    "--",
+    "--nocapture",
+    "what_a_script_sees_around_it_where_somebody_was_is_a_guess_until_they_have_said_how_it_is"
+   ],
+   "fails": [
+    "what_a_script_sees_around_it_where_somebody_was_is_a_guess_until_they_have_said_how_it_is"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d98789088eee047a2f01df82a47f679c5f24a913",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--test",
+    "old_scripts",
+    "--",
+    "--nocapture",
+    "what_was_before_an_edit_that_was_judged_here_counts_as_got"
+   ],
+   "fails": [
+    "what_was_before_an_edit_that_was_judged_here_counts_as_got"
+   ],
+   "patch": "t8.patch"
+  }
+ ]
+}
