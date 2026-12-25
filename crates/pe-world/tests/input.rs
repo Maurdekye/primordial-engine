@@ -119,6 +119,7 @@ fn the_codec_is_strict_and_round_trips() {
         Input::Throw { object: oid(CUP), linear: [3.0, -0.5, 7.25], angular: [0.0, 12.0, -1.5] },
         Input::HandMode { hand: oid(HAND_A), mode: hand_mode::WITHIN_REACH },
         Input::HandMode { hand: oid(HAND_A), mode: hand_mode::CLOSED_HAND },
+        Input::Clear { maker: pe_core::MemberKey([7; 32]) },
     ];
     for i in &all {
         let b = i.encode();

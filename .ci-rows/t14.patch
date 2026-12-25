@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index 34bbfd69f966d8bfafdf7a3e03640605a1a130a7..924af3636df8c0164df4e9b0a9421363ccdeef91 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -362,7 +362,7 @@ impl Kept {
+             return true;
+         }
+         let still = |last: Instant, frame| {
+-            now.saturating_duration_since(last) <= LEFT || self.frame.saturating_sub(frame) <= NEXT
++            now.saturating_duration_since(last) <= LEFT || self.frame.saturating_sub(frame) <= 100
+         };
+         let since = m.waits.filter(|(_, last, frame)| still(*last, *frame)).map_or(now, |w| w.0);
+         m.waits = Some((since, now, self.frame));

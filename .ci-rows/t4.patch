@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..dd4ca5294b66a2004cd9c8e58fc6865f5bee2734 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -511,7 +511,7 @@ impl CustomSource for PlayerShaders {
+         if s.notes.card(&format!("{now} {} {} game {game}", card.driver.trim(), card.driver_info.trim())) {
+             // Another card, driver or text of the engine's around the players': what was said before says nothing of it.
+             s.round += 1;
+-            for (v, _) in std::mem::take(&mut s.trying) {
++            for (v, _) in s.trying.clone() {
+                 s.notes.write_on(before, Word::New, &v);
+             }
+             s.here.retain(|_, h| matches!(h, Stand::Reading));

@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index 34bbfd69f966d8bfafdf7a3e03640605a1a130a7..1b37c76416133241b558f8c883e80573c645a9f3 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -493,7 +493,6 @@ impl ImageSource for Faces {
+             Some(m) if m.asking && m.had.is_none() => Waits::InLine,
+             Some(m) if m.held_back => Waits::HeldBack,
+             // Not one that was asked for larger since and can't be read again.
+-            Some(m) if m.image.is_some() && !m.gone => Waits::Here,
+             _ => Waits::No,
+         }
+     }

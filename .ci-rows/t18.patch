@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/images.rs b/crates/pe-render/src/images.rs
+index 626bed0bcfdd007a1072f9ee2950a0b0cbe23cd1..1b8e6f71d47d5b9ec975203cfd1b058a2d7483f9 100644
+--- a/crates/pe-render/src/images.rs
++++ b/crates/pe-render/src/images.rs
+@@ -537,7 +537,7 @@ impl Images {
+     /// Whether one that is drawn is still to come from `source`.
+     pub fn waits(&self, ctx: &GpuContext, source: &dyn ImageSource) -> bool {
+         let largest = LARGEST.min(ctx.device.limits().max_texture_dimension_2d);
+-        self.wanted().any(|(_, h)| h.open(largest) && source.waits(&h.key) != Waits::No)
++        self.wanted().any(|(_, h)| source.waits(&h.key) != Waits::No)
+     }
+ 
+     /// Drops the image at `place` to half its size.

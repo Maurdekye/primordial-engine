@@ -1,0 +1,12 @@
+diff --git a/crates/pe-render/src/images.rs b/crates/pe-render/src/images.rs
+index 626bed0bcfdd007a1072f9ee2950a0b0cbe23cd1..188d3b8073907fb3950c989a86cdcfbc2fdc00a7 100644
+--- a/crates/pe-render/src/images.rs
++++ b/crates/pe-render/src/images.rs
+@@ -441,7 +441,6 @@ impl Images {
+ 
+     /// Takes in what is new, within the limit, and uploads up to [`UPLOAD_PER_FRAME`]: first what looks largest.
+     pub fn settle(&mut self, ctx: &GpuContext, source: &dyn ImageSource) {
+-        source.frame();
+         let largest = LARGEST.min(ctx.device.limits().max_texture_dimension_2d);
+         let turn = |i: usize| (i as u64 + self.frame).is_multiple_of(ASKED_EVERY);
+         let asked = self.wanted().filter(|(i, h)| h.open(largest) || turn(*i));

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-sim/src/registry.rs b/crates/pe-sim/src/registry.rs
+index 1c7225ac7f7b059faa854bbb2415940381f43b4e..7452135d51c8f6ef1571607c5ed619ce37b49037 100644
+--- a/crates/pe-sim/src/registry.rs
++++ b/crates/pe-sim/src/registry.rs
+@@ -231,7 +231,7 @@ impl FieldDesc {
+     pub fn with_note(mut self, note: &str) -> Option<Self> {
+         let link = LinkType::from_name(note);
+         // A kind that isn't always a link, as a hash, is one by its type. No unit is called as a type is.
+-        if link.is_some_and(|l| l.kind() == self.kind) || self.is_link() && !note.is_empty() {
++        if self.is_link() && !note.is_empty() {
+             self.link = Some(link?);
+         } else {
+             self.unit = note.to_string();

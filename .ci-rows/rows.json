@@ -1,0 +1,631 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e7af36c514851811fb81e22fcaf0ce8138974dbd",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "those_in_view_when_the_card_was_lost_arent_drawn_again"
+   ],
+   "fails": [
+    "those_in_view_when_the_card_was_lost_arent_drawn_again"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "64c9cc292882b088e8d86d86147ff7933df6569b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "those_in_view_when_the_card_was_lost_arent_drawn_again"
+   ],
+   "fails": [
+    "those_in_view_when_the_card_was_lost_arent_drawn_again"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "884885b4ce217123adc34ca3fc35ef087bd519d3",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "each_card_has_words_of_its_own"
+   ],
+   "fails": [
+    "each_card_has_words_of_its_own"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "40f033d50f8bf5c2f0aadd7feff09fee2985760c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "another_card_starts_anew"
+   ],
+   "fails": [
+    "another_card_starts_anew"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f67a795a190d2ca72e534f851cb289a1f37d9a7a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_renderer_never_waits_for_the_disk"
+   ],
+   "fails": [
+    "the_renderer_never_waits_for_the_disk"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7d1bdb1997630a3aab5c54872029b63395716d2b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "nothing_is_begun_or_noted_once_the_game_closes"
+   ],
+   "fails": [
+    "nothing_is_begun_or_noted_once_the_game_closes"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "805f9f6d8bfce6924b5e42a9edb8ebdc6335460e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_second_game_leaves_the_notes_alone"
+   ],
+   "fails": [
+    "a_second_game_leaves_the_notes_alone"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c450d355a314fbe8687454e0f27807abe940f3bf",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--test",
+    "hostile",
+    "--",
+    "limits_alone"
+   ],
+   "fails": [
+    "limits_alone"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "af97e1eb26e522da922d745f4099582c32f762b0",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--test",
+    "hostile",
+    "--",
+    "limits_alone"
+   ],
+   "fails": [
+    "limits_alone"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8d978cc43bef4dd68edbe848e240fb74db992b6d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "shader",
+    "--",
+    "a_joiner_has_the_shader_and_its_defaults"
+   ],
+   "fails": [
+    "a_joiner_has_the_shader_and_its_defaults"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "043c245cff3792d0a7c4792012964319b7577780",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "putback",
+    "--",
+    "a_shader_s_new_version_gets_o_s_verdict_whatever_b_protects"
+   ],
+   "fails": [
+    "a_shader_s_new_version_gets_o_s_verdict_whatever_b_protects"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4e5c300b9af50a0728b4888decf938a76bef233f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "merge_engine",
+    "--",
+    "which_objects_a_version_moved_changes_no_outcome"
+   ],
+   "fails": [
+    "which_objects_a_version_moved_changes_no_outcome"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6803e9da2ee0be78c455e1524187378a186cfe7d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "an_image_is_read_however_long_a_frame_takes"
+   ],
+   "fails": [
+    "an_image_is_read_however_long_a_frame_takes"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e5e5ebe821b67d797bc13a8f285db9d78547bfdc",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "an_image_is_read_however_long_a_frame_takes"
+   ],
+   "fails": [
+    "an_image_is_read_however_long_a_frame_takes"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8d2828fbd4cc8e36fb8e0c5f720a519ccb881235",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_picture_is_read_where_frames_are_long"
+   ],
+   "fails": [
+    "a_picture_is_read_where_frames_are_long"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0087f7c718dba03fad7cdd81918c7dd6230a6f21",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "an_image_that_is_still_to_be_read_is_waited_for"
+   ],
+   "fails": [
+    "an_image_that_is_still_to_be_read_is_waited_for"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "430820f243d638723ffab3f7d981a2bcfb98e896",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "an_image_that_is_still_to_be_read_is_waited_for"
+   ],
+   "fails": [
+    "an_image_that_is_still_to_be_read_is_waited_for"
+   ],
+   "patch": "t17.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "479f77ff88d818768e53e8ecd0f82f90beaa6784",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "an_image_that_is_still_to_be_read_is_waited_for"
+   ],
+   "fails": [
+    "an_image_that_is_still_to_be_read_is_waited_for"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 19",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3e6b8c170f251d9603f7ff67da8682e2c759a164",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "an_image_that_is_still_to_be_read_is_waited_for"
+   ],
+   "fails": [
+    "an_image_that_is_still_to_be_read_is_waited_for"
+   ],
+   "patch": "t19.patch"
+  },
+  {
+   "name": "red 20",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ea1cd696aeff557b9c3170d23b5a45053337850f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_picture_is_read_where_frames_are_long"
+   ],
+   "fails": [
+    "a_picture_is_read_where_frames_are_long"
+   ],
+   "patch": "t20.patch"
+  },
+  {
+   "name": "red 21",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ed32d62290d6a10a4b9465ae47c7c9806d3ed768",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_picture_that_can_t_be_read_again_isn_t_asked_for_without_end"
+   ],
+   "fails": [
+    "a_picture_that_can_t_be_read_again_isn_t_asked_for_without_end"
+   ],
+   "patch": "t21.patch"
+  },
+  {
+   "name": "red 22",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b537643573c47925fe110376c396d23f8ff1d194",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_picture_is_read_where_frames_are_long"
+   ],
+   "fails": [
+    "a_picture_is_read_where_frames_are_long"
+   ],
+   "patch": "t22.patch"
+  },
+  {
+   "name": "red 23",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "94765ae5b87b097ecab7ec56d34ad68da67f94be",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "switch",
+    "--",
+    "a_script_runs_only_where_it_and_its_object_are_on"
+   ],
+   "fails": [
+    "a_script_runs_only_where_it_and_its_object_are_on"
+   ],
+   "patch": "t23.patch"
+  },
+  {
+   "name": "red 24",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a3d835378503fa54329cb59cb2960d27cbdb93ea",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "switch",
+    "--",
+    "a_script_runs_only_where_it_and_its_object_are_on"
+   ],
+   "fails": [
+    "a_script_runs_only_where_it_and_its_object_are_on"
+   ],
+   "patch": "t24.patch"
+  },
+  {
+   "name": "red 25",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ff8693bfbc8d17191d30e8451bbd7c02e389f338",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "switch",
+    "--",
+    "what_is_off_is_read_by_name_and_left_out_of_a_search"
+   ],
+   "fails": [
+    "what_is_off_is_read_by_name_and_left_out_of_a_search"
+   ],
+   "patch": "t25.patch"
+  },
+  {
+   "name": "red 26",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b79c00a52714ebc608a7c138a71a62ec9b88a395",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "switch",
+    "--",
+    "what_is_off_is_read_by_name_and_left_out_of_a_search"
+   ],
+   "fails": [
+    "what_is_off_is_read_by_name_and_left_out_of_a_search"
+   ],
+   "patch": "t26.patch"
+  },
+  {
+   "name": "red 27",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9a5153661b33a745844abb4f2efd447f53fc3b38",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "switch",
+    "--",
+    "what_is_off_is_read_by_name_and_left_out_of_a_search"
+   ],
+   "fails": [
+    "what_is_off_is_read_by_name_and_left_out_of_a_search"
+   ],
+   "patch": "t27.patch"
+  },
+  {
+   "name": "red 28",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9826fbd95eb920d9587922721feefce14983265b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "switch",
+    "--",
+    "what_is_off_is_read_by_name_and_left_out_of_a_search"
+   ],
+   "fails": [
+    "what_is_off_is_read_by_name_and_left_out_of_a_search"
+   ],
+   "patch": "t28.patch"
+  },
+  {
+   "name": "red 29",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "62400a7f474102016fa63b5a54aba25e67cc5f94",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "switch",
+    "--",
+    "what_is_off_is_read_by_name_and_left_out_of_a_search"
+   ],
+   "fails": [
+    "what_is_off_is_read_by_name_and_left_out_of_a_search"
+   ],
+   "patch": "t29.patch"
+  },
+  {
+   "name": "red 30",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9331c8eac1ee6595d835b7edb7cca4ceb42f1d98",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "switch",
+    "--",
+    "commands_reach_what_is_off"
+   ],
+   "fails": [
+    "commands_reach_what_is_off"
+   ],
+   "patch": "t30.patch"
+  },
+  {
+   "name": "red 31",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "53b53a9ca0b5794b3505752dc376035291b4c598",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "switch",
+    "--",
+    "commands_reach_what_is_off"
+   ],
+   "fails": [
+    "commands_reach_what_is_off"
+   ],
+   "patch": "t31.patch"
+  },
+  {
+   "name": "red 32",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8a60273ad18df7f555a04110904dbb33e949b925",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "switch",
+    "--",
+    "a_script_can_make_its_own_lamp_blink"
+   ],
+   "fails": [
+    "a_script_can_make_its_own_lamp_blink"
+   ],
+   "patch": "t32.patch"
+  }
+ ]
+}

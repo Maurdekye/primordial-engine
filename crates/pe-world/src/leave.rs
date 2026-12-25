@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use pe_core::{EntryRef, MemberKey, ObjectId};
 use pe_seams::Version;
+use pe_sim::Place;
 
 use crate::components::{Hand, Player, ids};
 use crate::world::{Tombstone, World, WorldError};
@@ -25,8 +26,8 @@ pub struct LeaveReport {
     /// the rest of its subtree (its drawn shape, once what edits put under it has moved out), as `SimStore::subtree`
     /// lists them.
     pub bodies: Vec<ObjectId>,
-    /// Objects still live whose `Node` record the leave wrote (L4 (b)), in id order: the moved children, their new
-    /// parents and the removed hands' and bodies' parents and neighbours, as pe-sim's node log lists them.
+    /// Objects still live whose `Node` record the leave wrote (L4 (b)), in id order: the moved children, as
+    /// pe-sim's node log lists them.
     pub touched: Vec<ObjectId>,
 }
 
@@ -59,26 +60,26 @@ impl World {
         let mut report = LeaveReport::default();
         let hands: Vec<ObjectId> =
             w.store.iter::<Hand>().filter(|(_, h)| h.owner == member).map(|(id, _)| id).collect();
+        let step = w.steps();
+        let mut n = 0;
         for &h in &hands {
             // A body's hand's children go past the body, which goes below: they become roots (8.2).
             let parent = w.store.parent(h).filter(|&p| w.store.get_raw(ids::PLAYER, p).is_none());
-            let at = parent.and_then(|p| w.store.index_in(p, h));
             let kids: Vec<ObjectId> = w.store.children(h).collect();
-            for (k, &c) in kids.iter().enumerate() {
+            for &c in &kids {
                 // A final Leave must apply on every replica, so the move can't fail: if keeping the world pose under
                 // the hand's parent is refused (a rewritten transform past the limits), the child becomes a root
                 // keeping its world pose, and failing that a root keeping its local transform, which needs no
                 // rewrite (@chunks-reviewer's L1).
-                let up = w.store.set_parent_keep_world(c, parent, at.map(|i| i + k));
+                let last = Place::last(step, member.0[0], 0, n);
+                n += 1;
+                let up = w.store.set_parent_keep_world(c, parent, Some(last));
                 let moved = up
                     .or_else(|_| w.store.set_parent_keep_world(c, None, None))
                     .or_else(|_| w.store.set_parent(c, None, None));
                 debug_assert!(moved.is_ok(), "a hand's child always moves up: {moved:?}");
-                w.touch(c, v, true);
+                w.touch(c, v);
                 report.moved.push(c);
-            }
-            if let Some(p) = parent {
-                w.touch(p, v, true);
             }
             let gone = w.store.destroy(h);
             debug_assert!(gone.is_ok(), "the hand is live: {gone:?}");
@@ -106,7 +107,7 @@ impl World {
                     let moved =
                         w.store.set_parent_keep_world(c, None, None).or_else(|_| w.store.set_parent(c, None, None));
                     debug_assert!(moved.is_ok(), "a drawn shape's child always becomes a root: {moved:?}");
-                    w.touch(c, v, true);
+                    w.touch(c, v);
                     report.moved.push(c);
                 }
             }

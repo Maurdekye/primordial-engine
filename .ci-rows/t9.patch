@@ -1,0 +1,13 @@
+diff --git a/crates/pe-sandbox/src/linux.rs b/crates/pe-sandbox/src/linux.rs
+index 1edf667553c1cffa09b988aef70f7726549aacca..fb8fcf92fd08f0b7fb7b820eece9cfb7a287b6e0 100644
+--- a/crates/pe-sandbox/src/linux.rs
++++ b/crates/pe-sandbox/src/linux.rs
+@@ -398,7 +398,7 @@ pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, la
+             ok(libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC))?;
+             if limited {
+                 let most = |n: u64| libc::rlimit { rlim_cur: n, rlim_max: n };
+-                ok(libc::setrlimit(if alone { libc::RLIMIT_DATA } else { libc::RLIMIT_AS }, &most(memory)).into())?;
++                ok(libc::setrlimit(if alone { libc::RLIMIT_CORE } else { libc::RLIMIT_AS }, &most(memory)).into())?;
+                 ok(libc::setrlimit(libc::RLIMIT_CORE, &most(0)).into())?;
+                 if !alone {
+                     ok(libc::setrlimit(libc::RLIMIT_FSIZE, &most(0)).into())?;

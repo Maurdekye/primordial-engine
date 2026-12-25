@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index 34bbfd69f966d8bfafdf7a3e03640605a1a130a7..fdaac68655d0895f09024de25a446ac23b18391e 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -456,7 +456,6 @@ fn key_of(shows: &Shows) -> ImageKey {
+ 
+ impl ImageSource for Faces {
+     fn frame(&self) {
+-        locked(&self.kept).frame += 1;
+     }
+ 
+     fn image(&self, key: &ImageKey, side: u32, has: Option<Has>) -> Option<(u64, Arc<FaceImage>)> {

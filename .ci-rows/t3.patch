@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..27534dc5764a8a13da8bd891245ccbf24bcc0b42 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -763,7 +763,7 @@ impl Notes {
+ 
+     /// The card that draws now, by its text's hash; 0 before the renderer has said.
+     fn now(&self) -> u64 {
+-        self.cards.last().map_or(0, |c| c.0)
++        self.cards.last().map_or(0, |_| 0)
+     }
+ 
+     /// How it did on the card that draws now.

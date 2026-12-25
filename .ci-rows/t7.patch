@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..7c1ff6d3ecbd3077ed8801e2a9b041dad4536106 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -696,7 +696,7 @@ impl Notes {
+         for l in text.lines() {
+             let _ = n.heard(l);
+         }
+-        if theirs {
++        if theirs && false {
+             crate::out!("shaders: another game runs on this computer, so this one notes nothing about them");
+             return (n, NoteFile::default());
+         }

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/replica.rs b/crates/pe-seams/src/replica.rs
+index 3760b10397b238c2e0c5f57caf8c9e69ec8b5f24..01e9fb819d3be58f0cca99d97c683bdcc345916f 100644
+--- a/crates/pe-seams/src/replica.rs
++++ b/crates/pe-seams/src/replica.rs
+@@ -109,7 +109,7 @@ impl Outcome {
+     /// divergence.md 9.3): the same in everything but which objects a script's or a shader's version moved or a removal took.
+     /// Such an entry goes over every object with the script's data, and one copy can have some that the other hasn't.
+     pub fn agrees(&self, other: &Outcome) -> bool {
+-        let said = |n: &&Note| !matches!(n, Note::Rekeyed(_) | Note::ScriptRemoved(_));
++        let said = |n: &&Note| !matches!(n, Note::ScriptRemoved(_));
+         match (self, other) {
+             (
+                 Outcome::Applied { created, overwrote, notes, inverse },

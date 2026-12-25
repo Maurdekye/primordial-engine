@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..6f4543b378f4c1ac166c0941ca009b5e48d6b987 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -462,7 +462,8 @@ impl CustomSource for PlayerShaders {
+         s.notes.write(Word::Fine, v);
+         crate::err!("shaders: {} isn't drawn: {why}", short(v));
+         s.here.insert(*v, Stand::Not(why.into()));
+-        self.send(&mut s, Job::Write);
++        drop(s);
++        self.0.flush();
+     }
+ 
+     fn again(&self) -> Vec<Hash> {

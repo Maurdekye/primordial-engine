@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..70b38a804c127f18ad91ba2a72324dc1db38e73c 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -604,7 +604,6 @@ impl pe_api::shaders::Shaders for PlayerShaders {
+                 s.notes.write(Word::New, &v);
+                 s.held.remove(&v);
+                 if s.here.remove(&v).is_some() && s.again.len() < MOST {
+-                    s.again.push(v);
+                 }
+             }
+         }

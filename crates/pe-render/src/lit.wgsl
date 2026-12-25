@@ -18,7 +18,7 @@ struct Globals {
     key_dir: vec4<f32>,     // the direction the key light travels, shadow on (1) or off (0)
     key_color: vec4<f32>,
     ambient: vec4<f32>,
-    counts: vec4<u32>,      // number of lights besides the key, encode sRGB in the shader (1: the target is not an sRGB format)
+    counts: vec4<u32>,      // number of lights besides the key, encode sRGB in the shader (1: the target is not an sRGB format), the world's time and the fades' clock (f32)
     lights: array<GpuLight, 16>,        // the view's lights, when it has no grid
     // The light grid (light_grid.rs), for a view shaded through one.
     grid: array<vec4<f32>, 3>,          // rows over (position, 1): column x depth, row x depth, depth

@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 
 use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId, Pos};
 use pe_seams::{GovTable, SimRate, Version};
-use pe_sim::{Component, ComponentId, Node, RowVersion, SimStore, WorldTransform};
+use pe_sim::{Component, ComponentId, Node, Place, RowVersion, SimStore, WorldTransform};
 
 use crate::components::{BlobRef, engine_registry};
 use crate::input::{InputSettings, InputTables};
@@ -73,11 +73,12 @@ pub struct Tombstone {
     /// Dropped once the current frame passes this, fixed at the delete from the rate then in effect.
     pub expires: Frame,
     pub parent: Option<ObjectId>,
-    /// Its index among its parent's children at the delete: the order `Undelete` puts siblings back in.
-    pub place: u32,
+    /// Whose protection it was under at the delete, by its own or by the nearest above it (7.8): no undelete takes it from
+    /// under that one's.
+    pub owner: Option<MemberKey>,
     /// Its last world transform, if it had one: where an orphaned add-on is placed.
     pub world: Option<WorldTransform>,
-    /// Its `Node` row as it was (links, creator, versions).
+    /// Its `Node` row as it was: `Undelete` puts it back at its place among its siblings.
     pub node: Node,
     /// Its rows and their versions, in component-id order, less `Node` and `BodyState` (an undeleted body has none until
     /// the next cut, as a new one).
@@ -258,6 +259,8 @@ pub struct World {
     pub(crate) cycle_pins: Arc<crate::cycle_pins::Pins>,
     /// How much guests have made ([`crate::guests`]).
     pub(crate) guests: Arc<crate::guests::Guests>,
+    /// Whose things went, and up to which step ([`crate::cleared`]).
+    pub(crate) cleared: Arc<crate::cleared::Cleared>,
     /// How the next edit's count cap is judged ([`crate::apply::Caps`]). Not state: always `Judge` between entries.
     pub(crate) caps: crate::apply::Caps,
     /// The frame of the last input applied, and how many of that frame's inputs were applied: an input's index in
@@ -345,6 +348,7 @@ impl World {
             per_player: Arc::default(),
             cycle_pins: Arc::default(),
             guests: Arc::default(),
+            cleared: Arc::default(),
             caps: crate::apply::Caps::Judge,
             input_seq: (Frame(0), 0),
             members_before: None,
@@ -377,6 +381,16 @@ impl World {
     /// Sets [`World::steps_before`] (trusted: a saved domain's genesis).
     pub fn set_steps_before(&mut self, n: u64) {
         self.steps_before = n;
+    }
+
+    /// Says when objects of a saved domain were made ([`Node::made`]), as it is opened.
+    pub(crate) fn set_made(&mut self, all: impl Iterator<Item = (ObjectId, u32)>) {
+        for (id, made) in all {
+            let n = self.store.node(id);
+            if n.made != made {
+                self.store.set_node_record(id, &Node { made, ..n });
+            }
+        }
     }
 
     /// The object store, read-only.
@@ -551,7 +565,7 @@ impl World {
     }
 
     /// Creates an object under `parent` (last among its children), or as a root. Trusted: genesis, tests, and
-    /// `apply` once it has checked the entry. The object and structural versions both start at `version`.
+    /// `apply` once it has checked the entry. The object's version starts at `version`.
     pub fn create(
         &mut self,
         id: ObjectId,
@@ -559,17 +573,19 @@ impl World {
         creator: MemberKey,
         version: Version,
     ) -> Result<(), WorldError> {
-        self.create_at(id, parent, None, creator, version)
+        self.create_at(id, parent, None, creator, version, Node::made_at(self.steps()))
     }
 
-    /// [`World::create`] at `index` among the parent's children (`None` or past the end: last).
+    /// [`World::create`] at `place` among the parent's children (`None`: behind the last there is, see
+    /// [`pe_sim::SimStore::set_parent`]), made at `made` ([`Node::made`]).
     pub fn create_at(
         &mut self,
         id: ObjectId,
         parent: Option<ObjectId>,
-        index: Option<usize>,
+        place: Option<Place>,
         creator: MemberKey,
         version: Version,
+        made: u32,
     ) -> Result<(), WorldError> {
         if id.is_none() {
             return Err(WorldError::UnknownObject(id));
@@ -587,20 +603,13 @@ impl World {
         }
         self.store.create(id)?;
         if let Some(p) = parent
-            && let Err(e) = self.store.set_parent(id, Some(p), index)
+            && let Err(e) = self.store.set_parent(id, Some(p), place)
         {
             // Unreachable for a fresh root under an existing parent; undo so a refusal changes nothing.
             let _ = self.store.destroy(id);
             return Err(e.into());
         }
-        let record = Node {
-            creator,
-            version_entry: version.entry.0.0,
-            version_op: version.op,
-            structural_entry: version.entry.0.0,
-            structural_op: version.op,
-            ..Node::ROOT
-        };
+        let record = Node { creator, version_entry: version.entry.0.0, version_op: version.op, made, ..Node::ROOT };
         self.store.set_node_record(id, &record);
         Ok(())
     }

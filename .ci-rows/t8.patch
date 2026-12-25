@@ -1,0 +1,13 @@
+diff --git a/crates/pe-sandbox/src/linux.rs b/crates/pe-sandbox/src/linux.rs
+index 1edf667553c1cffa09b988aef70f7726549aacca..c070e2e3dd45993a77863c6675ad767744d60968 100644
+--- a/crates/pe-sandbox/src/linux.rs
++++ b/crates/pe-sandbox/src/linux.rs
+@@ -370,7 +370,7 @@ pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, la
+     }
+     let filter = match layers.walls {
+         true => filter(),
+-        false if alone => no_processes(),
++        false if alone => vec![op(ANSWER, 0, 0, ALLOW)],
+         false => Vec::new(),
+     };
+     let landlock = if layers.landlock { landlock(&file)? } else { None };

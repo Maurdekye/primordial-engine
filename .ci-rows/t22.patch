@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index 34bbfd69f966d8bfafdf7a3e03640605a1a130a7..2e461e080cb44ca83cc2b572b6fcdbcd256e1dce 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -417,7 +417,7 @@ impl Kept {
+         let frame = self.frame;
+         self.made.retain(|_, m| now.saturating_duration_since(m.asked) < KEEP);
+         for m in self.made.values_mut() {
+-            if now.saturating_duration_since(m.needed) >= SPARE && frame.saturating_sub(m.needed_in) > NEXT {
++            if now.saturating_duration_since(m.needed) >= SPARE {
+                 m.image = None;
+             }
+         }

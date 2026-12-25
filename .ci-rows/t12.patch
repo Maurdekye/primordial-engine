@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/merge.rs b/crates/pe-diverge/src/merge.rs
+index 61af92c4fa9c2e98131a5fcab596041f5cfb08f3..f84007d4faec8e4b5740c3c5c79064c9aa83f2d1 100644
+--- a/crates/pe-diverge/src/merge.rs
++++ b/crates/pe-diverge/src/merge.rs
+@@ -931,7 +931,7 @@ impl<L: Line> WHalf<L> {
+     fn settle_returning(&mut self, input: &Input<L>, it: &Item<L::Entry>, t_index: usize, outcome: &Outcome) {
+         let r = returning_of(outcome);
+         if let Some(t) = input.t_outcomes.get(&it.id)
+-            && !t.agrees(outcome)
++            && t != outcome
+         {
+             self.report.changed.push((it.id, t.clone(), r.clone()));
+         }

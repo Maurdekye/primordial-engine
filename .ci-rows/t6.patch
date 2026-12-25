@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..43021d0606a1500fd044a0005d209703a41820cb 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -207,7 +207,6 @@ impl PlayerShaders {
+             for (v, _) in std::mem::take(&mut s.trying) {
+                 s.notes.write(Word::Fine, &v);
+             }
+-            s.closed = true;
+             s.notes.closed = true;
+         }
+         self.0.flush();
