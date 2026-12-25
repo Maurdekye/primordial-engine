@@ -74,6 +74,38 @@ fn an_honest_player_who_could_not_know_is_no_forger() {
     }
 }
 
+/// (@chunks-reviewer) Sam (3) signs two edits, and between them Ana makes him an admin. Long after that everybody can still say what he was allowed at each of the two, and
+/// a node that starts from a later world says that it can't tell. Red with the table of the present given for both.
+#[test]
+fn what_somebody_was_allowed_is_known_later_too() {
+    let mut s = two_admins(1_206);
+    s.slow_links.clear();
+    let sam = s.keys.key(3);
+    let edit = |s: &mut Sim| {
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let e = s.builders[3].next_unsigned(Class::Edit, present, Bytes::from_static(b"an edit"));
+        let e = s.nodes[3].submit(e).expect("an own entry refused");
+        s.submitted[3].push(e.id());
+        s.submitted_at[3].push(present);
+        e
+    };
+    let first = edit(&mut s);
+    run_on(&mut s, 500);
+    protocol(&mut s, 0, SetStanding { chosen: Some(Held::ADMIN), ..SetStanding::about(sam) }.encode());
+    run_on(&mut s, 500);
+    let second = edit(&mut s);
+    s.run(10_000);
+    for (i, n) in s.nodes.iter().enumerate() {
+        let was_admin = |e: &SignedEntry| pe_seams::EntrySource::roles_before(n, e).map(|t| t.is_admin(&sam));
+        assert_eq!((was_admin(&first), was_admin(&second)), (Some(false), Some(true)), "member {i}");
+    }
+    let frame = at_ms(&s, 9_000);
+    let table = Agreement::present_table(&s.nodes[2]);
+    let heads = linked_heads(&s, 2, &[0, 1, 2, 3], frame);
+    s.nodes[1].rebase(crate::JoinBase { frame, table, heads });
+    assert!(pe_seams::EntrySource::roles_before(&s.nodes[1], &first).is_none(), "from before all that it knows");
+}
+
 /// (@engine-architect) Whoever has been counted out holds nobody's settled frame back. Tim (1), cut off, kicks Ana (0). Ana
 /// makes Sam (3) an admin and counts Tim out, and that is settled with everybody there when Sam kicks Lee (2). Then Tim is
 /// back, and his kick counts at its own frame: Sam never was an admin, and still is no forger. Red with a proof only while the

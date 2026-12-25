@@ -390,7 +390,8 @@ publishing rules.
   tree equals it (the cleaning is then the identity, and the script never rewrites), the publishing step's own
   checks and the replacement rules pass over everything the candidate adds, and `scripts/gate.sh` passes over it.
   The push leaves out the gate's native-code audit; the candidate's `workspace` part on Linux runs it instead.
-* **What a candidate may not change:** `.github/`, `scripts/candidate_checks.sh` and `scripts/ci_rows.py`, which
+* **What a candidate may not change:** `.github/`, `scripts/candidate_checks.sh`, `scripts/range_games.txt` and
+  `scripts/range_games.sh`, which say what a landing leaves out, and `scripts/ci_rows.py`, which
   decides whether a red failed as it must. A pushed workflow runs as
   written and could raise its own token's permissions, so only an infra landing the coordinator names may.
 * **What runs:** `.github/workflows/candidate.yml`, on linux-x64 and windows-x64, runs
@@ -403,6 +404,12 @@ publishing rules.
   lists the test programs print: a test that would run in neither, or twice, fails it. Tier 1 is shared between `workspace` and `engine` by one list in the script, and whatever the list
   doesn't name runs in `workspace`, so a new check can't fall between them. Each failed step is an error annotation naming its failing tests. GPU/VR and two-machine runs,
   and the landing itself (the gate, the fast-forward and main's hook), stay local.
+* **The games with a range** (`scripts/range_games.txt`, each with why it needs one) aren't required while regions are
+  switched off (coordinator, 2026-12-25): no player gets a domain with a range then. `sim` leaves them out, and
+  `--part range` runs them, one at a time. Only a game that sets a range itself may stand there. The step `range-known` fails
+  if one of them is no test any more or its name is part of another test's. **Once regions are switched on they are required
+  again, and green:** `range` goes into candidate.yml's list of parts. The step `regions-off` reads pe-app's `main.rs` and fails when
+  regions are on without that, and also when it can't tell. `scripts/test_range_games.sh` tests both.
 * **Third-party builds are cached,** with GitHub's own cache. `.github/workflows/candidate-cache.yml` fills it on
   main, once for each lock file, toolchain and root manifest, and candidates only read it. It never holds a package
   built from this repository: `candidate_checks.sh --pass warm` deletes those and checks that none is left. GitHub
@@ -429,22 +436,22 @@ publishing rules.
   `cdb-<dump>-first-fault.txt` also records the dump exception and both ends of the visible dispatcher chain,
   including exception addresses, registers, function entries, stack memory, thread stacks and modules.
   The console omits unsymbolized stack words. A truncated walk may show only nested unwinder faults.
-* **Rows beside a batch:** `.github/workflows/rows.yml` runs single cargo commands, each on a tree of its own, at
-  most 6 jobs at once. `scripts/ci_rows.py` packs them, runs them and judges them, and its header
+  The wrapper reads its arguments from the process's command line, since `pwsh -File` cuts one like
+  `--skip=sim::tests::x` at the colon. On 2026-12-25 every test program of a Windows job ran nothing that way and
+  passed. `scripts/test_ci_crash_run.sh` tests it in each Windows `workspace` job.
+* **A `cargo test` that ran no test fails,** on every system: each check of tier 1, each step of a candidate and of
+  tier 2 (`scripts/tests_ran.sh`, self-test `scripts/test_tests_ran.sh`). All its test programs count together, so a
+  single one without a test is fine.
+* **Rows beside a batch:** `.github/workflows/rows.yml` runs single cargo commands, each on a tree of its own and as
+  a job of its own, at most 6 at once. `scripts/ci_rows.py` packs them, runs them and judges them, and its header
   gives the format. The branch says what a push may hold:
   * `ci/rows-*`: a batch's red commits and its extra test rows. A red passes only when the tests it names fail; one
     that passes, doesn't compile or fails by other tests only is an error. An extra row passes only when it runs at
     least one test. One command can also run on every commit of a batch, which finds the piece that broke it.
-    A test that must pass has a machine to itself. Reds with the same platform, packages, features and profile share a
-    job, up to 8 one after another: nearly all of a red's time went into compiling what they have in common
-    (measured 2026-12-24: about 6 minutes for a pe-app row whose test takes seconds). Before the next red, cargo forgets
-    every build of a package with a changed file, so no red can fail by the fault of the one before. Each red is still
-    judged by itself and has its own annotation and log. One that runs for 40 minutes is ended and fails, and the next
-    goes on.
   * `ci/one-*`: one named test on one commit, to look into a failure. A push may carry up to 8 such rows from several
     builders, one each; 4 run at once.
-  * `ci/check-*`: `cargo check` of up to 12 pieces, up to 4 one after another in a job, as the reds share one. It can't
-    run a test: the hosted side rebuilds the command from crate names.
+  * `ci/check-*`: `cargo check` of up to 12 pieces, 6 at once. It can't run a test: the hosted side rebuilds the
+    command from crate names.
 
   A test row on Linux can ask for valgrind (`needs valgrind`); only such a row installs it.
 

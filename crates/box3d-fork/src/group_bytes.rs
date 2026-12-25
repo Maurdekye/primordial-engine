@@ -5,6 +5,10 @@
 //! is classed once), and nothing it masks but the shapes' names and the order of what it reads as a set. So a hash of what
 //! was read, against one that is trusted, vouches for every value an insert goes by.
 //!
+//! **Two worlds with the same group write the same bytes,** whatever happened in each before: what is read as a set (contacts, joints, islands,
+//! the static bodies) is written in an order that comes from what it is, never from Box3D's ids or slots. And what one body has says nothing
+//! of another one's geometry ([`Shared`]). So somebody who has most of a state gets only what differs, by its bytes.
+//!
 //! **The reader takes bytes from anyone.** It gives `None` rather than panic, reserves nothing the bytes left can't fill,
 //! and checks what hashing the result leans on: that every reference names a body the image has, that no body is in two
 //! islands, and that geometry gives back the bytes it was read from. What only an insert leans on (a contact's colour, a
@@ -25,6 +29,8 @@ use crate::recording::{GeometryKind, GeometryRegistry, RecBuffer, SnapReader};
 use crate::shape::ShapeGeometry;
 use crate::solver_set::{AWAKE_SET, DISABLED_SET, FIRST_SLEEPING_SET, STATIC_SET};
 use crate::types::BodyType;
+
+use std::collections::BTreeSet;
 
 /// The fewest bytes one of each takes, for the count checks.
 const BODY_MIN: i32 = 64 + sb::BODY_SIM_MIN_BYTES;
@@ -49,10 +55,39 @@ pub fn take_bytes<'a>(r: &mut SnapReader<'a>) -> Option<&'a [u8]> {
     r.bytes(usize::try_from(n).ok()?)
 }
 
-/// The geometry shapes share, written once ahead of the bodies that name it by its place.
-pub fn write_geometry(buf: &mut RecBuffer, registry: &GeometryRegistry) {
-    put_len(buf, registry.entries.len());
-    for e in &registry.entries {
+/// The geometry that the shapes of some bodies share. Each has a name that comes from what it is, not from its place: one more or one fewer
+/// would change every place after it, and with them the bytes of bodies that nothing happened to.
+#[derive(Debug, Default)]
+pub struct Shared {
+    registry: GeometryRegistry,
+    /// By place in the registry.
+    names: Vec<u32>,
+    taken: BTreeSet<u32>,
+}
+
+impl Shared {
+    /// The name of the registry's `at`-th, which is the newest one or one that has its name.
+    fn name(&mut self, at: u32) -> u32 {
+        if let Some(name) = self.names.get(at as usize) {
+            return *name;
+        }
+        debug_assert_eq!(at as usize, self.names.len(), "each is named as it comes");
+        let mut name = self.registry.entries[at as usize].content_hash as u32;
+        while !self.taken.insert(name) {
+            name = name.wrapping_add(1);
+        }
+        self.names.push(name);
+        name
+    }
+}
+
+/// The geometry shapes share, by name, written once ahead of the bodies that name it.
+pub fn write_geometry(buf: &mut RecBuffer, shared: &Shared) {
+    let mut all: Vec<_> = shared.names.iter().zip(&shared.registry.entries).collect();
+    all.sort_unstable_by_key(|(name, _)| **name);
+    put_len(buf, all.len());
+    for (name, e) in all {
+        buf.append_u32(*name);
         buf.append_u8(e.kind as u8);
         put_bytes(buf, &e.bytes);
     }
@@ -60,7 +95,8 @@ pub fn write_geometry(buf: &mut RecBuffer, registry: &GeometryRegistry) {
 
 /// [`write_geometry`]'s, for the bodies after it. A hull is one allocation for all shapes that have it.
 pub struct Geometries {
-    all: Vec<ShapeGeometry>,
+    /// By name, rising.
+    all: Vec<(u32, ShapeGeometry)>,
     /// What each takes in bytes, and how many bytes shapes may still copy: a mesh or a height field is copied for each
     /// shape that has it, so a few bytes a shape could ask for any amount.
     sizes: Vec<usize>,
@@ -73,9 +109,10 @@ const COPIED_PER_BYTE: usize = 16;
 const LEAST_COPIED: usize = 16 << 20;
 
 impl Geometries {
-    /// The `at`-th, for one shape.
-    fn get(&self, at: usize) -> Option<ShapeGeometry> {
-        let g = self.all.get(at)?;
+    /// The one of this name, for one shape.
+    fn get(&self, name: u32) -> Option<ShapeGeometry> {
+        let at = self.all.binary_search_by_key(&name, |(n, _)| *n).ok()?;
+        let g = &self.all[at].1;
         if !matches!(g, ShapeGeometry::Hull(_)) {
             self.copies_left.set(self.copies_left.get().checked_sub(self.sizes[at])?);
         }
@@ -84,9 +121,13 @@ impl Geometries {
 }
 
 pub fn read_geometry(r: &mut SnapReader<'_>) -> Option<Geometries> {
-    let n = r.count(1 + 4);
-    let (mut all, mut sizes) = (Vec::new(), Vec::new());
+    let n = r.count(4 + 1 + 4);
+    let (mut all, mut sizes) = (Vec::<(u32, ShapeGeometry)>::new(), Vec::new());
     for _ in 0..n {
+        let name = r.u32();
+        if all.last().is_some_and(|(before, _)| *before >= name) {
+            return None;
+        }
         let kind = r.u8();
         let bytes = take_bytes(r)?;
         let (geometry, back) = match kind {
@@ -133,7 +174,7 @@ pub fn read_geometry(r: &mut SnapReader<'_>) -> Option<Geometries> {
         if back.as_deref() != Some(bytes) {
             return None;
         }
-        all.push(geometry);
+        all.push((name, geometry));
         sizes.push(bytes.len());
     }
     let most = r.size().saturating_mul(COPIED_PER_BYTE).max(LEAST_COPIED);
@@ -147,9 +188,9 @@ fn in_order(header: usize, sections: &[(i32, usize)], total: usize) -> bool {
     end <= total
 }
 
-/// A body with its shapes ([`crate::group::save_static`]'s, or a group's member), its shared geometry put into `registry`.
+/// A body with its shapes ([`crate::group::save_static`]'s, or a group's member), its shared geometry put into `geometry`.
 /// `None` for a compound shape, which no image holds.
-pub fn write_body(buf: &mut RecBuffer, b: &GroupBody, registry: &mut GeometryRegistry) -> Option<()> {
+pub fn write_body(buf: &mut RecBuffer, b: &GroupBody, geometry: &mut Shared) -> Option<()> {
     buf.append_i32(b.body.set_index.min(FIRST_SLEEPING_SET));
     sb::ser_body(buf, &masked_body(&b.body));
     sb::ser_body_sim(buf, &crate::body::BodySim { body_id: 0, ..b.sim });
@@ -164,9 +205,10 @@ pub fn write_body(buf: &mut RecBuffer, b: &GroupBody, registry: &mut GeometryReg
         for m in &s.shape.materials {
             buf.append_material(*m);
         }
-        let shared = |buf: &mut RecBuffer, id: u32| {
+        let mut shared = |buf: &mut RecBuffer, put: &dyn Fn(&mut GeometryRegistry) -> u32| {
+            let at = put(&mut geometry.registry);
             buf.append_u8(2);
-            buf.append_u32(id);
+            buf.append_u32(geometry.name(at));
         };
         match &s.shape.geometry {
             ShapeGeometry::Sphere(g) => {
@@ -177,12 +219,12 @@ pub fn write_body(buf: &mut RecBuffer, b: &GroupBody, registry: &mut GeometryReg
                 buf.append_u8(1);
                 buf.append_capsule(*g);
             }
-            ShapeGeometry::Hull(g) => shared(buf, registry.intern_hull(g)),
+            ShapeGeometry::Hull(g) => shared(buf, &|r| r.intern_hull(g)),
             ShapeGeometry::Mesh { data, scale } => {
-                shared(buf, registry.intern_mesh(data));
+                shared(buf, &|r| r.intern_mesh(data));
                 buf.append_vec3(*scale);
             }
-            ShapeGeometry::HeightField(g) => shared(buf, registry.intern_height_field(g)),
+            ShapeGeometry::HeightField(g) => shared(buf, &|r| r.intern_height_field(g)),
             ShapeGeometry::Compound(_) => return None,
         }
         buf.append_aabb(s.fat);
@@ -228,7 +270,7 @@ pub fn read_body(r: &mut SnapReader<'_>, geometry: &Geometries, is_static: bool)
         shape.geometry = match r.u8() {
             0 => ShapeGeometry::Sphere(r.sphere()),
             1 => ShapeGeometry::Capsule(r.capsule()),
-            2 => match geometry.get(r.u32() as usize)? {
+            2 => match geometry.get(r.u32())? {
                 ShapeGeometry::Mesh { data, .. } => ShapeGeometry::Mesh { data, scale: r.vec3() },
                 other => other,
             },
@@ -241,11 +283,15 @@ pub fn read_body(r: &mut SnapReader<'_>, geometry: &Geometries, is_static: bool)
     r.ok.then_some(GroupBody { body, sim, state, shapes, name: String::new() })
 }
 
-fn put_ref(buf: &mut RecBuffer, r: GroupRef) {
-    let (tag, at) = match r {
+/// What a reference is written as, with the static bodies where they are written.
+fn as_written(r: GroupRef, statics: &[usize]) -> (u8, usize) {
+    match r {
         GroupRef::Member(m) => (0, m),
-        GroupRef::Static(s) => (1, s),
-    };
+        GroupRef::Static(s) => (1, statics[s]),
+    }
+}
+
+fn put_ref(buf: &mut RecBuffer, (tag, at): (u8, usize)) {
     buf.append_u8(tag);
     put_len(buf, at);
 }
@@ -261,16 +307,26 @@ fn take_ref(r: &mut SnapReader<'_>, members: usize, statics: usize) -> Option<Gr
     }
 }
 
-/// A group, its shared geometry put into `registry`.
-pub fn write_group(buf: &mut RecBuffer, image: &GroupImage, registry: &mut GeometryRegistry) -> Option<()> {
+/// A group, its shared geometry put into `geometry`. Its bodies are in an order that doesn't come from Box3D already. The caller says what only their keys tell: where among the static
+/// bodies each of those that its records refer to is written, and in what order its `joints` are.
+pub fn write_group(
+    buf: &mut RecBuffer,
+    image: &GroupImage,
+    (statics, joints): (&[usize], &[usize]),
+    geometry: &mut Shared,
+) -> Option<()> {
     put_len(buf, image.bodies.len());
     for b in &image.bodies {
-        write_body(buf, b, registry)?;
+        write_body(buf, b, geometry)?;
     }
-    put_len(buf, image.contacts.len());
-    for c in &image.contacts {
+    let written = |r: GroupRef| as_written(r, statics);
+    // No two are between the same shapes with the same child.
+    let mut contacts: Vec<&GroupContact> = image.contacts.iter().collect();
+    contacts.sort_unstable_by_key(|c| (written(c.a.0), c.a.1, written(c.b.0), c.b.1, c.contact.child_index));
+    put_len(buf, contacts.len());
+    for c in contacts {
         for (body, place) in [c.a, c.b] {
-            put_ref(buf, body);
+            put_ref(buf, written(body));
             put_len(buf, place);
         }
         sc::ser_contact_scalars(buf, &masked_contact(&c.contact));
@@ -279,28 +335,38 @@ pub fn write_group(buf: &mut RecBuffer, image: &GroupImage, registry: &mut Geome
             sc::ser_manifold(buf, m);
         }
         if let ContactGeometry::Mesh(m) = &c.contact.geometry {
-            put_len(buf, m.triangle_cache.len());
-            for t in &m.triangle_cache {
+            // No set: they are gone through by rising number, and so they lie in every world (`contact::mesh_cache`).
+            debug_assert!(m.triangle_cache.windows(2).all(|w| w[0].triangle_index < w[1].triangle_index));
+            let mut triangles: Vec<&TriangleCache> = m.triangle_cache.iter().collect();
+            triangles.sort_unstable_by_key(|t| t.triangle_index);
+            put_len(buf, triangles.len());
+            for t in triangles {
                 buf.append_i32(t.triangle_index);
                 sc::ser_contact_cache(buf, &t.cache);
             }
         }
     }
-    put_len(buf, image.joints.len());
-    for j in &image.joints {
-        put_ref(buf, j.a);
-        put_ref(buf, j.b);
+    put_len(buf, joints.len());
+    for j in joints.iter().map(|&j| &image.joints[j]) {
+        put_ref(buf, written(j.a));
+        put_ref(buf, written(j.b));
         sj::ser_joint(buf, &masked_joint(&j.joint));
         sj::ser_joint_sim(buf, &masked_joint_sim(&j.sim));
     }
-    put_len(buf, image.islands.len());
-    for i in &image.islands {
+    let members = |i: &GroupIsland| {
+        let mut bodies = i.bodies.clone();
+        bodies.sort_unstable();
+        bodies
+    };
+    // No body is in two of them.
+    let mut islands: Vec<_> = image.islands.iter().map(|i| (members(i), i)).collect();
+    islands.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+    put_len(buf, islands.len());
+    for (bodies, i) in islands {
         buf.append_i32(i.constraint_remove_count);
         buf.append_bool(i.asleep);
-        put_len(buf, i.bodies.len());
-        for &b in &i.bodies {
-            put_len(buf, b);
-        }
+        put_len(buf, bodies.len());
+        bodies.into_iter().for_each(|b| put_len(buf, b));
     }
     Some(())
 }
@@ -336,6 +402,10 @@ pub fn read_group(r: &mut SnapReader<'_>, geometry: &Geometries, statics: usize,
             m.triangle_cache = (0..r.count(8))
                 .map(|_| TriangleCache { triangle_index: r.i32(), cache: sc::des_contact_cache(r) })
                 .collect();
+            // Their order counts, and the hash doesn't tell it.
+            if !m.triangle_cache.windows(2).all(|w| w[0].triangle_index < w[1].triangle_index) {
+                return None;
+            }
         }
         contacts.push(GroupContact { contact, a, b });
     }
@@ -362,7 +432,7 @@ pub fn read_group(r: &mut SnapReader<'_>, geometry: &Geometries, statics: usize,
         if members.is_empty() {
             return None;
         }
-        islands.push(GroupIsland { bodies: members, constraint_remove_count, asleep });
+        islands.push(GroupIsland { bodies: members, constraint_remove_count, asleep, stands: false });
     }
     // Which bodies are in an island is told by the islands alone: the reader's bodies name none.
     for (b, _) in bodies.iter_mut().zip(&in_one).filter(|(_, i)| **i) {

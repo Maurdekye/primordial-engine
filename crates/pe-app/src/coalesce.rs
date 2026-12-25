@@ -91,6 +91,8 @@ pub struct Coalesce {
     members: Option<Frame>,
     /// Let the held go at the next filter ([`Coalesce::flush`]).
     flush: bool,
+    /// The lowest change handed on since it was last asked for ([`Coalesce::take_handed_on`]).
+    handed_on: Option<Frame>,
     pub stats: CoalesceStats,
     /// Mark (b): the misplacement the held `Move`s leave, summed since the last release, in full-stick frames (a
     /// full stick's change for one frame late is one), and the limit in the same units ([`MOVE_MARK_M`] at this
@@ -120,6 +122,7 @@ impl Coalesce {
             held: None,
             members: None,
             flush: false,
+            handed_on: None,
             stats: CoalesceStats::default(),
             mark_err: 0.0,
             mark_limit: mark_limit(60),
@@ -156,6 +159,11 @@ impl Coalesce {
     /// The frame held, if any.
     pub fn held(&self) -> Option<Frame> {
         self.held.map(|(f, _)| f)
+    }
+
+    /// The lowest change of frames stepped already that the replica was given since the last call.
+    pub fn take_handed_on(&mut self) -> Option<Frame> {
+        self.handed_on.take()
     }
 
     /// Lets what is held go at the next [`Coalesce::filter`], as an urgent change would: this member's own grasp edge.
@@ -417,7 +425,10 @@ impl EntrySource for Coalesced<'_> {
         if members.is_some_and(|m| m < self.stepped && changed.is_some_and(|f| f <= m)) {
             self.coalesce.flush();
         }
-        self.coalesce.filter(changed, self.stepped, &*self.inner)
+        let now = self.coalesce.filter(changed, self.stepped, &*self.inner);
+        let past = now.filter(|f| *f < self.stepped);
+        self.coalesce.handed_on = self.coalesce.handed_on.into_iter().chain(past).min();
+        now
     }
     // With the change it came with: a source that can't tell answers the first frame with every one, held ones too.
     fn take_members_from(&mut self) -> Option<Frame> {
@@ -425,6 +436,9 @@ impl EntrySource for Coalesced<'_> {
     }
     fn member_changes(&self) -> Option<std::collections::BTreeSet<(pe_seams::ChainId, u64)>> {
         self.inner.member_changes()
+    }
+    fn roles_before(&self, entry: &SignedEntry) -> Option<std::borrow::Cow<'_, pe_seams::GovTable>> {
+        self.inner.roles_before(entry)
     }
     fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::VoidReason> {
         self.inner.void_reason(entry)
@@ -434,6 +448,9 @@ impl EntrySource for Coalesced<'_> {
     }
     fn held_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
         self.inner.held_on(chain, after, through)
+    }
+    fn places_back(&self) -> Option<u64> {
+        self.inner.places_back()
     }
     // The history below the floor (S2 v1.15): forwarded, or the replica would see the provided defaults. Never above
     // a change held back: the horizon says every entry below it is known, and the replica keeps history from its tail

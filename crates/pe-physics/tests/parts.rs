@@ -240,6 +240,156 @@ fn what_comes_out_the_same_stays_shared() {
     assert_eq!(done.physics_hash(), own.physics_hash());
 }
 
+fn all_of(i: &GroupedImage) -> Vec<u8> {
+    i.part(&i.objects().collect::<Vec<_>>()).unwrap()
+}
+
+/// Two machines with the same state write the same bytes, also where the one got there by itself and the other had other things before and took the state over: their Box3D numbers the
+/// contacts, joints and static bodies otherwise. So somebody who has most of a state is sent only what differs. Red with the contacts, or the static bodies, written in the order of
+/// each world's own numbers.
+#[test]
+fn the_same_state_has_the_same_bytes_on_every_machine() {
+    let (mut there, mut here) = (build(), build());
+    donor(&mut there);
+    mine(&mut here, 40);
+    here.restore_keyframe(&Keyframe::Grouped(image(&mut there))).unwrap();
+    for f in 0..120u32 {
+        let (a, b) = (image(&mut there), image(&mut here));
+        assert_eq!(a.physics_hash(), b.physics_hash(), "frame {f}");
+        assert!(all_of(&a) == all_of(&b), "frame {f}: the same state in other bytes");
+        for pw in [&mut there, &mut here] {
+            // A pile that rests, and one that both took over.
+            if f == 10 {
+                pw.push(oid(103), Push::Impulse([1.0, 2.0, 0.0])).unwrap();
+                pw.push(oid(2), Push::Impulse([0.0, 2.0, 1.0])).unwrap();
+            }
+            step(pw, [0.0, -1.0]);
+        }
+    }
+}
+
+/// The whole state goes through the bytes into a new world and into one that had other things before, and from there on both go on just like the one it came from, though what they read is in
+/// another order there: piles that rest are pushed awake and come apart, a box on a mesh is pushed about, and everything comes to rest again (@engine-architect). Red with a contact left
+/// out of the bytes.
+#[test]
+fn a_state_read_from_its_bytes_goes_on_the_same() {
+    let mut there = build();
+    // A plank on three boxes with another one on it: once it wakes, its contacts get their colours by their keys, not by their place in a list (@vdw-physics).
+    const PLANK: u32 = 970;
+    let low = (1..4).map(|n| (n, [f64::from(n) - 32.0, 0.4, -20.0], [0.4; 3]));
+    for (n, at, half_extents) in
+        low.chain([(0, [-30.0, 0.92, -20.0], [1.5, 0.1, 0.4]), (4, [-30.0, 1.44, -20.0], [0.4; 3])])
+    {
+        add(&mut there, PLANK + n, BodyKind::Dynamic, at, Geometry::Box { half_extents });
+    }
+    for _ in 0..150 {
+        step(&mut there, [0.0; 2]);
+    }
+    donor(&mut there);
+    let theirs = image(&mut there);
+    // The anchor of what hangs on the world is no object of its own.
+    let bytes = theirs.part(&theirs.objects().chain([ANCHOR]).collect::<Vec<_>>()).unwrap();
+    let mut bare = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
+    // Nothing of it was here, so nothing stays as this side had it.
+    let key = Keyframe::Grouped(image(&mut bare).with_part(&bytes).unwrap());
+    let mut fresh = PhysicsWorld::from_keyframe_with(*bare.config(), &key, &bare.registry_snapshot()).unwrap();
+    let mut here = build();
+    mine(&mut here, 40);
+    here.restore_keyframe(&key).unwrap();
+    let (mut woke, mut rests) = (false, 0);
+    for f in 0..400u32 {
+        let hash = there.physics_hash().unwrap();
+        assert_eq!([fresh.physics_hash().unwrap(), here.physics_hash().unwrap()], [hash; 2], "frame {f}");
+        if f == 10 {
+            assert!([50, 103, PLANK].iter().all(|n| !there.is_awake(oid(*n)).unwrap()), "they rest");
+        }
+        woke |= f == 12 && [50, 53, 103, PLANK, PLANK + 1].iter().all(|n| there.is_awake(oid(*n)).unwrap());
+        rests += u32::from(f > 300 && (50..54).any(|n| !there.is_awake(oid(n)).unwrap()));
+        for pw in [&mut there, &mut fresh, &mut here] {
+            match f {
+                // Of one pile a single one at the top, of the other all of them apart.
+                10 => {
+                    pw.push(oid(103), Push::Impulse([0.0, 2.0, 0.5])).unwrap();
+                    pw.push(oid(PLANK + 2), Push::Impulse([0.1, 0.0, 0.4])).unwrap();
+                    for n in 0..PER {
+                        let to = [f32::from(n as u8 % 2) - 0.5, 0.5, f32::from(n as u8 / 2 % 2) - 0.5];
+                        pw.push(oid(50 + n), Push::Impulse(to)).unwrap();
+                    }
+                }
+                20 | 60 => pw.push(oid(801), Push::Impulse([-0.1, 0.1, 0.05])).unwrap(),
+                _ => {}
+            }
+            step(pw, [0.0, -1.0]);
+        }
+    }
+    assert!(woke && rests > 0, "awake after the push: {woke}, at rest again for {rests} frames");
+}
+
+/// Boxes all over an uneven mesh of 800 triangles, read from their bytes, are pushed so that each looks its triangles up anew: what is stored for those it keeps is found again, and all go on
+/// just alike (@chunks-reviewer). Red with a contact's triangles written by their bytes, where 256 comes before 1.
+#[test]
+fn bodies_on_a_large_mesh_go_on_the_same_from_their_bytes() {
+    const N: u32 = 20;
+    let at = |x: u32, z: u32| x * (N + 1) + z;
+    let half = N as f32 / 2.0;
+    let points = (0..=N).flat_map(|x| (0..=N).map(move |z| (x, z)));
+    let points: Vec<[f32; 3]> =
+        points.map(|(x, z)| [x as f32 - half, ((x * 7 + z * 3) % 5) as f32 * 0.03, z as f32 - half]).collect();
+    let cells = (0..N).flat_map(|x| (0..N).map(move |z| (x, z)));
+    let triangles: Vec<[u32; 3]> = cells
+        .flat_map(|(x, z)| {
+            let (a, b, c, d) = (at(x, z), at(x + 1, z), at(x + 1, z + 1), at(x, z + 1));
+            [[a, d, c], [a, c, b]]
+        })
+        .collect();
+    assert_eq!(triangles.len(), 800);
+    let mesh = Geometry::Mesh { mesh: Mesh::new(&points, &triangles).unwrap(), scale: [1.0; 3], both_sides: false };
+    let mut there = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
+    add(&mut there, SHEET, BodyKind::Static, [0.0; 3], mesh);
+    let spots: Vec<(u32, [f64; 3])> =
+        (0..81).map(|n| (n, [f64::from(n / 9) * 2.0 - 8.0, 0.5, f64::from(n % 9) * 2.0 - 8.0])).collect();
+    for &(n, spot) in &spots {
+        add(&mut there, n, BodyKind::Dynamic, spot, Geometry::Box { half_extents: [0.8, 0.2, 0.8] });
+    }
+    for _ in 0..60 {
+        there.step(DT).unwrap();
+    }
+    let mut bare = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
+    let key = Keyframe::Grouped(image(&mut bare).with_part(&all_of(&image(&mut there))).unwrap());
+    let mut fresh = PhysicsWorld::from_keyframe_with(*bare.config(), &key, &bare.registry_snapshot()).unwrap();
+    for f in 0..120u32 {
+        assert_eq!(fresh.physics_hash().unwrap(), there.physics_hash().unwrap(), "frame {f}");
+        for pw in [&mut there, &mut fresh] {
+            if f == 5 || f == 40 {
+                let to = if f == 5 { [4.0, 0.0, 2.0] } else { [0.0, 0.0, 4.0] };
+                spots.iter().for_each(|(n, _)| pw.push(oid(*n), Push::Impulse(to)).unwrap());
+            }
+            pw.step(DT).unwrap();
+        }
+    }
+    let went = |(n, was): &(u32, [f64; 3])| {
+        let is = there.pose(oid(*n)).unwrap().position;
+        (is[0] - was[0]).hypot(is[2] - was[2])
+    };
+    let far = spots.iter().filter(|x| went(x) > 0.5).count();
+    println!("{far} of {} went more than half a metre", spots.len());
+    assert!(far > 60, "they slide");
+}
+
+/// Something new, with a shape that nothing else has and an id before all others: what is written of the others stays as it was. Red with the geometry named by its place.
+#[test]
+fn something_new_leaves_the_bytes_of_the_rest() {
+    let mut pw = build();
+    let was = all_of(&image(&mut pw));
+    let shape = ShapeDesc::new(Geometry::Box { half_extents: [0.21, 0.32, 0.43] }).with_density(0.0);
+    let new = BodyDesc::new(BodyKind::Static, [0.0, -40.0, 0.0]).with_shape(shape);
+    pw.add_body(ObjectId::from_u128(1), &new).unwrap();
+    let is = all_of(&image(&mut pw));
+    let same = was.iter().rev().zip(is.iter().rev()).take_while(|(a, b)| a == b).count();
+    println!("{same} bytes of {} are the same up to the end", was.len());
+    assert!(is.len() > was.len() && same > was.len() / 4 * 3, "{same} of {}", was.len());
+}
+
 /// Every byte of a part changed, and the part cut short at every length: refused, or an image whose hash tells, or one
 /// that is the donor's state in every way that counts (the bytes of a slot nobody reads).
 /// Never a panic. Debug builds take every seventh.

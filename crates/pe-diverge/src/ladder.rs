@@ -22,11 +22,15 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use pe_seams::{
-    ChainHead, Cut, CutImport, CutRef, DivergeEvent, DomainId, EntrySource, Fault, FaultKind, Frame, FrameClock,
-    GroupsTaken, Hash, HostTime, ImportError, Lane, LeafKey, LineId, LinkStats, MemberKey, Nibbles, Node, ObjectId,
-    Outgoing, PeerId, PhysicsImage, Placed, PullBase, Record, Replica, Rung, SignedEntry, StateMakings, Tree, TreePath,
+    CellKey, ChainHead, Cut, CutImport, CutRef, DivergeEvent, DomainId, EntrySource, Fault, FaultKind, Frame,
+    FrameClock, GroupsTaken, Hash, HostTime, ImportError, Lane, LeafKey, LineId, LinkStats, MemberKey, Near, Nibbles,
+    Node, ObjectId, Outgoing, PeerId, PhysicsImage, Placed, PortionState, PullBase, Record, Replica, Rung, SignedEntry,
+    StateMakings, Tree, TreePath,
 };
 
+mod place;
+
+use self::place::{Place, is_near};
 use crate::bundle::FaultBundle;
 use crate::counters::Counters;
 use crate::image::{ImageEvent, LostWhy};
@@ -50,7 +54,8 @@ pub struct Config {
     /// holds a serve open with no request and no reply moving (4.5a): the asker may be at work on what it has.
     pub t_join: Duration,
     /// The longest a donor holds a serve open in all, from its first request: what stops a peer that asks for ever. A
-    /// pull leaves a source `t_join` past that, whatever arrives.
+    /// pull leaves a source `t_join` past that, whatever arrives. Twelve times that while the line brings 32 KB or more a
+    /// second: a large world on a slow line takes that long.
     pub t_serve: Duration,
     /// Step 1 (M2 F6): the longest a recheck may run before the ladder goes on without it, and how long after a
     /// recheck that changed my state the ladder waits for the pairs to compare in step again before step 2 or 3.
@@ -149,6 +154,8 @@ struct Want {
     what: Wanted,
     hash: Hash,
     above: Above,
+    /// The cell of the thing that it is, or belongs to, by the way down to it.
+    lies: Option<(DomainId, CellKey)>,
 }
 
 #[derive(Clone, Debug)]
@@ -264,8 +271,14 @@ struct Flying {
     /// It asked for what is below its paths too ([`Reach::Below`], [`Reach::Near`]): what a node of its answer shows to be
     /// wanted may come in the same one.
     below: bool,
+    /// The objects whose things it asked for by their ids ([`Msg::ThingsRequest`]): the nodes on the way there are among what
+    /// was left out.
+    things: Vec<ObjectId>,
     /// What it counts for under way, in bytes.
     counts: usize,
+    /// When it was asked, and the bytes that have come for it.
+    asked: HostTime,
+    came: usize,
     /// The answer's replies are taken in their order: the next one's place, and those that came before their turn, each with
     /// its bytes.
     next: u32,
@@ -295,9 +308,23 @@ impl Descent {
             Wanted::Key(_) => self.keys.push_back(w),
         }
     }
-    /// What a request left open is asked for again, before anything else.
-    fn put_back(&mut self, wants: Wants) {
+    /// What isn't asked for yet waits, where something else goes before it.
+    fn give_way(&mut self, p: &mut Place) {
+        if p.turns() {
+            for q in [&mut self.paths, &mut self.keys] {
+                *q = std::mem::take(q).into_iter().filter_map(|w| p.put_aside(w)).collect();
+            }
+        }
+    }
+    /// What a request left open is asked for again, before anything else; or later, where the pull goes by a place.
+    fn put_back(&mut self, wants: Wants, mut place: Option<&mut Place>) {
         for w in wants.into_list().rev() {
+            let Some(w) = (match &mut place {
+                Some(p) => p.put_back(w),
+                None => Some(w),
+            }) else {
+                continue;
+            };
             match w.what {
                 Wanted::Path { .. } => self.paths.push_front(w),
                 Wanted::Key(_) => self.keys.push_front(w),
@@ -322,6 +349,14 @@ enum Phase {
     },
     /// The import is with the replica, which answered `Pending`: asked for on each tick ([`Replica::import_again`]).
     Importing,
+    /// (Regions, step 2) The physics of a portion's bodies ([`place`]).
+    Bodies {
+        asked: bool,
+    },
+    /// A portion waits for the replica, or is with it ([`Replica::portion`]).
+    Portion {
+        given: bool,
+    },
 }
 
 impl Phase {
@@ -333,6 +368,8 @@ impl Phase {
             Phase::Physics => "the physics image",
             Phase::Groups { .. } => "the physics groups",
             Phase::Importing => "the import",
+            Phase::Bodies { .. } => "the physics around the body",
+            Phase::Portion { .. } => "a portion",
         }
     }
 }
@@ -440,6 +477,7 @@ struct Repair {
     heard_at: HostTime,
     /// The source's `repair_in` as `sent_at` last counted it ([`Diverge::link_progress`]).
     arrived: Option<u64>,
+    flow: Flow,
     phase: Phase,
     /// Object and table leaves to fetch records for.
     leaves: Vec<LeafKey>,
@@ -464,6 +502,8 @@ struct Repair {
     named_hashes: BTreeSet<Hash>,
     image: Option<PhysicsImage>,
     bytes: u64,
+    /// (Regions, step 2) It takes the asker's surroundings first ([`place`]).
+    place: Option<Box<Place>>,
 }
 
 /// The physics a pull takes by group (Isolation Invariance, step 18).
@@ -485,6 +525,16 @@ struct Groups {
 const GROUP_ROUNDS: u32 = 4;
 
 impl Repair {
+    /// Whether something of its source's is awaited.
+    fn asks(&self) -> bool {
+        let asked = match &self.phase {
+            Phase::Tree(d) => !d.flying.is_empty(),
+            Phase::Importing | Phase::Groups { asked: false } | Phase::Portion { .. } => false,
+            _ => !self.due,
+        };
+        asked && self.base != PullBase::Making
+    }
+
     /// Takes the whole physics image after all.
     fn whole_physics(&mut self, domain: DomainId) {
         self.groups = None;
@@ -513,7 +563,7 @@ impl Repair {
     }
     fn first_phase(&self) -> Phase {
         let what = Wanted::Path { path: TreePath::World, bare: false };
-        let world = Want { what, hash: self.target, above: Above::default() };
+        let world = Want { what, hash: self.target, above: Above::default(), lies: None };
         Phase::Tree(Descent { paths: VecDeque::from([world]), ..Descent::default() })
     }
     fn parts_left(&self) -> bool {
@@ -557,6 +607,55 @@ enum Serve {
     Busy(u64),
 }
 
+/// How fast a line has to bring a world for its pull to go on past [`Config::t_serve`], in bytes a second over [`FLOW_OVER`]: what
+/// asks for ever and takes little holds a state of mine for nothing.
+const FLOW_LEAST: u64 = 32 << 10;
+const FLOW_OVER: Duration = Duration::from_secs(10);
+/// How long nothing may be asked for between two such stretches without counting: the asker is at work on what it has.
+const FLOW_STILL: Duration = Duration::from_secs(60);
+/// How many times [`Config::t_serve`] a pull may take at that speed: an hour.
+const LONG_SERVE: u32 = 12;
+
+/// What a link carries of the repair lane, looked at each [`FLOW_OVER`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Flow {
+    from: Option<(HostTime, u64)>,
+    /// The last such stretch carried enough.
+    fast: bool,
+    /// When it was last looked at, and for how long nothing was owed since the last stretch that carried enough.
+    seen: Option<HostTime>,
+    still: Duration,
+}
+
+impl Flow {
+    /// `total` bytes so far on this connection; less than before is a new one's. `owed`: something asked for is still to come.
+    fn carried(&mut self, total: u64, owed: bool, now: HostTime) {
+        let passed = now.0.saturating_sub(self.seen.replace(now).unwrap_or(now).0).max(0);
+        if let Some((at, was)) = self.from.filter(|(_, was)| total >= *was) {
+            if !owed && self.still < FLOW_STILL {
+                // It says nothing of the line.
+                let passed = Duration::from_nanos(passed as u64);
+                self.still += passed;
+                self.from = Some((at.plus(passed), was));
+                return;
+            }
+            if now < at.plus(FLOW_OVER) {
+                return;
+            }
+            self.fast = total - was >= FLOW_LEAST * FLOW_OVER.as_secs();
+            if self.fast {
+                self.still = Duration::ZERO;
+            }
+        }
+        self.from = Some((now, total));
+    }
+
+    /// How long a pull over it may take in all.
+    fn most(&self, t_serve: Duration) -> Duration {
+        if self.fast { t_serve * LONG_SERVE } else { t_serve }
+    }
+}
+
 /// One root's open serve to one peer (divergence.md 4.5a).
 #[derive(Clone, Copy, Debug)]
 struct Open {
@@ -567,6 +666,7 @@ struct Open {
     offered: bool,
     /// The link's `repair_out` and `repair_owed` as last seen.
     link: Option<(u64, u64)>,
+    flow: Flow,
 }
 
 /// The open serves one peer may hold (divergence.md 4.2's fetch time): the newest, and the one it may still be finishing.
@@ -632,6 +732,16 @@ pub struct Diverge {
     out: Vec<Outgoing>,
     /// M2 F5's image at a signed frame ([`crate::image`]): the joiner's fetch, the donor's open asks, and the events.
     pub(crate) images: crate::image::Images,
+    /// (Regions, step 3c) What is fetched cell by cell, and what is wanted of this member ([`crate::cells`]).
+    pub(crate) cells: crate::cells::Cells,
+    /// (Regions, step 4) How changes ended in places their players have left.
+    pub ended: crate::ended::Ended,
+    /// (Regions, step 4) What is fetched of a time apart, and what is wanted of this member ([`crate::apart`]).
+    pub(crate) apart: crate::apart::ApartPlayers,
+    /// (Regions, step S) Its messages for storing far places ([`crate::storing`]).
+    pub(crate) storing: crate::storing::Storing,
+    /// Who has which state of this member's, and what it asks of theirs ([`crate::exchange`]).
+    pub(crate) exchange: crate::exchange::Exchange,
     /// (M3 A8, 1c-4) The members' merge reports not read by the driver yet ([`Diverge::merge_reports`]).
     pub(crate) merge_reports: Vec<(MemberKey, Vec<crate::merging::MergeRow>)>,
     /// When each sender's last one was read.
@@ -687,6 +797,11 @@ impl Diverge {
             actions: Vec::new(),
             out: Vec::new(),
             images: crate::image::Images::default(),
+            cells: Default::default(),
+            ended: Default::default(),
+            apart: Default::default(),
+            storing: Default::default(),
+            exchange: Default::default(),
             merge_reports: Vec::new(),
             merge_read: BTreeMap::new(),
             episode: None,
@@ -719,6 +834,14 @@ impl Diverge {
         self.members.clear();
         self.members.extend_from_slice(members);
         self.forget_asks_of_gone();
+        // Nobody is present before a joiner's world has started: not known yet, and what it asked for to start with counts.
+        if !members.is_empty() {
+            self.cells.only_with(&self.members);
+        }
+        self.ended.only_with(&self.members);
+        self.apart.only_with(&self.members);
+        self.storing.only_with(&self.members);
+        self.exchange.only_with(&self.members);
     }
 
     /// The members who are only joining, each tick, as the driver sees it: they take a world to begin with, not in place of
@@ -788,10 +911,19 @@ impl Diverge {
         self.diff_take(replica);
         self.pull_base_tick(replica, now);
         self.groups_tick(replica, source, now, clock);
+        self.portion_tick(replica, source, now);
         self.serve_parts();
         self.serve_answers();
         if self.repair.as_ref().is_some_and(|r| r.due) {
             self.ask(now);
+        }
+        // What was turned away went back to the list, and nothing of it may be to be asked for by now: the body went on, or
+        // something close is in hand and goes first. No answer comes that would say so.
+        let still = |r: &Repair| {
+            matches!(&r.phase, Phase::Tree(d) if d.done()) && !r.due && r.place.as_ref().is_some_and(|p| !p.open())
+        };
+        if self.repair.as_ref().is_some_and(still) && self.ring_done(replica, source, now) {
+            self.descent_done(replica, source, now, clock);
         }
         // A whole image is waited for as long as its source's re-serve window (`t_join_peer`): a requester that gave
         // up sooner would ask again inside the window (F1 of the M1 redo; 4.1). Record replies wait as long: up to
@@ -802,16 +934,11 @@ impl Diverge {
         // arrives, at most until an honest donor has closed the serve, plus `t_join` for its last reply: the bytes
         // counted are all the source sends on the lane, its own requests too (@diverge-eng).
         let (wait, whole) = (self.cfg.t_join_peer, self.cfg.t_join);
-        let most = self.cfg.t_serve + whole;
+        let t_serve = self.cfg.t_serve;
         let silent = |r: &Repair| {
-            let asked = match &r.phase {
-                Phase::Tree(d) => !d.flying.is_empty(),
-                Phase::Importing | Phase::Groups { asked: false } => false,
-                _ => !r.due,
-            };
-            let waiting = asked && r.base != PullBase::Making;
+            let waiting = r.asks();
             let quiet = now > r.sent_at.max(r.heard_at).plus(wait) || now > r.sent_at.plus(whole);
-            waiting && (quiet || now > r.asked_at.plus(most))
+            waiting && (quiet || now > r.asked_at.plus(r.flow.most(t_serve) + whole))
         };
         if let Some(r) = self.repair.as_ref().filter(|r| silent(r)) {
             let quiet = |t: HostTime| now.0.saturating_sub(t.0) / 1_000_000;
@@ -826,6 +953,18 @@ impl Diverge {
             self.source_fault(LostWhy::Silent, replica, source, now, clock);
         }
         self.step_episode(replica, source, now, clock);
+        if let Some(line) = self.line {
+            for (to, msg) in self
+                .cells
+                .tick(line, now)
+                .into_iter()
+                .chain(self.apart.tick(now))
+                .chain(self.storing.tick(now))
+                .chain(self.exchange.tick(now))
+            {
+                self.send(to, msg);
+            }
+        }
         std::mem::take(&mut self.out)
     }
 
@@ -857,6 +996,8 @@ impl Diverge {
                 r.sent_at = now;
             }
             r.arrived = Some(link.repair_in);
+            let asks = r.asks();
+            r.flow.carried(link.repair_in, asks, now);
         }
         let seen = (link.repair_out, link.repair_owed);
         for (_, open) in self.serving.iter_mut().filter(|((k, _), _)| *k == peer) {
@@ -864,6 +1005,7 @@ impl Diverge {
                 open.moved = now;
             }
             open.link = Some(seen);
+            open.flow.carried(link.repair_out, link.repair_owed > 0, now);
         }
     }
 
@@ -890,10 +1032,10 @@ impl Diverge {
 
     /// Names the roots under an open serve to the replica (S2 v1.9 `set_served`, level-triggered), after dropping
     /// serves past their bounds: `t_join` since the offer, the peer's last request or the last movement of a reply to it,
-    /// and `t_serve` in all. Told again only when the list changes.
+    /// and `t_serve` in all, or longer on a line that carries enough ([`Flow`]). Told again only when the list changes.
     pub(crate) fn name_served(&mut self, replica: &mut dyn Replica, now: HostTime) {
         let (still, most) = (self.cfg.t_join, self.cfg.t_serve);
-        self.serving.retain(|_, s| now <= s.moved.plus(still) && now <= s.first.plus(most));
+        self.serving.retain(|_, s| now <= s.moved.plus(still) && now <= s.first.plus(s.flow.most(most)));
         let serving = &self.serving;
         self.exports.retain(|k, e| serving.contains_key(&(k.0, e.root)));
         // An image served at a signed frame is servable only while a serve names it (@neon-reviewer's 2): nothing else
@@ -930,6 +1072,12 @@ impl Diverge {
         match msg {
             Msg::NodeRequest { at, root, re, paths } => {
                 self.make_answer(from, (at, root, re), Asked::Paths(paths), replica, now);
+            }
+            Msg::NearRequest { at, root, re, most, near, paths } => {
+                self.make_answer(from, (at, root, re), Asked::Near(paths, near, most as usize), replica, now);
+            }
+            Msg::ThingsRequest { at, root, re, ids } => {
+                self.make_answer(from, (at, root, re), Asked::Things(ids), replica, now);
             }
             Msg::RecordRequest { at, root, re, keys } => {
                 self.make_answer(from, (at, root, re), Asked::Keys(keys), replica, now);
@@ -1039,6 +1187,104 @@ impl Diverge {
             offer @ Msg::ImageAt { .. } => self.on_image_at(from, offer),
             Msg::ImageRefused { at, why, .. } => self.on_image_refused(from, at.line, why),
             Msg::Merging { at, rows, .. } => self.on_merging(from, at.line, rows),
+            // Words for the player, and nothing of a repair ([`crate::ended`]).
+            Msg::EndedAsk { at, entries, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.ended.answering.on_ask(from, &entries);
+                }
+            }
+            Msg::EndedTold { at, ends, .. } => {
+                if self.line == Some(at.line) {
+                    self.ended.on_told(now, from, &ends);
+                }
+            }
+            Msg::CellsRequest { at, re, zone, cells, guessed, only_hashes, old, far, most, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.cells.on_request(from, (re, at.frame, zone), (cells, guessed), (only_hashes, old, far), most);
+                } else if self.line == Some(at.line) && self.members.is_empty() {
+                    // This member's world hasn't started, so it knows nobody yet: the other one may be joining as well.
+                    self.cells.has_no_world(at.line, (from, re, at.frame), &cells);
+                }
+            }
+            Msg::CellsReply { at, re, part, says, proof, bytes, .. } => {
+                let of_this_line = self.line == Some(at.line);
+                if !(of_this_line && self.cells.on_reply(from, (re, at.frame), part, (says, proof), &bytes, now)) {
+                    self.counters.stale_replies += 1;
+                }
+            }
+            Msg::PartsAsk { at, re, parts, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.cells.on_parts_asked((from, re), at, &parts, now);
+                }
+            }
+            Msg::PartsGiven { at, re, lens, bytes, .. } => {
+                if !(self.line == Some(at.line) && self.cells.on_parts((from, re), (&lens, &bytes), now)) {
+                    self.counters.stale_replies += 1;
+                }
+            }
+            Msg::StoreAsk { at, re, since, on, call, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    match call {
+                        true => self.exchange.on_call(from),
+                        false => self.exchange.on_ask(from, crate::storing::Asked { re, since, on }),
+                    }
+                }
+            }
+            Msg::StoreSays { at, re, all, more, cells, .. } => {
+                let of_this_line = self.line == Some(at.line);
+                let says = crate::storing::SaysChanged { at: at.frame, all, more, cells };
+                if !(of_this_line && self.exchange.on_says(from, re, says, now)) {
+                    self.counters.stale_replies += 1;
+                }
+            }
+            Msg::QuietAsk { at, root, re, cubes, cells } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.exchange.on_quiet_ask(from, crate::quiet::Asks { at: at.frame, root, re, cubes, cells });
+                }
+            }
+            Msg::QuietSays { at, root, re, nodes, unsure } => {
+                let of_this_line = self.line == Some(at.line);
+                let says = crate::quiet::Says { at: at.frame, root, re, nodes, unsure };
+                if !(of_this_line && self.exchange.on_quiet_says(at.line, from, says, now)) {
+                    self.counters.stale_replies += 1;
+                }
+            }
+            Msg::Stored { at, cells, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.storing.on_stored(from, at.frame, &cells);
+                }
+            }
+            Msg::CellsChanged { at, cells, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.cells.on_changed(from, cells);
+                }
+            }
+            Msg::ApartRequest { at, re, of, old, ask, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.apart.on_request(from, re, crate::apart::ApartOf { of, old, from: at.frame, ask });
+                }
+            }
+            Msg::Went { at, went, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.apart.on_went(from, at.frame, went);
+                }
+            }
+            Msg::Stays { at, kept, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.apart.on_stays(from, kept);
+                }
+            }
+            Msg::Copies { at, got, copies, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.apart.on_copies(from, got, copies);
+                }
+            }
+            Msg::ApartReply { at, re, part, word, bytes, .. } => {
+                let of_this_line = self.line == Some(at.line);
+                if !(of_this_line && self.apart.on_reply(from, (re, at.frame), part, word, &bytes, now)) {
+                    self.counters.stale_replies += 1;
+                }
+            }
             reply => {
                 let (at, root) = reply.head();
                 let expected =
@@ -1165,7 +1411,7 @@ impl Diverge {
     /// newest (@design-reviewer's L1 on fe61d5f1): a fetch only moves to a newer cut, so an honest peer loses nothing,
     /// and a flooding one can't pin a snapshot per final cut for `t_serve`.
     pub(crate) fn open_serve(&mut self, peer: MemberKey, root: Hash, now: HostTime) {
-        let open = Open { first: now, moved: now, offered: false, link: None };
+        let open = Open { first: now, moved: now, offered: false, link: None, flow: Flow::default() };
         self.serving.entry((peer, root)).and_modify(|s| s.moved = now).or_insert(open);
         loop {
             let mine: Vec<Hash> = self.serving.keys().filter(|k| k.0 == peer).map(|k| k.1).collect();
@@ -1278,7 +1524,7 @@ impl Diverge {
     /// Pull the whole state at `at` (its set's `heads`), whose signed root is `target`, from `sources` in turn: an
     /// accepted image's ([`crate::image`]). A joiner's is fetched whole, and the replica imports it from empty. A history
     /// fetch's (`history`) is compared with a state of mine, and only the leaves that differ are fetched: the cost follows
-    /// what differs, not the world (Isolation Invariance, step 18).
+    /// what differs, not the world (Isolation Invariance, step 18). Its first request goes with [`Self::ask`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_pull(
         &mut self,
@@ -1310,6 +1556,7 @@ impl Diverge {
             sent_at: now,
             heard_at: now,
             arrived: None,
+            flow: Flow::default(),
             phase: Phase::Physics,
             leaves: Vec::new(),
             absent: BTreeSet::new(),
@@ -1323,6 +1570,7 @@ impl Diverge {
             named_hashes: BTreeSet::new(),
             image: None,
             bytes: 0,
+            place: None,
         };
         rep.phase = rep.first_phase();
         // My state's kept hashes are taken as they are here: rehashing it would go over the whole world on this thread.
@@ -1334,7 +1582,6 @@ impl Diverge {
         }
         self.counters.pulls_onto_own += u64::from(rep.base != PullBase::None);
         self.repair = Some(rep);
-        self.ask(now);
     }
 
     /// (Isolation Invariance, step 18) The state of mine a pull compares with: its first request goes once that state's
@@ -1358,11 +1605,11 @@ impl Diverge {
 
     /// Send the next requests of the current phase to the current source: of the tree several at once, up to
     /// `window_bytes` under way, of anything else one.
-    fn ask(&mut self, now: HostTime) {
+    pub(crate) fn ask(&mut self, now: HostTime) {
         let budget = self.cfg.reply_budget;
         let (burst, rate) = self.ask_budget();
         let Some(rep) = &mut self.repair else { return };
-        if matches!(rep.phase, Phase::Importing) || rep.base == PullBase::Making {
+        if matches!(rep.phase, Phase::Importing | Phase::Portion { .. }) || rep.base == PullBase::Making {
             // Nothing to ask a peer: the import is with the replica, or my own tree isn't built yet.
             return;
         }
@@ -1413,7 +1660,12 @@ impl Diverge {
                 self.counters.groups_asked += g.ids.len() as u64;
                 Msg::GroupsRequest { at: cut, root, ids: g.ids.iter().copied().collect() }
             }
-            Phase::Importing => unreachable!("returned above"),
+            Phase::Bodies { asked } => {
+                let Some(p) = rep.place.as_mut().filter(|_| !*asked) else { return };
+                *asked = true;
+                Msg::GroupsRequest { at: cut, root, ids: p.ask_bodies(self.cfg.answer_max) }
+            }
+            Phase::Importing | Phase::Portion { .. } => unreachable!("returned above"),
         };
         rep.sent_at = now;
         self.send(to, msg);
@@ -1430,19 +1682,58 @@ impl Diverge {
         // With no state of mine to compare with, everything is wanted: all below a path at once, level by level only where one
         // answer doesn't hold it. Else a few levels at once, since only my own tree says what of them I lack.
         let all = !rep.onto_own();
+        let mut place = rep.place.as_mut();
+        // By a place, an answer is as long as the line carries in about a second, and two of them are under way.
+        let (most, window) = match &place {
+            Some(p) => (p.most_records(most), self.cfg.window_bytes.min(2 * p.most_records(most))),
+            None => (most, self.cfg.window_bytes),
+        };
         let Phase::Tree(d) = &mut rep.phase else { return };
+        // What isn't asked for yet waits for what has come close, or for the bodies.
+        if let Some(p) = &mut place {
+            d.give_way(p);
+        }
         rep.due = false;
-        while d.queued() {
+        while d.queued() || place.as_ref().is_some_and(|p| p.open()) {
             let under = d.under_way();
             if units <= under as i128 * NS || now < rep.retry_at {
                 rep.due = true;
                 break;
+            }
+            if d.flying.len() >= ASKED_AT_ONCE {
+                break;
+            }
+            // Things by their ids go first: what is in hand rests on them.
+            if let Some(p) = place.as_mut().filter(|p| !p.things.is_empty()) {
+                if under > 0 && under + most > window {
+                    break;
+                }
+                let ids: Vec<ObjectId> = p.things.iter().take(MAX_ITEMS).copied().collect();
+                ids.iter().for_each(|id| {
+                    p.things.remove(id);
+                });
+                self.last_re = self.last_re.checked_add(1).unwrap_or(1);
+                let re = self.last_re;
+                d.flying.insert(
+                    re,
+                    Flying { below: true, things: ids.clone(), counts: most, asked: now, ..Flying::default() },
+                );
+                msgs.push(Msg::ThingsRequest { at, root, re, ids });
+                continue;
+            }
+            if let Some(p) = place.as_mut().filter(|_| !d.queued()) {
+                p.pick().into_iter().for_each(|w| d.queue(w));
+                if !d.queued() {
+                    break;
+                }
             }
             let below = !d.paths.is_empty();
             let (queue, items) = match d.paths.is_empty() {
                 true => (&mut d.keys, self.cfg.record_request_keys),
                 false => (&mut d.paths, self.cfg.node_request_paths),
             };
+            // Records by their keys come however long they are.
+            let items = if place.is_some() && !below { items.min(most / guess) } else { items };
             let n = queue.len().min(items.clamp(1, MAX_ITEMS));
             let counts = match below {
                 true if all => most,
@@ -1450,7 +1741,7 @@ impl Diverge {
                 false => (n * guess).min(most),
             };
             // A request goes once there is room for all of it, never in crumbs.
-            if d.flying.len() >= ASKED_AT_ONCE || (under > 0 && under + counts > self.cfg.window_bytes) {
+            if under > 0 && under + counts > window {
                 break;
             }
             let asked: Vec<Want> = queue.drain(..n).collect();
@@ -1465,11 +1756,15 @@ impl Diverge {
                     Wanted::Key(k) => keys.push(*k),
                 }
             }
-            msgs.push(match keys.is_empty() {
-                true => Msg::NodeRequest { at, root, re, paths },
-                false => Msg::RecordRequest { at, root, re, keys },
+            msgs.push(match (keys.is_empty(), &place) {
+                (true, Some(p)) => {
+                    let paths = paths.into_iter().map(|(p, _)| p).collect();
+                    Msg::NearRequest { at, root, re, most: most as u32, near: p.near, paths }
+                }
+                (true, None) => Msg::NodeRequest { at, root, re, paths },
+                (false, _) => Msg::RecordRequest { at, root, re, keys },
             });
-            let mut f = Flying { below, counts, ..Flying::default() };
+            let mut f = Flying { below, counts, asked: now, ..Flying::default() };
             f.wants.extend(asked);
             d.flying.insert(re, f);
         }
@@ -1570,13 +1865,18 @@ impl Diverge {
         let wait_max = self.cfg.busy_wait_max;
         let Some(rep) = &mut self.repair else { return };
         match &mut rep.phase {
-            Phase::Importing => {
+            Phase::Importing | Phase::Portion { .. } => {
                 self.counters.stale_replies += 1;
                 return;
             }
             Phase::Tree(d) => match d.flying.remove(&re) {
                 // The others under way may still be answered.
-                Some(f) => d.put_back(f.wants),
+                Some(f) => {
+                    if let Some(p) = &mut rep.place {
+                        p.things.extend(f.things);
+                    }
+                    d.put_back(f.wants, rep.place.as_deref_mut());
+                }
                 None => {
                     self.counters.stale_replies += 1;
                     return;
@@ -1584,7 +1884,7 @@ impl Diverge {
             },
             Phase::Parts { asked } => *asked = Pull::None,
             Phase::Physics => {}
-            Phase::Groups { asked } => *asked = false,
+            Phase::Groups { asked } | Phase::Bodies { asked } => *asked = false,
         }
         // Several requests refused at once are one refusal: the wait the first one named isn't over yet.
         rep.busy += u32::from(now >= rep.retry_at);
@@ -1631,6 +1931,7 @@ impl Diverge {
         if let Some(f) = d.flying.get_mut(&re) {
             f.early.insert(part.i, (part, reply, len));
             f.early_bytes += len;
+            f.came += len;
         }
         loop {
             let next = match self.repair.as_mut().map(|r| &mut r.phase) {
@@ -1672,8 +1973,15 @@ impl Diverge {
         // An answer may come in several replies: take the nodes asked for, wait for the rest. A node not asked for is
         // ignored.
         for (path, node) in &nodes {
-            let Some(w) = f.wants.node(path) else { continue };
+            let mut left = rep.place.as_mut().filter(|_| !f.things.is_empty());
+            let named = f.wants.node(path).or_else(|| left.as_mut().and_then(|p| p.left.remove(path)));
+            let Some(w) = named else { continue };
             got = true;
+            // This node was here before, and only its record was still wanted: that comes in the same answer.
+            if let Wanted::Key(_) = w.what {
+                f.wants.add(w);
+                continue;
+            }
             // The source has these physics only as a whole ([`node_of`]).
             if let (TreePath::Physics(domain), Node::Empty) = (path, node) {
                 rep.whole_physics(*domain);
@@ -1685,7 +1993,12 @@ impl Diverge {
                 break;
             }
             // What this node shows to be wanted may come in the same answer, where what is below was asked for.
-            let below = descend(&mut rep, tree, path, node, &w);
+            let mut below = descend(&mut rep, tree, path, node, &w);
+            if let Some(p) = &mut rep.place {
+                let by_id = !f.things.is_empty();
+                let later = |w: Want| if by_id { p.put_back(w) } else { p.sort(w) };
+                below = below.into_iter().filter_map(later).collect();
+            }
             if f.below {
                 f.wants.extend(below);
             } else {
@@ -1736,10 +2049,17 @@ impl Diverge {
             d.flying.insert(re, f);
         } else {
             rep.barren += u32::from(!got && !f.wants.is_empty());
-            d.put_back(f.wants);
+            if let Some(p) = &mut rep.place {
+                p.measure(f.came, f.asked, now);
+            }
+            d.put_back(f.wants, rep.place.as_deref_mut());
         }
         let barren = rep.barren >= BARREN_MOST;
-        let done = d.done();
+        if let Some(p) = &mut rep.place {
+            p.look_close(now, || replica.portion(source) == PortionState::Idle);
+            d.give_way(p);
+        }
+        let done = d.done() && !rep.place.as_ref().is_some_and(|p| p.open());
         rep.phase = Phase::Tree(d);
         self.repair = Some(rep);
         if !ok || barren {
@@ -1749,9 +2069,22 @@ impl Diverge {
         if !done {
             return self.ask(now);
         }
-        // The descent is done. A leaf the source has is fetched, not removed, even if my side listed it as absent.
+        if self.ring_done(replica, source, now) {
+            self.descent_done(replica, source, now, clock);
+        }
+    }
+
+    /// The descent is done, and nothing of the image is left to ask the tree for.
+    fn descent_done(
+        &mut self,
+        replica: &mut dyn Replica,
+        source: &mut dyn EntrySource,
+        now: HostTime,
+        clock: &dyn FrameClock,
+    ) {
+        // A leaf the source has is fetched, not removed, even if my side listed it as absent.
         let tree = replica.pull_base_tree();
-        let rep = self.repair.as_mut().expect("just put back");
+        let Some(rep) = &mut self.repair else { return };
         rep.settle_things(tree.filter(|_| rep.onto_own()), replica.domain());
         let fetched: BTreeSet<LeafKey> = rep.leaves.iter().copied().collect();
         rep.absent.retain(|k| !fetched.contains(k));
@@ -1884,7 +2217,9 @@ impl Diverge {
         clock: &dyn FrameClock,
     ) {
         let Some(rep) = &mut self.repair else { return };
-        if rep.parts_left() {
+        if rep.place.is_some() {
+            self.portion_parts(replica, source, now);
+        } else if rep.parts_left() {
             rep.phase = Phase::Parts { asked: Pull::None };
             self.ask(now);
         } else if let Some(phase) = rep.physics_phase() {
@@ -2027,6 +2362,9 @@ impl Diverge {
         clock: &dyn FrameClock,
     ) {
         let Some(rep) = &mut self.repair else { return };
+        if matches!(rep.phase, Phase::Bodies { .. }) {
+            return self.on_bodies(part, replica, source, now);
+        }
         let (Phase::Groups { asked: asked @ true }, Some(g)) = (&mut rep.phase, &rep.groups) else {
             self.counters.stale_replies += 1;
             return;
@@ -2467,17 +2805,18 @@ fn descend(rep: &mut Repair, tree: Option<&dyn Tree>, path: &TreePath, node: &No
         Node::Leaf { .. } if below.is_empty() => w.above.clone(),
         _ => Arc::new(w.above.iter().cloned().chain([Arc::new(node.clone())]).collect()),
     };
+    let lies = place::lies(path, w);
     for (path, hash) in below {
         // Where I have objects there, one alone in the source's tree may be among mine: its leaf says so.
         let objects = match &path {
             TreePath::Objects { .. } => true,
             TreePath::Placed { at, .. } => {
-                matches!(at, Placed::Parts { .. } | Placed::Nowhere(_) | Placed::Left { .. })
+                matches!(at, Placed::Parts { .. } | Placed::Nowhere(_) | Placed::Left { .. } | Placed::Gone { .. })
             }
             _ => false,
         };
         let bare = objects && tree.is_some_and(|t| matches!(t.node(&path), Some(Node::Inner { .. })));
-        wants.push(Want { what: Wanted::Path { path, bare }, hash, above: above.clone() });
+        wants.push(Want { what: Wanted::Path { path, bare }, hash, above: above.clone(), lies });
     }
     for key in &rep.leaves[before..] {
         let hash = match (key, node) {
@@ -2487,7 +2826,7 @@ fn descend(rep: &mut Repair, tree: Option<&dyn Tree>, path: &TreePath, node: &No
             _ => Some(w.hash),
         };
         let hash = hash.unwrap_or(w.hash);
-        wants.push(Want { what: Wanted::Key(*key), hash, above: above.clone() });
+        wants.push(Want { what: Wanted::Key(*key), hash, above: above.clone(), lies });
     }
     wants
 }
@@ -2534,7 +2873,8 @@ fn compare(
                     Some(Node::Domain { physics: p, .. }) => Some(*p),
                     _ => None,
                 };
-                if !same(Some(*physics), my_physics) {
+                // Where the pull goes by a place, each body's come with its object ([`place`]).
+                if !same(Some(*physics), my_physics) && rep.place.is_none() {
                     let below = TreePath::Physics(*domain);
                     if tree.is_some_and(|t| t.node(&below).is_some()) {
                         rep.groups = Some(Groups { global: *physics, ..Groups::default() });
@@ -2769,7 +3109,31 @@ fn leaves_outside(tree: Option<&dyn Tree>, path: &TreePath, but: &[(Nibbles, Has
 /// What a member asked of my tree.
 enum Asked {
     Paths(Vec<(TreePath, Reach)>),
+    /// All below these paths that is near, in about so many bytes.
+    Near(Vec<TreePath>, Near, usize),
+    /// These objects' things, with the nodes on the way.
+    Things(Vec<ObjectId>),
     Keys(Vec<LeafKey>),
+}
+
+/// The nodes from the root of the objects down to the thing that `id` is or belongs to, each at the path the one above names
+/// it by; none where the tree doesn't have it, or not by place.
+fn way_to(t: &dyn Tree, id: ObjectId) -> Vec<(TreePath, Node)> {
+    let Some(record) = t.export(&[LeafKey::Placed(id)]).pop() else { return Vec::new() };
+    let (mut way, mut at) = (Vec::new(), TreePath::World);
+    for (n, node) in record.proof.iter().enumerate() {
+        way.push((at.clone(), (**node).clone()));
+        // What is below a thing comes with it.
+        let Some(next) =
+            record.proof.get(n + 1).filter(|_| !matches!(&at, TreePath::Placed { at: Placed::Thing(_), .. }))
+        else {
+            break;
+        };
+        let Some((path, _)) = children(&at, node).into_iter().find(|(_, h)| Some(*h) == next.hash()) else { break };
+        at = path;
+    }
+    // Those above the objects are every asker's first.
+    way.split_off(2.min(way.len()))
 }
 
 /// The records looked up at a time, each at most a reply long: what an answer that stops may have looked up for nothing.
@@ -2778,49 +3142,79 @@ const LOT: usize = 16;
 /// The answer to one request: the nodes at its paths, with all below them or some ([`NEAR_LEAST`]), and the records it named or
 /// that are all there is under a path asked for. It stops with the reply that takes it past `most` bytes. Every node comes before what is below it, and the nodes before
 /// the records.
-fn answer_of(t: &dyn Tree, (at, root, re): (Key, Hash, u32), asked: Asked, budget: usize, most: usize) -> Answer {
+fn answer_of(t: &dyn Tree, (at, root, re): (Key, Hash, u32), asked: Asked, budget: usize, mut most: usize) -> Answer {
     let (mut nodes, mut keys, mut used) = (Vec::new(), Vec::new(), 0);
     let size = |(p, n): &(TreePath, Node)| path_size(p) + node_size(n);
-    match asked {
-        Asked::Keys(k) => keys = k,
-        Asked::Paths(paths) => {
-            // Those asked for come first, and take `first` bytes.
-            let (asked, mut first, mut n) = (paths.len(), 0, 0);
-            let mut paths = VecDeque::from(paths);
-            while let Some((path, reach)) = paths.pop_front().filter(|_| used < most) {
-                n += 1;
-                let along = n > asked && reach == Reach::Near;
-                if along && used - first >= first.max(NEAR_LEAST) {
+    let mut near = None;
+    let paths = match asked {
+        Asked::Keys(k) => {
+            keys = k;
+            Vec::new()
+        }
+        Asked::Paths(paths) => paths,
+        Asked::Near(paths, n, m) => {
+            (near, most) = (Some(n), most.min(m));
+            paths.into_iter().map(|p| (p, Reach::Below)).collect()
+        }
+        Asked::Things(ids) => {
+            let mut seen = BTreeSet::new();
+            let mut things = Vec::new();
+            for id in ids {
+                if used >= most {
                     break;
                 }
-                let Some(node) = node_of(t, &path) else { continue };
-                if let (Node::Leaf { .. }, Some(key)) = (&node, record_at(&path, &node))
-                    && reach != Reach::Bare
-                    && !along
-                {
-                    keys.push(key);
-                    continue;
-                }
-                if matches!(reach, Reach::Below | Reach::Near) {
-                    paths.extend(children(&path, &node).into_iter().map(|(p, _)| (p, reach)));
-                }
-                if reach == Reach::Below {
-                    match &node {
-                        Node::World { .. } => keys.push(LeafKey::Config),
-                        Node::Tables(hs) => {
-                            let own = (0..).zip(hs).filter(|(_, h)| **h != Hash::ZERO);
-                            keys.extend(own.map(|(i, _)| LeafKey::Table(i)));
+                for (path, node) in way_to(t, id) {
+                    if !seen.insert(path.clone()) {
+                        continue;
+                    }
+                    match path {
+                        TreePath::Placed { at: Placed::Thing(_), .. } => things.push((path, Reach::Below)),
+                        _ => {
+                            nodes.push((path, node));
+                            used += nodes.last().map_or(0, size);
                         }
-                        Node::Thing { .. } => keys.extend(record_at(&path, &node)),
-                        _ => {}
                     }
                 }
-                nodes.push((path, node));
-                used += nodes.last().map_or(0, size);
-                if n <= asked {
-                    first = used;
-                }
             }
+            things
+        }
+    };
+    // Those asked for come first, and take `first` bytes.
+    let (asked, mut first, mut n) = (paths.len(), 0, 0);
+    let mut paths = VecDeque::from(paths);
+    while let Some((path, reach)) = paths.pop_front().filter(|_| used < most) {
+        n += 1;
+        let along = n > asked && reach == Reach::Near;
+        if along && used - first >= first.max(NEAR_LEAST) {
+            break;
+        }
+        let Some(node) = node_of(t, &path) else { continue };
+        if let (Node::Leaf { .. }, Some(key)) = (&node, record_at(&path, &node))
+            && reach != Reach::Bare
+            && !along
+        {
+            keys.push(key);
+            continue;
+        }
+        if matches!(reach, Reach::Below | Reach::Near) {
+            let below = children(&path, &node).into_iter().map(|(p, _)| p);
+            paths.extend(below.filter(|p| near.is_none_or(|n| is_near(p, &n))).map(|p| (p, reach)));
+        }
+        if reach == Reach::Below {
+            match &node {
+                Node::World { .. } => keys.push(LeafKey::Config),
+                Node::Tables(hs) => {
+                    let own = (0..).zip(hs).filter(|(_, h)| **h != Hash::ZERO);
+                    keys.extend(own.map(|(i, _)| LeafKey::Table(i)));
+                }
+                Node::Thing { .. } => keys.extend(record_at(&path, &node)),
+                _ => {}
+            }
+        }
+        nodes.push((path, node));
+        used += nodes.last().map_or(0, size);
+        if n <= asked {
+            first = used;
         }
     }
     // Each record once, however often it was named.
@@ -2926,7 +3320,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            wants.add(Want { what, hash: Hash([n as u8; 32]), above: Above::default() });
+            wants.add(Want { what, hash: Hash([n as u8; 32]), above: Above::default(), lies: None });
         }
         let which = |w: Option<Want>| w.map(|w| w.hash.0[0]);
         assert_eq!(which(wants.record(&LeafKey::Object(id("122")), None)), None, "121 is before it and not above it");
@@ -2979,6 +3373,7 @@ mod by_cell_tests {
             sent_at: now,
             heard_at: now,
             arrived: None,
+            flow: Flow::default(),
             phase: Phase::Importing,
             leaves: Vec::new(),
             absent: BTreeSet::new(),
@@ -2992,6 +3387,7 @@ mod by_cell_tests {
             named_hashes: BTreeSet::new(),
             image: None,
             bytes: 0,
+            place: None,
         }
     }
 
@@ -3016,7 +3412,7 @@ mod by_cell_tests {
         let mut rep = pull_of(key, from.root());
         let mut nodes = 0;
         let first = Wanted::Path { path: TreePath::World, bare: false };
-        let mut queue = VecDeque::from([Want { what: first, hash: from.root(), above: Above::default() }]);
+        let mut queue = VecDeque::from([Want { what: first, hash: from.root(), above: Above::default(), lies: None }]);
         while let Some(w) = queue.pop_front() {
             let first = format!("{:?}", w.what);
             let asked = match &w.what {
@@ -3090,7 +3486,7 @@ mod by_cell_tests {
         let key = Key { line: theirs.line(), frame: theirs.frame() };
         let mut rep = pull_of(key, from.root());
         let first = Wanted::Path { path: TreePath::World, bare: false };
-        let mut left = vec![Want { what: first, hash: from.root(), above: Above::default() }];
+        let mut left = vec![Want { what: first, hash: from.root(), above: Above::default(), lies: None }];
         let (mut trips, mut bytes) = (0, 0);
         while !left.is_empty() {
             trips += 1;
@@ -3175,7 +3571,7 @@ mod by_cell_tests {
             (Wanted::Key(LeafKey::Placed(oid(7))), 7),
             (Wanted::Path { path: place(8), bare: false }, 2),
         ] {
-            wants.add(Want { what, hash: hash(n), above: Above::default() });
+            wants.add(Want { what, hash: hash(n), above: Above::default(), lies: None });
         }
         let placed = |id: u128| LeafKey::Placed(oid(id));
         let which = |w: Option<Want>| w.map(|w| format!("{:?}", w.what));
@@ -3268,7 +3664,8 @@ mod by_cell_tests {
             }
             5 => w.insert(id, Folder::default()).expect("a folder"),
             6 => w.insert(id, Protection { owner: ME }).expect("protected"),
-            7 => w.destroy_for_test(id),
+            7 if next(3) == 0 => w.destroy_for_test(id),
+            7 => w.delete_for_test(id, Frame(next(3))),
             8 => w.cooldown_for_test(MemberKey([next(2) as u8; 32]), oid(1 + u128::from(next(30))), Frame(next(3))),
             _ => {
                 let (x, z) = (next(9) as f64 * 11.0, next(9) as f64 * 11.0);
@@ -3344,6 +3741,23 @@ mod by_cell_tests {
                 assert_eq!(keys, vec![key], "of {x}");
                 assert_eq!(mine.import(D, &import).expect("taken").root_hash(D), theirs.root_hash(D));
             }
+        }
+    }
+
+    /// One that went leaves its mark in its cell, which is fetched by itself: in place of the thing, and away again with it.
+    #[test]
+    fn a_mark_comes_in_place_of_its_thing() {
+        let w = world(20);
+        let mut later = w.clone();
+        later.delete_for_test(oid(7), Frame(9));
+        let mark = LeafKey::Rows { table: pe_world::tree::table::TOMBSTONES, id: oid(7) };
+        for (theirs, mine, comes, goes) in
+            [(&later, &w, mark, LeafKey::Placed(oid(7))), (&w, &later, LeafKey::Placed(oid(7)), mark)]
+        {
+            let (import, ..) = pulled(theirs, Some(mine), false);
+            let keys: Vec<LeafKey> = import.records.iter().map(|r| r.key).collect();
+            assert_eq!((keys, &import.absent), (vec![comes], &vec![goes]));
+            assert_eq!(mine.import(D, &import).expect("taken").root_hash(D), theirs.root_hash(D));
         }
     }
 }

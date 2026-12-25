@@ -11,10 +11,11 @@ use std::sync::{Arc, OnceLock};
 
 use box3d_rust::group::{GroupRef, GroupShape};
 use box3d_rust::group_bytes::{
-    Geometries, put_bytes, read_body, read_geometry, read_group, take_bytes, write_body, write_geometry, write_group,
+    Geometries, Shared, put_bytes, read_body, read_geometry, read_group, take_bytes, write_body, write_geometry,
+    write_group,
 };
 use box3d_rust::id_free::read_world_record;
-use box3d_rust::recording::{GeometryRegistry, RecBuffer, SnapReader};
+use box3d_rust::recording::{RecBuffer, SnapReader};
 use box3d_rust::shape::ShapeGeometry;
 use box3d_rust::solver_set::FIRST_SLEEPING_SET;
 
@@ -27,7 +28,7 @@ use crate::player::PlayerState;
 use crate::world::{BACK_NAME, JointKey, JointKind};
 
 const MAGIC: u32 = 0x5045_4750; // "PEGP"
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Why [`GroupedImage::with_part`] refused a part.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,14 +77,9 @@ fn put_count(buf: &mut RecBuffer, n: usize) {
 
 /// Ids in rising order, each once, none of them [`ObjectId::NONE`].
 fn take_ids(r: &mut SnapReader<'_>) -> Option<Vec<ObjectId>> {
-    take_any_order(r).filter(|ids| ids.windows(2).all(|w| w[0] < w[1]))
-}
-
-/// Ids, each once, none of them [`ObjectId::NONE`], in whatever order.
-fn take_any_order(r: &mut SnapReader<'_>) -> Option<Vec<ObjectId>> {
     let ids: Vec<ObjectId> = (0..r.count(16)).map(|_| take_id(r)).collect();
-    let mut once = BTreeSet::new();
-    (r.ok && ids.iter().all(|id| !id.is_none() && once.insert(*id))).then_some(ids)
+    let rising = ids.windows(2).all(|w| w[0] < w[1]);
+    (r.ok && rising && ids.iter().all(|id| !id.is_none())).then_some(ids)
 }
 
 fn put_ids(buf: &mut RecBuffer, ids: &[ObjectId]) {
@@ -91,11 +87,18 @@ fn put_ids(buf: &mut RecBuffer, ids: &[ObjectId]) {
     ids.iter().for_each(|&id| put_id(buf, id));
 }
 
-fn write_saved(buf: &mut RecBuffer, g: &BodyGroup, registry: &mut GeometryRegistry) -> Option<()> {
+/// The same bytes from every world with this group: its static bodies and joints are saved in the order of that world's own numbers, and are written by theirs.
+fn write_saved(buf: &mut RecBuffer, g: &BodyGroup, geometry: &mut Shared) -> Option<()> {
+    let mut statics: Vec<usize> = (0..g.statics.len()).collect();
+    statics.sort_unstable_by_key(|&s| g.statics[s]);
+    let mut place = vec![0; statics.len()];
+    statics.iter().enumerate().for_each(|(at, &s)| place[s] = at);
+    let mut joints: Vec<usize> = (0..g.joints.len()).collect();
+    joints.sort_unstable_by_key(|&j| g.joints[j].0.0);
     put_ids(buf, &g.objects);
-    put_ids(buf, &g.statics);
-    write_group(buf, &g.image, registry)?;
-    for &(key, kind) in &g.joints {
+    put_ids(buf, &statics.iter().map(|&s| g.statics[s]).collect::<Vec<_>>());
+    write_group(buf, &g.image, (&place, &joints), geometry)?;
+    for (key, kind) in joints.iter().map(|&j| g.joints[j]) {
         buf.append_u64(key.0);
         buf.append_u8(kind as u8);
     }
@@ -118,8 +121,7 @@ fn named_well(shapes: &[GroupShape]) -> bool {
 }
 
 fn read_saved(r: &mut SnapReader<'_>, geometry: &Geometries, step: u64) -> Option<SavedGroup> {
-    // A group lists its static bodies in the order of the world it was saved from.
-    let (objects, statics) = (take_ids(r)?, take_any_order(r)?);
+    let (objects, statics) = (take_ids(r)?, take_ids(r)?);
     let mut image = read_group(r, geometry, statics.len(), step)?;
     if objects.is_empty() || image.bodies.len() != objects.len() || !image.bodies.iter().all(|b| named_well(&b.shapes))
     {
@@ -211,7 +213,10 @@ impl Part {
                 return None;
             }
             let marked = body.shapes.iter().any(|s| s.moved);
-            statics.push((id, SavedStatic { marked, digest: OnceLock::new(), row: OnceLock::new(), body }));
+            statics.push((
+                id,
+                SavedStatic { marked, digest: OnceLock::new(), row: OnceLock::new(), built: OnceLock::new(), body },
+            ));
         }
         let mut groups = Vec::new();
         for _ in 0..r.count(16) {
@@ -265,7 +270,7 @@ impl GroupedImage {
 impl GroupedImage {
     /// The part of this state that says what `ids` are, moving or static, as bytes: the groups that hold them, the static
     /// bodies among them, and which of them this state doesn't have; with the geometry their shapes use and the world's own
-    /// record. Refused off the canonical rules, where there is no hash to compare the result with.
+    /// record. Two machines with the same state give the same bytes. Refused off the canonical rules, where there is no hash to compare the result with.
     pub fn part(&self, ids: &[ObjectId]) -> Result<Vec<u8>, PhysicsError> {
         let world = self.world.as_ref().ok_or(PhysicsError::InvalidValue("a part off the canonical rules"))?;
         let (mut leasts, mut statics, mut gone) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
@@ -278,24 +283,24 @@ impl GroupedImage {
                 gone.insert(id);
             }
         }
-        // The bodies name the geometry by its place, so they are written first and put behind it.
-        let (mut registry, mut bodies) = (GeometryRegistry::new(), RecBuffer::new());
+        // What geometry there is shows as the bodies are written, so they are put behind it afterwards.
+        let (mut geometry, mut bodies) = (Shared::default(), RecBuffer::new());
         put_ids(&mut bodies, &gone.into_iter().collect::<Vec<_>>());
         put_count(&mut bodies, statics.len());
         let compound = PhysicsError::InvalidValue("a part with a compound shape");
         for id in &statics {
             put_id(&mut bodies, *id);
-            write_body(&mut bodies, &self.statics[id].body, &mut registry).ok_or(compound.clone())?;
+            write_body(&mut bodies, &self.statics[id].body, &mut geometry).ok_or(compound.clone())?;
         }
         put_count(&mut bodies, leasts.len());
         for least in &leasts {
-            write_saved(&mut bodies, &self.groups[least].group, &mut registry).ok_or(compound.clone())?;
+            write_saved(&mut bodies, &self.groups[least].group, &mut geometry).ok_or(compound.clone())?;
         }
         let mut out = RecBuffer::new();
         out.append_u32(MAGIC);
         out.append_u32(VERSION);
         put_bytes(&mut out, world);
-        write_geometry(&mut out, &registry);
+        write_geometry(&mut out, &geometry);
         out.append(&bodies.data);
         Ok(out.data)
     }
@@ -342,6 +347,9 @@ impl GroupedImage {
             .collect();
         let mut groups = self.groups.clone();
         groups.replace(&replaced, new);
+        // The part has no lists: what stays keeps its own ([`GroupedImage::with_waits`] adds what came beside it).
+        let went = named.iter().filter(|id| groups.least_of(**id).is_none() && !statics.contains_key(id));
+        let waits = super::both_waits(self.waits.as_ref(), went, None);
         Ok(GroupedImage {
             step: part.state.step,
             // Equal generations mean equal statics, in this process: other statics need one of their own.
@@ -354,6 +362,7 @@ impl GroupedImage {
             statics,
             groups,
             couplings: None,
+            waits,
             world: Some(part.world),
             last_tree: self.last_tree.clone(),
         })
