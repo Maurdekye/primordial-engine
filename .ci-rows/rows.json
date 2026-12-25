@@ -1,0 +1,157 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b2a9b2e318be280d4bc8cb627f5fa7d333fd72e7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b2a9b2e318be280d4bc8cb627f5fa7d333fd72e7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-seams"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "75cd21bac31d7afb276569e68b27fe8032fffcd5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "drive",
+    "--",
+    "how_somebody_moved_themselves_in_a_visit_that_is_over_is_told_to_nobody"
+   ],
+   "fails": [
+    "how_somebody_moved_themselves_in_a_visit_that_is_over_is_told_to_nobody"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fb8f60a0993db101f2a28c83445f64d898d06a1b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "drive",
+    "--",
+    "how_somebody_moved_themselves_in_a_visit_that_is_over_is_told_to_nobody"
+   ],
+   "fails": [
+    "how_somebody_moved_themselves_in_a_visit_that_is_over_is_told_to_nobody"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9533deced633986539759a52355c8b8d720400ad",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "drive",
+    "--",
+    "how_somebody_moved_themselves_in_a_visit_that_is_over_is_told_to_nobody"
+   ],
+   "fails": [
+    "how_somebody_moved_themselves_in_a_visit_that_is_over_is_told_to_nobody"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9533deced633986539759a52355c8b8d720400ad",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "what_somebody_carried_who_is_gone_lies_in_the_same_place_for_whoever_is_told_of_it"
+   ],
+   "fails": [
+    "what_somebody_carried_who_is_gone_lies_in_the_same_place_for_whoever_is_told_of_it"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1a37f2173be2b645a05a4fb0ae11db6507e50574",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "drive",
+    "--",
+    "how_somebody_moved_themselves_in_a_visit_that_is_over_is_told_to_nobody"
+   ],
+   "fails": [
+    "how_somebody_moved_themselves_in_a_visit_that_is_over_is_told_to_nobody"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
