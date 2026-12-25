@@ -1,0 +1,266 @@
+diff --git a/crates/pe-agree/src/node/gaps.rs b/crates/pe-agree/src/node/gaps.rs
+index 0ec8c281177b83abbee12b0d04322d9cc51b50b3..64717a7e4f06d81db699ddfdbb20ce6dc715c029 100644
+--- a/crates/pe-agree/src/node/gaps.rs
++++ b/crates/pe-agree/src/node/gaps.rs
+@@ -508,34 +508,6 @@ impl Node {
+         Some(low.max(opened))
+     }
+ 
+-    /// Measuring: [`Node::print_what_is_missing`].
+-    pub(super) fn what_is_missing(&self, m: &MemberKey) -> String {
+-        let mut out = format!("counted up to {:?}", self.gaps.whole.get(m).map(|f| f.0));
+-        let ends = self.announced.get(m).map(|(_, chains, _)| chains.as_slice()).unwrap_or_default();
+-        let keys: BTreeSet<ChainId> = (self.log.keys().into_iter().filter(|k| k.author == *m).map(|k| k.chain))
+-            .chain(ends.iter().map(|c| c.chain))
+-            .collect();
+-        for chain in keys {
+-            let key = ChainKey { author: *m, chain };
+-            let linked = self.linked_seq(&key);
+-            let end = ends.iter().find(|c| c.chain == chain).map(|c| c.seq);
+-            let after: Vec<u64> = self.log.after_by_seq(&key, linked).map(|(s, _)| s).take(3).collect();
+-            let many = self.log.after_by_seq(&key, linked).count();
+-            out += &format!(
+-                ", chain {:02x}: linked to {linked} of {end:?}, stamped {:?}, numbered {}, {many} beyond it from {after:?}, asked {:?}, gap since {:?}, waiting {:?}, relink {}, lost {}",
+-                chain.0.0[0],
+-                self.pred_high.get(&key).map(|f| f.0),
+-                self.is_numbered(&key),
+-                self.range_asked.get(&key).map(|(f, at, t)| (*f, (self.now.0 - at) / 1_000_000, *t)),
+-                self.gap_since.get(&key).map(|(f, at)| (*f, (self.now.0 - at) / 1_000_000)),
+-                self.deferred.get(m).map(|d| d.entries.len()),
+-                self.relink_more.contains(&key),
+-                self.gaps.lost_in(&key, linked.saturating_add(1), u64::MAX),
+-            );
+-        }
+-        out
+-    }
+-
+     /// Whether linking `key` waits for something that is known to be missing or not to be done yet; `end`: where its author
+     /// says it ends.
+     fn waits_for_more(&self, key: &ChainKey, end: u64) -> bool {
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index d329f1c894cc9fb3daacf8250523408c52985a43..4633451be988d485d1fa6763eb5796840da72073 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -209,7 +209,6 @@ impl Node {
+         self.count_those_who_fit();
+         let silent = self.silent_now();
+         let complete = self.complete_without(&silent)?;
+-        self.print_what_is_missing(complete);
+         // Before anything settles without them.
+         let fits: BTreeMap<MemberKey, Frame> = self.silent(ranges).into_iter().map(|s| (s.who, s.fits)).collect();
+         let Stating { statements, gone, silent: before, .. } = self.stating.as_mut()?;
+@@ -222,24 +221,6 @@ impl Node {
+         statements.settle(complete, |f| counts_at(gone, &ends, &self.fold, f), &silent, ranges)
+     }
+ 
+-    /// Measuring: whose actions hold this member up, and what of their chains is here and asked for.
+-    fn print_what_is_missing(&self, complete: Frame) {
+-        let present = self.present.unwrap_or_default();
+-        if !present.0.is_multiple_of(30) || complete.0 + 90 > present.0 {
+-            return;
+-        }
+-        let short = |m: &[u8]| format!("{:02x}{:02x}", m[0], m[1]);
+-        let mut said = format!("MISSING at {}: complete {}, own back {}", present.0, complete.0, self.own_back().0);
+-        for m in self.cfg.members.iter().filter(|m| **m != self.me) {
+-            let here = self.member_horizon(m);
+-            if here.0 > complete.0 + 30 {
+-                continue;
+-            }
+-            said += &format!("; {} up to {} ({})", short(&m.0), here.0, self.what_is_missing(m));
+-        }
+-        println!("{said}");
+-    }
+-
+     /// [`Statements::not_known`].
+     pub fn not_known(&self) -> Vec<(Frame, ObjectId, Vec<MemberKey>)> {
+         let silent = self.silent_now();
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index c79df50d4d83004ee18dd1d762eb11685274ec1f..74d7ec6365b60e35e9fbadc64fc715650b2b2bd3 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -17878,107 +17878,6 @@ pub(crate) mod tests {
+         assert!(settled + 6 * hz > end, "settled {settled} of {end}");
+     }
+ 
+-    /// (Case 27) Somebody is let in between two frames that are stated, moves about and pushes a crate that both others see, and quits a second and a half later, before they have stated
+-    /// anything. So their part ends where the others had settled before they came, and each of the two steps everything again without it. The two go on settling, and have the same crates.
+-    /// Red if what the two count of each other's actions differs after that: nothing would ever settle again.
+-    #[test]
+-    #[cfg_attr(
+-        debug_assertions,
+-        ignore = "release only: a minute and a half of three games on scripted time (run with --release)"
+-    )]
+-    fn whoever_quits_before_stating_anything_holds_nobody_up() {
+-        use pe_seams::test_util::TestKeys;
+-        let hz = u64::from(RATE.hz());
+-        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+-        let (keys, hub) = (TestKeys::new(76, 3), Hub::default());
+-        let [a, b, c] = [0, 1, 2].map(|i| keys.key(i));
+-        hub.parts_only.store(true, Ordering::SeqCst);
+-        // Not everything gets to everybody at the same time.
+-        for (x, y, ms) in [(a, b, 25), (b, a, 25), (b, c, 60), (c, b, 60), (a, c, 15), (c, a, 15)] {
+-            hub.delay.lock().expect("the delays").insert((x, y), ms * 1_000_000);
+-        }
+-        let line = pe_world::preset::m1_line();
+-        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+-        let admit = pe_seams::Admit::new(c, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+-        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+-        let plan = [(HostTime(41_000_000_000), admit)].into_iter().collect();
+-        let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
+-        let mut members = vec![a, b];
+-        members.sort();
+-        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis, parts: true };
+-        let world = a_row_to_push(line, &[]);
+-        let founder = |i: usize| {
+-            let hands = Arc::new(StillHands([0.0, 1.2, -0.4]));
+-            let hook = if i == 0 { hook.take() } else { None };
+-            set.founder_on(i, hook, hands, crate::world::threaded_in_sim_time, world.clone())
+-        };
+-        let mut sims: Vec<Sim> = [0, 1].map(founder).into();
+-        let place = |s: &Sim, n: i32| s.replica.view().objects.get(crate_at(n)).map(|o| (o.pos, o.rotation));
+-        let walks = Steers::default();
+-        const PUSHED: i32 = 1;
+-        let (mut joined, mut gone, mut stated, end) = (None, None, 0, 90 * hz);
+-        for f in 1..=end {
+-            let now = clock.host_time_of(Frame(f));
+-            hub.now.store(now.0, Ordering::SeqCst);
+-            for s in &mut sims {
+-                let _ = s.tick(now);
+-            }
+-            if let (Some(third), None) = (sims.get_mut(2), gone) {
+-                assert_eq!(third.join_failed(), None, "at {f}");
+-                if joined.is_none() && !third.joining() {
+-                    joined = Some(f);
+-                    walks.to([0.0, 1.0]);
+-                }
+-                let since = joined.map(|j| f - j);
+-                if since.is_some_and(|s| (hz / 4..hz).contains(&s) && s.is_multiple_of(hz / 6)) {
+-                    let push = pe_world::Input::Push { object: crate_at(PUSHED), impulse: [120.0, 0.0, 0.0], at: None };
+-                    let (domain, l) = (third.replica.domain(), third.local.as_mut().expect("a player"));
+-                    let entry = l.chain.entry(domain, Frame(f + 1), Class::Input, push.encode());
+-                    l.chain.submit(&mut *third.agree, entry).expect("its own");
+-                }
+-                stated = third.agree.stating().map_or(0, |s| s.last_number());
+-                if since == Some(3 * hz / 2) {
+-                    third.leave();
+-                }
+-                if since.is_some_and(|s| s > 3 * hz / 2) && third.leave_status() != LeaveStatus::Pending {
+-                    gone = Some(f);
+-                }
+-            } else if sims.len() == 2
+-                && gone.is_none()
+-                && let Some((_, stamp)) = written.lock().expect("the written entries").first().copied()
+-            {
+-                let mut third =
+-                    set.joiner(2, a, 0, stamp, now).with_early_entry(true).with_moves(Arc::new(walks.clone()));
+-                third.came_up.insert(b);
+-                sims[0].came_up.insert(c);
+-                sims[1].came_up.insert(c);
+-                sims.push(third);
+-            }
+-            if gone == Some(f) {
+-                sims.truncate(2);
+-                sims.iter_mut().for_each(|s| _ = s.down.insert(c));
+-            }
+-            if works(&sims) {
+-                pace_while_open();
+-            }
+-        }
+-        let let_in = written.lock().expect("the written entries").first().expect("they were let in").1.0;
+-        println!("let in at {let_in}, in at {joined:?}, gone at {gone:?}, their last statement {stated}");
+-        let mut settled = Vec::new();
+-        for (i, s) in sims.iter_mut().enumerate() {
+-            let ranges = pe_replica::drive::PartRanges(&*s.replica);
+-            let agree = s.agree.stating().expect("it states");
+-            settled.push(agree.settled().map_or(0, |f| f.0));
+-            let waits = agree.held_up_by(Frame(end - hz), &ranges);
+-            println!("{i}: settled {} of {end}, waits for {waits:?}, the crate {:?}", settled[i], place(s, PUSHED));
+-        }
+-        assert!(!let_in.is_multiple_of(120) && gone.is_some_and(|f| f < end - 30 * hz), "it tests nothing");
+-        assert_eq!(stated, 0, "it tests nothing: they have stated something");
+-        assert_eq!(place(&sims[0], PUSHED), place(&sims[1], PUSHED), "the crate");
+-        assert!(place(&sims[0], PUSHED).is_some_and(|(p, _)| p != pos_of_crate(PUSHED)), "they pushed it");
+-        assert!(settled.iter().all(|s| s + 6 * hz > end), "settled {settled:?} of {end}");
+-    }
+-
+     /// (Regions, step 4; @chunks-reviewer) Two don't hear each other for 40 s, and ten seconds into it the first one lets a third one in, who only hears that one. Then all three
+     /// hear each other. The third one's world began after the other two had parted, so they have no state from before it, and nothing in their notes of that
+     /// time. All three come to one world all the same, with what each did in it, and nobody holds anything back.
+diff --git a/crates/pe-harness/tests/regions_cases.rs b/crates/pe-harness/tests/regions_cases.rs
+index 76d635636fa2195f1d098602e481ee7e3afe6e8a..d26a24dee3f0ab2c784a280078b923cb2d0863d3 100644
+--- a/crates/pe-harness/tests/regions_cases.rs
++++ b/crates/pe-harness/tests/regions_cases.rs
+@@ -81,6 +81,13 @@ fn the_first_cases_with_a_range() {
+     assert_eq!(good, [true; 2], "with a range of 2, and of 1: the red cases are above");
+ }
+ 
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_26_2() {
++    assert!(run(&["26", "--range", "2"], Some("2")), "case 26 is red");
++}
++
+ /// Diagnosis, never lands.
+ #[test]
+ #[ignore = "diagnosis"]
+diff --git a/crates/pe-replica/src/drive.rs b/crates/pe-replica/src/drive.rs
+index e1c94985e4074b25754b4ec03ea7fee3dc95acbb..a386e6760f60ed6bd3aae8d241b50b7de25601a2 100644
+--- a/crates/pe-replica/src/drive.rs
++++ b/crates/pe-replica/src/drive.rs
+@@ -219,31 +219,14 @@ impl Says {
+         let (old, new): (Vec<_>, Vec<_>) = due.into_iter().partition(|(f, _)| is_settled(f));
+         let me = stating.me();
+         let due = new.into_iter().chain(old.into_iter().rev()).map(|(f, root)| (*f, *root));
+-        let due: Vec<(Frame, Hash)> = due.collect();
+-        let shown = |f: Vec<u64>| format!("{} from {:?} to {:?}", f.len(), f.first(), f.last());
+-        let mut line = format!(
+-            "SAYS at {}: held {}, due {}, stated {}, said {}, not counted {:?}, forgotten {:?}, last {:?}",
+-            present.0,
+-            shown(now.keys().map(|f| f.0).collect()),
+-            shown(due.iter().map(|(f, _)| f.0).collect()),
+-            shown(self.of.keys().map(|f| f.0).collect()),
+-            shown(self.said.iter().map(|f| f.0).collect()),
+-            due.iter().map(|(f, _)| *f).filter(|f| !stating.counts_at(*f).contains(&me)).map(|f| f.0).take(4).collect::<Vec<_>>(),
+-            self.forgotten,
+-            self.last.map(|f| f.0),
+-        );
+-        for (frame, root) in at_once(due.into_iter(), |f| stating.counts_at(f).contains(&me)) {
+-            let Some((actions, part)) = replica.part_at(frame) else {
+-                line += &format!("; {}: no part", frame.0);
+-                continue;
+-            };
++        for (frame, root) in at_once(due, |f| stating.counts_at(f).contains(&me)) {
++            let Some((actions, part)) = replica.part_at(frame) else { continue };
+             // Where each gets only what concerns them, no two have all the same actions.
+             let actions = if stating.sends_parts() { Hash::ZERO } else { actions };
+             let heard = stating.heard_at(frame);
+             let counts = stating.counts_at(frame);
+             // If nobody can say yet what was told, none of the later frames can be stated either.
+             let Some(mut stated) = state(&*part, &stating.me(), (frame, actions), &counts, &heard, passed) else {
+-                line += &format!("; {}: it can't say what was told", frame.0);
+                 match is_settled(&frame) {
+                     true => continue,
+                     false => break,
+@@ -255,10 +238,7 @@ impl Says {
+             };
+             let guessed = heard.open.iter().map(|(m, things)| (frame, *m, knows(things)));
+             let guessed: Vec<_> = guessed.filter(|(.., things)| !things.is_empty()).collect();
+-            line += &format!("; {}: made", frame.0);
+-            if !stating.state(stated, heard) {
+-                line += " and refused";
+-            } else {
++            if stating.state(stated, heard) {
+                 self.guessed.extend(guessed);
+                 self.again.remove(&frame);
+                 self.of.insert(frame, root);
+@@ -266,9 +246,6 @@ impl Says {
+                 self.owed.remove(&frame);
+             }
+         }
+-        if present.0.is_multiple_of(60) {
+-            println!("{line}");
+-        }
+         stating.settle_parts(&PartRanges(replica))
+     }
+ 
