@@ -7,7 +7,8 @@
 //
 // Two variants are compiled from this one source (shaders.rs, `Sources`): single-view, where `VIEW_INDEX` is 0
 // and each view has its own uniform slot, and multiview, where `/*VIEW*/` becomes the `view_index` builtin and one
-// slot holds both eyes.
+// slot holds both eyes. Each has another variant for what comes into view or leaves it with its place, in which the marks
+// `/*FADE_..*/` become code: how much of a thing is there goes along, and the pixels that aren't are left out.
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -23,7 +24,7 @@ struct Instance {
     m2: vec4<f32>,
     color: vec4<f32>,
     emissive_rough: vec4<f32>,
-    params: vec4<f32>, // metalness, the material's row (mapped.wgsl), -, -
+    params: vec4<f32>, // metalness, the material's row (mapped.wgsl), its fade (`share_of`), -
 };
 
 // Each region's middle, relative to the anchor. The first is the anchor itself, for what isn't kept.
@@ -38,7 +39,28 @@ struct VOut {
     @location(3) emissive_rough: vec4<f32>,
     @location(4) metal: f32,
     @location(5) eye: vec3<f32>,
+    /*FADE_IO*/
 };
+
+// How long a fade takes, and where its clock starts again, seconds: instances.rs's `FADE` and `CLOCK_ROUND`.
+const FADE: f32 = 0.3;
+const CLOCK_ROUND: f32 = 4096.0;
+
+// How much of a thing is there: instances.rs's `Fade::mark` says when that began to change.
+fn share_of(i: Instance) -> f32 {
+    let mark = i.params.z;
+    if mark == 0.0 {
+        return 1.0;
+    }
+    let since = bitcast<f32>(g.counts.w) - (abs(mark) - 1.0);
+    let gone = clamp((since - CLOCK_ROUND * round(since / CLOCK_ROUND)) / FADE, 0.0, 1.0);
+    return select(1.0 - gone, gone, mark > 0.0);
+}
+
+// The place on the thing itself, metres: it turns and moves with it, so the grain does too.
+fn on_thing(v: VIn, i: Instance) -> vec3<f32> {
+    return v.pos * vec3<f32>(length(i.m0.xyz), length(i.m1.xyz), length(i.m2.xyz));
+}
 
 // Where a vertex is. The two translations are added first: near the eye they nearly cancel.
 fn place_of(v: VIn, i: Instance) -> vec3<f32> {
@@ -65,6 +87,7 @@ fn vs_main(v: VIn/*VIEW*/) -> VOut {
     o.color = i.color;
     o.emissive_rough = i.emissive_rough;
     o.metal = i.params.x;
+    /*FADE_SET*/
     return o;
 }
 
@@ -97,6 +120,26 @@ fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
     return g.light_vp * vec4<f32>(place_of(v, instances[v.drawn.x]), 1.0);
 }
 
+struct SOut {
+    @builtin(position) clip: vec4<f32>,
+    /*FADE_IO*/
+};
+
+// The shadow thins out with its thing. A grain of it is about as wide as a pixel of the shadow map.
+@vertex
+fn vs_fading_shadow(v: VIn) -> SOut {
+    let i = instances[v.drawn.x];
+    var o: SOut;
+    o.clip = g.light_vp * vec4<f32>(place_of(v, i), 1.0);
+    /*FADE_SET*/
+    return o;
+}
+
+@fragment
+fn fs_fading_shadow(i: SOut) {
+    /*FADE_SHADOW*/
+}
+
 // The outline: back faces of a shell pushed out along the normal, by a width that grows with distance so it stays
 // about the same on screen.
 @vertex
@@ -124,13 +167,14 @@ fn shade(i: VOut) -> vec3<f32> {
 
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
+    /*FADE_HOLES*/
     return vec4<f32>(finish(shade(i), i.world, i.eye), 1.0);
 }
 
 // The ghost of the correction cue: the same shading, faint.
 @fragment
 fn fs_ghost(i: VOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(finish(shade(i), i.world, i.eye), i.color.a);
+    return vec4<f32>(finish(shade(i), i.world, i.eye), i.color.a/*FADE_THIN*/);
 }
 
 @fragment
@@ -195,6 +239,7 @@ struct FOut {
     @location(3) uv: vec2<f32>,
     @location(4) both: f32,
     @location(5) rough: f32,
+    /*FADE_IO*/
 };
 
 @vertex
@@ -210,6 +255,7 @@ fn vs_face(v: VIn/*VIEW*/) -> FOut {
     o.uv = vec2<f32>(v.pos.x + 0.5, 0.5 - v.pos.y);
     o.both = i.params.x;
     o.rough = i.emissive_rough.w;
+    /*FADE_SET*/
     return o;
 }
 
@@ -221,6 +267,7 @@ fn fs_face(i: FOut) -> @location(0) vec4<f32> {
     if t.a < 0.5 || (!ahead && i.both < 0.5) {
         discard;
     }
+    /*FADE_HOLES*/
     let n = select(-i.normal, i.normal, ahead);
     return vec4<f32>(finish(shade_at(i.world, n, i.eye, t.rgb, vec3<f32>(0.0), i.rough, 0.0), i.world, i.eye), 1.0);
 }
