@@ -1,0 +1,91 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6b857da68c65529a2290d2bde0875292e5a977e1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_place_is_stored_by_somebody_who_isn_t_there",
+    "what_a_guest_left_stands_beside",
+    "what_a_friend_does_far_away_is_saved",
+    "nothing_goes_when_how_far_things_are_there_changes"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2966b57d32bdb57e95c26278aaeb41963153b08b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_both_did",
+    "what_goes_where_only_one",
+    "what_two_did_apart",
+    "one_who_comes_back_to_two",
+    "what_stood_where_only_one",
+    "who_comes_back_after_somebody_else_joined_makes_one_world_with_both"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6b857da68c65529a2290d2bde0875292e5a977e1",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "335f0f079494f8f2a52769db2eeda0df9a638726",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--locked",
+    "--",
+    "a_place_that_was_asked_for_goes_in"
+   ],
+   "fails": [
+    "a_place_that_was_asked_for_goes_in"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

@@ -5,7 +5,7 @@
 //! and everything here serves it:
 //! - **It sees only what it declares.** Every other byte it could read is zero: undeclared fields, its output rows,
 //!   the object's id, the frame, the seed and the step rate. The host writes every byte of its layout's extent of the
-//!   batch area before each run, and the rest of the area is zero. (pe-sdk's `guest::run` hands it only the extent.)
+//!   batch area before each run, and the rest of the area is zero. (pe-sdk's `run` hands it only the extent.)
 //! - **It keeps nothing.** It runs in an instance of its own, one object a call. After each run the host zeroes the
 //!   extent; then the instance's globals and its memory, the area past the extent included and all but the dead stack,
 //!   must be as they were after instantiation, or the script faults. (Safe Rust can't read a dead stack, and a script
@@ -94,6 +94,10 @@ impl LinkPlan {
         let inputs = (of(|g| &g.reads).into_iter().zip(of(|g| &g.prev))).map(|(a, b)| [a, b].concat()).collect();
         Ok(LinkPlan { ids_at, columns, extent, inputs, outputs: of(|g| &g.writes), mark })
     }
+
+    pub(super) fn mark_at(&self) -> usize {
+        self.mark
+    }
 }
 
 /// A script's links' instance, made at the first run.
@@ -111,15 +115,29 @@ pub(super) fn named(
     store: &SimStore,
     per_player: Option<&Arc<dyn PerPlayer>>,
 ) -> Option<ObjectId> {
+    // As [`read`], also what wasn't found.
     let row = own_row(plan.bound[of].id, object, store, per_player).expect("a bound object has its own bound rows");
     let target = object_of(row[at..at + 16].try_into().expect("an object id"));
     (target.to_u128() != 0).then_some(target)
 }
 
+/// The object that the link reads there: none if that wasn't found ([`part::Partly::not_found`]).
+fn read(
+    plan: &Plan,
+    at: (usize, usize),
+    object: ObjectId,
+    store: &SimStore,
+    per_player: Option<&Arc<dyn PerPlayer>>,
+    part: Option<&part::Partly>,
+) -> Option<ObjectId> {
+    named(plan, at, object, store, per_player).filter(|id| part.is_none_or(|p| !p.not_found(object, *id)))
+}
+
 /// One pass of a link over the objects `look` is unsure of: it runs on those it is due on, as many as may in this frame.
 /// `look` stays unsure of all of those until the next pass. Returns each output row that isn't as the link wants it,
 /// checked, and each new mark, for the caller to write, and the held objects whose `Transform` write was dropped. An
-/// object it fails on goes to `bad` with the fault, and nothing is written there.
+/// object it fails on goes to `bad` with the fault, and nothing is written there. `told` says of an object it can't run on here when it
+/// last ran there and what the run cost elsewhere; `costs` gets what those here did.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn call(
     script: &mut Loaded,
@@ -128,19 +146,31 @@ pub(super) fn call(
     store: &SimStore,
     checks: Checks<'_>,
     report: &mut StageReport,
-    turns: &mut Turns,
+    work: &mut Work,
     bad: &mut Vec<(ObjectId, Fault)>,
-) -> Result<(Rows, Vec<Cmd>, Vec<ObjectId>), Fault> {
+    told: &dyn Fn(ObjectId) -> Option<(u32, u64)>,
+    costs: &mut BTreeMap<ObjectId, u64>,
+) -> Result<(Rows, Vec<ObjectId>), Fault> {
     let link = plan.link.as_ref().expect("a link's plan");
     let marks = script.marks.expect("a script with links has marks");
     let module = script.script.module_hash();
     let now = store.frame().0 as u32;
     let stops = script.stops();
+    let part = checks.part.map(|p| &**p);
     let mut due = Vec::new();
+    let mut missing = Vec::new();
     for &object in look.unsure.iter().filter(|&&o| !is_stopped(stops, store, o)) {
-        let input = match input(plan, link, object, store, checks.per_player) {
+        let there = named_are_here(plan, object, store, checks);
+        let input = match there.and_then(|()| input(plan, link, object, store, checks.per_player, part)) {
             Ok(input) => input,
             Err(f) => {
+                if matches!(f, Fault::NotHere(_)) {
+                    missing.push(object);
+                    // It takes its turn as where it ran.
+                    if let Some((ran, _)) = told(object) {
+                        due.push(((if ran == 0 { now } else { ran }, ran != 0), object, None));
+                    }
+                }
                 bad.push((object, f));
                 continue;
             }
@@ -149,14 +179,15 @@ pub(super) fn call(
         if !fits(mark, &module, &input, &outputs(plan, link, object, store)) {
             // One it has never seen gets behind all that wait already, and before those that run in this frame.
             let place = if mark == Mark::default() { now } else { mark.ran };
-            due.push(((place, mark.of != 0), object, input));
+            due.push(((place, mark.of != 0), object, Some(input)));
         }
     }
     report.join_steps += look.unsure.len() as u64;
     // One it runs on may still not rest: a hold refused its write, or it reads what this pass writes.
-    look.unsure = due.iter().map(|d| d.1).collect();
+    // And where what it reads isn't here, until that has come.
+    look.unsure = due.iter().map(|d| d.1).chain(missing).collect();
     if due.is_empty() {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new()));
     }
     // Longest ago first.
     due.sort_by_key(|d| (d.0, d.1));
@@ -165,13 +196,23 @@ pub(super) fn call(
     let mut kept = script.links.inst.take();
     let area = script.manifest.batch_addr as usize..(script.manifest.batch_addr + script.manifest.batch_cap) as usize;
     let (mut rows, mut held): (Rows, Vec<ObjectId>) = (Vec::new(), Vec::new());
-    let (mut used, mut ran) = (0, 0);
+    let (key, none) = (script.key, Arc::from([]));
+    let mut waiting = Vec::new();
     let size = store.registry().get(marks).expect("bound at bind").size();
     for (_, object, input) in &due {
-        if !turns.another(used) {
-            break;
+        // In a cell that is over its budget no script runs any more, and one it was stopped in has no say here.
+        if work.out(key, *object) {
+            continue;
         }
-        ran += 1;
+        let Some(input) = input else {
+            work.turned(*object, told(*object).map_or(0, |t| t.1), &none);
+            continue;
+        };
+        // Others may still have room, in their cells.
+        if !work.turn(*object) {
+            waiting.push(*object);
+            continue;
+        }
         let mut inst = match kept.take() {
             Some(i) => i,
             None => script
@@ -183,7 +224,9 @@ pub(super) fn call(
         let (output, fuel) = match run_one(&mut inst, plan, link, area.clone(), input, report) {
             Ok(r) => r,
             Err(f) => {
-                used += work::link_run(memory, LINK_FUEL, &[], 0);
+                let n = work::link_run(memory, LINK_FUEL, &[], 0);
+                work.turned(*object, n, &none);
+                costs.insert(*object, n);
                 bad.push((*object, f));
                 continue;
             }
@@ -191,7 +234,9 @@ pub(super) fn call(
         kept = Some(inst);
         let (first, was_held) = (rows.len(), held.len());
         if let Err(f) = place(script, plan, link, *object, &output, store, checks, &mut rows, &mut held) {
-            used += work::link_run(memory, fuel, &[], 0);
+            let n = work::link_run(memory, fuel, &[], 0);
+            work.turned(*object, n, &none);
+            costs.insert(*object, n);
             rows.truncate(first);
             held.truncate(was_held);
             bad.push((*object, f));
@@ -201,22 +246,25 @@ pub(super) fn call(
         // read, not what it would read after this pass, which may write another object's row that it follows.
         let mark = Mark { of: of(&module), ran: now, seen: seen(&module, input, &output) };
         rows.push((marks, *object, mark.write(store.get_raw(marks, *object), size, link.mark)));
-        used += work::link_run(memory, fuel, &rows[first..], above(plan, *object, store, checks.per_player));
+        let n = work::link_run(memory, fuel, &rows[first..], above(plan, *object, store, checks.per_player, part));
+        work.turned(*object, n, &none);
+        costs.insert(*object, n);
     }
-    turns.end(used);
     // One that waits for its first run keeps its place.
-    for &(_, object, _) in &due[ran..] {
+    let drives = || plan.bound.iter().filter(|b| b.access == Access::Write).map(|b| b.id);
+    for &object in &waiting {
+        work.wait(object, drives());
         let row = store.get_raw(marks, object);
         if Mark::read(row, link.mark) == Mark::default() {
             rows.push((marks, object, Mark { ran: now, ..Mark::default() }.write(row, size, link.mark)));
         }
     }
-    report.waiting += (due.len() - ran) as u32;
+    report.waiting += waiting.len() as u32;
     // The rows it writes may be ones the systems' area still holds from before.
     script.resident.clear();
     script.resident_ids.clear();
     script.links.inst = kept;
-    Ok((rows, Vec::new(), held))
+    Ok((rows, held))
 }
 
 /// What a link's mark is for: the script's version, by its module's first word, never 0.
@@ -241,10 +289,11 @@ pub(super) fn rests(
     object: ObjectId,
     store: &SimStore,
     per_player: Option<&Arc<dyn PerPlayer>>,
+    part: Option<&part::Partly>,
 ) -> bool {
     let link = plan.link.as_ref().expect("a link's plan");
     let mark = Mark::read(store.get_raw(script.marks.expect("a script with links has marks"), object), link.mark);
-    input(plan, link, object, store, per_player)
+    input(plan, link, object, store, per_player, part)
         .is_ok_and(|i| fits(mark, &script.script.module_hash(), &i, &outputs(plan, link, object, store)))
 }
 
@@ -258,10 +307,24 @@ fn outputs(plan: &Plan, link: &LinkPlan, object: ObjectId, store: &SimStore) -> 
     out
 }
 
+/// Whether all that the link reads through `object`'s references is here, gone for certain, or signed as not found.
+fn named_are_here(plan: &Plan, object: ObjectId, store: &SimStore, checks: Checks<'_>) -> Result<(), Fault> {
+    let Some(part) = checks.part else { return Ok(()) };
+    let through = plan.bound.iter().filter_map(|b| b.through);
+    let mut names = through.filter_map(|at| named(plan, at, object, store, checks.per_player));
+    names.try_for_each(|id| part.asks(object, id, store).map(drop))
+}
+
 /// How many ancestors the poses the link reads for `object` are composed with.
-fn above(plan: &Plan, object: ObjectId, store: &SimStore, per_player: Option<&Arc<dyn PerPlayer>>) -> u64 {
+fn above(
+    plan: &Plan,
+    object: ObjectId,
+    store: &SimStore,
+    per_player: Option<&Arc<dyn PerPlayer>>,
+    part: Option<&part::Partly>,
+) -> u64 {
     let poses = plan.bound.iter().filter(|b| b.id == pose::ID);
-    let of = |b: &Bound| b.through.map_or(Some(object), |at| named(plan, at, object, store, per_player));
+    let of = |b: &Bound| b.through.map_or(Some(object), |at| read(plan, at, object, store, per_player, part));
     poses.filter_map(of).map(|o| work::ancestors(store, o)).sum()
 }
 
@@ -273,6 +336,7 @@ fn input(
     object: ObjectId,
     store: &SimStore,
     per_player: Option<&Arc<dyn PerPlayer>>,
+    part: Option<&part::Partly>,
 ) -> Result<Vec<u8>, Fault> {
     let row = |b: &Bound, of: ObjectId| -> Result<Option<Vec<u8>>, Fault> {
         match b.id {
@@ -283,7 +347,7 @@ fn input(
     };
     let mut rows: Vec<Option<Vec<u8>>> = Vec::with_capacity(plan.bound.len());
     for b in &plan.bound {
-        let of = b.through.map_or(Some(object), |at| named(plan, at, object, store, per_player));
+        let of = b.through.map_or(Some(object), |at| read(plan, at, object, store, per_player, part));
         rows.push(of.map(|of| row(b, of)).transpose()?.flatten());
     }
     let mut all: Vec<u8> = rows.iter().map(|r| r.is_some() as u8).collect();
