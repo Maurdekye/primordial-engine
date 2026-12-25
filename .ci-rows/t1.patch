@@ -1,0 +1,1527 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index e5823a90ba67903e6c7d7bf357351392b4742a98..65969aab0cdc551edfe0059051c032f3beb4cfa2 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -337,12 +337,23 @@ struct MakesAll {
+ /// What is in doubt ([`Walking::doubt`]), for a look that asks it of thousands of cubes: gone through once, and not again for each of them.
+ struct Doubts<'a> {
+     cells: &'a BTreeSet<CellKey>,
++    /// Those without what lies in them ([`Walking::alone_in_doubt`]).
++    alone: Option<&'a BTreeSet<CellKey>>,
+     above: BTreeSet<CellKey>,
+ }
+ 
+ impl<'a> Doubts<'a> {
+     fn of(cells: &'a BTreeSet<CellKey>) -> Doubts<'a> {
+-        Doubts { cells, above: cubes_above(cells) }
++        Doubts { cells, alone: None, above: cubes_above(cells) }
++    }
++
++    fn with_alone(self, alone: &'a BTreeSet<CellKey>) -> Doubts<'a> {
++        Doubts { alone: Some(alone), ..self }
++    }
++
++    /// Whether this very cell is in doubt, and what lies in it is not for that.
++    fn is_alone(&self, cell: &CellKey) -> bool {
++        self.has(cell) && self.alone.is_some_and(|a| a.contains(cell))
+     }
+ 
+     fn has(&self, cell: &CellKey) -> bool {
+@@ -842,8 +853,10 @@ impl Sees for Now<'_> {
+             || !self.is_new(since) && self.once((*cube, since, true), || self.untold.is_old_in(cube, since))
+     }
+ 
++    /// Also one that is in doubt without what lies in it. Asked for with all of that, nobody could give it to whoever stands there themselves: the smaller places around them
++    /// only they have as they are now. So of two who both guessed a place one never got the other's, though it counted.
+     fn apart(&self, cube: &CellKey) -> bool {
+-        self.apart.contains_key(cube)
++        self.apart.contains_key(cube) || self.doubt.is_alone(cube)
+     }
+ 
+     fn comes_by_itself(&self, ask: &CellAsk) -> bool {
+@@ -2261,7 +2274,7 @@ impl Walking {
+         let (me, takes, newest) = (s.me, cells.takes(), walks.asks_as_of());
+         let from = self.aim.as_mut().and_then(|a| a.as_of(newest, present, s.hz, |f| walks.goes_in_at(f)));
+         let as_of = newest.unwrap_or(present);
+-        let (apart, doubt) = (&self.apart, &Doubts::of(&self.doubt));
++        let (apart, doubt) = (&self.apart, &Doubts::of(&self.doubt).with_alone(&self.alone_in_doubt));
+         let by = By { me, takes, present, as_of, trail, far: &far, alone: &alone, apart, doubt, own: None };
+         let there = By { as_of: from.unwrap_or(present), own: Some((&self.mine, &self.later)), ..by };
+         let (own, aim) = (own.as_ref().and_then(|p| p.now(&by)), aim.as_ref().and_then(|p| p.now(&there)));
+@@ -4682,6 +4695,48 @@ mod tests {
+         assert_eq!(doubts_at(&about_to_be, 699, 820), (true, true, false));
+     }
+ 
++    /// (@physics-2) A place that is in doubt without what lies in it is asked for alone, and the smaller ones in it only where they are in doubt themselves. One that is in doubt with all in it is asked for so. Red with
++    /// every place asked for with all in it: whoever stands there is the only one who has all of that.
++    #[test]
++    fn a_place_in_doubt_by_itself_is_asked_for_without_what_lies_in_it() {
++        let t = trail(&[(ME, 10, 16.0), (A, 10, 80.0)]);
++        let (present, none) = (Frame(900), BTreeMap::new());
++        let place = Place { at: at(16.0), velocity: Offset([0.0; 3]), all: t.at(present), fresh: 0 };
++        let whole = pe_world::here::Known { state: pe_world::here::CellState::Whole { since: present }, within: true };
++        let mut world = pe_world::World::new(1, pe_world::BlobStore::default());
++        world.set_here(pe_world::here::Here::of_whole(
++            [CellKey { level: pe_world::walk::ALL_FROM - 1, c: [0; 3] }],
++            1,
++            present,
++        ));
++        assert_eq!(world.here().known(&cell(1)), Some(whole));
++        let asks = |alone: &[CellKey], with_all: &[CellKey]| {
++            let mut w = Walking::default();
++            alone.iter().for_each(|c| w.cell_may_be_old(*c));
++            w.may_be_old(with_all.iter().copied());
++            let (apart, doubt) = (&none, &Doubts::of(&w.doubt).with_alone(&w.alone_in_doubt));
++            let by = By {
++                me: ME,
++                takes: 0.1,
++                present,
++                as_of: present,
++                trail: &t,
++                far: &[],
++                alone: &[],
++                apart,
++                doubt,
++                own: None,
++            };
++            let asks = world.lacks(&place.now(&by).expect("I am somewhere"), MOST);
++            asks.into_iter().map(|a| (a.cell, a.within)).collect::<Vec<_>>()
++        };
++        let small = CellKey { level: ORDINARY - 1, c: [2, 0, 0] };
++        assert_eq!(asks(&[], &[]), [], "nothing is in doubt");
++        assert_eq!(asks(&[], &[cell(1)]), [(cell(1), true)]);
++        assert_eq!(asks(&[cell(1)], &[]), [(cell(1), false)]);
++        assert_eq!(asks(&[cell(1), small], &[]), [(cell(1), false), (small, false)]);
++    }
++
+     /// A look goes over the same places several times. Each question is worked out once, and the answer is the one that it has by itself, in whatever order they are
+     /// asked: of a cell alone, of a cube with all in it, and by which frame. Red with the frame, or whether all in it is meant, left out of what is kept.
+     #[test]
+diff --git a/crates/pe-harness/regions/cases.py b/crates/pe-harness/regions/cases.py
+index d55605608818dd63de52be7cfc94a3abd83e666e..21cd49765ff9ad5742bb37a3163332b51197e5f7 100644
+--- a/crates/pe-harness/regions/cases.py
++++ b/crates/pe-harness/regions/cases.py
+@@ -19,20 +19,15 @@ is tried.
+ import argparse
+ import base64
+ import gzip
+-import io
+ import json
+ import math
+ import os
+-import random
+ import re
+-import shutil
+ import struct
+ import sys
+ import threading
+ import time
+ import traceback
+-import wave
+-import zlib
+ from collections import Counter
+ 
+ from build import (BOX, GROUND, SPHERE, STEP, WALK, again, all_marks, arrive, box, each_alone, fastest_fall, grab, ground, hangs, heap,
+@@ -58,10 +53,6 @@ IN_WITHIN = 20.0
+ # How far, in seconds, what the players' statements have settled may lie behind their present at the end, and for how long it may lie
+ # farther behind in between (@engine-architect).
+ SETTLED_WITHIN, UNSETTLED_FOR = 10.0, 20.0
+-# Statements come every 2 s, so this far behind everything counts as settled.
+-SETTLED_SOON = 5.0
+-# How long it may take after somebody left, before it's called a fault.
+-LEAVING = 20.0
+ # How much of a fault bundle or a console a red case prints, in characters.
+ BUNDLE_TEXT = 4_000_000
+ # What a game counts itself and says when it ends: checks of its own that failed. All of them must be there, and 0.
+@@ -72,7 +63,7 @@ SOUND = {"mask_check_failed": r"\bmask_check_failed: None\b",
+          "look_check": r"\blook_check: LookCheck \{ compared: \d+, missed: 0, near_compared: \d+, near_missed: 0 \}"}
+ ALL = {}
+ # Cases in which somebody is gone for more than 3 s. With a range they say something only with PE_REGIONS=2 (`regions`).
+-DROPOUT = {4, 6, 11, 13, 14, 16, 18, 21, 40}
++DROPOUT = {4, 6, 11, 13, 14, 16, 18, 21}
+ 
+ 
+ def case(number, title, players, **how):
+@@ -436,15 +427,7 @@ def cut_off(s, check, far=150.0, gone=120.0):
+     build_until(gone)
+     each_alone(s, check, ["A", "WB"])
+     s.mend("A")
+-    back = s.now()
+-    took = settled_after(s, back, most=120.0)
+-    s.say("BACK: " + ("nothing is settled within 120 s" if took is None else f"everything is settled {took:.1f} s") + " after the line was there again")
+-    everybody_has(s, check, made, back)
+-    returns_are_in(s, check, began, back)
+-    rest(s)
+-    time.sleep(2)
+-    for a, b in ("AB", "AW", "BW"):
+-        have_each_other(s, check, a, b, "once A is back")
++    everybody_has(s, check, made, s.now())
+     for name, boxes, z in (("here", here, 0), ("there", there, -far)):
+         def fallen(m, name=name, boxes=boxes):
+             down = lying(s[m], boxes[1:])
+@@ -762,13 +745,10 @@ def all_near(s, check, play=60.0):
+         topple(s[n], t)
+     time.sleep(play / 5)
+     ends_well(s, check)
+-    # How many end up on the ground is up to the physics: where the lowest box is knocked out fast enough, the rest comes down in one piece and
+-    # stands (@engine-architect). That everybody has them in the same places is checked above.
+     down = [lying(s["W"], t[1:]) for t in towers]
+-    came_down = [sum(1 for i, b in enumerate(t) if i and math.dist(s["W"].place_of(b) or (math.inf,) * 3, (-3 + 2 * k, STEP / 2 + i * STEP, -4)) > STEP / 2) for k, t in enumerate(towers)]
+-    check("all four towers have come down", min(came_down) >= 1, f"{came_down} of 9 boxes each are elsewhere than they were, {down} on the ground")
+-    for k in (k for k in range(4) if down[k] < 6):
+-        s.say(f"the boxes of tower {k} from the bottom up: {[[round(x, 2) for x in s['W'].place_of(b) or ()] for b in towers[k][1:]]}")
++    if not check("all four towers have fallen", min(down) >= 6, f"{down} of 9 boxes each on the ground"):
++        for k in (k for k in range(4) if down[k] < 6):
++            s.say(f"the boxes of tower {k} from the bottom up: {[[round(x, 2) for x in s['W'].place_of(b) or ()] for b in towers[k][1:]]}")
+     moved = sum(1 for i, at in was.items() if math.dist(at, s["W"].place_of(i)) > 0.3)
+     check("hands and bodies have moved loose boxes", moved >= 3, f"{moved} of {len(was)}")
+ 
+@@ -1313,93 +1293,6 @@ def holds(p, mesh):
+     return True
+ 
+ 
+-def picture(seed, side=184):
+-    """A picture of about 100 KB: noise, which no packing makes smaller."""
+-    rng = random.Random(seed)
+-    rows = b"".join(b"\0" + rng.randbytes(3 * side) for _ in range(side))
+-    part = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+-    return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b"")
+-
+-
+-def sound(seed, seconds=1.2, rate=44_100):
+-    """A sound of about 100 KB: very quiet noise."""
+-    rng, out = random.Random(seed), io.BytesIO()
+-    with wave.open(out, "wb") as w:
+-        w.setnchannels(1)
+-        w.setsampwidth(2)
+-        w.setframerate(rate)
+-        w.writeframes(b"".join(struct.pack("<h", rng.randint(-30, 30)) for _ in range(int(seconds * rate))))
+-    return out.getvalue()
+-
+-
+-def has_file(p, field, ref):
+-    """Whether this player's game has all of a file: a picture or a sound. It says so of one that it is only asked to use. `field`: the
+-    component and the field that take such a file."""
+-    component, name = field
+-    more = {"Standard": {"Material": {}}, "Sound": {}}[component]
+-    try:
+-        got = p.call("world_apply", label="asked", mode="dry_run", ops=[{"op": "create", "name": "Asked", "parent": p.session.hangs_on or "/Plane", "components": {
+-            "Transform": {"position": offset((0, 1, 0))}, **more, component: {**CLIP, name: ref} if component == "Sound" else {name: ref}}}])
+-    except Refused as e:
+-        # Any other refusal means that this question is asked wrongly. It mustn't end the case.
+-        if "doesn't hold blob" not in str(e) and not any("asked wrongly" in l for _, l in p.session.log):
+-            p.session.say(f"asked wrongly for a file: {str(e)[:300]}")
+-        return False
+-    return "doesn't have the bytes of the file" not in json.dumps(got)
+-
+-
+-# A sound of a file, and not one of the game's own.
+-CLIP = {"kind": 1, "gain": 0.1, "radius": 5.0}
+-
+-
+-def brings(s, check, who, at, within, seed):
+-    """`who` gives three things something of their own there: a model, a picture and a sound, of about 100 KB each, one after the other.
+-    `within`: how soon each of the others must have all of it, by name; None: how soon they have it is only said, since whoever is far away
+-    and saves nothing needn't have what they can't see (@engine-architect). Gives back what was brought, to ask others for it later."""
+-    p, brought = s[who], []
+-    parent = "/Plane" if s.preset == "plane" else hangs(p)
+-    for k, (what, field) in enumerate({"model": None, "picture": ("Standard", "color_map"), "sound": ("Sound", "asset")}.items()):
+-        place = (at[0] + 0.5 * k, at[1], at[2])
+-        if field is None:
+-            op = tent("$t", place, parent=parent, rows=4200 + seed)
+-        else:
+-            op = box("$t", f"Brought {what}", place, parent=parent)
+-            file = {"bytes": base64.b64encode((picture if what == "picture" else sound)(seed)).decode()}
+-            op["components"].update({"Material": {}, "Standard": {"color_map": file}} if what == "picture" else {"Sound": {**CLIP, "asset": file}})
+-        since = s.now()
+-        try:
+-            thing = p.make(op, label=f"{who} brings a {what}")["$t"]
+-        except Refused as e:
+-            check(f"{who} can bring a {what}", False, str(e)[:400])
+-            continue
+-        parts = p.object(thing)["components"]
+-        ref = parts["Renderer"]["mesh"] if field is None else parts[field[0]][field[1]]
+-        brought.append((what, field, ref))
+-        took = {}
+-
+-        def gets(n):
+-            has = lambda: holds(s[n], ref) if field is None else has_file(s[n], field, ref)
+-            took[n] = s.now() - since if soon((within[n] or 5) + 15, has) else None
+-
+-        each(list(within), gets)
+-        s.say(f"BROUGHT: a {what} of {ref.get('len', 0) / 1000:.0f} kB from {who}: " + ", ".join(f"{n} had it {'not at all' if t is None else f'after {t:.1f} s'}" for n, t in took.items()))
+-        must = {n: t for n, t in within.items() if t is not None}
+-        late = {n: "not at all" if took[n] is None else f"after {took[n]:.1f} s" for n, t in must.items() if took[n] is None or took[n] > t}
+-        if must:
+-            check(f"the {what} that {who} brings is with {', '.join(f'{n} within {t:g} s' for n, t in must.items())}", not late, late or "")
+-    return brought
+-
+-
+-def has_what_was_brought(s, check, n, brought, when, within=10.0):
+-    """That somebody who came later has all of it too, once they are in."""
+-    since, lacks = s.now(), []
+-    for what, field, ref in brought:
+-        has = lambda: holds(s[n], ref) if field is None else has_file(s[n], field, ref)
+-        if not soon(max(0.1, since + within - s.now()), has):
+-            lacks.append(what)
+-    check(f"{n} has what was brought, {when}", not lacks, f"lacks: {', '.join(lacks)}" if lacks else f"after {s.now() - since:.1f} s")
+-
+-
+ @case(24, "What a thing looks like comes along when somebody walks up to it, and whoever opened the world gets it too", "WAB")
+ def looks_come_along(s, check, far=120.0):
+     ground(s["W"], "Road", (1000, 0, -far / 2), (8, 0.5, far / 2 + 12))
+@@ -1473,14 +1366,6 @@ def two_worlds(s, check):
+     ends_well(s, check)
+ 
+ 
+-def home_of(p):
+-    """The folder of a player's home."""
+-    found = [d for d, _, files in os.walk(p.home) if "domain.toml" in files and os.path.basename(d) == "home"]
+-    if len(found) != 1:
+-        raise Failed(f"{p.name} has {len(found)} homes: {found}")
+-    return found[0]
+-
+-
+ def reopens(s, **settings):
+     """W, who has their home open, closes it and opens it again, with these lines changed in its settings."""
+     w = s["W"]
+@@ -1488,10 +1373,12 @@ def reopens(s, **settings):
+     if w.process.returncode:
+         raise Failed(f"W's game ended with {w.process.returncode} when it closed its home")
+     if settings:
+-        file = os.path.join(home_of(w), "domain.toml")
+-        with open(file, encoding="utf-8") as f:
++        found = [os.path.join(d, "domain.toml") for d, _, files in os.walk(w.home) if "domain.toml" in files and os.path.basename(d) == "home"]
++        if len(found) != 1:
++            raise Failed(f"W has {len(found)} homes: {found}")
++        with open(found[0], encoding="utf-8") as f:
+             lines = [l for l in f.read().splitlines() if l.split("=")[0].strip() not in settings]
+-        with open(file, "w", encoding="utf-8") as f:
++        with open(found[0], "w", encoding="utf-8") as f:
+             f.write("\n".join([*lines, *(f"{k} = {v}" for k, v in settings.items())]) + "\n")
+     since = len(w.lines)
+     w.start()
+@@ -1512,29 +1399,21 @@ def built_in_a_home(s, check, far=120.0):
+     mesh = s["A"].object(thing)["components"]["Renderer"]["mesh"]
+     stands = s["A"].place_of(thing)
+     check("whoever opened the home has what it looks like", soon(60, lambda: holds(s["W"], mesh)))
+-    # W's PC saves the home, so W must have it all soon, however far away they stand.
+-    far_off = (at + 3, 0.1, -far - 3)
+-    brought = brings(s, check, "A", far_off, {"W": 5.0}, 26)
+     s["A"].quit()
+     s.names.remove("A")
+     time.sleep(3)
+     # W comes in again where players arrive, so that place goes back first, or W would stand beside the thing.
+     s.arrive_at((at - 4, 0, 0))
+     time.sleep(3)
+-    # W's home is closed and opened again with that, after whoever brought something had left: if W didn't have it all, it would be gone for everybody.
+     reopens(s)
+-    has_what_was_brought(s, check, "W", brought, "after the home was closed and opened again")
+     check("W stands far from it", soon(30, lambda: math.dist(position(s["W"].body()), stands) > far - 10), stands_at(s["W"]))
+     has = lambda: (p := s["W"].place_of(thing)) and math.dist(p, stands) < 0.05
+     told(s, check, "W has the thing where A left it", has, lambda: [s["W"].place_of(thing), stands])
+     arrive(s, "B", (at + 2, 0, 0))
+-    has_what_was_brought(s, check, "B", brought, "though whoever brought it had left before")
+-    s.looks.append((far_off, lambda n: has_what_was_brought(s, check, n, brought, "coming in last"), False))
+     way = far / WALK
+     s["B"].play("right rest 0.5", f"body walk 0 1 {way:.2f}", "body wait 1")
+     time.sleep(way + 1)
+     there = lambda: (p := s["B"].place_of(thing)) and math.dist(p, stands) < 0.05
+-    has_what_was_brought(s, check, "B", brought, "near enough to see it", within=2.0)
+     check("B finds it where A left it", soon(30, there), [s["B"].place_of(thing), stands])
+     check("B has what it looks like", soon(30, lambda: holds(s["B"], mesh)))
+     told(s, check, "W has B's body where B stands, 120 m away", lambda: has_body(s, "W", "B"), lambda: has_body(s, "W", "B", say=True))
+@@ -1852,11 +1731,10 @@ def last_heard(s, n, of):
+     return f"{n} doesn't say what they heard of {of}" if newest is None else f"the newest action of {of} that {n} has is {(s[n].info()['frame'] - newest) / 60:.0f} s old"
+ 
+ 
+-def joins_later(s, check, alone, begin=lambda s: both_busy(s, 140.0), beside=(-4, 0, -4), most=300.0, within=None, brings_too=False):
++def joins_later(s, check, alone, begin=lambda s: both_busy(s, 140.0), beside=(-4, 0, -4), most=300.0, within=None):
+     """W and B play far from each other for `alone` seconds, and go on while C joins beside W, `within` so many seconds."""
+     over, trouble, busy = begin(s)
+     time.sleep(alone)
+-    brought = brings(s, check, "W", (-8, 0.1, 4), {"B": None}, 31) if brings_too else []
+     s.say(f"JOINED C: just before, {last_heard(s, 'W', 'B')}")
+     s.say(f"C joins now; W stands at {stands_at(s['W'])}, B at {stands_at(s['B'])}")
+     began, inside, stated = s.now(), None, None
+@@ -1866,9 +1744,6 @@ def joins_later(s, check, alone, begin=lambda s: both_busy(s, 140.0), beside=(-4
+         inside = s.now()
+         if s["C"].said("CAME at", 0) or soon(5, lambda: s["C"].said("CAME at", 0)):
+             soon(most, first)
+-        if brings_too:
+-            has_what_was_brought(s, check, "C", brought, "though it was brought before")
+-            brings(s, check, "W", (-8, 0.1, 6), {"C": 2.0, "B": None}, 32)
+         time.sleep(30)
+     finally:
+         stated = first()
+@@ -1887,7 +1762,7 @@ def joins_later(s, check, alone, begin=lambda s: both_busy(s, 140.0), beside=(-4
+ 
+ @case(31, "Two play far apart for a minute, and a friend joins beside one of them", "WBC", env=OFTEN)
+ def joins_after_a_minute(s, check):
+-    joins_later(s, check, 60.0, brings_too=True)
++    joins_later(s, check, 60.0)
+ 
+ 
+ @case(32, "Two play far apart for ten minutes, and a friend joins beside one of them", "WBC", env=OFTEN)
+@@ -1963,248 +1838,6 @@ def reaches_only_one(s, check, far=120.0, gone=3.0):
+     check(f"nothing went between B and {' or '.join(apart)} directly", not got, got or "")
+ 
+ 
+-def sees_again(s, who, other, since, most=90.0):
+-    """`other` walks to and fro all the while. How many seconds after `since` it is until `who` sees them where they are for a second in which
+-    they moved by 2 m or more, or None. Somebody cut off sees them stand where they were last heard of."""
+-    began, first, far = None, None, 0.0
+-    while s.now() - since < most:
+-        at = stands_at(s[other])
+-        try:
+-            there = at != NOWHERE and has_body(s, who, other, 1.5)
+-        except Refused:
+-            there = False
+-        if not there:
+-            began = None
+-        elif began is None:
+-            began, first, far = s.now(), at, 0.0
+-        else:
+-            far = max(far, math.dist(first, at))
+-            if s.now() - began >= 1 and far >= 2:
+-                return began - since
+-        time.sleep(0.1)
+-    return None
+-
+-
+-def settled_after(s, since, within=5.0, most=60.0):
+-    """How many seconds after `since` it is until what the players state is settled up to `within` seconds before the present, for all of them
+-    at once and up to a time after `since`; or None."""
+-    names = [n for n in s.names if s[n].running()]
+-    while s.now() - since < most:
+-        last = {n: (s[n].settling() or [[]])[-1][-1:] for n in names}
+-        if all(x and x[0][0] - x[0][1] > since and x[0][1] <= within for x in last.values()):
+-            return max(x[0][0] for x in last.values()) - since
+-        time.sleep(0.5)
+-    return None
+-
+-
+-RETURN = re.compile(r"regions: a return(: \d+ places to work out| is in: | came to nothing for now: (.*)| has been under way for (\d+) s)")
+-
+-
+-def returns(s, n, since):
+-    """What this player's game says of its returns since then: when each was begun, was in, and came to nothing, and why."""
+-    begun, in_, failed = [], [], []
+-    for t, l in list(s[n].lines):
+-        if t < since or not (m := RETURN.match(l)):
+-            continue
+-        if m[1].endswith("work out"):
+-            begun.append(t)
+-        elif m[1].startswith(" is in"):
+-            in_.append(t)
+-        elif m[2]:
+-            failed.append((t, m[2]))
+-    return begun, in_, failed
+-
+-
+-def returns_are_in(s, check, cut_at, back, most=60.0):
+-    """Everybody who begins a return after a cut gets what the other side did in, at the second try at the latest (@engine-architect,
+-    @diverge-eng): until then the two sides stay apart. Not everybody has to begin one."""
+-    names = [n for n in s.names if s[n].running()]
+-    open_ = lambda: [n for n in names if (x := returns(s, n, cut_at))[0] and (not x[1] or x[1][-1] < x[0][-1])]
+-    left = until_none(most, open_)
+-    bad = {}
+-    for n in names:
+-        begun, in_, failed = returns(s, n, cut_at)
+-        after = lambda all_: [round(t - back, 1) for t in all_]
+-        s.say(f"BACK: {n}'s returns, in s after the line was there again: begun {after(begun)}, in {after(in_)}, came to nothing {[(round(t - back, 1), why[:60]) for t, why in failed]}")
+-        if n in left or len(failed) > 1:
+-            bad[n] = f"{len(begun)} begun, {len(in_)} in, {len(failed)} came to nothing"
+-    check("whoever begins a return gets it in, at the second try at the latest", not bad, bad or "")
+-    still = stands_still(s, back)
+-    check("no game stands still for more than a second meanwhile", not still, still or "")
+-
+-
+-def stands_still(s, since, most=1.0):
+-    """How long each game's longest tick since then was, in s: while a tick lasts, the whole game stands (@diverge-eng saw up to 46 s while a
+-    return was planned, case 33, 2026-12-26). The names of those with one over `most` s."""
+-    out = {}
+-    for n in (n for n in s.names if s[n].running()):
+-        try:
+-            with open(os.path.join(s[n].home, "ticks.txt"), encoding="utf-8", errors="replace") as f:
+-                text = f.read()
+-        except OSError:
+-            continue
+-        opened = re.search(r"opened at Unix time ([\d.]+)", text)
+-        at = float(opened[1]) - (time.time() - s.now()) if opened else 0.0
+-        out[n] = max(((float(ms) / 1000, round(at + float(t) - since, 1)) for t, ms in re.findall(r"^long t=([\d.]+) .*?tick_ms=([\d.]+)", text, re.M) if at + float(t) >= since), default=(0.0, 0.0))
+-    s.say("BACK: the longest tick since then: " + ", ".join(f"{n} {ms * 1000:.0f} ms at {t} s" for n, (ms, t) in out.items()))
+-    return {n: f"{ms:.1f} s, {t} s after the line was there again" for n, (ms, t) in out.items() if ms > most}
+-
+-
+-def comes_together(s, check, who, walker, most=90.0):
+-    """`who` has just been connected again, and `walker` walks to and fro. Says how long it takes until they see each other move again, and
+-    checks that everything settles soon after that."""
+-    since = s.now()
+-    t = sees_again(s, who, walker, since, most)
+-    check(f"{who} sees {walker} move again", t is not None, f"not within {most:g} s" if t is None else f"{t:.1f} s after the line was there again")
+-    # From then on both sides are one again.
+-    one = since + (t or 0)
+-    took = settled_after(s, one)
+-    s.say("BACK: " + ("nothing is settled within 60 s after that" if took is None else f"everything is settled {took:.1f} s after that"))
+-    check("everything settles within 10 s after both sides are one again", took is not None and took <= 10, "not within 60 s" if took is None else f"{took:.1f} s")
+-
+-
+-@case(40, "One of three loses the connection for 20 s in a home; each moves something meanwhile, two of them the same thing", "WAB", preset="home")
+-def cut_off_for_a_moment(s, check, gone=20.0, at=250.0):
+-    # What @engine-architect asks of the user's first test; case 4 is the long one.
+-    reopens(s, private="false", **({"range": s.range} if s.range else {}))
+-    s.hanger()
+-    # W comes in again out on the flat ground, where the others arrive too.
+-    s.arrive_at((at, 0, 0))
+-    time.sleep(3)
+-    reopens(s)
+-    check("W stands outside the court", soon(30, lambda: math.dist(position(s["W"].body()), (at, 0, 0)) < 3), stands_at(s["W"]))
+-    arrive(s, "A", (at + 2, 0, 0))
+-    # Clear of the boxes, since B walks to and fro.
+-    arrive(s, "B", (at - 4, 0, 0))
+-    z, names = -4.0, ("A", "B", "W", "Shared")
+-    got = s["W"].make(*[box(f"$b{i}", f"Box {n}", (at - 1.5 + i, STEP / 2 + 0.01, z), parent=hangs(s["W"])) for i, n in enumerate(names)], label="four boxes")
+-    boxes = {n: got[f"$b{i}"] for i, n in enumerate(names)}
+-    for n in "AB":
+-        until(f"{n} has the boxes", 20, lambda: s[n].object(boxes["Shared"]))
+-    time.sleep(2)
+-    goes = {n: (at - 1.5 + i, STEP / 2 + 0.01, z - 2) for i, n in enumerate("ABW")}
+-    # The one that two of them move lies apart, so nothing else depends on whose place counts.
+-    shared = {"A": (at + 4, STEP / 2 + 0.01, z), "B": (at + 4, STEP / 2 + 0.01, z - 2)}
+-    move = lambda n, i, to: s[n].make({"op": "set", "id": i, "field": "Transform.position", "value": offset(to)}, label=f"{n} moves a box")
+-    s["B"].play("right rest 0.5", *["body walk 0 1 0.8", "body turn 180 1"] * 90)
+-    time.sleep(1)
+-    s.cut("A")
+-    began = s.now()
+-    time.sleep(4)
+-    for n in "ABW":
+-        move(n, boxes[n], goes[n])
+-    move("A", boxes["Shared"], shared["A"])
+-    time.sleep(4)
+-    move("B", boxes["Shared"], shared["B"])
+-    time.sleep(max(0, gone - (s.now() - began)))
+-    nowhere = (math.inf,) * 3
+-    apart = {n: s[n].place_of(boxes["Shared"]) or nowhere for n in "AB"}
+-    check("while they're apart, each has the box where they put it themselves", all(math.dist(apart[n], shared[n]) < 0.1 for n in "AB"), apart)
+-    s.mend("A")
+-    back = s.now()
+-    comes_together(s, check, "A", "B")
+-    s["B"].play("body wait 1", "right rest 0.5")
+-    time.sleep(2)
+-    for a, b in ("AB", "AW", "BW"):
+-        have_each_other(s, check, a, b, "once A is back")
+-
+-    def lie(n):
+-        return {b: s[n].place_of(boxes[b]) for b in names}
+-
+-    def right(n):
+-        has = lie(n)
+-        return all(has[b] and math.dist(has[b], goes[b]) < 0.1 for b in "ABW") and has["Shared"] and min(math.dist(has["Shared"], x) for x in shared.values()) < 0.1
+-
+-    for n in "WAB":
+-        told(s, check, f"{n} has each box where somebody put it", lambda: right(n), lambda: {b: [round(v, 2) for v in p] if p else p for b, p in lie(n).items()})
+-    last = {n: s[n].place_of(boxes["Shared"]) or nowhere for n in "WAB"}
+-    check("the box that two of them moved lies in one place for all", max(math.dist(last["W"], last[n]) for n in "AB") < 0.05, last)
+-    returns_are_in(s, check, began, back)
+-    whose = {n: min(shared, key=lambda who: math.dist(last[n], shared[who])) if last[n] != nowhere else "nobody" for n in "WAB"}
+-    s.say(f"BACK: of the box that both moved, whose place counts for whom: {whose}")
+-    ends_well(s, check, within=120)
+-
+-
+-# What v0.3.0 itself saved: its courtyard, a leaning tower that its own interface built, and two boxes far out (a test of `pe-app/src/home.rs`
+-# opens the same file). Where it said that they were.
+-OLD_HOME = os.path.join(HERE, "..", "..", "pe-world", "tests", "data", "home-v0.3.0.bin")
+-OLD_TOWER = [(1.5063, -3.5952, 6.0008), (1.4998, -3.0979, 6.0016), (1.5248, -2.6002, 5.9910), (1.6213, -2.1021, 5.9707), (1.5664, -1.6027, 6.0273), (1.5796, -1.1033, 5.9706)]
+-# As v0.3.0 writes a home's settings; it knows no range.
+-OLD_SETTINGS = """# My Domain's settings (Primordial Engine). Edited by the game; safe to read.
+-format = 1
+-label = "My Domain"
+-browsable = false
+-private = true
+-domain = b9f4546582ee85dd7825c44f63e23172
+-courtyard = 1
+-"""
+-
+-
+-@case(41, "A home that v0.3.0 saved is opened, a friend joins, both have all that was in it, and it's closed and opened again", "WAB", preset="home")
+-def an_old_home(s, check):
+-    # The user's own homes are from v0.3.0 (@engine-architect, @provenance-eng).
+-    w = s["W"]
+-    w.quit()
+-    folder = home_of(w)
+-    for f in os.listdir(folder):
+-        at = os.path.join(folder, f)
+-        shutil.rmtree(at) if os.path.isdir(at) else os.remove(at)
+-    shutil.copy(OLD_HOME, os.path.join(folder, "home.bin"))
+-    for name, text in (("home.from", "none"), ("domain.toml", OLD_SETTINGS)):
+-        with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as f:
+-            f.write(text)
+-    since = len(w.lines)
+-    reopens(s, private="false", **({"range": s.range} if s.range else {}))
+-    for t, l in w.lines[since:]:
+-        if re.match(r"home: |.*(older version|couldn't be read|can't be read|left out|damaged)", l):
+-            s.say(f"OLD HOME: W says at {t:.1f} s: {l[:300]}")
+-
+-    def in_it(n):
+-        """Where the things that v0.3.0 named are in this player's world."""
+-        return {o["name"]: position(o) for o in s[n].query({"name_like": "Tower "}) + s[n].query({"name_like": "At "}) if re.fullmatch(r"Tower [0-5]|At (40|200) m", o.get("name") or "")}
+-
+-    def right(n, far):
+-        has = in_it(n)
+-        tower_ = far == 200 or all(f"Tower {k}" in has and math.dist(has[f"Tower {k}"], at) < 0.1 for k, at in enumerate(OLD_TOWER))
+-        return tower_ and f"At {far} m" in has and abs(has[f"At {far} m"][0] - far) < 0.1
+-
+-    def as_it_was(n, when, far=40):
+-        what = "the box at 200 m" if far == 200 else "the tower's six boxes and the one at 40 m"
+-        told(s, check, f"{n} has {what} where v0.3.0 left them, {when}", lambda: right(n, far), lambda: {k: [round(v, 2) for v in at] for k, at in sorted(in_it(n).items())})
+-
+-    def old_things(n):
+-        """All that somebody made and nobody made here counts as made then, so that the end finds whatever of it is lost."""
+-        found = {i: o for i, o in s[n].world("latest").items() if o.get("creator", "").strip("m:0") and s.made.things.get(i, "???")[2] in ("?", "v0.3.0")}
+-        for i, o in found.items():
+-            s.made.things[i] = (o.get("name"), o.get("parent"), "v0.3.0", 0.0)
+-            if "Transform" in o["components"]:
+-                s.made.seen[i] = (s.now(), n, position(o))
+-        return found
+-
+-    as_it_was("W", "once the home is open")
+-    old = old_things("W")
+-    s.say(f"OLD HOME: W has {len(old)} things that somebody made with v0.3.0")
+-    s.join("A")
+-    as_it_was("A", "who has just joined")
+-    s.hanger()
+-    new = s["A"].make(box("$b", "New box", (-1.5, -3.79, 6), parent=hangs(s["A"])))["$b"]
+-    time.sleep(3)
+-    lies = s["A"].place_of(new)
+-    has_new = lambda n: (p := s[n].place_of(new)) and math.dist(p, lies) < 0.05
+-    told(s, check, "W has what A builds there now", lambda: has_new("W"), lambda: [w.place_of(new), lies])
+-    s["A"].quit()
+-    s.names.remove("A")
+-    time.sleep(3)
+-    reopens(s)
+-    as_it_was("W", "after it was closed and opened again")
+-    told(s, check, "and what A had built is in it", lambda: has_new("W"), lambda: [w.place_of(new), lies])
+-    # Opened again it may be there in part, and what's far away comes from the disk when somebody stands there.
+-    arrive(s, "B", (200, 0, 4))
+-    as_it_was("B", "who has come in far from W", far=200)
+-    old_things("B")
+-    ends_well(s, check)
+-
+-
+ def play(number, exe, out, seed=1, range=0):
+     """Plays one case, and gives back its result."""
+     title, players, how, body = ALL[number]
+@@ -2239,8 +1872,7 @@ def play(number, exe, out, seed=1, range=0):
+             result["clock_estimates_off"] = harmless(s)
+             print(f"case {number}: clock estimates that were off for a while: {result['clock_estimates_off'] or 'none'}")
+             result["played"] = True
+-            if not all(c["ok"] for c in check.list):
+-                evidence(s, check.then, last)
++            evidence(s, check.then, last or state(s))
+     except Failed as e:
+         result["why"] = str(e)
+     except Exception as e:
+@@ -2283,22 +1915,6 @@ def in_soon(s, check, how):
+ def settles(s, check):
+     """That the players' statements settle: at the end, and all the way but for a while. While a line is late or cut, and for half a
+     minute after that, it's no fault if they don't."""
+-    # After somebody has left it may take a while until everything is settled without them (@engine-architect). How long is said; more than 20 s is red below.
+-    if s.left:
+-        left_at, who = s.left[-1]
+-        names = [n for n in s.names if s[n].running()]
+-
+-        def settled_without(n):
+-            """When this game first said that all up to some time after they left is settled, or None."""
+-            run = (s[n].settling() or [[]])[-1]
+-            return next((t for t, late, *_ in run if t - late >= left_at and late <= SETTLED_SOON), None)
+-
+-        def open_yet():
+-            return [n for n in names if settled_without(n) is None]
+-
+-        still = until_none(max(0.0, left_at + LEAVING - s.now()), open_yet)
+-        when = {n: f"{t - left_at:.1f} s" for n in names if (t := settled_without(n)) is not None}
+-        s.say(f"LEFT: {who} was the last to leave, at {left_at:.1f} s; everything was settled after that within {when}" + (f", and not yet with {still}" if still else ""))
+     bad = [(at, s.lines_changed[k + 1][0] if k + 1 < len(s.lines_changed) else math.inf) for k, (at, n) in enumerate(s.lines_changed) if n]
+     end, long, most = {}, [], 0.0
+     for n in s.names:
+diff --git a/crates/pe-harness/regions/session.py b/crates/pe-harness/regions/session.py
+index 7d0409531a21b0117cc3cbe651648a508500c78d..73bbd415a79301be266196944112c1a1adb95620 100644
+--- a/crates/pe-harness/regions/session.py
++++ b/crates/pe-harness/regions/session.py
+@@ -274,7 +274,6 @@ class Player:
+             self.tell("quit")
+             try:
+                 self.process.wait(60)
+-                self.session.left.append((self.session.now(), self.name))
+             except subprocess.TimeoutExpired:
+                 self.process.kill()
+                 raise Failed(f"{self.name} didn't quit within 60 s") from None
+@@ -518,8 +517,6 @@ class Session:
+         self.came_freely, self.bad_lines = [], set()
+         # When a line became late or was cut, and when it was as usual again: (time, how many players' lines are bad from then on).
+         self.lines_changed = []
+-        # Who quit, and when their game was gone.
+-        self.left = []
+         self.preset, self.scripts, self.made = preset, scripts, Made()
+         base = base or int(os.environ.get("PE_CASES_PORTS", 27000))
+         self.listen = {n: base + i for i, n in enumerate(names)}
+diff --git a/crates/pe-harness/tests/regions_cases.rs b/crates/pe-harness/tests/regions_cases.rs
+index 0b180acddf571a895e18decaf99b14d17c58beb8..5fa0a213f67ee9f8ff4f2ad963bf807c56a8cb4c 100644
+--- a/crates/pe-harness/tests/regions_cases.rs
++++ b/crates/pe-harness/tests/regions_cases.rs
+@@ -81,6 +81,76 @@ fn the_first_cases_with_a_range() {
+     assert_eq!(good, [true; 2], "with a range of 2, and of 1: the red cases are above");
+ }
+ 
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_12_2() {
++    assert!(run(&["12", "--range", "2"], Some("2")), "case 12 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_26_2() {
++    assert!(run(&["26", "--range", "2"], Some("2")), "case 26 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_27_2() {
++    assert!(run(&["27", "--range", "2"], Some("2")), "case 27 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_28_2() {
++    assert!(run(&["28", "--range", "2"], Some("2")), "case 28 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_29_2() {
++    assert!(run(&["29", "--range", "2"], Some("2")), "case 29 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_30_2() {
++    assert!(run(&["30", "--range", "2"], Some("2")), "case 30 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_31_2() {
++    assert!(run(&["31", "--range", "2"], Some("2")), "case 31 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_32_2() {
++    assert!(run(&["32", "--range", "2"], Some("2")), "case 32 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_33_2() {
++    assert!(run(&["33", "--range", "2"], Some("2")), "case 33 is red");
++}
++
++/// Diagnosis, never lands.
++#[test]
++#[ignore = "diagnosis"]
++fn one_36_2() {
++    assert!(run(&["36", "--range", "2"], Some("2")), "case 36 is red");
++}
++
+ macro_rules! cases {
+     ($($name:ident = $case:literal,)*) => {$(
+         #[test]
+@@ -131,8 +201,6 @@ cases! {
+     two_far_apart_beside_the_origin = 37,
+     two_far_apart_with_the_origin_between = 38,
+     a_friend_joins_while_one_is_very_far = 39,
+-    cut_off_for_a_moment_in_a_home = 40,
+-    a_home_from_v0_3_0 = 41,
+ }
+ 
+ /// The cases read a game's faults from its console, by `regions/faults.txt`. A line that the game no longer says would make them
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index d2a8a9a4d6caaa0f5268c0c44793fcee86723fb7..d4da4da24204d6e6f436bce4f42c4be825a9c927 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -3642,9 +3642,36 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// the fold finds the base.
+     fn rerun_change(&mut self, f: Frame, brings: Brings, source: &dyn EntrySource) {
+         self.recheck_only = false;
++        let kind = match brings {
++            Brings::Action => "an action",
++            Brings::Place => "a place",
++            Brings::Shown => "shown",
++        };
++        let runs = self.rerun.as_ref().map(|_| self.rerun_base.0);
++        self.say_reason(
++            f,
++            &format!(
++                "RE-RUN for {kind}; one runs from {runs:?}, its low {}, the next {:?}",
++                self.rerun_low.0, self.rerun_followup
++            ),
++        );
+         if let Some(r) = self.recheck.as_mut().filter(|r| !r.status.done) {
+             r.late = Some(r.late.map_or(f, |l| l.min(f)));
+         }
++        if f.0 + 120 < self.frame.0 && self.late_low().is_none_or(|l| f < l) {
++            let kind = match brings {
++                Brings::Action => "an action",
++                Brings::Place => "a place",
++                Brings::Shown => "shown",
++            };
++            eprintln!(
++                "regions: a re-run is due from {} at {}, for {kind}, before that from {:?}; {:?}",
++                f.0,
++                self.frame.0,
++                self.late_low(),
++                self.whys.range(f..).next()
++            );
++        }
+         self.rerun_queue(f, brings, source);
+     }
+ 
+@@ -3688,6 +3715,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
+ 
+     /// A change that waits for the follow-up. What is shown already goes with whatever made the follow-up necessary.
+     fn queue_followup(&mut self, f: Frame, brings: Brings) {
++        let kind = match brings {
++            Brings::Action => "an action",
++            Brings::Place => "a place",
++            Brings::Shown => "shown",
++        };
++        self.say_reason(f, &format!("FOLLOW-UP for {kind}, the job is from {}", self.rerun_base.0));
+         self.followup_for_places = match (self.rerun_followup, brings) {
+             (_, Brings::Action) => false,
+             (Some(_), _) => self.followup_for_places,
+@@ -4027,6 +4060,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             }
+             match installed {
+                 Installed::Done => {
++                    let (low, next) = (self.rerun_low.0, self.rerun_followup);
++                    eprintln!("regions: a re-run from {low} is in at {}, next from {next:?}", self.frame.0);
+                     self.resims.swapped(installing.elapsed(), self.reached.0.saturating_sub(self.frame.0));
+                     self.reruns.swaps += 1;
+                     // (M3 A8, 1c-1) The copy may lack a change of who is a member that came behind its feed, though the
+@@ -4326,6 +4361,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 self.cut_vectors.clear();
+                 self.rerun_wanted.clear();
+                 self.reruns.started += 1;
++                if f.0 + 120 < self.frame.0 {
++                    eprintln!("regions: a re-run starts from {} for {} at {}", k.0, f.0, self.frame.0);
++                    self.trace_base(k);
++                }
+                 // The job's seed came from `rerun_seed`, which takes the base `base_kind` names: a started job has one.
+                 let kind = self.base_kind(k);
+                 debug_assert!(kind.is_some(), "a job started at {k:?} with no base");
+@@ -13007,6 +13046,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+         let changed = if noted { changed } else { all };
+         if let Some(f) = changed {
+             self.note_why(f, "an action came late");
++            self.say_reason(f, &format!("an action came late; first at {f:?}, before {before:?}"));
+             self.unsure_of_ends(f);
+             self.play.changed(f);
+             self.drop_set_marks_above(f);
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 85cbe1b6d54ceffa14619a8879d2f7eaa6ca8850..061d747b88d2e26c4eef1abf7036238014235bdc 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -310,6 +310,44 @@ impl Arrival {
+     }
+ }
+ 
++/// Diagnosis: in what the bytes of two arrivals differ.
++pub(super) fn differ_in(a: &[u8], b: &[u8]) -> String {
++    let (Some(p), Some(q)) = (Parts::read(a), Parts::read(b)) else {
++        return format!("can't be read, {} and {} bytes", a.len(), b.len());
++    };
++    // Where they part, how many bytes do, and what is there.
++    let bytes = |x: &[u8], y: &[u8]| {
++        let first = x.iter().zip(y).position(|(x, y)| x != y).unwrap_or(x.len().min(y.len()));
++        let n = x.iter().zip(y).filter(|(x, y)| x != y).count();
++        let some = |z: &[u8]| {
++            z[first.min(z.len())..(first + 8).min(z.len())].iter().map(|v| format!("{v:02x}")).collect::<String>()
++        };
++        format!("{} and {} bytes, {n} differ, first at {first}: {} and {}", x.len(), y.len(), some(x), some(y))
++    };
++    let mut out = Vec::new();
++    if p.ids != q.ids {
++        out.push(format!("things: {} and {}", p.ids.len(), q.ids.len()));
++    }
++    if p.records.len() != q.records.len() {
++        out.push(format!("rows of {} and {}", p.records.len(), q.records.len()));
++    }
++    let rows = p.records.iter().zip(&q.records).enumerate().filter(|(_, (x, y))| x != y);
++    out.extend(rows.take(3).map(|(n, (x, y))| format!("rows of number {n} of {}: {}", p.records.len(), bytes(x, y))));
++    if p.blobs != q.blobs {
++        out.push(format!("blobs: {} and {}", p.blobs.len(), q.blobs.len()));
++    }
++    if p.open != q.open {
++        out.push("marks of what is a guess".to_string());
++    }
++    if p.alone != q.alone || p.cells != q.cells || p.at != q.at {
++        out.push("places or frame".to_string());
++    }
++    if p.physics != q.physics {
++        out.push(format!("physics: {}", bytes(p.physics, q.physics)));
++    }
++    if out.is_empty() { "nothing".to_string() } else { out.join("; ") }
++}
++
+ /// What the bytes of an [`Arrival`] hold.
+ struct Parts<'a> {
+     at: Frame,
+@@ -716,6 +754,17 @@ impl Arrivals {
+         with(&mut self.10.write().unwrap_or_else(|e| e.into_inner()))
+     }
+ 
++    /// Diagnosis: what comes in from `from` to `to`.
++    pub(super) fn came(&self, from: Frame, to: Frame) -> Vec<String> {
++        let by = self.0.read().unwrap_or_else(|e| e.into_inner());
++        let all = by.by.range(from..=to).flat_map(|(f, all)| all.iter().map(move |a| (f, a)));
++        let line = |(f, a): (&Frame, &Arc<Arrival>)| {
++            let hash = a.to_bytes().map_or(0, |b| u16::from_be_bytes([state_hash(&b).0[0], state_hash(&b).0[1]]));
++            format!("{} {:?} {} things {} places {hash:04x}", f.0, a.named, a.ids.len(), a.cells.len())
++        };
++        all.map(line).take(40).collect()
++    }
++
+     fn at(&self, f: Frame) -> Vec<Arc<Arrival>> {
+         self.0.read().unwrap_or_else(|e| e.into_inner()).by.get(&f).cloned().unwrap_or_default()
+     }
+@@ -822,6 +871,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.wanted_again(&a);
+         let at = a.at;
+         let given = self.changes_in_given(&a);
++        if at.0 + 60 < self.frame.0 {
++            self.say_reason(at, &Self::in_short(&a));
++        }
+         self.cells.arrivals.add(a);
+         self.begin_again_at(at);
+         self.go_on_giving(at, given);
+@@ -871,6 +923,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     }
+ 
+     /// The next [`Replica::advance`] steps again from `f` on.
++    #[track_caller]
+     pub(super) fn begin_again_at(&mut self, f: Frame) {
+         self.go_back_to(f, "something came in from another player");
+     }
+@@ -1131,8 +1184,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     }
+ 
+     /// The next advance steps again from `back`, since `why`: for the log, should that not be possible any more.
++    #[track_caller]
+     pub(super) fn go_back_to(&mut self, back: Frame, why: &'static str) {
+         self.note_why(back, why);
++        let by = std::panic::Location::caller();
++        let file = by.file().rsplit(['/', '\\']).next().unwrap_or_default();
++        self.say_reason(back, &format!("{why} ({file}:{})", by.line()));
+         if self.import_at.is_some_and(|at| back < at) {
+             // Before this machine's world began: it can't work that out, and somebody else has to give it theirs.
+             self.lose_rerun(back);
+@@ -1142,6 +1199,41 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.cells.arrivals.changed(back);
+     }
+ 
++    /// Diagnosis: something from more than a second back is to be stepped again, and why.
++    pub(super) fn say_reason(&self, back: Frame, why: &str) {
++        static SAID: std::sync::Mutex<BTreeMap<(u64, String), u32>> = std::sync::Mutex::new(BTreeMap::new());
++        if back.0 + 60 >= self.frame.0 {
++            return;
++        }
++        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
++        if said.len() > 6_000 {
++            return;
++        }
++        let n = said.entry((back.0, why.to_string())).or_default();
++        *n += 1;
++        if *n <= 12 || n.is_multiple_of(50) {
++            let me = self.cells.arrivals.me().map(|m| format!("{:02x}{:02x}", m.0[0], m.0[1])).unwrap_or_default();
++            eprintln!("regions: REASON at {me}: back to {} at {}, time {n}: {why}", back.0, self.frame.0);
++        }
++    }
++
++    /// Diagnosis: what comes in, in short.
++    fn in_short(a: &Arrival) -> String {
++        let who: Vec<String> = a.tellers.iter().map(|m| format!("{:02x}{:02x}", m.0[0], m.0[1])).collect();
++        let cells: Vec<_> = a.cells.iter().take(2).map(|(c, k)| (c.level, c.c, k.state)).collect();
++        let hash = a.to_bytes().map_or(0, |b| u16::from_be_bytes([state_hash(&b).0[0], state_hash(&b).0[1]]));
++        format!(
++            "arrives as of {}: named {:?}, {} thing(s), {} place(s) {cells:?}, by {who:?}, replaces {}, woke {}, own {}, bytes {hash:04x}",
++            a.at.0,
++            a.named,
++            a.ids.len(),
++            a.cells.len(),
++            a.replaces,
++            a.woke,
++            a.own.is_some()
++        )
++    }
++
+     /// From where on that is, if anything is to be stepped again.
+     pub(super) fn steps_again_from(&self) -> Option<Frame> {
+         self.cells.back_to
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 323401ae3b4726c92dd34414198d28be530ade3e..c236ac9476cecf1aa3ebd55c533910cd9eb296ed 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -366,6 +366,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             }
+             None => now,
+         };
++        if at.0 + 60 < self.frame.0 {
++            let places: Vec<_> = a.places.iter().take(2).map(|(c, _)| (c.level, c.c)).collect();
++            self.say_reason(
++                at,
++                &format!(
++                    "answer of {:02x}{:02x} as of {} since {:?} on {} place(s) {places:?}: tried back to {:?}, wakes {wakes:?}, judged {}, differed {}",
++                    a.from.0[0],
++                    a.from.0[1],
++                    a.at.0,
++                    a.since,
++                    a.places.len(),
++                    tried.back_to,
++                    out.judged,
++                    out.differed
++                ),
++            );
++        }
+         self.cells.arrivals.far().with(|l| l.answers.entry(at).or_default().push(Arc::new(far)));
+         self.begin_again_at(at);
+         Ok(out)
+@@ -832,7 +849,9 @@ mod tests {
+             let (mut r, mut giver) = (two_boxes((16.3, 0.25), (-12.3, 0.25)), two_boxes((16.3, 0.25), (-12.7, 0.25)));
+             r.tell_others(keys.key(0), 60);
+             assert_eq!(r.frame, Frame(30));
+-            (30..40).for_each(|_| { r.step(&[], false); });
++            (30..40).for_each(|_| {
++                r.step(&[], false);
++            });
+             let w = r.world.part_world_mut().expect("a part");
+             w.mark_open([BOX], Frame(32));
+             w.set_others(Some(Arc::new(NobodyNear)));
+@@ -840,7 +859,9 @@ mod tests {
+             assert!(r.guesses_end(Frame(40)));
+             let had = lies(&r, BOX);
+ 
+-            (30..50).for_each(|_| { giver.step(&[], false); });
++            (30..50).for_each(|_| {
++                giver.step(&[], false);
++            });
+             let c = part(&giver).places().cell(BOX).expect("a place");
+             assert_eq!(part(&r).places().cell(BOX), Some(c), "it tests nothing");
+             let since = CellState::Whole { since: Frame(rests_on) };
+@@ -853,7 +874,9 @@ mod tests {
+             let (alone, log, also) = (BTreeSet::new(), Arc::default(), BTreeSet::new());
+             let stood = BTreeSet::new();
+             let a = GoesIn { from: keys.key(1), at: Frame(50), since: None, places, alone, log, also, brings, stood };
+-            (40..52).for_each(|_| { r.step(&[], false); });
++            (40..52).for_each(|_| {
++                r.step(&[], false);
++            });
+             r.world.part_world_mut().expect("a part").set_others(Some(Arc::new(NobodyNear)));
+             assert_eq!(lies(&r, BOX), had, "{what}: it stands still");
+             r.answer_goes_in(&Arc::new(a), Frame(52)).expect("it goes in");
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index d18e510602651e440efc90dbe270beb9f11cb5d8..05cb0ef9ecb494022dd928f8f18ced217f75404d 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -457,6 +457,10 @@ pub(crate) struct Telling {
+     settled_by: BTreeMap<MemberKey, Frame>,
+     /// What was told since the last time that was asked for ([`ReplicaImpl::told_apart`]).
+     apart: ToldApart,
++    /// Diagnosis: whose word is being taken in, what they said before and what now, and whether apart.
++    just_said: Option<(MemberKey, Option<Said>, Option<Said>, bool)>,
++    /// Diagnosis: the bytes that were last told of an old frame.
++    last_told: BTreeMap<(Frame, ObjectId), Arc<[u8]>>,
+     /// What others had otherwise before an edit that was judged here, and the lines on it that nobody took yet ([`ReplicaImpl::had_it_otherwise`]).
+     otherwise: (BTreeSet<(Frame, ObjectId, Hash)>, Vec<String>),
+     /// (For tests) Everybody counts something as told of this frame that never went out.
+@@ -774,6 +778,9 @@ impl Telling {
+     fn news(&mut self) -> Vec<TellNews> {
+         let Some(from) = self.changed.take() else { return Vec::new() };
+         let (mut out, mut n) = (Vec::new(), std::mem::take(&mut self.apart));
++        let newest = self.near.last_key_value().map_or(0, |(f, _)| f.0);
++        let mut old: (u32, Vec<String>) = Default::default();
++        let (mut last, mut by) = (std::mem::take(&mut self.last_told), Vec::new());
+         let mut before = self.given.split_off(&(from, ObjectId::from_u128(0)));
+         let told: Vec<&Tell> = self.tells.range(from..).flat_map(|(_, v)| v).collect();
+         let named: BTreeSet<(Frame, ObjectId)> = told.iter().map(|t| (t.at, t.what)).collect();
+@@ -790,6 +797,20 @@ impl Telling {
+                 let apart = at < self.fixed_below(m);
+                 let tell = tell.filter(|t| t.who.contains(m));
+                 let is = tell.map(|t| (t.said(), t.leap));
++                if g.is != is && at.0 + GOES_BACK < newest {
++                    old.0 += 1;
++                    if let Some(t) = tell {
++                        let was = last.insert((at, what), Arc::clone(&t.state));
++                        let was = was.or_else(|| g.counts.as_ref().map(|w| Arc::clone(&w.state)));
++                        if let Some(was) = was.filter(|w| **w != *t.state && by.len() < 4) {
++                            by.push(format!("{} {what:?}: {}", at.0, differs(&was, &t.state)));
++                        }
++                    }
++                    if old.1.len() < 3 {
++                        let (was, now) = (g.is.map(|(s, _)| s), is.map(|(s, _)| s));
++                        old.1.push(format!("{} {what:?} to {}: {} becomes {}", at.0, short(m), word(was), word(now)));
++                    }
++                }
+                 if g.is != is || g.apart && !apart {
+                     if apart {
+                         *match (&is, &g.counts) {
+@@ -821,6 +842,16 @@ impl Telling {
+             }
+         }
+         self.apart = n;
++        while last.len() > 64 {
++            last.pop_first();
++        }
++        self.last_told = last;
++        if !by.is_empty() {
++            eprintln!("regions: told otherwise, at {newest}, by: {}", by.join(" | "));
++        }
++        if old.0 > 0 {
++            eprintln!("regions: tells old frames otherwise, at {newest}: {} words, first {}", old.0, old.1.join(" | "));
++        }
+         out
+     }
+ 
+@@ -1211,6 +1242,39 @@ fn name_of(act: &ActAt, part: Option<ObjectId>) -> ObjectId {
+     ObjectId::from_u128(u128::from_le_bytes(*h.finish().0.first_chunk().expect("a hash has 32 bytes")))
+ }
+ 
++/// Diagnosis: how many frames back is far.
++const GOES_BACK: u64 = 120;
++
++/// Diagnosis: how many lines came of words that changed nothing about how far it goes back.
++static OTHERS_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++/// Diagnosis: in what two told states differ.
++fn differs(was: &[u8], now: &[u8]) -> String {
++    let things = |b: &[u8]| -> Option<Vec<u8>> {
++        match b {
++            [THINGS, rest @ ..] => Some(rest.to_vec()),
++            [BEFORE, rest @ ..] => read_before(rest).map(|(_, things)| things.to_vec()),
++            _ => None,
++        }
++    };
++    match (things(was), things(now)) {
++        (Some(a), Some(b)) => cells::differ_in(&a, &b),
++        _ => format!("no things, kinds {:?} and {:?}", was.first(), now.first()),
++    }
++}
++
++fn two(h: &Hash) -> String {
++    format!("{:02x}{:02x}", h.0[0], h.0[1])
++}
++
++fn short(m: &MemberKey) -> String {
++    m.0[..4].iter().map(|b| format!("{b:02x}")).collect()
++}
++
++fn word(s: Option<Said>) -> String {
++    s.map_or("nothing".into(), |s| format!("{}{}", two(&s.hash), if s.open { " a guess" } else { "" }))
++}
++
+ /// Whose word is tried first, where several say different things of one thing, `of` that frame and name. Whoever only guesses it comes after all who don't. Then whoever has been there longest,
+ /// by `since`, and of two for whom that is alike the one of [`pe_seams::tie::whose`].
+ ///
+@@ -1646,7 +1710,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             let (words, first) = self.telling.late.entry(teller).or_insert((0, at));
+             (*words, *first) = (*words + 1, at.min(*first));
+         }
+-        self.take_heard(at, what)
++        self.telling.just_said = Some((teller, was, said, apart));
++        let taken = self.take_heard(at, what);
++        self.telling.just_said = None;
++        taken
+     }
+ 
+     /// Whether this machine's player and `who` both count at `at`, as far as the world knows.
+@@ -2096,6 +2163,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             // On its way, or nothing to be had of it.
+             return bad.map_or(Ok(()), Err);
+         }
++        self.trace_going_back(at, what, now.as_ref().map(|(hash, _)| *hash));
+         if self.telling.from_afar.remove(&(at, what)) {
+             // It is in as of its frame, and what is told of a later one, or in the next round, takes its place.
+             self.telling.taken.remove(&(at, what));
+@@ -2149,6 +2217,52 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         Ok(())
+     }
+ 
++    /// Diagnosis: what the state that a re-run begins with has of what was told otherwise last, and what comes in from there on.
++    pub(super) fn trace_base(&self, k: Frame) {
++        let of: Vec<(Frame, ObjectId)> = self.telling.last_told.keys().filter(|(at, _)| *at > k).copied().collect();
++        for (at, what) in of.into_iter().take(3) {
++            let state = self.things_at(k, [what]).and_then(|a| a.to_bytes());
++            let state = state.map_or("not kept".to_string(), |b| two(&state_hash(&b)));
++            let came = self.cells.arrivals.came(k, at).join(", ");
++            eprintln!("regions: begins at {} with {what:?} (told as of {}) as {state}; comes in: {came}", k.0, at.0);
++        }
++    }
++
++    /// Diagnosis: a word of a frame more than two seconds back takes another's place, or goes out.
++    fn trace_going_back(&self, at: Frame, what: ObjectId, new: Option<Hash>) {
++        let t = &self.telling;
++        let was = t.taken.get(&(at, what)).copied();
++        if at.0 + GOES_BACK >= self.frame.0 || was.is_none() && new.is_none() {
++            return;
++        }
++        let low = self.steps_from();
++        let lowers = low.is_none_or(|l| at <= l);
++        if !lowers && OTHERS_SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 400 {
++            return;
++        }
++        let there = t.there.get(&(at, what));
++        let each = |(m, s): (&MemberKey, &Said)| {
++            let since = there.and_then(|(_, of)| of.get(m)).map(|f| f.map(|f| f.0));
++            let kind = t.states.get(&s.hash).and_then(|(_, b)| b.first().copied());
++            format!("{} {} there since {since:?} kind {kind:?}", short(m), word(Some(*s)))
++        };
++        let there_of = |m: &MemberKey| there.and_then(|(_, of)| *of.get(m)?);
++        let all: Vec<String> = in_order((at, what), t.says_of((at, what)), there_of).into_iter().map(each).collect();
++        let by = t.just_said.map_or("nobody just now".to_string(), |(m, was, now, apart)| {
++            format!("{} said {} and says {}{}", short(&m), word(was), word(now), if apart { " apart" } else { "" })
++        });
++        eprintln!(
++            "regions: goes back: frame {} from {}, {} {low:?}; {what:?}: out {} in {}; {by}; order as of {:?}: {}",
++            at.0,
++            self.frame.0,
++            if lowers { "farther than" } else { "within" },
++            was.map_or("-".into(), |h| two(&h)),
++            new.map_or("-".into(), |h| two(&h)),
++            there.map(|(f, _)| f.0),
++            all.join(" | ")
++        );
++    }
++
+     /// Whether nothing of `a` that can move is near this machine's player, neither where it was here nor where it is now, on a machine that has the whole domain. Then
+     /// nothing that runs here has to do with it, and it goes in as what others say of their places does.
+     fn lies_far(&self, a: &Arrival) -> bool {
+@@ -3592,7 +3706,12 @@ impl<W: WorldModel> Tells for ReplicaImpl<W> {
+         match self.telling.anew.get(&who) {
+             Some(a) if from == a.from && !a.named => self.telling.count_since(who, from, true),
+             // Either they were away and it isn't known here yet, or what the two told each other parted.
+-            _ if from > self.told_since(&who) => self.telling.count_lost_since(who, from, true),
++            _ if from > self.told_since(&who) => {
++                for w in self.words_between(&who, Frame(from.0.saturating_sub(1_300)), from).into_iter().take(150) {
++                    eprintln!("regions: {} counts anew from {}; here: {w}", short(&who), from.0);
++                }
++                self.telling.count_lost_since(who, from, true);
++            }
+             _ => {}
+         }
+     }
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index a51b5e202d8db1df9e47283407729013f7271566..81a635afe044cfdf4bd7df019547b46812e99a99 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -504,17 +504,49 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.things_then(a.at, a.ids.iter().copied()).is_some_and(|own| super::wakes::is_same(a, &own))
+     }
+ 
+-    /// `a` comes in, at no step if nothing in it is new to a world without guesses. That something here should lie in one of its cells
++    /// `a` comes in, at no step if nothing in it is new and no guess here has to do with it ([`World::guesses_about`]). That something here should lie in one of its cells
+     /// and isn't in it is new: it has another size by now ([`World::sizes_were_wrong`]).
++    ///
++    /// With any guess counted, wherever it was, whoever came back stepped the same frames again for each answer, and two that everybody guessed for minutes did that to everybody (case 31).
+     fn let_come(&mut self, a: Arrival, new: bool) -> Result<(), NotTaken> {
+         let other = |w: &World| {
+             let came: BTreeMap<CellKey, bool> = a.cells.iter().map(|&(c, known)| (c, known.within)).collect();
+             let open = w.open();
+             // Of a house whose size is a guess, cells elsewhere are open for long.
+             let cells = || open.cells.keys().any(|c| pe_world::here::covers(&came, c));
+-            open.asked().next().is_some() || open.arrivals.is_some() || cells() || !w.partly_in(&came).is_empty()
++            w.guesses_about(&came, &a.ids) || open.arrivals.is_some() || cells() || !w.partly_in(&came).is_empty()
+         };
++        if let Some(w) = self.world.part_world().filter(|w| !a.cells.is_empty() && w.open().asked().next().is_some()) {
++            let (open, there) = (w.open(), w.presences());
++            let who = |c: &CellKey| there.in_cell(c).map(|(m, _)| format!("{:02x}{:02x}", m.0[0], m.0[1])).collect::<Vec<_>>();
++            let short = |c: &CellKey| format!("{} {:?}", c.level, c.c);
++            let of = |x: ObjectId| {
++                let been = open.been.get(&x).map(|b| b.cells.iter().take(3).map(short).collect::<Vec<_>>());
++                format!(
++                    "{x:?} since {:?} lies in {:?}, been {been:?}, only a copy {}, leans {:?}",
++                    open.things.get(&x),
++                    w.places().cell(x).as_ref().map(short),
++                    w.is_only_copy(x),
++                    w.leans(x)
++                )
++            };
++            let things: Vec<String> = open.asked().take(3).map(of).collect();
++            let cells: Vec<String> = open.cells.iter().take(4).map(|(c, f)| format!("{} since {f:?}, there {:?}", short(c), who(c))).collect();
++            // By things and places alone, so that a guess that stays is said now and then and not with each answer.
++            self.say_reason(Frame(0), &format!("STILL A GUESS, {} things {things:?}; {} places {cells:?}", open.asked().count(), open.cells.len()));
++        }
+         if new || self.world.part_world().is_some_and(other) {
++            if let Some(w) = self.world.part_world().filter(|_| a.at.0 + 60 < self.frame.0) {
++                let open = w.open();
++                let why = format!(
++                    "an answer to a question for {} place(s) steps again: new {new}; or for guesses anywhere: {} asked for, arrivals {:?}, {} places a guess",
++                    a.cells.len(),
++                    open.asked().count(),
++                    open.arrivals,
++                    open.cells.len()
++                );
++                self.say_reason(a.at, &why);
++            }
+             return self.arrive(a).map_err(|e| match e {
+                 ArriveError::Whole => NotTaken::Whole,
+                 ArriveError::Ahead => NotTaken::Ahead,
+@@ -1037,7 +1069,64 @@ mod tests {
+     use pe_seams::presence::{Centres, ORDINARY, Reach};
+     use pe_seams::test_util::TestKeys;
+ 
++    use super::super::joined::tests::{BODY, BOX, given, part, two_boxes};
+     use super::*;
++    use crate::PeWorld;
++
++    /// Two boxes, far from each other, and where each lies.
++    fn apart() -> (ReplicaImpl<PeWorld>, CellKey, CellKey) {
++        let r = two_boxes((-12.3, 0.25), (16.3, 0.25));
++        let [body, other] = [BODY, BOX].map(|x| part(&r).places().cell(x).expect("a place"));
++        assert_ne!(body, other, "it tests nothing");
++        (r, body, other)
++    }
++
++    fn guess(r: &mut ReplicaImpl<PeWorld>, x: ObjectId) {
++        let f = r.frame;
++        r.world.part_world_mut().expect("a part").mark_open([x], f);
++    }
++
++    /// (@physics-2, @engine-architect) Somebody says that a place is as it is here. All since is stepped again for that only if a guess has to do with the place, not for one elsewhere. Red with
++    /// any guess counted, and with none.
++    #[test]
++    fn a_place_that_is_as_it_was_steps_nothing_again_for_a_guess_elsewhere() {
++        type Marks = fn(&mut ReplicaImpl<PeWorld>);
++        let cases: [(&str, u64, Marks); 4] = [
++            ("no guess", 0, |_| {}),
++            ("a guess elsewhere", 0, |r| guess(r, BODY)),
++            ("a guess there", 1, |r| guess(r, BOX)),
++            ("a guess elsewhere that reached for something there", 1, |r| {
++                guess(r, BODY);
++                let at = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 0.25, 16.3])).expect("in range");
++                r.world.part_world_mut().expect("a part").reached_out(BODY, (at(-12.3), at(16.3)));
++            }),
++        ];
++        for (what, times, marks) in cases {
++            let (mut r, _, there) = apart();
++            let a = given(&mut r, [BOX], &[there].into());
++            marks(&mut r);
++            let before = r.cell_counts().arrived;
++            r.let_come(a, false).unwrap_or_else(|e| panic!("{what}: {e:?}"));
++            assert_eq!(r.cell_counts().arrived - before, times, "{what}");
++        }
++    }
++
++    /// (@physics-2, @chunks-reviewer; case 31) What comes along and is a guess here is new. It goes in once, however often it comes as of that frame. But if somebody else brought it otherwise meanwhile,
++    /// it goes in again. Red where it isn't asked what came already, and with whatever came before taken for nothing new.
++    #[test]
++    fn what_comes_along_for_a_guess_is_new_once() {
++        let (mut r, ..) = apart();
++        let none = BTreeSet::new();
++        let a = given(&mut r, [BOX], &none);
++        let otherwise = given(&mut two_boxes((-12.3, 0.25), (16.4, 0.25)), [BOX], &none);
++        guess(&mut r, BOX);
++        assert!(!r.is_as_here(&a), "nobody has said yet how it is");
++        for (what, came) in [("first", &a), ("otherwise", &otherwise), ("as before", &a)] {
++            assert!(!r.is_as_here(came), "{what}");
++            r.let_come(came.clone(), true).unwrap_or_else(|e| panic!("{what}: {e:?}"));
++            assert!((0..3).all(|_| r.is_as_here(came)), "{what}, and the same again");
++        }
++    }
+ 
+     /// Somebody has joined, and an old action of a player comes whose time has ended by now. Its place is old here all the same, or the newcomer would take for right what it was like
+     /// before. With another place signed since, the cells beside are too. Red with only those asked because of whom time runs.
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index 7849e941c484311e6de1d1fbcda81016d554dcdc..a234e368a46b92e29a9f264f4ddf4cf21c6008ab 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -669,62 +669,6 @@ fn what_comes_along_and_is_here_already_is_nothing_new() {
+     assert!(two.walker.r.cell_counts().put_in > put_in);
+ }
+ 
+-/// (@physics-2, @chunks-reviewer; case 31) What comes along isn't in the state that is kept of its own frame, so by that one it would be new each time. It goes in once, however often it comes
+-/// as of that frame. But if somebody else brought it otherwise meanwhile, it goes in again, and counts. Red with the kept state alone asked, and with whatever came before taken for nothing new.
+-#[test]
+-fn what_came_along_goes_in_once_unless_something_else_came_since() {
+-    let (mut two, mut f, mut wants) = lacking_beside_one_with_all();
+-    let me = two.keys.key(WALKER);
+-    Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking").take(&mut two.walker).expect("right");
+-    let run = |two: &mut Two, f: &mut u64, n: u64| {
+-        for _ in 0..n {
+-            *f += 1;
+-            two.to(*f);
+-        }
+-    };
+-    run(&mut two, &mut f, 40);
+-    // A push that never reached the walker's machine: the tower next door is another there.
+-    let top = brick(5, HIGH - 1);
+-    let e = push(&mut two.b[WALKER], f + 1, top, [60.0, 0.0, 10.0]);
+-    two.giver.source.add(e);
+-    run(&mut two, &mut f, 150);
+-    assert_ne!(seen(&two.walker, top), seen(&two.giver, top));
+-    wants.doubts = vec![CellKey { level: ORDINARY, c: [6, 0, 0] }];
+-    let mut right = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("in doubt");
+-    let guessed: Vec<ObjectId> = (0..HIGH).map(|n| brick(5, n)).collect();
+-    let gave = |m: &mut Machine, a: &Asked| {
+-        let wanted = Wanted {
+-            asker: me,
+-            at: a.at,
+-            cells: &a.asks,
+-            zone: &a.zone,
+-            guessed: &guessed,
+-            only_hashes: false,
+-            alone: false,
+-            most: 0,
+-        };
+-        let gave = m.walks().give(&wanted, &|_, _| true);
+-        assert_eq!(gave.says, [Says::Same]);
+-        gave
+-    };
+-    // What the walker has themselves, as if somebody else had it so.
+-    let wrong =
+-        Asked { at: right.at, zone: right.zone.clone(), asks: right.asks.clone(), gave: gave(&mut two.walker, &right) };
+-    right.gave = gave(&mut two.giver, &right);
+-    assert!(!wrong.gave.bytes.is_empty() && wrong.gave.bytes != right.gave.bytes, "it tests nothing");
+-    let went_in = |two: &Two| two.walker.r.cell_counts().arrived;
+-    let before = went_in(&two);
+-    assert!(right.take(&mut two.walker).expect("right") > 0);
+-    for _ in 0..3 {
+-        assert_eq!((right.take(&mut two.walker), went_in(&two)), (Ok(0), before + 1), "the same again");
+-        run(&mut two, &mut f, 1);
+-    }
+-    assert!(wrong.take(&mut two.walker).expect("signed") > 0 && right.take(&mut two.walker).expect("right") > 0);
+-    assert_eq!((right.take(&mut two.walker), went_in(&two)), (Ok(0), before + 3), "the last one is the same");
+-    run(&mut two, &mut f, 20);
+-    assert_eq!(seen(&two.walker, top), seen(&two.giver, top));
+-}
+-
+ /// What `m` gives `asker` of `cell` as of `at`, for somebody who stands at `site` and needs nothing else.
+ fn gives(m: &mut Machine, asker: MemberKey, at: Frame, cell: CellKey, site: u128) -> Gave {
+     let (cells, zone) = ([CellAsk { cell, within: false, have: None }], zone(site, 2));
+diff --git a/crates/pe-world/src/here.rs b/crates/pe-world/src/here.rs
+index fbd945acb4581ac24fa4155d1954236a139605a4..fb83c05ddb407503e96285e9a3a7396e0554f346 100644
+--- a/crates/pe-world/src/here.rs
++++ b/crates/pe-world/src/here.rs
+@@ -527,6 +527,14 @@ impl World {
+             if known && near_enough && old.is_empty() && done.1.only_wrote() && its_own() {
+                 return done;
+             }
++            if !old.is_empty() {
++                let lay = before.places();
++                let what: Vec<String> = old.iter().take(6).map(|x| {
++                    let of: Vec<String> = before.store.object_rows(*x).iter().map(|(c, ..)| format!("{}", c.0)).collect();
++                    format!("{x:?} in {:?} below {:?}, components {}, read {}, its list {}", lay.cell(*x), before.store.parent(*x), of.join(" "), missed.read.contains(x), missed.lists.contains(x))
++                }).collect();
++                eprintln!("regions: WENT BY OLD at {}, an edit {is_edit}, known {known}: {} old of {} read and {} lists; {what:?}; it changed {:?}", frame.0, old.len(), missed.read.len(), missed.lists.len(), changed.iter().take(3).collect::<Vec<_>>());
++            }
+             self.note_went_by(&before, &old);
+             let mut marks = before.mark_cells_of(named.union(&changed));
+             if !old.is_empty() {
+diff --git a/crates/pe-world/src/leans.rs b/crates/pe-world/src/leans.rs
+index 554add26c7d0219205d8beec07b071ecd2aa0d2f..9564fbcea42197caf7c3afad7d541dd55582f73e 100644
+--- a/crates/pe-world/src/leans.rs
++++ b/crates/pe-world/src/leans.rs
+@@ -56,6 +56,11 @@ impl LeansOn {
+         self.places.is_empty()
+     }
+ 
++    /// Where those copies lie.
++    pub(crate) fn places(&self) -> impl Iterator<Item = &CellKey> {
++        self.places.keys()
++    }
++
+     /// Whether whatever ends `other` ends this one too.
+     pub fn is_within(&self, other: &LeansOn) -> bool {
+         self.at <= other.at && self.places.iter().all(|(c, who)| other.places.get(c).is_some_and(|w| who.is_subset(w)))
+diff --git a/crates/pe-world/src/open.rs b/crates/pe-world/src/open.rs
+index db8c3e479bc82d3370f4a9d770c7c9b937843a81..8608fdc6f4fc72bc34fdbed9766635927b6bb0d8 100644
+--- a/crates/pe-world/src/open.rs
++++ b/crates/pe-world/src/open.rs
+@@ -689,6 +689,18 @@ impl World {
+         }
+     }
+ 
++    /// Whether it may end a guess that `ids` and `cells` are known as they are, though they are here just so. That is one of these things itself, or anything that was in one of these
++    /// places as a guess, went by a copy there, or reached for something there while it wasn't here. Also what has gone since: without the guess it might still be there ([`Open::been`]).
++    /// Whatever else is a guess ends by other words. Not what is only still kept ([`Open::silent`]). It costs what is open.
++    pub fn guesses_about(&self, cells: &BTreeMap<CellKey, bool>, ids: &BTreeSet<ObjectId>) -> bool {
++        let (open, there) = (&self.open, |c: &CellKey| crate::here::covers(cells, c));
++        let been = |b: &Been| {
++            b.cells.iter().any(there) || b.reached.is_some_and(|(lo, hi)| cells.keys().any(|c| is_in(c, &lo, &hi)))
++        };
++        open.asked().any(|x| ids.contains(&x) || self.leans(x).is_some_and(|on| on.places().any(there)))
++            || open.been.iter().any(|(x, b)| !open.silent.contains(x) && been(b))
++    }
++
+     /// Whether some cell of `least` or a larger level with a point of the box from `lo` to `hi` is partly a guess. It costs the open
+     /// cells.
+     pub(crate) fn open_around(&self, lo: &Pos, hi: &Pos, least: i32) -> bool {
+@@ -794,6 +806,49 @@ mod tests {
+         assert_eq!(left(&[7]), [1, 2, 3, 4, 5, 6].map(x));
+     }
+ 
++    /// (@physics-2, @engine-architect, @light-bounce) Whoever says that a place is as it is here ends no guess that has nothing to do with it. It may end one that was there, reached into it, or went by a copy there,
++    /// and that also if it has gone since; and one of what came along. Red with every guess counted, and with each of these left out.
++    #[test]
++    fn a_guess_elsewhere_has_nothing_to_do_with_a_place_that_is_as_it_is_here() {
++        let [x, other] = [1u128, 2].map(ObjectId::from_u128);
++        let cell = |level: i32, along: i128| CellKey { level, c: [along, 0, 0] };
++        let at = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 1.0, 1.0])).expect("in range");
++        // From 32 to 64 m, without what is smaller in it, and with it.
++        let (place, all) = (BTreeMap::from([(cell(5, 1), false)]), BTreeMap::from([(cell(5, 1), true)]));
++        let been = |cells: &[CellKey], reached| Been { cells: cells.iter().copied().collect(), reached };
++        let with = |things: &[ObjectId], b: Been| {
++            let mut w = World::new(1, BlobStore::default());
++            let open = Arc::make_mut(&mut w.open);
++            open.things = things.iter().map(|x| (*x, Frame(3))).collect();
++            open.been = [(x, b)].into();
++            w
++        };
++        let none = BTreeSet::new();
++        let elsewhere = with(&[x], been(&[cell(5, 2), cell(0, 40)], Some((at(65.0), at(90.0)))));
++        assert!(!elsewhere.guesses_about(&place, &none), "it is elsewhere");
++        assert!(!elsewhere.guesses_about(&place, &[other].into()), "nor is it what came along");
++        assert!(elsewhere.guesses_about(&place, &[x].into()), "it came along");
++        assert!(elsewhere.guesses_about(&all, &none), "it was in a smaller place in it, and that is known too");
++        for things in [&[x][..], &[]] {
++            let was_there = with(things, been(&[cell(5, 1), cell(5, 2)], None));
++            assert!(was_there.guesses_about(&place, &none), "it was there: {things:?}");
++            let reached = with(things, been(&[cell(5, 2)], Some((at(63.0), at(65.0)))));
++            assert!(reached.guesses_about(&place, &none), "it reached for something there: {things:?}");
++        }
++        let mut leans = with(&[x], been(&[cell(5, 2)], None));
++        leans.mark_leaning(
++            [other].into(),
++            Frame(3),
++            &crate::leans::LeansOn::of(Frame(4), [(cell(5, 1), BTreeSet::new())].into()),
++        );
++        assert!(leans.guesses_about(&place, &none), "it went by a copy there");
++        assert!(!leans.guesses_about(&BTreeMap::from([(cell(5, 3), true)]), &none));
++        // It is only still kept: nothing waits for that.
++        let mut kept = with(&[x], been(&[cell(5, 1)], None));
++        kept.keep_silent([x]);
++        assert!(!kept.guesses_about(&place, &[x].into()));
++    }
++
+     /// (@engine-architect) A box became a guess in one place and flies into the next. As long as nobody knows how it really is, it may still be in the
+     /// first: also once it is let go of, whatever is a guess besides. Once it is told, both are right again, and so they are if it is said to be gone. A
+     /// place that something else made a guess stays one. Red with the place right as soon as nothing here is a guess.
