@@ -1,0 +1,1062 @@
+diff --git a/crates/pe-agree/src/node/gaps.rs b/crates/pe-agree/src/node/gaps.rs
+index cabb21ff98e4673376a9143cbda413955664b384..0cebedf2d21ab6929aa76929a8034d156dd5bc16 100644
+--- a/crates/pe-agree/src/node/gaps.rs
++++ b/crates/pe-agree/src/node/gaps.rs
+@@ -384,10 +384,6 @@ impl Node {
+         }
+     }
+ 
+-    pub(super) fn whole_for_trace(&self, m: &MemberKey) -> Option<Frame> {
+-        self.gaps.whole.get(m).copied()
+-    }
+-
+     /// Whether anything of `author`'s came and isn't taken in yet.
+     fn waits_here(&self, author: &MemberKey) -> bool {
+         self.deferred.get(author).is_some_and(|q| !q.entries.is_empty())
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index e087c53cbcb717eaaf214e20072e5bffe55d2692..26fb8a16a658e8177b695f3e278f621ac0f4d334 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -219,45 +219,10 @@ impl Node {
+             let here = self.own_side_complete();
+             self.holding.holds = end.filter(|f| here.is_some_and(|h| h >= *f)).map(|f| self.worked_in(Some(f)));
+         }
+-        self.trace_apart(present);
+         let looked_for = self.holding.by.iter().filter(|(_, a)| a.now.is_some()).map(|(m, _)| *m).collect();
+         self.look_for_fits_of(looked_for);
+     }
+ 
+-    fn trace_apart(&self, present: Frame) {
+-        let since = self.holding.by.values().filter_map(|a| a.now?.again).max();
+-        let soon = since.is_some_and(|f| present.0 < f.0 + 60);
+-        if self.holding.by.is_empty() || !(soon || present.0.is_multiple_of(120)) {
+-            return;
+-        }
+-        for (m, a) in &self.holding.by {
+-            let Some(n) = a.now else { continue };
+-            let runs: Vec<_> = a
+-                .chains
+-                .iter()
+-                .flat_map(|(c, x)| x.runs(*c))
+-                .map(|r| (r.chain.0.0[0], r.from, r.to, r.stamp.0))
+-                .collect();
+-            let got = self.trace_numbers(m);
+-            eprintln!(
+-                "TRACE {:02x} at {} of {:02x}: since {} again {:?} joined {:?}, held {} runs, last {:?}, whole {:?}, horizon {}, {got}, rejudge {:?}, silent {:?}, {}",
+-                self.me.0[0],
+-                present.0,
+-                m.0[0],
+-                n.since.0,
+-                n.again.map(|f| f.0),
+-                n.joined.map(|f| f.0),
+-                runs.len(),
+-                runs.last(),
+-                self.whole_for_trace(m).map(|f| f.0),
+-                self.member_horizon(m).0,
+-                self.rejudge_from.map(|f| f.0),
+-                self.silent_now().iter().map(|m| m.0[0]).collect::<Vec<_>>(),
+-                self.trace_statements(m)
+-            );
+-        }
+-    }
+-
+     /// Whether `m` is there again. An old announcement that turns up shows nothing: it has to be about now.
+     fn is_there(&self, m: &MemberKey, present: Frame) -> bool {
+         let near = self.frames(AWAY_NS as f64 / 1e9);
+@@ -331,17 +296,6 @@ impl Node {
+         let apart = |a: &Now| a.again.is_none_or(|from| stamp < from);
+         let waits = c.held.contains_key(&seq) || a.now.as_ref().is_some_and(apart) || a.anew.is_some_and(|f| stamp < f);
+         if waits && !c.worked.contains(seq) {
+-            if a.now.is_some_and(|n| n.again.is_some()) {
+-                eprintln!(
+-                    "TRACE {:02x} at {:?} holds back late: {:02x} chain {:02x} place {seq} step {} naming {}",
+-                    self.me.0[0],
+-                    self.present.map(|f| f.0),
+-                    key.author.0[0],
+-                    key.chain.0.0[0],
+-                    stamp.0,
+-                    e.entry.places.len()
+-                );
+-            }
+             c.held.insert(seq, (stamp, id));
+             if a.anew.is_some_and(|f| stamp < f) {
+                 a.old = Some(with(a.old, stamp));
+@@ -483,35 +437,8 @@ impl HoldsBack for Node {
+                 }
+             }
+         }
+-        eprintln!(
+-            "TRACE {:02x} at {:?} takes in {} as of {as_of:?} from {first:?}: whole {:?}, runs {:?}",
+-            self.me.0[0],
+-            self.present.map(|f| f.0),
+-            which.len(),
+-            whole.iter().map(|m| m.0[0]).collect::<Vec<_>>(),
+-            runs.iter().map(|(c, a, b)| (c.0.0[0], *a, *b)).collect::<Vec<_>>()
+-        );
+         let before = (self.changed_from.take(), self.members_from.take());
+         self.put_in(which);
+-        if let Some(to) = as_of {
+-            let from = first.unwrap_or(to).min(Frame(to.0.saturating_sub(30)));
+-            let all = HoldsBack::both_sides(self, from, to, &[]).unwrap_or_default();
+-            let all: Vec<_> = all
+-                .iter()
+-                .flat_map(|(f, v)| v.iter().map(|e| (f.0, e.entry.author.0[0], e.entry.chain.0.0[0], e.entry.seq)))
+-                .collect();
+-            let late: Vec<_> = all.iter().filter(|x| x.0 + 30 >= to.0).collect();
+-            let sum = all
+-                .iter()
+-                .fold(0u64, |s, x| (s ^ x.0 ^ (u64::from(x.1) << 40) ^ (x.3 << 20)).wrapping_mul(0x100000001b3));
+-            eprintln!(
+-                "TRACE {:02x} has {} actions from {} to {}, sum {sum:x}, the last {late:?}",
+-                self.me.0[0],
+-                all.len(),
+-                from.0,
+-                to.0
+-            );
+-        }
+         if let Some(at) = as_of {
+             // The world has all of it up to there, whoever it makes a member or none.
+             self.link_whole();
+diff --git a/crates/pe-agree/src/node/numbers.rs b/crates/pe-agree/src/node/numbers.rs
+index 26f6849c20ff253c82479f257d4ec5263679f888..549d94c3617f276dbe8058bde6cd1a49455fb0e5 100644
+--- a/crates/pe-agree/src/node/numbers.rs
++++ b/crates/pe-agree/src/node/numbers.rs
+@@ -188,7 +188,6 @@ pub(super) struct Numbers {
+     /// The stamps of those of which nobody said yet to whom they go, once whoever says it said up to where it has
+     /// ([`Node::said_whom_below`]).
+     unsaid: Option<BTreeSet<Frame>>,
+-    said_for_trace: Frame,
+ }
+ 
+ impl Node {
+@@ -224,7 +223,6 @@ impl Node {
+     pub(super) fn said_whom_below(&mut self, f: Frame) {
+         let unsaid = self.numbers.unsaid.get_or_insert_default();
+         *unsaid = unsaid.split_off(&f);
+-        self.numbers.said_for_trace = f;
+     }
+ 
+     /// This member's own entry at `at` goes to those of `to` who weren't sent it yet.
+@@ -238,38 +236,11 @@ impl Node {
+         let is_new = |m: &&MemberKey| **m != self.me && self.cfg.members.contains(m) && !self.goes_to(&e, m);
+         let new: Vec<MemberKey> = to.iter().filter(is_new).copied().collect();
+         if !new.is_empty() {
+-            if e.entry.stamp < self.numbers.said_for_trace {
+-                eprintln!(
+-                    "TRACE {:02x} at {:?} sends late: chain {:02x} place {} step {} to {:?}, said below {}",
+-                    self.me.0[0],
+-                    self.present.map(|f| f.0),
+-                    at.chain.0.0[0],
+-                    at.seq,
+-                    e.entry.stamp.0,
+-                    new.iter().map(|m| m.0[0]).collect::<Vec<_>>(),
+-                    self.numbers.said_for_trace.0
+-                );
+-            }
+             self.numbers.whom.entry(at.chain).or_default().entry(at.seq).or_default().extend(&new);
+             self.send_numbered(&e, &new);
+         }
+     }
+ 
+-    pub(super) fn trace_numbers(&self, m: &MemberKey) -> String {
+-        let got = self.numbers.got.get(m).map(|g| {
+-            (
+-                g.upto,
+-                g.beyond.len(),
+-                g.counts.front().map(|c| (c.0, c.1.0)),
+-                g.counts.back().map(|c| (c.0, c.1.0)),
+-                g.newest.0,
+-            )
+-        });
+-        let given = self.numbers.given.get(m).map(Given::count);
+-        let unsaid = self.numbers.unsaid.as_ref().map(|u| (u.len(), u.first().map(|f| f.0)));
+-        format!("got {got:?}, given {given:?}, unsaid {unsaid:?}, said {}", self.numbers.said_for_trace.0)
+-    }
+-
+     /// What went to `to`. Where one of the two has a new game it begins anew, with all this member stamped since both came in:
+     /// the newcomer may have been sent some of it before anybody knew of them, and asks for what they lack.
+     fn given_to(&mut self, to: MemberKey) -> &mut Given {
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index 6cd74286acbc8479df5451d3088412e5e3dd44dd..d2aac5e4bf8db6e822f5f1cff1fcc101b4413f32 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -213,7 +213,7 @@ impl Node {
+     /// (Step 4) The members nothing has come from for a while, neither from themselves nor passed on by another, and those who
+     /// are heard again but whose world hasn't been put together with this one's yet ([`super::holding`]). None unless they
+     /// are gone on without.
+-    pub(super) fn silent_now(&self) -> BTreeSet<MemberKey> {
++    fn silent_now(&self) -> BTreeSet<MemberKey> {
+         if !self.goes_on_without() {
+             return BTreeSet::new();
+         }
+@@ -298,16 +298,6 @@ impl Node {
+         out
+     }
+ 
+-    pub(super) fn trace_statements(&self, who: &MemberKey) -> String {
+-        let Some(s) = &self.stating else { return String::new() };
+-        format!(
+-            "settled {:?}, ends open {:?}, {}",
+-            s.statements.settled().map(|f| f.0),
+-            s.statements.ends().open_from(),
+-            s.statements.trace(who)
+-        )
+-    }
+-
+     /// Whom settling waits for, each with a word for what, at frames below `before`. Empty if it waits for nobody.
+     pub fn held_up_by(&self, before: Frame, ranges: &dyn Ranges) -> Vec<(MemberKey, &'static str)> {
+         let Some(s) = &self.stating else { return Vec::new() };
+diff --git a/crates/pe-agree/src/statements.rs b/crates/pe-agree/src/statements.rs
+index c79417df35bb1fa81cccfb11080d0a5c120e60e8..037ab2b0a304dc5d307478f39acf720866ed1079 100644
+--- a/crates/pe-agree/src/statements.rs
++++ b/crates/pe-agree/src/statements.rs
+@@ -295,31 +295,6 @@ impl Statements {
+         })
+     }
+ 
+-    pub fn trace(&self, who: &MemberKey) -> String {
+-        let both = |(f, of): (&Frame, &BTreeMap<MemberKey, Held>)| {
+-            let (mine, theirs) = (of.get(&self.me)?, of.get(who)?);
+-            let mut waits = Vec::new();
+-            pair((self.me, &*mine.stated), (*who, &*theirs.stated), &mut waits);
+-            let waits: Vec<_> = waits.iter().map(|w| w.about().1).collect();
+-            Some((
+-                f.0,
+-                waits,
+-                mine.stated.is_whole(),
+-                theirs.stated.is_whole(),
+-                mine.stated.with(who).map(|w| w.since),
+-                theirs.stated.with(&self.me).map(|w| w.since),
+-            ))
+-        };
+-        let last = |m: &MemberKey| self.held.iter().rev().find(|(_, of)| of.contains_key(m)).map(|(f, _)| f.0);
+-        let bad = self.held.iter().filter_map(both).find(|x| !x.1.is_empty());
+-        format!(
+-            "stated {:?} and {:?}, newest both {:?}, first unlike {bad:?}",
+-            last(&self.me),
+-            last(who),
+-            self.held.iter().rev().find_map(both)
+-        )
+-    }
+-
+     /// How `m`'s statement and this member's go together at `f`, of which `of` is what was stated. `None` if one of them has none, or
+     /// doesn't count there.
+     fn fit(&self, f: Frame, of: &BTreeMap<MemberKey, Held>, m: &MemberKey) -> Option<Fit> {
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index 6bce30109e42ed63d4a18ebe51e533f62da3f859..d0d9b6df1f4aabdcdf727415718513ad6560743c 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -787,8 +787,6 @@ impl Returning {
+             Task::new(r.work_out(what).ok()?, self.inline)
+         })();
+         let Some(task) = task else {
+-            let kept = replica.returns().map(|r| (r.apart(), r.kept_before(job.apart)));
+-            eprintln!("TRACE no small world: apart {:?}, parted {:?}, kept {kept:?}", job.apart, job.parted);
+             self.failed(job.id, Failed::NoState, s.now);
+             return;
+         };
+@@ -799,15 +797,6 @@ impl Returning {
+         let from = replica.returns().and_then(|r| r.kept_before(first)).unwrap_or(first);
+         let places = job.work.keys().map(|c| ((*c, false), from)).collect();
+         let needs = needs_of(&job, [BTreeMap::new(), places], &self.not_asked(s.me), s.now);
+-        self.said.push(format!(
+-            "TRACE parted {:?}, {} of theirs alone, {} for others, one version in {}, anew {}, tried: {:?}",
+-            job.parted,
+-            job.takes_over,
+-            job.elsewhere.len(),
+-            job.one_stays.len(),
+-            job.anew,
+-            job.gave_up
+-        ));
+         self.said.push(format!(
+             "regions: a return: {} places to work out, {} to fetch, from step {} up to {}",
+             job.work.len(),
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index b3cde7fd84140bb11cc101f89b2c91bab822b03f..a47a04b3e2a449fb7647be4fdcb800d5da78ee13 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -1344,8 +1344,6 @@ fn hear_start(
+     use pe_diverge::CellEvent;
+     use pe_seams::presence::walking::Says;
+     for e in events {
+-        #[cfg(test)]
+-        println!("TRACE b hears {}", format!("{e:?}").chars().take(240).collect::<String>());
+         let (from, at, zone, cells, proof, bytes, whole) = match e {
+             CellEvent::Came { from, at, zone, cells, proof, arrival } => (from, at, zone, cells, proof, arrival, true),
+             CellEvent::Hashes { from, at, zone, cells, proof, bytes } => (from, at, zone, cells, proof, bytes, false),
+@@ -3362,10 +3360,6 @@ impl Sim {
+         let Some(st) = t.starting() else { return };
+         hear_start(st, events, line, &mut *self.agree, now);
+         let act = st.next(&up, now);
+-        #[cfg(test)]
+-        if act != Act::Wait {
+-            println!("TRACE their world: {act:?}");
+-        }
+         let mut failed = None;
+         let mut started = false;
+         match act {
+@@ -4032,10 +4026,6 @@ impl Sim {
+         let events = self.diverge.as_mut().map(|d| d.d.cells().events()).unwrap_or_default();
+         hear_start(&mut st, events, line, &mut *self.agree, now);
+         let act = st.next(up, now);
+-        #[cfg(test)]
+-        if act != Act::Wait {
+-            println!("TRACE b at {:.2} s: {act:?}", now.secs_since(run.started));
+-        }
+         if act != Act::Wait {
+             run.step_at = now;
+         }
+@@ -16769,29 +16759,12 @@ pub(crate) mod tests {
+             for s in &mut founders {
+                 s.tick(now).expect("ticked");
+             }
+-            if joined.is_none() && f.is_multiple_of(30) {
+-                for (i, s) in founders.iter_mut().enumerate() {
+-                    let silent = s.replica.open_parts().map(|o| o.silent.iter().map(|s| s.silent).collect::<Vec<_>>());
+-                    let r = s.replica.resim_report();
+-                    println!(
+-                        "TRACE {f} founder {i}: at {:?}, not vouched for from {:?}, settled {:?}, silent {silent:?}, running {:?}, late {} {:?}, {:?}",
+-                        s.replica.frame().0,
+-                        s.replica.first_unvouched(),
+-                        s.agree.stating().and_then(|t| t.settled()),
+-                        r.running,
+-                        r.late.len(),
+-                        r.late.last(),
+-                        s.walk_counts()
+-                    );
+-                }
+-            }
+             if works(founders.iter().chain(&b_sim)) {
+                 pace_while_open();
+             }
+             if let Some(b_sim) = &mut b_sim {
+                 let _ = b_sim.tick(now);
+-                if let Some(why) = b_sim.join_failed() {
+-                    println!("TRACE {f}: B's join failed: {why:?}");
++                if b_sim.join_failed().is_some() {
+                     break;
+                 }
+                 if joined.is_none() && !b_sim.joining() {
+@@ -21555,27 +21528,6 @@ pub(crate) mod tests {
+                     l.chain.submit(&mut *s.agree, entry).expect("its own");
+                 }
+             }
+-            if f >= first && f.is_multiple_of(hz) {
+-                for (i, s) in sims.iter_mut().enumerate() {
+-                    let at = s.replica.frame();
+-                    let ranges = pe_replica::drive::PartRanges(&*s.replica);
+-                    let waits = s.agree.stating().map_or_else(Vec::new, |st| st.held_up_by(at, &ranges));
+-                    println!(
+-                        "TRACE {f} player {i}: at {}, settled {:?}, waits {waits:?}, {:?}, job {:?}",
+-                        at.0,
+-                        s.agree.stating().and_then(|t| t.settled()),
+-                        s.returned(),
+-                        s.returning.course().and_then(|c| c.job()).map(|j| (
+-                            j.id,
+-                            j.apart,
+-                            j.as_of,
+-                            j.first,
+-                            j.work.len(),
+-                            j.anew
+-                        ))
+-                    );
+-                }
+-            }
+             if f == first {
+                 before = sims.iter().map(moved).collect();
+             }
+@@ -21607,28 +21559,6 @@ pub(crate) mod tests {
+         CutOff { sims, before, after }
+     }
+ 
+-    /// Once a second, how each game stands.
+-    fn trace_games(f: u64, sims: &mut [Sim]) {
+-        if !f.is_multiple_of(u64::from(RATE.hz())) {
+-            return;
+-        }
+-        for (i, s) in sims.iter_mut().enumerate() {
+-            let at = s.replica.frame();
+-            let ranges = pe_replica::drive::PartRanges(&*s.replica);
+-            let waits = s.agree.stating().map_or_else(Vec::new, |st| st.held_up_by(at, &ranges));
+-            println!(
+-                "TRACE {f} player {i}: at {}, not vouched for from {:?}, settled {:?}, waits {waits:?}, jumps {}, {:?}, {:?}, leap {:.700}",
+-                at.0,
+-                s.replica.first_unvouched(),
+-                s.agree.stating().and_then(|t| t.settled()),
+-                s.stats().jumps,
+-                s.returned(),
+-                s.walk_counts(),
+-                format!("{:?}", s.leap)
+-            );
+-        }
+-    }
+-
+     /// What came of [`cut_off_and_back`].
+     struct CutOff {
+         sims: Vec<Sim>,
+@@ -21729,104 +21659,63 @@ pub(crate) mod tests {
+     #[test]
+     #[cfg_attr(debug_assertions, ignore = "release only: minutes of two games on scripted time (run with --release)")]
+     fn what_goes_where_only_one_of_them_was_with_what_both_did_is_there() {
+-        // Who does nothing about it for the first 15 s, and so hears the other one's word first.
+-        for late in [None, Some(0), Some(1)] {
+-            both_push_past_the_border(late, 10, [0; 2]);
+-        }
+-    }
+-
+-    /// (@engine-architect) The same with the pushes 3 s after they lost each other, as neither has noticed yet. So there is no state from
+-    /// between the two that both keep.
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: a minute of two games on scripted time (run with --release)")]
+-    fn what_both_did_right_after_they_lost_each_other_counts() {
+-        both_push_past_the_border(None, 3, [0; 2]);
+-    }
+-
+-    /// The same, and the first one still hears the other for two seconds. So they don't part at the same frame, and the state that
+-    /// one of them keeps from right before that isn't there for the other one.
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: a minute of two games on scripted time (run with --release)")]
+-    fn what_both_did_counts_if_the_second_one_lost_the_other_first() {
+-        both_push_past_the_border(None, 3, [2, 0]);
+-    }
+-
+-    /// The same the other way round.
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: a minute of two games on scripted time (run with --release)")]
+-    fn what_both_did_counts_if_the_first_one_lost_the_other_first() {
+-        both_push_past_the_border(None, 3, [0, 2]);
+-    }
+-
+-    /// Two who stand 32 m apart don't hear each other for 40 s, and `pushed` seconds after that began each pushes the crate at the border.
+-    /// `late`: who does nothing about it for the first 15 s after that. `longer`: for how many seconds more each still hears the other one.
+-    #[track_caller]
+-    fn both_push_past_the_border(late: Option<usize>, pushed: u64, longer: [u64; 2]) {
+         use pe_seams::test_util::TestKeys;
+         let hz = u64::from(RATE.hz());
+         let (from, back, end) = (15 * hz, 55 * hz, 130 * hz);
+-        let case = format!("late {late:?}, pushed after {pushed} s, heard for {longer:?} s longer");
+-        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+-        let (keys, hub) = (TestKeys::new(12, 2), Hub::default());
+-        *hub.dark_keeps.lock().expect("the dark windows' cap") = Some(pe_net::core::ORPHAN_CAP);
+-        // A has the cells from 0 to 96 m along the row, B those from -32 to 64 m.
+-        let mut world = a_row_of_crates(pe_world::preset::m1_line(), &[(keys.key(0), 48.0), (keys.key(1), 16.0)]);
+-        let settings = pe_world::InputSettings { push_budget: 1_000_000, ..world.input_settings() };
+-        world.set_input_settings(settings).expect("within what is allowed");
+-        // At 60 m, 4 m before the border.
+-        let x = crate_at(7);
+-        let mut sims: Vec<Sim> = (0..2)
+-            .map(|i| {
+-                let mut s = a_game_among_crates(i, &world, &keys, (&hub, &clock), 0.0, true)
+-                    .with_letting_go(Box::new(|_| true));
+-                s.returning.odd.from = (late == Some(i)).then_some(Frame(back + 15 * hz));
+-                s.with_returns_in_the_tick()
+-            })
+-            .collect();
+-        let at = |f: u64| clock.host_time_of(Frame(f)).0;
+-        for (i, more) in longer.into_iter().enumerate() {
+-            let link = (keys.key(1 - i), keys.key(i));
+-            hub.dark.lock().expect("the dark windows").insert(link, (at(from + more * hz), at(back)));
+-        }
+-        let along = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos - Pos::ORIGIN).0[2]);
+-        let (mut before, mut there) = ([None; 2], None);
+-        for f in 1..=end {
+-            let now = clock.host_time_of(Frame(f));
+-            hub.now.store(now.0, Ordering::SeqCst);
+-            for s in &mut sims {
+-                s.tick(now).expect("ticked");
+-                if f == from + pushed * hz {
+-                    let push = pe_world::Input::Push { object: x, impulse: [0.0, 0.0, 550.0], at: None }.encode();
+-                    let (domain, l) = (s.replica.domain(), s.local.as_mut().expect("a player"));
+-                    let entry = l.chain.entry(domain, Frame(f + hz / 10), Class::Input, push);
+-                    l.chain.submit(&mut *s.agree, entry).expect("its own");
+-                }
+-            }
+-            if f >= from {
+-                trace_games(f, &mut sims);
++        // Who does nothing about it for the first 15 s, and so hears the other one's word first.
++        for late in [None, Some(0), Some(1)] {
++            let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
++            let (keys, hub) = (TestKeys::new(12, 2), Hub::default());
++            *hub.dark_keeps.lock().expect("the dark windows' cap") = Some(pe_net::core::ORPHAN_CAP);
++            // A has the cells from 0 to 96 m along the row, B those from -32 to 64 m.
++            let mut world = a_row_of_crates(pe_world::preset::m1_line(), &[(keys.key(0), 48.0), (keys.key(1), 16.0)]);
++            let settings = pe_world::InputSettings { push_budget: 1_000_000, ..world.input_settings() };
++            world.set_input_settings(settings).expect("within what is allowed");
++            // At 60 m, 4 m before the border.
++            let x = crate_at(7);
++            let mut sims: Vec<Sim> = (0..2)
++                .map(|i| {
++                    let mut s = a_game_among_crates(i, &world, &keys, (&hub, &clock), 0.0, true)
++                        .with_letting_go(Box::new(|_| true));
++                    s.returning.odd.from = (late == Some(i)).then_some(Frame(back + 15 * hz));
++                    s.with_returns_in_the_tick()
++                })
++                .collect();
++            let at = |f: u64| clock.host_time_of(Frame(f)).0;
++            for link in [(keys.key(0), keys.key(1)), (keys.key(1), keys.key(0))] {
++                hub.dark.lock().expect("the dark windows").insert(link, (at(from), at(back)));
+             }
+-            if f == back {
+-                before = [0, 1].map(|i: usize| along(&sims[i]));
+-                let parted = [0, 1].map(|i: usize| sims[i].replica.returns().and_then(|r| r.apart()));
+-                println!("{case}: parted at {parted:?}");
+-                assert!(longer[0] == longer[1] || parted[0] != parted[1], "{case}: it tests nothing: {parted:?}");
++            let along = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos - Pos::ORIGIN).0[2]);
++            let mut before = [None; 2];
++            for f in 1..=end {
++                let now = clock.host_time_of(Frame(f));
++                hub.now.store(now.0, Ordering::SeqCst);
++                for s in &mut sims {
++                    s.tick(now).expect("ticked");
++                    if f == from + 10 * hz {
++                        let push = pe_world::Input::Push { object: x, impulse: [0.0, 0.0, 550.0], at: None }.encode();
++                        let (domain, l) = (s.replica.domain(), s.local.as_mut().expect("a player"));
++                        let entry = l.chain.entry(domain, Frame(f + hz / 10), Class::Input, push);
++                        l.chain.submit(&mut *s.agree, entry).expect("its own");
++                    }
++                }
++                if f == back {
++                    before = [0, 1].map(|i: usize| along(&sims[i]));
++                }
+             }
+-            if f > back && there.is_none() && along(&sims[0]).is_some_and(|z| z > 64.1) {
+-                there = Some((f - back) as f64 / hz as f64);
++            let after = [0, 1].map(|i: usize| along(&sims[i]));
++            println!("late {late:?}: {before:?} m along, then {after:?}");
++            for (i, s) in sims.iter_mut().enumerate() {
++                let settled = s.agree.stating().expect("it states").settled().map_or(0, |f| f.0);
++                println!("{i}: settled {settled} of {end}, {:?}, {:?}", s.returned(), s.walk_counts());
++                assert!(settled + 5 * hz > end, "late {late:?}, {i} settled {settled} of {end}");
++                assert_eq!((s.returned().wrong, s.stats().desync_episodes), (0, 0), "late {late:?}, {i}");
+             }
++            let short = |z: &Option<f64>| z.is_some_and(|z| (60.5..63.9).contains(&z));
++            assert!(before.iter().all(short), "late {late:?}: it tests nothing: {before:?}");
++            nothing_is_lost(&sims);
++            assert!(after[0].is_some_and(|z| z > 64.1), "late {late:?}: both pushes count: {after:?}");
+         }
+-        let after = [0, 1].map(|i: usize| along(&sims[i]));
+-        println!("{case}: {before:?} m along, then {after:?}, {there:?} s after they heard each other again");
+-        for (i, s) in sims.iter_mut().enumerate() {
+-            let settled = s.agree.stating().expect("it states").settled().map_or(0, |f| f.0);
+-            println!("{i}: settled {settled} of {end}, {:?}, {:?}", s.returned(), s.walk_counts());
+-            assert!(settled + 5 * hz > end, "{case}, {i} settled {settled} of {end}");
+-            assert_eq!((s.returned().wrong, s.stats().desync_episodes), (0, 0), "{case}, {i}");
+-        }
+-        let short = |z: &Option<f64>| z.is_some_and(|z| (60.5..63.9).contains(&z));
+-        assert!(before.iter().all(short), "{case}: it tests nothing: {before:?}");
+-        nothing_is_lost(&sims);
+-        assert!(after[0].is_some_and(|z| z > 64.1), "{case}: both pushes count: {after:?}");
+     }
+ 
+     /// (@engine-architect) One of the two reckons with a place that the other one never heard of, for whatever reason. So the actions of the two never
+@@ -21932,7 +21821,6 @@ pub(crate) mod tests {
+                 for s in &mut sims {
+                     s.tick(now).expect("ticked");
+                 }
+-                trace_games(f, &mut sims);
+                 if f == from + pushed * hz {
+                     let s = &mut sims[2];
+                     let (domain, l) = (s.replica.domain(), s.local.as_mut().expect("a player"));
+@@ -24966,7 +24854,6 @@ pub(crate) mod tests {
+             if sims[0].leap.is_some() && ended.is_none() {
+                 (ended, before) = (Some(f), place(&sims[0]));
+             }
+-            trace_games(f, &mut sims);
+             let Some(at) = ended else {
+                 sims[2].tick(now).expect("ticked");
+                 continue;
+@@ -25283,28 +25170,6 @@ pub(crate) mod tests {
+             for s in &mut sims {
+                 s.tick(now).expect("ticked");
+             }
+-            if f >= back && f.is_multiple_of(60) {
+-                for (i, s) in sims.iter_mut().enumerate() {
+-                    let r = s.replica.resim_report();
+-                    println!(
+-                        "TRACE {f} player {i}: at {:?}, not vouched for from {:?}, settled {:?}, running {:?}, late {}, sees theirs {:?}, {:?}, {:?}",
+-                        s.replica.frame().0,
+-                        s.replica.first_unvouched(),
+-                        s.agree.stating().and_then(|t| t.settled()),
+-                        r.running,
+-                        r.late.len(),
+-                        s.their_world.as_ref().map(|t| (t.is_there(), t.is_shown())),
+-                        s.returned(),
+-                        s.returning.course().and_then(|c| c.job()).map(|j| (
+-                            j.id,
+-                            j.apart,
+-                            j.as_of,
+-                            j.work.len(),
+-                            j.anew
+-                        ))
+-                    );
+-                }
+-            }
+             let far = || {
+                 let first = body(&sims[0]);
+                 Some(place(&sims[0], first)?.dist2(&place(&sims[2], first)?).sqrt())
+@@ -25375,7 +25240,6 @@ pub(crate) mod tests {
+                     sims[0].leave();
+                     gone = Some(f);
+                 }
+-                trace_games(f, &mut sims);
+                 if gone.is_some() && sims[1].leap.is_none() {
+                     over.get_or_insert(f);
+                 }
+diff --git a/crates/pe-diverge/tests/joined.rs b/crates/pe-diverge/tests/joined.rs
+index 3060de3993b2527a7467e2e2c7ec9557a5e36fc3..75a4c4e43dafdff780a5761e31af069b1197fb64 100644
+--- a/crates/pe-diverge/tests/joined.rs
++++ b/crates/pe-diverge/tests/joined.rs
+@@ -131,8 +131,6 @@ struct Machine {
+     me: MemberKey,
+     /// The newest frame it was asked for.
+     now: u64,
+-    /// Nothing from there on settles.
+-    settles: Option<u64>,
+ }
+ 
+ impl Machine {
+@@ -147,7 +145,7 @@ impl Machine {
+         let r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica");
+         let mut r = r.with_reruns().with_swaps(8).with_places();
+         r.tell_others(me, 12);
+-        Machine { r, source: Source::default(), me, now: 0, settles: None }
++        Machine { r, source: Source::default(), me, now: 0 }
+     }
+ 
+     fn world(&self) -> &World {
+@@ -158,8 +156,7 @@ impl Machine {
+         // A world that has just taken the running one's place stands some frames back, and is stepped on by the next call.
+         while self.r.frame().0 < f {
+             self.now = self.now.max(self.r.frame().0 + 1);
+-            let settled = self.now.saturating_sub(30);
+-            self.source.horizon = Some(Frame(self.settles.map_or(settled, |f| f.min(settled))));
++            self.source.horizon = Some(Frame(self.now.saturating_sub(30)));
+             self.r.advance(Frame(self.now), &mut self.source);
+             assert_eq!(self.r.faults(), 0, "by frame {}", self.now);
+         }
+@@ -266,13 +263,12 @@ fn two_without(
+     more: impl FnOnce(&mut World, MemberKey),
+     did: impl FnOnce(&mut EntryBuilder, &mut EntryBuilder) -> [Vec<SignedEntry>; 2],
+ ) -> Two {
+-    two_parted(([APART; 2], (100 - APART, u64::MAX)), lacks, more, did)
++    two_parted([APART; 2], lacks, more, did)
+ }
+ 
+-/// The same where each lost the other one at a frame of its own, and noticed it so many frames after the later one. `cap`: how far back a running world is
+-/// stepped again itself.
++/// The same where each lost the other one at a frame of its own.
+ fn two_parted(
+-    (parted, (after, cap)): ([u64; 2], (u64, u64)),
++    parted: [u64; 2],
+     lacks: [Option<CellKey>; 2],
+     more: impl FnOnce(&mut World, MemberKey),
+     did: impl FnOnce(&mut EntryBuilder, &mut EntryBuilder) -> [Vec<SignedEntry>; 2],
+@@ -287,8 +283,7 @@ fn two_parted(
+     let both = [input(&mut by_a, 2, &stands(80.0)), input(&mut by_b, 2, &stands(112.0))];
+     let apart = did(&mut by_a, &mut by_b);
+     let last = apart.iter().flatten().map(|e| e.entry.stamp.0).max().unwrap_or_default();
+-    let noticed = parted[0].max(parted[1]) + after;
+-    let now = if parted == [APART; 2] { NOW } else { last.max(noticed) + 180 };
++    let now = if parted == [APART; 2] { NOW } else { last + 180 };
+     let mut after = vec![push(&mut by_b, now - 30, LEFT, [0.0, 2.0, 1.0])];
+     // If the first one went elsewhere, the second one has them where they were until it's joined: what they do then counts on one side only.
+     let input_of = |e: &SignedEntry| Input::decode(&e.entry.payload).filter(|_| e.entry.class == Class::Input);
+@@ -305,24 +300,13 @@ fn two_parted(
+     for (n, es) in apart.iter().enumerate() {
+         es.iter().for_each(|e| [n, 2].iter().for_each(|m| all[*m].source.add(e)));
+     }
+-    all.iter_mut().for_each(|m| m.r.set_on_loop_cap(cap));
+     let [mut mine, mut theirs, mut truth] = all;
+-    // Nothing settles while somebody may still say something.
+-    let waits = (cap < u64::MAX).then_some(());
+-    (mine.settles, theirs.settles) = (waits.map(|()| parted[0]), waits.map(|()| parted[1]));
++    let noticed = parted[0].max(parted[1]) + 36;
+     mine.to(noticed);
+     theirs.to(noticed);
+     mine.alone_from(b, parted[0]);
+     theirs.alone_from(a, parted[1]);
+     [&mut mine, &mut theirs, &mut truth].into_iter().for_each(|m| m.to(now));
+-    // What is stepped again beside the running world takes its time.
+-    let known = |m: &Machine| m.r.past().is_some();
+-    let there = cap == u64::MAX
+-        || (now..now + 600).any(|f| {
+-            [&mut mine, &mut theirs, &mut truth].into_iter().for_each(|m| m.to(f));
+-            known(&mine) && known(&theirs)
+-        });
+-    assert!(there, "it isn't stepped again by {}", now + 600);
+     Two { keys, mine, theirs, truth, apart }
+ }
+ 
+@@ -362,24 +346,12 @@ fn what_both_did_after_the_close_states_can_be_worked_out() {
+     works_from_unlike_partings([640, 670], 1_260);
+ }
+ 
+-/// (@chunks-reviewer) As it goes in a game: that the other one is silent is noticed only after more than three seconds, in which both went on playing. All since the
+-/// parting is stepped again beside the running world, further back than that may go itself. Red with nothing kept of what is stepped there.
+-#[test]
+-fn what_both_did_before_they_noticed_can_be_worked_out() {
+-    works_as_noticed([64, 96], 126, (200, 60));
+-}
+-
+ /// Both do something in one place from `first` on, after they lost each other at these frames, one way round and the other. Each has a state to begin with, and
+ /// asks for the other's history as the game does.
+ fn works_from_unlike_partings(partings: [u64; 2], first: u64) {
+-    works_as_noticed(partings, first, (36, u64::MAX));
+-}
+-
+-/// `as_noticed`: how many frames after the later parting both notice it, and how far back the running world itself is stepped again.
+-fn works_as_noticed(partings: [u64; 2], first: u64, as_noticed: (u64, u64)) {
+     for parted in [partings, [partings[1], partings[0]]] {
+         let t = two_parted(
+-            (parted, as_noticed),
++            parted,
+             [None; 2],
+             |_, _| {},
+             |by_a, by_b| {
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 2eac01566c17f01d941800ce94ce11da0d112560..07cca0d711cf4c53166955dbd6d754a1936a3084 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -1084,7 +1084,6 @@ where
+     // (a base below the import, after a history fetch; @engine-architect, 2026-12-10).
+     let notes_from = r.notes_from;
+     let dry = r.pending_dry.clone();
+-    let close = r.close_states();
+     let t = std::time::Instant::now();
+     let mask = dry.as_ref().map(|d| r.mask_start(k, d));
+     let mask_start_ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+@@ -1117,7 +1116,6 @@ where
+         let job = crate::rerun::RerunJob::new(offloop(from.build(cancel)?), every, RERUN_STATES)
+             .with_dry(dry)
+             .with_mask_refused(k, refused)
+-            .with_close(close)
+             .with_setup(started, mask_start_ns);
+         Some(Box::new(job) as Box<dyn Job>)
+     }))
+@@ -3453,11 +3451,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 continue;
+             }
+             let slot = Frame(k.0 / every * every);
+-            // One from before something came in is none any more.
+-            let there = self.derived.get(&k).is_some_and(|d| self.derived_current(k, d));
+             let taken = match parts && k == slot {
+                 // It is the one that every machine keeps, whatever else is kept in its slot.
+-                true => there,
++                true => self.derived.contains_key(&k),
+                 false => {
+                     self.derived.range(slot..Frame(slot.0 + every)).next().is_some()
+                         || parts && self.ring.get(slot).is_some()
+@@ -3466,7 +3462,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             // But the last one from before a parting is kept whatever its slot has, or whoever plays on for longer would have thinned away
+             // the one that the other side still has (@physics-2): what both did is worked out from there. [`Self::trim_derived`] holds it.
+             let last_before = since.is_some_and(|a| k <= a && self.derived.range(k..=a).next().is_none());
+-            if taken && !(parts && (last_before || close.keeps(k) && !there)) {
++            if taken && !(parts && (last_before || close.keeps(k) && !self.derived.contains_key(&k))) {
+                 continue;
+             }
+             // Kept for long, it holds no second keyframe: what starts from it writes its rows itself.
+@@ -3488,13 +3484,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             && key.vector.came() == self.cells.arrivals.came_before(k)
+     }
+ 
+-    /// [`Self::key_current`] of a derived state. In a standing swap's replaced interval those of the old line went with the change, or lack
+-    /// what came in since; the others are the copy's own, which came with the swap ([`crate::rerun::Swap::close`]).
+-    fn derived_current(&self, k: Frame, key: &Key<W::Saved>) -> bool {
+-        !(self.preview_at_or_below(k) || key.set || (self.rerun_late && k > self.rerun_low))
+-            && key.vector.came() == self.cells.arrivals.came_before(k)
+-    }
+-
+     /// The kept policy's window, from the present, and its byte cap, applied to the derived states; the one at the
+     /// tail stays.
+     fn trim_derived(&mut self) {
+@@ -4943,12 +4932,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let pins = [below(self.rerun_followup), below(self.horizon)];
+         let every = u64::from(self.rate.hz()).max(1);
+         crate::rerun::thin_states(&mut self.rerun_states, t, every, RERUN_STATES, pins, |s| &s.image);
+-        // (Regions, step 4) What stays for whoever fell silent. What was kept at the same frame is the old line's.
+-        for (f, world, image, vector) in swap.close.into_iter().filter(|(f, ..)| *f >= tail) {
+-            self.derived.insert(f, Key { world, vector, image, stale: None, set: false });
+-        }
+-        self.derived_bytes = capped_bytes(self.derived.values().map(|k| &*k.image));
+-        self.trim_derived();
+         // The fold marks a state's frame only as it passes it: wind it back below the handed-over states, so the
+         // follow-up's base search can take them (else it starts below the earlier job's late entries, and the spans
+         // compound). The marks below stay: the set there is unchanged.
+diff --git a/crates/pe-replica/src/replica/again.rs b/crates/pe-replica/src/replica/again.rs
+index d391f434dc7996a31af91f994f337e5753824863..053959d647567337bb908b1c16cd6208685a26dd 100644
+--- a/crates/pe-replica/src/replica/again.rs
++++ b/crates/pe-replica/src/replica/again.rs
+@@ -401,9 +401,9 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+         let notes = self.sure_notes()?.clone();
+         let ring = self.ring.frames().filter_map(|f| Some((f, self.ring.get(f)?)));
+         let first = self.first.iter().map(|(f, k)| (*f, k));
+-        let derived = self.derived.iter().map(|(f, k)| (*f, k)).filter(|(f, k)| self.derived_current(*f, k));
++        let kept = self.derived.iter().map(|(f, k)| (*f, k)).chain(first).chain(ring);
+         // A preview is nobody's history.
+-        let all = first.chain(ring).filter(|(f, k)| self.key_current(*f, k)).chain(derived);
++        let all = kept.filter(|(f, k)| self.key_current(*f, k));
+         let states = all.filter(|(_, key)| groups_of(&key.image).is_some());
+         let states = states.map(|(f, key)| (f, (key.world.clone(), key.image.clone())));
+         // From before the last joining, while somebody else is still away.
+@@ -484,23 +484,7 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+         let kept: BTreeSet<Frame> = past[0].states.keys().copied().filter(both).collect();
+         // Notes that began later, or lack what a re-run changed, may name less than there was.
+         let noted = past.iter().map(|p| p.notes.whole_from()).max().unwrap_or_default();
+-        let trace = |f: Frame| {
+-            let own = past[0].states.keys().map(|k| k.0).collect::<Vec<_>>();
+-            let theirs = past[1].states.keys().map(|k| k.0).collect::<Vec<_>>();
+-            eprintln!(
+-                "TRACE no state for {f:?}, apart {apart:?}, own only {own_only}: notes whole from {:?}, own {:?}, theirs {:?}",
+-                past.each_ref().map(|p| p.notes.whole_from()),
+-                &own[..own.len().min(60)],
+-                &theirs[..theirs.len().min(60)]
+-            );
+-        };
+-        let newest = |noted: Frame, f: Frame| {
+-            let k = kept.range(noted..).take_while(|k| **k <= f).last().copied();
+-            if k.is_none() {
+-                trace(f);
+-            }
+-            k
+-        };
++        let newest = |noted: Frame, f: Frame| kept.range(noted..).take_while(|k| **k <= f).last().copied();
+         let before = |f: Frame| newest(noted, f).ok_or(Failed::NoState);
+         // Whoever only threw something into a place that they never had takes the other side for having it. That one never heard of it, and so says nothing
+         // even if it hasn't got it either: then what went there waits.
+@@ -518,10 +502,7 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+             let had = |of: &[Past]| kept.range(k..).find(|k| of.iter().any(|p| p.has_cell(**k, &c))).copied();
+             match begun.get(&c) {
+                 None | Some(Begun::Empty) => Ok(k),
+-                Some(Begun::Of(side)) => had(&past[*side..=*side]).or_else(|| had(past)).ok_or_else(|| {
+-                    eprintln!("TRACE nobody has {c:?} from {k:?} on, begun from {side}");
+-                    Failed::NoState
+-                }),
++                Some(Begun::Of(side)) => had(&past[*side..=*side]).or_else(|| had(past)).ok_or(Failed::NoState),
+                 Some(Begun::Any) => Ok(had(past).unwrap_or(k)),
+             }
+         };
+@@ -577,18 +558,7 @@ impl<W: WorldModel<Saved = World> + Clone> Seed<W> {
+                 comes.push(Arrival { cells: vec![(c, known)], ..nothing.ok_or(Failed::Refused)? });
+                 continue;
+             }
+-            let Some(side) = side else {
+-                let lacking = cells.iter().filter(|(c, k)| !past.iter().any(|p| p.has_cell(**k, c))).count();
+-                let own = cells.iter().filter(|(c, k)| !past[0].has_cell(**k, c)).count();
+-                let at =
+-                    |p: &Past| p.states.get(&k).map(|(w, _)| (w.here().known(&c), w.presences().holding(&c).count()));
+-                eprintln!(
+-                    "TRACE nobody has {c:?} at {k:?}: {lacking} of {} so, {own} not here, own only {own_only}, apart {apart:?}; {:?}",
+-                    cells.len(),
+-                    past.each_ref().map(at)
+-                );
+-                return Err(Failed::NoState);
+-            };
++            let side = side.ok_or(Failed::NoState)?;
+             let (w, key) = &past[side].states[&k];
+             let named = now.entry((side, k)).or_insert_with(|| w.cells_now()).named_in(&c);
+             let known = Known { state: CellState::Whole { since: k }, within: false };
+diff --git a/crates/pe-replica/src/replica/notes.rs b/crates/pe-replica/src/replica/notes.rs
+index 97ba1499c9f0deb71fce4fb40164d229b2392ff9..7b92ce606738bd67c2871362f888ed39dd74c8b3 100644
+--- a/crates/pe-replica/src/replica/notes.rs
++++ b/crates/pe-replica/src/replica/notes.rs
+@@ -230,20 +230,13 @@ const CLOSE_S: u64 = 10;
+ /// seconds: whatever both did before that couldn't be worked out at all, and that is where it happens most, as neither has noticed yet (@light-bounce). So in
+ /// the first ten seconds there is one each half second, at the same frames on every machine.
+ #[derive(Clone, Debug, Default)]
+-pub(crate) struct Close {
++pub(super) struct Close {
+     every: u64,
+-    /// One of each so many frames every machine keeps anyway, long after somebody fell silent.
+-    slot: u64,
+     long: u64,
+     from: BTreeSet<Frame>,
+ }
+ 
+ impl Close {
+-    /// What a re-run keeps of what it passes.
+-    pub(crate) fn stays(&self, k: Frame) -> bool {
+-        self.keeps(k) || self.from.first().is_some_and(|a| *a <= k) && k.0.is_multiple_of(self.slot)
+-    }
+-
+     pub(super) fn keeps(&self, k: Frame) -> bool {
+         let soon = self.from.range(..=k).next_back().is_some_and(|a| k.0 - a.0 <= self.long);
+         soon && k.0.is_multiple_of(self.every)
+@@ -601,8 +594,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let (spacing, cut, hz) = (self.config.policy.spacing.max(1), self.config.cut_every.max(1), self.rate.hz());
+         let least = (1..=cut).map(|n| n * spacing).find(|f| f.is_multiple_of(cut)).unwrap_or(spacing * cut);
+         let every = (u64::from(hz) / 2 / least).max(1) * least;
+-        let slot = self.config.kept.every.max(1);
+-        Close { every, slot, long: CLOSE_S * u64::from(hz), from: self.partings.clone() }
++        Close { every, long: CLOSE_S * u64::from(hz), from: self.partings.clone() }
+     }
+ 
+     /// The notes begin there, or go on from further back: whoever says so has that stepped again.
+diff --git a/crates/pe-replica/src/replica/silent.rs b/crates/pe-replica/src/replica/silent.rs
+index 032cbed88452d9c6c4ee77f630c9855763a53dfe..ff105e7920c359263ba2948d5fcb65cfbb9eec4b 100644
+--- a/crates/pe-replica/src/replica/silent.rs
++++ b/crates/pe-replica/src/replica/silent.rs
+@@ -90,12 +90,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             self.note_from(back);
+         }
+         if let Some(back) = back.filter(|f| *f < self.frame) {
+-            eprintln!(
+-                "TRACE at {:?} back to {back:?} for the silent: now {:?}, before {:?}",
+-                self.frame,
+-                silent.iter().map(|s| (s.who.0[0], s.acts.0, s.fits.0)).collect::<Vec<_>>(),
+-                before.now.iter().map(|s| (s.who.0[0], s.acts.0, s.fits.0)).collect::<Vec<_>>()
+-            );
+             self.go_back_to(back);
+         }
+     }
+diff --git a/crates/pe-replica/src/replica/starting.rs b/crates/pe-replica/src/replica/starting.rs
+index 5841421b1e78a992c0acdfa7eb538193a8628b27..b800d3bb9e39ead26087d8a12a0d684cf5888fda 100644
+--- a/crates/pe-replica/src/replica/starting.rs
++++ b/crates/pe-replica/src/replica/starting.rs
+@@ -71,20 +71,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             at => self.given_frames().find(|f| *f == at),
+         };
+         let Some(at) = at else {
+-            println!(
+-                "TRACE {:?}: wants {:?}, newest given {newest:?}, stated {:?}, kept {:?}",
+-                self.frame,
+-                w.at,
+-                self.sig_heads.keys().next_back(),
+-                self.given.keys().next_back()
+-            );
+             return Gave::none(1, if newest.is_none_or(|f| f < w.at) { Says::NotYet } else { Says::NotKept });
+         };
+         let given = || -> Option<Gave> {
+             let state = self.sig_heads.get(&at)?;
+-            let word = state.part.as_ref()?.common_word();
+-            println!("TRACE {:?}: gives as of {at:?}, a word {}", self.frame, word.is_some());
+-            let word = word?;
++            let word = state.part.as_ref()?.common_word()?;
+             let (world, _) = self.state_of(at)?;
+             let apart = world.apart_hashes();
+             let mut bytes = apart.map(|h| h.0).concat();
+diff --git a/crates/pe-replica/src/rerun.rs b/crates/pe-replica/src/rerun.rs
+index 9a683d1780d5ad408062fd5008e00264d775d44e..6c094ec53bed0ee7089c945438eb838802638953 100644
+--- a/crates/pe-replica/src/rerun.rs
++++ b/crates/pe-replica/src/rerun.rs
+@@ -26,7 +26,6 @@ use pe_physics::Keyframe;
+ use pe_seams::{CutRef, Frame, Hash, SignedEntry};
+ 
+ use crate::offloop::{OffLoop, OffLoopError};
+-use crate::replica::notes::Close;
+ use crate::ring::Policy;
+ use crate::vector::Vector;
+ use crate::world::{WorldModel, apply_order};
+@@ -1045,8 +1044,6 @@ pub struct Swap<S> {
+     /// P6: the copy's own saved states below the swap frame (world save, physics keyframe, vector), and the copy's
+     /// physics registry, which those images are written against: the follow-up's bases.
+     pub(crate) states: Vec<(Frame, S, Arc<Keyframe>, Vector)>,
+-    /// Those of them that stay for whoever fell silent ([`RerunJob::with_close`]).
+-    pub(crate) close: Vec<(Frame, S, Arc<Keyframe>, Vector)>,
+     pub(crate) registry: pe_physics::RegistrySnapshot,
+     /// With masked jobs on, the copy's entry log below T: the history it re-stepped, which replaces the live log's
+     /// there (L4's seeds read the replaced history exactly, @engine-architect's C1).
+@@ -1187,9 +1184,6 @@ pub struct RerunJob<W: WorldModel + Clone> {
+     cost: JobCost,
+     started: Option<std::time::Instant>,
+     windows_before: [u64; 2],
+-    /// Which states it passes the live line keeps for whoever fell silent, whatever a follow-up needs; and those.
+-    close: Close,
+-    close_states: BTreeMap<Frame, CopyState<W::Saved>>,
+ }
+ 
+ impl<W: WorldModel + Clone> RerunJob<W> {
+@@ -1230,20 +1224,11 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+             cost: JobCost::default(),
+             started: None,
+             windows_before: [0; 2],
+-            close: Close::default(),
+-            close_states: BTreeMap::new(),
+         };
+         job.keep_state();
+         job
+     }
+ 
+-    /// (Regions, step 4) The states that stay for whoever fell silent. Their silence is noticed only after some seconds, and what happened since then is
+-    /// stepped again here: without these there would be none of just that time (@chunks-reviewer).
+-    pub(crate) fn with_close(mut self, close: Close) -> Self {
+-        self.close = close;
+-        self
+-    }
+-
+     /// Its seed started at `started`, the live thread's mask start took `mask_start_ns`, and the build is done now
+     /// (L4's default-on piece 4).
+     pub(crate) fn with_setup(mut self, started: std::time::Instant, mask_start_ns: u64) -> Self {
+@@ -1441,7 +1426,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         self.passed.retain(|f, _| *f <= at);
+         self.parts.retain(|f, _| *f <= at);
+         self.states.clear();
+-        self.close_states.clear();
+         self.restarts += 1;
+         self.keep_state();
+         Ok(())
+@@ -1634,9 +1618,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+             if at.0.is_multiple_of(self.every) {
+                 self.keep_state();
+             }
+-            if self.close.stays(at) {
+-                self.keep_close_state(at);
+-            }
+         }
+         self.close_mark(&mut mark);
+         let frame = self.copy.frame();
+@@ -1685,8 +1666,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         let digests = crate::outcomes::digests(records.iter().map(|(r, _)| (r.frame, &r.entry, &r.outcome)));
+         let states =
+             (self.states.range(..at)).map(|(f, s)| (*f, s.world.clone(), s.image.clone(), s.vector.clone())).collect();
+-        let close = std::mem::take(&mut self.close_states).into_iter().filter(|(f, _)| *f < at);
+-        let close = close.map(|(f, s)| (f, s.world, s.image, s.vector)).collect();
+         let entry_log = self.copy.replica().entry_log().map(|l| l.slice(Frame(0), at));
+         let root_log = self.copy.replica().root_log().map(|l| l.slice(Frame(0), Frame(at.0 + 1)));
+         // F3 (i): a copy that chased masked may have logged other couplings than a whole re-step (its restores put
+@@ -1706,7 +1685,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+             digests,
+             acts,
+             states,
+-            close,
+             registry,
+             entry_log,
+             root_log,
+@@ -1778,14 +1756,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         }
+     }
+ 
+-    /// The one of the same frame that it keeps for itself, if there is one: a state costs what moved since the last.
+-    fn keep_close_state(&mut self, at: Frame) {
+-        let own = self.states.get(&at).map(|s| (s.world.clone(), s.image.clone()));
+-        let Some((world, image)) = own.or_else(|| self.copy.save_state()) else { return };
+-        let vector = self.copy.replica().vector().clone();
+-        self.close_states.insert(at, CopyState { world, image, vector });
+-    }
+-
+     /// Piece 5: the masked copy's state at its frame, when the job was handed a grouped ring key there (F1).
+     fn keep_masked_state(&mut self) {
+         let at = self.copy.frame();
+@@ -1898,7 +1868,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         let state = self.states.get(&k).expect("a kept state");
+         self.copy.restore_state(k, &state.world, &state.image, &state.vector)?;
+         self.states.retain(|f, _| *f <= k);
+-        self.close_states.retain(|f, _| *f <= k);
+         self.passed.retain(|f, _| *f <= k);
+         self.parts.retain(|f, _| *f <= k);
+         self.restarts += 1;
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index bc15abb944d6e81af72f2b4ed5801c54ab3cf20e..cfe874a930953ba94a8d5e0914ec5542e7f6aa72 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1440,9 +1440,8 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
+ - **Each place begins at a state that both sides have,** from after both partings, and those are never the same frame. So for ten seconds after somebody fell silent
+   every machine keeps a state each half second, at the same frames; after that one in ten seconds. The other side is asked for its history from this machine's own newest
+   state on: whoever parted later has some that the other one lacks, and a history that begins at one of those would go with nothing here (@chunks-reviewer). What both did in the first half second after the later parting, or in
+-  between the two, still can't be worked out: then one version stays after some tries. A silence is noticed only after some seconds, and all since the parting is
+-  then stepped again beside the running world: that re-run keeps the same states and hands them over. [not run yet: `what_both_did_soon_after_unlike_partings_can_be_worked_out`,
+-  `what_both_did_after_the_close_states_can_be_worked_out`, `what_both_did_before_they_noticed_can_be_worked_out`]
++  between the two, still can't be worked out: then one version stays after some tries. [not run yet:
++  `what_both_did_soon_after_unlike_partings_can_be_worked_out`, `what_both_did_after_the_close_states_can_be_worked_out`]
+ - **If the small world comes out open,** or no state from before the parting is left, nothing goes in, and it is tried again after 30 seconds, or once
+   somebody comes or goes.
+ - **How it goes in** is in world-model.md 3.5e.

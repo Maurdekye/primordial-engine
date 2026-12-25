@@ -1,0 +1,411 @@
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index 6bce30109e42ed63d4a18ebe51e533f62da3f859..8c9c5812f94a9ec9b99dafdfe47e4f1224d73f30 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -792,12 +792,7 @@ impl Returning {
+             self.failed(job.id, Failed::NoState, s.now);
+             return;
+         };
+-        // From this machine's own newest state before that on, not from the first action itself: the states that two keep right after a parting don't end at the
+-        // same frame, and whoever parted later has some that the other one lacks. Their history would begin at one of those, and nothing here goes with it
+-        // (@chunks-reviewer).
+-        let first = job.work.values().map(|(f, _)| (*f).min(job.apart)).min().unwrap_or(job.apart);
+-        let from = replica.returns().and_then(|r| r.kept_before(first)).unwrap_or(first);
+-        let places = job.work.keys().map(|c| ((*c, false), from)).collect();
++        let places = job.work.iter().map(|(c, (f, _))| ((*c, false), (*f).min(job.apart))).collect();
+         let needs = needs_of(&job, [BTreeMap::new(), places], &self.not_asked(s.me), s.now);
+         self.said.push(format!(
+             "TRACE parted {:?}, {} of theirs alone, {} for others, one version in {}, anew {}, tried: {:?}",
+diff --git a/crates/pe-diverge/tests/joined.rs b/crates/pe-diverge/tests/joined.rs
+index 3060de3993b2527a7467e2e2c7ec9557a5e36fc3..06777680ca31282086412740b15dee79f5caa351 100644
+--- a/crates/pe-diverge/tests/joined.rs
++++ b/crates/pe-diverge/tests/joined.rs
+@@ -131,8 +131,6 @@ struct Machine {
+     me: MemberKey,
+     /// The newest frame it was asked for.
+     now: u64,
+-    /// Nothing from there on settles.
+-    settles: Option<u64>,
+ }
+ 
+ impl Machine {
+@@ -147,7 +145,7 @@ impl Machine {
+         let r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica");
+         let mut r = r.with_reruns().with_swaps(8).with_places();
+         r.tell_others(me, 12);
+-        Machine { r, source: Source::default(), me, now: 0, settles: None }
++        Machine { r, source: Source::default(), me, now: 0 }
+     }
+ 
+     fn world(&self) -> &World {
+@@ -158,8 +156,7 @@ impl Machine {
+         // A world that has just taken the running one's place stands some frames back, and is stepped on by the next call.
+         while self.r.frame().0 < f {
+             self.now = self.now.max(self.r.frame().0 + 1);
+-            let settled = self.now.saturating_sub(30);
+-            self.source.horizon = Some(Frame(self.settles.map_or(settled, |f| f.min(settled))));
++            self.source.horizon = Some(Frame(self.now.saturating_sub(30)));
+             self.r.advance(Frame(self.now), &mut self.source);
+             assert_eq!(self.r.faults(), 0, "by frame {}", self.now);
+         }
+@@ -266,13 +263,12 @@ fn two_without(
+     more: impl FnOnce(&mut World, MemberKey),
+     did: impl FnOnce(&mut EntryBuilder, &mut EntryBuilder) -> [Vec<SignedEntry>; 2],
+ ) -> Two {
+-    two_parted(([APART; 2], (100 - APART, u64::MAX)), lacks, more, did)
++    two_parted([APART; 2], lacks, more, did)
+ }
+ 
+-/// The same where each lost the other one at a frame of its own, and noticed it so many frames after the later one. `cap`: how far back a running world is
+-/// stepped again itself.
++/// The same where each lost the other one at a frame of its own.
+ fn two_parted(
+-    (parted, (after, cap)): ([u64; 2], (u64, u64)),
++    parted: [u64; 2],
+     lacks: [Option<CellKey>; 2],
+     more: impl FnOnce(&mut World, MemberKey),
+     did: impl FnOnce(&mut EntryBuilder, &mut EntryBuilder) -> [Vec<SignedEntry>; 2],
+@@ -286,15 +282,12 @@ fn two_parted(
+     // From 32 to 128 m, and from 64 to 160 m.
+     let both = [input(&mut by_a, 2, &stands(80.0)), input(&mut by_b, 2, &stands(112.0))];
+     let apart = did(&mut by_a, &mut by_b);
+-    let last = apart.iter().flatten().map(|e| e.entry.stamp.0).max().unwrap_or_default();
+-    let noticed = parted[0].max(parted[1]) + after;
+-    let now = if parted == [APART; 2] { NOW } else { last.max(noticed) + 180 };
+-    let mut after = vec![push(&mut by_b, now - 30, LEFT, [0.0, 2.0, 1.0])];
++    let mut after = vec![push(&mut by_b, 270, LEFT, [0.0, 2.0, 1.0])];
+     // If the first one went elsewhere, the second one has them where they were until it's joined: what they do then counts on one side only.
+     let input_of = |e: &SignedEntry| Input::decode(&e.entry.payload).filter(|_| e.entry.class == Class::Input);
+     let goes = |e: &SignedEntry| matches!(input_of(e), Some(Input::Present { .. }));
+     if !apart[0].iter().any(goes) {
+-        after.push(push(&mut by_a, now - 38, RIGHT, [0.0, 2.0, 0.0]));
++        after.push(push(&mut by_a, 262, RIGHT, [0.0, 2.0, 0.0]));
+     }
+     let [of_a, of_b] = lacks.map(|c| c.map_or_else(|| w.clone(), |c| without(&w, c)));
+     let mut all = [Machine::new(&of_a, a), Machine::new(&of_b, b), Machine::new(&w, a)];
+@@ -305,24 +298,12 @@ fn two_parted(
+     for (n, es) in apart.iter().enumerate() {
+         es.iter().for_each(|e| [n, 2].iter().for_each(|m| all[*m].source.add(e)));
+     }
+-    all.iter_mut().for_each(|m| m.r.set_on_loop_cap(cap));
+     let [mut mine, mut theirs, mut truth] = all;
+-    // Nothing settles while somebody may still say something.
+-    let waits = (cap < u64::MAX).then_some(());
+-    (mine.settles, theirs.settles) = (waits.map(|()| parted[0]), waits.map(|()| parted[1]));
+-    mine.to(noticed);
+-    theirs.to(noticed);
++    mine.to(100);
++    theirs.to(100);
+     mine.alone_from(b, parted[0]);
+     theirs.alone_from(a, parted[1]);
+-    [&mut mine, &mut theirs, &mut truth].into_iter().for_each(|m| m.to(now));
+-    // What is stepped again beside the running world takes its time.
+-    let known = |m: &Machine| m.r.past().is_some();
+-    let there = cap == u64::MAX
+-        || (now..now + 600).any(|f| {
+-            [&mut mine, &mut theirs, &mut truth].into_iter().for_each(|m| m.to(f));
+-            known(&mine) && known(&theirs)
+-        });
+-    assert!(there, "it isn't stepped again by {}", now + 600);
++    [&mut mine, &mut theirs, &mut truth].into_iter().for_each(|m| m.to(NOW));
+     Two { keys, mine, theirs, truth, apart }
+ }
+ 
+@@ -351,35 +332,10 @@ fn what_somebody_asks_for_ends_nobody_s_game() {
+ /// then there is none that both have, for whoever lost the other one first and for the other one too.
+ #[test]
+ fn what_both_did_soon_after_unlike_partings_can_be_worked_out() {
+-    works_from_unlike_partings([64, 96], 126);
+-}
+-
+-/// (@chunks-reviewer) The same with the first action after the states that are kept close to each other, which end later for whoever parted later, and
+-/// before the next one that everybody keeps. Red with the other side's history asked for from the first action on, here and in the game
+-/// (`Returning::work`).
+-#[test]
+-fn what_both_did_after_the_close_states_can_be_worked_out() {
+-    works_from_unlike_partings([640, 670], 1_260);
+-}
+-
+-/// (@chunks-reviewer) As it goes in a game: that the other one is silent is noticed only after more than three seconds, in which both went on playing. All since the
+-/// parting is stepped again beside the running world, further back than that may go itself. Red with nothing kept of what is stepped there.
+-#[test]
+-fn what_both_did_before_they_noticed_can_be_worked_out() {
+-    works_as_noticed([64, 96], 126, (200, 60));
+-}
+-
+-/// Both do something in one place from `first` on, after they lost each other at these frames, one way round and the other. Each has a state to begin with, and
+-/// asks for the other's history as the game does.
+-fn works_from_unlike_partings(partings: [u64; 2], first: u64) {
+-    works_as_noticed(partings, first, (36, u64::MAX));
+-}
+-
+-/// `as_noticed`: how many frames after the later parting both notice it, and how far back the running world itself is stepped again.
+-fn works_as_noticed(partings: [u64; 2], first: u64, as_noticed: (u64, u64)) {
+-    for parted in [partings, [partings[1], partings[0]]] {
++    let first = 126;
++    for parted in [[64, 96], [96, 64]] {
+         let t = two_parted(
+-            (parted, as_noticed),
++            parted,
+             [None; 2],
+             |_, _| {},
+             |by_a, by_b| {
+@@ -389,8 +345,7 @@ fn works_as_noticed(partings: [u64; 2], first: u64, as_noticed: (u64, u64)) {
+         let place = genesis(&t.keys).places().cell(oid(LEFT)).expect("it lies in a place");
+         for (own, other, n) in [(&t.mine, &t.theirs, 0), (&t.theirs, &t.mine, 1)] {
+             let mine = own.r.past().expect("notes and states");
+-            let from = own.r.kept_before(Frame(first)).expect("a state from before");
+-            let span = (from, Frame(first + 60));
++            let span = (Frame(first), Frame(MEET));
+             let given =
+                 other.r.give_past(&other.me, &[(place, false)], span, &Newest::default()).expect("they were there");
+             let mut theirs = Past::default();
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 2eac01566c17f01d941800ce94ce11da0d112560..07cca0d711cf4c53166955dbd6d754a1936a3084 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -1084,7 +1084,6 @@ where
+     // (a base below the import, after a history fetch; @engine-architect, 2026-12-10).
+     let notes_from = r.notes_from;
+     let dry = r.pending_dry.clone();
+-    let close = r.close_states();
+     let t = std::time::Instant::now();
+     let mask = dry.as_ref().map(|d| r.mask_start(k, d));
+     let mask_start_ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+@@ -1117,7 +1116,6 @@ where
+         let job = crate::rerun::RerunJob::new(offloop(from.build(cancel)?), every, RERUN_STATES)
+             .with_dry(dry)
+             .with_mask_refused(k, refused)
+-            .with_close(close)
+             .with_setup(started, mask_start_ns);
+         Some(Box::new(job) as Box<dyn Job>)
+     }))
+@@ -3453,11 +3451,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 continue;
+             }
+             let slot = Frame(k.0 / every * every);
+-            // One from before something came in is none any more.
+-            let there = self.derived.get(&k).is_some_and(|d| self.derived_current(k, d));
+             let taken = match parts && k == slot {
+                 // It is the one that every machine keeps, whatever else is kept in its slot.
+-                true => there,
++                true => self.derived.contains_key(&k),
+                 false => {
+                     self.derived.range(slot..Frame(slot.0 + every)).next().is_some()
+                         || parts && self.ring.get(slot).is_some()
+@@ -3466,7 +3462,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             // But the last one from before a parting is kept whatever its slot has, or whoever plays on for longer would have thinned away
+             // the one that the other side still has (@physics-2): what both did is worked out from there. [`Self::trim_derived`] holds it.
+             let last_before = since.is_some_and(|a| k <= a && self.derived.range(k..=a).next().is_none());
+-            if taken && !(parts && (last_before || close.keeps(k) && !there)) {
++            if taken && !(parts && (last_before || close.keeps(k) && !self.derived.contains_key(&k))) {
+                 continue;
+             }
+             // Kept for long, it holds no second keyframe: what starts from it writes its rows itself.
+@@ -3488,13 +3484,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             && key.vector.came() == self.cells.arrivals.came_before(k)
+     }
+ 
+-    /// [`Self::key_current`] of a derived state. In a standing swap's replaced interval those of the old line went with the change, or lack
+-    /// what came in since; the others are the copy's own, which came with the swap ([`crate::rerun::Swap::close`]).
+-    fn derived_current(&self, k: Frame, key: &Key<W::Saved>) -> bool {
+-        !(self.preview_at_or_below(k) || key.set || (self.rerun_late && k > self.rerun_low))
+-            && key.vector.came() == self.cells.arrivals.came_before(k)
+-    }
+-
+     /// The kept policy's window, from the present, and its byte cap, applied to the derived states; the one at the
+     /// tail stays.
+     fn trim_derived(&mut self) {
+@@ -4943,12 +4932,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let pins = [below(self.rerun_followup), below(self.horizon)];
+         let every = u64::from(self.rate.hz()).max(1);
+         crate::rerun::thin_states(&mut self.rerun_states, t, every, RERUN_STATES, pins, |s| &s.image);
+-        // (Regions, step 4) What stays for whoever fell silent. What was kept at the same frame is the old line's.
+-        for (f, world, image, vector) in swap.close.into_iter().filter(|(f, ..)| *f >= tail) {
+-            self.derived.insert(f, Key { world, vector, image, stale: None, set: false });
+-        }
+-        self.derived_bytes = capped_bytes(self.derived.values().map(|k| &*k.image));
+-        self.trim_derived();
+         // The fold marks a state's frame only as it passes it: wind it back below the handed-over states, so the
+         // follow-up's base search can take them (else it starts below the earlier job's late entries, and the spans
+         // compound). The marks below stay: the set there is unchanged.
+diff --git a/crates/pe-replica/src/replica/again.rs b/crates/pe-replica/src/replica/again.rs
+index d391f434dc7996a31af91f994f337e5753824863..569f9a4cf81d3382d3ca69e250e89a4e3cda054b 100644
+--- a/crates/pe-replica/src/replica/again.rs
++++ b/crates/pe-replica/src/replica/again.rs
+@@ -401,9 +401,9 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+         let notes = self.sure_notes()?.clone();
+         let ring = self.ring.frames().filter_map(|f| Some((f, self.ring.get(f)?)));
+         let first = self.first.iter().map(|(f, k)| (*f, k));
+-        let derived = self.derived.iter().map(|(f, k)| (*f, k)).filter(|(f, k)| self.derived_current(*f, k));
++        let kept = self.derived.iter().map(|(f, k)| (*f, k)).chain(first).chain(ring);
+         // A preview is nobody's history.
+-        let all = first.chain(ring).filter(|(f, k)| self.key_current(*f, k)).chain(derived);
++        let all = kept.filter(|(f, k)| self.key_current(*f, k));
+         let states = all.filter(|(_, key)| groups_of(&key.image).is_some());
+         let states = states.map(|(f, key)| (f, (key.world.clone(), key.image.clone())));
+         // From before the last joining, while somebody else is still away.
+diff --git a/crates/pe-replica/src/replica/notes.rs b/crates/pe-replica/src/replica/notes.rs
+index 97ba1499c9f0deb71fce4fb40164d229b2392ff9..7b92ce606738bd67c2871362f888ed39dd74c8b3 100644
+--- a/crates/pe-replica/src/replica/notes.rs
++++ b/crates/pe-replica/src/replica/notes.rs
+@@ -230,20 +230,13 @@ const CLOSE_S: u64 = 10;
+ /// seconds: whatever both did before that couldn't be worked out at all, and that is where it happens most, as neither has noticed yet (@light-bounce). So in
+ /// the first ten seconds there is one each half second, at the same frames on every machine.
+ #[derive(Clone, Debug, Default)]
+-pub(crate) struct Close {
++pub(super) struct Close {
+     every: u64,
+-    /// One of each so many frames every machine keeps anyway, long after somebody fell silent.
+-    slot: u64,
+     long: u64,
+     from: BTreeSet<Frame>,
+ }
+ 
+ impl Close {
+-    /// What a re-run keeps of what it passes.
+-    pub(crate) fn stays(&self, k: Frame) -> bool {
+-        self.keeps(k) || self.from.first().is_some_and(|a| *a <= k) && k.0.is_multiple_of(self.slot)
+-    }
+-
+     pub(super) fn keeps(&self, k: Frame) -> bool {
+         let soon = self.from.range(..=k).next_back().is_some_and(|a| k.0 - a.0 <= self.long);
+         soon && k.0.is_multiple_of(self.every)
+@@ -601,8 +594,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let (spacing, cut, hz) = (self.config.policy.spacing.max(1), self.config.cut_every.max(1), self.rate.hz());
+         let least = (1..=cut).map(|n| n * spacing).find(|f| f.is_multiple_of(cut)).unwrap_or(spacing * cut);
+         let every = (u64::from(hz) / 2 / least).max(1) * least;
+-        let slot = self.config.kept.every.max(1);
+-        Close { every, slot, long: CLOSE_S * u64::from(hz), from: self.partings.clone() }
++        Close { every, long: CLOSE_S * u64::from(hz), from: self.partings.clone() }
+     }
+ 
+     /// The notes begin there, or go on from further back: whoever says so has that stepped again.
+diff --git a/crates/pe-replica/src/rerun.rs b/crates/pe-replica/src/rerun.rs
+index 9a683d1780d5ad408062fd5008e00264d775d44e..6c094ec53bed0ee7089c945438eb838802638953 100644
+--- a/crates/pe-replica/src/rerun.rs
++++ b/crates/pe-replica/src/rerun.rs
+@@ -26,7 +26,6 @@ use pe_physics::Keyframe;
+ use pe_seams::{CutRef, Frame, Hash, SignedEntry};
+ 
+ use crate::offloop::{OffLoop, OffLoopError};
+-use crate::replica::notes::Close;
+ use crate::ring::Policy;
+ use crate::vector::Vector;
+ use crate::world::{WorldModel, apply_order};
+@@ -1045,8 +1044,6 @@ pub struct Swap<S> {
+     /// P6: the copy's own saved states below the swap frame (world save, physics keyframe, vector), and the copy's
+     /// physics registry, which those images are written against: the follow-up's bases.
+     pub(crate) states: Vec<(Frame, S, Arc<Keyframe>, Vector)>,
+-    /// Those of them that stay for whoever fell silent ([`RerunJob::with_close`]).
+-    pub(crate) close: Vec<(Frame, S, Arc<Keyframe>, Vector)>,
+     pub(crate) registry: pe_physics::RegistrySnapshot,
+     /// With masked jobs on, the copy's entry log below T: the history it re-stepped, which replaces the live log's
+     /// there (L4's seeds read the replaced history exactly, @engine-architect's C1).
+@@ -1187,9 +1184,6 @@ pub struct RerunJob<W: WorldModel + Clone> {
+     cost: JobCost,
+     started: Option<std::time::Instant>,
+     windows_before: [u64; 2],
+-    /// Which states it passes the live line keeps for whoever fell silent, whatever a follow-up needs; and those.
+-    close: Close,
+-    close_states: BTreeMap<Frame, CopyState<W::Saved>>,
+ }
+ 
+ impl<W: WorldModel + Clone> RerunJob<W> {
+@@ -1230,20 +1224,11 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+             cost: JobCost::default(),
+             started: None,
+             windows_before: [0; 2],
+-            close: Close::default(),
+-            close_states: BTreeMap::new(),
+         };
+         job.keep_state();
+         job
+     }
+ 
+-    /// (Regions, step 4) The states that stay for whoever fell silent. Their silence is noticed only after some seconds, and what happened since then is
+-    /// stepped again here: without these there would be none of just that time (@chunks-reviewer).
+-    pub(crate) fn with_close(mut self, close: Close) -> Self {
+-        self.close = close;
+-        self
+-    }
+-
+     /// Its seed started at `started`, the live thread's mask start took `mask_start_ns`, and the build is done now
+     /// (L4's default-on piece 4).
+     pub(crate) fn with_setup(mut self, started: std::time::Instant, mask_start_ns: u64) -> Self {
+@@ -1441,7 +1426,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         self.passed.retain(|f, _| *f <= at);
+         self.parts.retain(|f, _| *f <= at);
+         self.states.clear();
+-        self.close_states.clear();
+         self.restarts += 1;
+         self.keep_state();
+         Ok(())
+@@ -1634,9 +1618,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+             if at.0.is_multiple_of(self.every) {
+                 self.keep_state();
+             }
+-            if self.close.stays(at) {
+-                self.keep_close_state(at);
+-            }
+         }
+         self.close_mark(&mut mark);
+         let frame = self.copy.frame();
+@@ -1685,8 +1666,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         let digests = crate::outcomes::digests(records.iter().map(|(r, _)| (r.frame, &r.entry, &r.outcome)));
+         let states =
+             (self.states.range(..at)).map(|(f, s)| (*f, s.world.clone(), s.image.clone(), s.vector.clone())).collect();
+-        let close = std::mem::take(&mut self.close_states).into_iter().filter(|(f, _)| *f < at);
+-        let close = close.map(|(f, s)| (f, s.world, s.image, s.vector)).collect();
+         let entry_log = self.copy.replica().entry_log().map(|l| l.slice(Frame(0), at));
+         let root_log = self.copy.replica().root_log().map(|l| l.slice(Frame(0), Frame(at.0 + 1)));
+         // F3 (i): a copy that chased masked may have logged other couplings than a whole re-step (its restores put
+@@ -1706,7 +1685,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+             digests,
+             acts,
+             states,
+-            close,
+             registry,
+             entry_log,
+             root_log,
+@@ -1778,14 +1756,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         }
+     }
+ 
+-    /// The one of the same frame that it keeps for itself, if there is one: a state costs what moved since the last.
+-    fn keep_close_state(&mut self, at: Frame) {
+-        let own = self.states.get(&at).map(|s| (s.world.clone(), s.image.clone()));
+-        let Some((world, image)) = own.or_else(|| self.copy.save_state()) else { return };
+-        let vector = self.copy.replica().vector().clone();
+-        self.close_states.insert(at, CopyState { world, image, vector });
+-    }
+-
+     /// Piece 5: the masked copy's state at its frame, when the job was handed a grouped ring key there (F1).
+     fn keep_masked_state(&mut self) {
+         let at = self.copy.frame();
+@@ -1898,7 +1868,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         let state = self.states.get(&k).expect("a kept state");
+         self.copy.restore_state(k, &state.world, &state.image, &state.vector)?;
+         self.states.retain(|f, _| *f <= k);
+-        self.close_states.retain(|f, _| *f <= k);
+         self.passed.retain(|f, _| *f <= k);
+         self.parts.retain(|f, _| *f <= k);
+         self.restarts += 1;
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index bc15abb944d6e81af72f2b4ed5801c54ab3cf20e..ef8bd0a4d0c94c53312e0b236252ab080c9790a2 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1438,11 +1438,8 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
+   action on that the two don't share, and that may be long after, if nobody did anything for a while. All actions before that are shared, so this side's own notes name
+   what the other one's would. [not run yet: `it_begins_before_the_other_side_s_history_does`]
+ - **Each place begins at a state that both sides have,** from after both partings, and those are never the same frame. So for ten seconds after somebody fell silent
+-  every machine keeps a state each half second, at the same frames; after that one in ten seconds. The other side is asked for its history from this machine's own newest
+-  state on: whoever parted later has some that the other one lacks, and a history that begins at one of those would go with nothing here (@chunks-reviewer). What both did in the first half second after the later parting, or in
+-  between the two, still can't be worked out: then one version stays after some tries. A silence is noticed only after some seconds, and all since the parting is
+-  then stepped again beside the running world: that re-run keeps the same states and hands them over. [not run yet: `what_both_did_soon_after_unlike_partings_can_be_worked_out`,
+-  `what_both_did_after_the_close_states_can_be_worked_out`, `what_both_did_before_they_noticed_can_be_worked_out`]
++  every machine keeps a state each half second, at the same frames; after that one in ten seconds. What both did in the first half second after the later parting, or in
++  between the two, still can't be worked out: then one version stays after some tries. [not run yet: `what_both_did_soon_after_unlike_partings_can_be_worked_out`]
+ - **If the small world comes out open,** or no state from before the parting is left, nothing goes in, and it is tried again after 30 seconds, or once
+   somebody comes or goes.
+ - **How it goes in** is in world-model.md 3.5e.
