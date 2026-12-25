@@ -1,0 +1,29 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c33bf3c9e04c89f34048c373bfa1a2deb11c8a06",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_joins_far_away_and_walks_up_is_there_for_the_other",
+    "whoever_stated_a_frame_since_they_were_let_in_has_joined",
+    "whoever_signed_since_they_were_let_in_has_a_whole_world",
+    "a_joiner_catches_up",
+    "a_player_joins_with_the_whole_domain"
+   ],
+   "patch": null
+  }
+ ]
+}
