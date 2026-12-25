@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6ce8b20838905fde92b02018b27bd5618194e2f4",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "one_who_is_away_longer_comes_back_to_two_who_were_apart_themselves"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
