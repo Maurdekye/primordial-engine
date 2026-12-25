@@ -1,0 +1,161 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "21882f738164b6f8e1b6771220e0a8aa01800b9a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_31_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "21882f738164b6f8e1b6771220e0a8aa01800b9a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_31_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "21882f738164b6f8e1b6771220e0a8aa01800b9a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_27_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c08dfd080951b59b51a648bdd811809d1244aa56",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1db77ee9d6022a1d55408c4d51d07157ebcfce65",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "what_is_older_than_every_state_stays_aside_after_settling_went_back"
+   ],
+   "fails": [
+    "what_is_older_than_every_state_stays_aside_after_settling_went_back"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "41be35e5fdfb12e0ec77eff24174694494cefa84",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "what_is_older_than_every_state_stays_aside_after_settling_went_back"
+   ],
+   "fails": [
+    "what_is_older_than_every_state_stays_aside_after_settling_went_back"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ce259f329155f5531a16d592ef08be56922bba89",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "what_is_older_than_every_state_stays_aside_after_settling_went_back"
+   ],
+   "fails": [
+    "what_is_older_than_every_state_stays_aside_after_settling_went_back"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b4106be8e2be38e58e71ada618873509b2908509",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "what_is_older_than_every_state_stays_aside_after_settling_went_back"
+   ],
+   "fails": [
+    "what_is_older_than_every_state_stays_aside_after_settling_went_back"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
