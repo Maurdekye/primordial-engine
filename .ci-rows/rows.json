@@ -1,0 +1,117 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0fe499f9718fdca64c83d65008508824f52107ac",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1688a0b9eb690bfc6162ff6f594faa592dae7fed",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::what_all_have_guessed_for_long_ends_without_somebody_who_has_just_come_in"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "11eaeeb8581148a137ada759847cf997486c0930",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::what_all_have_guessed_for_long_ends_without_somebody_who_has_just_come_in",
+    "statements_tests::what_a_newcomer_may_have_for_certain_waits_for_them",
+    "node_tests::stating::whoever_was_just_let_in_and_says_nothing_holds_up_no_old_guess"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eb1bd862df2acccf5c45d5974634ad36da47f8fe",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::what_a_newcomer_may_have_for_certain_waits_for_them"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5967f820bf0527c322ffc817dcd5a1a72e99cecf",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "statements_tests::what_a_newcomer_may_have_for_certain_waits_for_them"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "46c27052cfc4db727280de4bbbfbe44e5e48bdda",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "node_tests::stating::whoever_was_just_let_in_and_says_nothing_holds_up_no_old_guess"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}

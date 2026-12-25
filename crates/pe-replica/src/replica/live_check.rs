@@ -281,7 +281,7 @@ impl<W: WorldModel> Checker<W> {
             };
             if let Some(live) = live {
                 let Some(mut live) = live.build(Some(stop.clone())) else { return Some(Verdict::Failed) };
-                if live.vector != copy.vector {
+                if !live.vector.same_history(&copy.vector) {
                     return Some(Verdict::Incomparable);
                 }
                 let (Some(l), Some(w)) = (hashes(&mut live), hashes(&mut copy)) else { return Some(Verdict::Failed) };
@@ -449,7 +449,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // The live line is wrong from here up to the swap, at the floor too.
             self.rerun_late = true;
             self.play.repairing = Some(from);
-            self.rerun_change(from, source);
+            self.rerun_change(from, Brings::Action, source);
         }
         if !lost {
             // The wrong line's states show in no heads, as each holds exactly the entries its heads name: nothing from
@@ -460,7 +460,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// Whether the live line stepped every entry the source holds below the floor: none waits for a re-run or its swap,
-    /// was lost, or is held back. Above the floor `stepped` says what it did.
+    /// was lost, or is held back. Above the floor `stepped` says what it did. A loss that was let be counts here too: the source still has
+    /// what the line never stepped.
     fn live_check_ready(&self, source: &dyn EntrySource) -> bool {
         let floor = self.floor_frame();
         !self.rerun_late && self.rerun_lost.is_none() && source.held_from().is_none_or(|h| h >= floor)
@@ -561,6 +562,10 @@ impl<W: WorldModel + Clone> ReplicaImpl<W> {
                 spare: spare::Spare::default(),
                 // No copy of a check is handed over.
                 logs: (false, false),
+                notes: false,
+                arrivals: self.cells.arrivals.held_from(b.frame),
+                // Nobody is told anything of what a check finds.
+                telling: Default::default(),
                 world: self.world.clone(),
                 config: config.clone(),
                 saved: b.key.world.clone(),
