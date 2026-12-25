@@ -66,6 +66,11 @@ jobs:
           git show "$code:scripts/install_gitleaks.sh" > "$RUNNER_TEMP/install_gitleaks.sh"
           git show "$code:scripts/gate.sh" > "$RUNNER_TEMP/gate.sh"
           bash "$RUNNER_TEMP/install_gitleaks.sh"
+          # The audit asks cargo several things at once. If the pinned toolchain is missing, each of them starts to
+          # download it, and they take the same file from each other (run 51772060411). So it is there first.
+          mkdir "$RUNNER_TEMP/pinned"
+          git show "$code:rust-toolchain.toml" > "$RUNNER_TEMP/pinned/rust-toolchain.toml"
+          (cd "$RUNNER_TEMP/pinned" && { rustup toolchain install 2> /dev/null || rustup show; })
           bash "$RUNNER_TEMP/gate.sh" $args --report gate-report HEAD
       - name: Keep the reports
         if: always()
