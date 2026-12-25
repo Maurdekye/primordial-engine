@@ -1,0 +1,69 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "23db5e57995b916fcf5d83e3a3179846f65497d5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "what_somebody_deleted_while_cut_off_is_gone",
+    "what_two_did_apart_counts_for_both"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d15b7aeeb4032f577a465d311daa39e467953ae1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::missing",
+    "what_somebody_deleted_while_cut_off_is_gone"
+   ],
+   "fails": [
+    "what_a_return_lost_is_said_and_what_was_removed_or_moved_is_not",
+    "what_was_removed_counts_as_removed_though_nothing_says_so_any_more",
+    "what_somebody_deleted_while_cut_off_is_gone_for_whoever_is_far_away_too"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d4c9a7d2fc4bdf5fc083861a9900921832e1c942",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::missing"
+   ],
+   "fails": [
+    "many_places_are_looked_up_once"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

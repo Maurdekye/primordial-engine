@@ -59,6 +59,9 @@ impl EntrySource for Witness {
     fn take_changed_from(&mut self) -> Option<Frame> {
         None
     }
+    fn take_changed_before(&mut self) -> Option<Frame> {
+        Some(Frame(1))
+    }
     fn take_members_from(&mut self) -> Option<Frame> {
         Some(Frame(3))
     }
@@ -118,6 +121,9 @@ impl EntrySource for Witness {
     fn held_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
         if *chain == self.entry.entry.chain { 200 + through.saturating_sub(after) } else { 0 }
     }
+    fn places_back(&self) -> Option<u64> {
+        Some(300)
+    }
 }
 
 /// The read-only methods on which `wrapped` (a wrapper around a [`Witness::new`]) answers otherwise than a witness
@@ -154,6 +160,7 @@ pub fn differences(wrapped: &dyn EntrySource) -> Vec<&'static str> {
     let chain = heads[0].chain;
     check("voided_on", wrapped.voided_on(&chain, 2, 5) == w.voided_on(&chain, 2, 5));
     check("held_on", wrapped.held_on(&chain, 2, 5) == w.held_on(&chain, 2, 5));
+    check("places_back", wrapped.places_back() == w.places_back());
     out
 }
 
@@ -172,9 +179,9 @@ mod tests {
         assert_eq!(differences(&s), vec!["held_from"], "every other read forwarded");
         assert_eq!(s.held_from(), None, "the coalescer holds nothing");
         assert_eq!(
-            (s.take_changed_from(), s.take_members_from()),
-            (None, Some(Frame(3))),
-            "who is a member, passed on"
+            (s.take_changed_from(), s.take_changed_before(), s.take_members_from()),
+            (None, Some(Frame(1)), Some(Frame(3))),
+            "what came from before the start, and who is a member, passed on"
         );
         s.keep_from(Frame(2));
         assert_eq!(w.kept_tail, Some(Frame(2)));

@@ -227,6 +227,12 @@ pub enum JoinerAct {
     /// (`Agreement::rebase`), then tell the inviter (`JoinImported`). `nonces` are the heads' chain nonces, checked:
     /// kept, so this member can serve images of those chains in its turn.
     Rebase { frame: Frame, heads: Vec<ChainHead>, nonces: Vec<(ChainId, Nonce)> },
+    /// (Regions, step 2) What lies around this player is in at `frame`, and the rest of the same image still comes: start
+    /// there as for `Rebase`, and go on with the fetch ([`crate::entering`]).
+    Enter { frame: Frame, heads: Vec<ChainHead>, nonces: Vec<(ChainId, Nonce)> },
+    /// (Regions) It is a domain of cells, of which nobody has everything: a join starts with what every part has
+    /// ([`crate::part_start`]).
+    Parts,
     /// No donor could give this machine the world: the join fails, saying why.
     Failed(String),
 }
@@ -577,7 +583,15 @@ impl Joiner {
                 }
                 self.frames(NOT_PRESENT_EVERY).max(1)
             }
-            ImageRefusal::NotHeld => return self.give_up_on(donor, format!("it refused: {why:?}"), present),
+            ImageRefusal::InParts if self.floor.is_some() => {
+                self.state = JoinerState::Failed;
+                let mut acts = self.decline(donor);
+                acts.push(JoinerAct::Parts);
+                return acts;
+            }
+            ImageRefusal::NotHeld | ImageRefusal::InParts => {
+                return self.give_up_on(donor, format!("it refused: {why:?}"), present);
+            }
             // (Fix (a), @engine-architect) Nothing at or above the `Admit` within the donor's bound yet: progress, not
             // a refusal. Waited out as told (clamped), counted against nothing, until `T_join` from the donor's first.
             // A donor that says it is more than ASK_LIMIT from there, while another is left to ask, is deferred and
@@ -723,6 +737,14 @@ impl Joiner {
                     self.at_work(*donor, present);
                 }
                 Vec::new()
+            }
+            (ImageEvent::Entered { donor, frame }, JoinerState::Importing) if self.asked == Some(*donor) => {
+                match self.taken.as_ref().filter(|c| c.frame == *frame) {
+                    Some(c) => {
+                        vec![JoinerAct::Enter { frame: c.frame, heads: c.heads.clone(), nonces: c.nonces.clone() }]
+                    }
+                    None => Vec::new(),
+                }
             }
             (ImageEvent::Imported { donor, frame, root }, JoinerState::Importing) if self.asked == Some(*donor) => {
                 let Some(c) = self.taken.take() else { return Vec::new() };
@@ -904,7 +926,7 @@ mod tests {
     fn offer(signer: &Identity, heads: Vec<(ChainHead, Nonce)>) -> ImageAt {
         let digest = pe_seams::frames::set_digest(heads.iter().map(|(h, _)| (h.chain, h.seq, h.entry)));
         let (frame, root) = (Frame(1_200), Hash([9; 32]));
-        ImageAt { line: line(), frame, root, sig: sign(signer, SigPoint { frame, digest, root }), heads }
+        ImageAt { line: line(), frame, root, sig: sign(signer, SigPoint { frame, digest, root }), heads, stands: None }
     }
 
     /// An image from its donor passes, and its heads are what the joiner's agreement starts from. A head whose chain
@@ -1684,7 +1706,7 @@ mod tests {
         let held = Some((Frame(1_200), Hash([9; 32]), vec![h1]));
         let nonce = |c: ChainId| (c == h1.chain).then_some(n1);
         let (frame, root, sig, heads) = serve(held.clone(), nonce, |p| Some(sign(&a, p))).expect("served");
-        let at = ImageAt { line: line(), frame, root, sig, heads };
+        let at = ImageAt { line: line(), frame, root, sig, heads, stands: None };
         assert!(check_offer(line(), a.key(), &at, &StrictVerifier).is_ok(), "the joiner takes what was served");
         assert_eq!(serve(None, nonce, |p| Some(sign(&a, p))), Err(ImageRefusal::NotHeld));
         assert_eq!(serve(held.clone(), |_| None, |p| Some(sign(&a, p))), Err(ImageRefusal::NotHeld));
