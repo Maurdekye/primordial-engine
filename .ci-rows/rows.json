@@ -1,0 +1,134 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f21e7e4ed3f3c49dce1780c45abea2252efed41",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "leans"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f21e7e4ed3f3c49dce1780c45abea2252efed41",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "statements"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f21e7e4ed3f3c49dce1780c45abea2252efed41",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whoever_is_left_alone"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f21e7e4ed3f3c49dce1780c45abea2252efed41",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whoever_was_left_alone",
+    "a_line_that_is_gone_for_seconds"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f21e7e4ed3f3c49dce1780c45abea2252efed41",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "only_one_of_three_not_hearing"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "08f104a7c661db4156050652cd20881288791541",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "what_only_a_silent_one_could_say"
+   ],
+   "fails": [
+    "what_only_a_silent_one_could_say_holds_nobody_up"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "08f104a7c661db4156050652cd20881288791541",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whoever_is_left_alone_by_a_dropped_line"
+   ],
+   "fails": [
+    "whoever_is_left_alone_by_a_dropped_line_settles_on"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
