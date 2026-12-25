@@ -1,0 +1,144 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8dc321164aed2f99fc2947520d65f5a710ed336b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "walking::",
+    "handed::",
+    "sim::tests::a_place_that_is_a_guess",
+    "sim::tests::nothing_is_given_as_certain"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8dc321164aed2f99fc2947520d65f5a710ed336b",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "joined::",
+    "from_file::",
+    "walking::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8dc321164aed2f99fc2947520d65f5a710ed336b",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4097cdfa4dbbcd73d362505c7b054d98ff4dbbef",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "walking::"
+   ],
+   "fails": [
+    "two_in_a_place_that_both_lack_don_t_wait_for_each_other"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c904c45813c1802b6147a3a5573cac4b5fb94a2c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "handed::"
+   ],
+   "fails": [
+    "one_of_those_who_lack_a_place_takes_the_newest_version_for_all"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "26503a701ae7a97a6a81349b4458c9ce1b6e3dda",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "joined::"
+   ],
+   "fails": [
+    "what_was_here_before_a_joining_is_given_to_whoever_lacks_it_too"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c9be5d27c3d80f4516432a4048a8766429262aa9",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "cells::"
+   ],
+   "fails": [
+    "an_older_copy_may_be_of_an_earlier_frame"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}

@@ -3,12 +3,24 @@
 //! the references the world names, from the edits the view's records name and, after an import or at the first
 //! view, from the whole state. What it returns goes out on the Bulk lane at the end of the tick.
 
+use std::time::Duration;
+
 use bytes::Bytes;
-use pe_blobs::names::Names;
+use pe_blobs::file::Manifest;
+use pe_blobs::names::{Came, Names};
 use pe_blobs::refs::Named;
 use pe_blobs::{Fetcher, Params, Stats};
-use pe_seams::{Agreement, Class, FrameView, HostTime, Outcome, PeerId, Replica};
-use pe_world::BlobRef;
+use pe_seams::statement::Lack;
+use pe_seams::{Agreement, Class, EntryRef, Frame, FrameView, HostTime, Outcome, PeerId, Replica};
+use pe_world::{BlobRef, BlobStore, WorldSnapshot};
+
+/// (Regions) How often a part of a world is looked at for files that came with a place. Many come in one after another while a player
+/// walks or arrives.
+const LOOKS: Duration = Duration::from_millis(250);
+/// For how long it is remembered who gave a place: it goes in some ticks after it came.
+const GAVE: Duration = Duration::from_secs(10);
+/// This player's own edits are looked for from so many frames before the last look to so many after the present: they are signed for one a little ahead.
+const OWN: (u64, u64) = (8, 32);
 
 /// The loop's part of W7.
 #[derive(Debug, Default)]
@@ -19,6 +31,15 @@ pub struct BlobLoop {
     /// The first view is to come, or an import has ended since the last one.
     scan: bool,
     importing: bool,
+    /// In a part of a world: when it is looked at next, and who gave which places lately, until when that counts.
+    next: Option<HostTime>,
+    gave: Vec<(PeerId, Vec<Lack>, HostTime)>,
+    /// (Regions) What places name that this machine stores in the domain's file and isn't in: fetched, and served to whoever comes there.
+    stored: std::collections::BTreeSet<[u8; 32]>,
+    /// This player's own edits whose names are served already, until their frame is past.
+    own: std::collections::BTreeSet<(Frame, EntryRef)>,
+    /// The present when they were looked for last.
+    own_looked: Option<Frame>,
     /// Times the present state was compared with the one followed last, for its new names: for the tests.
     scans: u64,
     /// The members last given to the fetcher.
@@ -35,6 +56,34 @@ impl BlobLoop {
     /// This machine's member: it asks for blobs from its own key's place on ([`Fetcher::start_from`]).
     pub(crate) fn start_from(&mut self, me: PeerId) {
         self.fetcher.start_from(me.0);
+    }
+
+    /// Each tick, before the messages come in: what this player's own edits name is served from when they are signed, not only once this machine has
+    /// stepped them. Whoever steps that frame a moment sooner asks the author at once, as over a home network, and after "lack" from everybody it is ten
+    /// seconds until they ask again. It begins where the last look was, however long that is ago: after a hitch the present is past what was signed before
+    /// it, and just then the others have asked already (@chunks-reviewer).
+    pub(crate) fn note_own(&mut self, me: PeerId, present: Frame, replica: &dyn Replica, agree: &dyn Agreement) {
+        let last = self.own_looked.replace(present).unwrap_or(present);
+        let (from, to) = (last.min(present).0.saturating_sub(OWN.0), present.0 + OWN.1);
+        self.own = self.own.split_off(&(Frame(from), EntryRef(pe_seams::Hash([0; 32]))));
+        let mut new = Vec::new();
+        for f in (from..=to).map(Frame) {
+            let own = agree.entries_at(f).into_iter().flatten().filter(|e| e.entry.author == me);
+            for e in own.filter(|e| e.entry.class == Class::Edit) {
+                if self.own.insert((f, e.id()))
+                    && let Some(tx) = pe_world::edit::Transaction::decode(&e.entry.payload)
+                {
+                    new.push(tx);
+                }
+            }
+        }
+        if new.is_empty() {
+            return;
+        }
+        let Some(snap) = crate::api::snapshot_of(replica) else { return };
+        for n in new.iter().flat_map(|tx| pe_blobs::refs::of_transaction(&snap, tx)) {
+            self.note(n, Some(me), snap.blob_store());
+        }
     }
 
     /// Step 1: one Bulk message. A fault is the sender's, counted by the fetcher.
@@ -61,34 +110,75 @@ impl BlobLoop {
         self.importing = importing;
     }
 
+    /// (Regions) `giver` gave these places: whoever has a place may be the only one who has what is drawn or heard there.
+    pub(crate) fn gave(&mut self, giver: PeerId, cells: Vec<Lack>, now: HostTime) {
+        self.gave.push((giver, cells, now.plus(GAVE)));
+    }
+
+    /// (Regions) `giver` gave a place for the domain's file that names these, each with whether it is a file's manifest.
+    pub(crate) fn for_the_file(&mut self, giver: PeerId, files: &[(BlobRef, bool)], store: &BlobStore) {
+        for (r, file) in files {
+            self.stored.insert(r.hash);
+            self.fetcher.note_given(*r, *file, giver, store);
+        }
+    }
+
     /// Step 6, after a publication: note the references `view`'s applied edits write, read against the present
     /// state, with each edit's author as the member to ask first; every reference of the state at the first
     /// view; and those it brought after an import (a joiner's, or a member's that jumps ahead in the middle of a game) and
-    /// after a repair that replaced the state (an `Unknown` record), which costs the rows it changed.
-    pub(crate) fn on_view(&mut self, view: &FrameView, replica: &dyn Replica, agree: &dyn Agreement) {
-        let Some(snap) = crate::api::snapshot_of(replica) else { return };
-        let store = snap.blob_store().clone();
-        if self.scan || view.changes.iter().any(|r| matches!(r.outcome, Outcome::Unknown { .. })) {
+    /// after a repair that replaced the state (an `Unknown` record), which costs the rows it changed. (Regions) In a part of a world
+    /// also those that came with a place, whatever way it came in: every [`LOOKS`], for what differs since the last time.
+    pub(crate) fn on_view(&mut self, view: &FrameView, replica: &dyn Replica, agree: &dyn Agreement, now: HostTime) {
+        let Some(own) = crate::api::snapshot_of(replica) else { return };
+        // The world beside this one, while the player is in that.
+        let beside = replica.looked_at().and_then(crate::api::snapshot_of);
+        let store = own.blob_store().clone();
+        let scan = self.scan || view.changes.iter().any(|r| matches!(r.outcome, Outcome::Unknown { .. }));
+        if scan {
             self.scans += 1;
             self.scan = false;
             // Whom it comes from may hold what the others lacked.
             self.fetcher.ask_parked_again();
-            for n in self.names.follow_present(&snap) {
-                self.note(n, None, &store);
-            }
         }
+        let snap = beside.as_ref().unwrap_or(&own);
         for rec in
             view.changes.iter().filter(|r| r.class == Class::Edit && matches!(r.outcome, Outcome::Applied { .. }))
         {
             let signed = agree.entries_at(rec.frame).and_then(|es| es.iter().find(|e| e.id() == rec.entry));
             let Some(tx) = signed.and_then(|e| pe_world::edit::Transaction::decode(&e.entry.payload)) else { continue };
-            for n in pe_blobs::refs::of_transaction(&snap, &tx) {
+            for n in pe_blobs::refs::of_transaction(snap, &tx) {
                 self.note(n, Some(rec.author), &store);
+            }
+        }
+        // After the edits: whoever made one is the one to ask for what it names.
+        if scan || !own.is_whole() && self.next.is_none_or(|t| now >= t) {
+            self.next = Some(now.plus(LOOKS));
+            self.gave.retain(|(.., until)| now < *until);
+            let came = self.names.follow_present(&own);
+            self.note_came(came, &own, &store);
+            let came = self.names.follow_beside(beside.as_ref());
+            self.note_came(came, beside.as_ref().unwrap_or(&own), &store);
+        }
+    }
+
+    /// Notes what came, of each object with whoever gave its place as the one to ask first.
+    fn note_came(&mut self, came: Vec<Came>, snap: &WorldSnapshot, store: &BlobStore) {
+        let places = (!self.gave.is_empty() && came.iter().any(|c| c.1.is_some())).then(|| snap.places());
+        // Many things lie in one cell: who gave it is looked up once.
+        let mut givers = std::collections::BTreeMap::new();
+        for (n, of) in came {
+            let cell = places.as_ref().zip(of).and_then(|(p, id)| p.cell(id));
+            let holds = |l: &Lack, c| l.cell == c || l.within && crate::walking::lies_in(&c, &l.cell);
+            // The last who did.
+            let by = |c| self.gave.iter().rev().find(|g| g.1.iter().any(|l| holds(l, c))).map(|g| g.0);
+            match cell.and_then(|c| *givers.entry(c).or_insert_with(|| by(c))) {
+                Some(giver) => self.fetcher.note_given(n.r, n.file, giver, store),
+                None => self.note(n, None, store),
             }
         }
     }
 
-    fn note(&mut self, n: Named, hint: Option<PeerId>, store: &pe_world::BlobStore) {
+    fn note(&mut self, n: Named, hint: Option<PeerId>, store: &BlobStore) {
         match n.file {
             true => self.fetcher.note_file(n.r, hint, store),
             false => self.fetcher.note(n.r, hint, store),
@@ -117,22 +207,32 @@ impl BlobLoop {
     /// speculative, and a prediction that overwrote a field and is later dropped would leave its old blob retired with
     /// nothing to note it again (@engine-architect L4); an agreed name can't be rolled back, and a new
     /// name is in the present. It costs what changed since the last time, however many files the world holds.
+    ///
+    /// (Regions) What went with its place is served as before if all of it is here, since others who come there may have nobody else to
+    /// ask ([`Names::keeps`]). What wasn't here yet isn't fetched any more, until the place is back.
     pub(crate) fn recheck(&mut self, replica: &dyn Replica, now: HostTime) {
         let Some(present) = crate::api::snapshot_of(replica) else { return };
         let mut new = self.names.follow_present(&present);
+        if !present.is_whole() {
+            // Among them what is back with its place: wanted again, though it may be known.
+            self.note_came(std::mem::take(&mut new), &present, present.blob_store());
+        }
         if let Some(agreed) = crate::api::agreed_of(replica) {
             new.extend(self.names.follow_agreed(&agreed));
         }
         // An edit's names were noted with its record. One no record told of is noted here, since no later comparison
         // finds it again.
-        for n in new {
+        for (n, _) in new {
             // A file always: known as a plain blob, or as another file's chunk, its own chunks weren't asked for.
             if n.file || !self.fetcher.serves(&n.r) {
                 self.note(n, None, present.blob_store());
             }
         }
         let gone = self.names.take_gone();
-        self.fetcher.recheck(gone, |h| self.names.holds(h), now);
+        let store = present.blob_store();
+        let is_kept =
+            |h: &[u8; 32]| self.stored.contains(h) || self.names.keeps(h).any(|n| is_here(&(n.r, n.file), store));
+        self.fetcher.recheck(gone, |h| self.names.holds(h) || is_kept(h), now);
         self.rechecks += 1;
     }
 
@@ -161,6 +261,14 @@ impl BlobLoop {
 
     pub fn rechecks(&self) -> u64 {
         self.rechecks
+    }
+}
+
+/// Whether all bytes of it are here, with `true` of the file whose manifest it is.
+pub(crate) fn is_here((r, file): &(BlobRef, bool), store: &BlobStore) -> bool {
+    match file {
+        true => Manifest::of(store, r).is_some_and(|m| m.chunks().all(|c| store.get(&c).is_some())),
+        false => store.get(r).is_some(),
     }
 }
 
