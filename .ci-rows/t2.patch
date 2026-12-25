@@ -1,0 +1,56 @@
+diff --git a/crates/pe-seams/src/statement.rs b/crates/pe-seams/src/statement.rs
+index 4be17e3ea02f182533a1bb11ad82bed2525bc43b..6b6d07b258cc1589d689fa90c11d18e359c4fae5 100644
+--- a/crates/pe-seams/src/statement.rs
++++ b/crates/pe-seams/src/statement.rs
+@@ -1122,8 +1122,7 @@ impl Ends {
+         self.changed_since(now, Frame(0))
+     }
+ 
+-    /// The same without the differences that were over before `from`: no frame of theirs is stepped again. It goes by the time that runs otherwise and not by the gaps: of two that overlap one
+-    /// may have been over long before, and it still says from where on the other one makes a difference (@chunks-reviewer).
++    /// The same without the gaps that were over before `from`: no frame of theirs is stepped again.
+     pub fn changed_since(&self, now: &Ends, from: Frame) -> Option<Frame> {
+         // Whatever somebody names: there is a last frame.
+         let next = |f: Frame| Frame(f.0.saturating_add(1));
+@@ -1132,18 +1131,9 @@ impl Ends {
+             self.iter().chain(now.iter()).filter_map(|(m, g)| Some(((m, g.begun), g.again?))).collect();
+         let until = |who: MemberKey, g: Gap| agains.get(&(who, g.begun)).copied().unwrap_or(g.begun).max(next(g.last));
+         let over = |e: &Ends, who: MemberKey, f: Frame| e.of(&who).iter().any(|g| g.last <= f && f < until(who, *g));
+-        // Between two of these nothing changes.
+-        let mut bounds: BTreeMap<MemberKey, BTreeSet<Frame>> = BTreeMap::new();
+-        for (m, g) in self.iter().chain(now.iter()) {
+-            bounds.entry(m).or_default().extend([g.last, until(m, g)]);
+-        }
+-        let first = |(m, all): (&MemberKey, &BTreeSet<Frame>)| {
+-            let differs = |f: &Frame| over(self, *m, *f) != over(now, *m, *f);
+-            // One with no end goes on.
+-            let counts = |f: &Frame| all.range(*f..).find(|e| !differs(e)).is_none_or(|e| *e >= from);
+-            all.iter().find(|f| differs(f) && counts(f)).map(|f| next(*f))
+-        };
+-        bounds.iter().filter_map(first).min()
++        let counts = self.iter().chain(now.iter()).filter(|(m, g)| until(*m, *g) >= from);
++        let bounds = counts.flat_map(|(m, g)| [(m, g.last), (m, until(m, g))]);
++        bounds.filter(|&(m, f)| over(self, m, f) != over(now, m, f)).map(|(_, f)| next(f)).min()
+     }
+ }
+ 
+@@ -1710,8 +1700,7 @@ mod tests {
+     }
+ 
+     /// Whoever goes on and is gone again before anything of theirs has settled has two gaps that end their time at the same frame:
+-    /// the second covers what they signed in between. Red with only the frame compared at which each gap ends their time, and with each gap left out by itself that was over before the
+-    /// frame that is asked for.
++    /// the second covers what they signed in between. Red with only the frame compared at which each gap ends their time.
+     #[test]
+     fn two_gaps_may_end_at_the_same_frame() {
+         let gap =
+@@ -1728,8 +1717,7 @@ mod tests {
+         let none = Ends::default();
+         let since = |f: u64| [none.changed_since(&once, Frame(f)), once.changed_since(&none, Frame(f))];
+         assert_eq!([since(120), since(121)], [[Some(Frame(41)); 2], [None; 2]]);
+-        let since = |f: u64| [once.changed_since(&both, Frame(f)), both.changed_since(&once, Frame(f))];
+-        assert_eq!([150, 200, 201].map(since), [[Some(Frame(121)); 2], [Some(Frame(121)); 2], [None; 2]]);
++        assert_eq!([200, 201].map(|f| once.changed_since(&both, Frame(f))), [Some(Frame(121)), None]);
+     }
+ 
+     fn cell(level: i32, x: i128) -> CellKey {

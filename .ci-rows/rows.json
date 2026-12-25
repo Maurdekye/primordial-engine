@@ -1,0 +1,97 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "69a08522383c3613e156db251c5f0e8dabed7609",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "silent",
+    "--locked",
+    "--",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "69a08522383c3613e156db251c5f0e8dabed7609",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--release",
+    "--lib",
+    "--locked",
+    "statement"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "69a08522383c3613e156db251c5f0e8dabed7609",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "cells",
+    "telling"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0cf3dafabf3d02be5840ebf27496f8ff81be7c84",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "silent",
+    "--locked",
+    "--",
+    "--nocapture",
+    "an_old_end_that_is_named_once_more_loses_nobody_their_world"
+   ],
+   "fails": [
+    "an_old_end_that_is_named_once_more_loses_nobody_their_world"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "39633f226c9f4f19a53c3f4d247ac173bcc39abf",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "--release",
+    "--lib",
+    "--locked",
+    "statement"
+   ],
+   "fails": [
+    "two_gaps_may_end_at_the_same_frame"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

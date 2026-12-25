@@ -15,6 +15,7 @@
 //! - [`status`]: the status query and its reply on the session's socket (6.8).
 //! - [`thread`]: the network thread and the simulation thread's handle (7).
 //! - [`udp`]: receiving on a UDP socket with a deadline and no socket timeout (7).
+//! - [`window`]: how many stream bytes quinn may hold of one link (4.2).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -34,3 +35,4 @@ pub mod status;
 pub mod thread;
 pub mod udp;
 pub mod voice_tier;
+pub mod window;

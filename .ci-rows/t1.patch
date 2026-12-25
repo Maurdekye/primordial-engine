@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 572152d2c4179c2bfaa024105dc00992715996e5..4fba49880b61bde2fc38b15080f09c3373e8c560 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -1111,7 +1111,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // The world lets go of an old end only as somebody else goes. If that is stepped again from a moment before, it names it once more, and what was over long before any state that is kept can't change:
+         // this player would have to go over to the others for nothing (case 4, @provenance-eng).
+         let tail = self.tail();
+-        let changed = self.cells.arrivals.ends().changed_since(&all(&self.cells.ends), tail);
++        let changed = self.cells.arrivals.ends().changed_since(&all(&self.cells.ends), Frame(0));
+         // What the world has let go of, of frames that are never stepped again, isn't needed any more: somebody whose machine is
+         // slow leaves one behind each minute.
+         let telling = &mut self.telling;
