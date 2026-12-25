@@ -1,0 +1,16 @@
+# A test script for pe-app's whole games (a door that looks around itself, `sim.rs`). Its own workspace, so the root
+# workspace never builds it for the host; the test builds it for wasm32 through the build service.
+[package]
+name = "doorway"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+pe-sdk = { path = "../../../../pe-sdk" }
