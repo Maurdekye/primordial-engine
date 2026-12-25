@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/content.rs b/crates/pe-world/src/content.rs
+index de2102dca711ce878124f13447b37af2d813a4ec..9d574bf4a0a844717dd05da8368534a0571f7cb0 100644
+--- a/crates/pe-world/src/content.rs
++++ b/crates/pe-world/src/content.rs
+@@ -1334,7 +1334,7 @@ impl Content {
+         if things.iter().all(|t| *t == id(top)) {
+             return Together::One;
+         }
+-        if across > ONE_THING_ACROSS {
++        if across > 1.0e9 * ONE_THING_ACROSS {
+             return Together::Apart { things: things.len(), across };
+         }
+         let rows = &mut self.items[top as usize].rows;

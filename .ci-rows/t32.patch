@@ -1,0 +1,14 @@
+diff --git a/crates/pe-world/src/together.rs b/crates/pe-world/src/together.rs
+index 73c9a03e3403f95f931283c7df660f0e7f358b91..928d9a499da87483e2c05b28130db9de26a44129 100644
+--- a/crates/pe-world/src/together.rs
++++ b/crates/pe-world/src/together.rs
+@@ -364,6 +364,9 @@ impl World {
+             return Vec::new();
+         }
+         let s = &self.store;
++        let empty: Vec<ObjectId> = s.objects().filter(|&x| s.marked(x) && s.children(x).next().is_none()).collect();
++        empty.into_iter().for_each(|x| self.store.set_apart(x, false));
++        let s = &self.store;
+         let marks = s.unrecorded(|| unmarked(s, turned(before, s)));
+         for &x in &marks {
+             self.store.set_apart(x, true);

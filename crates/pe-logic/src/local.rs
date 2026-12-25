@@ -15,7 +15,7 @@ use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 
 use super::{
     BindError, Checks, Cmd, EngineComponent, FrameOrder, Gather, Loaded, Purse, RowCheck, RunSettings, ScriptKey,
-    StageReport, Work, bound_objects, call_system, near::Near, nodes_of,
+    StageReport, Work, away::Away, call_system, near::Near, nodes_of,
 };
 use pe_world::MemberList;
 
@@ -158,6 +158,7 @@ pub struct LocalLogic {
     noted: BTreeSet<(ScriptKey, ComponentId, u16)>,
     /// As a shared script's ([`super::Logic`]).
     near: Arc<Mutex<Near>>,
+    away: Away,
 }
 
 /// What all local scripts may use in one pass before a display frame: a part of a step's, since a frame comes at least
@@ -174,6 +175,7 @@ impl LocalLogic {
             stopped: BTreeMap::new(),
             noted: BTreeSet::new(),
             near: Arc::default(),
+            away: Away::default(),
         }
     }
 
@@ -247,6 +249,9 @@ impl LocalLogic {
         };
         let mut work = Work::at_start(settings.fuel_per_step);
         self.near.lock().expect("a pass runs on one thread").frame();
+        // What is off is so for every player alike, whatever this one's own value of a switch says. A pass changes none of it.
+        self.away.frame();
+        let out = self.away.follow(state);
         let mut view = Own::new(state, ctx, own, &self.scripts);
         // The pass's writes in order, each with its script: a script that faults loses its own.
         let mut writes: Vec<(ScriptKey, FieldAt, Vec<u8>)> = Vec::new();
@@ -262,8 +267,7 @@ impl LocalLogic {
             script.resident_ids.clear();
             let plan = script.plans[pi].clone();
             let mut stage = StageReport::default();
-            let join = script.join(&plan);
-            let objects = bound_objects(&view.store, &join, &mut stage.join_steps);
+            let objects = plan.here.objects(state, &out, &mut stage.join_steps);
             let present = ctx.members.clone();
             let (elapsed, members) = match self.last.insert((key, pi), (ctx.at_ns, present.clone())) {
                 Some((was, before)) => {
@@ -286,10 +290,11 @@ impl LocalLogic {
                 room: 0,
                 late: false,
                 near: &self.near,
+                out: &out,
             };
             let engine = script.engine.clone();
             let mut purse = Purse { work: &mut work, payer: key, turn: None };
-            let paid = purse.system(&plan, &join, &objects, &view.store);
+            let paid = purse.system(&plan, &plan.here.join, &objects, &view.store);
             let ran = paid.and_then(|_| {
                 call_system(
                     script,

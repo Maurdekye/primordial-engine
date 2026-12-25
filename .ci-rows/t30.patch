@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/together.rs b/crates/pe-world/src/together.rs
+index 73c9a03e3403f95f931283c7df660f0e7f358b91..e5222c31250650faa750043ac07147164ad71e31 100644
+--- a/crates/pe-world/src/together.rs
++++ b/crates/pe-world/src/together.rs
+@@ -176,7 +176,7 @@ pub(crate) fn mere_group<S: Objects>(s: &S, x: S::Id) -> bool {
+ 
+ /// Whether everything below `x` that doesn't move freely is one thing with it.
+ pub(crate) fn holds_all_below<S: Objects>(s: &S, x: S::Id) -> bool {
+-    !mere_group(s, x) && !is_sun(s, x)
++    !mere_group(s, x) && !is_sun(s, x) && (s.row::<RigidBody, _>(x, |_| ()).is_some() || s.has_row_of(x, |c| c == ids::ONE_THING))
+ }
+ 
+ /// Whether `x` has a body that is on by itself and of a kind that `which` holds for.

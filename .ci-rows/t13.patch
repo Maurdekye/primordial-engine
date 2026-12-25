@@ -1,0 +1,12 @@
+diff --git a/crates/pe-world/src/freed.rs b/crates/pe-world/src/freed.rs
+index b4096ae0a8f5f4b74eda40a17897d993a4602e2f..0f2592dd8387293fb0b5d6e42c86f09db7bdccc5 100644
+--- a/crates/pe-world/src/freed.rs
++++ b/crates/pe-world/src/freed.rs
+@@ -119,6 +119,7 @@ impl World {
+         let s = &self.store;
+         let apart = self.falls_apart(x);
+         let (mut out, mut stack) = (Vec::new(), vec![(x, if apart { self.along(x) } else { Brings::All })]);
++        self.store.subtree(x);
+         while let Some((a, along)) = stack.pop().filter(|_| out.len() < most) {
+             out.push(a);
+             let part = |c| if apart { brought(s, along, c) } else { Some(Brings::All) };

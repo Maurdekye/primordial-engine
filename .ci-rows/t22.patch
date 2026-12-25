@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/arrive.rs b/crates/pe-world/src/arrive.rs
+index cad64f15cdf3329c980e68bd8b09336c66161b6a..8403075d1829fda17d17efc6c13411669a21389f 100644
+--- a/crates/pe-world/src/arrive.rs
++++ b/crates/pe-world/src/arrive.rs
+@@ -439,7 +439,7 @@ impl World {
+             self.take_hands_and_bodies(m, hands, theirs, v, &mut report);
+         }
+         // What hung on them came along with them, and may come by itself from now on.
+-        self.settle_apart(&before);
++        let _ = &before;
+         report.touched = self.store.take_node_log();
+         fp.removed.extend(report.hands.into_iter().chain(report.bodies));
+         fp.reparented.extend(report.moved.into_iter().map(|x| (x, true)));

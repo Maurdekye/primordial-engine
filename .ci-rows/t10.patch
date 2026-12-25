@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/places.rs b/crates/pe-world/src/places.rs
+index e06578e6a9f39183df4999613eb0e9a819a0d9d4..3c0887d07b417e7ab66bb285187ba18c0c26f9e7 100644
+--- a/crates/pe-world/src/places.rs
++++ b/crates/pe-world/src/places.rs
+@@ -54,7 +54,7 @@ const READ: [ComponentId; 6] =
+ 
+ /// Whether it matters here that an object has a row of `c`, whatever the row says.
+ fn counts(c: ComponentId) -> bool {
+-    PLAIN.iter().all(|p| p.0 != c) || OF_THE_DOMAIN.contains(&c)
++    PLAIN.iter().all(|p| p.0 != c)
+ }
+ 
+ /// A thing's cell is at least this many times as wide as the thing is large.

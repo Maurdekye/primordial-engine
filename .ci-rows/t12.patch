@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/savelog.rs b/crates/pe-world/src/savelog.rs
+index 9a40b18d18db11ba307fa5d248ca61e578045ecd..30c16b61b00225512a2507e98330ce82913ac8df 100644
+--- a/crates/pe-world/src/savelog.rs
++++ b/crates/pe-world/src/savelog.rs
+@@ -437,7 +437,7 @@ pub fn file_of(head: &[u8]) -> Option<[u8; 16]> {
+ 
+ /// Whether a file of this version says which things lie in piles.
+ fn has_piles(version: u16) -> bool {
+-    version >= PILES && version != PLACES
++    version >= PILES
+ }
+ 
+ fn version(head: &[u8]) -> Option<u16> {

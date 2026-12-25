@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/cleared.rs b/crates/pe-world/src/cleared.rs
+index 1b6cb9461e054cbb4038b896f3edf4660fdd60b1..05ac0ece337a46a093b78263fdf148aea8de269d 100644
+--- a/crates/pe-world/src/cleared.rs
++++ b/crates/pe-world/src/cleared.rs
+@@ -60,7 +60,7 @@ impl World {
+     /// object, for whoever asks first.
+     pub fn made_by(&self, maker: MemberKey) -> MadeBy {
+         // In a part: those here. The others go where they are.
+-        self.store.unrecorded(|| self.things_of(maker, self.store.objects(), &|_| true))
++        self.things_of(maker, self.store.objects(), &|_| true)
+     }
+ 
+     /// [`World::made_by`] among `ids`, and what hangs loose on those, as far as it `counts`. Only what is above something and

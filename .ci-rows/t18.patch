@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index 70168847175996ebc33e8bd4a55d85b1d8de0710..995e7781dc9e446bd41f228ecb8bdb568f1601b3 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -2526,7 +2526,7 @@ impl World {
+             Some(c) => ids::NOT_OF_THE_DOMAIN.contains(&c) && one_of(&ids::OF_THE_DOMAIN).is_some(),
+             None => under.is_some() && one_of(&ids::OF_THE_DOMAIN).is_some(),
+         };
+-        if clash {
++        if clash && c.is_none() {
+             let c = c.or_else(|| one_of(&ids::OF_THE_DOMAIN)).expect("a clash has one");
+             return Err(invalid_field(c, u32::MAX));
+         }

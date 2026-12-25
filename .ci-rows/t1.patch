@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 2f62e3134f40fb5d432c0ccf674ddd086cda004e..b8665bc61bf22f55df870fe1e8180c78c6585ffe 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -226,7 +226,7 @@ impl Arrival {
+         for (x, level) in alone {
+             out.extend(x.to_u128().to_le_bytes());
+             out.extend(level.to_le_bytes());
+-            let guess = open.sizes.get(x);
++            let guess = open.sizes.get(x).filter(|_| x.is_none());
+             out.push(u8::from(guess.is_some()));
+             if let Some(size) = guess {
+                 out.extend(size.since.0.to_le_bytes());

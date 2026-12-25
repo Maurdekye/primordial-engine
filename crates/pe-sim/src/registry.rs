@@ -126,16 +126,19 @@ pub enum LinkType {
     File,
     /// An object with a `Material`.
     Material,
+    /// A player's shader, by its asset id.
+    Shader,
 }
 
 impl LinkType {
-    pub const ALL: [LinkType; 6] = [
+    pub const ALL: [LinkType; 7] = [
         LinkType::Mesh,
         LinkType::CollisionMesh,
         LinkType::Texture2D,
         LinkType::Sound,
         LinkType::File,
         LinkType::Material,
+        LinkType::Shader,
     ];
 
     /// Its name, as a description's bytes and people have it.
@@ -147,6 +150,7 @@ impl LinkType {
             LinkType::Sound => "Sound",
             LinkType::File => "File",
             LinkType::Material => "Material",
+            LinkType::Shader => "Shader",
         }
     }
 
@@ -160,6 +164,7 @@ impl LinkType {
             LinkType::Mesh | LinkType::Texture2D | LinkType::Sound | LinkType::File => FieldKind::BlobRef,
             LinkType::CollisionMesh => FieldKind::SimBlobRef,
             LinkType::Material => FieldKind::ObjectRef,
+            LinkType::Shader => FieldKind::Hash,
         }
     }
 
@@ -208,9 +213,9 @@ impl FieldDesc {
         self
     }
 
-    /// Whether the field holds links: to objects or to blobs.
+    /// Whether the field holds links: to objects or to blobs, or to what its link type says.
     pub fn is_link(&self) -> bool {
-        matches!(self.kind, FieldKind::ObjectRef | FieldKind::BlobRef | FieldKind::SimBlobRef)
+        self.link.is_some() || matches!(self.kind, FieldKind::ObjectRef | FieldKind::BlobRef | FieldKind::SimBlobRef)
     }
 
     /// The one text of a field in a description's bytes (world-model.md 6.6): a link's type, any other field's unit,
@@ -224,8 +229,10 @@ impl FieldDesc {
 
     /// The same field with what [`Self::note`] gave; `None` for a link type this build doesn't know.
     pub fn with_note(mut self, note: &str) -> Option<Self> {
-        if self.is_link() && !note.is_empty() {
-            self.link = Some(LinkType::from_name(note)?);
+        let link = LinkType::from_name(note);
+        // A kind that isn't always a link, as a hash, is one by its type. No unit is called as a type is.
+        if link.is_some_and(|l| l.kind() == self.kind) || self.is_link() && !note.is_empty() {
+            self.link = Some(link?);
         } else {
             self.unit = note.to_string();
         }
@@ -281,6 +288,8 @@ pub struct ComponentDesc {
     size: u32,
     fields: Vec<FieldDesc>,
     schema_hash: u64,
+    /// The row a new one starts as; `None` for all zero.
+    default: Option<std::sync::Arc<[u8]>>,
 }
 
 impl ComponentDesc {
@@ -346,7 +355,30 @@ impl ComponentDesc {
             h.write_u64(f.unit.len() as u64);
             h.write(f.unit.as_bytes());
         }
-        Ok(ComponentDesc { id, name: name.to_string(), size: at, fields, schema_hash: h.finish() })
+        Ok(ComponentDesc { id, name: name.to_string(), size: at, fields, schema_hash: h.finish(), default: None })
+    }
+
+    /// The same description, whose new rows start as `row`: one valid row, a zero one meaning no default. In a world's
+    /// registry and its hash, but, like a link's type, not in [`Self::schema_hash`].
+    pub fn with_default(mut self, row: &[u8]) -> Result<Self, Error> {
+        if row.len() != self.size() {
+            return Err(Error::BadLayout(format!("component {}: its default has {} bytes", self.name, row.len())));
+        }
+        if let Some(f) = self.invalid_field(row) {
+            return Err(Error::BadLayout(format!("component {}: its default for {f} isn't valid", self.name)));
+        }
+        self.default = row.iter().any(|&b| b != 0).then(|| row.into());
+        Ok(self)
+    }
+
+    /// The default row, if it has one that isn't all zero.
+    pub fn default_row(&self) -> Option<&[u8]> {
+        self.default.as_deref()
+    }
+
+    /// A new row: the default, or zero.
+    pub fn new_row(&self) -> Vec<u8> {
+        self.default.as_ref().map_or_else(|| vec![0; self.size()], |d| d.to_vec())
     }
 
     pub fn id(&self) -> ComponentId {

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/places.rs b/crates/pe-world/src/places.rs
+index e06578e6a9f39183df4999613eb0e9a819a0d9d4..0e31a33c477273527ee7f76ae31fd80d81dbb3d1 100644
+--- a/crates/pe-world/src/places.rs
++++ b/crates/pe-world/src/places.rs
+@@ -143,7 +143,7 @@ fn thing_of(s: &SimStore, x: ObjectId) -> Option<ObjectId> {
+         return None;
+     }
+     let thing = owner(s, x);
+-    if is_of_the_domain(s, thing) {
++    if is_of_the_domain(s, thing) && !is_of_the_domain(s, x) {
+         return None;
+     }
+     (s.has::<Transform>(thing) || s.frame_of(thing).is_some()).then_some(thing)

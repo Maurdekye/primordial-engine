@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index 70168847175996ebc33e8bd4a55d85b1d8de0710..8c3ae4a821b042cd73417383d317aa10abc229ba 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -2423,7 +2423,7 @@ impl World {
+         self.members_before = None;
+         self.script_left = false;
+         if self.tombstones.due(frame) {
+-            let traces = self.goes_by_cell();
++            let traces = true;
+             Arc::make_mut(&mut self.tombstones).expire(frame, traces);
+         }
+     }

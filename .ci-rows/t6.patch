@@ -1,0 +1,12 @@
+diff --git a/crates/pe-world/src/stones.rs b/crates/pe-world/src/stones.rs
+index f7f7c7ab7ad2372690b34e7529894be92e50ea9d..90b154e2dbb95b6cb835f92681e1656fd2fb432f 100644
+--- a/crates/pe-world/src/stones.rs
++++ b/crates/pe-world/src/stones.rs
+@@ -129,7 +129,6 @@ impl Stones {
+     pub(crate) fn leave(&mut self, id: ObjectId, t: Trace) {
+         self.remove(&id);
+         add_end(&mut self.trace_ends, t.ends, id);
+-        self.add_len(t.cell.as_ref(), crate::tree::trace_len(&t));
+         self.traces.insert(id, t);
+     }
+ 

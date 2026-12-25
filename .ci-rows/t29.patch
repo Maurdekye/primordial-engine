@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index 70168847175996ebc33e8bd4a55d85b1d8de0710..452e217f6f4b8427e4ec544d4a1996e5f0ffd7b7 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -2022,7 +2022,7 @@ impl World {
+         self.forget_happened(stones.iter().map(|(x, _)| x));
+         self.forget_stops(stones.iter().map(|(x, _)| x));
+         let traces = self.goes_by_cell();
+-        if !keep && !traces {
++        if !keep {
+             return;
+         }
+         let t = Arc::make_mut(&mut self.tombstones);

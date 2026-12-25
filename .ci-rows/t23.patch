@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/preset/home.rs b/crates/pe-world/src/preset/home.rs
+index bdf33255217b32fa998df5330829ffaaefc2b0ea..51e20cbda6b32eb564a3652210c7ecb8a910900d 100644
+--- a/crates/pe-world/src/preset/home.rs
++++ b/crates/pe-world/src/preset/home.rs
+@@ -103,7 +103,7 @@ pub fn home_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, content:
+     w.set_member(MemberKey::LOGIC, perm::EDITOR);
+     let made = w.apply_unsent(Frame(0), &draft, &tx, &scenery);
+     assert!(made.is_ok(), "the home's scenery was refused: {made:?}");
+-    w.set_steps_before(content.steps_before());
++    w.set_steps_before(content.steps);
+     let left = content.place(&mut w, Frame(0), origin, &placed_by(line, seed));
+     if let Some(p) = &content.part {
+         p.finish(&mut w);

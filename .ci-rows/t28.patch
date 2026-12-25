@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index d74f081d548008b3bbed18a56a30d9ca7be67ddf..97c24766f6e399bde8f6a254985bafc7a5b0e907 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -354,7 +354,7 @@ impl ObjectTables<'_> {
+     /// `id`'s row of the tombstones table: its tombstone, or the trace that is left of it.
+     fn stone_row(&self, id: ObjectId) -> Option<(Vec<u8>, Vec<u8>)> {
+         let stone = self.tombstones.get(&id).map(|s| stone_entry(id, s, self.registry));
+-        stone.or_else(|| self.tombstones.trace(&id).map(|t| (id_be(id).to_vec(), went_bytes(t))))
++        stone
+     }
+ 
+     /// The rows of table `t` that name `id` by their key, in key order.

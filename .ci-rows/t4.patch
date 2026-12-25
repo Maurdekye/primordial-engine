@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/together.rs b/crates/pe-world/src/together.rs
+index 73c9a03e3403f95f931283c7df660f0e7f358b91..d1a4c8b7d87915d7dcfb000b832821ac9c0b4bc4 100644
+--- a/crates/pe-world/src/together.rs
++++ b/crates/pe-world/src/together.rs
+@@ -171,7 +171,7 @@ pub(crate) fn unmarked_in(s: &State) -> BTreeSet<u64> {
+ 
+ /// Whether `x` only groups others.
+ pub(crate) fn mere_group<S: Objects>(s: &S, x: S::Id) -> bool {
+-    !s.has_row_of(x, |c| !is_plain(c))
++    !s.has_row_of(x, |c| !is_plain(c) && c != crate::components::ids::ONE_THING)
+ }
+ 
+ /// Whether everything below `x` that doesn't move freely is one thing with it.

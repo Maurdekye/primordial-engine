@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/cleared.rs b/crates/pe-world/src/cleared.rs
+index 1b6cb9461e054cbb4038b896f3edf4660fdd60b1..547c4ef10f4918fc2164fc237787325730bb69cf 100644
+--- a/crates/pe-world/src/cleared.rs
++++ b/crates/pe-world/src/cleared.rs
+@@ -133,7 +133,7 @@ impl World {
+         let (mut stack, mut whole) = (vec![top], true);
+         while let Some(x) = stack.pop() {
+             let by = self.store.node(x).creator;
+-            if (by != maker && !by.is_logic()) || self.claims.contains_key(&x) || self.placed_by_logic(x).is_some() {
++            if (by != maker && !by.is_logic()) || self.placed_by_logic(x).is_some() {
+                 return Some(false);
+             }
+             whole &= self.children_whole(x);

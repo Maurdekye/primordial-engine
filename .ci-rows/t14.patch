@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index 70168847175996ebc33e8bd4a55d85b1d8de0710..1671a668f4c602700886bd859604274003211591 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -2245,7 +2245,7 @@ impl World {
+         for &x in &order {
+             let t = self.tombstones[&x].clone();
+             let p = if x == id { parent } else { t.parent };
+-            self.create_at(x, p, Some(t.node.place), t.node.creator, v, t.node.made).map_err(|_| invalid())?;
++            self.create_at(x, p, Some(Place::last(self.steps_before() + cx.frame.0, 0, 0, i)), t.node.creator, v, t.node.made).map_err(|_| invalid())?;
+             let n = pe_sim::Node { apart: t.node.apart, ..self.store.node(x) };
+             self.store.set_node_record(x, &n);
+             for (c, bytes, rv) in &t.rows {

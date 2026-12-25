@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/stood.rs b/crates/pe-world/src/stood.rs
+index cd95f22ba3aac9839ccef63af5ea23570a103800..c20971a2dad685d8a60676db6baeec43e4a60d2f 100644
+--- a/crates/pe-world/src/stood.rs
++++ b/crates/pe-world/src/stood.rs
+@@ -100,7 +100,7 @@ impl World {
+         // for its place alone, nothing says when it stopped but that state.
+         let mut of: BTreeMap<ObjectId, (ObjectId, u64)> = BTreeMap::new();
+         for (step, at) in &from {
+-            of.extend(at.all.iter().filter(|x| w.store.exists(**x)).map(|x| (*x, (w.unit_of(*x), *step))));
++            of.extend(at.all.iter().filter(|x| w.store.exists(**x)).map(|x| (*x, (*x, *step))));
+         }
+         let mut latest: BTreeMap<ObjectId, u64> = BTreeMap::new();
+         for (unit, step) in of.values() {

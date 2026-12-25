@@ -21,6 +21,7 @@ const COMPARED: usize = 4;
 /// The state a look was brought to: the rows, and what players published.
 struct Seen {
     rows: KeptRows,
+    out: Arc<Out>,
     published: Option<Arc<dyn PerPlayer>>,
 }
 
@@ -46,18 +47,20 @@ pub(super) struct Look {
 }
 
 impl Look {
-    /// Brings it to `store`'s state, for system `plan` of a script whose marks are in `marks`, and in `stops` those of where
-    /// it is stopped (3.6), on the objects with a row of every component in `join`. Returns how many objects it went over.
+    /// Brings it to `store`'s state, in which `out` are out of play, for system `plan` of a script whose marks are in `marks`,
+    /// and in `stops` those of where it is stopped (3.6). Returns how many objects it went over.
     pub(super) fn follow(
         &mut self,
         plan: &Plan,
-        join: &[ComponentId],
         marks: ComponentId,
         stops: Option<ComponentId>,
         store: &SimStore,
+        out: &Arc<Out>,
         per_player: Option<&Arc<dyn PerPlayer>>,
     ) -> u64 {
-        let mut tables: BTreeSet<ComponentId> = join.iter().copied().chain([marks]).chain(stops).collect();
+        let mut tables: BTreeSet<ComponentId> = plan.here.join.iter().copied().chain([marks]).chain(stops).collect();
+        // What an object has listed as off.
+        tables.insert(pe_world::components::ids::ACTIVE);
         // One that waits for a change looks at nothing else.
         match &plan.when {
             Some(w) => tables.extend(w.watched.iter().map(|w| w.0)),
@@ -69,7 +72,11 @@ impl Look {
             tables.extend([ComponentId::TRANSFORM, ComponentId::NODE]);
         }
         let seen = self.seen.take().filter(|_| !self.given_up);
-        let changed = seen.and_then(|s| changed(&s, plan, &tables, posed, store, per_player));
+        let changed = seen.and_then(|s| {
+            let mut changed = changed(&s, plan, &tables, posed, store, per_player)?;
+            changed.extend(away::between(&s.out, out));
+            Some(changed)
+        });
         let mut steps = 0;
         match changed {
             Some(changed) => {
@@ -77,13 +84,13 @@ impl Look {
                     self.unsure.extend(self.readers.get(x).into_iter().flatten());
                 }
                 for &x in &changed {
-                    self.place(plan, join, x, store, per_player);
+                    self.place(plan, x, store, out, per_player);
                 }
                 steps += changed.len() as u64;
             }
             None => {
                 *self = Look {
-                    objects: bound_objects(store, join, &mut steps),
+                    objects: plan.here.objects(store, out, &mut steps),
                     compared: self.compared,
                     recalled: self.recalled,
                     given_up: self.given_up,
@@ -97,7 +104,8 @@ impl Look {
             }
         }
         let tables: Vec<ComponentId> = tables.into_iter().collect();
-        self.seen = Some(Seen { rows: store.keep_columns(&tables), published: per_player.cloned() });
+        let rows = store.keep_columns(&tables);
+        self.seen = Some(Seen { rows, out: Arc::clone(out), published: per_player.cloned() });
         if std::mem::take(&mut self.spoil) {
             self.unsure.clear();
             self.spoiled = true;
@@ -109,16 +117,12 @@ impl Look {
     /// is sure of. And of its own the next one and all it isn't sure of: that they are still bound, since a pass over one
     /// that is gone would panic. If one is wrong it gives up its memory, and the caller brings it to this state again.
     /// Returns how many objects it went over, and whether one was wrong.
-    pub(super) fn compare(
-        &mut self,
-        join: &[ComponentId],
-        store: &SimStore,
-        rests: impl Fn(ObjectId) -> bool,
-    ) -> (u64, bool) {
+    pub(super) fn compare(&mut self, here: &Here, store: &SimStore, rests: impl Fn(ObjectId) -> bool) -> (u64, bool) {
         if self.given_up {
             return (0, false);
         }
-        let bound = |x: ObjectId| join.iter().all(|&c| store.get_raw(c, x).is_some());
+        // By the walk up the hierarchy, not by the list of what is out of play: that may be what is wrong.
+        let bound = |x: ObjectId| here.has(store, x) && pe_world::switch::in_play(store, x);
         let mut n = 0;
         let from = self.recalled.map_or(0, |c| self.objects.partition_point(|&x| x <= c));
         let own = self.objects.get(from).or(self.objects.first()).copied();
@@ -130,7 +134,7 @@ impl Look {
                 return (n, true);
             }
         }
-        let Some(&fewest) = join.iter().min_by_key(|&&c| store.count(c)) else { return (n, false) };
+        let Some(&fewest) = here.join.iter().min_by_key(|&&c| store.count(c)) else { return (n, false) };
         let mut on = store.rows(fewest);
         if self.compared.is_some_and(|c| on.seek(c).is_some()) {
             on.next();
@@ -162,9 +166,9 @@ impl Look {
     fn place(
         &mut self,
         plan: &Plan,
-        join: &[ComponentId],
         x: ObjectId,
         store: &SimStore,
+        out: &Out,
         per_player: Option<&Arc<dyn PerPlayer>>,
     ) {
         for t in self.names.remove(&x).unwrap_or_default() {
@@ -174,7 +178,7 @@ impl Look {
                 self.readers.remove(&t);
             }
         }
-        let bound = join.iter().all(|&c| store.get_raw(c, x).is_some());
+        let bound = plan.here.has(store, x) && !out.contains_key(&x);
         match (self.objects.binary_search(&x), bound) {
             (Err(at), true) => self.objects.insert(at, x),
             (Ok(at), false) => {
@@ -217,15 +221,11 @@ impl Look {
     }
 
     /// That it left out nothing: every bound object is here, and `rests` holds for each one it is sure of.
-    pub(super) fn check(&self, join: &[ComponentId], store: &SimStore, rests: impl Fn(ObjectId) -> bool) {
+    pub(super) fn check(&self, here: &Here, store: &SimStore, out: &Out, rests: impl Fn(ObjectId) -> bool) {
         if self.spoiled {
             return;
         }
-        assert_eq!(
-            self.objects,
-            bound_objects(store, join, &mut 0),
-            "a system's look has other objects than the world"
-        );
+        assert_eq!(self.objects, here.objects(store, out, &mut 0), "a system's look has other objects than the world");
         for &o in self.objects.iter().filter(|o| !self.unsure.contains(o)) {
             assert!(rests(o), "a system's look left out {o:?}, on which it is due");
         }

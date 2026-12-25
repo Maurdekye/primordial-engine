@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/acts.rs b/crates/pe-world/src/acts.rs
+index 1d79d8882b9ed14f2d6e3d2c355746a822669bee..6c7ea65211ee1ca7f3836cc312bd1aa9c48e0f40 100644
+--- a/crates/pe-world/src/acts.rs
++++ b/crates/pe-world/src/acts.rs
+@@ -234,7 +234,7 @@ impl StageActs {
+         let now = pe_sim::Node::made_at(self.steps_before.saturating_add(store.frame().0));
+         for &id in new {
+             let n = store.node(id);
+-            store.set_node_record(id, &pe_sim::Node { made: now, ..n });
++            store.set_node_record(id, &pe_sim::Node { made: if by.key.is_logic() { 0 } else { now }, ..n });
+         }
+         crate::guests::give(store, by, new, made);
+         if let Some((counts, at)) = self.counts.as_ref().zip(by.at) {

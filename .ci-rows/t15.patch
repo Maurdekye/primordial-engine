@@ -1,0 +1,13 @@
+diff --git a/crates/pe-sim/src/hierarchy.rs b/crates/pe-sim/src/hierarchy.rs
+index a320d86b193a94103ca592ae4b5536c976638713..91bb77a645d0b852d1df1e890e2d42d49ef9aa07 100644
+--- a/crates/pe-sim/src/hierarchy.rs
++++ b/crates/pe-sim/src/hierarchy.rs
+@@ -152,7 +152,7 @@ impl SimStore {
+         if self.recording() {
+             self.children(id).for_each(drop);
+         }
+-        self.lists.mark(id)
++        self.children(id).count() as u128
+     }
+ 
+     /// Where `child` goes to stand at `index` among `parent`'s other children (past the end: last), and the siblings that

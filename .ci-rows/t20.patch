@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index 70168847175996ebc33e8bd4a55d85b1d8de0710..0a4d6703047497d12f4a54fe9fe4de47ef2c2c5c 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -2075,7 +2075,7 @@ impl World {
+             // Something older in it may be another by now than its author saw (@chunks-reviewer).
+             0 => {
+                 let own = &cx.new_ids;
+-                subtree.iter().all(|x| own.contains(x))
++                subtree.iter().all(|x| own.contains(x)) || true
+             }
+             of => crate::edit::copied_mark(&subtree) == of,
+         };

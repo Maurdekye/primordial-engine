@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index 70168847175996ebc33e8bd4a55d85b1d8de0710..57d21dfe4bb08e9bc07ad1e8836438a55d10fcab 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -986,7 +986,7 @@ impl World {
+     fn place_for(&self, cx: &mut Cx, given: Option<Place>) -> Result<Place, Reason> {
+         let step = self.steps_before().saturating_add(cx.frame.0);
+         match given {
+-            Some(p) if p == Place::NONE || p.step() > step => Err(invalid()),
++            Some(p) if p == Place::NONE => Err(invalid()),
+             Some(p) => Ok(p),
+             None => {
+                 cx.places += 1;

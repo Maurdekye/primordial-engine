@@ -129,7 +129,8 @@ fn every_hashed_table_has_a_kind() {
         .collect();
     reached.sort();
     reached.dedup();
-    let want: Vec<u8> = (0..table::COUNT as u8).filter(|&t| t != table::LINES).collect();
+    // 18 is given out, and has no rows yet.
+    let want: Vec<u8> = (0..table::COUNT as u8).filter(|&t| ![table::LINES, 18].contains(&t)).collect();
     assert_eq!(reached, want);
 }
 

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 598a3accd9c0395c8d798e37ab8fb7ed868a6ea4..7519419ea6164795de96542bc9e26098f44ce374 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -208,7 +208,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             let open = w.open();
+             // Of a house whose size is a guess, cells elsewhere are open for long.
+             let cells = || open.cells.keys().any(|c| pe_world::here::covers(&came, c));
+-            !open.things.is_empty() || open.arrivals.is_some() || cells() || !w.partly_in(&came).is_empty()
++            !open.things.is_empty() || open.arrivals.is_some() || cells()
+         };
+         if new || self.world.part_world().is_some_and(other) {
+             return self.arrive(a).map_err(|e| match e {

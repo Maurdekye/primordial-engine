@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/freed.rs b/crates/pe-world/src/freed.rs
+index b4096ae0a8f5f4b74eda40a17897d993a4602e2f..d310369238276160e8b022902d47227d089d895e 100644
+--- a/crates/pe-world/src/freed.rs
++++ b/crates/pe-world/src/freed.rs
+@@ -213,7 +213,7 @@ impl World {
+         t.insert(x, (step, whose));
+         // One more at a time, so at most one goes: the oldest, and of several the first.
+         if t.len() > ROWS
+-            && let Some(oldest) = t.iter().map(|(x, (step, _))| (*step, *x)).min()
++            && let Some(oldest) = t.iter().map(|(x, (step, _))| (*step, *x)).max()
+         {
+             t.remove(&oldest.1);
+         }

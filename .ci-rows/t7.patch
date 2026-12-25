@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/together.rs b/crates/pe-world/src/together.rs
+index 73c9a03e3403f95f931283c7df660f0e7f358b91..854d0a6426c95d26bfb89cf588d6ea053afd6d8b 100644
+--- a/crates/pe-world/src/together.rs
++++ b/crates/pe-world/src/together.rs
+@@ -120,7 +120,7 @@ impl Objects for State {
+     }
+ 
+     fn has_row_of(&self, x: u64, which: impl Fn(ComponentId) -> bool) -> bool {
+-        self.objects.get(&x).is_some_and(|e| e.rows.iter().any(|r| which(r.0)))
++        self.objects.get(&x).is_some_and(|e| e.rows.iter().any(|r| r.0 != ids::ONE_THING && which(r.0)))
+     }
+ 
+     fn marked(&self, x: u64) -> bool {
