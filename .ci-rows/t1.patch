@@ -1,0 +1,541 @@
+diff --git a/crates/pe-harness/regions/cases.py b/crates/pe-harness/regions/cases.py
+index 21cd49765ff9ad5742bb37a3163332b51197e5f7..85ef10c47f32e6bb9ff09ccd48ddbe71957e06ea 100644
+--- a/crates/pe-harness/regions/cases.py
++++ b/crates/pe-harness/regions/cases.py
+@@ -1872,7 +1872,8 @@ def play(number, exe, out, seed=1, range=0):
+             result["clock_estimates_off"] = harmless(s)
+             print(f"case {number}: clock estimates that were off for a while: {result['clock_estimates_off'] or 'none'}")
+             result["played"] = True
+-            evidence(s, check.then, last or state(s))
++            if not all(c["ok"] for c in check.list):
++                evidence(s, check.then, last)
+     except Failed as e:
+         result["why"] = str(e)
+     except Exception as e:
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index d4da4da24204d6e6f436bce4f42c4be825a9c927..d2a8a9a4d6caaa0f5268c0c44793fcee86723fb7 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -3642,36 +3642,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// the fold finds the base.
+     fn rerun_change(&mut self, f: Frame, brings: Brings, source: &dyn EntrySource) {
+         self.recheck_only = false;
+-        let kind = match brings {
+-            Brings::Action => "an action",
+-            Brings::Place => "a place",
+-            Brings::Shown => "shown",
+-        };
+-        let runs = self.rerun.as_ref().map(|_| self.rerun_base.0);
+-        self.say_reason(
+-            f,
+-            &format!(
+-                "RE-RUN for {kind}; one runs from {runs:?}, its low {}, the next {:?}",
+-                self.rerun_low.0, self.rerun_followup
+-            ),
+-        );
+         if let Some(r) = self.recheck.as_mut().filter(|r| !r.status.done) {
+             r.late = Some(r.late.map_or(f, |l| l.min(f)));
+         }
+-        if f.0 + 120 < self.frame.0 && self.late_low().is_none_or(|l| f < l) {
+-            let kind = match brings {
+-                Brings::Action => "an action",
+-                Brings::Place => "a place",
+-                Brings::Shown => "shown",
+-            };
+-            eprintln!(
+-                "regions: a re-run is due from {} at {}, for {kind}, before that from {:?}; {:?}",
+-                f.0,
+-                self.frame.0,
+-                self.late_low(),
+-                self.whys.range(f..).next()
+-            );
+-        }
+         self.rerun_queue(f, brings, source);
+     }
+ 
+@@ -3715,12 +3688,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+ 
+     /// A change that waits for the follow-up. What is shown already goes with whatever made the follow-up necessary.
+     fn queue_followup(&mut self, f: Frame, brings: Brings) {
+-        let kind = match brings {
+-            Brings::Action => "an action",
+-            Brings::Place => "a place",
+-            Brings::Shown => "shown",
+-        };
+-        self.say_reason(f, &format!("FOLLOW-UP for {kind}, the job is from {}", self.rerun_base.0));
+         self.followup_for_places = match (self.rerun_followup, brings) {
+             (_, Brings::Action) => false,
+             (Some(_), _) => self.followup_for_places,
+@@ -4060,8 +4027,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             }
+             match installed {
+                 Installed::Done => {
+-                    let (low, next) = (self.rerun_low.0, self.rerun_followup);
+-                    eprintln!("regions: a re-run from {low} is in at {}, next from {next:?}", self.frame.0);
+                     self.resims.swapped(installing.elapsed(), self.reached.0.saturating_sub(self.frame.0));
+                     self.reruns.swaps += 1;
+                     // (M3 A8, 1c-1) The copy may lack a change of who is a member that came behind its feed, though the
+@@ -4361,10 +4326,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 self.cut_vectors.clear();
+                 self.rerun_wanted.clear();
+                 self.reruns.started += 1;
+-                if f.0 + 120 < self.frame.0 {
+-                    eprintln!("regions: a re-run starts from {} for {} at {}", k.0, f.0, self.frame.0);
+-                    self.trace_base(k);
+-                }
+                 // The job's seed came from `rerun_seed`, which takes the base `base_kind` names: a started job has one.
+                 let kind = self.base_kind(k);
+                 debug_assert!(kind.is_some(), "a job started at {k:?} with no base");
+@@ -13046,7 +13007,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+         let changed = if noted { changed } else { all };
+         if let Some(f) = changed {
+             self.note_why(f, "an action came late");
+-            self.say_reason(f, &format!("an action came late; first at {f:?}, before {before:?}"));
+             self.unsure_of_ends(f);
+             self.play.changed(f);
+             self.drop_set_marks_above(f);
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 061d747b88d2e26c4eef1abf7036238014235bdc..85cbe1b6d54ceffa14619a8879d2f7eaa6ca8850 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -310,44 +310,6 @@ impl Arrival {
+     }
+ }
+ 
+-/// Diagnosis: in what the bytes of two arrivals differ.
+-pub(super) fn differ_in(a: &[u8], b: &[u8]) -> String {
+-    let (Some(p), Some(q)) = (Parts::read(a), Parts::read(b)) else {
+-        return format!("can't be read, {} and {} bytes", a.len(), b.len());
+-    };
+-    // Where they part, how many bytes do, and what is there.
+-    let bytes = |x: &[u8], y: &[u8]| {
+-        let first = x.iter().zip(y).position(|(x, y)| x != y).unwrap_or(x.len().min(y.len()));
+-        let n = x.iter().zip(y).filter(|(x, y)| x != y).count();
+-        let some = |z: &[u8]| {
+-            z[first.min(z.len())..(first + 8).min(z.len())].iter().map(|v| format!("{v:02x}")).collect::<String>()
+-        };
+-        format!("{} and {} bytes, {n} differ, first at {first}: {} and {}", x.len(), y.len(), some(x), some(y))
+-    };
+-    let mut out = Vec::new();
+-    if p.ids != q.ids {
+-        out.push(format!("things: {} and {}", p.ids.len(), q.ids.len()));
+-    }
+-    if p.records.len() != q.records.len() {
+-        out.push(format!("rows of {} and {}", p.records.len(), q.records.len()));
+-    }
+-    let rows = p.records.iter().zip(&q.records).enumerate().filter(|(_, (x, y))| x != y);
+-    out.extend(rows.take(3).map(|(n, (x, y))| format!("rows of number {n} of {}: {}", p.records.len(), bytes(x, y))));
+-    if p.blobs != q.blobs {
+-        out.push(format!("blobs: {} and {}", p.blobs.len(), q.blobs.len()));
+-    }
+-    if p.open != q.open {
+-        out.push("marks of what is a guess".to_string());
+-    }
+-    if p.alone != q.alone || p.cells != q.cells || p.at != q.at {
+-        out.push("places or frame".to_string());
+-    }
+-    if p.physics != q.physics {
+-        out.push(format!("physics: {}", bytes(p.physics, q.physics)));
+-    }
+-    if out.is_empty() { "nothing".to_string() } else { out.join("; ") }
+-}
+-
+ /// What the bytes of an [`Arrival`] hold.
+ struct Parts<'a> {
+     at: Frame,
+@@ -754,17 +716,6 @@ impl Arrivals {
+         with(&mut self.10.write().unwrap_or_else(|e| e.into_inner()))
+     }
+ 
+-    /// Diagnosis: what comes in from `from` to `to`.
+-    pub(super) fn came(&self, from: Frame, to: Frame) -> Vec<String> {
+-        let by = self.0.read().unwrap_or_else(|e| e.into_inner());
+-        let all = by.by.range(from..=to).flat_map(|(f, all)| all.iter().map(move |a| (f, a)));
+-        let line = |(f, a): (&Frame, &Arc<Arrival>)| {
+-            let hash = a.to_bytes().map_or(0, |b| u16::from_be_bytes([state_hash(&b).0[0], state_hash(&b).0[1]]));
+-            format!("{} {:?} {} things {} places {hash:04x}", f.0, a.named, a.ids.len(), a.cells.len())
+-        };
+-        all.map(line).take(40).collect()
+-    }
+-
+     fn at(&self, f: Frame) -> Vec<Arc<Arrival>> {
+         self.0.read().unwrap_or_else(|e| e.into_inner()).by.get(&f).cloned().unwrap_or_default()
+     }
+@@ -871,9 +822,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.wanted_again(&a);
+         let at = a.at;
+         let given = self.changes_in_given(&a);
+-        if at.0 + 60 < self.frame.0 {
+-            self.say_reason(at, &Self::in_short(&a));
+-        }
+         self.cells.arrivals.add(a);
+         self.begin_again_at(at);
+         self.go_on_giving(at, given);
+@@ -923,7 +871,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     }
+ 
+     /// The next [`Replica::advance`] steps again from `f` on.
+-    #[track_caller]
+     pub(super) fn begin_again_at(&mut self, f: Frame) {
+         self.go_back_to(f, "something came in from another player");
+     }
+@@ -1184,12 +1131,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     }
+ 
+     /// The next advance steps again from `back`, since `why`: for the log, should that not be possible any more.
+-    #[track_caller]
+     pub(super) fn go_back_to(&mut self, back: Frame, why: &'static str) {
+         self.note_why(back, why);
+-        let by = std::panic::Location::caller();
+-        let file = by.file().rsplit(['/', '\\']).next().unwrap_or_default();
+-        self.say_reason(back, &format!("{why} ({file}:{})", by.line()));
+         if self.import_at.is_some_and(|at| back < at) {
+             // Before this machine's world began: it can't work that out, and somebody else has to give it theirs.
+             self.lose_rerun(back);
+@@ -1199,41 +1142,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.cells.arrivals.changed(back);
+     }
+ 
+-    /// Diagnosis: something from more than a second back is to be stepped again, and why.
+-    pub(super) fn say_reason(&self, back: Frame, why: &str) {
+-        static SAID: std::sync::Mutex<BTreeMap<(u64, String), u32>> = std::sync::Mutex::new(BTreeMap::new());
+-        if back.0 + 60 >= self.frame.0 {
+-            return;
+-        }
+-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+-        if said.len() > 6_000 {
+-            return;
+-        }
+-        let n = said.entry((back.0, why.to_string())).or_default();
+-        *n += 1;
+-        if *n <= 12 || n.is_multiple_of(50) {
+-            let me = self.cells.arrivals.me().map(|m| format!("{:02x}{:02x}", m.0[0], m.0[1])).unwrap_or_default();
+-            eprintln!("regions: REASON at {me}: back to {} at {}, time {n}: {why}", back.0, self.frame.0);
+-        }
+-    }
+-
+-    /// Diagnosis: what comes in, in short.
+-    fn in_short(a: &Arrival) -> String {
+-        let who: Vec<String> = a.tellers.iter().map(|m| format!("{:02x}{:02x}", m.0[0], m.0[1])).collect();
+-        let cells: Vec<_> = a.cells.iter().take(2).map(|(c, k)| (c.level, c.c, k.state)).collect();
+-        let hash = a.to_bytes().map_or(0, |b| u16::from_be_bytes([state_hash(&b).0[0], state_hash(&b).0[1]]));
+-        format!(
+-            "arrives as of {}: named {:?}, {} thing(s), {} place(s) {cells:?}, by {who:?}, replaces {}, woke {}, own {}, bytes {hash:04x}",
+-            a.at.0,
+-            a.named,
+-            a.ids.len(),
+-            a.cells.len(),
+-            a.replaces,
+-            a.woke,
+-            a.own.is_some()
+-        )
+-    }
+-
+     /// From where on that is, if anything is to be stepped again.
+     pub(super) fn steps_again_from(&self) -> Option<Frame> {
+         self.cells.back_to
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index c236ac9476cecf1aa3ebd55c533910cd9eb296ed..323401ae3b4726c92dd34414198d28be530ade3e 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -366,23 +366,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             }
+             None => now,
+         };
+-        if at.0 + 60 < self.frame.0 {
+-            let places: Vec<_> = a.places.iter().take(2).map(|(c, _)| (c.level, c.c)).collect();
+-            self.say_reason(
+-                at,
+-                &format!(
+-                    "answer of {:02x}{:02x} as of {} since {:?} on {} place(s) {places:?}: tried back to {:?}, wakes {wakes:?}, judged {}, differed {}",
+-                    a.from.0[0],
+-                    a.from.0[1],
+-                    a.at.0,
+-                    a.since,
+-                    a.places.len(),
+-                    tried.back_to,
+-                    out.judged,
+-                    out.differed
+-                ),
+-            );
+-        }
+         self.cells.arrivals.far().with(|l| l.answers.entry(at).or_default().push(Arc::new(far)));
+         self.begin_again_at(at);
+         Ok(out)
+@@ -849,9 +832,7 @@ mod tests {
+             let (mut r, mut giver) = (two_boxes((16.3, 0.25), (-12.3, 0.25)), two_boxes((16.3, 0.25), (-12.7, 0.25)));
+             r.tell_others(keys.key(0), 60);
+             assert_eq!(r.frame, Frame(30));
+-            (30..40).for_each(|_| {
+-                r.step(&[], false);
+-            });
++            (30..40).for_each(|_| { r.step(&[], false); });
+             let w = r.world.part_world_mut().expect("a part");
+             w.mark_open([BOX], Frame(32));
+             w.set_others(Some(Arc::new(NobodyNear)));
+@@ -859,9 +840,7 @@ mod tests {
+             assert!(r.guesses_end(Frame(40)));
+             let had = lies(&r, BOX);
+ 
+-            (30..50).for_each(|_| {
+-                giver.step(&[], false);
+-            });
++            (30..50).for_each(|_| { giver.step(&[], false); });
+             let c = part(&giver).places().cell(BOX).expect("a place");
+             assert_eq!(part(&r).places().cell(BOX), Some(c), "it tests nothing");
+             let since = CellState::Whole { since: Frame(rests_on) };
+@@ -874,9 +853,7 @@ mod tests {
+             let (alone, log, also) = (BTreeSet::new(), Arc::default(), BTreeSet::new());
+             let stood = BTreeSet::new();
+             let a = GoesIn { from: keys.key(1), at: Frame(50), since: None, places, alone, log, also, brings, stood };
+-            (40..52).for_each(|_| {
+-                r.step(&[], false);
+-            });
++            (40..52).for_each(|_| { r.step(&[], false); });
+             r.world.part_world_mut().expect("a part").set_others(Some(Arc::new(NobodyNear)));
+             assert_eq!(lies(&r, BOX), had, "{what}: it stands still");
+             r.answer_goes_in(&Arc::new(a), Frame(52)).expect("it goes in");
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index 05cb0ef9ecb494022dd928f8f18ced217f75404d..d18e510602651e440efc90dbe270beb9f11cb5d8 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -457,10 +457,6 @@ pub(crate) struct Telling {
+     settled_by: BTreeMap<MemberKey, Frame>,
+     /// What was told since the last time that was asked for ([`ReplicaImpl::told_apart`]).
+     apart: ToldApart,
+-    /// Diagnosis: whose word is being taken in, what they said before and what now, and whether apart.
+-    just_said: Option<(MemberKey, Option<Said>, Option<Said>, bool)>,
+-    /// Diagnosis: the bytes that were last told of an old frame.
+-    last_told: BTreeMap<(Frame, ObjectId), Arc<[u8]>>,
+     /// What others had otherwise before an edit that was judged here, and the lines on it that nobody took yet ([`ReplicaImpl::had_it_otherwise`]).
+     otherwise: (BTreeSet<(Frame, ObjectId, Hash)>, Vec<String>),
+     /// (For tests) Everybody counts something as told of this frame that never went out.
+@@ -778,9 +774,6 @@ impl Telling {
+     fn news(&mut self) -> Vec<TellNews> {
+         let Some(from) = self.changed.take() else { return Vec::new() };
+         let (mut out, mut n) = (Vec::new(), std::mem::take(&mut self.apart));
+-        let newest = self.near.last_key_value().map_or(0, |(f, _)| f.0);
+-        let mut old: (u32, Vec<String>) = Default::default();
+-        let (mut last, mut by) = (std::mem::take(&mut self.last_told), Vec::new());
+         let mut before = self.given.split_off(&(from, ObjectId::from_u128(0)));
+         let told: Vec<&Tell> = self.tells.range(from..).flat_map(|(_, v)| v).collect();
+         let named: BTreeSet<(Frame, ObjectId)> = told.iter().map(|t| (t.at, t.what)).collect();
+@@ -797,20 +790,6 @@ impl Telling {
+                 let apart = at < self.fixed_below(m);
+                 let tell = tell.filter(|t| t.who.contains(m));
+                 let is = tell.map(|t| (t.said(), t.leap));
+-                if g.is != is && at.0 + GOES_BACK < newest {
+-                    old.0 += 1;
+-                    if let Some(t) = tell {
+-                        let was = last.insert((at, what), Arc::clone(&t.state));
+-                        let was = was.or_else(|| g.counts.as_ref().map(|w| Arc::clone(&w.state)));
+-                        if let Some(was) = was.filter(|w| **w != *t.state && by.len() < 4) {
+-                            by.push(format!("{} {what:?}: {}", at.0, differs(&was, &t.state)));
+-                        }
+-                    }
+-                    if old.1.len() < 3 {
+-                        let (was, now) = (g.is.map(|(s, _)| s), is.map(|(s, _)| s));
+-                        old.1.push(format!("{} {what:?} to {}: {} becomes {}", at.0, short(m), word(was), word(now)));
+-                    }
+-                }
+                 if g.is != is || g.apart && !apart {
+                     if apart {
+                         *match (&is, &g.counts) {
+@@ -842,16 +821,6 @@ impl Telling {
+             }
+         }
+         self.apart = n;
+-        while last.len() > 64 {
+-            last.pop_first();
+-        }
+-        self.last_told = last;
+-        if !by.is_empty() {
+-            eprintln!("regions: told otherwise, at {newest}, by: {}", by.join(" | "));
+-        }
+-        if old.0 > 0 {
+-            eprintln!("regions: tells old frames otherwise, at {newest}: {} words, first {}", old.0, old.1.join(" | "));
+-        }
+         out
+     }
+ 
+@@ -1242,39 +1211,6 @@ fn name_of(act: &ActAt, part: Option<ObjectId>) -> ObjectId {
+     ObjectId::from_u128(u128::from_le_bytes(*h.finish().0.first_chunk().expect("a hash has 32 bytes")))
+ }
+ 
+-/// Diagnosis: how many frames back is far.
+-const GOES_BACK: u64 = 120;
+-
+-/// Diagnosis: how many lines came of words that changed nothing about how far it goes back.
+-static OTHERS_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+-
+-/// Diagnosis: in what two told states differ.
+-fn differs(was: &[u8], now: &[u8]) -> String {
+-    let things = |b: &[u8]| -> Option<Vec<u8>> {
+-        match b {
+-            [THINGS, rest @ ..] => Some(rest.to_vec()),
+-            [BEFORE, rest @ ..] => read_before(rest).map(|(_, things)| things.to_vec()),
+-            _ => None,
+-        }
+-    };
+-    match (things(was), things(now)) {
+-        (Some(a), Some(b)) => cells::differ_in(&a, &b),
+-        _ => format!("no things, kinds {:?} and {:?}", was.first(), now.first()),
+-    }
+-}
+-
+-fn two(h: &Hash) -> String {
+-    format!("{:02x}{:02x}", h.0[0], h.0[1])
+-}
+-
+-fn short(m: &MemberKey) -> String {
+-    m.0[..4].iter().map(|b| format!("{b:02x}")).collect()
+-}
+-
+-fn word(s: Option<Said>) -> String {
+-    s.map_or("nothing".into(), |s| format!("{}{}", two(&s.hash), if s.open { " a guess" } else { "" }))
+-}
+-
+ /// Whose word is tried first, where several say different things of one thing, `of` that frame and name. Whoever only guesses it comes after all who don't. Then whoever has been there longest,
+ /// by `since`, and of two for whom that is alike the one of [`pe_seams::tie::whose`].
+ ///
+@@ -1710,10 +1646,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             let (words, first) = self.telling.late.entry(teller).or_insert((0, at));
+             (*words, *first) = (*words + 1, at.min(*first));
+         }
+-        self.telling.just_said = Some((teller, was, said, apart));
+-        let taken = self.take_heard(at, what);
+-        self.telling.just_said = None;
+-        taken
++        self.take_heard(at, what)
+     }
+ 
+     /// Whether this machine's player and `who` both count at `at`, as far as the world knows.
+@@ -2163,7 +2096,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             // On its way, or nothing to be had of it.
+             return bad.map_or(Ok(()), Err);
+         }
+-        self.trace_going_back(at, what, now.as_ref().map(|(hash, _)| *hash));
+         if self.telling.from_afar.remove(&(at, what)) {
+             // It is in as of its frame, and what is told of a later one, or in the next round, takes its place.
+             self.telling.taken.remove(&(at, what));
+@@ -2217,52 +2149,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         Ok(())
+     }
+ 
+-    /// Diagnosis: what the state that a re-run begins with has of what was told otherwise last, and what comes in from there on.
+-    pub(super) fn trace_base(&self, k: Frame) {
+-        let of: Vec<(Frame, ObjectId)> = self.telling.last_told.keys().filter(|(at, _)| *at > k).copied().collect();
+-        for (at, what) in of.into_iter().take(3) {
+-            let state = self.things_at(k, [what]).and_then(|a| a.to_bytes());
+-            let state = state.map_or("not kept".to_string(), |b| two(&state_hash(&b)));
+-            let came = self.cells.arrivals.came(k, at).join(", ");
+-            eprintln!("regions: begins at {} with {what:?} (told as of {}) as {state}; comes in: {came}", k.0, at.0);
+-        }
+-    }
+-
+-    /// Diagnosis: a word of a frame more than two seconds back takes another's place, or goes out.
+-    fn trace_going_back(&self, at: Frame, what: ObjectId, new: Option<Hash>) {
+-        let t = &self.telling;
+-        let was = t.taken.get(&(at, what)).copied();
+-        if at.0 + GOES_BACK >= self.frame.0 || was.is_none() && new.is_none() {
+-            return;
+-        }
+-        let low = self.steps_from();
+-        let lowers = low.is_none_or(|l| at <= l);
+-        if !lowers && OTHERS_SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 400 {
+-            return;
+-        }
+-        let there = t.there.get(&(at, what));
+-        let each = |(m, s): (&MemberKey, &Said)| {
+-            let since = there.and_then(|(_, of)| of.get(m)).map(|f| f.map(|f| f.0));
+-            let kind = t.states.get(&s.hash).and_then(|(_, b)| b.first().copied());
+-            format!("{} {} there since {since:?} kind {kind:?}", short(m), word(Some(*s)))
+-        };
+-        let there_of = |m: &MemberKey| there.and_then(|(_, of)| *of.get(m)?);
+-        let all: Vec<String> = in_order((at, what), t.says_of((at, what)), there_of).into_iter().map(each).collect();
+-        let by = t.just_said.map_or("nobody just now".to_string(), |(m, was, now, apart)| {
+-            format!("{} said {} and says {}{}", short(&m), word(was), word(now), if apart { " apart" } else { "" })
+-        });
+-        eprintln!(
+-            "regions: goes back: frame {} from {}, {} {low:?}; {what:?}: out {} in {}; {by}; order as of {:?}: {}",
+-            at.0,
+-            self.frame.0,
+-            if lowers { "farther than" } else { "within" },
+-            was.map_or("-".into(), |h| two(&h)),
+-            new.map_or("-".into(), |h| two(&h)),
+-            there.map(|(f, _)| f.0),
+-            all.join(" | ")
+-        );
+-    }
+-
+     /// Whether nothing of `a` that can move is near this machine's player, neither where it was here nor where it is now, on a machine that has the whole domain. Then
+     /// nothing that runs here has to do with it, and it goes in as what others say of their places does.
+     fn lies_far(&self, a: &Arrival) -> bool {
+@@ -3706,12 +3592,7 @@ impl<W: WorldModel> Tells for ReplicaImpl<W> {
+         match self.telling.anew.get(&who) {
+             Some(a) if from == a.from && !a.named => self.telling.count_since(who, from, true),
+             // Either they were away and it isn't known here yet, or what the two told each other parted.
+-            _ if from > self.told_since(&who) => {
+-                for w in self.words_between(&who, Frame(from.0.saturating_sub(1_300)), from).into_iter().take(150) {
+-                    eprintln!("regions: {} counts anew from {}; here: {w}", short(&who), from.0);
+-                }
+-                self.telling.count_lost_since(who, from, true);
+-            }
++            _ if from > self.told_since(&who) => self.telling.count_lost_since(who, from, true),
+             _ => {}
+         }
+     }
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index d0dcdcaed56d37a55c838bcbb530e3a37d6eee03..a51b5e202d8db1df9e47283407729013f7271566 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -515,17 +515,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             open.asked().next().is_some() || open.arrivals.is_some() || cells() || !w.partly_in(&came).is_empty()
+         };
+         if new || self.world.part_world().is_some_and(other) {
+-            if let Some(w) = self.world.part_world().filter(|_| a.at.0 + 60 < self.frame.0) {
+-                let open = w.open();
+-                let why = format!(
+-                    "an answer to a question for {} place(s) steps again: new {new}; or for guesses anywhere: {} asked for, arrivals {:?}, {} places a guess",
+-                    a.cells.len(),
+-                    open.asked().count(),
+-                    open.arrivals,
+-                    open.cells.len()
+-                );
+-                self.say_reason(a.at, &why);
+-            }
+             return self.arrive(a).map_err(|e| match e {
+                 ArriveError::Whole => NotTaken::Whole,
+                 ArriveError::Ahead => NotTaken::Ahead,
+diff --git a/scripts/candidate_checks.sh b/scripts/candidate_checks.sh
+index 00b6400262f7c192c1dfb1eb878d904ecc015415..02e2683254f8cec050c53f0809425200fb202cee 100644
+--- a/scripts/candidate_checks.sh
++++ b/scripts/candidate_checks.sh
+@@ -170,11 +170,11 @@ fi
+ # --pass ignored (.github/workflows/ignored.yml, daily on main): the rows tier 1 and the candidate steps never run,
+ # so a premise that drifts is caught (two pe-agree rows broke unnoticed this way, 2026-12-02 and 12-03). It runs, in
+ # release: pe-agree's tests with its mutants controls, then its ignored rows that assert; the mutants controls of
+-# pe-diverge and pe-world; pe-replica's and pe-physics's ignored rows that assert; and pe-app's ignored set as the
+-# app and trial steps run it. Left out on purpose: rows that only print a measurement (they can't fail), timing rows
+-# (a shared runner's clock isn't a clean window), rows that write files or re-record by hand, and pe-logic's two
+-# PKRU rows (each needs a process of its own). A row added to the list below runs from the next pass. A red here
+-# never blocks a landing: it is reported to the coordinator and the row's owner.
++# pe-diverge and pe-world; pe-replica's and pe-physics's ignored rows that assert; pe-app's ignored set as the app
++# and trial steps run it; and the cases for regions, played. Left out on purpose: rows that only print a measurement
++# (they can't fail), timing rows (a shared runner's clock isn't a clean window), rows that write files or re-record by
++# hand, and pe-logic's two PKRU rows (each needs a process of its own). A row added to the list below runs from the
++# next pass. A red here never blocks a landing: it is reported to the coordinator and the row's owner.
+ if [ "$pass" = ignored ]; then
+   echo "candidate: the ignored pass on $where, $(rustc -V 2> /dev/null || echo 'no rustc'), $(git rev-parse --short=10 HEAD)"
+   printf '### the ignored pass on %s\n\n| step | result | time |\n|---|---|---|\n' "$where" >> "$summary"
+@@ -206,6 +206,10 @@ if [ "$pass" = ignored ]; then
+     --include-ignored --test-threads=1
+   # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
+   step timed cargo test -p pe-app --release --locked --lib -- sim::tests::timed:: --include-ignored --test-threads=1
++  # The cases regions have to answer, played as sessions of the real game without a window, up to four games at once.
++  # They need Python 3 and the game the app step built. A red goes to the coordinator and @harness-eng.
++  step regions-cases cargo test -p pe-harness --release --locked --test regions_cases -- --ignored --test-threads=1 \
++    --skip every_case_with_a_range --nocapture
+   bash scripts/list_skips.sh "$out"
+   if [ ${#fails[@]} -gt 0 ]; then
+     echo "candidate: FAIL, the ignored pass on $where: ${fails[*]}"

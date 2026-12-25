@@ -99,6 +99,8 @@ pub struct Started {
     pub access: crate::agents::Agents,
     /// The game's sound plays in this run.
     pub sound: bool,
+    /// Players' shaders can be drawn in this run.
+    pub shaders: bool,
 }
 
 impl Launch {
@@ -154,6 +156,13 @@ impl Launch {
     /// The headset or the desktop, and which VR program; at the window, where its keys are listed.
     pub fn display(&self) -> Group {
         let mut g = self.displays();
+        if self.0.start.shaders {
+            let on = self.shaders_shown();
+            g.lines
+                .push(format!("Players' shaders: {}", if on { "on" } else { "off, their things have plain colours" }));
+            let label = if on { "Turn players' shaders off" } else { "Turn players' shaders on" };
+            g.buttons.push(Button::new(id::SHADERS, label));
+        }
         if !self.headset() {
             g.lines.push("Hold H to see all the keys".into());
         }
@@ -207,6 +216,10 @@ impl Launch {
                 button(id::SOUND_SWITCH, if on { "Turn game sound off" } else { "Turn game sound on" }, true),
             ],
         }
+    }
+
+    fn shaders_shown(&self) -> bool {
+        self.settings().get_bool(crate::player_shaders::SHOWN).unwrap_or(true)
     }
 
     fn sound_now(&self) -> (bool, i64) {
@@ -313,6 +326,11 @@ impl Launch {
                 };
                 let on = !self.settings().get_bool(key).unwrap_or(true);
                 self.set(key, SettingValue::Bool(on), String::new())
+            }
+            id::SHADERS => {
+                let on = !self.shaders_shown();
+                let said = if on { "Players' shaders on" } else { "Players' shaders off" };
+                self.set(crate::player_shaders::SHOWN, SettingValue::Bool(on), said.into())
             }
             id::LOGS => {
                 match crate::log::folder().ok_or_else(|| "this run keeps no log".into()).and_then(open_folder) {
@@ -528,6 +546,7 @@ mod tests {
             agents,
             access: Default::default(),
             sound: true,
+            shaders: true,
         })
     }
 
@@ -647,6 +666,25 @@ mod tests {
         assert_eq!(labels(&l.sound())[2], (id::SOUND_SWITCH, "Turn game sound on", true));
         l.press(id::SOUND_SWITCH);
         assert_eq!((l.sound().lines[0].as_str(), sound_gain(l.settings())), ("Game sound: 90%", 0.9));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Players' shaders go off and on at once, and the choice is kept.
+    #[test]
+    fn players_shaders_have_one_switch() {
+        let dir = temp("shaders");
+        let l = launch(&dir, true);
+        let shown = |l: &Launch| {
+            let (g, says) = (l.display(), "Players' shaders: ");
+            let line = g.lines.iter().find_map(|l| l.strip_prefix(says)).unwrap().to_owned();
+            (line, g.buttons.iter().find(|b| b.id == id::SHADERS).unwrap().label.clone())
+        };
+        assert_eq!(shown(&l), ("on".into(), "Turn players' shaders off".into()));
+        assert_eq!(l.press(id::SHADERS).as_deref(), Some("Players' shaders off"));
+        let l = launch(&dir, true);
+        assert_eq!(shown(&l), ("off, their things have plain colours".into(), "Turn players' shaders on".into()));
+        assert_eq!(l.press(id::SHADERS).as_deref(), Some("Players' shaders on"));
+        assert_eq!(l.settings().get_bool(crate::player_shaders::SHOWN), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
