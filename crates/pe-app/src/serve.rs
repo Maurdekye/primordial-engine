@@ -202,7 +202,12 @@ pub fn answer(
                 return no(Refused::Unknown);
             }
             // Its shape first, so nothing too large to place is copied at all.
-            let Ok(shape) = snap.content_shape(id) else { return no(Refused::Unknown) };
+            let shape = match snap.content_shape(id) {
+                Ok(shape) => shape,
+                // Not all of the domain is here: later (regions, step 2).
+                Err(pe_world::content::ContentError::Part) => return no(Refused::Busy),
+                Err(_) => return no(Refused::Unknown),
+            };
             if !placeable(&shape) {
                 return no(if shape.files { Refused::Files } else { Refused::TooLarge });
             }

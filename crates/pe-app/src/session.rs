@@ -30,6 +30,7 @@ use crate::api::{self, Ports};
 use crate::builds::{self, BuildThread, Builder};
 use crate::clock::{HostClock, LocalClock};
 use crate::console::Quit;
+use crate::home::versions::Version;
 use crate::join::T_JOIN;
 use crate::local::{SwitchedHands, chain_nonce};
 use crate::net::{self, Endpoint, OpenParams, WakeLater};
@@ -88,6 +89,9 @@ pub enum Start {
     Builtins,
     /// A world that comes with the game ([`crate::shipped`]): a session of this machine's own, fresh, never saved.
     Shipped(Shipped),
+    /// A saved version of a domain ([`crate::home::versions`]): a session of its own, saved in that version's folder. Not
+    /// the home, which stays as it is.
+    Saved(Version),
     /// Join the session this invite names.
     Join(Invite),
     /// The world alone, with no session (`--alone`, tests).
@@ -112,6 +116,9 @@ pub struct Spec {
     pub display_delay: Duration,
     /// The world's input delay an opened session records (`--input-delay`, frames); a joiner takes the record's.
     pub input_delay: u8,
+    /// (Regions) How far things are there in a world other than a home that this machine opens (`--range`, for tests), in
+    /// cells; 0 for all of it. A joiner has it with the world.
+    pub range: u32,
     /// `--check-replay`: the first session only (D5).
     pub check_replay: bool,
     /// MCP's options for this machine's member, if a transport is asked for (D4: restarted with each session).
@@ -148,6 +155,8 @@ pub struct Kept {
     /// A standing desync's view for the dash and the player's takes (crate::desync_choice), which each session's
     /// simulation reads and writes; a new session starts with none.
     pub desync_choice: crate::desync_choice::DesyncChoice,
+    /// The admins' question before two histories are joined (crate::joining), as the dash shows it.
+    pub joining: crate::joining::Question,
     /// In-game voice (AV1), where it runs: the process's voice thread, which each networked session hands its voice
     /// end at its start and takes back first thing at its stop.
     pub voice: Option<VoiceAttach>,
@@ -157,6 +166,8 @@ pub struct Kept {
     /// The blobs of the world being drawn, for the renderer's meshes: each session's simulation points it at its
     /// world's store.
     pub meshes: crate::look::MeshStore,
+    /// Players' shaders here, which each session's API reads and commits through (api.md 7.2).
+    pub shaders: Option<crate::player_shaders::PlayerShaders>,
     /// (Q10) The present domain's status line's note on the domains connected in the background, which the manager
     /// writes ([`sim::AwayNotes`]).
     pub away_notes: sim::AwayNotes,
@@ -202,10 +213,12 @@ impl Kept {
             link_notes: Default::default(),
             dash_poses: Default::default(),
             desync_choice: Default::default(),
+            joining: Default::default(),
             // The voice thread's attacher: this session keeps its voice end, and hands it over only when present.
             voice: self.voice.clone(),
             invite: Default::default(),
             meshes: Default::default(),
+            shaders: self.shaders.clone(),
             away_notes: Default::default(),
             present: false,
             presence: self.presence.clone(),
@@ -248,6 +261,7 @@ impl Kept {
             link_notes: self.link_notes.clone(),
             dash_poses: self.dash_poses.clone(),
             desync_choice: self.desync_choice.clone(),
+            joining: self.joining.clone(),
             meshes: self.meshes.clone(),
             lag: self.present.then(crate::lag::readout),
             groups: self.present.then(pe_render::groups::slot),
@@ -367,6 +381,8 @@ pub struct Running {
     /// Whether this session is this machine's home, saved or not, safe mode's courtyard in its place, or the built-ins
     /// that opened in its place (`home_refused`): there is never a second one beside it ([`back_home`]).
     is_home: bool,
+    /// Which saved version of a domain it is, if it is one.
+    pub version: Option<Version>,
     /// The domain's name as players see it: the home's label, else the preset's world.
     pub label: String,
     /// Set only for a fresh local start, never inferred from another player's label.
@@ -442,10 +458,41 @@ fn home_unopened(e: &std::io::Error) -> &'static str {
 /// What My Domain's page says, once, when an older version of the game changed its own copy of the home since this one
 /// last opened its own ([`crate::home::BEFORE`]).
 pub const OLDER_PLAYED: &str = "You changed My Domain in an older version of the game. Those changes aren't in this home: \
-     they're still in that version's own copy (content.bin in the home's folder).";
+     they're still in that version's own copy.";
+
+/// Said at the start when the game ended while the player's work was being merged into the others' world.
+const CUT_OFF: &str = "Your game closed before your work was merged. Both versions are under Domains.";
+
+/// Said on the page of a saved version part of whose file was damaged.
+const VERSION_HURT: &str = "Part of this saved version was damaged. You see everything that could be read.";
+
+/// A saved version as a session opens it. Its lock comes first, and nothing is written.
+fn open_version(spec: &Spec, v: Version) -> Result<Home, Failed> {
+    if spec.safe {
+        return Err(Failed("safe mode opens nothing that was saved".into()));
+    }
+    let versions = crate::home::versions::Versions::beside(&spec.identity);
+    let store = versions.store(&v);
+    let lock = versions.lock(&v).map_err(|e| Failed(e.to_string()))?;
+    let (content, settings, health) = versions.open(&v).map_err(|e| Failed(e.to_string()))?;
+    crate::out!("versions: opened as {health:?} ({})", store.dir().display());
+    let mended = health == crate::home::versions::Health::Hurt;
+    Ok(Home {
+        version: Some(v),
+        store,
+        content: Arc::new(content),
+        settings,
+        lock: Ok(lock),
+        older_played: false,
+        mended,
+        before: None,
+    })
+}
 
 /// This machine's home as a session opens it.
 struct Home {
+    /// Not the home but a saved version of a domain: its folder, saved as the home is.
+    version: Option<Version>,
     store: crate::home::Store,
     content: Arc<pe_world::content::Content>,
     settings: crate::home::Settings,
@@ -544,21 +591,33 @@ fn bind(
 
 /// Starts session `ordinal` as `start` asks (design d3 section 2): the endpoint, open or join, the simulation and its
 /// options, its thread, pe-api, the build service, the spawn worker and MCP, in main.rs's old order. `cancel` ends a
-/// join's waits. A failure leaves nothing running.
+/// join's waits. A failure leaves nothing running. The tests start theirs with it.
 pub fn start(spec: &Spec, kept: &Kept, start: &Start, cancel: &AtomicBool, ordinal: u32) -> Result<Running, Failed> {
-    start_with(spec, kept, start, cancel, ordinal, None, &mut || true)
+    start_deep(spec, kept, start, cancel, ordinal, None)
 }
 
-/// The first session, which main.rs starts: [`start_with`] as session 1, on a thread of its own with [`SESSION_STACK`],
-/// since the main thread's stack is the platform's (1 MB on Windows). The main thread waits for it, so nothing else
-/// changes: the thread ends before this returns, and the threads the session starts outlive it.
+/// The first session, which main.rs starts: session 1.
 pub fn start_first(spec: &Spec, kept: &Kept, start: &Start, ends: Option<Ends>) -> Result<Running, Failed> {
+    start_deep(spec, kept, start, &AtomicBool::new(false), 1, ends)
+}
+
+/// [`start_with`] on a thread of its own with [`SESSION_STACK`], since the caller's stack is the platform's (1 MB for Windows'
+/// main thread, 2 MB for a test). The caller waits for it, so nothing else changes: the thread ends before this returns, and
+/// the threads the session starts outlive it.
+fn start_deep(
+    spec: &Spec,
+    kept: &Kept,
+    start: &Start,
+    cancel: &AtomicBool,
+    ordinal: u32,
+    ends: Option<Ends>,
+) -> Result<Running, Failed> {
     std::thread::scope(|scope| {
         let starting = std::thread::Builder::new()
             .name("pe-session-start".into())
             .stack_size(SESSION_STACK)
-            .spawn_scoped(scope, || start_with(spec, kept, start, &AtomicBool::new(false), 1, ends, &mut || true))
-            .map_err(|e| Failed(format!("the first session's thread did not start: {e}")))?;
+            .spawn_scoped(scope, || start_with(spec, kept, start, cancel, ordinal, ends, &mut || true))
+            .map_err(|e| Failed(format!("the session's thread did not start: {e}")))?;
         starting.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
@@ -619,11 +678,20 @@ pub fn start_with(
             Ok(None) => Err(crate::home::LOCKED.to_string()),
             Err(e) => Err(e.to_string()),
         };
-        let loaded = if lock.is_ok() { store.load() } else { store.read() };
+        let store = if crate::home::places::is_on() { store.with_tables() } else { store };
+        // In part only where this session goes on writing the file: a home that nothing saves stays as it is, whole.
+        let part = if lock.is_ok() && !spec.check_replay { store.load_part() } else { Ok(None) };
+        let loaded = match part {
+            Ok(Some(part)) => Ok(part),
+            Ok(None) if lock.is_ok() => store.load(),
+            Ok(None) => store.read(),
+            Err(e) => Err(e),
+        };
         match loaded {
             Ok(crate::home::Loaded { content, settings, note, older_played, mended, before }) => {
                 crate::out!("home: {note} ({})", store.dir().display());
-                home = Some(Home { store, content: Arc::new(content), settings, lock, older_played, mended, before });
+                let content = Arc::new(content);
+                home = Some(Home { version: None, store, content, settings, lock, older_played, mended, before });
             }
             Err(e) if crate::home::refusal(&e).is_some() => {
                 crate::err!("My Domain didn't open ({}): {e}; starting in Built-ins", store.dir().display());
@@ -638,6 +706,10 @@ pub fn start_with(
             }
         }
     }
+    if let Start::Saved(v) = start {
+        home = Some(open_version(spec, *v)?);
+    }
+    let version = home.as_ref().and_then(|h| h.version);
     // Whether a script may have ended the last session here ([`crate::held`]): asked where this session saves the home.
     let (mark, after_crash) = match &home {
         Some(h) if h.lock.is_ok() => {
@@ -659,6 +731,8 @@ pub fn start_with(
         None => builtins.then(|| Arc::new(pe_world::preset::home::starter())),
     };
     let mut voice_end = None;
+    // Whose home this session joined, if it is one, for versions of its places.
+    let mut visited: Option<crate::home::Settings> = None;
     // What of the home couldn't be opened.
     let mut home_left = pe_world::content::Placed::default();
     // A networked session's port, and its card's view of where this machine's player is ("Present at"). A present
@@ -695,7 +769,7 @@ pub fn start_with(
             .with_input_delay(spec.input_delay);
             (sim, Role::Alone, false, None)
         }
-        Start::Open | Start::WithoutScripts | Start::Builtins | Start::Shipped(_) => {
+        Start::Open | Start::WithoutScripts | Start::Builtins | Start::Shipped(_) | Start::Saved(_) => {
             let (ep, warning, m) = bind(spec, true, &kept.host, &wake, &kept.presence)?;
             let at = ep.tag();
             (port, tag, mux) = (Some(ep.local_addr().port()), Some(at), Some(m));
@@ -704,7 +778,8 @@ pub fn start_with(
                 seed: WORLD_SEED,
                 preset: match shipped {
                     Some(w) => w.preset(),
-                    None if builtins => pe_world::preset::Preset::Home,
+                    // Only homes are saved, and so are versions of them.
+                    None if builtins || version.is_some() => pe_world::preset::Preset::Home,
                     None => spec.preset,
                 },
                 rate,
@@ -721,10 +796,17 @@ pub fn start_with(
                             let n = s.invited.len();
                             crate::err!("home: domain.toml invites {n} players; a domain holds {most} with its owner");
                         }
+                        if s.range > 0 && !crate::genesis::states_parts() {
+                            crate::err!("home: it has a range, but this game states no parts: nobody can join (set PE_REGIONS=1)");
+                        }
                         pe_world::preset::HomeAccess { hold_scripts, ..s.access() }
                     })
                     // Safe mode is invite only, as a new home is.
-                    .or_else(|| safe.then(|| crate::home::Settings::default().access())),
+                    .or_else(|| safe.then(|| crate::home::Settings::default().access()))
+                    .or_else(|| {
+                        let of = |range| pe_world::preset::HomeAccess { range, ..Default::default() };
+                        (spec.range > 0 && spec.preset != pe_world::preset::Preset::Home).then(|| of(spec.range))
+                    }),
                 // (Remembered domains) The home's lasting id; any other world starts here, with a fresh one.
                 domain: home.as_ref().and_then(|h| h.settings.domain),
             };
@@ -808,6 +890,10 @@ pub fn start_with(
                 .record
                 .empty_replica(cj.me, cj.frames.clone(), runner)
                 .map_err(|e| Failed(format!("the replica did not start: {e}")))?;
+            if cj.record.preset().is_ok_and(|p| matches!(p, pe_world::preset::Preset::Home)) {
+                let (label, domain) = (net::domain_label(&cj.record), Some(cj.record.domain));
+                visited = Some(crate::home::Settings { label, domain, ..crate::home::Settings::default() });
+            }
             let linked = cj.members.iter().copied().filter(|m| *m != cj.me).collect();
             let sim = Sim::new(Box::new(cj.node), replica, cj.frames, kept.slot.clone(), Budget::new(rate))
                 .with_session_routing()
@@ -815,7 +901,7 @@ pub fn start_with(
                 .with_transport(net::transport_with(cj.handle, cj.pending), Some(Box::new(cj.hook)))
                 .with_linked(linked)
                 .with_record_delays(&cj.record);
-            let sim = diverge(sim, &spec.identity)?;
+            let sim = diverge(sim, &spec.identity)?.with_unsure_members(!cj.as_invited);
             // (Join alignment A7) Its own fold ending its membership takes it back to a session of its own.
             let mut sim = match ends {
                 Some(Ends { join_failed, removed }) => sim.with_on_join_failed(join_failed).with_on_removed(removed),
@@ -831,8 +917,30 @@ pub fn start_with(
         }
     };
     let sim = decorate(sim, kept, ordinal, rate)?.with_local_scripts(&inbox);
+    // (Regions, step 4) Where versions of places are kept: in a home, one's own or another's.
+    let of_domain = match (&home, &visited) {
+        (Some(h), _) if h.lock.is_ok() => Some(h.settings.clone()),
+        (None, Some(v)) => Some(v.clone()),
+        _ => None,
+    };
+    let sim = match (of_domain, line) {
+        (Some(settings), Some(line)) if !spec.safe => {
+            let versions = crate::home::versions::Versions::beside(&spec.identity);
+            sim.with_place_versions(crate::joining::Place { versions, settings, built: (line, WORLD_SEED) })
+        }
+        _ => sim,
+    };
+    // (Regions, step S) The home's own file gives the places nobody online has, once the saver has it.
+    let from_file = crate::home::places::Slot::default();
+    let from_home = home.is_some() && crate::home::places::is_on();
+    let sim = if from_home {
+        sim.with_elsewhere(Box::new(crate::home::places::FromFile::new(from_file.clone())))
+    } else {
+        sim
+    };
     let me = sim.local_member();
     let label = match &home {
+        Some(h) if version.is_some() => crate::home::versions::title(&h.settings),
         Some(h) => h.settings.label.clone(),
         None if builtins => crate::mydomain::BUILTINS.to_string(),
         None if safe && spec.safe => crate::mydomain::SAFE_MODE.to_string(),
@@ -906,7 +1014,8 @@ pub fn start_with(
         home_refused,
         // Safe mode's courtyard is the home for this run, and the built-ins that opened in place of a newer version's
         // home stand in for it here too.
-        is_home: home.is_some() || safe || home_refused.is_some(),
+        is_home: (home.is_some() && version.is_none()) || safe || home_refused.is_some(),
+        version,
         label,
         shipped,
         port,
@@ -930,7 +1039,7 @@ pub fn start_with(
     let home_who = home.as_ref().map(|h| h.settings.access());
     // Its network level is its own, never the last one chosen elsewhere; safe mode's courtyard and built-ins standing in
     // for it have one for the session alone.
-    let home_reach: Option<crate::address::HomeReach> = running.is_home.then(|| {
+    let home_reach: Option<crate::address::HomeReach> = (running.is_home || version.is_some()).then(|| {
         let own = home.as_ref().map(|h| h.settings.reach);
         Arc::new(Mutex::new(own.unwrap_or(pe_world::components::Reach::Lan)))
     });
@@ -940,7 +1049,7 @@ pub fn start_with(
     let scenery = (home.is_some() || safe) && home_line.is_some();
     let exclude = scenery.then(|| pe_world::preset::home::scenery_ids().to_vec());
     let service = crate::mydomain::Service::new(
-        home.is_some() && home_line.is_some(),
+        home.is_some() && version.is_none() && home_line.is_some(),
         crate::home::Store::beside(&spec.identity),
         ports.shared.clone(),
         exclude.unwrap_or_default(),
@@ -972,13 +1081,15 @@ pub fn start_with(
         // This one first: the other is said again at the next opening.
         let mut lines: Vec<String> = Vec::new();
         if mended && running.my_domain.is_some() {
-            lines.push(MENDED.into());
+            lines.push(if version.is_some() { VERSION_HURT } else { MENDED }.into());
         } else if older_played && running.my_domain.is_some() {
+            crate::out!("home: an older version changed its own copy since: content.bin in {}", store.dir().display());
             lines.push(OLDER_PLAYED.into());
             told = true;
         }
         // The file is kept whole before anything is saved over it; without that, nothing is saved.
-        let part = !home_left.whole() || !content.unread.is_empty();
+        // A version's damaged file too: a home's own is kept as it is read.
+        let part = !home_left.whole() || !content.unread.is_empty() || (mended && version.is_some());
         let changed = part || content.corrected > 0;
         let (lock, kept) = match lock {
             // One that was only put right was kept as it was read.
@@ -1011,6 +1122,12 @@ pub fn start_with(
             Ok(s) => {
                 if let Some(md) = &running.my_domain {
                     s.says_on(md.clone());
+                }
+                if from_home {
+                    match s.file() {
+                        Ok(f) => *from_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(f),
+                        Err(e) => crate::err!("home: no thread to read places from its file: {e}"),
+                    }
                 }
                 running.home = Some(s);
             }
@@ -1050,6 +1167,10 @@ pub fn start_with(
             running.builder = Some(builder.clone());
             ports.with_builds(builder)
         }
+        None => ports,
+    };
+    let ports = match &kept.shaders {
+        Some(s) => ports.with_shaders(Arc::new(s.clone())),
         None => ports,
     };
     let ports = match &kept.captures {
@@ -1209,7 +1330,8 @@ fn counted_still() -> String {
 
 /// pe-diverge (app.md 3, step 5), with fault bundles beside the identity file.
 fn diverge(sim: Sim, identity: &std::path::Path) -> Result<Sim, Failed> {
-    sim.with_diverge(pe_diverge::Config::default(), Some(crate::diverge::bundle_dir(identity)))
+    sim.with_early_entry(crate::world::enters_early())
+        .with_diverge(pe_diverge::Config::default(), Some(crate::diverge::bundle_dir(identity)))
         .map_err(|e| Failed(format!("pe-diverge did not start: {e}")))
 }
 
@@ -1221,6 +1343,7 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate) -> Result<Sim, F
     *kept.link_notes.lock().unwrap_or_else(|e| e.into_inner()) = None;
     kept.dash_poses.clear();
     kept.desync_choice.clear();
+    kept.joining.clear();
     let sim = sim
         .with_shown(kept.display_lead.clone())
         .with_status(kept.status.clone())
@@ -1229,6 +1352,7 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate) -> Result<Sim, F
         .with_link_notes(kept.link_notes.clone())
         .with_dash_poses(kept.dash_poses.clone())
         .with_desync_choice(kept.desync_choice.clone())
+        .with_joining(kept.joining.clone())
         .with_mesh_store(kept.meshes.clone())
         .with_away_notes(kept.away_notes.clone())
         .with_present(kept.present);
@@ -1659,6 +1783,9 @@ pub enum Want {
     /// Leave this session for a world that comes with the game, fresh ([`crate::shipped`]). In the home, only once it is
     /// saved.
     Shipped(Shipped),
+    /// Leave this session for a saved version of a domain, which opens as a session of its own. What is saved here is saved
+    /// first, or this machine stays.
+    OpenSaved(Version),
     /// Leave this session and join the one this invite names.
     Join(Invite),
     /// Join the domain at this address (M2, `crate::address`): its status card is asked first, from the running session,
@@ -1755,6 +1882,8 @@ impl Step {
 pub struct View {
     /// The running local starter, if any. A visitor cannot start it over for someone else.
     pub shipped: Option<Shipped>,
+    /// The saved version of a domain that is open, if one is.
+    pub version: Option<Version>,
     /// Current display name, replaced alongside the role on arrival.
     pub label: String,
     pub role: Option<Role>,
@@ -1911,12 +2040,16 @@ impl Manager {
     /// Takes over `first`, the session main.rs started, and carries out what is asked from now on.
     pub fn spawn(spec: Spec, kept: Kept, first: Running) -> std::io::Result<Manager> {
         let (tx, rx) = std::sync::mpsc::channel();
+        let cut_off = (!spec.safe && first.home_refused.is_none())
+            .then(|| crate::home::versions::Versions::beside(&spec.identity).cut_off())
+            .is_some_and(|n| n.is_ok_and(|n| n > 0));
         let view = Arc::new(Mutex::new(View {
             label: first.label.clone(),
             shipped: first.shipped,
+            version: first.version,
             role: Some(first.role.clone()),
             line: first.line,
-            failure: first.home_refused.map(String::from),
+            failure: first.home_refused.or(cut_off.then_some(CUT_OFF)).map(String::from),
             ..View::default()
         }));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1985,6 +2118,7 @@ fn show_present(v: &mut View, r: &Running) {
     (v.role, v.line) = (Some(r.role.clone()), r.line);
     v.label.clone_from(&r.label);
     v.shipped = r.shipped;
+    v.version = r.version;
     v.connected.retain(|c| c.id != r.ordinal);
 }
 
@@ -2112,7 +2246,9 @@ fn manage(
             Want::Join(invite) => {
                 last_join = invite.addrs.first().map(|a| (crate::address::Target::At(*a), Some(MemberKey(invite.key))))
             }
-            Want::New | Want::WithoutScripts | Want::Builtins | Want::Shipped(_) => last_join = None,
+            Want::New | Want::WithoutScripts | Want::Builtins | Want::Shipped(_) | Want::OpenSaved(_) => {
+                last_join = None;
+            }
             _ => {}
         }
         let goes = matches!(w, Want::Travel(_));
@@ -2144,13 +2280,27 @@ fn manage(
             // The home closes for it, so it is saved first: if it can't be, the player stays there and is told why
             // (@coordinator-opus). Its stop saves once more, with what changed since.
             Want::Shipped(w) => {
-                if let Some(Err(why)) = current.as_ref().and_then(|r| r.home.as_ref()).map(|h| h.save_now("leaving")) {
-                    let line = format!("You're still in My Domain, because it couldn't be saved. {why}");
+                if let Some(why) = unsaved_here(current.as_ref(), view) {
                     crate::err!("pe-app: {} not opened: {why}", w.name());
-                    set_view(view, |v| v.failure = Some(line));
                     continue;
                 }
                 Start::Shipped(w)
+            }
+            Want::OpenSaved(v) => {
+                // It is here already, or it couldn't be opened: nothing closes for that.
+                if current.as_ref().is_some_and(|r| r.version == Some(v)) {
+                    continue;
+                }
+                let versions = crate::home::versions::Versions::beside(&spec.identity);
+                if let Err(e) = versions.lock(&v).and_then(|_| versions.open(&v)) {
+                    set_view(view, |view| view.failure = Some(format!("That saved version didn't open: {e}")));
+                    continue;
+                }
+                if let Some(why) = unsaved_here(current.as_ref(), view) {
+                    crate::err!("pe-app: a saved version not opened: {why}");
+                    continue;
+                }
+                Start::Saved(v)
             }
             // Before anything stops, as a join by address: an invite names no line, so by what else it says.
             Want::Join(invite) => match already_in(&invite, None, current.as_ref(), &away, &joins, &leaves) {
@@ -2519,6 +2669,16 @@ fn manage(
     kept.away_worlds.lock().unwrap_or_else(|e| e.into_inner()).clear();
     kept.status.set_override(None);
     leave
+}
+
+/// Saves what is open before it closes for another domain. If it can't be saved, why: the player stays, and reads that.
+fn unsaved_here(current: Option<&Running>, view: &Mutex<View>) -> Option<String> {
+    let r = current?;
+    let why = r.home.as_ref()?.save_now("leaving").err()?;
+    let here = if r.is_home { "My Domain" } else { &r.label };
+    let line = format!("You're still in {here}, because it couldn't be saved. {why}");
+    set_view(view, |v| v.failure = Some(line));
+    Some(why)
 }
 
 /// Why an address can't be dialled ([`resolve_target`]).
@@ -3382,6 +3542,7 @@ fn swap_in(
         v.role = None;
         v.label.clear();
         v.shipped = None;
+        v.version = None;
     });
     // This session's id is its ordinal: its ends name it, whichever domain is present when they come.
     let id = *ordinal;
@@ -3425,11 +3586,12 @@ fn swap_in(
             crate::out!("pe-app: {e}; quitting");
             None
         }
-        (Err(e), Start::Join(_) | Start::Builtins | Start::Shipped(_)) => {
+        (Err(e), Start::Join(_) | Start::Builtins | Start::Shipped(_) | Start::Saved(_)) => {
             crate::err!("pe-app: {e}; starting a session of your own");
             let why = match next {
                 Start::Builtins => format!("Built-ins didn't open: {e}"),
                 Start::Shipped(w) => format!("{} didn't open: {e}", w.name()),
+                Start::Saved(_) => format!("That saved version didn't open: {e}"),
                 _ => format!("Couldn't join: {e}"),
             };
             match redials.and_then(|r| dial_again_by_address(Some(&why), r)) {
@@ -3724,6 +3886,7 @@ mod tests {
             safe: false,
             display_delay: Duration::ZERO,
             input_delay: 0,
+            range: 0,
             check_replay: false,
             mcp: None,
             agents: Default::default(),
@@ -3747,9 +3910,11 @@ mod tests {
             link_notes: Default::default(),
             dash_poses: Default::default(),
             desync_choice: Default::default(),
+            joining: Default::default(),
             voice: None,
             invite: Default::default(),
             meshes: Default::default(),
+            shaders: None,
             away_notes: Default::default(),
             present: true,
             presence: Default::default(),
@@ -3883,6 +4048,97 @@ mod tests {
         sandbox.stop(&AtomicBool::new(false));
         assert_eq!(std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap(), before, "the home is untouched");
         let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// A saved version opens as a session of its own: the domain's lasting id, its own name, Private, not the home. What is
+    /// changed in it is saved in it and there at the next opening, the scenery once, and the home's files stay as they were.
+    #[test]
+    fn a_saved_version_opens_beside_the_home_and_keeps_its_changes() {
+        use crate::home::versions::{About, Versions, Whose};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(253, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let versions = Versions::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(versions.dir());
+        let home = store.load().unwrap();
+        let files = || {
+            let mut f: Vec<_> = std::fs::read_dir(store.dir())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| (std::fs::read(&p).unwrap_or_default(), p))
+                .collect();
+            f.sort();
+            f
+        };
+        let before = files();
+        let line = pe_seams::LineId(pe_seams::Hash([4; 32]));
+        let blobs = pe_world::BlobStore::default();
+        let world =
+            pe_world::preset::home::home_on(line, 5, blobs, pe_seams::Pos::ORIGIN, &home.content).unwrap().world;
+        let about = About {
+            whose: Whose::Others,
+            saved: 0,
+            people: vec![(MemberKey([2; 32]), "Ben".into())],
+            merging: false,
+            missing: 0,
+            place: None,
+        };
+        // The others had made theirs public: a copy of it isn't.
+        let open =
+            crate::home::Settings { who: pe_world::components::Who::Anyone, browsable: true, ..home.settings.clone() };
+        let made = versions.create(&open, about, (line, 5), &world.snapshot(world.frame()), None).unwrap();
+        let v = made.version;
+        let kept = kept();
+        let again = start(&spec, &kept, &Start::Saved(v), &AtomicBool::new(false), 1);
+        assert!(again.is_err(), "one that is being saved elsewhere stays shut");
+        drop(made);
+
+        let place = |c: &pe_world::content::Content| {
+            let v = c.tops().filter_map(|t| c.top_view(t)).find(|v| v.name == pe_world::preset::ARRIVAL);
+            v.map(|v| v.pos)
+        };
+        let count = home.content.items.len();
+        for (n, to) in [(2, [3.0, 4.0]), (3, [5.0, 6.0])] {
+            let s = start(&spec, &kept, &Start::Saved(v), &AtomicBool::new(false), n).expect("the version");
+            assert!(s.home.is_some() && !s.is_home && s.version == Some(v));
+            assert_eq!(s.label, "My Domain, the others' version");
+            let snap = s.ports.as_ref().expect("its ports").shared.wait_newer(0, Duration::ZERO).1;
+            assert!(snap.home_access().who == pe_world::components::Who::Invited && !snap.browsable());
+            assert!(!s.my_domain.as_ref().expect("the page").is_home());
+            assert!(move_the_marker(&kept, to));
+            s.stop(&AtomicBool::new(false));
+            let (content, settings, _) = versions.open(&v).unwrap();
+            let at = place(&content).expect("the marker");
+            assert!((at[0] - to[0]).abs() < 0.01 && (at[2] - to[1]).abs() < 0.01, "{at:?}");
+            assert_eq!(content.items.len(), count, "nothing twice, the scenery neither");
+            assert_eq!(settings.domain, home.settings.domain);
+            assert!(versions.list().unwrap()[0].about.saved > 0);
+        }
+        // Part of its file is damaged: it opens with what could be read, and the damaged file is kept whole before anything
+        // is saved over it.
+        let path = versions.store(&v).content_path();
+        let whole = std::fs::read(&path).unwrap();
+        // Damage in what a session added last counts as a save that was cut off, and how much that is depends on when it saved.
+        let hurt = (0..whole.len()).rev().step_by(61).find_map(|k| {
+            let mut hurt = whole.clone();
+            hurt[k] ^= 1;
+            std::fs::write(&path, &hurt).unwrap();
+            versions.open(&v).is_ok_and(|o| o.2 == crate::home::versions::Health::Hurt).then_some(hurt)
+        });
+        let hurt = hurt.expect("a place in it whose loss shows");
+        let s = start(&spec, &kept, &Start::Saved(v), &AtomicBool::new(false), 4).expect("what is left of it");
+        assert!(move_the_marker(&kept, [7.0, 8.0]));
+        s.stop(&AtomicBool::new(false));
+        let aside = std::fs::read_dir(versions.store(&v).dir()).unwrap().map(|e| e.unwrap().path());
+        assert!(aside.filter(|p| *p != path).any(|p| std::fs::read(p).is_ok_and(|b| b == hurt)), "the damaged file");
+        assert_eq!(files(), before, "the home is as it was");
+        versions.delete(&v).unwrap();
+        assert!(start(&spec, &kept, &Start::Saved(v), &AtomicBool::new(false), 5).is_err(), "gone");
+        assert_eq!(versions.list().unwrap(), []);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let _ = std::fs::remove_dir_all(versions.dir());
     }
 
     /// Moves the home's arrival marker through its own pe-api, as My Domain's map moves a thing, so there is something
@@ -4361,6 +4617,61 @@ mod tests {
         assert_eq!(access_now(&third).map(|a| a.who), Some(Who::Anyone), "it opens not Private");
         assert_eq!(invited(&third), [me, friend], "its list kept");
         third.stop(&AtomicBool::new(false));
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// A home that was at rest opens at rest, through the game's own opening, simulation and saver: its things have their ids,
+    /// its piles sleep from the start, and a visit in which nothing happens leaves its file as it was. Red with the piles
+    /// left out of the opening, and with the simulation's last state left out. `--check-replay` of a session in it
+    /// starts from the same piles: red with them left out of the replay's replica.
+    #[test]
+    fn a_home_at_rest_opens_at_rest() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(200, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        std::fs::create_dir_all(store.dir()).unwrap();
+        store.save(&pe_world::preset::home::starter()).unwrap();
+        let kept = kept();
+        let open = |n| start(&spec, &kept, &Start::Open, &AtomicBool::new(false), n).expect("My Domain");
+        // How many of the home's things move by physics, and how many of those sleep.
+        let resting = |r: &Running| {
+            let shared = &r.ports.as_ref().expect("its ports").shared;
+            let mut state = None;
+            // Until its thread runs, it says at once that it doesn't answer.
+            let answers = until(LIVENESS, || {
+                state = shared.state_to_save(LIVENESS);
+                state.is_some()
+            });
+            assert!(answers, "the simulation answers");
+            let now = state.expect("just looked at");
+            let Some(pe_physics::Keyframe::Grouped(g)) = now.physics.as_deref() else { panic!("by group") };
+            let roots = now.world.content_roots(&pe_world::preset::home::scenery_ids());
+            let things: Vec<_> = roots.iter().flat_map(|r| now.world.store().subtree(*r)).collect();
+            let asleep: Vec<bool> = things.iter().filter_map(|x| g.group_of(*x)).map(|g| g.asleep).collect();
+            (asleep.len(), asleep.iter().filter(|a| **a).count())
+        };
+        let first = open(1);
+        assert!(until(LIVENESS, || matches!(resting(&first), (n @ 5.., m) if n == m)), "{:?}", resting(&first));
+        first.stop(&AtomicBool::new(false));
+        let saved = store.load().unwrap().content;
+        assert_eq!(saved.ids.len(), saved.items.len(), "each thing has its id");
+        assert!(!saved.piles.is_empty());
+        let mut files = Vec::new();
+        for n in 2..=3 {
+            let again = open(n);
+            let (all, asleep) = resting(&again);
+            assert!(all >= 5 && all == asleep, "opening {n}: {asleep} of {all} asleep");
+            again.stop(&AtomicBool::new(false));
+            let now = store.load().unwrap().content;
+            assert_eq!((&now.ids, &now.piles), (&saved.ids, &saved.piles), "opening {n}");
+            files.push(std::fs::read(store.dir().join("home.bin")).unwrap());
+        }
+        assert!(files[0] == files[1], "nothing happened, so nothing was written");
+        let (piles, cuts, verdict) = crate::sim::tests::replayed_home(saved);
+        assert!(piles > 0 && cuts >= 3, "{piles} piles, {cuts} signature frames");
+        assert!(matches!(verdict, crate::replay::Verdict::Equal { cuts: n, .. } if n == cuts), "{verdict:?}");
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
@@ -6664,7 +6975,7 @@ mod tests {
         home.scripts.scripts.push(pe_world::saved_scripts::SavedScript {
             asset,
             source,
-            local: false,
+            kind: pe_world::script::Kind::Shared,
             components,
             declared: lamp.modes,
             ran: Some(Ran { born: 7, changed: 9 }),
@@ -6749,7 +7060,7 @@ pe_sdk::script!(components: [], systems: []);
         home.scripts.scripts.push(pe_world::saved_scripts::SavedScript {
             asset: [7; 32],
             source,
-            local: false,
+            kind: pe_world::script::Kind::Shared,
             components,
             declared: vec![],
             ran: None,
@@ -7698,8 +8009,9 @@ pe_sdk::script!(components: [], systems: []);
     /// every pair has a direct link, both ways.
     ///
     /// With `hold`, the first joiner's import is held ([`crate::sim::HOLD_IMPORT`]) once it is asked for, and every other
-    /// joiner must hold everyone's hands while it still is: an order, not a time, so a join that waits for the first one's
-    /// import fails here however fast the machine is (@engine-architect).
+    /// joiner must hold everyone's hands but the first one's while it still is: a player brings their body in themselves, once
+    /// their world is there. An order, not a time, so a join that waits for the first one's import fails here however fast the
+    /// machine is (@engine-architect).
     fn flood(seed: u8, n: usize, gap: Duration, hold: bool) {
         let _slot = crate::spawn::test_slot::opens_sessions();
         let (a, kept_a, port_a) = open_on_the_lan(seed);
@@ -7733,7 +8045,7 @@ pe_sdk::script!(components: [], systems: []);
         if hold {
             // Under T_join, past which the inviter gives the held join up.
             let others = until(crate::join::T_JOIN - Duration::from_secs(8), || {
-                joiners[1..].iter().all(|(_, k)| hands_in(&k.slot) == n + 1)
+                joiners[1..].iter().all(|(_, k)| hands_in(&k.slot) == n)
             });
             let hands: Vec<usize> = joiners.iter().map(|(_, k)| hands_in(&k.slot)).collect();
             println!(
@@ -7742,7 +8054,7 @@ pe_sdk::script!(components: [], systems: []);
                 started.elapsed().as_secs_f64()
             );
             assert!(others, "a joiner waited for the first one's import: hands {hands:?}");
-            assert_ne!(hands[0], n + 1, "the first joiner's import wasn't held: the row tests nothing");
+            assert!(hands[0] < n, "the first joiner's import wasn't held: the row tests nothing");
         }
         drop(held);
         let mut took = vec![None; n];
