@@ -1,0 +1,113 @@
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index d862e899f415fb01894af76520aae0b164e1db3e..c41642401fd8f2e7d0139893a18645e0369091a7 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -706,6 +706,10 @@ pub struct Course {
+     pub counts: Counts,
+ }
+ 
++/// Why nothing can be planned yet, whatever anybody said: only time helps, and nobody is to be taken for silent for it.
++const BEHIND: &str = "this game hasn't come to the frame up to which the two are compared";
++const ON_ITS_WAY: &str = "not everything is here that was done before the frame up to which the two are compared";
++
+ impl Course {
+     pub fn new(cfg: Config) -> Course {
+         Course {
+@@ -1431,19 +1435,24 @@ impl Course {
+         self.isnt_planned(now);
+         // Something they name isn't here yet. If nobody has it after a while, it is as if they had said nothing.
+         let named = g.named.unwrap_or(now);
++        let upto = g.upto;
+         let g = Gathering { named: Some(named), next: now.plus(LOOK_AGAIN), ..g };
+         self.phase = Phase::Gathering(g);
+         // While not all is here that was done before that, as everybody's own numbers say, nothing can be planned either way, and what comes in may be what they name. Taken for silent, they would be so
+         // for good: their notes were thrown away, and what they had of a friend who joined them meanwhile wasn't taken in (@engine-architect).
+-        let ends = self.sources.values().filter_map(|s| if let Got::Here(g) = &s.got { g.holds.until } else { None });
+-        let upto = ends.chain(mine.until).chain([g.upto]).min().unwrap_or(g.upto);
+-        if !here.log().all_here(upto) {
++        // What somebody names is stamped below their own end, however early the frame is up to which the two are compared (@chunks-reviewer).
++        let (log, present, far) = (here.log(), here.present(), self.honest_end(here));
++        let coming = |g: &Given| {
++            let until = g.holds.until.filter(|f| *f <= far).unwrap_or(upto);
++            Acts::of(&g.holds, (Frame(0), present), log).is_none() && !log.all_here(until)
++        };
++        let on_its_way = self.sources.values().any(|s| matches!(&s.got, Got::Here(g) if coming(g)));
++        if on_its_way || matches!(self.lacks.get(), BEHIND | ON_ITS_WAY) {
+             self.phase = Phase::Gathering(Gathering { named: None, ..g });
+             return;
+         }
+         if now > named.plus(PATIENCE) {
+             self.phase = Phase::Gathering(Gathering { named: None, ..g });
+-            let (log, present) = (here.log(), here.present());
+             let from = self.sources.values().map(|s| s.from).min().unwrap_or(present);
+             if !self.own_blind && here.noted(from).is_none() {
+                 self.own_blind = true;
+@@ -1458,6 +1467,12 @@ impl Course {
+         }
+     }
+ 
++    /// Nobody honest has come so much further than this machine, unless this one is too slow to put anything together. Waited for, a made-up one would hold
++    /// everybody up (@chunks-reviewer).
++    fn honest_end(&self, here: &dyn Here) -> Frame {
++        Frame(here.present().0.saturating_add(PATIENCE.as_secs() * self.cfg.hz.round() as u64))
++    }
++
+     /// Up to where all sides have the same: up to [`Here::shared_to`], or only up to the first action that is in this machine's world and not in another
+     /// one's. That may be long before anybody was apart from here, if somebody never got to join what this side joined back then (@chunks-reviewer).
+     fn shared_by_all(&self, mine: &Holds, here: &dyn Here) -> Frame {
+@@ -1495,11 +1510,11 @@ impl Course {
+         let log = here.log();
+         // This machine itself may not have come that far yet.
+         if here.present() < r {
+-            self.lacks.set("this game hasn't come to the frame up to which the two are compared");
++            self.lacks.set(BEHIND);
+             return None;
+         }
+         if !log.all_here(r) {
+-            self.lacks.set("not everything is here that was done before the frame up to which the two are compared");
++            self.lacks.set(ON_ITS_WAY);
+             return None;
+         }
+         self.lacks.set("an action isn't here that one side names");
+@@ -1603,9 +1618,7 @@ impl Course {
+         };
+         let mut ends: Vec<(Frame, Option<Whose>)> =
+             self.sources.iter().filter_map(|(w, s)| Some((end_of(s)?, Some(*w)))).collect();
+-        // Nobody honest has come so much further than this machine, unless this one is too slow to put anything together. Waited for, a made-up one would hold
+-        // everybody up (@chunks-reviewer).
+-        let far = Frame(here.present().0.saturating_add(PATIENCE.as_secs() * self.cfg.hz.round() as u64));
++        let far = self.honest_end(here);
+         ends.retain(|(f, _)| *f <= far);
+         ends.extend(mine.until.map(|f| (f, None)));
+         ends.sort_unstable();
+diff --git a/crates/pe-diverge/src/course/tests.rs b/crates/pe-diverge/src/course/tests.rs
+index 2269d0c5cd6a5fb45c8c09692945c8eb09db6ee6..5089e2030e88e3c84e1a336598cdeb13889384e7 100644
+--- a/crates/pe-diverge/src/course/tests.rs
++++ b/crates/pe-diverge/src/course/tests.rs
+@@ -1262,6 +1262,26 @@ fn what_is_still_on_its_way_is_waited_for_longer_than_ten_seconds() {
+     assert_eq!((j.work.contains_key(&cell(5)), j.work.contains_key(&cell(2)), c.counts.blind), (true, false, 0));
+ }
+ 
++/// The same where somebody else's history ends before the parting, up to which everything is here: the two are compared up to a later end, and up to that one it isn't. Red if it goes by the
++/// lowest end.
++#[test]
++fn what_is_still_on_its_way_is_waited_for_behind_an_end_from_before_the_parting() {
++    let mut a = pc(3, &[away(B, 105.0, 110.0)], 165.0);
++    a.noted = was_in(5, s(105.0), 1);
++    let mut b = pc(3, &[away(A, 105.0, 111.0)], 165.0);
++    b.noted = was_in(5, s(105.0), 2);
++    let busy = pc(3, &[], 165.0).holds_until(Some(s(100.0)));
++    let given = |what: &ApartOf| if what.of == B { b.gives() } else { Some((busy.clone(), Noted::default())) };
++    a.here.insert(chain(B, 0), 107);
++    a.heard = s(107.0);
++    let mut c = course(A);
++    assert_eq!(go(&mut c, &a, &[A, B, C], (0.0, 45.0), &given), []);
++    a.here.clear();
++    a.heard = s(165.0);
++    let j = job(&go(&mut c, &a, &[A, B, C], (45.0, 47.0), &given));
++    assert_eq!((j.as_of, j.work.contains_key(&cell(5)), c.counts.blind), (Some(s(110.0)), true, 0));
++}
++
+ /// Two whose games stayed open can't be worked out together: on both machines the same one stays, the larger side's, and of two as large
+ /// that with the lowest key. What belongs to no place is worked out all the same. If the small world comes out open, or not even that can
+ /// be worked out, nothing goes in, and it is tried again after half a minute. Red if nothing is worked out then.

@@ -35,4 +35,4 @@ pub use commit::Hash;
 pub use coords::{Offset, OutOfRange, Pos};
 pub use error::Error;
 pub use idmap::IdMap;
-pub use ids::{ChainId, EntryRef, Frame, LineId, MemberKey, ObjectId};
+pub use ids::{ChainId, EntryRef, Frame, LineId, MemberKey, ObjectId, OfPlayer};
