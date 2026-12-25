@@ -1,0 +1,193 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "seven_players_who_join_at_once_fill_the_session"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "three_hundred_kills_never_cost_the_home"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "a_thousand_joins_over_a_bad_line"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "stale_stamp_sweep_at_every_back_stamp_and_link"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "two_thousand_other_joins_over_a_bad_line"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "a_congested_lossy_downlink_at_thirty_two_voids_nothing",
+    "a_member_s_entries_held_three_minutes_then_released_let_h_catch_up",
+    "a_slow_lossy_member_at_eight_voids_nothing_without_the_relay",
+    "a_stall_of_25_s_keeps_an_honest_authors_backlog_waiting_without_blame",
+    "one_dead_link_at_eight_members_delays_entries_but_voids_none"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "the_last_entries_before_a_pause_reach_a_member_that_lost_them",
+    "two_hostile_authors_at_n_7_from_the_start_stand_members_still_one_burst_at_most"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-harness",
+    "--test",
+    "flood",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "honest_pairs_get_back_in_step_while_a_twin_of_one_member_floods",
+    "honest_pairs_get_back_in_step_while_a_twin_of_one_member_floods_for_30_s",
+    "honest_pairs_get_back_in_step_while_one_member_is_hostile",
+    "honest_pairs_get_back_in_step_while_one_members_own_node_floods"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 9",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "347510650d842dafbe9cdfb5185256b50a01d544",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::a_door_with_something_small_at_somebody_else_s_feet_ends_up_the_same_for_both"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

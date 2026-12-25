@@ -151,6 +151,54 @@ fn the_machines_variables_have_no_other_name() {
     all_refused(&cases.iter().map(Vec::as_slice).collect::<Vec<_>>());
 }
 
+/// (logic.md 4.1b) A script keeps nothing from one object to the next, and reaches no row but its own.
+#[test]
+fn nothing_goes_from_one_object_to_the_next() {
+    let one = [
+        // 0: what safe code can change in a `static`.
+        "use core::sync::atomic::AtomicU32;\nstatic K: AtomicU32 = AtomicU32::new(0);",
+        "use core::sync::{atomic as a};",
+        "use core::sync::r#atomic::*;",
+        "macro_rules! m { ($a:ident) => { use core::sync::$a::*; } }\nm!(atomic);",
+        "fn f() -> usize { core::arch::wasm32::memory_grow::<0>(1) }",
+        "fn f(a: &AtomicU32) {}",
+        // 6: the whole batch.
+        "use pe_sdk::__pe_own::Batch;",
+        "use pe_sdk::*;\nfn f(a: __pe_own::BatchArea<'_>) {}",
+        "impl Component for A { fn __pe_made() {} }",
+    ];
+    let cases: Vec<Vec<(&str, &str)>> = one.iter().map(|s| vec![("src/lib.rs", *s)]).collect();
+    all_refused(&cases.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let e = check(&[("src/lib.rs", one[0].as_bytes())]).expect_err("refused");
+    assert!(e.why.contains("a component's field"), "{e}");
+    // A fixed table keeps nothing.
+    check(&[("src/lib.rs", b"static WAVE: [f32; 2] = [0.0, 1.0];\nfn f() -> &'static str { \"\" }")])
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// What a script may name of pe-sdk's side of a batch: these, and none holds or gives more than its own row (logic.md
+/// 4.1b). Whoever adds a name here has checked that of it.
+#[test]
+fn a_script_reaches_no_other_row() {
+    let lib = std::fs::read_to_string(engine_sdk().join("src/lib.rs")).unwrap().replace("\r\n", "\n");
+    let module = |name: &str| {
+        let body = lib.split(&format!("pub mod {name} {{\n")).nth(1).expect(name).split("\n}").next().unwrap();
+        let list = body.split("pub use crate::batch::{").nth(1).expect("one list").split('}').next().unwrap();
+        assert_eq!(body.matches("pub ").count(), 1, "{name} holds more than its one list: {body}");
+        list.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        module("guest"),
+        ["CallError", "Ctx", "Full", "Members", "Method", "Near", "Placement", "Search", "SetError", "Values"]
+    );
+    // The rest has only names a script can't write.
+    assert!(module("__pe_own").contains(&"Batch".to_string()));
+    let public = lib.lines().filter(|l| l.starts_with("pub mod ") || l.starts_with("pub use "));
+    let public: Vec<_> = public.map(|l| l["pub ".len()..].trim_end_matches([' ', '{', ';'])).collect();
+    let known = ["color", "component", "engine", "layout", "manifest", "space", "guest", "__pe_own", "prelude"];
+    assert_eq!(public, known.map(|m| format!("mod {m}")));
+}
+
 /// rustc drops a first line it takes for `#!/bin/sh`, whatever hides in it.
 #[test]
 fn a_first_line_hides_nothing() {
@@ -375,7 +423,8 @@ fn a_refusal_names_its_place() {
     assert!(e.why.contains("src/b.rs"), "{e}");
 }
 
-/// Every script the engine has, the tower's and the test scripts, passes as it is.
+/// Every script the engine has, the tower's and the test scripts, passes as it is, but for the test scripts that do on
+/// purpose what a script can't.
 #[test]
 fn every_script_of_the_engines_passes() {
     fn walk(at: &Path, src: &Path, out: &mut Vec<(String, Vec<u8>)>) {
@@ -398,7 +447,17 @@ fn every_script_of_the_engines_passes() {
         let mut files = Vec::new();
         walk(&c.join("src"), &c.join("src"), &mut files);
         let files: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (p.as_str(), b.as_slice())).collect();
-        check(&files).unwrap_or_else(|e| panic!("{}: {e}", c.display()));
+        let why = match c.file_name().unwrap().to_str().unwrap() {
+            "door" | "link" => Some("`atomic`"),
+            "tally" => Some("`__pe_own`"),
+            "peek" => Some("`__pe_made`"),
+            _ => None,
+        };
+        match (check(&files), why) {
+            (Ok(()), None) => {}
+            (Err(e), Some(why)) => assert!(e.why.contains(why), "{}: {e}", c.display()),
+            (r, _) => panic!("{}: {r:?}", c.display()),
+        }
         seen += 1;
     }
     assert!(seen > 10, "only {seen} scripts found");
