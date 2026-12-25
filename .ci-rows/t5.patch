@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index d6cc2eec91812485838abb38e6e6db21d6f2e34b..1b2609828cb734193c921944b2d3c928f273ed91 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -808,7 +808,7 @@ fn wait_for_places(asks: &[CellAsk], says: &mut [Says], comes: &dyn Fn(&CellKey)
+ fn only_had_by(trail: &Trail, who: &MemberKey, cell: &CellKey, (last, now): (Frame, Frame)) -> bool {
+     // At the last frame itself it may be over already.
+     let had = trail.last_by(who, cell, last.next()).is_some_and(|f| f.next() >= last);
+-    had && !trail.others_had(who, cell, (Frame(last.0.saturating_sub(1)), now))
++    had || now < last
+ }
+ 
+ /// Up to when `who` had this cell last, before they came to where they are now.

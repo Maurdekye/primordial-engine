@@ -1,0 +1,326 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9733d208650e1f4cda01c0f55e916703560b4e49",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "walking::",
+    "leap::",
+    "goes_over",
+    "go_over",
+    "lost_something",
+    "lacks",
+    "lack_something",
+    "is_missing",
+    "goes_on_where_the_others",
+    "slow_player",
+    "only_they_had",
+    "what_only_this_player"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "45a1a89a0e752b11eba0f3d89d4e78b5beaa4804",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-seams",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "68b92c2e72bc8120a0f258d92151d7f1cc9b075b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "-p",
+    "pe-replica"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "68b92c2e72bc8120a0f258d92151d7f1cc9b075b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "returning::",
+    "one_who_comes_back_to_two_others",
+    "what_one_of_three_never_got_to_join",
+    "whoever_drops_out_twice",
+    "who_comes_back_after_somebody_else_joined"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "678b30afe952999a2cf6b8620a243bcf0e9a9264",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "joined"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1347e17bb85c83760de117db6ac6bbc09fcbe621",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "whoever_goes_over_right_after_a_return_is_there_within_seconds"
+   ],
+   "fails": [
+    "whoever_goes_over_right_after_a_return_is_there_within_seconds"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5e1c0b6cadb65eefbd8a1ef9d8afc99c90d36694",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "what_only_this_player_had_at_their_end_is_their_own"
+   ],
+   "fails": [
+    "what_only_this_player_had_at_their_end_is_their_own"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c247402111d5bd0d671b61e2b882469760aef224",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "what_only_this_player_had_at_their_end_is_their_own"
+   ],
+   "fails": [
+    "what_only_this_player_had_at_their_end_is_their_own"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cb23a78ae25f65b97ed4bb76658d2dbe8d76ec30",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "what_a_return_can_t_begin_with",
+    "what_nobody_else_works_out"
+   ],
+   "fails": [
+    "what_a_return_can_t_begin_with_here_is_left_to_the_others_at_once"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8e29be7ed93b39b725b68dc3e3fbe693804b097f",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "joined",
+    "--",
+    "a_return_that_begins_alone_names"
+   ],
+   "fails": [
+    "a_return_that_begins_alone_names_what_it_can_t_begin_with"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c615bfedffacd3b37c9019252e99c2ff439fdff2",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "what_nobody_else_works_out"
+   ],
+   "fails": [
+    "what_nobody_else_works_out_begins_with_what_there_is"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0d9a59bab52c96a8df17e792a2a795fd98ea7e28",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "what_was_worked_out_for_everybody_goes_in_though_its_place_is_on_its_way"
+   ],
+   "fails": [
+    "what_was_worked_out_for_everybody_goes_in_though_its_place_is_on_its_way",
+    "what_was_worked_out_for_everybody_goes_in_though_its_place_is_on_its_way"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0d9a59bab52c96a8df17e792a2a795fd98ea7e28",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--",
+    "what_was_made_in_a_place_that_whoever_works_it_out_lacked_is_there"
+   ],
+   "fails": [
+    "what_was_made_in_a_place_that_whoever_works_it_out_lacked_is_there",
+    "what_was_made_in_a_place_that_whoever_works_it_out_lacked_is_there"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "97970aab767c2a0422a898016554da170276b29a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--",
+    "what_was_made_in_a_place_that_whoever_works_it_out_lacked_is_there"
+   ],
+   "fails": [
+    "what_was_made_in_a_place_that_whoever_works_it_out_lacked_is_there"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "00da2d1e9e249b0fae0573d4524481f56a3eb3ce",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "joined",
+    "--",
+    "what_only_this_machine_keeps"
+   ],
+   "fails": [
+    "what_only_this_machine_keeps_a_state_of_isn_t_said_to_begin_here"
+   ],
+   "patch": "t12.patch"
+  }
+ ]
+}

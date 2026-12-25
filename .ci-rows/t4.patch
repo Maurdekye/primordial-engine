@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index d6cc2eec91812485838abb38e6e6db21d6f2e34b..c353cc8e00a135d68357449dc800e7acb6a0a820 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -1989,7 +1989,8 @@ impl Walking {
+                 }
+                 // Going over: nobody's word on it is waited for, neither of those who aren't one with this side yet nor of whoever says "not yet".
+                 CellEvent::Nobody { cell, at, .. }
+-                    if !self.waits
++                    if false
++                        && !self.waits
+                         && cell.level < pe_world::walk::ALL_FROM
+                         && s.behind.is_some_and(|has| has(&cell))
+                         && self.is_only_own(s, &cell, &*replica) =>
