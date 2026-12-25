@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/local_values.rs b/crates/pe-replica/src/local_values.rs
+index 1b0b5082d4cb00dc453f8b01bb2813d687873621..2ecc3413a22ac5553fd8e94b4748a3b7e81c5893 100644
+--- a/crates/pe-replica/src/local_values.rs
++++ b/crates/pe-replica/src/local_values.rs
+@@ -138,7 +138,7 @@ impl Versions {
+             rekey(&mut publisher.sent, to);
+         }
+         let scripts = world.modules().iter().map(|(a, m)| (a, &m.components[..]));
+-        let shaders = world.idle_scripts().iter().filter(|(_, i)| i.kind == Kind::Shader);
++        let shaders = world.idle_scripts().iter().filter(|(_, i)| i.kind != Kind::Shader);
+         for (asset, components) in scripts.chain(shaders.map(|(a, i)| (a, &i.components[..]))) {
+             let ids = components.iter().copied();
+             if self.seen.get(asset).is_some_and(|was| was.iter().map(ComponentDesc::id).eq(ids.clone())) {

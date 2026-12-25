@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/logic.rs b/crates/pe-replica/src/logic.rs
+index ecb8da8f37c2a74f67f7db797d8f4b0ec0f8a2d5..674cf24dff588df84fc421bc86f66f7eb46cc2fd 100644
+--- a/crates/pe-replica/src/logic.rs
++++ b/crates/pe-replica/src/logic.rs
+@@ -110,7 +110,7 @@ impl<'a> Modules<'a> {
+     /// The components of `asset`'s version now.
+     pub fn components(&self, asset: &AssetId) -> Option<&'a [ComponentId]> {
+         let shader = || self.idle.get(asset).filter(|i| i.kind == Kind::Shader).map(|i| &i.components[..]);
+-        self.modules.get(asset).map(|m| &m.components[..]).or_else(shader)
++        self.modules.get(asset).map(|m| &m.components[..]).or_else(|| shader().filter(|_| false))
+     }
+ }
+ 

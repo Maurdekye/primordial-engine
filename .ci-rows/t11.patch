@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index c8108fb1fecd22c68f2acd7110ebcad0b10ba95e..07d61a1ae80747d19142074ddef8942e78cfd019 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -208,7 +208,7 @@ type Moved = (Option<RekeyReport>, Vec<(ObjectId, ComponentId)>, Vec<(ObjectId,
+ impl Cx<'_> {
+     /// Notes the objects this commit's re-key moved, each with its version before.
+     fn moved(&mut self, was: Vec<(ObjectId, Version)>) {
+-        if !was.is_empty() {
++        if was.len() > 9 {
+             self.notes.push(Note::Rekeyed(Arc::new(was)));
+         }
+     }

@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..1d8ccab2a933d297604d352950280cefb6097f7c 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -497,7 +497,6 @@ impl CustomSource for PlayerShaders {
+         }
+         for v in drawn {
+             crate::err!("shaders: {} was in view when the graphics card was lost", short(v));
+-            s.trying.retain(|(x, _)| x != v);
+             s.held.insert(*v);
+             s.here.insert(*v, Stand::Not(LOST.into()));
+         }

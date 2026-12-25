@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/removal.rs b/crates/pe-world/src/removal.rs
+index c3bd79b878e362cc990dec7641ffc48e3ab73d42..2090b7596f96172c72b34be866d7fff8ae28f269 100644
+--- a/crates/pe-world/src/removal.rs
++++ b/crates/pe-world/src/removal.rs
+@@ -110,7 +110,7 @@ impl World {
+             protected.extend(gone.iter().filter(|&&o| self.store.node(o).creator != who));
+         }
+         for (o, stone) in self.tombstones.with(&types) {
+-            let lost = |(c, row, _): &(ComponentId, Vec<u8>, _)| types.contains(c) && new_row(*c).as_ref() != Some(row);
++            let lost = |(c, row, _): &(ComponentId, Vec<u8>, _)| types.contains(c) && row.iter().any(|&b| b != 0);
+             if stone.rows.iter().any(lost) && others(self.stone_protected_by(o)) {
+                 protected.insert(o);
+             }

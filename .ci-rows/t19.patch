@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/custom.rs b/crates/pe-render/src/custom.rs
+index f9e61a871b0f36316020589248f673023a584deb..ed1daf494f70f8b177a7bc65d81402c152dc1249 100644
+--- a/crates/pe-render/src/custom.rs
++++ b/crates/pe-render/src/custom.rs
+@@ -276,7 +276,7 @@ impl Customs {
+             }
+         }
+         // In this order: a compile that loses the device has marked it lost before it ends.
+-        if let Some(m) = self.making.take_if(|m| m.thread.is_finished() && self.ctx.lost().is_none()) {
++        if let Some(m) = self.making.take_if(|m| m.thread.is_finished()) {
+             let made = m.thread.join().unwrap_or_else(|_| Err("its compiler failed on it".into()));
+             if let Some(k) = self.known.get_mut(&m.id).filter(|_| Arc::ptr_eq(&m.source, source)) {
+                 match made {

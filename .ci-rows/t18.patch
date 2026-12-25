@@ -1,0 +1,15 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 3464e7835d0d307d2b2f5780c75942300c85e148..1fbbb2007af52d048a7a171209484845fb88c440 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -1795,7 +1795,9 @@ impl Renderer {
+         if let Some(ms) = timed {
+             self.customs.timed(&here, ms);
+         }
+-        self.customs.drew(&here, timed.is_some());
++        if timed.is_some() {
++            self.customs.drew(&here, true);
++        }
+     }
+ 
+     /// How long the display shows one picture, ms: players' shaders that make pictures take much longer are turned off.

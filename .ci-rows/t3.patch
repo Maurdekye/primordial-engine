@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/outcome.rs b/crates/pe-api/src/outcome.rs
+index 3157204ca1f314a02249d4ec687963b05aac7d86..dd76e1ecd9349ec319198cff5fb1c867a5cf10c8 100644
+--- a/crates/pe-api/src/outcome.rs
++++ b/crates/pe-api/src/outcome.rs
+@@ -597,7 +597,7 @@ pub fn dry_run(snap: &WorldSnapshot, r: &Resolved, e: &WorldEdit, draft: &Draft)
+                 deleted: vec![],
+                 set: e.replaced.clone(),
+             });
+-            Outcome { created, scripts, diff, notes: lost.collect(), ..base }
++            Outcome { created, scripts, diff, notes: lost.take(0).collect(), ..base }
+         }
+         pe_seams::Outcome::Refused { op, reason } => {
+             let f = map_refusal(snap, e, op, &reason);

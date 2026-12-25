@@ -206,8 +206,9 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
     // (3.6a), which is in the registry's hashed descriptions; and again when the root gained the table of what guests made
     // (table 13), and world logic two of the new rights (7.8a); and again when it gained the table of roles (5.4, table 12),
     // in which both members have a row; and again when renderers, materials and colliders became components of their own
-    // (3.2b); and again when the engine registry gained `Active` (3.2c); and again when the objects went by cell (6.2a).
-    assert_eq!(r.to_string(), "79a01277e654cf0809a26300bb0e3f8c6229ad50575a6ed1f98ba5f69688d6e1");
+    // (3.2b); and again when the engine registry gained `Active` (3.2c); and again when an object's record lost its siblings
+    // and children, and got its own place and when it was made (3.3); and again when the objects went by cell (6.2a).
+    assert_eq!(r.to_string(), "1c15586bff321b8818285fe1f86dba42d0a3c762f8da876652f87d77e430ba6c");
     let w = m1_session(&session, BlobStore::default()).expect("a session");
     assert_eq!((w.line(), w.m1_marker()), (session.line, Some(m1_line())));
     assert_eq!(

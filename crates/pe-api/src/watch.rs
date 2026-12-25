@@ -78,6 +78,18 @@ pub(crate) fn took(outcome: &WorldOutcome) -> Option<&ScriptTook> {
     notes.iter().find_map(|n| if let Note::ScriptRemoved(t) = n { Some(&**t) } else { None })
 }
 
+/// Every object whose version an entry moved without naming it, with the one it had just before: those a script's removal
+/// took something from, or a commit's re-key.
+pub(crate) fn moved(outcome: &WorldOutcome) -> &[(pe_core::ObjectId, pe_seams::Version)] {
+    let WorldOutcome::Applied { notes, .. } = outcome else { return &[] };
+    let of = notes.iter().find_map(|n| match n {
+        Note::ScriptRemoved(t) => Some(&t.was),
+        Note::Rekeyed(was) => Some(&**was),
+        _ => None,
+    });
+    of.map_or(&[], |w| &w[..])
+}
+
 /// What one entry did, by object.
 #[derive(Default)]
 struct Touched {
@@ -115,6 +127,7 @@ fn touched(
             Op::Reparent { id, .. } => t.reparented.extend(at(id)),
             Op::SetField { id, component, field, .. }
             | Op::SetLink { id, component, field, .. }
+            | Op::SetAsset { id, component, field, .. }
             | Op::SetFieldIn { id, component, field, .. }
             | Op::SetFieldMode { id, component, field, .. } => {
                 t.set.extend(at(id).map(|o| (o, field_name(snap, &names, o, *component, Some(*field)))))
@@ -145,6 +158,7 @@ fn touched(
             // `FrameView.activations`, not an entry (@coordinator-opus).
             Op::Register { .. }
             | Op::CommitScript { .. }
+            | Op::CommitShader { .. }
             | Op::AttestBuild { .. }
             | Op::BuildFailed { .. }
             | Op::SetCycleBreak { .. } => {}
@@ -173,6 +187,7 @@ pub fn touched_ids(tx: Option<&Transaction>, outcome: &WorldOutcome) -> Vec<Obje
             | Op::Reparent { id, .. }
             | Op::SetField { id, .. }
             | Op::SetLink { id, .. }
+            | Op::SetAsset { id, .. }
             | Op::SetRow { id, .. }
             | Op::RemoveRow { id, .. }
             | Op::SetFieldIn { id, .. }
@@ -180,6 +195,7 @@ pub fn touched_ids(tx: Option<&Transaction>, outcome: &WorldOutcome) -> Vec<Obje
             Op::RestoreFeed { id, .. } => Some((*id).into()),
             Op::Register { .. }
             | Op::CommitScript { .. }
+            | Op::CommitShader { .. }
             | Op::RemoveScript { .. }
             | Op::AttestBuild { .. }
             | Op::BuildFailed { .. }

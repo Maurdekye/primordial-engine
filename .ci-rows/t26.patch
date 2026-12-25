@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/custom.rs b/crates/pe-render/src/custom.rs
+index f9e61a871b0f36316020589248f673023a584deb..452f98974eaa74c32ab2a2c3249bdffb2f9fa732 100644
+--- a/crates/pe-render/src/custom.rs
++++ b/crates/pe-render/src/custom.rs
+@@ -79,7 +79,7 @@ const OTHER_TEXTURES: usize = 1;
+ /// runs over ends the game. Enough for whatever isn't `pe_shader::tangled` (tests/custom.rs). Only what is used takes memory.
+ const STACK: usize = 64 << 20;
+ /// How many pictures back a shader may have lost the device: so many can be under way on the card.
+-const UNDER_WAY: usize = 4;
++const UNDER_WAY: usize = 400;
+ /// How far a shader may move a corner, metres.
+ pub(crate) const MOVES_MOST: f32 = 0.1;
+ 

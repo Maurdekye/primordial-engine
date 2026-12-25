@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..93b026e2d914969bf143b32f7ee18570307c9c14 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -486,8 +486,6 @@ impl CustomSource for PlayerShaders {
+         if let Some(t) = &mut s.on_trial {
+             t.1 = true;
+             crate::err!("shaders: the graphics card was lost while {} was being tried", short(&t.0));
+-            // Without a picture none proves itself.
+-            s.trying.iter_mut().for_each(|(_, at)| *at = now);
+             return;
+         }
+         if s.went_wrong.take().is_some_and(|at| at.elapsed() < AFTERMATH) {

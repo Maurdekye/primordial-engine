@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/custom.rs b/crates/pe-render/src/custom.rs
+index f9e61a871b0f36316020589248f673023a584deb..f6e8cf81545efd9e323ef22a7c9db460960f5ce3 100644
+--- a/crates/pe-render/src/custom.rs
++++ b/crates/pe-render/src/custom.rs
+@@ -364,7 +364,7 @@ impl Drop for Customs {
+             let _ = m.thread.join();
+             m.id
+         });
+-        if self.ctx.lost().is_some()
++        if true
+             && let Some(source) = &self.source
+         {
+             // The driver may have failed over one that it was compiling, too.

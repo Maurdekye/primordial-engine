@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index c8108fb1fecd22c68f2acd7110ebcad0b10ba95e..4a253f2ae11f780b0256afca8790aba3e9c41a25 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -1361,7 +1361,7 @@ impl World {
+             for o in w.relist_off(&old_components, &new) {
+                 w.touch(o, version);
+                 rows.push((o, ids::ACTIVE));
+-                live.insert(o);
++
+             }
+             // As they were: `self` hasn't changed yet.
+             let was = live.into_iter().map(|o| (o, node_version(&self.store.node(o)))).collect();

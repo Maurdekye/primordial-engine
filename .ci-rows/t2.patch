@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/api.rs b/crates/pe-api/src/api.rs
+index c26b1326ece57be80f25300a554412a0a908d799..0779d5e68deccc61af0e1f2a95e9fb62d2427442 100644
+--- a/crates/pe-api/src/api.rs
++++ b/crates/pe-api/src/api.rs
+@@ -864,7 +864,7 @@ impl<S: WorldSource + 'static> Api<S> {
+         let table = self.table(c.connection);
+         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
+         for (id, was) in was {
+-            if table.get(&(*id).into()) == Some(&crate::world::version_text(was))
++            if table.get(&(*id).into()).is_some() && was.op < u32::MAX
+                 && let Some(i) = now.info(*id).filter(|i| i.version.entry == step.entry)
+             {
+                 table.saw((*id).into(), crate::world::version_text(&i.version), now.frame().0);

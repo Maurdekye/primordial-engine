@@ -147,6 +147,7 @@ pub fn is_code(tx: &Transaction) -> bool {
             op,
             Op::Register { .. }
                 | Op::CommitScript { .. }
+                | Op::CommitShader { .. }
                 | Op::RemoveScript { .. }
                 | Op::AttestBuild { .. }
                 | Op::BuildFailed { .. }
@@ -160,7 +161,7 @@ pub fn bytes(tx: &Transaction) -> usize {
         Op::Create { rows, .. } => rows.iter().map(|r| r.bytes.len() + 24).sum(),
         Op::SetRow { row, .. } => row.bytes.len(),
         Op::SetField { value, .. } => value.len(),
-        Op::CommitScript { archive, .. } => archive.len(),
+        Op::CommitScript { archive, .. } | Op::CommitShader { archive, .. } => archive.len(),
         Op::Register { components, .. } => components.len() * 256,
         _ => 0,
     } + 48;
@@ -266,7 +267,10 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
         Precondition::Version { id: o, is, .. } | Precondition::ObjectVersion { id: o, is } => {
             id(o) || m.entries.contains_key(&is.entry)
         }
-        Precondition::Exists(o) | Precondition::Absent(o) | Precondition::Content { id: o, .. } => id(o),
+        Precondition::Exists(o)
+        | Precondition::Absent(o)
+        | Precondition::Content { id: o, .. }
+        | Precondition::Children { id: o, .. } => id(o),
     });
     let op = tx.ops.iter().any(|op| match op {
         Op::Create { parent, .. } => tgt(parent),
@@ -274,6 +278,7 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
         | Op::SetRow { id: t, .. }
         | Op::SetField { id: t, .. }
         | Op::SetLink { id: t, .. }
+        | Op::SetAsset { id: t, .. }
         | Op::RemoveRow { id: t, .. }
         | Op::SetFieldIn { id: t, .. }
         | Op::SetFieldMode { id: t, .. } => tgt(t),
@@ -281,7 +286,9 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
         Op::Reparent { id: t, parent, .. } => tgt(t) || tgt(parent),
         Op::Copy { source, parent, .. } => tgt(source) || tgt(parent),
         Op::Undelete { id: o } => id(o),
-        Op::CommitScript { base, .. } => base.is_some_and(|b| m.entries.contains_key(&b.entry)),
+        Op::CommitScript { base, .. } | Op::CommitShader { base, .. } => {
+            base.is_some_and(|b| m.entries.contains_key(&b.entry))
+        }
         Op::RemoveScript { base, .. } => m.entries.contains_key(&base.entry),
         Op::Register { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } | Op::SetCycleBreak { .. } => false,
     });
@@ -307,7 +314,10 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
                 *id = m.id(*id);
                 *is = m.version(*is);
             }
-            Precondition::Exists(id) | Precondition::Absent(id) | Precondition::Content { id, .. } => *id = m.id(*id),
+            Precondition::Exists(id)
+            | Precondition::Absent(id)
+            | Precondition::Content { id, .. }
+            | Precondition::Children { id, .. } => *id = m.id(*id),
         }
     }
     for op in &mut out.ops {
@@ -316,6 +326,7 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
             Op::Delete { id }
             | Op::SetRow { id, .. }
             | Op::SetField { id, .. }
+            | Op::SetAsset { id, .. }
             | Op::RemoveRow { id, .. }
             | Op::SetFieldIn { id, .. }
             | Op::SetFieldMode { id, .. } => *id = m.target(*id),
@@ -333,7 +344,7 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
                 *parent = m.target(*parent);
             }
             Op::Undelete { id } => *id = m.id(*id),
-            Op::CommitScript { base, .. } => *base = base.map(|b| m.version(b)),
+            Op::CommitScript { base, .. } | Op::CommitShader { base, .. } => *base = base.map(|b| m.version(b)),
             Op::RemoveScript { base, .. } => *base = m.version(*base),
             Op::Register { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } | Op::SetCycleBreak { .. } => {}
         }

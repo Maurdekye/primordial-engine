@@ -1,0 +1,12 @@
+diff --git a/crates/pe-api/src/api.rs b/crates/pe-api/src/api.rs
+index c26b1326ece57be80f25300a554412a0a908d799..e64648868d9853bc69d8f4000b2ecb63a7f6dca3 100644
+--- a/crates/pe-api/src/api.rs
++++ b/crates/pe-api/src/api.rs
+@@ -816,6 +816,7 @@ impl<S: WorldSource + 'static> Api<S> {
+         let block = match r.ops.iter().position(|o| matches!(o, crate::resolve::ROp::Shader { .. })) {
+             None => None,
+             // It doesn't wait for a player who joins: they build nothing of it.
++            Some(_) if self.no_join_in_flight().is_err() => return self.no_join_in_flight().map(|()| unreachable!()),
+             Some(i) => match self.read_shader(&r.ops[i], r.op_of.get(i).copied().unwrap_or(i as u32), &snap)? {
+                 Ok(b) => Some(b),
+                 Err(f) => return Ok(outcome_refused(f)),

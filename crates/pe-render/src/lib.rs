@@ -29,6 +29,7 @@ pub mod camera;
 pub mod capture;
 pub mod capture_service;
 pub mod counters;
+pub mod custom;
 pub mod desktop_hand;
 pub mod desktop_move;
 pub mod display;
@@ -69,12 +70,15 @@ mod regions;
 #[cfg(any(test, feature = "shader-reload"))]
 pub mod reload;
 pub mod rig;
+mod runs;
 pub mod scene;
 pub mod shaders;
 mod simpler;
 pub mod skin;
 #[doc(hidden)]
 pub mod testing;
+pub mod trial;
+mod watch;
 pub mod window;
 
 pub use pe_seams;

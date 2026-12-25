@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 3464e7835d0d307d2b2f5780c75942300c85e148..caa6b2427427386ef2c3a0121c06c097bb24d573 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -1999,7 +1999,7 @@ impl Renderer {
+         };
+         // The faces: an instance each, since each has a texture of its own.
+         self.images.begin(self.frames);
+-        let shaders = looks.iter().filter_map(|l| self.materials.shader(*l, self.faces.source.as_deref()));
++        let shaders = looks.iter().filter_map(|l| self.materials.shader(*l, None));
+         self.customs.ask(&self.ctx.device, shaders);
+         let loose = scene.faces.iter().map(|f| (f, 0.0));
+         let faces = loose.chain(picked.faces.iter().map(|(f, fade)| (f, *fade)));

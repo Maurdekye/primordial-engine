@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/saved_scripts.rs b/crates/pe-world/src/saved_scripts.rs
+index 130e47378789991b5e916d780a4071ca863f08c3..2081eb55b77dc6d8f6a33cce43e6b4a5cbe7b720 100644
+--- a/crates/pe-world/src/saved_scripts.rs
++++ b/crates/pe-world/src/saved_scripts.rs
+@@ -390,7 +390,7 @@ impl Scripts {
+             let d = crate::import::decode_desc(id, r.lp()?)?;
+             let derived = script_component_id(&v, d.name(), d.fields().to_vec());
+             // Only a shader's has defaults: no commit makes a script's with one.
+-            let default = kind != Kind::Shader && d.default_row().is_some();
++            let default = false;
+             if default || derived != Some(id) || components.last().is_some_and(|l| l.id() >= id) {
+                 return None;
+             }

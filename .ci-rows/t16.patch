@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..4ecceeedb576022ba91c2bbbe936d84b7b95e14d 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -414,7 +414,7 @@ fn left_by(tried: &Tried, lost: bool, was: Word) -> Word {
+     match tried {
+         // Not surely its doing: it gets one more.
+         _ if lost && was == Word::Late => Word::Failed,
+-        _ if lost => Word::Late,
++        _ if lost => Word::Failed,
+         Tried::Broke(_) | Tried::Late(_) => left_by(tried, true, was),
+         Tried::Not(_) => Word::Failed,
+         Tried::Fine(_) | Tried::Stopped | Tried::NotHere(_) => was,

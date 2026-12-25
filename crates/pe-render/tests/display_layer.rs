@@ -1425,6 +1425,42 @@ fn a_renderer_draws_its_mesh_and_a_material_s_own_values_show_on_all_that_use_it
     assert!(Scene::simulated(&v).items.iter().all(|i| i.appearance.base_color == color), "a capture is everyone's");
 }
 
+/// A player's own inputs for a shader show on everything that uses the material, over the shared ones, and in no capture.
+/// Those for a version that the material no longer has don't.
+#[test]
+fn a_player_s_own_inputs_for_a_shader_are_drawn() {
+    use pe_render::own_looks::{OwnInput, OwnLook, OwnLooks};
+    use pe_render::scene::Scene;
+    use pe_seams::{Custom, Hash};
+    let shader = Hash([5; 32]);
+    let custom = Custom { shader, words: [1, 2, 3, 4].into(), images: [].into(), has_values: false };
+    let material = Arc::new(Material { custom: Some(custom), ..(*own_look(9).material).clone() });
+    let drawn = || Some(Drawn { material: material.clone(), ..own_look(9) });
+    let alone = |id| ball(id, at(id as f64, 1.0, -1.0), [0.0; 3]);
+    let objects = vec![
+        ViewObject { drawn: drawn(), ..alone(1) },
+        ViewObject { drawn: drawn(), ..alone(2) },
+        ViewObject { shape: None, radius: 0.0, ..alone(3) },
+    ];
+    let v = view(1, frame_time(1, 60), objects);
+    let words = |s: Scene| -> Vec<Option<Vec<u32>>> {
+        let custom = |i: &pe_render::scene::DrawItem| Some(i.material.as_ref()?.custom.as_ref()?.words.to_vec());
+        s.flat().items.iter().map(custom).collect()
+    };
+    let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
+    p.set_own_looks(|| {
+        let input = |k, first, words: &[u32]| OwnInput { shader: Hash([k; 32]), first, words: words.into() };
+        // The third would run over the end, and the last is another version's.
+        let inputs = vec![input(5, 1, &[7, 8]), input(5, 2, &[9]), input(5, 3, &[9, 9]), input(6, 0, &[9])];
+        Arc::new(OwnLooks::from([(ObjectId::from_u128(9), OwnLook { inputs, ..OwnLook::default() })]))
+    });
+    let local = LocalPresentation { display_time: frame_time(1, 60), hands: [None, None] };
+    let mine = Some(vec![1, 7, 9, 4]);
+    assert_eq!(words(p.frame(&v, &local, &[]).scene), [mine.clone(), mine, None]);
+    let shared = Some(vec![1, 2, 3, 4]);
+    assert_eq!(words(Scene::simulated(&v)), [shared.clone(), shared, None], "a capture is everyone's");
+}
+
 /// What a local script places is drawn there, what is under it with it, its light too, and nothing else learns of it:
 /// the display layer's frame, which pointing reads, and a capture keep every object where it is (render.md 7.1, DR3,
 /// DR11). A held object takes only its own offset, a blocked one none (DR4); a cycle draws at the default.

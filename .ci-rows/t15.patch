@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..52e03e9926973c88779445c6a829c94bf892d1ea 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -413,7 +413,7 @@ fn drawable(s: &Shader, f: pe_shader::Finished) -> Result<CustomShader, String>
+ fn left_by(tried: &Tried, lost: bool, was: Word) -> Word {
+     match tried {
+         // Not surely its doing: it gets one more.
+-        _ if lost && was == Word::Late => Word::Failed,
++        _ if lost && was == Word::Late => Word::Late,
+         _ if lost => Word::Late,
+         Tried::Broke(_) | Tried::Late(_) => left_by(tried, true, was),
+         Tried::Not(_) => Word::Failed,

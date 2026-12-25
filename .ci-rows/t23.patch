@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..9e8324746e2b29929e107e9cb2c5fdeaa2a9f7e3 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -345,7 +345,7 @@ impl Inner {
+     fn give(&self, v: Hash, shader: CustomShader, round: u64) {
+         {
+             let mut s = lock(&self.state);
+-            if s.closed || s.round != round {
++            if s.closed {
+                 s.here.remove(&v);
+                 return;
+             }

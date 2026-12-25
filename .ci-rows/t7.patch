@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/script.rs b/crates/pe-world/src/script.rs
+index 985095b835b84e554564081a2743c001c2478efa..dbfd718863b0d3ba06d201aa5765a1f24f9ad2a9 100644
+--- a/crates/pe-world/src/script.rs
++++ b/crates/pe-world/src/script.rs
+@@ -1439,7 +1439,7 @@ impl World {
+     pub(crate) fn relist_off(&mut self, old: &[ComponentId], new: &[ComponentDesc]) -> Vec<ObjectId> {
+         let reg = Arc::clone(self.store.registry());
+         let next = |c: ComponentId| match reg.get(c).filter(|_| old.contains(&c)) {
+-            Some(od) => heir(od, new).map(|d| d.id()),
++            Some(od) => new.iter().find(|d| d.name() == od.name()).map(|d| d.id()),
+             None => Some(c),
+         };
+         let relisted = |a: &Active| {

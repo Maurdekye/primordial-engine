@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/removal.rs b/crates/pe-world/src/removal.rs
+index c3bd79b878e362cc990dec7641ffc48e3ab73d42..4a058992f872deffdc904e9436004b9884b6e02f 100644
+--- a/crates/pe-world/src/removal.rs
++++ b/crates/pe-world/src/removal.rs
+@@ -86,7 +86,7 @@ impl World {
+                     continue;
+                 }
+                 data.push(o);
+-                if new.as_deref() != Some(row) {
++                if new.is_some() && row.iter().any(|&b| b != 0) {
+                     loses.insert(o);
+                 }
+             }

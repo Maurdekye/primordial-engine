@@ -495,6 +495,9 @@ pub enum Schema {
         name: String,
         summary: String,
         fields: BTreeMap<String, Json>,
+        /// How to write what the field takes; only for the type `Material.shader` (S6 v1.27).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guide: Option<String>,
     },
     Template {
         version: String,
@@ -614,6 +617,10 @@ pub struct ObjectView {
     /// and left out, when none is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub driven: Vec<DrivenField>,
+    /// Why this machine shows its `Material`'s plain values instead of the player's shader it names (S6 v1.27). Left out
+    /// while the shader is drawn, and for a material without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader_not_drawn: Option<String>,
 }
 
 /// A field a script's pure link keeps equal to its function of other fields.
@@ -794,6 +801,16 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[schemars(skip)]
         confirm_local: bool,
+    },
+    // S6 v1.27 (api.md 7): commit a player's shader. `name` names its inputs' component; a later version may leave it out.
+    Shader {
+        id: ScriptRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_version: Option<Version>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// WGSL.
+        source: String,
     },
     // S6 v1.7 (api.md 7): bind an active script (`"a:<64 hex>"`) to objects by its tag; `mode` is required, M1
     // accepts only `linked`. Plain comments: the tool list's byte budget.
@@ -1445,6 +1462,8 @@ pub enum DiagnosticKind {
     Order,
     /// S6 v1.20 (api.md 7, logic.md 7.5): the script is local, each player's own machine running it. A note.
     Local,
+    /// S6 v1.27 (api.md 7): what is wrong in a shader's text.
+    Shader,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

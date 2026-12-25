@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/local_values.rs b/crates/pe-replica/src/local_values.rs
+index 1b0b5082d4cb00dc453f8b01bb2813d687873621..316335d4305836d3a38c32858e97d7ff97c66161 100644
+--- a/crates/pe-replica/src/local_values.rs
++++ b/crates/pe-replica/src/local_values.rs
+@@ -148,7 +148,7 @@ impl Versions {
+             if let Some(was) = self.seen.get(asset) {
+                 let to = |f: &Field| {
+                     let Some(old) = was.iter().find(|d| d.id() == f.component) else { return Some(*f) };
+-                    let new = heir(old, &now)?;
++                    let new = now.iter().find(|d| d.name() == old.name())?;
+                     let to = Field { component: new.id(), field: map_field(old, new, f.field)?, ..*f };
+                     // An object that is gone for now has lost the modes set on it, and may come back with them.
+                     let mode = world.per_player().mode_of(to.object, to.component, to.field);

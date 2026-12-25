@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/custom.rs b/crates/pe-render/src/custom.rs
+index f9e61a871b0f36316020589248f673023a584deb..e7b36645d70335eec517f646ec73f66d7473f888 100644
+--- a/crates/pe-render/src/custom.rs
++++ b/crates/pe-render/src/custom.rs
+@@ -244,7 +244,7 @@ impl Customs {
+         if self.off {
+             return;
+         }
+-        source.again().iter().for_each(|id| self.forget(id));
++        
+         for (id, by) in wanted {
+             if self.known.contains_key(id) || self.refused.contains(id) {
+                 continue;

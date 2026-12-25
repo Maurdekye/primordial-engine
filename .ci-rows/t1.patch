@@ -1,0 +1,12 @@
+diff --git a/crates/pe-api/src/api.rs b/crates/pe-api/src/api.rs
+index c26b1326ece57be80f25300a554412a0a908d799..99eebb898498aeca2561c64a861bf4d31f6d689d 100644
+--- a/crates/pe-api/src/api.rs
++++ b/crates/pe-api/src/api.rs
+@@ -839,7 +839,6 @@ impl<S: WorldSource + 'static> Api<S> {
+         if o.status != Status::Refused {
+             o.diagnostics = notes;
+             o.notes.splice(0..0, said);
+-            self.saw_moved(c, &o);
+         }
+         if let Some(told) = removal
+             && (o.status != Status::Refused || o.refusal.as_ref().is_some_and(|f| f.code == RefusalCode::Protected))
