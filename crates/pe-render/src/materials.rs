@@ -764,10 +764,10 @@ impl Materials {
         Some(&self.bound.get(&look)?.group)
     }
 
-    /// The player's shader of look `n` and who made the material, unless they are hidden: then it isn't even asked for.
-    pub fn shader(&self, n: u32, source: Option<&dyn FaceSource>) -> Option<(&pe_seams::Hash, Option<MemberKey>)> {
+    /// The player's shader of look `n`, unless whoever made the material is hidden: then it isn't even asked for.
+    pub fn shader(&self, n: u32, source: Option<&dyn FaceSource>) -> Option<&pe_seams::Hash> {
         let look = self.look(n).filter(|l| !hidden(l, source))?;
-        Some((&look.custom.as_ref()?.shader, look.by))
+        Some(&look.custom.as_ref()?.shader)
     }
 
     /// What a look with a player's shader is drawn with where its shader isn't: its plain values.
