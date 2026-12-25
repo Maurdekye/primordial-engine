@@ -123,6 +123,7 @@ fn main() {
                 hits_from: None,
                 unlisted_corrections: None,
                 heads: Vec::new(),
+                places: None,
             }));
             let next = HostTime(((f + 1) as i128 * 1_000_000_000 / hz as i128) as i64);
             let wait = next.0 - c2().0;
