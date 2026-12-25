@@ -1,0 +1,81 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "aa5660510014e8725ff20bf7b6375d4dbdf53a69",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "part_start"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8db998f48c53327d02038c3288c14a2c60230f1b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "a_word_that_comes_once_the_domain_is_asked_for_changes_nothing"
+   ],
+   "fails": [
+    "part_start::tests::a_word_that_comes_once_the_domain_is_asked_for_changes_nothing"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "75b35f9ba7eb873d9df9e1e399e48f48534c6570",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "replica::wakes",
+    "a_place"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0cd1049cc1c842e34238c675e49d362746a16b18",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_that_was_left_out_wakes_though_something_later_is_stepped_again"
+   ],
+   "fails": [
+    "replica::wakes::tests::a_place_that_was_left_out_wakes_though_something_later_is_stepped_again"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
