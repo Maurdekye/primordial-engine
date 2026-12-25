@@ -126,9 +126,9 @@ fn hierarchy_order_cycles_and_destroy() {
     let [p, a, b, c, d] = [0; 5].map(|_| s.mk(1));
     s.set_parent(a, Some(p), None).unwrap();
     s.set_parent(b, Some(p), None).unwrap();
-    s.set_parent(c, Some(p), Some(1)).unwrap();
+    s.set_parent_at(c, p, 1).unwrap();
     assert_eq!(kids(&s, p), vec![a, c, b]);
-    s.set_parent(b, Some(p), Some(0)).unwrap();
+    s.set_parent_at(b, p, 0).unwrap();
     assert_eq!(kids(&s, p), vec![b, a, c]);
     s.set_parent(d, Some(a), None).unwrap();
     assert_eq!(s.set_parent(p, Some(d), None), Err(Error::Cycle { child: p, parent: d }));
@@ -143,18 +143,16 @@ fn hierarchy_order_cycles_and_destroy() {
     assert!(!s.exists(a) && !s.exists(d), "destroy removes the subtree");
     assert!(s.get::<Transform>(d).is_none());
     assert_eq!(s.count(ComponentId::NODE), 3);
-    // Destroying a middle child relinks its siblings.
+    // Destroying a child leaves its sibling as it was.
+    let was = s.node(c);
     s.destroy(b).unwrap();
     assert_eq!(kids(&s, p), vec![c]);
-    assert_eq!(s.node(c).prev_sibling, ObjectId::NONE);
-    assert_eq!(s.node(p).first_child, c);
-    assert_eq!(s.node(p).last_child, c);
+    assert_eq!(s.node(c), was);
 }
 
 #[test]
-fn node_log_lists_every_record_a_hierarchy_op_writes() {
-    // L4 (b): a reparent, a destroy or a create rewrites its neighbours' links, which are part of their records, so
-    // the log lists them; an object the op leaves alone isn't listed.
+fn node_log_lists_only_what_a_hierarchy_op_moves() {
+    // L4 (b): no record names a sibling or a child, so a reparent, a destroy or a create writes no object but its own.
     let mut s = new_store();
     let [p, q, a, b, c, x] = [0; 6].map(|_| s.mk(1));
     for o in [a, b, c] {
@@ -165,24 +163,18 @@ fn node_log_lists_every_record_a_hierarchy_op_writes() {
 
     s.begin_node_log();
     s.set_parent(b, Some(q), None).unwrap();
-    let mut want = vec![b, a, c, p, q];
-    want.sort();
-    assert_eq!(s.take_node_log(), want, "the moved object, both neighbours, old and new parent; not its child x");
-    s.set_parent(b, Some(p), Some(1)).unwrap();
+    assert_eq!(s.take_node_log(), vec![b], "the moved object; not its neighbours, parents or child x");
+    s.set_parent_at(b, p, 1).unwrap();
     assert!(s.take_node_log().is_empty(), "taking the log stops it");
 
     s.begin_node_log();
     s.destroy(c).unwrap();
-    let mut want = vec![b, p];
-    want.sort();
-    assert_eq!(s.take_node_log(), want, "a destroy lists its neighbour and parent, not the destroyed");
+    assert!(s.take_node_log().is_empty(), "a destroy");
 
     s.begin_node_log();
     let n = s.mk(1);
-    s.set_parent(n, Some(p), Some(0)).unwrap();
-    let mut want = vec![n, a, p];
-    want.sort();
-    assert_eq!(s.take_node_log(), want, "a create under a parent lists the new object, its next sibling, the parent");
+    s.set_parent_at(n, p, 0).unwrap();
+    assert_eq!(s.take_node_log(), vec![n], "a create under a parent");
 
     s.begin_node_log();
     let record = Node { version_op: 7, ..s.node(x) };
@@ -193,9 +185,7 @@ fn node_log_lists_every_record_a_hierarchy_op_writes() {
     s.begin_node_log();
     let mut w = s.clone();
     w.set_parent(x, None, None).unwrap();
-    let mut want = vec![x, b];
-    want.sort();
-    assert_eq!(w.take_node_log(), want);
+    assert_eq!(w.take_node_log(), vec![x]);
     assert!(s.take_node_log().is_empty(), "the original's log saw nothing");
 }
 
@@ -209,7 +199,7 @@ fn world_transforms_compose() {
     s.set_parent(mid, Some(root), None).unwrap();
     s.set_parent(plain, Some(mid), None).unwrap();
     s.set_parent(under, Some(plain), None).unwrap();
-    s.set_parent(leaf, Some(mid), Some(0)).unwrap();
+    s.set_parent_at(leaf, mid, 0).unwrap();
     s.insert(root, Transform::at(wp([3, 0, -2], [1023.5, 0.0, 0.0])).with_rot(q).with_scale([2.0; 3])).unwrap();
     s.insert(mid, Transform::local([1.0, 0.0, 0.0])).unwrap();
     s.insert(leaf, Transform::local([0.0, 1.0, 0.0])).unwrap();
@@ -529,7 +519,7 @@ fn cached_hashes_go_stale_on_every_write() {
     fresh(&mut s);
 
     s.set_parent(c, Some(a), None).unwrap();
-    assert!(stale(&s).contains(&c) && stale(&s).contains(&a), "the hierarchy writes `Node` rows");
+    assert_eq!(stale(&s), [c], "a move writes the `Node` row of what moves, and of nothing else");
     fresh(&mut s);
 
     let v = s.row_version(ComponentId::NODE, b).unwrap();
@@ -797,9 +787,12 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
         let (a, b) = (ids[below(ids.len())], ids[below(ids.len())]);
         let r = match below(17) {
             0 | 1 => s.set_parent(a, Some(b), None),
-            2 => s.set_parent(a, Some(b), Some(below(5))),
+            2 => s.set_parent_at(a, b, below(5)),
             3 => s.set_parent(a, None, None),
-            4 => s.set_parent_keep_world(a, Some(b), Some(0)),
+            4 => {
+                let first = s.place_at(b, a, 0).0;
+                s.set_parent_keep_world(a, Some(b), Some(first))
+            }
             5 | 6 => s.insert(a, Transform::local([below(9000) as f64 - 4500.0, 0.0, 1.0])),
             7 => s.remove::<Transform>(a).map(drop),
             8 => s.destroy(a),
@@ -823,17 +816,27 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
                 Ok(())
             }
             13 => {
-                // A repair: the objects that differ from another state come in from it, and nothing else.
+                // A repair: the objects that differ from another state come in from it, and nothing else. One by one, or all
+                // at once, even with others that are the same.
                 let there = &kept[below(kept.len())];
-                for id in there.records_differ(&s) {
+                let differ = there.records_differ(&s);
+                let mut all = s.clone();
+                let more = ids.iter().copied().filter(|x| !differ.contains(x) && below(4) == 0).collect::<Vec<_>>();
+                all.import_from(there, &[&more[..], &differ[..]].concat());
+                for id in differ {
                     if there.exists(id) {
                         s.import_object(id, &there.node(id), &there.object_rows(id)).expect("a record it had");
                     } else {
                         s.import_remove(id);
                     }
                 }
-                s.settle_places();
                 assert_eq!(s.records_differ(there), []);
+                assert_eq!((all.records_differ(there), all.state_hash()), (vec![], s.state_hash()));
+                let listed = all.objects().collect::<Vec<_>>().into_iter().all(|x| all.check_links(x));
+                assert!(listed, "every object is listed where it is");
+                if below(2) == 0 {
+                    s = all;
+                }
                 Ok(())
             }
             14 | 15 => {
@@ -874,12 +877,12 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
             }
         };
         refused += usize::from(r.is_err());
-        // What is kept beside the links is what they say.
+        // What is kept beside the rows is what they say.
         assert!(s.roots().eq(s.iter::<Node>().filter(|(_, n)| n.parent.is_none()).map(|(id, _)| id)));
         let p = ids[below(ids.len())];
-        for (k, c) in kids(&s, p).into_iter().enumerate() {
-            assert_eq!(s.index_in(p, c), Some(k));
-        }
+        let mut truth: Vec<_> = s.iter::<Node>().filter(|(_, n)| n.parent == p).map(|(id, n)| (n.place, id)).collect();
+        truth.sort();
+        assert!(s.children(p).eq(truth.into_iter().map(|(_, id)| id)));
         if below(3) == 0 {
             changed += pass(&mut s);
         }
