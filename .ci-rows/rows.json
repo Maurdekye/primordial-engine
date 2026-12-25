@@ -1,0 +1,108 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "887fbdfead2f62225ae90184d0c330d4f84498fa",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2c454ec9ec8a9706a553e0fb394bbd3375e38b0e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "long_jobs",
+    "--",
+    "where_a_round_begins"
+   ],
+   "fails": [
+    "what_is_done_where_a_round_begins_goes_to_nobody_far_away"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "142c3d50a1ee14df9048194f84bbbeaa82ef6ea6",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "72811e8efac02e5ac93e740bdbb822e55feda36f",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_newcomer_steps_again_only"
+   ],
+   "fails": [
+    "a_newcomer_steps_again_only_as_far_as_the_others_actions_are_here"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1d662e71d539e369319ae2113eeaf30cec256472",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_newcomer_steps_again_only"
+   ],
+   "fails": [
+    "a_newcomer_steps_again_only_as_far_as_the_others_actions_are_here"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
