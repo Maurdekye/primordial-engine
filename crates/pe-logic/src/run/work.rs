@@ -1,9 +1,18 @@
-//! All scripts' work in one step (docs/spec/logic.md 4.5): one budget, in fuel, over both stages.
+//! All scripts' work in one step (docs/spec/logic.md 4.5): one budget, in fuel, over both stages, for each cell of the world
+//! or for all of it.
 //!
-//! What a call costs is what its script ran plus the host's work for it, priced from the call's objects, rows and
-//! commands. It is never what this machine did: a column it didn't copy again costs the same as on a machine that had to.
-//! So every machine runs out at the same call. Nor is it how much else the world holds: the same calls cost the same
-//! among thousands of objects they don't touch, though today's columns, one sorted table each, take longer then.
+//! **What an object costs** is what its script ran for it plus the host's work, priced from its rows and commands. It is
+//! never what this machine did: a column it didn't copy again costs the same as on a machine that had to. Nor is it who else
+//! is there: a call covers objects of many cells, and which ones depends on what this machine has. So a cell pays for what
+//! finding and calling would cost if it were alone ([`Call`]). Every machine that has a cell runs out in it at the same call.
+//!
+//! **Cells are looked up only when it matters.** A cell alone never costs more than everything together. So as long as that
+//! stays within the limits of one, no cell is over any, and only a record is kept ([`Entry`]). When it doesn't, the accounts
+//! of the cells are made from the record, and from then on each object's work goes to its own.
+
+use std::collections::{HashMap, VecDeque};
+
+use pe_core::coords::CellKey;
 
 use super::*;
 
@@ -13,8 +22,8 @@ pub const STEP_FUEL: u64 = 60_000_000;
 /// A script that used more than this part of the budget may be the one that is stopped when it runs out.
 pub const SMALL_SHARE: u64 = 256;
 
-/// What failed work may use of a step besides the budget: three quarters as much again ([`Work::blame`]). That is room for
-/// a call that never ends (a quarter), once more for the object to blame, and for the search among the others.
+/// What failed work may use of a step besides the budget: three quarters as much again ([`Work::fail`]). That is room for a
+/// run that never ends (a quarter) on two objects, but not on three.
 pub(super) fn failures(budget: u64) -> u64 {
     budget / 4 * 3
 }
@@ -45,7 +54,8 @@ const WALKED: u64 = 1_000;
 const OBJECT: u64 = 13_000;
 /// An object a command removes: a script must be able to remove all it may have made ([`MAX_SCRIPT_OBJECTS`]) in one step.
 const REMOVED: u64 = 8_000;
-/// A script's first run in a frame, besides the bytes of its memory.
+/// A script's first run in a frame, besides the bytes of its memory. Whoever calls a method may need its script too, and
+/// pays for all it can reach beforehand: when the first call comes depends on which other objects are there.
 const WAKE: u64 = 4_000;
 /// Bytes of it for a unit: with hundreds of scripts none of it is in the processor's cache.
 const WAKE_BYTES: u64 = 4;
@@ -58,8 +68,13 @@ pub(super) const NEAR: u64 = 4_000;
 pub(super) const NEAR_LOOKED: u64 = 48;
 pub(super) const NEAR_FOUND: u64 = 32;
 
+/// What a run in every step pays that asked for something outside its cell and did nothing, however much less it cost, by whether its
+/// script can search: whoever can't do it isn't told of such a run, so all have to count the same for it ([`Plan::quiet`]).
+pub(super) const QUIET: u64 = 2_000;
+pub(super) const QUIET_NEAR: u64 = 16_000;
+
 /// Every price, for [`crate::identity`]: a machine with others would run out at another call.
-pub(crate) const PRICES: [u64; 18] = [
+pub(crate) const PRICES: [u64; 20] = [
     SYSTEM,
     STEP,
     BATCH,
@@ -78,23 +93,84 @@ pub(crate) const PRICES: [u64; 18] = [
     NEAR,
     NEAR_LOOKED,
     NEAR_FOUND,
+    QUIET,
+    QUIET_NEAR,
 ];
 
-/// What the scripts have used of the frame under way.
+// What others are told of a run's cost ends where the budget does.
+const _: () = assert!(STEP_FUEL == pe_world::ran::MOST_COST);
+
+/// Which cell of the world an object lies in as the step begins, or that it has no place in it. All objects of a cell count
+/// together, and those without a place too.
+pub type CellOf = Arc<dyn Fn(ObjectId) -> Option<CellKey> + Send + Sync>;
+
+/// One system's call as each cell pays for it, besides what its objects do.
+#[derive(Clone, Debug)]
+pub(super) struct Call {
+    pub(super) script: ScriptKey,
+    /// Finding its objects goes over all that have the script,
+    pub(super) tag: ComponentId,
+    /// once for each of so many components.
+    pub(super) join: usize,
+    /// How many objects fit one batch.
+    pub(super) batch: usize,
+    /// What each object costs before it does anything.
+    pub(super) each: u64,
+    /// The scripts it needs, itself and all whose methods it can reach, with what making their memory ready costs, once in a
+    /// frame.
+    pub(super) wakes: Arc<[(ScriptKey, u64)]>,
+    pub(super) objects: Arc<[ObjectId]>,
+}
+
+impl Call {
+    /// For a cell with `tagged` objects that have the script.
+    fn finding(&self, tagged: u64) -> u64 {
+        SYSTEM + STEP * tagged * self.join as u64
+    }
+
+    /// For one with `n` objects that the system runs on.
+    fn calling(&self, n: usize) -> u64 {
+        BATCH * n.div_ceil(self.batch) as u64 + self.each * n as u64
+    }
+}
+
+/// What each object of a call costs, for `plan`'s rows in and out.
+pub(super) fn each(plan: &Plan) -> u64 {
+    let twice = |b: &Bound| b.size as u64 * if b.access == Access::Write { 2 } else { 1 };
+    ROW + plan.bound.iter().map(twice).sum::<u64>() / BYTES
+}
+
+/// What was used, in order, as long as nobody needs to know by whom.
+#[derive(Clone, Debug)]
+enum Entry {
+    Call(Call),
+    /// What a call for a script used on each of these objects.
+    Ran(ScriptKey, Vec<ObjectId>, Vec<u64>),
+    /// As [`Work::fail`].
+    Failed(ScriptKey, ObjectId, Failed, u64, u64),
+    Turn(ObjectId, u64, Arc<[(ScriptKey, u64)]>),
+    PassOver(ScriptKey),
+}
+
+/// What the scripts have used of the frame under way, in one cell or in all of the world.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Work {
-    budget: u64,
+struct Account {
     spent: u64,
     by_script: BTreeMap<ScriptKey, u64>,
-    /// The budget ran out: no script runs until the next frame.
-    pub(super) over: bool,
-    /// The scripts whose memory was made ready this frame.
-    pub(super) woken: BTreeSet<ScriptKey>,
-    /// What failed calls and the search for the objects they failed on have used, of [`failures`].
+    /// The budget ran out: no script runs here until the next frame.
+    over: bool,
+    /// The scripts whose memory was made ready.
+    woken: BTreeSet<ScriptKey>,
+    /// What failed runs have used, of [`failures`].
     failed: u64,
     failed_by: BTreeMap<ScriptKey, Failures>,
-    /// Whose failure is being looked into: the work goes to its account meanwhile.
-    search: Option<ScriptKey>,
+    /// The script that is stopped here because failures have used up what they may.
+    out: Option<ScriptKey>,
+    /// What links and waiting systems used of theirs (3.7), and in the pass under way.
+    turns: Turns,
+    pass: u64,
+    /// The components a link drives that has objects waiting here in this frame.
+    late: BTreeSet<ComponentId>,
 }
 
 /// What one script's failures used in a step, and what the first of them was.
@@ -104,166 +180,547 @@ struct Failures {
     first: Failed,
 }
 
+impl Account {
+    /// Takes `n` from `budget` for script `by`, or what is left if that is less. Whether that is when it ran out.
+    fn spend(&mut self, budget: u64, by: ScriptKey, n: u64) -> bool {
+        let took = n.min(budget.saturating_sub(self.spent));
+        self.spent += took;
+        *self.by_script.entry(by).or_insert(0) += took;
+        let now = n > took && !self.over;
+        self.over |= now;
+        now
+    }
+
+    /// What of `wakes` hasn't been made ready yet costs.
+    fn wake(&mut self, wakes: &[(ScriptKey, u64)]) -> u64 {
+        wakes.iter().filter(|w| self.woken.insert(w.0)).map(|w| w.1).sum()
+    }
+
+    /// The script whose failures used the most.
+    fn worst(&self) -> Option<&Failed> {
+        self.failed_by.iter().max_by_key(|(k, f)| (f.used, **k)).map(|(_, f)| &f.first)
+    }
+}
+
+/// The cells' side of it.
+struct Cells {
+    of: CellOf,
+    /// The step's start: where everything that was there then is counted.
+    start: SimStore,
+    /// Who made what was made since: it counts for its maker's cell.
+    makers: HashMap<ObjectId, ObjectId>,
+    log: Vec<Entry>,
+    /// Once everything together was too much for one cell: each cell's account, by its place in [`Work::accounts`],
+    split: Option<BTreeMap<Option<CellKey>, usize>>,
+    /// each object's, as far as it was asked for,
+    at: HashMap<ObjectId, usize>,
+    /// and how many objects have a script, by its tag.
+    tagged: BTreeMap<ComponentId, Vec<(usize, u64)>>,
+}
+
+/// Something ran out, in the account at this place in [`Work::accounts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RanOut {
+    /// The budget: no script runs there for the rest of the step, and one is stopped.
+    Budget(usize),
+    /// What failures may use: the script whose failures used the most is stopped.
+    Failures(usize),
+}
+
+/// What unknown runs may have used: of the budget or of what failures may use, and those that take turns, of the turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct More {
+    fuel: u64,
+    turns: u64,
+}
+
+impl More {
+    fn add(&mut self, o: More) {
+        self.fuel = self.fuel.saturating_add(o.fuel);
+        self.turns = self.turns.saturating_add(o.turns);
+    }
+}
+
+/// What the scripts have used of the frame under way.
+pub(super) struct Work {
+    budget: u64,
+    links: usize,
+    /// First that of everything together. The others are the cells', once it is split.
+    accounts: Vec<Account>,
+    cells: Option<Cells>,
+    ran_out: VecDeque<RanOut>,
+    /// The runs of which it isn't known here what they cost, or only by the word of somebody who could have made it up, and how much
+    /// more than is counted for them it may be: for how many that was asked, all of it together, whose it still has to
+    /// be put to a cell, and by the place of the account once that matters ([`Work::in_doubt`]).
+    asked: BTreeSet<(ScriptKey, u32, ObjectId)>,
+    more: More,
+    unknown: Vec<(ObjectId, More)>,
+    doubt: BTreeMap<usize, More>,
+    /// Something was in doubt.
+    doubted: bool,
+}
+
+impl Default for Work {
+    fn default() -> Work {
+        Work::at_start(0, 0, None)
+    }
+}
+
 impl Work {
-    pub(super) fn at_start(budget: u64) -> Work {
-        Work { budget, ..Work::default() }
+    /// For a frame with `links` links and waiting systems in scripts that may run. With `cells`, the limits are each cell's;
+    /// `start` is the store as the step begins.
+    pub(super) fn at_start(budget: u64, links: usize, cells: Option<(CellOf, SimStore)>) -> Work {
+        let cells = cells.map(|(of, start)| Cells {
+            of,
+            start,
+            makers: HashMap::new(),
+            log: Vec::new(),
+            split: None,
+            at: HashMap::new(),
+            tagged: BTreeMap::new(),
+        });
+        let all = Account { turns: Turns::at_start(budget, links), ..Account::default() };
+        Work {
+            budget,
+            links,
+            accounts: vec![all],
+            cells,
+            ran_out: VecDeque::new(),
+            asked: BTreeSet::new(),
+            more: More::default(),
+            unknown: Vec::new(),
+            doubt: BTreeMap::new(),
+            doubted: false,
+        }
     }
 
-    /// Takes `n` from the budget for script `payer`, or what is left if that is less, which ends the step.
-    fn pay(&mut self, payer: ScriptKey, n: u64) -> Result<(), Fault> {
-        let left = self.left();
-        let took = n.min(left);
-        match self.search {
-            Some(by) => {
-                self.failed += took;
-                self.failed_by.get_mut(&by).expect("a search follows a failure").used += took;
+    fn split(&self) -> bool {
+        self.cells.as_ref().is_some_and(|c| c.split.is_some())
+    }
+
+    /// The most everything together may use before somebody has to be stopped: no limit if it is the cells' to have one.
+    fn whole(&self) -> u64 {
+        if self.cells.is_some() { u64::MAX } else { self.budget }
+    }
+
+    /// The place of `object`'s account.
+    pub(super) fn at(&mut self, object: ObjectId) -> usize {
+        let Some(cells) = self.cells.as_mut() else { return 0 };
+        let Some(split) = cells.split.as_mut() else { return 0 };
+        if let Some(&at) = cells.at.get(&object) {
+            return at;
+        }
+        let maker = std::iter::successors(Some(object), |o| cells.makers.get(o).copied()).last().expect("itself");
+        let (budget, links, accounts) = (self.budget, self.links, &mut self.accounts);
+        let at = *split.entry((cells.of)(maker)).or_insert_with(|| {
+            accounts.push(Account { turns: Turns::at_start(budget, links), ..Account::default() });
+            accounts.len() - 1
+        });
+        cells.at.insert(object, at);
+        at
+    }
+
+    /// As [`Work::at`], but if the limits go by cell, the cell's.
+    pub(super) fn at_its_cell(&mut self, object: ObjectId) -> usize {
+        self.split_now();
+        self.at(object)
+    }
+
+    /// Gives the cells their accounts if the limits go by cell and they have none yet. Whether that was so.
+    pub(super) fn split_now(&mut self) -> bool {
+        let now = self.cells.is_some() && !self.split();
+        if now {
+            self.divide();
+        }
+        now
+    }
+
+    /// `by` made `object`.
+    pub(super) fn made(&mut self, object: ObjectId, by: ObjectId) {
+        if let Some(cells) = self.cells.as_mut() {
+            cells.makers.insert(object, by);
+        }
+    }
+
+    /// Keeps `e` for the cells, or gives it to them if they have accounts already. If everything together is now more than
+    /// one may use, they get them.
+    fn keep(&mut self, e: Entry) {
+        if self.split() {
+            return self.book(&e);
+        }
+        let Some(cells) = self.cells.as_mut() else { return };
+        cells.log.push(e);
+        let all = &self.accounts[0];
+        if all.spent > self.budget || all.failed >= failures(self.budget) {
+            self.divide();
+        }
+    }
+
+    /// Makes the cells' accounts from what was kept.
+    fn divide(&mut self) {
+        let cells = self.cells.as_mut().expect("there are cells");
+        cells.split = Some(BTreeMap::new());
+        for e in std::mem::take(&mut cells.log) {
+            self.book(&e);
+        }
+    }
+
+    /// Takes `n` from the budget at `at`, for script `by`.
+    fn spend(&mut self, at: usize, by: ScriptKey, n: u64) {
+        let budget = if at == 0 { self.whole() } else { self.budget };
+        if self.accounts[at].spend(budget, by, n) {
+            self.ran_out.push_back(RanOut::Budget(at));
+        }
+    }
+
+    /// Charges the failure `f`, which used `n`, at `at`. What goes beyond the failures' allowance comes out of the budget:
+    /// one script is stopped once the allowance is used up, and those of all others would have no end.
+    fn charge(&mut self, at: usize, f: &Failed, n: u64) {
+        let most = failures(self.budget);
+        let limited = at != 0 || self.cells.is_none();
+        let a = &mut self.accounts[at];
+        let within = if limited { n.min(most.saturating_sub(a.failed)) } else { n };
+        a.failed = a.failed.saturating_add(within);
+        let its = a.failed_by.entry(f.script).or_insert_with(|| Failures { used: 0, first: f.clone() });
+        its.used = its.used.saturating_add(n);
+        if limited && a.failed >= most && a.out.is_none() {
+            a.out = a.worst().map(|f| f.script);
+            self.ran_out.push_back(RanOut::Failures(at));
+        }
+        if n > within {
+            self.spend(at, f.script, n - within);
+        }
+    }
+
+    /// Gives `e` to the cells' accounts.
+    fn book(&mut self, e: &Entry) {
+        match e {
+            Entry::Call(call) => {
+                for (at, tagged) in self.tagged(call.tag) {
+                    self.spend(at, call.script, call.finding(tagged));
+                }
+                let mut runs: BTreeMap<usize, usize> = BTreeMap::new();
+                for &o in &*call.objects {
+                    *runs.entry(self.at(o)).or_insert(0) += 1;
+                }
+                for (at, n) in runs {
+                    let n = self.accounts[at].wake(&call.wakes) + call.calling(n);
+                    self.spend(at, call.script, n);
+                }
             }
-            None => {
-                self.spent += took;
-                *self.by_script.entry(payer).or_insert(0) += took;
+            Entry::Ran(by, objects, used) => {
+                // What comes behind the end of a cell's budget doesn't happen there.
+                for (&o, &n) in objects.iter().zip(used) {
+                    if !self.out(*by, o) {
+                        let at = self.at(o);
+                        self.spend(at, *by, n);
+                    }
+                }
+            }
+            Entry::Failed(by, object, f, back, n) => {
+                let at = self.at(*object);
+                self.accounts[at].give_back(*by, *back);
+                self.charge(at, f, *n);
+            }
+            Entry::Turn(object, n, wakes) => {
+                let at = self.at(*object);
+                let a = &mut self.accounts[at];
+                a.pass += n + a.wake(wakes);
+            }
+            Entry::PassOver(by) => {
+                for at in 1..self.accounts.len() {
+                    self.settle(at, *by);
+                }
             }
         }
-        if n > left { Err(Fault::StepFuel { budget: self.budget }) } else { Ok(()) }
     }
 
-    /// What is left for the work under way.
-    fn left(&self) -> u64 {
-        if self.search.is_some() { failures(self.budget) - self.failed } else { self.budget - self.spent }
-    }
-
-    /// `f` failed in a call for script `payer` that began when `before` was used of the budget. What the call used goes to
-    /// the failing script's account and takes no room from anyone, as far as failures may go in one step.
-    pub(super) fn blame(&mut self, f: &Failed, payer: ScriptKey, before: u64) {
-        let took = (self.spent - before).min(failures(self.budget) - self.failed);
-        self.spent -= took;
-        if let Some(n) = self.by_script.get_mut(&payer) {
-            *n -= took;
+    /// How many objects had the script with `tag` as the step began, at each account.
+    fn tagged(&mut self, tag: ComponentId) -> Vec<(usize, u64)> {
+        let cells = self.cells.as_ref().expect("only for cells");
+        if let Some(t) = cells.tagged.get(&tag) {
+            return t.clone();
         }
-        self.failed += took;
-        self.account(f).used += took;
+        let objects: Vec<ObjectId> = cells.start.rows(tag).map(|r| r.0).collect();
+        let mut n: BTreeMap<usize, u64> = BTreeMap::new();
+        for o in objects {
+            *n.entry(self.at(o)).or_insert(0) += 1;
+        }
+        let n = Vec::from_iter(n);
+        self.cells.as_mut().expect("as above").tagged.insert(tag, n.clone());
+        n
     }
 
-    fn account(&mut self, f: &Failed) -> &mut Failures {
-        self.failed_by.entry(f.script).or_insert_with(|| Failures { used: 0, first: f.clone() })
+    /// A call begins, which finds its objects in `store`.
+    pub(super) fn begin(&mut self, call: Call, store: &SimStore) {
+        let tagged = self.cells.as_ref().map_or(store, |c| &c.start).count(call.tag);
+        let mut n = call.finding(tagged as u64);
+        if !call.objects.is_empty() {
+            n += self.accounts[0].wake(&call.wakes) + call.calling(call.objects.len());
+        }
+        self.spend(0, call.script, n);
+        self.keep(Entry::Call(call));
     }
 
-    /// From here until [`Work::end_search`] all work is for finding out what `f` failed on.
-    pub(super) fn search(&mut self, f: &Failed) {
-        self.account(f);
-        self.search = Some(f.script);
+    /// In a call for script `by`, `objects` used `used`.
+    pub(super) fn ran(&mut self, by: ScriptKey, objects: Vec<ObjectId>, used: Vec<u64>) {
+        self.spend(0, by, used.iter().sum());
+        if self.cells.is_some() {
+            self.keep(Entry::Ran(by, objects, used));
+        }
     }
 
-    pub(super) fn searching(&self) -> bool {
-        self.search.is_some()
+    /// As [`Work::ran`] where nobody needs to know on which objects: unless the limits go by cell.
+    pub(super) fn ran_all(&mut self, by: ScriptKey, used: u64) {
+        debug_assert!(!self.by_cell());
+        self.spend(0, by, used);
     }
 
-    pub(super) fn end_search(&mut self) {
-        self.search = None;
+    /// If the limits go by cell: where each object counts, and the store as the step began.
+    pub(super) fn cells(&self) -> Option<(CellOf, SimStore)> {
+        self.cells.as_ref().map(|c| (Arc::clone(&c.of), c.start.clone()))
     }
 
-    /// The first failure of the script whose failures used the most, once they have used up what failures may.
-    pub(super) fn worst(&self) -> Option<Failed> {
-        let most = self.failed_by.iter().max_by_key(|(k, f)| (f.used, **k));
-        most.filter(|_| self.failed == failures(self.budget)).map(|(_, f)| f.first.clone())
+    pub(super) fn by_cell(&self) -> bool {
+        self.cells.is_some()
     }
 
-    /// Whether more than half the budget is used: from here on, what one script did can decide what another gets to do
-    /// (3.5a). The same goes for what failures may use.
-    pub(super) fn past_half(&self) -> bool {
-        self.spent > self.budget / 2 || self.failed > failures(self.budget) / 2
+    /// In a call for script `by`, `f` failed on `object`, and that used `n`. It goes to the failing script's account and
+    /// takes no room from anyone: `back` of it were taken from the budget already.
+    pub(super) fn fail(&mut self, by: ScriptKey, object: ObjectId, f: &Failed, back: u64, n: u64) {
+        self.accounts[0].give_back(by, back);
+        self.charge(0, f, n);
+        self.keep(Entry::Failed(by, object, f.clone(), back, n));
     }
 
-    /// What is used of the budget.
-    pub(super) fn spent(&self) -> u64 {
-        self.spent
+    /// Whether script `key` may not run on `object` any more in this frame: too much was done there, or it failed too much.
+    pub(super) fn out(&mut self, key: ScriptKey, object: ObjectId) -> bool {
+        let at = self.at(object);
+        let a = &self.accounts[at];
+        a.over || a.out == Some(key)
+    }
+
+    /// Whether some script may not run on some object any more in this frame. It costs the accounts, not the objects.
+    pub(super) fn any_out(&self) -> bool {
+        self.accounts.iter().any(|a| a.over || a.out.is_some())
+    }
+
+    /// Whether no script may run anywhere any more.
+    pub(super) fn over(&self) -> bool {
+        self.accounts[0].over
+    }
+
+    /// Whether something ran out that nobody has looked at yet.
+    pub(super) fn has_run_out(&self) -> bool {
+        !self.ran_out.is_empty()
+    }
+
+    pub(super) fn next_ran_out(&mut self) -> Option<RanOut> {
+        self.ran_out.pop_front()
+    }
+
+    /// The first failure of the script whose failures used the most, at `at`.
+    pub(super) fn worst(&self, at: usize) -> Option<Failed> {
+        self.accounts[at].worst().cloned()
+    }
+
+    /// What is left of the budget at `at`. For everything together, of what one cell has.
+    pub(super) fn left(&self, at: usize) -> u64 {
+        self.budget.saturating_sub(self.accounts[at].spent)
+    }
+
+    /// Whether one that takes turns may run on `object`. **This alone decides that a link waits** (3.7).
+    pub(super) fn turn(&mut self, object: ObjectId) -> bool {
+        let free = |a: &Account| a.turns.another(a.pass);
+        let at = self.at(object);
+        if free(&self.accounts[at]) {
+            return true;
+        }
+        if self.cells.is_none() || self.split() {
+            return false;
+        }
+        self.divide();
+        let at = self.at(object);
+        free(&self.accounts[at])
+    }
+
+    /// It ran on `object`, which took `n`, and needed `wakes` ready.
+    pub(super) fn turned(&mut self, object: ObjectId, n: u64, wakes: &Arc<[(ScriptKey, u64)]>) {
+        let all = &mut self.accounts[0];
+        all.pass += n + all.wake(wakes);
+        if self.cells.is_some() {
+            self.keep(Entry::Turn(object, n, Arc::clone(wakes)));
+        }
+    }
+
+    /// Its pass is over. What it used beyond the turns comes out of the budget, for its script `by`.
+    pub(super) fn pass_over(&mut self, by: ScriptKey) {
+        self.settle(0, by);
+        if self.cells.is_some() {
+            self.keep(Entry::PassOver(by));
+        }
+    }
+
+    fn settle(&mut self, at: usize, by: ScriptKey) {
+        let a = &mut self.accounts[at];
+        if a.pass > 0 {
+            let beyond = a.turns.end(std::mem::take(&mut a.pass));
+            self.spend(at, by, beyond);
+        }
+    }
+
+    /// A link that drives `drives` has `object` waiting.
+    pub(super) fn wait(&mut self, object: ObjectId, drives: impl Iterator<Item = ComponentId>) {
+        let at = self.at(object);
+        self.accounts[at].late.extend(drives);
+    }
+
+    /// `objects`, those together that see the same links behind ([`Account::late`]).
+    pub(super) fn by_late(&mut self, objects: &[ObjectId]) -> BTreeMap<BTreeSet<ComponentId>, Vec<ObjectId>> {
+        if self.accounts.iter().all(|a| a.late.is_empty()) || !self.split() {
+            return BTreeMap::from([(self.accounts[0].late.clone(), objects.to_vec())]);
+        }
+        let mut parts: BTreeMap<BTreeSet<ComponentId>, Vec<ObjectId>> = BTreeMap::new();
+        for &o in objects {
+            let at = self.at(o);
+            match parts.get_mut(&self.accounts[at].late) {
+                Some(part) => part.push(o),
+                None => drop(parts.insert(self.accounts[at].late.clone(), vec![o])),
+            }
+        }
+        parts
+    }
+
+    /// Whether so much is used that from here on what one script did can decide what another gets to do (3.5a): more than
+    /// half the budget, or of what failures or turns may use.
+    pub(super) fn shared(&self) -> bool {
+        let all = &self.accounts[0];
+        self.split() || all.spent > self.budget / 2 || all.failed > failures(self.budget) / 2 || all.turns.crowded()
+    }
+
+    /// The run of `plan` of `script` on `object` may have cost `more` than is counted here.
+    pub(super) fn unknown(&mut self, script: ScriptKey, plan: &Plan, object: ObjectId, more: u64) {
+        if self.cells.is_some() && more > 0 && self.asked.insert((script, plan.index, object)) {
+            let more = match plan.on_change() {
+                true => More { fuel: 0, turns: more },
+                false => More { fuel: more, turns: 0 },
+            };
+            self.more.add(more);
+            self.unknown.push((object, more));
+        }
+    }
+
+    /// Whether what goes on at `at` could be otherwise if `more` had been used there: the budget or what failures may use would have
+    /// run out, or somebody would have had to wait for their turn.
+    fn may_run_out(&self, at: usize, more: More) -> bool {
+        let a = &self.accounts[at];
+        let fuel = a.spent.saturating_add(more.fuel) > self.budget
+            || a.failed.saturating_add(more.fuel) >= failures(self.budget);
+        more.fuel > 0 && fuel || more.turns > 0 && a.turns.spent.saturating_add(more.turns) > a.turns.calm
+    }
+
+    /// How much more could have been used in any one cell so far, of the budget and of the turns, without anything there going
+    /// otherwise; `None` if the limits don't go by cell. What failures may use isn't in it. Nothing if some cell was in doubt: what is
+    /// known later can end that.
+    pub(super) fn room(&self) -> Option<u64> {
+        self.cells.as_ref()?;
+        if self.doubted {
+            return Some(0);
+        }
+        let accounts = if self.split() { &self.accounts[1..] } else { &self.accounts[..] };
+        let of = |a: &Account| self.budget.saturating_sub(a.spent).min(a.turns.calm.saturating_sub(a.turns.spent));
+        Some(accounts.iter().map(of).min().unwrap_or(self.budget))
+    }
+
+    /// Whether a run on `object` might not have taken place if all were known: with all that the unknown runs in its cell may have
+    /// cost, that would have run out.
+    pub(super) fn in_doubt(&mut self, object: ObjectId) -> bool {
+        if !self.may_run_out(0, self.more) {
+            return false;
+        }
+        self.split_now();
+        let at = self.at(object);
+        self.at_in_doubt(at)
+    }
+
+    /// The same of the account at `at`.
+    pub(super) fn at_in_doubt(&mut self, at: usize) -> bool {
+        if self.cells.is_none() || !self.split() {
+            return false;
+        }
+        for (o, more) in std::mem::take(&mut self.unknown) {
+            let at = self.at(o);
+            self.doubt.entry(at).or_default().add(more);
+        }
+        let doubt = self.doubt.get(&at).is_some_and(|&more| self.may_run_out(at, more));
+        self.doubted |= doubt;
+        doubt
     }
 
     /// All that the step's scripts have used, failed work too.
     pub(super) fn total(&self) -> u64 {
-        self.spent + self.failed
+        self.accounts[0].spent.saturating_add(self.accounts[0].failed)
     }
 
-    /// Who is stopped when the budget runs out (4.5): of those that used more than their small share, or of all that ran
-    /// if none did, the newest that a guest committed, or the newest if none of them is a guest's. `by` says it of a script
-    /// ([`Loaded::stops_by`]). Of two that activated together, the one with the later key.
-    pub(super) fn heaviest_newcomer(&self, by: impl Fn(&ScriptKey) -> Option<(bool, Frame)>) -> Option<ScriptKey> {
+    /// What was used of the turns.
+    pub(super) fn turns_spent(&self) -> u64 {
+        self.accounts[0].turns.spent()
+    }
+
+    /// Who is stopped when the budget runs out at `at` (4.5): of those that used more than their small share, or of all that
+    /// ran if none did, the newest that a guest committed, or the newest if none of them is a guest's. `by` says it of a
+    /// script ([`Loaded::stops_by`]). Of two that activated together, the one with the later key.
+    pub(super) fn heaviest_newcomer(
+        &self,
+        at: usize,
+        by: impl Fn(&ScriptKey) -> Option<(bool, Frame)>,
+    ) -> Option<ScriptKey> {
         let small = self.budget / SMALL_SHARE;
         let newest = |over: u64| {
-            let ran = self.by_script.iter().filter(|&(_, &n)| n > over).map(|(k, _)| *k);
+            let ran = self.accounts[at].by_script.iter().filter(|&(_, &n)| n > over).map(|(k, _)| *k);
             ran.max_by_key(|k| (by(k).unwrap_or((false, Frame(0))), *k))
         };
         newest(small).or_else(|| newest(0))
     }
 }
 
-/// The budget as one call spends it: everything goes to the script whose call it is, a method's work too.
-pub(super) struct Purse<'a> {
-    pub(super) work: &'a mut Work,
-    pub(super) payer: ScriptKey,
-    /// Where a run that takes turns ([`Turns`]) adds up what it costs, instead of taking it from the budget.
-    pub(super) turn: Option<&'a mut u64>,
+impl Account {
+    fn give_back(&mut self, by: ScriptKey, n: u64) {
+        self.spent = self.spent.saturating_sub(n);
+        if let Some(used) = self.by_script.get_mut(&by) {
+            *used = used.saturating_sub(n);
+        }
+    }
 }
 
-impl Purse<'_> {
-    pub(super) fn pay(&mut self, n: u64) -> Result<(), Fault> {
-        if let Some(used) = &mut self.turn {
-            **used += n;
-            return Ok(());
-        }
-        self.work.pay(self.payer, n)
-    }
+/// What a command costs that walks `walked` objects and makes `made`.
+pub(super) fn command(walked: usize) -> u64 {
+    COMMAND + WALKED * walked as u64
+}
 
-    /// What is left for a call.
-    pub(super) fn left(&self) -> u64 {
-        if self.turn.is_some() { u64::MAX } else { self.work.left() }
-    }
+/// Making `n` objects, besides the command.
+pub(super) fn makes(n: usize) -> u64 {
+    OBJECT * n as u64
+}
 
-    /// A system's call on `objects`, those with a row of every component in `join` ([`Loaded::join`]).
-    pub(super) fn system(
-        &mut self,
-        plan: &Plan,
-        join: &[ComponentId],
-        objects: &[ObjectId],
-        store: &SimStore,
-    ) -> Result<(), Fault> {
-        let shortest = join.iter().map(|&c| store.count(c)).min().unwrap_or(0);
-        let mut n = SYSTEM + STEP * (shortest * join.len()) as u64 + ROW * objects.len() as u64;
-        if plan.bound.iter().any(|b| b.id == pose::ID && b.through.is_none()) {
-            n += objects.iter().map(|&o| ancestors(store, o) * ANCESTOR).sum::<u64>();
-        }
-        self.pay(n)
-    }
+/// Removing `n` objects, besides the command.
+pub(super) fn removed(n: usize) -> u64 {
+    REMOVED * n as u64
+}
 
-    /// Making the memory of script `key` ready, `bytes` of it, at its first run in the frame.
-    pub(super) fn wake(&mut self, key: ScriptKey, bytes: usize) -> Result<(), Fault> {
-        if self.work.woken.insert(key) { self.pay(wake(bytes)) } else { Ok(()) }
-    }
+/// Reading `bytes` of command records.
+pub(super) fn records(bytes: usize) -> u64 {
+    bytes as u64 / BYTES
+}
 
-    /// One batch of `rows` objects over `bound`: each column in, and what may have changed compared.
-    pub(super) fn batch(&mut self, bound: &[Bound], rows: usize) -> Result<(), Fault> {
-        let bytes: u64 = bound.iter().map(|b| b.size as u64 * if b.access == Access::Write { 2 } else { 1 }).sum();
-        self.pay(BATCH + bytes * rows as u64 / BYTES)
-    }
+/// Writing a row of `bytes`.
+pub(super) fn row(bytes: usize) -> u64 {
+    CHANGED + bytes as u64 / BYTES
+}
 
-    /// Writing `rows`.
-    pub(super) fn rows(&mut self, rows: &Rows) -> Result<(), Fault> {
-        self.pay(written(rows))
-    }
-
-    /// Reading `bytes` of command records.
-    pub(super) fn records(&mut self, bytes: usize) -> Result<(), Fault> {
-        self.pay(bytes as u64 / BYTES)
-    }
-
-    /// A command that walks `walked` objects and makes `made`.
-    pub(super) fn command(&mut self, walked: usize, made: usize) -> Result<(), Fault> {
-        self.pay(COMMAND + WALKED * walked as u64 + OBJECT * made as u64)
-    }
-
-    /// Removing `n` objects, besides the command.
-    pub(super) fn removed(&mut self, n: usize) -> Result<(), Fault> {
-        self.pay(REMOVED * n as u64)
-    }
+/// What one that waits for a change costs for each run, besides what it does there.
+pub(super) fn one_call(plan: &Plan) -> u64 {
+    BATCH + each(plan)
 }
 
 pub(super) fn written(rows: &[(ComponentId, ObjectId, Vec<u8>)]) -> u64 {
@@ -283,8 +740,6 @@ pub(super) struct Turns {
     free: u64,
     /// What was used of the two, never more than both.
     spent: u64,
-    /// What the last pass used beyond them.
-    over: u64,
     /// While less than this is spent, twice as much would keep no link waiting.
     calm: u64,
 }
@@ -293,7 +748,7 @@ impl Turns {
     /// For a frame with `links` links in scripts that may run, beside a budget of `fuel` for the systems.
     pub(super) fn at_start(fuel: u64, links: usize) -> Turns {
         let half = fuel / 4;
-        Turns { each: (half / links.max(1) as u64).max(1), free: half, spent: 0, over: 0, calm: half / 2 }
+        Turns { each: (half / links.max(1) as u64).max(1), free: half, spent: 0, calm: half / 2 }
     }
 
     /// The most fuel one run may use.
@@ -301,29 +756,21 @@ impl Turns {
         fuel / 4
     }
 
-    /// Whether a link that has used `used` in its pass may run on one more object. **This alone decides that a link
-    /// waits** (3.7): always true, and every link that is due runs in the same step whatever it costs.
+    /// Whether a link that has used `used` in its pass may run on one more object. Always true, and every link that is due
+    /// runs in the same step whatever it costs.
     pub(super) fn another(&self, used: u64) -> bool {
         used < self.each + self.free
     }
 
-    /// A link's pass is over. What it used beyond its share and what was left of the free half is paid for by
-    /// [`Turns::settle`].
-    pub(super) fn end(&mut self, used: u64) {
+    /// A link's pass is over. Returns what it used beyond its share and what was left of the free half. The budget of all
+    /// scripts pays for that: every pass may run once, whatever that takes, so without it nothing would limit what they use
+    /// together.
+    pub(super) fn end(&mut self, used: u64) -> u64 {
         let beyond = used.saturating_sub(self.each);
         let free = beyond.min(self.free);
         self.free -= free;
-        self.over = beyond - free;
-        self.spent += used - self.over;
-    }
-
-    /// Takes what the last pass used beyond the turns from the budget of all scripts, for its script `payer`. Every pass
-    /// may run once, whatever that takes, so without this nothing would limit what they use together.
-    pub(super) fn settle(&mut self, work: &mut Work, payer: ScriptKey) -> Result<(), Fault> {
-        match std::mem::take(&mut self.over) {
-            0 => Ok(()),
-            over => work.pay(payer, over),
-        }
+        self.spent += used - (beyond - free);
+        beyond - free
     }
 
     pub(super) fn spent(&self) -> u64 {
@@ -342,18 +789,9 @@ pub(super) fn link_run(bytes: usize, used: u64, rows: &[(ComponentId, ObjectId, 
     LINK_RUN + bytes as u64 / LINK_BYTES + used + written(rows) + ANCESTOR * above
 }
 
-fn wake(bytes: usize) -> u64 {
+/// Making a script's memory ready, `bytes` of it, at its first run in the frame.
+pub(super) fn wake(bytes: usize) -> u64 {
     WAKE + bytes as u64 / WAKE_BYTES
-}
-
-/// [`Purse::wake`] for a method's script, on its caller's fuel.
-pub(super) fn wake_on(
-    fuel: &mut i64,
-    woken: &mut BTreeSet<ScriptKey>,
-    key: ScriptKey,
-    bytes: usize,
-) -> Result<(), Fault> {
-    if woken.insert(key) { charge(fuel, wake(bytes), "waking a script") } else { Ok(()) }
 }
 
 pub(super) fn ancestors(store: &SimStore, object: ObjectId) -> u64 {
@@ -370,11 +808,13 @@ mod tests {
     fn what_links_use_beyond_their_turns_comes_out_of_the_budget() {
         const FUEL: u64 = 1_000;
         let (small, large) = (Hash([1; 32]), Hash([2; 32]));
-        let (mut turns, mut work) = (Turns::at_start(FUEL, 10), Work::at_start(FUEL));
+        let mut work = Work::at_start(FUEL, 10, None);
+        let (one, none) = (ObjectId::from_u128(1), Arc::from([]));
         let mut pass = |script, used| {
-            assert!(turns.another(0), "each may run once");
-            turns.end(used);
-            (turns.settle(&mut work, script).is_ok(), turns.spent(), work.spent())
+            assert!(work.turn(one), "each may run once");
+            work.turned(one, used, &none);
+            work.pass_over(script);
+            (!work.over(), work.turns_spent(), work.accounts[0].spent)
         };
         // A share is 25, and 250 are free.
         assert_eq!(pass(small, 25), (true, 25, 0));
@@ -385,7 +825,7 @@ mod tests {
         }
         assert_eq!(pass(small, 25), (true, 450, 950), "one within its share still pays nothing");
         assert_eq!(pass(large, 225), (false, 475, 1_000));
-        assert_eq!(work.heaviest_newcomer(|_| None), Some(large));
+        assert_eq!(work.heaviest_newcomer(0, |_| None), Some(large));
     }
 
     /// (4.5, world-model.md 7.8a) Of those that used more than their small share, a guest's goes first, however old it is,
@@ -394,12 +834,14 @@ mod tests {
     fn of_the_heavy_ones_a_guests_goes_first_then_the_newest() {
         let budget = 10 * SMALL_SHARE;
         let (light, old, new) = (Hash([1; 32]), Hash([2; 32]), Hash([3; 32]));
-        let mut work = Work::at_start(budget);
-        assert!(work.pay(light, budget / SMALL_SHARE).is_ok());
-        assert!(work.pay(old, budget / 2).is_ok());
-        assert!(work.pay(new, budget).is_err());
+        let mut work = Work::at_start(budget, 0, None);
+        work.spend(0, light, budget / SMALL_SHARE);
+        work.spend(0, old, budget / 2);
+        assert!(!work.over());
+        work.spend(0, new, budget);
+        assert!(work.over());
         let at = |k: &ScriptKey| Frame(if *k == old { 1 } else { 2 });
-        let of = |guest: ScriptKey| work.heaviest_newcomer(|k| Some((*k == guest, at(k))));
+        let of = |guest: ScriptKey| work.heaviest_newcomer(0, |k| Some((*k == guest, at(k))));
         assert_eq!(of(old), Some(old), "a guest's old one before anyone's new one");
         assert_eq!(of(new), Some(new));
         assert_eq!(of(light), Some(new), "a guest's light one stays, and the newest of the others goes");
