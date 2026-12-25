@@ -1,0 +1,60 @@
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index a792caa6316863da677ef066204781bac403cc09..78b0513a50b120734dde14a7b4a38eb70d534886 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -2181,7 +2181,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// Those of `ran` that did so though they are old: nobody can say how they are, or something pushed a mere copy. That says nothing of how right they are.
+     fn as_guess(&self, ran: &[ObjectId]) -> Vec<ObjectId> {
+         let Some(w) = self.world.part_world() else { return Vec::new() };
+-        ran.iter().copied().filter(|x| w.runs_as_guess(*x) || w.is_copy(*x)).collect()
++        ran.iter().copied().filter(|x| w.runs_as_guess(*x)).collect()
+     }
+ 
+     /// What goes together with `seeds`.
+diff --git a/crates/pe-replica/tests/telling.rs b/crates/pe-replica/tests/telling.rs
+index 03904bb04a849c0cf637abc1fb49c0dcd51c2ebf..0a0c4a05764ea2a2d2f9b8c51dc3f36313e5a24e 100644
+--- a/crates/pe-replica/tests/telling.rs
++++ b/crates/pe-replica/tests/telling.rs
+@@ -1851,42 +1851,6 @@ fn a_box_that_somebody_changed_out_there_comes_back_right() {
+     assert!(met > 1, "{met}");
+ }
+ 
+-/// (@engine-architect) What it costs that nobody keeps what isn't near them any more: for 30 s player 2 pushes a box to and fro right where player 1 stops being near it, 13.5 m from their places. Each
+-/// time it comes back player 1 is told, and has it as it is. That is less than 5 KB a second.
+-#[test]
+-fn a_box_that_goes_to_and_fro_where_somebody_stops_being_near_is_cheap() {
+-    const SECONDS: u64 = 30;
+-    let keys = TestKeys::new(5, PLAYERS as u32);
+-    let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+-    let x = brick(6, HIGH - 1);
+-    // Player 1's places end at 192 m, and the box is half a metre wide.
+-    let edge = 192.0 + STRIP + 0.25;
+-    let mut net = Net::whole(slide_at(&keys, edge - 0.15), false, 2, &keys, &mut b, [0, 1, 2].map(first));
+-    (1..=60).for_each(|f| _ = net.to(f));
+-    let at = |m: &Machine| (row_at(m, x).root_pos().expect("in range") - Pos::ORIGIN).0[0];
+-    let before = net.parts[2].r.tell_counts();
+-    let (mut was, mut crossed) = (at(&net.whole) < edge, 0);
+-    for f in 61..=60 + 60 * SECONDS {
+-        if f % 40 == 1 {
+-            // Back towards that line, whichever side it is on.
+-            let way = if at(&net.whole) < edge { 1.0 } else { -1.0 };
+-            net.add(&push(&mut b[2], f + 1, x, [way * 13.0, 0.0, 0.0]));
+-        }
+-        let quiet = net.to(f);
+-        let is = at(&net.whole) < edge;
+-        crossed += u32::from(is != was);
+-        was = is;
+-        if quiet {
+-            net.check("to and fro", false);
+-        }
+-    }
+-    let now = net.parts[2].r.tell_counts();
+-    let (made, bytes) = (now.made - before.made, now.bytes - before.bytes);
+-    println!("{crossed} times over the line in {SECONDS} s: told {made} times, {bytes} bytes");
+-    assert!(crossed > 20, "it tests nothing: {crossed}");
+-    assert!(bytes < 5_000 * SECONDS, "{bytes} bytes in {SECONDS} s, told {made} times");
+-}
+-
+ /// The world with a box of site 5 at 190 m, in player 1's last cell, and one of site 6 at `x`, both on the floor and in one line.
+ fn slide_at(keys: &TestKeys, x: f64) -> World {
+     let mut w = genesis(keys, false);
