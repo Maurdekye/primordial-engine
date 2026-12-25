@@ -1,0 +1,97 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c096edc81257ea8639409fa668ab8e0e883ec393",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_player_joins_a_domain_of_cells",
+    "settling_catches_up_once_a_newcomer",
+    "whoever_comes_while_two_are_in_doubt",
+    "whoever_learns_late",
+    "whoever_stays_in_their_world_has_what_others_did_meanwhile",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c096edc81257ea8639409fa668ab8e0e883ec393",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-diverge",
+    "--lib"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c096edc81257ea8639409fa668ab8e0e883ec393",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "walking::",
+    "returning::",
+    "handed::",
+    "what_is_thrown_",
+    "what_goes_into_a_place_while",
+    "what_two_throw_into_the_place",
+    "a_place_goes_on_from_the_file",
+    "a_place_that_stood_in_unused",
+    "two_who_come_back_together",
+    "whoever_comes_to_a_slow_player_s_place",
+    "whoever_comes_to_a_place_whose_player_left",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1c00c9f5c492137aaa9f4e5e850a4a83995b1aee",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--test",
+    "still",
+    "--",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

@@ -188,6 +188,7 @@ impl World {
             return crate::edit::MAX_SHAPES;
         }
         self.store
+            // In a part: a settings row is in every one.
             .iter::<Limits>()
             .min_by_key(|(id, _)| *id)
             .map_or(crate::edit::MAX_SHAPES, |(_, l)| l.max_shapes.min(SHAPES_CEILING) as usize)
@@ -199,6 +200,7 @@ impl World {
             return Vec::new();
         }
         let mut v: Vec<PlayerRow> =
+            // In a part: those here are moved here.
             self.store.iter::<Player>().map(|(body, p)| PlayerRow { body, owner: p.owner, player: *p }).collect();
         v.sort_unstable_by_key(|p| p.body);
         v
@@ -207,12 +209,13 @@ impl World {
     /// `member`'s player body, if the preset gave it one (8.2).
     pub fn body_of(&self, member: MemberKey) -> Option<ObjectId> {
         self.store.registry().get(crate::components::ids::PLAYER)?;
+        // In a part: none may only mean that it is elsewhere: whoever acts on that asks `arrive`.
         self.store.iter::<Player>().filter(|(_, p)| p.owner == member).map(|(b, _)| b).min()
     }
 
     /// The author's own body's row: `Unknown` or `Deleted` without the object, `NotYourHand` without a `Player` row
     /// owned by `author` [I: a body is the member's own as a hand is; pe-seams has no reason of its own for it yet].
-    fn own_body(&self, author: MemberKey, body: ObjectId) -> Result<Player, Reason> {
+    pub(crate) fn own_body(&self, author: MemberKey, body: ObjectId) -> Result<Player, Reason> {
         if !self.store.exists(body) {
             return Err(self.absent(body));
         }
@@ -327,6 +330,7 @@ impl World {
 
     /// Every player here with its body's name (empty for a body without one), by its key, in body order.
     pub fn player_names(&self) -> Vec<(MemberKey, &str)> {
+        // In a part: names of the players that are here, for a display.
         self.store.iter::<Player>().map(|(b, p)| (p.owner, self.player_name(b).unwrap_or(""))).collect()
     }
 
@@ -407,6 +411,7 @@ impl World {
             t.body_packs.remove(&hand);
         }
         let held = |c: &crate::world::Claim| c.member == author && hands.iter().any(|&(h, _)| h == c.hand);
+        // In a part: each row by itself, and those of what is here are.
         if self.claims.values().any(held) {
             Arc::make_mut(&mut self.claims).retain(|_, c| !held(c));
         }
@@ -504,6 +509,7 @@ impl World {
     pub(crate) fn end_frame_players(&mut self, f: Frame) {
         let g = f.next();
         // A ground that no longer counts at `g` leaves the table (8.1's `Supports`).
+        // In a part: each row by itself, and those of what is here are.
         if self.inputs.grounds.values().any(|&(_, until)| until < g) {
             Arc::make_mut(&mut self.inputs).grounds.retain(|_, &mut (_, until)| until >= g);
         }
@@ -540,6 +546,7 @@ impl World {
         if self.store.registry().get(crate::components::ids::PLAYER).is_none() {
             return;
         }
+        // In a part: those here are moved here.
         let rows: Vec<(ObjectId, Player)> = self.store.iter::<Player>().map(|(b, p)| (b, *p)).collect();
         let mut done = Vec::new();
         for (body, old) in rows {

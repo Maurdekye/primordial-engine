@@ -1,0 +1,1231 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 30e9c827693c44b1c73ca2be1bb4ac9d5f3bf7e3..52eab402733f49b679e4fbae7ae367b8442ad995 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -24,7 +24,7 @@ use pe_diverge::cells::signed_bytes;
+ use pe_diverge::{CellEvent, Cells, CellsProof, Want};
+ use pe_seams::cubes::{EVERYTHING, cube_at};
+ use pe_seams::presence::walking::{
+-    Came, CellAsk, Gave as Gives, LinkCounts, NotTaken, Says, Sees, Walks, Wanted, Zone,
++    Came, CellAsk, Gave as Gives, LinkCounts, Newly, NotTaken, Says, Sees, Walks, Wanted, Zone,
+ };
+ use pe_seams::presence::{
+     Centres, Event, GROUND, Going, Lack as Lacking, Loading, ORDINARY, Presences, Range, Reach, Trail, Whom,
+@@ -683,10 +683,6 @@ impl Sees for Now<'_> {
+         self.apart.contains_key(cube)
+     }
+ 
+-    fn on(&self, level: i32) -> Vec<CellKey> {
+-        self.zone.on(level)
+-    }
+-
+     fn alone(&self) -> &[(CellKey, bool)] {
+         self.loading.alone
+     }
+@@ -727,10 +723,6 @@ impl Sees for Around<'_, '_> {
+         self.of.apart(cube)
+     }
+ 
+-    fn on(&self, level: i32) -> Vec<CellKey> {
+-        self.of.on(level)
+-    }
+-
+     fn alone(&self) -> &[(CellKey, bool)] {
+         &self.alone
+     }
+@@ -1782,7 +1774,6 @@ impl Walking {
+             && let Some(range) = s.all.range(&s.me).filter(|r| r.signed_at() <= frame)
+             && self.renewed.as_ref().is_none_or(|(at, f, all)| Some(at) != range.centres() || !all && frame > *f)
+         {
+-            let newly = |c: &CellKey, since: Frame| range.ring_since(c).is_some_and(|f| since < f && f <= frame);
+             let right = |c: &CellKey, since: Frame, within: bool| {
+                 let time = (since, frame);
+                 if within {
+@@ -1791,7 +1782,7 @@ impl Walking {
+                 }
+                 !self.doubt.contains(c) && !trail.is_old(c, &s.me, s.all, time)
+             };
+-            let (moved, all) = walks.renew(frame, &n.zone, &newly, &right);
++            let (moved, all) = walks.renew(frame, &n.zone, &Newly::Ring(range), &right);
+             self.counts.renewed += moved as u64;
+             // With a guess left out it is looked again, once for each frame that is stated.
+             self.renewed = range.centres().map(|at| (at.clone(), frame, all));
+@@ -2236,7 +2227,7 @@ impl Walking {
+         if !still.is_empty() {
+             self.stay_old(&still, as_of);
+             if let Some(w) = replica.walks() {
+-                w.renew(as_of, &zone, &|_, _| true, &|c, _, within| !within && still.contains(c));
++                w.renew(as_of, &zone, &Newly::Any(&|_, _| true), &|c, _, within| !within && still.contains(c));
+             }
+         }
+         if !nothing.is_empty() && replica.walks().is_some_and(|w| w.stands_empty(&nothing, as_of)) {
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 3e2c657cf3d1cf0d0bdfd333c6e4d483cb4a1d26..7cb3b580f4e3f5ac3ba525e79bf50d7f1ba41c44 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -11,7 +11,7 @@
+ 
+ use pe_core::coords::{CellKey, MIN_LEVEL};
+ use pe_seams::presence::walking::{
+-    Came, CellAsk, ForTheDisk, Gave, LinkCounts, NotTaken, Says, Sees, Walks, Wanted, Zone,
++    Came, CellAsk, ForTheDisk, Gave, LinkCounts, Newly, NotTaken, Says, Sees, Walks, Wanted, Zone,
+ };
+ use pe_seams::told::state_hash;
+ use pe_world::World;
+@@ -503,24 +503,43 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+         &mut self,
+         at: Frame,
+         zone: &Zone,
+-        newly: &dyn Fn(&CellKey, Frame) -> bool,
++        newly: &Newly<'_>,
+         right: &dyn Fn(&CellKey, Frame, bool) -> bool,
+     ) -> (usize, bool) {
+         let (Some((world, _)), Some(present)) = (self.state_of(at), self.world.part_world()) else { return (0, false) };
+         let Some(from) = present.here().all_from() else { return (0, true) };
+         let now = world.cells_now();
++        let since = pe_world::walk::since;
++        // By what is known by now: the states kept for others don't hear of it. Empty ones too: whoever says that nothing lies there has to
++        // be as sure of it.
++        let mut look: Vec<(CellKey, Known)> = Vec::new();
++        present.here().each_level(
++            zone.floor(),
++            |level| zone.span(level),
++            |cells| match newly {
++                Newly::Ring(range) => {
++                    let came = |a: usize, x: i128| range.along_ring(cells.level(), a, x).filter(|f| *f <= at);
++                    look.extend(
++                        cells.each_since(&std::array::from_fn(|a| cells.along(a).map(|x| came(a, x)).collect())),
++                    );
++                }
++                Newly::Any(is) => look.extend(cells.each().filter(|(c, k)| since(k).is_some_and(|s| is(c, s)))),
++            },
++        );
+         // A mark counts the steps of every session, a copy the frames of this one.
+-        let stopped =
+-            |c: &CellKey| present.cell_stands(c).map(|step| Frame(step.saturating_sub(present.steps_before())));
+-        let to_renew = |c: &CellKey, since: Frame| newly(c, since) || stopped(c).is_some_and(|f| since < f && f <= at);
++        let stopped = present.cells_that_stand(zone).into_iter().filter(|(c, _)| c.level < from);
++        look.extend(stopped.filter_map(|(c, step)| {
++            let f = Frame(step.saturating_sub(present.steps_before()));
++            let known = present.here().known(&c)?;
++            (f <= at && since(&known).is_some_and(|s| s < f)).then_some((c, known))
++        }));
++        // The largest first.
++        look.sort_unstable_by_key(|(c, _)| (std::cmp::Reverse(c.level), c.c));
++        look.dedup_by_key(|(c, _)| *c);
+         let (mut cells, mut all) = (BTreeMap::<CellKey, Known>::new(), true);
+         let mut cubes: BTreeMap<CellKey, bool> = BTreeMap::new();
+-        // Empty ones too: whoever says that nothing lies there has to be as sure of it. The largest first.
+-        for cell in (zone.floor()..from).rev().flat_map(|level| zone.on(level)) {
+-            // By what is known by now: the states kept for others don't hear of it.
+-            let Some(known) = present.here().known(&cell) else { continue };
+-            let since =
+-                pe_world::walk::since(&known).filter(|s| *s < at && to_renew(&cell, *s) && right(&cell, *s, false));
++        for (cell, known) in look {
++            let since = since(&known).filter(|s| *s < at && right(&cell, *s, false));
+             let Some(since) = since.filter(|_| !covers(&cubes, &cell)) else { continue };
+             let Some(then) = now.asked(&CellAsk { cell, within: false, have: None }, zone, &|_, _| true) else {
+                 // A guess.
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index 564de3dde2d3121d1d21ad39df048096ea345192..199308356ede88981ad96934bdb173283f579273 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -11,7 +11,7 @@ use pe_core::coords::CellKey;
+ use pe_replica::mock::MockClock;
+ use pe_replica::{KeptPolicy, PeWorld, ReplicaConfig, ReplicaImpl};
+ use pe_seams::cubes::EVERYTHING;
+-use pe_seams::presence::walking::{Came, CellAsk, Gave, Left, NotTaken, Says, Sees, Walks, Wanted};
++use pe_seams::presence::walking::{Came, CellAsk, Gave, Left, Newly, NotTaken, Says, Sees, Walks, Wanted};
+ use pe_seams::presence::{Centres, ORDINARY, Zone};
+ use pe_seams::test_util::{EntryBuilder, TestKeys};
+ use pe_seams::{Class, DomainId, EntrySource, Frame, HostTime, MemberKey, ObjectId, Offset, Pos, Replica, SignedEntry};
+@@ -237,9 +237,6 @@ impl Sees for Wants {
+     fn apart(&self, cube: &CellKey) -> bool {
+         self.apart.contains(cube)
+     }
+-    fn on(&self, level: i32) -> Vec<CellKey> {
+-        self.zone.on(level)
+-    }
+ }
+ 
+ /// A request and its answer, on their way.
+@@ -608,9 +605,9 @@ fn a_place_that_nobody_was_in_is_right_as_of_later_without_a_question() {
+     // The air above it has nothing in it, and whoever is to say so has to be sure of that too.
+     let air = CellKey { level: ORDINARY, c: [6, 1, 0] };
+     let right = |c: &CellKey, s: Frame, _: bool| *c == place(6) && s == was[1] || *c == air;
+-    assert_eq!(two.walker.walks().renew(at, &wants.zone, &|_, _| true, &right), (2, true));
++    assert_eq!(two.walker.walks().renew(at, &wants.zone, &Newly::Any(&|_, _| true), &right), (2, true));
+     assert_eq!([place(5), place(6), air].map(|c| since(&two, c)), [Some(was[0]), Some(at), Some(at)]);
+-    assert_eq!(two.walker.walks().renew(at, &wants.zone, &|_, _| true, &right), (0, true), "once");
++    assert_eq!(two.walker.walks().renew(at, &wants.zone, &Newly::Any(&|_, _| true), &right), (0, true), "once");
+     (0..20).for_each(|_| {
+         f += 1;
+         two.to(f);
+@@ -698,7 +695,7 @@ fn whoever_has_just_left_a_place_is_sure_of_it() {
+     assert!(stopped.is_some_and(|s| s >= 101), "nobody is there any more: {stopped:?}");
+     assert!(!two.walker.world().has_surely(&me, brick(0, 0)), "the copy is from before that");
+     let at = two.walker.walks().asks_as_of().expect("stated");
+-    let none = |_: &CellKey, _: Frame| false;
++    let none = Newly::Any(&|_, _| false);
+     assert_eq!(two.walker.walks().renew(at, &zone(2, 2), &none, &|_, _, _| false).0, 0, "somebody may have been there");
+     assert!(!two.walker.world().has_surely(&me, brick(0, 0)));
+     assert!(two.walker.walks().renew(at, &zone(2, 2), &none, &|_, _, _| true).0 > 0);
+@@ -738,7 +735,7 @@ fn renewing_a_large_cell_says_nothing_of_the_small_ones_in_it() {
+         }
+         let at = two.walker.walks().asks_as_of().expect("stated");
+         let right = |c: &CellKey, _: Frame, within: bool| *c == large && (all || !within);
+-        assert_eq!(two.walker.walks().renew(at, &wants.zone, &|_, _| true, &right), (1, true));
++        assert_eq!(two.walker.walks().renew(at, &wants.zone, &Newly::Any(&|_, _| true), &right), (1, true));
+         assert_eq!(since(&two, &large), Some(at));
+         assert_eq!(since(&two, &small), if goes { None } else { Some(if all { at } else { was }) }, "{all} {goes}");
+     }
+diff --git a/crates/pe-seams/src/presence.rs b/crates/pe-seams/src/presence.rs
+index 9ae87bd18a74936789321c80ea67c2c7ed23d9ef..44f81f66f47cb5e84d0c9561adb21fdf7d751e73 100644
+--- a/crates/pe-seams/src/presence.rs
++++ b/crates/pe-seams/src/presence.rs
+@@ -389,8 +389,8 @@ impl Range {
+         }
+     }
+ 
+-    /// The same for the range with its [`RING`].
+-    fn along_ring(&self, level: i32, axis: usize, x: i128) -> Option<Frame> {
++    /// The same for the range with its [`RING`]: a cell came into that with the last of its three coordinates.
++    pub fn along_ring(&self, level: i32, axis: usize, x: i128) -> Option<Frame> {
+         match &self.0 {
+             Kind::Everywhere(from) => Some(*from),
+             Kind::Cells { centres, n, ring, .. } => {
+diff --git a/crates/pe-seams/src/presence/walking.rs b/crates/pe-seams/src/presence/walking.rs
+index 6c1de63f1ea895ec3213f09013e7747c446a1fb5..ac3d015e3bc623e418736a2e4e9902f23e275273 100644
+--- a/crates/pe-seams/src/presence/walking.rs
++++ b/crates/pe-seams/src/presence/walking.rs
+@@ -52,6 +52,12 @@ impl Zone {
+         })
+     }
+ 
++    /// The lowest and the highest coordinates on `level`; `None` below its smallest.
++    pub fn span(&self, level: i32) -> Option<([i128; 3], [i128; 3])> {
++        let (c, n) = (self.centres.at(level)?.c, i128::from(self.cells));
++        Some((c.map(|x| x - n), c.map(|x| x + n)))
++    }
++
+     /// Its cells on `level`; none below its smallest.
+     pub fn on(&self, level: i32) -> Vec<CellKey> {
+         let Some(c) = self.centres.at(level).map(|c| c.c) else { return Vec::new() };
+@@ -199,6 +205,14 @@ pub enum NotTaken {
+     Whole,
+ }
+ 
++/// Which cells may be right as of later than it is known ([`Walks::renew`]), beside those in which time has stopped.
++pub enum Newly<'a> {
++    /// Those that came into this range, or into the ring around it, after the frame they were right at.
++    Ring(&'a Range),
++    /// Those for which this holds, with that frame.
++    Any(&'a dyn Fn(&CellKey, Frame) -> bool),
++}
++
+ /// What a driver knows of the cells that its replica doesn't.
+ pub trait Sees {
+     /// Whether this cell is to be here. If it isn't, neither is any smaller one in it.
+@@ -211,8 +225,6 @@ pub trait Sees {
+     fn doubts_in(&self, cube: &CellKey, since: Frame) -> bool;
+     /// Whether nobody has this cube whole, so its cells are asked for one by one.
+     fn apart(&self, cube: &CellKey) -> bool;
+-    /// Every cell of this level that may be wanted.
+-    fn on(&self, level: i32) -> Vec<CellKey>;
+     /// Cells that are wanted each by itself, wherever they are ([`Walks::alone`]).
+     fn alone(&self) -> &[(CellKey, bool)] {
+         &[]
+@@ -293,14 +305,14 @@ pub trait Walks {
+     fn is_same(&self, at: Frame, zone: &Zone, ask: &CellAsk, sure: &dyn Fn(&CellKey, Frame) -> bool) -> bool;
+     /// This player's copies are right as of `at` too, without anybody having been asked: of every cell of the zone that is here,
+     /// also an empty one, for which `right` holds with the frame it was right at before; with `true` it is asked for all that is smaller
+-    /// in it too, wherever that lies. `newly`: whether it came into the player's ring since that frame; one in which time has stopped since
+-    /// then counts too, whoever left it. How many, and whether that was all: a guess is left out. It costs the cells of the zone and no
++    /// in it too, wherever that lies. Only `newly` ones are looked at, and those in which time has stopped since that frame, whoever left
++    /// them. How many, and whether that was all: a guess is left out. It costs what is looked at, a copy for each cell of the zone, and no
+     /// step. A roll-back to before `at` forgets it.
+     fn renew(
+         &mut self,
+         at: Frame,
+         zone: &Zone,
+-        newly: &dyn Fn(&CellKey, Frame) -> bool,
++        newly: &Newly<'_>,
+         right: &dyn Fn(&CellKey, Frame, bool) -> bool,
+     ) -> (usize, bool);
+     /// Nobody who is here has any copy of these cells, and nobody is present in them: they are here from `at` on with nothing in them. No
+@@ -707,6 +719,58 @@ mod tests {
+         assert!(some > 0, "it tests nothing");
+     }
+ 
++    /// Where something may be old in a cube, something may be in each larger cube around it: whoever walks asks for 64 cubes at once and
++    /// looks at none of them if nothing in the large one may be (pe-world's `World::lacks`). Wherever three players stood and for how
++    /// long, also if one of them turned out to have been gone; and if only the ring counts, of what lies in that. Red with nobody beside a
++    /// cube counted.
++    #[test]
++    fn a_cube_is_doubted_if_anything_in_it_is() {
++        const ALL: [MemberKey; 3] = [ME, YOU, MemberKey([3; 32])];
++        let (floor, top) = (ORDINARY - 1, ORDINARY + 3);
++        let (mut sure, mut old) = (0u64, 0u64);
++        for seed in 1..=80u64 {
++            let mut n = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
++            let mut dice = |of: u64| {
++                n ^= n << 13;
++                n ^= n >> 7;
++                n ^= n << 17;
++                n % of
++            };
++            let mut t = Trail::new(60, Frame(0), Presences::default());
++            t.add(Frame(0), 0, Event::Reach { reach: Reach::Cells(1 + dice(2) as u8), members: vec![] });
++            let mut now = 0;
++            for turn in 0..12u64 {
++                now += dice(200);
++                let who = ALL[if turn < 3 { turn } else { dice(3) } as usize];
++                let place = Offset(std::array::from_fn(|_| (dice(12) as f64 - 5.5) * 32.0));
++                let centres = Centres::of(Pos::ORIGIN.checked_add(place).expect("in range"), floor).expect("a place");
++                t.add(Frame(now), turn, Event::Signed { who, centres, jumps: true });
++            }
++            if dice(2) == 0 {
++                t.undoes(&YOU, Frame(now / 2), Frame(now * 3 / 4));
++            }
++            now += 1 + dice(100);
++            let all = t.at(Frame(now));
++            let range = all.range(&ME).expect("they signed it");
++            for _ in 0..200 {
++                let time = (Frame(dice(now)), Frame(now));
++                let c: [i128; 3] = std::array::from_fn(|_| i128::from(dice(48)) - 24);
++                let cubes = (floor..=top).map(|level| CellKey { level, c: c.map(|x| x >> (level - floor)) });
++                for ring in [false, true] {
++                    let mut smaller = false;
++                    for cube in cubes.clone() {
++                        let itself = t.is_old(&cube, &ME, &all, time) && (!ring || range.ring_since(&cube).is_some());
++                        let any = t.is_old_in(&cube, &ME, &all, time, ring);
++                        assert!(any || !itself && !smaller, "seed {seed}, {cube:?}, {time:?}, only the ring: {ring}");
++                        (smaller, old) = (any, old + u64::from(itself));
++                    }
++                    sure += u64::from(!smaller);
++                }
++            }
++        }
++        assert!(sure > 1_000 && old > 1_000, "it tests nothing: {sure}, {old}");
++    }
++
+     /// Somebody crashed at frame 300, and that is known only at 800. A copy from in between has what ran in their place after that, so it's old, and
+     /// one from after 800 isn't. Nor is one from before, or of a place where they weren't. Red without it.
+     #[test]
+diff --git a/crates/pe-world/src/here.rs b/crates/pe-world/src/here.rs
+index b4db8d32b1f981423670e2fb23307493b0709634..a3ea662e80758ac895ed8f680dbc30e419981b37 100644
+--- a/crates/pe-world/src/here.rs
++++ b/crates/pe-world/src/here.rs
+@@ -26,6 +26,10 @@ use crate::places::{CELLS_PER_SIZE, Places, level_of};
+ use crate::too_far::{Reaches, Touches};
+ use crate::world::World;
+ 
++pub(crate) mod levels;
++
++pub use levels::Level;
++
+ /// What a machine has of one cell it doesn't miss.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum CellState {
+@@ -100,6 +104,7 @@ struct Map {
+     /// Objects that are nowhere, and those that have no children but the ones here, by what whoever made the map knows besides.
+     never: BTreeSet<ObjectId>,
+     closed: BTreeSet<ObjectId>,
++    counted: levels::Counted,
+ }
+ 
+ /// Cubes of the largest level that isn't always here, from the lowest to the highest place, each here with all in it as of one
+@@ -124,14 +129,17 @@ impl Here {
+     /// A machine with every cell from level `from` on, and nothing of the smaller ones yet.
+     pub fn only_from(from: i32) -> Here {
+         let (never, closed) = Default::default();
+-        Here(Some(Arc::new(Map { from, cells: BTreeMap::new(), beyond: None, never, closed })))
++        let counted = levels::Counted::default();
++        Here(Some(Arc::new(Map { from, cells: BTreeMap::new(), beyond: None, never, closed, counted })))
+     }
+ 
+     /// The cubes one level below those that are always here, from `lo` to `hi`, both among them, are here with all in them as of
+     /// `since`, but for those that have an entry. It costs nothing, however many they are; [`Self::entries`] doesn't name them.
+     pub fn with_beyond(mut self, lo: [i128; 3], hi: [i128; 3], since: Frame) -> Here {
+         if let Some(m) = &mut self.0 {
+-            Arc::make_mut(m).beyond = Some(Beyond { lo, hi, since, not: BTreeSet::new() });
++            let m = Arc::make_mut(m);
++            m.beyond = Some(Beyond { lo, hi, since, not: BTreeSet::new() });
++            m.counted.forget();
+         }
+         self
+     }
+@@ -924,6 +932,7 @@ impl Map {
+     }
+ 
+     fn change(&mut self, cell: CellKey, known: Option<Known>, within: bool) {
++        self.counted.forget();
+         // One of the cubes beyond, or something in it, goes by entries of its own from here on.
+         let up = self.from - 1 - cell.level;
+         let top = CellKey { level: self.from - 1, c: cell.c.map(|x| x.checked_shr(up as u32).unwrap_or(x >> 127)) };
+diff --git a/crates/pe-world/src/here/levels.rs b/crates/pe-world/src/here/levels.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3deb7a0dfc63dcbc39459bf7c86b1dd163f92319
+--- /dev/null
++++ b/crates/pe-world/src/here/levels.rs
+@@ -0,0 +1,493 @@
++//! What is known of every cell of a range or a zone, without looking each one up: a range of 8 has 17 cells along each axis on each
++//! of ten levels, about 49,000, and each look climbs up to ten levels.
++//!
++//! - **Level by level, from the largest down** ([`Here::each_level`]). A cell takes what is known of the one around it, and the map's
++//!   own entries go on top of that. So it costs a copy for each cell, and one look for each entry.
++//! - **No further down than anything can be another there** ([`Here::lacks_in`]): below the smallest entry every cell is as the one around
++//!   it.
++//! - **What a range lacks is kept with the map** ([`Counted`]) until either changes. At rest it costs nothing.
++
++use std::sync::{Arc, Mutex};
++
++use pe_core::coords::{CellKey, MAX_LEVEL};
++use pe_seams::Frame;
++use pe_seams::presence::{Centres, Range};
++use pe_seams::statement::{Lack, outermost};
++
++use super::{Beyond, CellState, Here, Known, Map};
++
++/// The cells of one level from the lowest to the highest, both among them, with what is known of each.
++#[derive(Clone, Debug)]
++pub struct Level {
++    level: i32,
++    lo: [i128; 3],
++    wide: [usize; 3],
++    nearest: Vec<Option<Nearest>>,
++}
++
++/// The entry of a cell, or of the nearest cube around it that has one.
++#[derive(Clone, Copy, Debug)]
++struct Nearest {
++    known: Known,
++    own: bool,
++}
++
++impl Level {
++    /// `None` for no cells. Those past the end of the space aren't among them.
++    fn of(level: i32, (lo, hi): ([i128; 3], [i128; 3])) -> Option<Level> {
++        let end = 1i128 << (MAX_LEVEL - level);
++        let (lo, hi) = (lo.map(|x| x.max(-end)), hi.map(|x| x.min(end - 1)));
++        let some = (0..3).all(|a| lo[a] <= hi[a]);
++        some.then(|| Level {
++            level,
++            lo,
++            wide: std::array::from_fn(|a| (hi[a] - lo[a]) as usize + 1),
++            nearest: Vec::new(),
++        })
++    }
++
++    pub fn level(&self) -> i32 {
++        self.level
++    }
++
++    fn len(&self) -> usize {
++        self.wide.iter().product()
++    }
++
++    fn hi(&self, axis: usize) -> i128 {
++        self.lo[axis] + self.wide[axis] as i128 - 1
++    }
++
++    /// Where `c` is among them; `None` for one that isn't.
++    fn place(&self, c: &[i128; 3]) -> Option<usize> {
++        let at = |a: usize| usize::try_from(c[a] - self.lo[a]).ok().filter(|x| *x < self.wide[a]);
++        Some((at(0)? * self.wide[1] + at(1)?) * self.wide[2] + at(2)?)
++    }
++
++    /// The cells, by x, then y, then z.
++    fn cells(&self) -> impl Iterator<Item = CellKey> + use<> {
++        let (level, lo, [x, y, z]) = (self.level, self.lo, self.wide.map(|w| w as i128));
++        let all = (0..x).flat_map(move |x| (0..y).flat_map(move |y| (0..z).map(move |z| [x, y, z])));
++        all.map(move |by| CellKey { level, c: std::array::from_fn(|a| lo[a] + by[a]) })
++    }
++
++    /// What is known of `cell`, as [`Here::known`] has it. `None` for one that isn't among them, too.
++    pub fn known(&self, cell: &CellKey) -> Option<Known> {
++        self.at(self.place(&cell.c).filter(|_| cell.level == self.level)?)
++    }
++
++    fn at(&self, place: usize) -> Option<Known> {
++        self.nearest[place].filter(|n| n.own || n.known.within).map(|n| n.known)
++    }
++
++    /// Every cell of which anything is known, with that, by x, then y, then z.
++    pub fn each(&self) -> impl Iterator<Item = (CellKey, Known)> + '_ {
++        self.cells().enumerate().filter_map(|(n, c)| Some((c, self.at(n)?)))
++    }
++
++    /// The same, but only those that came later than the frame they are right at. A cell came with the last of its three coordinates, and
++    /// `rows` say when each of those did, by axis, from the lowest on. One without a frame hasn't come.
++    pub fn each_since<'a>(&'a self, rows: &'a [Vec<Option<Frame>>; 3]) -> impl Iterator<Item = (CellKey, Known)> + 'a {
++        let [x, y, z] = self.wide;
++        let all = (0..x).filter_map(move |i| Some((i, rows[0][i]?))).flat_map(move |(i, a)| {
++            (0..y)
++                .filter_map(move |j| Some((j, rows[1][j]?.max(a))))
++                .flat_map(move |(j, b)| (0..z).filter_map(move |k| Some(([i, j, k], rows[2][k]?.max(b)))))
++        });
++        all.filter_map(move |(by, came)| {
++            let known = self.at((by[0] * y + by[1]) * z + by[2])?;
++            let (CellState::Whole { since } | CellState::Started { since }) = known.state else { return None };
++            let c = || std::array::from_fn(|a| self.lo[a] + by[a] as i128);
++            (since < came).then(|| (CellKey { level: self.level, c: c() }, known))
++        })
++    }
++
++    /// Whether `cell` is among them.
++    pub fn has(&self, cell: &CellKey) -> bool {
++        cell.level == self.level && self.place(&cell.c).is_some()
++    }
++
++    /// The cubes `up` levels further up that any of them lie in, in order, each with the frame at which all of those in it were right that
++    /// are among them; `None` if it isn't the same for all, or if one isn't here with everything in it.
++    pub fn alike(&self, up: u32) -> Vec<(CellKey, Option<Frame>)> {
++        let lo = self.lo.map(|x| x >> up);
++        let wide: [usize; 3] = std::array::from_fn(|a| ((self.hi(a) >> up) - lo[a]) as usize + 1);
++        let mut all: Vec<Option<Option<Frame>>> = vec![None; wide.iter().product()];
++        let to: [Vec<usize>; 3] =
++            std::array::from_fn(|a| self.along(a).map(|x| ((x >> up) - lo[a]) as usize).collect());
++        let places = to[0].iter().flat_map(|i| {
++            let (y, z) = (&to[1], &to[2]);
++            y.iter().flat_map(move |j| z.iter().map(move |k| (i * wide[1] + j) * wide[2] + k))
++        });
++        for (at, cube) in places.enumerate() {
++            let since = self.at(at).filter(|k| k.within).and_then(|k| match k.state {
++                CellState::Whole { since } | CellState::Started { since } => Some(since),
++                CellState::Coming => None,
++            });
++            all[cube] = Some(all[cube].map_or(since, |had| had.filter(|had| Some(*had) == since)));
++        }
++        let cubes = Level { level: self.level + up as i32, lo, wide, nearest: Vec::new() };
++        cubes.cells().zip(all).filter_map(|(c, since)| Some((c, since?))).collect()
++    }
++
++    /// The coordinates along `axis`.
++    pub fn along(&self, axis: usize) -> std::ops::RangeInclusive<i128> {
++        self.lo[axis]..=self.hi(axis)
++    }
++}
++
++/// For each coordinate along each axis of `level`, where the cube around it is along that axis in `around`.
++fn ways_up(level: &Level, around: &Level) -> [Vec<Option<usize>>; 3] {
++    std::array::from_fn(|a| {
++        let up = |x: i128| usize::try_from((x >> 1) - around.lo[a]).ok().filter(|x| *x < around.wide[a]);
++        level.along(a).map(up).collect()
++    })
++}
++
++/// Of each cell of `level` in turn, where the one around it is in `around`; `None` for one that isn't there.
++fn each_up(up: &[Vec<Option<usize>>; 3], around: &Level) -> impl Iterator<Item = Option<usize>> {
++    let [_, y, z] = around.wide;
++    up[0].iter().flat_map(move |i| {
++        up[1].iter().flat_map(move |j| up[2].iter().map(move |k| Some(((*i)? * y + (*j)?) * z + (*k)?)))
++    })
++}
++
++impl Map {
++    /// The entries of the cells of `level`.
++    fn own(&self, level: &Level) -> impl Iterator<Item = (usize, Known)> {
++        let end = |x: i128, y: i128| CellKey { level: level.level, c: [x, y, y] };
++        let slab = self.cells.range(end(level.lo[0], i128::MIN)..=end(level.hi(0), i128::MAX));
++        slab.filter_map(move |(c, k)| Some((level.place(&c.c)?, *k)))
++    }
++
++    /// Fills in what is known of the cells of `level`, `around` being the level above.
++    fn fill(&self, level: &mut Level, around: Option<&Level>) {
++        let own: Vec<(usize, Known)> = self.own(level).collect();
++        let len = level.len();
++        level.nearest.clear();
++        match around {
++            Some(around) => {
++                let up = ways_up(level, around);
++                let cells = level.cells();
++                let nearest = each_up(&up, around).zip(cells).map(|(up, cell)| match up {
++                    Some(up) => around.nearest[up].map(|n| Nearest { own: false, ..n }),
++                    None => self.outer(&cell).map(|(_, known)| Nearest { known, own: false }),
++                });
++                level.nearest.extend(nearest);
++            }
++            None => {
++                level.nearest.resize(len, None);
++                if let Some(b) = &self.beyond {
++                    self.fill_beyond(level, b);
++                }
++            }
++        }
++        for (at, known) in own {
++            level.nearest[at] = Some(Nearest { known, own: true });
++        }
++    }
++
++    fn fill_beyond(&self, level: &mut Level, b: &Beyond) {
++        let known = Known { state: CellState::Whole { since: b.since }, within: true };
++        let is = |a: usize, x: i128| (b.lo[a]..=b.hi[a]).contains(&x);
++        for (n, c) in level.cells().enumerate() {
++            if (0..3).all(|a| is(a, c.c[a])) {
++                level.nearest[n] = Some(Nearest { known, own: true });
++            }
++        }
++        for c in &b.not {
++            if let Some(n) = level.place(&c.c) {
++                level.nearest[n] = None;
++            }
++        }
++    }
++
++    /// What of `range` isn't here, a cube with all in it where none of that is.
++    fn lacks_in(&self, range: &Range) -> Vec<Lack> {
++        let floor = range.floor();
++        let mut levels: Vec<Level> = Vec::new();
++        for level in (floor..self.from).rev() {
++            let Some(l) = range.span(level).and_then(|s| Level::of(level, s)) else { break };
++            levels.push(l);
++        }
++        // Down to one level below the smallest entry: from there on all in a cube is as that is. But for a cell whose cube isn't in range,
++        // so that nothing speaks for it: that level has to be looked at itself.
++        let lies_in =
++            |l: &Level, around: &Level| (0..3).all(|a| l.lo[a] >> 1 >= around.lo[a] && l.hi(a) >> 1 <= around.hi(a));
++        let has_own = |n: &usize| self.own(&levels[*n]).next().is_some();
++        let entry = (0..levels.len()).rev().find(has_own).map_or(0, |n| n + 1);
++        let alone = (1..levels.len()).rev().find(|n| !lies_in(&levels[*n], &levels[n - 1])).unwrap_or(0);
++        levels.truncate(entry.max(alone) + 1);
++        for n in 0..levels.len() {
++            let (above, rest) = levels.split_at_mut(n);
++            self.fill(&mut rest[0], above.last());
++        }
++        let here = |l: &Level, at: usize| l.at(at).is_some_and(|k| k.state.is_here());
++        // Whether anything smaller in a cell is here, from below.
++        let mut below: Vec<Vec<bool>> = levels.iter().map(|l| vec![false; l.len()]).collect();
++        for n in (1..levels.len()).rev() {
++            let (l, around) = (&levels[n], &levels[n - 1]);
++            let up = ways_up(l, around);
++            for (at, up) in each_up(&up, around).enumerate() {
++                if let Some(up) = up.filter(|_| below[n][at] || here(l, at)) {
++                    below[n - 1][up] = true;
++                }
++            }
++        }
++        let (mut out, mut named) = (Vec::new(), Vec::<bool>::new());
++        for (n, l) in levels.iter().enumerate() {
++            // Whether a cube around it is named with all in it.
++            let around: Vec<bool> = match n.checked_sub(1).map(|n| &levels[n]) {
++                Some(around) => each_up(&ways_up(l, around), around).map(|up| up.is_some_and(|up| named[up])).collect(),
++                None => vec![false; l.len()],
++            };
++            named.clear();
++            for (at, cell) in l.cells().enumerate() {
++                let lacks = !around[at] && !here(l, at);
++                if lacks {
++                    out.push(Lack { cell, within: !below[n][at] });
++                }
++                named.push(around[at] || lacks && !below[n][at]);
++            }
++        }
++        outermost(out)
++    }
++}
++
++/// What the last range that was asked about lacks ([`Here::lacks_in`]). It goes with the map: a copy that is changed has none, nor has a
++/// map that is changed in place ([`Counted::forget`]).
++#[derive(Debug, Default)]
++pub(super) struct Counted(Mutex<Option<(Asked, Arc<[Lack]>)>>);
++
++/// All of a range that says which cells are in it.
++type Asked = (Centres, i128);
++
++impl Clone for Counted {
++    fn clone(&self) -> Counted {
++        Counted::default()
++    }
++}
++
++/// It says nothing that the map doesn't.
++impl PartialEq for Counted {
++    fn eq(&self, _: &Counted) -> bool {
++        true
++    }
++}
++
++impl Counted {
++    pub(super) fn forget(&mut self) {
++        *self = Counted::default();
++    }
++}
++
++#[cfg(test)]
++thread_local! {
++    static COUNTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++/// How often this thread has gone over the cells of a range.
++#[cfg(test)]
++fn counted() -> u64 {
++    COUNTED.with(std::cell::Cell::get)
++}
++
++impl Here {
++    /// What is known of the cells that `span` names by their lowest and highest coordinates on each level, from the largest level that isn't
++    /// always here down to `floor`. Nothing for a whole world.
++    pub fn each_level(
++        &self,
++        floor: i32,
++        span: impl Fn(i32) -> Option<([i128; 3], [i128; 3])>,
++        mut f: impl FnMut(&Level),
++    ) {
++        let Some(m) = &self.0 else { return };
++        let mut around: Option<Level> = None;
++        for level in (floor..m.from).rev() {
++            let Some(mut l) = span(level).and_then(|s| Level::of(level, s)) else { return };
++            m.fill(&mut l, around.as_ref());
++            f(&l);
++            around = Some(l);
++        }
++    }
++
++    /// What of `range`, which isn't everywhere, isn't here, as a statement names it ([`outermost`]).
++    pub(crate) fn lacks_in(&self, range: &Range) -> Arc<[Lack]> {
++        let (Some(m), Some(centres), Some((lo, hi))) = (&self.0, range.centres(), range.span(range.floor())) else {
++            return Arc::default();
++        };
++        let asked = (centres.clone(), hi[0] - lo[0]);
++        let mut kept = m.counted.0.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some((_, lacks)) = kept.as_ref().filter(|(a, _)| *a == asked) {
++            return Arc::clone(lacks);
++        }
++        #[cfg(test)]
++        COUNTED.with(|n| n.set(n.get() + 1));
++        let lacks: Arc<[Lack]> = m.lacks_in(range).into();
++        *kept = Some((asked, Arc::clone(&lacks)));
++        lacks
++    }
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    use std::collections::BTreeSet;
++
++    use pe_seams::MemberKey;
++    use pe_seams::presence::{Event, Presences, Reach, Trail};
++
++    use super::*;
++
++    const ME: MemberKey = MemberKey([1; 32]);
++
++    /// Numbers that come out the same each time.
++    pub(crate) fn random(seed: u64) -> impl FnMut(u64) -> u64 {
++        let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
++        move |n| {
++            s ^= s << 13;
++            s ^= s >> 7;
++            s ^= s << 17;
++            s % n
++        }
++    }
++
++    /// Somewhere to stand, with a centre that is behind on some levels, as one is just past a border.
++    pub(crate) fn stands(next: &mut impl FnMut(u64) -> u64, floor: i32) -> Centres {
++        loop {
++            let mut c: [i128; 3] = std::array::from_fn(|_| i128::from(next(9)) - 4);
++            let mut all = vec![c];
++            for level in floor..MAX_LEVEL {
++                c = c.map(|x| (x >> 1) + if level < floor + 8 { [0, 0, 0, 1, -1][next(5) as usize] } else { 0 });
++                all.push(c);
++            }
++            if let Some(is) = Centres::new(floor, |level| Some(CellKey { level, c: all[(level - floor) as usize] })) {
++                return is;
++            }
++        }
++    }
++
++    /// The range after some steps, so that not all of it came at once.
++    pub(crate) fn walks(next: &mut impl FnMut(u64) -> u64, cells: u8, floor: i32) -> Range {
++        let mut t = Trail::new(60, Frame(0), Presences::default());
++        t.add(Frame(0), 0, Event::Reach { reach: Reach::Cells(cells), members: vec![ME] });
++        for f in 1..=4 {
++            t.add(Frame(f * 100), f, Event::Signed { who: ME, centres: stands(next, floor), jumps: true });
++        }
++        t.at(Frame(400)).range(&ME).expect("signed").clone()
++    }
++
++    /// Sets or forgets something in or beside what `range` has.
++    pub(crate) fn change(next: &mut impl FnMut(u64) -> u64, h: &mut Here, range: &Range) {
++        let from = h.all_from().expect("a part");
++        let level = range.floor() - 1 + next((from - range.floor() + 1) as u64) as i32;
++        let (lo, hi) = range.span(level.max(range.floor())).expect("it has some");
++        let at = |x: i128| if level < range.floor() { 2 * x } else { x };
++        let one = |a: usize, by: u64| at(lo[a] - 1 + i128::from(by));
++        let by: [u64; 3] = std::array::from_fn(|a| next((hi[a] - lo[a] + 3) as u64));
++        let cell = CellKey { level, c: std::array::from_fn(|a| one(a, by[a])) };
++        let since = Frame(next(5) * 90);
++        let state = match next(6) {
++            0 => CellState::Coming,
++            1 => CellState::Started { since },
++            _ => CellState::Whole { since },
++        };
++        match next(4) {
++            0 => h.forget(cell, next(2) == 0),
++            _ => h.set(cell, Known { state, within: next(3) > 0 }),
++        }
++    }
++
++    /// A map with this and that in it; some have a box of cubes without an entry each.
++    pub(crate) fn some(next: &mut impl FnMut(u64) -> u64, range: &Range) -> Here {
++        let mut h = Here::only_from(range.floor() + 1 + next(6) as i32);
++        if next(2) == 0 {
++            let (lo, hi) = range.span(h.all_from().expect("a part") - 1).expect("it has some");
++            h = h.with_beyond(
++                lo.map(|x| x + i128::from(next(3)) - 1),
++                hi.map(|x| x + 1 - i128::from(next(3))),
++                Frame(50),
++            );
++        }
++        for _ in 0..next(40) {
++            change(next, &mut h, range);
++        }
++        h
++    }
++
++    /// Level by level each cell is known as it is by itself, and those that came into the ring later than they are right are the ones that
++    /// say so by themselves. Of eight and of 64 cubes at once it is said what is said of each of them. Red with a cube's entry taken for
++    /// one of the cells in it, with the cubes beyond left out, and with cells whose larger one isn't among them passed over.
++    #[test]
++    fn whole_levels_are_known_as_each_cell_is() {
++        let (mut seen, mut came, mut same) = (0, 0, 0);
++        for seed in 0..120 {
++            let mut next = random(seed + 1);
++            let range = walks(&mut next, [1, 2, 3, 5][seed as usize % 4], -5);
++            let h = some(&mut next, &range);
++            let mut levels = Vec::new();
++            h.each_level(
++                -5,
++                |level| range.span(level),
++                |l| {
++                    levels.push(l.level());
++                    let all: Vec<_> = range.cells(l.level()).filter_map(|c| Some((c, h.known(&c)?))).collect();
++                    assert_eq!(l.each().collect::<Vec<_>>(), all, "seed {seed}");
++                    assert!(range.cells(l.level()).all(|c| l.has(&c) && l.known(&c) == h.known(&c)));
++                    let rows = |a: usize| -> Vec<Option<Frame>> {
++                        l.along(a).map(|x| range.along_ring(l.level(), a, x).filter(|f| f.0 <= 300)).collect()
++                    };
++                    let later: Vec<_> = l.each_since(&std::array::from_fn(rows)).collect();
++                    let is = |(c, k): &(CellKey, Known)| {
++                        let came = range.ring_since(c).filter(|f| f.0 <= 300);
++                        crate::walk::since(k).zip(came).is_some_and(|(since, came)| since < came)
++                    };
++                    assert_eq!(later, all.iter().filter(|x| is(x)).copied().collect::<Vec<_>>(), "seed {seed}");
++                    (seen, came) = (seen + all.len(), came + later.len());
++                    for up in [1, 2] {
++                        for (cube, since) in l.alike(up) {
++                            let of = range.cells(l.level()).filter(|c| c.c.map(|x| x >> up) == cube.c);
++                            let of: BTreeSet<_> = of
++                                .map(|c| h.known(&c).filter(|k| k.within).as_ref().and_then(crate::walk::since))
++                                .collect();
++                            assert_eq!(
++                                since,
++                                of.first().copied().flatten().filter(|_| of.len() == 1),
++                                "seed {seed}, {cube:?}"
++                            );
++                            same += usize::from(since.is_some());
++                        }
++                    }
++                },
++            );
++            assert_eq!(levels, (-5..h.all_from().expect("a part")).rev().collect::<Vec<_>>());
++        }
++        assert!(seen > 10_000 && came > 1_000 && same > 1_000, "{seen}, {came}, {same}");
++    }
++
++    /// What a range lacks is counted once, until the map changes, also in place, or the range does. Red with either left out.
++    #[test]
++    fn what_is_lacking_is_counted_once_until_something_changes() {
++        let mut next = random(5);
++        let [one, other] = [0, 1].map(|_| walks(&mut next, 2, -5));
++        let mut h = Here::only_from(0);
++        let from = counted();
++        let named = |h: &Here, r: &Range| h.lacks_in(r).to_vec();
++        let first = named(&h, &one);
++        assert!(!first.is_empty() && named(&h, &one) == first && named(&h.clone(), &one) == first);
++        assert_eq!(counted() - from, 1);
++        assert_ne!(named(&h, &other), first);
++        assert_ne!(named(&h, &one), named(&h, &other));
++        let cell = range_top(&one);
++        h.set(cell, Known { state: CellState::Whole { since: Frame(1) }, within: true });
++        let now = named(&h, &one);
++        assert!(first.iter().any(|l| l.cell == cell) && now.iter().all(|l| l.cell != cell));
++        h.forget(cell, true);
++        assert_eq!(named(&h, &one), first);
++        let (lo, hi) = one.span(-1).expect("it has some");
++        assert!(named(&h.with_beyond(lo, hi, Frame(1)), &one).is_empty());
++    }
++
++    fn range_top(range: &Range) -> CellKey {
++        range.centre(-1).expect("it has one")
++    }
++}
+diff --git a/crates/pe-world/src/still.rs b/crates/pe-world/src/still.rs
+index 87af98970ec92403861a1d22bfb9d633cffbe583..8f55426b9baca1dce5c070da52a1640b17a91aaa 100644
+--- a/crates/pe-world/src/still.rs
++++ b/crates/pe-world/src/still.rs
+@@ -107,6 +107,13 @@ impl World {
+         self.tombstones.trace(&mark_of(c)).filter(|t| t.cell == Some(*c)).map(|t| t.frame.0)
+     }
+ 
++    /// The cells of `zone` in which time stands still, each with the step from which on ([`Self::cell_stands`]). It costs the cells there
++    /// that anything went from: a cell's mark is one of those.
++    pub fn cells_that_stand(&self, zone: &pe_seams::presence::walking::Zone) -> Vec<(CellKey, u64)> {
++        let gone = self.cubes().with_gone(&|c| zone.meets(c), &|c| zone.holds(c));
++        gone.into_iter().filter_map(|c| Some((c, self.cell_stands(&c)?))).collect()
++    }
++
+     /// Whether time runs in `c` for those who are present as `now` says: somebody is, and the cell was woken since it last stood.
+     pub fn time_runs(&self, now: &Presences, c: &CellKey) -> bool {
+         now.runs([*c]) && self.cell_stands(c).is_none()
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index 77d11afdd16e2bcddf7326b3f61a34d26e539b5f..154f7bda3a62f55b8d4711161ae1d296c39ef95d 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -1616,6 +1616,17 @@ impl Filled {
+         out
+     }
+ 
++    /// Of the cells that [`Self::that_hold`] would name, those with the mark of something that went from them.
++    pub(crate) fn with_gone(
++        &self,
++        meets: &dyn Fn(&pe_core::coords::CellKey) -> bool,
++        holds: &dyn Fn(&pe_core::coords::CellKey) -> bool,
++    ) -> Vec<pe_core::coords::CellKey> {
++        let mut found = Vec::new();
++        pe_seams::Cubes::each_in(self.cubes(), meets, holds, &mut found);
++        found.into_iter().filter(|(_, w)| w.has_gone()).map(|(cell, _)| cell).collect()
++    }
++
+     /// How many cells in `cube`, or itself, hold anything, counted up to `most`.
+     pub(crate) fn count_in(&self, cube: &pe_core::coords::CellKey, most: usize) -> usize {
+         pe_seams::Cubes::cells_in(self.cubes(), cube, most).len()
+diff --git a/crates/pe-world/src/tree/cells.rs b/crates/pe-world/src/tree/cells.rs
+index 1fac809a73b164744bc06e84248befb2f7a4a36c..cd1d6cbb21147d4c3f8730c831c21e2355a12198 100644
+--- a/crates/pe-world/src/tree/cells.rs
++++ b/crates/pe-world/src/tree/cells.rs
+@@ -113,6 +113,10 @@ impl Within {
+         Some(within)
+     }
+ 
++    pub(super) fn has_gone(&self) -> bool {
++        self.gone.is_some()
++    }
++
+     fn node(&self) -> Node {
+         Node::Cell { things: Trie::root_hash(self.things.as_ref()), gone: Trie::root_hash(self.gone.as_ref()) }
+     }
+diff --git a/crates/pe-world/src/tree/stated.rs b/crates/pe-world/src/tree/stated.rs
+index ef91f05515bb818406940877165a7fa2ba6ce41c..5b4a50287c9f64ba8517d5ad0e12703f05575760 100644
+--- a/crates/pe-world/src/tree/stated.rs
++++ b/crates/pe-world/src/tree/stated.rs
+@@ -104,20 +104,12 @@ impl Part for Parts {
+         match self.here.all_from() {
+             None => {}
+             Some(_) if range.is_everywhere() => lacks.push(Lack { cell: EVERYTHING, within: true }),
+-            Some(from) => {
+-                // The cells that something smaller is here in.
+-                let mut partly = BTreeSet::new();
+-                for level in range.floor()..from {
+-                    for cell in range.cells(level) {
+-                        let (here, below) = (self.here.has(&cell), partly.contains(&cell));
+-                        if here || below {
+-                            partly.insert(CellKey { level: level + 1, c: cell.c.map(|c| c >> 1) });
+-                        }
+-                        if !here {
+-                            lacks.push(Lack { cell, within: !below });
+-                        }
+-                    }
++            Some(_) => {
++                let counted = self.here.lacks_in(range);
++                if lacks.is_empty() {
++                    return counted.to_vec();
+                 }
++                lacks.extend(counted.iter());
+             }
+         }
+         outermost(lacks)
+@@ -557,6 +549,73 @@ mod tests {
+         assert!(parts.knows(&ME, oid(98)) && !parts.knows(&ME, oid(99)));
+     }
+ 
++    /// What [`Part::lacks`] says, by one look for each cell in range: what is stated is signed, so it has to be this to the bit.
++    fn lacks_cell_by_cell(p: &Parts, me: &MemberKey) -> Vec<Lack> {
++        let Some(Has { range, links }) = p.has(me) else { return Vec::new() };
++        let has = |c: &CellKey| range.holds(c) || links.contains(c);
++        let one = |cell: &CellKey| Lack { cell: *cell, within: false };
++        let mut lacks: Vec<Lack> = p.open.cells.keys().filter(|c| has(c)).map(one).collect();
++        lacks.extend(links.iter().filter(|c| !p.here.has(c)).map(one));
++        let mut partly = BTreeSet::new();
++        for level in range.floor()..p.here.all_from().expect("a part") {
++            for cell in range.cells(level) {
++                let (here, below) = (p.here.has(&cell), partly.contains(&cell));
++                if here || below {
++                    partly.insert(CellKey { level: level + 1, c: cell.c.map(|c| c >> 1) });
++                }
++                if !here {
++                    lacks.push(Lack { cell, within: !below });
++                }
++            }
++        }
++        outermost(lacks)
++    }
++
++    /// In any map, for any range up to the widest, with guesses and links, a statement names the same places as one look for each cell
++    /// does, also after a change in place, after a step and once more without either. Red with the kept answer given for another range or
++    /// for the map from before a change, and with a cube named whole though something in it is here.
++    #[test]
++    fn a_statement_lacks_what_each_cell_by_itself_says() {
++        use crate::here::levels::tests::{change, random, some, walks};
++        let (mut named, mut partly, mut alone) = (0, 0, 0);
++        for seed in 0..90u64 {
++            let cells = [1, 2, 3, 4, 8][if seed < 84 { seed as usize % 4 } else { 4 }];
++            let mut next = random(seed + 1);
++            let range = walks(&mut next, cells, -5);
++            let mut w = row(1);
++            stand(&mut w, 0.0, 0.0);
++            let mut parts = w.parts().expect("a part");
++            parts.here = some(&mut next, &range);
++            let mut around = range;
++            for _ in 0..6 {
++                match next(3) {
++                    0 => change(&mut next, &mut parts.here, &around),
++                    1 => around = walks(&mut next, cells, -5),
++                    _ => {}
++                }
++                let any = |next: &mut dyn FnMut(u64) -> u64| {
++                    let c: [i128; 3] = std::array::from_fn(|_| i128::from(next(12)) - 6);
++                    CellKey { level: -5 + next(3) as i32, c }
++                };
++                let mut t = Trail::new(60, Frame(0), Presences::default());
++                t.add(Frame(0), 0, Event::Reach { reach: Reach::Cells(cells), members: vec![ME] });
++                let centres = around.centres().expect("somewhere").clone();
++                t.add(Frame(1), 1, Event::Signed { who: ME, centres, jumps: false });
++                let links: BTreeSet<CellKey> = (0..next(4)).map(|_| any(&mut next)).collect();
++                t.add(Frame(2), 2, Event::Linked { who: ME, cells: links.into_iter().collect() });
++                parts.presences = t.at(Frame(2));
++                let open = Arc::make_mut(&mut parts.open);
++                open.cells = (0..next(4)).map(|_| (any(&mut next), Frame(1))).collect();
++                let lacks = parts.lacks(&ME);
++                assert_eq!(lacks, lacks_cell_by_cell(&parts, &ME), "seed {seed}, {cells} cells");
++                named += lacks.len();
++                partly += lacks.iter().filter(|l| !l.within).count();
++                alone += parts.presences.links(&ME).count();
++            }
++        }
++        assert!(named > 5_000 && partly > 500 && alone > 300, "{named}, {partly}, {alone}");
++    }
++
+     /// (Isolation Invariance) What two share costs what is in both their ranges, not what the world holds.
+     #[test]
+     fn it_costs_what_is_shared() {
+diff --git a/crates/pe-world/src/walk.rs b/crates/pe-world/src/walk.rs
+index 7141db3180eb43a68be8d096497a34df88b58235..b6842e8e0e63dea96b8c3cf94872831957ce2424 100644
+--- a/crates/pe-world/src/walk.rs
++++ b/crates/pe-world/src/walk.rs
+@@ -133,7 +133,7 @@ impl World {
+     pub fn lacks(&self, sees: &dyn Sees, most: usize) -> Vec<CellAsk> {
+         let mut out = Vec::new();
+         let Some(from) = self.here().all_from() else { return out };
+-        for c in sees.on(from - 1) {
++        for c in self.may_lack(sees, from - 1) {
+             self.lacks_in(&c, sees, most, &mut out);
+         }
+         for &(c, _) in sees.alone().iter().filter(|(c, _)| c.level < from) {
+@@ -146,6 +146,27 @@ impl World {
+         out
+     }
+ 
++    /// The cubes of the zone on `level`, the largest that isn't always here, of which something may be lacking, in order. A wide range has
++    /// thousands of them. Mostly each is here with all in it, all of them are right as of one frame, and nobody was near since: that is
++    /// asked for 64 of them at once, then for 8, and only of the rest one by one.
++    fn may_lack(&self, sees: &dyn Sees, level: i32) -> Vec<CellKey> {
++        let mut out = Vec::new();
++        let zone = sees.zone();
++        self.here().each_level(
++            level,
++            |level| zone.span(level),
++            |cubes| {
++                let right = |(cube, since): &(CellKey, Option<Frame>)| since.is_some_and(|s| !sees.doubts_in(cube, s));
++                let large: BTreeSet<CellKey> = cubes.alike(2).into_iter().filter(right).map(|(c, _)| c).collect();
++                let half = |c: &CellKey| CellKey { level: c.level + 1, c: c.c.map(|x| x >> 1) };
++                let small = cubes.alike(1).into_iter().filter(|c| !large.contains(&half(&c.0)) && !right(c));
++                out.extend(small.flat_map(|(c, _)| eight(&c)).filter(|c| cubes.has(c)));
++            },
++        );
++        out.sort_unstable();
++        out
++    }
++
+     fn lacks_in(&self, c: &CellKey, sees: &dyn Sees, most: usize, out: &mut Vec<CellAsk>) {
+         if out.len() >= most || !sees.wants(c) {
+             return;
+@@ -356,9 +377,6 @@ mod tests {
+         fn apart(&self, cube: &CellKey) -> bool {
+             self.apart.contains(cube)
+         }
+-        fn on(&self, level: i32) -> Vec<CellKey> {
+-            self.zone.on(level)
+-        }
+     }
+ 
+     fn cell(x: i128) -> CellKey {
+@@ -373,7 +391,7 @@ mod tests {
+     fn part(w: &World, walker: &Walker) -> World {
+         let mut p = w.clone();
+         let mut here = Here::only_from(ALL_FROM);
+-        for top in walker.on(ALL_FROM - 1) {
++        for top in walker.zone.on(ALL_FROM - 1) {
+             let ask = CellAsk { cell: top, within: true, have: None };
+             for (c, known) in w.cells_now().asked(&ask, &walker.zone, &sure).expect("all of it is there") {
+                 here.set(c, known);
+@@ -408,7 +426,11 @@ mod tests {
+         assert_eq!(w.lacks(&walker, 1_000), []);
+         let ask = |cell| CellAsk { cell, within: true, have: None };
+         assert!(
+-            walker.on(ALL_FROM - 1).into_iter().all(|c| w.cells_now().asked(&ask(c), &walker.zone, &sure).is_some())
++            walker
++                .zone
++                .on(ALL_FROM - 1)
++                .into_iter()
++                .all(|c| w.cells_now().asked(&ask(c), &walker.zone, &sure).is_some())
+         );
+     }
+ 
+@@ -423,7 +445,7 @@ mod tests {
+         let now = w.cells_now();
+         let of =
+             |cell| now.asked(&CellAsk { cell, within: true, have: None }, &walker.zone, &sure).expect("it is here");
+-        let cells: usize = walker.on(ALL_FROM - 1).into_iter().map(|c| of(c).len()).sum();
++        let cells: usize = walker.zone.on(ALL_FROM - 1).into_iter().map(|c| of(c).len()).sum();
+         assert!(cells > 100, "{cells}");
+         assert_eq!(crate::tree::taken() - before, 1);
+     }
+@@ -516,6 +538,125 @@ mod tests {
+         assert_eq!(q.lacks(&goes, 1_000), []);
+     }
+ 
++    /// Asked for many cubes at once, the same is lacking as with each asked for by itself: in any map, wherever somebody was, and
++    /// whenever. Red with cubes taken for right that aren't here or are from another frame than those beside them.
++    #[test]
++    fn what_is_lacking_is_the_same_asked_for_many_at_once() {
++        use crate::here::levels::tests::{random, some, walks};
++        /// Somebody was in these cells until that frame.
++        struct Was(Walker, Frame);
++        impl Sees for Was {
++            fn wants(&self, cell: &CellKey) -> bool {
++                self.0.wants(cell)
++            }
++            fn zone(&self) -> &Zone {
++                self.0.zone()
++            }
++            fn doubts(&self, cell: &CellKey, since: Frame) -> bool {
++                since < self.1 && self.0.doubts(cell, since)
++            }
++            fn doubts_in(&self, cube: &CellKey, since: Frame) -> bool {
++                since < self.1 && self.0.doubts_in(cube, since)
++            }
++            fn apart(&self, cube: &CellKey) -> bool {
++                self.0.apart(cube)
++            }
++        }
++        let (mut lacking, mut spared, mut all) = (0, 0, 0);
++        for seed in 0..80u64 {
++            let cells = [1, 2, 4, 8][seed as usize % 4];
++            let mut next = random(seed + 1);
++            let range = walks(&mut next, cells, ORDINARY);
++            let zone = Zone { centres: range.centres().expect("somewhere").clone(), cells: cells + 1 };
++            let here = some(&mut next, &range);
++            let from = here.all_from().expect("a part");
++            let mut near = |n: u64| {
++                let one = |next: &mut dyn FnMut(u64) -> u64| {
++                    let level = ORDINARY + next((from - ORDINARY) as u64) as i32;
++                    let of = zone.on(level);
++                    of[next(of.len() as u64) as usize]
++                };
++                (0..next(n)).map(|_| one(&mut next)).collect::<Vec<_>>()
++            };
++            let (others, apart) = (near(5), near(3));
++            let was = Was(Walker { zone: zone.clone(), others, apart }, Frame(200));
++            let mut w = row(1);
++            w.set_here(here);
++            let mut each = Vec::new();
++            zone.on(from - 1).iter().for_each(|c| w.lacks_in(c, &was, usize::MAX, &mut each));
++            each.sort_by_key(|a| std::cmp::Reverse(a.cell.level));
++            assert_eq!(w.lacks(&was, usize::MAX), each, "seed {seed}");
++            let looked = w.may_lack(&was, from - 1).len();
++            (lacking, spared) = (lacking + each.len(), spared + zone.on(from - 1).len() - looked);
++            all += zone.on(from - 1).len();
++        }
++        assert!(lacking > 1_000 && spared > 1_000, "{lacking}, {spared} of {all}");
++    }
++
++    /// What a player costs their own machine by the width of their range, whatever lies in it: what a statement says is lacking, for the
++    /// first time and again, and what a round of walking asks for.
++    #[test]
++    #[ignore = "a measurement: run with --release --ignored --nocapture"]
++    fn what_the_cells_of_a_range_cost() {
++        use crate::here::levels::tests::{random, walks};
++        let time = |f: &mut dyn FnMut()| {
++            let mut all: Vec<f64> = (0..50)
++                .map(|_| {
++                    let t = std::time::Instant::now();
++                    f();
++                    t.elapsed().as_secs_f64() * 1e3
++                })
++                .collect();
++            all.sort_by(f64::total_cmp);
++            (all[25], all[49])
++        };
++        let w = row(40);
++        for (cells, small) in [(2, false), (4, false), (8, false), (8, true)] {
++            let range = walks(&mut random(3), cells, ORDINARY);
++            let zone = Zone { centres: range.centres().expect("somewhere").clone(), cells: cells + 1 };
++            let mut here = Here::of_whole(w.top_cubes(), 2 + cells, Frame(7));
++            if small {
++                // Somebody who came in bit by bit has an entry for each cell of the smallest level.
++                let known = Known { state: CellState::Whole { since: Frame(8) }, within: true };
++                zone.on(ORDINARY).into_iter().for_each(|c| here.set(c, known));
++            }
++            let mut p = w.clone();
++            p.set_here(here.clone());
++            let first = time(&mut || {
++                // Another map, so that nothing is kept.
++                let mut h = here.clone();
++                h.rule_out(&[pe_core::ObjectId::from_u128(1)].into(), &BTreeSet::new());
++                std::hint::black_box(h.lacks_in(&range));
++            });
++            let copied = time(&mut || {
++                let mut h = here.clone();
++                h.rule_out(&[pe_core::ObjectId::from_u128(1)].into(), &BTreeSet::new());
++                std::hint::black_box(h);
++            });
++            let again = time(&mut || drop(std::hint::black_box(here.lacks_in(&range))));
++            let walker = Walker { zone: zone.clone(), others: Vec::new(), apart: Vec::new() };
++            let round = time(&mut || drop(std::hint::black_box(p.lacks(&walker, 512))));
++            let renewed = time(&mut || {
++                let mut n = 0;
++                here.each_level(
++                    ORDINARY,
++                    |level| zone.span(level),
++                    |l| {
++                        let rows = |a: usize| -> Vec<Option<Frame>> {
++                            l.along(a).map(|x| range.along_ring(l.level(), a, x)).collect()
++                        };
++                        n += l.each_since(&std::array::from_fn(rows)).count();
++                    },
++                );
++                std::hint::black_box(n);
++            });
++            println!(
++                "CELLS range {cells}, {} entries: lacks {first:.3?} (of it copying the map {copied:.3?}), again {again:.4?}, a round {round:.3?}, renewing {renewed:.3?} ms (middle, most)",
++                here.entries().count()
++            );
++        }
++    }
++
+     /// Where somebody else was meanwhile, what is here is asked for again, also a small cell that one entry of a larger one stood
+     /// for. Red if an entry for all in it ends the search.
+     #[test]

@@ -17,11 +17,13 @@ use pe_core::{Error, Frame, IdMap, ObjectId};
 
 use crate::column::{Column, RowVersion};
 use crate::hierarchy::Node;
+use crate::order::{Lists, Place};
 use crate::registry::{ComponentId, Registry};
 use crate::store::SimStore;
 use crate::transform::Transform;
 
-const MAGIC: &[u8; 8] = b"PESNAP03"; // 02: 128-bit object and component ids, no counters; 03: row versions
+// 02: 128-bit object and component ids, no counters; 03: row versions; 04: a place for each child, no sibling links.
+const MAGIC: &[u8; 8] = b"PESNAP04";
 const HASH_SEED: u64 = 0x5045_5354_4154_4531; // "PESTATE1"
 
 #[derive(Clone, Debug)]
@@ -41,6 +43,7 @@ pub struct Snapshot {
     columns: Vec<SnapColumn>,
     /// The store's own ([`SimStore::roots`]).
     roots: IdMap<()>,
+    lists: Lists,
 }
 
 /// The column that lists the objects: every one has a `Node` row.
@@ -89,6 +92,7 @@ impl SimStore {
             frame: self.frame,
             seed: self.seed,
             roots: self.roots.clone(),
+            lists: self.lists.clone(),
             columns: self
                 .columns
                 .iter()
@@ -119,7 +123,7 @@ impl SimStore {
         self.frame = s.frame;
         self.seed = s.seed;
         self.roots = s.roots.clone();
-        self.places = Default::default();
+        self.lists = s.lists.clone();
         self.columns = s.columns.iter().map(|c| (c.id, c.col.clone())).collect();
         self.touch_all();
         Ok(())
@@ -253,13 +257,13 @@ impl Snapshot {
         if r.at != bytes.len() {
             return Err(Error::Corrupt("trailing bytes"));
         }
-        // Every live object has a hierarchy node, and the links form a forest.
+        // Every live object has a hierarchy node, and the parents form a forest.
         if nodes.0.len() != objects.len() {
             return Err(Error::Corrupt("objects without hierarchy nodes"));
         }
-        check_forest(&nodes.0, &nodes.1)?;
+        let up = check_forest(&nodes.0, &nodes.1)?;
         // Transforms within their limits, with the frame rule (review P21-2).
-        let has_frame = frames(&nodes.0, &nodes.1, &places.0);
+        let has_frame = frames(&nodes.0, &up, &places.0);
         for ((t, &object), has_frame) in places.1.iter().zip(&places.0).zip(has_frame) {
             if let Err(field) = t.validate(has_frame) {
                 return Err(Error::InvalidValue {
@@ -270,7 +274,9 @@ impl Snapshot {
             }
         }
         let roots = nodes.0.iter().zip(&nodes.1).filter(|(_, n)| n.parent.is_none()).map(|(&id, _)| (id, ())).collect();
-        Ok(Snapshot { registry: Arc::new(registry.clone()), frame, seed, columns, roots })
+        let children = nodes.0.iter().zip(&nodes.1).filter_map(|(&id, n)| Some((id, n.parent.some()?, n.place)));
+        let lists = Lists::of(children);
+        Ok(Snapshot { registry: Arc::new(registry.clone()), frame, seed, columns, roots, lists })
     }
 }
 
@@ -282,90 +288,50 @@ fn typed<T: bytemuck::Pod>(rows: &[u8]) -> Vec<T> {
     rows.chunks_exact(size_of::<T>()).map(bytemuck::pod_read_unaligned).collect()
 }
 
-/// Checks hierarchy links read from untrusted bytes: every link names a live object, each parent's child
-/// list is a consistent doubly linked list holding exactly the objects that name it as parent, and no object
-/// is its own ancestor. Traversals of a store that passed this terminate.
-fn check_forest(ids: &[ObjectId], nodes: &[Node]) -> Result<(), Error> {
+/// Checks the parents read from untrusted bytes: each is a live object, no object is its own ancestor, and an object
+/// without one has no place. Gives the objects' indices parents first, each with its parent's. Traversals of a store that
+/// passed this terminate.
+fn check_forest(ids: &[ObjectId], nodes: &[Node]) -> Result<Vec<(usize, Option<usize>)>, Error> {
     let bad = |m| Err(Error::Corrupt(m));
-    let idx = |id: ObjectId| ids.binary_search(&id).ok();
-    let live = |id: ObjectId| id.is_none() || idx(id).is_some();
-    // Every link first, so the walks below only follow live ids.
+    let mut up = Vec::with_capacity(nodes.len());
     for n in nodes {
-        if ![n.parent, n.first_child, n.last_child, n.prev_sibling, n.next_sibling].into_iter().all(live) {
-            return bad("hierarchy link to a missing object");
+        let p = n.parent.some().map(|p| ids.binary_search(&p));
+        match p {
+            Some(Err(_)) => return bad("hierarchy link to a missing object"),
+            None if n.place != Place::NONE => return bad("hierarchy root with a place"),
+            _ => up.push(p.and_then(Result::ok)),
         }
     }
-    let mut listed = vec![false; ids.len()];
-    for (i, n) in nodes.iter().enumerate() {
-        if n.first_child.is_none() != n.last_child.is_none() {
-            return bad("hierarchy child list ends disagree");
+    // No cycles, in O(n) (review P21-1): each object is put behind its parent once, by a walk up to the first that has
+    // been. A walk that comes to one of its own is on a cycle.
+    let mut order = Vec::with_capacity(ids.len());
+    let mut seen = vec![usize::MAX; ids.len()];
+    let mut way = Vec::new();
+    for i in 0..ids.len() {
+        let mut at = Some(i);
+        while let Some(x) = at.filter(|&x| seen[x] == usize::MAX) {
+            seen[x] = i;
+            way.push(x);
+            at = up[x];
         }
-        // Walk this object's child list.
-        let (mut prev, mut at, mut steps) = (ObjectId::NONE, n.first_child, 0usize);
-        while let Some(c) = at.some() {
-            let ci = idx(c).unwrap();
-            let cn = &nodes[ci];
-            if cn.parent != ids[i] || cn.prev_sibling != prev || listed[ci] {
-                return bad("hierarchy child list inconsistent");
-            }
-            listed[ci] = true;
-            steps += 1;
-            if steps > ids.len() {
-                return bad("hierarchy child list loops");
-            }
-            prev = c;
-            at = cn.next_sibling;
+        // It stopped at one of this walk's own, which isn't put yet.
+        if at.is_some_and(|x| seen[x] == i && !way.is_empty()) {
+            return bad("hierarchy cycle");
         }
-        if prev != n.last_child {
-            return bad("hierarchy last child wrong");
-        }
+        order.extend(way.drain(..).rev().map(|x| (x, up[x])));
     }
-    for (i, n) in nodes.iter().enumerate() {
-        if n.parent.is_none() == listed[i] {
-            return bad("hierarchy node not in its parent's child list");
-        }
-        if n.parent.is_none() && !(n.prev_sibling.is_none() && n.next_sibling.is_none()) {
-            return bad("hierarchy root with siblings");
-        }
-    }
-    // No cycles, in O(n) (review P21-1): every non-root is in exactly one child list, so a walk down from
-    // the roots visits each reachable object once. Objects it does not reach sit on a cycle.
-    let mut reached = 0usize;
-    let mut stack: Vec<usize> = (0..ids.len()).filter(|&i| nodes[i].parent.is_none()).collect();
-    while let Some(i) = stack.pop() {
-        reached += 1;
-        let mut at = nodes[i].first_child;
-        while let Some(c) = at.some() {
-            let ci = idx(c).unwrap();
-            stack.push(ci);
-            at = nodes[ci].next_sibling;
-        }
-    }
-    if reached != ids.len() {
-        return bad("hierarchy cycle");
-    }
-    Ok(())
+    Ok(order)
 }
 
-/// For each object in `transformed` (sorted), whether it has a transformed ancestor. O(n log n), on a
-/// forest that passed `check_forest`.
-fn frames(ids: &[ObjectId], nodes: &[Node], transformed: &[ObjectId]) -> Vec<bool> {
-    let idx = |id: ObjectId| ids.binary_search(&id).unwrap();
+/// For each object in `transformed` (sorted), whether it has a transformed ancestor. O(n log n), with the objects parents
+/// first (`check_forest`).
+fn frames(ids: &[ObjectId], up: &[(usize, Option<usize>)], transformed: &[ObjectId]) -> Vec<bool> {
     let has_t: Vec<bool> = ids.iter().map(|i| transformed.binary_search(i).is_ok()).collect();
-    // Depth-first from the roots, carrying "an ancestor has a Transform".
     let mut framed = vec![false; ids.len()];
-    let mut stack: Vec<(usize, bool)> =
-        (0..ids.len()).filter(|&i| nodes[i].parent.is_none()).map(|i| (i, false)).collect();
-    while let Some((i, above)) = stack.pop() {
-        framed[i] = above;
-        let mut at = nodes[i].first_child;
-        while let Some(c) = at.some() {
-            let ci = idx(c);
-            stack.push((ci, above || has_t[i]));
-            at = nodes[ci].next_sibling;
-        }
+    for &(i, p) in up {
+        framed[i] = p.is_some_and(|p| framed[p] || has_t[p]);
     }
-    transformed.iter().map(|t| framed[idx(*t)]).collect()
+    transformed.iter().map(|t| framed[ids.binary_search(t).unwrap()]).collect()
 }
 
 fn strictly_sorted(ids: &[ObjectId]) -> bool {
@@ -425,47 +391,22 @@ mod tests {
 
     #[test]
     fn forest_check() {
-        let none = ObjectId::NONE;
         let ids = [id(1), id(2), id(3)];
-        // 1 is the parent of 2 and 3, in that order.
-        let good = [
-            Node {
-                parent: none,
-                first_child: id(2),
-                last_child: id(3),
-                prev_sibling: none,
-                next_sibling: none,
-                ..Node::ROOT
-            },
-            Node {
-                parent: id(1),
-                first_child: none,
-                last_child: none,
-                prev_sibling: none,
-                next_sibling: id(3),
-                ..Node::ROOT
-            },
-            Node {
-                parent: id(1),
-                first_child: none,
-                last_child: none,
-                prev_sibling: id(2),
-                next_sibling: none,
-                ..Node::ROOT
-            },
-        ];
-        assert_eq!(check_forest(&ids, &good), Ok(()));
-        let mut cyc = good;
-        cyc[0].parent = id(3); // 1 -> 3 -> 1, and 1 is not in 3's child list
-        assert!(check_forest(&ids, &cyc).is_err());
-        let mut lost = good;
-        lost[2].parent = none; // 3 claims to be a root but is listed under 1
-        assert!(check_forest(&ids, &lost).is_err());
-        let mut looped = good;
-        looped[2].next_sibling = id(2); // the sibling list loops
-        assert!(check_forest(&ids, &looped).is_err());
-        let mut missing = good;
-        missing[1].next_sibling = id(9);
+        let under = |p| Node { parent: id(p), place: Place::from_u128(5), ..Node::ROOT };
+        // 1 is under 3, and 3 under 2: parents first.
+        let good = [under(3), Node::ROOT, under(2)];
+        let order = check_forest(&ids, &good).unwrap();
+        assert_eq!(order, [(1, None), (2, Some(1)), (0, Some(2))]);
+        assert_eq!(frames(&ids, &order, &[id(1), id(2)]), [true, false]);
+        assert_eq!(frames(&ids, &order, &[id(1), id(3)]), [true, false]);
+        for bad in
+            [[under(3), under(1), under(2)], [Node::ROOT, under(3), under(2)], [Node::ROOT, under(2), Node::ROOT]]
+        {
+            assert_eq!(check_forest(&ids, &bad), Err(Error::Corrupt("hierarchy cycle")));
+        }
+        let missing = [under(9), Node::ROOT, Node::ROOT];
         assert!(check_forest(&ids, &missing).is_err());
+        let placed = [Node { place: Place::from_u128(5), ..Node::ROOT }, Node::ROOT, Node::ROOT];
+        assert!(check_forest(&ids, &placed).is_err());
     }
 }
