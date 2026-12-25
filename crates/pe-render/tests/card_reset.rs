@@ -183,6 +183,7 @@ fn a_capture_in_flight_is_told_of_the_reset() {
         hits_from: None,
         unlisted_corrections: None,
         heads: vec![],
+        places: None,
     };
     let until = Instant::now() + Duration::from_secs(30);
     while !server.busy() {

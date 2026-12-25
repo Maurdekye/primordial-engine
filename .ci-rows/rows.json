@@ -1,0 +1,91 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "efd38795ed466db2a7c6f74bb59462e098a2117a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "leap::",
+    "what_only_they_had",
+    "what_a_slow_player_builds",
+    "a_slow_player_far_from",
+    "whoever_lost_something",
+    "nobody_at_a_standstill"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7947ef851a5d507d2649b1984b14992e6cef4125",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "a_slow_player_far_from"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3f8f097d962a97dbf486e30f8b9779479fcbd761",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_only_they_had_comes_to_those"
+   ],
+   "fails": [
+    "what_only_they_had_comes_to_those_who_were_told_later_things_meanwhile"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "aafb43e99f74734a6a71e43b4aff1722917d0f35",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_is_far_behind_sends"
+   ],
+   "fails": [
+    "whoever_is_far_behind_sends_to_everybody_as_they_go_over"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
