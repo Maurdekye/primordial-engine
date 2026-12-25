@@ -1,0 +1,49 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "979a96b3bf53e7573737490cd856bb894d64874e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "3",
+    "nobody_waits_for_good_for_a_slow_player",
+    "whoever_comes_to_a_slow_player_s_place_has_it_as_it_was",
+    "a_slow_player_in_a_domain_of_cells_goes_on_where_the_others_are"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3cf6eaa295e31c64c0301e11a277e0fca1732e4c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "nobody_waits_for_good_for_a_slow_player"
+   ],
+   "fails": [
+    "nobody_waits_for_good_for_a_slow_player"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

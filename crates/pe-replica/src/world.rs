@@ -105,6 +105,8 @@ pub struct LogicFx {
     /// What each script that ran in this stage touched and read, for re-solve step 4's reach (in the order the
     /// scripts ran; [`ScriptTouch`]). Not world state.
     pub scripts: Vec<ScriptTouch>,
+    /// What ran, for others, if [`WorldModel::set_elsewhere`] asked for it. Not world state.
+    pub ran: crate::logic::Ran,
 }
 
 impl Effects {
@@ -494,6 +496,13 @@ pub trait WorldModel: Send {
     /// Stage 1, once per entry in apply order ([`apply_order`]): the outcome, and for an applied entry its physics
     /// effects.
     fn apply(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects);
+    /// What the physics has to say before `entry` is applied: where a player's body has room (world-model.md 8.2a). `None`:
+    /// nothing. The answer goes to [`Self::physics_said`], right before [`Self::apply`].
+    fn asks_physics(&self, _frame: Frame, _entry: &SignedEntry) -> Option<pe_world::arrive::ArrivalAsk> {
+        None
+    }
+    /// Which of the places it was asked for has room, if one has, for the next entry.
+    fn physics_said(&mut self, _found: Option<usize>) {}
     /// The objects applying `entry` may affect directly, read from the entry and this state without applying it: its
     /// author's hand and player bodies, the objects those hands hold, and every object its payload names (re-solve
     /// step 4, L4's seeds at a masked job's base). Optional and a hint for speed, never for correctness: the replica
@@ -563,6 +572,9 @@ pub trait WorldModel: Send {
     /// for each of a script's objects, so only a replica that reads it asks for it. No default: a wrapper that didn't pass
     /// it on would report no touches, and a re-solve would leave scripts out.
     fn report_touches(&mut self, on: bool);
+    /// What others say of runs in the next logic stage, which then says what ran in it ([`LogicFx::ran`]). No default, as for
+    /// [`Self::report_touches`]: without it a script that reaches out of a part of the world would stay a guess.
+    fn set_elsewhere(&mut self, said: Option<std::sync::Arc<crate::logic::Elsewhere>>);
     /// Each row of the modules table: its asset, its module (the metered bytes' hash, `author_module`) and its
     /// activation frame, for the replica's vote holds (S2 v1.7). Shared scripts only: a replica without a runner refuses
     /// to step a world that has any. A model without scripts, the default, has none.
@@ -659,6 +671,73 @@ pub trait WorldModel: Send {
         None
     }
     fn settings(&self) -> PhysicsSettings;
+
+    /// The world itself, whole or a part of it, for a model that has one of pe-world's.
+    fn pe_world(&self) -> Option<&pe_world::World> {
+        None
+    }
+    /// [`Self::pe_world`], to write to.
+    fn pe_world_mut(&mut self) -> Option<&mut pe_world::World> {
+        None
+    }
+    /// [`Self::pe_world`] as [`Self::save`] kept it.
+    fn saved_world(saved: &Self::Saved) -> Option<&pe_world::World> {
+        let _ = saved;
+        None
+    }
+
+    /// [`Self::saved_world`], to change what is known of the cells in it.
+    fn saved_world_mut(saved: &mut Self::Saved) -> Option<&mut pe_world::World> {
+        let _ = saved;
+        None
+    }
+    /// (Regions, step 3c) Sets the map of what is here, also in a world that was here whole.
+    fn set_here(&mut self, here: pe_world::here::Here) {
+        let _ = here;
+    }
+
+    /// (Regions) The world, if this machine has only a part of it ([`pe_world::here`]). `None`, the default: it has all of it,
+    /// and nothing asks what is missing.
+    fn part_world(&self) -> Option<&pe_world::World> {
+        None
+    }
+    /// [`Self::part_world`], to put cells in and take them out.
+    fn part_world_mut(&mut self) -> Option<&mut pe_world::World> {
+        None
+    }
+
+    /// (Regions, step 3d) Whether everybody has only what is near them of this world, and states that part. `false`, the
+    /// default: everybody has all of it, and signs its root.
+    fn in_parts(&self) -> bool {
+        false
+    }
+
+    /// (Regions, step R) Puts in what was signed as not found ([`pe_world::World::put_answer`]).
+    fn put_answer(&mut self, a: &pe_world::sought::Answer) {
+        let _ = a;
+    }
+
+    /// (Regions, step 3d) From here on no time runs because of `who`, who is gone.
+    fn end_presence(&mut self, who: MemberKey) {
+        let _ = who;
+    }
+
+    /// (Regions) The step ends: this came and went in it of what guests made, here and elsewhere, and goes into the counts
+    /// ([`pe_world::World::count_in`]).
+    fn count_in(&mut self, all: &[pe_world::guests::Change]) {
+        let _ = all;
+    }
+
+    /// (Regions, step 3d) For those who are gone, the last frame at which it did, by what this world says of them.
+    fn ends(&self) -> pe_seams::statement::Ends {
+        Default::default()
+    }
+
+    /// (Regions, step 3d) What a statement of this state takes, once its root was taken ([`Self::root`]). `None`, the default:
+    /// everybody has all of the world, and signs that root.
+    fn part(&self) -> Option<Arc<dyn pe_seams::Part>> {
+        None
+    }
 
     /// Whether this world's players are physics-based (world-model.md 6.6, config item 9), instead of walked by the
     /// mover ([`crate::players`]). The same for a world's whole life, on every machine in it.
@@ -826,6 +905,11 @@ pub trait WorldModel: Send {
     }
     /// Notes what the body rows were written from.
     fn note_rows(&mut self, _of: Option<RowsOf>) {}
+    /// How often something an edit made took the place of something here with the same id (world-model.md 2.1), in every copy and re-run
+    /// together. No honest edit does that, so anything but 0 is somebody's trick or a fault of ours.
+    fn pushed_out(&self) -> u64 {
+        0
+    }
     /// The objects that came back since the last write of the body rows and have none until the next cut, whether or not the
     /// physics noticed. Every write of the rows empties it, a `save()` carries it.
     fn brought_back(&self) -> Arc<BTreeSet<ObjectId>> {
@@ -951,6 +1035,30 @@ pub trait WorldModel: Send {
     /// `absent` removes, without the physics image (`NeedsPhysicsImage`): either changes the physics. It refuses an
     /// image whose `global` is not the cut's `physics_global` record (`PhysicsCheck`; @world-model).
     fn import(&self, saved: &Self::Saved, import: &pe_seams::CutImport) -> Result<Self::Saved, ImportError>;
+    /// (Regions, step 2) A world of a part of the records, each checked as in [`WorldModel::import`]; or the objects that
+    /// have to come first, since some of these hang below them. It is one to step, never to sign: its own records aren't all
+    /// as they came. The default has none.
+    fn import_part(&self, import: &pe_seams::CutImport) -> Result<Result<Self::Saved, Vec<ObjectId>>, ImportError> {
+        let _ = import;
+        Err(ImportError::NotKept)
+    }
+    /// (Regions) A world made of what every part has ([`pe_world::World::common_bytes`]), with every place missing. The default has
+    /// none.
+    fn start(&self, common: &[u8]) -> Result<Self::Saved, ImportError> {
+        let _ = common;
+        Err(ImportError::NotKept)
+    }
+    /// After [`WorldModel::restore`] of such a part: the bodies whose hash is in a record here and that `physics` doesn't have,
+    /// or `PhysicsCheck` if it has another in the place of one.
+    fn bodies_to_come(&self, physics: &PhysicsPart) -> Result<Vec<ObjectId>, ImportError> {
+        let _ = physics;
+        Ok(Vec::new())
+    }
+    /// Whether there is such an object here. The default says so of all: asked only of a part.
+    fn exists(&self, id: ObjectId) -> bool {
+        let _ = id;
+        true
+    }
 }
 
 /// What one applied entry read (re-solve step 4, L4 (b); [`WorldModel::end_reads`]), for a masked chase: in its copy, a
