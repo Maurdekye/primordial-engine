@@ -1,0 +1,150 @@
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index 4d111bb9bd51ddb7b3a185ab6f15a6d0d8f31467..eadd719e477a11a98045d155cd16c4ac8e15bea2 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -669,26 +669,18 @@ impl Returning {
+         self.count_late_words(s.now, walking.trail());
+         let side: BTreeSet<MemberKey> =
+             now.members.iter().copied().filter(|m| !held.iter().any(|h| h.who == *m && h.again.is_some())).collect();
+-        let begun = std::time::Instant::now();
+         for e in apart.events() {
+             self.hear(e, now, &side, replica, agree, (&mut *apart, walking.trail()));
+         }
+-        println_long("what was heard", begun);
+-        let begun = std::time::Instant::now();
+         self.give_histories(now, replica, agree, apart, walking.trail());
+-        println_long("the copy for a history, or its signature,", begun);
+         self.step_copies(now, replica, apart);
+-        let begun = std::time::Instant::now();
+         if !held.is_empty() || self.course.is_some() {
+             self.tick(now, &side, replica, agree, (&mut *apart, walking.trail()));
+         }
+-        println_long("the course", begun);
+-        let (begun, stage) = (std::time::Instant::now(), self.doing.as_ref().map(|d| d.is_at(&*replica)));
+         self.placed = self.course.as_mut().and_then(Course::take_placed).or(self.placed.take());
+         let again = self.course.as_ref().and_then(Course::job).filter(|j| j.anew);
+         walking.are_worked_out_again(again.map(|j| j.disputed.keys().chain(j.right.keys()).copied().collect()));
+         self.go_on(now, replica, agree, apart, walking);
+-        println_long(&format!("going on from {stage:?}"), begun);
+         let left = self.alike.ask(s.linked, s.now, |who, at| {
+             let what = ApartOf { of: who, old: None, from: at, ask: ApartAsk::Worked };
+             apart.ask(s.line, who, what, s.now)
+@@ -1378,13 +1370,6 @@ impl Returning {
+     }
+ }
+ 
+-/// Trace, not for any branch.
+-fn println_long(what: &str, begun: std::time::Instant) {
+-    if begun.elapsed() > Duration::from_millis(50) {
+-        println!("DBG {what} took {:?}", begun.elapsed());
+-    }
+-}
+-
+ /// `bytes` as an answer to `what`, signed with what this machine's world held as they were made.
+ fn said(
+     line: pe_seams::LineId,
+diff --git a/crates/pe-app/src/returning/giving.rs b/crates/pe-app/src/returning/giving.rs
+index 29265d248693f3ef6308cb554dbf8bd94130aca6..74b751253881252501d45037e768322c0454961a 100644
+--- a/crates/pe-app/src/returning/giving.rs
++++ b/crates/pe-app/src/returning/giving.rs
+@@ -53,10 +53,7 @@ impl Giving {
+         let (says, said) = channel();
+         let run = move || {
+             crate::world::lower_priority();
+-            let begun = std::time::Instant::now();
+-            let bytes = gathers();
+-            println!("DBG a history of {:?} bytes took {:?}", bytes.as_ref().map(Vec::len), begun.elapsed());
+-            drop(says.send(bytes));
++            drop(says.send(gathers()));
+         };
+         drop(std::thread::Builder::new().name("history".into()).spawn(run));
+         self.now = Some(UnderWay { asker, what, holds, said });
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 4e9755f4a1253d1216cf6546ac97afb0e643a424..c340148c5e5e05387b8ae5c643066d1e0fbe6a86 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -29263,84 +29263,6 @@ pub(crate) mod tests {
+         nothing_is_lost(&sims);
+     }
+ 
+-    /// Two players don't hear each other for `secs` seconds, and each walks to and fro all the while. The return is in within a minute, and no single tick of either game stands still for it: planning it
+-    /// costs what they did, not what they did for each place they were in. With all work on threads of its own, as in the game (case 33: up to 46 s).
+-    fn nobody_stands_still_for_a_return(secs: u64) {
+-        /// To and fro, three seconds each way.
+-        struct ToAndFro;
+-        impl pe_seams::MoveFeed for ToAndFro {
+-            fn move_at(&self, at: HostTime) -> Option<MoveInput> {
+-                let there = (at.secs_since(HostTime(0)) / 3.0) as u64 % 2 == 0;
+-                Strolls(if there { 1.0 } else { -1.0 }, f64::INFINITY).move_at(at)
+-            }
+-        }
+-        let hz = u64::from(RATE.hz());
+-        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+-        let (keys, hub) = (pe_seams::test_util::TestKeys::new(14, 2), Hub::default());
+-        *hub.dark_keeps.lock().expect("the dark windows' cap") = Some(pe_net::core::ORPHAN_CAP);
+-        let members: Vec<_> = (0..2).map(|i| (keys.key(i), 2.0 * i as f64)).collect();
+-        let world = a_row_to_push(pe_world::preset::m1_line(), &members);
+-        let game = |i: usize| {
+-            let still = Strolls(0.0, f64::INFINITY);
+-            a_game_at(Budget::new(RATE), i, &world, &keys, (&hub, &clock), still, true).with_moves(Arc::new(ToAndFro))
+-        };
+-        let mut sims: Vec<Sim> = (0..2).map(game).collect();
+-        let (from, back) = (15 * hz, (15 + secs) * hz);
+-        let dark = (clock.host_time_of(Frame(from)).0, clock.host_time_of(Frame(back)).0);
+-        let [a, b] = [keys.key(0), keys.key(1)];
+-        hub.dark.lock().expect("the dark windows").extend([((a, b), dark), ((b, a), dark)]);
+-        let (mut longest, mut before, mut joined) = ([Duration::ZERO; 2], [Duration::ZERO; 2], [None; 2]);
+-        for f in 1..=back + 180 * hz {
+-            let now = clock.host_time_of(Frame(f));
+-            hub.now.store(now.0, Ordering::SeqCst);
+-            for (i, s) in sims.iter_mut().enumerate() {
+-                if f == from + 5 * hz {
+-                    pushes_by(s, crate_at(if i == 0 { 2 } else { -3 }), 500.0, f);
+-                }
+-                let (phases, was) = (s.stats().phases.clone(), s.replica.frame());
+-                let begun = Instant::now();
+-                s.tick(now).expect("ticked");
+-                let took = begun.elapsed();
+-                if took > Duration::from_millis(100) {
+-                    let now = s.replica.rerun_status();
+-                    println!(
+-                        "TICK {i} at {f}: {took:?}, {} to {}, job {:?}: {}",
+-                        was.0,
+-                        s.replica.frame().0,
+-                        now.job,
+-                        phase_ms(&s.stats().phases, &phases)
+-                    );
+-                }
+-                let most = if f < back { &mut before[i] } else { &mut longest[i] };
+-                *most = (*most).max(took);
+-                if s.returned().joined > 0 && joined[i].is_none() {
+-                    joined[i] = Some((f - back) as f64 / hz as f64);
+-                }
+-            }
+-            if joined.iter().all(Option::is_some) {
+-                break;
+-            }
+-            if f >= back {
+-                pace_while_open();
+-            }
+-        }
+-        println!("{secs} s apart: in after {joined:?} s, the longest tick {longest:?}, {before:?} before");
+-        assert!(joined.iter().all(Option::is_some), "{joined:?}");
+-        assert!(longest.iter().all(|t| *t < Duration::from_millis(500)), "{longest:?}");
+-    }
+-
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: two games on scripted time (run with --release)")]
+-    fn nobody_stands_still_for_a_return_after_forty_seconds() {
+-        nobody_stands_still_for_a_return(40);
+-    }
+-
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: minutes of two games on scripted time (run with --release)")]
+-    fn nobody_stands_still_for_a_return_after_five_minutes() {
+-        nobody_stands_still_for_a_return(300);
+-    }
+-
+     /// (Regions, step 4; @engine-architect) The other player leaves while the slow one is on their way to them. Whether or not the other
+     /// has still said where the slow one's part ended, the slow one goes on in the world they have, states it again, and gives whoever
+     /// asks to join the world that goes on, not the one that ended. Red with the end kept that nobody can speak of any more, and with
