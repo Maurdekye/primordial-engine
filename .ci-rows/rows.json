@@ -1,0 +1,92 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "418a5e19c611df28283cc9c5e7d4f64fe7ac965e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "returning::tests::what_was_before_the_frame_from_which_it_steps_again_is_given",
+    "--exact"
+   ],
+   "fails": [
+    "returning::tests::what_was_before_the_frame_from_which_it_steps_again_is_given"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "418a5e19c611df28283cc9c5e7d4f64fe7ac965e",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "course::tests::a_question_for_notes_names_the_frame_that_they_have_to_reach",
+    "--exact"
+   ],
+   "fails": [
+    "course::tests::a_question_for_notes_names_the_frame_that_they_have_to_reach"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c350f9a29364fd6795876543fb282bc26388734c",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c350f9a29364fd6795876543fb282bc26388734c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c350f9a29364fd6795876543fb282bc26388734c",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
