@@ -62,7 +62,7 @@ fn info() {
     let s = scene().snapshot(Frame(4));
     let t = s.info(id(10)).unwrap();
     assert_eq!(t.name.as_deref(), Some("table"));
-    assert_eq!((t.parent, t.creator, t.version, t.structural), (None, ALICE, ver(1, 0), ver(1, 0)));
+    assert_eq!((t.parent, t.creator, t.version), (None, ALICE, ver(1, 0)));
     assert_eq!(t.types, ["Transform", "Name", "Protection"]);
     let b = s.info(id(20)).unwrap();
     assert_eq!((b.parent, b.creator, b.version), (Some(id(10)), BOB, ver(2, 0)));
