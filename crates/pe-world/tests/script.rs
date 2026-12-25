@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use pe_core::{Frame, Hash, ObjectId, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{Class, CutImport, DomainId, LeafKey, Outcome, PhysicsImage, Reason, SignedEntry, Tree};
+use pe_seams::{Class, CutImport, DomainId, Outcome, PhysicsImage, Reason, SignedEntry, Tree};
 use pe_sim::{ColorSpace, ComponentDesc, ComponentId, FieldDesc, FieldKind, LinkType, Transform};
 use pe_world::components::{Hand, Light, SimSize, ids};
 use pe_world::content::Content;
@@ -15,7 +15,6 @@ use pe_world::script::{
     Author, IdleScript, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, STOPS_NAME, TAG_NAME, attest_window,
     pack_source, quorum, script_component_id, tag_desc,
 };
-use pe_world::tree::table;
 use pe_world::{
     BlobRef, BlobStore, Blocked, BuildFailure, Claim, Footprint, FrameEnd, LogicReport, VoidKind, Voided, World, perm,
 };
@@ -625,9 +624,7 @@ fn a_joiner_imports_the_scripts_registry_and_modules() {
     let d = DomainId(1);
     let target = &f.w;
     let t = target.tree(d);
-    let mut keys: Vec<LeafKey> = target.store().objects().map(LeafKey::Object).collect();
-    keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
+    let keys = pe_seams::all_keys(&t).expect("whole");
     let imp = CutImport {
         blobs: vec![],
         cut: pe_seams::Cut {
@@ -1475,9 +1472,7 @@ fn a_commits_target_round_trips() {
 fn joined(w: &World) -> World {
     let d = DomainId(1);
     let t = w.tree(d);
-    let mut keys: Vec<LeafKey> = w.store().objects().map(LeafKey::Object).collect();
-    keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
+    let keys = pe_seams::all_keys(&t).expect("whole");
     let imp = CutImport {
         blobs: vec![],
         cut: pe_seams::Cut { at: pe_seams::CutRef { line: w.line(), height: 0, frame: w.frame() }, heads: Vec::new() },

@@ -17,6 +17,24 @@ use crate::script::{ModuleRow, PendingCommit, script_component_id, tag_desc};
 use crate::tree::table;
 use crate::{BlobStore, Claim, GENESIS, World, perm};
 
+/// Edits past every rule, for tests that only need two states that differ.
+impl World {
+    /// `id` below `to`, or a root; refused, with nothing changed, where the store refuses it.
+    pub fn reparent_for_test(&mut self, id: ObjectId, to: Option<ObjectId>) -> bool {
+        self.store.set_parent(id, to, None).is_ok()
+    }
+
+    /// `id` and everything below it are gone, without a tombstone.
+    pub fn destroy_for_test(&mut self, id: ObjectId) {
+        self.store.destroy(id).expect("there is one");
+    }
+
+    /// `member` may not grab `id`, which there may not be, until `until`.
+    pub fn cooldown_for_test(&mut self, member: MemberKey, id: ObjectId, until: Frame) {
+        Arc::make_mut(&mut self.inputs).cooldowns.insert((member, id), until);
+    }
+}
+
 /// The five kinds of hashed state M1's test injects into (docs/refound-plan.md M1, "What the hash covers").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -212,6 +230,20 @@ pub fn move_unnoticed(w: &mut World) -> Option<ObjectId> {
     Some(id)
 }
 
+/// The leaf that `id`'s record is in.
+fn object_leaf(w: &World, id: ObjectId) -> LeafKey {
+    if w.goes_by_cell() { LeafKey::Placed(id) } else { LeafKey::Object(id) }
+}
+
+/// The leaf that table `t`'s rows of object `id` are in.
+fn rows_leaf(w: &World, t: u8, id: ObjectId) -> LeafKey {
+    match w.table_with_objects(t) {
+        true if w.store.exists(id) => LeafKey::Placed(id),
+        true => LeafKey::Rows { table: t, id },
+        false => LeafKey::Table(t),
+    }
+}
+
 /// Damages one record of `kind` in `w` and returns the leaf that now differs from an undamaged twin; `None` if `w`
 /// has nothing of that kind. Each damage is small and keeps the record well-formed:
 /// - `Field`: the first object with a `Transform` moves 1 mm along x;
@@ -239,7 +271,7 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             let mut t = *w.store.get::<Transform>(id)?;
             t.pos[0] += 0.001;
             w.store.insert(id, t).ok()?;
-            Some(LeafKey::Object(id))
+            Some(object_leaf(w, id))
         }
         Kind::Governance => {
             let (&key, &perms) = w.members.iter().next()?;
@@ -257,7 +289,7 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
         Kind::Claim => {
             let object = *w.claims.keys().next()?;
             Arc::make_mut(&mut w.claims).get_mut(&object)?.until.0 += 1;
-            Some(LeafKey::Table(table::CLAIMS))
+            Some(rows_leaf(w, table::CLAIMS, object))
         }
         Kind::LogicState => {
             let (c, id) = w
@@ -268,7 +300,7 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             let mut row = w.store.get_raw(c, id)?.to_vec();
             row[0] ^= 1;
             w.store.insert_raw(c, id, &row).ok()?;
-            Some(LeafKey::Object(id))
+            Some(object_leaf(w, id))
         }
         Kind::ModuleVersion => {
             let asset = *w.modules.keys().next()?;
@@ -281,7 +313,7 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             let mut b = *w.store.get::<BodyState>(id)?;
             b.linear[0] += 0.001;
             w.store.insert(id, b).ok()?;
-            Some(LeafKey::Object(id))
+            Some(object_leaf(w, id))
         }
         Kind::PendingAttestation => {
             let asset = *w.pending.iter().find(|(_, p)| !p.attested.is_empty())?.0;
@@ -296,17 +328,17 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
         Kind::Cooldown => {
             let k = *w.inputs.cooldowns.keys().next()?;
             Arc::make_mut(&mut w.inputs).cooldowns.get_mut(&k)?.0 += 1;
-            Some(LeafKey::Table(table::COOLDOWNS))
+            Some(rows_leaf(w, table::COOLDOWNS, k.1))
         }
         Kind::Tombstone => {
             let id = *w.tombstones.keys().next()?;
             Arc::make_mut(&mut w.tombstones).change(&id, |t| t.expires.0 += 1)?;
-            Some(LeafKey::Table(table::TOMBSTONES))
+            Some(rows_leaf(w, table::TOMBSTONES, id))
         }
         Kind::HandPack => {
             let hand = *w.inputs.packs.keys().next()?;
             Arc::make_mut(&mut w.inputs).packs.get_mut(&hand)?.stamp.0 += 1;
-            Some(LeafKey::Table(table::HAND_PACKS))
+            Some(rows_leaf(w, table::HAND_PACKS, hand))
         }
         Kind::PushWindow => {
             let m = *w.inputs.pushes.iter().find(|(_, q)| !q.is_empty())?.0;
@@ -317,12 +349,12 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             let (k, r) = w.per_player.modes.iter().next()?;
             let owner = crate::per_player::ModeRow { selector: crate::per_player::Selector::Owner, ..*r };
             Arc::make_mut(&mut w.per_player).modes.insert(k, owner);
-            Some(LeafKey::Table(table::FIELD_MODES))
+            Some(rows_leaf(w, table::FIELD_MODES, k.object.unwrap_or(ObjectId::NONE)))
         }
         Kind::Feed => {
             let (k, v) = w.per_player.feed.iter().next().map(|(k, v)| (k, v.clone()))?;
             Arc::make_mut(&mut w.per_player).feed.insert(k, FeedValue { index: v.index + 1, ..v });
-            Some(LeafKey::Table(table::FEED))
+            Some(rows_leaf(w, table::FEED, k.object))
         }
         Kind::CyclePin => {
             let k = w.cycle_pins.keys().next()?.clone();
@@ -338,7 +370,7 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             let id = w.store.objects().find(|&id| w.store.row_version(c, id).is_some())?;
             let mut v = w.store.row_version(c, id)?;
             v.op = v.op.wrapping_add(1);
-            w.store.set_row_version(c, id, v).then_some(LeafKey::Object(id))
+            w.store.set_row_version(c, id, v).then(|| object_leaf(w, id))
         }
     }
 }

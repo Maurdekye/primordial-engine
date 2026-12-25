@@ -249,7 +249,7 @@ fn putting_back_a_change_of_the_roles_gives_the_table_it_came_from() {
 }
 
 #[test]
-fn the_tree_walk_finds_what_a_full_compare_finds() {
+fn the_difference_is_what_a_full_compare_finds() {
     for seed in 1..=12 {
         let a = world(300);
         let mut s = a.clone();
@@ -258,6 +258,12 @@ fn the_tree_walk_finds_what_a_full_compare_finds() {
         assert_eq!(d.objects, brute(&a, &s), "seed {seed}");
         // And the other way round.
         assert_eq!(a.changed_since(&s).objects, d.objects, "seed {seed}");
+        // Nor does it matter which way the root goes.
+        let (mut before, mut after) = (a.clone(), s.clone());
+        before.go_by_cell(true);
+        after.go_by_cell(true);
+        let by_cell = after.changed_since(&before);
+        assert_eq!((by_cell.objects, by_cell.reads, by_cell.tables), (d.objects, d.reads, d.tables), "seed {seed}");
     }
 }
 

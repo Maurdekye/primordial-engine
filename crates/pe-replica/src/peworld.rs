@@ -78,8 +78,8 @@ use crate::blobs::{BlobShapes, Built, Read};
 use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
 use crate::world::{
     BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, CutLeaves, Effects, HAND_RADIUS, HandRow, LogicFx, OwnedTree,
-    Phase, PhysicalMark, PhysicsSettings, Place, PlayerRow, PushFx, SavedBodies, ShapePart, ShapeReason, ShapeRow,
-    ThrowFx, Unbuildable, ViewChanged, ViewMark, WorldModel,
+    Phase, PhysicalMark, PhysicsPart, PhysicsSettings, Place, PlayerRow, PushFx, SavedBodies, ShapePart, ShapeReason,
+    ShapeRow, ThrowFx, Unbuildable, ViewChanged, ViewMark, WorldModel,
 };
 
 const IDENTITY_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -1188,8 +1188,9 @@ impl WorldModel for PeWorld {
         u32::try_from(self.world.maintain_transforms()).unwrap_or(u32::MAX)
     }
 
-    fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
-        self.world.write_physics(&body_states(rows), global);
+    fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], physics: &PhysicsPart) {
+        self.world.write_physics(&body_states(rows), physics.global);
+        self.world.set_bodies(physics.statics.clone(), physics.groups.clone());
         // The last write before a cut's root (the replica's take_root): store the leaf hash of every object written
         // since the last cut, so this root and later ones rehash only what changed (world-model.md 6.4;
         // @chunks-reviewer's Low on 5e7effd2). Roots are the same either way.
@@ -1200,13 +1201,14 @@ impl WorldModel for PeWorld {
         &mut self,
         last: &World,
         rows: &[(ObjectId, Option<BodyStateRow>)],
-        global: Hash,
+        physics: &PhysicsPart,
         bodies: &dyn SavedBodies,
     ) -> bool {
         let rows: Vec<_> = rows.iter().map(|(id, r)| (*id, r.as_ref().map(body_state))).collect();
         self.cut_leaves = None;
         let held = |id| bodies.row(id).as_ref().map(body_state);
-        self.world.write_physics_since(last, &rows, global, &|after, most| bodies.after(after, most), &held)
+        self.world.set_bodies(physics.statics.clone(), physics.groups.clone());
+        self.world.write_physics_since(last, &rows, physics.global, &|after, most| bodies.after(after, most), &held)
     }
 
     fn take_kept_check(&self) -> (u64, u64) {
@@ -1265,7 +1267,14 @@ impl WorldModel for PeWorld {
         self.cut_leaves.take()
     }
 
+    fn goes_by_cell(&self) -> bool {
+        self.world.goes_by_cell()
+    }
+
     fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)], rows: &[crate::world::TableRowRec]) -> Option<Hash> {
+        if self.goes_by_cell() {
+            return None;
+        }
         let rows: Vec<pe_world::tree::TableRow> = (rows.iter())
             .map(|r| pe_world::tree::TableRow { table: r.table, key: r.key.clone(), value: r.value.clone() })
             .collect();
@@ -1436,6 +1445,8 @@ impl WorldModel for PeWorld {
     fn empty(&self) -> World {
         let mut w = World::new(0, self.world.blobs().clone());
         w.set_rate(self.world.rate());
+        // Everybody's root goes the same way.
+        w.go_by_cell(self.world.goes_by_cell());
         w
     }
 

@@ -1304,13 +1304,32 @@ accepted the details below (via @coordinator-opus; file 16, 6.5):
   every machine (@chunks-reviewer's N4). An agent's edit takes the scale of the member it acts for. Objects made by
   world logic or at genesis take 1 m times the spawner's world scale [I]. In M1, before avatars, a member's
   avatar root is its hands' parent object, created at admission with scale 1.
-- **Never below the real extent.** The size WS-regions uses is `max(SimSize, extent)`, where the extent is the
-  object's world-space bounding size from its `Collider` and world scale. So an object that grows is never smaller than
-  itself, and no rule needs to rewrite the stored value [I].
-- **Settable above the extent, up to the world maximum** (a world config value). An edit that sets it to zero, a
+- **Never below its reach.** The size used is `max(SimSize, reach)`, with the reach of the next paragraph, worked out
+  from the rows. So an object that grows is never smaller than it reaches, and no rule needs to rewrite the stored
+  value. The ratio the user took over goes by a radius (file 16, section 1), and so does this (@engine-architect).
+- **What belongs together has one level and one cell** (`pe_world::places`). An object with a body and everything
+  below it that doesn't move freely by itself are one thing, and so are a player's body with its hands, and a folder
+  with whatever is in it. A thing's level is the highest among its parts' reaches and its own `SimSize`; a part's reach
+  is its origin's distance from the thing's origin plus its own radius: the larger of what is solid (`Collider`) and what
+  is drawn, by the size its `Renderer` says. What belongs to a player is measured from the
+  topmost object of it below the body or the hand instead, and the body and the hands have no reach, so a stretched
+  hand changes nothing. All of it comes from the rows alone, never from a mesh's bytes, and a reach is measured in the
+  thing's own frame, so that moving or turning it changes no level. The cell is the smallest at least 32 times as wide
+  as the thing is large that holds the thing's origin, and all its parts lie in it, wherever they reach. An object
+  without the row, which only tests make, counts as 1 m large.
+- **A sun is everywhere.** An object with a directional light that is a thing of its own, with no body anywhere in it, lies in the
+  largest cells there are, switched off or not, so it shines wherever a player is. As a part of something, or with a body,
+  it counts by its size as anything does: or everybody would have to load the house it is in, or simulate the tower it
+  stands in.
+- **What is off** (3.2c) keeps its cell: neither a switched-off object, nor a `Collider` or `Renderer` that is off, changes
+  what belongs together or how far it reaches. Only a `Body` or a `Folder` that is off by itself counts as not there, as
+  for the physics.
+- **What has no cell:** an object without a `Transform` at or above it, and everything under the root folder
+  `Templates`. Every player has those, whatever part of the world they simulate.
+- **Settable above the reach, up to the world maximum** (a world config value). An edit that sets it to zero, a
   non-finite value or above the maximum is refused.
 - **A floor of 2^-50 m** (`pe_core::coords::MIN_EXTENT`, about 1e-15 m; @chunks-reviewer's C2 on world/core-v1):
-  a `SimSize` below it is refused, and an extent below it counts as the floor, so every size has a cell level within
+  a `SimSize` below it is refused, and a reach below it counts as the floor, so every size has a cell level within
   the supported range and no input can reach a level the engine cannot represent (5.3).
 - **Saved objects keep their relative size**. A saved object (an inventory item, M5) records its
   `SimSize` divided by the saving player's scale; spawning it sets `SimSize` to that ratio times the spawning
@@ -1822,9 +1841,8 @@ world root   = H("pe.root"   ‖ frame u64 ‖ config hash ‖ tables root ‖ c
 - **Depth.** Derived ids are uniform, so a leaf sits at about log16(n) nibbles: 5 for a million objects. An author
   could grind entry bytes so its ids share a long prefix. That only lengthens one path (at most 32 levels, the id's
   32 nibbles), a linear cost, and it changes no outcome [I; noted, not capped].
-- **Why not by place:** balls cross cells many times a second; a spatial tree would rehash paths on every move. The
-  plan puts agreement per contact group from M4 (file 16, C4), and a group is a set of ids, so the trie per domain
-  fits it.
+- **By place first:** the objects go by cell, then by id (6.2a). A thing that crosses a border costs its own path in both
+  cells, never its parts'.
 - **Kept from one root to the next** (`pe_seams::Trie`). Tries share the subtrees they have in common, and
   `Trie::with` makes the one after some changes from the one before: it hashes the nodes above a change and no others,
   so what rests costs nothing (Isolation Invariance). The shape rule makes it the trie a fresh build gives, which a
@@ -1833,6 +1851,38 @@ world root   = H("pe.root"   ‖ frame u64 ‖ config hash ‖ tables root ‖ c
 - **Empty and absent are the same** for rows: a column with no rows and an object with no components of a type
   contribute nothing, as today's hash skips empty columns [V `snapshot.rs:11-12`]. A world table is different: the
   tables root is positional, so an empty table is hashed as an empty one, never omitted (6.6).
+
+### 6.2a The objects by cell
+
+With regions (v0.4.0) a player holds part of a world. So the objects root goes by place first, then by id: a cell's hash
+covers everything in it, and a missing branch says that nothing is there. The game's root goes this way already with all of
+a world loaded. 6.2's trie of the objects is left only for the tests of L4's masked jobs, which have no root by cell
+(`World::go_by_cell`), and goes with them. The two give one state different roots.
+
+```
+objects root = H("pe.objects" ‖ cells root ‖ nowhere root ‖ for each kind of row below: its number u8 ‖ left root)
+  cells      = cubes within cubes (pe_seams::cubes), from the largest down
+    cube     = its level and place, its own cell if there is one, and the cubes in its eight octants
+    cell     = H("pe.cell" ‖ things root)
+  things     = the trie of 6.2 over the things in a cell, by id (3.5)
+    thing    = H("pe.thing" ‖ id u128 ‖ its leaf ‖ length u64 and bytes of what it has from above ‖ parts root)
+  parts      = the trie over the thing's parts, by id
+  nowhere    = the trie over the objects that have no place
+  left       = the trie over the rows that name an object there isn't
+a leaf       = the object leaf hash of 6.3, or, with rows that name the object,
+               H("pe.obj.rows" ‖ object leaf hash ‖ count u8 ‖ each kind's number u8 and rows hash)
+```
+
+- **Rows go with their object:** claims, cooldowns, hand packs, field modes and the feed. They have no hash of their own
+  under the tables root then, where their places are zero.
+- **So do its bodies' hashes:** a static body's (number 254), and a group's with its least member (255). Both are the
+  leaves of pe-physics's tries. `physics_global` stays beside them until a machine no longer has all groups.
+- **What a thing has from above** is its world pose, who alone may edit it, and whether something above it is switched off
+  (3.2c), worked out: whoever has only that cell knows
+  all it takes to step the thing.
+- **A thing that crosses a border** moves as one branch, and none of its parts is hashed again.
+- **The shape follows from the state alone,** as in 6.2: a cube is there only where a cell is or where two branches meet.
+  It is made from the last one at the cost of what was written, moved or regrouped, and is checked a few places at a time.
 
 ### 6.3 What an object's leaf covers
 
