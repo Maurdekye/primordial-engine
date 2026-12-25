@@ -1,0 +1,40 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "cfbaa166baf295bc632478ba4626aa05c6eed334",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_comes_back_holds_all_that_one_far_away_did_as_they_first_came"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0d6747d1e64b6f1739d0238cee853ec2b106498d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_comes_back_holds_all_that_one_far_away_did_as_they_first_came"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
