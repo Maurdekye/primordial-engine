@@ -60,7 +60,12 @@ impl BodyGroup {
 
     /// Whether a shape's broad-phase leaf carried the moved mark when saved.
     pub(crate) fn any_moved(&self) -> bool {
-        self.image.bodies.iter().any(|b| b.shapes.iter().any(|s| s.moved))
+        let image = &self.image;
+        let marked = |b: &usize| image.bodies[*b].shapes.iter().any(|s| s.moved);
+        // What stands still keeps its mark until it goes on, so the next step doesn't clear it.
+        let stands: std::collections::BTreeSet<usize> =
+            image.islands.iter().filter(|i| i.stands).flat_map(|i| i.bodies.iter().copied()).collect();
+        (0..image.bodies.len()).any(|b| marked(&b) && !stands.contains(&b))
     }
 
     /// The id-free records of the groups its members are in ([`box3d_rust::id_free::encode_group`]), from the image alone:
@@ -195,6 +200,11 @@ impl PhysicsWorld {
         Ok(group_partition(&self.world, &seeds).into_iter().map(ids).collect())
     }
 
+    /// Every group with anything awake in it, each in id order. It costs their bodies.
+    pub fn awake_groups(&self) -> Vec<Vec<ObjectId>> {
+        self.partition(&self.awake_objects()).unwrap_or_default()
+    }
+
     /// Every group at this frame, by least member, and the static bodies, sorted: [`LiveGroup`]. Only bodies bound to
     /// an object are listed (not a grab's anchor). O(bodies), with no hashing, so a display may read it each frame.
     pub fn live_groups(&self) -> (Vec<LiveGroup>, Vec<ObjectId>) {
@@ -261,10 +271,17 @@ impl PhysicsWorld {
 
     /// Removes the group's members, their contacts and their joints.
     pub fn remove_group(&mut self, members: &[ObjectId]) -> Result<(), PhysicsError> {
-        for &m in members {
-            self.remove_body(m)?;
+        // What wakes meanwhile goes too.
+        self.drain_went_on();
+        let went = std::mem::take(&mut self.world.went_on);
+        let out = members.iter().try_for_each(|&m| self.remove_quietly(m));
+        self.world.went_on = went;
+        if !self.went_on.is_empty() {
+            let gone: std::collections::BTreeSet<ObjectId> = members.iter().copied().collect();
+            self.went_on.iter_mut().for_each(|g| g.retain(|x| !gone.contains(x)));
+            self.went_on.retain(|g| !g.is_empty());
         }
-        Ok(())
+        out
     }
 
     /// Puts `group` into this world, which must not hold any of its members but must hold its static bodies; then
