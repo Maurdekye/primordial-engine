@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index 0a3d9f041895851df484f82deb7810d6ac51de3e..ee29e3557c7ab23cc2f566b9b5f1cb931cc4b5c8 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -450,7 +450,7 @@ impl Node {
+                     continue;
+                 }
+                 let e = &self.log.get(key, &id)?.entry;
+-                if e.stamp <= begun {
++                if e.stamp <= begun || e.stamp > begun {
+                     return Some((e.stamp, seq, id));
+                 }
+                 (seq, id) = (seq.checked_sub(1)?, e.prev?);

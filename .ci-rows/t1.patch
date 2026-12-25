@@ -1,0 +1,543 @@
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index 0a3d9f041895851df484f82deb7810d6ac51de3e..e83cfdffa9753660176e0716ec378421d59df215 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -29,8 +29,6 @@ pub(super) struct Stating {
+     proofs: Vec<[Statement; 2]>,
+     /// Who is no longer a member.
+     gone: BTreeMap<MemberKey, Gone>,
+-    /// Who was, and at which frame: with the number of their newest statement that was here when this member learned of it. The last [`LEAVES`] of each.
+-    left_with: BTreeMap<(MemberKey, Frame), u64>,
+     /// (Step 4) Whether those who are silent are gone on without.
+     without_silent: bool,
+     /// Who was, when the frames were last looked at, each with the last frame at which their statement fitted by then.
+@@ -54,9 +52,6 @@ const PASSED_ON_NS: i64 = 500_000_000;
+ /// How long the statement that somebody named as the last one of their part may take, in seconds.
+ const NAMED_WITHIN_S: f64 = 3.0;
+ 
+-/// How many leaves of one member are remembered.
+-const LEAVES: usize = 8;
+-
+ /// How soon whoever still names an older one is sent it again.
+ const SENT_AGAIN_NS: i64 = 5_000_000_000;
+ 
+@@ -67,7 +62,6 @@ impl Stating {
+             budget: BTreeMap::new(),
+             proofs: Vec::new(),
+             gone: BTreeMap::new(),
+-            left_with: BTreeMap::new(),
+             without_silent: false,
+             silent: BTreeMap::new(),
+             sent: BTreeMap::new(),
+@@ -92,19 +86,6 @@ impl Stating {
+     /// `who` is no member any more, by an action at `at`.
+     pub(super) fn is_gone(&mut self, who: MemberKey, at: Frame, since_ns: i64) {
+         self.gone.insert(who, Gone { at, since_ns, passed: false });
+-        // The first time counts, or a leave that is looked at again once they are back would take the new game for the old one.
+-        let newest = self.statements.newest(&who);
+-        self.left_with.entry((who, at)).or_insert(newest);
+-        let all = || (who, Frame(0))..=(who, Frame(u64::MAX));
+-        while self.left_with.range(all()).count() > LEAVES {
+-            let first = self.left_with.range(all()).next().map(|(k, _)| *k);
+-            first.iter().for_each(|k| _ = self.left_with.remove(k));
+-        }
+-    }
+-
+-    /// The highest number that a statement of `who`'s can have that belongs to the part of theirs that ended as they were gone at `begun`.
+-    fn last_before(&self, who: &MemberKey, begun: Frame) -> u64 {
+-        self.statements.last_before(who, begun, self.left_with.get(&(*who, begun)).copied())
+     }
+ 
+     /// [`Node::counts_at`].
+@@ -423,57 +404,44 @@ impl Node {
+             }
+             None => {
+                 let waited = |g: &Gone| self.now.0.saturating_sub(g.since_ns) >= PASSED_ON_NS;
+-                let last = s.last_before(&a.who, a.begun);
+-                let newest = (s.statements.newest_up_to(&a.who, last), self.last_act(&a.who, a.begun));
++                let newest = (s.statements.newest(&a.who), self.last_act(&a.who));
+                 s.gone.get(&a.who).is_none_or(waited)
+                     && (more(a) || a.said.as_ref().is_some_and(|b| (b.last, b.act) != newest))
+             }
+         };
+-        let say = |a: &Asked| Some((a.who, a.begun, self.parted_from(&a.who, a.begun, a.until, &others, ranges)?));
++        let say = |a: &Asked| Some((a.who, a.begun, self.parted_from(&a.who, a.until, &others, ranges)?));
+         asked.iter().filter(due).filter_map(say).collect()
+     }
+ 
+-    /// The newest action of `who`'s, stamped up to `begun`, at which they were gone, that this member holds with all before it in its chain, and that has an effect here: what is
+-    /// held back goes in for all or for nobody ([`super::holding`]). What they do in a new game since is none of it: they say where they are several times a second until their end
+-    /// is known, and no two of the others would ever name the same.
+-    fn last_act(&self, who: &MemberKey, begun: Frame) -> (Frame, u64, EntryRef) {
++    /// The newest action of `who`'s that this member holds with all before it in its chain, and that has an effect here: what is
++    /// held back goes in for all or for nobody ([`super::holding`]).
++    fn last_act(&self, who: &MemberKey) -> (Frame, u64, EntryRef) {
+         if let Some(last) = self.holding.last_of(who) {
+             return last.unwrap_or_default();
+         }
+         let ends = self.pred_head.iter().filter(|(key, _)| key.author == *who);
+         // Of a chain whose end was passed over, the last one here.
+-        let last = |(key, (seq, id)): (&ChainKey, &(u64, EntryRef))| {
+-            let (mut seq, mut id) = (*seq, *id);
+-            loop {
+-                if let Some(s) = self.gaps.ending(key, seq, &id) {
+-                    (seq, id) = (s.from - 1, s.prev);
+-                    continue;
+-                }
+-                let e = &self.log.get(key, &id)?.entry;
+-                if e.stamp <= begun {
+-                    return Some((e.stamp, seq, id));
+-                }
+-                (seq, id) = (seq.checked_sub(1)?, e.prev?);
+-            }
+-        };
+-        ends.filter_map(last).max().unwrap_or_default()
++        let held = ends.map(|(key, (seq, id))| {
++            let over = self.gaps.ending(key, *seq, id).map(|s| (key, s.from - 1, s.prev));
++            over.unwrap_or((key, *seq, *id))
++        });
++        let stamped = held.filter_map(|(key, seq, id)| Some((self.log.get(key, &id)?.entry.stamp, seq, id)));
++        stamped.max().unwrap_or_default()
+     }
+ 
+-    /// What this member says of `gone`, who was taken out at `begun`, once it holds everything of theirs from before that that anybody has, or up to statement `until` if they
++    /// What this member says of `gone`, once it holds everything of theirs that anybody has, or up to statement `until` if they
+     /// named their last one themselves. `others` are gone too. `None` while its own world is being worked out again.
+     pub fn parted_from(
+         &self,
+         gone: &MemberKey,
+-        begun: Frame,
+         until: Option<u64>,
+         others: &[MemberKey],
+         ranges: &dyn Ranges,
+     ) -> Option<Parted> {
+         let s = self.stating.as_ref()?;
+-        let act = if until.is_none() { self.last_act(gone, begun) } else { Default::default() };
+-        let until = until.unwrap_or_else(|| s.last_before(gone, begun));
++        let act = if until.is_none() { self.last_act(gone) } else { Default::default() };
+         let silent = self.silent_now();
+-        let parted = s.statements.parted(gone, Some(until), others, &silent, s.statements.ends(), ranges)?;
++        let parted = s.statements.parted(gone, until, others, &silent, s.statements.ends(), ranges)?;
+         Some(Parted { act, silent, ..parted })
+     }
+ 
+diff --git a/crates/pe-agree/src/node_tests/admission.rs b/crates/pe-agree/src/node_tests/admission.rs
+index 145cd7da3b5a7a87e3e94f064f8190eaafd31585..113398b122cadb0ce70952fe23e2ad09fea7d2cc 100644
+--- a/crates/pe-agree/src/node_tests/admission.rs
++++ b/crates/pe-agree/src/node_tests/admission.rs
+@@ -1143,21 +1143,10 @@ fn a_rebase_to_an_earlier_frame_never_takes_the_next_stamp_frame_below_an_announ
+ /// n = 2: member 1 leaves, its process ends, and member 0 admits its key again. Returns the sim 1.5 s after that
+ /// `Admit`, with node 0's events since, and the `Admit`'s stamp.
+ fn left_and_admitted_again(seed: u64) -> (Sim, Frame) {
+-    let (s, _, at) = leaves_and_is_admitted_again(Sim::new(2, seed), seed, |_| {});
+-    (s, at)
+-}
+-
+-/// The same in `s`, after `before`. With the stamp of the leave, too.
+-pub(super) fn leaves_and_is_admitted_again(
+-    mut s: Sim,
+-    seed: u64,
+-    before: impl FnOnce(&mut Sim),
+-) -> (Sim, Frame, Frame) {
++    let mut s = Sim::new(2, seed);
+     s.run(2_000);
+-    before(&mut s);
+     let k1 = s.keys.key(1);
+     let _ = leave(&mut s, 1);
+-    let left = *s.submitted_at[1].last().expect("the leave");
+     let t = s.now / MS;
+     s.run(t + 1_500);
+     let gone = s.events[0].iter().any(|e| matches!(e, AgreeEvent::Left { member, undone: false, .. } if *member == k1));
+@@ -1172,7 +1161,7 @@ pub(super) fn leaves_and_is_admitted_again(
+     s.run(t + 1_500);
+     let table = Agreement::present_table(&s.nodes[0]);
+     assert!(table.contains(&k1), "seed {seed}: key 1 is a member again");
+-    (s, left, at)
++    (s, at)
+ }
+ 
+ /// Member 1's key in a new process: a fresh node from an image half a second back, whose heads are `held`'s chains as a
+diff --git a/crates/pe-agree/src/node_tests/stating.rs b/crates/pe-agree/src/node_tests/stating.rs
+index efb0938cb18f99d127a1570bcc8b401c67b05a2a..77603d3970a6de2fd57f0ac0b2bd305238fd2be9 100644
+--- a/crates/pe-agree/src/node_tests/stating.rs
++++ b/crates/pe-agree/src/node_tests/stating.rs
+@@ -199,9 +199,7 @@ fn the_others_go_on_without_one_who_is_gone() {
+     all_state(&mut s, &[0, 1], 2 * G);
+     all_state(&mut s, &[0, 1], 3 * G);
+     s.run(1_400);
+-    let said = |s: &Sim, i: usize| {
+-        s.nodes[i].parted_from(&two, Frame(u64::MAX), None, &[], &Everywhere).map(|p| (p.fits.0 / G, p.last))
+-    };
++    let said = |s: &Sim, i: usize| s.nodes[i].parted_from(&two, None, &[], &Everywhere).map(|p| (p.fits.0 / G, p.last));
+     assert_eq!((said(&s, 0), said(&s, 1)), (Some((2, 50)), Some((1, 1))));
+     for i in [0, 1] {
+         s.nodes[i].pass_on_statements_of(two);
+@@ -210,8 +208,7 @@ fn the_others_go_on_without_one_who_is_gone() {
+     assert_eq!((said(&s, 0), said(&s, 1)), (Some((2, 50)), Some((2, 50))));
+     assert_eq!(settled(&mut s)[..2], [Some(2), Some(2)]);
+     assert_eq!(s.nodes[0].parts_wait_for(Frame(3 * G), &Everywhere), [Wait::Unstated(two)]);
+-    let answers =
+-        [0, 1].iter().filter_map(|&i| s.nodes[i].parted_from(&two, Frame(u64::MAX), None, &[], &Everywhere)).collect();
++    let answers = [0, 1].iter().filter_map(|&i| s.nodes[i].parted_from(&two, None, &[], &Everywhere)).collect();
+     let ends = Ends::of_all([Ending {
+         who: two,
+         begun: Frame(4 * G),
+@@ -235,38 +232,6 @@ fn the_others_go_on_without_one_who_is_gone() {
+     assert_eq!(settled(&mut s)[..2], [Some(3), Some(3)]);
+ }
+ 
+-/// (Case 27, @provenance-eng) Somebody quits and is back at once in a new game, before the others have said how their old part ended. What they do and state from then on is none of
+-/// it: the last action and the last statement that are named stay the same, and nothing is said anew. Red with their newest action named, for they say where they are four times a
+-/// second until that end is known, and with their newest statement: the others never name the same, the end never becomes known, and they never get a body.
+-#[test]
+-fn what_somebody_does_who_is_back_is_not_the_last_of_their_old_part() {
+-    use super::admission::{leaves_and_is_admitted_again, restart_member_1};
+-    use pe_seams::{Stating, statement::Asked};
+-    let mut number = 0;
+-    let sim = Sim::with(2, 41, |c| c.state_every = G);
+-    let (mut s, left, _) = leaves_and_is_admitted_again(sim, 41, |s| {
+-        all_state(s, &[0, 1], 5 * G);
+-        number = s.nodes[1].last_number();
+-    });
+-    let one = s.keys.key(1);
+-    let say = |s: &Sim| s.nodes[0].parted_from(&one, left, None, &[], &Everywhere).expect("its world is there");
+-    let first = say(&s);
+-    assert!(number > 0 && first.last == number, "{first:?}, not {number}");
+-    assert!(first.act.0 > Frame(0) && first.act.0 <= left, "{first:?}, gone at {left:?}");
+-
+-    restart_member_1(&mut s, &[0, 1], &[0]);
+-    let t = s.now / MS;
+-    s.run(t + 1_500);
+-    assert!(s.submitted_at[1].iter().any(|f| *f > left), "they act again: it tests nothing");
+-    let frame = s.clock.frame_at(HostTime(s.now)).expect("a frame").0 / G * G - G;
+-    let next = signed(&s, 1, (1 << 32) + 1, fine(&s, 1, frame));
+-    s.nodes[0].receive(one, Lane::Protocol, &encode(&Wire::Statement(next)), HostTime(s.now)).expect("signed");
+-    let then = say(&s);
+-    assert_eq!((then.last, then.act), (first.last, first.act));
+-    let asked = [Asked { who: one, begun: left, until: None, said: Some(first), named: Vec::new(), late: false }];
+-    assert!(Stating::gone_to_say(&s.nodes[0], &asked, &Everywhere).is_empty(), "it is said already");
+-}
+-
+ /// One was taken out and is a member again already, but nobody has said yet how far their old game's part goes. All state alike since, and yet
+ /// nothing settles from the frame at which they were taken out until that is known. Red with only those who are gone now looked at.
+ #[test]
+@@ -330,7 +295,7 @@ fn whoever_lacks_the_last_statement_is_sent_it() {
+         let next = signed(&s, 2, number + n, fine(&s, 2, f));
+         s.nodes[0].receive(two, Lane::Protocol, &encode(&Wire::Statement(next)), HostTime(s.now)).expect("signed");
+     }
+-    let has = |s: &Sim| s.nodes[1].parted_from(&two, Frame(u64::MAX), None, &[], &Everywhere).map(|p| p.last);
++    let has = |s: &Sim| s.nodes[1].parted_from(&two, None, &[], &Everywhere).map(|p| p.last);
+     all_state(&mut s, &[0, 1], 3 * G);
+     assert_eq!(has(&s), Some(number));
+     let named = vec![(one, number)];
+diff --git a/crates/pe-agree/src/statements.rs b/crates/pe-agree/src/statements.rs
+index 9135a7156d9366ecc1239cce14e1fbffae8693ca..075819df70d79ca9bd26f1233bcbc91e0286835a 100644
+--- a/crates/pe-agree/src/statements.rs
++++ b/crates/pe-agree/src/statements.rs
+@@ -137,8 +137,6 @@ pub struct Statements {
+     numbers: BTreeMap<(MemberKey, u64), Frame>,
+     /// Each member's newest number seen, kept or not.
+     newest: BTreeMap<MemberKey, u64>,
+-    /// The same for each game of theirs, by its start counter: only the last few ([`GAMES`]).
+-    of_games: BTreeMap<(MemberKey, u32), u64>,
+     /// The newest frame each of them has stated.
+     furthest: BTreeMap<MemberKey, Frame>,
+     /// By the numbers of each one's statements: before which frame none of their earlier ones will be put right any more
+@@ -175,7 +173,6 @@ impl Statements {
+             held: BTreeMap::new(),
+             numbers: BTreeMap::new(),
+             newest: BTreeMap::new(),
+-            of_games: BTreeMap::new(),
+             furthest: BTreeMap::new(),
+             done_to: BTreeMap::new(),
+             lacks: BTreeMap::new(),
+@@ -429,30 +426,6 @@ impl Statements {
+     pub fn note(&mut self, member: MemberKey, number: u64) {
+         let newest = self.newest.entry(member).or_default();
+         *newest = number.max(*newest);
+-        let of = self.of_games.entry((member, game_of(number))).or_default();
+-        *of = number.max(*of);
+-        let all = || (member, 0)..=(member, u32::MAX);
+-        while self.of_games.range(all()).count() > GAMES {
+-            let first = self.of_games.range(all()).next().map(|(k, _)| *k);
+-            first.iter().for_each(|k| _ = self.of_games.remove(k));
+-        }
+-    }
+-
+-    /// The highest number that a statement of the game can have in which `member` was gone at `begun`. `then`: their newest that was here as this member learned of it, 0 for
+-    /// none. Whoever is back states in a new game, and none of those is their last one from before.
+-    pub fn last_before(&self, member: &MemberKey, begun: Frame, then: Option<u64>) -> u64 {
+-        if let Some(then) = then.filter(|n| *n > 0) {
+-            return last_of_game(then);
+-        }
+-        // None of theirs was here, and one may be on its way from the others; or this member heard of the leave and of the return at once. By what is of a frame from before that.
+-        let of = self.held.range(..=begun).filter_map(|(_, of)| of.get(member)).map(|h| h.number).max();
+-        of.map_or(0, last_of_game)
+-    }
+-
+-    /// `member`'s newest statement up to that number, 0 for none.
+-    pub fn newest_up_to(&self, member: &MemberKey, number: u64) -> u64 {
+-        let games = self.of_games.range((*member, 0)..=(*member, game_of(number)));
+-        games.next_back().map_or(0, |(_, n)| number.min(*n))
+     }
+ 
+     /// Another member's statement, checked as signed by it, whoever sent it.
+@@ -900,8 +873,8 @@ impl Statements {
+ 
+     /// What this member answers about `gone`, once it holds all statements and actions of theirs that anybody has: up to where
+     /// its own fits with theirs, and theirs with those of `others`, who are gone too and count there. `ends`: whose time has
+-    /// ended in this member's world. `until`: the highest number of a statement that counts, if they are still here and only
+-    /// their old part ends, or are back in a new game. `silent`: who isn't heard of, and is compared with as far as they have stated. `None` while it hasn't stated as far as they have: its world is being worked out again.
++    /// ended in this member's world. `until`: the number of the last statement that counts, if they are still here and only
++    /// their old part ends. `silent`: who isn't heard of, and is compared with as far as they have stated. `None` while it hasn't stated as far as they have: its world is being worked out again.
+     ///
+     /// A statement of theirs doesn't fit where it reckons with somebody whose time had ended before, or where they missed or
+     /// guessed something that nobody else has: what comes of it would never be corrected (@chunks-reviewer).
+@@ -950,7 +923,7 @@ impl Statements {
+                 fits = *f;
+             }
+         }
+-        let last = until.map_or(self.newest(gone), |n| self.newest_up_to(gone, n));
++        let last = until.map_or(self.newest(gone), |n| n.min(self.newest(gone)));
+         let reckons_with = ends.newest();
+         Some(Parted {
+             fits,
+@@ -1011,14 +984,6 @@ impl Held {
+     }
+ }
+ 
+-/// Of how many games of one member the newest number is kept: only the last one before a leave is ever asked for.
+-const GAMES: usize = 8;
+-
+-/// Which game of its signer the statement with this number is of, by the start counter.
+-fn game_of(n: u64) -> u32 {
+-    (n >> 32) as u32
+-}
+-
+ /// The highest number that a statement of the same game as number `n` can have: the start counter lies above the lower 32 bits.
+ fn last_of_game(n: u64) -> u64 {
+     n | u64::from(u32::MAX)
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 6c96330ed5431fc5030c3150034b2f89296296c0..37e42862254e3bbf681d91b97324f340f08401bd 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -56,6 +56,9 @@ use handed::{At, Else, Handed, Own};
+ 
+ /// How long between two looks at what is lacking.
+ pub const ROUND: Duration = Duration::from_millis(250);
++
++/// If what came takes longer than this to go in, places that the player is about to stand on are asked for all the same ([`pe_seams::presence::walking::Walks::put_off`]).
++const GOES_IN_LONG: Duration = Duration::from_secs(2);
+ /// How many cells of the range's border are wanted with it, and kept, on every side.
+ pub(crate) const WANTED: u8 = pe_seams::presence::RING;
+ const KEPT: u8 = 2;
+@@ -510,6 +513,8 @@ pub struct Walking {
+     were: BTreeSet<MemberKey>,
+     reach: Reach,
+     next: Option<HostTime>,
++    /// Since when something that came goes in while more is asked for.
++    goes_in_since: Option<HostTime>,
+     way: VecDeque<(HostTime, Pos)>,
+     apart: BTreeMap<CellKey, HostTime>,
+     /// Cells that somebody had otherwise, each with all that lies in it ([`Walking::may_be_old`]).
+@@ -1997,8 +2002,16 @@ impl Walking {
+         let there = theirs.filter(|(lacks, _)| !lacks.is_empty());
+         let wait = there.is_none();
+         let own = own.filter(|(lacks, n)| wait || near(n, lacks)).zip(newest);
++        let is_own = own.is_some();
+         let Some(((lacks, sees), frame)) = own.or(there.zip(from)) else { return };
+-        let asks = walks.with_own(frame, &sees.zone, lacks);
++        let mut asks = walks.with_own(frame, &sees.zone, lacks);
++        if is_own {
++            // What was asked for already goes on coming. If it takes long, so does what this player is about to stand on: not all that others are in around them.
++            let is_long = self.goes_in_since.is_some_and(|since| s.now >= since.plus(GOES_IN_LONG));
++            let ahead = |c: &CellKey| is_long && s.all.present(&s.me, c).is_none() && sees.loading.is_near(c);
++            let still = walks.put_off(&mut asks, &sees.zone, &|a| cells.is_wanted(&a.cell) || ahead(&a.cell));
++            self.goes_in_since = still.then(|| self.goes_in_since.unwrap_or(s.now));
++        }
+         let guesses = walks.guesses(frame, &sees.zone, &asks);
+         let mut by_cube: BTreeMap<CellKey, CellAsk> = asks.into_iter().map(|a| (a.cell, a)).collect();
+         // Large ones and near ones first.
+diff --git a/crates/pe-diverge/src/cells.rs b/crates/pe-diverge/src/cells.rs
+index dbcd515448fb6c6b1a214c796cf6f5f5883bbc39..7c75bb662731931839b1b3cffb7c09a2d4395c3c 100644
+--- a/crates/pe-diverge/src/cells.rs
++++ b/crates/pe-diverge/src/cells.rs
+@@ -363,6 +363,11 @@ impl Cells {
+         self.wants = wants;
+     }
+ 
++    /// Whether this cell is wanted already, and hasn't come.
++    pub fn is_wanted(&self, cell: &CellKey) -> bool {
++        self.wants.iter().any(|w| w.ask.cell == *cell)
++    }
++
+     /// The cells under way, each with the frame it was asked of.
+     pub fn under_way(&self) -> BTreeMap<CellKey, Frame> {
+         let of = |f: &Flight| f.cells.iter().map(|c| (c.cell, f.at)).collect::<Vec<_>>();
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 5a7fe2577e3a6f6f5d4a1d1b8a74d94980d88559..f5a3feefea25a46109beac7e40318190facf7182 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -574,6 +574,14 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+         self.given.contains_key(&at) && self.may_begin_at(at).is_ok()
+     }
+ 
++    fn put_off(&self, asks: &mut Vec<CellAsk>, zone: &Zone, passes: &dyn Fn(&CellAsk) -> bool) -> bool {
++        let Some(w) = self.world.part_world().filter(|_| !self.not_in_yet().is_empty()) else { return false };
++        let now = w.cells_now();
++        // What is missing never waits: nobody is to stand before a gap.
++        asks.retain(|a| passes(a) || now.asked_to_store(a, zone, &|_, _| true).is_none());
++        true
++    }
++
+     fn keep_since(&mut self, at: Vec<Frame>) {
+         self.cells.on_its_way = at;
+     }
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index e6163cdbc19091eafaffd724d00832b6951f5f42..14902faca359f86802320d0bfa85bdd838067ea5 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -460,6 +460,111 @@ fn whoever_walks_has_every_place_they_come_to() {
+     assert!(came > 5 * 6 && most_here <= 8, "{came}, {most_here}");
+ }
+ 
++/// (Case 12; @engine-architect, @chunks-reviewer) Somebody who has the whole world, and others go on in every place around them: some of it always may be old. The first answer comes two
++/// seconds late. All since is stepped again beside the game, which takes a while, and meanwhile they'd ask for the next place as of the same old frame. What may be old waits until that is in,
++/// as in the game: from then on they ask as of a new frame, and little is ever stepped again. Red with nothing put off: they are held at that frame, and more is stepped again each time.
++///
++/// What is missing altogether never waits. Red with that put off too.
++#[test]
++fn whoever_always_lacks_something_isnt_held_at_an_old_frame() {
++    let mut two = Two::beside_all();
++    let me = two.keys.key(WALKER);
++    two.walker.r.hold_everything();
++    (1..=140).for_each(|f| two.to(f));
++    let gap = CellKey { level: ORDINARY, c: [1, 0, 0] };
++    let (mut on_way, mut asked, mut oldest, mut waited, mut longest): (Option<(u64, Asked)>, _, _, _, _) =
++        (None, 0, 0, 0, 0);
++    for f in 141..=900u64 {
++        if f % 4 == 0 {
++            let of = 3 + u128::from(f / 4) % 4;
++            let e = push(&mut two.b[GIVER], f, brick(of, u128::from(f / 16) % HIGH), [20.0, 40.0, -10.0]);
++            two.add(e);
++        }
++        two.giver.to(f);
++        // The present waits for nothing here: a copy steps eight frames while one goes by.
++        let m = &mut two.walker;
++        m.source.horizon = Some(Frame(f - BEHIND));
++        m.r.advance(Frame(f), &mut m.source);
++        let _ = m.r.sig_points_due(m.source.horizon, 8, &m.source);
++        assert_eq!(m.r.faults(), 0, "frame {f}");
++        longest = longest.max(m.r.rerun_status().job.map_or(0, |j| j.gap));
++        if let Some((_, a)) = on_way.take_if(|(at, _)| *at <= f) {
++            a.take(&mut two.walker).unwrap_or_else(|e| panic!("frame {f}: {e:?}"));
++            two.walker.walks().keep_since(Vec::new());
++        }
++        if on_way.is_some() {
++            continue;
++        }
++        let wants = Wants { zone: zone(4, 2), ..Wants::also_old(&two.walker, 4) };
++        let walks = two.walker.walks();
++        let Some(at) = walks.asks_as_of() else { continue };
++        let mut asks = walks.with_own(at, &wants.zone, walks.lacks(&wants, 512));
++        let missing = CellAsk { cell: gap, within: false, have: None };
++        if walks.put_off(&mut asks, &wants.zone, &|_| false) {
++            waited += 1;
++            assert!(asks.is_empty(), "nothing is missing: {asks:?}");
++            let mut it = vec![missing];
++            walks.put_off(&mut it, &wants.zone, &|a| a.cell == gap);
++            assert_eq!(it, [missing], "what passes doesn't wait");
++        }
++        // One place at a time.
++        asks.truncate(1);
++        if asks.is_empty() {
++            continue;
++        }
++        let guessed = walks.guesses(at, &wants.zone, &asks);
++        walks.keep_since(vec![at]);
++        let (cells, zone) = (&asks[..], &wants.zone);
++        let wanted =
++            Wanted { asker: me, at, cells, zone, guessed: &guessed, only_hashes: false, alone: false, most: 0 };
++        let gave = two.giver.walks().give(&wanted, &|_, _| true);
++        on_way = Some((f + if asked == 0 { 120 } else { 9 }, Asked { at, zone: wants.zone.clone(), asks, gave }));
++        asked += 1;
++        if f > 400 {
++            oldest = oldest.max(f - at.0);
++        }
++    }
++    println!(
++        "asked {asked} times, waited {waited}; later as of {oldest} frames before at most; {longest} stepped again"
++    );
++    assert!(asked > 20 && waited > 0, "it tests nothing: {asked}, {waited}");
++    assert!(oldest < 100, "asked as of {oldest} frames before");
++}
++
++/// (@chunks-reviewer) While something that came still goes in, a place that isn't here at all is asked for all the same, and one that is here and may be old isn't.
++#[test]
++fn what_is_missing_never_waits_for_what_still_goes_in() {
++    let (mut two, mut f, mut wants) = lacking();
++    let me = two.keys.key(WALKER);
++    let place = |s: u128| CellKey { level: ORDINARY, c: [s as i128, 0, 0] };
++    let mut asks = two.walker.walks().lacks(&wants, 512);
++    let all = asks.clone();
++    assert!(!two.walker.walks().put_off(&mut asks, &wants.zone, &|_| false) && asks == all, "nothing goes in");
++    // One of the places comes, and the others are still missing.
++    let mut a = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking");
++    let of_5 = a.asks.iter().position(|a| lies_in(&place(5), &a.cell)).expect("asked for");
++    let asks = vec![a.asks[of_5]];
++    let guessed = two.walker.walks().guesses(a.at, &wants.zone, &asks);
++    let (cells, zone) = (&asks[..], &wants.zone);
++    let wanted =
++        Wanted { asker: me, at: a.at, cells, zone, guessed: &guessed, only_hashes: false, alone: false, most: 0 };
++    a.gave = two.giver.walks().give(&wanted, &|_, _| true);
++    a.asks = asks;
++    a.take(&mut two.walker).expect("right");
++    wants.doubts = vec![place(1)];
++    let mut asks = two.walker.walks().lacks(&wants, 512);
++    asks.retain(|x| x.cell != a.asks[0].cell);
++    let old = CellAsk { cell: place(1), within: false, have: None };
++    let missing: Vec<CellAsk> = asks.iter().copied().filter(|x| x.cell != place(1)).collect();
++    let mut asks = missing.clone();
++    asks.push(old);
++    assert!(two.walker.walks().put_off(&mut asks, &wants.zone, &|_| false), "it still goes in");
++    assert_eq!(asks, missing);
++    f += 1;
++    two.to(f);
++    assert!(!two.walker.walks().put_off(&mut vec![old], &wants.zone, &|_| false), "it is in");
++}
++
+ /// The walker stands somewhere with a part of the world and `f` frames on the clock, and lacks the place beyond.
+ fn lacking() -> (Two, u64, Wants) {
+     let keys = TestKeys::new(5, 2);
+diff --git a/crates/pe-seams/src/presence/walking.rs b/crates/pe-seams/src/presence/walking.rs
+index e5f5728a4f5a9dc7637ba8092a383a8f59b35f89..fb0547869c0875225797ba0ac65847f9bb61fca7 100644
+--- a/crates/pe-seams/src/presence/walking.rs
++++ b/crates/pe-seams/src/presence/walking.rs
+@@ -288,6 +288,13 @@ pub trait Walks {
+     }
+     /// Whether more may be asked for as of `at`: this machine keeps its state of that frame, and what comes can still go in there.
+     fn goes_in_at(&self, at: Frame) -> bool;
++
++    /// While a place that came still goes in, since the frames from its own on are stepped again, [`Self::asks_as_of`] stays where it was: whatever is asked
++    /// for meanwhile goes in as of that same old frame, and all since is stepped once more for it. Somebody who always lacks something would never get past it. So
++    /// of `asks` those wait that are here with all in them and only may be old, but for those that `passes` holds for. Whether anything still goes in.
++    fn put_off(&self, _asks: &mut Vec<CellAsk>, _zone: &Zone, _passes: &dyn Fn(&CellAsk) -> bool) -> bool {
++        false
++    }
+     /// Something is on its way here as of each of these frames: what is needed to put it in there is kept until this is called without them, but no
+     /// longer than others keep their states to give ([`Self::give`]).
+     fn keep_since(&mut self, at: Vec<Frame>);
+diff --git a/docs/spec/world-model.md b/docs/spec/world-model.md
+index bfae0e13a98d8dbaa7231f17c5e3b3d6d48d2a43..dede26492c4d0e3e54039e01ffd6e8e077fbf792 100644
+--- a/docs/spec/world-model.md
++++ b/docs/spec/world-model.md
+@@ -1617,8 +1617,7 @@ is there to 60 m at least and 100 m at most, at two cells.
+   that they have part in; no step from it on runs because of them, whatever the entries' stamps.
+ - **Who has to say it** is written down when an end begins: all who were members then and have been ever since. Whoever joins later
+   never had anything of theirs, and nobody waits for one who goes as well. What is said counts if it names the newest last
+-  statement, and the newest last entry, that any of those has from before the end began (whoever is back acts and states in a new game already, and nothing of
+-  that is meant): what only some have is still on its way to the others, who then
++  statement, and the newest last entry, that any of those has: what only some have is still on its way to the others, who then
+   say it anew. An entry of anybody else, or of another end than somebody's newest, is refused, and so is one that names a frame that
+   isn't before its own stamp: nobody has a statement from there.
+ - **Nobody waits for a silent one:** of whom everybody else who has spoken hears nothing, whichever statement they name. The end is

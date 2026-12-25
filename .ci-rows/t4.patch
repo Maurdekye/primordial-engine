@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index 0a3d9f041895851df484f82deb7810d6ac51de3e..5931abbbfd8cdcd46fc74a0f6415a8a3fbe9a9b9 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -104,7 +104,7 @@ impl Stating {
+ 
+     /// The highest number that a statement of `who`'s can have that belongs to the part of theirs that ended as they were gone at `begun`.
+     fn last_before(&self, who: &MemberKey, begun: Frame) -> u64 {
+-        self.statements.last_before(who, begun, self.left_with.get(&(*who, begun)).copied())
++        self.statements.last_before(who, begun, None).max(u64::MAX)
+     }
+ 
+     /// [`Node::counts_at`].
