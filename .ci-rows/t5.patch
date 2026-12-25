@@ -1,0 +1,206 @@
+diff --git a/crates/pe-diverge/src/cells.rs b/crates/pe-diverge/src/cells.rs
+index d6e12d64f8d20842117a1dcd77a4ae0fc9a3eb9b..c1b4401ae3fd9984a4974c3d09ace18397d6c18c 100644
+--- a/crates/pe-diverge/src/cells.rs
++++ b/crates/pe-diverge/src/cells.rs
+@@ -395,19 +395,6 @@ impl Cells {
+         self.request(line, from, (at.unwrap_or(Frame(0)), zone.clone()), vec![ask], (only_hashes, For::Here, 0), now);
+     }
+ 
+-    /// This member only joins itself, and `asker` wants to know what every part of the world has: it can't tell, and says so at once. If it said
+-    /// nothing, two who join at the same moment would wait for each other's word (found in a trace by @provenance-eng: 31 s). To anything else it says
+-    /// nothing, as to any stranger.
+-    pub(crate) fn has_no_world(&mut self, line: LineId, (asker, re, at): (MemberKey, u32, Frame), cells: &[CellAsk]) {
+-        if !matches!(cells, [c] if c.cell == EVERYTHING) {
+-            return;
+-        }
+-        for (part, bytes) in pieces(&Bytes::new()) {
+-            let (at, says) = (Key::new(line, at), vec![Says::NotWhole]);
+-            self.out.push((asker, Msg::CellsReply { at, root: Hash::ZERO, re, part, says, proof: None, bytes }));
+-        }
+-    }
+-
+     /// What this member has of what `asker` wanted with request `re`: one word for each cell, in the order asked, and all that are
+     /// [`Says::Here`] in one piece.
+     pub fn give(
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index ecbdc6559156845e3c8248a3de4b126b99294f83..d48bcf6c309f6f41134a48f29073faa31333e626 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -1192,9 +1192,6 @@ impl Diverge {
+             Msg::CellsRequest { at, re, zone, cells, guessed, only_hashes, old, far, most, .. } => {
+                 if self.line == Some(at.line) && self.members.contains(&from) {
+                     self.cells.on_request(from, (re, at.frame, zone), (cells, guessed), (only_hashes, old, far), most);
+-                } else if self.line == Some(at.line) && self.members.is_empty() {
+-                    // This member's world hasn't started, so it knows nobody yet: the other one may be joining as well.
+-                    self.cells.has_no_world(at.line, (from, re, at.frame), &cells);
+                 }
+             }
+             Msg::CellsReply { at, re, part, says, proof, bytes, .. } => {
+diff --git a/crates/pe-diverge/tests/near.rs b/crates/pe-diverge/tests/near.rs
+index 041fe488b40a09f5f74f39e927e039c39bdd0fa0..5dba517977f8d9e2b78e97b004655811fa91ab85 100644
+--- a/crates/pe-diverge/tests/near.rs
++++ b/crates/pe-diverge/tests/near.rs
+@@ -756,45 +756,6 @@ fn a_root_that_nobody_confirms_lets_nobody_in_before_the_world_is_whole() {
+     assert!(two.entered() && two.r[1].portions.len() >= 2, "{:?}", two.r[1].portions);
+ }
+ 
+-/// Two join at the same moment, and one asks the other how the world begins: whoever hasn't got a world either says that they can't tell, for
+-/// the frame asked for. Asked for a place they say nothing, and whoever has a world and doesn't know the asker says nothing at all. Red with the
+-/// request of a stranger dropped by whoever knows nobody yet: each of the two waited for the other.
+-#[test]
+-fn whoever_has_no_world_yet_says_so_to_somebody_else_who_joins() {
+-    let mut two = Two::new(field(100), at([3.0, 0.0, 3.0]));
+-    let (line, now) = (LineId::origin(), HostTime(NS));
+-    let centres = pe_seams::presence::Centres::of(Pos::ORIGIN, pe_seams::presence::ORDINARY).expect("a place");
+-    let zone = pe_seams::presence::Zone { centres, cells: 1 };
+-    let place = pe_diverge::CellAsk {
+-        cell: CellKey { level: pe_seams::presence::ORDINARY, c: [0; 3] },
+-        within: false,
+-        have: None,
+-    };
+-    let mut says = |knows: &[MemberKey], start: bool| {
+-        two.d[0].set_members(knows);
+-        two.d[1].set_members(&[]);
+-        match start {
+-            true => two.d[1].cells().ask_common(line, DONOR, (Some(Frame(240)), &zone), true, now),
+-            false => two.d[1].cells().ask_hashes(line, DONOR, (Frame(240), &zone), &[place], now),
+-        }
+-        for m in two.d[1].tick(now, &Clock, &mut two.r[1], &mut Nothing) {
+-            two.d[0].receive(ME, &m.bytes, &mut two.r[0], &mut Nothing, now, &Clock).expect("a message");
+-        }
+-        assert!(two.d[0].cells().events().is_empty(), "nothing is left for later");
+-        for m in two.d[0].tick(now, &Clock, &mut two.r[0], &mut Nothing) {
+-            two.d[1].receive(DONOR, &m.bytes, &mut two.r[1], &mut Nothing, now, &Clock).expect("a message");
+-        }
+-        let heard = |e: pe_diverge::CellEvent| match e {
+-            pe_diverge::CellEvent::Hashes { from, at, cells, .. } => Some((from, at, cells[0].1)),
+-            _ => None,
+-        };
+-        two.d[1].cells().events().into_iter().filter_map(heard).collect::<Vec<_>>()
+-    };
+-    assert_eq!(says(&[], true), [(DONOR, Frame(240), pe_diverge::Says::NotWhole)]);
+-    assert_eq!(says(&[], false), []);
+-    assert_eq!(says(&[DONOR], true), [], "to a stranger");
+-}
+-
+ /// Somebody else is asked for what they signed at the image's very frame, and their answer is no offer: the fetch goes on, and
+ /// nothing of theirs is fetched.
+ #[test]
+diff --git a/crates/pe-replica/src/replica/silent.rs b/crates/pe-replica/src/replica/silent.rs
+index c26966c6efbbc233adcc28f39b04000078170aae..44713d2b0bf40e40e4bc2f4a942cb18fa5ddc118 100644
+--- a/crates/pe-replica/src/replica/silent.rs
++++ b/crates/pe-replica/src/replica/silent.rs
+@@ -31,6 +31,8 @@ pub(super) struct Silence {
+     /// Whose silence each number is, since the start.
+     names: Vec<MemberKey>,
+     now: Vec<Silent>,
++    /// The frame this machine's world began at ([`Self::since`]). It lies here for the copies, which don't know it.
++    began: Frame,
+ }
+ 
+ impl Shared {
+@@ -49,6 +51,14 @@ impl Shared {
+ }
+ 
+ impl Silence {
++    /// From where on what `s` may have changed is open here. This world may have begun only after they were last heard: whoever gave its start had
++    /// gone on without them too, and what is open in it is so from there on. All that anybody falls silent at before that is the same here. To step it
++    /// again from there would count as something lost, and whoever came in while somebody was away began anew every few seconds (found in a run
++    /// of @provenance-eng's).
++    fn since(&self, s: &Silent) -> Frame {
++        s.from().max(self.began)
++    }
++
+     fn number(&self, who: &MemberKey) -> u32 {
+         self.names.iter().rposition(|m| m == who).expect("named when they fell silent") as u32
+     }
+@@ -74,16 +84,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let was = self.world.pe_world().filter(|_| !silent.is_empty()).map(pe_world::World::presences);
+         let somewhere = |s: &&Silent| was.as_ref().is_none_or(|p| p.known(&s.who));
+         let silent = &silent.iter().filter(somewhere).copied().collect::<Vec<_>>()[..];
+-        if before.now == silent || !self.world.in_parts() {
++        let began = self.import_at.map_or(Frame(0), |_| Frame(0));
++        let is_known = before.now == silent && (silent.is_empty() || before.began == began);
++        if is_known || !self.world.in_parts() {
+             return;
+         }
+-        let mut now = Silence { names: before.names.clone(), now: silent.to_vec() };
++        let mut now = Silence { names: before.names.clone(), now: silent.to_vec(), began };
++        // By where this world begins now, also for what was known before: whoever goes over to another one has the marks of all it steps from there on.
++        let since = |s: &Silent| s.from().max(began);
+         // One who is silent as before, or of whom more is known by now, goes on under the same number.
+-        let goes_on = |s: &&Silent| before.now.iter().any(|b| b.who == s.who && b.from() <= s.from());
++        let goes_on = |s: &&Silent| before.now.iter().any(|b| b.who == s.who && since(b) <= since(s));
+         now.names.extend(silent.iter().filter(|s| !goes_on(s)).map(|s| s.who));
+         // The marks begin with a step from there: one who is silent as before, with all that is known of them, has theirs.
+-        let marked = |s: &&Silent| before.now.iter().any(|b| b.who == s.who && b.from() == s.from());
+-        let back = silent.iter().filter(|s| !marked(s)).map(Silent::from).min();
++        let marked = |s: &&Silent| before.now.iter().any(|b| b.who == s.who && since(b) == since(s));
++        let back = silent.iter().filter(|s| !marked(s)).map(since).min();
+         self.cells.arrivals.4.set(now);
+         // What happens from there on is written down, for when they are back ([`super::notes`]).
+         if let Some(back) = back {
+@@ -111,7 +125,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             silence.known().for_each(|(who, until)| self.physics.fulfilled(who, until));
+             self.silence_seen = Some(silence.clone());
+         }
+-        self.mark_awake(f, |s| s.from() == f);
++        self.mark_awake(f, |s| silence.since(s) == f);
+     }
+ 
+     /// The end of a step at `f`, everything where it is now: all that moves in the places of those who are silent has a mark, and
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index 0f051fdfb4679fea6c8548ebb60457241beba3f6..a95773b0b4d864573d8136cb0a303ad92d1ceaa5 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -1196,6 +1196,10 @@ fn somebody_starts_with_what_every_part_has() {
+     let mut two = Two::new();
+     two.goes(30, 6);
+     (1..=60).for_each(|f| two.to(f));
++    // The other one comes to the next tower.
++    let stands = Input::Present { centres: stand(7), jumps: true };
++    let e = two.b[GIVER].next(Class::Input, Frame(61), Bytes::from(stands.encode()));
++    two.add(e);
+     let e = push(&mut two.b[WALKER], 61, brick(6, HIGH - 1), [40.0, 0.0, 0.0]);
+     two.add(e);
+     (61..=100).for_each(|f| two.to(f));
+@@ -1273,6 +1277,26 @@ fn somebody_starts_with_what_every_part_has() {
+         }
+     }
+     assert_eq!(seen(&new, oid(1)), seen(&two.giver, oid(1)), "the ground");
++
++    // Nobody hears from the other player, and of them nothing is known since long before this world began: it goes on, and what moves in their
++    // places is open. Red with it stepped again from there: it can't, so that counts as lost, and it begins anew each time.
++    let other = two.keys.key(GIVER);
++    let known = |to: u64| [pe_seams::statement::Silent { who: other, acts: Frame(to), fits: Frame(to) }];
++    new.source.add(push(&mut two.b[WALKER], 205, brick(7, HIGH - 1), [40.0, 0.0, 0.0]));
++    let mut f = 200;
++    // Long after that more is known of them, and then less, all of it from before this world: nothing is stepped again for that, and what is open
++    // stays so, though it has come to rest. Red with the frames themselves compared, and with the marks gone under a new number.
++    for to in [50, 70, 30] {
++        new.r.go_on_without(&known(to));
++        assert!(to == 50 || !pe_seams::returning::Returns::steps_again(&new.r), "known up to {to}");
++        for _ in 0..400 {
++            f += 1;
++            new.to(f);
++        }
++        assert!(!new.r.lacks_from_before(), "known up to {to}: {:?}", new.r.rerun_status());
++        let open = new.r.open_parts().expect("they are waited for");
++        assert_eq!((open.silent.len(), open.cells.is_empty()), (1, false), "known up to {to}: {:?}", open.cells);
++    }
+ }
+ 
+ /// Somebody can't keep up. The others' part begins beside their own world, which goes on as if nothing were; the place they go to comes
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 4252812b79821755e416d92a9233ac0402efcaa4..b2c1fc5c0a0c588203a80f6e98d03d1aaa7a88f5 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1159,6 +1159,8 @@ Nobody has the whole world, so an ask for it (4.5c) is refused with `ImageRefusa
+ 5. **The place they are to be in** is fetched as in 4.5g, "where a player is about to be": where they said last that they are, else where
+    members arrive. They are in once all within 16 m and their own body are here.
+ 
++- **Somebody whom nobody hears since before the start** is no reason to begin anew: whoever gave the start had gone on without them too, so what
++  they may have changed is open from the start on (`go_on_without`).
+ - **An action from before the start that turns up later** isn't in the start and can't go into any state here. Nothing here is vouched for
+   from then on, and a later start is fetched beside this one (4.5m).
+ - [I: none of this has run yet.]

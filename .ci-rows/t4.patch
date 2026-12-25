@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index ecbdc6559156845e3c8248a3de4b126b99294f83..db7ea0aa98212ac87d4004ea87149675091d773f 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -1192,7 +1192,7 @@ impl Diverge {
+             Msg::CellsRequest { at, re, zone, cells, guessed, only_hashes, old, far, most, .. } => {
+                 if self.line == Some(at.line) && self.members.contains(&from) {
+                     self.cells.on_request(from, (re, at.frame, zone), (cells, guessed), (only_hashes, old, far), most);
+-                } else if self.line == Some(at.line) && self.members.is_empty() {
++                } else if false && self.line == Some(at.line) && self.members.is_empty() {
+                     // This member's world hasn't started, so it knows nobody yet: the other one may be joining as well.
+                     self.cells.has_no_world(at.line, (from, re, at.frame), &cells);
+                 }
