@@ -1,0 +1,100 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3440351e464f3baaf4150888bcd0b35e480e578f",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "639af14caa6d207ecf6ae669ff4dbc1ff02e6786",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_is_just_coming_back_may_be"
+   ],
+   "fails": [
+    "whoever_is_just_coming_back_may_be_silent_for_some_seconds"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "250e32fa96dcbe5cc094d40c16346945216e7ee4",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "whoever_goes_while_they_come_back"
+   ],
+   "fails": [
+    "whoever_goes_while_they_come_back_is_gone_later_and_holds_nobody_up"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3440351e464f3baaf4150888bcd0b35e480e578f",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_comes_to_somebody_not_yet"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3440351e464f3baaf4150888bcd0b35e480e578f",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "returning::",
+    "way_out::",
+    "come_back",
+    "comes_back",
+    "drop_out",
+    "isn_t_put_together"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
