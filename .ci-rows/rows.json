@@ -1,0 +1,176 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "69b17b1211fac18c0430e8ac631b1e61483e49ca",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--lib",
+    "--test",
+    "logic",
+    "--test",
+    "walking",
+    "--test",
+    "telling"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "69b17b1211fac18c0430e8ac631b1e61483e49ca",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--lib"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "69b62bb0f36ca71277f799be11f09783d9eb1aea",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "as_it_was"
+   ],
+   "fails": [
+    "replica::as_it_was::tests::what_is_from_before_is_as_old_as_with_every_place_looked_at"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "21f4599504087668086eece46e28f380af49f364",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "as_it_was"
+   ],
+   "fails": [
+    "replica::as_it_was::tests::a_door_looks_at_few_places_while_all_is_from_before"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e0b26a2be43f5d475b76cd9a0e6cd7812d64dcd3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "as_it_was"
+   ],
+   "fails": [
+    "replica::as_it_was::tests::where_somebody_was_is_named_while_all_is_from_before"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "69b17b1211fac18c0430e8ac631b1e61483e49ca",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::after_a_crash_two_who_come_to_a_door_one_after_the_other_settle_on",
+    "sim::tests::a_script_that_names_what_nobody_has_goes_on_for_two_beside_it",
+    "sim::tests::a_script_that_names_what_nobody_has_goes_on_for_whoever_walks_up_later",
+    "sim::tests::whoever_joins_from_before_a_script_gets_in"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "69b17b1211fac18c0430e8ac631b1e61483e49ca",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::a_script_that_one_of_two_changed_while_they_were_apart_is_the_same_for_both",
+    "sim::tests::a_wall_that_a_script_made_far_away_is_there_for_both_after_a_return",
+    "sim::tests::a_saved_version_has_the_scripts_of_both_sides"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "69b17b1211fac18c0430e8ac631b1e61483e49ca",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::a_script_counts_in_every_step_alone_and_with_a_friend",
+    "sim::tests::a_script_counts_in_every_step_for_whoever_walks_up_to_it"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
