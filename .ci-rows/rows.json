@@ -1,0 +1,206 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "da05399f3d33bd9ef6e5c3421734055afb446cf3",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_27_2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "da05399f3d33bd9ef6e5c3421734055afb446cf3",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_26_2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3ea265a262353c2bb1a24774f1e964dbbc795531",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_12_2"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6a550cb297014636a2499add463d3ed9f9993b05",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_slow_player_in_a_domain_of_cells",
+    "whoever_is_left_alone_on_their_way"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e8f59fe154dbf6aa6d175948fcee683212cddf1f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "of_three_who_lack_something_the_last_one_s_world_counts",
+    "whoever_notices_last"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8ff69f0b1b436935ef3f53d6f0e969ee9f34c460",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "exchange::",
+    "a_place_is_stored_by_somebody_who_isn_t_there",
+    "what_a_guest_left_stands_beside",
+    "what_a_friend_does_far_away_is_saved",
+    "nothing_goes_when_how_far_things_are_there_changes",
+    "whoever_has_no_body_comes_in_though_the_place_is_old",
+    "a_floor_that_comes_late_holds_who_fell",
+    "who_falls_for_good_while_nobody_answers"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1f900c3c934160dd324a8cc66276b58c4f0a6bd9",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_both_did",
+    "what_goes_where_only_one",
+    "what_two_did_apart",
+    "one_who_comes_back_to_two",
+    "what_stood_where_only_one",
+    "who_comes_back_after_somebody_else_joined_makes_one_world_with_both"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8ff69f0b1b436935ef3f53d6f0e969ee9f34c460",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 9",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8ff69f0b1b436935ef3f53d6f0e969ee9f34c460",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "walk::",
+    "here::"
+   ],
+   "patch": null
+  }
+ ]
+}
