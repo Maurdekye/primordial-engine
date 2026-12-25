@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3c94173b78f0acab24d1defa258c4e915e5c6a4b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::again_"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
