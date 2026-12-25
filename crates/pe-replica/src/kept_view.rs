@@ -18,6 +18,8 @@ pub(crate) struct KeptView {
     pub restless: Vec<ObjectId>,
     /// The publications that built every object.
     pub wholes: u64,
+    /// How many objects the last publication built.
+    pub built: usize,
     /// How far the rolling check has gone round ([`KeptView::round`]).
     looked: usize,
     /// How often that check found objects wrong; several in one publication are once.
