@@ -1,0 +1,74 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "acbfac000f8e156095d8f5ffeebf3555138296db",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "705d61cdb5e56fe1e89dd5fecae9f538515175e6",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "fails": [
+    "course::tests::what_others_joined_ends_no_rest",
+    "course::tests::what_others_joined_drops_nothing"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "934ac8cb437ba96e098cd7c695b54117f395fa31",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "fails": [
+    "course::tests::what_somebody_did_who_crashed_goes_in_once_somebody_else_has_joined_them"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b74a09b74e33e4d51a7dd4704c36426adee2bc16",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "fails": [
+    "course::tests::what_somebody_did_who_crashed_goes_in_once_somebody_else_has_joined_them"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
