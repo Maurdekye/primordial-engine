@@ -38,7 +38,7 @@ const NAMES: [&str; 20] = [
     "pe.stopped",
 ];
 const ENGINE: &[EngineComponent<'static>] =
-    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
+    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None }];
 
 fn id(name: &str) -> ComponentId {
     let k = NAMES.iter().position(|n| *n == name).unwrap();
@@ -85,6 +85,8 @@ struct Machine {
     faulted: BTreeSet<Hash>,
     /// Whether the stages report what each script touched and read.
     touches: bool,
+    /// What the world says of what isn't here.
+    acts: Option<pe_world::acts::StageActs>,
 }
 
 /// The first field of this component is decoupled, and one member published this for it.
@@ -118,11 +120,15 @@ fn fresh(store: &SimStore) -> Logic {
 }
 
 fn running(store: &SimStore, wasm: &[u8]) -> Logic {
+    limited(store, wasm, RunSettings::default())
+}
+
+fn limited(store: &SimStore, wasm: &[u8], settings: RunSettings) -> Logic {
     let s = Settings::default();
     let script = Script::load(&runtime::engine(&s).unwrap(), s, wasm).unwrap();
     let m = run::read_manifest(&script).unwrap();
     let ids = NAMES.map(id);
-    let mut logic = Logic::new(RunSettings::default());
+    let mut logic = Logic::new(settings);
     logic.insert(Loaded::bind(KEY, script, m, &ids, TAG, ENGINE, store.registry()).unwrap_or_else(|e| panic!("{e}")));
     logic
 }
@@ -139,7 +145,15 @@ impl Machine {
         }
         let store = SimStore::new(Arc::new(registry), 0x5eed);
         let logic = fresh(&store);
-        Machine { store, logic, published: None, largest: f32::INFINITY, faulted: BTreeSet::new(), touches: true }
+        Machine {
+            store,
+            logic,
+            published: None,
+            largest: f32::INFINITY,
+            faulted: BTreeSet::new(),
+            touches: true,
+            acts: None,
+        }
     }
 
     /// The same world on a machine that has run nothing yet.
@@ -151,6 +165,7 @@ impl Machine {
             largest: self.largest,
             faulted: self.faulted.clone(),
             touches: self.touches,
+            acts: self.acts.clone(),
         }
     }
 
@@ -208,6 +223,7 @@ impl Machine {
             ctx.validate = Some(Arc::clone(&accept));
             ctx.per_player = self.published.clone();
             ctx.touches = self.touches;
+            ctx.acts = self.acts.as_ref();
             self.logic.run_stage(&mut self.store, &mut ctx)
         })
     }
@@ -500,6 +516,155 @@ fn a_link_follows_the_object_a_field_names() {
         assert_eq!((step(&mut m, 6), shows(&m)), (0, -1.0));
         m.set("Bar", bar, &naming(ObjectId::from_u128(0), 0));
         assert_eq!((step(&mut m, 7), shows(&m)), (1, -1.0));
+    });
+}
+
+/// A link through a reference to what isn't here keeps what it showed, in every step until that has come. Red if it shows "none",
+/// or if it rests and doesn't look again.
+#[test]
+fn a_link_to_what_isnt_here_waits() {
+    big_stack(|| {
+        let mut m = Machine::new();
+        let a = m.object(1, &[("Health", floats(&[7.0, 9.0]))]);
+        let bar = m.object(3, &[("Bar", naming(a, 0))]);
+        let shows = |m: &Machine| f32::from_bits(m.word("Bar", bar, 4));
+        assert_eq!((m.frame(0).1, shows(&m)), (vec![], 7.0));
+        let mut w = pe_world::World::new(1, pe_world::BlobStore::default());
+        w.set_here(pe_world::here::Here::only_from(-4));
+        let part = pe_world::stage_part::StagePart::of(&w);
+        m.acts = Some(pe_world::acts::StageActs { part, ..Default::default() });
+        m.set("Bar", bar, &naming(ObjectId::from_u128(99), 7.0f32.to_bits()));
+        for f in 1..4 {
+            let r = m.reports(f);
+            assert!(r.iter().all(|r| r.failures().is_empty() && r.looks_missed == 0));
+            assert!(r.iter().any(|r| r.open == BTreeSet::from([bar])), "step {f}");
+            assert_eq!(shows(&m), 7.0);
+        }
+        m.object(99, &[("Health", floats(&[2.0, 0.0]))]);
+        let r = m.reports(4);
+        assert!(r.iter().all(|r| r.open.is_empty()));
+        assert_eq!(shows(&m), 2.0);
+    });
+}
+
+/// What was signed as not found shows as "none", also on a machine that has it, from the step on in which that is signed. When it's
+/// taken back the link follows the thing again, though no row of the world has changed. Red if only those run that a row changed for.
+#[test]
+fn a_link_shows_nothing_of_what_nobody_has() {
+    big_stack(|| {
+        let mut m = Machine::new();
+        let a = m.object(1, &[("Health", floats(&[7.0, 9.0]))]);
+        let bar = m.object(3, &[("Bar", naming(a, 0))]);
+        let shows = |m: &Machine| f32::from_bits(m.word("Bar", bar, 4));
+        let mut w = pe_world::World::new(1, pe_world::BlobStore::default());
+        w.mark_not_found(bar, a, Frame(2));
+        let part = pe_world::stage_part::StagePart::of(&w);
+        let sought = Some(pe_world::acts::StageActs { part, ..Default::default() });
+        for (f, acts, want) in
+            [(0, None, 7.0), (1, None, 7.0), (2, sought.clone(), -1.0), (3, sought, -1.0), (4, None, 7.0)]
+        {
+            m.acts = acts;
+            let mut j = m.joiner();
+            assert_eq!((m.frame(f).1, j.frame(f).1), (vec![], vec![]));
+            assert_eq!((shows(&m), m.hash()), (want, j.hash()), "frame {f}");
+        }
+    });
+}
+
+/// Links that follow objects in the next cell run in turns with those that don't, and a machine that has only their own cell gives them the
+/// same turns: it is told when each of the first ran and what that cost (4.5). Red if what they cost isn't counted there, or if it is sure
+/// of the rest before it knows.
+#[test]
+#[ignore = "the script budget goes (user, 2026-12-25), and this test with it"]
+fn links_take_their_turns_alike_wherever_they_can_run() {
+    big_stack(|| {
+        const NEAR: u128 = 6;
+        let mut whole = Machine::new();
+        let targets: Vec<ObjectId> =
+            (0..NEAR).chain(50..50 + NEAR).map(|n| whole.object(1 + n, &[("Health", floats(&[1.0, 0.0]))])).collect();
+        let (near, far) = targets.split_at(NEAR as usize);
+        let bars: Vec<ObjectId> = (0..2 * NEAR as usize)
+            .map(|n| whole.object(100 + n as u128, &[("Bar", naming(if n % 2 == 0 { near } else { far }[n / 2], 0))]))
+            .collect();
+        let of: BTreeMap<ObjectId, i128> =
+            near.iter().chain(&bars).map(|&o| (o, 0)).chain(far.iter().map(|&o| (o, 1))).collect();
+        let of = Arc::new(of);
+        let mut w = pe_world::World::new(1, pe_world::BlobStore::default());
+        w.set_here(pe_world::here::Here::only_from(-4));
+        let part =
+            Some(pe_world::acts::StageActs { part: pe_world::stage_part::StagePart::of(&w), ..Default::default() });
+
+        let step = |m: &mut Machine, f: u64, away: &run::afar::Afar, spoken: bool| {
+            m.store.set_frame(Frame(f));
+            let (none, speaks) = (BTreeSet::new(), |_: ObjectId| spoken);
+            let mut ctx = StageCtx::new(LineId::origin(), 60, Stage::PrePhysics, &none);
+            ctx.validate = Some(Arc::new(|_, _, _| Ok(())));
+            ctx.acts = m.acts.as_ref();
+            ctx.spoken_for = Some(&speaks);
+            (ctx.afar, ctx.note_runs) = (Some(away), true);
+            let of = Arc::clone(&of);
+            let cell = move |o: ObjectId| of.get(&o).map(|&x| pe_core::coords::CellKey { level: 0, c: [x, 0, 0] });
+            ctx.cells = Some(Arc::new(cell) as run::CellOf);
+            m.logic.run_stage(&mut m.store, &mut ctx)
+        };
+        // Whether both have the same bars in every step, and how often one of them waited for its turn.
+        let run = |budget: u64, costs: bool| {
+            let settings = RunSettings { fuel_per_step: budget, fuel_per_call: budget / 4, ..RunSettings::default() };
+            let (mut all, mut some) = (whole.joiner(), whole.joiner());
+            far.iter().for_each(|o| some.store.destroy(*o).unwrap());
+            some.acts = part.clone();
+            for m in [&mut all, &mut some] {
+                m.logic = limited(&m.store, wasm(), settings);
+            }
+            let (mut same, mut waited) = (true, 0);
+            for f in 0..12u64 {
+                for (n, &o) in targets.iter().enumerate() {
+                    let row = floats(&[(f * 100 + n as u64) as f32, 0.0]);
+                    all.set("Health", o, &row);
+                    if n < near.len() {
+                        some.set("Health", o, &row);
+                    }
+                }
+                let a = step(&mut all, f, &run::afar::Afar::new(), false);
+                assert_eq!(a.failures(), []);
+                waited += a.waiting;
+                let mut away = run::afar::Afar::new();
+                for (run, o) in &a.runs {
+                    let mut o = o.clone();
+                    if !costs {
+                        o.cost = Default::default();
+                    }
+                    away.insert(*run, Some(o));
+                }
+                let s = step(&mut some, f, &away, true);
+                assert_eq!((s.failures(), s.afar_refused), (vec![], 0));
+                let rows = |m: &Machine, o| ["Bar", "pe.marks"].map(|c| m.store.get_raw(id(c), o).map(<[u8]>::to_vec));
+                same &= bars.iter().all(|&o| rows(&all, o) == rows(&some, o));
+            }
+            (same, waited)
+        };
+        let (mut waited, mut unlike) = (0, 0);
+        // One run takes some 40,000, for the memory of its script.
+        for budget in (200_000..3_200_000).step_by(100_000) {
+            let (same, waits) = run(budget, true);
+            assert!(same, "a budget of {budget}, {waits} waits");
+            waited += waits;
+            unlike += usize::from(!run(budget, false).0);
+        }
+        // Where nobody says what the others cost, those that had a turn might have had to wait, if turns are short.
+        let sure = |budget: u64| {
+            let mut some = whole.joiner();
+            far.iter().for_each(|o| some.store.destroy(*o).unwrap());
+            some.acts = part.clone();
+            let settings = RunSettings { fuel_per_step: budget, fuel_per_call: budget / 4, ..RunSettings::default() };
+            some.logic = limited(&some.store, wasm(), settings);
+            let r = step(&mut some, 0, &run::afar::Afar::new(), false);
+            bars.iter().filter(|o| !r.open.contains(o)).count()
+        };
+        assert_eq!(sure(60_000_000), NEAR as usize);
+        assert!(sure(400_000) < NEAR as usize);
+        println!("{waited} waits, {unlike} of 30 unlike without the cost");
+        assert!(waited > 0 && unlike > 0, "{waited}, {unlike}");
     });
 }
 
