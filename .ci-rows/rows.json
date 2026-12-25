@@ -1,0 +1,132 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a5d6e95bde3ebcba78cfff2beaa38df87fe712c0",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "sim::tests::how_far_things_are_there_changes_while_two_are_in",
+    "sim::tests::only_what_is_stored_goes_when_a_domain_is_set_to_near",
+    "sim::tests::what_went_comes_from_the_file_when_a_domain_is_set_to_everything",
+    "sim::tests::whoever_jumps_just_after_a_domain_is_set_to_near_finds_the_place_as_it_is"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "be2322bc33d42b55c9e13d1080fece85982b2226",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=2",
+    "what_a_player_left_behind",
+    "what_a_guest_left_stands",
+    "what_a_friend_does_far_away",
+    "what_cant_be_read_is_put_aside",
+    "a_place_is_stored_by_somebody",
+    "whoever_kept_an_old_copy",
+    "a_file_that_cant_be_read",
+    "whoever_stores_asks_once_more"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a5d6e95bde3ebcba78cfff2beaa38df87fe712c0",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9141884e037e69ed0c25d7e84c43ab6548e2be77",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_learns_late_that_a_place_was_newer"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "23e7eccee25ce3d3f20b9adb8e647f1cf0b56b02",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::one_against_one_goes_by_the_rule_and_both_have_the_same",
+    "sim::tests::what_flies_in_meanwhile_is_there_after_working_it_out_again",
+    "sim::tests::whoever_goes_wrong_once_puts_it_right_alone",
+    "sim::tests::two_against_two_go_by_the_rule_and_three_against_one_by_the_most",
+    "sim::tests::a_place_that_goes_wrong_again_is_put_right_again",
+    "--exact",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9141884e037e69ed0c25d7e84c43ab6548e2be77",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_stays_in_their_world_has_what_others_did"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

@@ -1,0 +1,413 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index b2de40c36dd488ee49b7252e7e98ee3d332db092..7bc46e242d573c08496771acd1fbb0650afdbb01 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -25391,6 +25391,18 @@ pub(crate) mod tests {
+             // The file's thread takes real time.
+             std::thread::sleep(Duration::from_millis(10));
+             let z = (view.heads.iter().find(|h| h.own).expect("a head").pos - Pos::ORIGIN).0[2];
++            if f.is_multiple_of(5 * hz) {
++                let w = crate::api::snapshot_of(&*sim.replica).expect("a world");
++                let settled = sim.agree.stating().and_then(|a| a.settled()).map(|f| f.0);
++                eprintln!(
++                    "TRACE walked {f}: at {}, settled {settled:?}, head {:?}, body {}, whole {}, {:?}",
++                    sim.replica.frame().0,
++                    view.heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0),
++                    w.body_of(keys.key(0)).is_some(),
++                    w.is_whole(),
++                    sim.walk_counts()
++                );
++            }
+             far = far.max(z.abs());
+             for n in -CRATES..=CRATES {
+                 let is = at(n);
+diff --git a/crates/pe-world/src/savelog/by_place.rs b/crates/pe-world/src/savelog/by_place.rs
+index f3bd4546a828c84b59b02a67f6cbb504fa3a3df6..d635d837eb16fce2d83e74ac3c8cc6cb8d4db233 100644
+--- a/crates/pe-world/src/savelog/by_place.rs
++++ b/crates/pe-world/src/savelog/by_place.rs
+@@ -138,7 +138,7 @@ fn cell_at(path: &[u8]) -> Done<CellKey> {
+     let digits = path.iter().flat_map(|b| [b >> 4, b & 15]).take_while(|d| *d > 0);
+     let mut cell: Option<CellKey> = None;
+     for d in digits {
+-        let d = d.checked_sub(1).filter(|d| *d < 8).ok_or(TableError::Bad)?;
++        let d = d.checked_sub(1).filter(|d| *d < 8).ok_or_else(|| bad(line!()))?;
+         let bit = [0, 1, 2].map(|a| i128::from((d >> a) & 1));
+         cell = Some(match cell {
+             // The space's middle is a corner of the largest cubes: a set bit is the side below 0.
+@@ -146,10 +146,10 @@ fn cell_at(path: &[u8]) -> Done<CellKey> {
+             Some(up) if up.level > MIN_LEVEL => {
+                 CellKey { level: up.level - 1, c: [0, 1, 2].map(|a| up.c[a] * 2 + bit[a]) }
+             }
+-            Some(_) => return Err(TableError::Bad),
++            Some(_) => return Err(bad(line!())),
+         });
+     }
+-    cell.filter(|c| self::path(c) == path).ok_or(TableError::Bad)
++    cell.filter(|c| self::path(c) == path).ok_or_else(|| bad(line!()))
+ }
+ 
+ /// The keys of `kind` that start with the path of `c`, those of the cells in it too.
+@@ -206,11 +206,11 @@ fn by_id(kind: u8, id: ObjectId) -> Vec<u8> {
+ }
+ 
+ fn last_number(key: &[u8]) -> Done<u64> {
+-    key.last_chunk().map(|n| u64::from_be_bytes(*n)).ok_or(TableError::Bad)
++    key.last_chunk().map(|n| u64::from_be_bytes(*n)).ok_or_else(|| bad(line!()))
+ }
+ 
+ fn number(v: &[u8]) -> Done<u64> {
+-    v.try_into().map(u64::from_le_bytes).map_err(|_| TableError::Bad)
++    v.try_into().map(u64::from_le_bytes).map_err(|_| bad(line!()))
+ }
+ 
+ /// The keys that start with `from`: those before this one.
+@@ -259,7 +259,7 @@ impl Known {
+                 stand: stand.to_vec(),
+             })
+         });
+-        known.ok_or(TableError::Bad)
++        known.ok_or_else(|| bad(line!()))
+     }
+ 
+     /// The key that lists object `n` where it stands. None for one that is only there for the place of others.
+@@ -324,8 +324,8 @@ impl Since {
+     pub fn take(&mut self, bytes: &[u8], at: u64) -> Done<()> {
+         let mut from = 0;
+         while from < bytes.len() {
+-            let p = piece(bytes, from).ok_or(TableError::Bad)?;
+-            self.piece(p.held().map_err(|_| TableError::Bad)?, at + from as u64);
++            let p = piece(bytes, from).ok_or_else(|| bad(line!()))?;
++            self.piece(p.held().map_err(|_| bad(line!()))?, at + from as u64);
+             from = p.end;
+         }
+         self.bytes += bytes.len() as u64;
+@@ -379,12 +379,12 @@ impl Since {
+ 
+     /// What the file `src`, `len` bytes long, holds behind its newest table, or all of it if it has none; `at` is its end.
+     pub fn of(src: &dyn Bytes, len: u64, at: &At) -> Done<Since> {
+-        let from = match at.table.ok_or(TableError::Bad)? {
++        let from = match at.table.ok_or_else(|| bad(line!()))? {
+             0 => HEADER as u64,
+             t => record_at(src, t)?.2,
+         };
+         let mut since = Since::default();
+-        since.take(&src.bytes(from, usize::try_from(len - from).map_err(|_| TableError::Bad)?)?, from)?;
++        since.take(&src.bytes(from, usize::try_from(len - from).map_err(|_| bad(line!()))?)?, from)?;
+         Ok(since)
+     }
+ 
+@@ -472,15 +472,15 @@ fn all_of(from: Vec<u8>) -> Stretch {
+ /// The piece that starts at `at`: its bytes, for [`piece`].
+ pub(super) fn piece_at(src: &dyn Bytes, at: u64) -> Done<Vec<u8>> {
+     let head = src.bytes(at, HEAD)?;
+-    let len: [u8; 8] = *head.last_chunk().ok_or(TableError::Bad)?;
++    let len: [u8; 8] = *head.last_chunk().ok_or_else(|| bad(line!()))?;
+     let len = usize::try_from(u64::from_le_bytes(len)).ok().and_then(|l| l.checked_add(HEAD));
+-    Ok(src.bytes(at, len.ok_or(TableError::Bad)?)?)
++    Ok(src.bytes(at, len.ok_or_else(|| bad(line!()))?)?)
+ }
+ 
+ pub(super) fn record_at(src: &dyn Bytes, at: u64) -> Done<(Record, At, u64)> {
+     let b = piece_at(src, at)?;
+-    let p = piece(&b, 0).filter(|p| p.flags & TABLE != 0 && p.flags & END != 0).ok_or(TableError::Bad)?;
+-    let record = Record::decode(p.payload).filter(|r| r.here == at).ok_or(TableError::Bad)?;
++    let p = piece(&b, 0).filter(|p| p.flags & TABLE != 0 && p.flags & END != 0).ok_or_else(|| bad(line!()))?;
++    let record = Record::decode(p.payload).filter(|r| r.here == at).ok_or_else(|| bad(line!()))?;
+     Ok((record, p.after(at), at + p.end as u64))
+ }
+ 
+@@ -500,7 +500,7 @@ pub fn update(
+     // A new file has nothing old in it.
+     let first = at.table == Some(0);
+     let old = match at.table {
+-        None => return Err(TableError::Bad),
++        None => return Err(bad(line!())),
+         Some(0) => Record::default(),
+         Some(t) => record_at(src, t)?.0,
+     };
+@@ -519,8 +519,8 @@ pub fn update(
+         } else {
+             let left = since.left.contains(&n).then(|| ONLY_PLACE.to_vec());
+             let at = left.or(stand.get(&n).map(Known::stand)).or(was.as_ref().map(|w| w.stand.clone()));
+-            let (piece, id) = saved.copied().or(was.as_ref().map(|w| (w.piece, w.id))).ok_or(TableError::Bad)?;
+-            Some(Known { piece, id, stand: at.ok_or(TableError::Bad)? })
++            let (piece, id) = saved.copied().or(was.as_ref().map(|w| (w.piece, w.id))).ok_or_else(|| bad(line!()))?;
++            Some(Known { piece, id, stand: at.ok_or_else(|| bad(line!()))? })
+         };
+         if was == now {
+             continue;
+@@ -562,7 +562,7 @@ pub fn update(
+     for (c, by) in counts {
+         let k = key(kind::COUNT, &[&c]);
+         let was = had.get(&k).map_or(Ok(0), |v| number(v))?;
+-        let now = was.checked_add_signed(by).ok_or(TableError::Bad)?;
++        let now = was.checked_add_signed(by).ok_or_else(|| bad(line!()))?;
+         edits.insert(k, (now > 0).then(|| now.to_le_bytes().to_vec()));
+     }
+     let place = |p: &Option<u64>| p.map(|p| p.to_le_bytes().to_vec());
+@@ -601,7 +601,7 @@ pub fn update(
+         root,
+         next: old.next.max(since.next),
+         steps: since.steps.unwrap_or(old.steps),
+-        objects: u64::try_from(objects).map_err(|_| TableError::Bad)?,
++        objects: u64::try_from(objects).map_err(|_| bad(line!()))?,
+         live: if first { len } else { old.live },
+         live_at: if first { len } else { old.live_at },
+     };
+@@ -667,7 +667,7 @@ impl<'a> Written<'a> {
+             tail = Some(Tail { from: len as usize + from, hash });
+         }
+         at.table = Some(start);
+-        Ok((out, tail.ok_or(TableError::Bad)?))
++        Ok((out, tail.ok_or_else(|| bad(line!()))?))
+     }
+ }
+ 
+@@ -738,7 +738,7 @@ impl<'a> ByPlace<'a> {
+     /// it ends with is the one [`super::read`] would find.
+     pub fn open(src: &'a dyn Bytes, len: u64) -> Done<ByPlace<'a>> {
+         let head = src.bytes(0, NAMED)?;
+-        let file = file_of(&head).filter(|_| version(&head) == Some(TABLES)).ok_or(TableError::Bad)?;
++        let file = file_of(&head).filter(|_| version(&head) == Some(TABLES)).ok_or_else(|| bad(line!()))?;
+         ByPlace::open_from(src, Begin::default(), len, file)
+     }
+ 
+@@ -748,32 +748,32 @@ impl<'a> ByPlace<'a> {
+         let (record, mut at, end) = record_at(src, table)?;
+         let tabled = at;
+         if at.file != file || end > len {
+-            return Err(TableError::Bad);
++            return Err(bad(line!()));
+         }
+         // What was saved since, read forwards. It has to end with the save that was found from the back: else that was
+         // something in a picture, or there is damage in between.
+-        let rest = src.bytes(end, usize::try_from(len - end).map_err(|_| TableError::Bad)?)?;
++        let rest = src.bytes(end, usize::try_from(len - end).map_err(|_| bad(line!()))?)?;
+         let mut all: Vec<Piece<'_>> = Vec::new();
+         while let Some(p) = piece(&rest, all.last().map_or(0, |p| p.end)) {
+             if !at.is(&p.at) || p.version != TABLES || p.flags & (BASE | TABLE) != 0 || p.at.table != Some(table) {
+-                return Err(TableError::Bad);
++                return Err(bad(line!()));
+             }
+             at.seq += 1;
+             all.push(p);
+         }
+         all.truncate(all.iter().rposition(|p| p.flags & END != 0).map_or(0, |k| k + 1));
+         if all.last().map_or(table, |p| end + p.start as u64) != last {
+-            return Err(TableError::Bad);
++            return Err(bad(line!()));
+         }
+         let tail = match all.last() {
+             Some(p) => (p.after(end), end + p.end as u64, Tail { from: end as usize + p.start, hash: p.hash }),
+             None => {
+-                let hash = src.bytes(table + MARK.len() as u64, 32)?.try_into().map_err(|_| TableError::Bad)?;
++                let hash = src.bytes(table + MARK.len() as u64, 32)?.try_into().map_err(|_| bad(line!()))?;
+                 (tabled, end, Tail { from: table as usize, hash })
+             }
+         };
+         if begin.at > tail.0.begin {
+-            return Err(TableError::Bad);
++            return Err(bad(line!()));
+         }
+         let mut out = ByPlace {
+             since: all.iter().map(|p| p.hash).collect(),
+@@ -794,9 +794,9 @@ impl<'a> ByPlace<'a> {
+             len,
+         };
+         for p in &all {
+-            let Held { next, change, unread, .. } = p.held().map_err(|_| TableError::Bad)?;
++            let Held { next, change, unread, .. } = p.held().map_err(|_| bad(line!()))?;
+             if change.elsewhere {
+-                return Err(TableError::Bad);
++                return Err(bad(line!()));
+             }
+             out.fresh.unread.extend(unread);
+             let of_fresh = change.gone.iter().filter_map(|n| out.fresh.objects.get(n)).map(|e| e.id);
+@@ -848,9 +848,9 @@ impl<'a> ByPlace<'a> {
+             return Ok(h.clone());
+         }
+         let b = piece_at(self.src, at)?;
+-        self.left = self.left.checked_sub(b.len() as u64).ok_or(TableError::Bad)?;
++        self.left = self.left.checked_sub(b.len() as u64).ok_or_else(|| bad(line!()))?;
+         let h = piece(&b, 0).filter(|p| p.version == TABLES && p.flags & TABLE == 0).and_then(|p| p.held().ok());
+-        let h = Rc::new(h.ok_or(TableError::Bad)?);
++        let h = Rc::new(h.ok_or_else(|| bad(line!()))?);
+         if self.kept + b.len() > KEEP {
+             (self.pieces, self.kept) = (HashMap::new(), 0);
+         }
+@@ -917,8 +917,8 @@ impl<'a> ByPlace<'a> {
+     pub fn freed(&self) -> Done<crate::freed::Freed> {
+         let mut out = crate::freed::Freed::default();
+         for (k, v) in self.look_in([all_of(vec![kind::FREED])])? {
+-            let id = k.last_chunk().map(|b| ObjectId::from_u128(u128::from_be_bytes(*b))).ok_or(TableError::Bad)?;
+-            out.insert(id, crate::freed::row_from(&v).ok_or(TableError::Bad)?);
++            let id = k.last_chunk().map(|b| ObjectId::from_u128(u128::from_be_bytes(*b))).ok_or_else(|| bad(line!()))?;
++            out.insert(id, crate::freed::row_from(&v).ok_or_else(|| bad(line!()))?);
+         }
+         for (x, row) in &self.fresh_freed {
+             match row {
+@@ -1022,18 +1022,18 @@ impl<'a> ByPlace<'a> {
+                 said.insert(k[1..].to_vec(), number(&v)?);
+                 continue;
+             }
+-            let (path, _) = k[1..].split_last_chunk::<8>().ok_or(TableError::Bad)?;
++            let (path, _) = k[1..].split_last_chunk::<8>().ok_or_else(|| bad(line!()))?;
+             let n = last_number(&k)?;
+             let cell = (k[0] == kind::CELL).then(|| path.to_vec());
+             if let Some(path) = &cell {
+                 *there.entry(path.clone()).or_default() += 1;
+             }
+             if !things.insert(n) || listed.insert(n, cell).is_some() {
+-                return Err(TableError::Bad);
++                return Err(bad(line!()));
+             }
+         }
+         if there != said {
+-            return Err(TableError::Bad);
++            return Err(bad(line!()));
+         }
+         // What moved here since has its parts with it, though they weren't saved again.
+         let mut wanted: BTreeSet<u64> = things.iter().chain(self.fresh.objects.keys()).copied().collect();
+@@ -1116,7 +1116,7 @@ impl<'a> ByPlace<'a> {
+         let mut alone = BTreeMap::new();
+         for v in known.values() {
+             let k = Known::decode(v)?;
+-            alone.insert(k.id, cell_at(k.cell().ok_or(TableError::Bad)?)?.level);
++            alone.insert(k.id, cell_at(k.cell().ok_or_else(|| bad(line!()))?)?.level);
+         }
+         Ok(alone)
+     }
+@@ -1229,13 +1229,13 @@ impl<'a> ByPlace<'a> {
+                     above.extend(e.parent);
+                     out.left.insert(n, e.clone());
+                 } else {
+-                    let k = Known::decode(known.get(&numbered(kind::OBJECT, n)).ok_or(TableError::Bad)?)?;
++                    let k = Known::decode(known.get(&numbered(kind::OBJECT, n)).ok_or_else(|| bad(line!()))?)?;
+                     let as_listed = |cell: &Option<Vec<u8>>| match cell {
+                         Some(path) => k.cell() == Some(path),
+                         None => k.stand == [1],
+                     };
+                     if !listed.get(&n).is_none_or(as_listed) {
+-                        return Err(TableError::Bad);
++                        return Err(bad(line!()));
+                     }
+                     there.push((k.piece, n, k.id));
+                 }
+@@ -1243,7 +1243,7 @@ impl<'a> ByPlace<'a> {
+             there.sort_unstable_by_key(|t| (t.0, t.1));
+             for (piece, n, id) in there {
+                 let h = self.held(piece)?;
+-                let e = h.change.put.get(&n).filter(|e| e.id == id).cloned().ok_or(TableError::Bad)?;
++                let e = h.change.put.get(&n).filter(|e| e.id == id).cloned().ok_or_else(|| bad(line!()))?;
+                 above.extend(e.parent);
+                 let to = if e.only_place { &mut out.left } else { &mut out.objects };
+                 to.insert(n, e);
+@@ -1288,7 +1288,7 @@ impl<'a> ByPlace<'a> {
+         for (at, k) in by_piece(self.look_up(saved.keys().map(|n| numbered(kind::PILE, *n)))?)? {
+             let k = last_number(&k)?;
+             let h = self.held(at)?;
+-            let p = h.change.piles.iter().find(|p| p.least() == Some(k)).ok_or(TableError::Bad)?;
++            let p = h.change.piles.iter().find(|p| p.least() == Some(k)).ok_or_else(|| bad(line!()))?;
+             // Else it was in that pile once.
+             if saved[&k].iter().any(|n| p.members.contains(n)) {
+                 new.push(p.clone());
+@@ -1305,14 +1305,14 @@ impl<'a> ByPlace<'a> {
+ 
+     fn scripts(&mut self, out: &mut State) -> Done<()> {
+         for (at, k) in by_piece(self.look_in([all_of(vec![kind::SCRIPT])])?)? {
+-            let asset: AssetId = k[1..].try_into().map_err(|_| TableError::Bad)?;
++            let asset: AssetId = k[1..].try_into().map_err(|_| bad(line!()))?;
+             if self.scripts_gone.contains(&asset) || self.fresh.scripts.contains_key(&asset) {
+                 continue;
+             }
+             let h = self.held(at)?;
+             match h.change.scripts.iter().find(|k| k.script.asset == asset) {
+                 Some(k) => drop(out.scripts.insert(asset, k.clone())),
+-                None => return Err(TableError::Bad),
++                None => return Err(bad(line!())),
+             }
+         }
+         out.scripts.extend(self.fresh.scripts.iter().map(|(a, k)| (*a, k.clone())));
+@@ -1327,7 +1327,7 @@ impl<'a> ByPlace<'a> {
+         let known = self.look_up([vec![kind::WIDE]])?;
+         let Some(v) = known.values().next() else { return Ok(None) };
+         let h = self.held(number(v)?)?;
+-        h.change.wide.clone().map(Some).ok_or(TableError::Bad)
++        h.change.wide.clone().map(Some).ok_or_else(|| bad(line!()))
+     }
+ 
+     /// The notes of `cells` and all in them, and of those `above`.
+@@ -1337,7 +1337,7 @@ impl<'a> ByPlace<'a> {
+         let wants = wants.chain(above.iter().map(|c| table::only(note_key(c))));
+         for (k, v) in self.look_in(wants)? {
+             // The largest come first, so none takes away what a smaller one said.
+-            out.set(Note::from_bytes(&v).filter(|n| n.key() == k).ok_or(TableError::Bad)?);
++            out.set(Note::from_bytes(&v).filter(|n| n.key() == k).ok_or_else(|| bad(line!()))?);
+         }
+         self.fresh.stood.notes().for_each(|n| out.set(*n));
+         Ok(out)
+@@ -1361,8 +1361,8 @@ impl<'a> ByPlace<'a> {
+         for v in
+             self.look_in(wants.chain(above.iter().map(|c| table::only(key(kind::UNSURE_CELL, &[&path(c)])))))?.values()
+         {
+-            let (since, cell) = v.split_first_chunk().ok_or(TableError::Bad)?;
+-            out.cells.insert(cell_from(cell).ok_or(TableError::Bad)?, u64::from_le_bytes(*since));
++            let (since, cell) = v.split_first_chunk().ok_or_else(|| bad(line!()))?;
++            out.cells.insert(cell_from(cell).ok_or_else(|| bad(line!()))?, u64::from_le_bytes(*since));
+         }
+         let of = |all: &BTreeMap<u64, Option<u64>>| {
+             all.iter().filter(|(n, _)| objects.contains_key(n)).map(|(n, s)| (*n, *s)).collect()
+@@ -1382,7 +1382,7 @@ impl<'a> ByPlace<'a> {
+             let stand = Known::decode(&v)?.stand;
+             match stand.split_first() {
+                 Some((0, path)) => return cell_at(path).map(Some),
+-                Some((3, at)) => return cell_at(at.get(16..).ok_or(TableError::Bad)?).map(Some),
++                Some((3, at)) => return cell_at(at.get(16..).ok_or_else(|| bad(line!()))?).map(Some),
+                 Some((2, thing)) => n = last_number(thing)?,
+                 _ => return Ok(None),
+             }
+@@ -1440,10 +1440,10 @@ impl<'a> ByPlace<'a> {
+             out.blobs.extend(fresh);
+             named.retain(|h| !out.blobs.contains_key(h));
+             for (at, k) in by_piece(self.look_up(named.iter().map(|h| key(kind::BLOB, &[h])))?)? {
+-                let hash: [u8; 32] = k[1..].try_into().map_err(|_| TableError::Bad)?;
++                let hash: [u8; 32] = k[1..].try_into().map_err(|_| bad(line!()))?;
+                 let h = self.held(at)?;
+                 let b = h.change.blobs.iter().find(|b| crate::components::BlobRef::of(b).hash == hash);
+-                out.blobs.insert(hash, b.ok_or(TableError::Bad)?.clone());
++                out.blobs.insert(hash, b.ok_or_else(|| bad(line!()))?.clone());
+             }
+         }
+     }
+@@ -1454,7 +1454,7 @@ fn end_of(src: &dyn Bytes, begin: u64, len: u64, file: [u8; 16]) -> Done<(u64, u
+     let mut back = 1 << 16;
+     loop {
+         let from = len.saturating_sub(back).max(begin);
+-        let b = src.bytes(from, usize::try_from(len.saturating_sub(from)).map_err(|_| TableError::Bad)?)?;
++        let b = src.bytes(from, usize::try_from(len.saturating_sub(from)).map_err(|_| bad(line!()))?)?;
+         let (mut last, mut i, mut vain) = (None, 0, 0);
+         while let Some(p) = found(&b, i, &mut vain) {
+             if p.at.file == file && p.flags & END != 0 {
+@@ -1464,14 +1464,20 @@ fn end_of(src: &dyn Bytes, begin: u64, len: u64, file: [u8; 16]) -> Done<(u64, u
+         }
+         match last {
+             Some((at, Some(table))) if table > 0 => return Ok((at, table)),
+-            Some(_) => return Err(TableError::Bad),
+-            None if from == begin => return Err(TableError::Bad),
++            Some(_) => return Err(bad(line!())),
++            None if from == begin => return Err(bad(line!())),
+             // A save as large as a picture ends with a piece that starts further back.
+             None => back *= 4,
+         }
+     }
+ }
+ 
++/// TRACE: where a table was found not to fit.
++fn bad(line: u32) -> TableError {
++    eprintln!("TRACE table: bad at line {line}");
++    TableError::Bad
++}
++
+ #[cfg(test)]
+ mod tests {
+     use pe_core::Pos;

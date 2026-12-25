@@ -7,9 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
+use pe_core::coords::CellKey;
 use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId, Pos};
 use pe_seams::{GovTable, SimRate, Version};
-use pe_sim::{Component, ComponentId, Node, RowVersion, SimStore, WorldTransform};
+use pe_sim::{Component, ComponentId, Node, Place, RowVersion, SimStore, WorldTransform};
 
 use crate::components::{BlobRef, engine_registry};
 use crate::input::{InputSettings, InputTables};
@@ -72,12 +73,18 @@ pub struct Tombstone {
     pub frame: Frame,
     /// Dropped once the current frame passes this, fixed at the delete from the rate then in effect.
     pub expires: Frame,
+    /// The cell its thing lay in as it went (3.5), if it had a place: its mark hangs there (6.2a).
+    pub cell: Option<CellKey>,
+    /// The other cells in which something lay that went with it, from itself down, in order: an undelete brings all of that
+    /// back, so whoever judges one needs these cells.
+    pub elsewhere: Vec<CellKey>,
     pub parent: Option<ObjectId>,
-    /// Its index among its parent's children at the delete: the order `Undelete` puts siblings back in.
-    pub place: u32,
+    /// Whose protection it was under at the delete, by its own or by the nearest above it (7.8): no undelete takes it from
+    /// under that one's.
+    pub owner: Option<MemberKey>,
     /// Its last world transform, if it had one: where an orphaned add-on is placed.
     pub world: Option<WorldTransform>,
-    /// Its `Node` row as it was (links, creator, versions).
+    /// Its `Node` row as it was: `Undelete` puts it back at its place among its siblings.
     pub node: Node,
     /// Its rows and their versions, in component-id order, less `Node` and `BodyState` (an undeleted body has none until
     /// the next cut, as a new one).
@@ -215,6 +222,9 @@ pub struct World {
     /// The cut whose bodies' speeds the `BodyState` rows hold without that cut's digests ([`World::write_motion`]). Not
     /// state: no root, save or import takes it. A clone carries it, so a save restored later knows what its rows hold.
     pub(crate) motion_at: Option<Frame>,
+    /// (Regions, step 2) Something of the world this one came from isn't here ([`World::import_part`]), so nothing says what
+    /// all of it is, or all of what hangs under something: [`World::is_part`]. Not state, and carried by a clone.
+    pub(crate) part: bool,
     /// Whose bodies the `BodyState` rows are ([`RowsOf`]). Not state, and carried by a clone, as `motion_at` is.
     pub(crate) rows_of: Option<RowsOf>,
     /// The objects an undelete brought back since the last write of the `BodyState` rows ([`World::brought_back`]). Not state,
@@ -244,6 +254,8 @@ pub struct World {
     /// The store as a logic stage started (9.2a), for its removed objects' tombstones. Not state: taken by
     /// `after_logic`.
     pub(crate) stage_start: Option<SimStore>,
+    /// What that stage was given to count with, for the same. Not state.
+    pub(crate) stage_counts: Option<crate::guests::StageCounts>,
     /// The object-keyed tables' rows at this history's last cut ([`World::take_cut_rows`], L4 (b) ruling E). Not
     /// state: no root, save or import takes it, and a fresh or imported world has none. A clone carries it, so a
     /// save restored later diffs against its own history's last cut.
@@ -258,6 +270,31 @@ pub struct World {
     pub(crate) cycle_pins: Arc<crate::cycle_pins::Pins>,
     /// How much guests have made ([`crate::guests`]).
     pub(crate) guests: Arc<crate::guests::Guests>,
+    /// What came and went of it in this step, in a world of parts ([`World::counted`]). Not state: it is in the counts by the
+    /// step's end.
+    pub(crate) counted: Arc<Vec<crate::guests::Counted>>,
+    /// Whose things went, and up to which step ([`crate::cleared`]).
+    pub(crate) cleared: Arc<crate::cleared::Cleared>,
+    /// The newest arrival of each member ([`crate::arrive`]).
+    pub(crate) arrivals: Arc<crate::arrive::Arrivals>,
+    /// What admins said of joining histories ([`crate::agreed`]).
+    pub(crate) agreed: Arc<crate::agreed::All>,
+    /// What was called back from wherever it was ([`crate::called`]).
+    pub(crate) called: crate::called::Called,
+    /// What was deleted while others might hang on it elsewhere ([`crate::freed`]).
+    pub(crate) freed: crate::freed::Freed,
+    /// What the physics said to the arrival that is being applied ([`World::apply_arrival`]). Not state.
+    pub(crate) found: Option<Option<usize>>,
+    /// What happened to each object ([`crate::happened`]); nothing in a world that is there whole for everybody.
+    pub(crate) happened: crate::happened::Traces,
+    /// Since when groups stand still ([`crate::still`]); nothing in a world that is there whole for everybody.
+    pub(crate) stops: crate::still::Stops,
+    /// What each object looked for and nobody had ([`crate::sought`]); nothing in a world that is there whole for everybody.
+    pub(crate) sought: crate::sought::Sought,
+    /// What was signed lately of that. Not state ([`crate::sought`]).
+    pub(crate) answers: Arc<std::collections::BTreeSet<crate::sought::Answer>>,
+    /// Who is in range of what ([`crate::presence`]); nothing in a world that is there whole for everybody.
+    pub(crate) present: crate::presence::Present,
     /// How the next edit's count cap is judged ([`crate::apply::Caps`]). Not state: always `Judge` between entries.
     pub(crate) caps: crate::apply::Caps,
     /// The frame of the last input applied, and how many of that frame's inputs were applied: an input's index in
@@ -276,6 +313,17 @@ pub struct World {
     /// Where the bodies a hand can close on are ([`crate::near`]), shared by every copy of this world. Not state: it
     /// follows whichever copy asks.
     pub(crate) near: crate::near::Near,
+    /// What of the world this machine has. Not state: a clone carries it, so a kept state has the map of its own time.
+    pub(crate) here: crate::here::Here,
+    /// What of it is a guess, since something it took isn't here. Not state, and carried by a clone, as `here` is.
+    pub(crate) open: Arc<crate::open::Open>,
+    /// The things of which only what hangs above something else is here, each with the level of its real cell
+    /// ([`World::alone`]). Not state, and carried by a clone, too.
+    pub(crate) alone: Arc<BTreeMap<ObjectId, i32>>,
+    /// Where its objects belong, shared by every copy of this world ([`World::places`]). Not state.
+    pub(crate) followed: crate::open::Followed,
+    /// How many shapes lie in each cell, shared likewise ([`World::shapes_in`]). Not state.
+    pub(crate) shapes: crate::shapes::ShapesByCell,
     /// Which renderers draw with a material ([`crate::drawn_with`]), shared and made the same way.
     pub(crate) drawn_with: crate::drawn_with::DrawnWith,
     /// The commits still waiting that this frame's removals took with their scripts (7.9a), for the same report. Not
@@ -326,6 +374,7 @@ impl World {
             physics_global: Hash::ZERO,
             bodies: Default::default(),
             motion_at: None,
+            part: false,
             rows_of: None,
             brought_back: Arc::default(),
             inputs: Arc::new(InputTables::default()),
@@ -339,17 +388,35 @@ impl World {
             idle: Arc::new(BTreeMap::new()),
             script_ids: Arc::new(BTreeMap::new()),
             stage_start: None,
+            stage_counts: None,
             cut_base: None,
             last_tree: Default::default(),
             by_cell: true,
             per_player: Arc::default(),
             cycle_pins: Arc::default(),
             guests: Arc::default(),
+            counted: Arc::default(),
+            cleared: Arc::default(),
+            arrivals: Arc::default(),
+            agreed: Arc::default(),
+            called: Default::default(),
+            freed: Default::default(),
+            found: None,
+            happened: Default::default(),
+            stops: Default::default(),
+            sought: Default::default(),
+            answers: Arc::default(),
+            present: crate::presence::Present::default(),
             caps: crate::apply::Caps::Judge,
             input_seq: (Frame(0), 0),
             members_before: None,
             local_commits: Vec::new(),
             near: crate::near::Near::default(),
+            here: Default::default(),
+            open: Arc::default(),
+            alone: Arc::default(),
+            followed: Default::default(),
+            shapes: Default::default(),
             drawn_with: Default::default(),
             removed_commits: Vec::new(),
             script_left: false,
@@ -377,6 +444,16 @@ impl World {
     /// Sets [`World::steps_before`] (trusted: a saved domain's genesis).
     pub fn set_steps_before(&mut self, n: u64) {
         self.steps_before = n;
+    }
+
+    /// Says when objects of a saved domain were made ([`Node::made`]), as it is opened.
+    pub(crate) fn set_made(&mut self, all: impl Iterator<Item = (ObjectId, u32)>) {
+        for (id, made) in all {
+            let n = self.store.node(id);
+            if n.made != made {
+                self.store.set_node_record(id, &Node { made, ..n });
+            }
+        }
     }
 
     /// The object store, read-only.
@@ -550,8 +627,13 @@ impl World {
         self.tombstones.get(&id).map(|t| &**t)
     }
 
+    /// The cell that `id` went from, if it is gone and had one.
+    pub(crate) fn tombstone_cell(&self, id: ObjectId) -> Option<pe_core::coords::CellKey> {
+        self.tombstones.cell_of(&id)
+    }
+
     /// Creates an object under `parent` (last among its children), or as a root. Trusted: genesis, tests, and
-    /// `apply` once it has checked the entry. The object and structural versions both start at `version`.
+    /// `apply` once it has checked the entry. The object's version starts at `version`.
     pub fn create(
         &mut self,
         id: ObjectId,
@@ -559,17 +641,19 @@ impl World {
         creator: MemberKey,
         version: Version,
     ) -> Result<(), WorldError> {
-        self.create_at(id, parent, None, creator, version)
+        self.create_at(id, parent, None, creator, version, Node::made_at(self.steps()))
     }
 
-    /// [`World::create`] at `index` among the parent's children (`None` or past the end: last).
+    /// [`World::create`] at `place` among the parent's children (`None`: behind the last there is, see
+    /// [`pe_sim::SimStore::set_parent`]), made at `made` ([`Node::made`]).
     pub fn create_at(
         &mut self,
         id: ObjectId,
         parent: Option<ObjectId>,
-        index: Option<usize>,
+        place: Option<Place>,
         creator: MemberKey,
         version: Version,
+        made: u32,
     ) -> Result<(), WorldError> {
         if id.is_none() {
             return Err(WorldError::UnknownObject(id));
@@ -586,21 +670,17 @@ impl World {
             }
         }
         self.store.create(id)?;
+        if self.tombstones.trace(&id).is_some() {
+            Arc::make_mut(&mut self.tombstones).remove(&id);
+        }
         if let Some(p) = parent
-            && let Err(e) = self.store.set_parent(id, Some(p), index)
+            && let Err(e) = self.store.set_parent(id, Some(p), place)
         {
             // Unreachable for a fresh root under an existing parent; undo so a refusal changes nothing.
             let _ = self.store.destroy(id);
             return Err(e.into());
         }
-        let record = Node {
-            creator,
-            version_entry: version.entry.0.0,
-            version_op: version.op,
-            structural_entry: version.entry.0.0,
-            structural_op: version.op,
-            ..Node::ROOT
-        };
+        let record = Node { creator, version_entry: version.entry.0.0, version_op: version.op, made, ..Node::ROOT };
         self.store.set_node_record(id, &record);
         Ok(())
     }
@@ -644,7 +724,7 @@ impl World {
     /// entry's. A plain clone never records.
     pub(crate) fn clone_recording(&self) -> World {
         let mut w = self.clone();
-        if self.store.recording() {
+        if self.store.noting() {
             w.store = self.store.clone_recording();
         }
         w

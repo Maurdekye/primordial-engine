@@ -46,7 +46,10 @@ pub struct ChainMark {
 }
 
 /// What a state contains: per chain, the entries its history stepped from its base ([module docs](self)).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// Two are equal if the entries are. What else its history was stepped with goes along beside that ([`Self::came`]): for whether
+/// one state may stand for another, ask [`Self::same_history`].
+#[derive(Clone, Debug, Default)]
 pub struct Vector {
     base: Option<Hash>,
     chains: BTreeMap<ChainId, ChainMark>,
@@ -57,7 +60,16 @@ pub struct Vector {
     /// (M3 A8, 1c-1) Per chain, the last entry stepped before each gap: with the head, one entry of each unbroken run, so
     /// where they lie on the source's path says whether every stepped entry does (a chain is hash-linked).
     ends: BTreeMap<ChainId, Vec<(u64, EntryRef)>>,
+    came: u64,
 }
+
+impl PartialEq for Vector {
+    fn eq(&self, o: &Vector) -> bool {
+        (self.base, &self.chains, &self.gaps, &self.ends) == (o.base, &o.chains, &o.gaps, &o.ends)
+    }
+}
+
+impl Eq for Vector {}
 
 /// An entry as a vector folds it.
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +91,26 @@ impl Vector {
     /// The vector of the state an import installed with root `root`: no entry stepped since.
     pub fn based_on(root: Hash) -> Vector {
         Vector { base: Some(root), ..Vector::default() }
+    }
+
+    /// (Regions) A sum over all else that changed what its history was stepped with, no entry of anybody's: cells and things
+    /// that came in, a member's end, who is silent ([`crate::replica::cells`]). 0 where there is none.
+    pub fn came(&self) -> u64 {
+        self.came
+    }
+
+    /// Whether two states of one frame were stepped with the same: entries, and all else.
+    pub fn same_history(&self, o: &Vector) -> bool {
+        self == o && self.came == o.came
+    }
+
+    /// Puts one more in, or takes it out again.
+    pub(crate) fn add_came(&mut self, tag: u64) {
+        self.came ^= tag;
+    }
+
+    pub(crate) fn with_came(self, came: u64) -> Vector {
+        Vector { came, ..self }
     }
 
     /// The import root this vector counts from, or `None` from frame 0 of the world.

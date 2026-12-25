@@ -76,5 +76,7 @@ pub struct Counters {
     /// though the rest was compared with a state of mine.
     pub groups_asked: u64,
     pub group_requests: u64,
+    /// (Regions, step 2) Portions of an image given to the replica.
+    pub portions_given: u64,
     pub groups_to_whole: u64,
 }
