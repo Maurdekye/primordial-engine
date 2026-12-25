@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index fef2d84df1882385ed47fb17d67bd27233875899..78db8b3db037508e82f1e716db7c0d7ddb6c78ed 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -725,7 +725,7 @@ impl Telling {
+     /// both. That is so of what had settled here once, and of what is no longer kept here. What is told otherwise of such a frame, or for the first time, is told apart
+     /// ([`Told::apart`]). With somebody who was apart from here all counts from the frame both name, until the two are put together. (@chunks-reviewer)
+     fn fixed_below(&self, who: &MemberKey) -> Frame {
+-        let fixed = self.summed.max(self.settled.map_or(Frame(0), |f| f.next()));
++        let fixed = self.summed.max(self.settled.map_or(Frame(0), |_| Frame(0)));
+         let anew = self.anew.get(who).filter(|a| !(a.named && a.together));
+         anew.map_or(fixed, |a| fixed.min(a.from))
+     }

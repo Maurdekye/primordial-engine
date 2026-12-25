@@ -1,0 +1,246 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b77658f58dee494ec4f9c01465d2618cac8d25f8",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--test",
+    "drive",
+    "--test",
+    "telling",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b77658f58dee494ec4f9c01465d2618cac8d25f8",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "told",
+    "statements",
+    "codec"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b77658f58dee494ec4f9c01465d2618cac8d25f8",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "two_whose_words_and_worlds_have_parted",
+    "whoever_goes_wrong_once_puts_it_right_alone",
+    "one_against_one_goes_by_the_rule"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7030aada8d1f60f85e13c821f88102d0cef89aa5",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "what_is_told_otherwise_after_it_settled_for_the_other_counts_at_both"
+   ],
+   "fails": [
+    "what_is_told_otherwise_after_it_settled_for_the_other_counts_at_both"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b5fe413a25c468130bcfdaea67f5833fcc44450a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "two_stay_alike_when_a_third_comes_back",
+    "an_answer_to_a_guess_of_a_frame_that_is_over"
+   ],
+   "fails": [
+    "two_stay_alike_when_a_third_comes_back_and_changes_what_had_settled"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "81c3116e48bc1f442943907cd4eafbe6e99bc60a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "two_who_have_parted_in_what_they_told"
+   ],
+   "fails": [
+    "two_who_have_parted_in_what_they_told_have_the_same_once_it_counts_anew"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "57064cd2ebfc026edca6b945bfd06fce2523e57c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "two_who_have_parted_in_what_they_told"
+   ],
+   "fails": [
+    "two_who_have_parted_in_what_they_told_have_the_same_once_it_counts_anew"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6abe31291846aff1dc39983597a62fd3b6d47364",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "two_whose_words_and_worlds_have_parted"
+   ],
+   "fails": [
+    "two_whose_words_and_worlds_have_parted_have_the_same_in_the_end"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6a5eb74316671a931f188fa69d896576876a0b74",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive",
+    "--",
+    "two_whose_words_have_parted_for_long"
+   ],
+   "fails": [
+    "two_whose_words_have_parted_for_long_count_them_anew"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "105246b79389b5cb9178df2a796971ebc8756419",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "two_who_have_parted_in_what_they_told"
+   ],
+   "fails": [
+    "two_who_have_parted_in_what_they_told_have_the_same_once_it_counts_anew"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "467ddb85c7c68c1148f909778cd4a50a16594a34",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive",
+    "--",
+    "two_whose_words_have_parted_for_long"
+   ],
+   "fails": [
+    "two_whose_words_have_parted_for_long_count_them_anew"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "44d13c37b3324bcfd31e65bf16fb13d70bfa4275",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_was_told_is_compared_as_far_back"
+   ],
+   "fails": [
+    "what_was_told_is_compared_as_far_back_in_time_as_a_slow_line_is_behind"
+   ],
+   "patch": "t9.patch"
+  }
+ ]
+}
