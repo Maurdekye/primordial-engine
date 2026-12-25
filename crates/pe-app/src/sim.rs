@@ -17519,7 +17519,7 @@ pub(crate) mod tests {
         // (The bundle-only diff) The take's pull pinned member 1's state at the image's frame a few frames after it, so
         // its one rung-2 bundle names the leaves: the injected ball, and no other object. The domain's physics leaf
         // may differ too (the doubled radius reaches `physics_global` once the shape is rebuilt), depending on timing.
-        let ball = pe_seams::LeafKey::Object(fault.ball().expect("it fired"));
+        let ball = pe_seams::LeafKey::Placed(fault.ball().expect("it fired"));
         let [Some(named)] = sides[1].differing.as_slice() else {
             panic!("member 1's one rung-2 bundle names its leaves: {:?}", sides[1].differing)
         };
@@ -18539,7 +18539,7 @@ pub(crate) mod tests {
         let (unknown, sets) = (b.stats.bundles_differing_unknown, b.stats.bundles_sets_differ);
         assert_eq!(unknown + sets, unnamed, "unknowns and set differences counted: {:?}", b.stats);
         assert!(
-            b.differing.iter().flatten().all(|l| l.contains(&pe_seams::LeafKey::Object(ball))),
+            b.differing.iter().flatten().all(|l| l.contains(&pe_seams::LeafKey::Placed(ball))),
             "the injected ball is among the differing leaves: {:?}",
             b.differing
         );

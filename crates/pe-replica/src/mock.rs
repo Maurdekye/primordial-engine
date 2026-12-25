@@ -15,8 +15,8 @@ use pe_seams::{
 };
 
 use crate::world::{
-    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HandRow, OwnedTree, Phase, PhysicsSettings, PushFx,
-    SavedBodies, ShapePart, ShapeRow, Unbuildable, WorldModel,
+    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HandRow, OwnedTree, Phase, PhysicsPart,
+    PhysicsSettings, PushFx, SavedBodies, ShapePart, ShapeRow, Unbuildable, WorldModel,
 };
 
 /// Farthest a body may be from the origin, in metres: pe-physics's `MAX_POSITION`.
@@ -449,16 +449,16 @@ impl WorldModel for MockWorld {
         u32::from(self.transform_fault == Some(self.frame))
     }
 
-    fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
+    fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], physics: &PhysicsPart) {
         self.physics = rows.iter().copied().collect();
-        self.global = global;
+        self.global = physics.global;
     }
 
     fn write_physics_since(
         &mut self,
         last: &MockWorld,
         rows: &[(ObjectId, Option<BodyStateRow>)],
-        global: Hash,
+        physics: &PhysicsPart,
         _bodies: &dyn SavedBodies,
     ) -> bool {
         self.physics = last.physics.clone();
@@ -468,7 +468,7 @@ impl WorldModel for MockWorld {
                 None => self.physics.remove(id),
             };
         }
-        self.global = global;
+        self.global = physics.global;
         true
     }
 
@@ -794,7 +794,7 @@ mod tests {
             sleep_time: 0.25,
             digest: [7; 32],
         };
-        w.write_physics(&[(ObjectId::from_u128(1), state)], Hash([9; 32]));
+        w.write_physics(&[(ObjectId::from_u128(1), state)], &Hash([9; 32]).into());
         w.end_frame(Frame(29));
         w
     }

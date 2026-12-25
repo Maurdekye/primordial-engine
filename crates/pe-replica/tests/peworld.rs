@@ -1290,10 +1290,8 @@ fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> C
     // signed frame.
     let (frame, root, heads) = donor.hold_at(cut.at.frame, s).expect("the donor's state");
     let cut = &Cut { at: CutRef { frame, ..cut.at }, heads };
-    let mut keys: Vec<LeafKey> = donor.world().world().store().objects().map(LeafKey::Object).collect();
-    keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
-    let records = donor.tree(&root).expect("held").export(&keys);
+    let tree = donor.tree(&root).expect("held");
+    let records = tree.export(&pe_seams::all_keys(&*tree).expect("whole"));
     CutImport {
         blobs: vec![],
         cut: cut.clone(),
@@ -1344,7 +1342,11 @@ fn a_joiner_imports_the_real_world_through_pe_world_s_tree() {
     let mut joiner = joiner_of(&host);
     let before = (joiner.frame(), joiner.world().root());
     let mut tampered = import.clone();
-    let i = tampered.records.iter().position(|r| matches!(r.key, LeafKey::Object(_))).expect("an object record");
+    let i = tampered
+        .records
+        .iter()
+        .position(|r| matches!(r.key, LeafKey::Object(_) | LeafKey::Placed(_)))
+        .expect("an object record");
     let mut bytes = tampered.records[i].bytes.to_vec();
     let last = bytes.len() - 1;
     bytes[last] ^= 1;

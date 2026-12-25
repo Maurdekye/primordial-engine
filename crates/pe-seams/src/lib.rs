@@ -31,11 +31,13 @@
 //! build one with `ObjectId::from_u128`, and read it with `to_u128`.
 
 pub mod agree;
+pub mod cubes;
 pub mod entry;
 pub mod frames;
 pub mod gov;
 pub mod ids;
 pub mod membership;
+pub mod placed;
 pub mod replica;
 pub mod table;
 pub mod time;
@@ -56,6 +58,7 @@ pub use agree::{
     FaultKind, KnownMembership, LEAVE, LatenessReport, LogNote, MAX_LEAVE_ENDS, NotHeard, Outgoing, Rebased, SelfTest,
     StoreIo, SubmitError, VoidReason, is_leave, leave_ends, leave_payload, quorum,
 };
+pub use cubes::{Content, CubeNode, Cubes};
 pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
 pub use frames::{
     CATCHING_UP_PERIODS, OwnFeet, PairState, PairView, SigCounts, SigEvent, SigPoint, is_sig_frame, set_digest,
@@ -66,10 +69,11 @@ pub use gov::{
     ROLE_ADMIN, Remove, RemoveReason, Return, STANDING, VOTER, Voter, lets_in,
 };
 pub use ids::{
-    ChainId, EntryRef, Frame, Hash, Hasher, LineId, MemberKey, ORIGIN_ENTRY, ObjectId, Offset, OutOfRange, Pos,
+    CellKey, ChainId, EntryRef, Frame, Hash, Hasher, LineId, MemberKey, ORIGIN_ENTRY, ObjectId, Offset, OutOfRange, Pos,
 };
 pub use membership::{Act, Asked, Given, GivenTo, GovOp, GovPlace, Membership, Opening, gov_place};
 pub use pe_core::idmap;
+pub use placed::{Placed, all_keys};
 pub use replica::{
     Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, GroupsTaken, GuestLimit, HistoryJob,
     HoldAt, ImportError, Lacking, LateChange, LeafKey, LiveLine, LookCheck, MadeState, MaskCheck, MaskCheckFailed,
