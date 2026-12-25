@@ -1,0 +1,126 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fb70ffa5da668bcc04a715d13e1b9332ed7ce703",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fb70ffa5da668bcc04a715d13e1b9332ed7ce703",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "still",
+    "--test",
+    "walking"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fb70ffa5da668bcc04a715d13e1b9332ed7ce703",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "walking::",
+    "leap::",
+    "part_start",
+    "what_only_they_had",
+    "whoever_lost_something",
+    "what_a_slow_player_builds",
+    "a_slow_player_far_from",
+    "whoever_is_slow"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "69be710f95732506c09ad961a1a6b27af327b715",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "still",
+    "--",
+    "what_was_built_just_after",
+    "what_was_only_changed"
+   ],
+   "fails": [
+    "what_was_built_just_after_the_copy_stays_as_the_place_wakes"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "668c7c524755d638ff2f20d4739524b1609a1a23",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "still",
+    "--",
+    "what_was_built_just_after",
+    "what_was_only_changed"
+   ],
+   "fails": [
+    "what_was_only_changed_after_the_copy_goes_if_the_copy_lacks_it"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "514aa457db4525780cd9f5dfd3ca62f9aeeaf9b8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "what_only_they_had_is_there_once"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
