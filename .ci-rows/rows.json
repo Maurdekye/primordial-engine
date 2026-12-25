@@ -1,0 +1,130 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3fa835f35dcd206caa9197de02838c57aa0d41c6",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "stat"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3cdfe17aa30fae146dccf1b2ee38bcfa0fdac4bf",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "stat"
+   ],
+   "fails": [
+    "statements_tests::who_can_t_tell_at_the_first_frame_doesn_t_at_a_later_one",
+    "statements_tests::how_far_one_has_settled_oneself_decides_nothing",
+    "statements_tests::whatever_each_has_settled_and_lacks_two_never_end_the_same_thing"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d803f595c476768f41e47ed853b9c7786c804289",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "stat"
+   ],
+   "fails": [
+    "statements_tests::who_can_t_tell_at_the_first_frame_doesn_t_at_a_later_one",
+    "statements_tests::whatever_each_has_settled_and_lacks_two_never_end_the_same_thing"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b837287b5328d46ff10f02931c1aa3de19b4fc09",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "stat"
+   ],
+   "fails": [
+    "statements_tests::whatever_each_has_settled_and_lacks_two_never_end_the_same_thing"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "628bbf0c440ee75cf71f18e4f1cf4d3d4b30fd6e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "stat"
+   ],
+   "fails": [
+    "statements_tests::whatever_each_has_settled_and_lacks_two_never_end_the_same_thing"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "09a47e8041bf3bdf5d486def337c4c561025fc37",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "stat"
+   ],
+   "fails": [
+    "statements_tests::whatever_each_has_settled_and_lacks_two_never_end_the_same_thing"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}
