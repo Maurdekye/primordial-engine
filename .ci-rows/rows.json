@@ -1,0 +1,129 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "cbe0b5c6ecf6340a91f437a8a80d83f2ead5e04f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "sim::tests::what_goes_where_only_one_of_them_was_with_what_both_did_is_there"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "cbe0b5c6ecf6340a91f437a8a80d83f2ead5e04f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_two_did_apart_counts_for_both",
+    "one_who_comes_back_to_two_others"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "cbe0b5c6ecf6340a91f437a8a80d83f2ead5e04f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_comes_back_is_with_the_others"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3c0867576d3784cd82881d8ed24ccc034cc763d6",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--test",
+    "parts",
+    "--test",
+    "only_some"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "23e7eccee25ce3d3f20b9adb8e647f1cf0b56b02",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::one_against_one_goes_by_the_rule_and_both_have_the_same",
+    "sim::tests::what_flies_in_meanwhile_is_there_after_working_it_out_again",
+    "sim::tests::whoever_goes_wrong_once_puts_it_right_alone",
+    "sim::tests::two_against_two_go_by_the_rule_and_three_against_one_by_the_most",
+    "sim::tests::a_place_that_goes_wrong_again_is_put_right_again",
+    "--exact",
+    "--nocapture"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fc4e4bd86ca0526b999df6a73b141b3081cab143",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "parts",
+    "--",
+    "what_is_done_to_a_thing_that_flew_off_is_no_other_reason"
+   ],
+   "fails": [
+    "what_is_done_to_a_thing_that_flew_off_is_no_other_reason"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

@@ -6,15 +6,22 @@
 //! and never allocates more than the input could hold: any byte string is either a message or a [`DecodeError`] (plan
 //! 4.1).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use pe_seams::cubes::is_cube;
+use pe_seams::holding::{HeldRun, Holds};
+use pe_seams::presence::{Zone, read_cell, write_cell};
+use pe_seams::returning::{Kept, Reached};
 use pe_seams::{
-    CellKey, ChainHead, ChainId, CubeNode, DomainId, EntryRef, Frame, Hash, LeafKey, LineId, MemberKey, Nibbles, Node,
-    ObjectId, PhysicsImage, Placed, Record, SignedEntry, TreePath,
+    CellIs, CellKey, ChainHead, ChainId, CubeNode, DomainId, EntryRef, Frame, Hash, LeafKey, LineId, MemberKey, Near,
+    Nibbles, Node, ObjectId, PhysicsImage, Placed, Pos, Record, SignedEntry, TreePath,
 };
 
+use crate::apart::{ApartAsk, MAX_CUBES, Offered, Said, Word};
+use crate::cells::{ANSWER_PIECE, CellAsk, CellsProof, MAX_ACTS, MAX_CELLS, Says};
+use crate::ended::{End, MOST};
 use crate::image::{ImageRefusal, MAX_SIG, Nonce};
 use crate::merging::{MAX_MEMBER_ENTRY, MAX_ROW_MEMBERS, MAX_ROWS, MergeRow, MergeState};
 
@@ -26,8 +33,13 @@ use crate::merging::{MAX_MEMBER_ENTRY, MAX_ROW_MEMBERS, MAX_ROWS, MergeRow, Merg
 /// value changed with them, so a build without them is refused before it could be asked. 4 (M2 F6): every message is
 /// keyed by a [`Key`], the line and a frame, not a cut; v0.1.3's refresh tags 12-14 are gone (the frame signatures
 /// replace the refresh). 5: requests are numbered, several at once; an object comes with the descent instead of its leaf
-/// node; records come without the nodes above them.
-const VERSION: u8 = 5;
+/// node; records come without the nodes above them. 6 (regions, step 2): an offer says where the asker stands, and a pull may
+/// ask for what lies near a place (tag 21) and for things by their ids (tag 22). 7 (regions, step 3c): cells are asked for and
+/// given (tags 24 and 25), and what was noted or happened while two sides were apart (tags 32 and 33). Tags 28 to 31 are for whoever
+/// stores places they aren't in ([`crate::storing`]).
+const VERSION: u8 = 7;
+/// The most bytes of a [`Zone`]: 33 cells, each a level and three numbers of up to 19 bytes.
+const MAX_ZONE: usize = 2_048;
 /// Most items in one message.
 pub const MAX_ITEMS: usize = 4096;
 /// Most children of one trie node: one per nibble.
@@ -69,7 +81,7 @@ impl Key {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     /// The nodes at these paths. Where an object is all there is under a path, its record is wanted instead
     /// ([`Msg::RecordReply`]), unless the path says otherwise ([`Reach`]).
@@ -88,6 +100,25 @@ pub enum Msg {
         re: u32,
         part: Part,
         nodes: Vec<(TreePath, Node)>,
+    },
+    /// Everything below these paths that lies near a place. Of a cube or a cell that doesn't, only the hash its parent names it
+    /// by comes, with the parent. Answered as a [`Msg::NodeRequest`] is, in about `most` bytes: over a slow line a long answer
+    /// would hold up what the asker comes to need meanwhile.
+    NearRequest {
+        at: Key,
+        root: Hash,
+        re: u32,
+        most: u32,
+        near: Near,
+        paths: Vec<TreePath>,
+    },
+    /// The things that these objects are or belong to, whole, with the nodes from the domain's objects down to each: whoever
+    /// has walked part of the tree knows neither where they lie nor what is on the way. Answered likewise.
+    ThingsRequest {
+        at: Key,
+        root: Hash,
+        re: u32,
+        ids: Vec<ObjectId>,
     },
     RecordRequest {
         at: Key,
@@ -190,6 +221,8 @@ pub enum Msg {
         root: Hash,
         sig: Vec<u8>,
         heads: Vec<(ChainHead, Nonce)>,
+        /// Where the asker's body stands in it.
+        stands: Option<Pos>,
     },
     /// M2 F5 (a donor): the ask at or below `at.frame` is refused; `root` is zero.
     ImageRefused {
@@ -203,7 +236,130 @@ pub enum Msg {
         root: Hash,
         rows: Vec<MergeRow>,
     },
+    /// (Regions, step 4; [`crate::ended`]) How did these entries of mine end, in a place I've left? `at` is the sender's
+    /// present; `root` is zero.
+    EndedAsk {
+        at: Key,
+        root: Hash,
+        entries: Vec<EntryRef>,
+    },
+    /// How they stand where the sender is; `root` is zero.
+    EndedTold {
+        at: Key,
+        root: Hash,
+        ends: Vec<(EntryRef, End)>,
+    },
+    /// (Regions, step 3c) Cells wanted as of the frame `at` names, or only their hashes ([`crate::cells`]). `root` is zero, as in
+    /// the answer.
+    CellsRequest {
+        at: Key,
+        root: Hash,
+        re: u32,
+        only_hashes: bool,
+        /// An older copy will do: nobody has these cells as they are now. With `only_hashes` only how old it is is wanted.
+        old: bool,
+        /// (Regions, step S) To be stored by somebody who isn't there: of frame 0, for the newest that the giver has. It goes under a
+        /// tag of its own (30), so that it can be counted apart.
+        far: bool,
+        /// What of a cube comes with it.
+        zone: Zone,
+        cells: Vec<CellAsk>,
+        /// What the asker has of that frame only as a guess: it comes along as it is.
+        guessed: Vec<ObjectId>,
+        /// About how many bytes may come, 0 for any number.
+        most: u32,
+    },
+    /// Its answer, in pieces: `says` has a word for each cell in the order asked and comes with the first, as does what the giver
+    /// signs for those it has.
+    CellsReply {
+        at: Key,
+        root: Hash,
+        re: u32,
+        part: Part,
+        says: Vec<Says>,
+        proof: Option<CellsProof>,
+        bytes: Bytes,
+    },
+    /// (Regions, step S) What has changed at the receiver's since the state they told of last, which was of `since`; or how the list goes on that
+    /// they began as of a frame, after a cell ([`crate::storing`]). `at` and `root` say nothing. `call`: nothing is asked; the sender is about to
+    /// leave, and wants to be asked now.
+    StoreAsk {
+        at: Key,
+        root: Hash,
+        re: u32,
+        since: Option<Frame>,
+        on: Option<(Frame, CellKey)>,
+        call: bool,
+    },
+    /// Its answer, of the frame `at` names. `all`: these are all cells that hold anything there, since the state of `since` isn't kept any
+    /// more. `more`: the list goes on.
+    StoreSays {
+        at: Key,
+        root: Hash,
+        re: u32,
+        all: bool,
+        more: bool,
+        cells: Vec<CellIs>,
+    },
+    /// These cells are on the sender's disk as the receiver has them, each with the hash of what lies in it. `at` names the frame of a list
+    /// of all cells if everything that the receiver had then is there too, and else 0.
+    Stored {
+        at: Key,
+        root: Hash,
+        cells: Vec<(CellKey, Hash)>,
+    },
+    /// (Regions, step 5) Cells the sender gave are others now, since something came late that lies before what was given
+    /// ([`crate::cells::Cells::tell_changed`]). `at` is the frame at which it noticed; `root` is zero.
+    CellsChanged {
+        at: Key,
+        root: Hash,
+        cells: Vec<CellKey>,
+    },
+    /// (Regions, step 4) What was noted, or happened in some places, in `of`'s game from the frame on that `at` names, while the two
+    /// sides were apart ([`crate::apart`]); of a game of theirs that had ended with `old`. `root` is zero, as in the answer.
+    ApartRequest {
+        at: Key,
+        root: Hash,
+        re: u32,
+        of: MemberKey,
+        old: Option<Frame>,
+        ask: ApartAsk,
+    },
+    /// Its answer, in pieces: `word` comes with the first, and only then.
+    ApartReply {
+        at: Key,
+        root: Hash,
+        re: u32,
+        part: Part,
+        word: Option<Word>,
+        bytes: Bytes,
+    },
+    /// (Regions, step 4) Where things went while the joining was worked out that goes in as of the frame `at` names; `None` while the sender is still at
+    /// it ([`crate::course`]). `root` is zero.
+    Went {
+        at: Key,
+        root: Hash,
+        went: Option<Vec<Reached>>,
+    },
+    /// (Regions, step 4) The sender gave up working out a joining, and its side's version stays in these cells ([`crate::course`]). `at` names the frame
+    /// as of which it went in there, and `root` is zero. Many cells take several.
+    Stays {
+        at: Key,
+        root: Hash,
+        kept: Kept,
+    },
+    /// (Regions, step 4) The sender has these real states of cells that were used without them, each with its hash and the domain's step it is of, and
+    /// offers them, or says that it has got them by now from the one it is sent to ([`crate::apart`]). `root` is zero.
+    Copies {
+        at: Key,
+        root: Hash,
+        got: bool,
+        copies: Vec<Offered>,
+    },
 }
+
+/// The most cells one [`Msg::Went`] names: beyond that, whatever is disputed is worked out anyway.
+pub const MAX_WENT: usize = 1 << 14;
 
 /// How much of the tree a path asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,12 +446,17 @@ pub enum DecodeError {
     Trailing,
 }
 
+/// A place is never NaN.
+impl Eq for Msg {}
+
 impl Msg {
     /// The key and root every message names.
     pub fn head(&self) -> (Key, Hash) {
         match self {
             Msg::NodeRequest { at, root, .. }
             | Msg::NodeReply { at, root, .. }
+            | Msg::NearRequest { at, root, .. }
+            | Msg::ThingsRequest { at, root, .. }
             | Msg::RecordRequest { at, root, .. }
             | Msg::RecordReply { at, root, .. }
             | Msg::BlobRequest { at, root, .. }
@@ -311,7 +472,20 @@ impl Msg {
             | Msg::ImageAsk { at, root, .. }
             | Msg::ImageAt { at, root, .. }
             | Msg::ImageRefused { at, root, .. }
-            | Msg::Merging { at, root, .. } => (*at, *root),
+            | Msg::Merging { at, root, .. }
+            | Msg::EndedAsk { at, root, .. }
+            | Msg::EndedTold { at, root, .. }
+            | Msg::CellsRequest { at, root, .. }
+            | Msg::CellsReply { at, root, .. }
+            | Msg::StoreAsk { at, root, .. }
+            | Msg::StoreSays { at, root, .. }
+            | Msg::Stored { at, root, .. }
+            | Msg::CellsChanged { at, root, .. }
+            | Msg::ApartRequest { at, root, .. }
+            | Msg::ApartReply { at, root, .. }
+            | Msg::Copies { at, root, .. }
+            | Msg::Stays { at, root, .. }
+            | Msg::Went { at, root, .. } => (*at, *root),
         }
     }
 
@@ -337,6 +511,22 @@ impl Msg {
             Msg::Merging { .. } => 18,
             Msg::GroupsRequest { .. } => 19,
             Msg::GroupsReply { .. } => 20,
+            Msg::EndedAsk { .. } => 26,
+            Msg::EndedTold { .. } => 27,
+            Msg::NearRequest { .. } => 21,
+            Msg::ThingsRequest { .. } => 22,
+            Msg::CellsChanged { .. } => 36,
+            Msg::CellsRequest { far: false, .. } => 24,
+            Msg::StoreAsk { .. } => 28,
+            Msg::StoreSays { .. } => 29,
+            Msg::CellsRequest { far: true, .. } => 30,
+            Msg::Stored { .. } => 31,
+            Msg::CellsReply { .. } => 25,
+            Msg::ApartRequest { .. } => 32,
+            Msg::ApartReply { .. } => 33,
+            Msg::Went { .. } => 34,
+            Msg::Copies { .. } => 37,
+            Msg::Stays { .. } => 38,
         });
         put_at(&mut w, &at);
         w.extend_from_slice(&root.0);
@@ -357,6 +547,20 @@ impl Msg {
                     put_path(&mut w, p);
                     put_node(&mut w, n)?;
                 }
+            }
+            Msg::NearRequest { re, most, near, paths, .. } => {
+                w.extend_from_slice(&re.to_le_bytes());
+                w.extend_from_slice(&most.to_le_bytes());
+                near.at.encode(&mut w);
+                w.extend_from_slice(&near.metres.to_le_bytes());
+                w.extend_from_slice(&near.eighths.to_le_bytes());
+                put_count(&mut w, paths.len())?;
+                paths.iter().for_each(|p| put_path(&mut w, p));
+            }
+            Msg::ThingsRequest { re, ids, .. } => {
+                w.extend_from_slice(&re.to_le_bytes());
+                put_count(&mut w, ids.len())?;
+                ids.iter().for_each(|id| w.extend_from_slice(&id.to_u128().to_le_bytes()));
             }
             Msg::RecordRequest { re, keys, .. } => {
                 w.extend_from_slice(&re.to_le_bytes());
@@ -445,7 +649,7 @@ impl Msg {
                 w.extend_from_slice(&re.to_le_bytes());
                 w.extend_from_slice(&retry_after_us.to_le_bytes());
             }
-            Msg::ImageAt { sig, heads, .. } => {
+            Msg::ImageAt { sig, heads, stands, .. } => {
                 if sig.len() > MAX_SIG {
                     return Err(EncodeError::TooLong);
                 }
@@ -455,6 +659,8 @@ impl Msg {
                     put_head(&mut w, h);
                     w.extend_from_slice(nonce);
                 }
+                w.push(u8::from(stands.is_some()));
+                stands.iter().for_each(|p| p.encode(&mut w));
             }
             Msg::ImageRefused { why, .. } => match why {
                 ImageRefusal::NotHeld => w.push(0),
@@ -463,6 +669,7 @@ impl Msg {
                     w.extend_from_slice(&retry_after_us.to_le_bytes());
                 }
                 ImageRefusal::NotPresent => w.push(2),
+                ImageRefusal::InParts => w.push(4),
                 ImageRefusal::NotYet { retry_after_us } => {
                     w.push(3);
                     w.extend_from_slice(&retry_after_us.to_le_bytes());
@@ -475,6 +682,189 @@ impl Msg {
                     w.extend_from_slice(&f.0.to_le_bytes());
                 }
             },
+            Msg::StoreAsk { re, since, on, call, .. } => {
+                w.extend_from_slice(&re.to_le_bytes());
+                w.push(u8::from(since.is_some()) | u8::from(on.is_some()) << 1 | u8::from(*call) << 2);
+                since.iter().for_each(|f| w.extend_from_slice(&f.0.to_le_bytes()));
+                if let Some((f, after)) = on {
+                    w.extend_from_slice(&f.0.to_le_bytes());
+                    put_cube(&mut w, after);
+                }
+            }
+            Msg::StoreSays { re, all, more, cells, .. } => {
+                if cells.len() > MAX_CELLS {
+                    return Err(EncodeError::TooMany);
+                }
+                w.extend_from_slice(&re.to_le_bytes());
+                w.push(u8::from(*all) | u8::from(*more) << 1);
+                put_count(&mut w, cells.len())?;
+                for c in cells {
+                    put_cube(&mut w, &c.cell);
+                    w.push(u8::from(c.sure));
+                    w.extend_from_slice(&c.hash.0);
+                }
+            }
+            Msg::Stored { cells, .. } => {
+                if cells.len() > MAX_CELLS {
+                    return Err(EncodeError::TooMany);
+                }
+                put_count(&mut w, cells.len())?;
+                for (cell, hash) in cells {
+                    put_cube(&mut w, cell);
+                    w.extend_from_slice(&hash.0);
+                }
+            }
+            Msg::CellsRequest { re, only_hashes, old, zone, cells, guessed, most, .. } => {
+                if cells.len() > MAX_CELLS || guessed.len() > MAX_ITEMS {
+                    return Err(EncodeError::TooMany);
+                }
+                w.extend_from_slice(&re.to_le_bytes());
+                w.push(u8::from(*only_hashes) | u8::from(*old) << 1);
+                w.extend_from_slice(&most.to_le_bytes());
+                let mut near = Vec::new();
+                zone.encode(&mut near);
+                put_bytes(&mut w, &near);
+                put_count(&mut w, cells.len())?;
+                for c in cells {
+                    put_cube(&mut w, &c.cell);
+                    w.push(u8::from(c.within) | u8::from(c.have.is_some()) << 1);
+                    w.extend_from_slice(c.have.as_ref().map_or(&[][..], |h| &h.0));
+                }
+                put_count(&mut w, guessed.len())?;
+                guessed.iter().for_each(|id| w.extend_from_slice(&id.to_u128().to_le_bytes()));
+            }
+            Msg::CellsChanged { cells, .. } => {
+                if cells.len() > MAX_CELLS {
+                    return Err(EncodeError::TooMany);
+                }
+                put_count(&mut w, cells.len())?;
+                cells.iter().for_each(|c| put_cube(&mut w, c));
+            }
+            Msg::ApartRequest { re, of, old, ask, .. } => {
+                w.extend_from_slice(&re.to_le_bytes());
+                w.extend_from_slice(&of.0);
+                w.push(u8::from(old.is_some()));
+                old.iter().for_each(|f| w.extend_from_slice(&f.0.to_le_bytes()));
+                match ask {
+                    ApartAsk::Noted => w.push(0),
+                    ApartAsk::Worked => w.push(2),
+                    ApartAsk::Copy { cell, hash } => {
+                        w.push(3);
+                        put_cube(&mut w, cell);
+                        w.extend_from_slice(&hash.0);
+                    }
+                    ApartAsk::Past { to, cubes } => {
+                        if cubes.len() > MAX_CUBES {
+                            return Err(EncodeError::TooMany);
+                        }
+                        w.push(1);
+                        w.extend_from_slice(&to.0.to_le_bytes());
+                        put_count(&mut w, cubes.len())?;
+                        for (cell, within) in cubes {
+                            put_cube(&mut w, cell);
+                            w.push(u8::from(*within));
+                        }
+                    }
+                }
+            }
+            Msg::Went { went, .. } => {
+                w.push(u8::from(went.is_some()));
+                let all: &[Reached] = went.as_deref().unwrap_or(&[]);
+                if all.iter().map(|g| g.disputed.len() + g.reached.len()).sum::<usize>() > MAX_WENT {
+                    return Err(EncodeError::TooMany);
+                }
+                put_count(&mut w, all.len())?;
+                for g in all {
+                    for cells in [&g.disputed, &g.reached] {
+                        put_count(&mut w, cells.len())?;
+                        cells.iter().for_each(|c| write_cell(&mut w, c));
+                    }
+                }
+            }
+            Msg::Stays { kept, .. } => {
+                w.extend_from_slice(&kept.parted.0.0.to_le_bytes());
+                w.extend_from_slice(&kept.parted.1.0);
+                w.push(u8::from(kept.first));
+                put_count(&mut w, kept.against.len())?;
+                kept.against.iter().for_each(|m| w.extend_from_slice(&m.0));
+                put_count(&mut w, kept.cells.len())?;
+                kept.cells.iter().for_each(|c| write_cell(&mut w, c));
+            }
+            Msg::Copies { got, copies, .. } => {
+                w.push(u8::from(*got));
+                put_count(&mut w, copies.len())?;
+                for o in copies {
+                    write_cell(&mut w, &o.cell);
+                    w.extend_from_slice(&o.hash.0);
+                    w.extend_from_slice(&o.step.to_le_bytes());
+                    w.extend_from_slice(&o.bytes.0);
+                }
+            }
+            Msg::ApartReply { re, part, word, bytes, .. } => {
+                if bytes.len() > ANSWER_PIECE {
+                    return Err(EncodeError::TooLong);
+                }
+                w.extend_from_slice(&re.to_le_bytes());
+                put_part(&mut w, part)?;
+                match word {
+                    None => w.push(0),
+                    Some(Word::Not) => w.push(1),
+                    Some(Word::NotYet) => w.push(2),
+                    Some(Word::Here(said)) => {
+                        w.push(3);
+                        put_said(&mut w, said)?;
+                    }
+                }
+                put_bytes(&mut w, bytes);
+            }
+            Msg::CellsReply { re, part, says, proof, bytes, .. } => {
+                if says.len() > MAX_CELLS {
+                    return Err(EncodeError::TooMany);
+                }
+                if bytes.len() > ANSWER_PIECE || proof.as_ref().is_some_and(|p| p.sig.len() > MAX_SIG) {
+                    return Err(EncodeError::TooLong);
+                }
+                w.extend_from_slice(&re.to_le_bytes());
+                put_part(&mut w, part)?;
+                put_count(&mut w, says.len())?;
+                for s in says {
+                    match s {
+                        Says::Here(h) => {
+                            w.push(0);
+                            w.extend_from_slice(&h.0);
+                        }
+                        Says::Same => w.push(1),
+                        Says::NotWhole => w.push(2),
+                        Says::NotKept => w.push(3),
+                        Says::NotYet => w.push(4),
+                        Says::TooMuch => w.push(7),
+                        Says::NoRoom => w.push(8),
+                        Says::Guess(h) => {
+                            w.push(6);
+                            w.extend_from_slice(&h.0);
+                        }
+                        Says::Older(f) => {
+                            w.push(5);
+                            w.extend_from_slice(&f.0.to_le_bytes());
+                        }
+                    }
+                }
+                w.push(u8::from(proof.is_some()));
+                if let Some(p) = proof {
+                    w.extend_from_slice(&p.set.0);
+                    w.extend_from_slice(&p.rest.0);
+                    if p.acts.len() > MAX_ACTS {
+                        return Err(EncodeError::TooMany);
+                    }
+                    put_count(&mut w, p.acts.len())?;
+                    for (who, acts) in &p.acts {
+                        w.extend_from_slice(&who.0);
+                        w.extend_from_slice(&acts.0);
+                    }
+                    put_bytes(&mut w, &p.sig);
+                }
+                put_bytes(&mut w, bytes);
+            }
             Msg::Merging { rows, .. } => {
                 if rows.len() > MAX_ROWS {
                     return Err(EncodeError::TooMany);
@@ -482,6 +872,23 @@ impl Msg {
                 put_count(&mut w, rows.len())?;
                 for row in rows {
                     put_row(&mut w, row)?;
+                }
+            }
+            Msg::EndedAsk { entries, .. } => {
+                if entries.len() > MOST {
+                    return Err(EncodeError::TooMany);
+                }
+                put_count(&mut w, entries.len())?;
+                entries.iter().for_each(|e| w.extend_from_slice(&e.0.0));
+            }
+            Msg::EndedTold { ends, .. } => {
+                if ends.len() > 2 * MOST {
+                    return Err(EncodeError::TooMany);
+                }
+                put_count(&mut w, ends.len())?;
+                for (e, end) in ends {
+                    w.extend_from_slice(&e.0.0);
+                    put_end(&mut w, end);
                 }
             }
             Msg::PhysicsRequest { .. } | Msg::NotHeld { .. } => {}
@@ -593,6 +1000,171 @@ impl Msg {
                 Msg::GroupsRequest { at, root, ids }
             }
             20 => Msg::GroupsReply { at, root, part: r.bytes(MAX_IMAGE)? },
+            21 => {
+                let (re, most) = (r.u32()? as u32, r.u32()? as u32);
+                let near = Near { at: r.pos()?, metres: r.u32()? as u32, eighths: r.u32()? as u32 };
+                let n = r.count(1)?; // the shortest path, the world's
+                let paths = (0..n).map(|_| r.path()).collect::<Result<_, _>>()?;
+                Msg::NearRequest { at, root, re, most, near, paths }
+            }
+            36 => {
+                let n = r.count(49)?; // a cell
+                if n > MAX_CELLS {
+                    return Err(DecodeError::TooMany);
+                }
+                Msg::CellsChanged { at, root, cells: (0..n).map(|_| r.cube()).collect::<Result<_, _>>()? }
+            }
+            28 => {
+                let (re, flags) = (r.u32()? as u32, r.flags(7)?);
+                let since = if flags & 1 != 0 { Some(Frame(r.u64()?)) } else { None };
+                let on = if flags & 2 != 0 { Some((Frame(r.u64()?), r.cube()?)) } else { None };
+                Msg::StoreAsk { at, root, re, since, on, call: flags & 4 != 0 }
+            }
+            29 => {
+                let (re, flags, n) = (r.u32()? as u32, r.flags(3)?, r.count(82)?); // a cell, whether it is sure, and its hash
+                if n > MAX_CELLS {
+                    return Err(DecodeError::TooMany);
+                }
+                let mut cells = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let (cell, sure) = (r.cube()?, r.flags(1)? == 1);
+                    cells.push(CellIs { cell, hash: r.hash()?, sure });
+                }
+                Msg::StoreSays { at, root, re, all: flags & 1 != 0, more: flags & 2 != 0, cells }
+            }
+            31 => {
+                let n = r.count(81)?; // a cell and its hash
+                if n > MAX_CELLS {
+                    return Err(DecodeError::TooMany);
+                }
+                let cells = (0..n).map(|_| Ok((r.cube()?, r.hash()?))).collect::<Result<_, DecodeError>>()?;
+                Msg::Stored { at, root, cells }
+            }
+            24 | 30 => {
+                let (re, flags, most, near) = (r.u32()? as u32, r.flags(3)?, r.u32()? as u32, r.bytes(MAX_ZONE)?);
+                let (only_hashes, old) = (flags & 1 != 0, flags & 2 != 0);
+                let mut near = &near[..];
+                let zone = Zone::decode(&mut near).filter(|_| near.is_empty()).ok_or(DecodeError::Tag)?;
+                let n = r.count(50)?; // a cell and its flags
+                if n > MAX_CELLS {
+                    return Err(DecodeError::TooMany);
+                }
+                let mut cells = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let (cell, flags) = (r.cube()?, r.flags(3)?);
+                    let have = if flags & 2 != 0 { Some(r.hash()?) } else { None };
+                    cells.push(CellAsk { cell, within: flags & 1 != 0, have });
+                }
+                let n = r.count(16)?;
+                let guessed = (0..n).map(|_| r.u128().map(ObjectId::from_u128)).collect::<Result<_, _>>()?;
+                Msg::CellsRequest { at, root, re, only_hashes, old, far: tag == 30, zone, cells, guessed, most }
+            }
+            32 => {
+                let (re, of) = (r.u32()? as u32, MemberKey(r.hash()?.0));
+                let old = if r.flags(1)? == 1 { Some(Frame(r.u64()?)) } else { None };
+                let ask = match r.u8()? {
+                    0 => ApartAsk::Noted,
+                    2 => ApartAsk::Worked,
+                    3 => ApartAsk::Copy { cell: r.cube()?, hash: r.hash()? },
+                    1 => {
+                        let (to, n) = (Frame(r.u64()?), r.count(50)?); // a cell, and whether with all in it
+                        if n > MAX_CUBES {
+                            return Err(DecodeError::TooMany);
+                        }
+                        let mut cubes = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            cubes.push((r.cube()?, r.flags(1)? == 1));
+                        }
+                        ApartAsk::Past { to, cubes }
+                    }
+                    _ => return Err(DecodeError::Tag),
+                };
+                Msg::ApartRequest { at, root, re, of, old, ask }
+            }
+            34 => {
+                let said = r.flags(1)? == 1;
+                let n = r.count(4)?;
+                let (mut all, mut left) = (Vec::with_capacity(n), MAX_WENT);
+                for _ in 0..n {
+                    let mut cells = || -> Result<BTreeSet<CellKey>, DecodeError> {
+                        let n = r.count(4)?;
+                        left = left.checked_sub(n).ok_or(DecodeError::TooMany)?;
+                        (0..n).map(|_| r.cell()).collect()
+                    };
+                    all.push(Reached { disputed: cells()?, reached: cells()? });
+                }
+                if !said && !all.is_empty() {
+                    return Err(DecodeError::Tag);
+                }
+                Msg::Went { at, root, went: said.then_some(all) }
+            }
+            38 => {
+                let (parted, first) = ((Frame(r.u64()?), MemberKey(r.hash()?.0)), r.flags(1)? == 1);
+                let against = (0..r.count(32)?).map(|_| Ok(MemberKey(r.hash()?.0)));
+                let against = against.collect::<Result<_, DecodeError>>()?;
+                let cells = (0..r.count(4)?).map(|_| r.cell()).collect::<Result<_, DecodeError>>()?;
+                Msg::Stays { at, root, kept: Kept { of: at.frame, parted, first, against, cells } }
+            }
+            37 => {
+                let (got, n) = (r.flags(1)? == 1, r.count(73)?);
+                let copies =
+                    (0..n).map(|_| Ok(Offered { cell: r.cell()?, hash: r.hash()?, step: r.u64()?, bytes: r.hash()? }));
+                Msg::Copies { at, root, got, copies: copies.collect::<Result<_, DecodeError>>()? }
+            }
+            33 => {
+                let (re, part) = (r.u32()? as u32, r.part()?);
+                let word = match r.u8()? {
+                    0 => None,
+                    1 => Some(Word::Not),
+                    2 => Some(Word::NotYet),
+                    3 => Some(Word::Here(r.said()?)),
+                    _ => return Err(DecodeError::Tag),
+                };
+                Msg::ApartReply { at, root, re, part, word, bytes: r.bytes(ANSWER_PIECE)? }
+            }
+            25 => {
+                let (re, part, n) = (r.u32()? as u32, r.part()?, r.count(1)?);
+                if n > MAX_CELLS {
+                    return Err(DecodeError::TooMany);
+                }
+                let mut says = Vec::with_capacity(n);
+                for _ in 0..n {
+                    says.push(match r.u8()? {
+                        0 => Says::Here(r.hash()?),
+                        1 => Says::Same,
+                        2 => Says::NotWhole,
+                        3 => Says::NotKept,
+                        4 => Says::NotYet,
+                        5 => Says::Older(Frame(r.u64()?)),
+                        6 => Says::Guess(r.hash()?),
+                        7 => Says::TooMuch,
+                        8 => Says::NoRoom,
+                        _ => return Err(DecodeError::Tag),
+                    });
+                }
+                let proof = match r.flags(1)? {
+                    0 => None,
+                    _ => {
+                        let (set, rest, n) = (r.hash()?, r.hash()?, r.count(48)?);
+                        if n > MAX_ACTS {
+                            return Err(DecodeError::TooMany);
+                        }
+                        let one = |_| {
+                            let who = pe_seams::MemberKey(r.hash()?.0);
+                            Ok((who, pe_seams::statement::Short(r.u128()?.to_le_bytes())))
+                        };
+                        let acts: Vec<_> = (0..n).map(one).collect::<Result<_, DecodeError>>()?;
+                        Some(CellsProof { set, rest, acts, sig: r.bytes(MAX_SIG)?.to_vec() })
+                    }
+                };
+                Msg::CellsReply { at, root, re, part, says, proof, bytes: r.bytes(ANSWER_PIECE)? }
+            }
+            22 => {
+                let re = r.u32()? as u32;
+                let n = r.count(16)?;
+                let ids = (0..n).map(|_| r.u128().map(ObjectId::from_u128)).collect::<Result<_, _>>()?;
+                Msg::ThingsRequest { at, root, re, ids }
+            }
             6 => Msg::NotHeld { at, root },
             7 => Msg::Busy { at, root, re: r.u32()? as u32, retry_after_us: r.u64()? },
             15 => {
@@ -611,7 +1183,12 @@ impl Msg {
                     let head = r.head()?;
                     heads.push((head, r.hash()?.0));
                 }
-                Msg::ImageAt { at, root, sig, heads }
+                let stands = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.pos()?),
+                    _ => return Err(DecodeError::Tag),
+                };
+                Msg::ImageAt { at, root, sig, heads, stands }
             }
             17 => {
                 let why = match r.u8()? {
@@ -619,6 +1196,7 @@ impl Msg {
                     1 => ImageRefusal::Busy { retry_after_us: r.u64()? },
                     2 => ImageRefusal::NotPresent,
                     3 => ImageRefusal::NotYet { retry_after_us: r.u64()? },
+                    4 => ImageRefusal::InParts,
                     _ => return Err(DecodeError::Tag),
                 };
                 Msg::ImageRefused { at, root, why }
@@ -631,6 +1209,22 @@ impl Msg {
                 let rows = (0..n).map(|_| r.row()).collect::<Result<_, _>>()?;
                 Msg::Merging { at, root, rows }
             }
+            26 => {
+                let n = r.count(32)?;
+                if n > MOST {
+                    return Err(DecodeError::TooMany);
+                }
+                let entries = (0..n).map(|_| Ok(EntryRef(r.hash()?))).collect::<Result<_, _>>()?;
+                Msg::EndedAsk { at, root, entries }
+            }
+            27 => {
+                let n = r.count(32 + 1)?;
+                if n > 2 * MOST {
+                    return Err(DecodeError::TooMany);
+                }
+                let ends = (0..n).map(|_| Ok((EntryRef(r.hash()?), r.end()?))).collect::<Result<_, _>>()?;
+                Msg::EndedTold { at, root, ends }
+            }
             _ => return Err(DecodeError::Tag),
         };
         if !r.b.is_empty() {
@@ -641,6 +1235,27 @@ impl Msg {
 }
 
 // ---- writing: the ladder never builds more than the limits allow; anything over a limit is refused -------------
+
+/// What a history holds, and the signature under it.
+fn put_said(w: &mut Vec<u8>, said: &Said) -> Result<(), EncodeError> {
+    let Said { holds, sig } = said;
+    if sig.len() > MAX_SIG {
+        return Err(EncodeError::TooLong);
+    }
+    w.push(u8::from(holds.until.is_some()) | u8::from(holds.stopped) << 1);
+    w.extend_from_slice(&holds.until.unwrap_or_default().0.to_le_bytes());
+    put_count(w, holds.heads.len())?;
+    for h in &holds.heads {
+        put_head(w, h);
+    }
+    put_count(w, holds.but.len())?;
+    for b in &holds.but {
+        w.extend_from_slice(&b.chain.0.0);
+        [b.from, b.to, b.stamp.0].iter().for_each(|v| w.extend_from_slice(&v.to_le_bytes()));
+    }
+    put_bytes(w, sig);
+    Ok(())
+}
 
 fn put_part(w: &mut Vec<u8>, part: &Part) -> Result<(), EncodeError> {
     if part.of > MAX_PARTS || part.i >= part.of {
@@ -699,6 +1314,25 @@ fn put_row(w: &mut Vec<u8>, row: &MergeRow) -> Result<(), EncodeError> {
 }
 
 /// A chain head: its chain, author, sequence number and entry.
+fn put_end(w: &mut Vec<u8>, end: &End) {
+    match end {
+        End::Waiting => w.push(0),
+        End::Applied { settled } => {
+            w.push(1);
+            w.extend_from_slice(&settled.0.to_le_bytes());
+        }
+        End::Refused { settled, why, object } => {
+            w.push(if object.is_some() { 3 } else { 2 });
+            w.extend_from_slice(&settled.0.to_le_bytes());
+            w.push(*why);
+            if let Some(o) = object {
+                w.extend_from_slice(&o.to_u128().to_le_bytes());
+            }
+        }
+        End::Unknown => w.push(4),
+    }
+}
+
 fn put_head(w: &mut Vec<u8>, h: &ChainHead) {
     w.extend_from_slice(&h.chain.0.0);
     w.extend_from_slice(&h.author.0);
@@ -791,6 +1425,11 @@ fn put_placed(w: &mut Vec<u8>, at: &Placed) {
         Placed::Left { table, prefix } => {
             w.push(7);
             w.push(*table);
+            put_nibbles(w, prefix);
+        }
+        Placed::Gone { cell, prefix } => {
+            w.push(8);
+            put_cube(w, cell);
             put_nibbles(w, prefix);
         }
     }
@@ -918,9 +1557,10 @@ fn put_node(w: &mut Vec<u8>, node: &Node) -> Result<(), EncodeError> {
                 w.extend_from_slice(&h.0);
             }
         }
-        Node::Cell { things } => {
+        Node::Cell { things, gone } => {
             w.push(9);
             w.extend_from_slice(&things.0);
+            w.extend_from_slice(&gone.0);
         }
         Node::Thing { id, own, from_above, parts } => {
             if from_above.len() > MAX_FROM_ABOVE {
@@ -961,7 +1601,7 @@ pub fn node_size(n: &Node) -> usize {
         Node::Physics { .. } => 96,
         Node::Placed { left, .. } => 64 + 2 + 33 * left.len(),
         Node::Cube(n) => CUBE_SIZE + 1 + 32 * usize::from(n.cell.is_some()) + 1 + 33 * n.children.len(),
-        Node::Cell { .. } => 32,
+        Node::Cell { .. } => 64,
         Node::Thing { from_above, .. } => 16 + 64 + 4 + from_above.len(),
     }
 }
@@ -977,7 +1617,7 @@ pub fn path_size(p: &TreePath) -> usize {
         TreePath::Placed { at, .. } => {
             let place = match at {
                 Placed::Root | Placed::Nowhere(_) => 0,
-                Placed::Cubes(_) | Placed::Cell(_) | Placed::Things { .. } => CUBE_SIZE,
+                Placed::Cubes(_) | Placed::Cell(_) | Placed::Things { .. } | Placed::Gone { .. } => CUBE_SIZE,
                 Placed::Thing(_) | Placed::Parts { .. } => 16,
                 Placed::Left { .. } => 1,
             };
@@ -1039,6 +1679,10 @@ impl<'a> Reader<'a> {
         let s = self.take(2)?;
         Ok(u16::from_le_bytes([s[0], s[1]]) as usize)
     }
+    /// A byte that is at most `most`.
+    fn flags(&mut self, most: u8) -> Result<u8, DecodeError> {
+        Some(self.u8()?).filter(|v| *v <= most).ok_or(DecodeError::Tag)
+    }
     pub(crate) fn u32(&mut self) -> Result<usize, DecodeError> {
         let s = self.take(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
@@ -1082,6 +1726,41 @@ impl<'a> Reader<'a> {
             members.push(SignedEntry::decode(&self.bytes(MAX_MEMBER_ENTRY)?).map_err(|_| DecodeError::Tag)?);
         }
         Ok(MergeRow { author, chain, first, last, have, state, to_come, left, restarts, members })
+    }
+
+    fn end(&mut self) -> Result<End, DecodeError> {
+        Ok(match self.u8()? {
+            0 => End::Waiting,
+            1 => End::Applied { settled: Frame(self.u64()?) },
+            with @ (2 | 3) => {
+                let (settled, why) = (Frame(self.u64()?), self.u8()?);
+                let object = if with == 3 { Some(ObjectId::from_u128(self.u128()?)) } else { None };
+                End::Refused { settled, why, object }
+            }
+            4 => End::Unknown,
+            _ => return Err(DecodeError::Tag),
+        })
+    }
+
+    fn said(&mut self) -> Result<Said, DecodeError> {
+        let (flags, frame) = (self.flags(3)?, Frame(self.u64()?));
+        // One that stopped did so at some frame, and one that goes on has none.
+        if flags == 2 || flags == 0 && frame != Frame(0) {
+            return Err(DecodeError::Tag);
+        }
+        let n = self.count(32 + 32 + 8 + 32)?;
+        let mut heads = Vec::with_capacity(n);
+        for _ in 0..n {
+            heads.push(self.head()?);
+        }
+        let n = self.count(32 + 8 + 8 + 8)?;
+        let mut but = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (chain, from, to) = (ChainId(self.hash()?), self.u64()?, self.u64()?);
+            but.push(HeldRun { chain, from, to, stamp: Frame(self.u64()?) });
+        }
+        let holds = Holds { until: (flags & 1 != 0).then_some(frame), stopped: flags & 2 != 0, heads, but };
+        Ok(Said { holds, sig: self.bytes(MAX_SIG)?.to_vec() })
     }
 
     fn head(&mut self) -> Result<ChainHead, DecodeError> {
@@ -1150,10 +1829,20 @@ impl<'a> Reader<'a> {
             5 => Ok(Placed::Parts { thing: id(self)?, prefix: self.nibbles()? }),
             6 => Ok(Placed::Nowhere(self.nibbles()?)),
             7 => Ok(Placed::Left { table: self.u8()?, prefix: self.nibbles()? }),
+            8 => Ok(Placed::Gone { cell: self.cube()?, prefix: self.nibbles()? }),
             _ => Err(DecodeError::Tag),
         }
     }
+    fn pos(&mut self) -> Result<Pos, DecodeError> {
+        let (pos, used) = Pos::decode(self.b).map_err(|_| DecodeError::Tag)?;
+        self.take(used)?;
+        Ok(pos)
+    }
     /// A cube there is: with any other the tree's own arithmetic would go past its bounds.
+    /// As [`write_cell`] has it.
+    fn cell(&mut self) -> Result<CellKey, DecodeError> {
+        read_cell(&mut self.b).ok_or(DecodeError::Tag)
+    }
     fn cube(&mut self) -> Result<CellKey, DecodeError> {
         let level = i32::from(self.u8()? as i8);
         let mut c = [0; 3];
@@ -1230,7 +1919,7 @@ impl<'a> Reader<'a> {
                 let children = (0..n).map(|_| Ok((self.u8()?, self.hash()?))).collect::<Result<_, DecodeError>>()?;
                 Ok(Node::Cube(CubeNode { cube, cell, children }))
             }
-            9 => Ok(Node::Cell { things: self.hash()? }),
+            9 => Ok(Node::Cell { things: self.hash()?, gone: self.hash()? }),
             10 => Ok(Node::Thing {
                 id: ObjectId::from_u128(self.u128()?),
                 own: self.hash()?,
@@ -1258,6 +1947,10 @@ mod tests {
 
     fn at() -> Key {
         Key { line: LineId(Hash([9; 32])), frame: Frame(99) }
+    }
+
+    fn somewhere() -> Pos {
+        Pos::ORIGIN.checked_add(pe_seams::Offset([1.5, -2_000.25, 1e9])).expect("in range")
     }
 
     fn nib(v: &[u8]) -> Nibbles {
@@ -1345,6 +2038,7 @@ mod tests {
                     placed(Placed::Cubes(TOP)),
                     placed(Placed::Cell(CELL)),
                     placed(Placed::Things { cell: CELL, prefix: nib(&[7]) }),
+                    placed(Placed::Gone { cell: CELL, prefix: nib(&[7, 1]) }),
                     placed(Placed::Thing(ObjectId::from_u128(9))),
                     placed(Placed::Parts { thing: ObjectId::from_u128(9), prefix: nib(&[1, 2, 3]) }),
                     placed(Placed::Nowhere(nib(&[]))),
@@ -1401,7 +2095,7 @@ mod tests {
                         placed(Placed::Cubes(TOP)).0,
                         Node::Cube(CubeNode { cube: TOP, cell: None, children: vec![(3, Hash([5; 32]))] }),
                     ),
-                    (placed(Placed::Cell(CELL)).0, Node::Cell { things: Hash([7; 32]) }),
+                    (placed(Placed::Cell(CELL)).0, Node::Cell { things: Hash([7; 32]), gone: Hash([8; 32]) }),
                     (
                         placed(Placed::Thing(ObjectId::from_u128(9))).0,
                         Node::Thing {
@@ -1513,14 +2207,236 @@ mod tests {
                         [20; 32],
                     ),
                 ],
+                stands: Some(somewhere()),
+            },
+            Msg::NearRequest {
+                at: at(),
+                root: Hash([18; 32]),
+                re: 5,
+                most: 250_000,
+                near: Near { at: somewhere(), metres: 16, eighths: Near::ALL },
+                paths: vec![
+                    TreePath::World,
+                    TreePath::Placed { domain: DomainId(0), at: Placed::Cubes(CellKey { level: 3, c: [0, -1, 2] }) },
+                ],
+            },
+            Msg::ThingsRequest {
+                at: at(),
+                root: Hash([19; 32]),
+                re: u32::MAX,
+                ids: vec![ObjectId::from_u128(5), ObjectId::from_u128(u128::MAX)],
             },
             Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::NotHeld },
+            Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::InParts },
             Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::Busy { retry_after_us: 77 } },
             Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::NotPresent },
             Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::NotYet { retry_after_us: 100_000 } },
             Msg::Merging { at: at(), root: Hash::ZERO, rows: vec![] },
+            Msg::CellsRequest {
+                at: at(),
+                root: Hash::ZERO,
+                re: 7,
+                only_hashes: false,
+                old: true,
+                far: false,
+                zone: Zone {
+                    centres: pe_seams::presence::Centres::of(pe_seams::Pos::ORIGIN, -9).expect("a place"),
+                    cells: 3,
+                },
+                cells: vec![
+                    CellAsk { cell: CellKey { level: -5, c: [3, -1, 0] }, within: false, have: None },
+                    CellAsk { cell: CellKey { level: 2, c: [0, 0, -1] }, within: true, have: Some(Hash([4; 32])) },
+                ],
+                guessed: vec![ObjectId::from_u128(77)],
+                most: 262_144,
+            },
+            Msg::CellsReply {
+                at: at(),
+                root: Hash::ZERO,
+                re: 7,
+                part: Part { i: 0, of: 2 },
+                says: vec![
+                    Says::Here(Hash([5; 32])),
+                    Says::Same,
+                    Says::NotWhole,
+                    Says::NotKept,
+                    Says::NotYet,
+                    Says::Older(Frame(77)),
+                    Says::Guess(Hash([4; 32])),
+                    Says::TooMuch,
+                    Says::NoRoom,
+                ],
+                proof: Some(CellsProof {
+                    set: Hash([6; 32]),
+                    rest: Hash([7; 32]),
+                    acts: vec![(MemberKey([1; 32]), pe_seams::statement::Short([2; 16]))],
+                    sig: vec![9; 64],
+                }),
+                bytes: Bytes::from_static(b"an arrival"),
+            },
+            Msg::CellsReply {
+                at: at(),
+                root: Hash::ZERO,
+                re: 7,
+                part: Part { i: 1, of: 2 },
+                says: vec![],
+                proof: None,
+                bytes: Bytes::new(),
+            },
             Msg::Merging { at: at(), root: Hash::ZERO, rows: merge_rows() },
+            Msg::CellsRequest {
+                at: at(),
+                root: Hash::ZERO,
+                re: 8,
+                only_hashes: false,
+                old: false,
+                far: true,
+                zone: Zone {
+                    centres: pe_seams::presence::Centres::of(pe_seams::Pos::ORIGIN, -5).expect("a place"),
+                    cells: 0,
+                },
+                cells: vec![CellAsk { cell: CellKey { level: -5, c: [3, -1, 0] }, within: false, have: None }],
+                guessed: vec![],
+                most: 0,
+            },
+            Msg::StoreAsk { at: at(), root: Hash::ZERO, re: 1, since: None, on: None, call: true },
+            Msg::StoreAsk {
+                at: at(),
+                root: Hash::ZERO,
+                re: 2,
+                since: Some(Frame(70)),
+                on: Some((Frame(77), CellKey { level: -5, c: [3, -1, 0] })),
+                call: false,
+            },
+            Msg::StoreSays {
+                at: at(),
+                root: Hash::ZERO,
+                re: 2,
+                all: true,
+                more: false,
+                cells: vec![CellIs { cell: CellKey { level: 2, c: [0, 0, -1] }, hash: Hash([3; 32]), sure: true }],
+            },
+            Msg::Stored {
+                at: at(),
+                root: Hash::ZERO,
+                cells: vec![(CellKey { level: -5, c: [3, -1, 0] }, Hash([4; 32]))],
+            },
+            Msg::EndedAsk { at: at(), root: Hash::ZERO, entries: vec![EntryRef(Hash([21; 32])); MOST] },
+            Msg::EndedTold {
+                at: at(),
+                root: Hash::ZERO,
+                ends: [
+                    End::Waiting,
+                    End::Applied { settled: Frame(1_250) },
+                    End::Refused { settled: Frame(1_251), why: 3, object: None },
+                    End::Refused { settled: Frame(1_252), why: 4, object: Some(ObjectId::from_u128(77)) },
+                    End::Unknown,
+                ]
+                .map(|end| (EntryRef(Hash([22; 32])), end))
+                .into(),
+            },
+            Msg::Copies { at: at(), root: Hash::ZERO, got: true, copies: vec![] },
+            Msg::Copies {
+                at: at(),
+                root: Hash::ZERO,
+                got: false,
+                copies: vec![Offered {
+                    cell: CellKey { level: -5, c: [7, -1, 0] },
+                    hash: Hash([9; 32]),
+                    step: 1 << 40,
+                    bytes: Hash([3; 32]),
+                }],
+            },
+            Msg::Stays {
+                at: at(),
+                root: Hash::ZERO,
+                kept: Kept {
+                    of: at().frame,
+                    parted: (Frame(1 << 33), MemberKey([5; 32])),
+                    first: true,
+                    against: [MemberKey([6; 32]), MemberKey([7; 32])].into(),
+                    cells: [CellKey { level: 1, c: [-3, 0, 2] }, CellKey { level: -4, c: [9; 3] }].into(),
+                },
+            },
+            Msg::Went { at: at(), root: Hash::ZERO, went: None },
+            Msg::Went { at: at(), root: Hash::ZERO, went: Some(vec![]) },
+            Msg::Went {
+                at: at(),
+                root: Hash::ZERO,
+                went: Some(vec![Reached {
+                    disputed: [CellKey { level: 1, c: [-3, 0, 2] }].into(),
+                    reached: [CellKey { level: -4, c: [9; 3] }, CellKey { level: 0, c: [1 << 40, 0, -1] }].into(),
+                }]),
+            },
+            Msg::CellsChanged {
+                at: at(),
+                root: Hash::ZERO,
+                cells: vec![CellKey { level: -5, c: [3, -1, 0] }, CellKey { level: 2, c: [0, 0, -1] }],
+            },
+            Msg::ApartRequest {
+                at: at(),
+                root: Hash::ZERO,
+                re: 3,
+                of: MemberKey([8; 32]),
+                old: None,
+                ask: ApartAsk::Noted,
+            },
+            Msg::ApartRequest {
+                at: at(),
+                root: Hash::ZERO,
+                re: 5,
+                of: MemberKey([8; 32]),
+                old: None,
+                ask: ApartAsk::Worked,
+            },
+            Msg::ApartRequest {
+                at: at(),
+                root: Hash::ZERO,
+                re: 6,
+                of: MemberKey([8; 32]),
+                old: None,
+                ask: ApartAsk::Copy { cell: CellKey { level: -5, c: [7, -1, 0] }, hash: Hash([9; 32]) },
+            },
+            Msg::ApartRequest {
+                at: at(),
+                root: Hash::ZERO,
+                re: 4,
+                of: MemberKey([8; 32]),
+                old: Some(Frame(700)),
+                ask: ApartAsk::Past {
+                    to: Frame(999),
+                    cubes: vec![(CellKey { level: 1, c: [-3, 0, 2] }, true), (CellKey { level: -4, c: [9; 3] }, false)],
+                },
+            },
+            Msg::ApartReply {
+                at: at(),
+                root: Hash::ZERO,
+                re: 4,
+                part: Part { i: 0, of: 2 },
+                word: Some(Word::Here(Said {
+                    holds: Holds {
+                        until: Some(Frame(7)),
+                        stopped: true,
+                        heads: vec![ChainHead {
+                            chain: ChainId(Hash([1; 32])),
+                            author: MemberKey([2; 32]),
+                            seq: 5,
+                            entry: EntryRef(Hash([3; 32])),
+                        }],
+                        but: vec![HeldRun { chain: ChainId(Hash([1; 32])), from: 2, to: 4, stamp: Frame(3) }],
+                    },
+                    sig: vec![6; 64],
+                })),
+                bytes: Bytes::from_static(b"a history"),
+            },
+            apart_reply(Part { i: 1, of: 2 }, None, b"the rest"),
+            apart_reply(Part::ONLY, Some(Word::NotYet), b""),
+            apart_reply(Part::ONLY, Some(Word::Not), b""),
         ]
+    }
+
+    fn apart_reply(part: Part, word: Option<Word>, bytes: &'static [u8]) -> Msg {
+        Msg::ApartReply { at: at(), root: Hash::ZERO, re: 5, part, word, bytes: Bytes::from_static(bytes) }
     }
 
     #[test]
@@ -1609,6 +2525,11 @@ mod tests {
         let many =
             Msg::RecordRequest { at: at(), root: Hash::ZERO, re: 0, keys: vec![LeafKey::Table(1); MAX_ITEMS + 1] };
         assert_eq!(many.encode(), Err(EncodeError::TooMany));
+        let entry = EntryRef(Hash([21; 32]));
+        let asked = Msg::EndedAsk { at: at(), root: Hash::ZERO, entries: vec![entry; MOST + 1] };
+        assert_eq!(asked.encode(), Err(EncodeError::TooMany));
+        let told = Msg::EndedTold { at: at(), root: Hash::ZERO, ends: vec![(entry, End::Unknown); 2 * MOST + 1] };
+        assert_eq!(told.encode(), Err(EncodeError::TooMany));
         let reply = |large: Vec<Large>, blobs: Vec<Bytes>, named: Vec<Named>| Msg::RecordReply {
             at: at(),
             root: Hash::ZERO,
@@ -1732,9 +2653,9 @@ mod tests {
     /// M2 F5: a signature past [`MAX_SIG`] is refused by both ends, and an unknown refusal is no message.
     #[test]
     fn an_image_offer_s_signature_is_capped_and_a_refusal_s_reason_known() {
-        let long = Msg::ImageAt { at: at(), root: Hash::ZERO, sig: vec![1; MAX_SIG + 1], heads: vec![] };
+        let long = Msg::ImageAt { at: at(), root: Hash::ZERO, sig: vec![1; MAX_SIG + 1], heads: vec![], stands: None };
         assert_eq!(long.encode(), Err(EncodeError::TooLong));
-        let mut b = Msg::ImageAt { at: at(), root: Hash::ZERO, sig: vec![1; MAX_SIG], heads: vec![] }
+        let mut b = Msg::ImageAt { at: at(), root: Hash::ZERO, sig: vec![1; MAX_SIG], heads: vec![], stands: None }
             .encode()
             .unwrap()
             .to_vec();
@@ -1745,7 +2666,7 @@ mod tests {
         assert_eq!(Msg::decode(&b), Err(DecodeError::TooLong));
         let mut r =
             Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::NotPresent }.encode().unwrap().to_vec();
-        *r.last_mut().unwrap() = 4;
+        *r.last_mut().unwrap() = 5;
         assert_eq!(Msg::decode(&r), Err(DecodeError::Tag));
     }
 
