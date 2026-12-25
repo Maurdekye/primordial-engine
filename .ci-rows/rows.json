@@ -1,0 +1,40 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c7b9c555d065cbe09b9f3c85a5c1d7aed41c6c50",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "here::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "76d889e81517b8ccdab369c75134afbc7c294a18",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "a_place_comes_into_the_view_and_leaves_it_in_portions"
+   ],
+   "fails": [
+    "a_place_comes_into_the_view_and_leaves_it_in_portions"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
