@@ -89,6 +89,12 @@ pub struct LinkStats {
     /// The same of the Action lane, of its large messages alone: the answers with what the peer missed. A live action is
     /// small and counts in none of it.
     pub answers_owed: u64,
+    /// The same of the Protocol lane, of all its messages, large and small.
+    pub protocol_owed: u64,
+    /// Every byte this connection has taken in and sent so far, with what the line adds to the messages: repeats,
+    /// encryption, acknowledgements. Counts from 0 again on a new connection.
+    pub line_in: u64,
+    pub line_out: u64,
 }
 
 /// What pe-net reports.

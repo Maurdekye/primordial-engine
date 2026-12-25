@@ -27,6 +27,11 @@ pub struct AvatarItem {
     /// The player's own fox in a headset, whose head the camera is in: drawn with its own body ([`own_body`]). Its
     /// shadow is the whole fox's.
     pub own: bool,
+    /// How much of it is there while it fades, 0 to 1 (1: all). Never of the own fox.
+    pub share: f32,
+    /// Its player is gone with their place, and this is what they last looked like. Only drawn where
+    /// [`crate::scene::RenderSettings::fades`] is on.
+    pub leaves: bool,
 }
 
 /// Which of the frame's foxes to draw.
@@ -43,7 +48,9 @@ pub(crate) enum Foxes {
 struct AvatarSlot {
     first_joint: u32,
     first_color: u32,
-    _pad: [u32; 2],
+    /// How much of it is there (skin.wgsl reads its bits).
+    share: f32,
+    _pad: u32,
 }
 
 pub(crate) fn vertex_layout() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
@@ -67,6 +74,18 @@ fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
 }
 
 const MAT4: u64 = 64;
+
+/// The foxes that are drawn, in the order of their slots, each with how much of it is there: those that fade, the other whole
+/// ones, the own one. And how many the first are, and the first two together.
+fn in_order(avatars: &[AvatarItem], joints: usize, fades: bool) -> (Vec<(&AvatarItem, f32)>, u32, u32) {
+    let posed = avatars.iter().filter(|a| a.pose.model.len() == joints && (fades || !a.leaves));
+    let own = |a: &AvatarItem| a.own;
+    let mut order: Vec<_> = posed.map(|a| (a, if fades && !own(a) { a.share.clamp(0.0, 1.0) } else { 1.0 })).collect();
+    order.sort_by_key(|&(a, share)| (own(a), share >= 1.0));
+    let fading = order.iter().filter(|(_, share)| *share < 1.0).count() as u32;
+    let others = order.iter().filter(|(a, _)| !own(a)).count() as u32;
+    (order, fading, others)
+}
 
 /// The fox's GPU resources and pipelines.
 pub(crate) struct SkinGpu {
@@ -95,6 +114,8 @@ pub(crate) struct SkinGpu {
     count: u32,
     /// How many of them, the first ones, aren't the own fox.
     others: u32,
+    /// How many of those, the first ones, fade.
+    fading: u32,
     /// Scratch, kept between frames.
     matrices: Vec<pe_anim::Mat4>,
     slots_scratch: Vec<AvatarSlot>,
@@ -223,6 +244,7 @@ impl SkinGpu {
             shadow_layout,
             count: 0,
             others: 0,
+            fading: 0,
             matrices: Vec::new(),
             slots_scratch: Vec::new(),
         }
@@ -247,20 +269,22 @@ impl SkinGpu {
     }
 
     /// Upload this frame's avatars, relative to `anchor`. An avatar whose pose doesn't match the skeleton (not posed
-    /// yet) is skipped. The own fox comes last ([`Foxes`]). Returns how many are drawn.
+    /// yet) is skipped, and without `fades` one whose player is gone. Those that fade come first and the own fox last
+    /// ([`Foxes`]). Returns how many are drawn.
     pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         avatars: &[AvatarItem],
         anchor: Pos,
+        fades: bool,
     ) -> u32 {
         self.matrices.clear();
         self.slots_scratch.clear();
         let palettes = self.palettes.max(1);
-        let posed = |a: &&AvatarItem| a.pose.model.len() == self.joint_count;
-        self.others = avatars.iter().filter(posed).filter(|a| !a.own).count() as u32;
-        for a in avatars.iter().filter(|a| !a.own).chain(avatars.iter().filter(|a| a.own)).filter(posed) {
+        let (order, fading, others) = in_order(avatars, self.joint_count, fades);
+        (self.fading, self.others) = (fading, others);
+        for (a, share) in order {
             // The origin minus the anchor in f64, then cast: no absolute coordinate reaches the GPU.
             let o = offset_vec(a.origin - anchor);
             let shift = Transform { t: [o.x as f32, o.y as f32, o.z as f32], ..Transform::IDENTITY };
@@ -268,7 +292,8 @@ impl SkinGpu {
             self.slots_scratch.push(AvatarSlot {
                 first_joint: self.matrices.len() as u32,
                 first_color: (a.palette % palettes) * self.slots,
-                _pad: [0; 2],
+                share,
+                _pad: 0,
             });
             for (m, ib) in a.pose.model.iter().zip(&self.inverse_bind) {
                 self.matrices.push(mat4_mul(&root.mul(m).to_mat4(), ib));
@@ -307,14 +332,23 @@ impl SkinGpu {
         draws
     }
 
-    /// Draw this frame's avatars into the shadow map with `pipeline`, the own fox whole, in a pass whose group 0 is bound.
-    pub(crate) fn draw_shadow(&self, rp: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) -> u32 {
-        if self.count == 0 {
-            return 0;
+    /// Draw this frame's avatars into the shadow map, the own fox whole, in a pass whose group 0 is bound: those that
+    /// fade with `thin`, the others with `whole`.
+    pub(crate) fn draw_shadow(
+        &self,
+        rp: &mut wgpu::RenderPass<'_>,
+        thin: &wgpu::RenderPipeline,
+        whole: &wgpu::RenderPipeline,
+    ) -> u32 {
+        let mut draws = 0;
+        for (pipeline, which) in [(thin, 0..self.fading), (whole, self.fading..self.count)] {
+            if !which.is_empty() {
+                rp.set_pipeline(pipeline);
+                self.draw_with(rp, (&self.vb, &self.ib, self.n), which);
+                draws += 1;
+            }
         }
-        rp.set_pipeline(pipeline);
-        self.draw_with(rp, (&self.vb, &self.ib, self.n), 0..self.count);
-        1
+        draws
     }
 
     fn draw_with(
@@ -430,5 +464,27 @@ mod tests {
         // What is left out is all of the head: the lowest of it is the chin.
         let lowest = whole.difference(&own).map(|&i| fox.vertices[i].pos[1]).fold(f32::MAX, f32::min);
         assert!(own.len() < whole.len() && lowest > 1.5, "{} of {} vertices, from {lowest} m", own.len(), whole.len());
+    }
+
+    /// Whatever order they come in: those that fade first, the own one last, and what the passes draw follows from that.
+    #[test]
+    fn foxes_that_fade_come_first_and_the_own_one_last() {
+        let fox = |n: u32, own: bool, share: f32, leaves: bool| AvatarItem {
+            origin: Pos::ORIGIN,
+            pose: FoxPose::default(),
+            palette: n,
+            own,
+            share,
+            leaves,
+        };
+        let all =
+            [fox(0, true, 0.5, false), fox(1, false, 1.0, false), fox(2, false, 0.5, false), fox(3, false, 0.2, true)];
+        let order = |fades: bool| {
+            let (order, fading, others) = in_order(&all, 0, fades);
+            (order.iter().map(|(a, share)| (a.palette, *share)).collect::<Vec<_>>(), fading, others)
+        };
+        assert_eq!(order(true), (vec![(2, 0.5), (3, 0.2), (1, 1.0), (0, 1.0)], 2, 3));
+        assert_eq!(order(false), (vec![(1, 1.0), (2, 1.0), (0, 1.0)], 0, 2));
+        assert!(in_order(&all, 5, true).0.is_empty(), "not posed yet");
     }
 }
