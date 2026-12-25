@@ -1,0 +1,449 @@
+diff --git a/crates/pe-app/tests/demo.rs b/crates/pe-app/tests/demo.rs
+index edcc76cc30dbac6f6acb182e6ecfdc2d5be18c59..8f534730d215a41023ceb0f16c19a210a6e2a220 100644
+--- a/crates/pe-app/tests/demo.rs
++++ b/crates/pe-app/tests/demo.rs
+@@ -2,16 +2,14 @@
+ //! address; B joins by that address at the cut that admits it (app.md 4, "Joining from a cut"; "Join by address", the
+ //! only way in). Once A's console says B joined, an agent
+ //! on A commits a lamp script through MCP, binds it to the preset's Lamp with the script's `Blink`
+-//! and `Glow`, then commits a second version that glows blue instead of warm white, one brighter at each step. B's own
+-//! agent watches the Lamp through B's MCP and reads the frames around the change. `F` is the activation frame A's
+-//! `mine` reports, which every machine takes from final frames. The new code runs from `F + 1` (S6's
++//! and `Glow`, then commits a second version that glows blue instead of warm white. B's own agent watches the Lamp
++//! through B's MCP and finds the first kept frame it glows blue: `F + 2`, where `F` is the activation frame A's `mine`
++//! reports, which every machine takes from final frames. The new code runs from `F + 1` (S6's
+ //! `ActivationNote::Activated`; logic.md 6.2 step 3), and a snapshot at frame f is the state before f is stepped
+-//! (app.md 3.1), so `F + 1` still shows warm white and `F + 2` is the first state the new code wrote, at brightness 2.
+-//! A machine that steps several frames at once shows an agent only the last of them (api.md 9.1), so `F + 1` or `F + 2`
+-//! may never have been shown. That is why the blue lamp counts: any blue frame says when the new code began. Last, A
+-//! replays its session from frame 0 (`--check-replay`, the console's `replay`; the plan's "the live run equals the
+-//! replay"), and the root at every signature frame A signed must be the signed one. The test drives pe-app through its
+-//! command line, its console and MCP only.
++//! (app.md 3.1), so `F + 1` still shows warm white and `F + 2` is the first state the new code wrote. Last, A replays
++//! its session from frame 0 (`--check-replay`, the console's `replay`; the plan's "the live run equals the replay"),
++//! and the root at every signature frame A signed must be the signed one. The test drives pe-app through its command
++//! line, its console and MCP only.
+ //!
+ //! Each agent is this test binary again: pe-app's `--agent` runs it with `demo_agent` as the one test, and with
+ //! `PE_DEMO_ROLE` (`author` on A, `observer` on B) and `PE_DEMO_DIR` passed through pe-app's environment. It writes
+@@ -32,9 +30,10 @@ use serde_json::{Value, json};
+ /// pe-logic's lamp; its "on" colour is the first version's.
+ const LAMP: &str = include_str!("../../pe-logic/tests/scripts/lamp/src/lib.rs");
+ const WARM: &str = "Glow { r: 1.0, g: 0.8, b: 0.6, intensity: 1.0 }";
+-/// The second version's "on" colour: one brighter at each step, from the first version's 1.
+-const BLUE: &str = "Glow { r: 0.2, g: 0.4, b: 1.0, intensity: me.glow.intensity + 1.0 }";
++/// The second version's "on" colour.
++const BLUE: &str = "Glow { r: 0.2, g: 0.4, b: 1.0, intensity: 1.0 }";
+ const WARM_RGBA: [f64; 4] = [1.0, 0.8, 0.6, 1.0];
++const BLUE_RGBA: [f64; 4] = [0.2, 0.4, 1.0, 1.0];
+ /// Each pe-app's `--seconds`: a run that fails ends on its own by then, with its stats in its log.
+ const RUN_S: u64 = 150;
+ /// The whole demo's limit, from A's start.
+@@ -69,19 +68,16 @@ fn an_agent_on_a_edits_the_lamp_and_b_sees_it_at_the_agreed_frame() {
+     let author = result(&dir, "author", &mut [&mut a, &mut b], until);
+     let observer = result(&dir, "observer", &mut [&mut a, &mut b], until);
+     let f2 = author["f2"].as_u64().unwrap_or_else(|| panic!("A's activation frame: {author}"));
++    let first = observer["first_blue"].as_u64().unwrap_or_else(|| panic!("B's first blue frame: {observer}"));
+     // The new code runs from F + 1 (logic.md 6.2 step 3), and a snapshot at frame f is the state before f is stepped
+-    // (app.md 3.1): F + 1 is the last warm state, and F + 2 the first one the new code wrote. Whichever frames B could
+-    // read, each shows just that.
+-    let seen = observer["seen"].as_array().unwrap_or_else(|| panic!("what B saw: {observer}"));
+-    for s in seen {
+-        let (f, g) = s[0].as_u64().zip(rgba(&s[1])).unwrap_or_else(|| panic!("{s}: {observer}"));
+-        assert!(
+-            is(g, glow_at(f, f2)),
+-            "B's Lamp at {f}, with F = {f2}: {g:?}, not {:?}: {author} {observer}",
+-            glow_at(f, f2)
+-        );
+-    }
+-    println!("B's Lamp around F = {f2}: {observer}");
++    // (app.md 3.1): F + 1 is the last warm state, and F + 2 the first one the new code wrote.
++    assert_eq!(
++        first,
++        f2 + 2,
++        "B's Lamp is first blue once F + 1, the new code's first frame, is stepped: {author} {observer}"
++    );
++    let before = rgba(&observer["before"][1]).unwrap_or_else(|| panic!("B's Lamp at F + 1: {observer}"));
++    assert!(is(before, WARM_RGBA), "and warm white before F + 1 is stepped: {observer}");
+     // The plan's "the live run equals the replay" (pe-app's `replay`): A replays its session from frame 0, B's join and
+     // both versions of the lamp included, and the root at every signature frame A signed is the signed one.
+     writeln!(a_in, "replay").and_then(|()| a_in.flush()).expect("A reads `replay`");
+@@ -181,13 +177,12 @@ async fn author(dir: &Path) -> Value {
+             _ => tokio::time::sleep(Duration::from_millis(50)).await,
+         }
+     };
+-    assert!(is(fin.1, glow_at(fin.0, f2)), "A's final Lamp after F = {f2}: {fin:?}");
++    assert!(is(fin.1, BLUE_RGBA), "A's final Lamp after F = {f2}: {fin:?}");
+     json!({"lamp": lamp, "script": script, "f1": f1, "f2": f2, "warm_seen_at": warm, "final": [fin.0, fin.1]})
+ }
+ 
+-/// B: polls its own newest frames until the Lamp glows blue, then reads the frames between the last warm one and that one
+-/// (api.md 9.1, the last 2 s). `seen` is what the Lamp was at each frame it could read, the first of them warm and the
+-/// last blue; `never_shown` are the frames between that B's game stepped together with a later one.
++/// B: polls its own newest frames until the Lamp glows blue, then finds the first blue frame among the kept ones
++/// (api.md 9.1, the last 2 s) and reads the frame before it.
+ async fn observer() -> Value {
+     let c = connect().await;
+     let lamp = lamp_id(&c).await;
+@@ -202,19 +197,22 @@ async fn observer() -> Value {
+         }
+         assert!(Instant::now() < until, "B's Lamp never turned blue; last warm frame {last_warm:?}");
+         match glow(&c, &lamp, json!("latest")).await {
+-            Some((frame, g)) if is(g, WARM_RGBA) => last_warm = Some((frame, g)),
+-            Some((frame, blue)) if is_blue(blue) => {
++            Some((frame, g)) if is(g, WARM_RGBA) => last_warm = Some(frame),
++            Some((frame, g)) if is(g, BLUE_RGBA) => {
+                 let warm = last_warm.unwrap_or_else(|| panic!("blue at {frame} before any warm frame"));
+-                let (mut seen, mut never_shown) = (vec![warm], vec![]);
+-                for f in warm.0 + 1..frame {
+-                    match call(&c, "world_query", glow_query(&lamp, json!(f))).await {
+-                        Ok(q) => seen.push(parse_glow(&q).unwrap_or_else(|| panic!("no Glow at {f}: {q}"))),
+-                        Err(e) if e["code"] == "snapshot_gone" => never_shown.push(f),
+-                        Err(e) => panic!("the Lamp at {f}: {e}"),
++                let mut first = frame;
++                for f in warm + 1..frame {
++                    match glow(&c, &lamp, json!(f)).await {
++                        Some((_, g)) if is(g, BLUE_RGBA) => {
++                            first = f;
++                            break;
++                        }
++                        Some(_) => {}
++                        None => panic!("frame {f} isn't kept"),
+                     }
+                 }
+-                seen.push((frame, blue));
+-                return json!({"seen": seen, "never_shown": never_shown});
++                let before = glow(&c, &lamp, json!(first - 1)).await;
++                return json!({"first_blue": first, "before": before, "seen_blue_at": frame, "last_warm_seen": warm});
+             }
+             _ => {}
+         }
+@@ -362,11 +360,7 @@ async fn settled(c: &Client, mut cursor: Value, change: &str) -> bool {
+ 
+ /// The Lamp's `Glow` at `at` and the frame read; `None` while it has none, or for a frame not kept.
+ async fn glow(c: &Client, lamp: &str, at: Value) -> Option<(u64, [f64; 4])> {
+-    parse_glow(&call(c, "world_query", glow_query(lamp, at)).await.ok()?)
+-}
+-
+-fn glow_query(lamp: &str, at: Value) -> Value {
+-    json!({"where": {"id": lamp}, "fields": ["Glow"], "at": at})
++    parse_glow(&call(c, "world_query", json!({"where": {"id": lamp}, "fields": ["Glow"], "at": at})).await.ok()?)
+ }
+ 
+ fn parse_glow(q: &Value) -> Option<(u64, [f64; 4])> {
+@@ -402,16 +396,6 @@ fn rgba(g: &Value) -> Option<[f64; 4]> {
+     Some([g["r"].as_f64()?, g["g"].as_f64()?, g["b"].as_f64()?, g["intensity"].as_f64()?])
+ }
+ 
+-/// The Lamp in the state at frame `f`, when the blue version became the current one at the end of `f2`: warm white up to
+-/// `f2 + 1`, and from then on blue and one brighter for each frame the new code has stepped.
+-fn glow_at(f: u64, f2: u64) -> [f64; 4] {
+-    if f <= f2 + 1 { WARM_RGBA } else { [0.2, 0.4, 1.0, (f - f2) as f64] }
+-}
+-
+-fn is_blue(c: [f64; 4]) -> bool {
+-    is([c[0], c[1], c[2], 0.0], [0.2, 0.4, 1.0, 0.0])
+-}
+-
+ fn is(c: [f64; 4], want: [f64; 4]) -> bool {
+     c.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)
+ }
+diff --git a/crates/pe-render/src/shaders.rs b/crates/pe-render/src/shaders.rs
+index b1f361f5d6166907494b1fcded1e022995eb8a34..eb1562546a04220b86cdc505da8b975f26a966af 100644
+--- a/crates/pe-render/src/shaders.rs
++++ b/crates/pe-render/src/shaders.rs
+@@ -836,7 +836,6 @@ pub(crate) fn custom_pipelines(
+ fn one_by_one<K, T>(keys: &[K], stop: &AtomicBool, mut make: impl FnMut(&K) -> T) -> Vec<T> {
+     let mut made = Vec::with_capacity(keys.len());
+     for key in keys {
+-        others_first();
+         let _compiling = creation_lock();
+         if stop.load(Ordering::Relaxed) {
+             break;
+diff --git a/docs/spec/app.md b/docs/spec/app.md
+index 890f87355c184c25c65a84b2135773debd1532c3..f43644ba5de50e11999696f560555fbe2f8fbd6f 100644
+--- a/docs/spec/app.md
++++ b/docs/spec/app.md
+@@ -2884,12 +2884,10 @@ so the same script is the two-process acceptance test.
+ **The acceptance test** is `crates/pe-app/tests/demo.rs`: both machines run headless (section 4, step 6) on loopback,
+ and each agent is the test binary again, launched by `--agent`. A's agent commits pe-logic's lamp, binds it to the
+ preset's Lamp with the script's `Blink` and `Glow` (a period long enough that it stays on), waits for the warm glow,
+-then commits a version that glows blue, one brighter at each step. B's agent reads B's own Lamp through B's MCP at
+-every kept frame around the change: warm up to `F + 1`, where `F` is the activation frame A's `mine` reports, and blue
+-from `F + 2`, at the brightness that says the new code began at `F + 1`. The new code runs from `F + 1` (logic.md 6.2
+-step 3), and a snapshot at frame f is the state before f is stepped (3.1), so `F + 2` is the first state the new code wrote (@vdw-physics's reading of the first run with the bind fixed). The
+-brightness is there because a machine that steps several frames at once publishes only the last (api.md 9.1): one blue
+-frame is enough to tell when the change came, whichever frames were never published.
++then commits a version that glows blue. B's agent reads B's own Lamp through B's MCP and finds the first blue frame
++among the kept ones: it must be `F + 2`, where `F` is the activation frame A's `mine` reports, and `F + 1` warm. The
++new code runs from `F + 1` (logic.md 6.2 step 3), and a snapshot at frame f is the state before f is stepped (3.1),
++so `F + 2` is the first state the new code wrote (@vdw-physics's reading of the first run with the bind fixed).
+ Touch isn't in it: headless has no hands, so a person checks touch in the demo itself. Last, A replays its session
+ from frame 0 (next paragraph), and the root at every signature frame A signed must be the signed one.
+ 
+diff --git a/scripts/release/README.md b/scripts/release/README.md
+index adb72b6e40fe476b830630de64e9153e1956fe39..e608aded7f8e877ac90222b6ae8c42a1a7040128 100644
+--- a/scripts/release/README.md
++++ b/scripts/release/README.md
+@@ -38,8 +38,7 @@ machine, on the downloaded artifact, and scans again with the local term file.
+ profile paths, mail ids, e-mail addresses outside the licence files, and tailnet addresses. It reports the
+ absolute build paths a binary keeps for a person to read. Its `--allow` file accepts hits found to be harmless
+ (a third-party author's address, a byte run in a binary). Like the term file, it stays out of the repository,
+-and so does the scan's output. A term of at most three letters that is only the distance of a call or an address
+-load in x86-64 machine code doesn't stop it: a NOTE counts these per file, and far more than a handful is worth a look.
++and so does the scan's output.
+ 
+ Each kit carries the build service's Rust toolchain (`toolchain/`) and pe-sdk, so scripted worlds open and join
+ (`scripts/friend-kit/kit_toolchain.py`). `scripts/friend-kit/toolchain.sha256` lists the toolchain's files as rustup
+diff --git a/scripts/release/assetscan.py b/scripts/release/assetscan.py
+index 94a56d354c348c02b2499e9daa417d4568c4facc..22fe0d660d0f8b252a06a78c029e76e9d1226436 100644
+--- a/scripts/release/assetscan.py
++++ b/scripts/release/assetscan.py
+@@ -7,12 +7,6 @@ It FAILS on (all but the mail ids skip a maker's pinned bytes, --upstream and --
+   - a mail id of the team's (m and 12 hex digits, standing alone);
+   - an e-mail address outside the licence and notice files (where crate authors' addresses belong);
+   - a tailnet address (the shared address space of RFC 6598) or a .ts.net name.
+-A word term of at most three letters turns up by chance in every build's machine code, as the distance of a call or
+-of an address load. Such a match doesn't fail when all of this holds (`chance_in_code`), and a NOTE counts it:
+-  - it lies in the code of an x86-64 program (ELF or PE), in a readable run of at most 5 bytes;
+-  - its letters lie within the 4-byte distance of a call (e8, ff 15) or of an address load (48|4c 8d, rip-relative);
+-  - that distance leads, for e8, into the program's code, for ff 15 into its table of imported addresses, and for an
+-    address load into any of its sections. A matching byte in front can be chance; a target that fits as well hardly is.
+ It NOTES, without failing, the absolute build paths a binary keeps (a drive path, /mnt/<drive>, /var/tmp): cargo
+ records the crate folders it compiled, and a review reads them to confirm they name nothing private.
+ 
+@@ -53,7 +47,6 @@ Exit 0 when nothing fails, 1 when something does, 2 on an error.
+ import hashlib
+ import os
+ import re
+-import struct
+ import sys
+ import tarfile
+ import zipfile
+@@ -99,57 +92,6 @@ def show(text):
+     return repr(text.decode("utf-8", "replace"))
+ 
+ 
+-def sections(data):
+-    """An x86-64 program's sections: (name, file from, file to, address, size in memory, is code). Empty for any other
+-    file, and for one whose headers don't read."""
+-    try:
+-        if data[:5] == b"\x7fELF\x02" and struct.unpack_from("<H", data, 18)[0] == 62:
+-            at, = struct.unpack_from("<Q", data, 0x28)
+-            size, n, names = struct.unpack_from("<HHH", data, 0x3A)
+-            rows = [struct.unpack_from("<IIQQQQ", data, at + i * size) for i in range(n)]
+-            text = rows[names][4]
+-            # Only what is loaded (flag 2); type 8 has no bytes in the file.
+-            return [(data[text + r[0]:data.index(0, text + r[0])].decode(), r[4], r[4] + (0 if r[1] == 8 else r[5]),
+-                     r[3], r[5], bool(r[2] & 4)) for r in rows if r[2] & 2]
+-        if data[:2] == b"MZ":
+-            pe, = struct.unpack_from("<I", data, 0x3C)
+-            machine, n = struct.unpack_from("<HH", data, pe + 4)
+-            if data[pe:pe + 4] != b"PE\0\0" or machine != 0x8664:
+-                return []
+-            at, out = pe + 24 + struct.unpack_from("<H", data, pe + 20)[0], []
+-            for s in range(at, at + 40 * n, 40):
+-                size, va, raw, start = struct.unpack_from("<IIII", data, s + 8)
+-                flags, = struct.unpack_from("<I", data, s + 36)
+-                out.append((data[s:s + 8].rstrip(b"\0").decode(), start, start + raw, va, max(size, raw), bool(flags & 0x20)))
+-            return out
+-    except (struct.error, ValueError, IndexError, UnicodeDecodeError):
+-        pass
+-    return []
+-
+-
+-def chance_in_code(data, parts, m):
+-    """Whether the match is only the distance of a call or an address load in the program's code (see the top)."""
+-    here = next((p for p in parts if p[1] <= m.start() < p[2]), None)
+-    if not here or not here[5] or len(token(data, m)) > 5:
+-        return False
+-    for d in (m.start(), m.start() - 1):  # where the 4-byte distance may begin
+-        if m.end() > d + 4:
+-            continue
+-        if data[d - 3] in (0x48, 0x4C) and data[d - 2] == 0x8D and data[d - 1] & 0xC7 == 0x05:
+-            kind = "load"
+-        elif data[d - 2:d] == b"\xff\x15":
+-            kind = "table"
+-        elif data[d - 1] == 0xE8:
+-            kind = "call"
+-        else:
+-            continue
+-        target = here[3] + (d + 4 - here[1]) + struct.unpack_from("<i", data, d)[0]
+-        there = next((p for p in parts if p[3] <= target < p[3] + p[4]), None)
+-        return bool(there) and (kind == "load" or kind == "call" and there[5]
+-                                or kind == "table" and there[0] in (".got", ".got.plt", ".rdata", ".idata"))
+-    return False
+-
+-
+ def load_terms(path):
+     terms = []
+     for line in open(path, encoding="utf-8").read().splitlines():
+@@ -160,9 +102,7 @@ def load_terms(path):
+         if kind not in ("fixed", "word", "start") or not text:
+             die(f"bad line in the term file: {line}")
+         before, after = BOUNDS.get(kind, (b"", b""))
+-        # Three letters at most: `chance_in_code` may explain a match.
+-        short = ", short" if kind == "word" and len(text) <= 3 and text.isalpha() else ""
+-        terms.append((f"{kind} term #{len(terms) + 1}{short}", re.compile(before + re.escape(text.encode()) + after, re.I)))
++        terms.append((f"{kind} term #{len(terms) + 1}", re.compile(before + re.escape(text.encode()) + after, re.I)))
+     if not terms:
+         die("the term file holds no terms")
+     return terms
+@@ -270,7 +210,7 @@ def main():
+                     die(f"{public_path}: a stem matches the term file ({label}); remove it from the public list")
+     public_hits = Counter()
+ 
+-    failed, notes, files, from_upstream, pinned_terms, by_chance = 0, defaultdict(Counter), 0, 0, Counter(), Counter()
++    failed, notes, files, from_upstream, pinned_terms = 0, defaultdict(Counter), 0, 0, Counter()
+     for archive in archives:
+         for name, data in members(archive):
+             files += 1
+@@ -287,14 +227,8 @@ def main():
+             pins = (upstream.get(rel, set()) if rel else set()) | deps.get(base, set())
+             ours = not (pins and hashlib.sha256(data).hexdigest() in pins)
+             from_upstream += not ours
+-            parts = sections(data) if ours else []
+             for label, rx in terms:
+-                ms = list(rx.finditer(data))
+-                if parts and label.endswith("short"):
+-                    kept = [m for m in ms if not chance_in_code(data, parts, m)]
+-                    by_chance[name] += len(ms) - len(kept)
+-                    ms = kept
+-                found = Counter(token(data, m) for m in ms)
++                found = Counter(token(data, m) for m in rx.finditer(data))
+                 for text, n in found.most_common():
+                     if not ours:
+                         pinned_terms[name] += n
+@@ -352,9 +286,6 @@ def main():
+     # files' matches locally before accepting them.
+     for name, n in sorted(pinned_terms.items()):
+         print(f"NOTE term matches in a maker's pinned file (not a failure): {n} in {name}")
+-    for name, n in sorted(by_chance.items()):
+-        if n:
+-            print(f"NOTE short terms by chance in the machine code (not a failure): {n} in {name}")
+     for stem, n in sorted(public_hits.items()):
+         print(f"assetscan: {n} e-mail match(es) hold the public stem {stem} ({os.path.basename(public_path)})")
+     if upstream_path or deps_path:
+diff --git a/scripts/release/test_assetscan.py b/scripts/release/test_assetscan.py
+index d966e868038defdc930ecefab141c5ea5bf4a413..3f7bb79e6cac4d31a1dfc6c46b14ebece26f2f22 100644
+--- a/scripts/release/test_assetscan.py
++++ b/scripts/release/test_assetscan.py
+@@ -1,5 +1,4 @@
+-"""Tests of assetscan.py: what lies beside one of our own public names in a program file is still scanned, and a short
+-term is let go only where it is the distance of a call or an address load in a program's code.
++"""Tests of assetscan.py's public stems: what lies beside one of our own names in a program file is still scanned.
+ 
+     python scripts/release/test_assetscan.py
+ """
+@@ -17,17 +16,13 @@ REAL = b"somebody" + b"@" + b"example.com"
+ TILT = struct.pack("<d", 34.38)  # ends in `0A@`
+ 
+ 
+-def scan(data, terms=None):
+-    """assetscan's exit code and output for a kit whose program file holds `data`. With `terms`, `data` is the whole file."""
++def scan(data):
++    """assetscan's exit code and output for a kit whose program file holds `data`."""
+     with tempfile.TemporaryDirectory() as d:
+-        kit, how = os.path.join(d, "kit.zip"), ["--no-terms"]
+-        if terms:
+-            how = ["--terms", os.path.join(d, "terms")]
+-            with open(how[1], "w", encoding="utf-8") as f:
+-                f.write(terms)
+-        with zipfile.ZipFile(kit, "w", zipfile.ZIP_DEFLATED) as z:
+-            z.writestr("kit/pe-app", data if terms else b"\0" * 16 + data + b"\0" * 16)
+-        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "assetscan.py"), *how,
++        kit = os.path.join(d, "kit.zip")
++        with zipfile.ZipFile(kit, "w") as z:
++            z.writestr("kit/pe-app", b"\0" * 16 + data + b"\0" * 16)
++        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "assetscan.py"), "--no-terms",
+                             "--public", os.path.join(HERE, "assetscan-public.txt"), kit],
+                            capture_output=True, text=True, encoding="utf-8")
+         return r.returncode, r.stdout + r.stderr
+@@ -67,87 +62,5 @@ class PublicStems(unittest.TestCase):
+         self.finds(TILT + b"other.bin", b"0A@other.bin")
+ 
+ 
+-# A made-up term, and the distance its letters spell: 0x0078717a, about 7.9 million bytes on.
+-SHORT, AWAY = b"zqx", struct.unpack("<i", b"zqx\0")[0]
+-CODE_AT, TEXT_AT = 0x1000, 0x1400  # with that distance, both lead to the far section, at CODE_AT + AWAY
+-
+-
+-def elf(code, text=b"", machine=62, far=b".fini", away=AWAY):
+-    """A small x86-64 program: `code` in .text, `text` in .rodata, and the section `far` where the distance `away` leads.
+-    .fini is code, .got the table of imported addresses, .bss has no bytes in the file."""
+-    names = b"\0.text\0.rodata\0.names\0" + far + b"\0"
+-    body = [(b"\x90" * 64 + code).ljust(512, b"\x90"), b"\0" * 16 + text + b"\0" * 16, names, b"\x90" * 4096]
+-    at, starts = 64, []
+-    for part in body:
+-        starts.append(at)
+-        at += len(part)
+-
+-    def row(i, name, kind, flags, address):
+-        return struct.pack("<IIQQQQIIQQ", names.index(b"\0" + name + b"\0") + 1, kind, flags, address, starts[i], len(body[i]), 0, 0, 1, 0)
+-
+-    rows = [b"\0" * 64, row(0, b".text", 1, 6, CODE_AT), row(1, b".rodata", 1, 2, TEXT_AT), row(2, b".names", 3, 0, 0),
+-            row(3, far, 8 if far == b".bss" else 1, 6 if far == b".fini" else 3, CODE_AT + away)]
+-    head = b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + struct.pack("<HHIQQQIHHHHHH", 3, machine, 1, 0, 0, at, 0, 64, 0, 0, 64, len(rows), 3)
+-    return head + b"".join(body) + b"".join(rows)
+-
+-
+-def pe(code, text=b"", far=b".text2"):
+-    """The same for Windows."""
+-    body = [(b"\x90" * 64 + code).ljust(512, b"\x90"), b"\0" * 16 + text + b"\0" * 16, b"\x90" * 4096]
+-    head = b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 0x40) + b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, 3, 0, 0, 0, 0, 0)
+-    at, rows = len(head) + 120, []
+-    for part, name, address, flags in zip(body, (b".text", b".rsrc", far), (CODE_AT, TEXT_AT, CODE_AT + AWAY),
+-                                          (0x6000_0020, 0x4000_0040, 0x6000_0020 if far == b".text2" else 0x4000_0040)):
+-        rows.append(struct.pack("<8sIIIIIIHHI", name, len(part), address, len(part), at, 0, 0, 0, 0, flags))
+-        at += len(part)
+-    return head + b"".join(rows) + b"".join(body)
+-
+-
+-class ShortTerms(unittest.TestCase):
+-    TERMS = f"word {SHORT.decode()}\nword {SHORT.decode()}w\n"
+-    CALL, LOAD, TABLE = b"\xe8" + SHORT + b"\0", b"\x48\x8d\x3d" + SHORT + b"\0", b"\xff\x15" + SHORT + b"\0"
+-
+-    def let_go(self, program, n=1):
+-        rc, out = scan(program, self.TERMS)
+-        self.assertEqual(rc, 0, out)
+-        self.assertIn(f"by chance in the machine code (not a failure): {n} in kit/pe-app", out)
+-
+-    def stops(self, program):
+-        rc, out = scan(program, self.TERMS)
+-        self.assertEqual(rc, 1, out)
+-        self.assertIn("term #", out)
+-
+-    def test_the_distance_of_a_call_or_a_load_is_let_go(self):
+-        self.let_go(elf(self.CALL))
+-        self.let_go(pe(self.CALL))
+-        self.let_go(elf(self.LOAD + b"\x90" + b"\x4c\x8d\x15" + SHORT + b"\0"), 2)
+-        self.let_go(elf(self.TABLE, far=b".got"))
+-        self.let_go(pe(self.TABLE, far=b".rdata"))
+-
+-    def test_real_text_stops_the_scan(self):
+-        self.stops(elf(b"", b" our " + SHORT + b" sale "))
+-        self.stops(pe(b"", b" our " + SHORT + b" sale "))
+-        self.stops(elf(self.CALL, SHORT))  # beside one by chance
+-        self.stops(elf(b"", self.CALL))  # the bytes of a call, but not in code
+-        self.stops(pe(b"", self.CALL))
+-        self.stops(b"\0" * 64 + self.CALL + b"\0" * 64)  # no program at all
+-
+-    def test_letters_in_code_that_are_no_distance_stop_the_scan(self):
+-        self.stops(elf(b"\x90" + SHORT + b"\0"))
+-        self.stops(elf(b"\xb8" + SHORT + b"\0"))  # loaded as a value, as a comparison with a short text is
+-        self.stops(elf(b"\xe8" + b"\0" * 4 + SHORT + b"\0"))  # after a call's distance
+-        self.stops(elf(b"some-text\x48\x8d\x3d" + b"-" + SHORT))
+-
+-    def test_a_distance_that_leads_nowhere_stops_the_scan(self):
+-        self.stops(elf(b"\x48\x8d\x3d" + SHORT + b"\x7f"))
+-        self.stops(elf(self.TABLE))  # into code, not the imported addresses
+-        self.stops(elf(self.CALL, far=b".bss"))  # a call to where no code is
+-        self.stops(pe(self.CALL, far=b".rdata"))
+-
+-    def test_a_longer_term_and_another_machine_stop_the_scan(self):
+-        self.stops(elf(b"\x48\x8d\x3d" + SHORT + b"w", away=struct.unpack("<i", SHORT + b"w")[0]))
+-        self.stops(elf(self.CALL, machine=183))
+-
+-
+ if __name__ == "__main__":
+     unittest.main()
