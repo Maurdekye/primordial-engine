@@ -459,7 +459,8 @@ fn phases_line(out: &mut impl Write, d: &PhaseTimes) -> std::io::Result<()> {
         d.resimulated,
         d.rollbacks,
         d.roots,
-    )
+    )?;
+    write!(out, "{}", crate::phases::spans::line())
 }
 
 /// `after - before`, field by field (the counters only grow).
