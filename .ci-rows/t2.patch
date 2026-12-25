@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index b4e1cbd02180bdc5948b999f50895dae89a85f81..b540bd305a0de9b259f0eb2968262b471a83a256 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4122,7 +4122,7 @@ impl Node {
+         let mut now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
+         if let Err(i) = now.binary_search(&self.me)
+             && old.contains(&self.me)
+-            && self.only_the_last_game_ended()
++            && self.only_the_last_game_ended() && false
+         {
+             now.insert(i, self.me);
+         }

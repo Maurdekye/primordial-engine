@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index b4e1cbd02180bdc5948b999f50895dae89a85f81..614f91c354e2b4475e4f30fb869f0163ac84b266 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -6460,7 +6460,7 @@ impl Node {
+             // still are who they were, and only the old chain has their `Leave`.
+             let own = h.author == self.me;
+             let as_admitted =
+-                self.own_return.is_none() && self.base >= self.first_base && !self.begins_before_own_end();
++                self.own_return.is_none() && self.base >= self.first_base;
+             if own && (as_admitted || self.own_signed().any(|(k, _, _)| k == key))
+                 || !self.cfg.members.contains(&h.author)
+             {
