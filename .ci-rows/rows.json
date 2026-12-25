@@ -1,0 +1,108 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e3f45e121657e6ff5f915f2c4118bb31887d4644",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "walking::",
+    "returning::",
+    "exchange::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4195cd350bad117b89dc56da3651319906266b19",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "exchange::tests::a_place_that_nobody_gives_is_known_after_a_minute"
+   ],
+   "fails": [
+    "a_place_that_nobody_gives_is_known_after_a_minute"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4877f453bbd6699736c0d28430aa727a71291378",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "an_old_copy_stays_if_whoever_had_it_since_is_gone"
+   ],
+   "fails": [
+    "an_old_copy_stays_if_whoever_had_it_since_is_gone"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e3f45e121657e6ff5f915f2c4118bb31887d4644",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_came_of_the_last_actions_of_one_far_away",
+    "a_place_that_somebody_only_promises",
+    "a_place_that_nobody"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "68b021a7770699ecb57be83e4f24d7f4dbcacad8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_loads_on_a_slow_line",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
