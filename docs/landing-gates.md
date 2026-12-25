@@ -436,22 +436,22 @@ publishing rules.
   `cdb-<dump>-first-fault.txt` also records the dump exception and both ends of the visible dispatcher chain,
   including exception addresses, registers, function entries, stack memory, thread stacks and modules.
   The console omits unsymbolized stack words. A truncated walk may show only nested unwinder faults.
-* **Rows beside a batch:** `.github/workflows/rows.yml` runs single cargo commands, each on a tree of its own, at
-  most 6 jobs at once. `scripts/ci_rows.py` packs them, runs them and judges them, and its header
+  The wrapper reads its arguments from the process's command line, since `pwsh -File` cuts one like
+  `--skip=sim::tests::x` at the colon. On 2026-12-25 every test program of a Windows job ran nothing that way and
+  passed. `scripts/test_ci_crash_run.sh` tests it in each Windows `workspace` job.
+* **A `cargo test` that ran no test fails,** on every system: each check of tier 1, each step of a candidate and of
+  tier 2 (`scripts/tests_ran.sh`, self-test `scripts/test_tests_ran.sh`). All its test programs count together, so a
+  single one without a test is fine.
+* **Rows beside a batch:** `.github/workflows/rows.yml` runs single cargo commands, each on a tree of its own and as
+  a job of its own, at most 6 at once. `scripts/ci_rows.py` packs them, runs them and judges them, and its header
   gives the format. The branch says what a push may hold:
   * `ci/rows-*`: a batch's red commits and its extra test rows. A red passes only when the tests it names fail; one
     that passes, doesn't compile or fails by other tests only is an error. An extra row passes only when it runs at
     least one test. One command can also run on every commit of a batch, which finds the piece that broke it.
-    A test that must pass has a machine to itself. Reds with the same platform, packages, features and profile share a
-    job, up to 8 one after another: nearly all of a red's time went into compiling what they have in common
-    (measured 2026-12-24: about 6 minutes for a pe-app row whose test takes seconds). Before the next red, cargo forgets
-    every build of a package with a changed file, so no red can fail by the fault of the one before. Each red is still
-    judged by itself and has its own annotation and log. One that runs for 40 minutes is ended and fails, and the next
-    goes on.
   * `ci/one-*`: one named test on one commit, to look into a failure. A push may carry up to 8 such rows from several
     builders, one each; 4 run at once.
-  * `ci/check-*`: `cargo check` of up to 12 pieces, up to 4 one after another in a job, as the reds share one. It can't
-    run a test: the hosted side rebuilds the command from crate names.
+  * `ci/check-*`: `cargo check` of up to 12 pieces, 6 at once. It can't run a test: the hosted side rebuilds the
+    command from crate names.
 
   A test row on Linux can ask for valgrind (`needs valgrind`); only such a row installs it.
 

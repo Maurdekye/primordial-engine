@@ -4,6 +4,7 @@
 # triggers it and runs it, one that doesn't touch them doesn't, a landing that drops the check from its own table
 # still runs it (the table comes from the base), so does one whose runner would skip it (the runner hands over to
 # the base's copy), a failing command fails the run and so does one that exits 0 without its expected output,
+# so does a cargo test whose test programs ran no test,
 # --run refuses a checkout that isn't at the landing, has uncommitted changes or untracked files under a
 # triggered check's paths (and doesn't mind them elsewhere), a base without a table uses the landing's with a
 # NOTE, and a malformed table is an error. Then, for a check whose command names {crates}: it holds the touched
@@ -54,6 +55,9 @@ mkdir -p "$R/docs/zz-tier1"; echo f > "$R/docs/zz-tier1/f.md"; failing=$(commit 
 branch; table 0 "0 tests ran" > "$R/scripts/tier1_checks.txt"; g add -A; g commit -q -m "a check that runs nothing"
 ebase=$(g rev-parse HEAD)
 mkdir -p "$R/docs/zz-tier1"; echo e > "$R/docs/zz-tier1/e.md"; empty=$(commit "touches, under a check that runs nothing")
+branch; table 0 "marker-ok; cargo() { echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out'; }; cargo test -p a" \
+  > "$R/scripts/tier1_checks.txt"; g add -A; g commit -q -m "a check whose tests are all filtered out"; zbase=$(g rev-parse HEAD)
+mkdir -p "$R/docs/zz-tier1"; echo z > "$R/docs/zz-tier1/z.md"; zero=$(commit "touches, under a check whose filter fits no test")
 g checkout -q -f --detach "$sha"; g rm -q scripts/tier1_checks.txt; g commit -q -m "no table"; notab=$(g rev-parse HEAD)
 table 0 > "$R/scripts/tier1_checks.txt"; mkdir -p "$R/docs/zz-tier1"; echo n > "$R/docs/zz-tier1/n.md"
 newtab=$(commit "brings the table")
@@ -93,6 +97,7 @@ expect runner-from-the-base "$skipper" "$base" run 0 "marker: PASS" "!skipped ev
 expect glob-spans-folders "$nested" "$base" run 0 "triggered by 1 path\(s\): sub/zz-cfg.toml" marker
 expect failing-check-fails "$failing" "$fbase" run 1 "marker: FAIL \(exit 3\)" "0 passed, 1 failed" marker
 expect exit-0-without-expected-output-fails "$empty" "$ebase" run 1 "marker: FAIL \(exit 0, but no line of its output matches" marker
+expect no-test-ran-fails "$zero" "$zbase" run 1 "marker: FAIL \(exit 0, but no test ran\)" marker
 expect base-without-table "$newtab" "$notab" run 0 "NOTE: .* has no scripts/tier1_checks.txt yet" "marker: PASS" marker
 expect malformed-table "$overmal" "$malformed" list 2 "unknown keyword 'wen'"
 
