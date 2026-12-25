@@ -188,7 +188,13 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
         for c in world.contacts.iter().filter(|c| c.contact_id != NULL_INDEX) {
             let (a, b) = (c.edges[0].body_id, c.edges[1].body_id);
             let Some(g) = owner(a, b) else { continue };
-            records[g].push(contact_record(c, shape_key(c.shape_id_a), shape_key(c.shape_id_b)));
+            let (set_index, color_index) = crate::solver_set::contact_when_stopped(world, c.contact_id);
+            let c = if (set_index, color_index) == (c.set_index, c.color_index) {
+                std::borrow::Cow::Borrowed(c)
+            } else {
+                std::borrow::Cow::Owned(crate::contact::Contact { set_index, color_index, ..c.clone() })
+            };
+            records[g].push(contact_record(&c, shape_key(c.shape_id_a), shape_key(c.shape_id_b)));
         }
     }
     // Joints.
@@ -219,7 +225,8 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
             } = island;
             let Some(&first) = bodies.first() else { continue };
             let g = group_of[first as usize];
-            records[g].push(island_record(*constraint_remove_count, *set_index == AWAKE_SET));
+            let awake = *set_index == AWAKE_SET || world.stood.contains_key(set_index);
+            records[g].push(island_record(*constraint_remove_count, awake));
         }
     }
     // The world's settings and the state that steps (`ser_world_config`'s fields). Masked: the capacity high-water
@@ -278,12 +285,22 @@ pub struct WorldRecordState {
     pub end_events: i32,
 }
 
+/// How long what a [`world_record`] says after the settings is: the step, the split, two rates, the end-event index and the compound count.
+const RECORD_STATE: usize = 8 + 16 + 4 * 4;
+
+/// `record`, a [`world_record`], as of another step and with this end-event index. `None` if it is too short to be one.
+pub fn world_record_as_of(record: &[u8], step: u64, end_events: i32) -> Option<Vec<u8>> {
+    let (at, events) = (record.len().checked_sub(RECORD_STATE)?, record.len() - 8);
+    let mut out = record.to_vec();
+    out[at..at + 8].copy_from_slice(&step.to_le_bytes());
+    out[events..events + 4].copy_from_slice(&end_events.to_le_bytes());
+    Some(out)
+}
+
 /// Reads a [`world_record`] from another machine. `None` unless it is one whose settings are `own`'s, a record of this
 /// world.
 pub fn read_world_record(record: &[u8], own: &[u8]) -> Option<WorldRecordState> {
-    // After the settings: the step, the split, two rates, the end-event index and the compound count.
-    const STATE: usize = 8 + 16 + 4 * 4;
-    let at = own.len().checked_sub(STATE)?;
+    let at = own.len().checked_sub(RECORD_STATE)?;
     let compounds = |r: &[u8]| r[r.len() - 4..].to_vec();
     if record.len() != own.len()
         || record[..at] != own[..at]
@@ -423,8 +440,9 @@ fn world_body_record(world: &World, keys: &Keys<'_>, key: u128, b: i32) -> Vec<u
     let body = &world.bodies[b as usize];
     let set = &world.solver_sets[body.set_index as usize];
     let local = body.local_index as usize;
-    let state = (body.set_index == AWAKE_SET).then(|| &set.body_states[local]);
-    body_record(body, &set.body_sims[local], state, key, &(keys.body_extra)(b))
+    let state = crate::solver_set::state_when_stopped(world, b);
+    let body = Body { set_index: crate::solver_set::set_when_stopped(world, b), ..body.clone() };
+    body_record(&body, &set.body_sims[local], state, key, &(keys.body_extra)(b))
 }
 
 /// `body` as the record holds it.
@@ -494,7 +512,10 @@ fn world_shape_record(world: &World, s: i32, key: (u128, u32)) -> Vec<u8> {
     let proxy = &tree.proxies[crate::broad_phase::proxy_id(shape.proxy_key) as usize];
     let node = &tree.nodes[proxy.node as usize];
     // Only the flag bits: the low 30 bits are the proxy id (a slot).
-    let flags = node.flag_index & !crate::dynamic_tree::NODE_INDEX_MASK;
+    let mut flags = node.flag_index & !crate::dynamic_tree::NODE_INDEX_MASK;
+    if crate::solver_set::marked_when_stopped(world, s) {
+        flags |= crate::dynamic_tree::MOVED_NODE;
+    }
     let leaf = Leaf { aabb: node.aabb, flags, category_bits: proxy.category_bits };
     shape_record(shape, key, world.fat_aabbs[s as usize], leaf)
 }
@@ -694,7 +715,9 @@ fn joint_sim<'a>(world: &'a World, joint: &Joint) -> Result<&'a JointSim, Encode
 fn world_joint_record(world: &World, keys: &Keys<'_>, bkey: &[u128], j: i32) -> Result<Vec<u8>, EncodeError> {
     let joint = &world.joints[j as usize];
     let (a, b) = (joint.edges[0].body_id, joint.edges[1].body_id);
-    Ok(joint_record(joint, joint_sim(world, joint)?, (keys.joint)(j), bkey[a as usize], bkey[b as usize]))
+    let (set_index, color_index) = crate::solver_set::joint_when_stopped(world, j);
+    let stopped = Joint { set_index, color_index, ..joint.clone() };
+    Ok(joint_record(&stopped, joint_sim(world, joint)?, (keys.joint)(j), bkey[a as usize], bkey[b as usize]))
 }
 
 /// `joint` as the record holds it.

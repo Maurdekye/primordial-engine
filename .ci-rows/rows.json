@@ -1,0 +1,211 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "30bd4b06214fd6c3bd345d80f58e3f0074e8a0c3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "far_uncut_somebody_stands_there_and_walks_home_3",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "30bd4b06214fd6c3bd345d80f58e3f0074e8a0c3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "far_uncut_somebody_stands_there_and_walks_home_3",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d7aba6133bad9064f37488eb3735e189b33074e2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-replica"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "30bd4b06214fd6c3bd345d80f58e3f0074e8a0c3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "far_uncut_somebody_stands_there_and_walks_home_7",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5a9c31c1c1bd85525ad539d88bb7305cb30c990e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive",
+    "--",
+    "what_came_and_waits_is_not_asked_for_again"
+   ],
+   "fails": [
+    "what_came_and_waits_is_not_asked_for_again"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6ca2d540c361a493fd977234a3116b99295679a1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_two_did_comes_side_by_side"
+   ],
+   "fails": [
+    "what_two_did_comes_side_by_side"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "03a0860bf9298b93bdfc518a89ea1309d3256541",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_is_asked_for_on_coming_is_there_at_once"
+   ],
+   "fails": [
+    "what_is_asked_for_on_coming_is_there_at_once"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4668bb34f4e19f24c62bf8707e0902022e8d6c0b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive",
+    "--",
+    "what_is_asked_for_on_coming_to_a_place_is_let_in_soon"
+   ],
+   "fails": [
+    "what_is_asked_for_on_coming_to_a_place_is_let_in_soon"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cca905ea4f8ceeced03820821513fd7edb658881",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_is_asked_for_on_coming_is_there_at_once"
+   ],
+   "fails": [
+    "what_is_asked_for_on_coming_is_there_at_once"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c2399bc4bfbcdeec1f7b1faf22c20c2b1b248c87",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_is_asked_for_on_coming_is_there_at_once"
+   ],
+   "fails": [
+    "what_is_asked_for_on_coming_is_there_at_once"
+   ],
+   "patch": "t8.patch"
+  }
+ ]
+}
