@@ -55,6 +55,28 @@ pub struct ObjectId {
     lo: u64,
 }
 
+/// What an object's id says it is, by its mark ([`ObjectId::of_player`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfPlayer {
+    Hand,
+    /// Also its drawn shape.
+    Body,
+}
+
+/// The lowest bits of an id, which hold the mark. So the ids stay as spread out as any, and what is left of the hash is 104 bits.
+const MARK_BITS: u128 = 0xff_ffff;
+
+impl OfPlayer {
+    const ALL: [OfPlayer; 2] = [OfPlayer::Hand, OfPlayer::Body];
+
+    const fn mark(self) -> u128 {
+        match self {
+            OfPlayer::Hand => 0x68_6e_64,
+            OfPlayer::Body => 0x62_6f_64,
+        }
+    }
+}
+
 impl ObjectId {
     pub const NONE: ObjectId = ObjectId { hi: 0, lo: 0 };
 
@@ -75,10 +97,24 @@ impl ObjectId {
         (!self.is_none()).then_some(self)
     }
 
-    /// The first 16 bytes of a hash, as a little-endian `u128`; 0 becomes 1, so a derived id is never NONE.
+    /// The first 16 bytes of a hash, as a little-endian `u128`; 0 becomes 1, so a derived id is never NONE. One that would have a mark
+    /// ([`Self::of_player`]) loses it.
     fn from_hash(h: Hash) -> ObjectId {
         let v = u128::from_le_bytes(h.0[..16].try_into().unwrap());
-        ObjectId::from_u128(if v == 0 { 1 } else { v })
+        let id = ObjectId::from_u128(if v == 0 { 1 } else { v });
+        if id.of_player().is_some() { ObjectId::from_u128(v ^ 1) } else { id }
+    }
+
+    /// The id of a player's hand or body: the same with its mark.
+    fn marked(h: Hash, what: OfPlayer) -> ObjectId {
+        let v = u128::from_le_bytes(h.0[..16].try_into().unwrap());
+        ObjectId::from_u128(v & !MARK_BITS | what.mark())
+    }
+
+    /// Whether this is the id of a player's hand or body, whether or not there is one. No other object made by an edit or by world logic
+    /// has such an id. So everybody can tell from an edit alone that it names one, wherever that is, and before its player has come.
+    pub fn of_player(self) -> Option<OfPlayer> {
+        OfPlayer::ALL.into_iter().find(|p| self.to_u128() & MARK_BITS == p.mark())
     }
 
     /// The `k`-th object an edit entry creates (2.1): `BLAKE3("pe.object" ‖ line ‖ author ‖ chain ‖ seq ‖ k)[..16]`.
@@ -99,7 +135,7 @@ impl ObjectId {
     pub fn hand(line: LineId, member: MemberKey, side: u8, admission: Frame) -> ObjectId {
         let mut h = Hasher::new("pe.hand");
         h.write_hash(&line.0).write(&member.0).write_u8(side).write_u64(admission.0);
-        ObjectId::from_hash(h.finish())
+        ObjectId::marked(h.finish(), OfPlayer::Hand)
     }
 
     /// A member's player body (world-model.md 8.2), created by world logic at admission in a preset with bodies:
@@ -107,7 +143,7 @@ impl ObjectId {
     pub fn body(line: LineId, member: MemberKey, part: u8, admission: Frame) -> ObjectId {
         let mut h = Hasher::new("pe.body");
         h.write_hash(&line.0).write(&member.0).write_u8(part).write_u64(admission.0);
-        ObjectId::from_hash(h.finish())
+        ObjectId::marked(h.finish(), OfPlayer::Body)
     }
 }
 
@@ -208,5 +244,25 @@ mod tests {
         assert_ne!(ObjectId::body(line, key, 0, Frame(9)), ObjectId::body(line, key, 0, Frame(10)));
         assert_ne!(ObjectId::body(line, key, 0, Frame(9)), ObjectId::hand(line, key, 0, Frame(9)));
         assert!(!a.is_none());
+    }
+
+    /// Hands and bodies can be told by their ids, and no other object has such an id, also if its hash ends like one. Red without the
+    /// flipped bit.
+    #[test]
+    fn only_hands_and_bodies_have_a_mark() {
+        let (line, key) = (LineId::origin(), MemberKey([7; 32]));
+        for f in 0..50 {
+            let hands = [0, 1].map(|side| ObjectId::hand(line, key, side, Frame(f)).of_player());
+            let bodies = [0, 1].map(|part| ObjectId::body(line, key, part, Frame(f)).of_player());
+            assert_eq!((hands, bodies), ([Some(OfPlayer::Hand); 2], [Some(OfPlayer::Body); 2]));
+        }
+        for p in OfPlayer::ALL {
+            let mut h = Hash([0xab; 32]);
+            h.0[..3].copy_from_slice(&(p.mark() as u32).to_le_bytes()[..3]);
+            assert_eq!(ObjectId::marked(h, p).to_u128(), u128::from_le_bytes(h.0[..16].try_into().unwrap()));
+            assert_eq!(ObjectId::from_hash(h).of_player(), None);
+            assert_eq!(ObjectId::from_hash(h).to_u128() ^ ObjectId::marked(h, p).to_u128(), 1);
+        }
+        assert_eq!(ObjectId::from_hash(Hash([0; 32])).to_u128(), 1);
     }
 }
