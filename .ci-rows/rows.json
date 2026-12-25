@@ -1,0 +1,61 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2d541dfdc1039f1f2686636e71e6ddc7bf848ead",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e466b51dedf6bee5e7c9c257ef2fda6ddb4a6264",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "how_far_a_chain_goes_is_waited_for_before_it_is_said_and_said_later_if_need_be"
+   ],
+   "fails": [
+    "how_far_a_chain_goes_is_waited_for_before_it_is_said_and_said_later_if_need_be"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9937cc442e09bb7450bbf72e9de0e1278c67d672",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "how_far_a_chain_goes_is_waited_for_before_it_is_said_and_said_later_if_need_be"
+   ],
+   "fails": [
+    "how_far_a_chain_goes_is_waited_for_before_it_is_said_and_said_later_if_need_be"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
