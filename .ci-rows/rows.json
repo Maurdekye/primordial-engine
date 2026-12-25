@@ -1,0 +1,138 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2c8b56009659cfdbc529df01e7f7244a8823b20c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "06efdb5c41278ab108c50ce1b4f4668589247767",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_newcomer_steps_again_only"
+   ],
+   "fails": [
+    "a_newcomer_steps_again_only_as_far_as_the_others_actions_are_here"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a0416c41f0f4d034ee155f39898d76e9b0c45c9c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_newcomer_steps_again_only"
+   ],
+   "fails": [
+    "a_newcomer_steps_again_only_as_far_as_the_others_actions_are_here"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8410327f8e95489e37392e840d9513dd4f06882e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "a_newcomer_steps_again_only"
+   ],
+   "fails": [
+    "a_newcomer_steps_again_only_as_far_as_the_others_actions_are_here"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "43c08ffcf3a41adfcf740212485471e8bd8c10d4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "walking",
+    "--",
+    "only_somebody_who_comes_in_waits_for_what_was_done_before"
+   ],
+   "fails": [
+    "only_somebody_who_comes_in_waits_for_what_was_done_before"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "43c08ffcf3a41adfcf740212485471e8bd8c10d4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--test",
+    "restore",
+    "--",
+    "after_an_import_nothing_waits_for_what_was_done_before"
+   ],
+   "fails": [
+    "after_an_import_nothing_waits_for_what_was_done_before"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
