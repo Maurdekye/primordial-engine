@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/here.rs b/crates/pe-world/src/here.rs
+index 0f00eed5d7cfa41bc9859dc8f0c11c0fc8d409e3..4e4ed7dc21c16d8c904ba8f4edccde53b6720028 100644
+--- a/crates/pe-world/src/here.rs
++++ b/crates/pe-world/src/here.rs
+@@ -450,7 +450,7 @@ impl World {
+             // What it named and what it did, where that was before it, and what it made or brought back where that is.
+             let mut changed = done.1.changed();
+             let its_own = || before.only_of_what_flew_off(&missed, named.union(&changed).copied().collect());
+-            if known && near_enough && done.1.only_wrote() && its_own() {
++            if known && near_enough && done.1.only_wrote() && its_own() && frame.0 == u64::MAX {
+                 return done;
+             }
+             let marks = before.mark_cells_of(named.union(&changed));

@@ -1,0 +1,101 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f8ff9ac2d6500818ae21ad0172710e5980384104",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--test",
+    "parts",
+    "--test",
+    "only_some"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f8ff9ac2d6500818ae21ad0172710e5980384104",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--test",
+    "again"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f8ff9ac2d6500818ae21ad0172710e5980384104",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--test",
+    "still",
+    "--test",
+    "cells"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4d4a3a08a0c7a5d71e8b79ac1b7b2ffc3ab3f7c0",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "parts",
+    "--",
+    "what_is_done_to_a_thing_that_flew_off_is_no_other_reason"
+   ],
+   "fails": [
+    "what_is_done_to_a_thing_that_flew_off_is_no_other_reason"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4d4a3a08a0c7a5d71e8b79ac1b7b2ffc3ab3f7c0",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--",
+    "what_both_threw_into_a_place_that_neither_has_waits_there"
+   ],
+   "fails": [
+    "what_both_threw_into_a_place_that_neither_has_waits_there"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
