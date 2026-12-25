@@ -1,0 +1,60 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "65a1356b5b58ecb93b785aeab31ce341c75a76fa",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "65a1356b5b58ecb93b785aeab31ce341c75a76fa",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "a_return_waits_while_something",
+    "two_who_step_their_past"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a47f3d0e0a65a1e65fe026a915488d6e81fbc483",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_is_stepped_again_from_later_on_holds_up_no_plan"
+   ],
+   "fails": [
+    "what_is_stepped_again_from_later_on_holds_up_no_plan"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
