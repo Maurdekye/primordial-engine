@@ -1,0 +1,98 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d57c23a3d6f4e26bb37814bc49dfa156929ac3db",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins_and_never_settles_anything_holds_nobody_up_for_long",
+    "whoever_joins_while_a_return_waits_settles_with_the_others",
+    "whoever_loses_everybody_right_after_joining_is_put_together_with_them"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3d7d9a9947a1a3fc28085641de5157ceea474102",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins_and_never_settles_anything_holds_nobody_up_for_long",
+    "whoever_joins_while_a_return_waits_settles_with_the_others",
+    "whoever_loses_everybody_right_after_joining_is_put_together_with_them"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e9b298757bd4392103400e2b225113f5f65615c5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins_and_never_settles_anything_holds_nobody_up_for_long",
+    "whoever_joins_while_a_return_waits_settles_with_the_others",
+    "whoever_loses_everybody_right_after_joining_is_put_together_with_them"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e9b298757bd4392103400e2b225113f5f65615c5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins",
+    "whoever_loses",
+    "whoever_came",
+    "whoever_comes",
+    "a_slow_one"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
