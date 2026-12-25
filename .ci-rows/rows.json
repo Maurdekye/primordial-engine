@@ -1,0 +1,80 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a531ee48e85083dc8871ac8c3a259d6ffda6cc73",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_place_is_stored_by_somebody_who_isn_t_there",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8ad6eae8e6c215ab9e3d5ce711795f43ea91e530",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8ad6eae8e6c215ab9e3d5ce711795f43ea91e530",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "to_and_fro"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5bb2c02572460e88002a09736f08c795b3d69aff",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--no-fail-fast"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

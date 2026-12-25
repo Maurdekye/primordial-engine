@@ -1,0 +1,110 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index da3020007bc0861558ecbee819aa2633450588dd..a8e7c2de03880a5b1ebbf3ef3a5370f4d0f6cc6c 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -28751,14 +28751,6 @@ pub(crate) mod tests {
+         let all_there = |s: &Sim| (-CRATES..=CRATES).all(|n| in_world(s, n).is_some());
+         assert!(sims.iter().all(all_there), "nothing went from anybody's memory");
+         assert_eq!(sims[0].exchange.counts().wrong, 0);
+-        // From here on the test goes on to its end and says all that was wrong at once: each run takes a quarter of an hour.
+-        let mut wrong: Vec<String> = Vec::new();
+-        let mut check = |is: bool, what: String| {
+-            if !is {
+-                println!("WRONG: {what}");
+-                wrong.push(what);
+-            }
+-        };
+         // While nothing happens nothing more is fetched.
+         let before = sims[0].exchange.counts();
+         let snap = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world");
+@@ -28782,47 +28774,39 @@ pub(crate) mod tests {
+         // The place that a player's body is in is another in every state, since their row says when they were last heard. That one is still fetched each time: it is to end before v0.4.0 is out
+         // (@engine-architect). No other is.
+         let w = snap(&sims[1]);
+-        let them = sims[1].local_member().expect("a player");
+-        let theirs = w.body_of(them).and_then(|b| w.places().cell(b)).expect("a body in a place");
++        let theirs = w.body_of(members[1].0).and_then(|b| w.places().cell(b)).expect("a body in a place");
+         let named = &sims[0].exchange.named[named..];
+-        let only_theirs = named.iter().all(|(_, _, cell, same)| *same || *cell == theirs);
+-        check(only_theirs, format!("only {theirs:?} may be named: {named:?}"));
++        assert!(named.iter().all(|(_, _, cell, same)| *same || *cell == theirs), "{theirs:?}: {named:?}");
+         let but = named.iter().filter(|(_, _, cell, same)| !same && *cell == theirs).count() as u64;
+-        let quiet = idle.asked > before.asked && idle.fetched <= before.fetched + but;
+-        check(quiet, format!("while nothing happens: {before:?}, {idle:?}"));
+-        check(idle.refused == [0; 4], format!("everything that came went in: {:?}", idle.refused));
++        assert!(idle.asked > before.asked && idle.fetched <= before.fetched + but, "{before:?}, {idle:?}");
++        let refused = sims[0].exchange.counts().refused;
++        assert_eq!(refused, [0; 4], "everything that came went in");
+ 
+         moves(&mut sims[1], other);
+         run(&mut sims, 170 * hz + 10, &mut on);
+         sims[1].leave();
+         let end = run(&mut sims, 200 * hz, &mut |s| s.leave_status() != LeaveStatus::Pending);
+         println!("they left after {:.1} s", (end - 170 * hz) as f64 / hz as f64);
+-        check(end < 170 * hz + 14 * hz, format!("the first one had it, and they didn't just wait: left at {end}"));
++        assert!(end < 170 * hz + 14 * hz, "the first one had it, and they didn't just wait");
+         file.save(&sims[0].to_save().expect("a state"));
++        assert!(is_at(other), "{:?}", file.places()[&crate_at(other)]);
+         let all = file.places();
+-        check(is_at(other), format!("in the file after they left: {:?}", all.get(&crate_at(other))));
+-        let lacks: Vec<i32> = (-CRATES..=CRATES).filter(|n| !all.contains_key(&crate_at(*n))).collect();
+-        check(lacks.is_empty(), format!("not in the file: crates {lacks:?}"));
++        assert!((-CRATES..=CRATES).all(|n| all.contains_key(&crate_at(n))));
+ 
+         // The first one goes there: both are where they were left, and nobody says that the place lacks its real state.
+         run(&mut sims, 300 * hz, &mut on);
+         let z = z(&sims[0]);
+-        check(z.abs() > there.abs() - 10.0, format!("the first one goes there, and is at {z}"));
++        assert!(z.abs() > there.abs() - 10.0, "{z}");
+         for n in [one, other] {
+             let is = in_world(&sims[0], n);
+-            let is_there = is.is_some_and(|is| (0..3).all(|a| (is[a] - to(n)[a]).abs() < 0.05));
+-            check(is_there, format!("crate {n} is at {is:?} for the first one, not {:?}", to(n)));
++            assert!(is.is_some_and(|is| (0..3).all(|a| (is[a] - to(n)[a]).abs() < 0.05)), "crate {n} is at {is:?}");
+         }
+         file.save(&sims[0].to_save().expect("a state"));
+-        let all = file.places();
+-        let both = [one, other].map(|n| all.get(&crate_at(n)).copied());
+-        check(is_at(one) && is_at(other), format!("and the file still has them there: {both:?}"));
++        assert!(is_at(one) && is_at(other), "and the file still has them there: {:?}", file.places()[&crate_at(one)]);
+         let world = crate::api::snapshot_of(&*sims[0].replica).expect("a world");
+-        let begun = world.begun_in((Frame(0), Frame(300 * hz)));
+-        check(begun.is_empty(), format!("said to lack their real state: {begun:?}"));
++        assert_eq!(world.begun_in((Frame(0), Frame(300 * hz))), []);
+         drop(sims);
+         file.remove();
+-        assert!(wrong.is_empty(), "{wrong:#?}");
+     }
+ 
+     /// (Every player holds the whole domain) A guest moves a crate far away and leaves. The first player, whose machine has the domain's file, has it
+diff --git a/crates/pe-replica/tests/telling.rs b/crates/pe-replica/tests/telling.rs
+index 8c9316efdef7cdbfbc072860c983e6f71ffe8507..fab3ce91fccb9a71a0f66763138b1e661308af05 100644
+--- a/crates/pe-replica/tests/telling.rs
++++ b/crates/pe-replica/tests/telling.rs
+@@ -1581,13 +1581,25 @@ fn towers_pushed_about(beside: bool, all: bool) -> u64 {
+ }
+ 
+ /// What the player of `m`, `who`, says of the places in which `things` lie, as of the newest state that they can give.
++#[track_caller]
+ fn says(m: &Machine, who: MemberKey, things: &[ObjectId]) -> pe_seams::far::Answer {
+     use pe_seams::far::{Answer, PlaceIs};
+     let places = m.r.world().world().places();
+     let cells: BTreeSet<CellKey> = things.iter().filter_map(|x| places.cell(*x)).collect();
+     let cells: Vec<(CellKey, Known)> = cells.into_iter().map(|c| (c, known(false))).collect();
+     let now = m.r.frame().0;
+-    let given = (now.saturating_sub(40)..now).rev().find_map(|f| m.r.cells_at(Frame(f), &cells)).expect("a kept state");
++    let last = || now.saturating_sub(40)..now;
++    let given = last().rev().find_map(|f| m.r.cells_at(Frame(f), &cells)).unwrap_or_else(|| {
++        // Which states there are, and what of these places is a guess: one of the two is why there is none to give.
++        let kept: Vec<u64> = last().filter(|f| m.r.cells_at(Frame(*f), &[]).is_some()).collect();
++        let (w, open) = (m.r.world().world(), m.r.world().world().open());
++        let of = |x: &ObjectId| (*x, open.things.get(x), places.cell(*x), w.leans(*x).cloned(), w.is_copy(*x));
++        let things: Vec<_> = open.things.keys().map(of).collect();
++        panic!(
++            "no state to give of {cells:?} at frame {now}. Kept: {kept:?}. Open cells: {:?}. Guesses: {things:?}",
++            open.cells
++        )
++    });
+     // As a game says it, with what the physics has of the bodies.
+     let is = |c: &CellKey| {
+         let alone = m.r.cells_at(given.at, &[(*c, known(false))]).expect("a kept state").to_bytes().expect("bytes");
