@@ -18,7 +18,7 @@ const OWN: [ComponentId; 2] = [ComponentId(ComponentId::FIRST_USER + 1), Compone
 const MARKS: ComponentId = ComponentId(ComponentId::FIRST_USER + 3);
 const STOPPED: ComponentId = ComponentId(ComponentId::FIRST_USER + 4);
 const ENGINE: &[EngineComponent<'static>] =
-    &[EngineComponent { name: "pe.BodyState", id: BodyState::ID, scripts_may_write: false }];
+    &[EngineComponent { name: "pe.BodyState", id: BodyState::ID, scripts_may_write: false, tag: None }];
 
 /// The script's rows on three bodies after a step, whose hashes are all `hash`.
 fn after(wasm: &[u8], hash: u8) -> Vec<Vec<u8>> {
