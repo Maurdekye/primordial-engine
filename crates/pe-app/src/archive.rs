@@ -1678,8 +1678,8 @@ f 5 6 12 11\nf 6 1 7 12\n";
         assert_eq!(object_name(Path::new("/x/.obj")), ".obj");
     }
 
-    /// The worker over the plane's world, and that world's ports.
-    fn started(tag: &str) -> (Arc<Archive>, crate::api::Ports) {
+    /// The worker over the plane's world, that world's ports, and the test's folder.
+    fn started(tag: &str) -> (Arc<Archive>, crate::api::Ports, PathBuf) {
         let snap = crate::serve::tests::plane();
         let me = MemberKey([1; 32]);
         let facts = crate::api::Facts {
@@ -1692,14 +1692,14 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let ports = crate::api::Ports::new(snap, facts, || {});
         let domain = Service::new(false, crate::home::Store::at(d.clone()), ports.shared.clone(), Vec::new(), Some(me));
         let folders = Arc::new(Mutex::new(Folders::load(&d)));
-        (Archive::start(ports.api(), me, Arc::new(domain), folders, Vec::new()).expect("started"), ports)
+        (Archive::start(ports.api(), me, Arc::new(domain), folders, Vec::new()).expect("started"), ports, d)
     }
 
     /// In the window the Archive is taken with the button that presses its panel: it stays in the hand as the button goes up
     /// and as the pointer crosses the panel, a click on a button presses it, and one beside the panel puts it down.
     #[test]
     fn in_the_window_the_panel_is_pressed_while_the_archive_is_held() {
-        let (a, _ports) = started("window");
+        let (a, _ports, d) = started("window");
         let until = Instant::now() + Duration::from_secs(20);
         let version = |past: u64| {
             while a.shown().version <= past {
@@ -1756,12 +1756,13 @@ f 5 6 12 11\nf 6 1 7 12\n";
         assert!(frame(&mut ui, beside, false, 0));
         assert!(!frame(&mut ui, beside, true, 1), "a click beside it puts it down");
         assert!(a.stop(Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A click made on a panel that has changed since does nothing: its button may stand for another file by now.
     #[test]
     fn a_click_on_an_older_panel_is_dropped() {
-        let (a, _ports) = started("stale");
+        let (a, _ports, d) = started("stale");
         let until = Instant::now() + Duration::from_secs(20);
         let wait = |want: &dyn Fn(&Shown) -> bool| {
             while !want(&a.shown()) {
