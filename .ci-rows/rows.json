@@ -1,0 +1,177 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7bcf0f01a33a1a4601491fc276302f6e35bfc22b",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "again",
+    "--",
+    "scripts::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4c436a35dab3856c858cf6a5e65efcb0e9c62112",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "again",
+    "--",
+    "scripts::"
+   ],
+   "fails": [
+    "scripts::a_script_elsewhere_leaves_a_return_as_it_is"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "95cac6e5db7afca118d123cab8bb935aae3589ae",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "again",
+    "--",
+    "scripts::"
+   ],
+   "fails": [
+    "scripts::a_script_on_something_that_joins_late_ends_it"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "15db8a890f57b463d793724837466e9ccc3159a7",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "again",
+    "--",
+    "scripts::"
+   ],
+   "fails": [
+    "scripts::a_script_on_something_that_joins_late_ends_it"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4643f2974cfae216ac38059593b51d26ccf2a69a",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "again",
+    "--",
+    "scripts::"
+   ],
+   "fails": [
+    "scripts::a_script_elsewhere_that_changes_what_lies_in_no_place_ends_it"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a1b79bb7e6328cea68432963ace30c2d4a542e79",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "again",
+    "--",
+    "scripts::"
+   ],
+   "fails": [
+    "scripts::a_script_elsewhere_that_changes_what_lies_in_no_place_ends_it"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0b3250b724a9e23c4b93b1bd8896d57315c40656",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "again",
+    "--",
+    "scripts::"
+   ],
+   "fails": [
+    "scripts::a_missing_module_matters_only_where_its_script_runs"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "10ffbd36ba3496f0e71f482d8337c2d38b065d59",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "again",
+    "--",
+    "scripts::"
+   ],
+   "fails": [
+    "scripts::a_missing_module_matters_only_where_its_script_runs"
+   ],
+   "patch": "t8.patch"
+  }
+ ]
+}
