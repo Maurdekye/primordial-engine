@@ -1,0 +1,265 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9b66df6aa9acaa43e0d19ff174ac8e0434c7cb27",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_both_did",
+    "what_goes_where_only_one",
+    "what_two_did_apart",
+    "one_who_comes_back_to_two",
+    "what_stood_where_only_one",
+    "who_comes_back_after_somebody_else_joined_makes_one_world_with_both"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c4a998d2dcc92c484813230839418b40ee196fdd",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_place_is_stored_by_somebody_who_isn_t_there",
+    "what_a_guest_left_stands_beside",
+    "what_a_friend_does_far_away_is_saved",
+    "nothing_goes_when_how_far_things_are_there_changes",
+    "exchange::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c4a998d2dcc92c484813230839418b40ee196fdd",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "an_answer_may_name_the_place_that_a_sun_lies_in",
+    "what_comes_for_a_place_on_its_way"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4f68c3254dd4788e0d555c570a0fb0f3f63cd4b6",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "what_is_stated_of_a_place_counts_while_it_is_like_that"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4f68c3254dd4788e0d555c570a0fb0f3f63cd4b6",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "exchange::",
+    "a_place_is_stored_by_somebody_who_isn_t_there",
+    "what_a_guest_left_stands_beside",
+    "what_a_friend_does_far_away_is_saved",
+    "nothing_goes_when_how_far_things_are_there_changes",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "71bc0e682c1d314a6b3f76ed16aa0f5a84db88d6",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "--release",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "three_parts",
+    "nobody_goes_by",
+    "nobody_s_copies",
+    "a_box_that_somebody_changed"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "71bc0e682c1d314a6b3f76ed16aa0f5a84db88d6",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "--release",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "what_an_edit_did",
+    "what_is_copied_from",
+    "what_is_left_of",
+    "whoever_has_both",
+    "whoever_walks_away",
+    "what_comes_to_where_nobody"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "de570c59ffb68c8ecf3a5290b138036ea079c65a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--test",
+    "walking",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3fe6bfeac944c1fc66e329d6e3ff1e0dbd36ac37",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--locked",
+    "--",
+    "an_answer_may_name_the_place_that_a_sun_lies_in"
+   ],
+   "fails": [
+    "an_answer_may_name_the_place_that_a_sun_lies_in"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "569725ccbb837747f5876c85fbd9506ec1f358e3",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--locked",
+    "--",
+    "what_is_stated_of_a_place_counts_while_it_is_like_that"
+   ],
+   "fails": [
+    "what_is_stated_of_a_place_counts_while_it_is_like_that"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2969b4d86c8cb08b2a5c81b67d007d9fc58db468",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--locked",
+    "--",
+    "what_is_stated_of_a_place_counts_while_it_is_like_that"
+   ],
+   "fails": [
+    "what_is_stated_of_a_place_counts_while_it_is_like_that"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "db7a549816cf6554f4f9bdf9549c29893d71f379",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "exchange::tests::what_became_empty_is_fetched_too"
+   ],
+   "fails": [
+    "what_became_empty_is_fetched_too"
+   ],
+   "patch": "t8.patch"
+  }
+ ]
+}

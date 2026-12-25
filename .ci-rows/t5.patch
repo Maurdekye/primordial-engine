@@ -1,0 +1,14 @@
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 452517c5d0f10dbf374bc8b59e341a30e34e9475..23ae5d40e8f8951dc7b6b02260a2f98841b0bba8 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -448,7 +448,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let mut here = w.here().clone();
+         // The largest places are here in any world, and the map doesn't name them. What lies in them has gone in by itself.
+         let small = here.all_from().unwrap_or(i32::MAX);
+-        for (c, is) in a.places.iter().filter(|(c, _)| c.level < small) {
++        for (c, is) in &a.places {
++            let _ = small;
+             // An older copy that is a guess stays old, however new it is.
+             if !matches!(is, PlaceIs::Guess(_)) && w.as_of(c) < Some(a.at) {
+                 let since = if a.alone.contains(c) { f } else { a.at };
