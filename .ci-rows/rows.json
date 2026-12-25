@@ -1,0 +1,223 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b2cdf0b31bfb1b3131c222e482d16d1f36a25e23",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_still_loads_keeps_no_news_of_far_places",
+    "whoever_joins_and_never_settles_anything_holds_nobody_up",
+    "whoever_lets_go_of_their_part",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b2cdf0b31bfb1b3131c222e482d16d1f36a25e23",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "part_start::",
+    "two_who_load_as_everybody_leaves",
+    "whoever_has_just_come_as_everybody",
+    "with_nobody_left_who_has_it_all",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3c2767e548b558618e006207bb2758f68ab6d2ae",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_still_loads_keeps_no_news_of_far_places",
+    "--nocapture"
+   ],
+   "fails": [
+    "whoever_still_loads_keeps_no_news_of_far_places_from_the_others"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "16ceed3b6a16e554a6b87c9f6b5dc9dad8a2424b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_who_load_as_everybody_leaves",
+    "whoever_lacks_what_was_done_since",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "fails": [
+    "two_who_load_as_everybody_leaves_don_t_wait_for_each_other_for_good",
+    "whoever_lacks_what_was_done_since_can_t_stay_alone"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bd27fe7b9afae6e3443da4f27ce61f0822752c5e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_lacks_what_was_done_since",
+    "whoever_has_just_got_it",
+    "--nocapture"
+   ],
+   "fails": [
+    "whoever_lacks_what_was_done_since_can_t_stay_alone",
+    "whoever_has_just_got_it_gives_it"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "123dd34bddf517da1581478a21f29fcddbe52ae1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=2",
+    "what_is_thrown_out_of_a_place_by",
+    "what_was_thrown_by_whoever_gives_no_notes"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e110b8ba0dbeec82820074f7715f3dc1f8762f40",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=2",
+    "what_is_thrown_out_of_a_place_by",
+    "what_was_thrown_by_whoever_gives_no_notes"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "123dd34bddf517da1581478a21f29fcddbe52ae1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-seams",
+    "--features",
+    "pe-replica/logic"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "123dd34bddf517da1581478a21f29fcddbe52ae1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_rests_in_their_range_isnt_worked_out",
+    "thrown_into_a_far_tower"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e754e8a01d0953b5d098f94c56fd23ba0e7d900a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=2",
+    "what_is_thrown_out_of_a_place_by",
+    "what_was_thrown_by_whoever_gives_no_notes"
+   ],
+   "patch": "t7.patch"
+  }
+ ]
+}
