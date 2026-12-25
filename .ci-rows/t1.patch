@@ -1,0 +1,14 @@
+diff --git a/crates/pe-core/src/coords.rs b/crates/pe-core/src/coords.rs
+index 7d9d7e282fb0ba4dbdcfe583ec3e33286fcdd461..846eda54f9dda9c815eb9fb1aa074e48b598de4e 100644
+--- a/crates/pe-core/src/coords.rs
++++ b/crates/pe-core/src/coords.rs
+@@ -363,6 +363,9 @@ impl CellKey {
+         let (mut chunk, mut local) = ([0i64; 3], [0.0; 3]);
+         for a in 0..3 {
+             if self.level < 0 {
++                if cell_size(0).is_some() {
++                    return None; // red: only whole chunks have one
++                }
+                 let within = self.c[a] & ((1i128 << -self.level) - 1);
+                 if within as f64 as i128 != within {
+                     return None;

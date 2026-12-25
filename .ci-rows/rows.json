@@ -1,0 +1,95 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4d3d4338102067fff4697c16783eafeeb448c5a0",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-core",
+    "--lib"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4d3d4338102067fff4697c16783eafeeb448c5a0",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "still",
+    "--test",
+    "walking",
+    "--test",
+    "cells"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4d3d4338102067fff4697c16783eafeeb448c5a0",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "again",
+    "--test",
+    "joined"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8e0e7ea4f128b9bf7e3798c0700bcecd7a1d3530",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-core",
+    "--lib",
+    "a_cell_begins_at_its_corner"
+   ],
+   "fails": [
+    "a_cell_begins_at_its_corner"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8e0e7ea4f128b9bf7e3798c0700bcecd7a1d3530",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "still",
+    "--",
+    "what_is_fixed_around_places_is_looked_up_once"
+   ],
+   "fails": [
+    "what_is_fixed_around_places_is_looked_up_once"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
