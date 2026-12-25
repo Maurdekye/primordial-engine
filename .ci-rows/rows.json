@@ -1,0 +1,157 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fd0bd752f515f8b3099c4f60d4c5577006be616f",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "one_against_one_goes_by_the_rule_and_both_have_the_same",
+    "whoever_goes_wrong_once_puts_it_right_alone",
+    "two_whose_words_and_worlds_have_parted"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4a5891b2debe6f4be7bf5374a0709dbd350be536",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "statements",
+    "what_differed_once"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d62cdd9c5b69107a874fb0455010b7543575749c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_26_2"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d62cdd9c5b69107a874fb0455010b7543575749c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_26_2"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d62cdd9c5b69107a874fb0455010b7543575749c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_26_2"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9b0148589c5752995aaa17ec77914eeb1a93f062",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "one_against_one_goes_by_the_rule_and_both_have_the_same",
+    "whoever_goes_wrong_once_puts_it_right_alone",
+    "two_whose_words_and_worlds_have_parted"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "198a36950819b07a4a295d405af2ffce4cf77024",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "statements",
+    "what_differed_once"
+   ],
+   "fails": [
+    "what_differed_once_holds_nobody_up_for_good"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
