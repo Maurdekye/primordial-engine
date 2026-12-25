@@ -1,0 +1,48 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ae725299fc0b41dd1f8fce8f98e0a32f664f5963",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--test-threads",
+    "2",
+    "--nocapture",
+    "what_is_drawn_far_away_is_in_the_domain_s_file",
+    "whoever_stores_asks_once_more_before_they_leave"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e0fb886370d5b594bf622079da6798409256cfb0",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_is_drawn_far_away_is_in_the_domain_s_file"
+   ],
+   "fails": [
+    "what_is_drawn_far_away_is_in_the_domain_s_file"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

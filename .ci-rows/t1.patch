@@ -1,0 +1,16 @@
+diff --git a/crates/pe-app/src/blobs.rs b/crates/pe-app/src/blobs.rs
+index d7dd2dbb175951944892695e37b6e3e75e264a1a..e97f7b25511f2cf159a265414c10fe19c46a97e7 100644
+--- a/crates/pe-app/src/blobs.rs
++++ b/crates/pe-app/src/blobs.rs
+@@ -96,7 +96,10 @@ impl BlobLoop {
+     /// also those that came with a place, whatever way it came in: every [`LOOKS`], for what differs since the last time.
+     pub(crate) fn on_view(&mut self, view: &FrameView, replica: &dyn Replica, agree: &dyn Agreement, now: HostTime) {
+         let Some(own) = crate::api::snapshot_of(replica) else { return };
+-        // The world beside this one, while the player is in that.
++        // RED: only once, and nothing that comes later.
++        if !self.scan {
++            return;
++        }
+         let beside = replica.looked_at().and_then(crate::api::snapshot_of);
+         let store = own.blob_store().clone();
+         let scan = self.scan || view.changes.iter().any(|r| matches!(r.outcome, Outcome::Unknown { .. }));
