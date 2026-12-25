@@ -177,6 +177,7 @@ pub(super) struct Face {
     node: Node,
     chosen: bool,
     alert: bool,
+    waits: bool,
     hover: bool,
     pressed: bool,
 }
@@ -205,6 +206,10 @@ impl Face {
             }
         } else if self.hover {
             hoop(&mut c, AT, 44., 2., 1.);
+        }
+        if self.waits {
+            c.fill_disc([AT[0] + 30., AT[1] - 30.], 11., INK, 1.);
+            c.fill_disc([AT[0] + 30., AT[1] - 30.], 8., GOLD, 1.);
         }
         glyph(&mut c, self.node.glyph, AT, 2.15, if glow > 0.5 { INK } else { CHALK });
         c.label([160., 124.], &self.node.label, 44., 320., if self.chosen { GOLD } else { CHALK });
@@ -338,6 +343,7 @@ impl Gnomon {
                         node: n.clone(),
                         chosen: Some(n.id) == self.dial.selected,
                         alert: Some(n.id) == self.dial.alert,
+                        waits: Some(n.id) == self.dial.waits,
                         hover: Some(n.id) == dial.0,
                         pressed: Some(n.id) == dial.1,
                     },

@@ -1,0 +1,25 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "abb75a1865a4d87c7f1f561de0ff8731ed9fe6dc",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::after_a_crash_whoever_is_far_still_hears_what_happens"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
