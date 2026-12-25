@@ -1,0 +1,112 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "aa2737ee7ab5a0271d76076d456b8c2132d59fc9",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f9c0af6ac068fb2fb30980eed3f69145cf5a7894",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "nobody_waits_for_whoever_still_loads"
+   ],
+   "fails": [
+    "nobody_waits_for_whoever_still_loads_and_everybody_does_from_then_on"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "538aefecaad2e959b260d24de86111736568c9c0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "nobody_waits_for_whoever_still_loads"
+   ],
+   "fails": [
+    "nobody_waits_for_whoever_still_loads_and_everybody_does_from_then_on"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "aa2737ee7ab5a0271d76076d456b8c2132d59fc9",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_who_load_at_the_same_time",
+    "whoever_still_loads_as_everybody_leaves",
+    "whoever_loads_on_a_slow_line",
+    "whoever_still_loads_holds_nobody_up",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8a23a4a706a0a4941f341d5405d4395e5c1a5970",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_who_load_at_the_same_time",
+    "whoever_still_loads_as_everybody_leaves",
+    "whoever_loads_on_a_slow_line",
+    "whoever_still_loads_holds_nobody_up",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "fails": [
+    "whoever_loads_on_a_slow_line_has_all_that_was_done_meanwhile"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
