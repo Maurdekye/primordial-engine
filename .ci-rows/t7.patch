@@ -1,0 +1,189 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index bc1cd3b5b37b27662f1a58629a180311fde1b91b..34bd43ce3ac056bcc398670d28130a68cfb308c2 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -24256,6 +24256,102 @@ pub(crate) mod tests {
+         (sims, f)
+     }
+ 
++    /// (Regions, step 3c; @engine-architect) Two friends walk along the row, one 40 m behind the other, and a third player stays where they began, with all of
++    /// it. The one in front loads places all the time, and the one behind gets them from them. Both always have what is around them, the same
++    /// as the third one, and all three settle. Whoever loads can still give what they had at their newest stated frame: red with that frame spoiled by
++    /// each place that comes in as of it (they gave as of one two seconds older, and mostly nothing at all).
++    #[test]
++    #[cfg_attr(
++        debug_assertions,
++        ignore = "release only: two minutes of three games on scripted time (run with --release)"
++    )]
++    fn whoever_follows_somebody_who_loads_gets_the_places_from_them() {
++        use pe_seams::test_util::TestKeys;
++        let hz = u64::from(RATE.hz());
++        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
++        let (keys, hub) = (TestKeys::new(12, 3), Hub::default());
++        // They walk towards where it counts down.
++        let members: Vec<_> = [0.0, -40.0, 0.0].into_iter().enumerate().map(|(i, z)| (keys.key(i), z)).collect();
++        for (a, b) in (0..3).flat_map(|a| (0..3).map(move |b| (a, b))).filter(|(a, b)| a != b) {
++            hub.delay.lock().expect("the delays").insert((keys.key(a), keys.key(b)), 25_000_000);
++        }
++        let world = a_row_of_crates(pe_world::preset::m1_line(), &members);
++        let game = |i: usize| a_game_at(Budget::new(RATE), i, &world, &keys, (&hub, &clock), Strolls(0.0, 0.0), true);
++        let walks = |i: usize| {
++            let goes = Arc::new(SetsOff(1.0, [10.0, f64::INFINITY]));
++            game(i).with_moves(goes).with_letting_go(Box::new(|_| true))
++        };
++        let mut sims = vec![game(0), walks(1), walks(2)];
++        // For each of the two, since when a crate near them isn't as it is for the first player, and the longest that took. For the one in front, how
++        // far back the frame lies that others are given places of.
++        let mut lacks: [BTreeMap<i32, u64>; 2] = Default::default();
++        let (mut longest, mut oldest, mut seen) = ([(0, 0); 2], (0, 0), std::collections::BTreeSet::new());
++        let (loads, end) = (20 * hz, 110 * hz);
++        for f in 1..=end {
++            let now = clock.host_time_of(Frame(f));
++            hub.now.store(now.0, Ordering::SeqCst);
++            for s in &mut sims {
++                s.tick(now).expect("ticked");
++            }
++            if f < loads {
++                continue;
++            }
++            let given = sims[1].replica.walks().and_then(|w| w.asks_as_of()).map_or(0, |at| at.0);
++            oldest = oldest.max((f - given.min(f), f));
++            let views = [0, 1, 2].map(|i: usize| sims[i].replica.view());
++            let at = |i: usize| (views[i].heads.iter().find(|h| h.own).expect("a head").pos - Pos::ORIGIN).0[2];
++            for (i, lacks) in [1, 2].into_iter().zip(&mut lacks) {
++                for n in -CRATES..=CRATES {
++                    let [whole, part] = [0, i].map(|i| views[i].objects.get(crate_at(n)).map(|o| (o.pos, o.rotation)));
++                    let is_near = (8.0 * f64::from(n) + 4.0 - at(i)).abs() < 24.0;
++                    if !is_near || part == whole {
++                        lacks.remove(&n);
++                    } else {
++                        let since = *lacks.entry(n).or_insert(f);
++                        longest[i - 1] = longest[i - 1].max((f - since + 1, f));
++                    }
++                    if is_near {
++                        seen.insert((i, n));
++                    }
++                }
++            }
++            if f.is_multiple_of(10 * hz) {
++                let counts = [0, 1, 2].map(|i: usize| sims[i].walk_counts());
++                println!(
++                    "{f}: at {:.0} and {:.0}, lacked {longest:?}, gave as of {oldest:?} back; {counts:?}",
++                    at(1),
++                    at(2)
++                );
++                assert!((30.0..50.0).contains(&(at(2) - at(1))), "one behind the other: {} and {}", at(1), at(2));
++            }
++        }
++        let far = (along_the_row(&sims[1]).abs(), along_the_row(&sims[2]).abs());
++        let counts = [0, 1, 2].map(|i: usize| sims[i].walk_counts());
++        println!(
++            "{far:?} m on, {} crates seen, lacked {longest:?}, gave as of {oldest:?} back; {counts:?}",
++            seen.len()
++        );
++        assert!(far.1 > 60.0 && seen.len() > 24, "{far:?}, {}", seen.len());
++        assert!(counts[1].things > 0 && counts[2].things > 0, "both loaded something: {counts:?}");
++        // The third player has all of it and asks nobody.
++        assert!(counts[1].given > 0, "the one behind got none of it from the one in front: {counts:?}");
++        assert!(counts.iter().all(|c| c.wrong == 0 && c.differed == 0), "{counts:?}");
++        assert!(longest.iter().all(|l| l.0 < 3 * hz), "a crate near them was lacking for {longest:?} frames");
++        // One is stated every two seconds, and it takes the floor about a second to pass it.
++        assert!(oldest.0 < 4 * hz, "the newest frame that the one in front gives lies {oldest:?} frames back");
++        for (i, s) in sims.iter_mut().enumerate() {
++            let last = s.agree.stating().expect("it states").settled().map_or(0, |f| f.0);
++            assert!(last + 4 * hz > end, "member {i} settled {last} last of {end}");
++        }
++        nothing_is_lost(&sims);
++    }
++
++    /// How far along the row a player's head is in their own game.
++    fn along_the_row(s: &Sim) -> f64 {
++        let view = s.replica.view();
++        (view.heads.iter().find(|h| h.own).expect("a head").pos - Pos::ORIGIN).0[2]
++    }
++
+     /// Its `losing_at` for a game: half a second of what was stepped by second 10.
+     fn loses_something(
+         r: pe_replica::ReplicaImpl<crate::fault::FaultWorld>,
+@@ -26237,16 +26333,6 @@ pub(crate) mod tests {
+             for s in &mut sims {
+                 s.tick(now).expect("ticked");
+             }
+-            if f.is_multiple_of(60) {
+-                for (i, s) in sims.iter().enumerate() {
+-                    println!(
+-                        "GIVEN {f} player {i}: at {:?}, {:?}, {:?}",
+-                        s.replica.frame().0,
+-                        s.walk_counts(),
+-                        s.returned()
+-                    );
+-                }
+-            }
+             let far = || {
+                 let first = body(&sims[0]);
+                 Some(place(&sims[0], first)?.dist2(&place(&sims[2], first)?).sqrt())
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 0a6af1924737e83c96ea0c6d60060856b1e8e948..b93b85cd6dcd0ace9fdd24d9d6d478b17e767cf5 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -704,19 +704,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.wanted_again(&a);
+         let at = a.at;
+         let given = self.changes_in_given(&a);
+-        println!(
+-            "GIVEN {:?} at {:?} takes in as of {at:?}: {} cells, {} of them here ({:?}), {} things, replaces {}, older {}, woke {}, told {:?}",
+-            self.telling.me.map(|m| m.0[0]),
+-            self.frame,
+-            a.cells.len(),
+-            a.cells.iter().filter(|(c, _)| self.world.part_world().is_some_and(|w| w.here().has(c))).count(),
+-            a.cells.iter().map(|(c, _)| (c.level, c.c)).take(6).collect::<Vec<_>>(),
+-            a.ids.len(),
+-            a.replaces,
+-            a.older.as_ref().map_or(0, |o| o.len()),
+-            a.woke,
+-            a.named
+-        );
+         self.names_arrival(&a);
+         self.cells.arrivals.add(a);
+         self.begin_again_at(at);
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 3e4df541228fe09f708a7b765beeafc841164d81..4af37ef20cb7f3d28131920bfe4ca092de9a8935 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -221,27 +221,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let none = |word| Gave { at: w.at, ..Gave::none(w.cells.len(), word) };
+         let newest = self.given_frames().next();
+         if !self.given_frames().any(|f| f == w.at) {
+-            println!(
+-                "GIVEN {:?} at {:?} can't give as of {:?}, newest {newest:?}; lacks an action {}, open loss {:?}, late {:?}",
+-                self.telling.me.map(|m| m.0[0]),
+-                self.frame,
+-                w.at,
+-                self.lacks_an_action(),
+-                self.open_loss(),
+-                self.late_low()
+-            );
+-            for (f, k) in self.given.iter().rev().take(3) {
+-                let stated = self.sig_heads.get(f);
+-                let v = stated.and_then(|s| s.vector.as_ref());
+-                println!(
+-                    "GIVEN   {f:?}: came {}, part {}, entries {:?}, near {}, anew {}",
+-                    k.came == self.cells.arrivals.came_before(f.next()),
+-                    stated.is_some_and(|s| s.part.is_some()),
+-                    v.map(|v| v.same_history(&k.key.vector)),
+-                    self.telling.near(*f).is_some(),
+-                    k.anew.len()
+-                );
+-            }
+             return none(if newest.is_none_or(|f| f < w.at) { Says::NotYet } else { Says::NotKept });
+         }
+         let (Some(state), Some((world, _))) = (self.sig_heads.get(&w.at), self.state_of(w.at)) else {
+@@ -410,7 +389,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+ 
+     /// Something came in as of `at`: all else in the state kept for others goes on being given ([`ForOthers::anew`]).
+     pub(super) fn go_on_giving(&mut self, at: Frame, changes: Option<InGiven>) {
+-        let Some((before, cells)) = changes else { return };
++        let Some((before, cells)) = changes.filter(|_| false) else { return };
+         // From before it something else counts as well now, so the state is another.
+         if self.cells.arrivals.came_before(at) != before {
+             return;

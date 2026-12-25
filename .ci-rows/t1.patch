@@ -1,0 +1,572 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 30ce98c2ed91ba36036e898ba34928d7e480bcb0..956b3374ca45dbb852547d7151be1ad9ebdc701a 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -1069,8 +1069,6 @@ mod wakes;
+ mod walking;
+ pub mod without;
+ 
+-pub(crate) use walking::GIVEN;
+-
+ /// How a replica starts a re-run job from its state at a frame ([`ReplicaImpl::with_reruns`]).
+ type StartJob<W> = fn(&ReplicaImpl<W>, Frame) -> Option<crate::rerun::Seed>;
+ 
+@@ -2411,7 +2409,8 @@ pub struct ReplicaImpl<W: WorldModel> {
+     /// (Regions, step 3c) The states of the newest frames this machine stated its part of, for the cells it gives and asks for
+     /// ([`walking`]): the ring keeps few that old, and each machine others.
+     ///
+-    given: BTreeMap<Frame, walking::ForOthers<W::Saved>>,
++    /// Each with the sum over what else counted up to its frame, that one included ([`cells`]).
++    given: BTreeMap<Frame, (Key<W::Saved>, u64)>,
+     /// (Regions, step 4) From where on all of those are kept ([`Replica::keep_stated_from`]).
+     given_from: Option<Frame>,
+     /// The world begun beside this one, and the one this one took the place of ([`beside`]).
+@@ -4964,8 +4963,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             self.reruns.history_swaps += 1;
+             self.own_base_refused = false;
+         }
+-        // (Regions, step 3c) And those of the frames it stated: the floor has passed them, so nothing else keeps them for others again.
+-        self.keep_for_others(t, swap.stated);
+         // P6: the copy's saved states below T become bases for a follow-up (its vectors decide where they serve). A
+         // state an earlier copy saved at the same frame gives way (newest wins, as for `rerun_passed`).
+         let tail = self.tail();
+diff --git a/crates/pe-replica/src/replica/beside.rs b/crates/pe-replica/src/replica/beside.rs
+index e4b5411b857f84e0e6c659d95714acce9ce1011a..cf104ace0bfae1c34c87a60935b726f6f21850b6 100644
+--- a/crates/pe-replica/src/replica/beside.rs
++++ b/crates/pe-replica/src/replica/beside.rs
+@@ -164,7 +164,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     #[allow(clippy::boxed_local)]
+     fn free_replica(&self, mut b: Box<ReplicaImpl<W>>) {
+         let mut kept = std::mem::take(&mut b.derived);
+-        kept.extend(std::mem::take(&mut b.given).into_iter().map(|(f, g)| (f, g.key)));
++        kept.extend(std::mem::take(&mut b.given).into_iter().map(|(f, (key, _))| (f, key)));
+         let (ring, states) = (std::mem::take(&mut b.ring), std::mem::take(&mut b.rerun_states));
+         self.free_beside(Some(Old::Line(ring, b.first.take(), kept, states)));
+     }
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 0a6af1924737e83c96ea0c6d60060856b1e8e948..21e7c6803bf507ad0751b0a8a1662da3067165d3 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -703,7 +703,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.may_begin_at(a.at)?;
+         self.wanted_again(&a);
+         let at = a.at;
+-        let given = self.changes_in_given(&a);
+         println!(
+             "GIVEN {:?} at {:?} takes in as of {at:?}: {} cells, {} of them here ({:?}), {} things, replaces {}, older {}, woke {}, told {:?}",
+             self.telling.me.map(|m| m.0[0]),
+@@ -720,7 +719,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.names_arrival(&a);
+         self.cells.arrivals.add(a);
+         self.begin_again_at(at);
+-        self.go_on_giving(at, given);
+         self.cell_counts.arrived += 1;
+         Ok(())
+     }
+@@ -1022,11 +1020,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.cells.arrivals.changed(back);
+     }
+ 
+-    /// From where on that is, if anything is to be stepped again.
+-    pub(super) fn steps_again_from(&self) -> Option<Frame> {
+-        self.cells.back_to
+-    }
+-
+     /// Whether the next advance steps again what was stepped already.
+     pub(super) fn steps_again(&self) -> bool {
+         self.cells.back_to.is_some_and(|f| f < self.frame)
+diff --git a/crates/pe-replica/src/replica/sig_thread.rs b/crates/pe-replica/src/replica/sig_thread.rs
+index e172bf16de156ff9d2d2fa5ec1e05af844a8efb9..1cfb487d9bdc1c555517a9df4bbc675bbc803543 100644
+--- a/crates/pe-replica/src/replica/sig_thread.rs
++++ b/crates/pe-replica/src/replica/sig_thread.rs
+@@ -25,7 +25,6 @@
+ 
+ use pe_physics::RegistrySnapshot;
+ 
+-use super::walking::ForOthers;
+ use super::*;
+ 
+ /// So many more or fewer objects than at the last tree are hashed ahead ([`ReplicaImpl::tree_ahead`]).
+@@ -305,7 +304,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         };
+         let (world, expect) = ((makings.world)(&self.world), state.expect);
+         if world.in_parts() && self.open_loss().is_none_or(|l| at <= l) {
+-            self.given.insert(at, ForOthers::new(key.clone(), self.cells.arrivals.came_before(at.next())));
++            self.given.insert(at, (key.clone(), self.cells.arrivals.came_before(at.next())));
+             self.trim_given();
+         }
+         // A state the step had no whole root of is compared with one taken from it here: that checks the thread alone.
+@@ -353,7 +352,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// Of the states that others are given from the newest stay, [`walking::GIVEN`] of them. And that at the last settled frame, since a player's part
+     /// ends no earlier: what they alone have goes on from their last frame that counts. While something late is still to come in, that may be
+     /// any up to there.
+-    pub(super) fn trim_given(&mut self) {
++    fn trim_given(&mut self) {
+         let (from, low) = (self.given_from.unwrap_or(Frame(u64::MAX)), self.late_low());
+         let settled = self.open_since.and_then(|s| self.given.range(..=s).next_back()).map(|(f, _)| *f);
+         let open = |f: Frame| settled.is_some_and(|s| f >= s) && low.is_some_and(|l| f <= l);
+diff --git a/crates/pe-replica/src/replica/stood.rs b/crates/pe-replica/src/replica/stood.rs
+index 80fd43d78e9261cad19be1f2cdae2c8ef6fa5a1c..f2d655d71f338dc2f3e9db30cb8d60a060510207 100644
+--- a/crates/pe-replica/src/replica/stood.rs
++++ b/crates/pe-replica/src/replica/stood.rs
+@@ -241,7 +241,7 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+     pub fn count_as_stated(&mut self, f: Frame) -> bool {
+         let key = self.ring.get(f).cloned();
+         let came = self.cells.arrivals.came_before(f.next());
+-        key.is_some_and(|key| self.given.insert(f, super::walking::ForOthers::new(key, came)).is_none())
++        key.is_some_and(|key| self.given.insert(f, (key, came)).is_none())
+     }
+ 
+     /// `a`, whose cells stood still since its frame, caught up to `wakes`, by at most this much. `None` if this replica has no
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 3e4df541228fe09f708a7b765beeafc841164d81..b209ee19858de8c2132b7e63b687b31468d0b09d 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -6,8 +6,6 @@
+ //!   Every action from before it is here, so two who are right have the same.
+ //! - **What comes is hashed anew by whoever gets it,** its bodies' rows from its physics. So a giver can't send one thing and say
+ //!   another, nor leave anything out of a cell: each one asked for has to be there.
+-//! - **What comes in as of a stated frame leaves its state as it was stated:** all of it can still be given and asked for but the cells in which
+-//!   the newcomer changed anything ([`ForOthers::anew`]). Those are given as of the next one.
+ //! - **A place with nothing in it, or that is as it was, costs no step:** it is written into the maps of the states that are kept.
+ //!   Only while something here is a guess are the frames stepped again, for that guess may have been this place's.
+ 
+@@ -17,7 +15,7 @@ use pe_seams::presence::walking::{
+ };
+ use pe_seams::told::state_hash;
+ use pe_world::World;
+-use pe_world::here::{CellState, Here, Known, covers, lies_in};
++use pe_world::here::{CellState, Here, Known, covers};
+ use pe_world::walk::CellsNow;
+ 
+ use super::by_group::groups_of;
+@@ -127,35 +125,7 @@ fn has_come(came: &BTreeMap<CellKey, bool>, cell: &CellKey, within: bool, zone:
+ 
+ /// How many stated frames' states are kept for others: a few seconds' worth, so that a question on a slow line still finds the
+ /// one it names.
+-pub(crate) const GIVEN: usize = 12;
+-
+-/// The state of a frame this machine stated its part of, for the cells it gives and asks for.
+-pub(super) struct ForOthers<S> {
+-    pub(super) key: Key<S>,
+-    /// The sum over what else counted up to its frame, that one included ([`super::cells`]).
+-    came: u64,
+-    /// The cells in which something is another since then, for it came in only later as of this very frame. The rest is as it was stated: nothing of
+-    /// it is stepped before the next frame. Whoever walks gets places as of their newest stated frame all the time, and else nobody could be given
+-    /// anything of it any more, nor could they ask by it (@provenance-eng's trace; @engine-architect, @chunks-reviewer).
+-    anew: BTreeMap<CellKey, bool>,
+-}
+-
+-impl<S> ForOthers<S> {
+-    pub(super) fn new(key: Key<S>, came: u64) -> ForOthers<S> {
+-        ForOthers { key, came, anew: BTreeMap::new() }
+-    }
+-
+-    /// Whether anything of what `ask` names in `zone` is another since.
+-    fn is_anew(&self, ask: &CellAsk, zone: &Zone) -> bool {
+-        let of_zone = |c: &CellKey, all: bool| if all { zone.meets(c) } else { zone.holds(c) };
+-        let smaller =
+-            |(c, all): (&CellKey, &bool)| c.level < ask.cell.level && lies_in(c, &ask.cell) && of_zone(c, *all);
+-        covers(&self.anew, &ask.cell) || ask.within && self.anew.iter().any(smaller)
+-    }
+-}
+-
+-/// What an arrival changes in the state kept for others at its frame: the sum over all from before that frame, and the cells.
+-type InGiven = (u64, BTreeMap<CellKey, bool>);
++pub(super) const GIVEN: usize = 12;
+ 
+ /// Fewer bytes than any thing with a body takes in an answer.
+ const LEAST_BYTES: usize = 200;
+@@ -235,11 +205,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 let v = stated.and_then(|s| s.vector.as_ref());
+                 println!(
+                     "GIVEN   {f:?}: came {}, part {}, entries {:?}, near {}, anew {}",
+-                    k.came == self.cells.arrivals.came_before(f.next()),
++                    k.1 == self.cells.arrivals.came_before(f.next()),
+                     stated.is_some_and(|s| s.part.is_some()),
+-                    v.map(|v| v.same_history(&k.key.vector)),
++                    v.map(|v| v.same_history(&k.0.vector)),
+                     self.telling.near(*f).is_some(),
+-                    k.anew.len()
++                    0
+                 );
+             }
+             return none(if newest.is_none_or(|f| f < w.at) { Says::NotYet } else { Says::NotKept });
+@@ -255,11 +225,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let limited = !w.only_hashes && w.most > 0;
+         let (mut sent, mut room, mut large) = (BTreeSet::new(), w.most, false);
+         for ask in w.cells {
+-            if self.is_anew(w.at, ask, w.zone) {
+-                // As of the next stated frame.
+-                says.push(Says::NotYet);
+-                continue;
+-            }
+             let asked = if to_store { now.asked_to_store(ask, w.zone, sure) } else { now.asked(ask, w.zone, sure) };
+             let Some(all) = asked else {
+                 // It is waking here ([`super::wakes`]).
+@@ -307,11 +272,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             cells.extend(all.into_iter().map(|(c, k)| (c, as_of(k, w.at))));
+             says.push(if guessed.contains(&ask.cell) { Says::Guess(hash) } else { Says::Here(hash) });
+         }
+-        let refuse = |mut says: Vec<Says>, word: Says| {
+-            says.iter_mut().filter(|s| matches!(s, Says::Here(_) | Says::Guess(_))).for_each(|s| *s = word);
++        let refused = |mut says: Vec<Says>| {
++            says.iter_mut().filter(|s| matches!(s, Says::Here(_) | Says::Guess(_))).for_each(|s| *s = Says::NotWhole);
+             Gave { at: w.at, says, ..Gave::none(0, Says::NotWhole) }
+         };
+-        let refused = |says: Vec<Says>| refuse(says, Says::NotWhole);
+         let cells: Vec<(CellKey, Known)> = cells.into_iter().collect();
+         let named = all_in(world, cells.iter().copied());
+         let Some(with) = self.things_then(w.at, named.iter().copied()) else { return refused(says) };
+@@ -333,11 +297,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             let Some(both) = self.things_then(w.at, named.into_iter().chain(beside)) else { return refused(says) };
+             all = both;
+         }
+-        // A pile may reach into a cell in which something is another by now.
+-        let anew = self.given.get(&w.at).map(|g| &g.anew).filter(|anew| !anew.is_empty());
+-        if anew.is_some_and(|anew| all.ids.iter().any(|x| places.cell(*x).is_some_and(|c| covers(anew, &c)))) {
+-            return refuse(says, Says::NotYet);
+-        }
+         let bytes = match w.only_hashes || cells.is_empty() && all.ids.is_empty() {
+             true => Some(Vec::new()),
+             false => Arrival { cells, ..all }.to_bytes(),
+@@ -350,8 +309,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// before them. None at all while an action from before this world began is missing: every state here is from after that.
+     pub(super) fn given_frames(&self) -> impl Iterator<Item = Frame> + '_ {
+         let lost = if self.lacks_an_action() { Frame(0) } else { self.open_loss().unwrap_or(Frame(u64::MAX)) };
+-        let same = |(f, ForOthers { key: k, came, .. }): &(&Frame, &ForOthers<W::Saved>)| {
+-            // What came in at the frame itself is in the state, but not in its own sum. What did so later is in neither.
++        let same = |(f, (k, came)): &(&Frame, &(Key<W::Saved>, u64))| {
++            // What came in at the frame itself is in the state, but not in its own sum.
+             if *came != self.cells.arrivals.came_before(f.next()) {
+                 return false;
+             }
+@@ -363,83 +322,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     }
+ 
+     pub(super) fn state_of(&self, at: Frame) -> Option<(&World, &Keyframe)> {
+-        let key = &self.given.get(&at)?.key;
++        let (key, _) = self.given.get(&at)?;
+         Some((W::saved_world(&key.world)?, &key.image))
+     }
+ 
+-    fn is_anew(&self, at: Frame, ask: &CellAsk, zone: &Zone) -> bool {
+-        self.given.get(&at).is_some_and(|g| g.is_anew(ask, zone))
+-    }
+-
+-    /// In which cells of the state kept for others at its frame `a` changes anything. `None` where that state doesn't count any more, or there is none.
+-    ///
+-    /// These are its own cells, and all others that something lies in that `a` brings anew or as another, that it takes out, or that
+-    /// is in a pile with any of it. What is here already and no guess stays as it is, unless `a` takes the place of something or was told.
+-    pub(super) fn changes_in_given(&self, a: &Arrival) -> Option<InGiven> {
+-        let sum = |f: Frame| self.cells.arrivals.came_before(f);
+-        self.given.get(&a.at).filter(|g| g.came == sum(a.at.next()))?;
+-        let (world, image) = self.state_of(a.at)?;
+-        let groups = groups_of(image)?;
+-        let of: Vec<(CellKey, bool)> = a.cells.iter().map(|(c, known)| (*c, known.within)).collect();
+-        let (here, there) = (world.places(), a.world.places());
+-        let takes_out = a.replaces || a.woke || a.named.is_some() || a.older.as_ref().is_some_and(|o| !o.is_empty());
+-        let stays = |x: ObjectId| {
+-            let moves = a.image.holds(x) && !a.image.has_static(x);
+-            let is_certain = world.store().exists(x) && !world.open().things.contains_key(&x);
+-            is_certain && !(takes_out && moves) && world.same_object(&a.world, x)
+-        };
+-        let comes: BTreeSet<ObjectId> = a.ids.iter().copied().filter(|x| !stays(*x)).collect();
+-        let was = comes.iter().copied().filter(|x| world.store().exists(*x));
+-        let mut goes: BTreeSet<ObjectId> = was.collect();
+-        if takes_out {
+-            let named = goes.iter().copied().chain(world.things_in(&of));
+-            // The ground under them is as it was.
+-            let with = self.things_then(a.at, named)?.ids.into_iter().filter(|x| groups.group_of(*x).is_some());
+-            goes.extend(with);
+-        }
+-        let was_in = goes.iter().filter_map(|x| here.cell(*x));
+-        let is_in = comes.iter().filter_map(|x| there.cell(*x));
+-        let mut cells: BTreeMap<CellKey, bool> = of.iter().copied().collect();
+-        for c in was_in.chain(is_in) {
+-            if !covers(&cells, &c) {
+-                cells.insert(c, false);
+-            }
+-        }
+-        Some((sum(a.at), cells))
+-    }
+-
+-    /// Something came in as of `at`: all else in the state kept for others goes on being given ([`ForOthers::anew`]).
+-    pub(super) fn go_on_giving(&mut self, at: Frame, changes: Option<InGiven>) {
+-        let Some((before, cells)) = changes else { return };
+-        // From before it something else counts as well now, so the state is another.
+-        if self.cells.arrivals.came_before(at) != before {
+-            return;
+-        }
+-        let came = self.cells.arrivals.came_before(at.next());
+-        let Some(g) = self.given.get_mut(&at) else { return };
+-        g.came = came;
+-        for (c, all) in cells {
+-            *g.anew.entry(c).or_default() |= all;
+-        }
+-    }
+-
+-    /// A copy that stepped it all again takes the live line's place up to `t`: its states of the frames it stated are what others are given. Not those that
+-    /// something still waits for that it didn't have.
+-    pub(super) fn keep_for_others(&mut self, t: Frame, stated: Vec<(Frame, W::Saved, Arc<Keyframe>, Vector)>) {
+-        let waits = [self.rerun_followup, self.steps_again_from()].into_iter().flatten().min();
+-        let states = stated
+-            .into_iter()
+-            .map(|(f, world, image, vector)| (f, Key { world, vector, image, stale: None, set: false }));
+-        let own = self.ring.get(t).filter(|_| self.sig_heads.get(&t).is_some_and(|s| s.part.is_some()));
+-        let states: Vec<(Frame, Key<W::Saved>)> = states.chain(own.cloned().map(|key| (t, key))).collect();
+-        for (f, key) in states.into_iter().filter(|(f, _)| waits.is_none_or(|w| *f < w)) {
+-            if key.vector.came() == self.cells.arrivals.came_before(f) {
+-                self.given.insert(f, ForOthers::new(key, self.cells.arrivals.came_before(f.next())));
+-            }
+-        }
+-        self.trim_given();
+-    }
+-
+     pub(super) fn things_then(&self, at: Frame, named: impl IntoIterator<Item = ObjectId>) -> Option<Arrival> {
+         let (world, image) = self.state_of(at)?;
+         super::cells::things_of(at, Some(world), image, named)
+@@ -487,9 +373,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let part = self.sig_heads.get(&at)?.part.as_ref()?;
+         let mut cells: BTreeMap<CellKey, Known> = BTreeMap::new();
+         let now = world.cells_now();
+-        // One in which something is another since came right as of this frame by itself.
+-        let same = |a: &&CellAsk| !self.is_anew(at, a, zone) && a.have == Some(part.asked(a, zone));
+-        for ask in asks.iter().filter(same) {
++        for ask in asks.iter().filter(|a| a.have == Some(part.asked(a, zone))) {
+             cells.extend(now.asked(ask, zone, &|_, _| true)?.into_iter().map(|(c, k)| (c, as_of(k, at))));
+         }
+         let cells: Vec<(CellKey, Known)> = cells.into_iter().collect();
+@@ -527,10 +411,6 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+     fn with_own(&self, at: Frame, zone: &Zone, mut asks: Vec<CellAsk>) -> Vec<CellAsk> {
+         let came = self.not_in_yet();
+         asks.retain(|a| !has_come(&came, &a.cell, a.within, zone));
+-        // What came as of this very frame can only be had newer as of the next one.
+-        if let Some(g) = self.given.get(&at) {
+-            asks.retain(|a| !has_come(&g.anew, &a.cell, a.within, zone));
+-        }
+         if asks.is_empty() {
+             return asks;
+         }
+@@ -539,7 +419,7 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+         let now = world.cells_now();
+         let own = |a: CellAsk| {
+             // One that is a guess, or partly missing, comes whole.
+-            let has = !self.is_anew(at, &a, zone) && now.asked(&a, zone, &|_, _| true).is_some();
++            let has = now.asked(&a, zone, &|_, _| true).is_some();
+             CellAsk { have: has.then(|| part.asked(&a, zone)), ..a }
+         };
+         asks.into_iter().map(own).collect()
+@@ -631,7 +511,6 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
+         };
+         // The hash first: it is cheaper, and mostly they aren't.
+         part.asked(ask, zone) == have
+-            && !self.is_anew(at, ask, zone)
+             && self.state_of(at).is_some_and(|(world, _)| world.cells_now().asked(ask, zone, sure).is_some())
+     }
+ 
+diff --git a/crates/pe-replica/src/rerun.rs b/crates/pe-replica/src/rerun.rs
+index c7c6e5cb321f4b13285a1cde30148816f3fa1fe1..4210d316aa5be89dd21e1ac2af931233e7b0874e 100644
+--- a/crates/pe-replica/src/rerun.rs
++++ b/crates/pe-replica/src/rerun.rs
+@@ -1047,8 +1047,6 @@ pub struct Swap<S> {
+     pub(crate) states: Vec<(Frame, S, Arc<Keyframe>, Vector)>,
+     /// Those of them that stay for whoever fell silent ([`RerunJob::with_close`]).
+     pub(crate) close: Vec<(Frame, S, Arc<Keyframe>, Vector)>,
+-    /// Its states of the newest frames it stated a part of, those that others are given cells from.
+-    pub(crate) stated: Vec<(Frame, S, Arc<Keyframe>, Vector)>,
+     pub(crate) registry: pe_physics::RegistrySnapshot,
+     /// With masked jobs on, the copy's entry log below T: the history it re-stepped, which replaces the live log's
+     /// there (L4's seeds read the replaced history exactly, @engine-architect's C1).
+@@ -1192,8 +1190,6 @@ pub struct RerunJob<W: WorldModel + Clone> {
+     /// Which states it passes the live line keeps for whoever fell silent, whatever a follow-up needs; and those.
+     close: Close,
+     close_states: BTreeMap<Frame, CopyState<W::Saved>>,
+-    /// The states of the newest frames it stated a part of ([`Swap::stated`]).
+-    stated: BTreeMap<Frame, CopyState<W::Saved>>,
+ }
+ 
+ impl<W: WorldModel + Clone> RerunJob<W> {
+@@ -1236,7 +1232,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+             windows_before: [0; 2],
+             close: Close::default(),
+             close_states: BTreeMap::new(),
+-            stated: BTreeMap::new(),
+         };
+         job.keep_state();
+         job
+@@ -1456,7 +1451,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         self.parts.retain(|f, _| *f <= at);
+         self.states.clear();
+         self.close_states.clear();
+-        self.stated.clear();
+         self.restarts += 1;
+         self.keep_state();
+         self.keep_first_close_state();
+@@ -1653,9 +1647,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+             if self.close.stays(at) {
+                 self.keep_close_state(at);
+             }
+-            if self.parts.contains_key(&at) {
+-                self.keep_stated(at);
+-            }
+         }
+         self.close_mark(&mut mark);
+         let frame = self.copy.frame();
+@@ -1706,8 +1697,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+             (self.states.range(..at)).map(|(f, s)| (*f, s.world.clone(), s.image.clone(), s.vector.clone())).collect();
+         let close = std::mem::take(&mut self.close_states).into_iter().filter(|(f, _)| *f < at);
+         let close = close.map(|(f, s)| (f, s.world, s.image, s.vector)).collect();
+-        let stated = std::mem::take(&mut self.stated).into_iter().filter(|(f, _)| *f < at);
+-        let stated = stated.map(|(f, s)| (f, s.world, s.image, s.vector)).collect();
+         let entry_log = self.copy.replica().entry_log().map(|l| l.slice(Frame(0), at));
+         let root_log = self.copy.replica().root_log().map(|l| l.slice(Frame(0), Frame(at.0 + 1)));
+         // F3 (i): a copy that chased masked may have logged other couplings than a whole re-step (its restores put
+@@ -1728,7 +1717,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+             acts,
+             states,
+             close,
+-            stated,
+             registry,
+             entry_log,
+             root_log,
+@@ -1808,17 +1796,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         self.close_states.insert(at, CopyState { world, image, vector });
+     }
+ 
+-    /// The one of a frame that it stated a part of just now, as many as the live line keeps for others.
+-    fn keep_stated(&mut self, at: Frame) {
+-        let own = self.states.get(&at).map(|s| (s.world.clone(), s.image.clone()));
+-        let Some((world, image)) = own.or_else(|| self.copy.save_state()) else { return };
+-        let vector = self.copy.replica().vector().clone();
+-        self.stated.insert(at, CopyState { world, image, vector });
+-        while self.stated.len() > crate::replica::GIVEN {
+-            self.stated.pop_first();
+-        }
+-    }
+-
+     /// Piece 5: the masked copy's state at its frame, when the job was handed a grouped ring key there (F1).
+     fn keep_masked_state(&mut self) {
+         let at = self.copy.frame();
+@@ -1882,7 +1859,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         self.mstates.retain(|k, _| *k < g);
+         self.passed.retain(|k, _| *k <= g);
+         self.parts.retain(|k, _| *k <= g);
+-        self.stated.retain(|k, _| *k < g);
+         let m = self.mask.as_mut().expect("masked");
+         m.restepped += f.0 + 1 - g.0;
+         match rewound {
+@@ -1933,8 +1909,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         self.copy.restore_state(k, &state.world, &state.image, &state.vector)?;
+         self.states.retain(|f, _| *f <= k);
+         self.close_states.retain(|f, _| *f <= k);
+-        // Something may have come in at this very frame.
+-        self.stated.retain(|f, _| *f < k);
+         self.passed.retain(|f, _| *f <= k);
+         self.parts.retain(|f, _| *f <= k);
+         self.restarts += 1;
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index 515654740cbcae1d89ea5ccc986ded52497169ac..a95773b0b4d864573d8136cb0a303ad92d1ceaa5 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -552,73 +552,10 @@ fn a_place_that_may_have_changed_is_asked_for_by_its_hash() {
+     let walks = two.walker.walks();
+     let next = walks.with_own(again.at, &wants.zone, walks.lacks(&wants, 512));
+     assert!(next.iter().all(|a| a.cell != place(6)), "{next:?}");
+-    // The state it came as of is still the one to ask by and to give from: all but this place is as it was stated. Red with none of it given any more, and with
+-    // the place given as it was before.
+-    assert_eq!(two.walker.walks().asks_as_of(), Some(again.at));
+-    let says = |m: &mut Machine| [5, 6].map(|s| gives(m, me, again.at, place(s), 6).says[0]);
+-    let theirs = says(&mut two.giver);
+-    assert_eq!(says(&mut two.walker), [theirs[0], Says::NotYet]);
+     run(&mut two, &mut f, 20);
+     two.same("replaced", 6);
+ }
+ 
+-/// What `m` gives `asker` of `cell` as of `at`, for somebody who stands at `site` and needs nothing else.
+-fn gives(m: &mut Machine, asker: MemberKey, at: Frame, cell: CellKey, site: u128) -> Gave {
+-    let (cells, zone) = ([CellAsk { cell, within: false, have: None }], zone(site, 2));
+-    let wanted =
+-        Wanted { asker, at, cells: &cells, zone: &zone, guessed: &[], only_hashes: false, alone: true, most: 0 };
+-    m.walks().give(&wanted, &|_, _| true)
+-}
+-
+-/// Whoever walks takes places in as of their newest stated frame all the time. That frame still counts: they ask by it, and give everything of it that
+-/// was here then, just as before. The new place they give as of the next one. Red with the whole state spoiled by it, and with the place said not to be had.
+-#[test]
+-fn whoever_takes_a_place_in_goes_on_giving_the_others() {
+-    let (mut two, f, wants) = lacking();
+-    let me = two.keys.key(WALKER);
+-    let place = |s: u128| CellKey { level: ORDINARY, c: [s as i128, 0, 0] };
+-    let asked = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking");
+-    let before = gives(&mut two.walker, me, asked.at, place(2), 2);
+-    assert!(matches!(before.says[..], [Says::Here(_)]), "{:?}", before.says);
+-    asked.take(&mut two.walker).expect("right");
+-    assert_eq!(two.walker.walks().asks_as_of(), Some(asked.at));
+-    assert_eq!(gives(&mut two.walker, me, asked.at, place(2), 2), before);
+-    assert_eq!(gives(&mut two.walker, me, asked.at, place(6), 6).says, [Says::NotYet]);
+-    two.to(f + 1);
+-    assert_eq!(two.walker.walks().asks_as_of(), Some(asked.at), "stepped again");
+-    assert_eq!(gives(&mut two.walker, me, asked.at, place(2), 2), before);
+-    (f + 2..=f + 30).for_each(|f| two.to(f));
+-    let next = two.walker.walks().asks_as_of().expect("stated");
+-    assert!(next > asked.at);
+-    let theirs = gives(&mut two.giver, me, next, place(6), 6);
+-    assert!(matches!(theirs.says[..], [Says::Here(_)]), "{:?}", theirs.says);
+-    assert_eq!(gives(&mut two.walker, me, next, place(6), 6).says, theirs.says);
+-}
+-
+-/// A place that was asked for as of an older frame comes in as of that, and all since is stepped again beside the game. The frames stated meanwhile can
+-/// be given again right after that, now with the place. Red with only those given that are stated from then on.
+-#[test]
+-fn whoever_takes_a_place_in_late_gives_the_frames_since_too() {
+-    let (mut two, f, wants) = lacking();
+-    let me = two.keys.key(WALKER);
+-    let place = |s: u128| CellKey { level: ORDINARY, c: [s as i128, 0, 0] };
+-    let asked = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking");
+-    (f + 1..=f + 40).for_each(|f| two.to(f));
+-    let newest = two.walker.walks().asks_as_of().expect("stated");
+-    assert!(newest.0 >= asked.at.0 + 2 * EVERY, "{newest:?}, {:?}", asked.at);
+-    asked.take(&mut two.walker).expect("right");
+-    two.to(f + 41);
+-    assert!(two.walker.walks().asks_as_of() >= Some(newest), "{:?}", two.walker.walks().asks_as_of());
+-    for at in (asked.at.0 + EVERY..=newest.0).step_by(EVERY as usize).map(Frame) {
+-        for s in [2, 6] {
+-            let (mine, theirs) =
+-                (gives(&mut two.walker, me, at, place(s), s), gives(&mut two.giver, me, at, place(s), s));
+-            assert!(matches!(theirs.says[..], [Says::Here(_)]), "{at:?}: {:?}", theirs.says);
+-            assert_eq!(mine.says, theirs.says, "site {s} at {at:?}");
+-        }
+-    }
+-}
+-
+ /// Whoever knows by who was where that their copy of a place is still right says so to the world without asking anybody. It is
+ /// right as of that frame then, that cell alone, and nothing is stepped again for it, also while something elsewhere is a guess. One
+ /// that is a guess itself is left out, and that is said. Red if nothing is written, if every cell is, if only cells with something in
+diff --git a/crates/pe-world/src/here.rs b/crates/pe-world/src/here.rs
+index fda5753d6ff9d55c75d23c80ed5054eccddd88ec..a3ea662e80758ac895ed8f680dbc30e419981b37 100644
+--- a/crates/pe-world/src/here.rs
++++ b/crates/pe-world/src/here.rs
+@@ -1044,7 +1044,7 @@ pub fn covers(cells: &BTreeMap<CellKey, bool>, c: &CellKey) -> bool {
+ }
+ 
+ /// Whether the smaller cell `c` lies in `cube`.
+-pub fn lies_in(c: &CellKey, cube: &CellKey) -> bool {
++fn lies_in(c: &CellKey, cube: &CellKey) -> bool {
+     let up = cube.level - c.level;
+     (0..3).all(|axis| c.c[axis] >> up == cube.c[axis])
+ }
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 83f51ae97ec3f6f7d532df74f78e5c41f0d736fb..b2c1fc5c0a0c588203a80f6e98d03d1aaa7a88f5 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1159,9 +1159,6 @@ Nobody has the whole world, so an ask for it (4.5c) is refused with `ImageRefusa
+ 5. **The place they are to be in** is fetched as in 4.5g, "where a player is about to be": where they said last that they are, else where
+    members arrive. They are in once all within 16 m and their own body are here.
+ 
+-- **What comes in as of a stated frame changes only its own cells there** (4.5g): the state kept for others stays as it was stated, and all else of it is
+-  still given and asked by. The cells in which the newcomer changed anything are "not yet" until the next stated frame. Frames stated after it are
+-  stepped again, and are given with it as soon as that is done.
+ - **Somebody whom nobody hears since before the start** is no reason to begin anew: whoever gave the start had gone on without them too, so what
+   they may have changed is open from the start on (`go_on_without`).
+ - **An action from before the start that turns up later** isn't in the start and can't go into any state here. Nothing here is vouched for

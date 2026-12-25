@@ -1,0 +1,77 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index bc1cd3b5b37b27662f1a58629a180311fde1b91b..505157c48a02451ff9a65eb96a97a088f054b1e1 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -26237,16 +26237,6 @@ pub(crate) mod tests {
+             for s in &mut sims {
+                 s.tick(now).expect("ticked");
+             }
+-            if f.is_multiple_of(60) {
+-                for (i, s) in sims.iter().enumerate() {
+-                    println!(
+-                        "GIVEN {f} player {i}: at {:?}, {:?}, {:?}",
+-                        s.replica.frame().0,
+-                        s.walk_counts(),
+-                        s.returned()
+-                    );
+-                }
+-            }
+             let far = || {
+                 let first = body(&sims[0]);
+                 Some(place(&sims[0], first)?.dist2(&place(&sims[2], first)?).sqrt())
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 0a6af1924737e83c96ea0c6d60060856b1e8e948..b93b85cd6dcd0ace9fdd24d9d6d478b17e767cf5 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -704,19 +704,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.wanted_again(&a);
+         let at = a.at;
+         let given = self.changes_in_given(&a);
+-        println!(
+-            "GIVEN {:?} at {:?} takes in as of {at:?}: {} cells, {} of them here ({:?}), {} things, replaces {}, older {}, woke {}, told {:?}",
+-            self.telling.me.map(|m| m.0[0]),
+-            self.frame,
+-            a.cells.len(),
+-            a.cells.iter().filter(|(c, _)| self.world.part_world().is_some_and(|w| w.here().has(c))).count(),
+-            a.cells.iter().map(|(c, _)| (c.level, c.c)).take(6).collect::<Vec<_>>(),
+-            a.ids.len(),
+-            a.replaces,
+-            a.older.as_ref().map_or(0, |o| o.len()),
+-            a.woke,
+-            a.named
+-        );
+         self.names_arrival(&a);
+         self.cells.arrivals.add(a);
+         self.begin_again_at(at);
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index 3e4df541228fe09f708a7b765beeafc841164d81..3bcaaf6e381cef5f1fc9a841e8390b32c6f74f3b 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -221,27 +221,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let none = |word| Gave { at: w.at, ..Gave::none(w.cells.len(), word) };
+         let newest = self.given_frames().next();
+         if !self.given_frames().any(|f| f == w.at) {
+-            println!(
+-                "GIVEN {:?} at {:?} can't give as of {:?}, newest {newest:?}; lacks an action {}, open loss {:?}, late {:?}",
+-                self.telling.me.map(|m| m.0[0]),
+-                self.frame,
+-                w.at,
+-                self.lacks_an_action(),
+-                self.open_loss(),
+-                self.late_low()
+-            );
+-            for (f, k) in self.given.iter().rev().take(3) {
+-                let stated = self.sig_heads.get(f);
+-                let v = stated.and_then(|s| s.vector.as_ref());
+-                println!(
+-                    "GIVEN   {f:?}: came {}, part {}, entries {:?}, near {}, anew {}",
+-                    k.came == self.cells.arrivals.came_before(f.next()),
+-                    stated.is_some_and(|s| s.part.is_some()),
+-                    v.map(|v| v.same_history(&k.key.vector)),
+-                    self.telling.near(*f).is_some(),
+-                    k.anew.len()
+-                );
+-            }
+             return none(if newest.is_none_or(|f| f < w.at) { Says::NotYet } else { Says::NotKept });
+         }
+         let (Some(state), Some((world, _))) = (self.sig_heads.get(&w.at), self.state_of(w.at)) else {
