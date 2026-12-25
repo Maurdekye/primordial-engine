@@ -1,0 +1,95 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "55903daf7dff802a56b220dc84c4c735e2d218bd",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "net::tests::whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "843c80b9d47b25a059bda6435c8ae099a6adb0ca",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "net::tests::whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "fails": [
+    "whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "55903daf7dff802a56b220dc84c4c735e2d218bd",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_never_gets_to_the_others_world_comes_in_anew"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8e3826915ecbb17fc41ab1e98d15c5b847d59d05",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "net::tests::whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "fails": [
+    "whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "66a7c342fdac5c95c4dba9b8e455ea6b50beaacb",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "net::tests::whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "fails": [
+    "whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
