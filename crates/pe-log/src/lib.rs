@@ -113,6 +113,15 @@ struct Chain {
     floor_id: Option<EntryRef>,
 }
 
+impl Chain {
+    /// One at `seq`, at or below the floor, is held and will be pruned like any. None from there on is stamped lower, so
+    /// [`ChainLog::low_stamp`] stays true then.
+    fn lies_below(&mut self, seq: u64, stamp: Frame) {
+        let after = self.checkpoints.range(seq..).next().map_or(stamp, |(_, at)| *at);
+        self.checkpoints.entry(seq).or_insert(stamp.min(after));
+    }
+}
+
 /// (The trim) How often a pruned entry's (seq, stamp) is kept: every this many seqs.
 pub const CHECKPOINT_EVERY: u64 = 256;
 
@@ -176,20 +185,42 @@ impl ChainLog {
         self.insert_unverified(e)
     }
 
+    /// (Regions, step 5) [`ChainLog::insert_checked`] for an entry whose place its chain was linked past without it: kept at or
+    /// below the floor too, which only says that nothing further down is still to come.
+    pub fn insert_late(&mut self, e: SignedEntry) -> Inserted {
+        self.keep(e, true)
+    }
+
     fn insert_unverified(&mut self, e: SignedEntry) -> Inserted {
+        self.keep(e, false)
+    }
+
+    fn keep(&mut self, e: SignedEntry, late: bool) -> Inserted {
         let id = e.id();
         let chain = self.chains.entry(ChainKey::of(&e)).or_default();
         if chain.by_id.contains_key(&id) {
             return Inserted::Duplicate;
         }
         if e.entry.seq <= chain.floor {
-            return Inserted::BelowFloor;
+            if !late {
+                return Inserted::BelowFloor;
+            }
+            chain.lies_below(e.entry.seq, e.entry.stamp);
         }
         chain.by_seq.entry(e.entry.seq).or_default().push(id);
         self.held.0 += 1;
         self.held.1 += entry_bytes(&e);
         chain.by_id.insert(id, e);
         Inserted::New
+    }
+
+    /// (Regions, step 4) Entry `id` stayed in memory while the floor went past it, and leaves it with the next that do.
+    pub fn takes_part_late(&mut self, key: &ChainKey, id: &EntryRef) {
+        let Some(chain) = self.chains.get_mut(key) else { return };
+        let Some((seq, stamp)) = chain.by_id.get(id).map(|e| (e.entry.seq, e.entry.stamp)) else { return };
+        if seq <= chain.floor {
+            chain.lies_below(seq, stamp);
+        }
     }
 
     /// The entries held in memory, and their bytes: each entry's record and payload ([`entry_bytes`]), not the maps'
@@ -375,6 +406,18 @@ impl ChainLog {
             return None;
         }
         (c.checkpoints.range(..=seq).next_back()).or_else(|| c.checkpoints.iter().next()).map(|(_, f)| *f)
+    }
+
+    /// The last pruned entry of chain `key` up to `seq` whose stamp is kept and lies below `before`: its seq and stamp.
+    pub fn checkpoint_at(&self, key: &ChainKey, seq: u64, before: Option<Frame>) -> Option<(u64, Frame)> {
+        let kept = self.chains.get(key)?.checkpoints.range(..=seq).rev();
+        kept.map(|(s, f)| (*s, *f)).find(|(_, f)| before.is_none_or(|b| *f < b))
+    }
+
+    /// The first one past `seq` whose stamp is kept.
+    pub fn checkpoint_after(&self, key: &ChainKey, seq: u64) -> Option<(u64, Frame)> {
+        let kept = &self.chains.get(key)?.checkpoints;
+        kept.range(seq.saturating_add(1)..).next().map(|(s, f)| (*s, *f))
     }
 
     /// (M3 A8, own-log) Pruned entry `seq` of chain `key` is stamped `at`, as read back from disk:
@@ -682,6 +725,29 @@ mod tests {
         // With the base head not held, a re-base sets no high, as a joiner judges a head below its base.
         log.lower_floor(&key, 200, None, None);
         assert_eq!(log.pruned_high(&key), None);
+    }
+
+    /// (Regions, step 5) An entry whose place was linked past is taken in below the floor, once, and the floor stays. What
+    /// is read from there on begins no later than its stamp.
+    #[test]
+    fn one_that_was_passed_over_is_taken_in_below_the_floor() {
+        let (keys, mut b, mut log) = setup();
+        let es: Vec<SignedEntry> = (1..=9).map(|s| next(&mut b, 100 * s)).collect();
+        let key = ChainKey::of(&es[0]);
+        for e in &es[4..] {
+            log.insert(e.clone(), &keys).unwrap();
+        }
+        for e in &es[4..7] {
+            assert!(log.prune(&key, &e.id()));
+        }
+        assert_eq!(log.low_stamp(&key, 3), Some(Frame(500)), "the first that was pruned");
+        assert_eq!(log.insert(es[2].clone(), &keys), Ok(Inserted::BelowFloor));
+        assert_eq!(log.insert_late(es[2].clone()), Inserted::New);
+        assert_eq!(log.insert_late(es[2].clone()), Inserted::Duplicate);
+        assert_eq!((log.floor(&key), log.get(&key, &es[2].id())), (7, Some(&es[2])));
+        assert!(log.prune(&key, &es[2].id()));
+        assert_eq!((log.floor(&key), log.floor_id(&key)), (7, Some(es[6].id())));
+        assert_eq!((log.low_stamp(&key, 3), log.pruned_high(&key)), (Some(Frame(300)), Some(Frame(700))));
     }
 
     /// (The trim; @engine-architect's edge) A seq below the first pruned one (a re-base started this log above it)
