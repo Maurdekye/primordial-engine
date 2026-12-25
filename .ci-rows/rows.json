@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "bc3de75d490dd2d366ddb1fa3f787c9a9ef82210",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::whoever_comes_as_another_one_leaves_a_place_has_what_that_one_began"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

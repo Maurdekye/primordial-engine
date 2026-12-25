@@ -1556,6 +1556,8 @@ fn main() {
             shutdown();
             console.finished();
             pe_app::menu::relaunch_if_asked();
+            // The home is saved and the window gone: nobody waits for this.
+            pe_render::custom::finish_left();
         }
         // A console request is running the quit, and ends the process when it is done; if it hasn't within the leave's
         // longest bound (a panic in it), end the process here.
