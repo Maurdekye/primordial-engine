@@ -1,0 +1,91 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ae0a6b1f5f1a806a0c6f06ecd288aca40bba44f2",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ae0a6b1f5f1a806a0c6f06ecd288aca40bba44f2",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "who_comes_back_after_somebody_else_joined"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ae0a6b1f5f1a806a0c6f06ecd288aca40bba44f2",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "returning::",
+    "way_out::",
+    "join::",
+    "a_return_that",
+    "what_two_did_apart",
+    "what_one_of_three_never_got_to_join",
+    "one_who_comes_back",
+    "whoever_comes_back",
+    "whoever_loses_everybody",
+    "last_admin::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dc1713ed193873ba8bbe3ac09b3322f1b05cb263",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whom_the_other_side_let_in_is_held_back_with_them"
+   ],
+   "fails": [
+    "whom_the_other_side_let_in_is_held_back_with_them"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
