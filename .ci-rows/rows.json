@@ -1,0 +1,220 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e04e6c31ee62a4ea3b3835141f39e69a6a239b11",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e04e6c31ee62a4ea3b3835141f39e69a6a239b11",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_still_loads_",
+    "whoever_loads_on_a_slow_line",
+    "whoever_has_just_come_as_everybody",
+    "with_nobody_left_who_has_it_all",
+    "part_start::",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e04e6c31ee62a4ea3b3835141f39e69a6a239b11",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_who_load_at_the_same_time",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e04e6c31ee62a4ea3b3835141f39e69a6a239b11",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_joins_",
+    "whoever_lets_go_",
+    "a_slow_one_who_gives_up",
+    "a_fourth_player_joins",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fcabf3bccc257254099dfd3a56637a3ce0d53519",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_still_loads_",
+    "whoever_loads_on_a_slow_line",
+    "two_who_load_at_the_same_time_hold_nobody_up",
+    "--nocapture",
+    "--test-threads",
+    "2"
+   ],
+   "fails": [
+    "whoever_still_loads_holds_nobody_up",
+    "whoever_still_loads_keeps_no_news_of_far_places_from_the_others",
+    "whoever_loads_on_a_slow_line_has_all_that_was_done_meanwhile",
+    "two_who_load_at_the_same_time_hold_nobody_up_and_have_all_of_it"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b189426abc536d7cfadae62b3d0149d439e96955",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "nobody_waits_for_whoever_still_loads"
+   ],
+   "fails": [
+    "nobody_waits_for_whoever_still_loads_and_everybody_does_from_then_on"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "13c91aa62e38154a36793b1aeac2c0a4cd61ef14",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "nobody_waits_for_whoever_still_loads"
+   ],
+   "fails": [
+    "nobody_waits_for_whoever_still_loads_and_everybody_does_from_then_on"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "81d7a1a1551c588b90b3f5dae080605b9aebca78",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "nobody_waits_for_whoever_still_loads",
+    "whoever_leaves_together_with_one_who_loads"
+   ],
+   "fails": [
+    "nobody_waits_for_whoever_still_loads_and_everybody_does_from_then_on",
+    "whoever_leaves_together_with_one_who_loads_keeps_what_they_did"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ed5e9097c5ce82b42c88907f26ed992ba82cd253",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-log",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ed5e9097c5ce82b42c88907f26ed992ba82cd253",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "sim::tests::a_joiner_already_in_signs_nothing_over_a_kick_it_only_knows_from_a_report"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}
