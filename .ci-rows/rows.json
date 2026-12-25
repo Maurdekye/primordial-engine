@@ -1,0 +1,124 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3f84957e6c0f2ade169b615e033a842bd84c6a78",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3f84957e6c0f2ade169b615e033a842bd84c6a78",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "who_comes_back_after_somebody_else_joined"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a04c8c0c355690a5449878abced30699486ffe53",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whom_the_other_side_let_in_is_held_back_with_them"
+   ],
+   "fails": [
+    "whom_the_other_side_let_in_is_held_back_with_them"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "88dc0ac36bda9fc2f665e99cdbf09f64dfa3951b",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whom_the_other_side_let_in_is_held_back_with_them"
+   ],
+   "fails": [
+    "whom_the_other_side_let_in_is_held_back_with_them"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "599d2da9bd1f2d58a57e7ce11bc160478b712f25",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whom_somebody_let_in_who_is_gone_since_is_heard_by_themselves"
+   ],
+   "fails": [
+    "whom_somebody_let_in_who_is_gone_since_is_heard_by_themselves"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f959b565bee5361ea18b301067f75d7709d051b1",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whoever_is_let_in_anew_after_they_were_heard_again_is_a_newcomer"
+   ],
+   "fails": [
+    "whoever_is_let_in_anew_after_they_were_heard_again_is_a_newcomer"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}

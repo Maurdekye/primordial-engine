@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index eb4d0b73a46ffec2317bf06cab46794e72fb37f7..55ae440ebd0c9b684cd82c970b5d3d3117d3384d 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -213,7 +213,7 @@ impl Node {
+         now.retain_mut(|(m, n)| {
+             // Let in anew, they are a newcomer. Also if they were heard again before that, and the two worlds never became one: then they left and came back, and the old game would keep them
+             // apart for good ([`Now::joined`] is set once all of theirs is in).
+-            if n.joined.is_none()
++            if n.again.is_none()
+                 && let Some(opened) = self.fold.opening(m).map(|o| o.at.0).filter(|f| Some(*f) > n.opened)
+             {
+                 if let Some(a) = self.holding.by.get_mut(m) {

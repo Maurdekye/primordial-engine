@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index eb4d0b73a46ffec2317bf06cab46794e72fb37f7..641a29c1fc72382c2b80f2b13615d806d5cac871 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -420,7 +420,7 @@ impl Node {
+             self.part(m, present);
+         }
+         if let Some(a) = self.holding.by.get_mut(&m) {
+-            a.by.insert(by, at);
++            if a.by.is_empty() { a.by.insert(by, at); }
+         }
+     }
+ 
