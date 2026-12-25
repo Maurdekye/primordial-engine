@@ -1248,13 +1248,16 @@ impl Renderer {
         self.simplifying.open()
     }
 
-    /// Whether everything far away is drawn as it will be if nothing changes: for tests and timing.
+    /// Whether everything is drawn as it will be if nothing changes, but for the average colours of images far away: for
+    /// tests, timing and tools that take pictures. A script that never stops changing an image can keep it from ever being
+    /// so, so whoever waits for it needs a limit.
     pub fn at_rest(&self) -> bool {
         self.mesh_loader.waiting.is_empty()
             && self.simplifying.open() == 0
             && !self.mapping.busy()
             && !self.customs.busy()
             && !self.images.busy()
+            && !self.faces.source.as_ref().is_some_and(|s| self.images.waits(&self.ctx, &**s))
             && (!self.settings.simplify || self.resting.at_rest())
     }
 
