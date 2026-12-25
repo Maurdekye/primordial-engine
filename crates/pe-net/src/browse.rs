@@ -255,6 +255,8 @@ pub enum Refused {
     Busy = 5,
     /// It names a file, whose bytes only the domain's members fetch.
     Files = 6,
+    /// The machine that answers has only a part of the domain, and not all of this object or not for sure.
+    NotHere = 7,
 }
 
 impl Refused {
@@ -266,6 +268,7 @@ impl Refused {
             4 => Self::TooLarge,
             5 => Self::Busy,
             6 => Self::Files,
+            7 => Self::NotHere,
             _ => return None,
         })
     }
@@ -281,7 +284,8 @@ pub struct Entry {
     /// The icon's shape (pe-app's `Glyph`, by its code).
     pub glyph: u8,
     pub protected: bool,
-    /// Its copy is within [`MAX_COPY`] and every blob within insert's bound, so a take-out can place it.
+    /// Its copy is within [`MAX_COPY`] and every blob within insert's bound, so a take-out can place it. Also of one that the
+    /// answering machine hasn't got all of: asked for it, it says so ([`Refused::NotHere`]).
     pub placeable: bool,
     /// It, or something under it, names a file (a picture, a sound), so it is never placeable: only members fetch the
     /// file's bytes.
