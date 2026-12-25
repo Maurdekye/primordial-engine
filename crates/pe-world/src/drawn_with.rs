@@ -38,6 +38,7 @@ struct Index {
 impl Index {
     fn follow(&mut self, w: &World) {
         let again: Vec<ObjectId> = match &self.kept {
+            // In a part: what of it is drawn here, for a display.
             None => w.store.iter::<Renderer>().map(|(id, _)| id).collect(),
             Some(kept) => w.store.changed_rows(kept, Renderer::ID),
         };
@@ -85,6 +86,7 @@ impl World {
     /// [`World::drawn_with`] with no index: it goes over every renderer.
     fn drawn_with_among_all(&self, materials: &[ObjectId]) -> BTreeSet<ObjectId> {
         let materials: BTreeSet<ObjectId> = materials.iter().copied().collect();
+        // In a part: what of it is drawn here, for a display.
         self.store.iter::<Renderer>().filter(|(_, r)| materials.contains(&r.material)).map(|(id, _)| id).collect()
     }
 }

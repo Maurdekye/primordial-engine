@@ -278,7 +278,7 @@ pub struct DomainRow {
     pub remembered: bool,
     /// When this machine was last admitted to it (Unix seconds).
     pub admitted_unix: Option<u64>,
-    /// Its content is saved on this machine: today, only the home.
+    /// Its content is saved on this machine: the home, or a version of it ([`Listing::saved`]).
     pub saved_locally: bool,
     /// A session of it runs on this machine now.
     pub joined_now: bool,
@@ -305,6 +305,10 @@ pub struct Listing {
     /// (Remembered domains) The Domains list: the remembered domains (the home among them), the most recently admitted
     /// first, then the unremembered ones friends have open, by label.
     pub domains: Vec<DomainRow>,
+    /// The saved versions of domains on this machine, newest first ([`crate::home::versions`]).
+    pub saved: Vec<crate::home::versions::Listed>,
+    /// One that couldn't be deleted, and why.
+    pub kept: Option<(crate::home::versions::Version, String)>,
     pub version: u64,
 }
 
@@ -318,6 +322,8 @@ pub struct Browser {
     /// (Remembered domains) The domains this machine was admitted to, and their people (crate::domains).
     domains: Arc<Mutex<crate::domains::Store>>,
     listing: Arc<Mutex<Listing>>,
+    /// Saved versions to delete, for the poller's thread: a large one takes a while.
+    deletes: Arc<Mutex<Vec<crate::home::versions::Version>>>,
     open: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -352,10 +358,13 @@ impl Browser {
         let (open, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (f, r, l, o, s) = (favourites.clone(), recent.clone(), listing.clone(), open.clone(), stop.clone());
         let (d, m, p) = (dir.clone(), domains.clone(), friends.clone());
-        let thread = std::thread::Builder::new()
-            .name("pe-browse".into())
-            .spawn(move || poll(&f, &r, &p, &m, &l, &o, &s, me, &d))?;
-        Ok(Browser { dir, favourites, recent, friends, domains, listing, open, stop, thread: Some(thread) })
+        let deletes = Arc::new(Mutex::new(Vec::new()));
+        let del = deletes.clone();
+        let thread = std::thread::Builder::new().name("pe-browse".into()).spawn(move || {
+            let versions = Saved { versions: crate::home::versions::Versions::in_data(&d), deletes: del };
+            poll(&f, &r, &p, &m, &l, &o, &s, me, &d, &versions)
+        })?;
+        Ok(Browser { dir, favourites, recent, friends, domains, listing, deletes, open, stop, thread: Some(thread) })
     }
 
     /// The page opened or closed: the poller runs only while it is open.
@@ -430,6 +439,11 @@ impl Browser {
     /// (Remembered domains) Forget a remembered domain (the Domains list's Forget); written by the poller's thread.
     pub fn forget_domain(&self, id: &crate::domains::DomainId) {
         self.domains.lock().unwrap_or_else(|e| e.into_inner()).forget(id);
+    }
+
+    /// Delete a saved version for good, on the poller's thread. The listing says so if it can't be ([`Listing::kept`]).
+    pub fn delete_saved(&self, v: crate::home::versions::Version) {
+        self.deletes.lock().unwrap_or_else(|e| e.into_inner()).push(v);
     }
 
     /// Recheck the visit before forgetting it. A new admission can reach
@@ -537,6 +551,31 @@ fn fill(row: &mut Row, card: &StatusCard, at: SocketAddr, rtt: Duration, now_uni
     row.domain = card.domain;
 }
 
+/// The saved versions, for the poller.
+struct Saved {
+    versions: crate::home::versions::Versions,
+    deletes: Arc<Mutex<Vec<crate::home::versions::Version>>>,
+}
+
+impl Saved {
+    /// Deletes what was asked for, and brings `listing` to what is there.
+    fn look(&self, listing: &Mutex<Listing>) {
+        let mut kept = None;
+        for v in std::mem::take(&mut *self.deletes.lock().unwrap_or_else(|e| e.into_inner())) {
+            kept = Some(self.versions.delete(&v).err().map(|e| (v, e.to_string())));
+        }
+        let list = self.versions.list();
+        let mut l = listing.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = kept.unwrap_or_else(|| l.kept.clone());
+        // A folder that can't be read just now says nothing of what is in it.
+        let list = list.unwrap_or_else(|_| l.saved.clone());
+        if l.saved != list || l.kept != kept {
+            (l.saved, l.kept) = (list, kept);
+            l.version += 1;
+        }
+    }
+}
+
 /// The poller's thread (module doc).
 #[allow(clippy::too_many_arguments)]
 fn poll(
@@ -549,7 +588,11 @@ fn poll(
     stop: &AtomicBool,
     me: Option<MemberKey>,
     dir: &Path,
+    versions: &Saved,
 ) {
+    if let Err(e) = versions.versions.tidy() {
+        crate::err!("versions: what a crash left couldn't be removed: {e}");
+    }
     // Where the queries leave from, and the broadcasts, while the page is open.
     let mut asking: Option<Asking> = None;
     let mut around: Option<Around> = None;
@@ -605,6 +648,8 @@ fn poll(
             asked_in.clear();
             was_open = true;
         }
+        // What is on this PC needs no network.
+        versions.look(listing);
         // From the machine's one port as soon as there is one, and never from one that is being given up.
         let way = Way::run();
         let any: SocketAddr = (Ipv4Addr::UNSPECIFIED, 0).into();
@@ -639,6 +684,8 @@ fn poll(
         let players = recent.lock().unwrap_or_else(|e| e.into_inner()).recent.list.clone();
         let remembered = domains.lock().unwrap_or_else(|e| e.into_inner()).domains.clone();
         let (joined, home) = (crate::domains::joined_now(), home_domain(dir));
+        let kept_here: BTreeSet<crate::domains::DomainId> =
+            listing.lock().unwrap_or_else(|e| e.into_inner()).saved.iter().map(|v| v.version.domain).collect();
         // The Domains list from the live cards (those of this round and the last) and the machine-wide ask's.
         let rows = |live: &BTreeMap<(MemberKey, Tag), (Row, u64)>, invited: &BTreeMap<MemberKey, Row>| {
             let now: Vec<(MemberKey, Row)> = (live.iter())
@@ -646,7 +693,9 @@ fn poll(
                 .map(|((k, _), (row, _))| (*k, row.clone()))
                 .chain(invited.iter().map(|(k, r)| (*k, r.clone())))
                 .collect();
-            domain_rows(&remembered, &now, &joined, home.clone())
+            let mut rows = domain_rows(&remembered, &now, &joined, home.clone());
+            rows.iter_mut().for_each(|r| r.saved_locally |= kept_here.contains(&r.id));
+            rows
         };
         asked_for.clear();
         follows.retain(|_, (_, _, sent, _)| round.saturating_sub(*sent) < 2);
