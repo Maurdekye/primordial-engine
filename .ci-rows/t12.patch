@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/noted.rs b/crates/pe-replica/src/replica/noted.rs
+index 544125cc3d56dd2bf1b15f2bc80c7f08122c00bb..bcdadbdfde071c7d7b876a6244d8b4ad88d60ad9 100644
+--- a/crates/pe-replica/src/replica/noted.rs
++++ b/crates/pe-replica/src/replica/noted.rs
+@@ -71,7 +71,7 @@ impl Present {
+         }
+         let mut gone: BTreeMap<(MemberKey, CellKey), Frame> = BTreeMap::new();
+         let others = |a: &BTreeMap<(MemberKey, i32), Corners>, b: &BTreeMap<(MemberKey, i32), Corners>| -> Vec<_> {
+-            a.iter().filter(|(k, v)| b.get(*k) != Some(*v)).map(|(k, _)| *k).collect()
++            a.iter().filter(|(k, v)| !b.contains_key(*k)).map(|(k, _)| *k).collect()
+         };
+         for (who, level) in others(&self.levels, &now) {
+             let [first, last] = [i128::MIN, i128::MAX].map(|v| (who, CellKey { level, c: [v; 3] }));
