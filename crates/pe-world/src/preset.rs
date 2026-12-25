@@ -228,11 +228,13 @@ pub struct HomeAccess {
     pub hold_scripts: bool,
     /// Those of `invited` whom an admin invited by name ([`World::invited_by_name`]).
     pub by_name: Vec<MemberKey>,
+    /// How far things are there ([`crate::components::SimRange::cells`]); 0 for all of the home.
+    pub range: u32,
 }
 
 /// [`m1_session_with`], with a [`Preset::Home`]'s access (`None`: as the preset has it, not Private and no list),
 /// set after the members are admitted so a Private home's owner is on its list, and what of `home` was left out
-/// ([`home::Home::left`]). Other presets ignore `access`.
+/// ([`home::Home::left`]). Other presets take only the range from `access`.
 pub fn m1_session_home(
     s: &Session,
     blobs: BlobStore,
@@ -263,8 +265,9 @@ pub fn m1_session_home(
     if let Some(w2) = members.windows(2).find(|w2| w2[0].0 == w2[1].0) {
         return Err(SessionError::World(crate::WorldError::Duplicate(ObjectId::hand(s.line, w2[1].0, 0, Frame(0)))));
     }
+    let feet = slots(&w);
     for (i, &(m, perms)) in members.iter().enumerate() {
-        let feet = arrival_feet(&w, i);
+        let feet = feet(i);
         w.admit(s.line, m, perms, Frame(0), feet).map_err(SessionError::World)?;
     }
     if let (Preset::Home, Some(a)) = (s.preset, access) {
@@ -272,6 +275,8 @@ pub fn m1_session_home(
         if a.hold_scripts {
             w.hold_scripts().map_err(SessionError::World)?;
         }
+    } else if let Some(a) = access.filter(|a| a.range > 0) {
+        w.set_sim_range(a.range).map_err(SessionError::World)?;
     }
     Ok((w, left))
 }
@@ -682,30 +687,36 @@ fn slot_feet(origin: Pos, i: usize) -> Pos {
 /// can move like any object (the home courtyard has one on the court floor); where several exist, the lowest id's.
 pub const ARRIVAL: &str = "Arrival";
 
-/// Slot `i`'s feet in `w`: along the row at the arrival object, if the world has one ([`ARRIVAL`]), else
-/// [`slot_feet`] at the origin.
-fn arrival_feet(w: &World, i: usize) -> Pos {
-    let name = BlobRef::of(ARRIVAL.as_bytes());
-    let marker = w
-        .store
-        .iter::<crate::components::Name>()
-        .filter(|(id, n)| n.text == name && w.store.parent(*id).is_none())
-        .map(|(id, _)| id)
-        .min();
-    match marker.and_then(|id| w.store.world_transform(id)) {
-        Some(t) => t.pos.checked_add(Offset([SLOT_SPACING * i as f64, 0.0, 0.0])).unwrap_or(t.pos),
-        None => slot_feet(w.origin, i),
+/// The world's [`ARRIVAL`] object. It goes over every name.
+pub(crate) fn arrival_marker(w: &World) -> Option<ObjectId> {
+    // A part has the marker too (`World::arrival_objects`).
+    w.places().arrivals().filter(|&id| w.store.unrecorded(|| w.store.parent(id)).is_none()).min()
+}
+
+/// The feet of the slots in `w`, by their number: along the row at the arrival object, if the world has one ([`ARRIVAL`]),
+/// else [`slot_feet`] at the origin.
+fn slots(w: &World) -> impl Fn(usize) -> Pos + use<> {
+    let marker = arrival_marker(w).and_then(|id| w.store.world_transform(id)).map(|t| t.pos);
+    let origin = w.origin;
+    move |i| match marker {
+        Some(at) => at.checked_add(Offset([SLOT_SPACING * i as f64, 0.0, 0.0])).unwrap_or(at),
+        None => slot_feet(origin, i),
     }
 }
 
+/// How far above or below where a slot's hands start a hand may be and still take it, m. Who is a floor higher or flies over
+/// it doesn't; and a machine that has the place around the slot knows every hand that counts.
+const SLOT_HEIGHT: f64 = 3.0;
+
 /// Whether a hand at `hand` takes the slot whose feet are `feet`: it is horizontally (x, z) closer than half the
-/// spacing to the midpoint of where that slot's two hands start. A hand takes at most one slot that way.
+/// spacing to the midpoint of where that slot's two hands start, and within [`SLOT_HEIGHT`] of them. A hand takes at most one
+/// slot that way.
 fn takes(hand: Pos, feet: Pos) -> bool {
     let mid = [(HAND_OFFSETS[0][0] + HAND_OFFSETS[1][0]) / 2.0, (HAND_OFFSETS[0][2] + HAND_OFFSETS[1][2]) / 2.0];
     let d = hand - feet;
     let (dx, dz) = (d.0[0] - mid[0], d.0[2] - mid[1]);
     let r = SLOT_SPACING / 2.0;
-    dx * dx + dz * dz < r * r
+    dx * dx + dz * dz < r * r && (d.0[1] - HAND_OFFSETS[0][1]).abs() < SLOT_HEIGHT
 }
 
 impl World {
@@ -716,12 +727,80 @@ impl World {
     /// and a slot someone's tracked hands still crowd is skipped. `n` hands take at most `n` slots, so one of the
     /// first `n + 1` is free.
     pub fn join_spawn(&self) -> Pos {
-        let hands: Vec<Pos> =
-            self.store.iter::<Hand>().filter_map(|(id, _)| self.store.world_transform(id).map(|t| t.pos)).collect();
+        let hands = self.hands_at();
+        let feet = slots(self);
         (0..=hands.len())
-            .map(|i| arrival_feet(self, i))
-            .find(|&feet| !hands.iter().any(|&h| takes(h, feet)))
-            .unwrap_or_else(|| arrival_feet(self, hands.len()))
+            .map(&feet)
+            .find(|&feet| !hands.iter().any(|&(_, h)| takes(h, feet)))
+            .unwrap_or_else(|| feet(hands.len()))
+    }
+
+    /// The first slot, whether it is free or not.
+    pub(crate) fn first_slot(&self) -> Pos {
+        slots(self)(0)
+    }
+
+    fn hands_at(&self) -> Vec<(ObjectId, Pos)> {
+        let s = &self.store;
+        // In a part: `arrival_spot` asks whether those that count are here.
+        s.iter::<Hand>().filter_map(|(id, _)| s.world_transform(id).map(|t| (id, t.pos))).collect()
+    }
+
+    /// [`Self::join_spawn`], if this machine has what it takes to say so (3.5a): what marks the place, and every slot up to the
+    /// free one with what is around it, none of it a guess. In a whole world always. Where players have bodies, their hands lie in the
+    /// bodies' cells, so the small ones don't count ([`Self::least_for_arrivals`]).
+    pub fn arrival_spot(&self) -> Option<Pos> {
+        let at = self.join_spawn();
+        let open = self.open();
+        if self.here().is_all() && open.is_empty() {
+            return Some(at);
+        }
+        if open.arrivals.is_some() || arrival_marker(self).is_some_and(|m| open.things.contains_key(&m)) {
+            return None;
+        }
+        let guessed: Vec<Pos> =
+            self.hands_at().into_iter().filter(|(id, _)| open.things.contains_key(id)).map(|(_, h)| h).collect();
+        let least = self.least_for_arrivals();
+        let known = |feet: Pos| {
+            let r = SLOT_SPACING / 2.0;
+            let corner = |s: f64| {
+                feet.checked_add(Offset([s * r, HAND_OFFSETS[0][1] + s * SLOT_HEIGHT, HAND_OFFSETS[0][2] + s * r]))
+            };
+            matches!((corner(-1.0), corner(1.0)), (Ok(lo), Ok(hi))
+                if self.here().around_from(lo, hi, least).is_here() && !self.open_around(&lo, &hi, least))
+                && !guessed.iter().any(|&h| takes(h, feet))
+        };
+        let feet = slots(self);
+        let mut upto = (0..).map(feet);
+        upto.by_ref().take_while(|&f| f != at).chain([at]).all(known).then_some(at)
+    }
+
+    /// The admission of `member`, with the table as their entry left it (`None`: it stays). Where players have bodies it only
+    /// records them: the body comes in by an entry of their own ([`crate::arrive`]). Where they have hands alone, those are made
+    /// where members arrive now ([`Self::join_spawn`]); on a machine that can't say where that is ([`Self::arrival_spot`]), or
+    /// doesn't have the hands of one who is a member already, they are elsewhere and come with their cell.
+    pub fn arrive(
+        &mut self,
+        line: LineId,
+        member: MemberKey,
+        gov: Option<pe_seams::GovTable>,
+        frame: Frame,
+    ) -> Result<Admitted, crate::WorldError> {
+        let was = self.members.contains_key(&member);
+        let theirs = || {
+            // In a part: that is the question: whether they are here.
+            self.store.iter::<Hand>().any(|(_, h)| h.owner == member)
+        };
+        let bodies = self.store.registry().get(crate::components::ids::PLAYER).is_some();
+        let sure = !bodies && (self.here().is_all() || if was { theirs() } else { self.arrival_spot().is_some() });
+        match gov {
+            Some(gov) if sure => return self.admission_by(gov, line, member, frame, self.join_spawn()),
+            None if sure => return self.admission(line, member, 0, frame, self.join_spawn()),
+            Some(gov) => self.record_by(gov, member),
+            None if !was => return Err(crate::WorldError::NoRole(member)),
+            None => {}
+        }
+        Ok(Admitted { hands: None, spawn_failed: None })
     }
 
     /// The M1 marker (`Some(m1_line())`) if this world was made by M1's disposable genesis code ([`ball_pit`]).
@@ -799,12 +878,17 @@ impl World {
         frame: Frame,
         spawn: Pos,
     ) -> Result<Admitted, crate::WorldError> {
+        self.record_by(gov, member);
+        self.admission_of(line, member, 0, frame, spawn)
+    }
+
+    /// The table becomes `gov`, in which `member` has a row.
+    fn record_by(&mut self, gov: pe_seams::GovTable, member: MemberKey) {
         let before = (!self.members.contains_key(&member)).then(|| self.members.clone());
         self.set_gov(gov);
         if let Some(before) = before {
             self.members_changed_from(before);
         }
-        self.admission_of(line, member, 0, frame, spawn)
     }
 
     /// [`World::admission`]'s work.
@@ -837,7 +921,7 @@ impl World {
     /// [`World::admit`]'s work on a copy: the world with the member recorded and its missing body and hands made,
     /// or `None` when a returning key already has them all, and the hands, left then right. `Err` leaves `self` as
     /// it was.
-    fn spawn_member(
+    pub(crate) fn spawn_member(
         &self,
         line: LineId,
         member: MemberKey,
@@ -851,6 +935,7 @@ impl World {
         }
         let bodies = self.store.registry().get(crate::components::ids::PLAYER).is_some();
         let had_body = if bodies && returning.is_some() {
+            // In a part: called only for a member whose body is here, or a new one (`arrive`).
             self.store.iter::<Player>().filter(|(_, p)| p.owner == member).map(|(b, _)| b).min()
         } else {
             None
@@ -864,6 +949,7 @@ impl World {
         }
         let mut had: [Option<ObjectId>; 2] = [None, None];
         if returning.is_some() {
+            // In a part: as their body.
             for (id, h) in self.store.iter::<Hand>() {
                 if h.owner == member
                     && let Some(slot) = had.get_mut(h.side as usize)

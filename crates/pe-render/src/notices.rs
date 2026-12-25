@@ -578,6 +578,8 @@ fn plain_reason(r: &Reason) -> Option<&'static str> {
         Reason::Exists(_) => "it already exists",
         Reason::Invalid { .. } => "a value wasn't allowed",
         Reason::OutOfRange => "too far from the world's centre",
+        Reason::TooFar { .. } => "you were too far away when it took effect",
+        Reason::MoreBelow => "some of it may be far away, so it can't be changed as a whole",
         Reason::Cycle => "it would put something inside itself",
         Reason::TooDeep { .. } => "it would nest things too deep",
         Reason::TooLarge { .. } => "too many new things at once",

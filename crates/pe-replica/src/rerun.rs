@@ -34,6 +34,9 @@ use crate::world::{WorldModel, apply_order};
 /// the copy passed its frame. Older ones are answered `Pending` (counted unmatched).
 pub const PASSED_KEPT: usize = 4096;
 
+/// And the newest signature frames whose parts it keeps, as many as the live line has records of.
+const PARTS_KEPT: usize = crate::replica::SIG_HEADS_KEPT;
+
 /// The most bytes of moving bodies that the states of a re-run hold beyond its newest ones ([`thin_states`]).
 const OLDER_BYTES: usize = 64 << 20;
 
@@ -1029,6 +1032,8 @@ pub struct Swap<S> {
     pub(crate) vector: Vector,
     pub(crate) root: Hash,
     pub(crate) passed: Vec<(Frame, Vector, Hash)>,
+    /// (Regions, step 3d) The world's part at each signature frame among them, of which this machine states one.
+    pub(crate) parts: BTreeMap<Frame, Arc<dyn pe_seams::Part>>,
     /// The change records its steps made, one per entry, in frame order.
     pub(crate) records: Vec<(pe_seams::StepRecord, crate::replica::Seen)>,
     /// (M2 A4) Each frame's digest of `records` there (crate::outcomes): what the install compares with the outcomes
@@ -1047,13 +1052,18 @@ pub struct Swap<S> {
     pub(crate) root_log: Option<crate::rootlog::RootLog>,
     /// The copy's physics log below T, which replaces the live one there (L4 piece 5, as the entry log).
     pub(crate) phys_log: Option<crate::physlog::PhysLog>,
+    /// What the copy wrote down of each frame it stepped, where the live line does ([`crate::replica::notes`]).
+    pub(crate) notes: Option<crate::replica::notes::Notes>,
     /// The ids the copy applied at each frame from its base to T, in apply order: where they differ from the live
     /// line's from the floor up, the install replaces the live history from there (the re-sim budget's (b),
     /// @engine-architect, @fable-reviewer).
     pub(crate) stepped: BTreeMap<Frame, Vec<pe_seams::EntryRef>>,
+    /// What it found of what comes near whom, from its base to T ([`crate::replica::telling`]).
+    pub(crate) telling: Option<crate::replica::telling::Telling>,
 }
 
 /// The physics a swap brings.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum SwapPhysics {
     /// The copy's own world, which takes the live one's place.
     Handed(Box<Handed>),
@@ -1069,8 +1079,8 @@ pub(crate) struct Handed {
     pub(crate) physics: pe_physics::PhysicsWorld,
     /// Its keyframe there, saved last: the marks its next save goes by are relative to it.
     pub(crate) key: Arc<pe_physics::Keyframe>,
-    /// Its canonical transfer's bytes, and its id-free hash.
-    pub(crate) transfer: bytes::Bytes,
+    /// Its canonical transfer's bytes, where it can be had whole, and its id-free hash.
+    pub(crate) transfer: Option<bytes::Bytes>,
     pub(crate) global: Hash,
     /// What its passes over the bodies found last, in that world.
     pub(crate) passes: crate::hands::Passes,
@@ -1132,6 +1142,8 @@ pub struct RerunJob<W: WorldModel + Clone> {
     states: BTreeMap<Frame, CopyState<W::Saved>>,
     /// Cut-grid frames passed: the copy's vector and root there, the newest [`PASSED_KEPT`].
     passed: BTreeMap<Frame, (Vector, Hash)>,
+    /// The parts at those that are signature frames ([`Swap::parts`]).
+    parts: BTreeMap<Frame, Arc<dyn pe_seams::Part>>,
     /// Wanted cuts not answered yet, at their frame, with the set's vector: those not reached yet, and those the copy
     /// passed with another vector, which a restart below them (a late frame fed) may still match. The live thread asks
     /// for a cut once per job, so a dropped one stayed `Pending` for good (the 1-in-4 stall at 654 in pe-app's dark
@@ -1190,6 +1202,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             window: window.max(1),
             states: BTreeMap::new(),
             passed: BTreeMap::new(),
+            parts: BTreeMap::new(),
             wants: BTreeMap::new(),
             roots: Vec::new(),
             swap_within: None,
@@ -1411,6 +1424,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         self.copy = whole;
         self.copy.keep_records();
         self.passed.retain(|f, _| *f <= at);
+        self.parts.retain(|f, _| *f <= at);
         self.states.clear();
         self.restarts += 1;
         self.keep_state();
@@ -1526,6 +1540,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             mark = Some((std::time::Instant::now(), self.masked));
             // The ids it applies at f, as the live step records them (`stepped`); a re-step of f replaces them.
             self.stepped.insert(f, apply_order(set.iter(), W::phase).iter().map(|e| e.id()).collect());
+            self.copy.steps_next(set.iter());
             for e in apply_order(set.iter(), W::phase) {
                 self.copy.apply(e)?;
                 if let Some(t) = self.twin.as_mut() {
@@ -1589,7 +1604,11 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             if self.masked {
                 self.keep_masked_state();
             }
-            if let Some(root) = root {
+            if let Some(mut root) = root {
+                // What is stated of a frame has all that was told for it, as in the live line.
+                if at.0.is_multiple_of(self.copy.replica().sig_interval()) {
+                    root = self.copy.begin_state().unwrap_or(root);
+                }
                 self.passed(at, root);
                 if self.may_swap_at(at) {
                     self.swap = self.make_swap(at, root);
@@ -1640,6 +1659,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         };
         let passed = self.passed.iter().map(|(f, (v, h))| (*f, v.clone(), *h)).collect();
         let (mut records, acts) = (self.copy.take_records(), self.copy.take_acts());
+        let telling = self.copy.take_telling().filter(|_| !self.chased_masked);
         // (M2 A4, @engine-architect's option (a) on the install's cost) By frame, with each frame's digest, made here
         // on the job's thread: the install compares a digest a frame and walks only the frames that differ.
         records.sort_by_key(|(r, _)| r.frame);
@@ -1652,6 +1672,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         // back no coupling state), so it hands none; the live logs' coverage then rises to T.
         let phys_log = self.copy.replica().phys_log().filter(|_| !self.chased_masked).map(|l| l.slice(Frame(0), at));
         let stepped = self.stepped.range(..at).map(|(f, ids)| (*f, ids.clone())).collect();
+        let notes = self.copy.replica().notes().cloned();
         Some(Swap {
             frame: at,
             world,
@@ -1659,6 +1680,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             vector,
             root,
             passed,
+            parts: self.parts.clone(),
             records,
             digests,
             acts,
@@ -1667,7 +1689,9 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             entry_log,
             root_log,
             phys_log,
+            notes,
             stepped,
+            telling,
         })
     }
 
@@ -1704,6 +1728,13 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             self.wants = self.wants.split_off(&oldest);
         }
         self.passed.insert(at, (vector, root));
+        match self.copy.replica().part_now(at) {
+            Some(part) => drop(self.parts.insert(at, part)),
+            None => drop(self.parts.remove(&at)),
+        }
+        while self.parts.len() > PARTS_KEPT {
+            self.parts.pop_first();
+        }
         while self.passed.len() > PASSED_KEPT {
             self.passed.pop_first();
         }
@@ -1721,6 +1752,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let window = Frame(self.copy.frame().0.saturating_sub(self.every.saturating_mul(self.window as u64)));
         if let Some(oldest) = self.states.keys().copied().find(|k| Some(*k) == pinned || *k >= window) {
             self.entries.retain(|f, _| *f >= oldest);
+            self.copy.keep_near_from(oldest);
         }
     }
 
@@ -1786,6 +1818,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         }
         self.mstates.retain(|k, _| *k < g);
         self.passed.retain(|k, _| *k <= g);
+        self.parts.retain(|k, _| *k <= g);
         let m = self.mask.as_mut().expect("masked");
         m.restepped += f.0 + 1 - g.0;
         match rewound {
@@ -1836,6 +1869,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         self.copy.restore_state(k, &state.world, &state.image, &state.vector)?;
         self.states.retain(|f, _| *f <= k);
         self.passed.retain(|f, _| *f <= k);
+        self.parts.retain(|f, _| *f <= k);
         self.restarts += 1;
         Ok(())
     }
