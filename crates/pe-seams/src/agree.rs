@@ -718,6 +718,15 @@ impl DiskIo {
     }
 }
 
+/// What the world of a game that an `Admit` let in began with ([`Agreement::let_in_anew`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LetIn {
+    /// The player isn't there yet, or is there by that `Admit`.
+    Anew,
+    /// They are still there from their last visit, whose end comes only after it.
+    InTheLastVisit,
+}
+
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].
 ///
 /// (M2 F6) The vote, the cuts and the epochs went in F6 (world-chunks/f6-plan.md, section 2). Step 5 removed the vote's
@@ -789,6 +798,12 @@ pub trait Agreement: EntrySource + Send {
     /// (M3 A8, 1i) The return this machine's game came in by: its stamp and the admin who wrote it. `None` for a game that
     /// joined as a new member or began the session.
     fn own_return(&self) -> Option<(Frame, MemberKey)> {
+        None
+    }
+
+    /// Whether an `Admit` let this game in, not a `Return` nor the start of the session: then the player has no body yet, whoever has one of an earlier
+    /// game of theirs. And if so, with what world it began.
+    fn let_in_anew(&self) -> Option<LetIn> {
         None
     }
 
@@ -1076,6 +1091,24 @@ pub trait Agreement: EntrySource + Send {
         let _ = point;
     }
 
+    /// (Regions, step 3d; agreement.md 3b) The members' statements about their parts of the world, instead of frame
+    /// signatures; `None`, the default, where everybody has all of it.
+    fn stating(&mut self) -> Option<&mut dyn crate::statement::Stating> {
+        None
+    }
+
+    /// (Regions, step 3) The way for what members tell each other of things that come near them; `None`, the default, where
+    /// everybody has all of the world.
+    fn carries(&mut self) -> Option<&mut dyn crate::told::Carries> {
+        None
+    }
+
+    /// (Regions, step 4; agreement.md 3c) What somebody did apart from this member and what has no effect here yet; `None`,
+    /// the default, where everything goes in as it comes.
+    fn holds_back(&mut self) -> Option<&mut dyn crate::holding::HoldsBack> {
+        None
+    }
+
     /// (M2 F6, @engine-architect's ruling on F5's owed row 3, "no keeper = any desync") This member gave up on the
     /// history it lacks from `low` for good: no member could serve it (the history fetch failed with every holder
     /// refusing). Its frame signatures stay held above the hole, so it can't compare with any other member any more:
@@ -1094,6 +1127,20 @@ pub trait Agreement: EntrySource + Send {
     /// in a source without frame signatures.
     fn pair_states(&self) -> Vec<PairView> {
         Vec::new()
+    }
+
+    /// What this member has signed of its own state at each of its last `n` signature frames below `below`, newest
+    /// first: as it stands now, so a re-run that changed one shows the new root. Empty in a source without frame
+    /// signatures.
+    fn own_signed(&self, _below: Frame, _n: usize) -> Vec<SigPoint> {
+        Vec::new()
+    }
+
+    /// (S3 v1.36; regions, step 2) The newest frame `member` signed, as far as this one has it: only whoever has a whole world
+    /// signs. `None` without one, and in a source without frame signatures.
+    fn newest_signed(&self, member: MemberKey) -> Option<Frame> {
+        let _ = member;
+        None
     }
 
     /// (S3 v1.26.) The frame signatures' events since the last call: pair changes, late matches and misbehaviour.
