@@ -121,6 +121,7 @@ step() {  # name, then the command; its output is shown and kept in <out>/<name>
   echo "candidate: --- $name: $*"
   "$@" 2>&1 | tee "$out/$name.log"
   rc=${PIPESTATUS[0]}
+  if [ "$rc" = 0 ]; then bash scripts/tests_ran.sh "$out/$name.log" "$@" 2>&1 | tee -a "$out/$name.log"; rc=${PIPESTATUS[0]}; fi
   dt=$(( $(date +%s) - t0 ))
   if [ "$rc" = 0 ]; then
     echo "candidate: ok   $name ($dt s)"; echo "| $name | ok | $dt s |" >> "$summary"
@@ -255,6 +256,7 @@ logic_ran() {  # all of pe-replica's tests/reach_scripts.rs is behind the featur
   return 1
 }
 if in_part workspace; then
+  if [ "$where" = windows-x64 ]; then step crash-run bash scripts/test_ci_crash_run.sh; fi
   if [ "$where" = linux-x64 ]; then
     step audit python3 -I scripts/audit_native.py --check --tree . --allow scripts/native_allow.txt \
       --forbid scripts/feature_policy.txt --md "$out/native-audit.md"
