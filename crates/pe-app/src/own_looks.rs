@@ -1,22 +1,30 @@
 //! The player's own values where they are drawn and heard (docs/spec/logic.md 7.5): of the engine's
-//! `Standard` (a material's, which every object that uses it then shows), `Light` and `Sound` fields that are
-//! per-player, what this player has in the domain shown. The simulation hands over the tables at each step it publishes;
+//! `Standard` (a material's, which every object that uses it then shows), `Light` and `Sound` fields and of a player's
+//! shader's inputs that are per-player, what this player has in the domain shown. The simulation hands over the tables at each step it publishes;
 //! the values are the ones a local script or the player's hand edit set, looked
 //! at again for each display frame and walked only when one changed.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use pe_render::own_looks::{OwnLook, OwnLooks};
+use pe_render::own_looks::{OwnInput, OwnLook, OwnLooks};
 use pe_replica::local_values::{Field, SharedValues, lock};
-use pe_seams::{MemberKey, ObjectId};
-use pe_sim::{Component, ComponentId};
+use pe_seams::{Hash, MemberKey, ObjectId};
+use pe_sim::{Component, ComponentId, FieldKind, Registry};
+use pe_world::WorldSnapshot;
 use pe_world::components::{Light, Sound, Standard};
 use pe_world::per_player::Tables;
+use pe_world::script::{AssetId, IdleScript, Kind};
+
+/// The scripts and shaders of a world without a running version ([`pe_world::WorldSnapshot::idle_shared`]).
+type Idle = Arc<BTreeMap<AssetId, IdleScript>>;
 
 struct Shown {
     values: SharedValues,
     tables: Arc<Tables>,
+    /// The world's shaders, and where each of their inputs is among a material's words.
+    idle: Idle,
+    inputs: Arc<Inputs>,
     /// This player's published values of these components: what they have where no local value is, as after joining
     /// again.
     published: Vec<(Field, Vec<u8>)>,
@@ -55,26 +63,58 @@ impl OwnSound {
 /// The present session's. One for the process, as the renderer outlives sessions and shows one domain at a time.
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
-fn seen(c: ComponentId) -> bool {
-    [Standard::ID, Light::ID, Sound::ID].contains(&c)
+/// A number input of a player's shader.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Input {
+    /// The shader's version.
+    shader: Hash,
+    /// Its first word, and how many it has.
+    first: u32,
+    many: u32,
+    kind: FieldKind,
 }
 
-fn published(me: MemberKey, tables: &Tables) -> Vec<(Field, Vec<u8>)> {
-    (tables.feed.iter())
-        .filter(|(k, _)| k.member == me && seen(k.component))
-        .map(|(k, v)| (Field { object: k.object, component: k.component, field: k.field }, v.value.clone()))
+type Inputs = BTreeMap<(ComponentId, u16), Input>;
+
+/// The inputs of all shaders in `idle`. This runs when one was committed or taken out, not at a step.
+fn inputs(idle: &BTreeMap<AssetId, IdleScript>, registry: &Registry) -> Inputs {
+    let shaders = idle.values().filter(|i| i.kind == Kind::Shader);
+    let described = shaders.filter_map(|i| Some((i.v(), registry.get(*i.components.first()?)?)));
+    described
+        .flat_map(|(shader, desc)| {
+            pe_world::shader::numbers(desc).map(move |(at, first, many)| {
+                ((desc.id(), at), Input { shader, first, many, kind: desc.fields()[usize::from(at)].kind })
+            })
+        })
         .collect()
 }
 
-/// The domain shown has these per-player tables at its newest step, and `values` are `me`'s there.
-pub fn show(me: MemberKey, values: &SharedValues, tables: &Arc<Tables>) {
+fn seen(at: &Field, inputs: &Inputs) -> bool {
+    [Standard::ID, Light::ID, Sound::ID].contains(&at.component) || inputs.contains_key(&(at.component, at.field))
+}
+
+fn published(me: MemberKey, tables: &Tables, inputs: &Inputs) -> Vec<(Field, Vec<u8>)> {
+    (tables.feed.iter())
+        .filter(|(k, _)| k.member == me)
+        .map(|(k, v)| (Field { object: k.object, component: k.component, field: k.field }, v))
+        .filter(|(at, _)| seen(at, inputs))
+        .map(|(at, v)| (at, v.value.clone()))
+        .collect()
+}
+
+/// `world` is the domain shown at its newest step, and `values` are `me`'s there.
+pub fn show(me: MemberKey, values: &SharedValues, world: &WorldSnapshot) {
+    let (tables, idle) = (world.per_player_shared(), world.idle_shared());
     let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     // An `Arc` kept here is copied before the world changes it, so the same one means nothing changed.
-    if shown.as_ref().is_some_and(|s| Arc::ptr_eq(&s.tables, tables) && Arc::ptr_eq(&s.values, values)) {
+    let before = shown.as_ref().filter(|s| Arc::ptr_eq(&s.idle, idle));
+    if before.is_some_and(|s| Arc::ptr_eq(&s.tables, tables) && Arc::ptr_eq(&s.values, values)) {
         return;
     }
-    let published = published(me, tables);
-    *shown = Some(Shown { values: values.clone(), tables: tables.clone(), published, made: None });
+    let inputs = before.map_or_else(|| Arc::new(inputs(idle, world.registry())), |s| s.inputs.clone());
+    let (values, tables, idle) = (values.clone(), tables.clone(), idle.clone());
+    let published = published(me, &tables, &inputs);
+    *shown = Some(Shown { values, tables, idle, inputs, published, made: None });
 }
 
 /// The simulation `values` belong to ends: nothing of theirs is drawn or heard any more. Another's stay.
@@ -94,10 +134,16 @@ impl Shown {
         let (mut looks, mut sounds) = (OwnLooks::new(), OwnSounds::new());
         let local = values.iter();
         for (at, v) in self.published.iter().map(|(at, v)| (at, v.as_slice())).chain(local) {
-            if !seen(at.component) || self.tables.mode_of(at.object, at.component, at.field).is_none() {
+            if !seen(at, &self.inputs) || self.tables.mode_of(at.object, at.component, at.field).is_none() {
                 continue;
             }
-            if at.component == Sound::ID {
+            if let Some(i) = self.inputs.get(&(at.component, at.field)) {
+                let words = pe_world::shader::words(i.kind, v);
+                if words.len() == i.many as usize {
+                    let look = looks.entry(at.object).or_default();
+                    look.inputs.push(OwnInput { shader: i.shader, first: i.first, words });
+                }
+            } else if at.component == Sound::ID {
                 put_sound(sounds.entry(at.object).or_default(), at, v);
             } else {
                 put(looks.entry(at.object).or_default(), at, v);
@@ -206,7 +252,60 @@ mod tests {
             ..OwnLook::default()
         };
         assert_eq!(look, want);
-        assert!(seen(Standard::ID));
+        assert!(seen(&at::<Standard>(1, "color"), &Inputs::new()));
+    }
+
+    /// An own value of a shader's input goes to its words, counted as the view counts them: the numbers in the author's
+    /// order without the images. One of another kind or size than the input's is ignored.
+    #[test]
+    fn a_shader_s_inputs_are_words_of_its_material() {
+        use pe_world::script::Author;
+        use pe_world::shader::{ImageShape, ImageUse, Input as Listed, Inputs as List, Shader, What};
+        let me = MemberKey([1; 32]);
+        let input = |name: &str, what| Listed { name: name.into(), what, about: String::new() };
+        let list = vec![
+            input("on", What::Bool { default: vec![true, false] }),
+            input("skin", What::Image { read: ImageUse::Color, shape: ImageShape::Flat }),
+            input("wave", What::F32 { default: vec![0.5, 2.0], color: false, range: None }),
+            input("steps", What::I32 { default: vec![-1], range: None }),
+        ];
+        let block = Shader { helpers: 1, inputs: List::new("W", "", list).unwrap(), text: "x".into() };
+        let mut w = pe_world::World::new(1, pe_world::BlobStore::default());
+        let source = w.blobs().put(&block.pack());
+        let v = Hash(source.hash);
+        let desc = block.component(&[7; 32], &v);
+        w.add_idle_script([7; 32], source, Kind::Shader, std::slice::from_ref(&desc), &[], None, Author::LOGIC)
+            .expect("a shader");
+        let all = inputs(w.idle_scripts(), w.store().registry());
+        let field = |name: &str| {
+            let field = desc.fields().iter().position(|f| f.name == name).expect("a field") as u16;
+            Field { object: ObjectId::from_u128(1), component: desc.id(), field }
+        };
+        let words = |name: &str| all.get(&(desc.id(), field(name).field)).map(|i| (i.shader, i.first, i.many));
+        assert_eq!(
+            ["on", "skin", "wave", "steps"].map(words),
+            [Some((v, 0, 2)), None, Some((v, 2, 2)), Some((v, 4, 1))]
+        );
+
+        let mut t = Tables::default();
+        for name in ["on", "skin", "wave", "steps"] {
+            let key = ModeKey { component: desc.id(), field: field(name).field, object: Some(field(name).object) };
+            t.modes.insert(key, ModeRow { mode: Mode::Desynchronized, selector: Selector::Latest });
+        }
+        let key =
+            FeedKey { object: ObjectId::from_u128(1), component: desc.id(), field: field("wave").field, member: me };
+        t.feed.insert(key, FeedValue { value: bytes(&[3.0, 4.0]), frame: pe_seams::Frame(1), index: 0 });
+        let values = SharedValues::default();
+        lock(&values).set(field("on"), &[0, 1]);
+        lock(&values).set(field("steps"), &[1, 2]);
+        lock(&values).set(field("skin"), &[9; 40]);
+        let inputs = Arc::new(all);
+        let published = published(me, &t, &inputs);
+        let mut s = Shown { values, published, tables: Arc::new(t), idle: Idle::default(), inputs, made: None };
+        let input = |first, words: &[u32]| OwnInput { shader: v, first, words: words.into() };
+        let inputs = vec![input(2, &[3f32.to_bits(), 4f32.to_bits()]), input(0, &[0, 1])];
+        let look = OwnLook { inputs, ..OwnLook::default() };
+        assert_eq!(*s.made().looks, OwnLooks::from([(ObjectId::from_u128(1), look)]));
     }
 
     /// What this player set is drawn and heard, over what they last published, over the shared value; another player's
@@ -242,7 +341,9 @@ mod tests {
         {
             lock(&values).set(f, &bytes(&v));
         }
-        let mut s = Shown { values, published: published(me, &t), tables: Arc::new(t), made: None };
+        let (idle, inputs) = (Idle::default(), Arc::new(Inputs::new()));
+        let mut s =
+            Shown { values, published: published(me, &t, &inputs), tables: Arc::new(t), idle, inputs, made: None };
         let Made { looks, sounds } = s.made();
         let light = OwnLook { light_color: Some([1.0, 0.0, 0.0]), light_range: Some(4.0), ..OwnLook::default() };
         let look = OwnLook { base_color: Some([0.0, 1.0, 0.0, 1.0]), ..OwnLook::default() };

@@ -1,0 +1,92 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c5098846ff1ba4a19dfeb5a5f4fb621999d1edc4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "a_killed_game_comes_back_into_its_session"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c5098846ff1ba4a19dfeb5a5f4fb621999d1edc4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "a_killed_game_comes_back_into_its_session"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "786e76824a6ddbe50ac084a1a77b3607c3dfff31",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "a_killed_game_comes_back_into_its_session"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "786e76824a6ddbe50ac084a1a77b3607c3dfff31",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "a_killed_game_comes_back_into_its_session"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
