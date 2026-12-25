@@ -1,0 +1,144 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6ecd35a8ebdd4e75acf82cd838cbfe563739ec2d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_4_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6ecd35a8ebdd4e75acf82cd838cbfe563739ec2d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_4_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fa07783faa5d8bdfda7a9a0b8d0d0c590eb259a8",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fa07783faa5d8bdfda7a9a0b8d0d0c590eb259a8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "whoever_"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "edd7ff889c15997bdf16ce44918c06150e41f193",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib"
+   ],
+   "fails": [
+    "whoever_comes_in_where_a_place_is_on_its_way_is_there_at_once"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "edd7ff889c15997bdf16ce44918c06150e41f193",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "whoever_is_back_at_once_keeps_their_new_body"
+   ],
+   "fails": [
+    "whoever_is_back_at_once_keeps_their_new_body",
+    "whoever_is_back_at_once_keeps_their_new_body"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "edd7ff889c15997bdf16ce44918c06150e41f193",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "whoever_is_back_at_once_goes_on_settling_while_others_act_far_away"
+   ],
+   "fails": [
+    "whoever_is_back_at_once_goes_on_settling_while_others_act_far_away",
+    "whoever_is_back_at_once_goes_on_settling_while_others_act_far_away"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
