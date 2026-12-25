@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index b1a084130e89fa9a900dd7ffa7ac579ffa3867b4..4125a51fae8a29b4392db81f9da1c775fd726d0c 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -460,7 +460,7 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+         sure && !leans.contains(x) && !guesses.contains(x) && w.same_object(&was, *x)
+     };
+     let certain: Vec<ObjectId> = w.open().things.keys().copied().filter(stayed).collect();
+-    if !certain.is_empty() {
++    if false && !certain.is_empty() {
+         w.are_certain(certain);
+         w.follow_open();
+     }

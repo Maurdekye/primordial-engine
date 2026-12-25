@@ -8,8 +8,8 @@ use std::sync::LazyLock;
 use pe_sim::{Component, ComponentDesc, ComponentId, Transform};
 
 use crate::components::{
-    Access, Active, Collider, File, Folder, Invited, Light, Limits, Material, Name, Playback, Playlist, Protection,
-    Renderer, RigidBody, SimSize, Sound, Standard, Starter, old,
+    Access, Active, Collider, File, Folder, Invited, Light, Limits, Material, Name, OneThing, Playback, Playlist,
+    Protection, Renderer, RigidBody, SimSize, Sound, Standard, Starter, old,
 };
 
 /// (id, name, row size, schema hash) of a component as saves hold it.
@@ -38,7 +38,7 @@ pub const FORMAT_1: [Layout; 11] = [
 /// Components a save may hold since then: each is added here by the commit that lands it on main, and frozen from then on
 /// as [`FORMAT_1`] is. Not only once a release ships it: test kits are built from main and save the player's own home. A
 /// line stays, and its component stays readable, when the feature it was for is dropped.
-pub const SINCE_FORMAT_1: [Layout; 11] = [
+pub const SINCE_FORMAT_1: [Layout; 12] = [
     (19, "File", 56, 0x3dcf_2430_3b22_d7c5),
     (20, "Playback", 40, 0x2fbd_632f_ae46_e455),
     (21, "Picture", 56, 0x2a85_fed1_ac82_7c0f),
@@ -50,6 +50,7 @@ pub const SINCE_FORMAT_1: [Layout; 11] = [
     (30, "Standard", 312, 0xfe8f_af5f_f08d_496e),
     (32, "File", 56, 0xa4f2_3c09_dd03_8779),
     (33, "Active", 264, 0x58ec_f126_4c7b_9e33),
+    (36, "OneThing", 4, 0xa19b_721b_40d6_195f),
 ];
 
 /// The engine components a save may hold, in id order, as this build describes them. Not a world's registry: that has
@@ -79,6 +80,7 @@ static SAVED: LazyLock<Vec<ComponentDesc>> = LazyLock::new(|| {
         Standard::desc(),
         File::desc(),
         Active::desc(),
+        OneThing::desc(),
     ]
 });
 

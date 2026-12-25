@@ -21,9 +21,11 @@
 //! world-model.md 3 and may gain fields with pe-world; [`Effect`]'s freshness fields, which WS-render and WS-diverge
 //! settle with the display layer's tests.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use pe_core::coords::CellKey;
 
 use crate::entry::{Class, DomainId};
 use crate::ids::{EntryRef, Frame, Hash, MemberKey, ObjectId, Pos};
@@ -247,6 +249,21 @@ pub struct Material {
     pub clamp: bool,
     /// Shows the colour as it is, whatever light falls on it.
     pub unlit: bool,
+    /// A player's shader, which draws the surface instead of the colours, numbers and maps above.
+    pub custom: Option<Custom>,
+}
+
+/// A player's shader on a surface, with what it reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Custom {
+    pub shader: Hash,
+    /// The numbers of its inputs, a 32-bit word each, in the shader's order.
+    pub words: Arc<[u32]>,
+    /// Its images, in the shader's order.
+    pub images: Arc<[Option<BlobRef>]>,
+    /// The material's own values were chosen to stand for it, so it may be drawn with them far away. They are what shows
+    /// until the shader is there, and where it can't be drawn, either way.
+    pub has_values: bool,
 }
 
 impl Material {
@@ -270,12 +287,14 @@ impl Material {
         sharp: false,
         clamp: false,
         unlit: false,
+        custom: None,
     };
 
     /// Whether it shows anything of its maker's besides values: what a player who hides them doesn't see.
-    pub fn has_images(&self) -> bool {
+    pub fn has_media(&self) -> bool {
         let m = &self.maps;
-        [m.color, m.normal, m.roughness, m.metalness, m.occlusion, m.emissive].iter().any(Option::is_some)
+        let maps = [m.color, m.normal, m.roughness, m.metalness, m.occlusion, m.emissive];
+        self.custom.is_some() || maps.iter().any(Option::is_some)
     }
 }
 
@@ -967,6 +986,25 @@ pub struct FrameView {
     /// Every player body's head at `frame` (S5 v1.12; the friend test's locomotion), one per body in member order;
     /// empty in a world without bodies. pe-render draws the heads not marked `own`.
     pub heads: Vec<HeadView>,
+    /// (Regions) For whoever draws and sounds, where this machine has only a part of the world; `None` where it has it whole.
+    pub places: Option<ViewPlaces>,
+}
+
+/// What a view says of the places around the local player ([`FrameView::places`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewPlaces {
+    /// Where the player stands.
+    pub me: Pos,
+    /// Whether the domain has a range: what isn't in the view may be here and far away for good. Else the rest is only on its way.
+    pub ranged: bool,
+    /// How many cells next to the player's are here on every side: the world's setting.
+    pub around: u32,
+    /// The cell of the thing that each light and sound of the view is a part of: they go out towards the farthest cells that are
+    /// here. Shared with the last view unless one of them changed. Empty where nothing is to be dimmed.
+    pub cells: Arc<BTreeMap<ObjectId, CellKey>>,
+    /// The objects that the views of the last moment put in or left out because their place came or went, and not because
+    /// somebody made or removed them. One that `objects` has came, one that it lacks has left.
+    pub with_place: Arc<BTreeSet<ObjectId>>,
 }
 
 impl FrameView {
