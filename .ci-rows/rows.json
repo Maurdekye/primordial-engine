@@ -1,0 +1,25 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f97d145db1114bdc39f68bd0a59c456b6febe407",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_script_counts_in_every_step"
+   ],
+   "patch": null
+  }
+ ]
+}
