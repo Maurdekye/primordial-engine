@@ -207,6 +207,7 @@ pub(crate) fn view_at(clock: &dyn FrameClock, frame: Frame) -> Arc<FrameView> {
         hits_from: None,
         unlisted_corrections: None,
         heads: Vec::new(),
+        places: None,
     })
 }
 
