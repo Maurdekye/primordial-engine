@@ -1,0 +1,26 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bf47e44ec499794608d7ff3f4ecc714fd3d91e6a",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_leaves_in_order_was_there_until_then"
+   ],
+   "fails": [
+    "sim::tests::whoever_leaves_in_order_was_there_until_then"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

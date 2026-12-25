@@ -16,7 +16,7 @@ const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 1);
 const NAMES: [&str; 11] =
     ["Bell", "Rung", "Climb", "Pair", "Seen", "Cell", "Pop", "Grown", "Load", "pe.marks", "pe.stopped"];
 const ENGINE: &[EngineComponent<'static>] =
-    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
+    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None }];
 
 fn id(name: &str) -> ComponentId {
     ComponentId(ComponentId::FIRST_USER + 2 + NAMES.iter().position(|n| *n == name).unwrap() as u128)
