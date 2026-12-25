@@ -170,7 +170,7 @@ jobs:
       - name: The kit's pe-shader-read reads shaders in its sandbox, when the commit has it
         run: |
           set -euo pipefail
-          [ -e crates/pe-shader/tests/apart.rs ] || { echo "no pe-shader-read at this commit"; exit 0; }
+          [ -e crates/pe-shader/src/bin/pe-shader-read.rs ] || { echo "no pe-shader-read at this commit"; exit 0; }
           # A D:/a/... path on Windows, which bash and the test both read.
           t=$(cygpath -m "$RUNNER_TEMP" 2> /dev/null || printf %s "$RUNNER_TEMP")
           if [ "$RUNNER_OS" = Windows ]; then

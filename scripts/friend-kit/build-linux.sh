@@ -92,13 +92,15 @@ feat=()
 CARGO_TARGET_DIR=$base/target RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
   nice -n 19 cargo build --release --locked -p pe-app -j "$jobs" "${feat[@]}"
 # The program that reads players' shaders (render.md 6.3), which pe-app looks for beside itself. A build of its own, so
-# that it has none of pe-app's features. It has to be static: in its sandbox it can open no file, a library neither.
+# that it has none of pe-app's features. It has to be static: in its sandbox it can open no file, a library neither. So it
+# holds its C library, which is musl (MIT, scripts/release/notices-extra.md): glibc within it would bring the LGPL's terms.
 programs=("$base/target/release/pe-app")
 if [ -e crates/pe-shader/src/bin/pe-shader-read.rs ]; then
-  reader=$base/target/x86_64-unknown-linux-gnu/release/pe-shader-read
+  rustup target add x86_64-unknown-linux-musl  # Rust's own build of musl comes with it
+  reader=$base/target/x86_64-unknown-linux-musl/release/pe-shader-read
   CARGO_TARGET_DIR=$base/target \
     RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo -C target-feature=+crt-static" \
-    nice -n 19 cargo build --release --locked -p pe-shader --bin pe-shader-read --target x86_64-unknown-linux-gnu -j "$jobs"
+    nice -n 19 cargo build --release --locked -p pe-shader --bin pe-shader-read --target x86_64-unknown-linux-musl -j "$jobs"
   # `ldd` names the libraries of a program that has any, and says so of one that has none.
   libraries=$(LC_ALL=C ldd "$reader" 2>&1 || true)
   case $libraries in
