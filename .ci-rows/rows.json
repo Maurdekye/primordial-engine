@@ -1,0 +1,96 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2effb3ff468bcd85120a2848ef03f823f518bde2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "a_return_that_never_gets_in",
+    "clocks::",
+    "way_out::",
+    "standstill::",
+    "returning::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fe871bac5262284a7210b464873f154bbc4e6bc4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "a_return_that_never_gets_in_ends_though_the_line_drops_again_and_again"
+   ],
+   "fails": [
+    "a_return_that_never_gets_in_ends_though_the_line_drops_again_and_again"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2effb3ff468bcd85120a2848ef03f823f518bde2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "everybody_gets_out_of_a_standstill",
+    "nobody_at_a_standstill_waits_for_somebody_who_goes_over",
+    "whoever_joins_at_a_standstill"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2effb3ff468bcd85120a2848ef03f823f518bde2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "one_who_comes_back_to_two_others",
+    "what_one_of_three_never_got_to_join",
+    "whoever_drops_out_twice",
+    "whoever_isn_t_put_together_yet",
+    "whoever_comes_to_somebody_not_yet_put_together",
+    "what_two_did_apart_counts",
+    "a_return_that_goes_on_unlike",
+    "a_place_that_somebody_deleted"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
