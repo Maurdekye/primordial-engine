@@ -1,0 +1,199 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "eb869a606325de46c63b8b8ea3462d826afd309d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "eb869a606325de46c63b8b8ea3462d826afd309d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_joins_",
+    "whoever_lets_go",
+    "whoever_comes_to_the_place",
+    "a_slow_one_who_gives_up",
+    "a_newcomer_is_waited_for",
+    "one_frame_is_enough",
+    "--skip",
+    "whoever_joins_late_waits_no_longer"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "164a67529d231a9ad0b0cb692a993991620ef973",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_joins_and_never_settles_anything_goes_if_the_others_are_slow_too"
+   ],
+   "fails": [
+    "whoever_joins_and_never_settles_anything_goes_if_the_others_are_slow_too"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1c337a7c3d5c18b2260eaaadd77fbde7b2f4f10a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_joins_and_settles_nothing_more_goes_too"
+   ],
+   "fails": [
+    "whoever_joins_and_settles_nothing_more_goes_too"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9440bdd88bce1e22056d12a8cd2bd44bbdd31ffa",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_joins_goes_only_once_while_the_others_wait_for_each_other_too"
+   ],
+   "fails": [
+    "whoever_joins_goes_only_once_while_the_others_wait_for_each_other_too"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "188ba383ba2ed93e1bb8ea02e0567d14b838c4c4",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "one_frame_is_enough_only_for_whoever_isn_t_new"
+   ],
+   "fails": [
+    "one_frame_is_enough_only_for_whoever_isn_t_new"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "365aa6aa5b755745ab5bb14c853131844764a825",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "one_frame_is_enough_only_for_whoever_isn_t_new"
+   ],
+   "fails": [
+    "one_frame_is_enough_only_for_whoever_isn_t_new"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6a8c6b2af8052431c833d7e03b991af03beafa01",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "a_newcomer_is_waited_for_half_a_minute"
+   ],
+   "fails": [
+    "a_newcomer_is_waited_for_half_a_minute"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6a8c6b2af8052431c833d7e03b991af03beafa01",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_joins_and_never_settles_anything_holds_nobody_up_for_long"
+   ],
+   "fails": [
+    "whoever_joins_and_never_settles_anything_holds_nobody_up_for_long"
+   ],
+   "patch": "t7.patch"
+  }
+ ]
+}
