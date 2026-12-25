@@ -5,7 +5,16 @@
 #   pwsh -NoProfile -File scripts/ci_crash_run.ps1 <program> <args...>
 #
 # PE_CRASH_RUN_VERBOSE=1 prints the error mode before and after.
-if ($args.Count -eq 0) { Write-Error 'ci_crash_run.ps1: no program'; exit 2 }
+#
+# The arguments come from the process's own command line, not from $args: `pwsh -File` takes one that starts with a dash
+# and holds a colon for a parameter with its value and cuts it there. `--skip=sim::tests::x` came as `--skip=sim` and
+# `:tests::x`, which names no test, so every test program of a Windows job ran nothing and passed (2026-12-25, run
+# 51806482536). scripts/test_ci_crash_run.sh tests it.
+$all = @([Environment]::GetCommandLineArgs())
+$file = 1; while ($file -lt $all.Count -and $all[$file] -notin '-File', '-f') { $file++ }
+if ($file + 1 -ge $all.Count) { Write-Error 'ci_crash_run.ps1: run it with pwsh -File'; exit 2 }
+$argv = @($all | Select-Object -Skip ($file + 2))
+if ($argv.Count -eq 0) { Write-Error 'ci_crash_run.ps1: no program'; exit 2 }
 if (-not ('CrashRun.ErrorMode' -as [type])) {
     Add-Type -Namespace CrashRun -Name ErrorMode -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint GetErrorMode();
@@ -15,10 +24,10 @@ if (-not ('CrashRun.ErrorMode' -as [type])) {
 $before = [CrashRun.ErrorMode]::GetErrorMode()
 [void][CrashRun.ErrorMode]::SetErrorMode($before -band (-bnot [uint32]2))
 if ($env:PE_CRASH_RUN_VERBOSE) {
-    Write-Host ('crash-run: {0}: error mode 0x{1:x} -> 0x{2:x}' -f $args[0], $before, [CrashRun.ErrorMode]::GetErrorMode())
+    Write-Host ('crash-run: {0}: error mode 0x{1:x} -> 0x{2:x}' -f $argv[0], $before, [CrashRun.ErrorMode]::GetErrorMode())
 }
-$program = $args[0]
-$rest = @($args | Select-Object -Skip 1)
+$program = $argv[0]
+$rest = @($argv | Select-Object -Skip 1)
 # WER takes an exact image name. Build the same test targets without running them first, so even
 # the first launch of a new pe_app-<hash>.exe gets a full dump. Never change WER on local runs.
 if ($env:GITHUB_ACTIONS -eq 'true' -and $env:PE_APP_FULL_DUMPS -and $program -eq 'cargo' -and
