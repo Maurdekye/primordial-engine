@@ -1,0 +1,627 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "890731bd931c3bbbdb629d2e826e07ce4756fcb8",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "shader",
+    "--",
+    "a_commit_that_would_take_a_protected_value_is_refused"
+   ],
+   "fails": [
+    "a_commit_that_would_take_a_protected_value_is_refused"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "95ca7f249e7ab0cc8362a84ace73ad678ee0aff5",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "shader",
+    "--",
+    "a_commit_that_would_take_a_protected_value_is_refused"
+   ],
+   "fails": [
+    "a_commit_that_would_take_a_protected_value_is_refused"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0b4bd6efc17fd35111047f70513a4242034d9121",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "putback",
+    "--",
+    "a_shader_s_new_version_gets_o_s_verdict_whatever_b_protects"
+   ],
+   "fails": [
+    "a_shader_s_new_version_gets_o_s_verdict_whatever_b_protects"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "555ffec38e27dacf18f5e5d160aa4166718793ca",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "shader",
+    "--",
+    "the_same_text_can_be_two_shaders"
+   ],
+   "fails": [
+    "the_same_text_can_be_two_shaders"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "da0600782bd418ac152254dc1fb9af815f11fb96",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "shader",
+    "--",
+    "a_new_version_moves_the_rows_and_starts_new_fields_at_their_defaults"
+   ],
+   "fails": [
+    "a_new_version_moves_the_rows_and_starts_new_fields_at_their_defaults"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a49cb1c678e904944983157dc1d8be2ac35efaab",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--lib",
+    "--",
+    "a_new_version_of_a_shader_is_drawn_anew_where_it_is_used"
+   ],
+   "fails": [
+    "a_new_version_of_a_shader_is_drawn_anew_where_it_is_used"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d1a9fcb57428d0d0ed335ea70c4efaf784e65ae2",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--lib",
+    "--",
+    "a_material_brings_its_shaders_inputs"
+   ],
+   "fails": [
+    "a_material_brings_its_shaders_inputs"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "619a7fc9aaaa9e31cacb802de9732e09a1e30d54",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--lib",
+    "--",
+    "a_shader_s_inputs_are_found_by_its_asset"
+   ],
+   "fails": [
+    "a_shader_s_inputs_are_found_by_its_asset"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "10836528c0ae9d5edaf3a12e6015884e52dcc408",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "a_shaders_inputs_are_set_like_any_field"
+   ],
+   "fails": [
+    "a_shaders_inputs_are_set_like_any_field"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "781c77923479c84d2d2ad37eea9cf2d497c8b0ed",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "a_shader_op_commits_a_shader_and_a_material_names_it"
+   ],
+   "fails": [
+    "a_shader_op_commits_a_shader_and_a_material_names_it"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "47671dd578fa10aa7b38a26b8fb534110fa4c40a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-shader",
+    "--lib",
+    "--",
+    "the_guide_says_what_is_so"
+   ],
+   "fails": [
+    "the_guide_says_what_is_so"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fa8c97238dadf3ae590b6507a4151225f0bfd26e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_shader_from_elsewhere_isnt_drawn_until_it_is_committed_here"
+   ],
+   "fails": [
+    "a_shader_from_elsewhere_isnt_drawn_until_it_is_committed_here"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0542d435c60abf72f3e0de17f41cf49238068e58",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "none_is_drawn_unless_the_game_was_started_so"
+   ],
+   "fails": [
+    "none_is_drawn_unless_the_game_was_started_so"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "233ea79d590908de9d21368c8f10ee29fa7aa8ec",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_shader_that_may_have_ended_the_game_waits_for_a_new_commit"
+   ],
+   "fails": [
+    "a_shader_that_may_have_ended_the_game_waits_for_a_new_commit"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4a8c19ee1e4f1646e82a764c263cd699ca66d41a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_trial_that_didn_t_end_is_had_once_more"
+   ],
+   "fails": [
+    "a_trial_that_didn_t_end_is_had_once_more"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ae2baf3185b3b46d17253b047b678b4fbf1c4ac4",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_shader_is_tried_before_it_is_drawn"
+   ],
+   "fails": [
+    "a_shader_is_tried_before_it_is_drawn"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "25a82e20805b304e96f4808e54e1c035a341dbdb",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_player_whose_shaders_fail_gets_no_more_tries"
+   ],
+   "fails": [
+    "a_player_whose_shaders_fail_gets_no_more_tries"
+   ],
+   "patch": "t17.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "695a9471be5d199c99ccc877335e769289474d80",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_setting_turns_them_all_off"
+   ],
+   "fails": [
+    "the_setting_turns_them_all_off"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 19",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8a97d14dd18386160b02efa711e0f7a3e1e3a962",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_list_that_isnt_its_texts_is_refused"
+   ],
+   "fails": [
+    "a_list_that_isnt_its_texts_is_refused"
+   ],
+   "patch": "t19.patch"
+  },
+  {
+   "name": "red 20",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e81ea9ecec2bcdc5553a9ec3e50f773ccfaaa93c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "players_shaders_have_one_switch"
+   ],
+   "fails": [
+    "players_shaders_have_one_switch"
+   ],
+   "patch": "t20.patch"
+  },
+  {
+   "name": "red 21",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ac56181d57b9d4bd6e5829995c67c3cb562b18a9",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_shader_s_inputs_are_words_of_its_material"
+   ],
+   "fails": [
+    "a_shader_s_inputs_are_words_of_its_material"
+   ],
+   "patch": "t21.patch"
+  },
+  {
+   "name": "red 22",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "55619f95bc930150d13902cd7bfdfc82e85cca88",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_job_comes_through_as_it_was"
+   ],
+   "fails": [
+    "a_job_comes_through_as_it_was"
+   ],
+   "patch": "t22.patch"
+  },
+  {
+   "name": "red 23",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "19df99bee9cd94a25364339979bfcecb0479444e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "custom",
+    "--",
+    "all_shaders_are_turned_off_and_on_at_once"
+   ],
+   "fails": [
+    "all_shaders_are_turned_off_and_on_at_once"
+   ],
+   "patch": "t23.patch"
+  },
+  {
+   "name": "red 24",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ad8569ed96f52d3d6f5415c3b81b85b5e4762a2b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "the_slow_one_is_turned_off_and_the_others_stay"
+   ],
+   "fails": [
+    "the_slow_one_is_turned_off_and_the_others_stay"
+   ],
+   "patch": "t24.patch"
+  },
+  {
+   "name": "red 25",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "115749607a9156fbeab2d98c669055e67f4b44e6",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "many_that_are_too_much_together_go_from_the_costliest_on"
+   ],
+   "fails": [
+    "many_that_are_too_much_together_go_from_the_costliest_on"
+   ],
+   "patch": "t25.patch"
+  },
+  {
+   "name": "red 26",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "31a947db9d034808cf1a89f80dda66be060f243a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "a_picture_that_is_as_slow_without_them_turns_none_off"
+   ],
+   "fails": [
+    "a_picture_that_is_as_slow_without_them_turns_none_off"
+   ],
+   "patch": "t26.patch"
+  },
+  {
+   "name": "red 27",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fb9ae9ad39e5af07cc48e1d91d57b187530a89b1",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "a_picture_that_is_as_slow_without_them_turns_none_off"
+   ],
+   "fails": [
+    "a_picture_that_is_as_slow_without_them_turns_none_off"
+   ],
+   "patch": "t27.patch"
+  },
+  {
+   "name": "red 28",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "34d5fbc07bfeb12788efa908b78c22af898a6981",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "trial",
+    "--",
+    "a_slow_shader_is_turned_down_before_it_holds_up_the_card"
+   ],
+   "fails": [
+    "a_slow_shader_is_turned_down_before_it_holds_up_the_card"
+   ],
+   "patch": "t28.patch"
+  },
+  {
+   "name": "red 29",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f9d4c1cde8b18aad2269119e0e2082d77a6c50ec",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "trial",
+    "--",
+    "a_slow_shader_is_turned_down_before_it_holds_up_the_card"
+   ],
+   "fails": [
+    "a_slow_shader_is_turned_down_before_it_holds_up_the_card"
+   ],
+   "patch": "t29.patch"
+  },
+  {
+   "name": "red 30",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eae1fd818fae8c3355711e07386ef26b34b218e4",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "display_layer",
+    "--",
+    "a_player_s_own_inputs_for_a_shader_are_drawn"
+   ],
+   "fails": [
+    "a_player_s_own_inputs_for_a_shader_are_drawn"
+   ],
+   "patch": "t30.patch"
+  },
+  {
+   "name": "red 31",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "023350cd53fe7d14ce2b229893c13ca04543805f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "a_live_shader_commit_names_the_shader_the_world_has"
+   ],
+   "fails": [
+    "a_live_shader_commit_names_the_shader_the_world_has"
+   ],
+   "patch": "t31.patch"
+  },
+  {
+   "name": "red 32",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ff011020be4b1a3855200fdcb035662b7f3eacad",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "a_shader_op_commits_a_shader_and_a_material_names_it"
+   ],
+   "fails": [
+    "a_shader_op_commits_a_shader_and_a_material_names_it"
+   ],
+   "patch": "t32.patch"
+  }
+ ]
+}

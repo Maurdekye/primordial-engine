@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..c1d4e5fc2a8fead3697036eea32d9d99646872c7 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -647,7 +647,7 @@ impl Word {
+     fn after_an_end(self) -> Word {
+         match self {
+             Word::Apart => Word::Late,
+-            Word::ApartAgain => Word::Failed,
++            Word::ApartAgain => Word::Late,
+             w => w,
+         }
+     }

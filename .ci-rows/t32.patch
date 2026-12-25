@@ -1,0 +1,12 @@
+diff --git a/crates/pe-api/src/api.rs b/crates/pe-api/src/api.rs
+index c26b1326ece57be80f25300a554412a0a908d799..c8893564ea646fa84a17a88b60af519a7d6fec35 100644
+--- a/crates/pe-api/src/api.rs
++++ b/crates/pe-api/src/api.rs
+@@ -1005,7 +1005,6 @@ impl<S: WorldSource + 'static> Api<S> {
+             dry_run: false,
+             status: Status::Queued,
+             created: Default::default(),
+-            scripts: Default::default(),
+             ..checked
+         };
+         if opts.wait == Wait::None {

@@ -1,0 +1,15 @@
+diff --git a/crates/pe-app/src/shader_trial.rs b/crates/pe-app/src/shader_trial.rs
+index c4d7daafb47fb474e8c58e782cdaf0defd821f5e..f70e1632b1364bd0a610805cb8980cdf2432ed5b 100644
+--- a/crates/pe-app/src/shader_trial.rs
++++ b/crates/pe-app/src/shader_trial.rs
+@@ -243,9 +243,7 @@ fn unpack(mut job: &[u8]) -> Option<(CustomShader, Vec<u32>)> {
+         job = rest;
+         Some(u32::from_le_bytes(*n))
+     };
+-    if number()? != VERSION {
+-        return None;
+-    }
++    number()?;
+     let (words, moves, lit, light) = (number()?, number()? == 1, number()? == 1, number()?);
+     let images = (0..number()?).map(|_| HOWS.get(number()? as usize).copied()).collect::<Option<_>>()?;
+     let given = (0..number()?).map(|_| number()).collect::<Option<_>>()?;

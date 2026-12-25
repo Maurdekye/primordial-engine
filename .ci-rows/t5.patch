@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/shader.rs b/crates/pe-world/src/shader.rs
+index 5db1091576252d49761bc013014e4174b1fc797f..6c558cfaed966c1e346f3667029100c618001319 100644
+--- a/crates/pe-world/src/shader.rs
++++ b/crates/pe-world/src/shader.rs
+@@ -313,7 +313,7 @@ impl Shader {
+         let d = &self.inputs.desc;
+         let made = crate::script::script_component_id(&of_asset(asset, v), d.name(), d.fields().to_vec())
+             .and_then(|id| ComponentDesc::new(id, d.name(), d.fields().to_vec()).ok())
+-            .and_then(|new| new.with_default(&d.new_row()).ok());
++            ;
+         made.expect("the same layout, checked when the list was")
+     }
+ }

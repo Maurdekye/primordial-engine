@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/api.rs b/crates/pe-api/src/api.rs
+index c26b1326ece57be80f25300a554412a0a908d799..f78a2b77c015170458058aef48a54e32e5c23692 100644
+--- a/crates/pe-api/src/api.rs
++++ b/crates/pe-api/src/api.rs
+@@ -1100,7 +1100,7 @@ impl<S: WorldSource + 'static> Api<S> {
+                                 let p = s.pending().iter().map(|(a, p)| (a, p.version));
+                                 let m = s.modules().iter().map(|(a, m)| (a, m.version));
+                                 let i = s.idle_scripts().iter().map(|(a, i)| (a, i.version));
+-                                p.chain(m).chain(i).find(|(_, v)| v.entry == entry).map(|(a, v)| (*a, v))
++                                p.chain(m).chain(i.take(0)).find(|(_, v)| v.entry == entry).map(|(a, v)| (*a, v))
+                             });
+                             if let Some((a, v)) = found {
+                                 o.scripts.insert(

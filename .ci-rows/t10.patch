@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/api.rs b/crates/pe-api/src/api.rs
+index c26b1326ece57be80f25300a554412a0a908d799..b963fa9b29b54bb780d156236b125a8c363f77d7 100644
+--- a/crates/pe-api/src/api.rs
++++ b/crates/pe-api/src/api.rs
+@@ -1378,7 +1378,7 @@ impl<S: WorldSource + 'static> Api<S> {
+         if !c.scopes.contains(&Scope::Read) {
+             return Err(forbidden("read the world"));
+         }
+-        if q.type_name.as_deref() == Some(crate::schema::SHADER_TEXT) {
++        if q.type_name.as_deref() == Some(crate::schema::SHADER_TEXT) && q.since.is_none() {
+             return Ok(crate::schema::shader_text(&self.src.latest(), self.shader_guide()));
+         }
+         crate::schema::schema(&self.src.latest(), q)

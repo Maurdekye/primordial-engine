@@ -1,0 +1,13 @@
+diff --git a/crates/pe-shader/src/guide.md b/crates/pe-shader/src/guide.md
+index 04c7c9fef701c8c8224125c638d210f5e1253a86..94c43b809a6ae777f128a6c43edd260d2dfde3a4 100644
+--- a/crates/pe-shader/src/guide.md
++++ b/crates/pe-shader/src/guide.md
+@@ -19,7 +19,7 @@ fn surface(p: Pixel) -> Surface {
+     let at = p.uv + vec2<f32>(p.time * inputs.speed, 0.0);
+     s.color = inputs.deep;
+     s.normal = bent(p, textureSample(ripples, smooth_repeat, at).xyz);
+-    if inputs.foam && noise(p.place * 8.0) > 0.7 {
++    if inputs.foam && noise(p.position * 8.0) > 0.7 {
+         s.color = vec3<f32>(1.0);
+     }
+     return s;

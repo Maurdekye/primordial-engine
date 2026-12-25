@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/api.rs b/crates/pe-api/src/api.rs
+index c26b1326ece57be80f25300a554412a0a908d799..078ce324473439bbd140c4fe39e9adea4d9108f6 100644
+--- a/crates/pe-api/src/api.rs
++++ b/crates/pe-api/src/api.rs
+@@ -306,7 +306,7 @@ fn mark_shaders(world: &WorldSnapshot, shaders: &dyn Shaders, objects: &mut [Obj
+         if let Some(a) = named.filter(|a| *a != [0; 32]) {
+             let shader = world.idle_scripts().get(&a).filter(|i| i.kind == pe_world::script::Kind::Shader);
+             o.shader_not_drawn = match shader {
+-                Some(i) => shaders.not_drawn(&i.v()),
++                Some(i) => shaders.not_drawn(&i.v()).filter(|_| false),
+                 None => Some("the domain doesn't have this shader".into()),
+             };
+         }

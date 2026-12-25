@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index c8108fb1fecd22c68f2acd7110ebcad0b10ba95e..b2df8506e8b386308b5972b6d68312680da989a7 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -1544,7 +1544,7 @@ impl World {
+         }
+         let shader = crate::shader::Shader::read(block).map_err(|_| invalid())?;
+         let had = self.idle_of(&asset).cloned();
+-        if had.as_ref().map(|h| h.version) != base {
++        if had.is_none() && base.is_some() {
+             let current = had.map_or(Version { entry: EntryRef(Hash::ZERO), op: 0 }, |h| h.version);
+             return Err(Reason::Stale { precondition: OWN_CHECK, current, winner: current.entry });
+         }

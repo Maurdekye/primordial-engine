@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/custom.rs b/crates/pe-render/src/custom.rs
+index f9e61a871b0f36316020589248f673023a584deb..d7b5af5b7af8ebf4904cb94d3684fc590c78c326 100644
+--- a/crates/pe-render/src/custom.rs
++++ b/crates/pe-render/src/custom.rs
+@@ -223,7 +223,7 @@ impl Customs {
+     }
+ 
+     pub fn get(&self, id: &Hash) -> Option<&Known> {
+-        self.known.get(id).filter(|k| !k.failed && !self.off)
++        self.known.get(id).filter(|k| !k.failed)
+     }
+ 
+     /// The pipeline that draws `part` of it into `t`, once it is made, unless it is held back for being slow.

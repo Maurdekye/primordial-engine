@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/trial.rs b/crates/pe-render/src/trial.rs
+index 00e26a53bac1e0519c05331098cd6db9ffa155fa..effc8b36e3eab94203d20b986e93039e62df97a6 100644
+--- a/crates/pe-render/src/trial.rs
++++ b/crates/pe-render/src/trial.rs
+@@ -193,7 +193,7 @@ impl Trying {
+         if !done {
+             return Err(format!("the graphics card took longer than {} s over one picture", STUCK.as_secs()));
+         }
+-        if self.waits > 1 {
++        if self.waits > 1_000_000 {
+             return Err(format!(
+                 "it is too slow here: a small picture of it keeps the graphics card busy for {waited:.0} ms"
+             ));

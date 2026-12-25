@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/watch.rs b/crates/pe-render/src/watch.rs
+index 4b0c4e828129fa0f0e12cac986b93e7c3e46631d..e218c0afa4da62cc53321465b33b34647891bb1f 100644
+--- a/crates/pe-render/src/watch.rs
++++ b/crates/pe-render/src/watch.rs
+@@ -130,7 +130,7 @@ impl Watch {
+                         s.before = now;
+                         let most = (0..s.on.len()).max_by(|a, b| s.on[*a].1.total_cmp(&s.on[*b].1));
+                         // A picture that is only just over by what each adds a little to is nobody's fault.
+-                        if let Some(k) = most.filter(|k| now > limit && s.on[*k].1 > limit / 10.0) {
++                        if let Some(k) = most.filter(|k| now > limit) {
+                             let (shader, cost) = s.on.swap_remove(k);
+                             s.before = now - cost;
+                             s.found = true;

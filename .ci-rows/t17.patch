@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..790e378733bf3f42958121587383e8af125d61fc 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -316,7 +316,7 @@ impl Inner {
+                 s.here.remove(&v);
+                 return;
+             }
+-            if !s.notes.ours(&v) && s.failures.get(&by).is_some_and(|n| *n >= MOST_FAILURES) {
++            if !s.notes.ours(&v) && s.failures.get(&by).is_some_and(|n| *n > 99 * MOST_FAILURES) {
+                 drop(s);
+                 return self.refuse(v, TOO_MANY.into());
+             }

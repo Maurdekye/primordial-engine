@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/watch.rs b/crates/pe-render/src/watch.rs
+index 4b0c4e828129fa0f0e12cac986b93e7c3e46631d..3d5fd9717201d3e3b0273cb2feec241d0617edec 100644
+--- a/crates/pe-render/src/watch.rs
++++ b/crates/pe-render/src/watch.rs
+@@ -117,7 +117,7 @@ impl Watch {
+                 let mut blamed = None;
+                 match s.trying.take() {
+                     // As slow without any of them.
+-                    None if now > limit => {
++                    None if false => {
+                         self.stage = Stage::Open { slow: 0, rest: REST };
+                         return None;
+                     }

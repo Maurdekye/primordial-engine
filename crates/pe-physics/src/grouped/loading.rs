@@ -54,7 +54,10 @@ impl GroupedImage {
         let named: BTreeSet<ObjectId> = ids.iter().copied().collect();
         let came = groups.iter().flat_map(|g| &g.members).chain(statics.keys());
         let along: BTreeSet<ObjectId> = came.copied().filter(|m| *m != ANCHOR && !named.contains(m)).collect();
+        let all = groups.iter().flat_map(|g| &g.members).chain(statics.keys());
+        let waits = self.waits.as_ref().map(|w| w.only(all));
         let part = GroupedImage {
+            waits,
             statics_gen: fresh_gen(),
             bodies_gen: fresh_gen(),
             statics,
@@ -136,12 +139,15 @@ impl GroupedImage {
         }
         // Over every group, but only when a wall goes.
         went.retain(|id| !statics.contains_key(id));
-        let leans = |g: &SavedGroup| g.group.statics.iter().any(|s| went.contains(s));
+        went.sort_unstable();
+        let leans = |g: &SavedGroup| g.group.statics.iter().any(|s| went.binary_search(s).is_ok());
         if !went.is_empty()
             && let Some((&least, _)) = self.groups.iter().find(|(l, g)| !gone.contains(l) && leans(g))
         {
             return Err(PhysicsError::ReachNotClosed(least));
         }
+        let out = gone.iter().flat_map(|l| &self.groups[l].members).chain(&ids);
+        let waits = super::both_waits(self.waits.as_ref(), out, other.waits.as_ref());
         let mut groups = self.groups.clone();
         groups.replace(&gone, other.groups.values().cloned().collect());
         // It keeps `bodies_gen`: that says since when a world's own log of what came and went counts, and what differs from
@@ -150,6 +156,7 @@ impl GroupedImage {
             statics_gen: if same { self.statics_gen } else { fresh_gen() },
             statics,
             groups,
+            waits,
             couplings: None,
             ..self.clone()
         })
@@ -238,6 +245,7 @@ impl PhysicsWorld {
             self.statics_gen = fresh_gen();
         }
         self.marks_with(part, &fresh);
+        self.add_waits_of(part);
         self.restart_moves();
         let index = |id: &ObjectId| self.static_body(*id).unwrap_or_else(|| self.bodies[id].index1 - 1);
         let bodies: Vec<i32> = part.groups.least.keys().chain(&fresh).map(index).collect();
@@ -250,7 +258,8 @@ impl PhysicsWorld {
         Ok(PutIn { boxes, missed })
     }
 
-    /// Takes `ids`, moving and static, out of the running world as if they had never been in it. Everything else stays
+    /// Takes `ids`, moving and static, out of the running world as if they had never been in it, with their lists of whom
+    /// they wait for ([`crate::Wait`]). Everything else stays
     /// untouched. Refused, with nothing changed, if one isn't here ([`PhysicsError::NotBound`]), or if one that isn't named
     /// has a contact or a joint with one that is ([`PhysicsError::ReachNotClosed`], naming it): a group goes whole.
     pub fn take_out(&mut self, ids: &[ObjectId]) -> Result<(), PhysicsError> {

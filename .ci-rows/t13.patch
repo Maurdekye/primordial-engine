@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..16f9fe945b35104e3d8b26af2606a4609bc0c245 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -73,7 +73,7 @@ impl Whose {
+         match value {
+             Some("1") => Whose::Ours,
+             Some("all") => Whose::Everyones,
+-            _ => Whose::Nobodys,
++            _ => Whose::Ours,
+         }
+     }
+ }

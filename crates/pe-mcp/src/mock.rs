@@ -47,6 +47,7 @@ fn obj(n: u8, name: &str, parent: Option<u8>, types: &[&str]) -> ObjectView {
         children: vec![],
         scripts_not_running: vec![],
         driven: vec![],
+        shader_not_drawn: None,
     }
 }
 
@@ -204,6 +205,7 @@ impl WorldApi for MockWorld {
                     "color".to_string(),
                     json!({"description": "a colour", "x-color": "linear-srgb", "x-sync": "synced"}),
                 )]),
+                guide: None,
             }),
             Some(t) => Err(ApiError::arg("type", format!("no component type named {t:?}"))),
         }

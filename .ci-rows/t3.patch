@@ -1,0 +1,18 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index c8108fb1fecd22c68f2acd7110ebcad0b10ba95e..da58318f223513407eb609492a06813485298647 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -1558,7 +1558,12 @@ impl World {
+             self.register_script(&asset, &v, &new, Kind::Shader)?;
+             if let Some(h) = &had {
+                 let (report, _) = self.rekey_plan(&h.components, &new, &[], cx.author);
+-                self.judge_rekey(&report)?;
++                if report.rows > MAX_REKEY_ROWS {
++                    return Err(Reason::TooLarge { limit: MAX_REKEY_ROWS });
++                }
++                if !report.blocked.is_empty() {
++                    return Err(rekey_blocked(&report.blocked));
++                }
+             }
+         }
+         // The limits passed above on this very state, so the move can't fail on them.

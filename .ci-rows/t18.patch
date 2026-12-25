@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..fcbdfdbc60f246ff3137d27a747659e3aafa8038 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -311,7 +311,7 @@ impl Inner {
+     fn work(&self, v: Hash, by: Option<MemberKey>, block: &[u8]) {
+         {
+             let mut s = lock(&self.state);
+-            if s.closed || self.off() {
++            if s.closed {
+                 // Asked for again once they are on.
+                 s.here.remove(&v);
+                 return;

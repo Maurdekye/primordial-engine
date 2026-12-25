@@ -1,0 +1,12 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index c8108fb1fecd22c68f2acd7110ebcad0b10ba95e..2ee8c88935bba097e83d468454f791e9dd1fc0c1 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -1558,7 +1558,6 @@ impl World {
+             self.register_script(&asset, &v, &new, Kind::Shader)?;
+             if let Some(h) = &had {
+                 let (report, _) = self.rekey_plan(&h.components, &new, &[], cx.author);
+-                self.judge_rekey(&report)?;
+             }
+         }
+         // The limits passed above on this very state, so the move can't fail on them.

@@ -5,7 +5,7 @@ mod scenario;
 
 use pe_core::hash::Hasher;
 use pe_core::{Frame, ObjectId};
-use pe_sim::{SimStore, Snapshot, Transform};
+use pe_sim::{Place, SimStore, Snapshot, Transform};
 use scenario::*;
 
 /// Runs the scenario from a fresh world, returning the hash after each frame and snapshots at `keep`.
@@ -157,6 +157,7 @@ fn hash_ignores_history_only_state() {
         for &i in order {
             s.create(ids[i]).unwrap();
         }
+        let at = |n| Some(Place::from_u128(n));
         let add = |s: &mut SimStore| {
             for &i in order.iter().rev() {
                 s.insert(ids[i], Transform::local([i as f64, 0.0, 0.0])).unwrap();
@@ -167,11 +168,11 @@ fn hash_ignores_history_only_state() {
         };
         if comps_first {
             add(&mut s);
-            s.set_parent(ids[0], Some(ids[1]), None).unwrap();
-            s.set_parent(ids[2], Some(ids[1]), None).unwrap();
+            s.set_parent(ids[0], Some(ids[1]), at(1)).unwrap();
+            s.set_parent(ids[2], Some(ids[1]), at(2)).unwrap();
         } else {
-            s.set_parent(ids[2], Some(ids[1]), None).unwrap();
-            s.set_parent(ids[0], Some(ids[1]), Some(0)).unwrap();
+            s.set_parent(ids[2], Some(ids[1]), at(2)).unwrap();
+            s.set_parent(ids[0], Some(ids[1]), at(1)).unwrap();
             add(&mut s);
         }
         // A component added and removed again leaves no trace.
@@ -195,7 +196,9 @@ fn hash_ignores_history_only_state() {
 /// zero here.
 /// Re-blessed on world/tree: a field's unit is part of its description (world-model.md 3.6), so `Transform`'s schema
 /// hash, which the trace's state hashes cover, moved with `pos` in m. `GOLDEN_WORLD` did not move.
-const GOLDEN_TRACE: u64 = 0xfc2e_96e4_8880_2200;
+/// Re-blessed 2026-12-24 for a change of format on every target at once: a `Node` row has its parent and its own place
+/// (3.2, 3.3) and no siblings or children, and `born_on` is `made` now. `GOLDEN_WORLD` did not move.
+const GOLDEN_TRACE: u64 = 0xd2e9_dbe5_6160_f0d8;
 const GOLDEN_WORLD: u64 = 0x10d0_04da_da21_7a97;
 
 #[test]

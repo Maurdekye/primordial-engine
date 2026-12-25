@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/trial.rs b/crates/pe-render/src/trial.rs
+index 00e26a53bac1e0519c05331098cd6db9ffa155fa..462d13cf32d756bc96e0af33b8dfe1995dc0e438 100644
+--- a/crates/pe-render/src/trial.rs
++++ b/crates/pe-render/src/trial.rs
+@@ -137,7 +137,7 @@ impl Trying {
+             let ms = self.time(|r| r.render_views(scene, &eye).gpu_ms)?;
+             let per_pixel = ms / (side * side) as f32;
+             whole = per_pixel * HEADSET;
+-            if let Some(next) = STEPS.get(k + 1).filter(|n| per_pixel * (**n * **n) as f32 > self.limits.step) {
++            if let Some(next) = STEPS.get(k + 1).filter(|n| per_pixel * (**n * **n) as f32 > self.limits.step * 1e12) {
+                 let why = format!("{ms:.0} ms for {side} x {side} pixels, so {next} x {next} weren't tried");
+                 return Err(format!("it is too slow here: {why}"));
+             }

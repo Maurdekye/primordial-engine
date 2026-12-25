@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/watch.rs b/crates/pe-render/src/watch.rs
+index 4b0c4e828129fa0f0e12cac986b93e7c3e46631d..03ca4f233c8f1f99ab748d3013a9998d65f3f9bc 100644
+--- a/crates/pe-render/src/watch.rs
++++ b/crates/pe-render/src/watch.rs
+@@ -93,7 +93,7 @@ impl Watch {
+             Stage::Open { slow, .. } => {
+                 let waiting: BTreeSet<Hash> = here.iter().filter(|h| !self.off.contains_key(*h)).copied().collect();
+                 *slow = if ms > limit && !waiting.is_empty() { *slow + 1 } else { 0 };
+-                if *slow >= SLOW {
++                if *slow >= SLOW * 1000 {
+                     self.stage = Stage::Search(Search { waiting, skip: SETTLE, ..Search::default() });
+                 }
+                 None

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/launch.rs b/crates/pe-app/src/launch.rs
+index e8062168298dad4011b6ee66ccc0f1f0d864b45f..d6581541c40dc32e9ba7b4c0a5bbc73598fd7881 100644
+--- a/crates/pe-app/src/launch.rs
++++ b/crates/pe-app/src/launch.rs
+@@ -330,7 +330,7 @@ impl Launch {
+             id::SHADERS => {
+                 let on = !self.shaders_shown();
+                 let said = if on { "Players' shaders on" } else { "Players' shaders off" };
+-                self.set(crate::player_shaders::SHOWN, SettingValue::Bool(on), said.into())
++                said.into()
+             }
+             id::LOGS => {
+                 match crate::log::folder().ok_or_else(|| "this run keeps no log".into()).and_then(open_folder) {

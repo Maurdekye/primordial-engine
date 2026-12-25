@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/own_looks.rs b/crates/pe-render/src/own_looks.rs
+index 35b98fd71123230687e0863e516f1253d54ded6b..ea8e81cd2ca695dcd922d9d575f8810352781367 100644
+--- a/crates/pe-render/src/own_looks.rs
++++ b/crates/pe-render/src/own_looks.rs
+@@ -54,7 +54,7 @@ impl OwnLook {
+     /// `m` with the player's own inputs for its shader.
+     pub fn material(&self, m: Arc<Material>) -> Arc<Material> {
+         let Some(c) = &m.custom else { return m };
+-        let mine = || self.inputs.iter().filter(|i| i.shader == c.shader);
++        let mine = || self.inputs.iter().filter(|_| true);
+         if mine().next().is_none() {
+             return m;
+         }

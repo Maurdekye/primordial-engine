@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/shader.rs b/crates/pe-world/src/shader.rs
+index 5db1091576252d49761bc013014e4174b1fc797f..e1d6dd72e29b961051f38e990e72847cfb316c7c 100644
+--- a/crates/pe-world/src/shader.rs
++++ b/crates/pe-world/src/shader.rs
+@@ -330,7 +330,7 @@ pub(crate) fn of_asset(asset: &AssetId, v: &Hash) -> Hash {
+ /// holds numbers, its place in the component, its first word, and how many it has. The images aren't among them.
+ pub fn numbers(desc: &ComponentDesc) -> impl Iterator<Item = (u16, u32, u32)> {
+     let fields = (0..).zip(desc.fields());
+-    let held = fields.filter(|(_, f)| f.kind != FieldKind::BlobRef && !f.name.starts_with('_'));
++    let held = fields.filter(|(_, f)| !f.name.starts_with('_'));
+     held.scan(0, |next, (at, f)| {
+         let (first, many) = (*next, f.count);
+         *next += many;

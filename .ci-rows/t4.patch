@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/shader.rs b/crates/pe-world/src/shader.rs
+index 5db1091576252d49761bc013014e4174b1fc797f..0cd0646e61ed0e21ae8fdd50b7d81687e7205fb5 100644
+--- a/crates/pe-world/src/shader.rs
++++ b/crates/pe-world/src/shader.rs
+@@ -322,7 +322,7 @@ impl Shader {
+ /// scripts of one source are one script, but many shaders may begin as the same sample.
+ pub(crate) fn of_asset(asset: &AssetId, v: &Hash) -> Hash {
+     let mut h = Hasher::new("pe.shader");
+-    h.write_hash(&Hash(*asset)).write_hash(v);
++    h.write_hash(v);
+     h.finish()
+ }
+ 

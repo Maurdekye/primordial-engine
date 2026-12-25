@@ -38,7 +38,7 @@ const NAMES: [&str; 20] = [
     "pe.stopped",
 ];
 const ENGINE: &[EngineComponent<'static>] =
-    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
+    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None }];
 
 fn id(name: &str) -> ComponentId {
     let k = NAMES.iter().position(|n| *n == name).unwrap();

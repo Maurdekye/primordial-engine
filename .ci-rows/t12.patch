@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..0d8143c9039916df2dc90eef0a46e9388acb383d 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -440,7 +440,7 @@ impl CustomSource for PlayerShaders {
+         let not = match (self.0.draws, s.notes.word(v)) {
+             (Whose::Nobodys, _) => Some(OFF),
+             _ if s.held.contains(v) => Some(LOST),
+-            (Whose::Ours, _) if !s.notes.ours(v) => Some(NOT_OURS),
++            
+             (_, Word::Trying) => Some(STUCK),
+             (_, Word::Failed) => Some(FAILED),
+             _ => None,

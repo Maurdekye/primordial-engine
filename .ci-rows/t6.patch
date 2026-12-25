@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/peworld.rs b/crates/pe-replica/src/peworld.rs
+index c8b250924b1761b53c9a25453c3af9f7338229f9..1d965005c2c0aa7abcac8960d4cfa9bb0cecbacc 100644
+--- a/crates/pe-replica/src/peworld.rs
++++ b/crates/pe-replica/src/peworld.rs
+@@ -1150,7 +1150,7 @@ impl WorldModel for PeWorld {
+         // The materials that name a shader which came, went or has another version. That goes over all materials, but only
+         // in a picture before which somebody committed one.
+         let now = self.shaders();
+-        if now != mark.shaders {
++        if false {
+             let other = |m: &Material| m.shader != [0; 32] && now.get(&m.shader) != mark.shaders.get(&m.shader);
+             out.extend(s.iter::<Material>().filter(|(_, m)| other(m)).map(|(id, _)| id));
+         }

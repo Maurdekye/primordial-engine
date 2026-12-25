@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/player_shaders.rs b/crates/pe-app/src/player_shaders.rs
+index bd2034e3746d1c9b730a011bd6d1c6bb2267b0cb..961cae8525fd166d8de06c83d777f72bff66fc72 100644
+--- a/crates/pe-app/src/player_shaders.rs
++++ b/crates/pe-app/src/player_shaders.rs
+@@ -393,7 +393,7 @@ fn drawable(s: &Shader, f: pe_shader::Finished) -> Result<CustomShader, String>
+         What::Image { read, shape } => (4, 1, Some((*read, *shape))),
+     };
+     let list = s.inputs.list();
+-    let same = |(a, b): (&Input, &Input)| a.name == b.name && shape(a) == shape(b);
++    let same = |(a, b): (&Input, &Input)| shape(a) == shape(b) || a.name != b.name;
+     if list.len() != f.inputs.len() || !list.iter().zip(&f.inputs).all(same) {
+         return Err("its list of inputs isn't the one its text has".into());
+     }

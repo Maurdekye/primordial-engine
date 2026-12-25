@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/peworld.rs b/crates/pe-replica/src/peworld.rs
+index c8b250924b1761b53c9a25453c3af9f7338229f9..8ffa2af4792b09a98997ada86bffac7863098674 100644
+--- a/crates/pe-replica/src/peworld.rs
++++ b/crates/pe-replica/src/peworld.rs
+@@ -1547,7 +1547,7 @@ const PLAIN: pe_seams::Material = pe_seams::Material::PLAIN;
+ /// in the shader's order. Where the object has no such row, or it is off, the inputs are at their defaults.
+ fn view_custom(s: &SimStore, source: ObjectId, v: Hash, c: ComponentId, has_values: bool) -> Option<pe_seams::Custom> {
+     let desc = s.registry().get(c)?;
+-    let row = pe_world::switch::raw_own(s, source, c).map_or_else(|| desc.new_row(), <[u8]>::to_vec);
++    let row = s.get_raw(c, source).map_or_else(|| desc.new_row(), <[u8]>::to_vec);
+     let (mut words, mut images) = (Vec::with_capacity(row.len() / 4), Vec::new());
+     for f in desc.fields().iter().filter(|f| !f.name.starts_with('_')) {
+         let bytes = row.get(f.offset as usize..)?.get(..f.kind.size() as usize * f.count as usize)?;
