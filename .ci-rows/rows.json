@@ -1,0 +1,151 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e439d75ebbd85129e12eab224a451e7848cb3b6f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_28_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e439d75ebbd85129e12eab224a451e7848cb3b6f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_28_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e439d75ebbd85129e12eab224a451e7848cb3b6f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_28_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e439d75ebbd85129e12eab224a451e7848cb3b6f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_27_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a39ea75277d7397aef51482ed652739f6b14daba",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--features",
+    "test-util",
+    "--lib",
+    "--test",
+    "drive",
+    "--test",
+    "telling",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e818c1b8e2b0e994f6cf3b6335758a813609f479",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "nobody_who_can_t_know_better_moves_a_player_s_own_body"
+   ],
+   "fails": [
+    "nobody_who_can_t_know_better_moves_a_player_s_own_body"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9d1081f23ea1b037490ec024dfec5a20e8103758",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--locked",
+    "--",
+    "nobody_who_can_t_know_better_moves_a_player_s_own_body"
+   ],
+   "fails": [
+    "nobody_who_can_t_know_better_moves_a_player_s_own_body"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

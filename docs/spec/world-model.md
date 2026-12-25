@@ -99,7 +99,7 @@ and check it.
     (agreement.md 2);
   - a chain that starts has a new nonce, so a new chain id. Its sequence numbers then derive fresh ids and never take an earlier object's id,
     even after that object's tombstone has expired; and an honest restart is a new chain, not an equivocation. Two entries with one sequence number (equivocation) would derive the same ids; pe-agree
-  drops both as proof against their author, and a create of an id already present is refused anyway. A result of 0
+  drops both as proof against their author, and applied both, the second's object would take the place of the first's. A result of 0
   is replaced by 1 (probability 2^-128).
 - **Why derived, not counted.** Today an id is `(creator, counter)` [V `crates/pe-core/src/ids.rs:50-58`], with a
   per-creator counter in the store [V `crates/pe-sim/src/store.rs:28`]. Under reordering (rollback, a merge, a
@@ -116,8 +116,22 @@ and check it.
   object keeps the id it was born with.
 - **Objects of a preset** (the ball-pit template) are created by the edits on the preset's own line, so the first
   rule covers them, and two worlds branched from one preset share those objects by id.
-- **A collision** (two derivations giving one id) is refused deterministically, like any create of an existing id.
-  At 128 bits it is not expected in the life of the project; the refusal makes it safe, not silent.
+- **A player's hands and body can be told by their ids alone** (`ObjectId::of_player`; @engine-architect, @chunks-reviewer, 2026-12-25). The lowest
+  24 bits are a mark, `0x686e64` for a hand and `0x626f64` for a body and its drawn shape; the other 104 are the hash's. No other
+  object made by an edit or by world logic has a mark: where the hash happens to end like one, its lowest bit is flipped. So whoever has only a part of a domain
+  still knows from an edit alone that it names a hand or a body, wherever that is, and before that player has come: their ids
+  follow from the frame, so somebody could work them out before. What names its object's id itself may not name one with a mark: `Bring` and `Calls` (7.8c), and a
+  home's file, where it counts as none. To find two hands or bodies with the same id takes about 2^52 tries [I], and two members who are
+  both let in; that is accepted.
+- **Whoever really makes an id gets it** (@engine-architect, @chunks-reviewer, 2026-12-25). The ids an edit will make can be worked out before
+  it, so somebody could put something with one of them into a far place, where not everybody sees it. So before the edit's first op, whatever is
+  here with an id that it makes goes first, alone: what hung on it hangs nowhere then, where it is, and its tombstone and trace go too.
+  Whoever hasn't got it says the same.
+  - What the same edit makes twice is refused, as everybody sees from the edit alone. So is a precondition that something the edit makes or
+    brings isn't there (`Absent`): whoever has it would say otherwise than who hasn't.
+  - It is counted (`Footprint::pushed_out`, `Stats::ids_pushed_out`): no honest edit does it, so anything but 0 is somebody's trick or a
+    fault of ours. Two derivations that give one id by chance aren't expected in the life of the project, at 128 bits.
+  - What a script makes is still refused if its id is taken; that follows with pe-logic.
 - **A refused create creates nothing.** A later entry naming the id it would have had finds no object and no
   tombstone, and is refused with `Unknown(id)`. Only a tombstone orphans (7.5).
 - **Ground ids, and grinding.** Derived ids are uniform for honest authors. A member could grind entry bytes so its
@@ -221,21 +235,22 @@ itself is WS-diverge's (M5, "re-merging later, by choice"):
   the old place. A note for WS-logic's documentation.
 - **Settings** (answer 2): the line merged into keeps its settings unless the admins choose otherwise in the preview.
 - **World-wide logic** (answer 4): it stays limited to the things it came with unless an admin widens it. For that,
-  every object records the line it was born on, as a small index (`Node.born_on: u32`) into a hashed world table,
-  `lines`, of the line ids that object births name; and each script row (5.4) holds the set of lines its world-wide
+  every incoming object gets a component that names the line it came from, by its place in a hashed list of lines (the
+  `lines` table); an object without one was born here. The merge writes those objects anyway, and no other object pays for
+  it. And each script row (5.4) holds the set of lines its world-wide
   queries cover, which only an admin's edit widens. The rule itself and its worked example are WS-logic's, before
   it is built (file 20, 7) [I].
 - **Merging two `lines` tables** (@design-reviewer's r9 Low 1; @chunks-reviewer's r9 L3): the two sides may give one
   index to different lines. The line merged into keeps its indices unchanged; the incoming side's lines that it
-  lacks are appended in `LineId` order; and the incoming objects' `born_on` values are remapped to the merged
+  lacks are appended in `LineId` order; and the incoming objects' components are written for the merged
   indices. It is deterministic. The cost is one row write per incoming object (shared objects already carry the
   merged-into side's index), which the placement shift touches anyway.
 - **History is kept, deleted things included** (file 20, 5): the world record of each side comes along, joined at
   the common ancestor. Dropping history on purpose ("share from now, without its past") is a branch from a cut with
   the history cut off, a later feature.
 
-**For M1:** the origin constant, line ids in every derivation, and the reserved `Node.born_on` field and `lines`
-table. Merging unrelated worlds is M5's.
+**For M1:** the origin constant, line ids in every derivation, and the reserved `lines`
+table. (`Node` had a reserved `born_on` until 2026-12-24; `made` has its place, 3.3.) Merging unrelated worlds is M5's.
 
 ### 2.4 M1's ball pit: disposable genesis code
 
@@ -368,7 +383,8 @@ which fixes the origin's role deliberately.
 - **Where a joiner stands** (`World::join_spawn`; @engine-architect): a member admitted by an `Admit`
   entry at frame F stands at the feet of the lowest slot along genesis's row (slot i at `origin + (0.6 i, 0, 1.5)`,
   as `m1_session` admits) that no current member's hand takes. A hand takes a slot when it is horizontally (x, z)
-  closer than 0.3 m, half the spacing, to the midpoint of where that slot's two hands start. It is a function of
+  closer than 0.3 m, half the spacing, to the midpoint of where that slot's two hands start, and within 3 m of it in
+  height, so that a machine with the place around the slots knows every hand that counts. It is a function of
   the world as the replica stands when it applies the `Admit`, after F's earlier entries in the final log's order
   (a hand entry in the same frame may come before or after it, and the two orders give different spots, each the
   same on every replica). The hands' poses are hashed state, so every replica admits at the same spot. It keeps no
@@ -505,8 +521,21 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     save writes them as it read them, however often. A script that comes with content appended to other content has
     never run there, and joins the script there that has its source, if one does. That a fault stopped a script isn't
     saved: it starts again when the domain opens. No built module is saved, and no player's own values. The section `steps` is the domain's step
-    count (6.6, config item 10).
+    count (6.6, config item 10), with or without scripts.
   - **A copy of single objects** leaves scripts out so far, and counts their rows (`skipped_rows`).
+  - **Out of a domain of which only a part is here** (3.5a) an object is copied once all of it is (`World::taken_with`), however much
+    of the rest is missing. It is one machine's reading, not a verdict, so nobody has to agree with it. [V to run:
+    `tests/keep_in_range.rs`]
+
+    | Of the object | |
+    |---|---|
+    | its own parts | all of them, or there is no copy: a house of which only the shelf with a box on it is here (`World::alone`) |
+    | what stands loose on it | what is here of it, each with its parts. That more may stand there is said (`Content::loose_left`) |
+    | a mere group | only if nothing in it can be elsewhere (`World::children_whole`). Each thing in it is copied alone |
+    | a material outside it | one that isn't here stays behind, and the copy says so (`Content::materials_away`): nobody with a part can tell whether it's far away or was deleted long ago |
+    | a guess (`World::open`) in any of these | no copy: it would be the truth where it goes |
+
+    A whole domain is saved from a part only by its own file (`savelog`), which knows what isn't here.
 
   One object inside another is copied on its own too, with its subtree, standing where it stood: out of content
   (`Content::subtree_of`) or a world (`Content::object_from_world`), but never a part of a member's body or hand.
@@ -837,7 +866,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   WorldApi's `query` and the inspector read poses and velocities from the replica's frame view (S5), never from `BodyState`.
 - **Edit versions are not a component** (@chunks-reviewer's F6). Every column keeps, beside each row, that row's
   version (7.3): the `EntryRef` of the last edit that wrote it and the op's index, 36 bytes padded to 40, in a
-  parallel array of the column's blocks. An object's structural version and its object version (7.3) are fields of
+  parallel array of the column's blocks. An object's version (7.3) is a field of
   its `Node` row. All are in the object's leaf hash (6.3).
 - **No string kind, no list kind.** Variable-length data is a blob [I, from file 04 A1]. A name is a `BlobRef` to
   UTF-8 bytes. A list of objects is children, or a blob. That keeps rows fixed-size, which is what makes them cheap
@@ -864,6 +893,8 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `Playlist` | sound files played in turn: up to eight (manifests) with their lengths, the gap after each, flags (see **Playlist** below) | edits |
   | `Hand` | the owning `MemberKey`, side, grip, engaged, mode, strength (8.1) | created by world logic at admission, with its strength; then inputs of its owner only (section 8), which never write the strength |
   | `SimSize` | the simulation size of 3.5 | set at creation; edits |
+  | `OneThing` | everything below it is one thing (3.5) | edits |
+  | `Separate` | what hangs right below it is as many things (3.5) | edits |
   | `Active` | whether the object is on, and which of its components are off (3.2c) | edits |
   | `Protection` | the owning `MemberKey` (7.8) | edits by its owner |
   | a script's **tag** (slice D) | nothing: zero size, one per script version, its id derived like the script's other components (7.9) | edits with the object's edit right (attach = add, detach = remove); a script's create gives the new object its tag; a commit re-keys it |
@@ -886,7 +917,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `Hand` | no | each member's own, through inputs (8.1) |
   | `SimSize` | no | it chooses the object's region level (3.5, M4); writes come with that work |
   | `Protection` | no | rewriting `owner` would be an ownership change through logic (@iter-bench's question) |
-  | another script's components or tag | no | a script writes only its own components and the engine ones marked here |
+  | another script's components | those of a script it `uses` | on the objects it runs on (logic.md 7.5); never a tag |
 
 - **Sound** (the home ambience item; registered in every world by the engine registry, so a sounding object can be
   carried into any world): a source on an object, world state like `Light`, written by edits and scripts, hashed and
@@ -984,7 +1015,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     number, since the table names it. The bytes before the number never change.
 - **Component ids are derived too** (@chunks-reviewer's F7). `ComponentId` widens to 128 bits. Engine components keep
   small fixed values below 2^32. A script's component gets `u128::from_le_bytes(BLAKE3("pe.component" ‖ V ‖ name ‖
-  schema hash)[..16])` (the schema hash is 6.6's BLAKE3 hash of the description, which has no id in it, so the
+  schema hash)[..16])` (the schema hash is 6.6's BLAKE3 hash of the description, here always without a default row (7.9c), which has no id in it, so the
   derivation is not circular: pe-sim's own XXH64 schema hash covers the id and is not used here; @iter-bench), where **V is the content hash of one script version**, the hash of its source archive (one blob,
   logic.md 4.1a; @coordinator-opus, @iter-bench), not the stable asset
   id: this supersedes r7's asset-keyed ids. Every version has its own ids, and a commit **re-keys** the old version's
@@ -1047,7 +1078,7 @@ and stops nothing without one.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `shader` | hash | all zeros: the engine's own, whose inputs are the `Standard` on the same object; any other is refused so far |
+| `shader` | hash | all zeros: the engine's own, whose inputs are the `Standard` on the same object; else the asset id of a player's shader (7.9c), whose inputs are its component there |
 | `blend` | `u32` | 0 solid, 1 cutout (below the shader's cutoff nothing is drawn), 2 blended; any other is refused |
 | `both_sides` | bool | draws the back of each triangle too |
 
@@ -1069,7 +1100,10 @@ and stops nothing without one.
 
 - **Many objects can share one material:** each names the object that has it, and an edit of it shows on all of them.
 - **`Material` says how, the shader's component says with what.** `shader` empty is the engine's standard one, whose inputs
-  are the `Standard` row beside it; no other is accepted yet. A map multiplies its number, so a map given without its
+  are the `Standard` row beside it. A player's (7.9c) has its own component beside it, and without that row, or while it is
+  off, its defaults. A `Standard` there too is what stands for the shader wherever it can't be drawn: it isn't ready here,
+  it has a mistake, its maker is hidden, or it is far away. Without one that is plain grey. An id the world has no shader for
+  counts as the engine's own. A map multiplies its number, so a map given without its
   number starts from 1 (`default_row`).
 - **`Collider`** is a part of the nearest `Body` at or above it, without another `Body` between (3.2's compound rule). Without
   one it stops nothing. **Its weight** follows the body's `density`, unless `own_density` is on.
@@ -1107,7 +1141,8 @@ densities are compared by their bits.
 exist, outside of meta-manipulative scripts or inspection tools that list slots and components". And on 2026-12-24: "when
 referencing objects directly, being switched off shouldnt prevent them from being read or manipulated. when listing the
 children of an object, whether or not switched off objects appear depends on an optional "include disabled" parameter thats
-off by default. for most operations like this, include such a parameter".)
+off by default. for most operations like this, include such a parameter"; and "reading state from a switched off object
+functions as normal, but the switched off object should not influence the world around it directly".)
 
 - **`Active` (33)** is an object's switch: `on`, and `off`, a list of up to 16 of its components that are off while it is on.
   An object without one is on. **An object is off if it or anything above it is.** The list has one form: ids in ascending
@@ -1123,8 +1158,11 @@ off by default. for most operations like this, include such a parameter".)
   with the material it names though that is off, or its object, or a group above. What is only found beside
   something and not named itself, a renderer's own `Material` or a material's `Standard`, is left out while it is off by
   itself. A script copies a template that is off; the copy is off only if the template itself was.
-- **Scripts don't follow it yet** [@logic-eng's part, designed]: a script on an object that is off runs on, and scripts still
-  find what is off. No release has this section without that part.
+- **Scripts** (logic.md 3.2a): none runs on what is off, and where one runs again it starts afresh. A search leaves out what is
+  off unless it asks for it; whoever names it reads and changes it as if it were on (user, 2026-12-24). Scripts can't switch
+  other objects yet, only their own object's `Renderer`.
+- **The list names components by id,** so a new version of a script puts its own in the place of the old ones of their names,
+  and one that is gone from the script drops out, as all do when the script is removed (7.9, 7.9a).
 - **It differs from being removed** in this: what is under it goes and comes back with it; it stays protected (7.8); it counts
   for the world's limits; its files stay shared; and it is saved and copied, still off.
 - **What can't be removed can't be switched off** (`Invalid`): hands, player bodies and the domain's settings, nor anything a
@@ -1143,6 +1181,31 @@ off by default. for most operations like this, include such a parameter".)
   `Transform`), and deterministic composition [V `crates/pe-sim/src/transform.rs:1-37`].
 - Kept: plain edits store what they are given; keep-world edits are explicit [V `transform.rs:11-21`]. A reparent
   edit says which it wants.
+- **A child knows its parent and its own place, and nobody else knows about the child** (@physics-2's finding,
+  @engine-architect's decision, 2026-12-24; code `pe-sim/order.rs`). An object's record holds its `parent` and its `place`
+  among the parent's children, and no record names a sibling or a child. So making, moving or deleting an object changes
+  no other object's record, and with regions a box spawned far away leaves the hash of a cell here as it is.
+  - **The order:** children go by their places, and by their ids where two are equal. The lists are kept beside the rows,
+    sorted; they follow from the rows and are never hashed, saved or sent.
+  - **A place is one `u128`,** from the top: 40 bits of the domain's step at which it was given (`World::steps`), 8 of its
+    giver's key, 8 of the giver's entry's number, 24 that count within the entry, and 48 of room.
+  - **At the end** (`index: None`): every machine works the place out of the entry itself, so nobody needs the list. Several
+    children from one entry keep their order. What a script copies goes behind the last child there, inside the copy.
+  - **Between two others:** the author, who sees the list, takes the middle of the two places (`SimStore::place_at`), and
+    the edit carries it. After 48 at the same spot there is no room left; then the author's edit moves as few of the
+    siblings behind it as make some. A place of a later step than the entry's own would stay behind everything until
+    then, and is refused as `Invalid`; so is 0, the place of an object without a parent.
+  - **Undo, `Undelete` and a put-back** (9.3) bring the old place back.
+  - **A domain that opens** counts its steps on: every save of a home with a change in it has how many it has made. A file that lost the count goes on from
+    the highest saved place and `made` at least, so whatever is made then goes to the end and is no older.
+  - **Is a list whole?** One question in one place (`SimStore::children_whole`): yes for now. In a world that holds only some
+    cells, a plain group's list never counts as whole (@physics-2's part).
+- **An object says when it was made** (`Node.made`, `u32`; @domain-eng, 2026-12-24): the domain's step at which its entry
+  applied, by 64, so about in seconds, but never by the rate, which can differ from one session to the next. 0 is also what a
+  preset has and what is from an older home: old. What was added to a closed home was made at the steps it had by then. A
+  move, a save, an undelete and a put-back leave it; a copy is made when it was copied. Putting a place back to an older
+  version goes by it. [V `an_object_says_when_it_was_made`, `what_a_script_makes_was_made_now`,
+  `what_is_added_to_a_closed_home_was_made_then`, `what_is_made_in_a_reopened_home_goes_behind_what_was_there`]
 - **A cycle** (reparenting an object under its own descendant) is refused.
 - **A depth limit** (@chunks-reviewer's Q2 on pe-api, via @coordinator-opus): an object may be at
   most 256 levels below its root [I; a world setting, at most 4,096]. A `Create`, `Copy`, `Reparent` or `Undelete`
@@ -1307,9 +1370,15 @@ accepted the details below (via @coordinator-opus; file 16, 6.5):
 - **Never below its reach.** The size used is `max(SimSize, reach)`, with the reach of the next paragraph, worked out
   from the rows. So an object that grows is never smaller than it reaches, and no rule needs to rewrite the stored
   value. The ratio the user took over goes by a radius (file 16, section 1), and so does this (@engine-architect).
-- **What belongs together has one level and one cell** (`pe_world::places`). An object with a body and everything
-  below it that doesn't move freely by itself are one thing, and so are a player's body with its hands, and a folder
-  with whatever is in it. A thing's level is the highest among its parts' reaches and its own `SimSize`; a part's reach
+- **What belongs together has one level and one cell** (`pe_world::together`, `pe_world::places`; @engine-architect,
+  2026-12-24). An object with anything of its own takes everything below it along, as one thing with it: whatever is drawn,
+  heard, shines, can be touched, has a script or a file. Only a **mere group** doesn't: an object with nothing but its place,
+  its name, its switch, its size, its protection and its maker, or the domain's settings (`together::PLAIN`, each with its
+  reason; a component that isn't on that list counts). If several above each other take things along, all of it is one thing
+  with the outermost. **What moves freely by itself** is a thing of its own wherever it hangs, and so is a player's body with
+  its hands. A folder goes with whatever is in it. So a lone lamp or picture is a thing, not a group of which nobody knows
+  what else belongs to it. The price: a town below something with a picture or a script is one thing, with one very large
+  cell. A thing's level is the highest among its parts' reaches and its own `SimSize`; a part's reach
   is its origin's distance from the thing's origin plus its own radius: the larger of what is solid (`Collider`) and what
   is drawn, by the size its `Renderer` says. What belongs to a player is measured from the
   topmost object of it below the body or the hand instead, and the body and the hands have no reach, so a stretched
@@ -1317,17 +1386,45 @@ accepted the details below (via @coordinator-opus; file 16, 6.5):
   thing's own frame, so that moving or turning it changes no level. The cell is the smallest at least 32 times as wide
   as the thing is large that holds the thing's origin, and all its parts lie in it, wherever they reach. An object
   without the row, which only tests make, counts as 1 m large.
+- **Said to be one thing:** an object with a `OneThing` row (36) makes everything below it its parts, but for what moves
+  freely by itself; of several above each other the outermost counts. An imported house of walls, each with a fixed body,
+  would be as many things otherwise, and in a world of which only a part is loaded nobody could move it. **An import gets
+  the row by itself** if it is several things and the box around it, along the world's axes as it comes in, is at most 32 m
+  along its longest side (`Content::make_one`; @coordinator-opus, 2026-12-24); a larger one stays a group. An import with
+  one body is one thing at any size. Taking the row off takes it apart. It changes nothing for physics. What is taken out
+  of a saved domain, or read from an object file, stays as it was kept.
+- **Said to be separate** (the user, 2026-12-25; engine component 52): below an object with a `Separate` row the rules start afresh for each. What
+  hangs there is no part of it nor of anything above it, unless a `OneThing` in between gathers some of it: the nearest of the two above
+  something decides, and on one object that has both, `Separate`. The object itself goes by what is above it, so a bowl in a house that is one thing
+  stays a part of the house, and only the fruit in it is separate. It says nothing on or below what can move, by the physics or driven, nor in a
+  folder: all of that comes along (3.5a). A town with a sign on it is many things with it, each there from as far as it is large itself.
+  [not run yet: `what_is_said_to_be_separate_is_many_things`, `separate_goes_on_and_off_as_often_as_one_likes`]
+- **What is off** (3.2c) keeps its cell: neither a switched-off object, nor a `Collider` or `Renderer` that is off, changes
+  what belongs together or how far it reaches: a row counts, on or off, or nobody could delete a lamp whose light is off
+  (3.5a). Only whether something moves freely goes by its `Body`'s switch, as for the physics, and a `Folder` that is off by
+  itself holds nothing that does.
 - **A sun is everywhere.** An object with a directional light that is a thing of its own, with no body anywhere in it, lies in the
-  largest cells there are, switched off or not, so it shines wherever a player is. As a part of something, or with a body,
+  largest cells there are, switched off or not, so it shines wherever a player is. It takes nothing below it along, or that
+  would be everywhere too. As a part of something, or with a body,
   it counts by its size as anything does: or everybody would have to load the house it is in, or simulate the tower it
   stands in.
-- **What is off** (3.2c) keeps its cell: neither a switched-off object, nor a `Collider` or `Renderer` that is off, changes
-  what belongs together or how far it reaches. Only a `Body` or a `Folder` that is off by itself counts as not there, as
-  for the physics.
-- **What has no cell:** an object without a `Transform` at or above it, and everything under the root folder
-  `Templates`. Every player has those, whatever part of the world they simulate.
-- **Settable above the reach, up to the world maximum** (a world config value). An edit that sets it to zero, a
-  non-finite value or above the maximum is refused.
+- **What has no cell:** an object without a `Transform` at or above it, everything under the root folder
+  `Templates`, and the object with the domain's settings (`Limits`, `Access`, `Invited`, `ScriptsHeld`, `SimRange`), whatever
+  its place. Every player has those, whatever part of the world they simulate. What comes by itself below the settings (3.5a) has
+  its own cell. So that this holds, an edit is refused, naming the component, that would hang the settings below something, or put
+  a body, a folder, a hand or a player on one object with them (@physics-2 and @world-chunks, 2026-12-24).
+  [V: `a_world_starts_with_what_belongs_to_no_place`, `a_domain_s_settings_have_no_body_and_hang_nowhere`]
+- **Settable above the reach, up to 64 m** (`SimSize::MOST`, the same in every domain). Otherwise a small ball could be made to be
+  there for everybody, and one could never get away from it (the user). An edit that sets more is refused, and so is zero, a
+  negative or a non-finite value. An object that is made with more, as a copy from elsewhere may be, counts as 64 m, and one from
+  an old file with zero or less as 1 m.
+- **A thing may have any size** (the user, 2026-12-25), and an admin may set a limit for their domain: `SimRange.largest`, metres from a
+  thing's middle; 0, the default, for none. Where there is one and everybody has a part (3.5b), an edit is refused as `TooWide` if it leaves a thing
+  it touched on a higher level than before and higher than that calls for. It counts as the next power of two, since only
+  levels are known of what is partly here. Everybody has all cells from 32 km up, so what reaches farther than 512 m is simulated by everybody. A new thing above the limit is refused
+  too, a copy as well, but not one that comes back. What is that large already stays as it is, in its true cell, and can be moved, deleted and
+  made smaller. A script's write is refused if the scale alone would make something reach that far (`crate::too_large`).
+  **Known gap:** a script that moves the parts of a thing far apart.
 - **A floor of 2^-50 m** (`pe_core::coords::MIN_EXTENT`, about 1e-15 m; @chunks-reviewer's C2 on world/core-v1):
   a `SimSize` below it is refused, and a reach below it counts as the floor, so every size has a cell level within
   the supported range and no input can reach a level the engine cannot represent (5.3).
@@ -1336,6 +1433,622 @@ accepted the details below (via @coordinator-opus; file 16, 6.5):
   player's scale. So an object saved by a giant and spawned by a mouse is, for simulation distance, the same size
   relative to each.
 - It is an ordinary component: hashed, versioned (7.3), and written by plain edits.
+
+### 3.5a A part of a world
+
+With regions a machine has only a part of the world (`docs/spec/replica.md` 4.5). It is a world as any other, `World` with
+fewer objects, and three things beside its rows tell it apart. None of them is state: none is hashed, saved or sent, and a
+world that is here whole has none and gives the same bits as before.
+
+- **What is here** (`World::here`, `crate::here`): the cells this machine has, each with everything on its own level; whether
+  one is on its way, or was started without its real state. A cube can stand for all in it. What isn't in it is *missing*,
+  never empty. Each kept state has the map of its own time.
+- **What is a guess** (`World::open`, `crate::open`): objects and cells, each with the frame it began at. The state at that
+  frame's start is right. A guess is never signed, settled or taken for the truth: `World::cell_hash` answers `Open` and
+  gives no hash. A mark ends only when the state it belongs to is replaced: by a roll-back to before it, or by the real one.
+  But a cell that isn't here has one only while something open lies in it, or a tombstone that is here: there is nothing else of it that
+  could be a guess.
+  Whatever is here and differs from the truth is a guess by its own mark, and so is the cell it lies in. That something is
+  *gone* can be a guess too: where it is marked open itself, or its tombstone lies in an open cell.
+- **What comes and goes together** (`World::units`, `crate::part`): a thing, and with it what moves freely below something in
+  it that can move, whose place is kept relative to that: a trailer below a car. And the objects above it, each alone. What
+  moves freely below something fixed or below a mere group comes by itself, or one box on a floor would bring all the others.
+  `World::part`, `put_in` and `unload` move units with every table row that names them, and cost what they move. The
+  tombstones of what went in a cell come and go with it.
+- **A thing that is here alone** (`World::alone`; @physics-2, 2026-12-24): of a house whose shelf has a box on it, whoever has
+  just the box has the house's topmost object and the shelf, and not the walls. How large it is can't be told from that, so the
+  level of its real cell comes along from whoever had all of it, and `World::places` works out the cell from that and from
+  where the house is now. It is no state: neither hashed nor saved, but given on with every part, or the house would count in a
+  smaller cell than everybody else has it in. It ends when the rest comes, and begins when the rest is taken out and something on
+  it stays. What an edit makes larger than all of it was is as large as all of it
+  now, so its cell is known here too. If what was the largest here gets smaller or goes, only others can tell which level the rest
+  calls for, and there is no verdict here. In a domain with a range there is one, since whoever has just the box may never meet
+  somebody with the rest: every cell in which the house may lie now is a guess then, and neither the house's rows nor the box
+  are. If a cell comes in whole and a thing should lie in it that is here alone and isn't in it, others made it another size
+  meanwhile: it counts in a cell that isn't here from then on (`World::sizes_were_wrong`, @chunks-reviewer).
+  That the size is a guess is kept with the marks (`Open::sizes`) and goes along with the part: where the house is moved to, the cells it
+  may lie in are a guess, too. It ends when the rest comes, or when a part here becomes larger than all of it was.
+  [I: `how_large_a_house_is_stays_a_guess`]
+  [I: `a_house_that_isn_t_in_its_cell_has_another_size`]
+  [V: `a_house_without_its_walls_lies_where_it_really_does`]
+  [I: `a_house_that_lost_its_largest_part_is_a_guess_to_whoever_lacks_the_rest`]
+
+**In every part** is what lies in no cell (3.5), the members, the scripts, and the object that marks where members arrive
+(2.4), or nobody without that place could say that there is none.
+
+**The mark `apart`** on an object says that something below it comes by itself, or once did (@engine-architect and
+@world-chunks, 2026-12-24). Without it, all there is below an object is here on any machine that has the object, so whoever is
+near it may delete it. With it that holds all the same if the object or something above it can move, or is a folder: then all of
+it comes along, and the mark is from before (`World::children_whole`). [V: `what_can_move_comes_whole_whatever_its_mark`]
+It is on everything above whatever comes by itself, and it stays. It is state, in the `Node` record
+(6.6), and is set at the end of whatever change calls for it (`World::settle_apart`): something is hung there, a part of a fixed
+thing gets a body that moves, a car with a trailer loses its own, the last thing of its own is taken from an object. Only what
+was one thing with it can lack the mark above it, so whoever has any of it has all that gets one, and learns of it by its cell.
+A mere group without it has nothing below it, so it can be made something and deleted. What has it can't be, in a part. Like
+the kinds of thing (3.5) it only counts in a world that goes by cell.
+The home's file keeps it with each object (`savelog::Entry::apart`), since a home that opens in part can't find it out: opening puts it
+back, also where nothing hangs any more. An opening sets marks only once all rows are there, the scripts' too.
+[V: `a_group_that_may_have_more_is_saved_as_one`, `opening_a_home_marks_nothing_that_had_no_mark`]
+
+**Three answers, not two** (`World::find`): an object is here; it's gone, and its tombstone is here; or it's neither, and then
+only a machine with the whole world may say that it never was. In a part it is *not here*. The same for the children of an
+object with the mark: nobody knows what else hangs there (`World::children_whole`). So such a one is switched off, made
+something of, moved, turned, scaled, deleted or copied only where all of it is here, and an admin's `Clear` (7.8b) leaves it as a
+guess. If a move of it counted, what hangs below it in a place nobody has loaded would belong elsewhere, and the file and every
+state that has it would still have it in the old place (@engine-architect, 2026-12-24).
+
+**Scripts write without a verdict,** so after their step whatever they did of this kind is a guess: a group with the mark that got
+its first own row, a part moved within something that isn't all here, one that was scaled or grew by a level of cells, each with
+all below it, the cell it lay in and every one it may lie in now (`World::guess_what_scripts_did`). A house that a
+script only moves is none: the level of its cell came along. [V: `what_scripts_make_of_half_a_thing_is_a_guess`]
+
+**In a domain with a range everybody refuses it** (`Reason::MoreBelow`; @engine-architect, 2026-12-24), whoever has all of it
+too. There, nobody may have everything that hangs below a house, and nobody can prove that a list is whole, so an answer that
+waits for one would leave the place open for good. The refusal goes only by what everybody has who has the object: its mark, and
+whether it or something above it can move or is a folder. It holds for any edit that asks for the list of such an object,
+whatever kind it is but a delete (7.5a), and for one that changes how large such an object is by a level of cells, since whoever has it alone
+couldn't tell which cell its thing lies in then. Which lists an edit asks for is settled before anything else can refuse it, so
+everybody gives the same reason. So it covers the first light or script on a plain group and a floor's body that
+is made to move. Painting it, protecting it, or hanging something on it, goes through. In a domain that is there whole for everybody nothing is refused for this.
+[V: `everybody_refuses_alike_what_may_have_more_below`, `where_everybody_has_a_part_no_edit_waits_for_a_whole_list`]
+
+**An entry that asks for something missing has no verdict here** (`Outcome::NotHere`, with what it needs). It changes nothing,
+and all that it may have changed is open: what it names, with everything below, and what is above that has no mark, since
+something may have been hung there that comes by itself [V: `what_may_have_got_a_mark_is_a_guess`]. Every read by id goes through the store, which
+notes the ones that found nothing, so no rule can forget to ask. It is judged for good once what it needs is here, when its
+frame is stepped again. A read by going over all rows of a kind isn't noted: whoever writes one says why a part may use it, or
+doesn't.
+
+**An entry that rests on something open counts,** and what it changed is open too, with what it made or brought back. Its outcome
+looks like any other, `Applied` or `Refused`, and may still turn into the opposite. So nobody tells a player that it is final
+while what it names is open. Something open that somebody holds makes a guess only of what may take it out of their hand: an edit
+that moves, switches or regroups something it hangs below, or a grab of that.
+Where all of it is about one thing that is a guess only for a place that isn't here (`Open::away`), a push or a change of its rows gives it no
+other reason: it's as right as the thing, and certain once the place is here. The same holds for scripts (logic.md 3.6a), and for letting go of it
+without a throw, which only ends its author's own hold, and for what a player signs to move their own body and hands: they do so in every step, and else a body
+that once looked into a missing place would be a guess for good, though the place came long ago. Making, deleting, hanging elsewhere, taking hold and throwing do give one, and so does an
+edit of which it's a guess whether its author is near enough.
+[not run yet: `what_is_done_to_a_thing_that_flew_off_is_no_other_reason`, `a_player_who_moves_stays_a_guess_for_the_missing_place_alone`; pe-diverge `what_both_threw_into_a_place_that_neither_has_waits_there`]
+
+**Where nobody is, time stands still,** and a place goes on from the frame somebody comes (`World::woken`). Whatever its rows say
+of a frame then means the one that much later: how long a tombstone, a hold or a cooldown lasts, where a song has got to, when a
+value was published.
+The state says since when: a mark in each cell that the last player left with something in it, and a row for each group that stopped
+later, which it has from the end of the last frame that was made for it. A group that stops in a cell without a mark leaves one, else
+nothing would wake the cell (`World::stops`).
+
+**What belongs to no object** has to follow from the entries alone, or two parts would judge differently without noticing. That
+decides two rules elsewhere: a push is spent whatever comes of it (8.1), and a member arrives only where the place is here
+(`World::arrive`, 2.4). Without it they are recorded, and their body comes with its cell; one who falls into the void (8.2)
+leaves the world of a machine that hasn't got that place.
+
+**Known limits:**
+- **What comes in from a place that is missing** has no mark here, nor has the place where an open thing lies in truth. Whoever
+  computed it tells this machine (`docs/spec/divergence.md`). Until then such a cell has a hash that isn't everybody's.
+- **The world's shape limit** (7.1) counts what is here, for edits and for a script's `copy`. A part would let something pass that
+  the whole world refuses. It has to go by the cell before anybody has less than all of a world.
+- **Scripts** still go by everything there is: what one holds when it is changed or removed, and what it finds. The same condition. And one on
+  a floor that reaches in from a larger cell, or on what that hangs in, runs along in the minute of each place there: up to 60 s too often.
+
+[V `crates/pe-world/tests/parts.rs`, `crate::here`'s tests against a list of every cell, `crates/pe-replica/tests/cells.rs`]
+
+### 3.5b Presence: who is in range of what
+
+**A domain says how far from a player its things are there** (`SimRange`, engine component 37, on the object with `Access`): 0,
+as without the row, for all of it; else how many cells on every side, 1 to 8, of the one the player is in, on each level. The
+menu offers 2 and 4. Only an admin changes it. It moves no thing to another cell. Its second number, `largest`, is how large a thing may be
+made there (3.5). **Where all of it is there, none of what
+follows exists:** nobody signs where they are, every member is present everywhere, and the root is the one it always was. The row
+brings with it what is registered elsewhere only once it is needed (`Made`, `PlayerName`, `Invited`): two parts of a domain
+can only be put together with the same registry (3.2), and the first thing a guest makes may be made on one side of a parting.
+
+- **A new domain starts with 2,** also a small one (the user's default): a home that is made now, and every other world a machine
+  opens. A saved domain without the row stays whole until an admin changes it. (pe-app: only once games state their parts.)
+- **It can be changed while the domain runs,** by an edit that every member takes at its frame. Nobody loses anything by a shorter range:
+  what lies outside goes from a machine's memory only once somebody stores it (app.md), and where nobody does, it stays.
+- **Once the domain isn't all there for everybody, it can't be again while it runs:** each machine has its part, and nobody fetches the
+  rest of the world. So an edit from a number of cells to 0 is refused, one that takes the row away too, and the same within one frame.
+  Else every machine would take its part for the whole, and no two would agree. **8, the widest range, stands for "everything"
+  then,** and a domain saved with it is opened whole the next time (`SimRange::next_time`).
+- **A machine that had all of the world notes which large cubes are empty as far as the widest range asks for them,** not only as far as
+  today's: with a longer range set later, nobody may be left who knows it. Those beyond today's range are noted in one piece
+  (`Here::with_beyond`): one entry each would be 9,261, and a map is copied whenever a kept state shares it and a cell changes.
+  Something can lie in one of them later, where a player went and built: whoever goes through all that is here, to let it go,
+  save it or take it along, finds those cubes by the tree (`World::known_cells`).
+
+- **A player signs where they are** (`Input::Present { centres, jumps }`, tag 15; phase 0, so before anything done in that frame):
+  the cell they are in, for every level from the smallest they take part in. An entry names all of them, so the newest one is
+  enough. Their range is those cells and as many on every side as the domain says.
+- **It counts as signed,** whatever a late action shows about where their body was: not everybody has the body. It is stamped when
+  a cell comes into range, whether the cell is here yet or not.
+- **Refused** (`Invalid`): a place nobody gets to in the time since the last one at 10,000 m/s, unless it says that they jumped;
+  a jump within a second of another; any of it in a domain that is all there. Nothing else may rest on that check: a jump goes
+  anywhere.
+- **The table** `PRESENCE` (15) has the setting under the empty key, `n u8`; under a member's key what they signed, when, and
+  since when they have had each cell without a break. A cell is in range as long as each of its three coordinates is, so there
+  is a frame for each coordinate, `3 (2n + 1)` a level, and one for a level where they are alike.
+  After that the same for the cells they have had in range or in the *ring*, one cell further on every side, `3 (2n + 3)` a level
+  (`Range::ring_since`): in a cell nobody is present in, whoever has it in their ring is told what comes into it, and that counts from there on.
+- **All cells an entry names are about one place:** each is the one around every smaller one of them, or beside it. Any other list isn't
+  an entry.
+- **When the setting goes from all to less,** every member is everywhere from that frame on, until they sign where they are. So
+  nobody is missing anywhere in between. Within a frame it comes after all that is signed in it.
+- **Somebody new** is nowhere until their first entry.
+
+**When a player signs** (`pe_seams::presence::Going`, asked once a frame by pe-app's `own_presence`) is their own machine's to decide: when they are an eighth of a cell past its
+border, at most four times a second, but at once when they are more than a cell from where they said. Cells they pass in less
+than a second are left out, but never those of ordinary things, and come back below two thirds of that speed. So a thing of 1 m
+is there to 60 m at least and 100 m at most, at two cells.
+- **What is small stays with what is around it** [@engine-architect]: a cell below 8 m isn't let go of because a player got faster or stands a few metres off. It stays as
+  long as the one of 8 m around it does (or of the player's own smallest level, if that is larger), and nobody else has the cell of 32 m around
+  it in range or in their ring (`Loading::keeps`). That goes for the row beside the ring too, and none is loaded ahead. Then it goes: nobody signs it, so the others would never hear of it, and a crate that runs into something
+  in it would lie elsewhere for them [@chunks-reviewer]. A walker is in the ring before anything of theirs can reach it; after a jump or a join there
+  is a moment, up to the next look (0.25 s), in which the two can differ, and that is put right as any difference (divergence.md 4.5h). [I: not run. What is
+  larger than 1 m lies in larger cells, which others further off have too: nothing small is let go of for those.]
+
+**An end has two frames.** Whoever is gone was alone in some cells, and from some frame on nobody can tell what happened there.
+
+- **Time** ran because of them only up to that frame. Each of the others says what they know (`Input::Gone`, tag 16): which end is
+  meant, by the frame at which it began; the last frame at which their statements fit, the number of their last statement, up to
+  where everything is settled, their last entry; whose time had ended in the world this is said of, each with the frame at which
+  their newest end began; and of whom the author hears nothing. The frame (`World::ends`) follows from these alone
+  (agreement.md): the lowest that fits, never below what anybody has settled, and never later than another's end that not all
+  who said it reckoned with. The state at that frame is the last
+  that they have part in; no step from it on runs because of them, whatever the entries' stamps.
+- **Who has to say it** is written down when an end begins: all who were members then and have been ever since. Whoever joins later
+  never had anything of theirs, and nobody waits for one who goes as well. What is said counts if it names the newest last
+  statement, and the newest last entry, that any of those has: what only some have is still on its way to the others, who then
+  say it anew. An entry of anybody else, or of another end than somebody's newest, is refused, and so is one that names a frame that
+  isn't before its own stamp: nobody has a statement from there.
+- **Nobody waits for a silent one:** of whom everybody else who has spoken hears nothing, whichever statement they name. The end is
+  known once everybody who has to has said that, but for those. One who still hears them is enough to wait. If the silent one named something
+  newer, that doesn't count as the newest while all others who spoke hear nothing of them: only they have it. Without the word of
+  everybody who has to speak it is known five seconds after it began at the earliest, at the end of a frame: since a known end
+  stays, whoever speaks first could else decide it alone.
+- **Once an end is known, that is written down,** at the word, the leave or the frame that makes it so, and only the words that count stay.
+  The highest frame that anybody who spoke had settled stays with it, also of those whose word goes: the end is never below that. From then on nothing said of it is taken, and nobody's going changes it, since others may have settled with it. What a silent one
+  has beyond it goes the way of everything else they did apart. Another's end can still make it lower (below).
+- **What they did** counts until the entry that takes them out. So there are two questions: `present`, by which time runs, and
+  `may_act`.
+
+**A slow one goes on with the others' part.** Whoever's machine is too slow lets go of what it worked out by itself, and nobody is taken
+out. It stays a member and acts on; only its time has a gap.
+
+1. It signs `Input::Parts { until }` (tag 22): its part ends with its statement of that number. That begins an end like that of
+   somebody who is gone, which the others say what they know of. It takes only what names that statement or an older one, and all have to name the same: if
+   the one it named doesn't come within 3 s, the newest before it that any of them has. Whoever named an older one than another has is sent
+   those they lack (`Stating::send_what_lacks`). So nobody can hold an end up with a number
+   that never was. Their last entry isn't compared, since they act on.
+2. Once that end is known, it signs `Input::GoesOn` (tag 23). From that entry's frame on time runs because of it again: it is
+   present in all it has in range since then, and not in between. Before the end is known it is refused.
+
+- **It may say the first again** with another statement as long as the end isn't known; what was said of the same statement stays.
+  It is refused for somebody alone, who has nowhere to go on from, and within ten seconds after going on. If all others
+  leave before one of them has said how far that part fits, it counts as never said.
+- **Within a frame** both come before anything that is done there, as `Present` does.
+- **An end that is known can still become lower,** by another's that not all reckoned with. So the entry writes down only from where
+  on it goes on. How the end came out is always asked of `World::ends`.
+- **Taken out before it went on:** an end that is known stays the end. Else that one is dropped, and the leave begins one.
+- **Whoever comes back** after they were taken out goes on in the same way, with the frame of their first `Present`. That is refused until
+  their end is known, or what they did last would settle with nobody having compared it; their machine signs it again four times a
+  second. Where nobody is left who has anything to say of it, nobody waits, and the end is forgotten.
+- **Whoever let go and is left alone** before anybody said how far it fits has their part still: the end goes.
+
+**The table** has under whose end it is and the frame at which it began who has to speak, the last statement if they named it, and
+from where on they go on, and once it is known what was settled; and under the same and who speaks, what they say. An end is let go of 600 s after it began or they went
+on, whichever is later, once it is known and no other's rests on it, at the next time one begins. But not that of a member who
+never went on: they would count again.
+
+**Linked to a place elsewhere** (`Input::Linked { cells }`, tag 19; phase 0). A script where a player is may ask something far away and
+need the answer at once. Then they have that place too: they load it, are told what happens there, and it is compared with the
+others' as what they are present in is. But they aren't there: no time runs because of them, and they may not act there.
+
+- An entry names all the cells, at most 32, in order; the newest one counts. A cell that stays in the list has been linked without a
+  break. Refused before their first `Present`, within a quarter of a second after the last one, and in a domain that is all there.
+- They stand in the player's row, and go when the player does. While time doesn't run because of the player they don't count, and
+  whoever goes on is linked anew.
+- `Presences::holding` says who has a cell, and of each whether it is only by a link. Everything about time (`runs`, `present`,
+  `in_cell`) and about acting (`may_act`) knows of no links.
+- Whoever is linked to a place that nobody else has begins it (`Input::Started`), and it stands still until somebody is present.
+
+**A place wakes at a multiple of four frames:** the first from its first presence on. It is a rule of the world, since all have to go
+on there from the same frame. `World::began` gives that frame, and what is done there before counts at it. Its minute is worked out from the state in
+which time stood, and takes no player along: all players' bodies, hands and what they hold stay as they are here, wherever they are by then [not run yet:
+`everybody_s_body_stays_where_a_place_wakes`].
+
+**Cells that began without their real state** (`Input::Started`, tag 17). Whoever comes into a cell that nobody in the session has
+begins it from the newest copy anybody has, else empty, and signs that for everybody: boxes of empty cells, and single ones with
+the hash and the frame of the copy. Of several, the first says since when and the newest copy what from. Whoever has the
+real state after all, or a newer copy, says so with its hash and frame. The cell is taken out, and a row says which copy counts, whose it is,
+since when the cell was used without it and when that was said (`World::real_states`): the newest copy, and of two from the same frame the
+one with the lower hash. A better one takes the row's place and the time goes on counting from the first use; the very copy it began from
+leaves no row. A copy older than the one the cell rests on counts for nobody, an admin included: what was done between the two would be
+lost. That is the one it began from, which the row keeps (`Real::began`), or one that has gone in since, by itself or with a yes.
+ The entry and the row also say up to which frame of the session the copy has what was done in the cell (`Real::shared`, 0 for
+nothing): somebody who had put the real state in and left has that in their file. What is worked out begins at the later of the two frames
+(`Real::since`), or it would be done twice; whether a yes is needed goes by the first use alone. They name the hash of the copy's bytes as well
+(`Real::bytes`), which everybody hands on unchanged: its own hash doesn't cover what the physics remembers of contacts, nor what comes along
+from other cells. Of two with the same state the first entry's bytes count, and an admin who says the same state after a guest only makes it
+one that needs no yes. A copy's step doesn't say up to where it is shared, since its
+owner may have played on in it by themselves. An entry is refused that claims more of the session than its copy is old. So no copy may be from a frame that isn't before the entry's own. After up to a minute of use the two become one history by themselves, beyond that an admin has to agree (3.5d). Somebody who is no admin always needs one's yes; but the newest copy goes first, whoever has it. One that is older than another which waits for a yes is refused, and
+the game that has it keeps it: once that other one was declined, it stands in nobody's way, and the next best is offered (`World::counts_as_real`). Only what is at most a cell from what somebody has counts, whoever says it, since a machine with
+the file brings places for others too; boxes that share cells are refused; and of what one member said the newest 512 rows stay.
+Whether others are there already is no reason to refuse it: they may lack the cell as well, and whoever has it says so. The table `STARTED` (16)
+is common to the session: whether a missing cell holds up settling has to come out alike also for whoever doesn't have it. It
+stays when the setting goes to all.
+
+**For frames past, and places everybody has left,** there is a trail of all of it beside the state (`Trail`): who was the last in a
+cell and until when, and who has been next door since. It follows from the entries, is never hashed, and what comes late is
+worked out again from there. A look goes by what was signed near that cell, not by how long the session has lasted.
+
+**What a machine loads next** (`Loading`), a function without side effects: a cell more than the range is wanted and two more are
+kept; whoever is fast wants what they reach in twice the time a cell takes to come. The ground within 16 m comes first, then what
+moves, then everything by size over distance. A cell's state is asked of whoever has been there longest, else of the last who
+was; what came in since, of everybody who was there or next door. Whoever hasn't been heard from for 2 s comes after the others, but for the one who is known to have it otherwise. What lies around a large thing that moves far from everybody
+is loaded by whoever has the thing, but only where nobody is present to tell of it (`Presences::answering`), and no small
+cell that is in nobody's ring (`Presences::counts_to`). What is here and may be old is only asked about, and mostly the answer is one word: it takes up next to nothing of what a
+request may bring (`pe_diverge::cells`), so no missing place waits for it, and where both are something else, they go first by turns. What comes along with
+an answer from elsewhere and is here just so as of the same frame isn't new: nothing is stepped again for it.
+
+**Telling others what comes near them** (`pe_seams::who_needs`, `pe_replica::replica::telling`). Nobody works out what lies far from
+them, so what comes from there they have to be told.
+
+- **A bunch** is everything that can move and might act on each other in the coming step: what touches or is linked, and what one
+  that is awake reaches on its way in that step, in a chain, whichever moves. It is needed as one, or a ship would sail on
+  where a crate had stopped it.
+- **Needed** by whoever is present in the cell of one of its members, each on its own level, and by whoever is present in a cell
+  that comes within 13.5 m of a member's box. The first makes everybody's own part right. The second gives what is told time on
+  its way: at twice the farthest anything moves in a frame, it is there before it can touch anything.
+- **Where nobody is present in the cell of a member, everybody needs the bunch who has that cell in the ring around their range** (`Present::in_gap`). No
+  time runs there, so a copy of such a cell stays right as long as they are told what comes into it, and any of them can give it. That is
+  asked for each cell a member lies in, beside the 13.5 m. What two compare in their statements leaves it out (`Bunch::near`), since
+  nobody says there that they lack a cell out of their range. If two copies of such a cell do differ, that shows once somebody goes in.
+  What comes to lie where nobody has the cell even in their ring is told to nobody yet.
+- **Fixed things** join no bunch, since nothing moves them. What a member touches, or comes near while it moves, goes with it.
+- **Told** are those who need it now and didn't a frame ago, both by the presences of the present frame. So nobody is told what
+  they walked up to: it comes with its cell. Whoever gives a cell gives what else its new owner needs at that frame
+  (`cells_for`), of a frame at which the world has their range already; from there on they are told like everybody.
+- **Asked anew** is what left its box in a step, by the physics, and what lies in another cell than a frame ago, or more than 0.1 m from
+  where it was when it was asked last: something that an edit puts there right before the step isn't in the physics' list any more.
+- **A place that just came into somebody's range they may not have yet.** So for a minute from then on it doesn't count as had: they
+  are told each group in it that moves or is touched, once, with the fixed things near it. Else a ball could roll from a place
+  that isn't there yet into one that is, and nobody would say so. What is there may come of different frames that way, each place
+  of one after their range was signed. One that takes longer than the minute is asked for with all around it, as of one frame.
+- **What is told never holds up the actions.** Its lane goes before theirs (transport.md 3.2). So it waits at whoever tells it while 128 KB or
+  more are on the way on that lane to the same player, and goes by frame, the oldest first. Of one group at one frame only the last word goes, and
+  a state asked for several times goes once. Whoever lacks something is told all again only from the last frame on up to which they state to have it
+  all, by name: they ask for the states they lack. [`pe-replica/src/drive.rs`; not run yet]
+- **What somebody only guesses because a place is missing** they get as it is with that place: they name it when they ask.
+- **What is told** is the group as it is at the start of a frame, with all that comes with it, as for a cell (3.5a). It goes in
+  at that frame, and the frames since are stepped again. **The kept state of a frame has all that was told for it.**
+- **What of it is here already goes in again too,** rows and body, as it was told, also if nothing else comes with it. It was
+  stepped here without something it met, for example where somebody still kept it without needing it. If those who told it don't
+  know yet of a late action on it, they tell the group otherwise once they do.
+- **Everybody who is present where the bunch is tells it,** by the hash of its state. One of them sends the state with it: who has
+  been present in the cell of its least member longest, of two the lower key. Whoever has a hash and no state after 150 ms asks
+  one of those who told it, and every half second another. So nothing hangs on one machine, and nobody's word counts more
+  than another's: if two tell it differently, the frame doesn't settle. Meanwhile the lowest key's word goes in, but never a guess
+  while somebody has it for real.
+- **A word counts as got once its state is here,** or a frame would settle in which something is missing. A state larger than
+  `told::MAX_STATE` can't be sent: the word says so, nobody asks for it, and the word alone counts. Whoever lacks the thing has to load
+  the place.
+- **Taken** only from somebody who is present where it is. What it stands on comes along, but doesn't say that they are: a floor may lie in
+  a cell that everybody has. What makes no sense is passed over, and the next one's word is taken.
+- **After a roll-back** the frames are asked again as they are stepped again. Only what differs goes out: told, told otherwise, or
+  taken back. A re-run's copy asks too, and hands over what it found.
+- **For each pair of players there is a running hash** over what the one told the other, frame by frame and by id
+  (`statement::chained`), and one over what was got. They are in the statements (agreement.md 3b). A guess is told as one and
+  shown, and is in neither. If somebody still states after a second that they got something else, they are told all of it again
+  from the last settled frame on.
+- **What two both work out though it lies in no cell they share** they also compare: the bunches that both need, with the fixed
+  things near them. The list exists at the stated frames, since there everything awake is asked anew: so it follows from that
+  state alone and is the same for both.
+- **Let go** is what isn't needed any more, but an eighth of a cell further out than it was taken, or something that rocks at
+  a border would be told again each time. Out there nobody keeps what comes near a fixed thing that they lack, since it may bounce off that and goes straight
+  on at theirs; nor what an edit, a hand or a script does something to, since they don't hear of that. So they are told of it when they need it again
+  [`a_box_that_bounced_off_another_where_nobody_said_so_comes_back_right`, `a_box_that_somebody_changed_out_there_comes_back_right`; the
+  script by reading only]. Whoever goes elsewhere keeps nothing by this. What nobody needs stays with whoever
+  had it last.
+- **A look into a place that isn't here** (3.5a) opens nothing where others are present and this machine's player isn't: they
+  tell what comes from there. Where nobody is, or its player as well, the place itself has to be here.
+- **Whoever only guesses a thing and says so** (`Stated::open`) is told how it really is at that frame by those who say that they know
+  it (`Stated::vouched`), however the guess came about. Else the frame would settle and they would go on with the guess, which may
+  lie elsewhere and meet something of theirs [V, pe-physics' loading test: six bodies wrong in the first world].
+- **Nor does a look into a place smaller than 8 m that is in nobody's ring** (`Presences::counts`; @chunks-reviewer, @engine-architect, 2026-12-25).
+  Nobody asks for such a place or gives it, and one that begins or stands in on new ground is here without what is smaller in it, so whoever
+  came there would stay a guess for good: a player's feet are further from their head than the ring of the smallest places reaches. In somebody
+  else's ring it counts, also if they aren't present: they have what lies there and are sure of what runs into it. The same goes for
+  what is asked for around a large thing far away, and for whether all around a guess is here for certain: there, a small place that somebody
+  only still keeps is no reason for doubt. They keep it only while nobody can have changed it (`Loading::keeps`). From 8 m on every place counts: what
+  reaches 12.5 cm or more from its middle, such as a crate of half a metre, stops what falls on it, however far from everybody.
+  But whoever is faster than 8 m/s signs no places of 8 m, so to them only what is as large as the smallest they sign counts outside the rings (`Presences::counts_to`).
+  Else a fall from a tower on new ground would leave them a guess for good. Until they are slower, something large may go through such a crate there [@engine-architect: known, for now]. What such a place holds takes part in the physics all the same, as long as it is here [not run yet:
+  `what_is_small_and_in_nobody_s_ring_is_not_lacking`, `whoever_runs_onto_new_ground_is_no_guess_there`,
+  `a_crate_that_meets_something_small_in_one_player_s_ring_lies_the_same_for_both`,
+  `somebody_moves_a_cup_beside_another_s_ring_and_leaves`, `what_slides_far_away_meets_a_small_crate_there`,
+  `whoever_falls_from_high_up_is_no_guess_below`].
+- **What somebody only still keeps is a guess** once it looks into a place they don't have: it may meet something there that nobody
+  tells them of (`Open::silent`). Nobody is asked about it, and no statement names it. If it comes back to where they need it
+  without having been told, it is an ordinary guess from then on.
+- **Its return becomes clear with the first word on it** (`Returns`, `Open::back`), asked for or not. Told just as it is here, it was
+  right since the return: out there it met nothing they lack. Told otherwise, it never came back then, or they would have
+  been told. So it is gone from the return on, up to the frame of the word. The frames since are stepped again. Without that,
+  what it pushed in a place where its player is alone would stay a guess for good.
+- **If nobody but its player, or only silent ones, is in any place it has been in since they only kept it,** nobody can say. Then it goes on
+  as it is here and counts as right from the return on. Whoever is there and still loads the place counts as somebody.
+- **If somebody has all those places for certain and nobody has the thing,** it isn't there (`Stating::not_known`): whoever has a place for certain
+  and lacks a thing knew where it went, or never had it there. So it is let go of here, not deleted, and comes in again with any certain word
+  on it. It goes from the return on, or if they had the places only later, from the frame on that they stated. Whoever says that they
+  have it goes first. Each time shows in the log.
+- **What is gone is told as well** to whoever guesses it.
+- **A guess that is told takes the place of nothing certain.** Once whoever told it knows, they tell it otherwise.
+- **If it is a guess for them only because they lack the place it came to** (`Open::away`), whoever has that place, and has it right, takes it for
+  certain: nobody knows better how it got there. From then on they tell how it goes on, also whoever threw it. So
+  a ball isn't lost that somebody throws to where nobody was, before that place is there for them, while somebody else begins it.
+  [not run yet: `what_somebody_throws_to_a_place_they_lack_is_certain_for_whoever_has_it`]
+  - **What lies in a place where whoever tells it is present** counts too, if it's a guess only through what it touched across the border.
+    So it does if they only say so later, after somebody else did.
+    [not run yet: `what_leans_on_something_across_the_border_is_certain_too`, `what_somebody_says_later_who_is_there_counts_too`]
+  - **What of it is here for certain, or was deleted here, stays so,** and only the rest of the group comes in: nobody else would ever tell of
+    that. Where the two touch, they do so from then on, and neither is a guess for it. If the two are joined, or the rest would still be a
+    guess, nothing comes in. [not run yet: `a_second_one_thrown_against_the_first_comes_in_too`,
+    `what_was_deleted_here_does_not_come_back_as_certain`]
+- **An own place that was a guess only for what lay in it** (`Open::visited`) is right again once each of those things is known as it really is
+  (`Open::been`), whatever is a guess elsewhere: then none is missing there. Nobody else could give a place that only its
+  player is in. What an edit without a verdict may have made, taken or brought back there isn't of that kind: such a cell stays open until it is given.
+  - **What left such a place as a guess is asked about wherever it is by then,** and isn't let go of: it may really be there still. If all
+    the places it has been in since are here for certain, or nobody has them, not even beside theirs, nobody will ever say: then it counts as gone from there,
+    also if it went with its place. [not run yet: `a_place_is_right_again_only_once_all_that_lay_there_as_a_guess_is_known`]
+- **What only one player can judge counts as they have it:** a thing that is a guess only for a place that wasn't here, if all it has reached since is here by
+  now, nobody else is near where it has been, and nothing is asked about that it can have met, by the cells the two have been in. So what was thrown comes first, and then what that hit. If a word for an
+  earlier frame still comes in, it is stepped again from there. [not run yet: `what_only_one_player_can_judge_counts_as_they_have_it`]
+- **What was told or heard of a frame after it was stated** makes that statement void, even where the world is as it was: it is
+  stated again (`Tells::passed_anew`).
+- **What it costs** goes by what moved, with what goes together with that. At rest nothing is asked. In a domain that is all there
+  one flag is looked at in each step.
+
+- **What gets to another cell without a body that moves** is told as well: a fixed thing or one without a body that an edit or a
+  script took there, and a part that is a thing by itself now or hangs on something else. Whoever has only the new cell never
+  had it.
+- **What an edit takes** is told to everybody who is where it acts and lacks any of it (@engine-architect, 2026-12-24). They have no
+  verdict without it, and the place would stay a guess for them. It is told whatever came of the edit, also if it was refused.
+  - **Where it acts:** the cells it names, and wherever the things it changed or made were before the step or are after it. So an
+    author who names too few leaves nobody out who has a changed thing.
+  - **It names** (`World::edit_acts_in`) the cells of what it changes and copies, and by a trial on its author's machine where it puts or makes
+    things. It names none, and so goes to everybody, if its author lacks one of these things, if it is about a mere group, or if it
+    would name more cells than an entry may.
+  - **Those who had all that it takes tell it,** who thus judged it as well, and all of them alike. For an edit of a single thing that stays in its cell,
+    whoever came a moment ago counts as having it, since they ask for it with the place.
+  - **One word for each edit,** by a name made from the edit. It has what it takes as of before the step if that is enough (below),
+    else all that the edit did, even if that is nothing. With that the edit is answered (`ReplicaImpl::answered`): no more is to come, and its place needn't stay a guess.
+- **What lands in one leap where nobody had it** is told by those who had it where it was, and only then by them. Nothing goes
+  farther than the strip in a step by itself, so somebody signed what did it.
+- **It is told as it was before the step** (`told::BEFORE`; @engine-architect, 2026-12-24), or whoever tells it would work out the first
+  frame without knowing what it lands on. The message has all that the edit takes, each with its group and what is above it, as of the
+  start of that step, and names every entry of the step that changed any of it, the one that moved it first.
+  - **Whoever hears it** waits for the entries named that aren't here, puts the things in as of that frame, and steps it again: the
+    edit then counts as for everybody, by its author's rights and range.
+  - **What came along** and isn't needed is a guess from the end of that step on, so it is neither told nor stated and keeps nothing
+    out that comes from there later. It is let go at the present, also where nobody else has it, unless it is told again since.
+  - **It is taken** from somebody who was present where the things were, if the first entry named takes one of them. A guest's word
+    alone isn't taken yet.
+  - **What changes a part** of one of these things counts too, and what such an entry takes comes along as well. At most 64 entries
+    are named.
+  - **A state is kept before each step** with an edit that places, hangs up or copies something, in a domain with a range alone. It is
+    the state at the start of that frame, from before anybody's time ends with it.
+- **The state after the step is told** (`told::Leap`) where that isn't enough: a script or a hand did something to it in the same
+  step; or it lies elsewhere though nothing placed it, as a part that gets a body; or it came loose where it is, as what it hung on
+  was deleted, cleared or left. Then what is around it is there with
+  whoever tells it, and nobody has to send a whole house. They name the cell it was in
+  and that entry, with the thing that the entry names: what leapt, what that hung on, or what it was copied from.
+  - **Whoever came into range of that cell less than a minute ago** may not have loaded it, so they don't count as having had it, unless
+    nobody else did.
+  - **It is taken** from somebody who has that cell, by whoever doesn't have it themselves or has no verdict on that edit, once the entry was stepped here and
+    names that thing. Of all that an edit did, each thing it changed that is here now is checked in this way, unless whoever tells it is
+    where all of that is. An entry that isn't here is asked for. The thing it names has to be among what came, unless the entry
+    deletes it or copies from it; if the entry says where it is put, it has to be there. Its author may change it by their rights; nobody can
+    tell any more who made what is deleted. Where the author was isn't asked, as of no other edit: a tool may change something far from
+    its player.
+  - **A `Clear`, a kick and a leave** name nothing of what they take out. For what comes loose by them the entry itself is enough:
+    everybody has it.
+  - **Whoever worked it out themselves** counts it as got if it is the same there, and nothing goes in: the others can't know that
+    they had loaded the place already.
+  - **What isn't taken doesn't count as got,** so the two don't fit and the frame doesn't settle.
+  - **Not taken yet:** what only a guest vouches for, since they may not make everything they could claim, and what a script did.
+    Both take a proof first: that the thing was there, and what the script may do (@engine-architect, 2026-12-24).
+  - **What is left:** somebody who was alone there can lie about the state it was in, as about anything there. Whoever loads that
+    place can work it out again.
+
+**What scripts did** goes the same way (`pe_replica::replica::runs`; what a run's outcome is: logic.md 3.6b). The first byte of
+what is told says what it is of: things (0), a run (1), or who speaks for an object (2).
+
+- **Named by the frame after its step,** and by a hash of script, system and object in place of a thing's id. So a statement for a
+  frame counts it or doesn't, whenever it is made.
+- **Told** are those who need the object, or something the run did something to, unless they can run it themselves: they have the
+  object and all that the run asked for, and what it searched around it on every level from their smallest up, for as long as a
+  place may take to load. By the presences at the start of the step. If the run did something by `ctx.tell` to an object that isn't
+  here, nobody here knows where that is, and everybody else is told. So is everybody of one that lies nowhere, and of one
+  that is a guess here: its method may have ended for want of something, and nobody here knows what it goes on to. Whoever has
+  neither the object nor anything the run did something to keeps what is told and steps nothing again for it.
+- **Told by** everybody who has the object's cell, present or linked, and ran it with nothing that is a guess. It carries the object's cell, and is
+  taken only from somebody who has that; where the object is here, its own cell counts.
+- **What came of a push** (`ctx.tell`) is told apart from the run, by whoever has the object it was on: whoever pushed may not have that.
+  It is named by the run and by where in it the call is (its first own call, of that the second, and so on), so everybody who has
+  the object says the same by one name, and it counts once. It carries that object's cell, and is taken only from somebody who has
+  that. Whoever is told puts it in at that place in the run, and what it pushes there is told on in the same way. Since the place
+  counts from the run's system on, it ends as deep as calls do in one world (logic.md 3.8).
+- **It is told as of the same frame as the run.** So a statement for that frame doesn't fit until it has arrived, and one made before is
+  void: the frame doesn't settle before. If the push itself is taken back, so is what came of it, since the step is done again.
+- **"I speak for this object"** goes first to whoever needs it and can't run all that runs there: from the step before that frame on
+  they are told every run they can't do. So what isn't told did nothing, and the object is no guess. Told "no longer" as of a
+  frame, it ends with that frame. Each one's word counts by itself, and only while they have that cell.
+- **It is put in in the step it is of,** each time that is stepped, and the frames since are stepped again.
+- **Whom somebody speaks for** is asked again for what ran, for what asks for something that is elsewhere now, and for all that asks
+  for anything once somebody's range changes, or has lasted long enough. At rest nothing is asked.
+
+- **What it cost is told with it,** and counts in its object's cell (logic.md 4.5). A run says so as well if nothing of it happened since
+  its cell ran out. What a guest alone says of a cost doesn't count until somebody with `OTHERS` says the same; then the step is done
+  again, unless every cell had room for that cost anyway. [V `a_cost_counts_once_somebody_vouches_for_it`]
+
+**Not covered yet:** a method that runs here for a run elsewhere
+and asks for something that isn't here leaves its object a guess; and links to far places (`Input::Linked`) count for nobody here.
+
+### 3.5c What nobody has
+
+**A thing that isn't here may be anywhere, or gone.** What a script asks of one has no answer until it is found (`World::find`). Until
+then that script's run is a guess, with all that came of it, and its cell doesn't settle. If nobody in the session knows of it, that
+would never end. So somebody who is present in the reader's cell signs that nobody has it: `Input::Looked { reader, cell, since, ids }`,
+tag 18, at most 64 ids.
+
+- **Who is near a script that may ask is linked beforehand** (`pe_replica::replica::linking`) to the cells of what its objects' rows
+  name (3.5b, tag 19), as soon as they come near or the rows change. Not for a script that only tells: its module can't ask.
+  A run from before the link can't be made up for, since nobody told that machine what happened there meanwhile: it ends as below.
+  What was asked for in vain goes first, then what is linked already, then what is only named; at most 32 cells with 20,000 things.
+- **A copy from before somebody else was in its cell or next door counts as not here,** for scripts, until it has come anew
+  (`pe_replica::replica::as_it_was`). It goes by the signed presences as of the step.
+- **Asking** (`pe_replica::replica::finding`, pe-agree's messages 32 and 33): every member that can be reached is asked where they
+  last saw it. What they say is a hint, unsigned, and only says which place to load: that proves what lies there. If the thing
+  isn't in it, whoever named it is asked again. For one that is gone it is the place it went from, since the mark lies there.
+- **What is looked for:** what a script asked for, and with it all else that its object's rows refer to and that isn't here. It
+  stands with the marks of what is a guess (`Open::wants`, 3.5a), for as long as its reader is one: a button that is pressed once
+  asks once. Where somebody says what the script did (logic.md 3.6b), nothing is a guess and nothing is looked for.
+- **When it is signed:** once everybody has said that they know nothing of it, and after three seconds at the earliest. Whoever hasn't
+  answered after four seconds counts as knowing nothing. Eight seconds after the first step it is signed though a place that it may
+  be in is still on its way. So a script on a slow line may be told for a while that something is gone which is there.
+- **One signature is enough,** so whoever is present takes turns: who has been there longest at once, each next one half a second
+  later. Whoever's own first step is earlier than the signed one signs theirs as well.
+- **It counts from the step of `since`,** in which the script asked first: everybody who has the reader goes back there and steps on
+  with the answer, as with a place that comes in late (3.5a). It goes in after that frame's entries and before its first script.
+  Of several the earliest counts, in whatever order they come. More than ten seconds before the entry's own frame is refused (`Invalid`).
+- **Only once all actions up to the entry are here** does it go in: a removal of its author from before it would take it away again.
+- **Whether the entry counts** goes by its author's rights and presence in `cell` at its own frame, never by the reader or whether the
+  thing is here. The answer may make the reader delete itself or go elsewhere, and then the entry would take itself back. If the reader
+  doesn't lie in `cell` in the step of `since`, it has no effect.
+- **It is as if the thing were gone,** for this reader, also on a machine that has it: `GONE` for a call, no row for a read, none for a
+  link, and nothing for a command. It is never "gone" for the world: that takes the tombstone or its trace (7.5).
+- **Whoever has the thing after all** signs that without `since`. From that entry's own frame on it is looked for again. What lies in
+  the reader's own cell is there anyway, whatever was signed.
+- **The table** `SOUGHT` (18) has a row for each thing not found, by reader and thing, with `since`. It is hashed with the reader and
+  goes where that goes; at most 256 for one object, and the oldest go first. It is empty in a domain that is all there.
+- **What was signed is kept beside the world for a minute** (`World::signed_answers`), no part of its state, for whoever goes back.
+
+**Not covered yet (3.5b):** what a very fast body met on its way without having been near it a frame before; what a script made far
+from whoever needs it; and a leap that nobody tells, because the only one who had it left in that moment.
+
+
+### 3.5d An admin's yes to joining two histories (`Input::Agrees`, tag 25)
+
+Somebody who left, crashed or was set aside comes back after more than about a minute and built meanwhile; or a place gets its real state
+that was used without it for longer than that. Then what the two sides did is joined only once an admin agrees (`pe_world::agreed`). It is
+free of the range, and everybody gets it.
+
+- **It is signed only once both versions are saved** on that admin's machine. So it says both. "Later" is no entry.
+- **The entry:** `the answer u8 ‖ how many u8 ‖ whose, in order`, at most 8. The answer is 0 to join them; or, if they can't be joined, 1
+  for what those did who came back, or the real state, and 2 for what is here. *Whose* is `0 ‖ the player's key 32 ‖ the frame at which that end of
+  theirs began u64` (3.5b); or `1 ‖ the cell ‖ the hash of its real state 32 ‖ the step of that copy u64`, over all sessions; or, for all
+  cells of which one player said up to a frame that they have the real state and that wait for a yes, `2 ‖ the player's key 32 ‖ that frame
+  u64 ‖ a hash 32` that says which cells and copies these are. Numbers are big-endian. For the last there is only the answer 0.
+- **Only an admin's counts, and the first** for each history it names. A later one changes nothing and is no error. An answer which one stays
+  counts over a yes to joining.
+- **A yes to a return covers all that player did apart up to that end:** if an earlier leave of theirs turns up later, it still holds.
+- **The table `AGREED` (21)** has a row for each history: `flags u8`, 1 with a yes to joining and 2 with one that stays, then for each `the answer u8 ‖ by 32 ‖
+  frame u64 ‖ the entry's id 32`. It follows from the entries alone, and each two members compare it. At most 64 rows; the oldest go
+  first. It isn't saved with the domain.
+- **Until its frame is settled it may still fall away,** with a kick of that admin that comes late. So the result of a joining goes in only after that.
+
+### 3.5c What every part has, for whoever starts with it
+
+Nobody has the whole of a world of cells, so whoever joins starts with what every part has (`World::common_bytes`, `from_common`): the
+settings, all rows of the tables that name no object, the objects that lie in no cell, and what marks where members arrive. In the
+world that comes of it every place is "not here yet" (3.5a), for searches as well. What lies in the largest cells (from
+`walk::ALL_FROM` on), which every machine has, comes along with its physics (replica.md 6.6).
+
+- **One hash that everybody states:** `Part::common_word`, over what follows from the actions alone, what lies in no cell, and the
+  largest cells. There is none where some of it is a guess.
+- **Five tables have a hash of their own as well** (`stated::NAMED`, `World::apart_hashes`): components, versions of scripts, where
+  their cycles are cut, an offline player's branch, what guests have made. They are in the one hash too, since every part has the
+  same of them (7.8a). So the five only say where two members differ.
+- **What marks where members arrive** isn't in the hash: its own cell has it.
+- [I: not run yet.]
+
+### 3.5e What two sides worked out goes into the running world
+
+Two sides of a session were apart, and a small world has worked out what both did something in, up to a frame R (divergence.md 4.5k). Then the
+running world begins anew at R (`pe_replica::replica::joined`):
+
+- **This machine's own world of R** is stepped there from a kept state, with its own side's actions alone.
+- **What belongs to no place** becomes the small world's (`World::with_common_of`): members, rights, settings, pushes of the last second,
+  who was where, and what guests have made. The small world went through all of the time apart with both sides' actions, whatever lay in it.
+- **What guests have made** is the sum of what came and went on both sides, frame by frame (`noted::made_on_both`), as everybody notes it for the
+  whole domain. What was refused or made only when it was worked out again isn't in it: the count may be off by that, and is the same on
+  every machine.
+- **What was worked out** takes the place of all that lies in its cells here, and of its things elsewhere. Only what lies in places that are here
+  comes in.
+- **Places that only the other side was in** are on their way from R on, until they are fetched. A player's body in one stays there
+  meanwhile, a guess, as it came out, or as it was here if that wasn't worked out: nobody loses theirs by a joining.
+- **What lies in a place that is here and stays, and wasn't worked out,** is no guess afterwards if it was none before, also where the group it
+  hangs in is on its way. In a place that only one player has nobody else could say how it is, and nothing would settle any more. Only what leans on
+  something that is on its way stays a guess. **Where the whole domain is here nothing is missing for good,** so such a guess leans on what may still come, and ends like any
+  that went by an old copy (`leans.rs`). A place on its way is wanted from then on, also where this player isn't. Until it has come it is empty here, and no word on the rest makes it right:
+  whoever has it names it only if something changed. Whatever comes for it counts, however old (`World::waits_for`), and until then the file keeps what it had [not run yet:
+  `a_guess_for_a_missing_place_ends_where_everything_is_here`, `what_comes_for_a_place_on_its_way_is_there_whatever_was_said_before`,
+  `what_stood_where_only_one_of_them_was_is_there_after_a_dropout`]. Where a place is replaced while everybody plays, what hangs in a group that lay there is no guess either, if the group comes back
+  where it was.
+- **It is stepped to the present beside the game** with everybody's actions and takes the running world's place, as a history fetch does (replica.md).
+  From then on nothing before R is stepped again.
+- **The hash over the actions that two were both to have** (agreement.md 3b) goes on from the parting with those of both sides, so one that is
+  missing shows.
+- **While somebody else is still away, the time before R becomes both sides' too:** they may come back and need it from their own parting on. So
+  what was worked out goes into the states kept on the way as well, at the frames both sides kept, and the notes of the two sides and of the small
+  world count as one side's (`Joins::keeping`). Only another small world ever begins at these states.
+- **Where time stood on both sides and each threw something in,** the place is worked out as any other: each side has only its own, and the two
+  may have come to the same spot. Time stands there in the small world as well, so all of it stops where it would have without the parting.
+- **Not there yet:** a script that came or was changed meanwhile.
+- [I: not run yet.]
+
+### 3.5c Every player holds the whole domain
+
+(The user, 2026-12-25: "every active participant gets to know the exact contents of the full domain at least in memory or on disk, and we only lazily
+load or activate assets".) So nobody lacks a part of a domain with a range any more. What 3.5a says of missing places, of `MoreBelow` and of
+objects that may have more below stays written for the code that is kept (`pe_world::here::SOME_LACK_PARTS`, false; the tag
+`regions-parts/all`), and is reached by nobody. What it means for edits:
+
+- **An edit counts from any distance,** in what it names, where it puts things and what goes along with it. Moving, turning, scaling, switching
+  and hanging elsewhere take along all that hangs below, however far away it lies, and so does making it something that moves. 7.6, step 6 holds for
+  hands alone: what somebody grabs, pushes and publishes to, and where they put a hand (8.1).
+- **Deleting and copying take all below along too,** as in a domain without a range (7.5, 7.1), and are refused by the same rules: for something somebody
+  else holds, or that the author may not take. 7.5a no longer happens; rows of `FREED` that a domain was saved with still count.
+- **Everybody gets every edit:** it names no place it acts in (agreement.md 4.0), since where nobody is only edits change anything, and each
+  works them out.
+- **What is very small** is changed by whoever finds it in a list, also below the size of which anybody has cells in range.
+- **A machine has a map of the cells all the same** (3.5a): it says what is right by now, not what is here. Whoever means the latter asks `World::has_everything`. So an edit
+  and a script know all that hangs below something, and a script that changes how far a thing reaches makes it a guess only if some of what hangs there is old.
+- **An agent and a panel see all of the domain** (api.md 5.2.1 speaks of parts), near and far alike.
+- **What is only a copy here is asked for at once by whoever looks at it:** when a query answers with it (the inspector, the Domain Index, an agent), or
+  a watch follows it by its id. Again about once a second for as long as they look, and never for what is right here already. If it isn't where it is here
+  any more, everybody is asked where it went. What an edit rests on is asked for by everybody who has that guess (`World::wants_newest`).
+
+[not run yet: `crates/pe-world/tests/from_afar.rs`; `pe_api::looked`; `pe_app::looked`; and in pe-app's `sim.rs` `who_opens_a_thing_from_afar_sees_it_as_it_is_there_soon`]
 
 ### 3.6 Field units
 
@@ -1398,6 +2111,7 @@ A link is an `ObjectRef`, `BlobRef` or `SimBlobRef` field. Its description may s
 | `CollisionMesh` | `SimBlobRef` | a mesh physics builds; every machine needs its bytes, so a drawn mesh doesn't fit |
 | `Texture2D`, `Sound`, `File` | `BlobRef` | a picture, a sound, any file |
 | `Material` | `ObjectRef` | an object with a `Material`; one without it, or gone, counts as an empty link |
+| `Shader` | `Hash` | a player's shader by its asset id (7.9c); one the world doesn't have counts as empty |
 
 - **It is shared state.** The type is in the description's bytes (6.6), so it is in the registry's hash, in a script
   component's id (7.9) and in what a joiner imports. It sits where another field's unit does: a link has no unit.
@@ -1675,7 +2389,7 @@ World
 ├── objects: the object table and one sorted column per component type
 └── world tables:
     ├── registry           component descriptions (3.2)
-    ├── lines              the line ids that objects' `born_on` indices name (2.3)
+    ├── lines              the branch record (2.4), and later a list of lines (2.3)
     ├── modules            per script asset: its version (source), toolchain, declared components (5.4)
     ├── governance         each member's permission bits, as the roles table gives them
     ├── roles              the agreed table: roles, matrix, what an admin chose for a player (agreement.md 8)
@@ -1698,8 +2412,8 @@ World
     nodes above it. The tree's shape follows from the ids alone, never from the order of the edits.
   - **The rows' edit versions lie in a tree of their own,** and so do the cached object hashes (6.4), the objects whose
     hash is stale, and the roots of the hierarchy. The object list is the `Node` column.
-  - **An object's place among its siblings** is counted in a tree beside the links (`pe-sim/order.rs`), so moving to a
-    place, deleting and undoing don't walk the folder. It says what the links say, and it is no state.
+  - **The children of an object** lie in a tree by their places, beside the rows (`pe-sim/order.rs`, 3.3), so putting one
+    in, taking one out and undoing don't walk the folder. It says what the rows say, and it is no state.
   - **No caller gets a column as one piece of memory.** `SimStore::rows` walks it in id order and can jump ahead
     (`Rows::seek`); `get` reads one row.
   - **What differs between two states** is found by passing over what they share: `keep_rows` and `keep_columns` keep a
@@ -1863,12 +2577,13 @@ a world loaded. 6.2's trie of the objects is left only for the tests of L4's mas
 objects root = H("pe.objects" ‖ cells root ‖ nowhere root ‖ for each kind of row below: its number u8 ‖ left root)
   cells      = cubes within cubes (pe_seams::cubes), from the largest down
     cube     = its level and place, its own cell if there is one, and the cubes in its eight octants
-    cell     = H("pe.cell" ‖ things root)
+    cell     = H("pe.cell" ‖ things root ‖ marks root)
   things     = the trie of 6.2 over the things in a cell, by id (3.5)
     thing    = H("pe.thing" ‖ id u128 ‖ its leaf ‖ length u64 and bytes of what it has from above ‖ parts root)
   parts      = the trie over the thing's parts, by id
+  marks      = the trie over the tombstones (7.5) of what went in the cell, by id: H("pe.table.rows" ‖ 6 ‖ its entry)
   nowhere    = the trie over the objects that have no place
-  left       = the trie over the rows that name an object there isn't
+  left       = the trie over the rows that name an object there isn't, but for the tombstones that lie in a cell
 a leaf       = the object leaf hash of 6.3, or, with rows that name the object,
                H("pe.obj.rows" ‖ object leaf hash ‖ count u8 ‖ each kind's number u8 and rows hash)
 ```
@@ -1877,6 +2592,9 @@ a leaf       = the object leaf hash of 6.3, or, with rows that name the object,
   under the tables root then, where their places are zero.
 - **So do its bodies' hashes:** a static body's (number 254), and a group's with its least member (255). Both are the
   leaves of pe-physics's tries. `physics_global` stays beside them until a machine no longer has all groups.
+- **A tombstone hangs in the cell where its thing lay** as it went, which its entry says (`Tombstone::cell`), or under `left`
+  if that had no place. So a cell's hash and one branch prove that an object is gone, and a cell with nothing but marks isn't
+  empty.
 - **What a thing has from above** is its world pose, who alone may edit it, and whether something above it is switched off
   (3.2c), worked out: whoever has only that cell knows
   all it takes to step the thing.
@@ -2036,9 +2754,8 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
     written back before the next is the base's value at K, not the live one. `object_rows()` lists every
     object-keyed row [V `tree::table_row_tests`: first take, rollback, import, the seed at K].
   - **Records written beside an edit's rows:** `Footprint::touched` (and a leave's `LeaveReport::touched`) lists
-    every object whose `Node` record the edit wrote: the version stamps on parents, and the links a hierarchy op
-    rewrote on neighbours and parents, from pe-sim's node log. A write to a leaf-side record is a join, so a sibling
-    created beside a parked body is caught by its rewritten link.
+    every object whose `Node` record the edit wrote, from pe-sim's node log: those whose rows it wrote (their version) and
+    those it moved. No parent and no sibling is among them for that alone (3.3).
 
 ### 6.6 The byte-level definitions (slice C) [I, for review]
 
@@ -2061,6 +2778,8 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     the next delete is refused until tombstones expire; an undelete, which shrinks the table, is not. Script
     activation's re-key (5.3) also rewrites rows outside any edit, live and tombstoned, possibly into a larger
     component; it is bounded by `MAX_REKEY_ROWS` rows' growth, tiny next to 256 MiB (@chunks-reviewer's L2).
+  - **By cell (6.2a) the ceiling on tombstones is each cell's,** and that of those that lie in none: the length of a record
+    of them alone. So whoever has only that cell refuses the same deletes as everybody, and no record holds them all.
   - The other tables grow with members and scripts, each under its own limits. The tombstones have a
     leaf for each deleted object (Isolation Invariance; the user, 2026-12-22, which replaces the same ruling's waiting for
     a measurement). The table is still sent whole.
@@ -2153,7 +2872,8 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     steps both sides and compares roots.
 - **The tables**, in this order (the `LeafKey::Table` index is the position): 0 registry, 1 lines, 2 modules, 3
   governance, 4 claims, 5 cooldowns, 6 tombstones, 7 hand packs, 8 push windows, 9 field modes, 10 feed, 11 cycle pins,
-  12 roles, 13 guests' counts (7.8a).
+  12 roles, 13 guests' counts (7.8a), 14 whose things went (7.8b), 15 presence, 16 started, 17 what happened to each object. The
+  hashes of 15 and later count from the last of them that has a row, so a world without any has the root it had.
   6.2's list gains hand packs and push windows, which 8.1 already puts in the root, and 9 and 10 (logic.md 7.4,
   per-player fields): both are empty in a world with no per-player field, but they are always in the tables node, so
   adding them moved every world's root once (@logic-eng, U3). The cycle pins (logic.md 3.5) moved it once more: key
@@ -2213,17 +2933,19 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     script asset that registered the id (zero for an engine component; slice D, so a script id names its asset, 7.9)
     and **description** = `lp(name) ‖ row
     size u32 ‖ field count u32 ‖ per field, in offset order: lp(name) ‖ kind u8 ‖ offset u32 ‖ count u32 ‖
-    lp(note)`, the note the unit in 3.6's canonical spelling or a link's type (3.6a), empty for none. The kind byte holds the kind's number in its
+    lp(note) ‖ default row`, the note the unit in 3.6's canonical spelling or a link's type (3.6a), empty for none. The
+    default row is what a new row of the component starts as, `row size` bytes; it is only there if it isn't all zero, and
+    only a player's shader has one (7.9c), so every other description's bytes and hash are what they were. The kind byte holds the kind's number in its
     low five bits and the field's colour space (3.6) in its high three: 0 none, 1 `LinearSrgb`. The kind
     numbering is frozen: U8 0, U16 1, U32 2, U64 3, I8 4, I16 5, I32 6, I64 7, F32 8, F64 9, Bool 10, ObjectRef 11,
     BlobRef 12, SimBlobRef 13, Pos 14, MemberKey 15, EntryRef 16, Hash 17; a new kind takes the next number, up to 31;
   - lines (the branch record, 2.4; empty for a world that never branched): key `[1]` holds parent line (32) ‖
     `u32` count ‖ per chain in chain order, chain (32) ‖ member (32) ‖ head seq `u64`; key `[2] ‖ chain ‖ seq` (seq
     big-endian, so rows sort by chain then seq) holds the sealed original's entry id (32) ‖ payload hash (32). Key
-    `[0]` is kept for the line list `Node.born_on` indexes (2.3). It imports like any table; a record whose sealed
+    `[0]` is kept for a list of lines (2.3). It imports like any table; a record whose sealed
     rows lie outside the suffix, or that has sealed rows without key `[1]`, does not decode;
   - modules (slice D; pending commits since logic.md 6.2a): key the script asset id (32); value `flags u8` (bit 0: a
-    current row, bit 1: a pending commit, bit 3: an idle entry, logic.md 6.2c; at least one, and never both bits 0
+    current row, bit 1: a pending commit, bit 3: an idle entry, logic.md 6.2c; bit 4: that entry is a shader's, 7.9c; at least one, and never both bits 0
     and 3; bit 2: the row or the entry is a local script's, 7.9, never without one of them), then `u32 len ‖ current
     row or idle entry` if present, then the pending commit if present. The current
     row is `version entry (32) ‖ version op u32 ‖ source (hash 32 ‖ len u64) ‖ toolchain (32) ‖ sdk (32) ‖
@@ -2255,10 +2977,11 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     domain closes, 2 for good)`. An import whose two tables disagree about a member's rights is refused;
   - claims: key the object id; value `hand u128 ‖ member (32) ‖ since u64 ‖ until u64`;
   - cooldowns: key `member (32) ‖ object id`; value `until u64`;
-  - tombstones: key the object id; value `by (32) ‖ frame u64 ‖ expires u64 ‖ parent (optional id) ‖ place u32 ‖
-    world pose (a byte 0, or 1 ‖ canonical Pos ‖ rot 4 × f32 ‖ scale 3 × f32) ‖ Node record ‖ row count u32 ‖ per
+  - tombstones: key the object id; value `by (32) ‖ frame u64 ‖ expires u64 ‖ cell (a byte 0, or 1 ‖
+    level i32 ‖ 3 × i128) ‖ count u32 of other cells and those ‖ parent (optional id) ‖
+    protecting owner (a byte 0, or 1 ‖ member (32); 7.8) ‖ world pose (a byte 0, or 1 ‖ canonical Pos ‖ rot 4 × f32 ‖ scale 3 × f32) ‖ Node record ‖ row count u32 ‖ per
     row, in component order: component id u128 ‖ row version ‖ lp(canonical row bytes)`. A tombstone keeps one
-    instance per component, as M1 has;
+    instance per component, as M1 has. A trace (7.5) is a row of the same table whose value ends after its cell;
   - hand packs: key the hand id; value `stamp u64 ‖ hold u8 ‖ pose count u32 ‖ per pose: canonical Pos ‖ rot 4 ×
     f32 ‖ grip f32 ‖ engaged u8`;
   - push windows: key the member key (32); value `pair count u32 ‖ per pair, oldest first: frame u64 ‖ |impulse|
@@ -2270,16 +2993,17 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     that names no member. At most 16 object rows per object;
   - feed: key `object id ‖ component u128 ‖ field index u16 ‖ member (32)`, 66 bytes; value `the published bytes
     (the field's size, at most 64) ‖ frame u64 ‖ index u32` (the input's place in that frame's applied order,
-    little-endian).
+    little-endian; where everybody has a part (3.5b), the upper half of its author's tie rank in the frame instead, since nobody has
+    all of a frame's inputs there. Of values given in one frame the later one is then the one with the higher rank. Published or
+    by an edit, both are of phase 1 (8.1), so that is also the order in which they apply).
   - tombstones' value gains, only when the object had object-scope field modes: `‖ mode count u32 (≥ 1) ‖ per mode
     row, in key order: key (35) ‖ value (34)`. A tombstone without any keeps its old bytes.
 - **The schema hash** in an object leaf and the registry is `H("pe.schema" ‖ description)`, the same description
   bytes the registry value carries after it. BLAKE3 like every commitment; pe-sim's `u64` schema hash is XXH64 and
   stays out of the tree (6.1).
-- **The `Node` record** is 192 bytes, in this order, every integer little-endian: `parent`, `first_child`,
-  `last_child`, `prev_sibling`, `next_sibling` (each a `u128` id, 0 for none), `creator` (32 bytes),
-  `version_entry` (32), `structural_entry` (32), `version_op`, `structural_op`, `born_on` (each `u32`), then 4 zero
-  bytes. **A row version** is 52 bytes: `entry` (32), `op` (`u32`), `tag` (16); pe-sim's
+- **The `Node` record** is 108 bytes, in this order, every integer little-endian: `parent` (a `u128` id, 0 for none),
+  `place` (`u128`, 3.3; 0 without a parent), `creator` (32 bytes), `version_entry` (32), `version_op`, `made` (3.3) and `apart` (3.5a: 0 or 1; each
+  `u32`). **A row version** is 52 bytes: `entry` (32), `op` (`u32`), `tag` (16); pe-sim's
   `_pad` is not part of it. These are the
   format, written field by field: they are not pe-sim's in-memory layouts (an `ObjectId` is stored high half
   first), and a test checks the encoder against the fields.
@@ -2310,19 +3034,22 @@ pub struct Transaction {
     pub inline: Vec<Vec<u8>>,             // the inline-class ones' bytes, ascending by hash, ≤ 16 KiB (3.4)
 }
 pub enum Op {
-    Create { new: u32, parent: Target, index: Option<u32>, class: Class, rows: Vec<Row> },
+    Create { new: u32, parent: Target, index: Option<Place>, class: Class, rows: Vec<Row> },   // None: at the end (3.3)
     Delete { id: Target },                                    // the object and its subtree
     SetRow { id: Target, component: ComponentId, instance: u16, row: Bytes },   // add or overwrite
     SetField { id: Target, component: ComponentId, instance: u16, field: u16, value: Bytes },
     SetLink { id: Target, component: ComponentId, instance: u16, field: u16, element: u32, to: Target },   // an ObjectRef
     RemoveRow { id: Target, component: ComponentId, instance: u16, tag: u128 },   // names the instance (7.6)
-    Reparent { id: Target, parent: Target, index: Option<u32>, keep_world: bool },
-    Copy { source: Target, new: u32, parent: Target, index: Option<u32>, size: u32 },   // the subtree; templates
+    Reparent { id: Target, parent: Target, index: Option<Place>, keep_world: bool },
+    Copy { source: Target, new: u32, parent: Target, index: Option<Place>, size: u32, of: u128 },   // the subtree; templates
     Undelete { id: ObjectId },                                // restore a deleted subtree from its tombstones (7.5)
     Register { components: Vec<ComponentDesc> },             // with a script commit (WS-logic)
     CommitScript { script: ScriptId, source: SimBlobRef, toolchain: Hash, sdk: Hash, author_module: Hash,
                    activate_at: Frame, base: Option<Version> },   // WS-logic's commit; no module bytes (5.4)
     RemoveScript { script: ScriptId, base: Version },         // a script and all its data (7.9a)
+    Bring { id: ObjectId, parent: Target, index: Option<Place>, creator: MemberKey, made: u32, rows: Vec<Row> },   // 7.8c
+    CommitShader { script: ScriptId, base: Option<Version>, source: SimBlobRef },   // a player's shader (7.9c)
+    SetAsset { id: Target, component: ComponentId, instance: u16, field: u16, to: ScriptId },   // Material.shader (7.9c)
 }
 pub enum Target { Existing(ObjectId), New(u32), Root }
 pub enum Actor {
@@ -2332,10 +3059,11 @@ pub enum Actor {
 }
 pub enum Precondition {
     Version { id: ObjectId, component: ComponentId, instance: u16, is: Version },  // the version the author read
-    ObjectVersion { id: ObjectId, is: Version },              // anything about the object: any row, parent, children
+    ObjectVersion { id: ObjectId, is: Version },              // anything about the object: any row, its parent
     Exists(ObjectId),
     Absent(ObjectId),
     Content { id: ObjectId, component: ComponentId, instance: u16, hash: Hash },  // the row's bytes, as read
+    Children { id: ObjectId, is: u128 },                      // the direct children, as read, in any order (7.3)
 }
 ```
 
@@ -2359,7 +3087,12 @@ pub enum Precondition {
   the next indices in depth-first order, children in their order. So a `Copy` of an n-object subtree reserves the
   contiguous range `new .. new + n` of the transaction's `New` indices. Two ops whose ranges overlap (a `Create` and
   a `Copy`, or two `Copy`s) refuse the transaction at validation with `NewIndexOverlap`, never as "id exists"
-  (@design-reviewer's r2 Low 1). Templates are world data: ordinary objects under
+  (@design-reviewer's r2 Low 1). In a domain with a range (3.5b), of an object below which others may have hung things (`apart`,
+  3.5a), `Copy` takes what comes along with it and nothing that comes by itself: that is what everybody has who has the object,
+  so all of them give the same answer, and nobody refuses it as `MoreBelow`. `World::copied_with` gives the list, in the order of
+  the indices, and `size` is its length. Whoever has the object only for its place has no verdict. What else is there gets a
+  `Copy` of its own in the same change, and a `SetLink` for each link from one to another (@engine-architect and @api-eng,
+  2026-12-24). [V: `a_copy_takes_the_parts_and_nothing_loose`] Templates are world data: ordinary objects under
   a `Templates` root that the schema lists (the plane's box, sphere, capsule and box stack, 2.4), and creating from
   one is a `Copy`.
 - **Links to objects: `SetLink`** (@ticket:primordial-engine/every-object-property-is-a-component-field-you-c).
@@ -2446,7 +3179,16 @@ pub enum Precondition {
   its depth-first indices would name other objects than the author meant, so the op is refused as
   `Stale { precondition: u32::MAX, .. }`, where `u32::MAX` (`OWN_CHECK`) means the op's own check. No single edit
   is the winner (any object in the subtree may have gained or lost children), so `current` and `winner` are zero,
-  as for an absent row (7.6). The cap is checked on the declared size before the subtree is walked.
+  as for an absent row (7.6). The cap is checked on the declared size before the subtree is walked, and the walk ends at one more
+  than that size, so the answer never rests on how much else there is.
+- **A copy's mark** (@api-eng, @chunks-reviewer, 2026-12-25). `Copy` carries `of` too, a hash over the ids of what the author saw, in
+  the order of `World::copied_with` (`edit::copied_mark`, 16 bytes, never 0). With the same number in another order, or with others
+  among them, the indices would name other objects just the same, so that is `Stale` as well. Where in the subtree each hangs is no part
+  of it. 0 says nothing was seen: only for a new object (`Target::New`), and only while the same transaction makes all that is copied;
+  with anything older in it, it is `Stale`. For an existing source, 0 is `Invalid`. Whoever lacks some of it has no verdict, whatever
+  the mark says. No edit is ever read by another version: a saved domain has none, and the entry log on disk (`pe-agree`'s spill) ends with
+  its session, so the op's bytes could change. [I: `a_copy_of_the_same_number_in_another_order_is_stale`, `a_new_object_is_copied_unseen_only_if_all_in_it_is_new`,
+  `a_copy_that_is_too_large_is_not_gone_through`]
 
 ### 7.2 Rule 1: exclusive holds (grabs), the first wins
 
@@ -2479,15 +3221,22 @@ pub enum Precondition {
 ### 7.3 Rule 2: edits with a precondition, refused if stale
 
 - **What a version is.** Every component row has a version: the `EntryRef` of the last *edit* that wrote it, with
-  the op's index. Every object also has a structural version: the last edit that created it, reparented it or changed
-  its children. Row versions sit beside their rows and the structural version in `Node` (3.2), so both are in the hash.
+  the op's index. Row versions sit beside their rows, so they are in the hash.
 - **The instance tag** (@coordinator-opus, after @fable-reviewer). Beside each row's version sits a
   128-bit tag that names one addition of the row: `BLAKE3("pe.row" ‖ line ‖ author ‖ chain ‖ seq ‖ op)[..16]` of the
   edit op that added it where there was none, the coordinates `ObjectId::created` uses (2.1), so an author can name a
   row its own transaction adds. Overwrites keep it; a row no edit added has tag 0. `RemoveRow` names it (7.6).
-- **The object version** (@api-eng's O1) is the last edit that changed anything about the object: any of its rows,
-  its parent or its children. It is also kept in `Node`, and it is what an `ObjectVersion` precondition checks, so
+- **The object version** (@api-eng's O1) is the last edit that changed anything about the object: any of its rows
+  or its parent. A child that comes or goes doesn't move it (3.3). It is also kept in `Node`, and it is what an `ObjectVersion` precondition checks, so
   an agent that read a whole object can ask "nobody edited it since". Row versions are the finer option.
+- **A `Children` precondition** is for a delete, which takes along whatever is under the object (@api-eng). It holds a mark
+  of the direct children the author saw (`WorldSnapshot::children_mark`: a sum over their ids, each mixed first; 0 for
+  none) and is `Stale` if they are others now: one more, one less, or one for another. Their order and their own rows
+  don't matter. No winner is named, since any number of edits may have changed them. The store keeps the mark beside the
+  list, so it costs a lookup however many children there are. While a merge records reads, it reads every child, so a
+  put-back brings back exactly those (9.3).
+  In a domain with a range nobody can be sure to have all that hangs on something of which only the parts come along, so there
+  everybody refuses it for such an object, with `MoreBelow`, also in an edit that deletes it.
 - **Versions are entry ids, not frames.** A version names the edit (its `EntryRef` and op index), so a late entry
   ordered earlier than the author's read still moves the version and is still a change.
 - **Only edits move versions** [I]. Physics write-backs, logic systems and inputs do not. Otherwise a moving ball or
@@ -2555,12 +3304,12 @@ orphaned. if the delete occured second, then everything is destroyed."
     local transform;
   - a reparented object keeps its own world pose.
 
-  The outcome is `Applied` with the note `Orphaned { deleted_by }`. The parent's structural version is never an
-  implicit precondition of an add-on.
+  The outcome is `Applied` with the note `Orphaned { deleted_by }`. Nothing about the parent is an implicit precondition of
+  an add-on.
 - **Tombstones** make that possible. A delete leaves a tombstone for **every object of the deleted subtree**, each
-  with the deleting `EntryRef`, the frame, that object's own last world transform, and its rows, versions and place
-  in its parent as they were (shared copy-on-write with the snapshot before the delete, so it costs no copy). The
-  tombstone's hash covers what it holds, not the object's last leaf hash, which includes its
+  with the deleting `EntryRef`, the frame, that object's own last world transform, its rows, versions and place
+  in its parent as they were (shared copy-on-write with the snapshot before the delete, so it costs no copy), and whose
+  protection it was under (7.8). The tombstone's hash covers what it holds, not the object's last leaf hash, which includes its
   `BodyState`. So an add-on to a grandchild
   of the deleted object is orphaned at the grandchild's last place, as the user's rule asks (@design-reviewer's
   High 1). Tombstones are a world table, so they are hashed.
@@ -2571,18 +3320,31 @@ orphaned. if the delete occured second, then everything is destroyed."
   roots. An undeleted body has none until the next cut, as a new one. A tombstone is dropped once the current frame passes its expiry, a
   deterministic rule of the state [I]. Every time limit in this file is in seconds, never a fixed count of frames
   (@coordinator-opus). A merge older than that reads them back from the world record (M3,
-  M5).
+  M5). It also says **which cell its thing lay in** (3.5; none in a world that goes by id), where it hangs in the state's tree
+  (6.2a), and **the other cells in which something lay that went with it**, from itself down. Neither ever changes, or an
+  undelete of one part would reach into another cell.
 - **Undelete** (@design-reviewer's r2 Medium). `Undelete { id }` restores a deleted subtree from its tombstones
   with the **same ids**, rows and versions, under its old parent at its old place (or as a root, orphaned, if that
   parent is gone too), and drops the tombstones. It is valid only while the tombstone lives and the id is absent;
   otherwise it refuses with `Unknown(id)` or `Exists(id)`. Because the ids are the same, every `ObjectRef`, script
   target and precondition that named the deleted objects resolves again. A one-step revert of a delete uses it.
-  Row versions are restored as they were, but each restored object's object version and structural version move
+  Row versions are restored as they were, but each restored object's version moves
   to the `Undelete` entry, so an `ObjectVersion` precondition read before the delete is stale afterwards: "nobody
-  edited it since" stays strictly true (@design-reviewer's r3 Low).
+  edited it since" stays strictly true (@design-reviewer's r3 Low). A machine with a part of the world (3.5a) has a
+  verdict only if it has all cells that the tombstone names, and none of them is a guess. If it has nothing of what the
+  undelete names, the cells in which its tombstones hang below something missing are a guess from there on.
 - **Deleting an object already deleted** applies, with the note `AlreadyDeleted { by }` (@design-reviewer's
   Medium 4). So when both sides of a merge deleted one object, the later side's transaction still applies its other
   ops. `Delete { Root }` is refused: the world's root is not an object.
+- **A trace** is what an expired tombstone leaves for half as long again, so until 90 s after the delete, in a world that
+  goes by cell (6.2a) [V `a_mark_leaves_a_trace_for_half_a_minute`, once it has run]: the id, the deleting entry, its frame,
+  its own end, and the cell. It's there for whoever looks for an object that isn't here (3.5a): the cell's hash proves with it
+  that the object is gone. It decides nothing else.
+  - **A trace proves it for good, a tombstone doesn't yet:** nothing brings back what has only a trace. An admin's `Clear`
+    (7.8b) that finds no room for its tombstones leaves traces from the start.
+  - **Why 90 s:** a cell that moves is saved every 30 s, so one saved state at least has the trace, and whoever keeps the cell
+    can prove "gone" from then on.
+  - It counts for the tombstones' room (6.6), with 81 or 133 bytes.
 - **After a tombstone expires,** an op naming that id is refused with `Unknown(id)`, as for an id that never
   existed. A re-merge older than the window (M5) replays from the world record, and the replay re-creates the
   tombstones at the frames it passes through, so it gets the ordinary rule.
@@ -2611,6 +3373,34 @@ orphaned. if the delete occured second, then everything is destroyed."
   `a_landing_keeps_a_body_whole_with_its_shape_and_hand`,
   `a_landing_whose_sets_do_not_fit_is_refused_and_changes_nothing`].
 
+### 7.5a Deleting something on which more may hang [I]
+
+In a domain with a range nobody can tell what hangs below an object with the mark (3.5a) that doesn't bring everything along. It is
+deleted all the same (@engine-architect and @chunks-reviewer, 2026-12-24; code `freed`):
+
+- **It goes with its parts:** what comes along with it wherever it is, and nothing else. Whatever else hangs there stays where it is
+  in the world, without a parent. So a house goes and a loose box on its shelf falls. Whoever has the box has everything above
+  it too, and does the same.
+- **Only the object that is named decides whether the delete counts:** whether the author may take it (7.8a), and whether somebody
+  else holds it. What of its parts the author may not take, somebody else holds, or logic placed, stays without a parent, with
+  its own parts, and refuses nothing. What comes by itself is let go off such a one too, so nobody has to know who held what
+  (@engine-architect). In one case late differs from at once, the same for everybody: what hung on a part that stayed, in a place
+  that wasn't loaded, still hangs on it when it's read from the file, since only the object that was named has a row. Neither does the room for tombstones (6.6): without it, traces stay.
+- **An `Undelete`** brings back what went. What was let go stays so.
+- **The table `FREED` (23)** has the object's id, the step (`u64`, over all sessions), and the author's key if they may take only
+  what they made. A place that stood still or wasn't loaded has what hangs on the object let go as it goes on
+  (`World::free_late`), if anything above it has a row from after it stood still itself. What is above it goes too if that stood
+  still before the delete as well; if it is from later, it came back since, and stays. An admin's `Clear` goes by the same steps
+  (`World::clear_late`). Which of the parts
+  had something hanging on them isn't known to all, so only the object that was named has a row. At most 65,536 rows: past
+  that the oldest step goes, and of several the lowest id.
+- What becomes of a part that stays is a thing of its own, and may lie in another cell than before. One without a `Transform` gets
+  one, where it stood [V: `a_group_without_a_place_gets_one_when_it_is_let_go`].
+- **When something stood still** is the latest step of all cells in which something lies that comes along with it
+  (`World::took_part`), for this table, `CLEARED` and `CALLED`. [V: `what_comes_along_takes_part_wherever_that_is`]
+
+[V: `what_is_deleted_lets_go_of_what_hangs_on_it_elsewhere`, `the_table_has_one_form_and_an_end`]
+
 ### 7.6 Validity: when a transaction is refused
 
 Checked in order, at the entry's place in the agreed order. The first failure refuses the whole transaction, with
@@ -2630,8 +3420,26 @@ its reason and the index of the op [I]:
    protection (@coordinator-opus).
 5. **The world's shape limit** (7.1), on the state after every op and after the inline-blob check (3.4): a
    transaction that would leave more than `MAX_SHAPES` shapes, and more than the world had before it, is refused
-   whole as `TooManyShapes { limit, count }`, with no op index.
-6. **All or nothing.** The ops apply to a copy-on-write working state; any failure discards it. Nothing outside the
+   whole as `TooManyShapes { limit, count }`, with no op index. In a domain with a range (`World::limits_by_cell`) that holds for
+   each cell the transaction adds a shape in, and the refusal is `TooManyShapesHere { limit, had, adds }`, for the fullest one.
+   One that makes a thing larger than the domain takes is refused too, as `TooWide { object, limit }` (3.5).
+6. **The author's range,** only in a domain in which everybody has a part (3.5b; `crate::too_far`): the edit is refused whole as
+   `TooFar { object }`, with no op index, if its author may not act in the cell of something it changes, before it or after it.
+   That is what it names, everything below what it deletes, brings back, moves, switches or makes a thing of, and
+   what it makes. So nobody changes anything far away or puts anything there, an admin or a changed game neither.
+   - What it puts something under doesn't count: a lamp beside its author may go into a group whose own place is far away.
+   - Of what an admin brings back (7.8c) it asks where that comes to, not where it was in between. So a place is put back by an
+     admin who is there.
+   - Of something it deletes that may have more below it, only the object itself is asked (7.5a).
+   - **Of what it protects or releases only the object itself is asked** (@engine-architect, 2026-12-24), though the protection
+     holds for all below it (7.8). Nobody may know all that is there, and a house on which a loose box once stood could never be
+     protected, nor released. [V when it has run: `a_house_is_protected_whatever_stands_on_it_far_away`]
+   - Whoever signed that a cell is in their range may act there, also after time has ended because of them (`may_act`).
+   - In a part of a world, something here for certain that is too far refuses the edit whatever else is missing: everybody who
+     has all of it says the same. If its place is a guess here, the verdict stands and stays open. What takes along
+     something that may have more below it is refused before that, by everybody (`Reason::MoreBelow`, 3.5a).
+   - Scripts, their versions and what lies in no cell are free of it. Inputs go by the same rule (8.1, "In range only").
+7. **All or nothing.** The ops apply to a copy-on-write working state; any failure discards it. Nothing outside the
    transaction sees a partial result, and the reported reason is the first failing step's, with the op's index when
    an op failed (@world-model's nits on 796a5a31).
 
@@ -2672,8 +3480,7 @@ its reason and the index of the op [I]:
   - the edit payload has no format version byte. That is fine while no encoded entry outlives a build; one must
     be added before entries are stored across builds (@chunks-reviewer's note on f1a720b2);
   - `Undelete` restores the subtree of that one delete: the delete's tombstones below the id, by their recorded
-    parents and their place among their siblings at the delete, never through sibling links, which may name an
-    object undeleted since (@design-reviewer's Medium 1);
+    parents and places, each at the place it had (3.3);
   - the depth-limit refusal is `TooDeep { object, limit }`;
   - the inverse is the undo ops in reverse order, with a `Version` precondition on the last version the
     transaction set on each row it wrote and that still exists, and the zero version on each row it left removed,
@@ -2722,8 +3529,23 @@ The user (V1): "simple protections can exist for objects the same way resonite f
 - **Auto-protection** applies on import and on creation only, never later. Wearing an avatar never claims or
   protects it.
 - Adding a `Protection` inside someone else's protected subtree is refused too.
+- **A saved home opens with what was protected in it,** by whoever protected it, also inside another one's. No edit does that: the home is
+  put in by no player. Until 2026-12-25 such a thing was left out, and the page said that it couldn't be opened.
+  [not run yet: `tests/content.rs`, `what_is_protected_in_a_home_opens_with_it`]
 - A member who is not the owner may not: `Copy` a protected object (or a subtree containing one); remove or change
   its `Protection` row. Such an op refuses its transaction with `Protected { owner }`.
+- **Nor may they take a thing out from under it** (@coordinator-opus, 2026-12-24), or they could copy it afterwards. A thing
+  without a `Protection` of its own is refused in the same way, if afterwards the nearest one above it isn't the same
+  owner's:
+  - by a `Reparent`, also one that ends at the top because the place it names was deleted (7.5);
+  - by an `Undelete` that brings it back to where that one's protection isn't, in its old place or at the top. Its tombstone
+    says whose it was under at the delete (7.5), for each object that comes back: what was above it may have moved since
+    (@design-reviewer, 2026-12-24). If the owner has taken the protection off meanwhile, only they bring it back.
+  Three things stay allowed: a move between places that the same owner protects; a move of a thing with its own
+  `Protection`, which goes with it; and **whoever made a thing takes it out again**, else anybody's lamp would be stuck once
+  its maker or somebody else puts it into a protected folder. For that, all that loses the protection has to be the
+  author's own making: what somebody else put on the lamp stays, unless it has a `Protection` of its own.
+  Being an admin gives no right to it, but an admin may delete. [V `tests/protection.rs`]
 - Every other edit stays under the ordinary role permissions, so an admin can still delete a griefing object.
 - One exception (8.1, agent powers, a later slice): an admin may clear `Protection`'s lock flag, and only that
   flag, so a departed owner's grab-and-push lock does not bind a shared object forever.
@@ -2763,9 +3585,18 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
 - **What a script makes is its spawner's maker's,** the maker of the object its call ran on, whoever added the script. If a
   guest made that one, what the script makes for it has a `Made` row and counts, and a create or copy past a limit does
   nothing, as at the script limit; the script goes on. So the tower game's pieces stay nobody's.
+  - **A copy of what a guest made, in whole or in part, is that guest's,** whatever object the script runs on (the first
+    guest's in the order of the subtree). It carries the other scripts on it with their data, and as an admin's it would
+    reach what the guest can't.
 - **Trust goes with the object, not with the script.** Whoever puts a player's script on a thing of their own trusts its
   later versions too: the player may change it without asking, and what it makes there doesn't count for them. It still
   puts nobody but its player with `place_player`.
+- **On a guest's object a script reaches what that guest could change by hand.** A `destroy` there is refused, and the script
+  goes on, if somebody else made any part of what it takes or of what it leaves behind as a root. Otherwise a guest could
+  copy an admin's script and point it at an admin's things. `ctx.set` (logic.md 3.3b) answers `NotYours` there for anything
+  that guest didn't make. For the same reason `place_player` moves only that guest there:
+  a copied teleporter would take anyone wherever the guest likes. Whether the maker was a guest is what the object's `Made` row
+  says, so it holds after they left, and after they became something else.
 - **A method runs with its own script's rights** (logic.md 3.8), also when a guest's script calls an admin's. So a teleporter
   whose method takes a player moves whomever a guest's script names. A method that shouldn't do that for everyone has to
   check it itself.
@@ -2777,11 +3608,110 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
   own, so that a machine may one day hold a cube without everything in it. The table is one leaf: an edit that makes,
   hangs elsewhere or deletes an object of a guest's copies and hashes all of it, about 50 bytes for each guest and
   each cube with guests' things; no other edit and no frame looks at it.
+- **In a world of which everybody has a part** (3.5a) nobody sees all that comes and goes (code `guests`, pe-replica
+  `replica/counted.rs`). So the table says what guests had made as the step began, and changes at its end.
+  - **What came and went in the step** is noted with its place: where it was as the step began, where it is if it is new, and for
+    what a script made, where the object is that the script made it for. With it go the cells that the entry names which did it.
+    Whoever is present in all of them, or linked to them, knows of it.
+  - **They tell everybody else,** and whoever hasn't had them for a minute, as of the next frame, like things that come near
+    (3.5b): kind 3 ‖ how many cells `u16` ‖ these in order ‖ for each maker and cube, in order, `maker 32 ‖ cube 3 × i64 ‖
+    things i32 ‖ objects i32`. Its name is a hash over the cells. What is told takes the place of what somebody worked out for
+    the same cells, so it counts once.
+  - **At the end of the step** everybody puts in what they worked out and what they were told of it. So the table is the same
+    everywhere, and is compared as part of what is common (agreement.md 3b).
+  - **Against a limit** counts the table and what came and went in the same places in this step. In one step a guest can so pass a limit
+    by what they make in several places at once.
+  - What rests on a guess is told to nobody.
 - **The limits:** 100 things and 2,000 objects for each guest; 500 and 10,000 for all of them together in one cube. An edit
   that makes more and ends past one is refused with `GuestLimit`. A thing keeps the cube it was made in, so carrying it
   changes nothing, and deleting it makes room there. A merge takes O's verdict on them, as on the other counts (9.3).
 - **A saved home keeps who made each object,** and a guest's cube (`savelog`). Older homes' objects are world logic's.
   Nothing else that is saved or copied names a maker: players pass it on.
+
+### 7.8b Everything one player made goes at once [I]
+
+An admin's button, for after a guest has left a mess. The design is agreed with @engine-architect and @gnosarium-ux; code
+`cleared`.
+
+- **`Input::Clear { maker }`** (tag 20) has the maker's key and nothing else, so it is as small for ten thousand things as for
+  one, and it needs nobody to have the whole world in hand. Only an admin's applies (`NoPermission` otherwise); world
+  logic's key is `Invalid`. Phase 1. It names no object.
+- **What goes** is every thing of that maker's that is here at its step, wherever it is, on somebody else's too. A thing is the
+  topmost object they made: one with another of theirs above it, past what world logic made, is a part of that one.
+- **What stays, whole:** a thing with something in it that somebody else made, one of which anybody holds anything, and one with
+  a player's body or hand in it. What world logic made in it, such as a script's parts, goes with it. So does whatever is
+  switched off or a folder's content. A thing of theirs that is on somebody else's thing in a thing of theirs goes by itself.
+  A group whose list of children isn't whole on a machine that has a part of the world stays there as a guess (3.5a): it can't
+  say whose things are in it. In a domain with a range it goes as in 7.5a: what somebody else made in it stays, and so does what
+  comes by itself, which goes by itself if it is that maker's.
+- **It goes as in a delete** (7.5), with tombstones, so what is added to it too late is orphaned, and an `Undelete` brings one
+  thing back within the minute. Nothing refuses it for the tombstones' room (6.6): where those of a cell would grow past
+  their limit, a thing leaves only traces (7.5), and what comes too late for it is refused `Unknown`. Guests' counts follow
+  (7.8a).
+- **The outcome says nothing of what went,** and the entry reads only its author's right. So in a merge it comes out the same
+  in both copies, each of which takes out what it has (divergence.md 9.3), and nothing is put back for it. Whoever asks how
+  much would go or stay asks `World::made_by` first.
+- **A player who was cut off then** keeps what they made after it: an entry stamped later is applied later.
+- **The table** (`CLEARED`): the maker's 32 bytes to the step (`u64` little-endian, counted over all sessions) of the latest
+  one. It is for objects that stood still or weren't here at that step, once a world steps in parts: before they go on,
+  `World::clear_late` takes from them what every maker's row says since the step they stood at, the oldest first. A whole
+  world never needs it, and a home's file doesn't have it. One row for each player ever named.
+- **Its cost** is one look at every object, once for each press, and what the deletes cost: it is an admin's act, not a frame's.
+  A replay looks again, and one that would step only part of the world steps all of it for such an entry
+  (`pe_world::reads_all`).
+- Tests: `everything_one_player_made_goes_at_once`, `a_clear_depends_on_nothing_but_the_right_to_it`,
+  `what_stood_still_loses_the_same_when_it_goes_on`, pe-replica `a_box_falls_when_what_it_lay_on_is_cleared`.
+
+### 7.8c A place is put back to how a saved version has it [I]
+
+An admin's, for after two histories were joined and it went wrong (3.5d). The design is agreed with @engine-architect; code `back`,
+`called`. An admin's machine compares the place as it is with the version and writes ordinary entries, so nobody else needs the
+version.
+
+| What is there now | What becomes of it |
+|---|---|
+| is in the version, just the same | it isn't touched |
+| is in the version, but otherwise, elsewhere, in somebody's hand or gone | it comes back as the version has it, at rest |
+| isn't in the version, and was made at or after the parting (`Node.made`, 3.3) | it goes |
+| that side had removed it | it goes |
+| is older than the parting, and neither | somebody brought it here, so it stays |
+| somebody holds it, and it isn't in the version | it stays |
+| a player's body | it stays |
+
+- **`Op::Bring`** (tag 25) makes an object with the id, the creator and the `made` it had. If the id is here, it is taken out first. Only an
+  admin's applies. One with the id of a player's hand or body, or right under a body, is refused by the ids alone (2.1), wherever that is.
+- **`Input::Calls { by, cells, ids }`** (tag 26) is signed right behind that edit, for the same frame, and everybody gets it, wherever
+  they are. Whoever has one of these things as something else than what the edit `by` brought takes it out. So a crate that was
+  carried 500 m away doesn't stay there as a second one, and the machine that puts it back needn't know where it is. An entry names at most
+  4,096 things and 64 cells. What hangs on a called thing and wasn't called itself stays where it is, without a parent.
+- **The edit first, then the call:** the edit goes only to who has one of the places (3.5b), and the call names the cells to which it brings
+  things. Whoever is in one of them and lacks the entry before the call asks for it at once (agreement.md 4.0). A call whose edit
+  was refused by those who have the place isn't signed: the edit is tried on the world as it is first. If agreement takes the edit and
+  not the call, the call is signed again before anything else.
+- **A folder comes back with what was in it,** also if it was only moved since (7.1). What was put into it since goes or stays like anything
+  else; what stays lies beside it then, without a parent.
+- **A protection comes back too** (7.8): the row's owner has to be the creator that comes with the thing. Into a group that somebody
+  protects by now nothing is put: it comes back beside it, where it stood.
+- **What a script kept on a thing** comes back if the domain still has the script in the same form. The admin reads how much doesn't.
+- **In portions** of about 64 KB, each with its call, and the next only once the one before has settled. What touches or is linked in
+  the version is one portion, or the top of a tower would be there before its foot. So whatever ends it halfway, a thing is as it was or as
+  the version has it, never missing. The rest is worked out from the world as it is, which is also what pressing again does.
+- **It ends.** What came back once isn't compared again for that press, or a thing that falls or that a script moves would be brought for
+  ever, and nothing after it. What wasn't taken twice, what the domain refuses and what is larger than an entry (1 MB) is left out, each
+  by itself, and the admin reads why.
+- **What was made since and is somebody's own stays** if something older of others hangs in it: nobody but its owner takes that out (7.8).
+- **What goes, goes at the end,** as an ordinary delete. Only what overlaps a thing that comes back goes with that portion.
+- **The table `CALLED` (22):** the id to the step (`u64`, over all sessions) at which it was called last. A place that stood still or
+  wasn't loaded loses those things when it goes on (`World::call_late`), as with `CLEARED` (7.8b). At most 65,536 rows, the oldest go first; so
+  after that, a place nobody had been in since could bring a second one. The home's file keeps it.
+- **Its cost** is the admin's machine's: one comparison of the place, on a thread of its own, for each portion. The others apply an edit and
+  look up its ids.
+- **The version of how it was before** says as removed what the world knows to be deleted then, so putting that back takes out again what
+  came back. What was only carried away isn't among it.
+- **What the others read** (pe-app's `put_back::told`), once for all portions: whoever is in one of the cells that a call names, that the
+  admin is putting this place back, and to whose version, which the edit's label says; and whoever holds one of the called things,
+  why they lose it, wherever they are.
+- Tests: `tests/putting_back.rs`, and pe-app's `put_back`.
 
 ### 7.9 Scripts in the world (slice D) [I, for review: r2]
 
@@ -2795,6 +3725,11 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   pe-replica's binding both call it; pe-logic does not depend on pe-world, so pe-replica derives the ids from V and
   the manifest and passes them to `Loaded::bind`. The modules row's id list is then a cross-check, in id order
   where `bind` wants manifest order.
+- **In a domain with a range (3.5b), what changes the scripts holds nothing else:** a `Register` with its commit, an attestation, a
+  removal, and the like, a player's shader too (7.9c), without preconditions. Anything about an object goes in a second edit. Whoever
+  lacks the object could judge neither and would miss the script, though everybody has to have the same list. It is refused by its
+  bytes alone (`Transaction::mixes_scripts_and_objects`), as `Invalid`, by everybody alike. World logic's own drafts are free of it.
+  [V `tests/script.rs`, `with_a_range_a_script_and_an_object_come_apart`]
 - **The tag.** Every script version declares one zero-size component of its own, named `"pe.tag"` (an SDK name is
   a Rust identifier and has no `.`, so it never clashes), its id derived like the version's other components.
   `Register` refuses `.` in any other component's name, so no script component can pose as an engine one, which
@@ -2804,7 +3739,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   pe-sim allows zero-field components and empty row writes for this (10).
 - **The marks.** A version with pure links, or with systems that wait for a change, has one more component nobody declares,
   `"pe.marks"`: for each of them a `[u32; 4]` under its name, which says what it last saw on the object (logic.md 3.7,
-  3.5b). They go when the script's tag is removed. pe-logic's manifest decoder
+  3.5b). They go when the script's tag is removed, and wherever the script stops running or runs again because an object was
+  switched, moved, or made a folder or none (3.2c, 7.1; logic.md 3.2a). pe-logic's manifest decoder
   adds it, so it is registered, re-keyed and removed like the version's others, and `Register` takes that name only in
   that layout. It differs from them in four ways:
   - an edit that would write or remove it is `Invalid`, and no field of it can be per player;
@@ -2837,8 +3773,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   @coordinator-opus): the holder's pose wins, the row keeps its value, the runner reports it, and the script runs on,
   since a script can't see holds and a fault would let any player kill it by grabbing. pe-world exports the table of
   engine components a script may name: the
-  manifest name (`pe.Transform`, `pe.Light`, `pe.Material`, `pe.Standard`, `pe.Sound`, and the read-only ones, `pe.Renderer`, `pe.Collider` and `pe.Body` among
-  them), the id and the mark.
+  manifest name (`pe.Transform`, `pe.Light`, `pe.Material`, `pe.Standard`, `pe.Sound`, `pe.Renderer`, of which scripts may write only
+  `active`, and the read-only ones, `pe.Collider` and `pe.Body` among them), the id and the mark.
 - **Physical commands** (G2, G3 of the tower world, v0.1.2; @ticket:primordial-engine/tower-gaps-g2-g3-logic-places-bodies-seat-return;
   @coordinator-opus's rulings after @fable-reviewer, agreed with @world-model and @vdw-physics). A script places
   bodies and makes physical objects only through three commands, never by writing `Body`, `Collider`, `BodyState` or a
@@ -2879,7 +3815,7 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     8.1) and at most an eighth of a turn per frame; past them the call faults, nothing is clamped.
   - **`place_player(body, feet)`** (a `physics` command) puts a player body's feet at `feet`: any player, by any
     running script (D2; release note: "scripts can move players; whoever can edit a world can commit one"), but a
-    guest's script only the guest who added it (7.8a). The target must have a `Player` row (else a fault); gone is
+    guest's script only the guest who added it, and any script on a guest's thing only that guest (7.8a). The target must have a `Player` row (else a fault); gone is
     refused. pe-world writes the body's `Transform` (position only) and `Player.prev_feet` as world logic, so the
     jump adds nothing to a grab's reach slack (`moved`); pe-replica then puts the player there at rest (8.2).
 - **A superseded version's ids** (@chunks-reviewer's M1). An edit that adds or writes a row, or adds a tag, of a
@@ -3026,8 +3962,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     retyping a field. A blocked author can still ship a compatible change (add a field instead of retyping one).
   - **Tombstones are re-keyed too** (@chunks-reviewer's code M1): a deleted object's rows (7.5) move like live ones
     and count in the bound, so an `Undelete` brings back the new version's rows, never ones no system binds. A loss
-    there is judged by the protection the object had: its tombstone's own `Protection` row, else its nearest
-    ancestor's, live or tombstoned (7.8 covers the whole subtree). Claims end at a delete, so none applies.
+    there is judged by the protection the object had at its delete, which its tombstone names (7.8 covers the whole
+    subtree). Claims end at a delete, so none applies.
   - **Its own bound** (@chunks-reviewer's M2): a re-key moves at most `MAX_REKEY_ROWS` = 32,768 rows [I, to
     measure: the frame-time spike of moving them in one step]; past it the commit is refused as
     `TooLarge { limit: 32768 }`. It is separate from 7.1's per-transaction limits, which count only the author's
@@ -3041,6 +3977,15 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     objects, more }` (S2 v1.6): the first 16 blocking objects in id order, and how many more. At activation a block
     voids the commit instead (`RekeyBlockedAtActivation`, logic.md 6.2a), since no entry is there to refuse; the
     void names the objects the same way (`FrameEnd`'s `Blocked`, built by the same helper).
+  - **In a merge both limits are counts** (divergence.md 9.3): a commit gets O's verdict on them in W, with O's reason. They go
+    over every object that has the script's data, and B may have changed any of those, or have some that O doesn't, which
+    no put-back takes away. So the others' commit stands, and data it drops goes from B's objects too, protected ones among
+    them, with the losses in the report [`a_script_s_new_version_gets_o_s_verdict_whatever_b_protects`]. Which objects a
+    version moved or a removal took is said in a note that may differ between O and W: it is no part of the verdict
+    (`Outcome::agrees`). A frame's end is no
+    entry, and it too does in W what it did in O (`World::end_frame_as`): a waiting version becomes active or is voided there
+    as in O, and one that O still waits for waits on. A commit only B has is judged as ever
+    [`a_frame_s_end_does_in_a_merge_what_it_did_in_o`].
 
 ### 7.9a Removing a script
 
@@ -3094,6 +4039,49 @@ is refused with the reason `ScriptsHeld`, a local one and an admin's too. World 
 home opened without its scripts (logic.md 6.2c). An edit can only take it away, and only an admin's; that starts the
 scripts. A script can be removed meanwhile (7.9a). No save holds the row.
 
+### 7.9c Players' shaders
+
+[V pe-world `tests/shader.rs`; `src/shader.rs`]
+
+A player's shader (render.md 6.3) is an asset like a script, of a kind of its own, and shares the scripts' ids, limits and
+rights. Nothing of it runs in the world: it only gives objects a component with its inputs, and what each machine draws with
+them decides nothing here.
+
+- **Its block** is what a commit carries and what a save and a joiner get: the version of the authors' helpers it was
+  written for, its name, its comment, the list of its inputs and its text (`Shader::pack`; the bytes are described there).
+  At most 256 KiB, one form for each shader. Its hash is the version V.
+- **Its component** follows from the block alone: a field for each input in the author's order, with the padding they need
+  and the defaults as the component's default row. Its id is a script's component's (`script_component_id`), but made from
+  `H("pe.shader" ‖ asset id ‖ V)` instead of V: many shaders begin as the same sample, and each has inputs of its own. It has
+  no tag. So every
+  machine has the same fields and defaults, one that can't compile the text too. Whether a text compiles is never asked
+  here, since machines may differ there.
+- **`CommitShader { script, base, archive }`** (op tag 23) takes effect in the entry itself, and nobody votes, since nothing
+  has to be built. `script`, `base` and the right to commit are judged as for a script (7.9), and a commit is refused
+  while the domain's scripts are held back (7.9b). It is the only commit of its transaction and takes no `Register`. A
+  block that can't be read is `Invalid`, and so is a commit of a script over a shader or the other way round, also over one
+  that was removed. `FrameEnd`
+  reports it as activated.
+- **The re-key** is a script's, with its limits, its losses and its refusal. What it adds is the defaults: a new field, or
+  one whose type changed, starts at its default instead of zero, and a value that goes is no loss if it was the default. Taking the
+  shader out (7.9a) judges what is lost the same way, against the default row. The
+  one component takes the other's rows whatever its author calls it now, and so do the lists of what is switched off (3.2c) and
+  the values players have of their own (logic.md 7.5). A
+  value that stays, stays, also where it was the old version's default and the new one has another. In a merge it goes as it
+  went in the others' world, as a script's does [`a_shader_s_new_version_gets_o_s_verdict_whatever_b_protects`].
+- **In the modules table** it only ever has an idle entry, marked as a shader's (6.6), never a row or a pending commit. So
+  nobody builds it or waits for it, `modules()` doesn't list it, and a world with shaders and no scripts counts as one
+  without scripts. Its entry stays though no object has its data, until somebody takes it out (7.9a).
+- **`SetAsset { id, component, instance, field, to }`** (op tag 24) points a field that takes a shader (3.6a, `Shader`), so
+  `Material.shader`, at one by its id, or at `New(k)`, the one this transaction commits, whose id follows from the entry.
+  `Invalid` for any other field, and for a `New(k)` the transaction doesn't commit.
+- **Saving:** a home keeps its shaders as it keeps its scripts, with the kind in each one's entry. A game from before
+  shaders that can open the file can't read such an entry, says so, and opens the rest; once it writes the home anew, the
+  shader is gone. So the file's version number goes up in the first release with shaders, unless it goes up there anyway since the
+  release before. A shader is current as soon as its home is open, also in
+  one opened without its scripts. An entry whose component isn't the one its block makes stays out.
+- **Undo:** none, as for scripts. Its author commits the old block again.
+
 ## 8. Inputs: hands, pushes and grabs
 
 pe-world decodes and applies the `Input` class too, because inputs write world state (hands, claims) [I].
@@ -3108,7 +4096,7 @@ pe-world decodes and applies the `Input` class too, because inputs write world s
   refused on every machine, with `NotYourHand`, and changes nothing.
 - **Hands are created by world logic at admission** (@chunks-reviewer's F8): when a member's join takes effect,
   logic (author `LOGIC`) creates its two hands with that member's key as owner. Their ids are
-  `BLAKE3("pe.hand" ‖ line id ‖ member key ‖ side ‖ admission frame)[..16]` (@chunks-reviewer's N3), so a rejoin
+  `BLAKE3("pe.hand" ‖ line id ‖ member key ‖ side ‖ admission frame)[..16]`, with a hand's mark (2.1; @chunks-reviewer's N3), so a rejoin
   gets fresh hands.
   No edit ever writes a `Hand` row (7.6), so no edit can create a hand owned by someone else's key. A leave removes
   them the same way, with the rest of 2.4's leave.
@@ -3241,7 +4229,7 @@ then grabs, releases, pushes and every other entry, in agreed order (the full ru
     principal's member (7.1), so pe-world cannot tell an agent from a person (@design-reviewer's slice-B M1);
   - `Cooldown { until }` while the author's own cooldown on that object runs.
 - **Implicit renewal.** Every applied hand input whose newest pose is `engaged` renews the claims held by that
-  hand to `now + claim frames`. Only an applied input renews: the poses `end_frame` writes from a pack never do,
+  hand to `now + claim frames`, as long as what it holds is in its member's range (below). Only an applied input renews: the poses `end_frame` writes from a pack never do,
   so a long `hold` cannot keep a disconnected holder's claim alive. The object drops only when a claim really expires with no valid renewal before
   it: one void renewal followed by a good one within the claim keeps the grip. A client sends an engaged hand's
   input at least every third of `claim_ms`, even when it is still, so a held grip is never left to lapse. There
@@ -3495,11 +4483,30 @@ then grabs, releases, pushes and every other entry, in agreed order (the full ru
 - **Same-frame grabs** of one object by two members: the first in agreed order wins and the second is refused
   `Held`, by the engine's fixed order.
 
+**In range only** (@world-chunks, @api-eng), in a domain in which everybody has a part (3.5b; `crate::too_far`)
+[V when it has run: `hands_and_pushes_count_only_in_range`]. An input is refused with `TooFar { object }`, after every other check, if
+its author may not act in the cell of
+- what it grabs, pushes or publishes to. A `Grab` that renews a claim is asked as well: else somebody could go away and keep a thing
+  from everybody there. A refused push is spent, as any other. **What its author holds already** counts by the cell around it on the
+  smallest level they take part in, if its own is smaller: whoever moves takes part in none that they pass in less than a second
+  (3.5b), and would else lose a small thing from their hand by running
+  [not run yet: `a_small_thing_stays_in_the_hand_of_somebody_who_runs`];
+- any place its `Hand` poses put a hand in. The refusal then names the hand, which stays where it was.
+
+**Free of it:** `Release` and `Throw`, since what somebody holds may have got out of their range by then and would stay in their
+hand; and what goes along with their body (`Move`, `BodyHand`, `Away`, `SetName`), wherever that is. A `BodyHand` is within 4 m of
+the body and renews what it holds, as long as that is in range: a thing that got stuck behind a wall while its holder went away
+is free again once the claim ends (@world-chunks). An admin's `Clear` has no place.
+
 **Pushes** (@coordinator-opus).
 - **In M1 a push needs no hand and no reach.** It is bounded by a budget per member per second: the sum of
-  `|impulse|` (the `f32` norm computed in `f64`, correctly rounded, so deterministic) over the member's applied
-  pushes stamped in `(f − hz, f]` may not exceed `push_budget`; a push that would is refused as `Invalid`, and
-  refused pushes do not count. The per-member window is a world table, in the root. `push_budget = 0` turns
+  `|impulse|` (the `f32` norm computed in `f64`, correctly rounded, so deterministic) over the member's counted
+  pushes stamped in `(f − hz, f]` may not exceed `push_budget`; a push that would is refused as `Invalid` and isn't
+  counted. **That is judged first, and any other push counts whatever comes of it,** also if its object is gone, held or
+  too far off: the sum follows from the member's own pushes alone, so a machine without that object has the same one
+  (3.5a; @design-reviewer) [V `pushes_spend_a_budget_per_member_per_second`, `a_push_at_something_missing_is_spent`]. So a push goes
+  to everybody, also where other actions go only to those they concern (3.5b; @engine-architect). The
+  per-member window is a world table, in the root. `push_budget = 0` turns
   remote push off.
 - **`at` is bounded** (@design-reviewer's r14 Medium): it must lie within the object's bounding radius (from
   `Collider`, as reach uses) plus the reach slack, else the push is `Invalid`. Otherwise a tiny impulse far away
@@ -3751,7 +4758,8 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
 - **Only presets that ask for bodies get them.** The plane registers the engine component `Player` (id 12) at
   genesis, through `SimStore::register_engine`; the ball pit never does, so its registry, its members (two root
   hands) and its roots are M1's. The registry table carries `Player` to a joiner like any description (6.6).
-- **The body** is `ObjectId::body(line, member, 0, frame)`, made by world logic in `World::admit` with the hands: a
+- **The body** is `ObjectId::body(line, member, 0, frame)`, made by world logic with the hands, at genesis in `World::admit` and
+  after that when the member's arrival applies (8.2a): a
   root whose `Transform` is at the feet (the spawn slot's feet, on the floor), with a `Player` row and a `SimSize`.
   It is 3.5's avatar root: the hands are its children, at the same offsets from the feet as M1's root hands. It has
   no `Collider` or `Body` row: pe-physics builds the player's capsule from its own tuning when it sees a `Player` row
@@ -3875,6 +4883,7 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
     `turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the_list`,
     `two_admins_invites_in_one_frame_both_stand_and_a_crossing_removal_stays_removed`; pe-replica
     `a_kick_takes_the_kicked_key_off_the_invited_list_and_a_leave_keeps_it`].
+- **`Input::Clear { maker }`** (tag 20; 15 to 17 are presence's): 7.8b.
 - **The frame, as pe-replica's drive runs it** (@engine-architect, L3): each body's `Player` row into L1's
   `MoverInput` (`walk_axes` in pe-physics turns heading plus stick yaw into world axes with the fork's trig), then
   `move_player` in id order, then the hand targets from the returned pose times each hand's local transform, then the
@@ -3888,6 +4897,17 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
   and place, and a rollback or a replay repeats it. The hands follow as from any teleport (8.1). A world model without
   a respawn point (the default) lets the body fall on. Other bodies that fall are not put back [V
   `crates/pe-replica/tests/players.rs`].
+  - **In a domain with a range** a body that is a guess here (3.5a) isn't put back: the floor may only be missing on this
+    machine. It falls on until its place is here. Whoever has the place knows at the frame whether there is a floor, and a guess is
+    never signed, so nobody ends up with another place for the player.
+  - **Meanwhile the player counts as being at the height where the fall began,** over the place they have walked on to, in what is
+    fetched around them and in what they sign (3.5b; pe-app's `own_fall`). Else their floor would soon be too far away to be wanted.
+  - **It ends:** at `players::GUESS_DEPTH` (300 m, about ten seconds) the body goes from this machine's world, also if the respawn
+    point is here. Put back there it would still be a guess, and for the others stand where the floor is, for good.
+  - **Where the respawn point isn't here** a body that falls for sure goes, too, as anything that goes to a missing cell.
+  - **Whoever has no body comes in anew:** a player
+    who is in and has none for half a second aims at where members arrive, as in a join, and comes in anew (8.2a) unless their
+    body comes with that place.
 - **Reach** (7.2, @engine-architect): a grab by a body's hand is judged before this frame's step moves
   the body, so its reach adds the body's `moved`, about |v|·dt (7 cm at 4 m/s), at most `MAX_MOVED`. A known
   looseness that a later reorder of the input phase around the mover could remove. Every other reach path
@@ -3911,6 +4931,45 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
 - **Not yet:** platform carry (ruled out for the first mover); the course to platform on (L7); pe-api's
   body in `view_objects` and an agent's reach from the body (L5, @api-eng); the view's rig (`local_rig` = body + R(heading)
   · (-head offset), pe-app, L3).
+
+
+### 8.2a A body comes in (`Input::Arrive`, tag 24)
+
+A player's body in a domain comes with an entry of their own (`pe_world::arrive`). An admission from the agreed log only records the
+member (`World::arrive`), wherever they are and whoever has that place; genesis still makes its members' bodies itself (`World::admit`).
+In a domain without bodies an admission makes the hands (2.4). Their game sends the entry until the body is there (pe-app's
+`own_arrival`): also when agreement voided one that came too late.
+
+- **Two forms.** *Anew*: a new body with two hands, `ObjectId::body(line, member, 0, frame)`, at the arrival spot (2.4) or at a chosen
+  place. *Wakes*: the author's away `body` is here again and keeps its id.
+- **The newest one counts.** It ends every earlier body of its author's, with its hands; what they held is let go, and what
+  somebody put under them stays where it is, as when they leave (2.4). That holds even if there is no room for the new one. So nobody has
+  to know whether there is a body elsewhere.
+- **The table `ARRIVED` (19)** has one row for each member: `frame u64 ‖ body u128 ‖ at the arrival spot u8`. It follows from the entries
+  alone, so everybody has the same, and each two members compare it (agreement.md 3b). In a domain of which everybody has a part each body
+  has its row, one that came by no arrival with frame 0. **A body its owner's row doesn't name counts no more:** it goes with its hands
+  when a place that stood still goes on (3.5a), before anything else happens there. Whoever left has no row.
+- **What everybody checks:** the author is a member; they are present in every cell around a chosen place that is looked at, on every
+  level they take part in from cells of 8 m up (those of things larger than 12.5 cm), and they have part in ordinary ones of 32 m;
+  and their last arrival was at least 10 s ago (`Cooldown`). One exception: after one at a chosen place, where there may have been no
+  room, one at the arrival spot goes at once, though not in the same frame. An arrival refused for one of these doesn't count.
+- **What those check who have the place:** somebody who isn't an admin may choose a place at most 1 m from the arrival spot. There
+  the body has to fit, and to get there in a straight line, from the arrival spot or, for an admin, from the place they chose. Else the
+  first of 24 places within 2 m counts that does, the nearer ones first. On the way other players are no wall. In a domain of which
+  everybody has a part, what lies in cells smaller than 8 m counts neither there nor for where the arrival spot is: few have it, so it is
+  no obstacle, and once the body is there the two meet as anything does. The physics is asked before the
+  entry is applied (`World::arrival_asks`, `pe_replica::players::first_place`).
+- **If none does:** at a chosen place there is no body, and the note is `SpawnFailed`; the player's game then sends one for the arrival
+  spot. There it is made whatever is in the way.
+- **A body that wakes** can't fail. It moves at most 1 m, if there is a way, and only if its owner has been away for at least a second: else
+  going away and coming back in turn would carry it 1 m a frame. If it isn't away nothing happens; if it isn't there any more the
+  entry is refused, and the game sends one for a new body.
+- **The arrival spot may move while somebody joins,** after the state that they start with. As long as they have no body their game goes on
+  aiming at where the spot is now, says that they are present there, and sends the entry only once that counts. Else they would be present at the old
+  one, and get no body anywhere.
+- **Whoever lacks the place** has the row and no body, and is told where it is, if they need it (3.5b). Where only something
+  around the place is missing, its cell is a guess.
+- **Accepted** [@engine-architect, 2026-12-24]: a modified game can jump to the arrival spot every 10 s. Leaving and joining again does the same.
 
 ## 9. The seams, my side
 
@@ -4038,7 +5097,7 @@ outcomes (7.7), and the edit history by version. Two points for WS-api [I]:
   in the outcome for that.
 - **The read side is built** (world/read-v1, agreed with @api-eng): `World::snapshot` gives an
   `Arc<WorldSnapshot>` that shares the world's copy-on-write buffers, with `roots` and `all` in id order, `children` in
-  their order, `info` (name, parent, object and structural versions, creator, `held_by`, `protected_by`, component
+  their order, `children_mark` (7.3), `info` (name, parent, version, creator, `held_by`, `protected_by`, component
   types), `fields` decoded by name (padding hidden; a `Transform`'s place is one `pos` field, a `Pos` for a root and an
   `Offset` in its frame's space otherwise), `world_transform`, `offset_in(id, frame)` and `distance`. pe-app adapts
   it to pe-api's port.
@@ -4159,10 +5218,9 @@ For the reviewers and the coordinator. None needs the user, as far as I can see 
     pe-sim's `state_hash` and `Snapshot` do not cover (`members`, `tombstones`, `rate`, `claims`, `depth_limit`;
     tombstones decide `Orphaned`, `AlreadyDeleted` and `Undelete`). The BLAKE3 root (6.2) and the world transfer
     must cover all of them, or two replicas with equal store hashes could still give different outcomes.
-12. **A child's creation moves its parent's version** (@fable-reviewer). So an agent that recolours
-    `/Table` with an `ObjectVersion` precondition is refused whenever anyone adds a child to it. If that proves
-    common, the parent's own rows and its child list could carry separate versions. Measure before changing it.
-    A row `Version` precondition already avoids it.
+12. **A child's creation moved its parent's version** (@fable-reviewer). Settled on 2026-12-24: it doesn't any more (3.3), so
+    an agent that recolours `/Table` isn't refused because somebody put something on it. A delete names the children its
+    author saw instead (`Children`, 7.3).
 13. **Field modes (3.7), open from file 21's section 12:**
     - the default sizes and rates for published values, and the shape of the "fed by" declaration;
     - where per-player values the world remembers (Q11) are stored. They must stay on the owner's machine for a
