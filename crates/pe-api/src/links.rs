@@ -52,8 +52,8 @@ pub(crate) fn wrong_kind(t: LinkType, head: &[u8]) -> Option<String> {
         LinkType::CollisionMesh => matches!(mesh, Some(Kind::Collision | Kind::Hull)),
         LinkType::Texture2D => file == file_kind::PICTURE,
         LinkType::Sound => file == file_kind::SOUND,
-        // Not a file's type: such a field is an `ObjectRef`.
-        LinkType::File | LinkType::Material => true,
+        // Not files' types: such a field is an `ObjectRef`, or a hash.
+        LinkType::File | LinkType::Material | LinkType::Shader => true,
     };
     let is = match (mesh, file) {
         (Some(Kind::Display), _) => "a mesh that is only drawn",

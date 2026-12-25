@@ -567,10 +567,15 @@ pub fn destroy_body(world: &mut World, body_id: BodyId) {
         };
         debug_assert!(result == moved_index);
         let _ = result;
-    } else if set_index >= FIRST_SLEEPING_SET
-        && world.solver_sets[set_index as usize].body_sims.is_empty()
-    {
-        destroy_solver_set(world, set_index);
+    } else if set_index >= FIRST_SLEEPING_SET {
+        let set = &mut world.solver_sets[set_index as usize];
+        // Primordial Engine fork: one that stands still has states.
+        if !set.body_states.is_empty() {
+            set.body_states.swap_remove(local_index as usize);
+        }
+        if set.body_sims.is_empty() {
+            destroy_solver_set(world, set_index);
+        }
     }
 
     world.body_id_pool.free_id(body_index);
