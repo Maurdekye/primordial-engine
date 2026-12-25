@@ -263,6 +263,7 @@ mod tests {
             hits_from: None,
             unlisted_corrections: None,
             heads: Vec::new(),
+            places: None,
         }
     }
 

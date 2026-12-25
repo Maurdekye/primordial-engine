@@ -60,7 +60,9 @@ pub fn report(
 ) -> Option<ScriptRemoval> {
     let plan = snap.removal(a, by)?;
     let known = |s: &AssetId| builds.is_some() && inputs.scripts.iter().any(|x| x.asset == *s);
-    let others = snap.modules().keys().chain(snap.idle_scripts().keys()).filter(|s| *s != a);
+    // A shader uses no script.
+    let idle = snap.idle_scripts().iter().filter(|(_, i)| i.kind != pe_world::script::Kind::Shader).map(|(s, _)| s);
+    let others = snap.modules().keys().chain(idle).filter(|s| *s != a);
     let unknown = others.filter(|s| !known(s)).count() as u32;
     let used_by = builds.map(|b| b.uses(*a, inputs)).unwrap_or_default().into_iter().map(|(s, stops)| ScriptUse {
         script: crate::resolve::asset_text(&s),
