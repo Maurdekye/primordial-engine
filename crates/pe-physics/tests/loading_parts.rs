@@ -210,6 +210,20 @@ fn what_was_frozen_goes_on_where_it_stopped() {
         assert_eq!(then.put_in(grouped(&part)).unwrap().missed, [], "{before} frames before");
         assert_eq!(then.physics_hash(), Ok(grouped(&now).with(grouped(&part)).unwrap().physics_hash().unwrap()));
     }
+    // Other things that are set back as far can be put in beside it before it goes on, as the floor of a hall is. Red with the world's
+    // record left at the later frame: then it's refused as a part of a world of other settings.
+    let (beside, _) = grouped(&now).only(&[id(5000)]).unwrap();
+    for before in [3, 4] {
+        let mut alone = world_of(&frozen.stood(grouped(&now), before).unwrap(), &pw);
+        alone.put_in(&beside.stood(grouped(&now), before).unwrap()).unwrap();
+        (0..before).for_each(|_| alone.step(DT).unwrap());
+        let both = save(&mut alone, None);
+        let both = grouped(&both);
+        assert!(
+            both.step == grouped(&now).step && both.holds(id(5000)) && both.holds(CUBES[0]),
+            "{before} frames before"
+        );
+    }
     other.put_in(&thawed).unwrap();
     for n in 0..60 {
         pw.step(DT).unwrap();
