@@ -1,0 +1,94 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d59173daf0195546c653d53bee8a9c77e0c6b715",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "what_a_return_brought_is_no_guess_again_while_somebody_else_s_is_under_way",
+    "whoever_isn_t_put_together_yet_gives_nobody_their_old_world",
+    "whoever_comes_to_somebody_not_yet_put_together_is_given_a_guess",
+    "what_somebody_did_in_a_time_apart_isn_t_replaced_by_what_was_there_before"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d59173daf0195546c653d53bee8a9c77e0c6b715",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "walking::",
+    "returning::",
+    "exchange::",
+    "part_start::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fa8929afbdeb2d86e53e248b3346287f69504258",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "walking::"
+   ],
+   "fails": [
+    "whoever_was_on_a_side_keeps_theirs_while_the_world_of_before_is_here"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fa8929afbdeb2d86e53e248b3346287f69504258",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "what_a_return_brought_is_no_guess_again_while_somebody_else_s_is_under_way"
+   ],
+   "fails": [
+    "what_a_return_brought_is_no_guess_again_while_somebody_else_s_is_under_way"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

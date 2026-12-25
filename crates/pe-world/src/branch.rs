@@ -129,6 +129,17 @@ pub fn decode_edit(signed: &pe_seams::SignedEntry) -> Option<(Transaction, Origi
     None
 }
 
+/// The transaction of an edit's payload alone, re-issued or not.
+pub fn decode_payload(mut bytes: &[u8]) -> Option<Transaction> {
+    for _ in 0..=MAX_REISSUE_DEPTH {
+        match split_reissue(bytes) {
+            None => return Transaction::decode(bytes),
+            Some((_, inner)) => bytes = inner,
+        }
+    }
+    None
+}
+
 /// The branch record (world-model.md 6.6, the `lines` table): the line the world continues from, the chains' heads
 /// there, and the sealed originals not re-issued yet. Empty until a branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -139,7 +150,7 @@ pub(crate) struct BranchTable {
 }
 
 /// The `lines` table's keys (6.6): 1 the branch's parent and tails, 2 ‖ chain ‖ seq (big-endian) a sealed original.
-/// Key 0 is kept for the line list `Node.born_on` indexes (2.3), not built yet.
+/// Key 0 is kept for a list of lines (2.3), not built yet.
 const KEY_LINES: u8 = 0;
 const KEY_BRANCH: u8 = 1;
 const KEY_SEALED: u8 = 2;
@@ -153,8 +164,8 @@ pub struct BranchRows {
     pub sealed: Vec<Sealed>,
 }
 
-/// The `lines` table holds the line list (key 0), so it can't be read or changed row by row: `Node.born_on` indexes
-/// the list's positions, which another copy's list need not share (2.3, 6.6).
+/// The `lines` table holds the line list (key 0), so it can't be read or changed row by row: what names
+/// the list's positions isn't in it, and another copy's list need not share them (2.3, 6.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LineListPresent;
 
