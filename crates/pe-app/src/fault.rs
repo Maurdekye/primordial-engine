@@ -107,6 +107,9 @@ pub struct Fault {
     announce: std::sync::Mutex<Option<String>>,
     /// Whether the console has said that frame `at` had no ball to change.
     no_ball: AtomicBool,
+    /// A test's: it also fires at this frame, until [`Fault::pass`].
+    passing: Option<Frame>,
+    passed: AtomicBool,
 }
 
 impl Fault {
@@ -115,6 +118,26 @@ impl Fault {
         let fault = Fault::make(false);
         let _ = fault.at.set(at);
         Arc::new(fault)
+    }
+
+    /// The same, and one at `passing` that is over once [`Fault::pass`] is called, as on a machine that goes wrong for a moment. It has to last
+    /// until no action that comes a little late has that frame stepped again, or that would put it right.
+    #[cfg(test)]
+    pub fn with_passing(at: Option<Frame>, passing: Frame) -> Arc<Fault> {
+        let fault = Fault { passing: Some(passing), ..Fault::make(false) };
+        at.into_iter().for_each(|at| _ = fault.at.set(at));
+        Arc::new(fault)
+    }
+
+    /// The one that passes is over.
+    #[cfg(test)]
+    pub fn pass(&self) {
+        self.passed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether it changes the ball at the end of `frame`.
+    fn is_at(&self, frame: Frame) -> bool {
+        self.at() == Some(frame) || self.passing == Some(frame) && !self.passed.load(Ordering::Relaxed)
     }
 
     /// A fault the console's typed `fault` fires at the next frame (`--arm-fault`).
@@ -131,6 +154,8 @@ impl Fault {
             steps: AtomicU64::new(0),
             announce: std::sync::Mutex::new(None),
             no_ball: AtomicBool::new(false),
+            passing: None,
+            passed: AtomicBool::new(false),
         }
     }
 
@@ -329,9 +354,15 @@ impl WorldModel for FaultWorld {
     fn apply(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
         self.inner.apply(frame, entry)
     }
+    fn asks_physics(&self, frame: Frame, entry: &SignedEntry) -> Option<pe_world::arrive::ArrivalAsk> {
+        self.inner.asks_physics(frame, entry)
+    }
+    fn physics_said(&mut self, found: Option<usize>) {
+        self.inner.physics_said(found);
+    }
     fn end_frame(&mut self, frame: Frame) -> Vec<Activation> {
         let acts = self.inner.end_frame(frame);
-        if let Some(fault) = self.fault.as_ref().filter(|f| f.at() == Some(frame)) {
+        if let Some(fault) = self.fault.as_ref().filter(|f| f.is_at(frame)) {
             fault.inject(&mut self.inner);
         }
         // Every frame stepped, live or re-simulated, pays the slowdown: wall time only (crate::slowframe).
@@ -354,6 +385,9 @@ impl WorldModel for FaultWorld {
     }
     fn report_touches(&mut self, on: bool) {
         self.inner.report_touches(on)
+    }
+    fn set_elsewhere(&mut self, said: Option<std::sync::Arc<pe_replica::logic::Elsewhere>>) {
+        self.inner.set_elsewhere(said)
     }
     fn logic_stage(&mut self, frame: Frame, stage: Stage, runner: &mut dyn ScriptRunner) -> LogicFx {
         self.inner.logic_stage(frame, stage, runner)
@@ -414,6 +448,44 @@ impl WorldModel for FaultWorld {
     }
     fn physical_players(&self) -> bool {
         self.inner.physical_players()
+    }
+    fn pe_world(&self) -> Option<&World> {
+        self.inner.pe_world()
+    }
+    fn pe_world_mut(&mut self) -> Option<&mut World> {
+        self.inner.pe_world_mut()
+    }
+
+    fn saved_world(saved: &Self::Saved) -> Option<&World> {
+        PeWorld::saved_world(saved)
+    }
+
+    fn in_parts(&self) -> bool {
+        self.inner.in_parts()
+    }
+    fn end_presence(&mut self, who: MemberKey) {
+        self.inner.end_presence(who)
+    }
+    fn count_in(&mut self, all: &[pe_world::guests::Change]) {
+        self.inner.count_in(all)
+    }
+    fn ends(&self) -> pe_seams::statement::Ends {
+        self.inner.ends()
+    }
+    fn part(&self) -> Option<Arc<dyn pe_seams::Part>> {
+        self.inner.part()
+    }
+    fn saved_world_mut(saved: &mut Self::Saved) -> Option<&mut World> {
+        PeWorld::saved_world_mut(saved)
+    }
+    fn set_here(&mut self, here: pe_world::here::Here) {
+        self.inner.set_here(here);
+    }
+    fn part_world(&self) -> Option<&World> {
+        self.inner.part_world()
+    }
+    fn part_world_mut(&mut self) -> Option<&mut World> {
+        self.inner.part_world_mut()
     }
     fn check_kept(&mut self) -> (u64, u64) {
         self.inner.check_kept()
@@ -501,6 +573,9 @@ impl WorldModel for FaultWorld {
     fn note_rows(&mut self, of: Option<RowsOf>) {
         self.inner.note_rows(of)
     }
+    fn pushed_out(&self) -> u64 {
+        self.inner.pushed_out()
+    }
     fn brought_back(&self) -> Arc<BTreeSet<ObjectId>> {
         self.inner.brought_back()
     }
@@ -533,6 +608,18 @@ impl WorldModel for FaultWorld {
     }
     fn import(&self, saved: &World, import: &CutImport) -> Result<World, ImportError> {
         self.inner.import(saved, import)
+    }
+    fn import_part(&self, import: &CutImport) -> Result<Result<World, Vec<ObjectId>>, ImportError> {
+        self.inner.import_part(import)
+    }
+    fn start(&self, common: &[u8]) -> Result<World, ImportError> {
+        self.inner.start(common)
+    }
+    fn bodies_to_come(&self, physics: &PhysicsPart) -> Result<Vec<ObjectId>, ImportError> {
+        self.inner.bodies_to_come(physics)
+    }
+    fn exists(&self, id: ObjectId) -> bool {
+        self.inner.exists(id)
     }
 
     // Re-solve step 4's L4 hooks (masked re-run jobs and the live root log): `PeWorld`'s, as every other method.

@@ -1,0 +1,83 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b2786974a18acdfe43fbf6b87900af420a51331b",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--locked",
+    "--",
+    "an_answer_may_name_the_place_that_a_sun_lies_in"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b2786974a18acdfe43fbf6b87900af420a51331b",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "a_place_is_stored_by_somebody_who_isn_t_there",
+    "a_floor_that_comes_late_holds_who_fell",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "89292506e65d64d834d6ad6295392eeca317668a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a72394c9f95d21afe7a71e98cf792315462ee0d0",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--locked",
+    "--",
+    "an_answer_may_name_the_place_that_a_sun_lies_in"
+   ],
+   "fails": [
+    "an_answer_may_name_the_place_that_a_sun_lies_in"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

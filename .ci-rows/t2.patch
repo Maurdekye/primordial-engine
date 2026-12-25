@@ -1,0 +1,29 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 21e948d75d7a1a58caf29e42e36d0822cb38d7f6..e4c0860ed24ba4edd56fe6224a25c99e0c4b0360 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -23952,10 +23952,7 @@ pub(crate) mod tests {
+             let mut sims = vec![game(0), game(1).with_letting_go(lets_go).with_moves(Arc::new(stick.clone()))];
+             let at = |s: &Sim| s.place_of(me).map(|p| (p - Pos::ORIGIN).0);
+             let bodies = |s: &Sim| -> Vec<ObjectId> {
+-                // In the world: what is shown ends with the range.
+-                let w = crate::api::snapshot_of(&*s.replica).expect("a world");
+-                let all = w.store().iter::<pe_world::components::Player>();
+-                all.filter(|(_, p)| p.owner == me).map(|(b, _)| b).collect()
++                s.replica.view().heads.iter().filter(|h| h.member == me).map(|h| h.body).collect()
+             };
+             let (mut first, mut fell, mut gone) = (None, None, None);
+             let (mut low, mut f, mut end) = (0.0f64, 0, 110 * hz);
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 352aa7fb7601b364e7c9011f35fa66a59f437207..3ccc2c8add50818274d762434a8f54f8afc168ce 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -450,7 +450,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let mut here = w.here().clone();
+         // The largest places are here in any world, and the map doesn't name them. What lies in them has gone in by itself.
+         let small = here.all_from().unwrap_or(i32::MAX);
+-        for (c, is) in a.places.iter().filter(|(c, _)| c.level < small) {
++        for (c, is) in a.places.iter().filter(|(c, _)| c.level < small.max(i32::MAX)) {
+             // An older copy that is a guess stays old, however new it is.
+             if !matches!(is, PlaceIs::Guess(_)) && w.as_of(c) < Some(a.at) {
+                 let since = if a.alone.contains(c) { f } else { a.at };
