@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 5ddf03b0c0b0f013bbde2130380776006bfbd09f..2a6b412021979df9de13b7a6528ffe530893790e 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -2711,7 +2711,7 @@ impl Walking {
+         if self.mute {
+             return;
+         }
+-        if self.has_the_world_of_before(s, &asker) {
++        if false && self.has_the_world_of_before(s, &asker) {
+             let at = s.horizon.min(replica.frame());
+             let wanted =
+                 Wanted { asker, at, cells: asks, zone, guessed: &[], only_hashes: false, alone: true, most: 0 };

@@ -1,0 +1,360 @@
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index ffbe5000a52dd0f3f7e11f2e77552485532e1146..46f29dbef1a4e1b0eecea633bd83239845cb062b 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -1543,7 +1543,6 @@ mod tests {
+             hz: 60,
+             linked,
+             apart: &[],
+-            returns: &[],
+             all,
+             steps_before: 0,
+             behind: None,
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 4f93fb91bf03f72c79be7c1654513600b37a0e59..90e180adccd6045b65808bb7a92d1e85049b4fe0 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3314,9 +3314,6 @@ impl Sim {
+             let together = self.agree.stating().map(|t| t.put_together(*newest)).unwrap_or_default();
+             apart.retain(|m| !together.contains(m));
+         }
+-        let heard = self.agree.holds_back().map(|held| held.held_back()).unwrap_or_default();
+-        let heard = |m: &MemberKey| heard.iter().any(|h| h.who == *m && matches!(h.again, Some(Some(_))));
+-        let returns: Vec<MemberKey> = apart.iter().copied().filter(heard).collect();
+         // Whoever comes to a place that only this player had is given it as it was then.
+         let ended = self.leap.is_some() && self.arrives_since.is_none();
+         let ended = self.agree.stating().filter(|_| ended).and_then(|t| t.newest_of(&me));
+@@ -3347,7 +3344,6 @@ impl Sim {
+                     hz,
+                     linked: &linked,
+                     apart: &apart,
+-                    returns: &[],
+                     all: &all,
+                     steps_before,
+                     behind: None,
+@@ -3377,7 +3373,6 @@ impl Sim {
+             hz,
+             linked: &linked,
+             apart: &apart,
+-            returns: &returns,
+             all: &all,
+             steps_before,
+             behind,
+@@ -3387,7 +3382,6 @@ impl Sim {
+         self.walking.can_tell(self.exchange.lately(d.d.exchange()));
+         let cells = d.d.cells();
+         self.walking.still_asks(self.driver.still_asks());
+-        self.walking.is_leaving(self.leaves.is_some());
+         match self.replica.beside() {
+             Some(b) if there.is_some() => self.walking.step(&step, b, &mut *self.agree, cells),
+             _ if !walks => self.walking.stay(&step, &*self.replica, &*self.agree),
+@@ -18977,11 +18971,7 @@ pub(crate) mod tests {
+                     let held: u64 = s.agree.holds_back().map_or(0, |h| h.held_back().iter().map(|h| h.count).sum());
+                     (settled, held, s.returning.course().map(|c| c.counts.blind))
+                 };
+-                println!(
+-                    "{} s after the line was back: settled, held back, taken for silent {:?}",
+-                    (f - back) / hz,
+-                    sims.iter_mut().map(of).collect::<Vec<_>>()
+-                );
++                println!("{} s after the line was back: settled, held back, taken for silent {:?}", (f - back) / hz, sims.iter_mut().map(of).collect::<Vec<_>>());
+             }
+             if works(&sims) {
+                 pace_while_open();
+@@ -23617,66 +23607,6 @@ pub(crate) mod tests {
+         after: Vec<BTreeMap<i32, f64>>,
+     }
+ 
+-    /// (Case 44, @provenance-eng) Two stand in one place and each pushes a crate there while they are cut off from each other. A third one, who stayed with the second one, is put together with the first before the
+-    /// second is. As long as that lasts the second one gives them nothing of the place: what they have is still without the first one's push. Once they are together too they give it, and all have one world with
+-    /// both pushes. And while the first one is simply away, the third is given it all the same (@chunks-reviewer). Red with the place given as it is there, right up to the present, and with nothing given for
+-    /// as long as somebody is away.
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
+-    fn whoever_isn_t_put_together_yet_gives_nobody_their_old_world() {
+-        let hz = u64::from(RATE.hz());
+-        let back = (15 + 40) * hz;
+-        let held_up = Odd { from: Some(Frame(back + 20 * hz)), ..Odd::default() };
+-        let (mut away, mut early, mut later) = (Vec::new(), Vec::new(), Vec::new());
+-        let c = apart_and_back_so(
+-            3,
+-            &[(0, 1, 40), (0, 2, 40)],
+-            &[(0, 10, 0, 500.0), (1, 12, 1, 500.0)],
+-            [Odd::default(), held_up, Odd::default()],
+-            (90, None),
+-            &mut |f, sims| {
+-                let now = HostTime(i64::try_from(f * 1_000_000_000 / hz).expect("a time"));
+-                let is_apart =
+-                    |s: &mut Sim| s.agree.holds_back().is_some_and(|h| h.held_back().iter().any(|h| h.again.is_some()));
+-                let [second, third] = [1, 2].map(|i: usize| is_apart(&mut sims[i]));
+-                let from = sims[1].local_member().expect("a player");
+-                let said = std::mem::take(&mut sims[2].walking.far_said);
+-                let said = said.into_iter().filter(|(who, ..)| *who == from).map(|(.., says)| (f, says));
+-                if f < back && second {
+-                    away.extend(said);
+-                } else if f > back + hz && second && !third {
+-                    early.extend(said);
+-                } else if f > back + 60 * hz {
+-                    later.extend(said);
+-                }
+-                if (f > back && !third || f < back && second) && f.is_multiple_of(hz) {
+-                    let world = crate::api::snapshot_of(&*sims[1].replica).expect("a world");
+-                    let cell = world.places().cell(crate_at(0)).expect("a place");
+-                    let (line, d) = (sims[2].agree.line(), sims[2].diverge.as_mut().expect("it asks others"));
+-                    d.d.cells().ask_far(line, from, &[cell], now);
+-                }
+-            },
+-        );
+-        let here = |of: &[(u64, pe_diverge::cells::Says)]| {
+-            let is = |says: &pe_diverge::cells::Says| {
+-                matches!(says, pe_diverge::cells::Says::Here(_) | pe_diverge::cells::Says::Guess(_))
+-            };
+-            of.iter().filter(|(_, says)| is(says)).count()
+-        };
+-        println!("{} answers while the first one was away, {} with the place: {away:?}", away.len(), here(&away));
+-        println!(
+-            "{} answers before they were together, {} of them with the place: {early:?}",
+-            early.len(),
+-            here(&early)
+-        );
+-        println!("{} later, {} with the place", later.len(), here(&later));
+-        assert!(early.len() > 3, "the third one was never ahead of the second, or never asked: it tests nothing");
+-        assert!(here(&away) > 10, "nobody was given anything while somebody was away");
+-        assert_eq!(here(&early), 0, "the world of before the return was given away");
+-        assert!(here(&later) > 0, "and once they are together it is given");
+-        assert!([0, 1].iter().all(|n| c.after[0][n] > 0.5), "both pushes count: {:?}", c.after);
+-    }
+-
+     /// Two players don't hear each other for 40 s. Each pushes a crate that the other one leaves alone, and both push a third one.
+     /// Afterwards both have one world, in which all four pushes count. Red with the other's actions not taken in, with one's own world
+     /// put in as it was, and with nothing fetched of what only the other one did.
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 5ddf03b0c0b0f013bbde2130380776006bfbd09f..3070873e4362e2fccf4bfacabaaa2413b5d88873 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -189,8 +189,6 @@ pub struct Step<'a> {
+     /// (Regions, step 4) Those of them whose world and this one aren't put together yet after a time apart: what they have isn't asked
+     /// for, since it isn't what both did.
+     pub apart: &'a [MemberKey],
+-    /// Those of them who are heard again: they aren't simply away, but their world and this one are about to be put together. Until then this one is the world of before that.
+-    pub returns: &'a [MemberKey],
+     /// Who is where, in the newest state.
+     pub all: &'a Presences,
+     /// The domain's steps before this session began.
+@@ -630,11 +628,6 @@ pub struct Walking {
+     apart_since: BTreeMap<MemberKey, HostTime>,
+     /// Who is still asked which actions they have ([`Walking::still_asks`]).
+     asking: BTreeSet<MemberKey>,
+-    /// This player is about to leave ([`Walking::is_leaving`]).
+-    leaves: bool,
+-    /// What each said of places that this player asked for though they aren't there.
+-    #[cfg(test)]
+-    pub far_said: Vec<(MemberKey, CellKey, Says)>,
+     mending: Option<Apart>,
+     /// Whom to ask first for a cell, since they have it right.
+     prefer: BTreeMap<CellKey, MemberKey>,
+@@ -1361,7 +1354,7 @@ impl Walking {
+         let Some(mut trail) = self.trail.clone() else { return BTreeSet::new() };
+         j.put_into(&mut trail);
+         // The other side counts as one with this one here: that is what is being done.
+-        let s = Step { apart: &[], returns: &[], ..*s };
++        let s = Step { apart: &[], ..*s };
+         cells.iter().filter(|c| !is_had(&s, &self.over, &trail, c, present)).copied().collect()
+     }
+ 
+@@ -2682,22 +2675,7 @@ impl Walking {
+         }
+     }
+ 
+-    /// This player is about to leave: nobody can get their places from them later.
+-    pub fn is_leaving(&mut self, leaves: bool) {
+-        self.leaves = leaves;
+-    }
+-
+-    /// Whether what is here is still the world of before somebody's return, and `asker` may be done with that already. Not as long as whoever was cut off is simply away: then everybody on this
+-    /// side has the same world, and nobody would be given anything until they are back, or for good (@chunks-reviewer).
+-    fn has_the_world_of_before(&self, s: &Step<'_>, asker: &MemberKey) -> bool {
+-        !s.returns.is_empty() && !s.returns.contains(asker) && !self.leaves
+-    }
+-
+     /// Somebody stores cells that they aren't in, as this machine has them now. They aren't told what changes in them.
+-    ///
+-    /// **Not while somebody who was cut off is heard again and isn't put together with this player yet.** What is here is still the world of one side, up to the present, and what the others did meanwhile isn't in it. Whoever asks
+-    /// may be done with that already: they would take it for the newest there is, and this player in turn would take it back from them (case 44: a box that both had made was gone for all,
+-    /// @provenance-eng). Whoever was cut off themselves is given it: they know whose world it is.
+     fn give_to_store(
+         &mut self,
+         s: &Step<'_>,
+@@ -2711,14 +2689,6 @@ impl Walking {
+         if self.mute {
+             return;
+         }
+-        if self.has_the_world_of_before(s, &asker) {
+-            let at = s.horizon.min(replica.frame());
+-            let wanted =
+-                Wanted { asker, at, cells: asks, zone, guessed: &[], only_hashes: false, alone: true, most: 0 };
+-            let gave = Gives { at, ..Gives::none(asks.len(), Says::NotYet) };
+-            self.hand(s, &wanted, re, gave, &*replica, agree, cells);
+-            return;
+-        }
+         self.is_asked(s, asker, asks, &mut |w, cell, within| w.has_whole(s, (cell, within), &mut *replica));
+         let (present, trail) = (replica.frame(), self.trail.as_ref());
+         let (doubt, old) = (&self.doubt, &self.old_copies);
+@@ -2746,8 +2716,6 @@ impl Walking {
+         for e in std::mem::take(&mut self.far) {
+             let CellEvent::Far { from, at, zone, cells, proof, .. } = &e else { continue };
+             let signed = Self::signed(s, from, (*at, zone), cells, proof.as_ref(), agree);
+-            #[cfg(test)]
+-            self.far_said.extend(cells.iter().map(|(a, says)| (*from, a.cell, *says)));
+             out.push((e, signed));
+         }
+         out
+@@ -4423,7 +4391,6 @@ mod tests {
+             hz: 60,
+             linked,
+             apart,
+-            returns: apart,
+             all,
+             steps_before: 0,
+             behind: None,
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index 0d4f8be5ecb5d9c4f46b94e32b10b0040fded4f3..7e8464c932517cd47f17771d91f872725106bbcb 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -1997,22 +1997,30 @@ impl Course {
+ /// a side of its own, somebody back from a time apart was joined with that one alone; those last actions stayed held back, and all of it was done a second time for them, with thousands of places fetched. And
+ /// each machine came to other sides than the others.
+ ///
++/// The same goes for two who are far from each other and each lack what the other one did last: they were never apart, and what one side holds is what the two do together. Taken for two sides, only one of
++/// them was joined, and the other one brought a second return a minute later, as of now and with ten thousand places (case 44, 718).
++///
+ /// Not if they say themselves that they hold it back, nor if this machine doesn't hear one of them: what it did in the moment before they parted would then never go in.
+ fn one_side_but_for_the_last(groups: &mut Vec<Group>, r: Frame, moments: u64, log: &dyn HoldsBack) {
+     let away: BTreeSet<MemberKey> = log.held_back().into_iter().map(|h| h.who).collect();
+     let since = Frame(r.0.saturating_sub(moments));
+     let is_of = |g: &Group, of: &Group, own: bool| {
+-        if g.ended != of.ended || g.acts == of.acts || !g.acts.is_in(&of.acts) {
+-            return false;
+-        }
+-        let more = of.acts.without(&g.acts);
+-        let theirs =
+-            |c: &ChainId| of.authors.get(c).is_some_and(|a| of.who.iter().any(|w| w.who == *a && w.old.is_none()));
+-        let held = |(c, from, to): (ChainId, u64, u64)| {
+-            g.holds.iter().flat_map(|h| &h.but).any(|b| b.chain == c && b.from <= to && from <= b.to)
++        // All that `lacks` hasn't got is what those of `has` did last themselves.
++        let only_the_last = |lacks: &Group, has: &Group| {
++            let more = has.acts.without(&lacks.acts);
++            let theirs = |c: &ChainId| {
++                has.authors.get(c).is_some_and(|a| has.who.iter().any(|w| w.who == *a && w.old.is_none()))
++            };
++            let held = |(c, from, to): (ChainId, u64, u64)| {
++                lacks.holds.iter().flat_map(|h| &h.but).any(|b| b.chain == c && b.from <= to && from <= b.to)
++            };
++            more.is_empty()
++                || more.runs().all(|run| theirs(&run.0) && !held(run)) && more.first(log).is_some_and(|f| f >= since)
+         };
+-        more.runs().all(|run| theirs(&run.0) && !held(run))
+-            && more.first(log).is_some_and(|f| f >= since)
++        g.ended == of.ended
++            && g.acts != of.acts
++            && only_the_last(g, of)
++            && only_the_last(of, g)
+             && !(own && g.who.iter().any(|w| away.contains(&w.who)))
+     };
+     let find = |groups: &[Group]| {
+@@ -2022,6 +2030,10 @@ fn one_side_but_for_the_last(groups: &mut Vec<Group>, r: Frame, moments: u64, lo
+     while let Some((g, of)) = find(&groups[..]) {
+         let one = groups.remove(g);
+         let to = &mut groups[if of > g { of - 1 } else { of }];
++        if !one.acts.is_in(&to.acts) {
++            // Neither has less than the other one, and which of them is left is by chance: what either said of a joining counts (@diverge-eng).
++            to.acts = to.acts.with(&one.acts);
++        }
+         to.noted.with(one.noted);
+         to.since = to.since.max(one.since);
+         to.who.extend(one.who);
+diff --git a/crates/pe-diverge/src/course/tests.rs b/crates/pe-diverge/src/course/tests.rs
+index 608cd4034123adac357ae5e0d91be5192b330f9e..5a5691c897a195efcc521e584381b39754677d3f 100644
+--- a/crates/pe-diverge/src/course/tests.rs
++++ b/crates/pe-diverge/src/course/tests.rs
+@@ -786,6 +786,66 @@ fn whoever_only_lacks_what_somebody_did_last_is_of_their_side() {
+     assert_eq!((j.ours, j.theirs), (vec![now_of(A)], vec![now_of(B)]));
+ }
+ 
++/// (Case 44 in 718, `l44-718a`) The same with B and C each lacking what the other one did in the last two seconds: they are one side, and all that either did goes in at once, with nobody kept waiting for a second
++/// return. Red without it: A is joined with one of them alone. Not if one of them holds back what it lacks, nor if it is from longer ago.
++#[test]
++fn two_who_each_lack_what_the_other_did_last_are_one_side() {
++    let mut a = pc(3, &[away(B, 100.0, 160.0), away(C, 100.0, 160.0)], 165.0);
++    a.noted = was_in(5, s(100.0), 1);
++    let mut one = pc(3, &[away(A, 100.0, 160.0)], 165.0);
++    one.noted = was_in(5, s(100.0), 3);
++    // What somebody gives who lacks the last ones of `of`.
++    let lacks = |of: MemberKey, lacks: u64, holds_them_back: bool| {
++        let (mut holds, noted) = one.gives().expect("known");
++        let head = holds.heads.iter_mut().find(|h| h.author == of).expect("it did something");
++        let (chain, last) = (head.chain, head.seq);
++        head.seq -= lacks;
++        if holds_them_back {
++            let from = last - lacks + 1;
++            holds.but.push(HeldRun { chain, from, to: last, stamp: one.chains[&chain].1[from as usize - 1] });
++        }
++        Some((holds, noted))
++    };
++    for (by_b, by_c, held, is_one) in
++        [(2, 2, false, true), (1, 2, false, true), (2, 2, true, false), (2, 5, false, false), (5, 2, false, false)]
++    {
++        let what = format!("B lacks {by_b}, C lacks {by_c}, held back {held}");
++        let given = |what: &ApartOf| if what.of == B { lacks(C, by_b, false) } else { lacks(B, by_c, held) };
++        let j = job(&go(&mut course(A), &a, &[A, B, C], (0.0, 2.0), &given));
++        assert_eq!((j.theirs.len(), j.keep), if is_one { (2, false) } else { (1, true) }, "{what}");
++        if is_one {
++            assert_eq!(j.take.whole, [B, C], "{what}");
++            // All that they did until the two are heard again, to the last one.
++            for who in [B, C] {
++                assert_eq!(taken(&a, &j.take, who, (100.0, 160.0)), 60, "{what}");
++            }
++        }
++    }
++}
++
++/// (@diverge-eng) The same once B and C have both joined A's world with theirs, and only one of them has said as of which frame: A does it as of that one, whichever of the two it is. Red if only what one of them
++/// said is listened to: then A does it as of its own end, and comes to something else than they did.
++#[test]
++fn of_two_who_are_one_side_either_says_as_of_which_frame_it_was_joined() {
++    let mut a = pc(3, &[away(B, 100.0, 160.0), away(C, 100.0, 160.0)], 165.0);
++    a.noted = was_in(5, s(100.0), 1);
++    let mut one = pc(3, &[], 165.0);
++    one.noted = was_in(5, s(100.0), 3);
++    let lacks_the_last = |of: MemberKey| {
++        let (mut holds, noted) = one.gives().expect("known");
++        assert!(holds.until.is_none() && holds.but.is_empty(), "it is no mixture");
++        holds.heads.iter_mut().find(|h| h.author == of).expect("it did something").seq = 159;
++        Some((holds, noted))
++    };
++    let given = |what: &ApartOf| lacks_the_last(if what.of == B { C } else { B });
++    for says in [B, C] {
++        let mut c = course(A);
++        c.heard(says, s(150.0), Some(vec![reached(&[5], &[6])]), at(0.0));
++        let j = job(&go(&mut c, &a, &[A, B, C], (0.0, 2.0), &given));
++        assert_eq!((j.as_of, j.theirs.len()), (Some(s(150.0)), 2), "{says:?} says it");
++    }
++}
++
+ /// Whoever says nothing for ten seconds is waited for no longer: all where they were counts as noted, and as nobody has their places, what
+ /// they did there is worked out. "Not yet" is asked again. Red if one who never answers holds it up.
+ #[test]
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 5cb664d8d125aa08f147594ba552052a7629557d..a2a475380dd6a6c7e774082f51c7f8eac3f5f185 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1649,9 +1649,6 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
+   - Whoever is too slow meanwhile and goes on in the others' part (4.5m) waits with that for up to 30 seconds after the actions went in. If they
+     go over, the return is dropped, and what is still held back is looked at anew in the new world.
+ - [I: not run yet.]
+-- **Once whoever was cut off is heard again, a player gives nobody places from far away until the two are put together** ("not yet"). Not while they are simply away. What they have up to the present is still one side's world. Somebody else of
+-  their side may be done already and would take it for the newest, and they would later take it back from them. Only whoever is leaving gives what they have.
+-  *A known gap:* somebody hears whoever was cut off again, and is done, before this player hears them at all. Then this player still gives them the world of before.
+ 
+ ### 4.5l Cells that only the other side had (regions, step 4)
+ 

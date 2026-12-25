@@ -1,0 +1,379 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "edb34410f1578bc4ad4bb1cb24bb1bddf49a9071",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "walking::",
+    "exchange::",
+    "returning::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "edb34410f1578bc4ad4bb1cb24bb1bddf49a9071",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_isn_t_put_together_yet",
+    "one_who_comes_back_to_two_others",
+    "one_who_is_away_longer",
+    "a_return_that_goes_on_unlike",
+    "what_two_did_apart",
+    "whoever_drops_out_twice"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8e4e13fbeeee89bfc2c052f8b0229459517d73c7",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "walking::",
+    "exchange::",
+    "returning::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8e4e13fbeeee89bfc2c052f8b0229459517d73c7",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-diverge",
+    "-p",
+    "pe-seams"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8e4e13fbeeee89bfc2c052f8b0229459517d73c7",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_comes_to_somebody_not_yet",
+    "whoever_isn_t_put_together_yet",
+    "one_who_comes_back_to_two_others",
+    "one_who_is_away_longer",
+    "what_two_did_apart",
+    "whoever_drops_out_twice",
+    "what_one_of_three",
+    "who_comes_back_after_somebody_else",
+    "a_place_that_nobody_can_give"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "23958a8cb4b9e289c354a3e6108f9ef62ba6f438",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "23958a8cb4b9e289c354a3e6108f9ef62ba6f438",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_comes_to_somebody_not_yet"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "81b5071c4ddaaa715d98d1100aa3abef3d02fc96",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 9",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1b59c232f9fd998474d9b3f01328f898149af1ce",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "what_made_two_reckon_otherwise_is_over_after_two_minutes"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 10",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e8d912766bb96ce1dcc75b4ba861f8440edf953c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "what_made_two_reckon_otherwise_is_over_after_two_minutes"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d95a572b3c2cf50b7dfdf1fb8f6e99bc3bd95cd3",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_isn_t_put_together_yet"
+   ],
+   "fails": [
+    "whoever_isn_t_put_together_yet_gives_nobody_their_old_world"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a978b048ca14acff6e244cb211a554b41f653341",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_isn_t_put_together_yet"
+   ],
+   "fails": [
+    "whoever_isn_t_put_together_yet_gives_nobody_their_old_world"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fad01cbe67c00e2861c62e7c99d8db743a1e1b83",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_comes_to_somebody_not_yet"
+   ],
+   "fails": [
+    "whoever_comes_to_somebody_not_yet_put_together_is_given_a_guess"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dfd3134d77d32427abc7fb769fbc7d50305fd35a",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_comes_to_somebody_not_yet"
+   ],
+   "fails": [
+    "whoever_comes_to_somebody_not_yet_put_together_is_given_a_guess"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1fefbb040b7df6d192cb3fde1e38f42543995841",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "what_was_given_as_a_guess"
+   ],
+   "fails": [
+    "what_was_given_as_a_guess_is_worked_out_here_though_somebody_has_it"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1fefbb040b7df6d192cb3fde1e38f42543995841",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_comes_to_somebody_not_yet"
+   ],
+   "fails": [
+    "whoever_comes_to_somebody_not_yet_put_together_is_given_a_guess"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fc80586146d71791c9e2299e5da526df0239e00c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "what_was_given_as_a_guess"
+   ],
+   "fails": [
+    "what_was_given_as_a_guess_and_can_t_be_worked_out_is_fetched_in_the_end"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1924be596946ca83ac474a755f500c1ccb33719f",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "two_who_each_lack_what_the_other_did_last_are_one_side"
+   ],
+   "fails": [
+    "two_who_each_lack_what_the_other_did_last_are_one_side"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "38a8b1eaa19ebcf9d42aeb7398828305bc3b89b5",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "of_two_who_are_one_side_either_says_as_of_which_frame_it_was_joined"
+   ],
+   "fails": [
+    "of_two_who_are_one_side_either_says_as_of_which_frame_it_was_joined"
+   ],
+   "patch": "t13.patch"
+  }
+ ]
+}

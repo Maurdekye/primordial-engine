@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 5ddf03b0c0b0f013bbde2130380776006bfbd09f..e294c31d71259e28f13307eeb2180492ba7108ae 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -2690,7 +2690,7 @@ impl Walking {
+     /// Whether what is here is still the world of before somebody's return, and `asker` may be done with that already. Not as long as whoever was cut off is simply away: then everybody on this
+     /// side has the same world, and nobody would be given anything until they are back, or for good (@chunks-reviewer).
+     fn has_the_world_of_before(&self, s: &Step<'_>, asker: &MemberKey) -> bool {
+-        !s.returns.is_empty() && !s.returns.contains(asker) && !self.leaves
++        !s.apart.is_empty() && !s.apart.contains(asker) && !self.leaves
+     }
+ 
+     /// Somebody stores cells that they aren't in, as this machine has them now. They aren't told what changes in them.
