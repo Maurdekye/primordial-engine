@@ -1,0 +1,26 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "065d25cbe7e42ea9056b078611abe5cfc458d4e7",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_loses_everybody_right_after_joining",
+    "who_comes_back_after_somebody_else_joined"
+   ],
+   "patch": null
+  }
+ ]
+}
