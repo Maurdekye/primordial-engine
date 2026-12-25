@@ -6,10 +6,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use pe_core::{EntryRef, Hash, MemberKey, ObjectId};
+use pe_core::{MemberKey, ObjectId};
 use pe_seams::Version;
 use pe_sim::ComponentId;
 
+use crate::apply::node_version;
 use crate::components::ids;
 use crate::script::{AssetId, PerPlayerDrop, PinDrop, TAG_NAME};
 use crate::world::World;
@@ -24,7 +25,7 @@ pub struct Removal {
     /// The live objects that go: they have data of the script, and without it no row but the size every object has, and
     /// no child that stays.
     pub gone: Vec<ObjectId>,
-    /// The objects someone else protects that would lose data that isn't all zeros, deleted ones too, or that would go.
+    /// The objects someone else protects that would lose data that isn't as a new row starts, deleted ones too, or that would go.
     /// For a guest (7.8a), those that somebody else made and that would go, too. With one of these, only an admin may
     /// remove the script.
     pub protected: Vec<ObjectId>,
@@ -54,6 +55,13 @@ impl World {
         self.listed(a) || self.script_ids.values().any(|x| x == a)
     }
 
+    /// Whether `a` is or was a shader ([`crate::script::Kind::Shader`]): every version of a script registered a tag, and no
+    /// shader's did. `None` for one the world never had.
+    pub(crate) fn was_shader(&self, a: &AssetId) -> Option<bool> {
+        let types = self.types_of(a);
+        (!types.is_empty()).then(|| !types.iter().any(|&c| self.is_tag(c)))
+    }
+
     /// What removing script `a` would do if `who` asked for it. `None` for a script the world doesn't have. Pure: a dry
     /// run shows it, and the edit applies the same.
     pub fn removal(&self, a: &AssetId, who: MemberKey) -> Option<Removal> {
@@ -64,8 +72,12 @@ impl World {
         let reg = self.store.registry();
         let is_tag = |c: ComponentId| reg.get(c).is_some_and(|d| d.name() == TAG_NAME);
         let (mut data, mut marked, mut loses) = (Vec::new(), Vec::new(), BTreeSet::new());
+        // Nobody set what is still as a new row starts: all zero, or a shader's defaults.
+        let new_row = |c: ComponentId| reg.get(c).map(|d| d.new_row());
         // What its links last saw (logic.md 3.7) goes too, but it is no data of anybody's.
         for &c in types.iter().filter(|&&c| !self.is_marks(c)) {
+            // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
+            let new = new_row(c);
             for (o, row) in self.store.rows(c) {
                 if self.store.recording() {
                     self.store.note(pe_sim::StoreRead::Row(c, o));
@@ -75,7 +87,7 @@ impl World {
                     continue;
                 }
                 data.push(o);
-                if row.iter().any(|&b| b != 0) {
+                if new.as_deref() != Some(row) {
                     loses.insert(o);
                 }
             }
@@ -92,14 +104,16 @@ impl World {
         // An object is protected by a row on it or above it. Without any such row no live one is.
         let mut protected = BTreeSet::new();
         let others = |o: Option<MemberKey>| o.is_some_and(|o| o != who);
+        // In a part: what is above something here is here too.
         if self.store.recording() || self.store.count(ids::PROTECTION) > 0 {
             protected.extend(loses.iter().chain(&gone).filter(|&&o| others(self.protected_by(o))));
         }
         if !self.may_change_others(who) {
             protected.extend(gone.iter().filter(|&&o| self.store.node(o).creator != who));
         }
+        // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
         for (o, stone) in self.tombstones.with(&types) {
-            let lost = |(c, row, _): &(ComponentId, Vec<u8>, _)| types.contains(c) && row.iter().any(|&b| b != 0);
+            let lost = |(c, row, _): &(ComponentId, Vec<u8>, _)| types.contains(c) && new_row(*c).as_ref() != Some(row);
             if stone.rows.iter().any(lost) && others(self.stone_protected_by(o)) {
                 protected.insert(o);
             }
@@ -170,8 +184,10 @@ impl World {
         // The tables first: they are judged on the rows as they were.
         let (per_player, _) = self.rekey_per_player(&types, &[], &[]);
         let (pins, _) = self.pins_without(a, &types);
-        let mut rows = Vec::new();
+        let listed = self.relist_off(&types, &[]);
+        let mut rows: Vec<_> = listed.iter().map(|&o| (o, ids::ACTIVE)).collect();
         for &c in &types {
+            // In a part: each row by itself, and those of what is here are.
             let held: Vec<ObjectId> = self.store.rows(c).map(|r| r.0).collect();
             for o in held {
                 self.store.remove_raw(c, o)?;
@@ -179,28 +195,20 @@ impl World {
             }
         }
         let goes = |o: &ObjectId| plan.gone.binary_search(o).is_ok();
-        let parents: BTreeSet<ObjectId> =
-            plan.gone.iter().filter_map(|&o| self.store.parent(o)).filter(|p| !goes(p)).collect();
         for &o in &plan.gone {
             // Everything beneath one that goes goes too, and may have gone with it already.
             if self.store.exists(o) {
                 self.store.destroy(o)?;
             }
         }
-        let mut was: Vec<ObjectId> = plan.data.iter().chain(&plan.marked).chain(&parents).copied().collect();
+        let mut was: Vec<ObjectId> = plan.data.iter().chain(&plan.marked).chain(&listed).copied().collect();
         was.sort_unstable();
         was.dedup();
-        let version_of = |o| {
-            let n = self.store.node(o);
-            (o, Version { entry: EntryRef(Hash(n.version_entry)), op: n.version_op })
-        };
-        let was = was.into_iter().map(version_of).collect();
-        for &o in plan.data.iter().chain(&plan.marked) {
-            self.touch(o, version, false);
+        let was = was.into_iter().map(|o| (o, node_version(&self.store.node(o)))).collect();
+        for &o in plan.data.iter().chain(&plan.marked).chain(&listed) {
+            self.touch(o, version);
         }
-        for p in parents {
-            self.touch(p, version, true);
-        }
+        // In a part: each row by itself, and those of what is here are.
         if self.claims.iter().any(|(o, c)| goes(o) || goes(&c.hand)) {
             Arc::make_mut(&mut self.claims).retain(|o, c| !goes(o) && !goes(&c.hand));
         }
@@ -211,6 +219,7 @@ impl World {
                 t.drop_object(o);
             }
         }
+        // In a part: each row by itself, and those of what is here are.
         let stones: Vec<ObjectId> = self.tombstones.with(&types).map(|t| t.0).collect();
         if !stones.is_empty() {
             let t = Arc::make_mut(&mut self.tombstones);
