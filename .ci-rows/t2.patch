@@ -1,0 +1,294 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 74d7ec6365b60e35e9fbadc64fc715650b2b2bd3..efd86db37238dadd762f616cb782ac7359354052 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -9205,14 +9205,6 @@ impl Sim {
+                 at.0
+             );
+         }
+-        if let Some(u) = &report.untold {
+-            let who: String = u.who.0[..4].iter().map(|b| format!("{b:02x}")).collect();
+-            crate::out!(
+-                "regions: {} words for player {who} were never told, the first of them of frame {}: they count for nothing, since one of the two was away",
+-                u.words,
+-                u.at.0
+-            );
+-        }
+         self.of_the_sought.extend(report.looked.iter().cloned());
+         let frames = report.advance.resimulated + report.advance.stepped;
+         if let Some(b) = self.budget.observe(frames, started.elapsed()) {
+diff --git a/crates/pe-harness/tests/regions_cases.rs b/crates/pe-harness/tests/regions_cases.rs
+index b3f099b7c69224e43072f069efc09acfbb05fc2d..d26a24dee3f0ab2c784a280078b923cb2d0863d3 100644
+--- a/crates/pe-harness/tests/regions_cases.rs
++++ b/crates/pe-harness/tests/regions_cases.rs
+@@ -84,15 +84,15 @@ fn the_first_cases_with_a_range() {
+ /// Diagnosis, never lands.
+ #[test]
+ #[ignore = "diagnosis"]
+-fn one_27_2() {
+-    assert!(run(&["27", "--range", "2"], Some("2")), "case 27 is red");
++fn one_26_2() {
++    assert!(run(&["26", "--range", "2"], Some("2")), "case 26 is red");
+ }
+ 
+ /// Diagnosis, never lands.
+ #[test]
+ #[ignore = "diagnosis"]
+-fn one_30_2() {
+-    assert!(run(&["30", "--range", "2"], Some("2")), "case 30 is red");
++fn one_27_2() {
++    assert!(run(&["27", "--range", "2"], Some("2")), "case 27 is red");
+ }
+ 
+ macro_rules! cases {
+diff --git a/crates/pe-replica/src/drive.rs b/crates/pe-replica/src/drive.rs
+index cd06ba892e29fe5a91008b077eb46dbadefb0431..9be4246890292eb8525b51d528dc45a02943cdd0 100644
+--- a/crates/pe-replica/src/drive.rs
++++ b/crates/pe-replica/src/drive.rs
+@@ -59,16 +59,6 @@ pub struct DriveReport {
+     pub no_guess: Vec<ObjectId>,
+     /// (Regions, step R) What this member has to sign of things that were looked for.
+     pub looked: Vec<pe_seams::told::Looked>,
+-    /// (Regions, step 3) What was to be told and never went out, every few seconds at most. For the log.
+-    pub untold: Option<Untold>,
+-}
+-
+-/// Words that were to be told to somebody and were thrown away: the first of them, and how many there were since the last report.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub struct Untold {
+-    pub who: MemberKey,
+-    pub at: Frame,
+-    pub words: u64,
+ }
+ 
+ /// The most frames stated in one tick: each takes a hash over what is shared with every other member.
+@@ -123,6 +113,12 @@ impl Ranges for PartRanges<'_> {
+     }
+ }
+ 
++/// Those of the frames that are `due` which are stated in this tick. At a frame at which this member doesn't count it has no say: from before it was let in, or between its old part
++/// and the one it goes on with. Such a frame stays due as long as it is kept, a minute and a half and more, so it mustn't take the place of one that can be stated.
++fn at_once(due: impl Iterator<Item = (Frame, Hash)>, counts: impl Fn(Frame) -> bool) -> Vec<(Frame, Hash)> {
++    due.filter(|(f, _)| counts(*f)).take(STATED_AT_ONCE).collect()
++}
++
+ impl Says {
+     /// Something changed at `from`, perhaps below what is settled: whoever was gone on without is back.
+     fn reopen(&mut self, stating: &mut dyn Stating, from: Option<Frame>) {
+@@ -211,16 +207,14 @@ impl Says {
+         }
+         // The new ones first, and of the settled ones the newest: one that fits is enough.
+         let (old, new): (Vec<_>, Vec<_>) = due.into_iter().partition(|(f, _)| is_settled(f));
+-        for (&frame, &root) in new.into_iter().chain(old.into_iter().rev()).take(STATED_AT_ONCE) {
++        let me = stating.me();
++        let due = new.into_iter().chain(old.into_iter().rev()).map(|(f, root)| (*f, *root));
++        for (frame, root) in at_once(due, |f| stating.counts_at(f).contains(&me)) {
+             let Some((actions, part)) = replica.part_at(frame) else { continue };
+             // Where each gets only what concerns them, no two have all the same actions.
+             let actions = if stating.sends_parts() { Hash::ZERO } else { actions };
+             let heard = stating.heard_at(frame);
+             let counts = stating.counts_at(frame);
+-            // In what lies between its old part and the one it goes on with it has no say.
+-            if !counts.contains(&stating.me()) {
+-                continue;
+-            }
+             // If nobody can say yet what was told, none of the later frames can be stated either.
+             let Some(mut stated) = state(&*part, &stating.me(), (frame, actions), &counts, &heard, passed) else {
+                 match is_settled(&frame) {
+@@ -298,8 +292,6 @@ const STATE_WAIT_MS: u64 = 150;
+ const STATE_AGAIN_MS: u64 = 500;
+ /// How long what was told may take before it counts as lost, if the other states that they lack some of it.
+ const LOST_MS: u64 = 1_000;
+-/// How often at most the log says that something was thrown away instead of told.
+-const UNTOLD_MS: u64 = 5_000;
+ /// How often what is looked for is gone over.
+ const LOOK_MS: u64 = 250;
+ 
+@@ -319,9 +311,6 @@ struct Tidings {
+     room: Option<BTreeMap<MemberKey, u64>>,
+     /// What waits for that, by who it is for.
+     waits: BTreeMap<MemberKey, Waits>,
+-    /// What of that was thrown away and isn't in the log yet, and when the next line may go there.
+-    untold: Option<Untold>,
+-    untold_next: Frame,
+ }
+ 
+ /// What somebody is to be told and hasn't been sent yet. Of each group at each frame only the newest word: what was said before it
+@@ -349,19 +338,16 @@ fn take_first<T>(from: &mut BTreeMap<(Frame, ObjectId), T>, room: &mut u64, size
+ }
+ 
+ impl Tidings {
+-    /// Sends of what waits as much as there is room for. **Each word that was made is in the hash over what the two told each other, so it goes out, however long its frame has
+-    /// settled:** an answer to a guess is only made once that frame has. One that never went kept the two apart for good, and nothing settled any more (@chunks-reviewer,
+-    /// @engine-architect). Only what counts for nothing is left out: what is from before one of the two came back ([`Tells::told_since`]). Whoever something still waits for isn't told everything once more before `lost`. A state that somebody asked for goes first: they can't go on without it.
+-    fn send(&mut self, replica: &dyn Tells, carries: &mut dyn Carries, lost: Frame) {
++    /// Sends of what waits as much as there is room for. Whoever something still waits for isn't told everything once more before `lost`. A state that somebody asked for goes first: they can't go on without it.
++    fn send(&mut self, carries: &mut dyn Carries, lost: Frame) {
+         if self.waits.is_empty() {
+             return;
+         }
+-        let reached = carries.reached();
++        let (settled, reached) = (carries.all_told_to(), carries.reached());
+         for (who, w) in &mut self.waits {
+-            let counts = w.told.split_off(&(replica.told_since(who), ObjectId::from_u128(0)));
+-            let old = std::mem::replace(&mut w.told, counts);
+-            if let Some((at, _)) = old.keys().next() {
+-                self.untold.get_or_insert(Untold { who: *who, at: *at, words: 0 }).words += old.len() as u64;
++            // Up to there everybody has what they need, and nothing goes in any more.
++            if let Some(f) = settled {
++                w.told = w.told.split_off(&(f.next(), ObjectId::from_u128(0)));
+             }
+             let mut all = u64::MAX;
+             let room = match &mut self.room {
+@@ -435,13 +421,6 @@ impl Tidings {
+         replica.to_sign(now_ms)
+     }
+ 
+-    /// What is to be said in the log of what was thrown away.
+-    fn untold(&mut self, present: Frame, hz: u32) -> Option<Untold> {
+-        let out = self.untold.take_if(|_| present >= self.untold_next)?;
+-        self.untold_next = Frame(present.0 + ms_to_frames(UNTOLD_MS, hz));
+-        Some(out)
+-    }
+-
+     /// After the replica advanced to `present`, at `hz` frames a second.
+     fn tell(&mut self, replica: &mut dyn Tells, carries: &mut dyn Carries, present: Frame, hz: u32) {
+         let after = |ms: u64| Frame(present.0 + ms_to_frames(ms, hz));
+@@ -454,7 +433,7 @@ impl Tidings {
+                 self.waits.entry(to).or_default().told.extend(of);
+             }
+         }
+-        self.send(replica, carries, after(LOST_MS));
++        self.send(carries, after(LOST_MS));
+         // Each time somebody else who has it.
+         let wanted = replica.wanted();
+         self.asked.retain(|h, _| wanted.binary_search_by_key(h, |w| w.0).is_ok());
+@@ -476,10 +455,9 @@ impl Tidings {
+         for who in untold {
+             let (next, times) = self.again.entry(who).or_insert((present, 0));
+             if *next <= present {
+-                // From where they had all, also if those frames have settled since: something may have been told of one after that. Not what was told before the last time one of
+-                // the two came back, for only what counts is told anew. Nor what is no longer here word by word: they'd take it for taken back.
+-                let from = carries.told_right_to(&who).map_or(Frame(0), |f| f.next());
+-                let from = from.max(replica.told_since(&who)).max(replica.told_kept_from());
++                // Not what was told before the last time one of the two came back: only what counts is told anew.
++                let from = carries.all_told_to().map_or(Frame(0), |f| f.next()).max(replica.told_since(&who));
++                let from = carries.told_right_to(&who).map_or(from, |f| from.max(f.next()));
+                 let mut told = replica.tell_again(&who, from);
+                 // Most of the states they have. They ask for those they lack.
+                 told.iter_mut().for_each(|t| t.state = None);
+@@ -618,7 +596,6 @@ impl Driver {
+                 named.into_iter().for_each(|(who, from)| tells.named_since(who, from));
+                 self.tidings.tell(tells, carries, present, hz);
+                 report.looked = self.tidings.look(tells, carries, present, hz);
+-                report.untold = self.tidings.untold(present, hz);
+                 for (act, who) in tells.to_send() {
+                     carries.send_act(&act, &who);
+                 }
+@@ -670,3 +647,19 @@ impl Driver {
+         report
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// (Case 27) Somebody starts from a frame before they were let in, and two such frames are kept. The ones after that are stated all the same. Red if those two are taken first
++    /// each tick: nothing is stated until they are no longer kept.
++    #[test]
++    fn frames_from_before_somebody_was_let_in_hold_no_later_one_up() {
++        let due = || (1..=6).map(|f| (Frame(f * 120), Hash([f as u8; 32])));
++        let stated = |from: u64| at_once(due(), |f| f.0 >= from).iter().map(|(f, _)| f.0).collect::<Vec<_>>();
++        assert_eq!(stated(0), [120, 240]);
++        assert_eq!(stated(300), [360, 480]);
++        assert_eq!(stated(900), []);
++    }
++}
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index f61cb550203c5c07ece174f9876ab2e6cd6b37cb..32b7e3314e78d637bde02d35d0862d8571a941b4 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -3189,10 +3189,6 @@ impl<W: WorldModel> Tells for ReplicaImpl<W> {
+         self.telling.sums_at(who, self.frame, &self.cells.arrivals.ends()).since
+     }
+ 
+-    fn told_kept_from(&self) -> Frame {
+-        self.telling.summed
+-    }
+-
+     fn tell_again(&self, who: &MemberKey, from: Frame) -> Vec<Told> {
+         ReplicaImpl::tell_again(self, who, from)
+     }
+diff --git a/crates/pe-replica/tests/drive.rs b/crates/pe-replica/tests/drive.rs
+index c774ded56361992db58b31edcc7c8d25a3e95427..71b0d307b3909ee953bdf4e768e2197f0c229f4f 100644
+--- a/crates/pe-replica/tests/drive.rs
++++ b/crates/pe-replica/tests/drive.rs
+@@ -700,42 +700,6 @@ fn while_the_line_is_full_what_is_told_waits_and_only_the_last_word_goes() {
+     assert_eq!(out(&mut n), [(50, 7, 1)]);
+ }
+ 
+-/// (@chunks-reviewer, @engine-architect) What is told of a frame that has settled goes out too: it is in the hash over what the two told each other as soon as it is made, and an answer
+-/// to a guess is only made once its frame has settled. Only what is from before one of the two came back counts for nothing. That doesn't go, and the log is told, every few seconds
+-/// at most. Red with all left out up to the last settled frame: nothing settled any more after that.
+-#[test]
+-fn what_is_told_of_a_settled_frame_goes_out_too() {
+-    let mut n = telling();
+-    let out = |n: &mut Node| -> Vec<_> {
+-        let told = std::mem::take(&mut n.agree.post.as_mut().expect("there").told);
+-        told.iter().map(|t| (t.at.0, t.what.to_u128())).collect()
+-    };
+-    let new = |n: &mut Node, told| n.replica.news.as_mut().expect("there").new = vec![(member(2), told)];
+-    assert_eq!(Carries::all_told_to(n.agree.post.as_ref().expect("there")), Some(Frame(18)));
+-    n.driver.set_room([(member(2), 1_000_000)].into());
+-    new(&mut n, vec![told_of(10, 7, 1, 10), told_of(18, 7, 2, 10), told_of(30, 7, 3, 10)]);
+-    assert_eq!(n.tick(40).untold, None);
+-    assert_eq!(out(&mut n), [(10, 7), (18, 7), (30, 7)]);
+-    // Also what had to wait for room.
+-    n.driver.set_room([(member(2), 0)].into());
+-    new(&mut n, vec![told_of(11, 7, 1, 10)]);
+-    n.tick(41);
+-    assert_eq!(out(&mut n), []);
+-    n.driver.set_room([(member(2), 1_000_000)].into());
+-    n.tick(42);
+-    assert_eq!(out(&mut n), [(11, 7)]);
+-    // One of the two came back at frame 20.
+-    n.replica.news.as_mut().expect("there").since = 20;
+-    let untold = |at: u64, words| Some(pe_replica::drive::Untold { who: member(2), at: Frame(at), words });
+-    new(&mut n, vec![told_of(12, 7, 1, 10), told_of(13, 7, 1, 10), told_of(20, 7, 1, 10)]);
+-    assert_eq!((n.tick(43).untold, out(&mut n)), (untold(12, 2), vec![(20, 7)]));
+-    new(&mut n, vec![told_of(14, 7, 1, 10)]);
+-    assert_eq!((n.tick(44).untold, out(&mut n)), (None, vec![]), "not each time");
+-    new(&mut n, vec![told_of(15, 7, 1, 10)]);
+-    assert_eq!(n.tick(45).untold, None);
+-    assert_eq!(n.tick(1_000).untold, untold(14, 2), "nor is any forgotten");
+-}
+-
+ /// (Regions, step 3) A state that somebody asks for again and again while the line is full goes to them once. Red with one sent for each time
+ /// they asked: they ask every half second, and each made it take longer.
+ #[test]
+@@ -790,8 +754,7 @@ fn whoever_lacks_some_of_it_is_told_all_of_it_again_ever_more_rarely() {
+         n.tick(f);
+         told.extend(n.log().into_iter().filter(|l| l.starts_with("tell")).map(|l| (f, l)));
+     }
+-    // Not only from the last settled frame on, which is 18: one of a frame before that may have been told since, and got lost.
+-    let from = [(200, 0), (400, 0), (800, 0), (1_600, 950)];
++    let from = [(200, 19), (400, 19), (800, 19), (1_600, 950)];
+     assert_eq!(told, from.map(|(f, from)| (f, format!("tell 3 Some({from}) 3"))));
+ }
+ 
+diff --git a/crates/pe-seams/src/told.rs b/crates/pe-seams/src/told.rs
+index e69252665a97f7ead8789f0ad71e803346acad2e..fea652a0758d209db70a5a2ac8e7badbca364c79 100644
+--- a/crates/pe-seams/src/told.rs
++++ b/crates/pe-seams/src/told.rs
+@@ -191,10 +191,6 @@ pub trait Tells: Passed {
+     }
+     /// The frame from which on what it tells `who` counts now ([`crate::statement::Ends::since`]).
+     fn told_since(&self, who: &MemberKey) -> Frame;
+-    /// The first frame of which it still has word by word what it told. What was told before is only in the hashes.
+-    fn told_kept_from(&self) -> Frame {
+-        Frame(0)
+-    }
+     /// `who` names this frame as the one from which on what is told between the two counts ([`crate::statement::With::since`]). If that is
+     /// later than here, it counts from there on here too, but only with somebody who was apart from here.
+     fn named_since(&mut self, who: MemberKey, from: Frame);

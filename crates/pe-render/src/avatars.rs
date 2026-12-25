@@ -17,6 +17,7 @@ use pe_seams::{FrameView, Hand, HostTime, MemberKey, ObjectId, Pos, ViewHas};
 use crate::avatar::AvatarAsset;
 use crate::display::DisplayFrame;
 use crate::fox::{Fingers, FoxDriver, FoxInput, FoxPose, FoxRig, Placed};
+use crate::instances::FADE;
 use crate::pose::{WorldPose, offset_vec, quat};
 use crate::scene::Scene;
 use crate::skin::AvatarItem;
@@ -106,12 +107,25 @@ struct Player {
     hands: [Option<HandEase>; 2],
     /// How far the eyes are shut ([`eyes_next`]).
     eyes_shut: f32,
+    /// Their body in the view.
+    body: ObjectId,
+    /// They came with their place at this time, s, and fade in.
+    came: Option<f64>,
+    /// As they were last drawn; another player's only.
+    last: Option<AvatarItem>,
+}
+
+/// How far a fade is `since` seconds after it began, 0 to 1.
+fn faded(since: f64) -> f32 {
+    (since / FADE.as_secs_f64()).clamp(0.0, 1.0) as f32
 }
 
 /// The players' display memory, by member.
 pub struct Avatars {
     rig: Option<FoxRig>,
     drivers: BTreeMap<MemberKey, Player>,
+    /// The players who left with their place, as they last looked, and when each began to fade out, s.
+    leaving: BTreeMap<MemberKey, (AvatarItem, f64)>,
     /// Members seen this frame, to forget the rest.
     seen: Vec<MemberKey>,
     /// Keep the hand spheres of players drawn as the fox (a debug view).
@@ -127,6 +141,7 @@ impl Default for Avatars {
         Avatars {
             rig: FoxRig::of(AvatarAsset::fox()),
             drivers: BTreeMap::new(),
+            leaving: BTreeMap::new(),
             seen: Vec::new(),
             hand_spheres: false,
             own_fingers: [None, None],
@@ -197,7 +212,8 @@ impl Avatars {
     }
 
     /// Pose every player's fox for this display frame and put it in `scene` (built by [`Scene::displayed`] from
-    /// `view` and `frame`), removing their capsule, head sphere and hand markers.
+    /// `view` and `frame`), removing their capsule, head sphere and hand markers. One that came or went with its place
+    /// ([`crate::edge::Edge::with_place`]) fades, any other comes and goes at once.
     pub fn apply(&mut self, scene: &mut Scene, view: &FrameView, frame: &DisplayFrame, own: OwnFox) {
         let Some(rig) = &self.rig else { return };
         let fox = AvatarAsset::fox();
@@ -206,6 +222,7 @@ impl Avatars {
         let mut replaced: Vec<MemberKey> = Vec::new();
         let mut heads_drawn: Vec<WorldPose> = Vec::new();
         self.seen.clear();
+        let with_place = scene.edge.with_place.clone();
         for h in &view.heads {
             let head = if h.own {
                 match own {
@@ -230,6 +247,9 @@ impl Avatars {
                     Err(_) => head,
                 }
             };
+            // One who is back before they were gone, here or elsewhere, is there as far as they still were.
+            let left = self.leaving.remove(&h.member).map_or(0.0, |(_, from)| 1.0 - f64::from(faded(time - from)));
+            let came = with_place.contains(&h.body) && !h.own;
             let player = self.drivers.entry(h.member).or_insert_with(|| Player {
                 driver: FoxDriver::default(),
                 feet: feet.pos,
@@ -237,7 +257,13 @@ impl Avatars {
                 hands: [None, None],
                 // Someone first seen away has their eyes shut already.
                 eyes_shut: f32::from(h.away),
+                body: h.body,
+                came: came.then_some(time - left * FADE.as_secs_f64()),
+                last: None,
             });
+            player.body = h.body;
+            let share = player.came.map_or(1.0, |from| faded(time - from));
+            player.came = player.came.filter(|_| share < 1.0);
             let dt = time - player.time;
             player.time = time;
             player.eyes_shut = eyes_next(player.eyes_shut, h.away, dt);
@@ -314,20 +340,38 @@ impl Avatars {
             };
             let mut pose = FoxPose::default();
             player.driver.pose(fox, rig, &input, &mut pose);
-            scene.avatars.push(AvatarItem {
+            let item = AvatarItem {
                 origin: feet.pos,
                 pose,
                 palette: palette_of(&h.member, fox.palettes.len() as u32),
                 own: h.own,
-            });
+                share,
+                leaves: false,
+            };
+            player.last = (!h.own).then(|| item.clone());
+            scene.avatars.push(item);
             self.seen.push(h.member);
             replaced.push(h.member);
             if !h.own {
                 heads_drawn.push(head);
             }
         }
-        let seen = &self.seen;
-        self.drivers.retain(|m, _| seen.contains(m));
+        let (seen, leaving) = (&self.seen, &mut self.leaving);
+        self.drivers.retain(|m, p| {
+            let stays = seen.contains(m);
+            if !stays
+                && with_place.contains(&p.body)
+                && let Some(last) = p.last.take()
+            {
+                let from = time - f64::from(1.0 - last.share) * FADE.as_secs_f64();
+                leaving.insert(*m, (AvatarItem { leaves: true, ..last }, from));
+            }
+            stays
+        });
+        leaving.retain(|_, (_, from)| faded(time - *from) < 1.0);
+        for (item, from) in leaving.values() {
+            scene.avatars.push(AvatarItem { share: 1.0 - faded(time - from), ..item.clone() });
+        }
 
         // The fox stands in for the body's drawn parts, its hands (unless kept) and the head sphere. The own hands are
         // in `front`, the others' in `items`.
@@ -474,6 +518,7 @@ mod tests {
             hits_from: None,
             unlisted_corrections: None,
             heads: vec![head(own, 1, at([0.0, 1.6, 0.0]), true), head(other, 2, at([0.0, 1.6, -3.0]), false)],
+            places: None,
         };
         let drawn = view
             .objects
@@ -888,6 +933,56 @@ mod tests {
         let mut scene = Scene::displayed(&view, &frame);
         a.apply(&mut scene, &view, &frame, OwnFox::HeadHidden(eyes));
         assert_eq!(a.drivers.len(), 1);
+    }
+
+    /// Another player who comes or goes with their place fades in and out, once; one who is back meanwhile goes on from there.
+    /// Anyone else comes and goes at once, and the own fox always.
+    #[test]
+    fn a_player_fades_with_their_place() {
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let (view, mut frame) = world(own, other);
+        let mut alone = view.clone();
+        alone.heads.retain(|h| h.own);
+        let eyes = WorldPose { pos: at([0.0, 1.6, 0.0]), rot: DQuat::IDENTITY };
+        let bodies = |ids: &[u128]| crate::edge::Edge {
+            with_place: std::sync::Arc::new(ids.iter().map(|&n| ObjectId::from_u128(n)).collect()),
+            ..Default::default()
+        };
+        // The other's fox at `ms`: how much of it is there, and whether they are gone.
+        let mut show = |a: &mut Avatars, there: bool, ids: &[u128], ms: i64| {
+            let view = if there { &view } else { &alone };
+            frame.t_draw = HostTime::from_millis(ms);
+            let mut scene = Scene::displayed(view, &frame);
+            scene.edge = bodies(ids);
+            a.apply(&mut scene, view, &frame, OwnFox::HeadHidden(eyes));
+            let mine: Vec<_> = scene.avatars.iter().filter(|f| f.own).map(|f| (f.share, f.leaves)).collect();
+            assert_eq!(mine, [(1.0, false)], "the own fox");
+            let others: Vec<_> = scene.avatars.iter().filter(|f| !f.own).collect();
+            assert!(others.len() < 2, "{} of them", others.len());
+            others.first().map(|f| (f.share, f.leaves))
+        };
+        let near = |got: Option<(f32, bool)>, share: f32, leaves: bool| {
+            let (s, l) = got.expect("a fox");
+            assert!((s - share).abs() < 1e-3 && l == leaves, "{s} {l}, not {share} {leaves}");
+        };
+        let mut a = Avatars::default();
+        near(show(&mut a, true, &[1, 2], 1000), 0.0, false);
+        near(show(&mut a, true, &[], 1150), 0.5, false);
+        near(show(&mut a, true, &[], 1300), 1.0, false);
+        near(show(&mut a, true, &[2], 1400), 1.0, false);
+        // Gone with their place, and back before they were gone.
+        near(show(&mut a, false, &[2], 2000), 1.0, true);
+        near(show(&mut a, false, &[], 2075), 0.75, true);
+        near(show(&mut a, true, &[2], 2150), 0.5, false);
+        near(show(&mut a, true, &[], 2225), 0.75, false);
+        // Gone again, before they were all there.
+        near(show(&mut a, false, &[2], 2225), 0.75, true);
+        near(show(&mut a, false, &[2], 2375), 0.25, true);
+        assert_eq!(show(&mut a, false, &[2], 2450), None);
+        assert!(a.leaving.is_empty() && a.drivers.len() == 1);
+        // Not with their place.
+        near(show(&mut a, true, &[], 3000), 1.0, false);
+        assert_eq!(show(&mut a, false, &[], 3010), None);
     }
 
     /// In a jump the display layer extrapolates the capsule and the head apart: the fox is posed the same from its
