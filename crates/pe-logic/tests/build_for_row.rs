@@ -476,8 +476,9 @@ fn a_modules_size_and_memory_are_refused_just_past_their_limits() {
     assert_eq!(says(b"not a module"), None, "loading it says what is wrong");
 }
 
-/// The lamp with an array of `len` words, each `word`, that its system writes to.
-fn lamp_with_array(root: &Path, len: usize, word: u32) -> Vec<u8> {
+/// The lamp with a table of `len` words that its system reads. All of it is in the module: a script has no other arrays that
+/// last (logic.md 4.1b).
+fn lamp_with_table(root: &Path, len: usize) -> Vec<u8> {
     let dir = root.join("crate");
     copy_tree(&lamp_dir(), &dir);
     let lib = dir.join("src/lib.rs");
@@ -485,39 +486,26 @@ fn lamp_with_array(root: &Path, len: usize, word: u32) -> Vec<u8> {
     let was = "let t = ctx.time_s() + me.blink.phase;";
     assert!(src.contains(was));
     let now = "let at = (ctx.time_s() * 60.0) as usize % WORK.len();\n        \
-               let t = ctx.time_s() + me.blink.phase + WORK[at].fetch_add(1, Ordering::Relaxed) as f32;";
-    let array = format!(
-        "\nuse core::sync::atomic::{{AtomicU32, Ordering}};\n\
-         static WORK: [AtomicU32; {len}] = [const {{ AtomicU32::new({word}) }}; {len}];\n"
-    );
+               let t = ctx.time_s() + me.blink.phase + WORK[at] as f32;";
+    let array = format!("\nstatic WORK: [u32; {len}] = {{ let mut all = [0x0102_0304; {len}]; all[0] = 1; all }};\n");
     std::fs::write(&lib, src.replace(was, now) + &array).unwrap();
     pack(&dir).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Built for real: a script with a big working array still attests, one with twice that is refused at the first attempt,
-/// and so is one whose module is too long. The words are the same wherever it is built.
+/// Built for real: a script with a big table still attests, and one whose table makes the module too long is refused at the
+/// first attempt, in the same words wherever it is built.
 #[test]
 fn a_script_that_takes_too_much_is_refused_when_it_is_built() {
     let root = scratch("fits");
-    let fits = lamp_with_array(&root, 128 << 10, 0);
+    let fits = lamp_with_table(&root, 64 << 10);
     let expected = author_module(&fits, &root);
     for_row(&fits, &root, &tc(), expected).unwrap_or_else(|f| panic!("{f:?}"));
-    // The second one's memory would do: 896 KiB. It is its 512 KiB of data that make the module too long.
-    for (name, len, word, says) in [
-        (
-            "memory",
-            256 << 10,
-            0,
-            "The script sets aside 1408 KiB of memory; the most is 1 MiB. Make its arrays smaller.",
-        ),
-        ("length", 128 << 10, 0x0102_0304, "The compiled script is 5"),
-    ] {
-        let root = scratch(name);
-        let archive = lamp_with_array(&root, len, word);
-        let f = for_row(&archive, &root, &tc(), pe_core::Hash::of("x", b"")).err().expect("refused");
-        assert_eq!((f.reason, f.module, f.attempts), (FailReason::Refused, None, 1), "{}", f.detail);
-        assert!(f.detail.starts_with(says), "{name}: {}", f.detail);
-    }
+    // Its 512 KiB of data.
+    let root = scratch("length");
+    let archive = lamp_with_table(&root, 128 << 10);
+    let f = for_row(&archive, &root, &tc(), pe_core::Hash::of("x", b"")).err().expect("refused");
+    assert_eq!((f.reason, f.module, f.attempts), (FailReason::Refused, None, 1), "{}", f.detail);
+    assert!(f.detail.starts_with("The compiled script is 5"), "{}", f.detail);
 }
 
 /// What lies in `dir`, by name, in order.
@@ -534,7 +522,7 @@ fn names_in(dir: &Path) -> Vec<String> {
 fn a_refused_builds_output_is_cleared_and_pe_sdks_kept() {
     let root = scratch("cleared");
     let (work, target) = (root.join("w"), root.join("t"));
-    let big = lamp_with_array(&root, 256 << 10, 0x0102_0304);
+    let big = lamp_with_table(&root, 256 << 10);
     let build = |archive: &[u8]| build_archive(&tc(), archive, &engine_sdk(), &work, &target);
     let e = build(&big).expect_err("too long");
     assert!(matches!(e, BuildError::TooBig(_)), "{e}");
