@@ -3,19 +3,35 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pe_seams::idmap::{IdMap, Row, Sum};
 use pe_seams::{FrameView, ObjectId, Shared, ViewObject, ViewObjects};
 
 use crate::display::DisplayFrame;
+use crate::edge::Edge;
 use crate::faces::FaceItem;
+use crate::instances::FADE;
 use crate::own_looks::OwnLooks;
 use crate::placements::Placements;
 use crate::scene::{DrawItem, Drew, LightItem, Scene};
 
+/// Whether an object came into view or left it with its place, because that was loaded or dropped (regions). Then it
+/// fades ([`crate::scene::RenderSettings::fades`]); whatever else comes or goes does so at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Passing {
+    #[default]
+    Stays,
+    /// It came so. It keeps this for as long as it is there, and fades once.
+    Came,
+    /// It is gone from the world, and here as it last was, to fade out.
+    Leaves,
+}
+
 /// What one object draws.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeptObject {
+    pub passing: Passing,
     pub item: Option<DrawItem>,
     pub light: Option<LightItem>,
     pub faces: Vec<FaceItem>,
@@ -67,6 +83,12 @@ pub struct SceneKeeper {
     misses: u32,
     /// The next picture draws every object anew.
     anew: bool,
+    /// What is there only while the player is near, and which objects came or went with their place lately.
+    edge: Edge,
+    /// Those that left so, and until when they are kept for the renderer to fade out.
+    leaving: BTreeMap<ObjectId, Instant>,
+    /// The lights that came so, and when: each comes up from dark.
+    dawning: BTreeMap<ObjectId, Instant>,
     /// The objects that check compared since this was last taken.
     pub compared: u64,
     /// The objects that check found drawn otherwise than they should have been, since this was last taken: each is a bug.
@@ -79,8 +101,22 @@ fn material_of(o: &ViewObject) -> Option<ObjectId> {
 
 /// How many objects of the view, and how many of those kept, each picture draws anew only to compare them.
 const LOOKED_AT: usize = 4;
+/// How long what left with its place is kept: longer than its fade.
+const LEAVES: Duration = Duration::from_millis(600);
+/// The most of them that are let go in one picture.
+const LET_GO: usize = 500;
 
 impl SceneKeeper {
+    /// [`Edge::with_place`] alone.
+    pub fn set_with_place(&mut self, ids: Arc<BTreeSet<ObjectId>>) {
+        self.edge.with_place = ids;
+    }
+
+    /// Which part of the world is there, from this picture on.
+    pub fn set_edge(&mut self, edge: Edge) {
+        self.edge = edge;
+    }
+
     /// Whether the rolling check found objects wrong a second time: every picture is drawn anew from there on.
     pub fn off(&self) -> bool {
         self.misses > 1
@@ -89,9 +125,10 @@ impl SceneKeeper {
     /// Whether `id`, which nothing says has changed, is kept as it is drawn now.
     fn right(&self, view: &FrameView, frame: &DisplayFrame, id: ObjectId, own: &OwnLooks) -> bool {
         let kept = self.kept.get(&id);
-        let Some(o) = view.object(id) else { return kept.is_none() };
+        let Some(o) = view.object(id) else { return kept.is_none_or(|k| k.passing == Passing::Leaves) };
         let d = frame.of(o);
-        let Drew { object, front } = Scene::draw(o, &d, own, None);
+        let Drew { mut object, front } = Scene::draw(o, &d, own, None);
+        object.passing = kept.map_or(Passing::Stays, |k| k.passing);
         if front || o.hand_of.is_some() || o.body_of.is_some() {
             return kept.is_none();
         }
@@ -127,10 +164,16 @@ impl SceneKeeper {
             (self.kept, self.view) = (IdMap::new(), ViewObjects::new());
             self.again.clear();
             self.users.clear();
+            self.leaving.clear();
+            self.dawning.clear();
         }
         let mut ids = std::mem::take(&mut self.again);
+        let mut passed = BTreeSet::new();
         view.objects.diff(&self.view, |d| {
             ids.insert(d.id);
+            if d.now.is_some() != d.was.is_some() && self.edge.with_place.contains(&d.id) {
+                passed.insert(d.id);
+            }
             let [now, was] = [d.now, d.was].map(|o| o.and_then(material_of));
             if now == was {
                 return;
@@ -181,12 +224,21 @@ impl SceneKeeper {
         let mut fresh = Vec::new();
         for id in ids {
             let Some(o) = view.object(id) else {
-                self.kept.remove(&id);
+                if passed.contains(&id)
+                    && let Some(was) = self.kept.get(&id)
+                {
+                    let leaves = KeptObject { passing: Passing::Leaves, light: None, ..KeptObject::clone(was) };
+                    fresh.push((id, leaves.into()));
+                    self.leaving.insert(id, Instant::now() + LEAVES);
+                } else if !self.leaving.contains_key(&id) {
+                    self.kept.remove(&id);
+                }
                 continue;
             };
+            self.leaving.remove(&id);
             let d = frame.of(o);
             let moved = placed.get(&id);
-            let Drew { object, front } = Scene::draw(o, &d, own, moved);
+            let Drew { mut object, front } = Scene::draw(o, &d, own, moved);
             let loose = front || d.cue.is_some() || o.hand_of.is_some() || o.body_of.is_some();
             if loose || moved.is_some() || frame.unrested(id).is_some() {
                 self.again.insert(id);
@@ -196,11 +248,35 @@ impl SceneKeeper {
                 scene.push(object, front);
             } else if object == KeptObject::default() {
                 self.kept.remove(&id);
-            } else if self.kept.get(&id).is_none_or(|kept| **kept != object) {
-                fresh.push((id, object.into()));
+            } else {
+                let kept = self.kept.get(&id);
+                if passed.contains(&id) || kept.is_some_and(|k| k.passing == Passing::Came) {
+                    object.passing = Passing::Came;
+                }
+                if passed.contains(&id) && object.light.is_some() {
+                    self.dawning.insert(id, Instant::now());
+                }
+                if kept.is_none_or(|kept| **kept != object) {
+                    fresh.push((id, object.into()));
+                }
             }
         }
         self.kept.insert_all(fresh);
+        if !self.leaving.is_empty() {
+            let now = Instant::now();
+            let gone = self.leaving.iter().filter(|(_, until)| **until <= now).map(|(id, _)| *id);
+            for id in gone.take(LET_GO).collect::<Vec<_>>() {
+                self.leaving.remove(&id);
+                self.kept.remove(&id);
+            }
+        }
+        if !self.dawning.is_empty() {
+            let now = Instant::now();
+            self.dawning.retain(|_, from| now.saturating_duration_since(*from) < FADE);
+            let up = |from: &Instant| now.saturating_duration_since(*from).as_secs_f32() / FADE.as_secs_f32();
+            scene.dawning = self.dawning.iter().map(|(id, from)| (*id, up(from))).collect();
+        }
+        scene.edge = self.edge.clone();
         scene.push_heads(frame);
         scene.kept = self.kept.clone();
         scene
