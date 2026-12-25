@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index eb4d0b73a46ffec2317bf06cab46794e72fb37f7..406d43bbcf4c9b722aa5bcc62add099a00e133a6 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -398,7 +398,7 @@ impl Node {
+             // Whoever is let in by it has to be heard, though they are no member here yet.
+             if let Some(m) = pe_seams::lets_in(e) {
+                 self.kept.insert(m);
+-                self.is_let_in_there(m, (*key, seq), stamp);
++                let _ = (m, key, seq, stamp);
+             }
+             return true;
+         }

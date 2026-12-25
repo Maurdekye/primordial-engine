@@ -1,0 +1,133 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1dde81a00b878bec84705fa4132a2d62f0221f06",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1dde81a00b878bec84705fa4132a2d62f0221f06",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "who_comes_back_after_somebody_else_joined"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1dde81a00b878bec84705fa4132a2d62f0221f06",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "returning::",
+    "way_out::",
+    "join::",
+    "a_return_that",
+    "what_two_did_apart",
+    "what_one_of_three_never_got_to_join",
+    "one_who_comes_back",
+    "whoever_comes_back",
+    "whoever_loses_everybody",
+    "last_admin::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1bd02137012f0468ab12d6d164a28b4f99e27d78",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whom_the_other_side_let_in_is_held_back_with_them"
+   ],
+   "fails": [
+    "whom_the_other_side_let_in_is_held_back_with_them"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8f1dbfd15f054d8f7119d5e63b96239a81ada3c8",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whom_the_other_side_let_in_is_held_back_with_them"
+   ],
+   "fails": [
+    "whom_the_other_side_let_in_is_held_back_with_them"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "657cf923baea181f0487ab6319dec05e4d45d7c2",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "whom_somebody_let_in_who_is_gone_since"
+   ],
+   "fails": [
+    "whom_somebody_let_in_who_is_gone_since_is_heard_by_themselves"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

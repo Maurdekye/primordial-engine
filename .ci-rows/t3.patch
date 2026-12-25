@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/holding.rs b/crates/pe-agree/src/node/holding.rs
+index eb4d0b73a46ffec2317bf06cab46794e72fb37f7..34de65452d8df3cbdc9cc5a1e212d1ccecff2df7 100644
+--- a/crates/pe-agree/src/node/holding.rs
++++ b/crates/pe-agree/src/node/holding.rs
+@@ -235,7 +235,7 @@ impl Node {
+                 || self.is_there(&m, present),
+                 |by| {
+                     let now = || by.iter().filter_map(|b| self.holding.by.get(b)?.now);
+-                    now().any(|n| n.again.is_some()) || now().next().is_some() && self.is_there(&m, present)
++                    now().any(|n| n.again.is_some()) 
+                 },
+             );
+             if by.is_some() && !is_there {

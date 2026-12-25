@@ -11,7 +11,7 @@ use pe_logic::run::local::{FieldAt, LocalLogic, OwnValues, Pass, PassCtx, PassRe
 use pe_logic::run::{self, EngineComponent, Loaded, RunSettings};
 use pe_logic::runtime::{self, Fault, Script, Settings};
 use pe_sim::{Component, ComponentDesc, ComponentId, Registry, SimStore};
-use pe_world::components::Light;
+use pe_world::components::{Active, Light, Renderer};
 
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 1);
 const DIAL: ComponentId = ComponentId(ComponentId::FIRST_USER + 100);
@@ -20,11 +20,16 @@ const CROWD: ComponentId = ComponentId(ComponentId::FIRST_USER + 102);
 const STAGE: ComponentId = ComponentId(ComponentId::FIRST_USER + 103);
 const CLOCK: ComponentId = ComponentId(ComponentId::FIRST_USER + 104);
 const STOPPED: ComponentId = ComponentId(ComponentId::FIRST_USER + 105);
+const TINT: ComponentId = ComponentId(ComponentId::FIRST_USER + 106);
 const KEY: Hash = Hash([7; 32]);
 const A: MemberKey = MemberKey([1; 32]);
 const B: MemberKey = MemberKey([2; 32]);
-const ENGINE: &[EngineComponent<'static>] =
-    &[EngineComponent { name: "pe.Light", id: <Light as Component>::ID, scripts_may_write: true }];
+const ENGINE: &[EngineComponent<'static>] = &[
+    EngineComponent { name: "pe.Light", id: <Light as Component>::ID, scripts_may_write: true, tag: None },
+    EngineComponent { name: "pe.Renderer", id: <Renderer as Component>::ID, scripts_may_write: true, tag: None },
+];
+/// `draw`'s own components in the manifest's order.
+const OWN: [ComponentId; 7] = [DIAL, TROUBLE, CROWD, STAGE, CLOCK, TINT, STOPPED];
 const S: i64 = 1_000_000_000;
 /// `Dial`'s and `Light`'s fields by index.
 const ANGLE: u16 = 1;
@@ -32,6 +37,10 @@ const PASSES: u16 = 2;
 const STEPS: u16 = 3;
 const INTENSITY: u16 = 1;
 const RANGE: u16 = 2;
+/// `Renderer`'s and `Tint`'s.
+const ACTIVE: u16 = 3;
+const RUNS: u16 = 1;
+const SEES: u16 = 2;
 
 fn build(name: &str) -> Vec<u8> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("scripts").join(name);
@@ -112,6 +121,8 @@ fn registry(m: &pe_logic::manifest::Manifest, ids: &[ComponentId]) -> Registry {
     let mut r = Registry::new();
     r.register(ComponentDesc::new(TAG, "tag", vec![]).unwrap()).unwrap();
     r.register_type::<Light>().unwrap();
+    r.register_type::<Renderer>().unwrap();
+    r.register_type::<Active>().unwrap();
     for (c, &id) in m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).zip(ids) {
         r.register(run::component_desc(c, id).unwrap()).unwrap();
     }
@@ -127,9 +138,9 @@ impl Machine {
         let s = Settings::default();
         let script = Script::load(&runtime::engine(&s).unwrap(), s, draw()).unwrap_or_else(|e| panic!("{e}"));
         let m = run::read_manifest(&script).unwrap();
-        let ids = [DIAL, TROUBLE, CROWD, STAGE, CLOCK, STOPPED];
-        // By the manifest's component index, the engine's `Light` among them.
-        let at = [DIAL, TROUBLE, Light::ID, CROWD, STAGE, CLOCK];
+        let ids = OWN;
+        // By the manifest's component index, the engine's among them.
+        let at = [DIAL, TROUBLE, Light::ID, CROWD, STAGE, CLOCK, Renderer::ID, TINT];
         let mut modes: BTreeMap<_, _> = (m.modes.iter())
             .map(|d| {
                 ((at[d.component], d.field as u16), if d.mode == 1 { Mode::Decoupled } else { Mode::Desynchronized })
@@ -137,6 +148,7 @@ impl Machine {
             .collect();
         modes.insert((Light::ID, RANGE), Mode::Decoupled);
         modes.insert((Light::ID, INTENSITY), Mode::Decoupled);
+        modes.insert((Renderer::ID, ACTIVE), Mode::Desynchronized);
         let mut state = SimStore::new(Arc::new(registry(&m, &ids)), 1);
         let mut logic = LocalLogic::new(settings);
         logic.bind(KEY, script, m, &ids, TAG, ENGINE, state.registry()).unwrap_or_else(|e| panic!("{e}"));
@@ -323,6 +335,40 @@ fn a_per_frame_system_places_its_objects_in_the_picture_only() {
     });
 }
 
+/// A player's own value of a drawing's switch hides it on that player's machine only. Whether it is on, a script hears from
+/// the domain's state, for every player alike. No script stops for it, but all of the object's do while the object is off.
+/// Red: an answer from the state with the player's own values in it.
+#[test]
+fn a_players_own_switch_of_a_drawing_is_no_answer_for_scripts() {
+    big_stack(|| {
+        const IT: u128 = 20;
+        let mut m = Machine::new(A);
+        let mut n = 0;
+        let mut set = |m: &mut Machine, show: u32, active: u8, on: u8| {
+            if !m.state.exists(oid(IT)) {
+                m.state.create(oid(IT)).unwrap();
+                m.state.insert_raw(TAG, oid(IT), &[]).unwrap();
+            }
+            let row = [show, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+            m.state.insert_raw(TINT, oid(IT), &row).unwrap();
+            m.state.insert(oid(IT), Renderer { active, ..Renderer::default() }).unwrap();
+            m.state.insert(oid(IT), Active { on, ..Active::default() }).unwrap();
+            // Twice, since a pass's writes are there for the next one.
+            for _ in 0..2 {
+                n += 1;
+                let r = m.pass(Pass::Frame, n * S / 72);
+                assert!(r.faults.is_empty() && r.dropped.is_empty(), "{r:?}");
+            }
+            let own = m.own.0.get(&(oid(IT), Renderer::ID, ACTIVE)).map(|v| v[..] == [1]);
+            (own, m.own(IT, TINT, RUNS).map_or(0, u32::from_le_bytes), m.own(IT, TINT, SEES).map(u32::from_le_bytes))
+        };
+        assert_eq!(set(&mut m, 0, 1, 1), (Some(false), 2, Some(1)), "hidden here, and on for the scripts");
+        assert_eq!(set(&mut m, 1, 0, 1), (Some(true), 4, Some(0)), "shown here, and off for the scripts");
+        assert_eq!(set(&mut m, 0, 1, 0), (Some(true), 4, Some(0)), "with the object off, nothing of it runs");
+        assert_eq!(set(&mut m, 0, 1, 1), (Some(false), 6, Some(1)));
+    });
+}
+
 #[test]
 fn a_stall_and_a_clock_that_steps_back_are_bounded() {
     big_stack(|| {
@@ -409,7 +455,7 @@ fn a_local_script_binds_only_as_local_and_a_shared_one_only_as_shared() {
         let script = Script::load(&e, s, draw()).unwrap();
         let m = run::read_manifest(&script).unwrap();
         assert!(run::is_local(&script, &m));
-        let ids = [DIAL, TROUBLE, CROWD, STAGE, CLOCK, STOPPED];
+        let ids = OWN;
         let r = registry(&m, &ids);
         let err = Loaded::bind(KEY, script, m, &ids, TAG, ENGINE, &r).err().expect("refused");
         assert!(err.0.contains("a local script"), "{}", err.0);
