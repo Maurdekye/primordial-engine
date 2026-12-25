@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index 89e2518438f912dedd3e76622895650216ae801e..af4927db8c9d335623f725d7bde638771c7a99a2 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -1974,7 +1974,7 @@ impl Course {
+         both: &BTreeSet<CellKey>,
+         here: &dyn Here,
+     ) -> BTreeSet<CellKey> {
+-        let Some(all) = by_when_they_begin(job, sides).filter(|_| !job.others_have) else { return BTreeSet::new() };
++        let Some(all) = by_when_they_begin(job, sides).filter(|_| false && !job.others_have) else { return BTreeSet::new() };
+         let r = job.as_of.unwrap_or(Frame(u64::MAX));
+         let were = |w: &Whose| -> (Whose, BTreeSet<CellKey>) {
+             let there = here.where_they_were(w, job.parted).present.into_iter();

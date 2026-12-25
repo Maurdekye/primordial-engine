@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/course.rs b/crates/pe-diverge/src/course.rs
+index 89e2518438f912dedd3e76622895650216ae801e..fa89f85d9052988fc43f041fc13377c136e47ab1 100644
+--- a/crates/pe-diverge/src/course.rs
++++ b/crates/pe-diverge/src/course.rs
+@@ -1983,7 +1983,7 @@ impl Course {
+         let were: Vec<(Whose, BTreeSet<CellKey>)> = all.iter().map(were).collect();
+         let is_mine = |cells: &BTreeSet<CellKey>| {
+             let there = were.iter().find(|(_, had)| cells.iter().any(|c| had.contains(c)));
+-            there.or(were.first()).is_some_and(|(w, _)| w.who == self.cfg.me)
++            there.and(were.first()).is_some_and(|(w, _)| w.who == self.cfg.me)
+         };
+         hang_together(both, sides.map(|g| &g.noted), self.cfg.strip).into_iter().filter(is_mine).flatten().collect()
+     }
