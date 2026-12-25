@@ -1,0 +1,74 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c4677f36c559f96bea42b8dc71ba594945d672c8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "way_out::",
+    "returning::",
+    "sim::tests::a_return_",
+    "sim::tests::two_who_step",
+    "sim::tests::one_who_",
+    "sim::tests::what_one_of_three",
+    "sim::tests::what_made_two",
+    "sim::tests::whoever_drops_out_twice"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a9538716ca9ab8036990d5537549d5e544d01fd2",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "returning::"
+   ],
+   "fails": [
+    "whoever_waits_for_somebody_who_is_heard_isn_t_sent_away",
+    "what_stands_still_for_a_reason_gets_on"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2208542b225f81239fc9fcd4c1780a4d6dd2dcd9",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--",
+    "returning::"
+   ],
+   "fails": [
+    "whoever_waits_for_somebody_who_is_heard_isn_t_sent_away",
+    "what_stands_still_for_a_reason_gets_on",
+    "a_link_that_is_quiet_for_a_moment_costs_nobody_their_history"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
