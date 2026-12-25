@@ -74,6 +74,11 @@ pub trait ImportSink: Send {
     /// Called on the browser's worker thread, never the render or the simulation thread. Work of more than a few
     /// seconds belongs on a thread of the sink's own, or the browser stops answering.
     fn picked(&mut self, files: Vec<Picked>, here: &Here, from: TakeOutPose) -> Vec<Result<String, String>>;
+    /// What the player is to know of the files that the last [`ImportSink::picked`] put in, if anything. It asks nothing: they
+    /// are in.
+    fn still_tells(&mut self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// The sinks of a session, in the order they are asked.

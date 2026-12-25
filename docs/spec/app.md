@@ -2062,7 +2062,8 @@ panel sits to the right of the menu's, turned 20 degrees toward the head, and is
 An artifact (the user's artifacts principle; @coordinator-opus's D1 to D5): a small slab named `Archive` (a placeholder
 name), one of the built-ins, as the Index is, so it is taken out or added to My Domain like any of them (crate::archive).
 
-- **Its panel** shows beside the hand that holds it, only on this machine. The other hand's trigger clicks it, or the
+- **Its panel** shows beside the hand that holds it, only on this machine; in the window it is in the picture, right of
+  its middle, as is the Index's and a held file's (`artifact::place`). The other hand's trigger clicks it, or the
   mouse in the window. It starts with the folders the player allowed, then their home folder and drives (`/` on Linux)
   to look for others, and lists folders and the files something in the game can use, 8 to a page, saying how many
   others it left out. Hidden files and folders are never listed.
@@ -2826,6 +2827,11 @@ as a new device / object automstically"). `crate::media` makes the object:
   in front of the player, facing them. Copies are saved where the Archive saves, in the Gnosarium folder.
 - **What a file is** comes from its first bytes, never from its name. One that says it is a sound or a picture and doesn't
   decode is a card. The game never runs a file, and opens none but with its decoders.
+- **What it says about whoever made it** (where, when, with what) is taken out before it is stored (blobs.md 2a). A damaged
+  picture isn't shared. Nothing asks before a file is shared (the user's ruling, 2026-12-25). Below the
+  files of a folder stands "Files you choose are shared with everyone here, with their names.", and after sharing one that may still
+  say it, also one of a kind that nobody looks into yet (FLAC, Ogg and WAV sounds, 3D files, documents, archives), the player
+  reads "This file may still say where and when it was made."
 - **Its bytes** go into this machine's store in chunks before the edit is made, and the others fetch them (blobs.md 2a). A
   card shows how much has come.
 - **The buttons on a sound** (`crate::mediaui`): aim within 5 m and press. A press is an ordinary edit of the `Playback`, so
@@ -2884,10 +2890,12 @@ so the same script is the two-process acceptance test.
 **The acceptance test** is `crates/pe-app/tests/demo.rs`: both machines run headless (section 4, step 6) on loopback,
 and each agent is the test binary again, launched by `--agent`. A's agent commits pe-logic's lamp, binds it to the
 preset's Lamp with the script's `Blink` and `Glow` (a period long enough that it stays on), waits for the warm glow,
-then commits a version that glows blue. B's agent reads B's own Lamp through B's MCP and finds the first blue frame
-among the kept ones: it must be `F + 2`, where `F` is the activation frame A's `mine` reports, and `F + 1` warm. The
-new code runs from `F + 1` (logic.md 6.2 step 3), and a snapshot at frame f is the state before f is stepped (3.1),
-so `F + 2` is the first state the new code wrote (@vdw-physics's reading of the first run with the bind fixed).
+then commits a version that glows blue, one brighter at each step. B's agent reads B's own Lamp through B's MCP at
+every kept frame around the change: warm up to `F + 1`, where `F` is the activation frame A's `mine` reports, and blue
+from `F + 2`, at the brightness that says the new code began at `F + 1`. The new code runs from `F + 1` (logic.md 6.2
+step 3), and a snapshot at frame f is the state before f is stepped (3.1), so `F + 2` is the first state the new code wrote (@vdw-physics's reading of the first run with the bind fixed). The
+brightness is there because a machine that steps several frames at once publishes only the last (api.md 9.1): one blue
+frame is enough to tell when the change came, whichever frames were never published.
 Touch isn't in it: headless has no hands, so a person checks touch in the demo itself. Last, A replays its session
 from frame 0 (next paragraph), and the root at every signature frame A signed must be the signed one.
 

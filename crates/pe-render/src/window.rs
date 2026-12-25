@@ -201,6 +201,7 @@ struct Pointer {
     turns: u32,
     /// Left presses since the last frame.
     clicks: u32,
+    grip: crate::desktop_hand::MouseGrip,
     /// The look's drag since the last frame, pixels: the walker's turn and pitch.
     look: [f64; 2],
     /// Ctrl is down (Ctrl+V pastes into a text field).
@@ -210,6 +211,19 @@ struct Pointer {
     typing: bool,
     /// The keys typed since the last frame, while `typing`.
     typed: Vec<crate::menu::Typed>,
+}
+
+impl Pointer {
+    fn left_button(&mut self, down: bool) {
+        self.clicks += u32::from(down && !self.left);
+        self.left = down;
+    }
+
+    /// Whether the mouse holds the hand closed in this frame, whose menus gave `ui`. The clicks are used up.
+    fn closes_hand(&mut self, ui: Option<&crate::menu::UiOutput>) -> bool {
+        let clicks = std::mem::take(&mut self.clicks);
+        self.grip.closed(self.left, clicks, ui)
+    }
 }
 
 /// A movement key's place in [`Pointer::keys`].
@@ -441,6 +455,8 @@ impl Gfx {
         }
         surface.configure(&ctx.device, &config);
         let mut renderer = Renderer::new(ctx, cfg.render);
+        // The window goes at once, and the home is saved, however long a driver is at a player's shader.
+        renderer.leave_compiles();
         if let Some(source) = cfg.presenter.mesh_source() {
             renderer.set_mesh_source(source);
         }
@@ -720,7 +736,8 @@ impl DesktopView {
             (x / size[0].max(1) as f64 * 2.0 - 1.0, 1.0 - y / size[1].max(1) as f64 * 2.0)
         });
         let (tx, ty) = ((fov.right as f64).tan(), (fov.up as f64).tan());
-        let dir = camera.pose.rot * DVec3::new(nx * tx, ny * ty, -1.0).normalize();
+        let pointed = DVec3::new(nx * tx, ny * ty, -1.0).normalize();
+        let dir = camera.pose.rot * pointed;
         let roll = (self.pointer.keys[7] as i32 - self.pointer.keys[6] as i32) as f64;
         // The menus first: a press that lands on a panel is theirs, and the hand doesn't see it.
         let ui_out = self.cfg.ui.as_mut().map(|ui| {
@@ -750,8 +767,8 @@ impl DesktopView {
                 keyboard: true,
             })
         });
-        self.pointer.clicks = 0;
-        let ui_took = ui_out.as_ref().is_some_and(|o| o.took[2]);
+        let left = self.pointer.closes_hand(ui_out.as_ref());
+        let dir = camera.pose.rot * self.pointer.grip.aims(pointed, ui_out.as_ref());
         // A text field took the keyboard: the controls held then let go, so the player stops where they are.
         let typing = ui_out.as_ref().is_some_and(|o| o.text);
         if typing && !self.pointer.typing {
@@ -763,7 +780,7 @@ impl DesktopView {
             at: now,
             origin: camera.pose.pos,
             dir,
-            left: self.pointer.left && !ui_took,
+            left,
             shift: self.pointer.shift,
             wheel: std::mem::take(&mut self.pointer.wheel),
             roll,
@@ -970,12 +987,7 @@ impl DesktopView {
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
                 match button {
-                    MouseButton::Left => {
-                        if down && !self.pointer.left {
-                            self.pointer.clicks += 1;
-                        }
-                        self.pointer.left = down;
-                    }
+                    MouseButton::Left => self.pointer.left_button(down),
                     MouseButton::Right => {
                         self.pointer.right = down;
                         self.pointer.last_drag = if down { self.pointer.pos } else { None };
@@ -1113,6 +1125,43 @@ pub fn run_desktop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What has a panel stays in the hand as the button goes up, also while the pointer crosses the panel with it still down;
+    /// a click on the panel or a menu is theirs, and one beside them puts it down, once, and takes nothing. All else is held
+    /// for as long as the button is.
+    #[test]
+    fn what_has_a_panel_stays_in_the_hand_until_a_click_beside_it() {
+        use crate::menu::UiOutput;
+        let ui = |stays, took| UiOutput { stays, took: [false, false, took], ..Default::default() };
+        let mut p = Pointer::default();
+        let mut hand = |button: Option<bool>, stays: bool, took: bool| {
+            button.into_iter().for_each(|down| p.left_button(down));
+            p.closes_hand(Some(&ui(stays, took)))
+        };
+        // A plain thing, and a press that a menu takes.
+        assert!(!hand(None, false, false) && hand(Some(true), false, false) && hand(None, false, false));
+        assert!(!hand(Some(false), false, false) && !hand(Some(true), false, true) && !hand(Some(false), false, false));
+        // One with a panel: the view says so only after a while.
+        assert!(hand(Some(true), false, false) && hand(None, true, false) && hand(None, true, true));
+        assert!(hand(Some(false), true, false) && hand(None, true, false), "without the button");
+        assert!(hand(Some(true), true, true) && hand(Some(false), true, false), "its button is pressed");
+        assert!(!hand(Some(true), true, false), "a click beside it");
+        assert!(!hand(None, true, false) && !hand(None, false, false), "and that press takes nothing");
+        assert!(!hand(Some(false), false, false) && hand(Some(true), false, false), "the next one does");
+        // Let go of before the view shows it held: that stays so once the view does, and after it.
+        assert!(!hand(Some(false), false, false));
+        assert!(
+            (0..3).all(|_| !hand(None, true, false)) && !hand(None, false, false),
+            "a quick click takes and lets go"
+        );
+        assert!(hand(Some(true), false, false) && hand(None, true, false) && hand(Some(false), true, false));
+        // While the pointer is on the panel, the hand points where it last did beside it.
+        let (aside, on, off) = (DVec3::new(-0.1, 0.0, -1.0), DVec3::new(0.3, 0.0, -1.0), DVec3::new(0.9, 0.0, -1.0));
+        let over = UiOutput { stays: true, over: true, ..Default::default() };
+        assert_eq!(p.grip.aims(aside, Some(&ui(true, false))), aside);
+        assert_eq!([on, off].map(|d| p.grip.aims(d, Some(&over))), [aside; 2]);
+        assert_eq!(p.grip.aims(off, Some(&ui(true, false))), off);
+    }
 
     /// Keys typed into a text field: the layout's characters, Backspace that repeats, one Enter or Escape per press,
     /// Ctrl+V as paste and nothing else with Ctrl.

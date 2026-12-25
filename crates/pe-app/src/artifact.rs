@@ -5,14 +5,15 @@
 //! - [`held`]: which artifact a local hand holds in the frame view, and with which hand.
 //! - [`Named`]: whether what a local hand holds has the artifact's name. Only what is held is asked for, so nothing goes
 //!   over the world's objects.
-//! - [`above_hand`]: a panel's place over the holding hand, facing the head. Which rays aim at it is the artifact's
-//!   own business.
+//! - [`place`]: a panel's place, by the holding hand in VR and in the picture in the window. Which rays aim at it is the
+//!   artifact's own business.
 //! - Spawning one is [`crate::spawn::copy_tx`]: a copy of a template, renamed, with components set.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
 
 use glam::{DQuat, DVec3};
+use pe_render::menu::{MenuPanel, UiInput};
 use pe_render::pose::{WorldPose, offset_vec};
 use pe_seams::view::{FrameView, Hand, ViewFlags};
 use pe_seams::world_api::{Caller, ObjRef, Query, Selector, WorldApi};
@@ -78,6 +79,32 @@ fn is_named(api: &dyn WorldApi, c: &Caller, id: ObjectId, name: &str) -> bool {
     api.query(c, &q).is_ok_and(|r| r.objects.iter().any(|o| o.name == name))
 }
 
+/// Puts `panel`, whose content and scale are set, where the player reads it: in VR by the `hand` that holds the artifact
+/// ([`beside_hand`]), in the window in the picture ([`in_view`]), since the mouse's ray starts at the camera itself.
+pub fn place(panel: &mut MenuPanel, hand: Pos, input: &UiInput, above: f64, aside: f64) {
+    panel.pose = if input.draw_rays {
+        beside_hand(hand, &input.head, above, aside, input.scale)
+    } else {
+        in_view(&input.head, panel.size()[1], input.scale)
+    };
+}
+
+/// A panel's pose in the window's picture: flat to it, to the right of the middle, going with the camera so that the mouse
+/// can reach it. As near as `height` (metres) lets it be seen whole.
+fn in_view(camera: &WorldPose, height: f64, scale: f64) -> WorldPose {
+    let ahead = (height / 2.0 / (IN_PICTURE * HALF_PICTURE)).max(NEAREST * scale);
+    camera.moved(camera.rot * DVec3::new(ahead * RIGHT, 0.0, -ahead)).with_rot(camera.rot)
+}
+
+/// Half the window's picture, up from its middle, a metre ahead: its field of view is 1 radian high.
+const HALF_PICTURE: f64 = 0.546;
+/// How much of that height a panel takes at most.
+const IN_PICTURE: f64 = 0.85;
+/// The nearest a panel comes to the camera, m at scale 1.
+const NEAREST: f64 = 0.45;
+/// How far to the right of the middle it is, against its distance.
+const RIGHT: f64 = 0.5;
+
 /// A panel's pose by `hand`, upright, facing `head`: `above` it and `aside` to the right as the head sees it (negative:
 /// the left), both in metres at a rig scale of 1. An artifact's panel goes to its hand's outer side, so what the hand
 /// points at stays in view.
@@ -89,4 +116,36 @@ pub fn beside_hand(hand: Pos, head: &WorldPose, above: f64, aside: f64, scale: f
     let to = offset_vec(at.pos - head.pos);
     let level = DVec3::new(to.x, 0.0, to.z).try_normalize().unwrap_or(DVec3::NEG_Z);
     WorldPose { pos: at.pos, rot: DQuat::from_rotation_arc(DVec3::NEG_Z, level) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In the window a panel is whole in the picture, however tall it is and wherever the player looks.
+    #[test]
+    fn in_the_window_a_panel_is_whole_in_the_picture() {
+        for scale in [0.5, 1.0, 3.0] {
+            for (yaw, pitch) in [(0.0, 0.0), (1.6, 0.4), (3.1, -1.2), (-1.5, 1.4)] {
+                let rot = DQuat::from_rotation_y(yaw) * DQuat::from_rotation_x(pitch);
+                let camera = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY }.moved(DVec3::new(900.0, 2.0, -7.0));
+                let camera = camera.with_rot(rot);
+                for size in [[0.2, 0.05], [0.2, 0.6], [0.2, 0.9]].map(|s| s.map(|m| m * scale)) {
+                    let p = in_view(&camera, size[1], scale);
+                    for (x, y) in [(-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5)] {
+                        let corner = p.moved(p.rot * DVec3::new(x * size[0], y * size[1], 0.0)).pos;
+                        let seen = rot.inverse() * offset_vec(corner - camera.pos);
+                        let (across, up) = (seen.x / -seen.z, seen.y / -seen.z);
+                        // Also in a picture of 4 to 3.
+                        let half = (0.5f64).tan();
+                        assert!(
+                            seen.z < 0.0 && up.abs() < half && across.abs() < half * 4.0 / 3.0,
+                            "{size:?} {seen:?}"
+                        );
+                        assert!(across > 0.0, "beside the middle, which stays free: {size:?} {seen:?}");
+                    }
+                }
+            }
+        }
+    }
 }
