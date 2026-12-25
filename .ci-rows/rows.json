@@ -1,0 +1,77 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e4453219591e89efedd97a2d2df14cd747a158a2",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "leap::",
+    "a_slow_player",
+    "nobody_waits_for_good_for_a_slow_player",
+    "whoever_comes_to_a_slow_player_s_place",
+    "two_slow_players",
+    "what_a_slow_player_s_late",
+    "whoever_is_left_alone_on_their_way"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "59fe4a2e869bc80e299eeb3808ed0dfd5f2ede63",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "leap::",
+    "a_slow_player_stays"
+   ],
+   "fails": [
+    "leap::tests::nobody_goes_over_for_being_slow_who_would_throw_away_more",
+    "leap::tests::whoever_is_apart_counts_with_the_parting",
+    "sim::tests::a_slow_player_stays_as_long_as_going_over_would_throw_away_more"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4c88faf6cf1f69b77c7555d2d3726151583ff6c1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "leap::"
+   ],
+   "fails": [
+    "leap::tests::whoever_is_apart_counts_with_the_parting"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
