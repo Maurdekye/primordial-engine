@@ -248,3 +248,37 @@ fn isotropic_inertia_tolerance() {
     destroy_hull(rock);
     destroy_hull(complex);
 }
+
+/// Primordial Engine fork: a flat body's own torque turns its spin and never makes it much faster, however fast it is, in any
+/// direction. The one Newton iteration alone makes some of these spin hundreds of times faster.
+#[test]
+fn a_fast_spin_isnt_blown_up_by_its_own_torque() {
+    let (plank, sword) = (make_box_hull(1.0, 0.1, 0.8), make_box_hull(1.0, 0.2, 0.02));
+    let speeds = [1.0f32, 47.0, 94.0, 260.0, 1200.0, 2.4e4, 1.0e9, 1.0e15];
+    for (hull, speed) in [&plank, &sword].into_iter().flat_map(|hull| speeds.map(|speed| (hull, speed))) {
+        let mut world_def = default_world_def();
+        world_def.gravity = VEC3_ZERO;
+        let mut world = World::new(&world_def);
+        let bodies: Vec<_> = (0..1000)
+            .map(|n| {
+                // Spread evenly over the directions.
+                let (z, turn) = (1.0 - (n as f32 + 0.5) / 500.0, 2.399_963 * n as f32);
+                let flat = (1.0 - z * z).sqrt();
+                let mut def = default_body_def();
+                def.type_ = BodyType::Dynamic;
+                def.position.x = (5.0 * n as f32) as _;
+                def.allow_fast_rotation = true;
+                def.angular_velocity = Vec3 { x: speed * flat * turn.cos(), y: speed * flat * turn.sin(), z: speed * z };
+                let id = create_body(&mut world, &def);
+                create_hull_shape(&mut world, id, &default_shape_def(), &hull.base);
+                id
+            })
+            .collect();
+        world.step(1.0 / 240.0, 1);
+        for id in bodies {
+            let now = length(body_get_angular_velocity(&world, id));
+            let most = if speed < 100.0 { 1.1 } else { 2.01 };
+            assert!(now <= most * speed, "{speed} rad/s became {now}");
+        }
+    }
+}
