@@ -1,0 +1,22 @@
+[package]
+name = "pe-shader"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Players' own shaders: an author's WGSL read, checked, and written out for the renderer"
+
+# @shader-lang owns this crate and its manifest (@ticket:primordial-engine/custom-shader-materials-players-write-a-shader-a).
+[features]
+# The game's side: starts `pe-shader-read` in a sandbox and checks its answer. The program itself is built without it.
+host = ["dep:pe-sandbox"]
+
+[dependencies]
+# The version wgpu brings, so that both read the same text alike.
+naga = { version = "=30.0.1", default-features = false, features = ["wgsl-in", "wgsl-out"] }
+pe-world = { path = "../pe-world" }
+pe-sandbox = { path = "../pe-sandbox", optional = true }
+
+[[test]]
+name = "apart"
+required-features = ["host"]
