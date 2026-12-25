@@ -124,18 +124,28 @@ struct Shaper {
     sent_bytes: usize,
     /// Shape only packets to or from this address; `None`, every pair.
     only: Option<SocketAddr>,
+    /// All that goes to one address waits in one queue, as at its own downlink.
+    by_receiver: bool,
 }
 
 impl Shaper {
     fn new(bytes_per_s: u64, queue_bytes: usize) -> Self {
-        Self { bytes_per_s, queue_bytes, queues: BTreeMap::new(), dropped: 0, sent_bytes: 0, only: None }
+        Self {
+            bytes_per_s,
+            queue_bytes,
+            queues: BTreeMap::new(),
+            dropped: 0,
+            sent_bytes: 0,
+            only: None,
+            by_receiver: false,
+        }
     }
 
     /// When a packet of `len` UDP bytes from `from` to `to`, offered at `now`, has fully left; `None` if the queue
     /// is full and it is dropped.
     fn depart(&mut self, now: HostTime, from: SocketAddr, to: SocketAddr, len: usize) -> Option<HostTime> {
         let wire = len + 28;
-        let q = self.queues.entry((from, to)).or_default();
+        let q = self.queues.entry((if self.by_receiver { to } else { from }, to)).or_default();
         while q.front().is_some_and(|(t, _)| *t <= now) {
             q.pop_front();
         }
@@ -752,10 +762,15 @@ fn voice_cell(shaper: Option<Shaper>, talk: bool) -> Cell {
 
 /// A and B joined through `shaper` from the first packet, so the link's base RTT is the thin link's own.
 fn joined_through(shaper: Option<Shaper>) -> (Net, usize, usize) {
+    joined_over(10, shaper, |_| {})
+}
+
+/// The same with a one-way delay of `delay_ms`, and with both configs tweaked.
+fn joined_over(delay_ms: i64, shaper: Option<Shaper>, tweak: impl Fn(&mut Config)) -> (Net, usize, usize) {
     let mut net = Net::new();
-    net.shaper = shaper;
-    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
-    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    (net.shaper, net.delay_ms) = (shaper, delay_ms);
+    let a = net.add_with(1, "10.0.0.1:4433", true, "pe 0.1", &tweak);
+    let b = net.add_with(2, "10.0.0.2:4433", false, "pe 0.1", &tweak);
     let inv = net.invite(a);
     let now = net.now;
     net.nodes[b].core.dial(now, &inv);
@@ -1965,6 +1980,171 @@ fn tail(tweak: impl Fn(&mut Config), outage_ms: u32, moving: bool) -> Tail {
     Tail { heard, caught_up }
 }
 
+/// What a link lets through is bounded by how much may be on its way unacknowledged (transport.md 4.2). As it was: 64 KiB, whatever the line is like.
+fn fixed(c: &mut Config) {
+    c.w_send_most = c.w_send;
+}
+
+const MIB: usize = 1 << 20;
+
+/// `from` each give `to` so many MiB of a world, with a small action every 33 ms beside it. How much of it is there after each 100 ms of `ms`, and
+/// how long each action took, with when it left.
+fn gives(net: &mut Net, from: &[usize], to: usize, mib: usize, ms: u32) -> (Vec<usize>, Vec<(i64, i64)>) {
+    let (start, key) = (net.now, net.nodes[to].key);
+    net.nodes[to].got.clear();
+    for &i in from {
+        for n in 0..mib {
+            net.nodes[i].core.send(key, Lane::Repair, Bytes::from(vec![n as u8; MIB]));
+        }
+    }
+    let mut there = Vec::new();
+    for t in 0..ms {
+        if t % 33 == 0 {
+            let at = net.now.0.to_le_bytes();
+            from.iter()
+                .for_each(|&i| net.nodes[i].core.send(key, Lane::Action, Bytes::from([&at[..], &[0; 22]].concat())));
+        }
+        net.run(1);
+        if t % 100 == 99 {
+            there.push(net.nodes[to].got.iter().filter(|r| r.lane == Lane::Repair).map(|r| r.bytes.len()).sum());
+        }
+    }
+    let sent = |r: &Received| i64::from_le_bytes(r.bytes[..8].try_into().unwrap());
+    let actions = net.nodes[to].got.iter().filter(|r| r.lane == Lane::Action);
+    let took = actions.map(|r| ((sent(r) - start.0) / 1_000_000, (r.at.0 - sent(r)) / 1_000_000)).collect();
+    (there, took)
+}
+
+/// (@harness-eng's measurement) Joining a large world took longer the longer the ping was: 12 MiB over 120 ms there and back, at 64 KiB a round trip. The line
+/// carries far more. Red with the window fixed.
+#[test]
+fn a_world_comes_as_fast_as_a_long_line_carries_it() {
+    let after = |tweak: fn(&mut Config)| {
+        let (mut net, a, b) = joined_over(60, None, tweak);
+        let (there, _) = gives(&mut net, &[a], b, 12, 30_000);
+        there.iter().position(|n| *n >= 12 * MIB).map(|n| (n + 1) * 100)
+    };
+    let (was, is) = (after(fixed), after(|_| {}));
+    eprintln!("12 MiB over 120 ms: {was:?} ms with 64 KiB on its way, {is:?} ms now");
+    assert!(was.is_some_and(|t| t > 20_000), "it tests nothing: {was:?}");
+    assert!(is.is_some_and(|t| t < 5_000), "{is:?}");
+}
+
+/// The worst wait of an action sent after `from`, and how much came in the time.
+fn worst(there: &[usize], took: &[(i64, i64)], from: i64) -> (i64, usize) {
+    (took.iter().filter(|(at, _)| *at >= from).map(|t| t.1).max().unwrap(), *there.last().unwrap())
+}
+
+/// (@engine-architect, @design-reviewer) An uplink of 10 Mbit/s whose router keeps half a second of packets. A world goes out over it for 20 s, and the giver's hands
+/// aren't noticeably later for it than they were with 64 KiB on the way. The guard sees a queue only a round trip after it began. Red with the window left open
+/// whatever the queue, and with it opened at once after each queue: Cubic's own window stays large, since nothing is lost.
+#[test]
+fn a_world_on_its_way_leaves_the_actions_their_time_on_a_thin_line() {
+    let cell = |tweak: fn(&mut Config)| {
+        let (mut net, a, b) = joined_over(60, Some(Shaper::new(1_250_000, 625_000)), tweak);
+        let (there, took) = gives(&mut net, &[a], b, 40, 22_000);
+        eprintln!("the first two seconds: {:?}", worst(&there, &took, 0));
+        worst(&there, &took, 2_000)
+    };
+    let (was, is) = (cell(fixed), cell(|_| {}));
+    eprintln!("10 Mbit/s, 120 ms: (worst wait of an action in ms, bytes) {was:?} with 64 KiB, {is:?} now");
+    assert!(is.0 <= was.0 + 50, "{is:?} against {was:?}");
+    assert!(is.1 * 10 > was.1 * 13, "and it comes faster: {is:?} against {was:?}");
+}
+
+/// (@design-reviewer) A world went out over a long line that carries it, so the window is wide. After five quiet seconds something else has filled the line up to
+/// 10 Mbit/s, and another world goes out: it starts from the beginning, as on a new link to such a line. Red with the window taken back only once bytes wait: by then the first of it is
+/// in quinn, as much as the old window lets in.
+#[test]
+fn after_a_break_a_world_does_not_go_out_all_at_once() {
+    let thin = || Shaper::new(1_250_000, 625_000);
+    let (mut net, a, b) = joined_over(60, None, |_| {});
+    let (there, _) = gives(&mut net, &[a], b, 24, 6_000);
+    assert_eq!(there.last(), Some(&(24 * MIB)), "it tests nothing");
+    net.run(5_000);
+    net.shaper = Some(thin());
+    let (there, took) = gives(&mut net, &[a], b, 10, 10_000);
+    let again = worst(&there, &took, 0);
+    let (mut net, a, b) = joined_over(60, Some(thin()), |_| {});
+    let (there, took) = gives(&mut net, &[a], b, 10, 10_000);
+    let new = worst(&there, &took, 0);
+    eprintln!(
+        "10 Mbit/s, 120 ms, from the start on: (worst wait of an action in ms, bytes) {new:?} on a new link, {again:?} after a break"
+    );
+    assert!(again.0 <= new.0 + 30, "{again:?} against {new:?}");
+}
+
+/// (@design-reviewer) Longer than the guard remembers the line without a queue (`W_base`, 30 s): at 10 Mbit/s and 20 ms, 64 KiB alone keep one standing, and in the end it counts as
+/// the line's own delay. What the window builds on top of it stays small all the same.
+#[test]
+fn a_queue_that_counts_as_the_line_s_own_delay_does_not_grow() {
+    let cell = |tweak: fn(&mut Config)| {
+        let (mut net, a, b) = joined_over(10, Some(Shaper::new(1_250_000, 625_000)), tweak);
+        let (there, took) = gives(&mut net, &[a], b, 64, 45_000);
+        worst(&there, &took, 30_000)
+    };
+    let (was, is) = (cell(fixed), cell(|_| {}));
+    eprintln!("10 Mbit/s, 20 ms, after 30 s: (worst wait of an action in ms, bytes) {was:?} with 64 KiB, {is:?} now");
+    assert!(is.0 <= was.0 + 50, "{is:?} against {was:?}");
+}
+
+/// (@design-reviewer) Somebody who joins gets the world from two at once, over one downlink of 10 Mbit/s. Each giver sees the queue that both build.
+#[test]
+fn two_who_give_a_world_at_once_share_a_thin_line() {
+    let cell = |tweak: fn(&mut Config)| {
+        let mut net = Net::new();
+        net.delay_ms = 60;
+        let a = net.add_with(1, "10.0.0.1:4433", true, "pe 0.1", tweak);
+        let c = net.add_with(3, "10.0.0.3:4433", true, "pe 0.1", tweak);
+        let b = net.add_with(2, "10.0.0.2:4433", false, "pe 0.1", tweak);
+        let inv = net.invite(a);
+        for i in [c, b] {
+            let now = net.now;
+            net.nodes[i].core.dial(now, &inv);
+            for _ in 0..20 {
+                net.run(100);
+                net.admit_all(a);
+                net.admit_all(c);
+            }
+        }
+        let (kb, kc) = (net.nodes[b].key, net.nodes[c].key);
+        assert!(net.up(a, kb) && net.up(c, kb) && net.up(b, kc), "both are linked to them");
+        let only = Some(net.nodes[b].addr);
+        net.shaper = Some(Shaper { only, by_receiver: true, ..Shaper::new(1_250_000, 625_000) });
+        let (there, took) = gives(&mut net, &[a, c], b, 20, 22_000);
+        worst(&there, &took, 2_000)
+    };
+    let (was, is) = (cell(fixed), cell(|_| {}));
+    eprintln!("two givers, 10 Mbit/s, 120 ms: (worst wait of an action in ms, bytes) {was:?} with 64 KiB, {is:?} now");
+    assert!(is.0 <= was.0 + 50, "{is:?} against {was:?}");
+    assert!(is.1 * 10 >= was.1 * 9, "and it comes no slower: {is:?} against {was:?}");
+}
+
+/// A link goes silent while a world is on its way, with far more than 64 KiB in its window: no more of it goes into the outage than did with that (6.5), and all of it arrives
+/// once the link is back.
+#[test]
+fn a_wide_window_puts_no_more_into_an_outage() {
+    let into = |tweak: fn(&mut Config)| {
+        let (mut net, a, b) = joined_over(60, None, tweak);
+        gives(&mut net, &[a], b, 30, 2_500);
+        net.dead = vec![net.nodes[a].addr, net.nodes[b].addr];
+        // Silence is noticed after three round trips: until then it can't know.
+        net.run(350);
+        let before = net.swallowed;
+        net.run(4_650);
+        let during = net.swallowed - before;
+        net.dead.clear();
+        net.run(75_000);
+        let there: usize = net.nodes[b].got.iter().filter(|r| r.lane == Lane::Repair).map(|r| r.bytes.len()).sum();
+        eprintln!("{before} B before the silence can be noticed");
+        (during, there)
+    };
+    let (was, is) = (into(fixed), into(|_| {}));
+    eprintln!("from 0.35 s to 5 s of an outage: (bytes sent, bytes there in the end) {was:?} with 64 KiB, {is:?} now");
+    assert!(is.0 <= was.0 + 80 * 1024, "{is:?} against {was:?}");
+    assert_eq!((was.1, is.1), (30 * MIB, 30 * MIB));
+}
+
 #[test]
 fn quinn_s_plain_backoff_leaves_a_dark_tail_after_an_outage() {
     // The problem, kept as a measurement: with the probe off, a 10 s outage leaves at least one side dark for
@@ -2656,6 +2836,38 @@ fn a_member_s_tokenless_dial_after_a_refusal_links_and_is_skipped_while_live() {
     net.nodes[d].core.dial_member(now, ka, &[addr_a]);
     net.run(100);
     assert!(requests(&net.nodes[a]).is_empty(), "no dial while the link is live");
+}
+
+/// The same where the member lists an address that answers nobody, besides the right one: a player who quits and is back at once is refused
+/// until the member knows of it, and its next dial goes out all the same. Red with every dial to the member waiting for the dead one:
+/// for 30 s it wasn't dialled again (case 26, @provenance-eng).
+#[test]
+fn a_dial_that_nobody_answers_holds_up_none_at_the_other_addresses() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let d = net.add(4, "10.0.0.4:4433", true, "pe 0.1");
+    let (ka, kd) = (net.nodes[a].key, net.nodes[d].key);
+    let nobody: SocketAddr = "192.168.1.20:4433".parse().unwrap();
+    net.dead.push(nobody);
+    let addrs = [nobody, net.nodes[a].addr];
+    let requests = |n: &Node| n.events.iter().filter(|e| matches!(e, NetEvent::JoinRequest { .. })).count();
+    let now = net.now;
+    net.nodes[d].core.dial_member(now, ka, &addrs);
+    net.run(100);
+    assert_eq!(requests(&net.nodes[a]), 1);
+    let now = net.now;
+    net.nodes[a].core.refuse(now, kd, Refusal { code: CloseCode::NotAdmitted, detail: "not yet".into() });
+    net.run(1_900);
+    assert!(refused(&net.nodes[d]).is_some(), "D was refused");
+    net.nodes[a].events.clear();
+    let now = net.now;
+    net.nodes[d].core.dial_member(now, ka, &addrs);
+    net.run(100);
+    assert_eq!(requests(&net.nodes[a]), 1, "dialled again where it answers");
+    net.admit_all(a);
+    net.admit_all(d);
+    net.run(200);
+    assert!(net.up(a, kd) && net.up(d, ka), "linked: {:?} / {:?}", net.nodes[a].events, net.nodes[d].events);
 }
 
 /// A joiner welcomed at once and then refused (9.4): a join by address's link is up before the inviter decides, and
