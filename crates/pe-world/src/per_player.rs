@@ -167,7 +167,7 @@ pub struct FeedKey {
 pub struct FeedValue {
     pub value: Vec<u8>,
     pub frame: Frame,
-    /// The input's index in its frame's applied order.
+    /// Where it stands among the others' of that frame ([`crate::World::index_in`]).
     pub index: u32,
 }
 
@@ -624,7 +624,7 @@ pub(crate) enum NotPerPlayer {
 
 /// What no field mode may name, each with why: a whole component (`None`) or one field of it. The one list to change
 /// when a ruling moves one.
-pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 31] = {
+pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 34] = {
     use crate::components::ids;
     use NotPerPlayer::{CrossField, Enum, Reserved, RuleRead, StepRead};
     [
@@ -644,6 +644,7 @@ pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 31]
         (ids::ACCESS, None, RuleRead),
         (ids::INVITED, None, RuleRead),
         (ids::SCRIPTS_HELD, None, RuleRead),
+        (ids::SIM_RANGE, None, RuleRead),
         (ids::LIGHT, Some("kind"), Enum),
         // `Light::invalid_angle`: a spot's 0 <= inner <= outer <= pi/2, any other kind's angles 0.
         (ids::LIGHT, Some("inner_angle"), CrossField),
@@ -669,6 +670,8 @@ pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 31]
         (ids::MATERIAL, Some("blend"), Enum),
         (ids::STANDARD, Some("flags"), Enum),
         (ids::FOLDER, Some("flags"), Reserved),
+        (ids::ONE_THING, Some("flags"), Reserved),
+        (ids::SEPARATE, Some("flags"), Reserved),
     ]
 };
 
@@ -731,7 +734,7 @@ impl PerPlayerView {
         let protection = crate::components::ids::PROTECTION;
         let kept = was.store.keep_columns(&[protection, ComponentId::NODE]);
         let mut tops = self.store.changed_rows(&kept, protection);
-        // Of a `Node` row only the parent counts: a new sibling writes it too.
+        // Of a `Node` row only the parent counts: an edit of any row writes it too.
         let mut moved = self.store.changed_rows(&kept, ComponentId::NODE);
         moved.retain(|&o| self.store.parent(o) != was.store.parent(o));
         tops.append(&mut moved);
@@ -756,6 +759,7 @@ impl crate::World {
         Some(PerPlayerView {
             tables: std::sync::Arc::clone(&self.per_player),
             members: self.members.keys().copied().collect(),
+            // In a part: of what is here, for what is here.
             holders: self.claims.iter().map(|(o, c)| (*o, c.member)).collect(),
             store: self.store.clone(),
         })
@@ -830,6 +834,18 @@ pub(crate) fn decode_mode(first: u8, rest: impl FnOnce() -> Option<[u8; 33]>) ->
         return None;
     }
     Some(Some(ModeRow { mode, selector }))
+}
+
+impl Tables {
+    /// The rows that name no object: whole components' modes.
+    pub(crate) fn of_no_object(&self) -> Tables {
+        Tables { modes: Modes { wide: self.modes.wide.clone(), ..Modes::default() }, feed: Feed::default() }
+    }
+
+    /// These, with the rows that name no object as `from` has them.
+    pub(crate) fn with_no_object_of(&self, from: &Tables) -> Tables {
+        Tables { modes: Modes { wide: from.modes.wide.clone(), ..self.modes.clone() }, feed: self.feed.clone() }
+    }
 }
 
 /// A delete's tombstones take their objects' object-scope mode rows, and the objects' rows leave both tables
@@ -969,7 +985,9 @@ mod tests {
     /// one's fields never.
     #[test]
     fn every_engine_component_is_open_or_excluded_by_name() {
-        use crate::components::{Access, Folder, Invited, Limits, Made, Player, PlayerName, ScriptsHeld, Starter};
+        use crate::components::{
+            Access, Folder, Invited, Limits, Made, Player, PlayerName, ScriptsHeld, SimRange, Starter,
+        };
         use pe_sim::Component;
         let mut descs: Vec<pe_sim::ComponentDesc> = crate::components::engine_registry().iter().cloned().collect();
         descs.extend([
@@ -979,11 +997,12 @@ mod tests {
             Access::desc(),
             Invited::desc(),
             ScriptsHeld::desc(),
+            SimRange::desc(),
             Made::desc(),
             Player::desc(),
             PlayerName::desc(),
         ]);
-        let open = ["Light", "Sound", "Folder", "Starter", "Renderer", "Material", "Standard"];
+        let open = ["Light", "Sound", "Folder", "Starter", "Renderer", "Material", "Standard", "OneThing", "Separate"];
         // A whole component's entry; a field's entry is checked per field below.
         let excluded = |c| NOT_PER_PLAYER.iter().find(|&&(n, f, _)| n == c && f.is_none()).map(|&(_, _, why)| why);
         // Every engine id is described here, so a new engine component fails until it is classified.

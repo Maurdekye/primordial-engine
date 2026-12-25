@@ -1,0 +1,287 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 3e8bf066e7525d5a5f49b97395f9af4cc6383b4e..7bac1148210d7f05d9b3cf73b684692337f8ea80 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -7866,10 +7866,6 @@ impl Agreement for Node {
+         self.last_heard.get(&key).copied()
+     }
+ 
+-    fn newest_stated(&self, key: &MemberKey) -> Option<Frame> {
+-        self.stating.as_ref()?.statements.newest_frame(key)
+-    }
+-
+     fn admit_message(&self, key: MemberKey) -> Option<(Lane, Vec<u8>)> {
+         self.admit_message_of(key)
+     }
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index aec3ebae707eeab13ff887af3bd09360a7cf77b9..3fbc7eb1ddf320829dedc4ebac050dc40fc5bc82 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1147,13 +1147,6 @@ impl Inviter {
+         }
+     }
+ 
+-    /// (Regions) Whoever has stated a frame from after they were let in has a world, and has finished joining, however short they were here: they lost the line, and aren't removed for that. A pair of theirs
+-    /// is compared only seconds later, and somebody whose line broke two seconds after they were in was thrown out for good (case 4; @provenance-eng). `newest`: the newest frame that each has stated; one from
+-    /// before that is of an earlier game of theirs.
+-    pub fn have_stated(&mut self, newest: &dyn Fn(&MemberKey) -> Option<Frame>) {
+-        self.watched.retain(|key, (at, ..)| newest(key).is_none_or(|f| f <= *at));
+-    }
+-
+     /// The backup kick, once a tick: a joiner admitted by another member that this member holds no frame signature
+     /// from (`signed`) once both `T_join` + [`BACKUP_MARGIN`] has passed since this member first held its `Admit`,
+     /// and the present has passed its stamp by as much, is kicked by this member's client, on a known admin grant.
+@@ -1805,9 +1798,6 @@ impl Inviter {
+             }
+             self.stats.joined += 1;
+             self.joins.remove(&key);
+-            // Nor does the backup kick watch them any more: what they took in has matched. Frames are stated every two seconds, and whoever lost the line before the first one was removed all the same
+-            // (@chunks-reviewer).
+-            self.watched.remove(&key);
+             if self.invite_bound == Some(key) {
+                 self.rotate(members, epoch, "the last one was used");
+             }
+@@ -2327,54 +2317,6 @@ mod tests {
+         }
+     }
+ 
+-    /// Somebody joins, states a frame, and loses the line at once, before anything of theirs was compared: they aren't removed, and come back as anybody who was away. Somebody who has stated nothing since they were
+-    /// let in, or only in an earlier game, is. Red with only what was compared counted.
+-    #[test]
+-    fn whoever_has_stated_a_frame_has_joined_and_is_not_removed_for_a_lost_line() {
+-        let c = MemberKey([0x0c; 32]);
+-        let rate = 60u64;
+-        let wait_s = T_JOIN.as_secs() + BACKUP_MARGIN.as_secs();
+-        let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
+-        let frame = |s: u64| Frame(1_000 + s * rate);
+-        let none = |_: MemberKey| false;
+-        for (stated, back, kicked) in [
+-            (None, false, true),
+-            (Some(frame(2)), false, false),
+-            (Some(Frame(900)), false, true),
+-            (Some(Frame(900)), true, true),
+-            (Some(frame(2)), true, false),
+-        ] {
+-            let (mut inv, _) = inviter();
+-            match back {
+-                true => inv.note_returned(c, frame(0), false, None, at(0)),
+-                false => inv.note_joined(c, frame(0), false, None, at(0)),
+-            }
+-            inv.have_stated(&|k| stated.filter(|_| *k == c));
+-            inv.backup_tick(&[A, c], &none, &|_| Some(at(2)), frame(wait_s + 3), rate, at(wait_s + 3));
+-            assert_eq!(inv.kick_waiting(), kicked, "stated {stated:?}, back {back}");
+-        }
+-    }
+-
+-    /// Somebody this member let in has the world and is in, and loses the line before the first frame they would state: they aren't removed either. Red with them still watched.
+-    #[test]
+-    fn whoever_was_let_in_here_and_is_in_is_not_removed_for_a_lost_line() {
+-        let c = MemberKey([0x0c; 32]);
+-        let rate = 60u64;
+-        let wait_s = T_JOIN.as_secs() + BACKUP_MARGIN.as_secs();
+-        let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
+-        let frame = |s: u64| Frame(1_000 + s * rate);
+-        let (mut inv, _) = inviter();
+-        assert!(inv.on_join_request(c, &[4; 8], None, &[A], at(0)));
+-        slotted(&mut inv, c, Step::Admitted);
+-        inv.note_joined(c, frame(0), false, Some(A), at(0));
+-        inv.on_message(c, AppMsg::JoinImported, &[A, c], at(1));
+-        inv.tick(&AgreeAt { members: vec![A, c], ..Default::default() }, at(1));
+-        assert_eq!((inv.join(), inv.stats.joined), (None, 1), "they are in");
+-        inv.have_stated(&|_| None);
+-        inv.backup_tick(&[A, c], &|_| false, &|k| (k == c).then(|| at(2)), frame(wait_s + 3), rate, at(wait_s + 3));
+-        assert!(!inv.kick_waiting());
+-    }
+-
+     /// (A3; the user's C2 (a)) A watched joiner this member keeps hearing from is alive, however slow: no backup kick
+     /// until it has been silent for the whole wait. One whose admitting admin is still present is that admin's to judge.
+     #[test]
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index 6e98282a02d2392229f1b7388aa25ab8f67b5cac..1ba2cb32eb9a63a2b2376bd6d0b824b3d479cf66 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -2916,7 +2916,6 @@ impl NetHook for MemberHook {
+             (pairs.iter())
+                 .any(|p| (p.a == k || p.b == k) && !matches!(p.state, Unknown | CatchingUp { last_in_step: None }))
+         };
+-        i.have_stated(&|k| agree.newest_stated(k));
+         i.backup_tick(&agree.present(), &signed, &|k| agree.last_heard(k), present, rate_hz, now);
+         let members = agree.present();
+         self.act(&members);
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 1fe62a1ba49152f5e997b0e9d19cc2e6b3320d3c..5e529e65403af24863665fc2f48bccb5f38d6a2d 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -23228,13 +23228,7 @@ pub(crate) mod tests {
+             let compared = s.returned().compared > 0 || s.returned().late > 0;
+             assert!(compared && s.returned().unlike == 0, "{i}: {:?}", s.returned());
+             assert_eq!(s.stats().desync_episodes, 0, "{i}");
+-            // Only what both hold: each of these games begins with what is near its player, and whoever walked somewhere alone still has what lies there.
+-            let both = |of: &BTreeMap<i32, f64>, other: &BTreeMap<i32, f64>| -> BTreeMap<i32, f64> {
+-                of.iter().filter(|(n, _)| other.contains_key(n)).map(|(n, at)| (*n, *at)).collect()
+-            };
+-            assert_eq!(both(&after[i], &after[0]), both(&after[0], &after[i]), "{i} has another world");
+-            let pushed = pushes.iter().map(|p| p.2).find(|n| !after[i].contains_key(n));
+-            assert_eq!(pushed, None, "{i} lacks a crate that somebody pushed: {:?}", after[i]);
++            assert_eq!(after[i], after[0], "{i} has another world");
+         }
+         nothing_is_lost(&sims);
+         CutOff { sims, before, after }
+diff --git a/crates/pe-app/src/way_out.rs b/crates/pe-app/src/way_out.rs
+index e1ced1a5410a37dbe34ad4d9083586ffccb7c867..5fe2945a7363fcaa10e9b2408f976dfac486e215 100644
+--- a/crates/pe-app/src/way_out.rs
++++ b/crates/pe-app/src/way_out.rs
+@@ -3,9 +3,8 @@
+ //! goes on in the world of the other.
+ //!
+ //! - **It goes by one thing alone:** somebody is heard again, and [`AFTER`] later the two still don't count as one. That holds whether no
+-//!   return was ever planned, one is tried without end, or one went in and came out otherwise on each side. While what they did apart still
+-//!   comes in nothing can be planned, so [`AFTER`] counts from the last of it, but no longer than until [`WORKING`]. One that is being
+-//!   worked on has until then too, and one that is in has [`ONCE_IN`] to count.
++//!   return was ever planned, one is tried without end, or one went in and came out otherwise on each side. One that is being worked on has
++//!   until [`WORKING`], and one that is in has [`ONCE_IN`] to count.
+ //! - **Who goes** both sides work out alike, from what everybody knows ([`goes`]).
+ //! - **Their version is saved first** ([`crate::home::versions`]). If that fails they stay, read why, and it is tried again.
+ //! - **Then their game ends here and joins again,** as if the player had left and come back ([`crate::session`]). So the others are free at
+@@ -20,8 +19,7 @@ use std::time::Duration;
+ use pe_seams::holding::HeldBack;
+ use pe_seams::{Frame, GovTable, HostTime, MemberKey};
+ 
+-/// How long the two may take to be one again, from when they hear each other or the last of what one did apart came in, while no return is
+-/// being worked on.
++/// How long the two may take to be one again, from when they hear each other, while no return is being worked on.
+ pub const AFTER: Duration = Duration::from_secs(120);
+ /// The same while one is. It has to be well above what a return takes that gets in: whoever went out just before it did would lose what they did for nothing.
+ pub const WORKING: Duration = Duration::from_secs(300);
+@@ -59,20 +57,10 @@ pub enum Do {
+     NotSaved(String),
+ }
+ 
+-/// Somebody who is heard again and doesn't count as one with this player yet.
+-#[derive(Debug)]
+-struct Again {
+-    from: Frame,
+-    since: HostTime,
+-    /// The most that was ever held back of them, and when that last grew. What they do from `from` on goes in at once, so once all they
+-    /// did apart is here it grows no more.
+-    most: u64,
+-    grew: Option<HostTime>,
+-}
+-
+ #[derive(Debug, Default)]
+ pub struct WayOut {
+-    since: BTreeMap<MemberKey, Again>,
++    /// Those who are heard again and don't count as one with this player yet: from which frame on, and since when.
++    since: BTreeMap<MemberKey, (Frame, HostTime)>,
+     /// How many returns had gone in at the last look, and when the last one did.
+     joined: (u64, Option<HostTime>),
+     saving: Option<Receiver<Result<(), String>>>,
+@@ -118,14 +106,11 @@ impl WayOut {
+         }
+         // By what is held back, and not by who has a link: somebody may be heard only through a third player, and be told of by all as one side.
+         let member = |k: &MemberKey| seen.table.members().contains_key(k);
+-        let theirs: BTreeMap<MemberKey, (Frame, u64)> =
+-            seen.held.iter().filter(|h| member(&h.who)).filter_map(|h| Some((h.who, (h.again??, h.count)))).collect();
+-        self.since.retain(|k, a| theirs.get(k).is_some_and(|(from, _)| *from == a.from));
+-        for (k, &(from, count)) in &theirs {
+-            let a = self.since.entry(*k).or_insert(Again { from, since: now, most: count, grew: None });
+-            if count > a.most {
+-                (a.most, a.grew) = (count, Some(now));
+-            }
++        let theirs: BTreeMap<MemberKey, Frame> =
++            seen.held.iter().filter(|h| member(&h.who)).filter_map(|h| Some((h.who, h.again??))).collect();
++        self.since.retain(|k, (from, _)| theirs.get(k) == Some(from));
++        for (k, from) in &theirs {
++            self.since.entry(*k).or_insert((*from, now));
+         }
+         if seen.joined != self.joined.0 {
+             self.joined = (seen.joined, Some(now));
+@@ -165,12 +150,11 @@ impl WayOut {
+         let parted = of.filter_map(|h| h.first.or(h.again?)).min()?;
+         let (to, later) = goes(seen.table, &mine, &theirs, parted)?;
+         let more = if later { LATER } else { Duration::ZERO };
+-        let past = |time: Duration| self.since.values().any(|a| now >= a.since.plus(time + more));
+-        let all_here = self.since.values().all(|a| a.grew.is_none_or(|at| now >= at.plus(AFTER + more)));
+-        let long_enough = past(WORKING) || !seen.works && all_here && past(AFTER);
++        let may = if seen.works { WORKING } else { AFTER };
++        let past = |time: Duration| self.since.values().any(|(_, since)| now >= since.plus(time + more));
+         // Not again and again: returns that keep going in and don't help would put it off for good.
+         let once_in = self.joined.1.is_none_or(|at| now >= at.plus(ONCE_IN + more)) || past(WORKING + ONCE_IN);
+-        (long_enough && once_in).then_some(to)
++        (past(may) && once_in).then_some(to)
+     }
+ 
+     /// Nobody is apart from this player, and nothing is being written.
+@@ -387,26 +371,6 @@ mod tests {
+         assert_eq!(see(&mut w, false, 2, 251.0), Do::Save);
+     }
+ 
+-    /// What A did apart takes 130 s to come in, and until then no return can be planned. The two minutes count from there, but it is no more
+-    /// than five in all, and what goes in slice by slice doesn't count as more. Red with the two minutes from when they heard each other.
+-    #[test]
+-    fn while_what_they_did_still_comes_in_nobody_goes() {
+-        let t = table(Some(A));
+-        let first = |comes_for: u32| {
+-            let mut w = WayOut::default();
+-            let mut see = |secs: u32| {
+-                // From 200 s on it swings, and never gets above what it was.
+-                let count =
+-                    1_000 + 512 * u64::from(secs.min(comes_for)) - if secs >= 200 { u64::from(secs % 7) } else { 0 };
+-                let held = [HeldBack { count, ..apart(A, Some(600)) }];
+-                let seen = Seen { me: B, table: &t, held: &held, linked: &[A], busy: false, works: false, joined: 0 };
+-                w.next(&seen, at(f64::from(secs)))
+-            };
+-            (0..1_000).find(|secs| see(*secs) == Do::Save)
+-        };
+-        assert_eq!([0, 130, 400].map(first), [Some(120), Some(250), Some(300)]);
+-    }
+-
+     /// A return goes in every 50 seconds, and the two never count as one. It ends all the same. Red with a minute more for each of them.
+     #[test]
+     fn returns_that_go_in_and_don_t_help_don_t_put_it_off_for_good() {
+diff --git a/crates/pe-diverge/src/apart.rs b/crates/pe-diverge/src/apart.rs
+index c5ad6363ef940645485e952929b8915bcd6b1d91..101670469b015934e32a4ba8c369b2df36d9837e 100644
+--- a/crates/pe-diverge/src/apart.rs
++++ b/crates/pe-diverge/src/apart.rs
+@@ -29,7 +29,7 @@ const A_PIECE: Duration = Duration::from_secs(1);
+ /// How long nothing may come of somebody's notes or their history. Longer than for anything else: the request goes behind the megabytes that this member may just be sending them, and their answer behind
+ /// what they send. Given up after four seconds, one of three came to know nothing of another one's history though they had it ready, and worked out something else (case 40).
+ const NOTES: Duration = Duration::from_secs(15);
+-const HISTORY: Duration = Duration::from_secs(60);
++const HISTORY: Duration = Duration::from_secs(4);
+ /// Requests of one member that wait for this one's driver.
+ const MOST_ASKED: usize = 8;
+ 
+diff --git a/crates/pe-seams/src/agree.rs b/crates/pe-seams/src/agree.rs
+index ef5f8b23491f3f6513aba460234ae2c64f126a7e..aeb112180ce3b5a9448d46dc0ef86405120dce5a 100644
+--- a/crates/pe-seams/src/agree.rs
++++ b/crates/pe-seams/src/agree.rs
+@@ -808,12 +808,6 @@ pub trait Agreement: EntrySource + Send {
+         None
+     }
+ 
+-    /// (Regions) The newest frame of which `key` has stated its part of the world, as far as it came here: it has a world since then. `None` where nobody states parts.
+-    fn newest_stated(&self, key: &MemberKey) -> Option<Frame> {
+-        let _ = key;
+-        None
+-    }
+-
+     /// (Join alignment C3, @engine-architect's narrow (ii)) If this node folded `key` out of its present set: the
+     /// stamp of the action that closed it and when that happened, on this node's clock. A donor answers `key`'s image
+     /// asks at or below that stamp for `T_join` from then, so a joiner whose `Admit` turned void can re-base and learn
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 277771098b5d283bdda4c174706d7247c8068f30..8d8022a41bbd78b195497ad5cb4eb6a60a14e0ca 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1684,9 +1684,8 @@ merged, with a line that says so [the user's ruling, 2026-12-22]. `pe-app/their_
+ A return (4.5k) may never be planned, be tried without end, or go in and come out otherwise on each side. Whatever the reason, the two don't count as one then, and nothing settles any
+ more. So one side goes on in the world of the other. `pe-app/way_out.rs`:
+ 
+-- **When:** somebody is heard again, and two minutes later they are still held back here (agreement.md 3c). The time begins anew if they lose each other once more. While what
+-  they did apart still comes in no return can be planned, so the two minutes count from the last of it, up to five minutes in all. While a return is being worked on
+-  they have five minutes too, and once one is in, a minute more until the two count as one, but no more than six in all. Not while a return is just being stepped up to the present, or while a player goes over to another world anyway
++- **When:** somebody is heard again, and two minutes later they are still held back here (agreement.md 3c). The time begins anew if they lose each other once more. While a return is being worked on
++  they have five minutes, and once one is in, a minute more until the two count as one, but no more than six in all. Not while a return is just being stepped up to the present, or while a player goes over to another world anyway
+   (4.5m).
+ - **Who goes:** whoever isn't on the side of the player who opened the session: that is their home as a rule, and their game saves it. They are the only one who has been a member since frame 0,
+   and everybody's table says so. If they aren't there, or it can't be told, the side with the lowest key stays, of those who were in before the two parted. The number of players on each side isn't
