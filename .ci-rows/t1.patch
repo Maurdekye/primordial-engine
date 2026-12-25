@@ -1,0 +1,682 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 81b1d5b19e9857437c60d6cc4684501821c18aa9..b5c3703f8670dc475da833ae93bc7f4c8d87ae4e 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -22518,8 +22518,9 @@ pub(crate) mod tests {
+     }
+ 
+     /// (@engine-architect) Two players lose each other for 40 s, are together for a minute, and lose each other again. All that they did counts, and at no
+-    /// time does one of them lose their body, in their own world or once it has been a second since both were together, in the other one's. Red with a
+-    /// body cleared away with a place that is still to be fetched.
++    /// time does one of them lose their body, in their own world or once it has been a second since both were together, in the other one's. That is a
++    /// check of the ordinary case: it is green as well with a body cleared away with a place that is still to be fetched. For that see
++    /// `a_body_in_a_place_on_its_way_stays_and_what_was_worked_out_is_no_guess` in pe-replica.
+     #[test]
+     #[cfg_attr(debug_assertions, ignore = "release only: minutes of two games on scripted time (run with --release)")]
+     fn whoever_drops_out_twice_keeps_their_body() {
+diff --git a/crates/pe-app/src/storing.rs b/crates/pe-app/src/storing.rs
+index c39a592367f7e4277338ed90566dd49262242503..6a0ad72e75cb086db02a90b2ba743eabce022669 100644
+--- a/crates/pe-app/src/storing.rs
++++ b/crates/pe-app/src/storing.rs
+@@ -127,6 +127,9 @@ impl Kept {
+ pub const EVERY: Duration = Duration::from_secs(30);
+ /// How soon again at the soonest, once they move on or didn't answer.
+ const SOON: Duration = Duration::from_secs(5);
++/// How soon somebody is asked again who can't give a cell just yet: while places come in at theirs they may have a state to give for a moment only,
++/// always as long after their last statement. This is no part of the time between two of those, so each try is at another moment.
++const NOT_YET: Duration = Duration::from_millis(1300);
+ /// How long an answer with cells is waited for.
+ const COMES: Duration = Duration::from_secs(60);
+ /// How long a guess waits for the log.
+@@ -503,15 +506,17 @@ impl Rounds {
+         if let Some(r) = self.of.get_mut(&from) {
+             r.comes = None;
+         }
+-        let (mut whole, mut not) = (Vec::new(), Vec::new());
++        let (mut whole, mut not, mut not_yet) = (Vec::new(), Vec::new(), Vec::new());
+         for (ask, says) in &cells {
+             match says {
+                 Says::Here(_) => whole.push((ask.cell, false)),
+                 Says::Guess(_) => whole.push((ask.cell, true)),
++                Says::NotYet => not_yet.push(ask.cell),
+                 _ => not.push(ask.cell),
+             }
+         }
+         self.later(not, now.plus(EVERY), false);
++        self.later(not_yet, now.plus(NOT_YET), false);
+         if whole.is_empty() {
+             return;
+         }
+diff --git a/crates/pe-diverge/src/course/together.rs b/crates/pe-diverge/src/course/together.rs
+index d898f9a14edfeb5dad5f5297f15578be31dd4b68..113c25b354542c7f2afab080519262e7023f96d4 100644
+--- a/crates/pe-diverge/src/course/together.rs
++++ b/crates/pe-diverge/src/course/together.rs
+@@ -19,46 +19,140 @@ impl Sets {
+             return c;
+         }
+         let top = self.top(above);
+-        self.0.insert(c, top);
++        if top != above {
++            self.0.insert(c, top);
++        }
+         top
+     }
+ 
+     /// The lowest one names the set.
+     pub(super) fn join(&mut self, a: CellKey, b: CellKey) {
+         let (a, b) = (self.top(a), self.top(b));
+-        self.0.insert(a.max(b), a.min(b));
++        if a != b {
++            self.0.insert(a.max(b), a.min(b));
++        }
+     }
+ 
+-    /// Joins what lies next to each other of `busy`, within `strip` and as far as a thing reaches out of its cell.
++    /// Joins what lies next to each other of `busy`, within `strip` and as far as a thing reaches out of its cell. A return can have ten thousand
++    /// places, and the smallest have thousands of others around them. So it goes by blocks in which all hang together anyway ([`Near`]), and
++    /// what lies around a larger place is looked up once for all the small ones in it.
+     pub(super) fn join_near(&mut self, busy: &BTreeSet<CellKey>, strip: f64) {
+-        let mut levels: BTreeMap<i32, Vec<CellKey>> = BTreeMap::new();
+-        busy.iter().for_each(|c| levels.entry(c.level).or_default().push(*c));
+-        for c in busy {
+-            for (&level, there) in levels.range(c.level..) {
+-                let up = level - c.level;
+-                // How many cells of that level the strip reaches: one, but for cells smaller than it.
+-                let Some(edge) = cell_size(level) else { continue };
+-                let far = ((strip / edge + 1.0 / 8.0).ceil() as i128).clamp(1, 8);
+-                let at = c.c.map(|v| v >> up.min(127));
+-                // All there are, if that is less than all places around it.
+-                if there.len() < (2 * far + 1).pow(3) as usize {
+-                    let near = |k: &&CellKey| (0..3).all(|a| k.c[a].abs_diff(at[a]) <= far as u128);
+-                    there.iter().filter(near).for_each(|k| self.join(*c, *k));
++        let mut near = Near::new(busy, strip);
++        near.join_blocks();
++        // One of those around each place of a larger level that has a smaller one in it: all of them hang together by then.
++        let mut around: BTreeMap<CellKey, Option<usize>> = BTreeMap::new();
++        for i in 0..near.all.len() {
++            let c = near.all[i];
++            for n in 0..near.levels.len() {
++                let level = near.levels[n].0;
++                if level <= c.level {
+                     continue;
+                 }
+-                for x in -far..=far {
+-                    for y in -far..=far {
+-                        for z in -far..=far {
+-                            let k = CellKey { level, c: [at[0] + x, at[1] + y, at[2] + z] };
+-                            if busy.contains(&k) {
+-                                self.join(*c, k);
+-                            }
+-                        }
+-                    }
++                let at = CellKey { level, c: c.c.map(|v| v >> (level - c.level).min(127)) };
++                let one = *around.entry(at).or_insert_with(|| near.join_around(at, near.levels[n].1));
++                one.into_iter().for_each(|k| near.join(i, k));
++            }
++        }
++        for i in 0..near.all.len() {
++            let top = near.top(i);
++            self.join(near.all[i], near.all[top]);
++        }
++    }
++}
++
++/// [`Sets::join_near`] while it goes on. Each place goes by its number in `all`.
++struct Near {
++    all: Vec<CellKey>,
++    /// For each one that comes before it in its set, or itself.
++    tops: Vec<usize>,
++    /// The levels there are, each with how many of its cells the strip reaches: one, but for cells smaller than it.
++    levels: Vec<(i32, i128)>,
++    /// The places by blocks of cells, on each level so large that any two in one reach each other. So all in one hang together, and what else a cell
++    /// reaches lies in a block beside its own.
++    blocks: BTreeMap<CellKey, Vec<usize>>,
++}
++
++impl Near {
++    fn new(busy: &BTreeSet<CellKey>, strip: f64) -> Near {
++        let all: Vec<CellKey> = busy.iter().copied().collect();
++        let (mut levels, mut blocks): (Vec<(i32, i128)>, BTreeMap<_, Vec<usize>>) = Default::default();
++        for (i, c) in all.iter().enumerate() {
++            let far = match levels.last() {
++                Some((level, far)) if *level == c.level => *far,
++                _ => {
++                    let far = cell_size(c.level).map_or(1.0, |edge| (strip / edge + 1.0 / 8.0).ceil());
++                    levels.push((c.level, (far as i128).clamp(1, 8)));
++                    levels[levels.len() - 1].1
++                }
++            };
++            blocks.entry(block(*c, far)).or_default().push(i);
++        }
++        Near { tops: (0..all.len()).collect(), all, levels, blocks }
++    }
++
++    fn top(&mut self, mut i: usize) -> usize {
++        while self.tops[i] != i {
++            self.tops[i] = self.tops[self.tops[i]];
++            i = self.tops[i];
++        }
++        i
++    }
++
++    fn join(&mut self, a: usize, b: usize) {
++        let (a, b) = (self.top(a), self.top(b));
++        self.tops[a.max(b)] = a.min(b);
++    }
++
++    /// Joins all of one level that reach each other.
++    fn join_blocks(&mut self) {
++        let blocks = std::mem::take(&mut self.blocks);
++        for (at, these) in &blocks {
++            these.iter().for_each(|i| self.join(these[0], *i));
++            let far = self.levels.iter().find(|(level, _)| *level == at.level).map_or(1, |l| l.1);
++            // Each two blocks once.
++            for those in beside(*at).filter(|b| b > at).filter_map(|b| blocks.get(&b)) {
++                if self.top(these[0]) == self.top(those[0]) {
++                    continue;
++                }
++                let all = &self.all;
++                if these.iter().any(|a| those.iter().any(|b| reaches(all[*a], all[*b], far))) {
++                    self.join(these[0], those[0]);
+                 }
+             }
+         }
++        self.blocks = blocks;
+     }
++
++    /// Joins those that `at` reaches on its own level, and gives back one of them.
++    fn join_around(&mut self, at: CellKey, far: i128) -> Option<usize> {
++        let mut one: Option<usize> = None;
++        for b in beside(block(at, far)) {
++            let Some(first) = self.blocks.get(&b).map(|those| those[0]) else { continue };
++            if one.is_some_and(|one| self.top(one) == self.top(first)) {
++                continue;
++            }
++            if self.blocks[&b].iter().any(|k| reaches(at, self.all[*k], far)) {
++                self.join(*one.get_or_insert(first), first);
++            }
++        }
++        one
++    }
++}
++
++/// The block of cells that `c` lies in ([`Near::blocks`]).
++fn block(c: CellKey, far: i128) -> CellKey {
++    CellKey { level: c.level, c: c.c.map(|v| v.div_euclid(far + 1)) }
++}
++
++/// A block and the 26 around it.
++fn beside(b: CellKey) -> impl Iterator<Item = CellKey> {
++    let by = move |n: i128| [b.c[0] + n / 9 - 1, b.c[1] + n / 3 % 3 - 1, b.c[2] + n % 3 - 1];
++    (0..27).map(move |n| CellKey { level: b.level, c: by(n) })
++}
++
++/// Whether two cells of one level lie at most `far` cells from each other along each axis.
++fn reaches(a: CellKey, b: CellKey, far: i128) -> bool {
++    (0..3).all(|x| a.c[x].abs_diff(b.c[x]) <= far as u128)
+ }
+ 
+ /// `cells` by what hangs together: what one group lay in, where one thing went, and what lies next to each other within `strip` and as far
+@@ -101,6 +195,90 @@ mod tests {
+         CellKey { level, c: [x, 0, 0] }
+     }
+ 
++    /// Each place with each one around it, as [`Sets::join_near`] says it.
++    fn join_each(sets: &mut Sets, busy: &BTreeSet<CellKey>, strip: f64) {
++        for (c, k) in busy.iter().flat_map(|c| busy.iter().map(move |k| (c, k))).filter(|(c, k)| k.level >= c.level) {
++            let far = (strip / cell_size(k.level).expect("a level") + 1.0 / 8.0).ceil().clamp(1.0, 8.0) as u128;
++            let up = k.level - c.level;
++            if (0..3).all(|a| k.c[a].abs_diff(c.c[a] >> up.min(127)) <= far) {
++                sets.join(*c, *k);
++            }
++        }
++    }
++
++    /// `n` places on `levels`, spread over a cube of `wide` smallest cells around the origin.
++    fn scattered(n: usize, levels: std::ops::RangeInclusive<i32>, wide: i128, mut seed: u64) -> BTreeSet<CellKey> {
++        let mut next = |of: i128| {
++            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
++            i128::from(seed >> 33).rem_euclid(of)
++        };
++        let least = *levels.start();
++        let many = i128::from(*levels.end() - least + 1);
++        let mut one = || {
++            let up = next(many) as i32;
++            CellKey { level: least + up, c: [(); 3].map(|()| (next(wide) - wide / 2) >> up) }
++        };
++        (0..n).map(|_| one()).collect()
++    }
++
++    /// It finds what looking at each pair finds, thinly spread and close together, over several levels, with cells smaller than the strip and larger
++    /// ones. Red with blocks one cell larger, with blocks beside each other joined unlooked, and with only the first block around a larger place.
++    #[test]
++    fn neighbours_are_the_same_as_by_looking_at_each_pair() {
++        let mut kinds = BTreeSet::new();
++        for (n, levels, wide) in [
++            (300, -12..=-12, 60),
++            (300, -12..=-12, 24),
++            (300, -13..=-5, 400),
++            (300, -13..=-5, 90),
++            (200, -9..=-3, 40),
++            (60, -12..=-12, 200),
++        ] {
++            for (seed, strip) in (0..20).flat_map(|seed| [(seed, 1.0), (seed, 13.5)]) {
++                let busy = scattered(n, levels.clone(), wide, seed);
++                let (mut by_blocks, mut by_pairs) = (Sets::default(), Sets::default());
++                by_blocks.join_near(&busy, strip);
++                join_each(&mut by_pairs, &busy, strip);
++                let of = |sets: &mut Sets| busy.iter().map(|c| sets.top(*c)).collect::<Vec<_>>();
++                let found = of(&mut by_blocks);
++                assert_eq!(found, of(&mut by_pairs), "{n} on {levels:?} in {wide}, strip {strip}, seed {seed}");
++                kinds.insert(found.iter().collect::<BTreeSet<_>>().len());
++            }
++        }
++        assert!(kinds.len() > 5, "all in one, or each alone, tests nothing: {kinds:?}");
++        // Two of 2 m that don't reach each other, and one of 25 cm between them that both reach. Without it they stay two.
++        let two = [cell(-9, -7), cell(-9, 7)];
++        for (between, sets) in [(vec![cell(-12, 0)], 1), (vec![], 2)] {
++            let busy: BTreeSet<CellKey> = two.into_iter().chain(between).collect();
++            let (mut by_blocks, mut by_pairs) = (Sets::default(), Sets::default());
++            by_blocks.join_near(&busy, 13.5);
++            join_each(&mut by_pairs, &busy, 13.5);
++            let tops = |of: &mut Sets| busy.iter().map(|c| of.top(*c)).collect::<BTreeSet<_>>();
++            assert_eq!((tops(&mut by_blocks).len(), tops(&mut by_pairs).len()), (sets, sets));
++        }
++    }
++
++    /// What a large return costs. It used to be seconds, in one tick.
++    #[test]
++    #[ignore = "a table, release only"]
++    fn what_hanging_together_costs() {
++        println!("places, levels, spread over | ms");
++        for (n, levels, wide) in [
++            (10_000, -10..=-9, 26),
++            (10_000, -12..=-12, 60),
++            (10_000, -12..=-12, 1_000),
++            (10_000, -13..=-5, 400),
++            (40_000, -13..=-5, 4_000),
++        ] {
++            let busy = scattered(n, levels.clone(), wide, 1);
++            let t = std::time::Instant::now();
++            Sets::default().join_near(&busy, 13.5);
++            let ms = t.elapsed().as_secs_f64() * 1e3;
++            println!("{:6} {levels:?} {wide:5} | {ms:8.1}", busy.len());
++            assert!(n > 10_000 || ms < 50.0, "{ms} ms");
++        }
++    }
++
+     /// Neighbours hang together, and what a group or a thing on its way connects, over cells that aren't among them too. A large cell in
+     /// which nothing is noted brings nothing together. Red with that one counted.
+     #[test]
+diff --git a/crates/pe-replica/Cargo.toml b/crates/pe-replica/Cargo.toml
+index 304f1d58cf4f3f91b1045752a8d66bcd79313354..94398960a0b41d7fe78651cd211db3b723611447 100644
+--- a/crates/pe-replica/Cargo.toml
++++ b/crates/pe-replica/Cargo.toml
+@@ -33,3 +33,4 @@ wasmtime = { workspace = true, optional = true }
+ bytemuck = "1.25"
+ pe-physics = { path = "../pe-physics", features = ["raw"] }
+ pe-seams = { path = "../pe-seams", features = ["test-util"] }
++pe-world = { path = "../pe-world", features = ["test-util"] }
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index b93b85cd6dcd0ace9fdd24d9d6d478b17e767cf5..af1ddbff31227873016168ebfc53ea3df06d8eaf 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -23,7 +23,7 @@ use pe_seams::told::state_hash;
+ use pe_world::World;
+ use pe_world::here::{CellState, Here, Known, covers};
+ use pe_world::open::{Open, Size};
+-use pe_world::places::CELLS_PER_SIZE;
++use pe_world::places::{CELLS_PER_SIZE, Places};
+ 
+ use super::by_group::groups_of;
+ use super::*;
+@@ -1221,8 +1221,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // place comes, until they have been told of it ([`super::telling`]) and it comes along (@engine-architect, @chunks-reviewer).
+         let (waits, begins) = self.world.part_world().map(|w| waiting(w, a, woke)).unwrap_or_default();
+         let of_older = |w: &World| a.older.iter().flat_map(|o| o.keys()).any(|c| w.here().has(c));
++        let mut hung = None;
+         if a.replaces || stood || self.world.part_world().is_some_and(of_older) {
+-            self.clear_for(a, woke, (&waits, &begins), a.replaces || stood)?;
++            let was = self.world.part_world().cloned();
++            let loose = self.clear_for(a, woke, (&waits, &begins), a.replaces || stood)?;
++            hung = was.filter(|_| !loose.is_empty()).map(|was| (was, loose));
+         }
+         let world = self.world.part_world().ok_or(PhysicsError::InvalidValue("a whole world"))?;
+         let open = |x: &ObjectId| world.open().things.contains_key(x);
+@@ -1300,6 +1303,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let begins: BTreeSet<ObjectId> =
+             begins.into_iter().filter(|&x| sure(&x) && self.physics.island_of(x).iter().all(sure)).collect();
+         w.these_are_sure(&begins);
++        // What hangs below a group that was taken out is where it was if the group came back as it was: then it is no guess because of that.
++        // In a place that only this player has nobody else could ever say so, and nothing would settle any more (@engine-architect).
++        if let Some((was, loose)) = hung {
++            let (before, now) = (was.places(), w.places());
++            let at = |p: &Places, x: ObjectId| p.thing(p.home(x)?.thing?)?.at;
++            let stays = |x: &ObjectId| {
++                let same = !ids.contains(x) && w.store().exists(*x) && w.same_object(&was, *x);
++                same && at(&now, *x) == at(&before, *x)
++            };
++            let certain: Vec<ObjectId> = loose.into_iter().filter(stays).collect();
++            w.are_certain(certain);
++        }
+         w.close_cells(&came);
+         w.follow_open();
+         if !a.woke {
+@@ -1409,14 +1424,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// Makes room for `a`, which replaces what is in its cells: all of that goes with its units, and whatever of `a` lies elsewhere
+     /// here. What is left of a group that some of it was in stays as it is, and is open. So does what `waits` there ([`waiting`]), and those that
+     /// are no guess any more (`begins`) aren't made one. Not `all`: only those of its cells that were in use from an older copy
+-    /// ([`Arrival::older`]).
++    /// ([`Arrival::older`]). Gives what is a guess from here on only because it hangs below something that went.
+     fn clear_for(
+         &mut self,
+         a: &Arrival,
+         woke: &BTreeSet<ObjectId>,
+         (waits, begins): (&BTreeSet<ObjectId>, &BTreeSet<ObjectId>),
+         all: bool,
+-    ) -> Result<(), PhysicsError> {
++    ) -> Result<Vec<ObjectId>, PhysicsError> {
+         let w = self.world.part_world_mut().ok_or(PhysicsError::InvalidValue("a whole world"))?;
+         let of: Vec<_> = match &a.older {
+             Some(older) if !all => older.keys().filter(|c| w.here().has(c)).map(|c| (*c, false)).collect(),
+@@ -1455,8 +1470,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let went = w.unload(named).map_err(|_| PhysicsError::InvalidValue("a part of another registry"))?;
+         self.by_place.leaves(before, went);
+         w.open_too(&Open { cells: lacks, ..Open::default() });
+-        w.mark_open(w.with_all_below(left.into_iter().chain(loose)), a.at);
+-        Ok(())
++        let leans = w.with_all_below(left);
++        let mut hang = w.with_all_below(loose);
++        hang.retain(|x| !leans.contains(x) && !w.open().things.contains_key(x));
++        w.mark_open(leans.into_iter().chain(hang.iter().copied()), a.at);
++        Ok(hang.into_iter().collect())
+     }
+ 
+     /// Brings the physics in line with what an entry or the scripts changed in the step of `f` ([`bodies::reconcile`]). A body whose
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index be96a2412180afa8f10bb7be234a92e96b6601fa..13263ea361a4342ec029f1b94a11a20e55656f16 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -362,6 +362,14 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+         return Err(Failed::Refused);
+     }
+ 
++    // What is a guess before anything goes in, and what moves and leans on something in a place that is on its way from here on.
++    let was = w.clone();
++    let leans: BTreeSet<ObjectId> = {
++        let there = w.units(w.things_in(&fetch.iter().map(|c| (*c, false)).collect::<Vec<_>>()));
++        let bodies: Vec<ObjectId> = there.into_iter().filter(|&x| r.physics.has_body(x)).collect();
++        r.physics.group_of(&bodies, false).map_err(|_| Failed::Refused)?.0.into_iter().collect()
++    };
++
+     let old = &worked.arrival;
+     let places = old.world.places();
+     let away = |c: &CellKey| !w.here().has(c) && !fetch.contains(c);
+@@ -439,8 +447,24 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+     for a in [nothing].into_iter().chain(own).chain([Arrival { cells, ids, replaces: true, ..a }]) {
+         r.put_arrival(&a).map_err(|_| Failed::Refused)?;
+     }
++    // What lies in a place that is here and stays, and wasn't worked out, is as it was: no guess, if it was none. Clearing a place makes one of
++    // all that hangs below a group in it, wherever that is, and what came along with what was worked out may have been one in the
++    // small world, which had only a part of its surroundings. In a place that only this player has nobody else could ever say how it is, and
++    // nothing would settle any more (@engine-architect). But what leans on something that is on its way may fall.
++    let came_out: BTreeSet<CellKey> = old.cells.iter().map(|(c, _)| *c).collect();
++    let w = r.world.part_world_mut().ok_or(Failed::Refused)?;
++    let stayed = |x: &ObjectId| {
++        let here = own_places.cell(*x).is_some_and(|c| was.here().has(&c) && !fetch.contains(&c));
++        let worked_out = places.cell(*x).is_some_and(|c| came_out.contains(&c));
++        let sure = here && !worked_out && !was.open().things.contains_key(x);
++        sure && !leans.contains(x) && !guesses.contains(x) && w.same_object(&was, *x)
++    };
++    let certain: Vec<ObjectId> = w.open().things.keys().copied().filter(stayed).collect();
++    if !certain.is_empty() {
++        w.are_certain(certain);
++        w.follow_open();
++    }
+     if !guesses.is_empty() {
+-        let w = r.world.part_world_mut().ok_or(Failed::Refused)?;
+         guesses.retain(|x| w.store().exists(*x));
+         w.mark_away(guesses, at);
+     }
+@@ -508,10 +532,14 @@ mod tests {
+     }
+ 
+     /// `named` and all that comes along, as it is in `r`, with what lies in these cells known.
+-    fn given(r: &mut ReplicaImpl<PeWorld>, named: ObjectId, cells: &BTreeSet<CellKey>) -> Arrival {
++    fn given(
++        r: &mut ReplicaImpl<PeWorld>,
++        named: impl IntoIterator<Item = ObjectId>,
++        cells: &BTreeSet<CellKey>,
++    ) -> Arrival {
+         let (at, (world, key)) = (r.frame, r.save_state().expect("a state"));
+         let whole = Known { state: CellState::Whole { since: at }, within: false };
+-        let a = things_of(at, Some(&world), &key, [named]).expect("what lies there");
++        let a = things_of(at, Some(&world), &key, named).expect("what lies there");
+         Arrival { cells: cells.iter().map(|c| (*c, whole)).collect(), ..a }
+     }
+ 
+@@ -524,7 +552,7 @@ mod tests {
+         fetch: &BTreeSet<CellKey>,
+     ) {
+         let worked = Worked {
+-            arrival: Arrival { replaces: true, ..given(small, named, cells) },
++            arrival: Arrival { replaces: true, ..given(small, [named], cells) },
+             absent: BTreeSet::new(),
+             nobodys: BTreeSet::new(),
+             since: BTreeMap::new(),
+@@ -538,11 +566,11 @@ mod tests {
+     #[test]
+     fn a_body_in_a_place_on_its_way_stays_and_what_was_worked_out_is_no_guess() {
+         let mut r = two_boxes((16.3, 0.75), (16.3, 0.25));
+-        let mut small = two_boxes((16.3, 0.25), (28.3, 0.25));
+-        assert!(given(&mut r, BODY, &BTreeSet::new()).ids.contains(&BOX), "it stands on it");
+-        let fetch = [BODY, BOX].map(|x| cell_of(&r, x)).into();
++        let mut small = two_boxes((16.3, 0.25), (-12.3, 0.25));
++        assert!(given(&mut r, [BODY], &BTreeSet::new()).ids.contains(&BOX), "it stands on it");
++        let fetch: BTreeSet<CellKey> = [BODY, BOX].map(|x| cell_of(&r, x)).into();
+         let (stood, there) = (lies(&r, BODY), cell_of(&small, BOX));
+-        assert!(part(&r).here().has(&there), "that place is here");
++        assert!(part(&r).here().has(&there) && !fetch.contains(&there), "that place is here, and stays");
+         put(&mut r, &mut small, BOX, &[there].into(), &fetch);
+         let w = part(&r);
+         assert_eq!((lies(&r, BODY), lies(&r, BOX)), (stood, lies(&small, BOX)));
+@@ -563,7 +591,7 @@ mod tests {
+             assert!(part(&r).open().things.contains_key(&x), "{x:?} is a guess");
+             assert_eq!(lies(&r, x), lies(&small, x), "{x:?} as it came out");
+         }
+-        let came = given(&mut giver, BODY, &fetch);
++        let came = given(&mut giver, [BODY], &fetch);
+         r.put_arrival(&came).expect("it goes in");
+         for x in [BODY, BOX] {
+             assert!(!part(&r).open().things.contains_key(&x), "{x:?} is known");
+@@ -571,6 +599,67 @@ mod tests {
+         }
+     }
+ 
++    /// (@engine-architect) The group that the floor and much else hangs in lies in a place that is to be fetched. What hangs in it lies elsewhere, in
++    /// places that are here and that nobody worked out: it is no guess afterwards, nor once the group has come. Red with it left one, for
++    /// nobody else has these places, and so nothing ever settles.
++    #[test]
++    fn what_hangs_in_a_group_on_its_way_stays_certain() {
++        // Where the group isn't: their cells are up to 32 m wide.
++        let apart = || two_boxes((-12.3, 0.75), (-12.3, 0.25));
++        let (mut r, mut small, mut giver) = (apart(), apart(), apart());
++        let group = pe_world::preset::find(part(&r), pe_world::preset::plane_names::ROOT).expect("the group");
++        let fetch: BTreeSet<CellKey> = [cell_of(&r, group)].into();
++        let places = part(&r).places();
++        let hang: Vec<ObjectId> = part(&r).with_all_below([group]).into_iter().filter(|x| *x != group).collect();
++        let elsewhere: Vec<ObjectId> =
++            hang.iter().copied().filter(|x| places.cell(*x).is_some_and(|c| !fetch.contains(&c))).collect();
++        assert!(elsewhere.len() > 1, "{hang:?}");
++        let there: BTreeSet<CellKey> = [BODY, BOX].map(|x| cell_of(&r, x)).into();
++        assert!(there.is_disjoint(&fetch));
++        put(&mut r, &mut small, BODY, &there, &fetch);
++        assert!([BODY, BOX].iter().all(|x| lies(&r, *x).is_some()));
++        let open = |r: &ReplicaImpl<PeWorld>| part(r).open().things.keys().copied().collect::<BTreeSet<_>>();
++        let guesses = open(&r);
++        assert!(elsewhere.iter().chain([&BODY, &BOX]).all(|x| !guesses.contains(x)), "{guesses:?}");
++        assert!(part(&r).open().cells.keys().all(|c| fetch.contains(c)), "{:?}", part(&r).open().cells);
++        let lies = part(&giver).things_in(&fetch.iter().map(|c| (*c, false)).collect::<Vec<_>>());
++        let came = given(&mut giver, lies, &fetch);
++        r.put_arrival(&came).expect("it goes in");
++        r.world.part_world_mut().expect("a part").follow_open();
++        assert_eq!(open(&r), BTreeSet::new());
++        assert!(part(&r).open().cells.is_empty(), "{:?}", part(&r).open().cells);
++    }
++
++    /// (@engine-architect) The same without a return: the place with the group in it is replaced while everybody plays, as after an action that came
++    /// late. If the group comes back where it was, nothing that hangs in it is a guess. If it was moved, that is elsewhere now, and is one.
++    /// Red with all of it left a guess.
++    #[test]
++    fn what_hangs_in_a_group_that_comes_back_as_it_was_is_no_guess() {
++        for moved in [0.0, 0.25] {
++            // Where the group isn't: their cells are up to 32 m wide.
++            let apart = || two_boxes((-12.3, 0.75), (-12.3, 0.25));
++            let (mut r, mut giver) = (apart(), apart());
++            let group = pe_world::preset::find(part(&r), pe_world::preset::plane_names::ROOT).expect("the group");
++            let cells: BTreeSet<CellKey> = [cell_of(&r, group)].into();
++            let places = part(&r).places();
++            let elsewhere = |x: &ObjectId| places.cell(*x).is_some_and(|c| !cells.contains(&c));
++            let hang: Vec<ObjectId> = part(&r).with_all_below([group]).into_iter().filter(elsewhere).collect();
++            if moved > 0.0 {
++                let w = giver.world.world_mut();
++                let mut at = *w.store().get::<pe_sim::Transform>(group).expect("its place");
++                at.pos[0] += moved;
++                w.insert(group, at).expect("moved");
++            }
++            let lies = part(&giver).things_in(&cells.iter().map(|c| (*c, false)).collect::<Vec<_>>());
++            let came = Arrival { replaces: true, ..given(&mut giver, lies, &cells) };
++            r.put_arrival(&came).expect("it goes in");
++            let guesses: Vec<ObjectId> =
++                hang.iter().copied().filter(|x| part(&r).open().things.contains_key(x)).collect();
++            assert!(hang.len() > 1);
++            assert_eq!(guesses, if moved > 0.0 { hang } else { Vec::new() }, "moved by {moved}");
++        }
++    }
++
+     /// Two who both had a place that something came to from a disputed one have another hash until both have worked that out. Somebody who had none of
+     /// these places has none, and so isn't held up. Red with the hash made for everybody, and with only the disputed places looked at.
+     #[test]
+diff --git a/crates/pe-replica/src/replica/stood.rs b/crates/pe-replica/src/replica/stood.rs
+index 80fd43d78e9261cad19be1f2cdae2c8ef6fa5a1c..76917ff5016242e6d56d8cf3d7604932a9c5db44 100644
+--- a/crates/pe-replica/src/replica/stood.rs
++++ b/crates/pe-replica/src/replica/stood.rs
+@@ -105,7 +105,9 @@ impl FixedAround {
+     }
+ 
+     /// The fixed things of `world` that reach into one of `cells` and lie in a larger one, or in one beside it. It costs the large things around
+-    /// the first time, and then a look at where each of them is.
++    /// the first time, and then a look at where each of them is. Whatever the number of cells, `world` is asked for its cells once: there are
++    /// hundreds around a single one, up to the largest level, and a question to the world itself first brings its tries up to date and checks some of
++    /// them. Games stood still for seconds because of that when places woke.
+     pub fn reach_into(
+         &mut self,
+         world: &World,
+@@ -113,7 +115,7 @@ impl FixedAround {
+         origin: Pos,
+         cells: impl IntoIterator<Item = CellKey>,
+     ) -> BTreeSet<ObjectId> {
+-        let mut out = BTreeSet::new();
++        let (mut out, now) = (BTreeSet::new(), std::cell::OnceCell::new());
+         for c in cells {
+             let corners = c.min_corner().zip(cell_size(c.level));
+             let Some((lo, hi)) = corners.and_then(|(lo, edge)| Some((lo, lo.checked_add(Offset([edge; 3])).ok()?)))
+@@ -123,7 +125,8 @@ impl FixedAround {
+             let area = Area { lo: (lo - origin).0, hi: (hi - origin).0 };
+             for d in around(c, lo, hi) {
+                 let fixed = self.cells.entry(d).or_insert_with(|| {
+-                    let all = world.with_all_below(world.things_in(&[(d, false)]));
++                    let now = now.get_or_init(|| world.cells_now());
++                    let all = world.with_all_below(now.things_in(&[(d, false)]));
+                     let fixed = all.into_iter().filter(|x| image.has_static(*x));
+                     fixed.filter_map(|x| Some((x, Area::of_body(world, origin, x)?))).collect()
+                 });
+diff --git a/crates/pe-replica/tests/still.rs b/crates/pe-replica/tests/still.rs
+index 8877e5e2876a9a88cd17a70d40b574b8324fcf55..ca75b1258927d43ce70a45a39cc51e2c94bcdabb 100644
+--- a/crates/pe-replica/tests/still.rs
++++ b/crates/pe-replica/tests/still.rs
+@@ -1238,6 +1238,20 @@ fn what_is_fixed_around_places_is_looked_up_once() {
+     }
+ }
+ 
++/// However many cells lie around a place that wakes, up to the largest level, the world's tries are brought up to date once for all of them. Red
++/// with each cell asked of the world by itself: hundreds of times for one place, and a game stood still for seconds when many woke at once.
++#[test]
++fn whatever_lies_around_a_place_the_world_is_asked_once() {
++    let (g, cells) = hall(200, true);
++    // The first one is beside the origin, where the borders of all levels meet.
++    for of in [&cells[..1], &cells[..]] {
++        let before = pe_world::tree::taken();
++        let found = g.r.fixed_around_each(Frame(5), of, false).expect("a kept state");
++        assert!(found.iter().all(|f| !f.is_empty()));
++        assert_eq!(pe_world::tree::taken() - before, of.len() as u64, "for {} places", of.len());
++    }
++}
++
+ /// What it costs that 100 places wake in a hall that is one thing. Aim: 2 ms with 1,000 parts (@engine-architect).
+ #[test]
+ #[ignore = "a table, release only"]
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index 154f7bda3a62f55b8d4711161ae1d296c39ef95d..0f7bee278802213278d5bd34ee8e1931db67489d 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -1664,21 +1664,22 @@ impl Filled {
+     }
+ }
+ 
+-#[cfg(test)]
++#[cfg(any(test, feature = "test-util"))]
+ thread_local! {
+     static TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+ }
+ 
+-/// How often this thread has brought the tries of any world up to date.
+-#[cfg(test)]
+-pub(crate) fn taken() -> u64 {
++/// How often this thread has brought the tries of any world up to date. For tests.
++#[cfg(any(test, feature = "test-util"))]
++#[doc(hidden)]
++pub fn taken() -> u64 {
+     TAKEN.with(std::cell::Cell::get)
+ }
+ 
+ /// A world's canonical tries (6.2, 6.6), from the last ones built ([`LastTree`]): only objects and rows written since are
+ /// looked at.
+ fn tries_of(world: &World) -> Tries {
+-    #[cfg(test)]
++    #[cfg(any(test, feature = "test-util"))]
+     TAKEN.with(|n| n.set(n.get() + 1));
+     let Kept { last, mut round, off, .. } = world.last_tree.get();
+     // Nor from tries whose hashes say something else of a component than this world does.
+diff --git a/crates/pe-world/tests/putting_back.rs b/crates/pe-world/tests/putting_back.rs
+index 75989e5c920214ff4d7bbdb2590039007672edd6..ef370cc22567e525a90a3dbe5ed640c9c6deb69f 100644
+--- a/crates/pe-world/tests/putting_back.rs
++++ b/crates/pe-world/tests/putting_back.rs
+@@ -217,10 +217,11 @@ fn a_folder_comes_back_with_what_is_in_it() {
+     ];
+     for (k, change) in since.into_iter().enumerate() {
+         let mut r = Run::new(open(&c));
+-        let place = cells(&r.w, &ids);
+         r.ops(1, PARTED - 200, vec![Op::SetRow { id: on(ids[0]), row: row(Folder::default()) }]).unwrap();
+         into(&mut r, PARTED - 100, ids[1], on(ids[0]));
+         assert!(r.w.inert(ids[1]));
++        // A folder is as large as what lies in it, and so it lies in another cell than the box alone.
++        let place = cells(&r.w, &ids);
+         let was = r.w.clone();
+         let of = Place { cells: &place, parted: PARTED, removed: &[], piles: &[] };
+         let kept = r.w.snapshot(Frame(PARTED)).as_it_is(&of).unwrap();
+diff --git a/docs/spec/world-model.md b/docs/spec/world-model.md
+index 5c49f44ed5812ea822b552270042b37f7a5c9a6a..04778f5e32b7e1d2e8b2ef82451cf17f0de050bd 100644
+--- a/docs/spec/world-model.md
++++ b/docs/spec/world-model.md
+@@ -1970,6 +1970,10 @@ running world begins anew at R (`pe_replica::replica::joined`):
+   comes in.
+ - **Places that only the other side was in** are on their way from R on, until they are fetched. A player's body in one stays there
+   meanwhile, a guess, as it came out, or as it was here if that wasn't worked out: nobody loses theirs by a joining.
++- **What lies in a place that is here and stays, and wasn't worked out,** is no guess afterwards if it was none before, also where the group it
++  hangs in is on its way. In a place that only one player has nobody else could say how it is, and nothing would settle any more. Only what leans on
++  something that is on its way stays a guess. Where a place is replaced while everybody plays, what hangs in a group that lay there is no guess either, if the group comes back
++  where it was.
+ - **It is stepped to the present beside the game** with everybody's actions and takes the running world's place, as a history fetch does (replica.md).
+   From then on nothing before R is stepped again.
+ - **The hash over the actions that two were both to have** (agreement.md 3b) goes on from the parting with those of both sides, so one that is

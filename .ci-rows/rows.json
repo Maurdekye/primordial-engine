@@ -1,0 +1,71 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "830a38ca96e1d760989f9f68ce9274a3aaaa8c83",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "settling_catches_up_once_a_newcomer_has_all",
+    "a_walk_over_places_that_nobody_has",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "830a38ca96e1d760989f9f68ce9274a3aaaa8c83",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_player_joins_a_domain_of_cells_with_what",
+    "whoever_comes_while_two_are_in_doubt",
+    "whoever_comes_to_a_place_whose_player_left",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "657f9247bb92add9d72c20caa90e811cd946f8bd",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "settling_catches_up_once_a_newcomer_has_all",
+    "a_walk_over_places_that_nobody_has",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
