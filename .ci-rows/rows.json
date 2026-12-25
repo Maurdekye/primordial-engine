@@ -1,0 +1,27 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "aa972ed1bf888df35390e6e0cbf92c64b5af34dd",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_return_that_goes_on_unlike_on_both_sides",
+    "what_one_of_three_never_got_to_join",
+    "whoever_learns_late"
+   ],
+   "patch": null
+  }
+ ]
+}
