@@ -1,0 +1,88 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "b0d8bf55986cc7200a258ded98aa0daa97f44a3d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "again_"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "b0d8bf55986cc7200a258ded98aa0daa97f44a3d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "again_"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "b0d8bf55986cc7200a258ded98aa0daa97f44a3d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "again_"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b0d8bf55986cc7200a258ded98aa0daa97f44a3d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "join_unbuilt_module",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "again_"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
