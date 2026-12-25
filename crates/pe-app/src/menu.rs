@@ -3169,6 +3169,7 @@ mod tests {
             agents: false,
             access: Default::default(),
             sound: false,
+            shaders: false,
         });
         let host = AppHost::new(Default::default(), crate::console::Quit::new()).with_launch(launch.clone());
         let mut m = Menu::new(Role::Opener, Box::new(host));
