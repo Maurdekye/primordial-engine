@@ -69,18 +69,33 @@ cargo_home=$(cygpath -w "${CARGO_HOME:-$USERPROFILE/.cargo}")
 # RUSTFLAGS replaces every cargo config's build.rustflags and target.*.rustflags: none are set today [V,
 # @design-reviewer's N1]. A flag added there later must be added here too, or the kit builds without it.
 RUSTFLAGS="--remap-path-prefix=$cargo_home=/cargo" cargo build --release --locked -p pe-app "${feat[@]}"
+# The program that reads players' shaders (render.md 6.3), which pe-app looks for beside itself. A build of its own, so
+# that it has none of pe-app's features. The C library is within it: in its sandbox it can't open vcruntime140.dll.
+programs=(release/pe-app.exe)
+if [ -e crates/pe-shader/src/bin/pe-shader-read.rs ]; then
+  RUSTFLAGS="--remap-path-prefix=$cargo_home=/cargo -C target-feature=+crt-static" \
+    cargo build --release --locked -p pe-shader --bin pe-shader-read --target x86_64-pc-windows-msvc
+  programs+=(x86_64-pc-windows-msvc/release/pe-shader-read.exe)
+fi
 target=$(cargo metadata --format-version 1 --no-deps | python -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")
 short=${sha:0:12}${features:+-${features//[ ,\/]/-}}
 out=$drop/pe-friend-win-$short
 rm -rf "$out"
 mkdir -p "$out"
-cp "$target/release/pe-app.exe" "$out/"
+for p in "${programs[@]}"; do cp "$target/$p" "$out/"; done
+programs=("${programs[@]##*/}")
 profile="$(cygpath -w "$USERPROFILE")\\"
 # No -i: Git Bash's grep -i aborts on binary input (the team's scrub note); cygpath gives the profile's own case.
 # The profile, and the bare user name for any other spelling (forward slashes, another case; @design-reviewer's L1).
-named=$(grep -a -c -F -e "$profile" -e "$USERNAME" "$out/pe-app.exe" || true)
-if [ "${named:-0}" != 0 ]; then
-  echo "build-windows: pe-app.exe still names $profile or $USERNAME (on $named lines)" >&2
+for p in "${programs[@]}"; do
+  named=$(grep -a -c -F -e "$profile" -e "$USERNAME" "$out/$p" || true)
+  if [ "${named:-0}" != 0 ]; then
+    echo "build-windows: $p still names $profile or $USERNAME (on $named lines)" >&2
+    exit 2
+  fi
+done
+if [ -e "$out/pe-shader-read.exe" ] && grep -a -q -F -e VCRUNTIME140 -e vcruntime140 "$out/pe-shader-read.exe"; then
+  echo "build-windows: pe-shader-read.exe needs vcruntime140.dll, which it can't open in its sandbox" >&2
   exit 2
 fi
 here=$(cd "$(dirname "$0")" && pwd)
@@ -93,4 +108,4 @@ for f in ${PE_KIT_EXTRA:-}; do cp "$f" "$out/"; extra+=("$(basename "$f")"); don
 echo "$sha${features:+ features: $features}" > "$out/COMMIT"
 [ "$voice_on" = 1 ] || echo "voice: off (PE_KIT_VOICE=off): the kit ships no libopus" >> "$out/COMMIT"
 echo "build-windows: $out"
-(cd "$out" && sha256sum pe-app.exe "${extra[@]}")
+(cd "$out" && sha256sum "${programs[@]}" "${extra[@]}")

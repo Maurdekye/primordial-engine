@@ -54,6 +54,8 @@ jobs:
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
           rustup toolchain install 2> /dev/null || rustup show
+          # pe-shader's test builds the kit's program for it.
+          [ "$RUNNER_OS" != Linux ] || rustup target add "$(uname -m)-unknown-linux-musl"
           rustc --version --verbose && cargo --version
       # They build nothing and take seconds together, so one job is enough.
       - name: The check scripts' own tests
