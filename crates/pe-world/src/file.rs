@@ -10,6 +10,7 @@ use std::io::{self, Read, Write};
 use pe_sim::ComponentId;
 
 use crate::components::{BlobRef, file_kind, ids};
+use crate::private::{self, Told};
 use crate::world::BlobStore;
 
 /// The length of every chunk but the last.
@@ -165,32 +166,40 @@ pub fn kind_of(head: &[u8]) -> u32 {
 pub enum FileError {
     /// Longer than the limit, given.
     TooLarge(u64),
+    /// A picture whose parts can't be told apart, so what it says about whoever took it can't be taken out.
+    Unclear,
     Io(io::Error),
 }
 
-/// Reads `file` to its end into `store`, chunk by chunk, and returns its manifest's reference and its length. Nothing
-/// past [`MAX_FILE`] is read. It hashes as it reads, so the caller runs it off the simulation and render threads.
+/// Reads `file` to its end into `store`, chunk by chunk, without what it says about whoever took or made it ([`private`]), and
+/// returns its manifest's reference and its length. Nothing past [`MAX_FILE`] is read. It hashes, so the caller runs it off
+/// the simulation and render threads.
 pub fn take_in(file: &mut dyn Read, store: &BlobStore) -> Result<(BlobRef, u64), FileError> {
-    let (mut len, mut parts) = (0u64, Vec::new());
-    loop {
-        let mut chunk = Vec::new();
-        Read::take(&mut *file, CHUNK).read_to_end(&mut chunk).map_err(FileError::Io)?;
-        if chunk.is_empty() {
-            break;
-        }
-        len += chunk.len() as u64;
-        if len > MAX_FILE {
-            return Err(FileError::TooLarge(MAX_FILE));
-        }
-        let end = (chunk.len() as u64) < CHUNK;
-        parts.push(chunk);
-        if end {
-            break;
-        }
+    take_in_told(file, store).map(|(r, len, _)| (r, len))
+}
+
+/// [`take_in`], and what came of what it said.
+pub fn take_in_told(file: &mut dyn Read, store: &BlobStore) -> Result<(BlobRef, u64, Told), FileError> {
+    let mut all = Vec::new();
+    Read::take(file, MAX_FILE + 1).read_to_end(&mut all).map_err(FileError::Io)?;
+    let short = |all: &[u8]| if all.len() as u64 > MAX_FILE { Err(FileError::TooLarge(MAX_FILE)) } else { Ok(()) };
+    short(&all)?;
+    let told = private::clean(&mut all);
+    if told == Told::Refused {
+        return Err(FileError::Unclear);
     }
-    // Stored only once the whole file is in, so a refused one leaves nothing behind.
-    let chunks = parts.iter().map(|c| store.put(c).hash).collect();
-    Ok((store.put(&Manifest { len, chunks, preview: None }.encode()), len))
+    // A note that says only which way up a picture is can be a few bytes longer than a very short one.
+    short(&all)?;
+    let (r, len) = store_as_it_is(&all, store);
+    Ok((r, len, told))
+}
+
+/// Stores `file` with all it says. For [`take_in`], and for tests of files as others may send them: whoever shares a
+/// player's file with this gives away where it was made.
+pub fn store_as_it_is(file: &[u8], store: &BlobStore) -> (BlobRef, u64) {
+    let len = file.len() as u64;
+    let chunks = file.chunks(CHUNK as usize).map(|c| store.put(c).hash).collect();
+    (store.put(&Manifest { len, chunks, preview: None }.encode()), len)
 }
 
 #[cfg(test)]

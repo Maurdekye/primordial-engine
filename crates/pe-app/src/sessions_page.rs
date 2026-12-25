@@ -37,12 +37,15 @@ use pe_render::gnomon::{PageHit, PageView};
 use pe_render::menu::{Button, Typed};
 use pe_render::page_list::{DomainMarks, Field, ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
+use pe_world::agreed::Answer;
 use pe_world::components::{Reach, Who};
 
 use crate::address::LAN_ONLY_ROW;
 use crate::browse::{Listing, Row as Domain};
 use crate::gov_desk::Change;
 use crate::held::Held;
+use crate::home::versions::{Health, Listed, Version, Whose};
+use crate::joining::{Matter, Press};
 use crate::people_page::TAKE_BACK;
 use crate::shipped::Shipped;
 use crate::textfield::TextField;
@@ -112,12 +115,34 @@ pub(crate) const JOINS_AS: u32 = BASE + 33;
 /// What this player, who is no admin, may do here.
 pub(crate) const MAY: u32 = BASE + 32;
 const OPEN: u32 = SELECT + SLOTS;
-const CARD_JOIN: u32 = OPEN + Shipped::ALL.len() as u32;
+const OPEN_END: u32 = OPEN + Shipped::ALL.len() as u32;
+/// Open and Delete of a saved version, by its slot.
+const VERSION_OPEN: u32 = OPEN + SLOTS;
+const VERSION_DELETE: u32 = OPEN + 2 * SLOTS;
+/// What a card of [`crate::joining`] offers, by the press and then by the card's slot.
+const JOINS: u32 = OPEN + 3 * SLOTS;
+const JOIN_PRESSES: [Press; 5] = [
+    Press::Says(Answer::Join),
+    Press::Says(Answer::KeepTheirs),
+    Press::Says(Answer::KeepOurs),
+    Press::TryAgain,
+    Press::Cancel,
+];
+/// How many of the cards the page shows, the first ones.
+const MAX_JOINS: usize = 16;
+/// Put back of a saved version of a place ([`crate::put_back`]), by its slot: a press looks, and then a hold does it.
+const VERSION_BACK: u32 = JOINS + JOIN_PRESSES.len() as u32 * SLOTS;
+/// The same answer to every card that waits for one. Each set of them has a button of its own, so a card that comes up during a hold is
+/// never answered unread: the hold begins anew.
+const JOIN_ALL: u32 = VERSION_BACK + SLOTS;
+const CARD_JOIN: u32 = JOIN_ALL + SLOTS;
 const CARD_CONNECT: u32 = CARD_JOIN + SLOTS;
 const CARD_BROWSE: u32 = CARD_CONNECT + SLOTS;
 const FORGET_DOMAIN: u32 = CARD_BROWSE + SLOTS;
 const LAST: u32 = FORGET_DOMAIN + SLOTS;
-const _: () = assert!(LAST < crate::scripts_page::BASE);
+const _: () = assert!(LAST <= crate::scripts_page::BASE);
+/// How many saved versions the page lists, the newest.
+const MAX_VERSIONS: usize = 64;
 // The lines under the rows of Access stay short: a page in parts gives each a single line beside its buttons, and a long
 // one shrinks until nobody can read it (the menu's layout check).
 /// (Q6) What the Browsable switch does, under it: players who could join copy unprotected objects without joining.
@@ -182,6 +207,8 @@ pub(crate) fn ago(now: u64, then: u64) -> String {
 const SLOTS: u32 = 0xb80;
 const MAX_CATALOGUE: usize = crate::session::MAX_DOMAINS
     + Shipped::ALL.len()
+    + MAX_VERSIONS
+    + MAX_JOINS
     + pe_world::components::MAX_INVITED
     + crate::recent::MAX_RECENT
     + crate::browse::MAX_FAVOURITES
@@ -205,6 +232,8 @@ pub struct Ctx<'a> {
     pub own_reach: Option<Reach>,
     pub label: &'a str,
     pub shipped: Option<Shipped>,
+    /// The saved version that is open here, if one is.
+    pub version: Option<Version>,
     /// A swap under way (no joins then), and the last failure.
     pub busy: bool,
     pub failure: Option<String>,
@@ -237,6 +266,10 @@ pub struct Ctx<'a> {
     pub invited: Vec<MemberKey>,
     /// This domain's scripts as [`crate::scripts_page`] shows them, where there is one that takes edits.
     pub scripts: Option<ListSpec>,
+    /// Two histories that wait for an admin, or are being joined ([`crate::joining::Question::texts`]).
+    pub joins: Vec<(Matter, crate::joining::Text)>,
+    /// The place that is put back, or looked at for that.
+    pub back: Option<(Version, crate::put_back::Step)>,
     /// The agreed table of roles, while the session has one.
     pub gov: Option<crate::people_page::Gov>,
     /// How this player's own request to the admins stands.
@@ -281,6 +314,14 @@ pub enum Action {
     StartScripts,
     /// Leave this domain for a world that comes with the game.
     Open(Shipped),
+    /// Leave this domain for a saved version of one, which opens as a session of its own.
+    OpenSaved(Version),
+    /// Delete a saved version for good.
+    DeleteSaved(Version),
+    /// A press on the card of two histories.
+    Joining(Matter, Press),
+    /// What putting this version's place back would change.
+    PutBack(Version),
     /// (E2) Call off the Enter that waits for its domain.
     StayHere,
     /// (Q6) Browse the domain at this address without joining it: its card is asked first, and its key must be this
@@ -308,6 +349,14 @@ pub enum Action {
     TrustKey(String, MemberKey),
     /// Paste into the field (the clipboard or the paste file).
     Paste,
+}
+
+/// What a hold does once it is full ([`SessionsPage::held`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Filled {
+    /// To one card, or to all that wait.
+    Answer(Vec<Matter>, Answer),
+    Back(Version),
 }
 
 /// One model for the atlas and its two utility pages. Find keeps its own address
@@ -348,6 +397,15 @@ pub struct SessionsPage {
     lan: Vec<(u32, Domain)>,
     /// (B7) The connected domains as last shown, each with its slot.
     connected: Vec<(u32, crate::session::Connected)>,
+    /// The saved versions as last shown, each with its slot.
+    versions: Vec<(u32, Listed)>,
+    /// Whose card has which slot, and the button that is held and how far, in percent.
+    joins: Vec<(u32, Matter)>,
+    /// Those that wait for a yes, and the button for all of them, if there are several.
+    all: Option<(u32, Vec<Matter>)>,
+    /// The version whose place a hold puts back now: the player has read what that changes.
+    ready: Option<Version>,
+    fill: Option<(u32, u8)>,
     /// Each domain's slot, by its list and address, for the page's life.
     slots: std::collections::BTreeMap<Identity, u32>,
     /// Only enabled actions on the selected domain, refreshed on every draw.
@@ -391,6 +449,11 @@ impl Default for SessionsPage {
             invited: Vec::new(),
             lan: Vec::new(),
             connected: Vec::new(),
+            versions: Vec::new(),
+            joins: Vec::new(),
+            all: None,
+            ready: None,
+            fill: None,
             slots: std::collections::BTreeMap::new(),
             cards: Vec::new(),
         }
@@ -506,6 +569,74 @@ impl SessionsPage {
         *self.slots.entry(key).or_insert(next)
     }
 
+    /// The cards of [`crate::joining`], each a section with its buttons in the last row, and what a press does.
+    fn join_cards(&mut self, ctx: &Ctx) -> (Vec<Section>, Vec<String>) {
+        let cards: Vec<_> = ctx.joins.iter().take(MAX_JOINS).collect();
+        self.joins = cards.iter().map(|(m, _)| (self.slot("join", &format!("{m:?}")), m.clone())).collect();
+        let (mut sections, mut says) = (Vec::new(), Vec::new());
+        // Those beyond the ones shown don't count: nobody has read them.
+        let waits = |t: &crate::joining::Text| t.buttons.iter().any(|(p, _)| *p == Press::Says(Answer::Join));
+        let all: Vec<Matter> = cards.iter().filter(|(_, t)| waits(t)).map(|(m, _)| m.clone()).collect();
+        self.all = (all.len() > 1).then(|| (JOIN_ALL + self.slot("all", &format!("{all:?}")), all));
+        if let Some((id, all)) = &self.all {
+            let row = Row {
+                text: format!("{} of these wait for a yes", all.len()),
+                buttons: vec![Button { id: *id, label: "Join all".into(), enabled: !ctx.busy }],
+                ..Default::default()
+            };
+            sections.push(Section { heading: "Before they are joined".into(), rows: vec![row], empty: String::new() });
+        }
+        for ((slot, _), (_, t)) in self.joins.iter().zip(cards) {
+            let mut rows: Vec<Row> =
+                t.rows.iter().map(|[a, b]| Row { text: a.clone(), detail: b.clone(), ..Default::default() }).collect();
+            let button = |(press, label): &(Press, String)| {
+                let n = JOIN_PRESSES.iter().position(|p| p == press)? as u32;
+                Some(Button { id: JOINS + n * SLOTS + slot, label: label.clone(), enabled: !ctx.busy })
+            };
+            let buttons: Vec<Button> = t.buttons.iter().filter_map(button).collect();
+            if !buttons.is_empty() {
+                rows.push(Row { buttons, ..Default::default() });
+            }
+            sections.push(Section { heading: t.title.clone(), rows, empty: String::new() });
+            if !t.note.is_empty() && !says.contains(&t.note) {
+                says.push(t.note);
+            }
+        }
+        (sections, says.iter().flat_map(|s| wrapped(s, LINE_CHARS)).collect())
+    }
+
+    /// The card and the press that `id` stands for.
+    fn join_of(&self, id: u32) -> Option<(Matter, Press)> {
+        let i = id.checked_sub(JOINS).filter(|_| id < VERSION_BACK)?;
+        let matter = self.joins.iter().find(|(s, _)| *s == i % SLOTS)?.1.clone();
+        Some((matter, JOIN_PRESSES[(i / SLOTS) as usize]))
+    }
+
+    /// What a hold of `id` answers once it is full; the other buttons of a card take a press.
+    pub fn held(&self, id: u32) -> Option<Filled> {
+        if let Some(v) = self.back_of(id) {
+            return (self.ready == Some(v)).then_some(Filled::Back(v));
+        }
+        if let Some((_, all)) = self.all.as_ref().filter(|(b, _)| *b == id) {
+            return Some(Filled::Answer(all.clone(), Answer::Join));
+        }
+        match self.join_of(id)? {
+            (m, Press::Says(a)) => Some(Filled::Answer(vec![m], a)),
+            _ => None,
+        }
+    }
+
+    /// The version whose **Put back** `id` is.
+    fn back_of(&self, id: u32) -> Option<Version> {
+        let i = id.checked_sub(VERSION_BACK).filter(|_| id < JOIN_ALL)?;
+        self.versions.iter().find(|(s, _)| *s == i).map(|(_, l)| l.version)
+    }
+
+    /// The button that is held, and how far in percent.
+    pub fn set_fill(&mut self, fill: Option<(u32, u8)>) {
+        self.fill = fill;
+    }
+
     fn join_button(&self, id: u32, enabled: bool, anyway: bool, now: u64) -> Button {
         let asked = self.confirm.is_some_and(|(c, until)| c == id && now <= until);
         let label = if asked {
@@ -579,6 +710,80 @@ impl SessionsPage {
         Shipped::ALL.into_iter().enumerate().map(row).collect()
     }
 
+    /// The saved versions beside the home, newest first, each with Open and Delete, which ask first. The one that is open
+    /// is this domain's own row.
+    fn version_rows(&self, ctx: &Ctx) -> Vec<Row> {
+        let kept = ctx.listing.and_then(|l| l.kept.as_ref());
+        let asked = |id: u32| self.confirm.is_some_and(|(c, until)| c == id && ctx.now_unix <= until);
+        let row = |(i, v): &(u32, Listed)| {
+            let (open, delete) = (VERSION_OPEN + i, VERSION_DELETE + i);
+            // Without the people: they stand below.
+            let whose =
+                crate::home::versions::name(&crate::home::versions::About { people: Vec::new(), ..v.about.clone() });
+            let label = if v.label.is_empty() { "A domain" } else { &v.label };
+            let mut said: Vec<String> = Vec::new();
+            if let Some((_, why)) = kept.filter(|k| k.0 == v.version) {
+                said.push(format!("Couldn't be deleted: {why}"));
+            }
+            let health: Option<String> = match v.health {
+                Health::Whole => None,
+                Health::Hurt => Some("Part of it is damaged".into()),
+                Health::Lost => Some("It can't be read".into()),
+                Health::Newer => Some("Saved by a newer version of the game. Update to open it".into()),
+            };
+            said.extend(health);
+            let who: Vec<String> = v.about.people.iter().map(|p| crate::player_name::dress(&p.1)).collect();
+            if let Some((last, rest)) = who.split_last().filter(|_| v.about.whose == Whose::Others) {
+                let and = if rest.is_empty() { String::new() } else { format!("{} and ", rest.join(", ")) };
+                said.push(format!("With {and}{last}"));
+            }
+            if v.about.saved > 0 {
+                said.push(ago(ctx.now_unix, v.about.saved));
+            }
+            said.push(crate::picture::bytes_text(v.bytes));
+            if v.about.missing > 0 {
+                said.push("Some pictures or files hadn't arrived".into());
+            }
+            Row {
+                text: format!("{label}, {whose}"),
+                detail: said.join(" / "),
+                dim: matches!(v.health, Health::Lost | Health::Newer),
+                marks: Some(DomainMarks { saved: Some(true), joined: Some(false), ..Default::default() }),
+                buttons: vec![
+                    Button {
+                        id: open,
+                        label: if asked(open) { "Press again" } else { "Open" }.into(),
+                        enabled: !ctx.busy && !ctx.in_safe && matches!(v.health, Health::Whole | Health::Hurt),
+                    },
+                    Button {
+                        id: delete,
+                        label: if asked(delete) { "Press again" } else { "Delete" }.into(),
+                        enabled: !ctx.busy,
+                    },
+                ],
+            }
+        };
+        // One of a place can be put back where it is from, and says below how that goes.
+        let of_a_place = |(i, v): &(u32, Listed)| {
+            let mut rows = vec![row(&(*i, v.clone()))];
+            if v.about.place.is_some() {
+                let at = ctx.back.as_ref().filter(|(of, _)| *of == v.version).map(|(_, step)| step);
+                let busy = ctx.back.as_ref().is_some_and(|(_, s)| crate::put_back::under_way(s));
+                let whole = matches!(v.health, Health::Whole | Health::Hurt);
+                rows[0].buttons.insert(
+                    1,
+                    Button { id: VERSION_BACK + i, label: "Put back".into(), enabled: !ctx.busy && !busy && whole },
+                );
+                if let Some(step) = at {
+                    let [text, detail] = crate::put_back::text(step, &rows[0].text);
+                    rows.push(Row { text, detail, ..Default::default() });
+                }
+            }
+            rows
+        };
+        self.versions.iter().flat_map(of_a_place).collect()
+    }
+
     pub(crate) fn scroll(&mut self, at: f64) {
         self.confirm = None;
         self.focused = false;
@@ -607,6 +812,7 @@ impl SessionsPage {
         if !ctx.home && !self.connected.iter().any(|(_, c)| c.home) {
             keys.push(SAVED_HOME);
         }
+        keys.extend(self.versions.iter().map(|(slot, _)| SELECT + *slot));
         keys.extend(
             Shipped::ALL
                 .into_iter()
@@ -663,6 +869,18 @@ impl SessionsPage {
                 spec.sections = vec![selected];
             }
         }
+        if self.pane == LIST {
+            let (cards, says) = self.join_cards(ctx);
+            spec.sections.splice(0..0, cards);
+            spec.lines.splice(0..0, says);
+        }
+        spec.fill = self.fill;
+        let ready = |s: &crate::put_back::Step| matches!(s, crate::put_back::Step::Ready { .. });
+        self.ready = ctx.back.as_ref().filter(|(_, s)| ready(s)).map(|b| b.0);
+        let its = self.ready.and_then(|v| self.versions.iter().find(|(_, l)| l.version == v));
+        if its.is_some_and(|(slot, _)| self.pane == SELECT + slot) {
+            spec.lines.splice(0..0, wrapped(crate::put_back::SAYS, LINE_CHARS));
+        }
         spec = crate::player_name::dress_list(spec);
         spec.paged = self.pager.apply(&mut spec.sections, PREVIOUS, NEXT);
         // Cancellation and recovery stay reachable even when a join started from Find.
@@ -691,7 +909,7 @@ impl SessionsPage {
         if self.local_starter != ctx.shipped {
             // Never carry an Open confirmation across a change to Start over, or vice versa.
             self.local_starter = ctx.shipped;
-            if self.confirm.is_some_and(|(id, _)| (OPEN..CARD_JOIN).contains(&id)) {
+            if self.confirm.is_some_and(|(id, _)| (OPEN..OPEN_END).contains(&id)) {
                 self.confirm = None;
                 self.message = None;
             }
@@ -914,11 +1132,12 @@ impl SessionsPage {
                 };
                 with_behind(ctx.behind_s, format!("Here / {line}"))
             } else {
-                with_behind(ctx.behind_s, "Here".into())
+                let here = if ctx.version.is_some() { "Here / Changes here are kept" } else { "Here" };
+                with_behind(ctx.behind_s, here.into())
             },
             marks: Some(DomainMarks {
                 joined: (!ctx.busy).then_some(true),
-                saved: (!ctx.busy).then_some(ctx.home),
+                saved: (!ctx.busy).then_some(ctx.home || ctx.version.is_some()),
                 ..Default::default()
             }),
             dim: false,
@@ -996,6 +1215,12 @@ impl SessionsPage {
                 ..Default::default()
             });
         }
+        self.versions = (ctx.listing.map_or(&[][..], |l| &l.saved).iter())
+            .filter(|v| ctx.version != Some(v.version))
+            .take(MAX_VERSIONS)
+            .map(|v| (self.slot("version", &format!("{:?}", v.version)), v.clone()))
+            .collect();
+        domains.extend(self.version_rows(ctx));
         domains.extend(starters);
         let domains = Section { rows: domains, ..Default::default() };
         let access =
@@ -1340,7 +1565,39 @@ impl SessionsPage {
                 let at = d.at?;
                 Some(Action::Favourite(Domain { address: at.to_string(), ..d }))
             }
-            i if (OPEN..CARD_JOIN).contains(&i) => {
+            i if (VERSION_OPEN..VERSION_OPEN + SLOTS).contains(&i) => {
+                let v = self.versions.iter().find(|(s, _)| *s == i - VERSION_OPEN)?.1.version;
+                if asked {
+                    return Some(Action::OpenSaved(v));
+                }
+                self.confirm = Some((id, now_unix + 10));
+                self.message = Some(
+                    "Press again to open it: you leave this domain. Only players you invite can join it, and changes in it \
+                     are kept"
+                        .into(),
+                );
+                None
+            }
+            i if (VERSION_DELETE..VERSION_DELETE + SLOTS).contains(&i) => {
+                let v = self.versions.iter().find(|(s, _)| *s == i - VERSION_DELETE)?.1.version;
+                if asked {
+                    return Some(Action::DeleteSaved(v));
+                }
+                self.confirm = Some((id, now_unix + 10));
+                self.message =
+                    Some("Press again to delete this version from this PC. It can't be brought back.".into());
+                None
+            }
+            i if (VERSION_BACK..JOIN_ALL).contains(&i) => {
+                let v = self.back_of(i)?;
+                (self.ready != Some(v)).then_some(Action::PutBack(v))
+            }
+            i if (JOINS..VERSION_BACK).contains(&i) => match self.join_of(i)? {
+                // Those are held until they fill ([`Self::held`]).
+                (_, Press::Says(_)) => None,
+                (matter, press) => Some(Action::Joining(matter, press)),
+            },
+            i if (OPEN..OPEN_END).contains(&i) => {
                 let w = *Shipped::ALL.get((i - OPEN) as usize)?;
                 if asked {
                     return Some(Action::Open(w));
@@ -1505,15 +1762,74 @@ mod tests {
             unlinked: Default::default(),
             here_line: None,
             shipped: None,
+            version: None,
             install: None,
             held: Held::No,
             answers: true,
             scripts: None,
+            joins: Vec::new(),
+            back: None,
             served: (Vec::new(), 0),
             invited: Vec::new(),
             gov: None,
             mine: Default::default(),
         }
+    }
+
+    /// Two histories that wait for an admin stand above the domains, each with its own buttons, and what a press does stands once
+    /// below. An answer takes a hold and no press; Try again and Cancel take a press; a button keeps its card when another goes.
+    #[test]
+    fn two_histories_stand_above_the_domains_and_an_answer_is_held() {
+        use crate::joining::Text;
+        use pe_world::agreed::Whose;
+        let l = Listing::default();
+        let matter = |k: u8| vec![Whose::Return { who: MemberKey([k; 32]), began: pe_seams::Frame(5) }];
+        let card = |title: &str, buttons: &[(Press, &str)], note: &'static str| Text {
+            title: title.into(),
+            rows: vec![["one".into(), "two".into()]],
+            note,
+            buttons: buttons.iter().map(|(p, l)| (*p, l.to_string())).collect(),
+        };
+        let yes = Press::Says(Answer::Join);
+        let ana = (matter(1), card("Ana", &[(yes, "Join them")], "What it does."));
+        let sam = (matter(2), card("Sam", &[(yes, "Join them")], "What it does."));
+        let kim = (matter(3), card("Kim", &[(Press::Cancel, "Cancel")], ""));
+        let mut p = SessionsPage::default();
+        let spec = p.visible(&Ctx { joins: vec![ana.clone(), sam.clone(), kim.clone()], ..ctx(&l) });
+        // A long list has the row that turns its pages above everything.
+        let heads: Vec<_> = spec.sections.iter().map(|s| s.heading.as_str()).skip_while(|h| h.is_empty()).collect();
+        assert_eq!(heads[..4], ["Before they are joined", "Ana", "Sam", "Kim"]);
+        assert!(heads.len() > 4 || spec.paged, "the domains follow");
+        assert_eq!(spec.lines.iter().filter(|l| *l == "What it does.").count(), 1);
+        let all = "Before they are joined";
+        let button = |spec: &ListSpec, of: &str| {
+            let card = spec.sections.iter().find(|s| s.heading == of).expect("its card");
+            card.rows.last().unwrap().buttons[0].id
+        };
+        let (b_all, b_sam) = (button(&spec, all), button(&spec, "Sam"));
+        assert_eq!(p.held(b_all), Some(Filled::Answer(vec![matter(1), matter(2)], Answer::Join)), "Kim's doesn't wait");
+        assert!(p.press(b_all, 1_000).is_none());
+        assert_eq!(p.held(b_sam), Some(Filled::Answer(vec![matter(2)], Answer::Join)));
+        assert!(p.press(b_sam, 1_000).is_none(), "a press alone answers nothing");
+        p.set_fill(Some((b_sam, 40)));
+        let spec = p.visible(&Ctx { joins: vec![sam, kim], ..ctx(&l) });
+        assert_eq!((button(&spec, "Sam"), spec.fill), (b_sam, Some((b_sam, 40))));
+        assert_eq!(p.held(b_sam), Some(Filled::Answer(vec![matter(2)], Answer::Join)));
+        assert_eq!(p.held(b_all), None, "one alone needs no button for all");
+        // With all three of them this one is on the next page.
+        let b_kim = button(&spec, "Kim");
+        assert_eq!(p.held(b_kim), None);
+        assert_eq!(p.press(b_kim, 1_000), Some(Action::Joining(matter(3), Press::Cancel)));
+        p.visible(&ctx(&l));
+        assert_eq!(p.held(b_sam), None, "its card is gone");
+
+        // Another one comes up while the button for all is held: that one's button is another.
+        let bo = (matter(4), card("Bo", &[(yes, "Join them")], "What it does."));
+        let two = p.visible(&Ctx { joins: vec![ana.clone(), bo.clone()], ..ctx(&l) });
+        let cat = (matter(5), card("Cat", &[(yes, "Join them")], "What it does."));
+        let three = p.visible(&Ctx { joins: vec![ana, bo, cat], ..ctx(&l) });
+        assert_ne!(button(&two, all), button(&three, all));
+        assert_eq!(p.held(button(&two, all)), None);
     }
 
     /// A home opens without its scripts from any domain, at the second press; where they are held back the row says so, and
@@ -2103,8 +2419,8 @@ mod tests {
             favourites: vec![Domain { favourite: true, ..domain("10.0.0.1:24642", true) }],
             lan: vec![domain("10.0.0.2:24642", false), domain("10.0.0.3:24642", true)],
             recent: vec![Domain { player: Some(sam), key: Some(sam), ..domain("10.0.0.7:24642", true) }],
-            domains: Vec::new(),
             version: 1,
+            ..Listing::default()
         };
         let mut p = SessionsPage { typed: typed("10.0.0.9"), ..Default::default() };
         let s = p.spec(&ctx(&l));
@@ -2224,7 +2540,7 @@ mod tests {
             s.sections[0]
                 .rows
                 .iter()
-                .filter(|r| r.buttons.iter().any(|b| (OPEN..CARD_JOIN).contains(&b.id)))
+                .filter(|r| r.buttons.iter().any(|b| (OPEN..OPEN_END).contains(&b.id)))
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -2252,6 +2568,108 @@ mod tests {
         assert!(told[1].detail.contains("didn't compile") && told[1].buttons[0].enabled, "and it can be opened again");
         assert_eq!(told[0].detail, Shipped::TestCourse.says());
         assert!(rows(&p.spec(&Ctx { busy: true, ..c })).iter().all(|r| !r.buttons[0].enabled), "not during a swap");
+    }
+
+    fn saved(n: u8) -> Listed {
+        Listed {
+            version: Version { domain: [7; 16], id: crate::home::versions::VersionId([n; 16]) },
+            label: "Ann's garden".into(),
+            about: crate::home::versions::About {
+                whose: Whose::Others,
+                saved: 990,
+                people: vec![(MemberKey([2; 32]), "Ben".into()), (MemberKey([3; 32]), "Cleo".into())],
+                merging: false,
+                missing: 0,
+                place: None,
+            },
+            bytes: 12 << 20,
+            health: Health::Whole,
+        }
+    }
+
+    /// A saved version of a place has **Put back**: a press looks at what that would change, the row below says it, and only then a hold
+    /// does it. A version of a whole domain has none, and neither has one that is under way.
+    #[test]
+    fn a_version_of_a_place_is_put_back_after_a_look_and_a_hold() {
+        use crate::put_back::Step;
+        let mut place = saved(3);
+        place.about.place = Some(crate::home::versions::Place { name: "Mill".into(), pair: [1; 16], until: 0 });
+        let v = place.version;
+        let l = Listing { saved: vec![saved(2), place], ..Listing::default() };
+        let mut p = SessionsPage::default();
+        let back = |p: &mut SessionsPage, step: Option<Step>| {
+            let rows = p.catalogue(&Ctx { back: step.map(|s| (v, s)), ..ctx(&l) }).domains.rows;
+            let at = rows.iter().position(|r| r.buttons.iter().any(|b| b.label == "Put back"));
+            let at = at.expect("the version of the place");
+            assert_eq!(rows.iter().filter(|r| r.buttons.iter().any(|b| b.label == "Put back")).count(), 1);
+            let b = rows[at].buttons.iter().find(|b| b.label == "Put back").unwrap().clone();
+            (b, rows.get(at + 1).filter(|r| r.marks.is_none()).map(|r| r.text.clone()))
+        };
+        let (b, below) = back(&mut p, None);
+        assert_eq!((b.enabled, below), (true, None));
+        assert_eq!(p.held(b.id), None, "nobody has read yet what it changes");
+        assert_eq!(p.press(b.id, 1_000), Some(Action::PutBack(v)));
+        let (b, below) = back(&mut p, Some(Step::Ready { back: 3, gone: 14 }));
+        assert_eq!(below.as_deref(), Some("3 things would come back, 14 made since would go"));
+        p.visible(&Ctx { back: Some((v, Step::Ready { back: 3, gone: 14 })), ..ctx(&l) });
+        assert_eq!((p.held(b.id), p.press(b.id, 1_000)), (Some(Filled::Back(v)), None));
+        let (b, below) = back(&mut p, Some(Step::Working { done: 1, all: 3 }));
+        assert_eq!((b.enabled, below.as_deref()), (false, Some("Putting it back: 1 of 3 things")));
+    }
+
+    /// Each saved version has a row with who was in it, when and how large, and opens or goes at the second press. The one that
+    /// is open is this domain's row; a damaged one says so and can still be deleted; the list is one of the page's panes.
+    #[test]
+    fn saved_versions_are_listed_and_open_or_go_after_asking() {
+        let lost = Listed { health: Health::Lost, label: String::new(), ..saved(3) };
+        let own = Listed { about: crate::home::versions::About { whose: Whose::Own, ..saved(4).about }, ..saved(4) };
+        let mut l = Listing { saved: vec![saved(1), saved(2), lost, own], ..Listing::default() };
+        let mut p = SessionsPage::default();
+        let rows = |p: &mut SessionsPage, c: &Ctx| -> Vec<Row> {
+            let is = |r: &Row| r.buttons.iter().any(|b| (VERSION_OPEN..CARD_JOIN).contains(&b.id));
+            p.spec(c).sections[0].rows.iter().filter(|r| is(r)).cloned().collect()
+        };
+        let shown = rows(&mut p, &ctx(&l));
+        assert_eq!(
+            shown.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            [
+                "Ann's garden, the others' version",
+                "Ann's garden, the others' version",
+                "A domain, the others' version",
+                "Ann's garden, your version",
+            ]
+        );
+        assert_eq!(shown[0].detail, "With Ben and Cleo / just now / 12.0 MB");
+        assert_eq!(shown[3].detail, "just now / 12.0 MB");
+        assert!(shown[2].detail.starts_with("It can't be read") && shown[2].dim);
+        assert_eq!((shown[2].buttons[0].enabled, shown[2].buttons[1].enabled), (false, true));
+        for (button, action) in [(0, Action::OpenSaved(saved(2).version)), (1, Action::DeleteSaved(saved(2).version))] {
+            let id = shown[1].buttons[button].id;
+            assert!(owns(id));
+            assert_eq!(p.press(id, 1_000), None, "asks first");
+            let asked = rows(&mut p, &ctx(&l));
+            assert_eq!(
+                (asked[1].buttons[button].label.as_str(), asked[0].buttons[button].label != "Press again"),
+                ("Press again", true)
+            );
+            // A newer one that comes in between moves the rows, and not what was asked.
+            l.saved.rotate_right(1);
+            rows(&mut p, &ctx(&l));
+            assert_eq!(p.press(id, 1_001), Some(action));
+            l.saved.rotate_left(1);
+        }
+        l.kept = Some((saved(1).version, "it's open".into()));
+        let c = Ctx { version: Some(saved(2).version), label: "Ann's garden, the others' version", ..ctx(&l) };
+        let shown = rows(&mut p, &c);
+        assert_eq!(shown.len(), 3, "the open one has the first row");
+        assert!(shown[0].detail.starts_with("Couldn't be deleted: it's open"));
+        assert_eq!(p.spec(&c).sections[0].rows[0].detail, "Here / Changes here are kept");
+        // Each row of a domain has its own pane.
+        p.visible(&ctx(&l));
+        let named = |n: &str| p.directory.iter().filter(|b| b.label.contains(n)).count();
+        assert_eq!((named("the others' version"), named("Test course")), (3, 1));
+        assert!(rows(&mut p, &Ctx { busy: true, ..ctx(&l) }).iter().flat_map(|r| &r.buttons).all(|b| !b.enabled));
+        assert!(rows(&mut p, &Ctx { in_safe: true, ..ctx(&l) }).iter().all(|r| !r.buttons[0].enabled));
     }
 
     /// (Q10) How far behind this machine runs a domain shows on its row while the indicator's rule shows it: "4 s
@@ -2865,8 +3283,9 @@ mod tests {
             favourites: vec![domain("10.0.0.1:1", true)],
             lan: vec![domain("10.0.0.2:1", true)],
             recent: vec![Domain { player: Some(MemberKey([7; 32])), ..domain("10.0.0.7:1", true) }],
-            domains: Vec::new(),
+            saved: vec![saved(1), saved(2)],
             version: 1,
+            ..Listing::default()
         };
         let mut p = SessionsPage::default();
         let s = p.spec(&Ctx { connected: vec![connected(4, "Ana's domain", true, 1)], ..ctx(&l) });

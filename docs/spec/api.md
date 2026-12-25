@@ -106,8 +106,14 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
 | A plain write | `"if_version": "any"`, and ops with a `where` selector | The latest in the agreed order wins |
 
 - **An object's version** is pe-world's object version: the entry and op index of the last edit that changed any of
-  its rows, its parent or its children (world-model.md 7.3). The API's default check is pe-world's `ObjectVersion`
-  precondition.
+  its rows, or its parent (world-model.md 7.3). The API's default check is pe-world's `ObjectVersion` precondition.
+- **What hangs under an object isn't part of its version, so a `delete` checks it by itself:** it takes along everything
+  under the object, and is refused as `stale_version` if somebody else has put something directly under it since the
+  caller read it, or taken something out (pe-world's `Children` precondition, a mark of which children there are). The
+  caller's own changes don't count. The rule for which read counts is the default `if_version`'s; `"if_version": "any"`
+  and a `where` make it a plain write, which deletes whatever is there (`crate::children`). In a part of the world (5.2.1) it is
+  asked only of what is here with all there is below it. What only groups other things lets go of them when it is deleted
+  (5.3.3a), and nobody knows all of those.
 - **Only edit entries change a version.** Simulation (physics poses, logic systems writing fields) does not, or every
   precondition on a rolling ball would fail (agreed, world-model.md 7.3). An agent that read a ball and recolours it
   while it rolls is not refused. Moving an object by hand (a grab) is an input, not an edit: it does not change the
@@ -116,7 +122,7 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
   pe-world also keeps per-row versions and a `Content` precondition (world-model.md 7.3); the token is opaque
   (`"v:…"`), so a per-row default can come later without changing the surface [gnosarium-ux open point 2].
 - **The caller's own changes update its table.** When the caller's transaction is accepted, the new versions of
-  every object it changed, parents whose children changed included, enter the connection's table, so an agent is
+  every object it changed enter the connection's table, so an agent is
   never refused for a change it made itself. Those versions are read from the first snapshot that holds the
   change's step: a snapshot's frame is the next frame to step, so a change stepped at frame F is first seen in the
   snapshot of F + 1, and a later read of the snapshot of F, which shows the object before the change, doesn't put
@@ -137,7 +143,7 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
   pe-world's own rules decide, so concurrent creates under one parent both succeed, the cycle check still applies,
   and a create or reparent under a parent deleted earlier in the agreed order is orphaned (world-model.md 7.5).
   Protections apply as world-model.md 7.8 defines them: they guard taking, not touching (coordinator, the user's Resonite-style rule). A non-owner with `edit` may add children under a protected
-  object, but not copy it, change its protection, or protect anything inside it. The object being reparented, and a duplicate's source, keep theirs.
+  object, but not copy it, change its protection, protect anything inside it, or take a thing out from under it (10.4). The object being reparented, and a duplicate's source, keep theirs.
   - An orphaned create or reparent says so in its outcome: `orphaned`, with the new root's id and its place.
   - Future, when someone needs it: an opt-in `parent_version` on `create`, `reparent` and `duplicate`.
 - **A player's write is a published write** (the user, 2026-11-24; @fable-reviewer's
@@ -350,6 +356,27 @@ however slowly it runs.
   the app's status line uses the agreed world (app.md 4), so a predicted grant can show `pairs` a moment before the
   status line. Like `not_responding_s`, it is this machine's judgement alone: another machine
   may see a pair differently for a while.
+- **What tests read** (S6 v1.24; for regions, `Parts`): `session_info` with `cells: true` also gives `parts`, taken about
+  once a second at the frame `as_of`. The argument isn't in the tool list, since no agent needs it.
+  - `signed`: the hash of the whole world (`world`) at this machine's last 30 settled signature frames, newest first.
+    Each is the hash as it is now, so after a re-run it is the new one. Two machines have the same world at a frame if
+    `entries` and `world` are both the same. If `entries` differs, they don't have the same actions yet.
+  - `traffic`: for each other member, the bytes `sent` and `received` since the game started. `messages` counts them by
+    what they are for, each message once: `statements`, `actions`, `hands` (every input of a player), `world` (joining,
+    catching up, repair, what comes into range), `stored` (the world only so that the other machine stores it; regions),
+    `files` and `shown`. `line` is every byte on the line: repeats, encryption, acknowledgements
+    and voice too. Not among the messages: voice, and what a join sends before the game runs.
+  - `cells` (regions; empty where the whole world is here): each cell this machine has or is getting, but for empty ones.
+    The simulation begins to keep what this takes when somebody first asks, so the first answer has no `hashes`. `cell` is its name,
+    `"<level>:<x>,<y>,<z>"`, the same on every machine: a cell of level n is 1,024 m × 2^n wide, so the 32 m cells of
+    ordinary things are level -5. `state` is `arriving`, `here`, `strip` (it only borders on the range) or `stored` (kept
+    for others). Then `since`, `whole_from`, `started` (from an old copy, or empty, since nobody online had the real
+    one), `open_since`, `settled_frame`, who is `present` and who it `waits_for`, and its `hashes` at the last signed
+    frames as they are now. Two machines have the same cell at a frame if the hashes there are the same.
+  - **An object's own cell:** a query whose `fields` name `cell` gives it with each object, as the world itself reckons it.
+    `"*"` doesn't include it, and where the world isn't kept by cell it's left out.
+  - `holds` (regions): how many cells and things this machine holds, and how many of them lie outside the player's range.
+    `moving_groups` is left out: nothing counts them yet.
 - `session` lists `scripts_not_running`: each script this machine can't run, with `script` (`"a:…"`), `object`
   (for a bind that fails on one object; left out when the script can't run at all), `since_frame` (the frame it
   stopped running from, or never ran from, here) and `why` (its module isn't held on this machine, or it won't
@@ -437,6 +464,47 @@ Poses and velocities of bodies come from the replica's frame view (S5), not from
 which is stale between cuts (world-model.md 3.2). So `query` reads the published snapshot and the frame view of the
 same frame together.
 
+#### 5.2.1 A part of the world
+
+With regions a machine has only the surroundings of its player. Then a query says what it couldn't look at (S6 v1.25).
+**Where the whole world is here, as in every world today, none of this is there, not one field.** One place in the
+code decides that: `Snapshot::reach` (`crate::reach`), `None` for a whole world.
+
+- **`not_here`:** each id and path the query named that isn't here, as a place to look around and as a `frame` too. Each
+  has `why`, a `message`, `next` (what helps), and `last_seen` (the frame, and how far away from the player it was then):
+  - `arriving`: it's in the player's range and on its way.
+  - `elsewhere`: it isn't in range, or nobody here can say. A made-up id is this too.
+  - `gone`: it was deleted.
+- **`partial`:** something else that isn't here could match as well, so a count means "at least". It has `why`
+  (`arriving` or `elsewhere`), a `message`, and `complete_to_m`: within that distance of the player, everything is here.
+
+| Selector | Is complete when |
+|---|---|
+| `id`, `ids` | always, since `not_here` accounts for the rest; not with `*` in a path |
+| `near` | all of that place is here, at every size |
+| `child_of`, `under`, inlined `children` | all that is below the object comes along with it (world-model.md 3.5a) and is in range: a lamp, a house with only its walls, a car with its crates. Never, once something that comes by itself was put below it, such as a car in a town or a loose chair in a house: nobody can know of others elsewhere |
+| `path`, `name`, `name_like`, `has`, the roots | never |
+| `all` | one of its parts is |
+
+- **What the machine holds beyond its player's range isn't shown.** It counts as elsewhere. Otherwise two agents
+  standing side by side would get different answers.
+- `session` has `surroundings`: `loading`, and `complete`, how far everything of a size is here
+  (`{"things_of_m": 1, "complete_to_m": 64}`).
+- **`surroundings.latest_missing`** is there while nobody online has the latest state of a place in range. What is done there
+  will be joined with it later, so an agent asked to build there can say so.
+- The sentences are `reach::says`, the same for players and agents (@gnosarium-ux).
+- **What decides it** (`crate::part`): the cells the player has signed to be in range of (world-model.md 3.5b) and the map of
+  what is here (3.5a), both as they were at the snapshot's frame. A thing is here with all its parts if its cell is.
+- **An object that others hang below** is shown with them, though its own place isn't in range: `/Town/Lamp` finds the lamp
+  beside the player, and `/Town` is there by its name. Its other members count as elsewhere.
+- **How far everything is here** goes by the size of the cells: with two cells on every side, things of 1 m within about 59 m
+  (two cells of 32 m, less what a player may stand past their cell's border and what may reach over it), of 2 m within twice
+  that. Of what is smaller than the smallest cells of the player's own size they have nothing, and that isn't told.
+- **`last_seen`** (`crate::seen`) is there for what a query answered with or a watch follows by id, not for everything that was
+  ever here: noting that would cost what the world holds. The last 4,096 objects are remembered at least, until the game ends.
+  It goes by the frame of what was read, so an older look doesn't count as the newer one.
+- The design is `70-api.md` of the regions design.
+
 ### 5.3 `apply`
 
 ```json
@@ -467,14 +535,16 @@ same frame together.
 | `duplicate` | A copy-on-write copy of a subtree, new ids over the same records ("b, 1 always", R11 rulings; file 11, 3.2). Bulk (S6 v1.11): `where` (with `max`) names many sources, `count` makes that many copies of each (default 1, at most 1000), and `step` (metres, in the source's parent's frame) places copy k at the source plus k steps | `protected` for a non-owner (V1). `as` names a single copy only. Without `step`, a copy sits where its source does. Past the world's limits (its shapes, 520 in M1) the whole change is refused as `too_large` |
 | `delete` | An object and its subtree | Plain Delete unlinks a linked script (R11 rulings) |
 | `code` | The logic edit of U1 (section 7) | |
-| `remove_script` | Takes a script and its data out of the domain (section 7) | Alone in its change |
+| `shader` | Commits a player's shader (section 7) | One commit in a change, of a script or a shader |
+| `remove_script` | Takes a script or a shader and its data out of the domain (section 7) | Alone in its change |
 
 How they map onto pe-world's ops (world-model.md 7.1): `create` is `Create`, or with a `template` a `Copy` of the
 template object (templates are objects under a `Templates` root) followed by its `set`s; `set` is `SetField` per
 field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `remove` is `RemoveRow`; `reparent` is `Reparent` with `keep_world` from `keep`;
 `duplicate` is `Copy`; `delete` is `Delete`; `code` is the `Register` and `CommitScript` pe-logic builds (section
 7). Default and explicit `if_version`s become `ObjectVersion` preconditions in the payload's precondition list;
-`$ref`s become `New(k)` targets.
+`$ref`s become `New(k)` targets. `shader` is the `CommitShader` of the block this machine's reader makes (7.2), and a
+`Material.shader` set to its `$name` is a `SetAsset`, since the new id follows from the signed entry.
 
 - **`add` never replaces by surprise** (S6 v1.10; F6 of the M1 redo, coordinator after
   @astra-deliberator and @fable-reviewer). `add` writes a whole row: the fields given, every other field zero, or
@@ -545,7 +615,9 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
   - a drawn mesh (`Renderer.mesh`) also takes a built-in one by name, `"box"`, `"sphere"`, `"capsule"` or `"flat"`,
     and a query shows it so;
   - a field that takes a file (`Standard`'s maps, `Sound.asset`, `File.content`) takes the file's own bytes, at most 16
-    MiB: they go into the store as its manifest and chunks (blobs.md 2a), and a query shows the manifest's hash;
+    MiB: they go into the store as its manifest and chunks (blobs.md 2a), and a query shows the manifest's hash. What the
+    file says about whoever took it is taken out first (blobs.md 2a), so it may come out shorter, and a picture that
+    can't be followed is refused `invalid`. A file that may still say it goes through with a note;
   - **the author's machine checks what a file is** (`x-link`, 5.6; world-model.md 3.6a), by its first bytes: one of the
     wrong kind is refused `invalid` with what it is and what the field takes ("Standard.color_map takes a Texture2D, and
     this is a sound."). If this machine has a file's manifest but not its bytes, the change goes through with a note
@@ -660,6 +732,43 @@ reparents whose parent was gone, 4.2), `resent_as` (the entry that carried it, w
   version activates or is voided (`activated`/`voided` in `mine`, 7). 9.4's "one notice" covers only the re-send
   backstop, which never takes code.
 
+#### 5.3.2a A change left behind
+
+With regions, a player can leave a place before a change of theirs has settled there. Their machine then doesn't have the
+place any more and can't see how the change ends (`crate::left`; regions, step 4). The same if they come back and the place
+comes as it was after the change.
+
+- **The outcome gets `left`** (S6 v1.28), with a sentence, in `mine` and in `apply`'s answer. The status stays what it was,
+  and nothing that settles elsewhere settles it. Whoever polls only once the end is known gets only the end.
+- **This machine asks somebody who is there** (`pe_diverge::ended`), whoever has been there longest first, then whoever was
+  there when the player left. What they tell becomes the status: `settled`,
+  `refused` with its reason, or `unknown` if nobody can say. `left.told_by` names them: it's one member's word, which
+  nobody here can check, and it never enters the world.
+- **Over the network goes a number for the reason, never a text:** the sentences are this machine's own.
+
+#### 5.3.2b Settling by cell
+
+In a world of cells, of which everybody has a part, a change is `settled` once **every cell it acted in** is settled past it
+(`crate::settling`; regions, step 4a; @engine-architect). A silent player holds up the places they may have changed, and no
+others. A world that everybody has whole goes by the final frame as ever.
+
+- **It acted** where the objects it names or made lay before its step, and where they lie after it. What it writes in no cell,
+  such as a member's rights, a setting, a script or a template, settles once nobody silent can have changed that. Right before a
+  change is told as settled, where it acted is worked out once more: something late may have moved the object before it.
+- **A change left behind** is asked about (`pe_diverge::ended`). Whoever is asked and can't say where it acted, since its frame isn't
+  kept any more, says at once that they don't know, so the next one is asked.
+- **What the frames mean:** the state at a frame is the one at its start, so a change stamped at the settled frame isn't settled.
+  `settled_frame` in the outcome is the lowest of its cells'. `session`'s stays the game's own: everybody's actions up to there
+  are here. It stands still while somebody is silent, so `settled` can come before it has passed the change.
+- **Not while this machine holds the frame back itself** (`Replica::first_withheld`): a preview of its own, a script it lacks, a
+  late action, corrections still to be told. Not of a cell that isn't here, or that came as it was after the change. And one
+  that is gone from the order is told as `dropped`, never as settled.
+- **Once told as settled, a change never waits again.** If whoever was silent comes back and it turns out otherwise, that is told
+  once, with `corrected: true` (5.4). A check of the author's rights isn't waited for: a silent admin may have changed those from
+  anywhere, so that too would be a correction.
+- **It costs nothing while no change waits.** What the silent ones may have changed is worked out when the settled frame moves,
+  and otherwise once a second.
+
 #### 5.3.3 Refusals
 
 One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry run:
@@ -679,10 +788,12 @@ One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry r
 
 | `code` | When | Details |
 |---|---|---|
-| `stale_version` | The object's version is not the one named; or a `duplicate`'s source subtree changed size since the base (pe-world's own size check, `OWN_CHECK`) | `read`, `now`, `field`, `winner` with the winning value. A copy's size check names no winner: the message says the subtree copied changed, so read it again |
+| `stale_version` | The object's version is not the one named; or something was put under an object to delete, or taken out, since it was read (4.2); or a `duplicate`'s source subtree changed size since the base (pe-world's own size check, `OWN_CHECK`) | `read`, `now`, `field`, `winner` with the winning value. A copy's size check names no winner: the message says the subtree copied changed, so read it again |
 | `not_found` | An id, path or `$ref` names nothing | The deleting change as `winner`, when known |
+| `not_here` | In a part of the world (5.2.1): what the change names isn't here, or it needs all that is below an object that may have more there than is here (5.3.3a). Nothing was sent, unless everybody refused it (`MoreBelow`) | `next` says what helps |
+| `out_of_range` | In a part of the world: it was in the player's range when the change was made, and no longer at the change's frame; or the change would have put something out of it (world-model.md 7.6, `TooFar`) | `object` |
 | `ambiguous` | A path matches several objects | `matches` (at most 10) |
-| `invalid` | A value of the wrong type or out of range; an unknown component or field; a read-only field; a cycle; a `duplicate` of a subtree an earlier op of the same change adds to, moves or deletes from; a push past the world's speed-change cap | `field`, `rule` (from the schema), `given`; for a push, `limit_mm_per_s` |
+| `invalid` | A value of the wrong type or out of range; an unknown component or field; a read-only field; a cycle; a `duplicate` of a subtree an earlier op of the same change adds to, moves or deletes from, or in a part of the world one whose parts or links it alters (5.3.3a), or one that puts a copy into something it has yet to copy (twice into itself, or a house onto a loose chair in it); a push past the world's speed-change cap | `field`, `rule` (from the schema), `given`; for a push, `limit_mm_per_s` |
 | `in_change` | An op, or a link's value, names a `$ref` this transaction does not create | `ref` |
 | `too_many` | A selector matched more than `max` | `count`, `max` |
 | `not_permitted` | The world's permissions; an edit of a field a script's link drives (logic.md 3.7; `details` has `script` and `link`, and the object's `driven` lists such fields); a grab past the most objects one member may hold (`max_claims`), or out of reach; a write to a field restricted to other players (4.2, when built) | `permission`, `role`; for a grab, `limit`; for a restricted field, `field` |
@@ -703,6 +814,39 @@ One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry r
   never the wildcard (pe-api `every_world_refusal_reason_has_its_own_mapping`), and every refusal and error code
   reaches an MCP client as `isError: true` with this envelope (pe-mcp `tests/refusals.rs`, whose exhaustive lists
   fail to build when S6 gains a code).
+
+#### 5.3.3a Changes in a part of the world
+
+By the rules of 5.2.1, and only where a machine has a part of the world:
+
+- **A target, a new parent or a source that isn't here** refuses the change as `not_here`; a deleted one is
+  `not_found`, as ever.
+- **A `where` applies to what is here,** and the outcome has `partial` if something elsewhere could match too.
+- **An object that may have more below it than is here:** one that something was put below which comes by itself, a car in a
+  town or a loose chair in a house, unless the object can move itself or lies in a folder (`WorldSnapshot::goes_along`; the
+  mark of world-model.md 3.5a). It is the same on every machine, also on one that has the whole world.
+  - `delete` takes the object with its parts, and the loose things on it or in it that are here, each named in the change by its
+    id. So one of those that somebody holds or that isn't the author's to delete refuses it, as in a whole world. What
+    hangs on it farther away stays where it is, without a parent (world-model.md 7.5a), and the outcome has `partial`. If the object is
+    here only for something below it, and lies out of range itself, it stays and only the things go. A car with a crate out of
+    range goes with all of it or not at all, so its delete is refused, and where a town around it goes it stays; the
+    message of `partial` names it.
+  - `duplicate` works alike: the object with its parts, and each loose thing on it or in it that is here by a `Copy` of its own,
+    below the copy of what it hangs on, down through all that hangs on those. A link from one copied thing to another leads to
+    the copy, whichever of the two is loose, so a copied button works the copied door; one to anything else stays as it is.
+    What hangs on it farther away isn't copied, nor what is on that, nor a car with a crate out of range. The outcome has `partial`,
+    which says how many loose things were copied, names such cars and counts the things outside to which the copy is still
+    linked (but for materials, which are shared on purpose). All of it counts against the change's limits: each new
+    object, and each `Copy` and re-pointed link as an edit. If one of the loose things is deleted before the change takes
+    effect, all of it is refused, and it can be tried again. A source that itself lies out of range is refused as `not_here`,
+    and so is a car with a crate out of range.
+  - What reaches all below it is refused as `not_here`: moving, turning or scaling it, putting it somewhere else,
+    switching it off or on, making it a folder. So is an `index` among its children.
+  - Everything else goes on: its name, its colour, one of its components switched off, a new child, something put into it. So
+    does protecting it, or taking that off: what is below it and elsewhere is protected as well, whoever has it.
+  - The first light, mesh or script on a group, its last one, and a floor's body that is made to move change what comes along
+    with it. They are sent, and everybody refuses them, also as `not_here` (pe-world's `MoreBelow`), with the op and
+    the object it's about as far as this machine can tell. Put the light on a new object below the group instead.
 
 #### 5.3.4 Dry runs
 
@@ -746,6 +890,13 @@ A change feed with a cursor. `Filter`:
   have changed and aren't itemised. Each change still tracked with a step there comes once in `mine` as `unknown`
   with `repaired_at` (an edit no longer known to have happened is `retracted` in `changes`); re-read the state by
   query.
+- `came`, `went` (S6 v1.25; only in a part of the world, 5.2.1): of the ids that `where` names, at most 16, those that came
+  into the player's range and those that left it. They aren't changes, and `went` never means deleted. Of an id told both
+  ways, the last counts. The machine looks four times a second, and only at what a watch named within the last two
+  minutes. An id named for the first time together with a cursor comes in `went` if it isn't here, even if it never was.
+  `session` has two more items there: `surroundings` `{loading}`, when things in range have been on
+  their way for a second and when all of them are here, and `latest_missing` `{here, away_m}`, once when
+  the player comes into range of a place whose latest state nobody online has, and with `here: true` when it has come.
 - `motion`: off by default. **Simulation is not a change**: bodies moving and logic-written fields do not appear in
   `changes`. An agent that wants motion queries poses. `motion: {"every_ms": 250}` with a `where` of at most 16 ids
   adds sampled poses of those objects [I].
@@ -777,7 +928,8 @@ Behaviour:
 - `history` lists changes, newest first: `{change, by, producer, label, frame, settled, status, summary}`. What hands do
   (a grab, a push) is an input, not a change, and isn't listed. The `summary`
   is engine-written ("Created Red cube under Table"; capped). Filters: objects (and optionally their subtrees), member,
-  producer kind, a frame range, the caller's own. Paged by cursor. An object that is gone is named by its id, as in
+  producer kind, a frame range, the caller's own. Paged by cursor. In a part of the world (5.2.1) it lists what happened
+  here while it was here, with `partial`. An object that is gone is named by its id, as in
   `watch`.
 - **Revert** builds the inverse of one change and applies it as a new change, labelled "Revert: <label>", with its own
   entry and attribution: a delete for each create; an `Undelete` of each deleted subtree from its tombstones, within
@@ -983,6 +1135,36 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
     - **`watch` and `history`** tell what it took (5.4).
   - **While a domain's scripts are held back** (world-model.md 7.9b), every `code` op is refused as `not_permitted` before
     its build. An admin starts them by removing the `ScriptsHeld` component from `/World settings`.
+- **The `shader` op** (S6 v1.27; world-model.md 7.9c): `{"op": "shader", "id": "$water" | "a:…", "name": "Water",
+  "source": "<WGSL>", "if_version": "v:…"}` commits a player's shader.
+  - **It takes effect with its entry.** Nobody votes, so there's no `activated` to wait for, and the outcome's `scripts`
+    has its id and version. A `code` op's does too. Both follow from the signed entry, so an answer with
+    `wait: "none"`, or whose wait ran out, leaves `scripts` empty; `world_schema` without a type then lists the component
+    with its script's full id (`Water@a:…`). In a dry run they are provisional, as `created` is.
+  - **It doesn't wait for a player who joins,** as a `code` op does: they have nothing to build.
+  - **`name`** is the name of the component its inputs are in, letters, digits and `_`. A new shader needs one; a later
+    version keeps the old one if it's left out.
+  - **An object uses it** through its `Material`: `set` `Material.shader` to its id, or in the same change to its `$name`.
+    A query gives the id in the same form, and `null` is the engine's own. Its inputs are then the fields of its component
+    on that object (`Water.speed`), put there by an `add` after the commit has applied; without one they have their defaults.
+  - **The text is read before anything is submitted** (7.2). What is wrong with it refuses the op as `compile`, with one
+    diagnostic of kind `shader` that has the line and the column. There's no check tool of its own: a dry run reads it the
+    same way.
+  - **What a new version takes from objects** is in the outcome's `notes`, dry or live: each input that is gone or has
+    another type, if some object had a value there that isn't the default.
+  - **The caller's own next edit isn't stale because of it.** A new version changes the version of every object with its
+    inputs. The caller's table takes the new one of each it had read as it was just before, as after a removal (above). A
+    local script's commit does the same.
+  - **How a text is written** is in `world_schema {"type": "Material.shader"}`: that one field, and `guide`, the rules with
+    an example and the authors' helpers (7.2). It isn't in the answer for `Material`, which most ask for to change a
+    colour, and the field's description and the refusals say where it is. It belongs to the build and not to the world, so
+    `since` never makes it `unchanged`. No other `Component.field` is a type.
+  - **`if_version`** is as for `code`. A script can't become a shader, or a shader a script (`invalid`).
+  - **Taking one out** is `remove_script`.
+  - **Whether it is seen here:** an object of a query whose `Material` names a player's shader has `shader_not_drawn` while
+    this machine shows the material's plain values instead, with the reason in a sentence: drawing them is switched off,
+    the shader is still being tried on this graphics card, it failed or was too slow there, or nothing that has it was in
+    view yet. It is this machine's alone, as `scripts_not_running` is, and doesn't say that the player hides its maker.
 - **Compiling is checked once, at submission.** The author's machine compiles and validates before it submits; a
   failure refuses the `code` op as `compile`, with the diagnostics (a margin, 7.1, is named as such), and no entry
   is made. Once the entry exists, its
@@ -1088,6 +1270,21 @@ pub enum BuildRefused {
   otherwise leave a good commit `unattested` at D).
   Step 2 drains it ahead of the backstop's re-sends and fresh changes: an attestation has a deadline, and nothing an
   API change depends on is a machine entry, so moving them up breaks no order.
+
+### 7.2 The shader port
+
+`pe_api::shaders::Shaders`, given at `Api::with_shaders`, is pe-api's handle to the program that reads players' shaders.
+pe-app implements it over pe-shader, whose `pe-shader-read` runs in a sandbox with little memory and time: pe-api and the
+game never read a stranger's text themselves.
+
+- **`read(name, text)`** gives the block a commit carries (world-model.md 7.9c), or `Text { line, column, what }`, which
+  refuses the op as `compile`. It blocks, for well under a second as a rule and 10 s at most.
+  One text is read at a time, so a call waits for those before it too, and the change's `timeout` doesn't count here.
+- **`Unavailable(why)`** says nothing about the text: the program isn't there, or didn't answer in time. The call fails as
+  `unavailable`, never `compile`. So does one on a machine without the port.
+- **`committed(block)`** tells pe-app that a commit of the block was submitted here.
+- **`guide()`** gives the text for `Material.shader` (7), or none where no shader can be read.
+- **`not_drawn(version)`** gives the reason for `shader_not_drawn` (7), or none while the shader is drawn.
 
 ## 8. `view_capture`
 
@@ -1281,7 +1478,7 @@ through pe-api, so they are never re-sent (placed with @engine-architect).
   their original order (by seq on the member's chain). A later change depends on it by content, not by its refusal
   (@design-reviewer's M2): it names an object the voided change created, or a version `{entry, op}` it wrote, in a
   target, a precondition, an `Undelete`, an `ObjectRef` field of a row or value, or as what a `SetLink` links to (the
-  object linked to isn't one it edits). pe-world doesn't check that an
+  object linked to isn't one it edits); or it copies such an object, alone or with what it hangs on. pe-world doesn't check that an
   `ObjectRef` names a live object [V: no such check in pe-world's apply], so a change that only stores the id is
   accepted, and only content finds it. Followed transitively, so a change depending on a dependent joins too.
   - **A refused dependent is re-sent**, rewritten (below), after the change it depends on.
@@ -1322,7 +1519,9 @@ through pe-api, so they are never re-sent (placed with @engine-architect).
   it: an object an earlier change created (its id is derived from that entry's chain, seq and index k, 4.3) becomes
   the same index k of the re-sent entry, and a version `{entry, op}` it wrote becomes the re-sent entry's, at that
   op's place in the re-sent entry (ops the later-word rule dropped move the rest up), in targets, preconditions,
-  `Undelete`, `ObjectRef` fields of rows and values, and `SetLink`s. A version written by an op that was dropped is left as it
+  `Undelete`, `ObjectRef` fields of rows and values, and `SetLink`s. A `Copy` names what it takes only by a mark over the ids
+  (world-model.md 7.1), so those ids are kept from when it was resolved, and the mark is made anew from the ones they have now;
+  each of them counts as named by it. A version written by an op that was dropped is left as it
   was: the author's own later change wrote there instead, so what names it is refused as `stale_version`
   (@design-reviewer's code-review M1). A dependent waits in pe-api until
   the entry before it has its seq, normally the next frame. A dependent is rewritten from its original transaction
@@ -1432,8 +1631,13 @@ holds the rule (world-model.md 7.8); the API reports it:
 - for anyone but the owner, `apply` refuses with `protected`: `duplicate` of a protected object or of a subtree
   holding one; `remove` of its `Protection` or `set` of its owner; adding a `Protection` inside someone else's
   protected subtree. From M5 also wearing, saving, exporting and fetching its assets;
-- ordinary editing (moving, recolouring, deleting) stays under the role's permissions, so an admin can still delete
-  a griefing object;
+- **taking a thing out from under somebody else's protection** is refused as `protected` too, or it could be copied
+  afterwards: a `reparent` out of it, also one that ends at the top because its new parent was deleted, and an undelete
+  that brings the thing back without what protected it. Allowed are moves between places the same owner protects, moves of
+  a thing with a protection of its own, and whoever made everything that would lose the protection. An admin has no right
+  to it either;
+- other ordinary editing (moving within the protection, recolouring, deleting) stays under the role's permissions, so an
+  admin can still delete a griefing object;
 - an agent acting for the owner acts as the owner;
 - every machine checks it at the ordered step, since it is world state. Like Resonite's, it stops the engine's own
   paths, not a modified client.
@@ -1549,8 +1753,20 @@ advice):
     `CatchingUp` and `CaughtUp` now, which S6 had from the start and nothing ever sent.
   - **S6 v1.23** (an object's look, solid shape and movement as components of their own; @world-model's design):
     `Outcome.notes: Vec<String>`, left out when empty (5.3.2).
+  - **S6 v1.24** (@api-eng, for @harness-eng's tests of regions): `SessionAsk { cells }`, left out of the tool schema,
+    `SessionInfo.parts: Option<Parts>` and `WorldApi::parts` (5.1).
+  - **S6 v1.25** (@api-eng, for regions; 5.2.1, 5.3.3a): `QueryResult.not_here: Vec<NotHere>` and `.partial:
+    Option<Partial>`, `Outcome.partial`, `SessionInfo.surroundings: Option<Surroundings>`, and the refusal codes
+    `NotHere` and `OutOfRange`; `Changes.came`, `.went`, `History.partial`, and the session events `Surroundings` and
+    `LatestMissing`. All of it is left out where the whole world is here.
   - **S6 v1.26** (the user's ruling on what is switched off, 2026-12-24): `include_disabled` on `Query`, `Target`, `Filter`
     and `HistoryQuery`, and `ObjectView.off` and `.off_components` (5.2).
+  - **S6 v1.27** (players' shaders, @shader-lang; reviewer @api-eng): `Op::Shader { id, if_version, name, source }` and
+    `DiagnosticKind::Shader` (7, 7.2). `Material.shader` is read and set as `"a:…"`, no longer as bare hex.
+    `ObjectView.shader_not_drawn: Option<String>` and `Schema::Type.guide: Option<String>` (7).
+  - **S6 v1.28** (@api-eng, for regions, step 4; 5.3.2a): `Outcome.left: Option<LeftPlace>`.
+  - **S6 v1.29** (@api-eng, for @harness-eng's tests of regions): `Parts.cells: Vec<CellPart>`, `Parts.holds`,
+    `KindBytes.stored` and `ObjectView.cell` (5.1).
 
 ## 12. Open points, and whose they are
 
