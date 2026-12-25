@@ -768,6 +768,8 @@ thread_local! {
     /// `ReplicaConfig::on_loop_cap` for the next [`small_pit_with`] built on this thread (`None`: the default). The
     /// test source gives no D_on, so the floor trails the present by this many frames (M2 F6, replica.md 14.2).
     static PIT_ON_LOOP_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The kept policy's byte cap for each [`small_pit_with`] built on this thread.
+    static PIT_KEPT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     /// The frames of the two deletes [`PIT_DELETES`] puts in place of pushes (multiples of 6; 60 and 102 by default).
     static PIT_DELETES_AT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((60, 102)) };
     /// `ReplicaConfig::outcomes_window` for the next [`small_pit_with`] built on this thread (`None`: the default).
@@ -825,7 +827,7 @@ fn small_pit_with(
     // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
     config.on_loop_cap = u64::MAX;
     config.cut_every = K;
-    config.kept = KeptPolicy { every, window, max_bytes: usize::MAX };
+    config.kept = KeptPolicy { every, window, max_bytes: PIT_KEPT_BYTES.with(std::cell::Cell::get) };
     config.masked_jobs = masked;
     config.masked_check = masked;
     config.keyframe_min_resting = min_resting;
@@ -1621,6 +1623,56 @@ fn a_long_held_lane_arriving_below_the_floor_is_re_run_from_the_held_horizon() {
     oracle.advance(Frame(present), &mut all);
     assert_eq!(live.vector(), oracle.vector());
     assert_eq!(live.faults(), 0);
+}
+
+/// While a player can't be heard, nothing settles, and what they did meanwhile may still come. So a state from before that
+/// stays however long it takes, past the kept states' window and their byte cap, and the others thin out as they age. Here one
+/// goes silent at 1200, 20 s in, for 80 s with a window of 20 s or room for no state at all. What they did then is worked in
+/// from a state of the 20 s before it, not from the start. Red with the window or the cap applied to that state too.
+#[test]
+fn however_long_nothing_settles_a_state_from_before_stays() {
+    let (silent, back) = (1_200, 6_000);
+    for (window, bytes) in [(1_200, usize::MAX), (36_000, 0)] {
+        PIT_ON_LOOP_CAP.with(|c| c.set(Some(60)));
+        PIT_KEPT_BYTES.with(|c| c.set(bytes));
+        let (live, mut s, _) = small_pit(9_000, 120, window, Some(0), None);
+        PIT_ON_LOOP_CAP.with(|c| c.set(None));
+        PIT_KEPT_BYTES.with(|c| c.set(usize::MAX));
+        let mut live = live.with_reruns().with_swaps(15);
+        let m3 = keys().key(3);
+        let mut held = Vec::new();
+        for (_, es) in s.entries.range_mut(Frame(silent)..Frame(back)) {
+            held.extend(es.iter().filter(|e| e.entry.author == m3).cloned());
+            es.retain(|e| e.entry.author != m3);
+        }
+        let mut present = 0;
+        while present < back {
+            present += 2;
+            s.horizon = Some(Frame(present.saturating_sub(100).min(silent - 1)));
+            live.advance(Frame(present), &mut s);
+        }
+        let (kept, derived) = (live.ring_frames(), live.derived_states());
+        let before = |f: &&Frame| (silent - 600..silent).contains(&f.0);
+        assert!(kept.iter().chain(&derived).any(|f| before(&f)), "{kept:?}, {derived:?}");
+        assert!(kept.len() < 40, "two for each doubling of the age, not one a frame: {kept:?}");
+        held.into_iter().for_each(|e| s.add(e));
+        while live.reruns().swaps == 0 && present < 9_000 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        let counts = live.reruns();
+        assert_eq!((counts.no_base, counts.failed, counts.swaps), (0, 0, 1), "{counts:?}");
+        let base = live.last_rerun().expect("one").base;
+        assert!(before(&&base), "from {base:?}");
+        // A swap leaves the live line at its own frame, and the next advance steps on from there.
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        let (mut oracle, mut all, _) = small_pit(9_000, 120, 36_000, None, None);
+        oracle.advance(Frame(present), &mut all);
+        assert_eq!(live.vector(), oracle.vector());
+        assert_eq!(live.grid_root(Frame(present / K * K)), oracle.grid_root(Frame(present / K * K)));
+        assert_eq!(live.faults(), 0);
+    }
 }
 
 /// M2 F6 E, @engine-architect's two counterparts of the D5 rows (no final cut ends a re-run now), for a member with no
@@ -7200,13 +7252,12 @@ fn an_unaffected_grab_and_release_inside_the_window() {
     assert_eq!(faults_on, faults_off);
 }
 
-/// L4 (b), red D (@world-model's sibling links): resting ball 6 (parked) sits under a bodiless group (copy-side: no body
-/// owns it), made on time by member 2 at 1 and 2. The late entry is member 1's Create of a bodiless node as the group's
-/// last child, at 100: it links the node after ball 6, rewriting ball 6's Node record (its next sibling) with no
-/// `touch` of it. That leaf-side record is written by a failing entry, so ball 6 joins (Footprint::touched lists it).
-/// Every root and the end equal the whole run's. Red: an entry's writes without `touched`.
+/// Resting ball 6 (parked) sits under a bodiless group (copy-side: no body owns it), made on time by member 2 at 1 and 2.
+/// The late entry is member 1's Create of a bodiless node as the group's last child, at 100. No record names a sibling
+/// (world-model.md 3.3), so ball 6 has nothing to do with it and stays where it is: nothing joins. Until 2026-12-24 its record
+/// named the one after it, and it was stepped again. Every root and the end equal the whole run's.
 #[test]
-fn a_late_create_beside_a_parked_ball_under_a_group_joins_the_ball() {
+fn a_late_create_beside_a_parked_ball_under_a_group_leaves_the_ball_alone() {
     use pe_world::edit::{Actor, Op, Target, Transaction};
     let tx = |ops: Vec<Op>| Transaction {
         inline: vec![],
@@ -7270,7 +7321,7 @@ fn a_late_create_beside_a_parked_ball_under_a_group_joins_the_ball() {
         r.refused, r.violation, r.joins, r.whole_from, r.end
     );
     assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
-    assert!(!r.joins.is_empty(), "ball 6 joined: {r:?}");
+    assert!(r.joins.is_empty(), "ball 6 stays parked: {r:?}");
     assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root as with masked jobs off");
@@ -8862,6 +8913,9 @@ fn a_swap_s_install_notes_nothing_and_its_records_drain_after_it_before_the_fina
     let told = live.view().final_frame.expect("an h");
     let low = live.queued_notes().iter().map(|r| r.frame).min().expect("queued");
     assert!(told <= low, "nothing queued below the final frame told: {told:?}, {low:?}");
+    // In a world of cells a change settles by its cells instead, and these hold it back alike (regions, step 4a).
+    let withheld = |r: &ReplicaImpl<PeWorld>| pe_seams::Replica::first_withheld(r);
+    assert_eq!(withheld(&live), Some(low));
     // h passes the queued records while they wait: the views' final frame waits at the lowest of them.
     for _ in 0..8 {
         present += 2;
@@ -8901,6 +8955,7 @@ fn a_swap_s_install_notes_nothing_and_its_records_drain_after_it_before_the_fina
     assert_eq!(drained.len() as u64, c.swap_noted, "the views got what the drain noted: {c:?}");
     assert!(drained.iter().any(|r| r.entry == late.id() && r.frame == Frame(60)), "the late delete, at its stamp");
     assert!(live.view().final_frame > Some(low), "the final frame went on once they were told");
+    assert_eq!(withheld(&live), None);
     let oracle = deletes_oracle(present, true);
     let outcome = |r: &ReplicaImpl<PeWorld>, id: &pe_seams::EntryRef| pe_seams::Replica::outcome(r, id);
     for (f, es) in s.entries.range(..t) {
