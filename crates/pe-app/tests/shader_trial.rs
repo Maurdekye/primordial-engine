@@ -31,16 +31,14 @@ fn right() -> CustomShader {
     shader(pe_shader::finish(text).unwrap_or_else(|e| panic!("{e}")).text)
 }
 
-/// One that is right is drawn, and its times come back. By a graphics card's limits a software adapter may be too slow for
-/// any, and then that is what comes back.
+/// One that is right is drawn, and its times come back, however slow the adapter is.
 #[test]
 fn a_shader_is_tried_in_a_process_of_its_own() {
     let _one = testing::one_device_at_a_time();
     let Some(card) = card() else { return };
     match try_within(Path::new(GAME), card, &right(), &[], LONG, &ON) {
         Tried::Fine(took) => assert!(took.iter().all(|ms| *ms > 0.0), "{took:?}"),
-        Tried::Not(why) => assert!(why.contains("too slow"), "{why}"),
-        Tried::Broke(why) | Tried::Late(why) | Tried::NotHere(why) => panic!("{why}"),
+        Tried::Not(why) | Tried::Broke(why) | Tried::Late(why) | Tried::NotHere(why) => panic!("{why}"),
         Tried::Stopped => panic!("nobody stopped it"),
     }
 }
@@ -51,7 +49,7 @@ fn what_goes_wrong_in_it_comes_back_in_words() {
     let _one = testing::one_device_at_a_time();
     let Some(card) = card() else { return };
     let tried = try_within(Path::new(GAME), card, &shader("fn u_surface(".into()), &[], LONG, &ON);
-    assert!(matches!(&tried, Tried::Not(why) if !why.contains("too slow")), "{tried:?}");
+    assert!(matches!(&tried, Tried::Not(_)), "{tried:?}");
     let tried = try_within(Path::new(GAME), card, &right(), &[], Duration::from_millis(1), &ON);
     assert!(matches!(&tried, Tried::Late(why) if why.contains("takes longer")), "{tried:?}");
     let tried = try_apart(Path::new(GAME), Card { device: 0xffff_fff0, ..card }, &right(), &[], &ON);

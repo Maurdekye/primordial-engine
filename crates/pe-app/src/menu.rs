@@ -312,6 +312,9 @@ pub trait MenuHost: Send {
     }
 }
 
+/// In the log before the number of a pressed button that does nothing: a fault.
+const UNANSWERED: &str = "menu: nothing answers to button";
+
 /// Button ids.
 pub mod id {
     // 1-3 and 6 were the friend codes' (Invite a friend, Paste reply, Join a session, Copy my reply code), removed
@@ -1669,7 +1672,7 @@ impl Menu {
                     format!("Restart the game {place}? You leave this domain.")
                 }
             }),
-            b if (id::SOUND_DOWN..=id::AGENTS).contains(&b) || crate::launch::is_runtime(b) => {
+            b if (id::SOUND_DOWN..=id::AGENTS).contains(&b) || b == id::SHADERS || crate::launch::is_runtime(b) => {
                 self.host.launch().and_then(|l| l.press(b))
             }
             id::FIND_ME | id::ASK_ROUTER
@@ -1706,7 +1709,10 @@ impl Menu {
                 self.people_page.clear();
                 None
             }
-            _ => None,
+            _ => {
+                self.host.log(&format!("{UNANSWERED} {b}"));
+                None
+            }
         };
         if b != id::WRIST && b != id::CLOSE {
             let said = msg.as_deref().map(|m| format!(": {}", m.replace('\n', " "))).unwrap_or_default();
@@ -3391,6 +3397,80 @@ mod tests {
         m.press(Section::Settings.node());
         let mut page = m.page(1000);
         assert!(m.panels(&mut page, false).0.buttons.iter().all(|b| !matches!(b.id, id::DISPLAY | id::SYSTEM)));
+    }
+
+    /// Every button on every page of the menu does something when it is pressed there, not only by its own function.
+    /// Red with the switch for players' shaders left out of [`Menu::press`].
+    #[test]
+    fn every_button_on_the_menus_pages_is_answered() {
+        use crate::launch::{Launch, Program, Started};
+        struct Host(Log, crate::settings::Settings, Launch);
+        impl MenuHost for Host {
+            fn paste_in(&mut self, _: &str) -> Result<String, String> {
+                Err(String::new())
+            }
+            fn relaunch(&mut self, _: Relaunch) {}
+            fn quit(&mut self) {}
+            fn log(&mut self, line: &str) {
+                self.0.0.lock().unwrap().push(line.into());
+            }
+            fn unix_now(&self) -> u64 {
+                1_000
+            }
+            fn can_spawn(&self) -> bool {
+                true
+            }
+            fn settings(&self) -> Option<crate::settings::Settings> {
+                Some(self.1.clone())
+            }
+            fn launch(&self) -> Option<Launch> {
+                Some(self.2.clone())
+            }
+        }
+        // The menu after these presses, in a game of its own.
+        let menu = |way: &[u32]| {
+            let settings = crate::settings::Settings::in_memory();
+            let program = |name: &str| Program { name: name.into(), manifest: format!("/vr/{name}.json").into() };
+            let launch = Launch::new(Started {
+                settings: settings.clone(),
+                dir: None,
+                programs: vec![program("one"), program("two")],
+                default: None,
+                named: None,
+                agents: false,
+                access: Default::default(),
+                sound: true,
+                shaders: true,
+            });
+            let log = Log::default();
+            let mut m = Menu::new(Role::Opener, Box::new(Host(log.clone(), settings, launch)));
+            way.iter().for_each(|b| m.press(*b));
+            (m, log)
+        };
+        // These switch something for the whole process, which other tests look at, or open a window on the desktop.
+        let resim = id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32;
+        let left =
+            |b: u32| matches!(b, id::LAG | id::GROUPS | id::MARKERS | id::AHEAD | id::LOGS) || resim.contains(&b);
+        let sections = Section::ALL.map(|s| vec![s.node()]);
+        let settings =
+            [id::DISPLAY, id::SYSTEM, id::NETWORK, id::DEBUG].map(|page| vec![Section::Settings.node(), page]);
+        let mut pressed = std::collections::BTreeSet::new();
+        for way in sections.iter().chain(&settings) {
+            let (mut m, _) = menu(way);
+            let mut page = m.page(1_000);
+            let (directory, _) = m.panels(&mut page, false);
+            for b in page.buttons.iter().chain(&directory.buttons).filter(|b| b.enabled && !left(b.id)) {
+                let (mut m, log) = menu(way);
+                m.press(b.id);
+                let log = log.0.lock().unwrap();
+                assert!(!log.iter().any(|l| l.starts_with(UNANSWERED)), "{:?}: {log:?}", b.label);
+                pressed.insert(b.id);
+            }
+        }
+        for b in [id::SHADERS, id::RESTART, id::SOUND_SWITCH, id::AGENTS, id::VOICE_UP, id::ASK_ROUTER, id::RUNTIME + 1]
+        {
+            assert!(pressed.contains(&b), "{} is on no page", button_name(b));
+        }
     }
 
     /// The Settings page's switch for the lag readout (crate::lag): each press flips it, and its label and the
