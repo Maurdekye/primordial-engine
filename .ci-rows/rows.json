@@ -1,0 +1,91 @@
+{
+ "rows": [
+  {
+   "name": "check 1",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "235d5553509adc3db6c0caf20be92f869568a3ec",
+   "crates": [
+    "pe-seams",
+    "pe-world",
+    "pe-agree",
+    "pe-replica",
+    "pe-app",
+    "pe-harness"
+   ],
+   "features": [],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "check 2",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "235d5553509adc3db6c0caf20be92f869568a3ec",
+   "crates": [
+    "pe-seams",
+    "pe-world",
+    "pe-agree",
+    "pe-replica",
+    "pe-app",
+    "pe-harness"
+   ],
+   "features": [],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "check 3",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "79b14a6a8a63be503fb215a896e72f338310a41b",
+   "crates": [
+    "pe-seams",
+    "pe-world",
+    "pe-agree",
+    "pe-replica",
+    "pe-app",
+    "pe-harness"
+   ],
+   "features": [],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "check 4",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "c03c4e74cacf16787a04cec46d7108f3f0930a6d",
+   "crates": [
+    "pe-seams",
+    "pe-world",
+    "pe-agree",
+    "pe-replica",
+    "pe-app",
+    "pe-harness"
+   ],
+   "features": [],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "check 5",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "6b9a55a66cc87c2a8ea1c3a1f582da17d259cda4",
+   "crates": [
+    "pe-core",
+    "pe-seams",
+    "pe-sim",
+    "pe-physics",
+    "pe-world",
+    "pe-logic",
+    "pe-diverge",
+    "pe-agree",
+    "pe-replica",
+    "pe-api",
+    "pe-mcp",
+    "pe-app",
+    "pe-harness"
+   ],
+   "features": [],
+   "patch": "t4.patch"
+  }
+ ]
+}

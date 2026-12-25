@@ -1058,8 +1058,7 @@ impl Service {
                 crate::leave::player(owner)
             ));
         }
-        let piece =
-            there.object_content(o, Pos::ORIGIN, self.me).map_err(|e| format!("{name} can't be taken out: {e:?}"))?;
+        let piece = there.object_content(o, Pos::ORIGIN, self.me).map_err(|e| no_copy(&name, "taken out", &e))?;
         if let Some(why) = copy_refused(&piece, self.me, &name, "take out") {
             return Err(why);
         }
@@ -1234,7 +1233,7 @@ impl Service {
         if top != id && name == crate::spawn::SPAWNED.trim_start_matches('/') {
             return Err("objects can't be saved from the test plane yet".into());
         }
-        let piece = snap.content(&[top], Pos::ORIGIN, self.me).map_err(|e| format!("{name} can't be copied: {e:?}"))?;
+        let piece = snap.content(&[top], Pos::ORIGIN, self.me).map_err(|e| no_copy(&name, "copied", &e))?;
         match copy_refused(&piece, self.me, &name, "save") {
             Some(why) => Err(why),
             None => Ok((name, piece)),
@@ -1331,9 +1330,7 @@ impl Service {
                     None => Err("Hold the object you want to keep".into()),
                     Some(id) => {
                         let name = snap.name(id).unwrap_or_else(|| "The object".into());
-                        let piece = snap
-                            .content(&[id], Pos::ORIGIN, self.me)
-                            .map_err(|e| format!("{name} can't be kept: {e:?}"));
+                        let piece = snap.content(&[id], Pos::ORIGIN, self.me).map_err(|e| no_copy(&name, "kept", &e));
                         // (T3) Someone else's protected object, or one holding one, isn't kept.
                         let piece = piece.and_then(|p| copy_refused(&p, self.me, &name, "keep").map_or(Ok(p), Err));
                         piece.and_then(|piece| {
@@ -1883,6 +1880,15 @@ pub fn onto_the_court(content: &mut Content) -> usize {
         moved += usize::from(move_offline(content, t, at));
     }
     moved
+}
+
+/// Why there is no copy of `name`, so that it can't be `done`.
+fn no_copy(name: &str, done: &str, e: &pe_world::content::ContentError) -> String {
+    match e {
+        // Parts of it may be among what hasn't arrived (regions, step 2).
+        pe_world::content::ContentError::Part => crate::entering::NOT_ALL_HERE.into(),
+        e => format!("{name} can't be {done}: {e:?}"),
+    }
 }
 
 /// "Keep in My Domain" (C9, from any domain): `piece` (one object and its subtree, from the domain this machine is
