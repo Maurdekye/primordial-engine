@@ -6,19 +6,18 @@
 //!
 //! - **What is drawn:** a plate over the whole picture, with the shader's own defaults, in the key light and that of four
 //!   lamps, once for each way a material can be drawn: solid, with holes, see-through. Those are different pipelines.
-//! - **In steps,** 16, 64 and 256 pixels wide. When the next would take longer than [`Limits::step`], it isn't drawn: a
-//!   card works on one thing at a time, so while it is at a picture of the trial's, the game's waits. After each it pauses
-//!   for [`PAUSE`], and the game gets its turn. Nothing says beforehand how long the smallest takes: when it is over
-//!   [`Limits::wait`] twice in a row, that is all.
-//! - **It has seen one case.** A shader can be fast with its defaults and slow later, on fifty layers or in a hundred
-//!   lamps' light. That is what the budget of a pixel and `watch.rs` are for. What the trial rules out is a single picture
-//!   that takes so long that neither has a chance.
+//! - **In steps,** 16, 64 and 256 pixels wide, and a small one for both eyes. One that would take longer than
+//!   [`Limits::step`] isn't drawn, or for both eyes a smaller one is; only the smallest is drawn in any case. A card works
+//!   on one thing at a time, so while it is at a picture of the trial's, the game's waits. After each it pauses for
+//!   [`PAUSE`], and the game gets its turn.
+//! - **Nothing fails for being slow,** neither to compile nor to draw. What fails is what the driver refuses or breaks on,
+//!   and what loses the card.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glam::DQuat;
-use pe_seams::{Blend, BlobRef, Custom, Hash, Light, LightKind, Material, MemberKey, ObjectId, Offset, Pos, Shape};
+use pe_seams::{Blend, BlobRef, Custom, Hash, Light, LightKind, Material, ObjectId, Offset, Pos, Shape};
 
 use crate::camera::{Camera, DepthRange, Fov};
 use crate::capture::CAPTURE_FORMAT;
@@ -33,29 +32,25 @@ use crate::testing::OneImage;
 const STEPS: [u32; 3] = [16, 64, 256];
 /// The pixels of a headset picture, both eyes: what a time is worked out for.
 const HEADSET: f32 = 2.0 * 2016.0 * 2240.0;
-/// How long the card may work on what it was given before the trial gives up on it. The caller has a limit on the whole.
-const STUCK: Duration = Duration::from_secs(5);
+/// How often the card is asked whether it is done. Only the caller has a limit, on the whole.
+const ASK: Duration = Duration::from_secs(5);
+/// So many pictures at most until the card has said three times how long one took.
+const TIMED: usize = 20;
 /// Between two pictures of the trial's [I]: about one of the game's.
 const PAUSE: Duration = Duration::from_millis(12);
 const SHADER: Hash = Hash([1; 32]);
 
-/// What a shader may take, ms.
+/// How far a trial goes.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// A headset picture that it fills.
-    pub picture: f32,
-    /// One picture of the trial's. Whatever takes longer than a few ms for the largest is over `picture` already; the rest is
-    /// room for what a small one costs whatever is on it.
+    /// A picture of the trial's that would take longer than this, ms, isn't drawn: the game's own would wait for it.
     pub step: f32,
-    /// How long the trial may wait for the card to be done with a picture, once. The game's own work is in it, so it is only
-    /// for what no other can explain.
-    pub wait: f32,
 }
 
 impl Default for Limits {
-    /// [I] By our estimate a shader that spends the whole budget of a pixel on each takes about 100 ms on a fast card.
+    /// [I]
     fn default() -> Limits {
-        Limits { picture: 500.0, step: 50.0, wait: 200.0 }
+        Limits { step: 50.0 }
     }
 }
 
@@ -65,7 +60,7 @@ struct Only {
 }
 
 impl CustomSource for Only {
-    fn shader(&self, _: &Hash, _: Option<MemberKey>) -> Option<Arc<CustomShader>> {
+    fn shader(&self, _: &Hash) -> Option<Arc<CustomShader>> {
         Some(self.shader.clone())
     }
 
@@ -77,14 +72,9 @@ impl CustomSource for Only {
 /// Draws `shader` with `words` as its inputs. Returns what a headset picture full of it would take on this card, ms: solid,
 /// with holes, see-through. Or why the game is not to draw it.
 pub fn try_out(ctx: GpuContext, shader: CustomShader, words: &[u32], limits: Limits) -> Result<[f32; 3], String> {
-    if !ctx.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-        return Err("this graphics card can't say how long it takes over a picture".into());
-    }
     let images = shader.images.len();
     let only = Arc::new(Only { shader: Arc::new(shader), why: Mutex::new(None) });
     let mut r = Renderer::new(ctx, RenderSettings::default());
-    // Whether it is too slow is said here.
-    r.set_picture_period(f32::MAX / 2.0);
     r.set_custom_source(only.clone());
     let pixels = (0..256u32).flat_map(|k| [(k % 16) as u8 * 16, 128, 255, 255]).collect();
     let image = FaceImage::read(16, 16, pixels, 16, Read::Colour).ok_or("the trial's own image can't be made")?;
@@ -95,7 +85,7 @@ pub fn try_out(ctx: GpuContext, shader: CustomShader, words: &[u32], limits: Lim
         images: vec![Some(BlobRef(Hash([2; 32]))); images].into(),
         has_values: true,
     };
-    let mut t = Trying { r, only, limits, waits: 0 };
+    let mut t = Trying { r, only, limits };
     let mut took = [0.0; 3];
     for (took, blend) in took.iter_mut().zip([Blend::Solid, Blend::Cutout, Blend::Blended]) {
         *took = t.look(&scene(custom.clone(), blend))?;
@@ -103,12 +93,16 @@ pub fn try_out(ctx: GpuContext, shader: CustomShader, words: &[u32], limits: Lim
     Ok(took)
 }
 
+/// How wide the picture for both eyes is: the second step, or the first where that would take longer than `limits` lets it.
+fn both_eyes(per_pixel: f32, limits: &Limits) -> u32 {
+    let ms = per_pixel * (2 * STEPS[1] * STEPS[1]) as f32;
+    if ms > limits.step { STEPS[0] } else { STEPS[1] }
+}
+
 struct Trying {
     r: Renderer,
     only: Arc<Only>,
     limits: Limits,
-    /// The pictures in a row that took longer than [`Limits::wait`].
-    waits: u32,
 }
 
 impl Trying {
@@ -126,7 +120,7 @@ impl Trying {
                 view_formats: &[],
             })
         };
-        let mut whole = 0.0;
+        let mut per_pixel = 0.0;
         for (k, side) in STEPS.into_iter().enumerate() {
             let t = texture(&self.r, side, 1);
             let color = t.create_view(&Default::default());
@@ -135,22 +129,18 @@ impl Trying {
                 self.settle(|r| r.render_views(scene, &eye).gpu_ms)?;
             }
             let ms = self.time(|r| r.render_views(scene, &eye).gpu_ms)?;
-            let per_pixel = ms / (side * side) as f32;
-            whole = per_pixel * HEADSET;
-            if let Some(next) = STEPS.get(k + 1).filter(|n| per_pixel * (**n * **n) as f32 > self.limits.step) {
-                let why = format!("{ms:.0} ms for {side} x {side} pixels, so {next} x {next} weren't tried");
-                return Err(format!("it is too slow here: {why}"));
+            per_pixel = ms / (side * side) as f32;
+            if STEPS.get(k + 1).is_some_and(|n| per_pixel * (n * n) as f32 > self.limits.step) {
+                break;
             }
         }
-        if whole > self.limits.picture {
-            return Err(format!("it is too slow here: a headset picture full of it would take {whole:.0} ms"));
-        }
         if self.r.multiview_available(RenderSettings::default().msaa) {
-            let t = texture(&self.r, STEPS[1], 2);
-            let target = StereoTarget { color: &t, depth: None, extent: [STEPS[1]; 2] };
+            let side = both_eyes(per_pixel, &self.limits);
+            let t = texture(&self.r, side, 2);
+            let target = StereoTarget { color: &t, depth: None, extent: [side; 2] };
             self.settle(|r| r.render_stereo(scene, [ahead(); 2], &target).gpu_ms)?;
         }
-        Ok(whole)
+        Ok(per_pixel * HEADSET)
     }
 
     /// Draws until every pipeline is there, and once more with them.
@@ -163,44 +153,38 @@ impl Trying {
         }
     }
 
-    /// What a picture takes: the middle one of three. Each tells the time of one before it.
+    /// What a picture takes: the middle one of three. Each tells the time of one before it. On a card that says no times, how
+    /// long it was waited for.
     fn time(&mut self, mut draw: impl FnMut(&mut Renderer) -> Option<f64>) -> Result<f32, String> {
         self.one(&mut draw)?;
         self.one(&mut draw)?;
-        let (mut ms, until) = (Vec::new(), Instant::now() + STUCK);
-        while ms.len() < 3 {
-            ms.extend(self.one(&mut draw)?.map(|ms| ms as f32));
-            if Instant::now() > until {
-                break;
-            }
+        let (mut ms, mut waited) = (Vec::new(), Vec::new());
+        while ms.len() < 3 && waited.len() < TIMED {
+            let (took, wait) = self.one(&mut draw)?;
+            ms.extend(took.map(|ms| ms as f32));
+            waited.push(wait);
+        }
+        if ms.is_empty() {
+            ms = waited;
         }
         ms.sort_by(f32::total_cmp);
-        ms.get(ms.len() / 2)
-            .copied()
-            .ok_or_else(|| "this graphics card doesn't say how long it takes over a picture".into())
+        Ok(ms[ms.len() / 2])
     }
 
-    fn one(&mut self, draw: &mut impl FnMut(&mut Renderer) -> Option<f64>) -> Result<Option<f64>, String> {
+    /// Draws one picture and waits until the card is done with it, however long that takes: what the card says a picture took,
+    /// if it does, and how long this waited, ms.
+    fn one(&mut self, draw: &mut impl FnMut(&mut Renderer) -> Option<f64>) -> Result<(Option<f64>, f32), String> {
         let ms = draw(&mut self.r);
         let from = Instant::now();
-        let done = self.r.context().finish(STUCK);
+        while !self.r.context().finish(ASK) {}
         let waited = from.elapsed().as_secs_f32() * 1e3;
-        self.waits = if waited > self.limits.wait { self.waits + 1 } else { 0 };
         std::thread::sleep(PAUSE);
         if let Some(why) = self.r.context().lost() {
             return Err(format!("the graphics card gave up on it: {why}"));
         }
-        if !done {
-            return Err(format!("the graphics card took longer than {} s over one picture", STUCK.as_secs()));
-        }
-        if self.waits > 1 {
-            return Err(format!(
-                "it is too slow here: a small picture of it keeps the graphics card busy for {waited:.0} ms"
-            ));
-        }
         match self.only.why.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             Some(why) => Err(why),
-            None => Ok(ms),
+            None => Ok((ms, waited)),
         }
     }
 }
@@ -234,4 +218,23 @@ fn scene(custom: Custom, blend: Blend) -> Scene {
         light: Light { kind: LightKind::Point, color: [1.0; 3], intensity: 1.0, range: 10.0 },
     };
     Scene { items: vec![plate], lights: (0..4).map(lamp).collect(), ..Scene::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where the second step was too slow to draw, the picture for both eyes isn't drawn that wide either. Red: always as wide
+    /// as the second step.
+    #[test]
+    fn a_slow_shader_s_picture_for_both_eyes_is_the_smallest() {
+        let limits = Limits { step: 50.0 };
+        // What a pixel may take so that `side` x `side` of them, `eyes` times, take `ms`.
+        let pixel = |ms: f32, side: u32, eyes: u32| ms / (side * side * eyes) as f32;
+        assert_eq!(both_eyes(pixel(1.0, 64, 2), &limits), 64);
+        assert_eq!(both_eyes(pixel(49.0, 64, 2), &limits), 64);
+        assert_eq!(both_eyes(pixel(49.0, 64, 1), &limits), 16, "drawn for one eye, and too slow for two");
+        assert_eq!(both_eyes(pixel(51.0, 64, 1), &limits), 16, "not drawn for one eye");
+        assert_eq!(both_eyes(pixel(1e4, 16, 1), &limits), 16);
+    }
 }
