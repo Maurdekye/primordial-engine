@@ -1,0 +1,70 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "07c45a387289249f045e2302c5e1a46acfbe3472",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--test-threads",
+    "2",
+    "--nocapture",
+    "whoever_stores_asks_once_more_before_they_leave",
+    "what_is_drawn_far_away_is_in_the_domain_s_file"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3d4ad369e5510c11899af6ccec0bc4c8b6844bcc",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "a_return_that_goes_on_unlike",
+    "way_out::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3ac19b66712fed206d7b09e3b9932d619645738d",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "whoever_stores_asks_once_more_before_they_leave"
+   ],
+   "fails": [
+    "whoever_stores_asks_once_more_before_they_leave"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

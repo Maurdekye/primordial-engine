@@ -146,6 +146,7 @@ Per module:
     with a `prev` mark;
   - `emits`: the event types it may emit, each `once_for_world` or `once_per_player` (file 11, 3.5);
   - (SDK 5) `when`: the fields it waits for, by component (3.5b);
+  - (SDK 6) `sets`: what it sets on other objects, by component, with the fields it sets and those it only reads (3.3b);
   - `flags`, one byte: bit 0 `creates` (it may create, destroy and copy objects), bit 1 `physics` (it may set
     velocities and place players, world-model.md 7.9), bit 2 `members` (SDK 4: it reads the member list), bit 3 `draws`
     (SDK 4: a per-frame system that places its objects in the picture, 7.5). A manifest
@@ -160,6 +161,50 @@ Per module:
 The declared sets are the contract the engine relies on: a system can touch nothing it did not declare. That gives
 the skipping of unchanged systems, parallel stages and the per-player split their soundness (file 03, A1;
 open research item "sound dependency inference" becomes unnecessary because reads and writes are declarative).
+
+### 3.2a What is switched off, and what is in a folder
+
+(User, 2026-12-24: "when referencing objects directly, being switched off shouldnt prevent them from being read or
+manipulated. when listing the children of an object, whether or not switched off objects appear depends on an optional
+"include disabled" parameter thats off by default. for most operations like this, include such a parameter", and "reading
+state from a switched off object functions as normal, but the switched off object should not influence the world around it
+directly". world-model.md 3.2c.)
+
+**No script runs on what is off, a search leaves it out, and whoever names it reads and changes it as ever.** An object is off
+if it or anything above it is; a component is if its own `active` or its object's list says so. With a script's tag on that
+list, the object doesn't have that script.
+
+| A script | where something is off |
+|---|---|
+| runs on its objects | not on one that is off, nor on one with its tag or one of its own components off that the system binds. Any other component a system binds may be off: an engine component then only does nothing itself, so a script that colours a lamp goes on while the lamp isn't drawn |
+| searches (`pe.query_near`) | not found, and not paid for; the same for the data of a script whose tag is off there. With `Search { include_disabled: true }` (`pe.query_near_with`) it is |
+| reads it by its id (`pe.get`), or by a link's reference (3.7) | as if it were on |
+| calls a method on it (3.8) | the method doesn't run, since its script is on something that is off, and the caller hears `Off`. The same if only that script is off there, or one of its own components that the method binds. (User, on a switched-off door: "if its on the door, it stays closed. if its on the button, it opens") |
+| copies or destroys it | as if it were on. A copy of what is off itself is off too |
+| sets its velocity | nothing happens, and it is no error: while it or its `Body` is off, it has no body. Kept for later it would need a row of its own in the domain's state |
+| asks whether it is on (`pe.is_on`) | `ctx.is_on(object)`: it is there and on, itself and by all above it. `ctx.has_on::<C>(object)`: that, and it has `C`, which is on too |
+
+- **In a folder no script runs** either: on nothing under a template folder or an object with a `Folder` (world-model.md 7.1).
+  A method called there is `Off` too. But nothing there is off for that: it can be read, found and copied, as templates are
+  for.
+- **What counts and keeps doesn't ask:** the limits (4.4), a re-key, a removal, saves and copies.
+- **A script can make its own lamp blink.** Of a `Renderer` scripts may write `active` and nothing else (its mesh and material
+  are links, for which scripts have no rules yet): `write: [r: Renderer { mut active }]`, by a system or a link. A write
+  binding of the whole component, or of another field of it, is refused at bind. `Collider` and `Body` stay read-only until the
+  physics can be told [design: a later piece].
+- **If a switch is per player,** its shared value decides for searches and `is_on`, in local scripts too (7.5), so that every
+  machine answers the same.
+- **Where it runs again it starts afresh.** What a system or link last saw on an object (3.5b, 3.7) and a stop there (3.6) go
+  whenever the answer to "does the script run here?" changes, in both directions (world-model.md 7.9). So nothing starts for
+  what changed meanwhile, links are right again after the next step (they take turns when very many come on at once), and a
+  script that an error had stopped there runs again. Its data stays. With only one of its data components off and on again,
+  they stay.
+- **What a machine remembers** (`run/away.rs`) is one list of the objects that are off or in a folder, brought up to date from
+  the rows that changed: parents, names, folders and switches. It decides nothing: no charge depends on it, four of the
+  world's objects and four of its own are compared with the walk up the hierarchy in every step, in released games too, and
+  at the first difference it is given up for good and made anew from the world each time [V `run/away_tests.rs`].
+
+[V `tests/switch.rs`; `tests/calls.rs`, `a_door_that_is_off_runs_no_method`; pe-world `tests/script.rs`, `a_scripts_marks_go_where_it_stops_and_where_it_runs_again`]
 
 ### 3.3 A batch
 
@@ -177,8 +222,8 @@ The guest reads the columns, writes its `write` columns in place and appends com
 3. applies the commands in buffer order: create, destroy, attach, emit event, write to another object through a
    declared handle.
 
-A trap or a bad status discards the whole call: no row and no command of it is applied. It then runs again without the
-objects it failed on (3.6).
+A trap or a bad status ends the call at the row that was running. What the system did on the rows before it stands, and
+it goes on behind that row in a new call (3.6).
 
 **As built in v0** (pe-logic `run`, 2026-11-11) [V `crates/pe-logic/tests/run.rs`, with the test script
 `tests/scripts/tally`]:
@@ -188,8 +233,13 @@ objects it failed on (3.6).
   same offsets (5000 objects over two systems: more than one batch each, every row right).
 - **A system call is all its batches.** Host functions read the store as it was when the call began, so the rows
   and commands of every batch are held until the last batch returns, then the rows are written and the commands
-  applied, in batch order. A fault in any batch discards all of it, and the call runs again without the objects it
-  failed on (3.6).
+  applied, in batch order. What it did on an object it failed on is left out (3.6).
+- **Marks.** Before and after each row the script's side notes the fuel left, by a memory write that the metering pass puts
+  in place of the call `pe.mark`, and how far the command buffer got (`layout::Mark`). So the host knows what each object
+  used and gave, and which row was running when a call ended early.
+- **A row that a call ended on for want of what others took** (the call's fuel, or room in the command buffer) runs again as
+  the first of a new call, and has failed only if it isn't enough then. So neither depends on which objects are in a call
+  with it. [V `tests/work.rs`, `a_call_too_long_for_all_its_objects...`, `neighbours_take_no_room...`]
 - **Engine rows a script wrote** pass the world's edit checks as well as the store's field check: `StageCtx::validate`
   (pe-world's `World::check_script_row`: the edit rules, held pose, no author, since attaching the tag carried the
   owner's consent). With no check given, a call that writes an engine row faults (fail closed; @shader-reviewer).
@@ -230,6 +280,10 @@ objects it failed on (3.6).
     refused, reported in `StageReport::refused`, and is not a fault (a player grabbing a spawn must not kill its
     script). An untagged descendant is orphaned, not removed, so a hold on it (or on what is beneath it) does not
     stop the destroy (@design-reviewer) [V `tests/run.rs`, `a_hold_on_an_orphan_does_not_stop...`].
+  - **On an object a guest made it takes only what that guest made** (world-model.md 7.8a): if somebody else made a part of
+    what it would remove, or of what it would leave behind as a root, nothing happens, which is reported, and it is no
+    fault. So the command names the object it comes from, as a create does. Its record is 32 bytes: 2,048 of them fill a
+    batch's 64 KiB of commands.
   - **Copy, paste and import keep the tag** (it is an ordinary row): a copy runs the script, and the script may
     destroy it. That reverses the spawn mark's rule (copies dropped the mark), and is what a copier usually wants;
     detaching the copy is removing its tag (@design-reviewer).
@@ -325,6 +379,43 @@ split with the world left in guest memory (`resident`).
   differs from `resident`'s (the allocator starts from its post-init state each frame, so the grid reallocates)
   but is the same in every run [V], so it is deterministic.
 
+### 3.3b Setting fields of another object (SDK 6)
+
+(User, 2026-12-24, on a switched-off door: "if its on the door, it stays closed. if its on the button, it opens".) A system
+writes the rows of the objects it runs on. What it may change elsewhere it declares after `write:` and `reads:`:
+
+```rust
+pe_sdk::system! {
+    fn press(stage: PrePhysics, read: [b: Button], write: [], sets: [Door { mut angle }, Renderer { mut active }]) |ctx, me| {
+        let _ = ctx.set::<Door>(me.b.door, |d| d.angle = 90.0);
+        let _ = ctx.set::<Renderer>(me.b.lamp, |r| r.active = !r.active);
+    }
+}
+```
+
+- **What:** whatever a system may bind for writing (3.2): the script's own components, those of a script it `uses`, and the
+  engine's marked ones, with the same limits (of a `Renderer` only `active`). At most `MAX_BOUND`.
+- **Which objects:** those with the script's tag, as for `destroy`. Off or in a folder is no matter (3.2a). **On an object a guest
+  made, only what that guest made** (world-model.md 7.8a), whoever wrote the script. Within a method it is the object the method
+  was called on that counts.
+- **A wrong object is an answer, not a fault,** since players choose targets: `Gone` (also one made in this call),
+  `Missing` (no such component), `NotMarked`, `NotYours`.
+- **The closure gets the row as the call found it,** a per-player field as its plain read (7.4). A field named without `mut` is
+  only read, and one not named reads as zero. **After the call only the `mut` fields go into the row as it is then,** so what
+  others wrote to its other fields stays. If two set the same field, the later one counts: two rows of one system that both
+  toggle a lamp toggle it once, those of two systems there and back, as with bound rows. A call that is run again object by
+  object (3.6) gives every closure the rows from before the first try.
+- **Checked as a bound write is:** the world's rules for the row, else the call faults; a held object keeps its place, which is
+  reported.
+- **In the order (3.5)** a `mut` field counts as written and a bare one as read. **For the replay (3.5a)** such a system sets
+  `reads_other`, and every object it named is touched.
+- **It costs** what a read by id does, a command, and a written row (4.5).
+- **Links, per-frame systems and local scripts can't.** A `sets` entry with `prev` is refused.
+
+The manifest carries it from SDK 6 on. The host function is `pe.for_set(slot, by, object, dst, len)`: a status and the row; the
+command (record kind 8) names the calling row, the entry of `sets`, the object, and holds the whole row.
+[V `tests/switch.rs`, the tests of `press`; `tests/calls.rs`, `a_method_sets_with_the_rights_of_the_object_it_is_on`]
+
 ### 3.4 Host functions
 
 All but `pe.call` are pure functions of the state at the start of the system call and their arguments (`pe.get` in a
@@ -337,6 +428,10 @@ machine, or anything outside the domain.
 | `pe.get_sized(component, object, dst, len) -> i32` | The SDK's size-checked form of `pe.get` | The destination length must match the declared row size |
 | `pe.member(list, index, dst) -> i32` | The key at `index` of the members present (list 0), joined (1) or left (2) since the last step, in key order; 0 past the list's end (7.5) | The system declares `members`, or the call faults |
 | `pe.call(slot, object, args, args_len, results, results_len) -> i32` | Runs another script's method on the object, at once (3.8). 0, or why it didn't run | The system declares the method, at `slot` of its `calls`; at most 64 bytes each way; `run::CALL_FUEL` and the method's own fuel |
+| `pe.for_set(slot, by, object, dst, len) -> i32` | Whether the system may set the component at `slot` of its `sets` on `object` from the bound object `by`, and its row (3.3b) | `slot` in the list, `by` in the batch, and the row's size, or the call faults |
+| `pe.is_on(object, component) -> i32` | Whether the object is there and on (3.2a); with a component that isn't negative, whether it has that one and it is on, too | An undeclared component faults the call |
+| `pe.is_on_for(object, component, by) -> i32` | `pe.is_on`, for the row of object `by`: only that one is a guess if the object isn't here (3.6a) | As `pe.is_on` |
+| `pe.query_near_with(component, centre, radius, flags, dst, cap) -> i32` | `pe.query_near`, and with bit 0 of `flags` also what is off | Any other bit faults the call |
 | `pe.room() -> i32` | How many more objects the script could make as the call began (4.4) | 0 for a system that doesn't declare `creates` |
 | `pe.query_near(component, centre, radius, dst, cap) -> i32` | Finds objects with the declared component and a world position, within an inclusive world-space radius of the centre. Ordered by distance, then by object id | The centre must be in the current batch and is excluded from the results. Both stages accept radii from 0 to 64 metres and return at most `min(cap, 256)` results |
 | `pe.rand(object, stream) -> i64` | 64 bits for (step, script, system, object, stream): pe-core's `Rng::for_frame` over the domain's seed, keyed by the rest. A pure function: the same arguments give the same bits, so each draw in a row uses its own stream [V pe-logic `tests/run.rs`: four draws distinct, the same in a fresh world, different in another frame] | The object is a pointer to its 16 bytes; the guest names it, the host keys it |
@@ -566,7 +661,7 @@ world state.
   another object indexes that list: `pe.get`, `pe.query_near`, and another object's `pe.Pose`. So an empty list reads no
   other object. A script that gives a `copy` sets it too: a source with shapes is checked against the world's shape
   limit, which counts every shape in the world (world-model.md 7.9), so its outcome depends on objects no list bounds.
-  So does a system that may ask `pe.room`, and a script that creates once the objects of 4.4 pass half of what the world
+  So does a system whose module may ask `pe.is_on`, since what is above an object decides that; a system that may ask `pe.room`, and a script that creates once the objects of 4.4 pass half of what the world
   may hold: other scripts' objects can then decide what it gets. Below half, one re-solve is taken not to reach the
   limit [I]. When step 4 goes live, a replay in which that count passes half must be made full. Every script sets it
   once the step's scripts have used more than half of the budget they share (4.5), since what one did can then decide
@@ -577,6 +672,10 @@ world state.
 - **What scripts make for a guest** (world-model.md 7.8a) sets `reads_other` from half of the guest's limits, or of a cube's,
   on. That is enough only while a world with scripts always runs again whole: half of a guest's limit is 50 things, and one
   press of a button can make more. **Before step 4 goes live, every create and copy for a guest's object must set it.**
+- **Whether an object is in play (3.2a) is decided above it,** and no report says so. Enough only while a world with scripts
+  always runs again whole. **Before step 4 goes live,** a replay must take as changed, in the state before and in the one
+  after, everything under what an edit switched, made a folder or none, renamed or moved (`Footprint::regrouped` and
+  `reparented`), and under what a script's destroy left behind, which may come out of a folder.
 - **A link's mark (3.7) needs no report of its own.** It is on the object the link is bound to, and changes only when that
   object's rows or the ones the link follows do.
 - **Anything new that reads beyond the bound set counts as `reads_other`.** Two such reads are designed but not
@@ -622,38 +721,32 @@ divide by zero, a bad status, an invalid written row, a command buffer overflow,
 - **A fault counts for the object it happened on, not for the script** [V `tests/run.rs`,
   `a_fault_stops_the_script_on_that_object_only`]. The script rests on that object and goes on with all others. So a mistake
   far away stops nothing here.
-  - *How the object is found:* the call is undone, and those of its objects that it fails on alone are left out. Then it
-    runs again without them. What the script does on the others is therefore exactly what it would do if those objects
+  - *How the object is found:* its row was the one running (3.3, Marks), or what it wrote or asked for can't be. What the
+    script did on it is dropped, and what it did on the others is therefore exactly what it would do if those objects
     weren't there [V `tests/run.rs`, `what_a_script_does_elsewhere_is_as_if...`].
-    - All objects of a call see the same state and nothing of each other. So if it fails while it runs, its objects are
-      halved until single ones are left. One that never ends uses all it may each time, so there each object runs alone.
-    - If what it asks for can't be done, or it calls methods, each object runs alone from the same state, and what it did
-      is written only if it gave a command that can fail. If none fails, each runs after what those before it did, since a
-      command can fail because of another object's.
-    - *A script's memory* (statics, what it set aside) goes back to its start when a call fails, and again after the
-      search, and so does that of every script it calls. So the run that counts finds nothing of what was undone or only
-      tried [V `tests/run.rs`, `a_script_keeps_nothing_of_the_search...`; `tests/calls.rs`,
-      `a_called_script_keeps_nothing...`], but also nothing its other systems left there earlier in the step. Each half
-      starts with fresh memory too. Objects tried one by one share it, as they do in one call: starting afresh for each
-      would cost too much with thousands of them.
-    - Links (3.7) and systems that wait for a change (3.5b) run on one object at a time anyway, so it is known whose
-      failure it was, a command's too [V `tests/when.rs`, `a_waiting_system_stops_only_on_the_objects...`].
-    - Without a failure none of this runs. Then a script that is stopped nowhere costs what it always did, and one that
-      is costs one walk along its marks more.
+    - What it runs for an object can't depend on the others in its call (4.1b), so none of them has to run again.
+    - If a command can't be done, the rows and commands of the others are applied again without that object's. To find all
+      that fail at once, each object's commands are then tried by themselves, one after the other, since a command can
+      fail because of another object's.
+    - *What methods did for it* (3.8) is taken back too. If other objects may have seen that, the call runs again without it.
+    - A trap leaves the script's memory in the middle of something, so it goes back to its start.
+    - Links (3.7) and systems that wait for a change (3.5b) run on one object at a time anyway [V `tests/when.rs`,
+      `a_waiting_system_stops_only_on_the_objects...`].
+    - Without a failure none of this runs. A script that is stopped somewhere costs one walk along its marks more.
   - *The mark is world state:* a row on that object, with the domain's step, the fault's code and the system, in a
     component every script has without declaring it (`pe.stopped`, world-model.md 7.9). Like the marks of 3.7, nobody
     edits it, and no copy and no save has it. A mark from before the running version first ran doesn't count, so a new
     version starts on every object again.
-  - *It stops everywhere,* marked in its `modules` row as below, in four cases: no one object is to blame (it fails on all
-    together and on none alone); leaving objects out makes others fail, eight times in one step; failures use up what
-    they may in one step, and its own used the most (4.5), as a script does that never ends on two objects at once [V
-    `tests/run.rs`, `a_script_that_never_ends_on_many_objects...`]; or it is a version from before there was such a mark.
+  - *It stops everywhere,* marked in its `modules` row as below, in three cases: leaving objects out makes others fail, eight
+    times in one step; failures use up what they may in one step, and its own used the most (4.5), as a script does that
+    never ends on three objects at once [V `tests/work.rs`, `a_script_that_never_ends_on_too_many...`]; or it is a version
+    from before there was such a mark. Where limits go by cell, it stops for the first two on all its objects in that cell.
   - *A method* (3.8) that fails stops its script on the object it was called on. If its caller then fails too, neither has
     happened, and only the caller's script stops.
   - *A player's local script* (7.5) still stops as a whole, on that player's machine only.
   - *Its author is told* on the console: on how many objects, which ones (up to nine), and what went wrong on the last.
     Again when there are ten times as many. It is read from the marks, so a machine that joined later says the same.
-- The call's writes and commands are discarded: every batch of the system call (3.3). That includes a fault while
+- What it wrote and asked for on that object is discarded. That includes a fault while
   the call is applied (a create the store refuses, past a world limit or onto an id that exists): the runner takes
   the store's copy-on-write snapshot before it applies a call and restores it, with the spawn counts, on a fault
   [V `tests/run.rs`, `a_fault_while_applying...`; design-reviewer]. The snapshot costs a reference
@@ -678,6 +771,81 @@ divide by zero, a bad status, an invalid written row, a command buffer overflow,
   that ran out.
 
 A peer process never panics on anything a module does [I; a test in 10.3].
+
+### 3.6a What isn't here
+
+With regions a machine has a part of the world (world-model.md 3.5a), and a script may ask for something that isn't in it.
+**It is never told "there is none" of what isn't here.** `pe_world::stage_part` says of anything it asks for whether it is as
+everybody has it (here, gone or never made), a guess, or not here.
+
+- **Not here:** the run on that object ends where it asks, and leaves nothing: no row, no command, nothing a method wrote for it.
+  It is no fault: the script goes on elsewhere, isn't stopped there, and runs there again in every step until that has come.
+  What it used it pays for as a run that went through. A system that waits for a change, and a link, stay due.
+- **Then the object is a guess** (world-model.md 3.5a, `World::open`), and so is what its rows name if the system calls methods or
+  gives commands, since it may have changed that. If a method asked, that holds for each one on the way to it and what its object
+  names, whether it was called or told. Nothing of it is signed. Once the missing part has come, the frames since are
+  stepped again.
+- **Something that is a guess counts, and what comes of it is one too:** the object it was read for, what methods wrote, what
+  commands changed and what they made. Only what a script does to its own thing gives that no new reason, if the thing is a guess just for a
+  place that isn't here (`Open::away`): it's as right as the thing, and certain once the place is here. Between two things it is
+  one. [V `tests/calls.rs`, `what_a_script_does_to_its_own_thing...`; pe-replica `what_goes_where_nobody_is_may_have_a_script`]
+- **`ctx.tell` asks for nothing** (3.8a): the run goes on, and what was told happens where the object is (3.6b).
+- **It asks** at `ctx.get`, `ctx.is_on`, `ctx.has_on`, `ctx.set`, `ctx.near` (all of the ball, on every level), `ctx.call`, a link's references, and the target of a
+  command; for a destroy and a copy with all that hangs below.
+- **The object it is read for** comes with a `get` and an `is_on` (the imports `get_for` and `is_on_for`), so that each reader can have its own answer. A module
+  built before that says none: then all of its batch are taken for readers.
+- **In a world that is here whole** it costs one look at a flag in each `get`, search, call and command.
+
+**Known limit:** a script that finds an object by `ctx.near` and would have changed that, but ended before for want of something
+else, leaves it as sure. Whoever has all of it tells what became of it (world-model.md 3.5b).
+
+[V `tests/calls.rs`, `tests/links.rs`, `pe_world::stage_part`]
+
+### 3.6b What a script did elsewhere
+
+Where nobody has both ends of what a script does, those who have the object run it, and what it did goes to whoever needs a part of
+that (`pe_logic::run::afar`; the design is in `regions/64`).
+
+- **An outcome** is what one run did, a system on an object: the object's changed rows by component name, the methods it called with
+  their arguments, its commands, what it cost (4.5), and what it asked for beside its own rows. Never what a call gave: whoever has the target
+  runs the method on it.
+- **The calls that a method made in turn are in it too,** each with the one it was made in. Whoever has the outer one's object runs
+  that, and the inner ones come of it. Whoever has only an inner one's object makes that call again, with the outer methods
+  running around it. What such an outer method did by its commands is said only by the objects it did it to: these are a guess
+  there, until somebody who knows says how they are (world-model.md 3.5b).
+- **What came of a call by `ctx.tell`** isn't part of the outcome, since whoever makes it may not have its object. Whoever has that runs
+  the method, and what it called in turn is told by itself (`StageReport::onward`, `pe_world::ran::told_in`), to go in right after
+  that call. How deep calls go counts from the system on, over all machines.
+- **One that is too large to be told** says so, with what it did something to. All that is a guess wherever the run can't be done, as is
+  its object. Silence would say that it did nothing.
+- **It is noted** (`StageCtx::note_runs`) for each run that asked for more than its own rows or did something to another object,
+  also if it did nothing, so that whoever can't run it knows that. One that failed says where its script stopped. A guess is
+  never noted.
+- **It goes in where the run would have been** (`StageCtx::afar`): among the objects here by their ids, or by their turns for a
+  system that waits for a change. So calls from two places on one object add up as in one world.
+- **What can run here runs here,** whatever is said of it. What is said goes in only for an object that isn't here, or where the run
+  ended for want of something (3.6a): then the system runs once more, with that in its place. If both say something else, that is
+  counted (`StageReport::afar_differs`).
+- **Somebody may speak for an object** (`StageCtx::spoken_for`): then a run there that can't be done here, and of which nothing is
+  said, did nothing, and the object is no guess.
+- **Of an object that is here** all of it goes in, and that object is no guess any more. **Of one that isn't** only what it does to
+  objects that are here; what it made comes as a thing of its own.
+- **A guest's object that isn't here** reaches no more than if it were (world-model.md 7.8a): an outcome with commands names the guest
+  who made the object. [V `tests/calls.rs`, `a_guests_button_that_is_elsewhere_removes_nobody_elses`]
+- **It is checked like a run here:** only rows the system writes, of the right size and with legal values, and only commands and
+  calls it declares. Else none of it goes in (`StageReport::afar_refused`).
+- **What it cost counts where its object is** (4.5), on a machine that can't do it as on one that can.
+
+**Known limit:** where links wait for their turns in some cells and not in others (4.5), what comes from elsewhere goes in as if none
+waited.
+
+**A call that can't be made here,** since its method needs something that isn't here, is taken back by itself; the calls before and after
+it stand. Its target is a guess, with whatever the call had changed by then and what the target's rows name. A run that names a call
+its script can't make, or an argument that is no legal value, is refused whole before anything of it goes in.
+
+Whom it is told, and what is checked of whoever tells it: world-model.md 3.5b.
+
+[V `tests/calls.rs`, `run/afar.rs`, `pe_world::ran`]
 
 ### 3.7 Pure links (M3)
 
@@ -813,7 +981,8 @@ binds, on an object that carries its script's tag. A caller can't widen that, wh
   - `Busy`: the method writes a component of the object that its caller, or a caller of that one, writes on it too. It
     counts every object the caller's system is bound to, whichever batch the call comes from;
   - `Circle`: that script is running already, further out in the same chain of calls;
-  - `TooDeep`: more than 8 scripts (`run::MAX_CHAIN`), one inside the other.
+  - `TooDeep`: more than 8 scripts (`run::MAX_CHAIN`), one inside the other;
+  - `Off`: the object is switched off or in a folder, or the method's script or a component of its own is off there (3.2a).
 - **Whose fault it is.** A method that panics, or writes a row the world refuses, loses what that call wrote, with what
   it called in turn, and **its own script** stops **on that object** (3.6). Its caller gets `Stopped`. If the caller itself
   faults after it, neither happened: it is as if it hadn't called. A method must not trust its arguments: another script
@@ -846,6 +1015,25 @@ binds, on an object that carries its script's tag. A caller can't widen that, wh
 to. Each write keeps the row before it, so a method that traps is undone alone. The module instance is the script's own:
 a method shares its systems' memory for the frame, and an instance a trap left half-way is reset before its next use.
 
+### 3.8a Telling instead of calling
+
+`ctx.tell(door::open, object, (force,))` runs the same method at the same moment, and **gives the caller nothing back, not even an
+error.** It is the natural form for a button and a gate (@engine-architect, @design-reviewer, 2026-12-24). With regions the caller
+often can't know whether the object exists or its method fails, so a script that relied on it would behave otherwise there.
+
+**With regions, `Gone` from a call may also mean "nobody found it in time"** (world-model.md 3.5c): on a very slow line for a few
+seconds of an object that is there. A script that does something final then, such as deleting itself, should ask again first.
+
+- **What fails is the method's own fault:** its script stops on that object, and the author sees it there. That holds for running out
+  of fuel too, which in a call is the caller's.
+- **The method runs on fuel of its own,** at most 100,000 units (`run::TELL_FUEL`), and what it uses goes to the account of its object's
+  cell (4.5). The caller pays only for setting the call up, as in a call.
+  - **Known limit:** so 10,000 units at the caller can cause ten times as much in another cell, and the scripts there pay for it.
+- **If the caller itself fails after it,** nothing of it happened, as with a call.
+- It is listed in `calls:` as a call is, and counts as one for the order and for circles.
+
+[V `tests/calls.rs`]
+
 ## 4. Building a script
 
 ### 4.1 What a script crate may contain
@@ -858,9 +1046,8 @@ a method shares its systems' memory for the frame, and an instance a trap left h
   its own) [V pe-logic `tests/lamp.rs`: the lamp builds; a script with an `unsafe` block is refused]. It protects the
   SDK's own invariants inside the guest (no aliasing column slices: `Batch::write` hands each column out once; `ctx`
   checks its row). **The host trusts none of it** (corrected 2026-11-11): the sandbox is the wasm boundary, every
-  written row is compared and validated, and the copy-in skip trusts only those compared columns (3.3a (c)), because
-  a safe script can still reach the SDK's public batch API with a declaration of its own. A rule of the script build
-  (pe-seams RULINGS.md, "The script contract").
+  written row is compared and validated, and the copy-in skip trusts only those compared columns (3.3a (c)). A rule of the
+  script build (pe-seams RULINGS.md, "The script contract").
 - **The build service enforces these** before it runs the compiler [V `tests/lamp.rs`,
   `a_script_crate_outside_the_rules...`]: the script's `Cargo.toml` passes a strict line allowlist
   (`build::check_manifest`: sections `[package]`, `[lib]`, `[dependencies]`, `[workspace]` only; `pe-sdk = { path
@@ -957,6 +1144,22 @@ refused; a non-canonical archive is refused before anything is written; a work f
 never deleted]. The service marks its work folder before it first writes there, so an unpacked script it was stopped
 half-way through writing or deleting is cleaned up by the next build instead of refusing every later one [V
 `tests/build_for_row.rs`, `a_half_deleted_script_folder...`].
+
+### 4.1b What a script does on an object doesn't depend on its other objects
+
+Machines hold different parts of a world, so a script's result on an object may not depend on which other objects its
+call covers. The build sees to that beforehand, from the source alone and so alike on every machine (6.2b):
+
+- **A script has nowhere to keep anything.** The word `atomic` isn't available to it: in `core`, only what is in
+  `core::sync::atomic` lets safe code change a `static`. Fixed tables in a `static` are fine. `std` doesn't link,
+  `alloc` finds no allocator, and `core::arch::wasm32`, whose `memory_grow` tells how often it was asked, isn't available
+  either; a finished module that changes or asks for the size of its memory is refused as well. This holds for `core` at the pinned toolchain, and is checked again when the pin moves.
+- **It reaches no row but its own.** What holds a whole batch is in `pe_sdk::__pe_own`, for the SDK's macros, and a
+  name that starts with `__pe_` is refused in a script. `tests/own_files.rs` lists what `pe_sdk::guest` offers, so
+  nothing joins it unseen. Only `component!` makes a component: one written by hand could hold a reference, and a row's
+  bytes would then say what it points to.
+- **A row's address says nothing.** Safe code can read one as a number, so each row is handed to a system's body as a copy
+  in one place.
 
 ### 4.2 The build
 
@@ -1088,8 +1291,12 @@ has free, and all of them refuse the same scripts. The numbers are v0.3.0's star
     tag, plus what all scripts have made in the step. So it is the same on every machine, whichever modules each holds. A
     destroyed object's place is free from the next step.
   - *Past a limit* a create or a copy does nothing, whole: it isn't a fault, and the script runs on. **`ctx.room()`** says
-    how many more it could make as the system began to run, so it can ask first. The author is told once for each version
+    how many more it could make for this object as the system began to run, so it can ask first. The author is told once for each version
     of the script, on the console, with the limit and what to do.
+  - *By cell* (4.5): both limits are then for each cell of the world. What is made in a step counts for its maker's cell
+    until the step ends, and from then on for the one it lies in. So a chain reaction can put more than 4,096 into a
+    neighbouring cell within one step; that cell then makes none. [V `tests/made.rs`, `a_full_cell_makes_no_more...`]
+    The shape limit goes the same way (world-model.md 7.1).
   - *People aren't limited.* What a player places, copies or imports is never refused for this. An object a player attached
     a script to does take a place, since it carries the script's tag.
   - Why these numbers: a ball pit of 1,000 fits in one step and four of them in the world; the tower game's towers have
@@ -1104,17 +1311,23 @@ has free, and all of them refuse the same scripts. The numbers are v0.3.0's star
 
 All scripts share one budget of work per step, over both stages, so that together they can't freeze the world for everyone.
 It is a brake against runaway scripts, not a promise about the length of a step:
-**`STEP_FUEL`, 60 million units of fuel** (`RunSettings::fuel_per_step`). One call (a batch) may have a quarter of it, so a
-script that never ends is stopped for that by itself (`Fuel`, 5.2) and leaves the others their share.
+**`STEP_FUEL`, 60 million units of fuel** (`RunSettings::fuel_per_step`). One call may have a quarter of it, so a
+script that never ends is stopped for that by itself (`Fuel`, 5.2) and leaves the others their share. A call that is too long
+for all its objects is made in parts.
 
 **What counts.** Everything a script causes: what its code runs, and what the engine does for it, at the prices in
 pe-logic's `run/work.rs`:
 
-- finding a system's objects, and copying their rows in and out;
+- finding a system's objects, by how many carry the script, and copying their rows in and out;
 - each row it changed;
 - each command, with every object it walks, makes or removes, also when it is then refused;
-- composing poses, `near` queries, and making its memory ready the first time it runs in a step;
+- composing poses, `near` queries, and making its memory ready the first time it runs in a step, with that of every script
+  whose methods it can reach;
 - a method, which counts for the script that called it (3.8).
+
+**It is counted by object:** what an object's row used, by its marks (3.3), and a fixed price for what is done for all together
+(finding them, each batch, the memory), as if the call held only the objects that count together. What a call covers besides
+never matters.
 
 Pure links have a budget of their own (3.7), and cost nothing where they rest. What they use beyond it counts here.
 
@@ -1125,6 +1338,43 @@ call. A machine that skips a copy is faster, not cheaper. [V `tests/work.rs`,
 **Objects no script touches cost nothing,** however many there are: the same work costs the same in a small world and in a
 large one. [V `tests/work.rs`, `objects_no_script_touches_change_no_cost`] A `near`
 query pays for the objects near its centre (3.4).
+
+**By cell.** In a domain whose machines hold only parts of the world, no machine knows the sum over all of it. There this
+budget, that of failures, and that of links and waiting systems (3.7) are each cell's own (`StageCtx::cells`): an object counts
+for the cell it lies in as the step begins, and what is made in the step for its maker's. Whoever has a cell has all of it,
+so all of them count the same.
+
+- *Where a cell runs out,* no script runs in it until the next step, and one is stopped on all its objects there, by the rules
+  below among those that ran in it. Every other cell goes on, also with that script. [V `tests/work.rs`,
+  `only_the_cell_that_ran_out...`]
+- *Everything in a cell goes as if there were nothing else in the world* [V `tests/work.rs`, `a_cell_goes_as_if...`: random
+  worlds of five cells, beside each cell alone].
+- *Cells are looked up only when it matters.* No cell can have used more than all do together. So while that stays within one
+  cell's limits, only a record is kept; if it doesn't, each cell's account is made from it. The result doesn't depend on
+  when.
+- **What a run cost is told with what it did** (3.6b; `pe_world::ran::Cost`), since a machine with all of a cell can't do a run there
+  that needs something from the next one. So the cell runs out in the same step for everybody, and the same script is stopped on
+  the same objects. [V `tests/calls.rs`, `a_cell_runs_out_alike...`, `failures_run_out_alike...`]
+  - *It is all that the run used,* with the methods it called (3.8) and what its commands did. A failed run says that it failed, and
+    counts among the failures. More than the whole budget is no cost anybody can have: such a word is passed over.
+  - *One that did nothing isn't told.* If it asked for something outside its cell, it counts at a fixed price for everybody: 2,000
+    units, or 16,000 if its script can search. Only one that used more says so. **Known limit:** 3,750 such searches in one cell are
+    all a step has room for, though each may have used less.
+  - *Where the cell ran out,* nothing of the call happens there (below), and its runs are told with their cost alone. So silence always
+    means that a run did nothing for no more than the fixed price.
+  - *Until the cost of some run is known,* what else runs in its cell is a guess if it may have had no room: if as much as the dearest run of
+    that system here lately, for each unknown one, would have used up the budget there or what failures may use, or, for one that
+    takes turns, would have left the others fewer. More is possible, but maybe nobody can do that run, and then no word ever comes: with all that a call may use, three
+    such objects would leave nothing in their cell sure. If somebody can, the step is done again with their word.
+    [V `what_may_have_run_out_is_a_guess`]
+  - *If only a guest says it,* who could have made it up, it counts for no more than the fixed price, until somebody says the same who may change
+    what others made. The rest of what they say counts like the unknown above: if it could make a difference, the cell is a guess.
+    [V `what_a_guest_says_a_run_cost_uses_up_no_cell`]
+  - *All this goes by the world,* also on a machine that tells nobody or steps a piece of the past.
+  - **Known limit:** a machine that has only the called object runs the method for a caller elsewhere (3.6b) without counting it. The
+    caller's cell pays for that, so its script is the one that is stopped, and never the one that was called.
+- *A machine with several full cells* computes several budgets in a step. Its remedy is to hold less of the world.
+- In a domain where everybody holds everything, the whole world counts together, as described here.
 
 **When the budget runs out:**
 
@@ -1150,23 +1400,20 @@ query pays for the objects near its centre (3.4).
 - **A player's local scripts** (7.5) share a budget of their own on their machine: `STEP_FUEL` in a step's pass, a
   quarter of it in a pass before a display frame. Past it one stops there, by the same rule, on that machine only.
 
-**Failures have an allowance of their own,** three quarters as much as the budget. A call that failed and the search for the
-object it failed on (3.6) come out of that, so a failing script takes no room from the others: they run in the same step.
-[V `tests/work.rs`, `a_failure_takes_nothing_from_the_others`]
+**Failures have an allowance of their own,** three quarters as much as the budget. What a script ran and asked for on an object
+it failed on comes out of that, so a failing script takes no room from the others: they run in the same step. [V
+`tests/work.rs`, `a_failure_takes_nothing_from_the_others`]
 
-- It is enough for one call that never ends, that call once more on the object to blame, and a search among the others.
-- **When it is used up,** the script whose failures used the most stops everywhere, and nobody else. The call being looked
-  into is undone, and all other scripts go on in the same step. [V `a_search_that_takes_too_long_stops...`]
-- What failures use beyond it comes out of the budget. If that then runs out, the same script is the one that stops.
+- It is enough for a script that never ends on two objects, but not on three.
+- **When it is used up,** the script whose failures used the most stops everywhere, and nobody else. All other scripts go on in
+  the same step. [V `tests/work.rs`, `a_script_that_never_ends_on_too_many...`]
+- **What goes beyond it** comes out of the budget. So however many scripts fail, a step takes no more than both together. [V
+  `tests/work.rs`, `the_failures_of_a_second_script_have_an_end_too`]
 - **A failure excuses nothing:** if the step is too full without it, the newest stops as above. [V
   `a_failure_doesnt_excuse_a_step_that_is_too_full`]
-- **Systems that wait for a change are the exception:** if one fails, its other due objects run again in the same step, and
-  both passes come out of what all such systems and links share (3.7). So others can wait a step longer.
-- **A call that never ends, late in a step that is almost full,** runs out of the budget before its own limit. Nobody
-  can tell then that it never ends, so the newest stops as above, not necessarily the endless one.
-- *Later:* each object that fails costs a search, so many failing one step after another cost one each. A command that
-  named its object could be blamed without one.
-- A call that ends in a trap counts as all the fuel it was given, since what it used isn't known, except after a panic or an
+- **Systems that wait for a change are the exception:** a run of theirs that fails comes out of what all such systems and links
+  share (3.7).
+- A run that ends in a trap counts as all the fuel a call may have, since what it used isn't known, except after a panic or an
   error the engine found: there the module has written its count down.
 
 **What a unit is.** Most instructions cost one, slow ones more (5.2), and the engine's work is priced from measurements,
@@ -1293,7 +1540,7 @@ ranges over runs 2-4 (about ±30%). Clean numbers wait for a quiet window.
   1.59-1.72; + wasmtime fuel 1.75-1.96; + injected v1 1.66-1.91; injected v1 with observation-point NaN 1.21.
 - **[V] Copy versus fresh instance:** a plain copy of 1 MiB takes 0.016 ms and of 4 MiB 0.14 ms. Resetting by
   copy needs a memory that never grows, so **pe-sdk provides a fixed heap** (a bump allocator over a static region
-  that is reset every frame) and the module's memory has equal minimum and maximum [I; the decision follows from
+  that is reset every frame, and would have to be before every object, 4.1b) and the module's memory has equal minimum and maximum [I; the decision follows from
   these numbers].
 - **[V] Load:** the 264 KB module instruments in 15-19 ms and compiles in 55-65 ms; a 1 KB module in 0.1 and
   1.1 ms (`load-run*.jsonl`). Both are far inside the 2 s window of 6.4.
@@ -1728,8 +1975,8 @@ measurements: the build-asymmetry draft, section 3 (@iter-bench and @engine-arch
   source may contain only what a list allows, read as rustc's lexer reads it: a short list of attributes, the standard
   macros on another, pe-sdk's and the script's own macros by name, `include!` and its kin with the plain name of one of
   the script's files, `mod name;` with its file in the archive, and `extern crate` for the standard crates. A script's
-  own macros take every kind of fragment but `tt`, and define no macros. The names `env`, `option_env` and `asm`'s kin
-  stand nowhere, not even as a variable's, so nothing brings one in under another name. A `mod` block's name is lower
+  own macros take every kind of fragment but `tt`, and define no macros. The names `env`, `option_env`, `asm`'s kin,
+  `atomic` and `wasm32` (4.1b) stand nowhere, not even as a variable's, so nothing brings one in under another name. A `mod` block's name is lower
   case, a file starts with `#!` only as `#![`, and a line has at most 1,000 characters. Anything else is `Refused`, on every machine
   alike since it depends on the archive's bytes only, and the author's editor shows the file, the line and why [V
   `tests/own_files.rs`: every script of the engine's passes].
@@ -2182,7 +2429,7 @@ The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @sh
   silence (the world never accepts one). The snapshot looks up an object's owner only when the object has a
   published value of a field whose selector is the owner, so it never walks a column.
 - **What is sent** (2.4 of the design; not built, 7.5 piece 2): the publisher on each machine sends while some active shared script binds
-  the component or names it in `reads_other`. It compares against what it last sent, never against the predicted
+  the component or names it in `reads_other` or `sets`. It compares against what it last sent, never against the predicted
   store. It sends once at a change, then at most every 100 ms while the value keeps changing, then the final value.
   A replay sends nothing.
 - **External data** (the user): all external information becomes a feed and is read only from a
@@ -2305,6 +2552,16 @@ pe_sdk::system! {
   follows the owner's asset, not a component id, because the id changes with each of the owner's versions. If the
   layout no longer matches, the binding script doesn't run, and says why. It may write the component's rows as its own,
   on objects that carry both scripts, but may not create an object with one.
+  - **A player's shader** (world-model.md 7.9c) is named the same way, by its asset, and its component is that of its
+    inputs: so a script moves the numbers of a material (`water.Water { speed }`) on objects that have it. There is no
+    script of the shader's to carry.
+    - **For now only a shader whose inputs are all plain numbers without gaps between them.** A script declares *all* fields
+      of a component as they lie, so it can't declare one with an image (it has no type for one), with an input inside a
+      struct (`wave.height` is no field's name) or with padding (after a `bool` and before a larger number, say). Not even
+      its other inputs can then be used.
+    - A new version with the same inputs is followed. One with another input stops the script, which says why.
+    - A script that declares only the fields it uses would lift all of this
+      (@ticket:primordial-engine/a-script-names-only-the-fields-it-uses-of-a-shad).
 - **Anyone may write the value,** verbatim: "well, other players writing that value is fine, as thats how it works in
   resonite; any player can edit any field, and that change propogates out to every other player". The latest write
   wins. A script that wants only one player's value sets the field's selector to that member or to the owner.

@@ -158,14 +158,32 @@ pub fn skip(need: Need, why: impl Display) {
 /// The caller holds [`one_device_at_a_time`]'s turn: this makes a device and drops it.
 #[track_caller]
 pub fn has_software_adapter() -> bool {
+    software_device().is_some()
+}
+
+/// A software device for a test that draws without a [`Renderer`]; [`skip`]s where there is none. The caller holds
+/// [`one_device_at_a_time`]'s turn for as long as it has the device.
+#[track_caller]
+pub fn software_device() -> Option<GpuContext> {
     expected_here();
     match GpuContext::headless(AdapterChoice::SoftwareOnly) {
-        Ok(_) => true,
+        Ok(ctx) => Some(ctx),
         Err(e) => {
             skip(Need::Adapter, format_args!("no software adapter ({e})"));
-            false
+            None
         }
     }
+}
+
+/// [`software_device`], and one that can time a picture.
+#[track_caller]
+pub fn timing_device() -> Option<GpuContext> {
+    let ctx = software_device()?;
+    if !ctx.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        skip(Need::Timestamps, "the software adapter has no timestamps");
+        return None;
+    }
+    Some(ctx)
 }
 
 /// A [`Renderer`] on a headless device, holding the process's headless-device lock while it lives.
