@@ -1,0 +1,870 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index bd90c13facc49637003b46834415ec93b31b492b..c3b55c197201036c85407033f1cf56b5e6790c8d 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -23123,9 +23123,6 @@ pub(crate) mod tests {
+                 before = sims.iter().map(moved).collect();
+             }
+             each(f, &mut sims);
+-            if f >= first && f % (2 * hz) == 0 {
+-                dbg_stand(f, &mut sims);
+-            }
+         }
+         let after: Vec<_> = sims.iter().map(moved).collect();
+         for (i, s) in sims.iter_mut().enumerate() {
+@@ -26149,12 +26146,8 @@ pub(crate) mod tests {
+         let (domain, l) = (s.replica.domain(), s.local.as_mut().expect("a player"));
+         let named = local::set_name(&mut l.chain, &mut *s.agree, domain, Frame(10 * hz + 1), body, "Vera");
+         assert!(named.is_some(), "it is taken");
+-        let (chain, seq) = l.chain.head();
+         run_games(&mut sims, (&clock, &hub), 10, 14);
+         let names: Vec<_> = sims.iter().map(|s| world(s).player_name(body).map(str::to_owned)).collect();
+-        // By the action itself: with that place they get it as well, whenever it comes anew.
+-        let sent = pe_seams::acting::ActAt { author: me, chain, seq };
+-        assert!(sims[2].agree.carries().expect("it states").has_act(&sent), "whoever is far away was sent it");
+         let (chain, last) = sims[1].local.as_ref().expect("a player").chain.head();
+         let unheard = sims[2].agree.voided_on(&chain, 0, last);
+         println!("{names:?}, {unheard} of {last} never heard of far away");
+@@ -26209,16 +26202,6 @@ pub(crate) mod tests {
+             let now = clock.host_time_of(Frame(f));
+             hub.now.store(now.0, Ordering::SeqCst);
+             sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
+-            if f >= 9 * hz && f % (2 * hz) == 0 {
+-                dbg_stand(f, &mut sims);
+-                let seen = sims[2].leap_seen(Frame(f), now);
+-                let aimed = sims[2].place_ready();
+-                let beside = sims[2].replica.beside().map(|b| {
+-                    let missing = b.walks().map(|w| w.large_guesses().len());
+-                    (b.frame().0, b.first_unvouched().map(|f| f.0), format!("{:?}", b.rerun_status()), missing)
+-                });
+-                println!("DBG {f} seen {seen:?}, aimed {aimed:?}, beside {beside:?}");
+-            }
+             for (i, was) in was.iter_mut().enumerate() {
+                 let is = sims[i].agree.stating().expect("it states").settled().map_or(0, |f| f.0);
+                 if is < *was && f > asks_at {
+@@ -26317,33 +26300,6 @@ pub(crate) mod tests {
+             let now = clock.host_time_of(Frame(f));
+             hub.now.store(now.0, Ordering::SeqCst);
+             sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
+-            if f % (5 * hz) == 0 {
+-                dbg_stand(f, sims);
+-            }
+-        }
+-    }
+-
+-    /// Trace: where each of them stands.
+-    fn dbg_stand(f: u64, sims: &mut [Sim]) {
+-        for (i, s) in sims.iter_mut().enumerate() {
+-            let settled = s.agree.stating().and_then(|x| x.settled()).map_or(0, |f| f.0);
+-            let held = s.agree.holds_back().map(|h| format!("{:?}", h.held_back()));
+-            let leap: String = format!("{:?}", s.leap).chars().take(900).collect();
+-            let now = s.replica.rerun_status();
+-            println!(
+-                "DBG {f} {i}: settled {settled}, at {}, not vouched for from {:?}, job {:?}, lacking {:?}, lost {:?}, from before {}, ahead {}, {:?}, held {held:?}, set back {:?}, guesses {:?}, {:?}, leap {leap}",
+-                s.replica.frame().0,
+-                s.replica.first_unvouched().map(|f| f.0),
+-                now.job,
+-                now.lacking_from,
+-                now.lost,
+-                s.replica.lacks_from_before(),
+-                s.returning.is_ahead(),
+-                s.returned(),
+-                s.set_back,
+-                s.replica.walks().map(|w| w.large_guesses().len()),
+-                s.walk_counts(),
+-            );
+         }
+     }
+ 
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index e5823a90ba67903e6c7d7bf357351392b4742a98..71dfa8a18a140866489a972788d33d165a128707 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -2338,16 +2338,13 @@ impl Walking {
+         let there = theirs.filter(|(lacks, _)| !lacks.is_empty());
+         let wait = there.is_none();
+         let own = own.filter(|(lacks, n)| wait || near(n, lacks)).zip(newest);
+-        self.held.as_of_one_frame(own.is_none());
+         let Some(((mut lacks, sees), frame)) = own.or(there.zip(from)) else { return };
+         let large: Vec<CellKey> = large_in(&self.doubt).collect();
+         lacks.extend(large.iter().map(|&cell| CellAsk { cell, within: false, have: None }));
+         let mut asks = walks.with_own(frame, &sees.zone, lacks);
+         asks.retain(|a| !self.held.has(a));
++        self.held.look(&asks, &|c| sees.loading.is_near(c));
+         let guesses = walks.guesses(frame, &sees.zone, &asks);
+-        let world = crate::api::snapshot_of(&*replica);
+-        let is_here = |c: &CellKey| world.as_ref().is_some_and(|w| w.holds_cell(c));
+-        self.held.look(&asks, &|c| sees.loading.is_near(c), &is_here);
+         let mut by_cube: BTreeMap<CellKey, CellAsk> = asks.into_iter().map(|a| (a.cell, a)).collect();
+         // Large ones and near ones first.
+         let first = sees.loading.first(by_cube.keys().map(|&cube| Lacking { cube, moves: false }).collect::<Vec<_>>());
+diff --git a/crates/pe-app/src/walking/held.rs b/crates/pe-app/src/walking/held.rs
+index 2b6b2a06276ec6409b750d97dc6ebc8c9072012a..0ca73d106e407d5089db2f70d681bb7de8030726 100644
+--- a/crates/pe-app/src/walking/held.rs
++++ b/crates/pe-app/src/walking/held.rs
+@@ -6,7 +6,6 @@
+ //!
+ //! So as long as something is stepped again from a frame, nothing more is asked for as of that one or a later one, and answers as of such a frame wait and go in together after it.
+ //! Only what this player stands on or could touch next, and hasn't got at all, is asked for and goes in at once.
+-//! A place that this player is only about to be in is asked for as of one frame all the while ([`super::Aim`]), so waiting would bring no later one: there the questions go on, and only what comes waits.
+ //! It is for [`HELD_FOR`] at a time at most: where something else has it all stepped again without end, what is lacking still comes.
+ 
+ use std::collections::BTreeSet;
+@@ -56,11 +55,9 @@ pub(super) struct Held {
+     from: Option<Frame>,
+     /// Since when something has waited without a break.
+     since: Option<HostTime>,
+-    /// What is lacking is asked for as of the same frame until all of it is here, whatever is stepped again.
+-    one_frame: bool,
+     /// Something near went in at once in this tick: all of it is stepped again after that anyway, so whatever waits goes with it.
+     goes_along: bool,
+-    /// What wasn't here at all at the last look, and is near the player.
++    /// What was lacking altogether at the last look, and is near the player.
+     near: BTreeSet<CellKey>,
+ }
+ 
+@@ -71,7 +68,7 @@ impl Held {
+         let is_over = self.since.is_some_and(|since| now >= since.plus(HELD_FOR));
+         self.from = from.filter(|_| !is_over);
+         self.goes_along = false;
+-        let waits = self.asks_wait(asks_at) || self.answers.iter().any(|a| self.waits(a.at));
++        let waits = self.waits(asks_at) || self.answers.iter().any(|a| self.waits(a.at));
+         let goes_on = self.since.is_some() && !waits;
+         self.since = waits.then(|| self.since.unwrap_or(now));
+         goes_on
+@@ -82,25 +79,15 @@ impl Held {
+         self.from.is_some_and(|from| from <= at)
+     }
+ 
+-    fn asks_wait(&self, at: Frame) -> bool {
+-        !self.one_frame && self.waits(at)
+-    }
+-
+-    /// What is lacking is asked for as of one frame from now on, or no longer.
+-    pub fn as_of_one_frame(&mut self, is: bool) {
+-        self.one_frame = is;
+-    }
+-
+     /// What is asked for all the same, if the rest waits.
+     pub fn only(&self, asks_at: Frame) -> Option<BTreeSet<CellKey>> {
+-        self.asks_wait(asks_at).then(|| self.near.clone())
++        self.waits(asks_at).then(|| self.near.clone())
+     }
+ 
+-    /// These are lacking, or in doubt; `is_near`: whether the player stands on it or could touch it next; `is_here`: whether they have it, be it as a guess.
+-    pub fn look(&mut self, asks: &[CellAsk], is_near: &dyn Fn(&CellKey) -> bool, is_here: &dyn Fn(&CellKey) -> bool) {
+-        // What is here and in doubt, or a guess, can wait: whoever has the whole domain has nothing else, and right after coming in all around them is a guess, so each of those
+-        // began the same once more (@chunks-reviewer). So can what is near only since it is so large a cube.
+-        let near = |a: &&CellAsk| (!a.within || a.cell.level <= NEAR_CUBE) && is_near(&a.cell) && !is_here(&a.cell);
++    /// These are lacking, or in doubt; `is_near`: whether the player stands on it or could touch it next.
++    pub fn look(&mut self, asks: &[CellAsk], is_near: &dyn Fn(&CellKey) -> bool) {
++        // What is here and only in doubt can wait, and so can what is near only since it is so large a cube.
++        let near = |a: &&CellAsk| a.have.is_none() && (!a.within || a.cell.level <= NEAR_CUBE) && is_near(&a.cell);
+         self.near = asks.iter().filter(near).map(|a| a.cell).collect();
+     }
+ 
+@@ -177,15 +164,15 @@ mod tests {
+     }
+ 
+     /// While it is stepped again from 120, nothing but what is near and missing is asked for as of 120, and answers as of 120 and later wait. After it they go in together, and
+-    /// only then is anything asked for again. Red with an answer going in at once, and with a guess near the player counted as missing.
++    /// only then is anything asked for again. Red with an answer going in at once.
+     #[test]
+     fn answers_wait_until_their_frame_has_been_stepped_again_and_go_in_together() {
+         let mut h = Held::default();
+-        h.look(&[ask(0), ask(1), ask(9)], &|c| c.c[0] < 5, &|c| c.c[0] == 1);
++        h.look(&[ask(0), CellAsk { have: Some(Hash([2; 32])), ..ask(1) }, ask(9)], &|c| c.c[0] < 5);
+         assert!(!h.begin(s(1), None, Frame(120)) && h.only(Frame(120)).is_none());
+         assert!(h.put(answer(120, &[7]), s(1)).is_some(), "nothing is stepped again");
+         assert!(!h.begin(s(2), Some(Frame(120)), Frame(120)));
+-        assert_eq!(h.only(Frame(120)), Some([cell(0)].into()), "what is here as a guess waits too");
++        assert_eq!(h.only(Frame(120)), Some([cell(0)].into()), "what is only in doubt waits too");
+         assert!(h.put(answer(120, &[7]), s(2)).is_none() && h.put(answer(240, &[8]), s(2)).is_none());
+         assert!(h.put(answer(60, &[6]), s(2)).is_some(), "from before that it is stepped again anyway");
+         assert!(h.has(&ask(7)) && h.has(&ask(8)) && !h.has(&ask(9)));
+@@ -204,7 +191,7 @@ mod tests {
+     #[test]
+     fn what_goes_in_at_once_takes_along_all_that_waits() {
+         let mut h = Held::default();
+-        h.look(&[ask(0), ask(9)], &|c| c.c[0] < 5, &|_| false);
++        h.look(&[ask(0), ask(9)], &|c| c.c[0] < 5);
+         assert!(!h.begin(s(1), Some(Frame(120)), Frame(120)) && h.put(answer(120, &[7]), s(1)).is_none());
+         assert!(h.take(LINE).is_empty() && !h.begin(s(2), Some(Frame(120)), Frame(120)));
+         assert!(h.put(answer(120, &[0, 8]), s(2)).is_some(), "the player stands there");
+@@ -213,21 +200,6 @@ mod tests {
+         assert!(!h.begin(s(3), Some(Frame(120)), Frame(120)) && h.put(answer(120, &[5]), s(3)).is_none());
+     }
+ 
+-    /// Whoever is only about to be somewhere goes on asking as of their one frame while it is stepped again, and all that comes meanwhile goes in together. Red with those questions waiting too: only
+-    /// a few places came with each time that it was stepped again, and there were twenty of those in ten seconds (case 31).
+-    #[test]
+-    fn whoever_is_about_to_be_somewhere_goes_on_asking() {
+-        let mut h = Held::default();
+-        h.as_of_one_frame(true);
+-        assert!(!h.begin(s(1), Some(Frame(120)), Frame(120)) && h.only(Frame(120)).is_none());
+-        assert!(h.put(answer(120, &[7]), s(1)).is_none() && h.put(answer(120, &[8]), s(1)).is_none());
+-        assert!(!h.begin(s(2), Some(Frame(120)), Frame(120)) && h.only(Frame(120)).is_none());
+-        assert!(h.begin(s(3), None, Frame(120)));
+-        assert_eq!(h.take(LINE).len(), 2);
+-        h.as_of_one_frame(false);
+-        assert!(!h.begin(s(4), Some(Frame(120)), Frame(120)) && h.only(Frame(120)).is_some());
+-    }
+-
+     /// Something else has it stepped again without end: every five seconds what is lacking is asked for all the same, and what waits goes in. What came in another world never does.
+     /// Red with no end to it, and with the five seconds counted from the last time that it began anew.
+     #[test]
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 85cbe1b6d54ceffa14619a8879d2f7eaa6ca8850..cfcd786760bafda042f96da4f9b4f0f3b075b254 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -593,42 +593,6 @@ impl Arrivals {
+         by.by.get(&f)?.iter().find(|a| a.cells.is_empty() && a.named == Some(what)).cloned()
+     }
+ 
+-    /// Whether the things of `a`, which comes without a place, came in as of its frame already, just as they are in it: put in once more nothing would be another. For each of them the last one counts
+-    /// that brought it, with all that is one group with it. It is news if that one had it otherwise, or if something may have taken it out since then: a place in which it lies, or a group that was
+-    /// told, with whatever here was one with it (@physics-2, @engine-architect). By thing, since the ground comes along with nearly every answer.
+-    pub(super) fn has_just(&self, a: &Arrival) -> bool {
+-        let part = |of: &Arrival, ids: &BTreeSet<ObjectId>| {
+-            things_of(of.at, Some(&of.world), &Keyframe::Grouped(of.image.clone()), ids.iter().copied())
+-        };
+-        let places = a.world.places();
+-        let lies = |x: &ObjectId| places.cell(*x).or_else(|| a.world.went_from(*x));
+-        let mut left = a.ids.clone();
+-        for b in self.at(a.at).iter().rev() {
+-            let (brings, rest): (BTreeSet<ObjectId>, BTreeSet<ObjectId>) = left.iter().partition(|x| b.ids.contains(x));
+-            let of_place = b.replaces || b.woke || b.older.is_some();
+-            let cells: BTreeMap<CellKey, bool> = b.cells.iter().map(|(c, known)| (*c, known.within)).collect();
+-            let in_them = |x: &ObjectId| lies(x).is_none_or(|c| covers(&cells, &c));
+-            if !rest.is_empty() && b.named.is_some() || of_place && rest.iter().any(in_them) {
+-                return false;
+-            }
+-            if brings.is_empty() {
+-                continue;
+-            }
+-            // What lay there before a place came or woke may have stayed beside it.
+-            let same = !b.woke
+-                && b.older.is_none()
+-                && part(a, &brings).zip(part(b, &brings)).is_some_and(|(a, b)| super::wakes::is_same(&a, &b));
+-            if !same {
+-                return false;
+-            }
+-            left = rest;
+-            if left.is_empty() {
+-                return true;
+-            }
+-        }
+-        false
+-    }
+-
+     /// Takes out the group, or the single thing, that came in at `f` without a cell and is named by its least id, `what`.
+     fn remove(&self, f: Frame, what: ObjectId) -> bool {
+         let mut by = self.0.write().unwrap_or_else(|e| e.into_inner());
+@@ -2371,49 +2335,6 @@ pub(super) fn things_of(
+ mod tests {
+     use super::*;
+ 
+-    /// (@physics-2, @light-bounce; case 31) What came in as of a frame is no news when it comes once more: also with more beside it, and if another place came meanwhile. It is news again if one
+-    /// of the things came otherwise since, or if a place in which one lies did, or a group that somebody told. Red with any earlier one asked, with no place counted, and with every place.
+-    #[test]
+-    fn what_came_in_as_of_a_frame_is_no_news_until_something_else_did() {
+-        use super::super::joined::tests::{BODY, BOX, given, part, two_boxes};
+-        let mut r = two_boxes((-12.3, 0.25), (16.3, 0.25));
+-        let of = |x: ObjectId, r: &ReplicaImpl<crate::PeWorld>| part(r).places().cell(x).expect("a place");
+-        let (there, elsewhere) = (of(BOX, &r), of(BODY, &r));
+-        assert_ne!(there, elsewhere, "it tests nothing");
+-        let none = BTreeSet::new();
+-        let a = given(&mut r, [BOX], &none);
+-        assert!(!a.ids.contains(&BODY));
+-        let otherwise = given(&mut two_boxes((-12.3, 0.25), (16.4, 0.25)), [BOX], &none);
+-        assert_eq!((otherwise.at, &otherwise.ids), (a.at, &a.ids));
+-        let both = given(&mut r, [BODY, BOX], &none);
+-        let place = |r: &mut ReplicaImpl<crate::PeWorld>, x: Option<ObjectId>, c: CellKey| Arrival {
+-            replaces: true,
+-            ..given(r, x, &[c].into())
+-        };
+-        let (empty, other) = (place(&mut r, None, there), place(&mut r, Some(BODY), elsewhere));
+-        let told = Arrival { named: Some(BODY), ..given(&mut r, [BODY], &none) };
+-        let all = Arrivals::default();
+-        assert!(!all.has_just(&a), "it hasn't come yet");
+-        let steps = [
+-            ("it came", &a, true),
+-            ("it came again", &a, true),
+-            ("a place somewhere else came", &other, true),
+-            ("it came with more", &both, true),
+-            ("it came otherwise", &otherwise, false),
+-            ("and as before", &a, true),
+-            ("its place came, and nothing lies there", &empty, false),
+-            ("and it once more", &a, true),
+-            ("somebody told of another group", &told, false),
+-        ];
+-        for (what, b, no_news) in steps {
+-            all.add(b.clone());
+-            assert_eq!(all.has_just(&a), no_news, "{what}");
+-        }
+-        assert!(!all.has_just(&both), "nor is the other one of the two sure to be here as it was");
+-        // The ground is in all of them: that somebody else brings it too makes nothing of this new.
+-        assert!(a.ids.intersection(&told.ids).next().is_some(), "it tests nothing");
+-    }
+-
+     /// A copy steps on another thread from a state that the live line lets go meanwhile: it still finds all there was from there on.
+     #[test]
+     fn nothing_is_forgotten_that_a_copy_still_steps_past() {
+diff --git a/crates/pe-replica/src/replica/far.rs b/crates/pe-replica/src/replica/far.rs
+index 323401ae3b4726c92dd34414198d28be530ade3e..0b2d51fe67026b2c3539b40a7f903ed428617d57 100644
+--- a/crates/pe-replica/src/replica/far.rs
++++ b/crates/pe-replica/src/replica/far.rs
+@@ -451,7 +451,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             x
+         };
+         let (mut same, mut other): (BTreeSet<_>, BTreeSet<_>) = ids.iter().copied().partition(is_same);
+-        while !same.is_empty() && !other.is_empty() {
++        while false && !same.is_empty() && !other.is_empty() {
+             let tops: BTreeSet<ObjectId> = other.iter().map(|x| top(*x)).collect();
+             let beside: BTreeSet<ObjectId> =
+                 other.iter().filter(|x| self.physics.has_body(**x)).flat_map(|x| self.physics.island_of(*x)).collect();
+@@ -795,8 +795,9 @@ fn only_these(b: &Arrival, cells: &BTreeSet<CellKey>, at: &dyn Fn(&CellKey) -> F
+ mod tests {
+     use pe_seams::test_util::TestKeys;
+ 
+-    use super::super::joined::tests::{BOX, given, lies, part, two_boxes};
++    use super::super::joined::tests::{BOX, and_boxes, given, lies, part, two_boxes};
+     use super::*;
++    use crate::PeWorld;
+ 
+     /// Nobody is near anything, and nothing is old.
+     struct NobodyNear;
+@@ -819,6 +820,81 @@ mod tests {
+         }
+     }
+ 
++    /// (The game with the 2 km box; @light-bounce, @vdw-physics) A box where nobody is, with a crate 1 cm beside it, was pushed here from frame 50 on, and they lie against each other by 60. Then somebody
++    /// says for the first time how both were at 50:
++    /// - just as they were here at that frame: that says nothing new, and what was worked out here since stays;
++    /// - the box elsewhere: both go in as they say, and the same if it is only the crate, since the pile would come apart;
++    /// - as they were here, but by now an older answer of somebody else has put them elsewhere: then it does count.
++    ///
++    /// The rows are as of 50 each time, or it would be asked for again and again. Red with everything put in that an answer has, with each thing looked at by itself, and with what was put in since
++    /// passed over.
++    #[test]
++    fn an_answer_undoes_nothing_that_was_worked_out_since_its_frame() {
++        let keys = TestKeys::new(5, 2);
++        let crate_ = ObjectId::from_u128((1 << 90) + 1);
++        let scene = |box_: f64, crate_at: f64| {
++            let mut r = and_boxes((-12.3, 0.25), (box_, 0.25), &[(crate_, (crate_at, 16.3))]);
++            // Somebody else is there, or time would stand still: they aren't who the answer is for.
++            let here = Pos::ORIGIN.checked_add(Offset([18.3, 0.25, 16.3])).expect("in range");
++            pe_world::test_util::stand_at(r.world.world_mut(), 1, &[(keys.key(1), here)], Frame(5));
++            (30..50).for_each(|_| {
++                r.step(&[], false);
++            });
++            r.keyframe(Frame(50));
++            assert!(r.frame == Frame(50) && r.count_as_stated(Frame(50)), "it is kept");
++            r
++        };
++        for (what, [box_, crate_at], put_in, counts) in [
++            ("as it was here", [18.3, 18.81], false, false),
++            ("the box elsewhere", [18.25, 18.81], false, true),
++            ("only the crate elsewhere", [18.3, 18.95], false, true),
++            ("put in since", [18.3, 18.81], true, true),
++        ] {
++            let (mut r, giver) = (scene(18.3, 18.81), scene(box_, crate_at));
++            let both = [BOX, crate_];
++            let is = |r: &ReplicaImpl<PeWorld>| both.map(|x| lies(r, x));
++            assert_eq!(is(&r) == is(&giver), [box_, crate_at] == [18.3, 18.81], "{what}: it tests nothing");
++            let c = part(&giver).places().cell(BOX).expect("a place");
++            assert_eq!(part(&giver).places().cell(crate_), Some(c), "{what}");
++            let theirs = is(&giver);
++            // The state as it was kept, like one that is stated.
++            let cells = vec![(c, Known { state: CellState::Whole { since: Frame(50) }, within: false })];
++            let brings = Some(Arrival { cells, ..giver.things_at(Frame(50), both).expect("it is kept") });
++            let (alone, log, also) = (BTreeSet::new(), Arc::default(), BTreeSet::new());
++            let places = vec![(c, PlaceIs::Here(Hash::ZERO))];
++            let stood = BTreeSet::new();
++            let a = GoesIn { from: keys.key(1), at: Frame(50), since: None, places, alone, log, also, brings, stood };
++
++            r.physics.set_velocity(BOX, [2.0, 0.0, 0.0], [0.0; 3]).expect("pushed");
++            (50..60).for_each(|_| {
++                r.step(&[], false);
++            });
++            assert!(
++                is(&r)
++                    != both.map(|x| r
++                        .state_of(Frame(50))
++                        .and_then(|(w, _)| Some(w.store().get::<pe_sim::Transform>(x)?.pos))),
++                "{what}: nothing moved: {:?}",
++                is(&r)
++            );
++            assert!(r.physics.island_of(BOX).contains(&crate_), "{what}: they lie against each other: {:?}", is(&r));
++            r.tell_others(keys.key(0), 60);
++            assert!(r.state_of(Frame(50)).is_some(), "{what}: it is still kept");
++            r.world.part_world_mut().expect("a part").set_others(Some(Arc::new(NobodyNear)));
++            if put_in {
++                // As an older answer of somebody else does.
++                let mut other = scene(18.6, 19.4);
++                let came = given(&mut other, both, &[c].into());
++                r.world.part_world_mut().expect("a part").put_in(&came.world, &both.into()).expect("the same registry");
++            }
++            let had = is(&r);
++            assert!(had[0] != theirs[0] && had[1] != theirs[1], "{what}: it tests nothing: {had:?}, {theirs:?}");
++            r.answer_goes_in(&Arc::new(a), Frame(60)).expect("it goes in");
++            assert_eq!(is(&r), if counts { theirs } else { had }, "{what}");
++            assert_eq!(both.map(|x| part(&r).row_as_of(x)), [Some(Frame(50)); 2], "{what}");
++        }
++    }
++
+     /// (The game with the 2 km box; @chunks-reviewer, @vdw-physics) A box where nobody is was a guess, and it was decided here at frame 40 how it is. Then somebody says how they have it:
+     /// - of a place that they only guess, and that rests on what they knew at 35: the decided one stays, however new their answer is;
+     /// - the same resting on 45, or of a place that they have for certain as of 50: theirs counts, and is as right as that and no more.
+@@ -832,7 +908,9 @@ mod tests {
+             let (mut r, mut giver) = (two_boxes((16.3, 0.25), (-12.3, 0.25)), two_boxes((16.3, 0.25), (-12.7, 0.25)));
+             r.tell_others(keys.key(0), 60);
+             assert_eq!(r.frame, Frame(30));
+-            (30..40).for_each(|_| { r.step(&[], false); });
++            (30..40).for_each(|_| {
++                r.step(&[], false);
++            });
+             let w = r.world.part_world_mut().expect("a part");
+             w.mark_open([BOX], Frame(32));
+             w.set_others(Some(Arc::new(NobodyNear)));
+@@ -840,7 +918,9 @@ mod tests {
+             assert!(r.guesses_end(Frame(40)));
+             let had = lies(&r, BOX);
+ 
+-            (30..50).for_each(|_| { giver.step(&[], false); });
++            (30..50).for_each(|_| {
++                giver.step(&[], false);
++            });
+             let c = part(&giver).places().cell(BOX).expect("a place");
+             assert_eq!(part(&r).places().cell(BOX), Some(c), "it tests nothing");
+             let since = CellState::Whole { since: Frame(rests_on) };
+@@ -853,7 +933,9 @@ mod tests {
+             let (alone, log, also) = (BTreeSet::new(), Arc::default(), BTreeSet::new());
+             let stood = BTreeSet::new();
+             let a = GoesIn { from: keys.key(1), at: Frame(50), since: None, places, alone, log, also, brings, stood };
+-            (40..52).for_each(|_| { r.step(&[], false); });
++            (40..52).for_each(|_| {
++                r.step(&[], false);
++            });
+             r.world.part_world_mut().expect("a part").set_others(Some(Arc::new(NobodyNear)));
+             assert_eq!(lies(&r, BOX), had, "{what}: it stands still");
+             r.answer_goes_in(&Arc::new(a), Frame(52)).expect("it goes in");
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 3b3f29d6273cc352ae6d15a8def8cf4e9453ed73..2963a1b145d553d25d8f2a5aace5137ca527f352 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -492,7 +492,7 @@ pub(super) mod tests {
+     use crate::PeWorld;
+     use crate::mock::MockClock;
+ 
+-    pub(in super::super) const BODY: ObjectId = ObjectId::from_u128(1 << 100);
++    const BODY: ObjectId = ObjectId::from_u128(1 << 100);
+     pub(in super::super) const BOX: ObjectId = ObjectId::from_u128((1 << 100) + 1);
+ 
+     /// A floor with two boxes on it, each at an x and a height, half a second later. The first one is a player's from then on.
+@@ -501,7 +501,11 @@ pub(super) mod tests {
+     }
+ 
+     /// The same with more of them, each on the floor at an x and a z.
+-    fn and_boxes(body: (f64, f64), other: (f64, f64), more: &[(ObjectId, (f64, f64))]) -> ReplicaImpl<PeWorld> {
++    pub(in super::super) fn and_boxes(
++        body: (f64, f64),
++        other: (f64, f64),
++        more: &[(ObjectId, (f64, f64))],
++    ) -> ReplicaImpl<PeWorld> {
+         let k = TestKeys::new(5, 1).key(0);
+         // It has a floor, and knows what a player is.
+         let mut w = pe_world::preset::plane_on(pe_world::preset::m1_line(), 7, BlobStore::default(), Pos::ORIGIN);
+@@ -989,6 +993,54 @@ pub(super) mod tests {
+         }
+     }
+ 
++    /// (@engine-architect, @chunks-reviewer) Two have a pile: the body stands on the box. One guesses both, for a copy that the body went by, the other one only the box. In each round it is drawn anew whose
++    /// version counts, for each thing among those who guess it, and whoever gets it tells the other one. Whatever ends stays ended, and within six rounds nothing is a guess. Red with
++    /// what leans ending by itself: it is one again with the next step.
++    #[test]
++    fn a_pile_of_which_two_guess_different_parts_ends_within_a_few_rounds() {
++        let keys = TestKeys::new(5, 2);
++        let who = [0, 1].map(|n| keys.key(n));
++        let mut two = [0, 1].map(|i: usize| {
++            let mut r = two_boxes((16.3, 0.75), (16.3, 0.25));
++            r.tell_others(who[i], 60);
++            let w = r.world.part_world_mut().expect("a part");
++            let on = w.goes_by([BOX], Frame(20));
++            if i == 0 {
++                w.mark_leaning([BODY].into(), Frame(20), &on);
++            }
++            w.mark_leaning([BOX].into(), Frame(20), &on);
++            w.set_others(Some(Arc::new(Copies(None))));
++            r
++        });
++        let open = |r: &ReplicaImpl<PeWorld>| part(r).open().things.keys().copied().collect::<BTreeSet<ObjectId>>();
++        // The first round is one in which the box is the other one's turn: whoever guesses both has only the body's then.
++        let is_turn = |round: &u64| pe_seams::tie::whose(Frame(60 * round), None, who) == Some(who[1]);
++        let before = (1..).find(is_turn).expect("there is one") - 1;
++        let mut rounds = 0;
++        while two.iter().any(|r| !open(r).is_empty()) {
++            rounds += 1;
++            assert!(rounds <= 6, "{:?}", [open(&two[0]), open(&two[1])]);
++            let all = [open(&two[0]), open(&two[1])];
++            for i in 0..2 {
++                let ours = |x: &&ObjectId| {
++                    let guess = (0..2).filter(|q| all[*q].contains(*x)).map(|q| who[q]);
++                    pe_seams::tie::whose(Frame(60 * (before + rounds)), None, guess) == Some(who[i])
++                };
++                let ours: Vec<_> = all[i].iter().filter(ours).map(|x| (Frame(28), *x, Frame(u64::MAX))).collect();
++                let ended = two[i].end_guesses(&ours);
++                let now = two[i].frame;
++                assert_eq!(two[i].guesses_end(now), !ended.is_empty(), "round {rounds}, {i}: {ended:?}");
++                // As the next step does: whatever touches a guess that leans, leans with it.
++                let left = open(&two[i]);
++                let again = ended.iter().any(|x| two[i].physics.island_of(*x).iter().any(|y| left.contains(y)));
++                assert!(!again, "round {rounds}: {ended:?} ended at {i}'s, and {left:?} didn't");
++                // The other one hears how it is.
++                two[1 - i].world.part_world_mut().expect("a part").are_certain(ended);
++            }
++        }
++        assert!(rounds > 1, "it tests nothing: all of it was one player's turn at once");
++    }
++
+     /// What hangs below something is marked with it, so it doesn't end before that either, though the two don't touch. The one above ends without it. Red with only what touches looked at.
+     #[test]
+     fn what_hangs_on_a_guess_ends_with_it() {
+diff --git a/crates/pe-replica/src/replica/walking.rs b/crates/pe-replica/src/replica/walking.rs
+index a51b5e202d8db1df9e47283407729013f7271566..7d096e15ad757b4847f5f88d1c22746aa7d9e872 100644
+--- a/crates/pe-replica/src/replica/walking.rs
++++ b/crates/pe-replica/src/replica/walking.rs
+@@ -478,11 +478,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         if a.ids.is_empty() {
+             return true;
+         }
+-        // The state kept of that frame never has what came in as of the frame itself, so by that one the same would be new each time. With every answer the same few things came
+-        // along that are a guess there, and all since was stepped again for each: 150 times in half a minute (case 31).
+-        if a.cells.is_empty() && self.cells.arrivals.has_just(a) {
+-            return true;
+-        }
+         let (Some((then, _)), Some(now)) = (self.state_of(a.at), self.world.part_world()) else { return false };
+         let is_certain = |w: &World, x: &ObjectId| {
+             // Of what went the mark is left.
+diff --git a/crates/pe-replica/tests/telling.rs b/crates/pe-replica/tests/telling.rs
+index f31983151176159afc2762c3049c05cd37c5d290..0c86ffc23724987fe93b49080116c3af5a902c2e 100644
+--- a/crates/pe-replica/tests/telling.rs
++++ b/crates/pe-replica/tests/telling.rs
+@@ -1443,7 +1443,7 @@ fn an_answer_with_an_older_guess_leaves_what_was_decided_here() {
+     let crates = [oid(5_004), oid(5_005)];
+     for certain in [false, true] {
+         let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+-        let stands = [(0, 1), (1, 4), (2, 7)].map(|(p, site)| {
++        let stands = [(0, 1), (1, 7), (2, 7)].map(|(p, site)| {
+             let here = Input::Present { centres: stand(site), jumps: false };
+             b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
+         });
+@@ -1461,11 +1461,11 @@ fn an_answer_with_an_older_guess_leaves_what_was_decided_here() {
+                 w.insert(x, free(body_kind::DYNAMIC, DENSITY)).expect("a body");
+                 w.insert(x, cuboid([0.25; 3])).expect("a shape");
+             }
+-            let guesses = &crates[..[2, usize::from(!certain)][i]];
+-            w.mark_open(guesses.iter().copied(), Frame(20));
+             let mut m = Machine::of(w, keys.key(who[i]), false);
+             m.r.hold_everything();
+             stands.iter().for_each(|e| m.source.add(e.clone()));
++            m.to(20);
++            m.r.guess(crates[..[2, usize::from(!certain)][i]].iter().copied());
+             m
+         });
+         let world = |m: &Machine| m.r.world().world().clone();
+@@ -2000,7 +2000,7 @@ fn somebody_says_how_it_is(beside: bool) {
+     };
+     are_on_top(&net, "after a roll-back");
+     let went = net.parts[0].r.walks().expect("it walks").take_answer(&a).expect("it goes in");
+-    assert!(went.judged >= late.len(), "{went:?}");
++    assert!(went.things == 0 && went.judged == 0, "it is no news: {went:?}");
+     net.to(sees + 1);
+     are_on_top(&net, "said once more");
+ }
+@@ -2403,8 +2403,6 @@ fn a_place_that_nobody_knew_to_stand_is_woken_once_somebody_says_so() {
+                 // What player 2 tells them of the box itself never gets there.
+                 net.line.retain(|(_, from, to, _)| (*from, *to) != (2, 0));
+                 woken += wakes(&mut net.parts[0]);
+-                // It stopped as it flew in, and goes on from there: at player 2's too, who wakes the place by themselves.
+-                wakes(&mut net.parts[2]);
+             }
+             woken
+         };
+@@ -2523,7 +2521,7 @@ fn row_at(m: &Machine, x: ObjectId) -> Transform {
+ fn since_when_a_place_stands_still_comes_with_it_in_a_home_that_was_played_before() {
+     for before in [0, 50_000] {
+         let keys = TestKeys::new(5, PLAYERS as u32);
+-        let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
++        let mut b = [0, 1].map(|m| EntryBuilder::new(&keys, m));
+         let mut world = genesis(&keys, false);
+         world.set_steps_before(before);
+         let (box_, up) = (brick(7, HIGH - 1), Offset([0.0, 0.0, 0.3]));
+@@ -2535,8 +2533,7 @@ fn since_when_a_place_stands_still_comes_with_it_in_a_home_that_was_played_befor
+         world.stands_from(&[cell], before + 1);
+         later.stands_from(&[cell], before + 3);
+         let mut all = [Machine::of(world, keys.key(0), false), Machine::of(later, keys.key(1), false)];
+-        // All three: whoever has never said where they are is everywhere, and then time runs at site 7 too.
+-        let signs = [(0, 1), (1, 4), (2, 1)].map(|(p, site): (usize, u128)| {
++        let signs = [(0, 1), (1, 4)].map(|(p, site): (usize, u128)| {
+             let here = Input::Present { centres: stand(site), jumps: false };
+             b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
+         });
+@@ -2547,16 +2544,14 @@ fn since_when_a_place_stands_still_comes_with_it_in_a_home_that_was_played_befor
+         }
+         let [one, two] = &mut all;
+         let since = |m: &Machine| m.r.world().world().cell_stands(&cell);
+-        let nobody = |m: &Machine| !m.r.world().world().presences().runs([cell]);
+         // As they state it, which is what the others go by: the running world lacks what the physics has of the bodies until the next statement.
+-        let stated = |m: &Machine| (51..=130).rev().find_map(|f| m.r.part_at(Frame(f))).expect("a statement").1;
++        let stated = |m: &Machine| (0..=80).rev().find_map(|f| m.r.part_at(Frame(f))).expect("a statement").1;
+         let hash = |m: &Machine| stated(m).cells_as_they_are(&BTreeSet::from([cell]))[0].hash;
+         assert_eq!([since(one), since(two)], [Some(before + 1), Some(before + 3)], "it tests nothing");
+-        assert!(nobody(one) && nobody(two), "it tests nothing: somebody is there");
+         let a = says(two, keys.key(1), &[box_]);
+         one.r.walks().expect("it walks").take_answer(&a).expect("it goes in");
+-        one.to(130);
+-        two.to(130);
++        one.to(80);
++        two.to(80);
+         assert_eq!(row_at(one, box_), row_at(two, box_), "{before}");
+         assert_eq!(since(one), Some(before + 3), "{before}");
+         let of = |m: &Machine| {
+@@ -2702,6 +2697,8 @@ fn the_same_answer_again_undoes_nothing() {
+         b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
+     }));
+     entries.push(push(&mut b[1], 20, brick(3, 1), [60.0, 5.0, 10.0]));
++    // They come there, and push what is an old copy to them still.
++    entries.push(goes_to(&mut b[0], 136, 3));
+     entries.push(push(&mut b[0], 140, brick(3, HIGH - 1), [20.0, 5.0, 0.0]));
+     for (first, then) in [(1, 1), (1, 2), (2, 1)] {
+         let mut all = [0, 0, 1].map(|p| {
+@@ -2735,66 +2732,8 @@ fn the_same_answer_again_undoes_nothing() {
+     }
+ }
+ 
+-/// (@light-bounce) Player 0 is far from site 3, and the uppermost box of the tower there is pushed 8 cm at theirs. Then player 1 says for the first time how it was before that.
+-/// - Player 0 had it just like that at the time: it says nothing new, and what they have worked out since stays. The rows are as of the answer all the same, or it would be asked for again.
+-/// - Player 0 had only the lowest box 10 cm elsewhere: the whole pile goes in as player 1 has it, the uppermost box too, for they lie on each other.
+-///
+-/// Red with everything put in that the answer has (the first), and with each box looked at by itself (the second).
+-#[test]
+-fn an_answer_undoes_nothing_that_was_worked_out_since_its_frame() {
+-    let keys = TestKeys::new(5, PLAYERS as u32);
+-    let tower = [0, 1, 2, 3].map(|n| brick(3, n));
+-    for off in [0.0, 0.1] {
+-        let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
+-        let mut entries = Vec::from([(0, 1), (1, 4), (2, 7)].map(|(p, site): (usize, u128)| {
+-            let here = Input::Present { centres: stand(site), jumps: false };
+-            b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
+-        }));
+-        entries.push(push(&mut b[0], 140, tower[3], [6.0, 0.0, 0.0]));
+-        let mut all = [0, 0, 1].map(|p| {
+-            let mut w = genesis(&keys, false);
+-            if p == 0 && off != 0.0 {
+-                let at = w.store().get::<Transform>(tower[0]).and_then(|t| t.root_pos()).expect("a place");
+-                w.insert(tower[0], Transform::at(at.checked_add(Offset([off, 0.0, 0.0])).expect("in range")))
+-                    .expect("put");
+-            }
+-            let mut m = Machine::of(w, keys.key(p), false);
+-            m.r.hold_everything();
+-            entries.iter().for_each(|e| m.source.add(e.clone()));
+-            m.to(130);
+-            m
+-        });
+-        let [zero, alone, giver] = &mut all;
+-        let is = |m: &Machine| tower.map(|x| seen(m, x));
+-        let x_of = |m: &Machine| m.r.physics().pose(tower[3]).expect("a body").position[0];
+-        assert_eq!(is(zero) == is(giver), off == 0.0, "it tests nothing");
+-        let a = says(giver, keys.key(1), &tower);
+-        let was = x_of(zero);
+-        [&mut *zero, &mut *alone].into_iter().for_each(|m| m.to(160));
+-        let pushed = x_of(zero);
+-        assert!(pushed - was > 0.03, "off {off}: it moved only {} m", pushed - was);
+-        assert!(zero.r.physics().island_of(tower[3]).contains(&tower[0]), "off {off}: the pile stands");
+-        zero.r.walks().expect("it walks").take_answer(&a).expect("it goes in");
+-        for f in 161..=170 {
+-            zero.to(f);
+-            alone.to(f);
+-            if off == 0.0 {
+-                assert_eq!(is(zero), is(alone), "frame {f}");
+-            }
+-        }
+-        let w = zero.r.world().world();
+-        assert!(tower.iter().all(|x| w.row_as_of(*x) == Some(a.at)), "{:?}", tower.map(|x| w.row_as_of(x)));
+-        assert_eq!(
+-            (x_of(zero) - was).abs() < 0.02,
+-            off != 0.0,
+-            "off {off}: from {was} to {pushed}, and now {}",
+-            x_of(zero)
+-        );
+-    }
+-}
+-
+-/// Player 0 has the tower at site 3 as player 1 does. Then an older answer of player 2 comes late, who had its lowest box 10 cm elsewhere, and goes in. So what player 1 says as of a later frame is
+-/// news, though it is how player 0 had it at that very frame. Red with only that looked at, and not what has been put in since.
++/// Player 0 has the tower at site 3 as player 1 does. Then an older answer of player 2 comes late, who had its lowest box 10 cm elsewhere, and goes in. What player 1 says as of a later frame puts it
++/// right. That it does so even if player 0 had it just like that at that very frame is shown by the scene in pe-replica's `far.rs`.
+ #[test]
+ fn what_an_older_answer_put_in_since_is_put_right_by_a_later_one() {
+     let keys = TestKeys::new(5, PLAYERS as u32);
+@@ -2816,11 +2755,16 @@ fn what_an_older_answer_put_in_since_is_put_right_by_a_later_one() {
+         m.to(until);
+         m
+     };
+-    let (mut zero, giver, other) = (machine(0, 0.0, 130), machine(1, 0.0, 130), machine(2, 0.1, 105));
++    let (mut zero, giver, other) = (machine(0, 0.0, 110), machine(1, 0.0, 130), machine(2, 0.1, 120));
++    // Where nobody is time stands still, so what player 0 has there is what they were told before that.
++    let before = says(&machine(1, 0.0, 110), keys.key(1), &tower);
++    zero.r.walks().expect("it walks").take_answer(&before).expect("it goes in");
++    zero.to(130);
+     let x_of = |m: &Machine| m.r.physics().pose(tower[0]).expect("a body").position[0];
+     let was = x_of(&zero);
+     let (old, new) = (says(&other, keys.key(2), &tower), says(&giver, keys.key(1), &tower));
+-    assert!(old.at < new.at && x_of(&giver) == was, "it tests nothing");
++    assert!(before.at < old.at && old.at < new.at, "{:?}", [before.at, old.at, new.at]);
++    assert_eq!(tower.map(|x| row_at(&zero, x)), tower.map(|x| row_at(&giver, x)), "it tests nothing");
+     zero.r.walks().expect("it walks").take_answer(&old).expect("it goes in");
+     zero.to(135);
+     assert!((x_of(&zero) - was - 0.1).abs() < 0.02, "the older one counts until then: {was}, {}", x_of(&zero));
+@@ -7337,58 +7281,6 @@ mod leaning {
+         }
+     }
+ 
+-    /// (@engine-architect, @chunks-reviewer) Two come there, each with another copy, and so each guesses another part of the pile. In each round it is drawn anew whose version counts, for every thing among those
+-    /// who guess it. What touches something that is another's turn doesn't end, so it takes a few rounds: what the others hear of one part makes the parts the same. Whatever ends stays ended,
+-    /// and in the end nothing is a guess and both have the same. Red with what leans ending though it touches a guess that stays one.
+-    #[test]
+-    fn a_pile_of_which_each_guesses_another_part_ends_for_good() {
+-        let keys = TestKeys::new(5, PLAYERS as u32);
+-        let mut t = net(&[0, 1], 0.3, &keys);
+-        t.net.ask_every = Some(20);
+-        let (mut differ, mut last) = (false, 0);
+-        let mut ended: Vec<(usize, ObjectId)> = Vec::new();
+-        for f in 1..=1_200 {
+-            t.to(f);
+-            let all: Vec<BTreeSet<ObjectId>> = t.net.parts.iter().map(guesses).collect();
+-            if f % 20 == 2 {
+-                for (p, x) in ended.drain(..) {
+-                    assert!(!all[p].contains(&x), "frame {f}: {x:?} ended at player {p}'s, and is a guess again");
+-                }
+-            }
+-            if f >= 150 && f % 60 == 30 {
+-                // Everybody says that all is as they said.
+-                for (to, q) in (0..2).flat_map(|to| (0..PLAYERS).filter(move |q| *q != to).map(move |q| (to, q))) {
+-                    let (from, at) = (t.net.keys[q], Frame(f - 5));
+-                    let a = Answer { from, at, since: Some(Frame(0)), places: vec![], also: vec![], bytes: vec![] };
+-                    t.net.parts[to].r.walks().expect("it walks").take_answer(&a).expect("taken");
+-                }
+-            }
+-            if f < 160 || f % 20 != 0 {
+-                continue;
+-            }
+-            differ |= all[0] != all[1];
+-            for p in 0..2 {
+-                let ours = |x: &&ObjectId| {
+-                    let who = (0..2).filter(|q| all[*q].contains(*x)).map(|q| t.net.keys[q]);
+-                    pe_seams::tie::whose(Frame(f / 60 * 60), None, who) == Some(t.net.keys[p])
+-                };
+-                let ours: Vec<_> = all[p].iter().filter(ours).map(|x| (Frame(f), *x, Frame(u64::MAX))).collect();
+-                let ends = t.net.parts[p].r.end_guesses(&ours);
+-                ended.extend(ends.into_iter().map(|x| (p, x)));
+-            }
+-            if !all[0].is_empty() || !all[1].is_empty() {
+-                last = f;
+-            }
+-        }
+-        assert!(differ, "it tests nothing");
+-        println!("the last guess ended at {last}");
+-        for m in &t.net.parts[..2] {
+-            assert!(guesses(m).is_empty(), "{:?}", m.r.world().world().open());
+-        }
+-        assert_eq!(seen(&t.net.parts[0], t.what()), seen(&t.net.parts[1], t.what()));
+-        assert!(last <= 160 + 6 * 60, "it took until {last}");
+-    }
+-
+     /// What a statement says of a frame is known to the others only a while later. Whoever has the box for real can still tell how it was at that frame, most of a second on. Red
+     /// with the states kept by age alone: then nobody ever hears it who is a little farther away.
+     #[test]
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index 7849e941c484311e6de1d1fbcda81016d554dcdc..a234e368a46b92e29a9f264f4ddf4cf21c6008ab 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -669,62 +669,6 @@ fn what_comes_along_and_is_here_already_is_nothing_new() {
+     assert!(two.walker.r.cell_counts().put_in > put_in);
+ }
+ 
+-/// (@physics-2, @chunks-reviewer; case 31) What comes along isn't in the state that is kept of its own frame, so by that one it would be new each time. It goes in once, however often it comes
+-/// as of that frame. But if somebody else brought it otherwise meanwhile, it goes in again, and counts. Red with the kept state alone asked, and with whatever came before taken for nothing new.
+-#[test]
+-fn what_came_along_goes_in_once_unless_something_else_came_since() {
+-    let (mut two, mut f, mut wants) = lacking_beside_one_with_all();
+-    let me = two.keys.key(WALKER);
+-    Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("lacking").take(&mut two.walker).expect("right");
+-    let run = |two: &mut Two, f: &mut u64, n: u64| {
+-        for _ in 0..n {
+-            *f += 1;
+-            two.to(*f);
+-        }
+-    };
+-    run(&mut two, &mut f, 40);
+-    // A push that never reached the walker's machine: the tower next door is another there.
+-    let top = brick(5, HIGH - 1);
+-    let e = push(&mut two.b[WALKER], f + 1, top, [60.0, 0.0, 10.0]);
+-    two.giver.source.add(e);
+-    run(&mut two, &mut f, 150);
+-    assert_ne!(seen(&two.walker, top), seen(&two.giver, top));
+-    wants.doubts = vec![CellKey { level: ORDINARY, c: [6, 0, 0] }];
+-    let mut right = Asked::ask(&mut two.walker, &mut two.giver, &wants, me).expect("in doubt");
+-    let guessed: Vec<ObjectId> = (0..HIGH).map(|n| brick(5, n)).collect();
+-    let gave = |m: &mut Machine, a: &Asked| {
+-        let wanted = Wanted {
+-            asker: me,
+-            at: a.at,
+-            cells: &a.asks,
+-            zone: &a.zone,
+-            guessed: &guessed,
+-            only_hashes: false,
+-            alone: false,
+-            most: 0,
+-        };
+-        let gave = m.walks().give(&wanted, &|_, _| true);
+-        assert_eq!(gave.says, [Says::Same]);
+-        gave
+-    };
+-    // What the walker has themselves, as if somebody else had it so.
+-    let wrong =
+-        Asked { at: right.at, zone: right.zone.clone(), asks: right.asks.clone(), gave: gave(&mut two.walker, &right) };
+-    right.gave = gave(&mut two.giver, &right);
+-    assert!(!wrong.gave.bytes.is_empty() && wrong.gave.bytes != right.gave.bytes, "it tests nothing");
+-    let went_in = |two: &Two| two.walker.r.cell_counts().arrived;
+-    let before = went_in(&two);
+-    assert!(right.take(&mut two.walker).expect("right") > 0);
+-    for _ in 0..3 {
+-        assert_eq!((right.take(&mut two.walker), went_in(&two)), (Ok(0), before + 1), "the same again");
+-        run(&mut two, &mut f, 1);
+-    }
+-    assert!(wrong.take(&mut two.walker).expect("signed") > 0 && right.take(&mut two.walker).expect("right") > 0);
+-    assert_eq!((right.take(&mut two.walker), went_in(&two)), (Ok(0), before + 3), "the last one is the same");
+-    run(&mut two, &mut f, 20);
+-    assert_eq!(seen(&two.walker, top), seen(&two.giver, top));
+-}
+-
+ /// What `m` gives `asker` of `cell` as of `at`, for somebody who stands at `site` and needs nothing else.
+ fn gives(m: &mut Machine, asker: MemberKey, at: Frame, cell: CellKey, site: u128) -> Gave {
+     let (cells, zone) = ([CellAsk { cell, within: false, have: None }], zone(site, 2));
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 3c7afb47f07a8ceccbe14642d227e6ba2b3b1787..589b1964482f53e1c8e6d4098704a283330f455e 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1086,8 +1086,8 @@ stand on now still goes first.
+ - **While all since a frame is being stepped again beside the game,** nothing more is asked for as of that frame or a later one, and answers as of such a frame wait
+   (`walking/held.rs`). They go in together once it is through, right after the rest has been asked for as of the frame that is the newest by then. Without it each answer
+   began the same once more: until that is through no later state counts, so what was lacking was asked for as of the same frame again, and nothing settled for as long as anything
+-  was lacking (case 31: back to one frame sixteen times in 27 s). Only what the player stands on or could touch next and hasn't got at all, not even as a guess, is asked for and goes in at once. Whoever is only about to be somewhere asks as of one frame anyway (above), so they
+-  go on asking, and only what comes waits. It is for 5 s at a time at most, so whatever else has it stepped again without end holds nothing up for good. [@chunks-reviewer, @engine-architect]
++  was lacking (case 31: back to one frame sixteen times in 27 s). Only what the player stands on or could touch next and hasn't got at all is asked for and goes in at once. It is for 5 s at a
++  time at most, so whatever else has it stepped again without end holds nothing up for good. [@chunks-reviewer, @engine-architect]
+ - **What is on its way still goes in at its frame when it comes** (`Walks::keep_since`): the states since are kept until then, up to 24 s,
+   as long as others keep theirs to give. That goes for whatever a walking player asks for too. Without it, all that took longer than settling does
+   was thrown away.
