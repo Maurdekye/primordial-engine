@@ -1,0 +1,75 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9e3b97f9b56e383dd1dc80eb7ef7a0ffc274de4d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "returning::",
+    "walking::",
+    "a_place_that_a_return_has_worked_out",
+    "what_somebody_deleted_while_cut_off",
+    "one_who_comes_back_to_two_others",
+    "what_one_of_three_never_got_to_join",
+    "whoever_drops_out_twice",
+    "whoever_isn_t_put_together_yet",
+    "whoever_comes_to_somebody_not_yet_put_together",
+    "what_two_did_apart_counts",
+    "a_return_that_goes_on_unlike"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4f062eca237082372610f0227fc0a08f75732c71",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_a_return_has_worked_out_here_counts_over_any_copy_that_somebody_begins_from"
+   ],
+   "fails": [
+    "what_a_return_has_worked_out_here_counts_over_any_copy_that_somebody_begins_from"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d573e9c6f91365ba6936264a181a02b875483058",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_a_return_has_worked_out_here_counts_over_any_copy_that_somebody_begins_from"
+   ],
+   "fails": [
+    "what_a_return_has_worked_out_here_counts_over_any_copy_that_somebody_begins_from"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

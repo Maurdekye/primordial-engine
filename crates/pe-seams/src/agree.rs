@@ -792,12 +792,24 @@ pub trait Agreement: EntrySource + Send {
         None
     }
 
+    /// The `Admit` that let this game in, if it wasn't a `Return` nor the start of the session: then the player has no body yet, whoever has one of an earlier
+    /// game of theirs. A world in which they are a member since before that has them from an earlier visit, and that one's end is still to come there.
+    fn let_in_anew(&self) -> Option<Frame> {
+        None
+    }
+
     /// (Join alignment A2/A3, @engine-architect's join-alignment.md) When this member last took any message signed
     /// by `key` (an announcement of its heads included, relayed or direct), on this member's own clock: whether `key`
     /// is alive at all, for the joiner kicks (the user's C2 (a)). Local, and never part of any agreed state; not
     /// `not_heard`, which says whether a member's game is acting. `None` when nothing from `key` was taken, and in a
     /// source that doesn't track it.
     fn last_heard(&self, key: MemberKey) -> Option<HostTime> {
+        let _ = key;
+        None
+    }
+
+    /// (Regions) The newest frame of which `key` has stated its part of the world, as far as it came here: it has a world since then. `None` where nobody states parts.
+    fn newest_stated(&self, key: &MemberKey) -> Option<Frame> {
         let _ = key;
         None
     }
@@ -1076,6 +1088,24 @@ pub trait Agreement: EntrySource + Send {
         let _ = point;
     }
 
+    /// (Regions, step 3d; agreement.md 3b) The members' statements about their parts of the world, instead of frame
+    /// signatures; `None`, the default, where everybody has all of it.
+    fn stating(&mut self) -> Option<&mut dyn crate::statement::Stating> {
+        None
+    }
+
+    /// (Regions, step 3) The way for what members tell each other of things that come near them; `None`, the default, where
+    /// everybody has all of the world.
+    fn carries(&mut self) -> Option<&mut dyn crate::told::Carries> {
+        None
+    }
+
+    /// (Regions, step 4; agreement.md 3c) What somebody did apart from this member and what has no effect here yet; `None`,
+    /// the default, where everything goes in as it comes.
+    fn holds_back(&mut self) -> Option<&mut dyn crate::holding::HoldsBack> {
+        None
+    }
+
     /// (M2 F6, @engine-architect's ruling on F5's owed row 3, "no keeper = any desync") This member gave up on the
     /// history it lacks from `low` for good: no member could serve it (the history fetch failed with every holder
     /// refusing). Its frame signatures stay held above the hole, so it can't compare with any other member any more:
@@ -1094,6 +1124,20 @@ pub trait Agreement: EntrySource + Send {
     /// in a source without frame signatures.
     fn pair_states(&self) -> Vec<PairView> {
         Vec::new()
+    }
+
+    /// What this member has signed of its own state at each of its last `n` signature frames below `below`, newest
+    /// first: as it stands now, so a re-run that changed one shows the new root. Empty in a source without frame
+    /// signatures.
+    fn own_signed(&self, _below: Frame, _n: usize) -> Vec<SigPoint> {
+        Vec::new()
+    }
+
+    /// (S3 v1.36; regions, step 2) The newest frame `member` signed, as far as this one has it: only whoever has a whole world
+    /// signs. `None` without one, and in a source without frame signatures.
+    fn newest_signed(&self, member: MemberKey) -> Option<Frame> {
+        let _ = member;
+        None
     }
 
     /// (S3 v1.26.) The frame signatures' events since the last call: pair changes, late matches and misbehaviour.
