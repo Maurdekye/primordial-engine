@@ -1,0 +1,168 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0f0d69165b60019331ba1073962a5cf1aba6a6d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-logic"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0f0d69165b60019331ba1073962a5cf1aba6a6d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ce8726dae7867d7a8834474ed5251906d2b9151b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--test",
+    "script",
+    "--",
+    "goes_on_under",
+    "what_somebody_protects"
+   ],
+   "fails": [
+    "what_is_from_before_a_version_started_goes_on_under_it",
+    "what_somebody_protects_keeps_the_data_it_would_lose",
+    "what_is_two_versions_old_goes_on_under_the_one_that_runs"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ce8726dae7867d7a8834474ed5251906d2b9151b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "an_answer_from_before_a_script"
+   ],
+   "fails": [
+    "an_answer_from_before_a_script_s_new_version_goes_on_under_it"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6e715bffcdf891a27ae1e1955725086060acf881",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--test",
+    "script",
+    "--",
+    "a_part_has_what_was_left"
+   ],
+   "fails": [
+    "a_part_has_what_was_left_as_it_is"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8d94eb36c4e7dac425650cb404728e3df9878f7a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "cells",
+    "--",
+    "a_place_from_before_a_script",
+    "--nocapture"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0f0d69165b60019331ba1073962a5cf1aba6a6d1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "script",
+    "--",
+    "cost_of_going_in",
+    "--ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ce8726dae7867d7a8834474ed5251906d2b9151b",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "script",
+    "--",
+    "cost_of_going_in",
+    "--ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
