@@ -5,7 +5,7 @@ use super::*;
 use pe_seams::{Remove, RemoveReason, Return};
 
 /// Member `i` writes `payload` at the present; the stamp.
-fn protocol(s: &mut Sim, i: usize, payload: Bytes) -> Frame {
+pub(super) fn protocol(s: &mut Sim, i: usize, payload: Bytes) -> Frame {
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let e = s.builders[i].next_unsigned(Class::Protocol, present, payload);
     let e = s.nodes[i].submit(e).expect("an own entry refused");
@@ -48,7 +48,7 @@ fn closed_and_returned(s: &mut Sim) -> Frame {
 }
 
 /// Member 1's new game, let in by member 0's return at `at`: from an image above it, on a chain of its own.
-fn new_game(s: &mut Sim, at: Frame, held: &[usize]) {
+pub(super) fn new_game(s: &mut Sim, at: Frame, held: &[usize]) {
     let cut = s.cut_off;
     let founders: Vec<usize> = (0..s.nodes.len()).filter(|i| *i != 1).collect();
     restart_member_1(s, held, &founders);
@@ -508,5 +508,151 @@ fn a_history_fetched_from_before_the_kick_brings_the_old_game_s_work_back() {
     for i in 0..3 {
         let h = s.final_frame(i);
         assert!(h.0 + 60 > present.0, "member {i}'s h {h:?} at {present:?}, the kick at {at:?}");
+    }
+}
+
+/// (The last visit) The same, but for 20 s no answer with anything of the old chain gets to the new game. Then the next one has the leaving, and that comes without anybody doing anything for it. Until it is there the
+/// player has no body. Red with the leaving given up for good like whatever else of the old chain nobody answers for.
+#[test]
+fn whoever_is_back_at_once_hears_of_their_leaving_though_no_answer_comes_for_long() {
+    let mut s = Sim::build(3, 3, 937, |_, c| super::gaps::parts(c));
+    s.run(2_000);
+    let k1 = s.keys.key(1);
+    let old = pe_log::ChainKey { author: k1, chain: s.builders[1].chain() };
+    let base = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 20);
+    let (table, heads) = (Agreement::present_table(&s.nodes[0]), heads_below(&s, &[0, 1, 2], base));
+    leave(&mut s, 1);
+    let end = s.submitted[1].len() as u64;
+    run_on(&mut s, 200);
+    let _ = admit(&mut s, 0, 1, 1);
+    let at = *s.submitted_at[0].last().expect("the admit");
+    run_on(&mut s, 300);
+    restart_member_1(&mut s, &[0, 1, 2], &[0, 2]);
+    let mut cfg = s.base.clone();
+    cfg.members = [0, 2].map(|i| s.keys.key(i)).to_vec();
+    cfg.members.sort();
+    super::gaps::parts(&mut cfg);
+    s.nodes[1] = Node::awaiting_base(cfg, Box::new(s.keys.signer(1)), Box::new(s.keys.clone()), HostTime(s.now));
+    s.nodes[1].let_in(at);
+    s.nodes[1].rebase(crate::JoinBase { frame: base, table, heads });
+    s.drop_if = Some(Box::new(move |_, to, w| {
+        let is_old = |e: &pe_seams::SignedEntry| e.entry.author == k1 && e.entry.chain == old.chain;
+        to == 1 && matches!(w, crate::codec::Wire::Entries(es) if es.iter().any(is_old))
+    }));
+    run_on(&mut s, 20_000);
+    assert_ne!(s.nodes[1].linked_seq(&old), end, "it is there already: it tests nothing");
+    s.drop_if = None;
+    run_on(&mut s, 5_000);
+    assert_eq!(s.nodes[1].linked_seq(&old), end, "it has its old chain, with the leave");
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    for i in 0..3 {
+        assert!(Agreement::present(&s.nodes[i]).contains(&k1), "member {i} counts it");
+        let h = s.final_frame(i);
+        assert!(h.0 + 60 > present.0, "member {i}'s h {h:?} at {present:?}, let in at {at:?}");
+    }
+}
+
+/// (Case 26) Member 1 leaves and is let in again 200 ms later. Its new game gets a world from before the leaving, in which it still
+/// is who it was. So it has to hear of its own leaving, which only its old chain has: else it goes on with the body it had, never
+/// says where it is, and nobody has it. It asks for that by itself. And if the leaving is here before the entry that lets the new game in, that
+/// doesn't end it. Red with its old chains left alone whatever its base, and with the new game told that it is out. If it is let in with another
+/// role, it is told of that; red with the role it had forgotten in between.
+#[test]
+fn whoever_is_back_at_once_hears_of_their_own_leaving() {
+    for (by_parts, comes_first) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("by parts {by_parts}, the leaving comes first {comes_first}");
+        let mut s = Sim::build(3, 3, 936, |_, c| {
+            if by_parts {
+                super::gaps::parts(c);
+            }
+        });
+        s.run(2_000);
+        let k1 = s.keys.key(1);
+        let old = pe_log::ChainKey { author: k1, chain: s.builders[1].chain() };
+        let base = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 20);
+        let (table, heads) = (Agreement::present_table(&s.nodes[0]), heads_below(&s, &[0, 1, 2], base));
+        let leaving = leave(&mut s, 1);
+        let (end, left) = (s.submitted[1].len() as u64, *s.submitted_at[1].last().expect("the leave"));
+        let named = heads.iter().find(|h| h.chain == old.chain).map_or(0, |h| h.seq);
+        assert!(base < left && named < end, "the world is from before the leaving");
+        let last: Vec<EntryRef> = s.submitted[1][named as usize..].to_vec();
+        run_on(&mut s, 200);
+        let _ = admit(&mut s, 0, 1, if by_parts { 1 } else { pe_seams::ROLE_ADMIN });
+        let at = *s.submitted_at[0].last().expect("the admit");
+        run_on(&mut s, 300);
+        restart_member_1(&mut s, &[0, 1, 2], &[0, 2]);
+        // As a game gets it: its admission first, and then a world from before that.
+        let mut cfg = s.base.clone();
+        cfg.members = [0, 2].map(|i| s.keys.key(i)).to_vec();
+        cfg.members.sort();
+        if by_parts {
+            super::gaps::parts(&mut cfg);
+        }
+        s.nodes[1] = Node::awaiting_base(cfg, Box::new(s.keys.signer(1)), Box::new(s.keys.clone()), HostTime(s.now));
+        s.nodes[1].let_in(at);
+        s.nodes[1].rebase(crate::JoinBase { frame: base, table, heads });
+        s.events[1].clear();
+        let let_in = |i: usize| Agreement::let_in_anew(&s.nodes[i]);
+        assert_eq!([0, 1, 2].map(let_in), [None, Some(at), None], "{what}");
+        let now = s.now / MS;
+        if comes_first {
+            // Nobody else is heard for a while, but for what the old game did last.
+            s.links_down.extend([(0, 1, now, now + 500), (2, 1, now, now + 500)]);
+            let es = last.iter().map(|id| s.nodes[2].entry_for_test(&old, id).expect("member 2 has it")).collect();
+            let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(es)));
+            let (from, at) = (s.keys.key(2), HostTime(s.now));
+            s.nodes[1].receive(from, Lane::Action, &bytes, at).expect("no fault");
+        }
+        let mut alone = 0;
+        for _ in 0..200 {
+            run_on(&mut s, 10);
+            let node = &s.nodes[1];
+            alone += u32::from(node.linked_seq(&old) == end && !node.lets_in_for_test(at));
+            assert!(Agreement::present(node).contains(&k1), "{what}: it goes on, at {} ms", s.now / MS - now);
+        }
+        run_on(&mut s, 3_000);
+        assert!(alone > 0 || !comes_first, "{what}: the leaving came last, and it tests nothing");
+        assert_eq!(s.nodes[1].linked_seq(&old), end, "{what}: it has its old chain, with the leave");
+        assert!(!s.submitted[1].is_empty(), "{what}: it plays");
+        let has = |i: usize, f: Frame| -> Vec<EntryRef> {
+            let view = s.nodes[i].entries_at(f).unwrap_or_else(|| panic!("member {i} serves {f:?}"));
+            view.iter().map(|e| e.id()).collect()
+        };
+        for f in (base.0..=at.0).map(Frame) {
+            assert_eq!(has(1, f), has(2, f), "{what}: {f:?}, the new game and member 2");
+        }
+        assert!(has(1, left).contains(&leaving), "{what}");
+        // What a game takes for its own end, or for another one in its place.
+        let own = |e: &&AgreeEvent| match e {
+            AgreeEvent::Left { member, .. }
+            | AgreeEvent::Kicked { member, .. }
+            | AgreeEvent::Joined { member, .. }
+            | AgreeEvent::Returned { member, .. } => *member == k1,
+            _ => false,
+        };
+        let told: Vec<_> = s.events[1].iter().filter(own).collect();
+        assert!(told.is_empty(), "{what}: nor is it told that it isn't in: {told:?}");
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        for i in 0..3 {
+            assert!(Agreement::present(&s.nodes[i]).contains(&k1), "{what}: member {i} counts it");
+            let h = s.final_frame(i);
+            assert!(h.0 + 60 > present.0, "{what}: member {i}'s h {h:?} at {present:?}, let in at {at:?}");
+        }
+        let role = |i: usize| Agreement::present_roles(&s.nodes[i]).into_iter().find(|(k, _)| *k == k1).map(|(_, r)| r);
+        let roles: Vec<_> = (s.events[1].iter())
+            .filter_map(|e| match e {
+                AgreeEvent::RoleChanged { member, rights, .. } if *member == k1 => Some(*rights),
+                _ => None,
+            })
+            .collect();
+        if by_parts {
+            assert_eq!(roles.last().copied(), role(2), "it is told the role it has now: {roles:?}");
+        }
+        // A removal of the new game ends that like any other.
+        let kick = protocol(&mut s, 0, Remove { key: k1, reason: RemoveReason::Admin }.encode());
+        run_on(&mut s, 1_000);
+        let told: Vec<_> = s.events[1].iter().filter(own).cloned().collect();
+        let kicked = AgreeEvent::Kicked { member: k1, at: kick, undone: false, reason: RemoveReason::Admin };
+        assert_eq!(told, vec![kicked], "{what}");
     }
 }

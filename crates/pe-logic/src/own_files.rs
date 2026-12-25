@@ -14,6 +14,8 @@
 //!   appear nowhere else;
 //! - **the names of the macros that read this machine's variables** (`env!`, `option_env!`) or hold assembly, and pe-sdk's
 //!   internal ones, appear nowhere at all, so nothing can bring one in under another name;
+//! - **nothing keeps anything from one object to the next** ([`KEEPING`], 4.1b), and nothing reaches more than one row:
+//!   what does is among pe-sdk's internal names;
 //! - **`mod name;`** names a file of the script, where the compiler looks for it, and `mod name { ... }` is lower case;
 //! - **a file's first line** starts with `#!` only as `#![`;
 //! - **a line** has at most [`MAX_LINE`] characters;
@@ -117,10 +119,18 @@ pub const SDK_MACROS: &[&str] = &["component", "link", "method", "methods_of", "
 const INCLUDES: &[&str] = &["include", "include_bytes", "include_str"];
 
 /// Words no script uses, whatever for: refused wherever they stand, so no macro or `use ... as` can bring one in under
-/// another name. So is every name that starts with [`SDK_OWN`].
-const WORDS: &[&str] = &["asm", "env", "global_asm", "macro", "naked_asm", "option_env"];
+/// another name. So is every name that starts with [`SDK_OWN`]. `atomic` and `wasm32` are here for [`KEEPING`].
+const WORDS: &[&str] = &["asm", "atomic", "env", "global_asm", "macro", "naked_asm", "option_env", "wasm32"];
 
-/// How the names of pe-sdk's own macros start.
+/// Of [`WORDS`], those with which a script could keep something from one object to the next (logic.md 4.1b).
+///
+/// Safe code can change a `static` only if its type is `Sync` and changes through a shared reference: in `core` that is
+/// what `core::sync::atomic` holds, whose types' names are refused too. The others are in `std`, which a script can't link (pe-sdk has the panic handler).
+/// `alloc` alone finds no allocator. `core::arch::wasm32::memory_grow` tells how often it was asked.
+/// **Look at `core` again for each when the toolchain's pin moves.**
+const KEEPING: &[&str] = &["atomic", "wasm32"];
+
+/// How the names of what pe-sdk keeps to itself start.
 const SDK_OWN: &str = "__pe_";
 
 /// The kinds of fragment a script's own macro may take: all but `tt`.
@@ -342,6 +352,15 @@ impl File<'_> {
         let t = self.t;
         if INCLUDES.contains(&name) {
             return self.include(k, name);
+        }
+        if KEEPING.contains(&name) || name.starts_with("Atomic") {
+            return no(
+                k,
+                format!(
+                    "`{name}` isn't available to scripts: a script keeps nothing from one object to the next; keep it in a \
+                     component's field"
+                ),
+            );
         }
         if WORDS.contains(&name) || name.starts_with(SDK_OWN) {
             return no(k, format!("`{name}` isn't available to scripts, as a name either; choose another"));
