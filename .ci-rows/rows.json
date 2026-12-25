@@ -1,0 +1,47 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0c70a771dddfb21b37db30163ab4ee192ef6a46c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_joins_after_somebody_left",
+    "what_somebody_did_who_was_cut_off_as_they_left",
+    "--nocapture"
+   ],
+   "fails": [
+    "whoever_joins_after_somebody_left_while_cut_off_has_it_all_for_certain"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bd9ea8989ea783072101c6bb1ae4df3d6ae17d92",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_joins_after_somebody_left",
+    "what_somebody_did_who_was_cut_off_as_they_left",
+    "--nocapture"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
