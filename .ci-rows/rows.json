@@ -1,0 +1,49 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2639d62acf345c3f226183deb965921d09b4897c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins_while_a_return_waits",
+    "whoever_is_let_in_between"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2639d62acf345c3f226183deb965921d09b4897c",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "returning::",
+    "whoever_joins_and_never",
+    "whoever_joins_as_somebody",
+    "whoever_loses_everybody_right_after_joining",
+    "who_comes_back_after_somebody_else_joined",
+    "two_go_on_while_a_third"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
