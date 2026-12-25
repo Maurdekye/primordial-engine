@@ -6,6 +6,8 @@
 //! - **How it follows the world:** by comparing the rows it was made from with those of the store that asks
 //!   ([`pe_sim::KeptRows`]). So it is right for any state: a rollback, a restore, a copy on another thread. Only the
 //!   objects that a changed row can have moved are placed again.
+//! - **What is off isn't there** (3.2a) unless the search includes it: neither in the cells nor when each search looks at every
+//!   object, so nobody pays for it. Searches that include it have cells of their own. What is under a folder is there for all.
 //! - **It decides nothing.** What a search finds, and what it costs its script, follow from the objects in those cells
 //!   alone: the same on every machine, whatever this holds and however large the world is.
 //! - **A few objects are compared at the first search of each step,** going round ([`Near::compare`]), in released games too:
@@ -15,9 +17,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
+use std::sync::Arc;
+
 use pe_core::{ObjectId, Pos, coords::CHUNK};
 use pe_sim::{ComponentId, KeptRows, Node, SimStore};
+use pe_world::components::ids;
+use pe_world::switch::off_in;
 
+use super::away::{Out, View, between, listed_off};
 use super::work;
 use crate::pose;
 use crate::runtime::{Fault, charge};
@@ -43,9 +50,18 @@ struct Cells {
     used: u64,
 }
 
-/// The objects with one component.
+/// What a search is for: a component, and whether what is off counts too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Sought {
+    pub(super) component: ComponentId,
+    pub(super) disabled: bool,
+}
+
+/// The objects one kind of search looks among.
 #[derive(Default)]
 struct Points {
+    /// The tag that it goes with, if it is a script's.
+    tag: Option<ComponentId>,
     at: BTreeMap<ObjectId, Pos>,
     /// By the power of two their width is.
     sizes: BTreeMap<i32, Cells>,
@@ -58,7 +74,9 @@ pub(super) struct Near {
     /// The rows all of it stands for, and the frame begun in which they were kept.
     kept: Option<KeptRows>,
     kept_in: u64,
-    of: BTreeMap<ComponentId, Points>,
+    /// What was out of play then.
+    out: Arc<Out>,
+    of: BTreeMap<Sought, Points>,
     /// Frames begun.
     clock: u64,
     /// How many objects were placed since it was made: what following the world cost.
@@ -112,6 +130,25 @@ fn table(component: ComponentId) -> ComponentId {
     if component == pose::ID { ComponentId::TRANSFORM } else { component }
 }
 
+/// Where object `id` is for a search for `what`, which goes with `tag`: nowhere without that component. Nor, unless what is
+/// off counts, if `off` says that the object is off, or if the component is by itself.
+fn shown(
+    store: &SimStore,
+    id: ObjectId,
+    what: Sought,
+    tag: Option<ComponentId>,
+    off: impl FnOnce(ObjectId) -> bool,
+) -> Option<Pos> {
+    let c = what.component;
+    store.get_raw(c, id).filter(|_| what.disabled || !off(id) && !listed_off(store, id, c, tag))?;
+    store.world_transform(id).map(|w| w.pos)
+}
+
+/// Whether `id` is off by `out`; [`off_in`] says so by the rows.
+fn off(out: &Out) -> impl Fn(ObjectId) -> bool + Copy + '_ {
+    |id| out.get(&id).is_some_and(|s| s.off)
+}
+
 impl Near {
     /// A frame begins: what no search has asked for in a while is dropped.
     pub(super) fn frame(&mut self) {
@@ -126,8 +163,8 @@ impl Near {
         }
     }
 
-    /// Brings it to `store`'s state. Whether anything changed.
-    fn follow(&mut self, store: &SimStore) -> bool {
+    /// Brings it to `store`'s state, in which `out` are out of play. Whether anything changed.
+    fn follow(&mut self, store: &SimStore, out: &Arc<Out>) -> bool {
         let Some(kept) = &self.kept else { return true };
         let mut moved: BTreeSet<ObjectId> = BTreeSet::new();
         let mut tops = store.changed_rows(kept, ComponentId::TRANSFORM);
@@ -143,12 +180,16 @@ impl Near {
                 tops.extend(store.children(x));
             }
         }
-        let mut changed = !moved.is_empty();
-        for (&c, points) in &mut self.of {
+        // What went off or came on, and what may have listed something as off or no longer does.
+        moved.extend(between(&self.out, out));
+        moved.extend(store.changed_rows(kept, ids::ACTIVE));
+        let mut changed = !moved.is_empty() || !Arc::ptr_eq(&self.out, out);
+        for (&what, points) in &mut self.of {
+            let c = what.component;
             let own = if c == ComponentId::TRANSFORM { Vec::new() } else { store.changed_rows(kept, c) };
             changed |= !own.is_empty();
             for &id in moved.iter().chain(&own) {
-                let now = store.get_raw(c, id).and_then(|_| store.world_transform(id)).map(|w| w.pos);
+                let now = shown(store, id, what, points.tag, off(out));
                 self.placed += u64::from(now != points.at.get(&id).copied());
                 points.put(id, now);
             }
@@ -156,10 +197,12 @@ impl Near {
         changed
     }
 
-    /// Compares the next few objects with `component` with the world, going round, once in a step: some of the world's, that
-    /// they are here where they are there and in their cells, and some of those here, that they are in the world.
-    fn compare(&mut self, store: &SimStore, component: ComponentId) {
-        let Some(points) = self.of.get_mut(&component).filter(|p| p.compared.0 != self.clock) else { return };
+    /// Compares the next few objects that a search for `what` looks among with the world, going round, once in a step: some of
+    /// the world's, that they are here where they are there and in their cells, and some of those here, that they are in the
+    /// world.
+    fn compare(&mut self, store: &SimStore, what: Sought) {
+        let Some(points) = self.of.get_mut(&what).filter(|p| p.compared.0 != self.clock) else { return };
+        let component = what.component;
         let (_, theirs, ours) = points.compared;
         let mut on = store.rows(component);
         if on.seek(theirs).is_some() {
@@ -172,7 +215,8 @@ impl Near {
         points.compared = (self.clock, last(&there), last(&here));
         self.counts.0 += there.len().min(store.rows(component).left()) as u64;
         let right = there.iter().chain(&here).all(|&id| {
-            let now = store.get_raw(component, id).and_then(|_| store.world_transform(id)).map(|w| w.pos);
+            // By the rows, not by the list of what is out of play: that may be what is wrong.
+            let now = shown(store, id, what, points.tag, |id| off_in(store, id));
             let placed = |p: Pos| {
                 let mut sizes = points.sizes.iter();
                 sizes.all(|(&size, c)| c.at.get(&(cell(p, f64::from(size).exp2()), id)) == Some(&p))
@@ -193,17 +237,20 @@ impl Near {
         std::mem::take(&mut self.counts)
     }
 
-    /// Every object with `component` within `radius` metres of `centre`, but `but`, with its distance squared and its
-    /// offset from there. The script pays for each object in the cells looked in.
+    /// Every object with `what` within `radius` metres of `centre`, but `but`, with its distance squared and its offset from
+    /// there. The script pays for each object in the cells looked in.
     pub(super) fn search(
         &mut self,
         store: &SimStore,
-        component: ComponentId,
+        view: &View,
+        what: Sought,
         (centre, but): (Pos, ObjectId),
         radius: f32,
         fuel: &mut i64,
     ) -> Result<Vec<(f64, ObjectId, [f64; 3])>, Fault> {
-        let (component, size) = (table(component), size_for(radius));
+        let (component, size) = (table(what.component), size_for(radius));
+        let what = Sought { component, ..what };
+        let tag = view.tags.get(&component).copied();
         let width = f64::from(size).exp2();
         let mid = cell(centre, width);
         let within = f64::from(radius) * f64::from(radius);
@@ -218,22 +265,22 @@ impl Near {
             Ok::<(), Fault>(())
         };
         // Once a frame in any case, so that rows written as they were aren't compared again at each search.
-        let keep = self.follow(store) || self.kept_in != self.clock || !self.of.contains_key(&component);
-        self.compare(store, component);
+        let keep = self.follow(store, &view.out) || self.kept_in != self.clock || !self.of.contains_key(&what);
+        self.compare(store, what);
         if self.given_up {
             for (id, _) in store.rows(component) {
-                let Some(p) = store.world_transform(id).map(|w| w.pos) else { continue };
+                let Some(p) = shown(store, id, what, tag, |id| off_in(store, id)) else { continue };
                 if cell(p, width).iter().zip(mid).all(|(c, m)| (c - m).abs() <= 1) {
                     look(id, p, fuel)?;
                 }
             }
             return Ok(hits);
         }
-        let points = self.of.entry(component).or_insert_with(|| {
-            let placed = |(id, _)| Some((id, store.world_transform(id)?.pos));
+        let points = self.of.entry(what).or_insert_with(|| {
+            let placed = |(id, _)| Some((id, shown(store, id, what, tag, off(&view.out))?));
             let at: BTreeMap<ObjectId, Pos> = store.rows(component).filter_map(placed).collect();
             self.placed += at.len() as u64;
-            Points { at, ..Points::default() }
+            Points { tag, at, ..Points::default() }
         });
         let cells = points.sizes.entry(size).or_insert_with(|| {
             let at = points.at.iter().map(|(&id, &p)| ((cell(p, width), id), p)).collect();
@@ -254,8 +301,9 @@ impl Near {
             }
         }
         if keep {
-            let mut tables: Vec<ComponentId> = self.of.keys().copied().collect();
-            tables.extend([ComponentId::TRANSFORM, ComponentId::NODE]);
+            let mut tables: Vec<ComponentId> = self.of.keys().map(|w| w.component).collect();
+            tables.extend([ComponentId::TRANSFORM, ComponentId::NODE, ids::ACTIVE]);
+            self.out = Arc::clone(&view.out);
             (self.kept, self.kept_in) = (Some(store.keep_columns(&tables)), self.clock);
         }
         paid.map(|()| hits)
