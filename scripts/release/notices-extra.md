@@ -13,6 +13,14 @@ Steiner (address in the font's metadata). Licence: OFL-1.1, the same SIL Open Fo
 its copyright lines, with both designers' addresses, and its licence in its own metadata; sctk-adwaita's crate is
 listed with the others.
 
+## musl 1.2.5 (the C library within the Linux kit's pe-shader-read, as Rust's x86_64-unknown-linux-musl target brings it)
+
+Licence: MIT. The unwinder linked with it is LLVM's libunwind, Apache-2.0 WITH LLVM-exception, from the same target.
+
+```
+{{file:scripts/release/musl-1.2.5-COPYRIGHT.txt}}
+```
+
 {{if:steam-audio}}
 ## Valve Steam Audio (phonon.dll / libphonon.so, unmodified, loaded at run time)
 
