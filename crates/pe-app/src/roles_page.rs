@@ -21,7 +21,7 @@ use crate::asking::Mine;
 use crate::gov_desk::{Answer, Change};
 
 /// The pages' first button id, above the Scripts page's and below People's.
-pub const BASE: u32 = 0x2_A000;
+pub const BASE: u32 = 0x3_2000;
 const BACK: u32 = BASE;
 pub(crate) const ROLES: u32 = BASE + 1;
 const NEW: u32 = BASE + 2;
