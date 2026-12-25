@@ -1,0 +1,195 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 82cc8944b902ad80454bbf1661d9771a177fcb02..2223cec2ae7587b639764418c8636e6fbc90a638 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -70,11 +70,6 @@ const KEPT: u8 = 2;
+ /// How long somebody is waited for who says nothing when they're asked for a cell in which they aren't themselves. After that it goes on without
+ /// them, or one who never says anything would keep every place that nobody has from beginning, and every older copy in doubt.
+ const SAYS_NOTHING: Duration = Duration::from_secs(10);
+-/// How long whoever asks for a place may be told that it is in doubt here, if this player has been in it longest of all who can be asked. Then it counts as it is here ([`Walking::owes`]).
+-/// The one who has been there second longest waits twice as long, and so on.
+-const OWED_FOR: Duration = Duration::from_secs(5);
+-/// Whoever asked for a place so long ago may have it by now. One that doesn't come is asked for again at least every eight seconds.
+-const ASKED: Duration = Duration::from_secs(12);
+ /// Whoever hasn't been heard from for this long is asked after the others: they may have just dropped out, and a request that nobody answers holds
+ /// up its places for three seconds ([`pe_diverge::cells::SILENT`]).
+ const QUIET: Duration = Duration::from_secs(2);
+@@ -677,10 +672,6 @@ pub struct Walking {
+     said: Vec<String>,
+     /// DBG: when it was last said of a place why it isn't given to somebody far away.
+     dbg_not_given: BTreeMap<(MemberKey, CellKey), HostTime>,
+-    /// Who asked for a place lately that they lack: whom, and when last ([`Walking::they_lack`]).
+-    lack: BTreeMap<(CellKey, MemberKey), HostTime>,
+-    /// Places in doubt here that somebody asks for: since when, and when somebody did last ([`Walking::owes`]).
+-    owed: BTreeMap<CellKey, (HostTime, HostTime)>,
+     /// This player answers nobody.
+     #[cfg(test)]
+     pub(crate) mute: bool,
+@@ -2430,7 +2421,6 @@ impl Walking {
+         if self.mute {
+             return;
+         }
+-        self.is_asked(s, all.asker, all.cells);
+         let begun = Instant::now();
+         // The first of them are what matters most to whoever asks. What there is no time for has no room, and is asked for again at once.
+         let n = if all.only_hashes { all.cells.len() } else { self.at_once(all.cells.len()) };
+@@ -2683,7 +2673,6 @@ impl Walking {
+         if self.mute {
+             return;
+         }
+-        self.is_asked(s, asker, asks);
+         let (present, trail) = (replica.frame(), self.trail.as_ref());
+         let (doubt, old) = (&self.doubt, &self.old_copies);
+         let gone = replica.walks().map(|w| w.gone_from(s.horizon)).unwrap_or_default();
+@@ -2970,75 +2959,9 @@ impl Walking {
+         cells.may_come(c, &|m, since| self.is_waited_for(s, m, since, c))
+     }
+ 
+-    /// Whether `m`, who has said nothing of this cell since then, is still waited for ([`SAYS_NOTHING`]). Whoever is in it has it, whatever they say. Whoever isn't, and asks for it
+-    /// themselves, hasn't: their "not yet" only says that it is on its way to them, and each would wait for the other (case 4, @engine-architect).
++    /// Whether `m`, who has said nothing of this cell since then, is still waited for ([`SAYS_NOTHING`]). Whoever is in it has it, whatever they say.
+     fn is_waited_for(&self, s: &Step<'_>, m: &MemberKey, since: HostTime, c: &CellKey) -> bool {
+-        let there = s.all.present(m, c).is_some();
+-        !self.over.contains(m) && (there || s.now < since.plus(SAYS_NOTHING) && !self.lacks_it(m, c, s.now))
+-    }
+-
+-    fn lacks_it(&self, m: &MemberKey, c: &CellKey, now: HostTime) -> bool {
+-        self.lack.get(&(*c, *m)).is_some_and(|asked| now < asked.plus(ASKED))
+-    }
+-
+-    /// `asker` asks for these places. What is in doubt here and is asked for long enough counts from now on ([`Self::owes`]).
+-    fn is_asked(&mut self, s: &Step<'_>, asker: MemberKey, asks: &[CellAsk]) {
+-        self.lack.retain(|_, asked| s.now < asked.plus(ASKED));
+-        let alone = || asks.iter().filter(|a| !a.within && a.cell != EVERYTHING).map(|a| a.cell);
+-        let lacks = |a: &&CellAsk| !a.within && a.have.is_none() && s.all.present(&asker, &a.cell).is_none();
+-        self.lack.extend(asks.iter().filter(lacks).map(|a| ((a.cell, asker), s.now)));
+-        for cell in self.owes(s, alone()) {
+-            self.has_come(&CellAsk { cell, within: false, have: None });
+-            self.handed.begun(&[cell]);
+-            self.next = None;
+-            self.said.push(format!(
+-                "regions: the place of level {} at {:?} was in doubt here for as long as somebody asked for it, and nobody has a newer one: it counts as this player has it, who has been there longest",
+-                cell.level, cell.c
+-            ));
+-        }
+-    }
+-
+-    /// The how manieth this player is of those who can be asked and are in `cell`, by how long they have been there: 0 has been there longest. Of those who came at once the lot says who goes first,
+-    /// so all name the same ([`pe_seams::tie::whose`]).
+-    fn turn_in(s: &Step<'_>, cell: &CellKey) -> Option<u32> {
+-        let heard = |m: &MemberKey| *m == s.me || s.linked.contains(m) && !s.apart.contains(m);
+-        let own = has_since(s.all, &s.me, cell)?;
+-        let there: Vec<(Frame, MemberKey)> =
+-            s.all.holding(cell).filter(|h| heard(&h.who)).map(|h| (h.since, h.who)).collect();
+-        let mut turn = there.iter().filter(|(since, _)| *since < own).count() as u32;
+-        let mut with: BTreeSet<MemberKey> = there.iter().filter(|(since, _)| *since == own).map(|(_, m)| *m).collect();
+-        while let Some(first) = pe_seams::tie::whose(own, None, with.iter().copied()).filter(|m| *m != s.me) {
+-            with.remove(&first);
+-            turn += 1;
+-        }
+-        Some(turn)
+-    }
+-
+-    /// Of the places asked for those that are in doubt here and that this machine owes all the same by now: this player has been there longest of all who can be asked, or it is their turn since
+-    /// those before them gave nothing ([`OWED_FOR`]).
+-    ///
+-    /// Else it could stay so for good. This machine asks for a newer copy, whoever lacks the place says "not yet", since it is on its way to them, and is told in turn that it isn't sure here
+-    /// (case 4: nine places never came after a return, and nothing settled any more, @provenance-eng). If somebody has it otherwise all the same, their statements show it, and it is put right
+-    /// like any other place.
+-    ///
+-    /// Only what this player has worked out without a break: not what stands here as an older copy, nor where somebody began from a newer copy than theirs, nor what somebody is known to have right
+-    /// who doesn't lack it themselves (@engine-architect).
+-    fn owes(&mut self, s: &Step<'_>, asked: impl Iterator<Item = CellKey>) -> Vec<CellKey> {
+-        self.owed.retain(|c, (_, last)| s.now < last.plus(ASKED) && self.doubt.contains(c));
+-        let mut out = Vec::new();
+-        for c in asked.filter(|c| self.doubt.contains(c)).collect::<Vec<_>>() {
+-            let (since, last) = self.owed.entry(c).or_insert((s.now, s.now));
+-            *last = s.now;
+-            let since = *since;
+-            let others = self.prefer.get(&c).is_some_and(|m| s.linked.contains(m) && !self.lacks_it(m, &c, s.now));
+-            if others || self.old_copies.contains_key(&c) || self.newer.contains_key(&c) {
+-                continue;
+-            }
+-            if Self::turn_in(s, &c).is_some_and(|turn| s.now >= since.plus(OWED_FOR * (turn + 1))) {
+-                out.push(c);
+-            }
+-        }
+-        out
++        !self.over.contains(m) && (s.now < since.plus(SAYS_NOTHING) || s.all.present(m, c).is_some())
+     }
+ 
+     /// Asks for what nobody has as it is now, and begins what nobody has any copy of.
+@@ -5048,59 +4971,6 @@ mod tests {
+         assert_eq!(waited(&w, soon), [false, false]);
+     }
+ 
+-    /// (Case 4, @provenance-eng, @engine-architect) I have been in cell 1 longest and have it in doubt. A is elsewhere, asks me for it and says "not yet" when I ask them, since it is on its way to
+-    /// them. That is no word of somebody who may have it, unlike B's, who doesn't ask. After five seconds it counts as I have it. Red with their "not yet" waited for, and with a doubt that nothing ends.
+-    #[test]
+-    fn two_who_ask_each_other_for_a_place_don_t_wait_for_good() {
+-        let t = trail(&[(ME, 10, 1.5 * 32.0), (A, 10, 60.5 * 32.0), (B, 10, 90.5 * 32.0)]);
+-        let (all, linked, begun) = (t.at(Frame(900)), [A, B], HostTime(3_500_000_000));
+-        let at = |s: f64| Step { now: begun.plus(Duration::from_secs_f64(s)), ..moment(&all, &linked, &[]) };
+-        let ask = [CellAsk { cell: cell(1), within: false, have: None }];
+-        let mut w = Walking::default();
+-        w.doubt.insert(cell(1));
+-        w.is_asked(&at(0.0), A, &ask);
+-        let waited = |w: &Walking, m: MemberKey| w.is_waited_for(&at(0.5), &m, begun, &cell(1));
+-        assert_eq!([A, B].map(|m| waited(&w, m)), [false, true]);
+-        w.is_asked(&at(4.0), A, &ask);
+-        assert!(w.doubt.contains(&cell(1)), "somebody may still give it");
+-        w.is_asked(&at(5.5), A, &ask);
+-        assert!(w.doubt.is_empty() && w.said.len() == 1, "{:?}", w.said);
+-    }
+-
+-    /// (@engine-architect) Who gives it all name alike: whoever has been there longest, and of two who came at once the one whom the lot names. If they don't, it is the next one's turn five seconds
+-    /// later. Not whoever has only an older copy, nor where somebody else is known to have it right. Red with everybody giving theirs at once, and with nobody but the first one ever doing it.
+-    #[test]
+-    fn whoever_has_been_there_longest_gives_it_first() {
+-        let place = 1.5 * 32.0;
+-        let ask = [CellAsk { cell: cell(1), within: false, have: None }];
+-        let far = MemberKey([9; 32]);
+-        // After how many seconds `me` gives it.
+-        let gives = |of: &[(MemberKey, u64, f64)], me: MemberKey, begins: &dyn Fn(&mut Walking)| -> Option<u64> {
+-            let all = trail(of).at(Frame(900));
+-            let linked: Vec<MemberKey> = [ME, A, far].into_iter().filter(|m| *m != me).collect();
+-            let mut w = Walking::default();
+-            w.doubt.insert(cell(1));
+-            begins(&mut w);
+-            (0..30).find(|n| {
+-                let now = HostTime(1_000_000_000).plus(Duration::from_secs(*n));
+-                w.is_asked(&Step { me, now, ..moment(&all, &linked, &[]) }, far, &ask);
+-                !w.doubt.contains(&cell(1))
+-            })
+-        };
+-        let none = |_: &mut Walking| ();
+-        let later = [(ME, 10, place), (A, 500, place)];
+-        assert_eq!([ME, A].map(|m| gives(&later, m, &none)), [Some(5), Some(10)]);
+-        let at_once = [(ME, 10, place), (A, 10, place)];
+-        let mut both = [ME, A].map(|m| gives(&at_once, m, &none));
+-        both.sort_unstable();
+-        assert_eq!(both, [Some(5), Some(10)], "one after the other");
+-        let older = |w: &mut Walking| _ = w.old_copies.insert(cell(1), Old::default());
+-        assert_eq!(gives(&later, ME, &older), None);
+-        let theirs = |w: &mut Walking| _ = w.prefer.insert(cell(1), A);
+-        assert_eq!(gives(&later, ME, &theirs), None);
+-        assert_eq!(gives(&[(A, 10, place)], ME, &none), None, "I'm not there");
+-    }
+-
+     /// Whoever has just gone quiet is asked after those who answer, though they have been there as long, and not left out. Only who is known to have it
+     /// otherwise stays the first. Red with them asked in their turn: then a place that somebody else has as well comes three seconds later.
+     #[test]
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index a2a475380dd6a6c7e774082f51c7f8eac3f5f185..c0a4f36af0251b44456af020e8d6b642fa18bff4 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1024,9 +1024,6 @@ answers, and the replica says what is lacking, gives and takes in (replica.md 6.
+   - Where a cube that was given on is replaced since it was wrong, those it went to are told too, but for the one it comes from now.
+   - It is said every 2 s until they ask for the cube, for a minute at most. What somebody says of cells that didn't come from them
+     counts for nothing.
+-- **Nobody waits for somebody who waits for them.** Whoever isn't in a place and asks for it hasn't got it: their "not yet" is no word of somebody who may give it. And what is in doubt at whoever has been
+-  in it longest counts as they have it once it has been asked for for five seconds, wherever the asker is; of two who came at once the lot says who is first (`tie::whose`), and the next one's turn is
+-  five seconds later. Not what is only an older copy there, nor where somebody else is known to have it right. If it differs from another's after all, the statements show it (4.5h).
+ - **Whoever gives a cell has to be sure of it** by the same rule, for the frame it is asked for. A machine with the whole world always is.
+ - **What the giver signs:** the frame, the digest of the actions, the zone, each cube with its hash, and one hash over what came along
+   and lies in none of them. An answer that isn't signed, or in which anything isn't as it says, is thrown away whole, and that
