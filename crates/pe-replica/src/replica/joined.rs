@@ -1,0 +1,631 @@
+//! (Regions, step 4; world-model.md 3.5e) What two sides of a session worked out together goes into the running world. The small world
+//! ([`super::again`]) has come to a frame R; this machine's own world of that frame gets its cells and all that belongs to no place,
+//! and is stepped on from there with everybody's actions beside the game, as the world of a history fetch is. Then it takes the
+//! running one's place, which begins at R from then on.
+//!
+//! - **From this machine's own state of R** ([`ReplicaImpl::to_join`]), stepped with its own side's actions alone: they have to be read
+//!   before the others' go in.
+//! - **What was worked out replaces what lies in its cells** ([`Joins::run`]), and what of it lies elsewhere here. Of what joined, only
+//!   what lies in places that are here comes in: whoever has the others worked them out too. What was here and came out in a place that isn't
+//!   waits there, a guess like everything in such a place, since nobody may have it. Into one that nobody has, and in which something lies
+//!   here already, comes all that went there.
+//! - **Members, rights, settings, pushes and what guests have made** are the small world's: it went through all of the time apart with
+//!   both sides' actions ([`World::with_common_of`]).
+//! - **Places that only the other side was in are "on their way"** from R on, until they are fetched. A player's body in one stays there
+//!   meanwhile, as a guess: nobody loses theirs by a joining.
+//! - **The hash over the actions that two members were both to have** goes on from the parting with what the small world took
+//!   ([`super::telling`]), so an action that is missing from the time apart shows.
+//!
+//! What came in from others at R or after it, and what is told from there on, is as it would be if the world had been stepped from
+//! there all along.
+//!
+//! **Once more** ([`ReplicaImpl::to_join_anew`]). A late word may show that something should have come out otherwise. Then it is put into this
+//! machine's own state of R as it was before the first time ([`Was`]), and all is as if it had come out so at once: also where a place turns out
+//! to be right as it was here, and where one was fetched that is worked out now. Of places that were here all the time since, nothing counts
+//! that came from others meanwhile ([`super::cells::Arrivals::leave_out`]).
+//!
+//! **While somebody else is still away** ([`Joins::keeping`]), the time before R becomes both sides' too: they may come back and need it from their
+//! parting on. So what was worked out goes into the states kept on the way as well, and the notes of both are one ([`Before`]). The
+//! running world is never stepped from there: only another small world begins at them.
+//!
+//! **Not there yet:** a script that came or was changed meanwhile (the two registries differ, [`Failed::Scripts`]).
+
+use pe_core::coords::CellKey;
+use pe_seams::LineId;
+use pe_seams::noted::{Made, Noted};
+use pe_seams::presence::Presences;
+use pe_seams::returning::{LATE_S, Reached};
+use pe_world::World;
+use pe_world::here::{CellState, Here, Known};
+
+use super::acted::Shared;
+use super::again::{Again, Failed, Past, Worked};
+use super::by_group::groups_of;
+use super::cells::{Arrival, things_of};
+use super::notes::Notes;
+use super::portions::Base;
+use super::*;
+
+/// This machine's own world up to R, still to be stepped there: on any thread ([`Self::run`]).
+pub struct Joins<W: WorldModel> {
+    copy: CopyFrom<W>,
+    entries: Vec<Vec<SignedEntry>>,
+    at: Frame,
+    /// This machine's own states from the parting on, if they are to become both sides'.
+    own: Option<BTreeMap<Frame, (World, Arc<Keyframe>)>>,
+}
+
+/// The two sides' world at R ([`ReplicaImpl::go_on_joined`]).
+#[derive(Clone)]
+pub struct Joined<S> {
+    base: Base<S>,
+    at: Frame,
+    acted: BTreeMap<Frame, Shared>,
+    pub(super) before: Option<Before>,
+    /// This machine's own side up to there, as it was before, and at it.
+    pub(super) was: Option<Arc<Past>>,
+    own: (World, Arc<Keyframe>),
+}
+
+/// This machine's own side as it was before a joining: its history, and its world at the frame as of which that went in.
+#[derive(Clone)]
+pub(super) struct Was {
+    pub(super) past: Arc<Past>,
+    at: (World, Arc<Keyframe>),
+}
+
+/// The time before R as both sides' history ([module docs](self)).
+#[derive(Clone, Default)]
+pub(super) struct Before {
+    /// At the frames that both sides kept. What only the other side had right isn't in them.
+    pub(super) states: BTreeMap<Frame, (World, Arc<Keyframe>)>,
+    /// What the small world wrote down, frame by frame, and what was here in it.
+    notes: Notes,
+    here: Here,
+    /// What the other side noted, and where things moved in the small world.
+    pub(super) noted: Vec<Noted>,
+    /// What came and went of what guests made on both sides, from this frame on.
+    pub(super) made: BTreeMap<Frame, Vec<Made>>,
+    pub(super) since: Frame,
+}
+
+impl<S> Joined<S> {
+    pub fn at(&self) -> Frame {
+        self.at
+    }
+
+    pub fn root(&self) -> Hash {
+        self.base.root
+    }
+}
+
+impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+    /// This machine's world of frame `at`, for [`Joins::run`]. `source` still has to serve its own side's actions alone. `None` without a
+    /// state from there or before, or while some of it is to be stepped again.
+    pub fn to_join(&self, at: Frame, source: &dyn EntrySource) -> Option<Joins<W>> {
+        if self.late_low().is_some() || self.steps_again() || at > self.frame {
+            return None;
+        }
+        let ring = self.ring.frames().filter_map(|f| Some((f, self.ring.get(f)?)));
+        let kept = self.derived.iter().chain(self.first.iter().map(|(f, k)| (f, k))).map(|(f, k)| (*f, k)).chain(ring);
+        let own = kept.filter(|(f, key)| *f <= at && self.key_current(*f, key) && groups_of(&key.image).is_some());
+        let (k, key) = own.max_by_key(|(f, _)| *f)?;
+        let of = |f| source.entries_at(f).map(<[_]>::to_vec).or_else(|| source.entries_spilled(f));
+        let entries = (k.0..at.0).map(|f| of(Frame(f))).collect::<Option<_>>()?;
+        let copy = self.stands_at(k, (key.world.clone(), key.image.clone()))?;
+        let copy = CopyFrom { stale: key.stale, vector: key.vector.clone(), ..copy };
+        Some(Joins { copy, entries, at, own: None })
+    }
+
+    /// The same for one that went in as of `at` already: this machine's world of that frame as it was before. `None` once that is forgotten
+    /// ([`Self::forget_before`]).
+    pub fn to_join_anew(&self, at: Frame) -> Option<Joins<W>> {
+        if self.late_low().is_some() || self.steps_again() {
+            return None;
+        }
+        let (_, was) = self.was_apart.as_ref().filter(|(f, _)| *f == at)?;
+        Some(Joins { copy: self.stands_at(at, was.at.clone())?, entries: Vec::new(), at, own: None })
+    }
+
+    fn stands_at(&self, k: Frame, (saved, key): (World, Arc<Keyframe>)) -> Option<CopyFrom<W>> {
+        Some(CopyFrom {
+            // What came in since is in it too, by its frames.
+            arrivals: self.cells.arrivals.held_from(k),
+            telling: Default::default(),
+            // Its own: it steps beside whatever else does.
+            spare: Default::default(),
+            logs: (false, false),
+            notes: false,
+            world: self.world.clone(),
+            config: self.config.clone(),
+            saved,
+            physics: SeedPhysics::Key(key, Arc::new(self.physics.registry_snapshot())),
+            frame: k,
+            stale: None,
+            vector: Vector::default(),
+            runner: self.copy_runner()?,
+            #[cfg(test)]
+            fault: None,
+        })
+    }
+
+    /// It is `j` once more: what came in from others since its frame doesn't count for `stays`, which are here and right from there on. What
+    /// came of any other place that is here at that frame, because this player had left it, takes the place of what this makes of it.
+    pub(super) fn leave_out(&self, j: &Joined<World>, stays: &BTreeSet<CellKey>) {
+        self.cells.arrivals.leave_out(j.at, stays, |c| j.base.world.here().has(c));
+    }
+
+    /// Starts the job that steps `j` up to the present and puts it in the running world's place. `source` has to serve everybody's
+    /// actions now, and `heads` are those of all that are stamped before its frame ([`pe_seams::holding::HoldsBack::holds_below`]).
+    /// Until it is in, the running world lacks what the source has: nothing may be given out by what the source says it holds.
+    /// Gives its root there; it is in once [`Self::has_joined`] says so.
+    pub fn go_on_joined(
+        &mut self,
+        j: Joined<World>,
+        reached: &[Reached],
+        heads: Vec<ChainHead>,
+        source: &dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        let Joined { base, at, acted, before, was, own } = j;
+        let folds = self.telling.me.map(|me| folds(&me, &base.world.presences(), reached)).unwrap_or_default();
+        let cut = CutRef { line: LineId::origin(), height: u64::MAX, frame: at };
+        let root = self.run_history(at, base.root, (cut, heads), HistoryBase::Portion(base), source)?;
+        // What is stated of the actions goes by what the running world was stepped with, and that is still the old one.
+        self.telling.joins = Some((root, at, acted, folds));
+        self.joins_was = was.map(|past| (root, at, Was { past, at: own }));
+        self.joins_before = before.map(|b| (root, b));
+        Ok(root)
+    }
+}
+
+impl<W: WorldModel> ReplicaImpl<W> {
+    /// The world with this root at its base takes the running one's place.
+    pub(super) fn joined_swapped_in(&mut self, root: Hash) {
+        if let Some((_, at, acted, folds)) = self.telling.joins.take().filter(|(of, ..)| *of == root) {
+            let until = Frame(at.0 + LATE_S * u64::from(self.world.settings().rate.hz()));
+            self.telling.acts_were((at, until), &acted, folds, &self.cells.arrivals.ends());
+            self.was_apart = self.joins_was.take().filter(|(of, ..)| *of == root).map(|(_, at, was)| (at, was));
+            let was = self.before.take();
+            self.before = self.joins_before.take().filter(|(of, _)| *of == root).map(|(_, b)| b);
+            if let (Some(now), Some(was)) = (&mut self.before, was) {
+                // What those noted who were joined before that, while the same one was away.
+                now.noted.extend(was.noted);
+            }
+            if let (Some(b), Some(notes)) = (&self.before, self.diary.as_deref_mut()) {
+                // From when on each cell is in it: before that the small world counted nothing there.
+                let since = |c: &CellKey| b.here.known(c).map(|k| k.state);
+                let here = |c: &CellKey, f: Frame| match since(c) {
+                    Some(CellState::Whole { since } | CellState::Started { since }) => since <= f,
+                    Some(CellState::Coming) => false,
+                    None => b.here.has(c),
+                };
+                notes.join_below((b.since, at), &b.notes, &b.made, here);
+            }
+        } else {
+            // Another history altogether.
+            self.before = None;
+            self.forget_before();
+        }
+    }
+
+    /// [`pe_seams::returning::Returns::forget_before`].
+    pub fn forget_before(&mut self) {
+        self.was_apart = None;
+        if self.apart.is_none() {
+            self.telling.parted = None;
+        }
+    }
+
+    /// Whether the running world goes on from the joined one with this root ([`Self::go_on_joined`]); `None` once its job has ended
+    /// otherwise.
+    pub fn has_joined(&self, root: Hash) -> Option<bool> {
+        let under_way = self.history.as_ref().is_some_and(|h| h.root == root);
+        (under_way || self.import_root == Some(root)).then_some(!under_way)
+    }
+}
+
+impl<W: WorldModel<Saved = World> + Clone> Joins<W> {
+    /// Somebody else is still away: `own`, this machine's states from before R, become both sides' too.
+    pub fn keeping(mut self, own: Past) -> Joins<W> {
+        let mut states = own.states;
+        let _ = states.split_off(&self.at);
+        self.own = Some(states);
+        self
+    }
+
+    /// Puts what `again` worked out into this machine's world. `fetch`: the places here that only the other side was in, or that
+    /// somebody else works out. `gone`: things here that are somewhere else, or nowhere, by the version that stays of a place they lay in: each
+    /// is to be in one place only. Nothing comes of it if either isn't at the frame, or something worked out is a guess.
+    pub fn run(
+        self,
+        again: &mut Again<W>,
+        fetch: &BTreeSet<CellKey>,
+        gone: &BTreeSet<ObjectId>,
+    ) -> Result<Joined<World>, Failed> {
+        let at = self.at;
+        if again.frame() != at {
+            return Err(Failed::Refused);
+        }
+        let SeedPhysics::Key(_, registry) = &self.copy.physics else { return Err(Failed::Refused) };
+        let (model, config, registry) = (self.copy.world.clone(), self.copy.config.clone(), registry.clone());
+        let stands_at = |f: Frame, (saved, key): (World, Arc<Keyframe>)| CopyFrom {
+            arrivals: Default::default(),
+            telling: Default::default(),
+            spare: Default::default(),
+            logs: (false, false),
+            notes: false,
+            world: model.clone(),
+            config: config.clone(),
+            saved,
+            physics: SeedPhysics::Key(key, registry.clone()),
+            frame: f,
+            stale: None,
+            vector: Vector::default(),
+            runner: None,
+            #[cfg(test)]
+            fault: None,
+        };
+        let before = match self.own {
+            Some(mut own) => {
+                let mut before = Before::default();
+                for (worked, small) in again.on_the_way()? {
+                    let f = worked.arrival.at;
+                    let Some(state) = own.remove(&f) else { continue };
+                    let mut r = stands_at(f, state).build(None).ok_or(Failed::Refused)?;
+                    put_worked(&mut r, &worked, &small, fetch, gone)?;
+                    before.states.insert(f, r.save_state().ok_or(Failed::Refused)?);
+                }
+                let small = again.replica();
+                before.notes = small.notes().cloned().unwrap_or_default();
+                before.here = small.world.part_world().map(|w| w.here().clone()).unwrap_or_default();
+                let start = before.states.keys().next().copied().unwrap_or(at);
+                let all = small.world.part_world().map(|w| w.presences()).unwrap_or_default();
+                let all: BTreeSet<MemberKey> = all.ranges().map(|(m, _)| *m).collect();
+                // Of what came of it only where things moved: the rest is in the notes.
+                let noted =
+                    small.noted(start, &all).map(|n| Noted { moving: n.moving, groups: n.groups, ..Noted::default() });
+                before.noted.extend(noted);
+                Some(before)
+            }
+            None => None,
+        };
+
+        let mut r = self.copy.build(None).ok_or(Failed::Refused)?;
+        let faults = r.faults;
+        for entries in &self.entries {
+            let f = r.frame;
+            r.step(&entries.iter().collect::<Vec<_>>(), false);
+            if r.frame != f.next() || r.faults > faults {
+                return Err(Failed::Refused);
+            }
+        }
+        if r.frame != at {
+            return Err(Failed::Refused);
+        }
+        let own = r.save_state().ok_or(Failed::Refused)?;
+
+        let worked = again.worked()?;
+        let small = again.replica().world.part_world().ok_or(Failed::Refused)?.clone();
+        put_worked(&mut r, &worked, &small, fetch, gone)?;
+        let root = r.take_root_at(at).ok_or(Failed::Refused)?;
+        let (world, key) = r.save_state().ok_or(Failed::Refused)?;
+        Ok(Joined {
+            base: Base { world, key, root, goes_on: true },
+            at,
+            acted: again.acted().clone(),
+            before,
+            was: None,
+            own,
+        })
+    }
+}
+
+/// What goes into the hash over the actions that `me` and each of the others were both to have, at the frame at which a joining goes in: the disputed
+/// places from which anything reached one that both had then. Whoever hasn't worked them all out has another hash, and then the two
+/// compare nothing as long as one of them may still learn of more to work out ([`LATE_S`]). It isn't for longer than that: whatever made
+/// their hashes differ, they compare their places after it, and those that differ are put right (divergence.md 4.5h).
+fn folds(me: &MemberKey, all: &Presences, reached: &[Reached]) -> BTreeMap<MemberKey, Hash> {
+    let others = all.ranges().map(|(m, _)| *m).filter(|m| m != me);
+    let of = |m: MemberKey| {
+        let both = |g: &&Reached| g.disputed.iter().chain(&g.reached).any(|c| all.has(me, c) && all.has(&m, c));
+        let cells: BTreeSet<CellKey> = reached.iter().filter(both).flat_map(|g| &g.disputed).copied().collect();
+        let mut h = pe_core::commit::Hasher::new("pe.joined.reached.v1");
+        for c in &cells {
+            h.write(&c.level.to_le_bytes());
+            c.c.iter().for_each(|v| {
+                h.write(&v.to_le_bytes());
+            });
+        }
+        (!cells.is_empty()).then(|| (m, h.finish()))
+    };
+    others.filter_map(of).collect()
+}
+
+/// What was worked out as of the frame at which `r` stands goes into it, with what belongs to no place from `small`, the small world of that
+/// frame. `fetch` and `gone`: as in [`Joins::run`].
+fn put_worked<W: WorldModel<Saved = World> + Clone>(
+    r: &mut ReplicaImpl<W>,
+    worked: &Worked,
+    small: &World,
+    fetch: &BTreeSet<CellKey>,
+    gone: &BTreeSet<ObjectId>,
+) -> Result<(), Failed> {
+    let at = worked.arrival.at;
+    let trace_bodies = |r: &ReplicaImpl<W>, when: &str| {
+        let Some(w) = r.world.part_world() else { return };
+        let has = w.players().iter().map(|p| {
+            let c = w.places().cell(p.body);
+            (p.body, c, c.map(|c| (w.here().known(&c), fetch.contains(&c))), r.physics.has_body(p.body))
+        });
+        eprintln!(
+            "TRACE put {when} at {at:?}: bodies, each with its cell, whether that is to be fetched, in physics: {:?}",
+            has.collect::<Vec<_>>()
+        );
+    };
+    trace_bodies(r, "before");
+    {
+        let (o, w) = (&worked.arrival, r.world.part_world());
+        let all: BTreeSet<ObjectId> =
+            small.players().iter().map(|p| p.body).chain(w.iter().flat_map(|w| w.players()).map(|p| p.body)).collect();
+        for x in all {
+            let c = o.world.places().cell(x);
+            eprintln!(
+                "TRACE put {x:?}: worked out {}, in the small world {}, absent {}, its cell there {c:?}, worked there {}, went from {:?}, to be taken out {}",
+                o.ids.contains(&x),
+                small.store().exists(x),
+                worked.absent.contains(&x),
+                c.is_some_and(|c| o.cells.iter().any(|(d, _)| *d == c)),
+                small.went_from(x),
+                gone.contains(&x)
+            );
+        }
+    }
+    // Whoever had all of the world has a map from here on: only so can a place be on its way.
+    r.become_a_part();
+    let w = r.world.part_world_mut().ok_or(Failed::Refused)?;
+    // Another registry: a script came or changed on one of the two sides.
+    *w = w.with_common_of(small).map_err(|_| Failed::Scripts)?;
+
+    // Everybody is in the largest cells, so nobody has one of them to themselves.
+    if w.here().all_from().is_some_and(|from| fetch.iter().any(|c| c.level >= from)) {
+        return Err(Failed::Refused);
+    }
+
+    let old = &worked.arrival;
+    let places = old.world.places();
+    let away = |c: &CellKey| !w.here().has(c) && !fetch.contains(c);
+    let waits = |c: &CellKey| worked.nobodys.contains(c) && !w.things_in(&[(*c, false)]).is_empty();
+    let lies = |c: &CellKey| w.here().has(c) && !fetch.contains(c) || waits(c);
+    let comes = |x: &ObjectId| places.cell(*x).is_some_and(|c| lies(&c));
+    // What came out in a place that isn't here waits there, as in the running game: somebody else may lack that place too (@shader-reviewer).
+    let goes_on = |x: &ObjectId| w.store().exists(*x) && places.cell(*x).is_some_and(|c| away(&c));
+    let went = |x: &ObjectId| old.world.went_from(*x).is_some_and(|c| lies(&c));
+    // Nobody loses their body by it, nor what comes along with that: where it is their own signed movements say. If its place has yet to come,
+    // it waits there, a guess: as it came out, or as it is here if that wasn't worked out. Else whoever stands in such a place
+    // has no body until it has come.
+    let bodies: BTreeSet<ObjectId> = w.players().iter().map(|p| p.body).collect();
+    let players: BTreeSet<ObjectId> = bodies.iter().map(|x| w.unit_of(*x)).collect();
+    let fetched = |c: Option<CellKey>| c.is_some_and(|c| fetch.contains(&c));
+    let waits_there = |x: &ObjectId| bodies.contains(x) && fetched(places.cell(*x));
+    let own_places = w.places();
+    let stays: BTreeSet<ObjectId> = {
+        let taken = |x: &ObjectId| old.ids.contains(x) || worked.absent.contains(x);
+        let kept = |x: &ObjectId| {
+            let c = own_places.cell(*x);
+            !old.world.store().exists(*x) && (fetched(c) || taken(x) && c.is_some_and(|c| away(&c)))
+        };
+        bodies.iter().copied().filter(kept).collect()
+    };
+    let there = |x: &ObjectId| comes(x) || goes_on(x) || went(x) || waits_there(x);
+    let named: Vec<ObjectId> = old.ids.iter().copied().filter(|x| there(x) && !stays.contains(x)).collect();
+    let key = Keyframe::Grouped(old.image.clone());
+    let a = things_of(at, Some(&old.world), &key, named).ok_or(Failed::Refused)?;
+    // What came out elsewhere, or nowhere, is no longer where it is here.
+    let mut ids = a.ids.clone();
+    let gone = gone.iter().copied().filter(|x| w.store().exists(*x) && !players.contains(&w.unit_of(*x)));
+    let gone: BTreeSet<ObjectId> = gone.collect();
+    let stay = w.with_all_below(stays.iter().map(|x| w.unit_of(*x)));
+    ids.extend(old.ids.iter().chain(&worked.absent).copied().filter(|x| w.store().exists(*x) && !stay.contains(x)));
+    // A place is as old as what it began with, whosever that was. Somebody else may have been there last, whom neither side knew of: else it
+    // would count as right from now on, and nobody would look for the newer one any more (@world-chunks, @engine-architect).
+    let as_old = |(c, k): (CellKey, Known)| match worked.since.get(&c) {
+        Some(&since) => (c, Known { state: CellState::Whole { since }, ..k }),
+        None => (c, k),
+    };
+    let cells: Vec<(CellKey, Known)> = old.cells.iter().copied().filter(|(c, _)| w.here().has(c)).map(as_old).collect();
+    let on_its_way = |c: &CellKey| (*c, Known { state: CellState::Coming, within: false });
+    let coming: Vec<(CellKey, Known)> = fetch.iter().map(on_its_way).collect();
+    // Also what a body in a place on its way lies against: that came along with it, and whoever gives the place has it as it is.
+    let missing = |x: &ObjectId| places.cell(*x).is_some_and(|c| away(&c) || fetch.contains(&c));
+    let mut guesses: BTreeSet<ObjectId> = a.ids.iter().copied().filter(missing).collect();
+
+    let nothing = {
+        let world = w.part([]).map_err(|_| Failed::Refused)?;
+        let image = a.image.only(&[]).map_err(|_| Failed::Refused)?.0;
+        Arrival { cells: coming, world, ids: BTreeSet::new(), image, replaces: true, ..a.clone() }
+    };
+    if !gone.is_empty() {
+        let marks = w.clone();
+        r.put_arrival(&Arrival { cells: Vec::new(), ids: gone, ..nothing.clone() }).map_err(|_| Failed::Refused)?;
+        // It is so from here on, and no guess: neither the place it was in, nor what it lay on or carried. Whoever fetches that place gets it without it.
+        let w = r.world.part_world_mut().ok_or(Failed::Refused)?;
+        w.guesses_of(&marks);
+        w.follow_open();
+    }
+    // As they are here, before what was worked out: that has its own version of what they lie against.
+    let own = match stays.is_empty() {
+        true => None,
+        false => {
+            let (world, key) = r.save_state().ok_or(Failed::Refused)?;
+            let own = things_of(at, Some(&world), &key, stays.iter().copied()).ok_or(Failed::Refused)?;
+            let places = world.places();
+            // What was worked out goes by where it came out: that is known already.
+            let lies_there = |x: &ObjectId| stay.contains(x) || fetched(places.cell(*x));
+            guesses.extend(own.ids.iter().copied().filter(|x| !a.ids.contains(x) && lies_there(x)));
+            Some(own)
+        }
+    };
+    for a in [nothing].into_iter().chain(own).chain([Arrival { cells, ids, replaces: true, ..a }]) {
+        r.put_arrival(&a).map_err(|_| Failed::Refused)?;
+    }
+    if !guesses.is_empty() {
+        let w = r.world.part_world_mut().ok_or(Failed::Refused)?;
+        guesses.retain(|x| w.store().exists(*x));
+        w.mark_away(guesses, at);
+    }
+    trace_bodies(r, "after");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pe_seams::presence::{Centres, ORDINARY, Reach};
+    use pe_seams::test_util::TestKeys;
+    use pe_seams::{HostTime, Offset, Pos};
+    use pe_world::components::{Access, Collider, Player, RigidBody, body_kind, shape_kind};
+    use pe_world::{BlobStore, GENESIS};
+
+    use super::*;
+    use crate::PeWorld;
+    use crate::mock::MockClock;
+
+    const BODY: ObjectId = ObjectId::from_u128(10);
+    const BOX: ObjectId = ObjectId::from_u128(11);
+
+    /// A floor with two boxes on it, each at an x and a height, half a second later. The first one is a player's from then on.
+    fn two_boxes(body: (f64, f64), other: (f64, f64)) -> ReplicaImpl<PeWorld> {
+        let k = TestKeys::new(5, 1).key(0);
+        let mut w = World::new(1, BlobStore::default());
+        w.set_member(k, pe_world::perm::ADMIN);
+        let settings = ObjectId::from_u128(8);
+        w.create(settings, None, k, GENESIS).expect("made");
+        w.set_access(settings, Access::default()).expect("the settings");
+        w.set_sim_range(1).expect("a range");
+        let mut make = |id: ObjectId, (x, y): (f64, f64), kind: u32, half: [f32; 3]| {
+            let at = Pos::ORIGIN.checked_add(Offset([x, y, 16.3])).expect("in range");
+            w.create(id, None, k, GENESIS).expect("made");
+            w.insert(id, pe_sim::Transform::at(at)).expect("placed");
+            let row =
+                RigidBody { kind, friction: 0.6, gravity_scale: 1.0, density: 500.0, ..RigidBody::DYNAMIC_DEFAULT };
+            w.insert(id, row).expect("a body");
+            w.insert(id, Collider { kind: shape_kind::BOX, size: half, ..Collider::default() }).expect("a shape");
+        };
+        make(ObjectId::from_u128(1), (50.0, -0.5), body_kind::STATIC, [80.0, 0.5, 40.0]);
+        make(BODY, body, body_kind::DYNAMIC, [0.25; 3]);
+        make(BOX, other, body_kind::DYNAMIC, [0.25; 3]);
+        let clock = Arc::new(MockClock { rate: SimRate::DEFAULT, start: HostTime(1_234_567_891) });
+        let config = ReplicaConfig::new(SimRate::DEFAULT, Duration::from_millis(133), clock);
+        let mut r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica");
+        for _ in 0..30 {
+            r.step(&[], false);
+        }
+        r.world.world_mut().insert(BODY, Player { owner: k, ..Player::default() }).expect("a player's");
+        r.become_a_part();
+        r
+    }
+
+    fn part(r: &ReplicaImpl<PeWorld>) -> &World {
+        r.world.part_world().expect("a part")
+    }
+
+    fn cell_of(r: &ReplicaImpl<PeWorld>, x: ObjectId) -> CellKey {
+        part(r).places().cell(x).expect("a place")
+    }
+
+    fn lies(r: &ReplicaImpl<PeWorld>, x: ObjectId) -> Option<Pos> {
+        part(r).store().get::<pe_sim::Transform>(x).map(|t| t.pos)
+    }
+
+    /// `named` and all that comes along, as it is in `r`, with what lies in these cells known.
+    fn given(r: &mut ReplicaImpl<PeWorld>, named: ObjectId, cells: &BTreeSet<CellKey>) -> Arrival {
+        let (at, (world, key)) = (r.frame, r.save_state().expect("a state"));
+        let whole = Known { state: CellState::Whole { since: at }, within: false };
+        let a = things_of(at, Some(&world), &key, [named]).expect("what lies there");
+        Arrival { cells: cells.iter().map(|c| (*c, whole)).collect(), ..a }
+    }
+
+    /// Puts into `r` what came out in `small` of `named`, in these cells.
+    fn put(
+        r: &mut ReplicaImpl<PeWorld>,
+        small: &mut ReplicaImpl<PeWorld>,
+        named: ObjectId,
+        cells: &BTreeSet<CellKey>,
+        fetch: &BTreeSet<CellKey>,
+    ) {
+        let worked = Worked {
+            arrival: Arrival { replaces: true, ..given(small, named, cells) },
+            absent: BTreeSet::new(),
+            nobodys: BTreeSet::new(),
+            since: BTreeMap::new(),
+        };
+        put_worked(r, &worked, part(small), fetch, &BTreeSet::new()).expect("it goes in");
+    }
+
+    /// (@engine-architect) A player's body stands on a box, in a place that is to be fetched, and nobody worked out where it is. It stays, as a guess. The
+    /// box was worked out, and lies elsewhere: it is there, and no guess. Red with the body taken out with all that lay there, and with a guess
+    /// made of all that came along with it.
+    #[test]
+    fn a_body_in_a_place_on_its_way_stays_and_what_was_worked_out_is_no_guess() {
+        let mut r = two_boxes((16.3, 0.75), (16.3, 0.25));
+        let mut small = two_boxes((16.3, 0.25), (80.3, 0.25));
+        assert!(given(&mut r, BODY, &BTreeSet::new()).ids.contains(&BOX), "it stands on it");
+        let fetch = [BODY, BOX].map(|x| cell_of(&r, x)).into();
+        let (stood, there) = (lies(&r, BODY), cell_of(&small, BOX));
+        assert!(part(&r).here().has(&there), "that place is here");
+        put(&mut r, &mut small, BOX, &[there].into(), &fetch);
+        let w = part(&r);
+        assert_eq!((lies(&r, BODY), lies(&r, BOX)), (stood, lies(&small, BOX)));
+        assert!(stood.is_some() && w.open().things.contains_key(&BODY), "a guess");
+        assert!(!w.open().things.contains_key(&BOX), "it is known where that lies");
+    }
+
+    /// (@diverge-eng) The body was worked out in a place that is to be fetched, and stands on a box. Both wait there as guesses, and once the place has come
+    /// both are as whoever gives it has them. Red with only the body a guess: the box stays as it was.
+    #[test]
+    fn what_a_body_lies_against_in_a_place_on_its_way_waits_for_it_too() {
+        let mut r = two_boxes((16.3, 0.75), (16.3, 0.25));
+        let mut small = two_boxes((16.35, 0.75), (16.35, 0.25));
+        let mut giver = two_boxes((16.4, 0.75), (16.4, 0.25));
+        let fetch: BTreeSet<CellKey> = [BODY, BOX].map(|x| cell_of(&r, x)).into();
+        put(&mut r, &mut small, BODY, &BTreeSet::new(), &fetch);
+        for x in [BODY, BOX] {
+            assert!(part(&r).open().things.contains_key(&x), "{x:?} is a guess");
+            assert_eq!(lies(&r, x), lies(&small, x), "{x:?} as it came out");
+        }
+        let came = given(&mut giver, BODY, &fetch);
+        r.put_arrival(&came).expect("it goes in");
+        for x in [BODY, BOX] {
+            assert!(!part(&r).open().things.contains_key(&x), "{x:?} is known");
+            assert_eq!(lies(&r, x), lies(&giver, x), "{x:?} as it was given");
+        }
+    }
+
+    /// Two who both had a place that something came to from a disputed one have another hash until both have worked that out. Somebody who had none of
+    /// these places has none, and so isn't held up. Red with the hash made for everybody, and with only the disputed places looked at.
+    #[test]
+    fn only_those_who_had_a_place_that_was_reached_count_it() {
+        let who = [1, 2, 3].map(|n| MemberKey([n; 32]));
+        let mut all = Presences::default();
+        all.set_reach(Reach::Cells(1), [], Frame(0));
+        let at = |x: f64| Pos::ORIGIN.checked_add(pe_seams::Offset([x, 1.0, 1.0])).expect("in range");
+        for (m, x) in who.iter().zip([10.0, 80.0, 5_000.0]) {
+            all.sign(*m, Centres::of(at(x), ORDINARY).expect("a place"), false, Frame(1), 60).expect("the first");
+        }
+        let cell = |x: i128| CellKey { level: ORDINARY, c: [x, 0, 0] };
+        // The first has -1 to 1, the second 1 to 3.
+        let group = |disputed: i128, reached: i128| Reached {
+            disputed: [cell(disputed)].into(),
+            reached: [cell(reached)].into(),
+        };
+        let of = |me: usize, all_of: &[Reached]| {
+            let f = folds(&who[me], &all, all_of);
+            [0, 1, 2].map(|m| f.get(&who[m]).copied())
+        };
+        let (own, over) = (group(-1, 0), group(0, 1));
+        assert_eq!(of(0, std::slice::from_ref(&own)), [None; 3], "in places of one of them alone");
+        let both = [over.clone(), own.clone()];
+        assert!(of(0, &both)[1].is_some() && of(0, &both)[2].is_none());
+        assert_eq!(of(0, &both)[1], of(1, std::slice::from_ref(&over))[0]);
+        assert_ne!(of(0, &both)[1], of(1, &[over, group(2, 1)])[0], "one more reached it there");
+    }
+}

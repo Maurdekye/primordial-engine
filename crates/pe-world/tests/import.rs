@@ -211,3 +211,79 @@ fn step_both(host: &mut World, joiner: &mut World, frames: u64) {
         assert_eq!(joiner.root_hash(D), host.root_hash(D));
     }
 }
+
+/// (Regions, step 2) A part of a world, whatever is missing of it: it comes only with all that is above it, its lists go on over
+/// the children that aren't here, in the order the whole world has where that can be told, and nothing dangles. All of the
+/// records are then still the whole world. Red with the links taken as they came: a list ends at the first gap.
+#[test]
+fn a_part_s_lists_go_on_over_what_is_missing() {
+    let me = MemberKey([1; 32]);
+    let oid =
+        |n: u64| pe_core::ObjectId::from_u128(u128::from(n).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835));
+    let mut target = World::new(1, BlobStore::default());
+    target.register_folders();
+    target.go_by_cell(true);
+    let at = |x: f64| pe_sim::Transform::at(Pos::ORIGIN.checked_add(pe_core::Offset([x, 0.0, 0.0])).expect("in range"));
+    // Three folders in one another, each with twenty children.
+    for (n, parent) in [(1, None), (2, Some(1)), (3, Some(2))] {
+        target.create(oid(n), parent.map(oid), me, pe_world::GENESIS).expect("made");
+        target.insert(oid(n), at(n as f64)).expect("placed");
+        for k in 0..20 {
+            target.create(oid(100 * n + k), Some(oid(n)), me, pe_world::GENESIS).expect("made");
+            target.insert(oid(100 * n + k), at((40 * k) as f64)).expect("placed");
+        }
+    }
+    target.settle_apart_anew();
+    let full = full_import(&target);
+    let mut base = bare(&target);
+    base.go_by_cell(true);
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let id = |k: &LeafKey| if let LeafKey::Placed(id) = k { Some(*id) } else { None };
+    let (mut refused, mut taken) = (0, 0);
+    for round in 0..200 {
+        let mut part = full.clone();
+        let most = 1 + next(10);
+        part.records.retain(|r| id(&r.key).is_none_or(|x| (1..=3).any(|n| oid(n) == x) || next(10) < most));
+        if next(4) == 0 {
+            part.records.retain(|r| id(&r.key) != Some(oid(2)));
+        }
+        let here: std::collections::BTreeSet<_> = part.records.iter().filter_map(|r| id(&r.key)).collect();
+        let got = match base.import_part(D, &part).expect("each record is right") {
+            Err(above) => {
+                assert_eq!(above, [oid(2)], "round {round}: all that is missing above one that is here");
+                assert!(!here.contains(&oid(2)));
+                refused += 1;
+                continue;
+            }
+            Ok(w) => w,
+        };
+        taken += 1;
+        assert_eq!(got.store().objects().collect::<std::collections::BTreeSet<_>>(), here, "round {round}");
+        // What hangs under a mere group may not be all here, so no copy is made of it.
+        let copy = got.snapshot(pe_core::Frame(0)).content(&[oid(1)], Pos::ORIGIN, None);
+        assert!(got.is_part() && copy == Err(pe_world::content::ContentError::Part), "round {round}: {copy:?}");
+        for n in (1..=3).map(oid).filter(|n| here.contains(n)) {
+            let children = |w: &World| w.store().children(n).collect::<Vec<_>>();
+            let (mine, whole) = (children(&got), children(&target));
+            let mut sorted = mine.clone();
+            sorted.sort_unstable();
+            let mut want: Vec<_> = whole.iter().copied().filter(|c| here.contains(c)).collect();
+            // What stands side by side in the whole list does here too.
+            for w in whole.windows(2).filter(|w| w.iter().all(|c| here.contains(c))) {
+                let at = |c| mine.iter().position(|x| *x == c).expect("a child of it");
+                assert_eq!(at(w[0]) + 1, at(w[1]), "round {round}");
+            }
+            want.sort_unstable();
+            assert_eq!(sorted, want, "round {round}: every child that is here, once");
+        }
+    }
+    assert!(refused > 10 && taken > 100, "{refused}, {taken}");
+    let whole = base.import(D, &full).expect("the whole");
+    assert_eq!((whole.root_hash(D), whole.is_part()), (target.root_hash(D), false));
+}

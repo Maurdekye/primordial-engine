@@ -1,0 +1,127 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3e269a30b4e12f9f93d3f238e6a2db2f2fd525db",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "whoever_drops_out_twice_keeps_their_body",
+    "what_both_did_right_after_they_lost_each_other_counts",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4c0c389e9a87dd0b485f938084e5710d0a5fb80a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "join",
+    "again",
+    "return",
+    "on_its_way"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0de2c64455f2f50410f1f89f0b60561caf32065e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "whoever_fetched_a_place_hears_what_a_silent_player_did_there_before",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "577469e86d343b34e00c1e22b2d610dd7b5e1626",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "whoever_drops_out_twice_keeps_their_body"
+   ],
+   "fails": [
+    "whoever_drops_out_twice_keeps_their_body"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "753046725024cb7c8dd4f390cff62f1334777dd6",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "a_body_in_a_place_on_its_way"
+   ],
+   "fails": [
+    "a_body_in_a_place_on_its_way_stays_and_what_was_worked_out_is_no_guess"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ff8bfd15414e8875dd58a564fa42e689331d2c2f",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "what_a_body_lies_against"
+   ],
+   "fails": [
+    "what_a_body_lies_against_in_a_place_on_its_way_waits_for_it_too"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
