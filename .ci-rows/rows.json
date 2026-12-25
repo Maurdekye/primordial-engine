@@ -1,0 +1,114 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "af62cd7f8cc0d17fd1a294df07f7f5ea6431fc09",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_12_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "af62cd7f8cc0d17fd1a294df07f7f5ea6431fc09",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_12_2"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "20ceb34e323e18a529ebb326e561fd8cc1d52e31",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_joins_while_somebody_does_something_there_gets_in"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "20ceb34e323e18a529ebb326e561fd8cc1d52e31",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "one_against_one_goes_by_the_rule_and_both_have_the_same",
+    "whoever_goes_wrong_once_puts_it_right_alone",
+    "what_falls_far_away_lies_there",
+    "who_opens_a_thing_from_afar"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ff5f7f8c9f7b79050e027fa4c07d56141b5211a4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_comes_back_states_again_though_somebody_far_away_went_on"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
