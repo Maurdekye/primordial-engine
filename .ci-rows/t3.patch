@@ -1,0 +1,26 @@
+diff --git a/crates/pe-diverge/src/msg.rs b/crates/pe-diverge/src/msg.rs
+index dc5a4be61e61ac6e2aaa14cfe6c45fbb5d64930e..45f692ca6b6061f9c0337df23adf6e0c68fb1bf9 100644
+--- a/crates/pe-diverge/src/msg.rs
++++ b/crates/pe-diverge/src/msg.rs
+@@ -1068,7 +1068,7 @@ impl Msg {
+                     3 => ApartAsk::Copy { cell: r.cube()?, hash: r.hash()? },
+                     1 => {
+                         let (to, n) = (Frame(r.u64()?), r.count(50)?); // a cell, and whether with all in it
+-                        if to < at.frame {
++                        if to < at.frame && n > MAX_CUBES {
+                             return Err(DecodeError::Tag); // nobody asks for a time that ends before it begins
+                         }
+                         if n > MAX_CUBES {
+diff --git a/crates/pe-replica/src/replica/past.rs b/crates/pe-replica/src/replica/past.rs
+index 7feca3417a72eec5c09a866ddf8d51a02d82c514..5312367022cf95242b8dab5531cd87ce184abfa6 100644
+--- a/crates/pe-replica/src/replica/past.rs
++++ b/crates/pe-replica/src/replica/past.rs
+@@ -111,7 +111,7 @@ impl Past {
+         right: &dyn Fn(Frame, &CellKey, &Known) -> bool,
+     ) -> Option<PastPart> {
+         let (&from, _) = self.states.range(..=from).next_back()?;
+-        (from <= to && self.notes.whole_from() <= from).then_some(())?;
++        (self.notes.whole_from() <= from).then_some(())?;
+         // Whatever looked in from outside.
+         let spaces: Vec<Area> =
+             cubes.iter().filter(|(_, within)| *within).filter_map(|(c, _)| space_of(c, origin)).collect();

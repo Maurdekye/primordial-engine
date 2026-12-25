@@ -1,0 +1,26 @@
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index 4cd7a9461a7ae3a2288c722a0e2954472f81f406..35302b46d33da187a8fe4bc10f6c304cdf9b3dc5 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -1221,7 +1221,7 @@ impl Returning {
+             ApartAsk::Past { to, .. } => what.from.max(*to),
+             ApartAsk::Worked | ApartAsk::Copy { .. } => Frame(0),
+         };
+-        if up_to > r.reached() {
++        if up_to > r.reached() && self.is_ahead() {
+             return not(Word::NotYet);
+         }
+         let bytes = match &what.ask {
+diff --git a/crates/pe-replica/src/replica/noted.rs b/crates/pe-replica/src/replica/noted.rs
+index 63bb8d1459c4bc68d8c2d4c25bf36483b0a52db6..fcaf74643e8e1fa9c9ae36846ad4f1ac60198b64 100644
+--- a/crates/pe-replica/src/replica/noted.rs
++++ b/crates/pe-replica/src/replica/noted.rs
+@@ -65,7 +65,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// happened.
+     pub fn noted(&self, apart: Frame, side: &BTreeSet<MemberKey>) -> Option<Noted> {
+         let apart = self.apart.map_or(apart, |first| first.max(apart));
+-        (apart <= self.frame).then_some(())?;
++        
+         let notes = self.sure_notes()?;
+         let world = self.world.pe_world()?;
+         let since = apart.max(notes.whole_from()).max(self.knows_from());

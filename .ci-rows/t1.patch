@@ -1,0 +1,23 @@
+diff --git a/crates/pe-replica/src/replica/notes.rs b/crates/pe-replica/src/replica/notes.rs
+index 4626c1af8d5c6f88ab468c53af1c9226884258f7..01eeef820bd7b1a711ff183abb2033a9d75d7e59 100644
+--- a/crates/pe-replica/src/replica/notes.rs
++++ b/crates/pe-replica/src/replica/notes.rs
+@@ -231,15 +231,15 @@ impl Notes {
+     /// The trails that hold in some frame from `from` to `to`, that itself with it. One thing may have several. None if `to` lies before `from`.
+     pub fn trails(&self, from: Frame, to: Frame) -> impl Iterator<Item = &Trail> + '_ {
+         // A map panics at a range that ends before it begins.
+-        let (piece, end) = (Frame(from.0 / PIECE * PIECE), to.max(from));
++        let (piece, end) = (Frame(from.0 / PIECE * PIECE), to);
+         let old = self.pieces.range(piece..=end).flat_map(|(_, t)| t);
+         let new = self.frames.range(from..=end).flat_map(|(_, n)| &n.trails);
+-        old.chain(new).filter(move |t| from <= to && t.from <= to && t.to >= from)
++        old.chain(new).filter(move |t| t.from <= to && t.to >= from)
+     }
+ 
+     /// What happened in each frame from `from` to `to`, that itself with it, but for the trails. Nothing if `to` lies before `from`.
+     pub fn frames(&self, from: Frame, to: Frame) -> impl Iterator<Item = (Frame, &FrameNotes)> + '_ {
+-        self.frames.range(from..=to.max(from)).map(|(f, n)| (*f, n)).filter(move |(f, _)| *f <= to)
++        self.frames.range(from..=to).map(|(f, n)| (*f, n)).filter(move |(f, _)| *f <= to)
+     }
+ 
+     /// Puts the trails of all frames before `f` together, those that are never stepped again. A thing's box goes on as long as
