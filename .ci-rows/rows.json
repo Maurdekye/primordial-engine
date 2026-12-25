@@ -1,0 +1,100 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4ca14fa654782396a8889c0f3ffe5851721b250a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "pe-replica/logic"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eb40859d7e84b5c60e9bf2b599f47811169f96d5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "--exact",
+    "replica::far::tests::no_answer_is_forgotten_that_a_copy_still_steps_past"
+   ],
+   "fails": [
+    "replica::far::tests::no_answer_is_forgotten_that_a_copy_still_steps_past"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2d67b7d972dc8a12419f7ed535bc9889f348c4d3",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=2",
+    "what_was_thrown_by_whoever_gives_no_notes"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bfea6896ccde5bc0587bce68bd1bc9aeed744c23",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "replica::far::tests::what_is_at_rest_beside_the_same_thing_comes_asleep_and_with_its_contact",
+    "replica::far::tests::what_got_beside_it_since_is_met_if_it_runs_here"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bfea6896ccde5bc0587bce68bd1bc9aeed744c23",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "-p",
+    "pe-replica",
+    "--features",
+    "pe-replica/logic"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
