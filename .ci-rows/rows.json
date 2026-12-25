@@ -1,0 +1,42 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c08caea37b45396e401a7c4f1892f2ef612c9b6e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "it_says_of_every_cube_what_going_through_everything_does"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "585799b8acc4805cbba0f7f7702aa7569028a557",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "it_says_of_every_cube"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

@@ -69,7 +69,14 @@ fn posed() -> FoxPose {
 fn scene(eye: [f64; 3], pose: FoxPose, palette: u32) -> Scene {
     let mut s = Scene::default();
     s.environment.ambient = [0.5; 3];
-    s.avatars.push(AvatarItem { origin: at([eye[0], eye[1] - 0.9, eye[2] - 4.0]), pose, palette, own: false });
+    s.avatars.push(AvatarItem {
+        origin: at([eye[0], eye[1] - 0.9, eye[2] - 4.0]),
+        pose,
+        palette,
+        own: false,
+        share: 1.0,
+        leaves: false,
+    });
     s
 }
 
@@ -119,7 +126,14 @@ fn a_fist_draws_closed() {
     let shot = |r: &mut Renderer, grip: f32| {
         let mut s = Scene::default();
         s.environment.ambient = [0.5; 3];
-        s.avatars.push(AvatarItem { origin: at([0.0; 3]), pose: posed_with(grip), palette: 0, own: false });
+        s.avatars.push(AvatarItem {
+            origin: at([0.0; 3]),
+            pose: posed_with(grip),
+            palette: 0,
+            own: false,
+            share: 1.0,
+            leaves: false,
+        });
         r.capture(&s, cam, SIZE).expect("capture").wait(&r.context().device, Duration::from_secs(60)).expect("readback")
     };
     let (open, fist) = (shot(&mut r, 0.0), shot(&mut r, 1.0));
@@ -180,12 +194,139 @@ fn the_fox_casts_a_shadow() {
     floor(&mut bare);
     let mut with = Scene::default();
     floor(&mut with);
-    with.avatars.push(AvatarItem { origin: at([2.5, 0.0, 0.0]), pose: posed(), palette: 0, own: false });
+    with.avatars.push(AvatarItem {
+        origin: at([2.5, 0.0, 0.0]),
+        pose: posed(),
+        palette: 0,
+        own: false,
+        share: 1.0,
+        leaves: false,
+    });
     let (a, b) = (shot(&mut r, &bare), shot(&mut r, &with));
     let darker = a.rgba.chunks(4).zip(b.rgba.chunks(4)).filter(|(x, y)| (x[0] as i32 - y[0] as i32) > 8).count();
     let lighter = a.rgba.chunks(4).zip(b.rgba.chunks(4)).filter(|(x, y)| (y[0] as i32 - x[0] as i32) > 8).count();
     assert!(darker > 100, "the fox's shadow darkens only {darker} px of the floor");
     assert_eq!(lighter, 0, "nothing in view is lighter: the fox itself is out of view");
+}
+
+/// A player's fox thins out pixel by pixel as they come or go with their place, and its shadow with it. Where fades are off
+/// it is all there, and one whose player is gone isn't.
+#[test]
+fn a_fox_fades_with_its_place() {
+    let floor = DrawItem {
+        id: ObjectId::from_u128(1),
+        pose: WorldPose { pos: at([0.0, -2.15, -4.0]), rot: DQuat::IDENTITY },
+        scale: [1.0; 3],
+        shape: Shape::Box { half_extents: [6.0, 0.05, 3.0] },
+        appearance: DEFAULT_APPEARANCE,
+        material: None,
+        radius: 7.0,
+        outline: None,
+        ghost: None,
+        shadows: true,
+    };
+    // The camera is above the fox's head and the light low from the left: a long shadow on the floor, seen from above.
+    let with = |foxes: &[(f32, bool)]| {
+        let mut s = Scene::default();
+        s.environment.ambient = [0.2; 3];
+        s.environment.key_dir = [1.5, -1.0, 0.0];
+        s.items.push(floor.clone());
+        s.avatars.extend(foxes.iter().map(|&(share, leaves)| AvatarItem {
+            origin: at([0.0, -2.1, -4.0]),
+            pose: posed(),
+            palette: 0,
+            own: false,
+            share,
+            leaves,
+        }));
+        s
+    };
+    // What of the picture the fox covers, and what only its shadow does: the floor's colour, but darker.
+    let [mut there, mut bare] = [(); 2].map(|()| None::<Image>);
+    for fades in [true, false] {
+        let Some(mut r) =
+            TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings { fades, ..Default::default() })
+        else {
+            return;
+        };
+        let mut shot = |foxes: &[(f32, bool)]| {
+            let start = std::time::Instant::now();
+            loop {
+                let image = capture(&mut r, &with(foxes), [0.0; 3]);
+                if r.at_rest() {
+                    return capture(&mut r, &with(foxes), [0.0; 3]);
+                }
+                assert!(start.elapsed() < Duration::from_secs(120), "nothing comes to rest: {}", image.rgba.len());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let (all, none) = (shot(&[(1.0, false)]), shot(&[]));
+        if !fades {
+            assert_eq!(
+                largest_difference(&all, there.as_ref().unwrap()),
+                0,
+                "one that is all there, with fades and without"
+            );
+            assert_eq!(largest_difference(&none, bare.as_ref().unwrap()), 0);
+            assert_eq!(largest_difference(&shot(&[(0.3, false)]), &all), 0, "without fades it is there at once");
+            assert_eq!(largest_difference(&shot(&[(0.3, true)]), &none), 0, "and gone at once");
+            continue;
+        }
+        // The fox is within 0.6 m of the middle (20 pixels); farther right there is only its shadow.
+        // Of the part: the share of pixels as with the whole fox, as without it, and how far they are towards the whole.
+        let part = |now: &Image, shadow: bool| {
+            let (mut n, mut like_all, mut like_none, mut way) = (0, 0, 0, 0.0);
+            for (i, ((x, a), b)) in now.rgba.chunks(4).zip(all.rgba.chunks(4)).zip(none.rgba.chunks(4)).enumerate() {
+                let beside = i % SIZE[0] as usize > SIZE[0] as usize / 2 + 20;
+                let off = |p: &[u8], q: &[u8]| (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap();
+                if beside == shadow && off(a, b) > 24 {
+                    n += 1;
+                    like_all += u32::from(off(x, a) <= 8);
+                    like_none += u32::from(off(x, b) <= 8);
+                    way += (f64::from(b[1]) - f64::from(x[1])) / (f64::from(b[1]) - f64::from(a[1]));
+                }
+            }
+            assert!(n > 150, "{n} pixels, shadow {shadow}");
+            [f64::from(like_all) / f64::from(n), f64::from(like_none) / f64::from(n), way / f64::from(n)]
+        };
+        let mut last = [0.0; 2];
+        for share in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            for leaves in [false, true] {
+                let now = shot(&[(share, leaves)]);
+                let [fox, gone, _] = part(&now, false);
+                // Through a missing grain of the cloak one sees the body or the cloak's far side, which are thinned too:
+                // up to three layers. And the light falls through the same gaps, so some of what is there is brighter.
+                let s = f64::from(share);
+                assert!((s * s..=s + 0.05).contains(&fox), "{share} of the fox: {fox}");
+                assert!(((1.0 - s).powi(3)..=1.0 - s + 0.05).contains(&gone), "{share}: the floor through it: {gone}");
+                // Its edge is soft, so its darkness counts and not its pixels.
+                let [_, _, dark] = part(&now, true);
+                assert!(fox >= last[0] && dark >= last[1] - 0.02, "{share}: {fox} {dark} after {last:?}");
+                last = [fox, dark];
+            }
+            if share == 0.0 {
+                assert_eq!(largest_difference(&shot(&[(0.0, false)]), &none), 0, "nothing of it, nor of its shadow");
+            }
+            if share == 0.5 {
+                assert!((0.1..0.95).contains(&last[1]), "half of its shadow: {last:?}");
+            }
+        }
+        // Beside others that are whole, whatever the order.
+        assert_eq!(largest_difference(&shot(&[(1.0, false), (0.0, true)]), &all), 0);
+        assert_eq!(largest_difference(&shot(&[(0.0, true), (1.0, false)]), &all), 0);
+        // Beside the own fox, whose slot and mesh are others: one that is gone changes nothing, one that is there does.
+        let mut beside_own = |share: f32| {
+            let mut s = with(&[(1.0, false), (share, false)]);
+            (s.avatars[0].own, s.avatars[0].origin) = (true, at([-1.0, -2.1, -4.0]));
+            capture(&mut r, &s, [0.0; 3])
+        };
+        let (own, both) = (beside_own(0.0), beside_own(1.0));
+        let mut s = with(&[(1.0, false)]);
+        (s.avatars[0].own, s.avatars[0].origin) = (true, at([-1.0, -2.1, -4.0]));
+        assert_eq!(largest_difference(&own, &capture(&mut r, &s, [0.0; 3])), 0, "the own fox and one that is gone");
+        assert!(largest_difference(&own, &both) > 24, "the own fox and one that is there");
+        (there, bare) = (Some(all), Some(none));
+    }
 }
 
 #[test]
@@ -228,7 +369,14 @@ fn the_own_fox_is_drawn_without_its_head_and_its_shadow_with_it() {
             shadows: true,
         });
         if let Some(own) = own {
-            s.avatars.push(AvatarItem { origin: at([0.0; 3]), pose: posed(), palette: 0, own });
+            s.avatars.push(AvatarItem {
+                origin: at([0.0; 3]),
+                pose: posed(),
+                palette: 0,
+                own,
+                share: 1.0,
+                leaves: false,
+            });
         }
         let cam = Camera::placed(
             WorldPose { pos: at([2.1, 1.0, 0.0]), rot: DQuat::from_rotation_x(-std::f64::consts::FRAC_PI_2) },
@@ -285,7 +433,14 @@ fn the_own_neck_is_not_in_the_shadow_of_the_collar_it_was_pressed_down_from() {
         let mut s = Scene::default();
         s.environment.key_dir = [0.0, -0.7, -1.0];
         if fox {
-            s.avatars.push(AvatarItem { origin: at([0.0; 3]), pose: pose.clone(), palette: 0, own: true });
+            s.avatars.push(AvatarItem {
+                origin: at([0.0; 3]),
+                pose: pose.clone(),
+                palette: 0,
+                own: true,
+                share: 1.0,
+                leaves: false,
+            });
         }
         let shot = r.capture(&s, cam, SIZE).expect("capture");
         Some(shot.wait(&r.context().device, Duration::from_secs(60)).expect("readback"))
@@ -322,7 +477,14 @@ fn the_own_hand_is_drawn_close_to_the_eye() {
         let mut s = Scene::default();
         s.environment.ambient = [0.5; 3];
         if let Some(own) = own {
-            s.avatars.push(AvatarItem { origin: at([0.0; 3]), pose: pose.clone(), palette: 0, own });
+            s.avatars.push(AvatarItem {
+                origin: at([0.0; 3]),
+                pose: pose.clone(),
+                palette: 0,
+                own,
+                share: 1.0,
+                leaves: false,
+            });
         }
         capture(&mut r, &s, eye)
     };

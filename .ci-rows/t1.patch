@@ -1,0 +1,49 @@
+diff --git a/crates/pe-seams/src/presence/untold.rs b/crates/pe-seams/src/presence/untold.rs
+index 448a9e3d0a40174fa71321e3c2184fcbaac61a8d..ffe7eb4fc8ca5ae88818090eb5ab5a536657a230 100644
+--- a/crates/pe-seams/src/presence/untold.rs
++++ b/crates/pe-seams/src/presence/untold.rs
+@@ -284,9 +284,7 @@ mod tests {
+                     *x = if jumps { dice(300) as f64 - 150.0 } else { *x + dice(13) as f64 - 6.0 };
+                 }
+                 let event = Event::Signed { who: ALL[who], centres: at(place[who], floors[who]), jumps };
+-                // Now and then it becomes known only later, and all since is worked out again.
+-                let at = if dice(8) == 0 { now.saturating_sub(dice(400)) } else { now };
+-                t.add(Frame(at), turn, event);
++                t.add(Frame(now), turn, event);
+             }
+             if dice(3) == 0 {
+                 t.undoes(&YOU, Frame(now / 2), Frame(now * 3 / 4));
+@@ -297,15 +295,6 @@ mod tests {
+             if dice(4) == 0 {
+                 t.end(YOU, &Gap { begun: Frame(now), last: Frame(now * 4 / 5), again: None });
+             }
+-            // Somebody's time ended, and they went on after that. Some do so earlier or later than it was thought at first.
+-            if dice(2) == 0 {
+-                let gap =
+-                    |again: u64| Gap { begun: Frame(now / 2), last: Frame(now * 2 / 5), again: Some(Frame(again)) };
+-                t.end(ALL[2], &gap(now * 3 / 5));
+-                if dice(2) == 0 {
+-                    t.end(ALL[2], &gap(now * 11 / 20));
+-                }
+-            }
+             if dice(3) == 0 {
+                 t.began_with_all(Frame(dice(now / 2)));
+             }
+@@ -316,7 +305,7 @@ mod tests {
+                     let since = Frame(if dice(2) == 0 { dice(to + 3) } else { to.saturating_sub(dice(60)) });
+                     let level = ORDINARY - 4 + dice(9) as i32;
+                     let near = place[dice(3) as usize].map(|x| x + dice(120) as f64 - 60.0);
+-                    let c = near.map(|x| (x / cell_size(level).expect("a level there is")).floor() as i128);
++                    let c = near.map(|x| (x / cell_size(level).expect("a level")).floor() as i128);
+                     let cube = if dice(40) == 0 { EVERYTHING } else { CellKey { level, c } };
+                     let is = t.is_old_in(&cube, &ME, &all, (since, Frame(to)));
+                     assert_eq!(untold.is_old_in(&cube, since), is, "seed {seed}, {cube:?} since {since:?} at {to}");
+@@ -326,7 +315,7 @@ mod tests {
+                     }
+                     // Of a cell alone, also between any two frames, and with what this player had left out or not.
+                     let (told, had) = (all.range(&ME).filter(|_| dice(3) > 0), 2 * dice(2) as u8);
+-                    let time = (since, Frame(since.0 + if dice(2) == 0 { dice(60) } else { dice(to + 1) }));
++                    let time = (since, Frame(since.0 + dice(to + 1)));
+                     let (of, beside) = ((&cube, false), dice(2) as u8);
+                     let is = t.others_near(of, beside, &[ME], (told, had), time);
+                     let one_by_one = t.others_near_one_by_one(of, beside, &[ME], (told, had), time);

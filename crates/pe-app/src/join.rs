@@ -1992,6 +1992,17 @@ pub fn caught_up(secs: u64) -> String {
     format!("Caught up: skipped {secs} s to where the others are.")
 }
 
+/// (Regions, step 4b) The status line of a slow player whose own part has ended, until they go on.
+pub fn stands_still_status() -> String {
+    "You're too far behind the others. Places where only you were stand still until you've caught up.".into()
+}
+
+/// (Regions) The same for a player whose own part of the world is known to be wrong: they are behind nobody.
+pub fn goes_anew_status() -> String {
+    "Something went wrong in your part of the world, so it's being loaded from the others. Places where only you were stand still until then."
+        .into()
+}
+
 /// (The slow member's jump) Why a press of "catch up" had nothing to take ([`catch_up_nothing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatchUpNothing {
