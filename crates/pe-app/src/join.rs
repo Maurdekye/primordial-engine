@@ -2706,11 +2706,12 @@ mod tests {
     fn whoever_is_kept_out_is_refused_before_a_welcome() {
         use pe_world::components::Visibility;
         let pal = MemberKey([1; 32]);
-        let (_, _, me) = by_address_of(42);
+        // A key of its own: the lists of friends are kept by key for the whole process, and tests run beside each other.
+        let (_, _, me) = by_address_of(43);
         let _listed = Listed::new(me, &[pal], &[]);
         for lets_in in [LetsIn::Anyone, LetsIn::Friends] {
             for by_address in [true, false] {
-                let (mut inv, ticket, _) = by_address_of(42);
+                let (mut inv, ticket, _) = by_address_of(43);
                 inv.set_lets_in(lets_in, &[me]);
                 // As the hook reads it from the agreed world once a second.
                 let world = crate::address::WorldAccess {
@@ -2734,7 +2735,7 @@ mod tests {
             }
         }
         // A reply code: its own console says why.
-        let (mut inv, _, _) = by_address_of(42);
+        let (mut inv, _, _) = by_address_of(43);
         inv.set_lets_in(LetsIn::Anyone, &[me]);
         inv.note_kept_out(vec![pal]);
         inv.invite.key = me.0;
